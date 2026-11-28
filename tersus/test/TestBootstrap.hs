@@ -113,7 +113,7 @@ coldBootstrap = do
             self <- getExecutablePath
             inherited <- getEnvironment
             let environment = [("TERSUS_EMITTER_BOOTSTRAP_WORKER", "1"), ("XDG_CACHE_HOME", home)] ++ [(key, value) | (key, value) <- inherited, key `notElem` ["TERSUS_EMITTER_BOOTSTRAP_WORKER", "XDG_CACHE_HOME"]]
-            (status, out, err) <- readProcessOutput (proc self ["testBootstrap", "--child", "+RTS", "-N2", "-qg", "-RTS"]){env = Just environment} ""
+            (status, out, err) <- readProcessOutput (proc self ["testBootstrap", "--child", "+RTS", "-N1", "-RTS"]){env = Just environment} ""
             pure $ case status of
                 ExitSuccess -> Nothing
                 _ -> Just ("fresh emitter bootstrap worker: " ++ out ++ err)
@@ -164,7 +164,8 @@ bootstrap = do
             (Ok owned0, Ok owned1)
                 | owned0 /= owned1 -> pure ["stage 0 and stage 1 own the emitter differently"]
                 | otherwise -> do
-                    [irZero, irOne] <- boundedConcurrently 2 [emitOwned zero owned0, emitOwned one owned1]
+                    irZero <- emitOwned zero owned0
+                    irOne <- emitOwned one owned1
                     pinned <- case irOne of
                         Ok text -> isPinnedSeed text
                         Error _ -> pure True

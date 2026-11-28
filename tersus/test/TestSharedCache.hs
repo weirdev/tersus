@@ -2929,7 +2929,7 @@ packageDuplicateKeys = pure $ testAssertTrue
         /= packageCacheInput "pkg/main.tersus" [("pkg/main.tersus", "new"), ("pkg/main.tersus", "old")])
 
 embeddedChangedSource :: IO TestResult
-embeddedChangedSource = withCacheHome $ \_ -> do
+embeddedChangedSource = withToolsCacheHome $ \_ -> do
     let changed = [(path, if path == emitterEntry
             then "import mir::reader::reader; return missingEmbedProvider();" else source)
             | (path, source) <- mirPackageFiles]
