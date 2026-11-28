@@ -2,7 +2,7 @@ module TestVariadic (testVariadic, variadicPrograms) where
 
 import Data.List (isInfixOf)
 
-import Cli (Command (..), runSource, runSourceNoPrelude)
+import Cli (Command (..), runSource)
 import Syntax
 import TestHarness
 import TestParserFragments (parseStatementBlock)
@@ -248,7 +248,7 @@ testVariadic =
                     ++ [ testCase "it promises nothing about the text" (refused "s = \"ab\".format(); affirm size(s) = 2; return 0;" "Could not prove")
                        , testCase "Format is available from the fixed listed prelude without writing a string literal" (runs "fn f<T: Format>(x: &T) -> Int { return 1; }; return f(1);" (VInt 1))
                        , testCase "declaring trait Format without noPrelude collides with the prelude" (refused (ownFormat ++ "p = P { }; return 0;") "ambiguous in this file")
-                       , testCase "with noPrelude, a program's own trait Format works without std::string" (testAssertEq (runSourceNoPrelude True Interpret (ownFormat ++ "impl Format for Int { fn show(self: &Self) -> Int { return self; }; }; fn total<T: Format>(x: &T) -> Int { return x.show(); }; p = P { }; return total(p) * 10 + total(3);")) (Ok "43"))
+                       , testCase "with noPrelude, a program's own trait Format works without std::string" (phase2Runs [("unrelated/app/package.tersus", "noPrelude = true;"), ("unrelated/app/main.tersus", ownFormat ++ "impl Format for Int { fn show(self: &Self) -> Int { return self; }; }; fn total<T: Format>(x: &T) -> Int { return x.show(); }; p = P { }; return total(p) * 10 + total(3);")] 43)
                        , testCase "a struct and a function named Format beside strings" (writes "struct Format { a: Int }; fn Format() -> Int { return 2; }; f = Format { a: 1 }; \"{}\\n\".format(f.a).print(); return Format();" "1\n2")
                        , testCase "a program's own writeTo on Int beside strings is ambiguous as a method" (refused "trait W { fn writeTo(self: &Self, n: Int) -> Int; }; impl W for Int { fn writeTo(self: &Self, n: Int) -> Int { return self + n; }; }; s = \"a\"; x = 3; return x.writeTo(1);" "Int::writeTo is ambiguous")
                        , testCase "and is called by its trait's name" (runs "trait W { fn writeTo(self: &Self, n: Int) -> Int; }; impl W for Int { fn writeTo(self: &Self, n: Int) -> Int { return self + n; }; }; s = \"a\"; x = 3; return W::writeTo(x, 1);" (VInt 4))

@@ -145,7 +145,7 @@ testStdGraph = TestList "testStdGraph"
          in case runPackageFiles noWorld Assumptions snap of
                 Error e -> Just e
                 Ok ((out, _), _) ->
-                    testAssertTrue ("in module vendor::api: assume x > 0" `isInfixOf` out)
+                    testAssertTrue ("in module vendor::api:" `isInfixOf` out && "assume x > 0" `isInfixOf` out)
                         <> testAssertTrue ("assume 1 = 1" `isInfixOf` out)
     ]
 

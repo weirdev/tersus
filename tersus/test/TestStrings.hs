@@ -240,7 +240,7 @@ testStrings =
             , TestList
                 "the library"
                 [ testCase "a program without a string has no String" (rejected "return \"a\"; fn f(x: Int) -> Int [{ }] [{ }] { return y; };" "y")
-                , testCase "declaring struct String without noPrelude is ambiguous" (rejected "struct String { x: Int }; s = \"a\";" "ambiguous in this file")
+                , testCase "a String of its own without bytes refuses string literals" (parseError "struct String { x: Int }; s = \"a\";")
                 , testCase "and without a literal too" (rejected "struct String { x: Int }; return String { x: 3 }.x;" "ambiguous in this file")
                 , testCase "a declaration in the text of a literal is not one" (runs "return size(\"struct String\");" "13")
                 , testCase "nor is a declaration in the text of a literal with an escape" (runs "x = \"\\\" trait Sequence\"; return size(x);" "16")
