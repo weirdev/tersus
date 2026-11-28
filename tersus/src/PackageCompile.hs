@@ -11,6 +11,7 @@ module PackageCompile
     , packageFailure
     ) where
 
+import Data.List (isPrefixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Mir as M
@@ -59,8 +60,8 @@ compileModulesUsing loader libraries snapshot =
             LoadedModules answers ->
                 go answers [] `bindResult` \modules ->
                     if any ((== entry) . compiledModuleId) modules
-                        then cachedModules useCache answers modules `bindResult` \cached ->
-                            Ok (CompiledPackage entry (cached ++ modules))
+                        then cachedModules useCache answers modules `bindResult` \(cached, keptModules) ->
+                            Ok (CompiledPackage entry (cached ++ keptModules))
                         else Error ("internal: the loader did not answer for the entry module " ++ Mod.renderModuleId entry)
             NotLoaded err -> Error (normalizeParseError err)
             _ -> Error "internal: the loader did not answer with the package's modules"
@@ -78,18 +79,20 @@ compileModulesUsing loader libraries snapshot =
                     [] -> go rest (CompiledModule moduId iface lowered facts : done)
                     missing -> Error ("in module " ++ Mod.renderModuleId moduId ++ ": the ownership facts omit the declared types " ++ unwords missing)
         _ -> Error (packageFailure moduId response)
-    cachedModules False _ _ = Ok []
+    cachedModules False _ modules = Ok ([], modules)
     cachedModules True answers modules =
         let present = Set.fromList (map compiledModuleId modules)
             importedStd = Set.fromList [name | (_, deps, _) <- answers, m@(Mod.ModuleId "std" (Just name)) <- deps, Set.notMember m present]
             referenced = referencedStdModules importedStd modules
             seed = Set.intersection importedStd (Set.union referenced (Set.singleton "core"))
          in if Set.null seed
-                then Ok []
+                then Ok ([], modules)
                 else libraries `bindResult` \pkg ->
                     let needed = closeStd pkg seed
+                        unused = Set.difference importedStd needed
                         ordered = [name | name <- libOrder pkg, Set.member name needed, Set.notMember (libModuleId name) present]
-                     in flatResultMap (cachedOne pkg) ordered
+                        trimmed = if Set.null unused then modules else map (stripUnusedStdModule unused) modules
+                     in flatResultMap (cachedOne pkg) ordered `bindResult` \cached -> Ok (cached, trimmed)
     closeStd pkg = goClose Set.empty
       where
         goClose seen pending
@@ -110,10 +113,25 @@ referencedStdModules candidates modules = foldl step Set.empty modules
         Error _ -> acc
         Ok lowered ->
             let p = lowProgram lowered
-                acc1 = scan acc (M.renderProgram p)
-                acc2 = if Set.size acc1 == Set.size candidates then acc1 else scan acc1 (show (M.progInstances p, M.progBounded p, M.progProtocols p, M.progInvariants p, M.progOwnership p, compiledOwnership modu))
-                acc3 = if Set.size acc2 == Set.size candidates then acc2 else foldl (\a fn -> if Set.size a == Set.size candidates then a else scan a (show (M.fnSpec fn))) acc2 (M.progMain p : Map.elems (M.progFunctions p))
-             in acc3
+                stubs = lowStubs lowered
+                fns = M.progMain p : [fn | (name, fn) <- Map.toList (M.progFunctions p), Set.notMember name stubs]
+                userTypes = [(k, v) | (k, v) <- Map.toList (M.progTypes p), not ("std$" `isPrefixOf` k), not ("Tuple" `isPrefixOf` k)]
+                userGenerics = [(k, v) | (k, v) <- Map.toList (M.progGenerics p), not ("std$" `isPrefixOf` k)]
+                userInvs = [(k, v) | (k, v) <- Map.toList (M.progInvariants p), not ("std$" `isPrefixOf` k)]
+                acc1 = scan acc (show (userTypes, userGenerics, userInvs, M.progInstances p, M.progBounded p))
+             in foldl scanFn acc1 fns
+    scanFn acc _ | Set.size acc == Set.size candidates = acc
+    scanFn acc fn =
+        let sp = M.fnSpec fn
+            acc1 = scan acc (show (M.fnParams fn, M.fnReturns fn, M.fnLocals fn, M.specRequires sp, M.specEnsures sp, M.specLoops sp))
+         in foldl scanBlock acc1 (Map.elems (M.fnBlocks fn))
+    scanBlock acc _ | Set.size acc == Set.size candidates = acc
+    scanBlock acc (M.BasicBlock stmts term) =
+        let acc1 = foldl (\a s -> if Set.size a == Set.size candidates then a else scanStmt a s) acc stmts
+         in if Set.size acc1 == Set.size candidates then acc1 else scan acc1 (show term)
+    scanStmt acc (M.Ghost _ (M.GhostFunction{})) = acc
+    scanStmt acc (M.Ghost _ g) = scan acc (show g)
+    scanStmt acc s = scan acc (show s)
     scan acc [] = acc
     scan acc _ | Set.size acc == Set.size candidates = acc
     scan acc ('s' : 't' : 'd' : '$' : rest) =
@@ -121,6 +139,40 @@ referencedStdModules candidates modules = foldl step Set.empty modules
             acc' = if not (null after) && Set.member modName candidates then Set.insert modName acc else acc
          in scan acc' rest
     scan acc (_ : rest) = scan acc rest
+
+stripUnusedStdModule :: Set.Set String -> CompiledModule -> CompiledModule
+stripUnusedStdModule unused modu = modu
+    { compiledLowered = mapResult (\l -> l{lowProgram = stripProgram (lowStubs l) (lowProgram l), lowStubs = Set.filter (not . hasUnused) (lowStubs l)}) (compiledLowered modu)
+    , compiledOwnership = fmap stripTransport (compiledOwnership modu)
+    }
+  where
+    hasUnused text = go text
+      where
+        go [] = False
+        go ('s' : 't' : 'd' : '$' : rest) =
+            let (modName, after) = break (== '$') rest
+             in (not (null after) && Set.member modName unused) || go rest
+        go (_ : rest) = go rest
+    keepKey k _ = not (hasUnused k)
+    stripTransport t = t{transportOwnership = Map.filterWithKey keepKey (transportOwnership t)}
+    stripProgram stubs p = p
+        { M.progTypes = Map.filterWithKey (\k v -> not (hasUnused k) && not ("Tuple" `isPrefixOf` k && hasUnused (show v))) (M.progTypes p)
+        , M.progGenerics = Map.filterWithKey keepKey (M.progGenerics p)
+        , M.progInvariants = Map.filterWithKey keepKey (M.progInvariants p)
+        , M.progProtocols = Map.filter (not . hasUnused) (M.progProtocols p)
+        , M.progOwnership = fmap (Map.filterWithKey keepKey) (M.progOwnership p)
+        , M.progMain = stripFn (M.progMain p)
+        , M.progFunctions = Map.map stripFn (Map.filterWithKey (\k _ -> not (Set.member k stubs && hasUnused k)) (M.progFunctions p))
+        }
+    stripFn fn = fn
+        { M.fnBlocks = Map.map stripBlock (M.fnBlocks fn)
+        , M.fnSpec = (M.fnSpec fn){M.specEnv = Map.filterWithKey (\_ op -> not (hasUnused (show op))) (M.specEnv (M.fnSpec fn))}
+        }
+    stripBlock (M.BasicBlock stmts term) = M.BasicBlock [stripStmt s | s <- stmts, keepStmt s] term
+    stripStmt (M.Ghost env g) = M.Ghost (Map.filter (\op -> not (hasUnused (show op))) env) g
+    stripStmt s = s
+    keepStmt (M.Ghost _ (M.GhostFunction name _ _)) = not (hasUnused name)
+    keepStmt _ = True
 
 normalizeParseError :: String -> String
 normalizeParseError ('p' : 'a' : 'r' : 's' : 'e' : ' ' : 'e' : 'r' : 'r' : 'o' : 'r' : rest) = "Parse error" ++ rest
