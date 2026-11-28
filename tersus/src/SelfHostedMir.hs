@@ -577,8 +577,8 @@ isProgramMain fn = M.fnName fn == "main" && null (M.fnParams fn)
 -- The parameters (not lent for updating) that a function's body assigns to,
 -- or writes through a reference: its output contract names the value each
 -- was given, kept at entry
-reassignedParams :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> [(Name, M.Local)]
-reassignedParams storage types functions fn =
+reassignedParamsWith :: Aliasing -> Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> [(Name, M.Local)]
+reassignedParamsWith alias storage types functions fn =
     [ (name, p)
     | p <- M.fnParams fn
     , Just d <- [Map.lookup p (M.fnLocals fn)]
@@ -591,7 +591,6 @@ reassignedParams storage types functions fn =
     ]
   where
     held = map fst (fromMaybe [] (heldParams storage types functions fn))
-    alias = aliasingOf storage types functions fn
     changed = Set.fromList (concatMap (changedBy alias) statements ++ concat [dest : staleAfter alias True dest | M.Call _ _ dest _ <- terminators] ++ concat (Map.elems (aliasCallChanges alias)))
     statements = concatMap M.blockStatements (Map.elems (M.fnBlocks fn))
     terminators = map M.blockTerminator (Map.elems (M.fnBlocks fn))
@@ -1118,27 +1117,31 @@ fnValueSignature storage types ty = do
     -- The type does not say where an escaping reference comes from, nor how to version an update.
     guard (all (not . holdsRefStored storage types . unref) args && not (holdsRefStored storage types result))
     guard (not (any isMutable args) && not (any mentionsParameter (result : args)))
-    guard (all (permissionFree Set.empty . unref) args && permissionFree Set.empty result)
+    guard (permissionFree (result : map unref args))
     (requires, ensures) <- fnContractSpec storage args result contract
     pure (args, result, contract, requires, ensures)
   where
     isMutable TMutRef{} = True
     isMutable _ = False
-    permissionFree seen ty = case ty of
-        TBlock{} -> False
-        TUninit t -> permissionFree seen t
-        TArrayOf t _ -> permissionFree seen t
-        TNamed base namedArgs ->
-            all (permissionFree seen) [t | ArgType t <- namedArgs]
-                && declarationFree seen (instanceName base namedArgs) base
-        TVariant name -> declarationFree seen name (takeWhile (/= ':') name)
-        _ -> True
-    declarationFree seen name base
-        | Set.member name seen = True
-        | otherwise = case Map.lookup name types <|> Map.lookup base types of
-            Just (M.StructDecl fields) -> all (permissionFree (Set.insert name seen) . snd) fields
-            Just (M.EnumDecl variants) -> all (all (permissionFree (Set.insert name seen) . snd) . snd) variants
-            Nothing -> base /= "" && base `elem` [storageList storage, storageBox storage]
+    permissionFree = go Set.empty
+      where
+        go _ [] = True
+        go seen (ty : rest) = case ty of
+            TBlock{} -> False
+            TUninit t -> go seen (t : rest)
+            TArrayOf t _ -> go seen (t : rest)
+            TNamed base namedArgs ->
+                let name = instanceName base namedArgs
+                    argTypes = [t | ArgType t <- namedArgs]
+                 in declarationFree seen name base (argTypes ++ rest)
+            TVariant name -> declarationFree seen name (takeWhile (/= ':') name) rest
+            _ -> go seen rest
+        declarationFree seen name base rest
+            | Set.member name seen = go seen rest
+            | otherwise = case Map.lookup name types <|> Map.lookup base types of
+                Just (M.StructDecl fields) -> go (Set.insert name seen) (map snd fields ++ rest)
+                Just (M.EnumDecl variants) -> go (Set.insert name seen) ([snd f | (_, fs) <- variants, f <- fs] ++ rest)
+                Nothing -> base /= "" && base `elem` [storageList storage, storageBox storage] && go (Set.insert name seen) rest
 
 indirectCall :: Map.Map Name M.TypeDecl -> Rules -> M.Function -> M.Local -> [M.Operand] -> M.Local -> Build -> Maybe ([MirValue], Build)
 indirectCall types rules caller callee args dest b0 = do
@@ -2713,30 +2716,36 @@ holdsRefStored :: Storage -> Map.Map Name M.TypeDecl -> Type -> Bool
 holdsRefStored storage = holdsWhere storage True (const True)
 
 holdsWhere :: Storage -> Bool -> (Type -> Bool) -> Map.Map Name M.TypeDecl -> Type -> Bool
-holdsWhere storage inSlots shared types = go Set.empty
+holdsWhere storage inSlots shared types startTy = go Set.empty [startTy]
   where
-    go seen t = case t of
+    go _ [] = False
+    go seen (t : rest) = case t of
         TMutRef _ -> True
-        TRef inner -> shared inner || go seen inner
-        TArrayOf inner _ -> go seen inner
-        TUninit inner -> go seen inner
-        TBlock inner -> inSlots && go seen inner
+        TRef inner -> shared inner || go seen (inner : rest)
+        TArrayOf inner _ -> go seen (inner : rest)
+        TUninit inner -> go seen (inner : rest)
+        TBlock inner -> if inSlots then go seen (inner : rest) else go seen rest
         -- (a list or a Box, by the program's storage, holds its element; when a declaration is present, its fields can
         -- carry loans independently of it)
         TNamed name args | Just element <- listElement storage t <|> boxContent storage t ->
-            go seen element || maybe False (inDecl seen (instanceName name args)) (Map.lookup (instanceName name args) types <|> Map.lookup name types)
-        TNamed name args | Map.member (instanceName name args) types -> declHolds seen (instanceName name args)
-        TNamed name args -> any (go seen) [a | ArgType a <- args] || declHolds seen name
-        TVariant name -> declHolds seen (takeWhile (/= ':') name)
-        _ -> False
-    declHolds seen name = maybe True (inDecl seen name) (Map.lookup name types)
-    inDecl seen name decl
-        | Set.member name seen = False
-        | otherwise = case decl of
-            M.StructDecl fields -> any (child . snd) fields
-            M.EnumDecl variants -> any (child . snd) (concatMap snd variants)
-      where
-        child = go (Set.insert name seen)
+            let key = instanceName name args
+             in case Map.lookup key types <|> Map.lookup name types of
+                    Just decl -> inDecl seen key decl (element : rest)
+                    Nothing -> go seen (element : rest)
+        TNamed name args | Map.member (instanceName name args) types -> declHolds seen (instanceName name args) rest
+        TNamed name args -> declHolds seen name ([a | ArgType a <- args] ++ rest)
+        TVariant name -> declHolds seen (takeWhile (/= ':') name) rest
+        _ -> go seen rest
+    declHolds seen name rest = case Map.lookup name types of
+        Just decl -> inDecl seen name decl rest
+        Nothing -> True
+    inDecl seen name decl rest
+        | Set.member name seen = go seen rest
+        | otherwise =
+            let seen' = Set.insert name seen
+             in case decl of
+                    M.StructDecl fields -> go seen' (map snd fields ++ rest)
+                    M.EnumDecl variants -> go seen' ([snd f | (_, fs) <- variants, f <- fs] ++ rest)
 
 -- The place a reference is to, as a place of the local its chain of borrows
 -- starts from: an owner, or a reference the bridge cannot place
@@ -2998,11 +3007,11 @@ reachesName functions caller from target = go Set.empty [from]
         | Set.member x seen = go seen xs
         | otherwise = go (Set.insert x seen) (maybe [] callNamesOf (Map.lookup x allFns) ++ xs)
 
-block :: Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> Rules -> Maybe (Bool, MirValue) -> Bool -> M.Function -> Map.Map M.BlockId Int -> Map.Map M.BlockId (Set.Set M.BlockId) -> (M.BlockId, M.BasicBlock) -> Build -> Maybe (MirValue, Build)
-block types invariants functions rules termInfo allowCalls fn predecessors regions (blockId@(M.BlockId n), M.BasicBlock stmts end) b0' = do
+block :: Aliasing -> Map.Map M.Local (Set.Set M.Local) -> Map.Map M.BlockId [Set.Set M.Local] -> Map.Map M.BlockId (Set.Set M.Local) -> Map.Map M.BlockId (Set.Set M.Local) -> [(Name, M.Local)] -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> Rules -> Maybe (Bool, MirValue) -> Bool -> M.Function -> Map.Map M.BlockId Int -> Map.Map M.BlockId (Set.Set M.BlockId) -> (M.BlockId, M.BasicBlock) -> Build -> Maybe (MirValue, Build)
+block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned types invariants functions rules termInfo allowCalls fn predecessors regions (blockId@(M.BlockId n), M.BasicBlock stmts end) b0' = do
     -- (the locals every path to a statement has assigned: a reference to an
     -- element is refreshed after a write of its root only where it exists)
-    let b0 = b0'{buildDefined = Just (Map.findWithDefault Set.empty blockId (definitelyAssigned alias fn))}
+    let b0 = b0'{buildDefined = Just (Map.findWithDefault Set.empty blockId defAssigned)}
         -- (whatever form an assignment has, the references into the local
         -- assigned are bound again; a call's destination likewise, at the call)
         addTracked (steps0, state0, c0, pe0) (index, s) = do
@@ -3078,7 +3087,7 @@ block types invariants functions rules termInfo allowCalls fn predecessors regio
             -- value the caller gave: the caller reads the contract so; a
             -- parameter lent for updating is its new version, and $old the
             -- one it was given)
-            let entryValues = foldl (\e (name, local) -> Map.insert name (M.Copy (M.Local (-(2000000 + fromInteger (localNum local))))) e) (M.specEnv (M.fnSpec fn)) (reassignedParams (buildStorage b0') types functions fn)
+            let entryValues = foldl (\e (name, local) -> Map.insert name (M.Copy (M.Local (-(2000000 + fromInteger (localNum local))))) e) (M.specEnv (M.fnSpec fn)) reassigned
                 env = Map.insert "return" (M.Copy (M.Local 0)) (foldl (\e (name, local) -> Map.insert ("$old " ++ name) (M.Copy (M.Local (-(1000000 + fromInteger (localNum local))))) e) entryValues [(name, p) | p <- M.fnParams fn, Just d <- [Map.lookup p (M.fnLocals fn)], Just name <- [M.localName d], name `elem` M.specMutParams (M.fnSpec fn)])
             (postconditions, b') <- contractSteps rules False (Map.union env (buildExports b1)) (M.specEnsures (M.fnSpec fn)) b1
             -- (the program itself may end without a value: it then prints none)
@@ -3152,9 +3161,6 @@ block types invariants functions rules termInfo allowCalls fn predecessors regio
     let (literalSteps, b3) = literalFacts (steps ++ extra ++ [ending]) b2
     pure (record "ExecutionBlock" [("id", MInt (toInteger n)), ("steps", MList (literalSteps ++ steps ++ extra)), ("end", ending)], b3)
   where
-    alias = aliasingOf (buildStorage b0') types functions fn
-    parentsOfLocals = invariantParents (buildStorage b0') alias types invariants functions fn
-    (liveAfterStatements, liveAtEnd) = validationLiveness (buildStorage b0') types functions fn
     -- (an operation that writes or gives through a reference observes, whatever is live after it, that reference,
     -- every place it may be to, the holders of a reference into those, and the values whose invariants speak of any
     -- of them: its own invariant checks cannot be skipped because none of these is used again)
@@ -3742,25 +3748,33 @@ block types invariants functions rules termInfo allowCalls fn predecessors regio
     -- (whether no value of the type, through value fields and elements, has an invariant of its own: a type's own clauses,
     -- List and Box included, are checked before its parts, and what its references are to is part of it; a type this
     -- cannot tell answers no; an instance met again on the way has been examined already)
-    invariantFree seen ty = case ty of
-        TInt -> True
-        TByte -> True
-        TBool -> True
-        TWord _ _ -> True
-        TRef inner -> invariantFree seen inner
-        TMutRef inner -> invariantFree seen inner
-        TFn _ _ -> True
-        TArrayOf element _ -> invariantFree seen element
-        TUninit element -> invariantFree seen element
-        _ | Set.member ty seen -> True
-        TNamed base _ | not (null (Map.findWithDefault [] base invariants) && null (Map.findWithDefault [] (baseNameOf base) invariants)) -> False
-        (listElement (buildStorage b0') -> Just element) -> invariantFree (Set.insert ty seen) element
-        (boxContent (buildStorage b0') -> Just element) -> invariantFree (Set.insert ty seen) element
-        TNamed base args | Just (M.EnumDecl variants) <- Map.lookup (instanceName base args) types <|> Map.lookup base types -> all (all (invariantFree (Set.insert ty seen) . snd) . snd) variants
-        TNamed _ _ -> maybe False (all (invariantFree (Set.insert ty seen) . snd) . snd) (fieldsOf types ty)
-        -- (a variant has its family's clauses and its own fields)
-        TVariant name | let family = takeWhile (/= ':') name, null (Map.findWithDefault [] family invariants) && null (Map.findWithDefault [] (baseNameOf family) invariants) -> maybe False (all (invariantFree (Set.insert ty seen) . snd) . snd) (fieldsOf types ty)
-        _ -> False
+    invariantFree startSeen startTy = go startSeen [startTy]
+      where
+        go _ [] = True
+        go seen (ty : rest) = case ty of
+            TInt -> go seen rest
+            TByte -> go seen rest
+            TBool -> go seen rest
+            TWord _ _ -> go seen rest
+            TRef inner -> go seen (inner : rest)
+            TMutRef inner -> go seen (inner : rest)
+            TFn _ _ -> go seen rest
+            TArrayOf element _ -> go seen (element : rest)
+            TUninit element -> go seen (element : rest)
+            _ | Set.member ty seen -> go seen rest
+            TNamed base _ | not (null (Map.findWithDefault [] base invariants) && null (Map.findWithDefault [] (baseNameOf base) invariants)) -> False
+            (listElement (buildStorage b0') -> Just element) -> go (Set.insert ty seen) (element : rest)
+            (boxContent (buildStorage b0') -> Just element) -> go (Set.insert ty seen) (element : rest)
+            TNamed base args | Just (M.EnumDecl variants) <- Map.lookup (instanceName base args) types <|> Map.lookup base types ->
+                go (Set.insert ty seen) ([snd f | (_, fs) <- variants, f <- fs] ++ rest)
+            TNamed _ _ -> case fieldsOf types ty of
+                Just (_, fs) -> go (Set.insert ty seen) (map snd fs ++ rest)
+                Nothing -> False
+            -- (a variant has its family's clauses and its own fields)
+            TVariant name | let family = takeWhile (/= ':') name, null (Map.findWithDefault [] family invariants) && null (Map.findWithDefault [] (baseNameOf family) invariants) -> case fieldsOf types ty of
+                Just (_, fs) -> go (Set.insert ty seen) (map snd fs ++ rest)
+                Nothing -> False
+            _ -> False
     rebindThrough defined root b0 = foldM bindView ([], b0) [view | view@(ref, _, _) <- viewsThrough alias root, maybe True (Set.member ref) defined]
     bindView (steps, b) (ref, top, placeSteps) = do
         (more, placeRef, b') <- placeRefOf False (localRef (localNumber top)) placeSteps b
@@ -3984,15 +3998,20 @@ encodeFunction physical storage types invariants functions (worldReaders, inputR
             _ -> pure ([], Nothing, withRequires)
         let predecessors = predecessorEdges fn
             regions = loopRegions fn
+            alias = aliasingOf storage types functions fn
+            parentsOfLocals = invariantParents storage alias types invariants functions fn
+            (liveAfterStatements, liveAtEnd) = validationLiveness storage types functions fn
+            defAssigned = definitelyAssigned alias fn
+            reassigned = reassignedParamsWith alias storage types functions fn
             addBlock (blocks, b) entry = do
-                (v, b') <- block types invariants functions rules termInfo allowCalls fn predecessors regions entry b
+                (v, b') <- block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned types invariants functions rules termInfo allowCalls fn predecessors regions entry b
                 pure (v : blocks, b')
         (blocksNewestFirst, b) <- foldM addBlock ([], withVariant) (Map.toList (M.fnBlocks fn))
         let blocks = reverse blocksNewestFirst
         let (entryLiterals, b') = literalFacts (paramFacts ++ sizeFacts ++ requires ++ variantSteps) b
             context = contextOf b'{literalApps = []}
             oldSteps = [step "Assign" [("local", MInt (-(1000000 + localNum p))), ("value", record "ValueRef::Local" [("local", MInt (localNum p))])] | p <- M.fnParams fn, Just d <- [Map.lookup p (M.fnLocals fn)], Just name <- [M.localName d], name `elem` M.specMutParams spec]
-            entrySteps = [step "Assign" [("local", MInt (-(2000000 + localNum p))), ("value", record "ValueRef::Local" [("local", MInt (localNum p))])] | (_, p) <- reassignedParams storage types functions fn]
+            entrySteps = [step "Assign" [("local", MInt (-(2000000 + localNum p))), ("value", record "ValueRef::Local" [("local", MInt (localNum p))])] | (_, p) <- reassigned]
             entry = record "ExecutionBlock" [("id", MInt (-1)), ("steps", MList (entryLiterals ++ paramFacts ++ sizeFacts ++ requires ++ variantSteps ++ oldSteps ++ entrySteps)), ("end", record "ExecutionEnd::Jump" [("target", MInt 0)])]
         -- (a floor of 0 claims nothing: validateExecution lowers it to the least id the state mentions)
         pure (MList (entry : blocks), record "ExecutionState" [("context", context), ("locals", localsMap params), ("templates", MList []), ("floor", MInt 0)], -1)

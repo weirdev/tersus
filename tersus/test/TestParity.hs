@@ -97,8 +97,8 @@ sourceContainerCapabilities = TestList "logical container layouts"
             [(Map.lookup name (M.progGenerics program), Map.lookup name (M.progInvariants program)) | name <- ["List", "Box"]]
             [(Map.lookup name (M.progGenerics storageProgram), Map.lookup name (M.progInvariants storageProgram)) | name <- ["List", "Box"]])
     -- (a package's own List is the list syntax makes when its marker binds the role: its layout is std's, its invariant is not)
-    , testCase "exact List layout with a user invariant is retained" (alteredPackageLayout [("app/package.tersus", "noPrelude = true;\nList = main::List;"), ("app/main.tersus", "struct List<T> { addr: Addr<T>, len: Int, cap: Int, ghost blk: Block<T> } invariant [{ affirm len >= 99; }]; return [];")])
-    , testCase "exact Box layout with a user invariant is retained" (alteredPackageLayout [("app/package.tersus", "noPrelude = true;\nBox = main::Box;"), ("app/main.tersus", "struct Box<T> { addr: Addr<T>, ghost blk: Block<T> } invariant [{ affirm cap(blk) = 2; }]; b = Box::new(1); return Box::unbox(b);")])
+    , testCase "exact List layout with a user invariant is retained" (alteredPackageLayout storageList [("app/package.tersus", "noPrelude = true;\nList = main::List;"), ("app/main.tersus", "struct List<T> { addr: Addr<T>, len: Int, cap: Int, ghost blk: Block<T> } invariant [{ affirm len >= 99; }]; return [];")])
+    , testCase "exact Box layout with a user invariant is retained" (alteredPackageLayout storageBox [("app/package.tersus", "noPrelude = true;\nBox = main::Box;"), ("app/main.tersus", "struct Box<T> { addr: Addr<T>, ghost blk: Block<T> } invariant [{ affirm cap(blk) = 2; }]; b = Box::new(1); return Box::unbox(b);")])
     , testCase "physical Box fields remain unsupported" (eligible "b = Box::new(1); return b.addr;" False)
     , testCase "user address fields remain unsupported" (eligible "struct P { addr: Addr<Int> }; p = P { addr: Addr::null() }; return 0;" False)
     , testCase "user invariants are retained" (case lower "struct P { n: Int } invariant [{ affirm n >= 0; }]; return P { n: 0 - 1 };" of
@@ -117,14 +117,11 @@ sourceContainerCapabilities = TestList "logical container layouts"
     eligible source expected = case lower source of
         Error e -> Just e
         Ok program -> if expected then testAssertEq (unsupportedReason program) Nothing else testAssertTrue (unsupportedReason program /= Nothing)
-    alteredLayout name source = case lowerSource False source of
-        Error e -> Just e
-        Ok program -> layoutRetained name program
-    alteredPackageLayout files = case Modules.loadFromEntry (Modules.resolverFromFiles files) "app/main.tersus" of
+    alteredPackageLayout field files = case Modules.loadFromEntry (Modules.resolverFromFiles files) "app/main.tersus" of
         Left e -> Just e
         Right (Modules.PackageResult pkg) -> case Package.compileModules (Modules.packageSnapshot pkg) `bindResult` Package.lowerCompiledPackage of
             Error e -> Just e
-            Ok program -> layoutRetained (storageList (M.progStorage program)) program
+            Ok program -> layoutRetained (field (M.progStorage program)) program
         Right _ -> Just "the fixture is not a package"
     layoutRetained name program = case Map.lookup name (M.progInvariants program) of
         Just clauses | not (null clauses) ->
