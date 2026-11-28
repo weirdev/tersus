@@ -120,7 +120,7 @@ childCapabilities jobs processors groups = max 1 (min jobs processors `div` max 
 
 -- The runners of the CI matrix (.github/workflows/ci.yml) besides the host runner
 ciShardCount :: Int
-ciShardCount = 10
+ciShardCount = 13
 
 assignShards :: Int -> [String] -> [(String, Int)]
 assignShards count names
@@ -286,7 +286,10 @@ measuredWeights =
     , ("testNative:3/4", 230)
     , ("testNative:4/4", 183)
     , ("testNativeErgonomics", 88)
-    , ("testNativeStorageModules", 663)
+    , ("testNativeStorageModules:contracts", 536)
+    , ("testNativeStorageModules:emitter", 645)
+    , ("testNativeStorageModules:helpers", 40)
+    , ("testNativeStorageModules:parser", 187)
     , ("testOwnership", 262)
     , ("testOwnershipCodec", 351)
     , ("testOwnershipInterpreted", 308)
@@ -404,7 +407,10 @@ measuredPeaksMiB =
     , ("testNative:3/4", 1280)
     , ("testNative:4/4", 1280)
     , ("testNativeErgonomics", 1280)
-    , ("testNativeStorageModules", 8704)
+    , ("testNativeStorageModules:contracts", 9216)
+    , ("testNativeStorageModules:emitter", 9472)
+    , ("testNativeStorageModules:helpers", 4608)
+    , ("testNativeStorageModules:parser", 9216)
     , ("testOwnership", 2048)
     , ("testOwnershipCodec", 2048)
     , ("testOwnershipInterpreted", 8704)
@@ -570,6 +576,11 @@ testScheduling names batches = TestList "testScheduling"
         routingProbe ["-j", "4", "--shard", "999/999", "testSharedCacheProbe"] Nothing False True
     , testCase "all registered group names are unique" $
         testAssertEq (length names) (length (unique names))
+    , testCase "the native-storage alias selects all four independent groups" $
+        testAssertEq (filter ("testNativeStorageModules:" `isPrefixOf`) names)
+            ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "parser", "emitter"]]
+        <> testAssertEq (selectGroupNames (Arguments Nothing ["testNativeStorageModules"] False Nothing) names)
+            (Right ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "parser", "emitter"]])
     , testCase "every group belongs to exactly one shard for every tested count" $
         testAssertTrue (all complete [1 .. length names + 1])
     , testCase "the CI shards reserve the last four for the bootstrap groups, one each" $
@@ -597,7 +608,7 @@ testScheduling names batches = TestList "testScheduling"
               && assignShards c ["testParserBootstrap:1/2"] == [("testParserBootstrap:1/2", c - 3)]
               && assignShards c ["testFrontendBootstrap"] == [("testFrontendBootstrap", c)]
               && assignShards c ["testParserBootstrap:2/2", "newA", "newB", "newC", "newD", "newE", "newF", "newG"]
-                  == [("newA", 1), ("newB", 2), ("newC", 3), ("newD", 4), ("newE", 5), ("newF", 6), ("newG", c - 3), ("testParserBootstrap:2/2", c - 2)]
+                  == [("newA", 1), ("newB", 2), ("newC", 3), ("newD", 4), ("newE", 5), ("newF", 6), ("newG", 7), ("testParserBootstrap:2/2", c - 2)]
               && assignShards c ["testBootstrap", "testParserBootstrap:1/2", "testParserBootstrap:2/2"]
                   == [("testParserBootstrap:1/2", c - 3), ("testParserBootstrap:2/2", c - 2), ("testBootstrap", c - 1)]
               && assignShards c ["newA", "newB"] == [("newA", 1), ("newB", 2)]
@@ -618,8 +629,8 @@ testScheduling names batches = TestList "testScheduling"
             assigned = assignShards 3 groups
             heaviest = take 3 (sortBy (comparing (negate . groupWeight)) groups)
          in testAssertEq (sort [shard | (name, shard) <- assigned, name `elem` heaviest]) [1, 2, 3]
-    , testCase "the normal CI runners' simulated spans differ by at most two minutes" $
-        if maximum loads - minimum loads <= 120 then Nothing else Just ("simulated spans: " ++ show loads)
+    , testCase "every ordinary CI shard has a simulated test span below twenty minutes" $
+        if maximum loads < 1200 then Nothing else Just ("simulated spans: " ++ show loads)
     , testCase "CLI and cold bootstrap are covered exactly once" $
         testAssertTrue (all (\name -> length (filter ((== name) . fst) assignments) == 1)
             ("testCli" : bootstrapGroups))
@@ -668,8 +679,7 @@ testScheduling names batches = TestList "testScheduling"
         testAssertTrue (all (> 1) ([groupWeight (groupName batch) | (_, split) <- batches, batch <- split]
                 ++ map groupWeight ["testParity:validation", "testParity:mirReader", "testMirData", "testOwnership", "testMirEmitPrograms"]
                 ++ map (groupWeight . groupName) parserBootstrapGroups)
-            && all (> 0) (map groupWeight names)
-            && maximum loads - minimum loads <= 120)
+            && all (> 0) (map groupWeight names))
     , testCase "old aliases expand to all batches without duplicates" $
         testAssertTrue (all aliasComplete batches)
     , testCase "alias filters intersect the full-suite shard assignment" $

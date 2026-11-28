@@ -1,4 +1,4 @@
-module TestLibModules (testLibModules, testNativeStorageModules) where
+module TestLibModules (testLibModules, testNativeStorageModules, nativeStorageModuleGroups) where
 
 import Control.Exception (bracket, evaluate)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -184,7 +184,40 @@ testLibModules =
             Just iface -> testAssertTrue (check iface)
 
 testNativeStorageModules :: Test
-testNativeStorageModules = TestList "testNativeStorageModules"
+testNativeStorageModules = TestList "testNativeStorageModules" nativeStorageModuleGroups
+
+nativeStorageModuleGroups :: [Test]
+nativeStorageModuleGroups =
+    [ TestList "testNativeStorageModules:helpers" nativeStorageHelperCases
+    , TestList "testNativeStorageModules:contracts"
+        [testCase "linked helper contracts meet physical-container proofs" $ case validateLibrary storageProgram of
+            Error e -> Just e
+            Ok _ -> Nothing]
+    , TestList "testNativeStorageModules:parser"
+        [testCase "parser owned MIR constructs before guest compilation" (bootstrapOwned "lib/parser/parser.tersus")]
+    , TestList "testNativeStorageModules:emitter"
+        [testCase "emitter owned MIR constructs before guest compilation" (bootstrapOwned "lib/mir/emit/emit.tersus")]
+    ]
+
+erasedHelpers :: Result [(Modules.ModuleId, M.Program)] String
+erasedHelpers = nativeStorage `bindResult` \(units, _) ->
+    flatResultMap (\(modu, p) -> mapResult ((,) modu) (eraseStorageHelper p)) units
+
+bootstrapOwned :: FilePath -> Maybe String
+bootstrapOwned entry = case Modules.loadFromEntry (Modules.resolverFromFiles toolPackageFiles) entry of
+    Left e -> Just e
+    Right (Modules.PackageResult pkg) -> case Package.compileModules (Modules.packageSnapshot pkg) `bindResult` Package.lowerCompiledPackage of
+        Error e -> Just e
+        Ok raw -> case (erasedHelpers `bindResult` \units -> (pruneProgram raw `bindResult` expandRefWrites) `bindResult` lowerLists (Ok units)) `bindResult` insertOwnership of
+            Error e -> Just e
+            Ok owned -> case readProgram (writeProgram owned) of
+                Error e -> Just e
+                -- (the data has the storage record, and none of the other roles or the checked facts)
+                Ok restored -> testAssertEq restored (forNative owned){M.progProtocols = Map.filterWithKey (\role _ -> role `elem` ["List", "Box"]) (M.progProtocols owned), M.progOwnership = Nothing}
+    Right _ -> Just "bootstrap fixture is not a package"
+
+nativeStorageHelperCases :: [Test]
+nativeStorageHelperCases =
     [ testCase "snapshot uses the embedded helper texts without concatenating bodies" $
         testAssertEq (map (\path -> lookup path libPackageFiles) ["std/lists/lists.tersus", "std/box/box.tersus"]) [Just listsSource, Just boxSource]
     , testCase "native imports are the compiled dependency graph" $
@@ -221,9 +254,6 @@ testNativeStorageModules = TestList "testNativeStorageModules"
     , testCase "helper declarations use the authoritative type interfaces" $ inspectPackage $ \pkg ->
         let types = libPrograms pkg Map.! "core"
          in testAssertTrue (all (\name -> let p = libPrograms pkg Map.! name in M.progGenerics p == M.progGenerics types && M.progInvariants p == M.progInvariants types) ["lists", "box"])
-    , testCase "linked helper contracts meet physical-container proofs" $ case validateLibrary storageProgram of
-        Error e -> Just e
-        Ok _ -> Nothing
     , testCase "erased List and Box instances retain exact fields and offsets" runtimeLayout
     , -- (native code is made of what the program reaches: std's core, which every program is given, is pruned first)
       testCase "native lowering is a no-op without storage and does not force helpers" $ case Compile.lowerSource True "return 7;" of
@@ -279,8 +309,6 @@ testNativeStorageModules = TestList "testNativeStorageModules"
         Ok pkg -> let p = libPrograms pkg Map.! "core"
                       erased = M.completeErasedInstances p
                    in testAssertTrue (Map.lookup box (M.progGenerics p) == Just (["T"], [("addr", TAddr (TParam "T")), ("blk", TBlock (TParam "T"))]) && Map.lookup box (M.progGenerics erased) == Just (["T"], [("addr", TAddr (TParam "T"))]) && M.completeInstances p == p && M.completeErasedInstances erased == erased)
-    , testCase "parser owned MIR constructs before guest compilation" (bootstrapOwned "lib/parser/parser.tersus")
-    , testCase "emitter owned MIR constructs before guest compilation" (bootstrapOwned "lib/mir/emit/emit.tersus")
     , testCase "imported lent signatures survive until checkMoves" $ importedLoan "xs = [1]; r = headOf(xs); n = size(xs); return *r + n;" False
     , testCase "imported from results still freeze their source" $ importedLoan "xs = [1]; r = headOf(xs); xs = [2]; return *r;" True
     ]
@@ -305,8 +333,6 @@ testNativeStorageModules = TestList "testNativeStorageModules"
                 }
     lowerNative source = erasedHelpers `bindResult` \units ->
         Compile.lowerSource False source `bindResult` pruneProgram `bindResult` lowerLists (Ok units)
-    erasedHelpers = nativeStorage `bindResult` \(units, _) ->
-        flatResultMap (\(modu, p) -> mapResult ((,) modu) (eraseStorageHelper p)) units
     -- (the helpers of a module, by their canonical names)
     selectedHelpers source present absent = case lowerNative source of
         Error e -> Just e
@@ -320,17 +346,6 @@ testNativeStorageModules = TestList "testNativeStorageModules"
     runtimeLayout = case Compile.lowerSource True "xs = [1]; b = Box::new(1); return size(xs) + Box::unbox(b);" of
         Error e -> Just e
         Ok p -> runtimeStorageLayout (M.completeErasedInstances p)
-    bootstrapOwned entry = case Modules.loadFromEntry (Modules.resolverFromFiles toolPackageFiles) entry of
-        Left e -> Just e
-        Right (Modules.PackageResult pkg) -> case Package.compileModules (Modules.packageSnapshot pkg) `bindResult` Package.lowerCompiledPackage of
-            Error e -> Just e
-            Ok raw -> case (erasedHelpers `bindResult` \units -> (pruneProgram raw `bindResult` expandRefWrites) `bindResult` lowerLists (Ok units)) `bindResult` insertOwnership of
-                Error e -> Just e
-                Ok owned -> case readProgram (writeProgram owned) of
-                    Error e -> Just e
-                    -- (the data has the storage record, and none of the other roles or the checked facts)
-                    Ok restored -> testAssertEq restored (forNative owned){M.progProtocols = Map.filterWithKey (\role _ -> role `elem` ["List", "Box"]) (M.progProtocols owned), M.progOwnership = Nothing}
-        Right _ -> Just "bootstrap fixture is not a package"
     -- (a package that imports core's List and Box by name, read with std from its root: the fixture builds them as their
     -- module does, which only a module that imports the structs by name can)
     badImportedLayout source = case fixturePackage [("app/package.tersus", "noPrelude = true;"), ("app/main.tersus", "import std::core::types { List, Box };\n" ++ source ++ "\nreturn 0;")] of
