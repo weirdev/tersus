@@ -16,7 +16,8 @@ import System.IO.Unsafe (unsafePerformIO)
 import CacheLock (openTempFileCloexec)
 import Differential (Answers, Asked (..), Outcome (..), Unit (..), bootstrapFrontend, compareAnswers, executableCandidate, unitRequests)
 import qualified Modules as Mod
-import ElaborateRequest (LoadKind (..), LoadResponse (..), Response (..))
+import ElaborateRequest (Extraction (..), LoadKind (..), LoadResponse (..), Request (..), Response (..))
+import Syntax (Expression (..), Statement (..), Value (..))
 import ElaboratorNative (frontendStage, frontendStageIsSeed)
 import ElaboratorTool (frontendSources, frontendToolFailure, nativeElaborator, nativeLoader)
 import LibPackage (compileLibPackageWith)
@@ -53,17 +54,13 @@ refusals = withScratch $ \home -> do
     hClose handle
     corrupted <- withEnv [("XDG_CACHE_HOME", Just home), ("TERSUS_FRONTEND_SEED_FILE", Just corrupt)] cachedFrontendSeed
     missing <- withEnv [("XDG_CACHE_HOME", Just home), ("TERSUS_FRONTEND_SEED_FILE", Just (home </> "absent.ll"))] cachedFrontendSeed
-    requests <- unitRequests bootstrapFrontend (SourceText "refusal" "return 1;")
+    let sampleReq = Request (Mod.ModuleId "main" Nothing) False False NoInterface [] [] [] [[Return (Val (VInt 1))]]
     pure $ firstFailure
         [ refused "a corrupt seed" "does not match bootstrap/frontend.sha256" corrupted
         , refused "a missing seed" "frontend bootstrap seed" missing
-        , case requests of
-            Ok answered -> case [rq | (AskedModule rq, _) <- answered] of
-                rq : _ -> case nativeElaborator (home </> "absent-elaborator") rq of
-                    Refused e | frontendToolFailure e -> Nothing
-                    _ -> Just "an elaborator that cannot run did not refuse the module as a tool failure"
-                [] -> Just "no module request to send"
-            Error e -> Just e
+        , case nativeElaborator (home </> "absent-elaborator") sampleReq of
+            Refused e | frontendToolFailure e -> Nothing
+            _ -> Just "an elaborator that cannot run did not refuse the module as a tool failure"
         , case nativeLoader (home </> "absent-elaborator") (Mod.loadRequest LoadGraph (Mod.sourceSnapshot Mod.defaultLoadOptions "return 1;")) of
             NotLoaded e | frontendToolFailure e -> Nothing
             _ -> Just "an elaborator that cannot run did not refuse the load as a tool failure"

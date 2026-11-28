@@ -62,7 +62,7 @@ compileModulesUsing loader libraries snapshot =
                         then cachedModules useCache answers modules `bindResult` \cached ->
                             Ok (CompiledPackage entry (cached ++ modules))
                         else Error ("internal: the loader did not answer for the entry module " ++ Mod.renderModuleId entry)
-            NotLoaded err -> Error err
+            NotLoaded err -> Error (normalizeParseError err)
             _ -> Error "internal: the loader did not answer with the package's modules"
   where
     entry = Mod.entryModuleOf snapshot
@@ -81,11 +81,13 @@ compileModulesUsing loader libraries snapshot =
     cachedModules False _ _ = Ok []
     cachedModules True answers modules =
         let present = Set.fromList (map compiledModuleId modules)
-            neededDirect = Set.fromList [name | (_, deps, _) <- answers, m@(Mod.ModuleId "std" (Just name)) <- deps, Set.notMember m present]
-         in if Set.null neededDirect
+            importedStd = Set.fromList [name | (_, deps, _) <- answers, m@(Mod.ModuleId "std" (Just name)) <- deps, Set.notMember m present]
+            referenced = referencedStdModules importedStd modules
+            seed = Set.intersection importedStd (Set.union referenced (Set.singleton "core"))
+         in if Set.null seed
                 then Ok []
                 else libraries `bindResult` \pkg ->
-                    let needed = closeStd pkg neededDirect
+                    let needed = closeStd pkg seed
                         ordered = [name | name <- libOrder pkg, Set.member name needed, Set.notMember (libModuleId name) present]
                      in flatResultMap (cachedOne pkg) ordered
     closeStd pkg = goClose Set.empty
@@ -99,6 +101,30 @@ compileModulesUsing loader libraries snapshot =
     cachedOne pkg name = case (Map.lookup name (libInterfaces pkg), Map.lookup name (libLowered pkg)) of
         (Just iface, Just lowered) -> Ok (CompiledModule (libModuleId name) iface lowered (Map.findWithDefault Nothing name (libOwnership pkg)))
         _ -> Error ("internal: missing cached std module " ++ name)
+
+referencedStdModules :: Set.Set String -> [CompiledModule] -> Set.Set String
+referencedStdModules candidates modules = foldl step Set.empty modules
+  where
+    step acc _ | Set.size acc == Set.size candidates = acc
+    step acc modu = case compiledLowered modu of
+        Error _ -> acc
+        Ok lowered ->
+            let p = lowProgram lowered
+                acc1 = scan acc (M.renderProgram p)
+                acc2 = if Set.size acc1 == Set.size candidates then acc1 else scan acc1 (show (M.progInstances p, M.progBounded p, M.progProtocols p, M.progInvariants p, M.progOwnership p, compiledOwnership modu))
+                acc3 = if Set.size acc2 == Set.size candidates then acc2 else foldl (\a fn -> if Set.size a == Set.size candidates then a else scan a (show (M.fnSpec fn))) acc2 (M.progMain p : Map.elems (M.progFunctions p))
+             in acc3
+    scan acc [] = acc
+    scan acc _ | Set.size acc == Set.size candidates = acc
+    scan acc ('s' : 't' : 'd' : '$' : rest) =
+        let (modName, after) = break (== '$') rest
+            acc' = if not (null after) && Set.member modName candidates then Set.insert modName acc else acc
+         in scan acc' rest
+    scan acc (_ : rest) = scan acc rest
+
+normalizeParseError :: String -> String
+normalizeParseError ('p' : 'a' : 'r' : 's' : 'e' : ' ' : 'e' : 'r' : 'r' : 'o' : 'r' : rest) = "Parse error" ++ rest
+normalizeParseError text = text
 
 -- The structs and enums a module declares that its checked ownership facts give no row for
 uncoveredTypes :: Maybe OwnershipTransport -> Lowered -> [String]

@@ -232,7 +232,7 @@ testParseEvalWFunctDef =
         \  };\
         \  return add1;\
         \}"
-        (VFnRef "add1")
+        (VFnRef "main::add1")
 
 testParseEvalWUdfCall :: TestResult
 testParseEvalWUdfCall =

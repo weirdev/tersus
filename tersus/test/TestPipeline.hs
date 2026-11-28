@@ -1938,7 +1938,7 @@ structFields name stmts = [map fst fields | StructDef n _ fields _ <- stmts, n =
 testPipeline :: Test
 -- A frontend that answers every program with what the production one answers for another
 substitutedFrontend :: String -> Loader
-substitutedFrontend source request = sourceLoader request{lrResolver = (lrResolver request){resolverFiles = Map.fromList [("<source>", source)]}}
+substitutedFrontend source request = sourceLoader request{lrResolver = (lrResolver request){resolverFiles = Map.insert "<source>" source (resolverFiles (lrResolver request))}}
 
 testPipeline =
     testCaseSeq
@@ -1973,7 +1973,7 @@ testPipeline =
           testAssertErrorContains "ambiguous in this file" (compileSource "trait Sequence { fn size(self: Self) -> Int; }; struct Box1 { n: Int }; impl Sequence for Box1 { fn size(self: Self) -> Int { return self.n; }; }; return Box1 { n: 3 }.size();")
         , testAssertErrorContains "ambiguous in this file" (compileSource "struct String { x: Int }; return String { x: 3 }.x;")
         , testAssertErrorContains "ambiguous in this file" (compileSource "enum String { Empty }; return 1;")
-        , testAssertErrorContains "ambiguous in this file" (compileSource "trait String { }; return 1;")
+        , testAssertErrorContains "ambiguous in this file" (compileSource "trait Eq { }; return 1;")
         , testAssertEq (mapResult (const ()) (compileSourceNoPrelude True "struct String { x: Int }; return String { x: 3 }.x;")) (Ok ())
         , testAssertEq (mapResult (const ()) (compileSourceNoPrelude True "trait Sequence { fn size(self: Self) -> Int; }; struct Box1 { n: Int }; impl Sequence for Box1 { fn size(self: Self) -> Int { return self.n; }; }; return Box1 { n: 3 }.size();")) (Ok ())
         , testAssertErrorContains "parse error" (parseStandalone "x = \"a\"; y = ;")

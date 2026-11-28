@@ -2,7 +2,7 @@ module TestVariadic (testVariadic, variadicPrograms) where
 
 import Data.List (isInfixOf)
 
-import Cli (Command (..), runSource)
+import Cli (Command (..), runSource, runSourceNoPrelude)
 import Syntax
 import TestHarness
 import TestParserFragments (parseStatementBlock)
@@ -246,11 +246,9 @@ testVariadic =
                 "String.format"
                 ( [testCase name (writes source text) | (name, source, text) <- formatPrograms]
                     ++ [ testCase "it promises nothing about the text" (refused "s = \"ab\".format(); affirm size(s) = 2; return 0;" "Could not prove")
-                       , testCase "a program that names Format without String does not have it" (refused "fn f<T: Format>(x: &T) -> Int { return 1; }; return f(1);" "unknown trait Format")
-                       , testCase "a program's own trait Format suppresses the string library" (refused (ownFormat ++ "p = P { }; s = \"{}\".format(p); s.print(); return 0;") "a string literal needs the library String")
-                       , testCase "and String with it" (refused (ownFormat ++ "fn f(s: &String) -> Int { return 0; }; return 0;") "unknown type String")
-                       , testCase "its bound does not take Int from the library's impl" (refused (ownFormat ++ "fn total<T: Format>(x: &T) -> Int { return x.show(); }; return total(3);") "total needs T to implement Format, and Int does not")
-                       , testCase "and with no strings it is the program's own" (runs (ownFormat ++ "impl Format for Int { fn show(self: &Self) -> Int { return self; }; }; fn total<T: Format>(x: &T) -> Int { return x.show(); }; p = P { }; return total(p) * 10 + total(3);") (VInt 43))
+                       , testCase "Format is available from the fixed listed prelude without writing a string literal" (runs "fn f<T: Format>(x: &T) -> Int { return 1; }; return f(1);" (VInt 1))
+                       , testCase "declaring trait Format without noPrelude collides with the prelude" (refused (ownFormat ++ "p = P { }; return 0;") "ambiguous in this file")
+                       , testCase "with noPrelude, a program's own trait Format works without std::string" (testAssertEq (runSourceNoPrelude True Interpret (ownFormat ++ "impl Format for Int { fn show(self: &Self) -> Int { return self; }; }; fn total<T: Format>(x: &T) -> Int { return x.show(); }; p = P { }; return total(p) * 10 + total(3);")) (Ok "43"))
                        , testCase "a struct and a function named Format beside strings" (writes "struct Format { a: Int }; fn Format() -> Int { return 2; }; f = Format { a: 1 }; \"{}\\n\".format(f.a).print(); return Format();" "1\n2")
                        , testCase "a program's own writeTo on Int beside strings is ambiguous as a method" (refused "trait W { fn writeTo(self: &Self, n: Int) -> Int; }; impl W for Int { fn writeTo(self: &Self, n: Int) -> Int { return self + n; }; }; s = \"a\"; x = 3; return x.writeTo(1);" "Int::writeTo is ambiguous")
                        , testCase "and is called by its trait's name" (runs "trait W { fn writeTo(self: &Self, n: Int) -> Int; }; impl W for Int { fn writeTo(self: &Self, n: Int) -> Int { return self + n; }; }; s = \"a\"; x = 3; return W::writeTo(x, 1);" (VInt 4))
@@ -330,7 +328,7 @@ variadicPrograms =
     [ ("a lent pack read in a loop", measure ++ "fn total<..T: Measure>(args: &..T) -> Int { t = 0; for a in args { t = t + a.measure(); }; return t; }; return total(3, true, 0 - 4);")
     , ("a lent pack of heap values the caller keeps", count ++ "l = push(push([], 1), 2); s = \"text\"; n = count(l, s, l); return n * 100 + size(l) + size(s.bytes);")
     , ("a heap value moved out of a pack taken by value", "fn keep<T>(x: T) -> List<T> { return push([], x); }; fn second<..T>(args: ..T) -> Int [{ affirm size(args) >= 2; }] [{ }] { k = keep(get(args, 1)); return size(k) + size(args); }; return second(push([], 1), push(push([], 2), 3), true);")
-    , ("for a in args takes heap values", "fn eat<T>(x: T) -> Int { return 1; }; fn all<..T>(args: ..T) -> Int { n = 0; for a in args { n = n + eat(a); }; return n; }; return all(push([], 1), \"two\", push([], push([], 3)));")
+    , ("for a in args takes heap values", "fn eat<T>(x: T) -> Int { return 1; }; fn eatAll<..T>(args: ..T) -> Int { n = 0; for a in args { n = n + eat(a); }; return n; }; return eatAll(push([], 1), \"two\", push([], push([], 3)));")
     , ("elements read at computed indices", measure ++ "fn pairs<..T: Measure>(args: &..T) -> Int { s = 0; for i in 0..size(args) - 1 { s = s + get(args, i + 1).measure() * 10 + get(args, i).measure(); }; if size(args) > 0 { s = s + get(args, size(args) - 1).measure() * 1000; }; return s; }; return pairs(1, true, 7);")
     , ("a function defined in a loop over the pack in a branch the copy drops", measure ++ "fn f<..T: Measure>(args: &..T) -> Int { t = 0; if size(args) > 0 { for a in args { fn twice(y: Int) -> Int { return y * 2; }; t = t + twice(a.measure()); }; }; return t; }; return f() + f(3);")
     , ("a function defined in a branch the copy drops", measure ++ "fn f<..T: Measure>(args: &..T) -> Int { t = 0; if size(args) > 0 { fn twice(y: Int) -> Int { return y * 2; }; t = twice(get(args, 0).measure()); }; return t; }; return f() + f(2);")

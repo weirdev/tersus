@@ -198,7 +198,14 @@ runPackageFiles _ Assumptions pkg
         Left err -> Error err
         Right (Modules.StandaloneResult _ parsed) -> render (assumptionsOfStatements (fileBody parsed))
         Right (Modules.PackageResult loaded) ->
-            render (concat [assumptionsOfStatements (fileBody (Modules.loadedParsed f)) | m <- Modules.packageModules loaded, Modules.loadedModuleId m == Modules.packageEntryModule loaded, f <- Modules.loadedModuleFiles m])
+            render
+                [ prefix ++ line
+                | m <- Modules.packageModules loaded
+                , let name = Modules.renderModuleId (Modules.loadedModuleId m)
+                      prefix = if null name then "" else "in module " ++ name ++ ": "
+                , f <- Modules.loadedModuleFiles m
+                , line <- assumptionsOfStatements (fileBody (Modules.loadedParsed f))
+                ]
     | otherwise = case compileModules pkg of
         Error err -> Error err
         Ok compiled -> assumptionsOfPackage compiled `bindResult` render

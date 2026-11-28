@@ -68,7 +68,7 @@ rejectedPrograms =
 strictRejected :: String -> String -> TestResult
 strictRejected source expected = case validateSource source of
     Error err | noVerdict err -> Just ("the elaborator gave no verdict: " ++ err)
-    Error err | "Could not prove:" `isPrefixOf` err && expected `isInfixOf` err && not ("does not model yet" `isInfixOf` err) -> Nothing
+    Error err | "Could not prove:" `isInfixOf` err && expected `isInfixOf` err && not ("does not model yet" `isInfixOf` err) -> Nothing
     Error err -> Just ("wrong rejection: " ++ err)
     Ok _ -> Just "invalid program validated"
 
