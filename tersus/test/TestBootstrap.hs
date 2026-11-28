@@ -1,7 +1,6 @@
 module TestBootstrap (testBootstrap) where
 
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (bracket, evaluate)
+import Control.Exception (bracket)
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf, isPrefixOf, sort)
 import System.Directory (createDirectory, getModificationTime, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, doesDirectoryExist, doesFileExist)
@@ -125,30 +124,19 @@ bootstrap = do
     if not available
         then pure Nothing
         else do
-            -- (the stages as they are kept for the compiler itself: stageZero and stageOne built them, and a run of the tests
-            -- that finds them there does not build them again)
+            -- Run ordinarySelection first so prepareBootstrap compiles all three seeds in parallel
+            -- instead of building the emitter seed serially before frontend-seed.
+            selection <- ordinarySelection
             built0 <- cachedSeed
             case built0 of
                 Error e -> pure (Just ("stage 0: " ++ e))
                 Ok zero -> do
-                    selection <- ordinarySelection
                     built1 <- cachedSourceEmitter
                     case built1 of
                         Error e -> pure (Just ("stage 1: " ++ e))
                         Ok one -> do
-                            -- Overlap independent native subprocesses (parser smoke, stage 0 owning, stage 1 owning) at -N1.
-                            parserSlot <- newEmptyMVar
-                            zeroSlot <- newEmptyMVar
-                            oneSlot <- newEmptyMVar
-                            _ <- boundedConcurrently 3
-                                [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
-                                , ownedToolWith zero emitterEntry >>= putMVar zeroSlot
-                                , evaluate emitterOwnedProgram >>= putMVar oneSlot
-                                ]
-                            nativeParser <- takeMVar parserSlot
-                            fromZero <- takeMVar zeroSlot
-                            fromOne <- takeMVar oneSlot
-                            fixpoint <- sameEmitter zero one fromZero fromOne
+                            nativeParser <- TersusParser.runParserTool False ["return 0;"]
+                            fixpoint <- sameEmitter zero one
                             kept <- cache zero one
                             pure $ case nativeParser of
                                 Left err -> Just ("native parser bootstrap smoke: " ++ err)
@@ -159,17 +147,18 @@ bootstrap = do
     -- Stage 0 and stage 1 each expand and own the emitter's source and write its IR: the same owned MIR, the same IR, and that IR
     -- is the pinned seed, so the emitter built by stage 1 would be stage 1 again
     -- (the pipeline's owned emitter is stage 1's: its ownership tool is the stage 1 executable, which is checked first)
-    sameEmitter zero one fromZero fromOne = do
+    sameEmitter zero one = do
+        fromZero <- ownedToolWith zero emitterEntry
         current <- cachedEmitter
         tool <- ownershipTool
         case (current, tool) of
             (Ok expected, ToolNative path) | path /= expected -> pure ["the pipeline's ownership tool is not the selected current emitter: " ++ path]
-            (Ok _, ToolNative _) -> compareOwned fromZero fromOne
+            (Ok _, ToolNative _) -> compareOwned fromZero
             (Error e, _) -> pure ["the selected current emitter: " ++ e]
             (_, ToolFailed e) -> pure ["the pipeline's ownership tool: " ++ e]
             (_, ToolInterpreted _) -> pure ["the pipeline's ownership tool is interpreted, not native"]
       where
-        compareOwned ownedFromZero ownedFromOne = case (ownedFromZero, ownedFromOne) of
+        compareOwned fromZero = case (fromZero, emitterOwnedProgram) of
             (Error e, _) -> pure ["stage 0 owning the emitter: " ++ e]
             (_, Error e) -> pure ["stage 1 owning the emitter: " ++ e]
             (Ok owned0, Ok owned1)
@@ -202,7 +191,9 @@ ordinarySelection = do
             selected <- emitterIdentityAgainst association
             directory <- cacheDirectory
             names <- case directory of
-                Ok dir -> listDirectory dir
+                Ok dir -> do
+                    exists <- doesDirectoryExist dir
+                    if exists then listDirectory dir else pure []
                 Error _ -> pure []
             missed <- missesAnotherAssociation
             pure (firstFailure
