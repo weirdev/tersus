@@ -135,7 +135,7 @@ assignShards count names
     isolated = [(name, index) | (name, index) <- zip bootstrapGroups [count - 3 ..], name `elem` names]
     normalShards = [index | index <- [1 .. count], index `notElem` map snd isolated]
     -- Longest first, then place where memory admission leaves the earliest finish.
-    ordered = launchOrder id names
+    ordered = sortBy (comparing (negate . groupWeight)) names
     place shards name =
         let cost (index, assigned) = (runnerSpan (assigned ++ [name]), sum (map groupWeight assigned), index :: Int)
             target = (\(_, _, index) -> index) (minimum (map cost (zip [1 ..] shards)))
@@ -447,10 +447,10 @@ admitGroup budget estimate used queue = case break fits queue of
   where
     fits item = used == 0 || used + estimate item <= budget
 
--- Longest first: a runner is done when its last group is, so the groups that take minutes start before the short ones.
--- Self-hosted batches build independently and no longer need a separate launch priority.
+-- Launch groups over half the memory budget first so medium-memory groups cannot cascade and starve them at the tail;
+-- longest first within each tier.
 launchOrder :: (a -> String) -> [a] -> [a]
-launchOrder name = sortBy (comparing (negate . groupWeight . name))
+launchOrder name = sortBy (comparing (\item -> (estimatedPeakMiB (name item) <= memoryBudgetMiB `div` 2, negate (groupWeight (name item)))))
 
 groupName :: Test -> String
 groupName (TestCase name _) = name
@@ -783,10 +783,12 @@ testScheduling names batches = TestList "testScheduling"
         testAssertEq
             ( admitGroup 1000 snd 0 [("big", 4000 :: Int), ("small", 10)]
             , admitGroup 1000 snd 4000 [("big", 4000 :: Int), ("small", 10)]
-            , launchOrder id ["newA", "testCli", "newB"] )
+            , launchOrder id ["newA", "testCli", "newB"]
+            , launchOrder id ["testParity:validation:2/2", "testMirEmit:1/4"] )
             ( Just (("big", 4000), [("small", 10)])
             , Nothing
-            , ["testCli", "newA", "newB"] )
+            , ["testCli", "newA", "newB"]
+            , ["testMirEmit:1/4", "testParity:validation:2/2"] )
     ]
   where
     admitWhileRoom = go 0
