@@ -6,12 +6,13 @@ module TestStdGraph (testStdGraph) where
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 
+import Cli (Command (..), noWorld, runPackageFiles)
 import Compile (lowerStatements)
 import Interface (ModuleInterface (..))
 import LibPackage (LibPackage (..), libPackage)
 import qualified Mir as M
 import MirEval (renderMirValue, runProgram)
-import Modules (LoadOptions (..), LoadResult (..), Resolver (..), defaultLoadOptions, packageSnapshot, resolverFromFiles)
+import Modules (LoadOptions (..), LoadResult (..), Resolver (..), Snapshot (..), defaultLoadOptions, packageSnapshot, resolverFromFiles)
 import qualified Pipeline
 import PreludeSource (libPackageFiles)
 import TestHarness
@@ -133,6 +134,19 @@ testStdGraph = TestList "testStdGraph"
          in refused (pkg "std") "Could not prove: return >= 0" <> refused (pkg "vendor") "Could not prove: return >= 0"
     , testCase "non-prelude std internal names such as listNew do not collide with user declarations" $
         runs [("app/package.tersus", ""), ("app/main.tersus", "fn listNew() -> Int { return 40; }; xs = [1, 2]; return listNew() + size(xs);")] "42"
+    , testCase "standalone assumptions reports imported external package assumptions as well as entry assumptions" $
+        let opts = defaultLoadOptions{packageRoots = Map.singleton "vendor" "ext/vendor"}
+            files =
+                [ ("solo.tersus", "import vendor::api { trusted }; assume 1 = 1; return trusted(2);")
+                , ("ext/vendor/package.tersus", "noPrelude = true;")
+                , ("ext/vendor/api/api.tersus", "fn trusted(x: Int) -> Int { assume x > 0; return x; };")
+                ]
+            snap = Snapshot (resolverFromFiles files){resolverOptions = opts} "solo.tersus" False
+         in case runPackageFiles noWorld Assumptions snap of
+                Error e -> Just e
+                Ok ((out, _), _) ->
+                    testAssertTrue ("in module vendor::api: assume x > 0" `isInfixOf` out)
+                        <> testAssertTrue ("assume 1 = 1" `isInfixOf` out)
     ]
 
 coreFacts :: TestResult

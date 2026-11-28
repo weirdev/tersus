@@ -1,5 +1,6 @@
 module TestGenerics (testGenerics) where
 
+import Data.List (isInfixOf)
 import Types
 import Syntax
 import TestHarness
@@ -12,7 +13,7 @@ testGenerics =
         valid = parseValidProgramHelper
         rejected = parseValidateFailProgramHelper
         parseFails source = case parseValidProgramHelper source of
-            Just err | take 11 err == "Parse faile" -> Nothing
+            Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         pairBox = "struct Box2<T> { a: T, b: T }; impl<T: Clone> Box2<T> { fn first(self: &Self) -> T { return clone(self.a); }; fn swap(self: Self) -> Self { return Self { a: self.b, b: self.a }; }; }; "
         lead = "fn lead<T: Clone>(a: &List<T>) -> T [{ define s = size(a); rewrite eqToGtZero s; affirm s > 0; }] [{ }] { return clone(get(a, 0)); }; "
