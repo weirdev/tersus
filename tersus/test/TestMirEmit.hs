@@ -17,7 +17,8 @@ import qualified TersusParser
 
 import Cli (World (..), noWorld, runProgramIn)
 import Compile (lowerSource)
-import MirHousekeeping (insertOwnership, monomorphizeWith, ownershipTool)
+import EmitterProvenance (emitterSourcesMatch)
+import MirHousekeeping (cachedEmitter, insertOwnership, monomorphizeWith, ownershipTool)
 import qualified MirEval as Eval
 import Types (OwnershipFacts (..), Type (..))
 import TestStorage (pattern TList, pattern TBox)
@@ -111,10 +112,16 @@ withEmitter use = do
     if not available
         then pure Nothing
         else do
-            built <- memoizedTestExecutable emitterExecutable (programExecutable "lib/mir/emit/emit.tersus" "emit")
+            built <- memoizedTestExecutable emitterExecutable resolveEmitter
             case built of
                 Error e -> pure (Just e)
                 Ok exe -> use exe
+  where
+    -- Reuse the compiler's own emitter executable when the working emitter sources match the embedded build;
+    -- testBootstrap and CI certification prove stage 0 and stage 1 agree on it.
+    resolveEmitter = do
+        same <- emitterSourcesMatch
+        if same then cachedEmitter else programExecutable "lib/mir/emit/emit.tersus" "emit"
 
 borrowedTypeTable :: IO TestResult
 borrowedTypeTable = do
