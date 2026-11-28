@@ -358,7 +358,7 @@ measuredPeaksMiB =
     , ("testAstReader:3/4", 3072)
     , ("testAstReader:4/4", 1536)
     , ("testDataCodec", 2816)
-    , ("testDifferential", 4096)
+    , ("testDifferential", 12288)
     , ("testFrontendBootstrap", 6912)
     , ("testHostValidation:elaborator", 12288)
     , ("testHostValidation:emitter", 7168)
