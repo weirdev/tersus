@@ -5,7 +5,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.Map.Strict as Map
 import Control.Monad (forM)
 import Data.List (isInfixOf, nubBy)
-import Link (linkPrograms)
+import Link (linkWithLibraries)
 import System.Exit (ExitCode (..))
 import TestAstData (withAstReader)
 import TestNative (runExecutableBytes)
@@ -417,7 +417,8 @@ nativePrivateSmoke = withSourceElaborator $ \exe -> pure $
 consumerLinked :: Package.CompiledPackage -> Name -> ([(ModuleId, M.Program)] -> [(ModuleId, M.Program)]) -> Result M.Program String
 consumerLinked pkg callee change =
     Package.packageLinkInputs pkg `bindResult` \units ->
-        linkPrograms (change [(m, if m == Package.compiledEntryModule pkg then withConsumer p else p) | (m, p) <- units])
+        let (libUnits, ownUnits) = splitAt (Package.compiledCachedCount pkg) units
+         in linkWithLibraries libUnits (change [(m, if m == Package.compiledEntryModule pkg then withConsumer p else p) | (m, p) <- ownUnits])
   where
     withConsumer p =
         let ty = case [M.localType d | d <- Map.elems (M.fnLocals (M.progMain p)), M.localName d == Just "x"] of t : _ -> t; [] -> TInt

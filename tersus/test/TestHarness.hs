@@ -30,9 +30,11 @@ module TestHarness
     , runSourceUnvalidated
     , validateStatementsWithStd
     , parseEvalProgramHelper
+    , parseEvalProgramNoPreludeHelper
     , parseEvalProgramFailHelper
     , parseValidProgramHelper
     , parseValidateFailProgramHelper
+    , parseValidateFailProgramNoPreludeHelper
     , pipelineRuns
     , pipelineValid
     , pipelineRejected
@@ -122,6 +124,7 @@ import Seed (verifySeedFile)
 import TestParserFragments
 import Modules (LoadOptions (..), LoadResult (..), ModuleId (..), defaultLoadOptions, normalizePath, resolverFromFiles, snapshotFromFilesystem)
 import qualified Modules
+import qualified PackageCompile
 import qualified Pipeline
 import Pipeline (loadFromEntry, compileModulesValidated, erasedModuleProgram, oneMarkerEach, ownedModuleProgram, ownedOfProgram, runStatements, validateStatements)
 import ValidatorNative (validateCompiled)
@@ -380,6 +383,18 @@ parseEvalProgramHelper source expected = withProgram source $
     case runSourceUnvalidated source of
         Ok result -> testAssertEq (fmap fromMirValue result) expected
         Error e -> Just $ "Evaluation failed with error: " ++ e
+
+parseEvalProgramNoPreludeHelper :: String -> Maybe Value -> TestResult
+parseEvalProgramNoPreludeHelper source expected = withProgram source $
+    let snap = Modules.sourceSnapshot defaultLoadOptions{noPrelude = True} source
+     in case PackageCompile.compileModulesLinked snap `bindResult` \program ->
+            verifyProgram program `bindResult` \_ -> eraseGhosts program `bindResult` runProgram of
+            Ok result -> testAssertEq (fmap fromMirValue result) expected
+            Error e -> Just $ "Evaluation failed with error: " ++ e
+
+parseValidateFailProgramNoPreludeHelper :: String -> String -> TestResult
+parseValidateFailProgramNoPreludeHelper source expectedError = withProgram source $
+    testAssertErrorContains expectedError (mapResult (const ()) (Pipeline.validatedSourceNoPrelude True source))
 
 parseEvalProgramFailHelper :: String -> String -> TestResult
 parseEvalProgramFailHelper source expectedError = withProgram source $

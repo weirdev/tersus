@@ -88,8 +88,22 @@ testNative =
         , TestCase "implicit Clone of a callback wrapper refuses an owning receiver" (boxedWrapperCloneRefused False "Self" "self")
         , TestCase "member Clone of a callback wrapper refuses an owning receiver" (boxedWrapperCloneRefused True "Self" "self")
         , TestCase "implicit Clone of a callback wrapper refuses an exclusive receiver" (boxedWrapperCloneRefused False "&mut Self" "make((*self).seed)")
-        , TestCase "explicit by-value Clone of a callback wrapper remains a move" $
-            sameAsMir "explicit by-value Clone of a callback wrapper" (boxedWrapperSource "Self" "self" ++ "saved = make(42).clone(); a = &saved.run; return a(saved.seed);")
+        , TestCase "explicit by-value Clone of a callback wrapper remains a move" $ do
+            available <- clangAvailable
+            if not available then pure Nothing else do
+                compiled <- programFromFiles ownRoleEntry
+                    [ ("app/package.tersus", "noPrelude = true;\n")
+                    , (ownRoleEntry, boxedWrapperSource "Self" "self" ++ "saved = make(42).clone(); a = &saved.run; return a(saved.seed);")
+                    ]
+                case compiled of
+                    Error e -> pure (Just e)
+                    Ok program -> case ownedOfProgram program of
+                        Error e -> pure (Just e)
+                        Ok owned -> case testAssertEq (runProgram program) (Ok (Just (MInt 42))) of
+                            Just failure -> pure (Just failure)
+                            Nothing -> llvmOfOwned owned >>= \ir -> case ir of
+                                Error e -> pure (Just e)
+                                Ok text -> buildAndRunWith True "" [] "boxed_wrapper_byval_clone" "boxed_wrapper_byval_clone" text (ExitSuccess, "42\n", "")
         , testCase "boxed closure still has no direct Clone" $
             testAssertErrorContains "Clone::clone is called on a Closure<fn() -> Int>, which has no functions"
                 (compileSource "let f: Closure<fn() -> Int> = move fn() -> Int => 42; g = clone(f); return g();")

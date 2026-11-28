@@ -441,7 +441,8 @@ nestedProgram = "fn outer(x: Int) -> Int { struct Hidden { n: Int }; return x; }
 nestedInPackage :: TestResult
 nestedInPackage = case packageLowerings [("app/package.tersus", ""), ("app/main.tersus", nestedProgram)] "app/main.tersus" of
     Error e -> Just e
-    Ok [lowering@(_, Ok raw)] -> firstLowering [checkLowering lowering, testAssertEq (lowDeclared raw, lowNested raw) (Set.fromList ["outer"], Set.fromList ["Hidden"])]
+    Ok lowerings | [lowering@(_, Ok raw)] <- [l | l@(label, _) <- lowerings, not ("std::" `isPrefixOf` label)] ->
+        firstLowering [checkLowering lowering, testAssertEq (lowDeclared raw, lowNested raw) (Set.fromList ["outer"], Set.fromList ["Hidden"])]
     Ok other -> Just ("not one lowered module: " ++ show [label | (label, _) <- other])
 
 nestedInFile :: TestResult
@@ -454,7 +455,7 @@ finishedInstances :: TestResult
 finishedInstances = case fileLowering "instances" "struct Pair<T> { a: T, b: T };\np = Pair<Int> { a: 1, b: 2 };\nreturn p.a;" of
     Ok [(_, Ok raw)] ->
         firstLowering
-            [ testAssertEq (Map.keys (progTypes (lowProgram raw))) []
+            [ testAssertEq [t | t <- Map.keys (progTypes (lowProgram raw)), not ("std$" `isPrefixOf` t)] []
             , testAssertTrue (any isPosition (concatMap blockStatements (allBlocks (lowProgram raw))))
             , case mapResult renderProgram (finishLowered raw) of
                 Error e -> Just e
@@ -485,7 +486,7 @@ finishedMoveError = case fileLowering "moves" "x = [1];\ny = x;\nz = x;\nreturn 
 
 finishedStubs :: TestResult
 finishedStubs = case packageLowerings files "app/main.tersus" of
-    Ok [(_, Ok _), (_, Ok raw)] ->
+    Ok lowerings | [(_, Ok _), (_, Ok raw)] <- [l | l@(label, _) <- lowerings, not ("std::" `isPrefixOf` label)] ->
         firstLowering
             [ testAssertEq (userStubs (Set.toList (lowStubs raw)), userStubs (Map.keys (progFunctions (lowProgram raw)))) (["app$util$util$twice"], ["app$util$util$twice"])
             , testAssertEq (lowStubs raw) (Map.keysSet (progFunctions (lowProgram raw)))
@@ -495,8 +496,7 @@ finishedStubs = case packageLowerings files "app/main.tersus" of
             ]
     other -> Just ("not two lowered modules: " ++ either' other)
   where
-    -- (the unit also has stubs of std's storage drops, whose types it uses)
-    userStubs = filter (not . ("std$core$" `isInfixOf`))
+    userStubs = filter (not . ("std$" `isInfixOf`))
     mainText = unlines
                 [ "fn main() -> Int {"
                 , "    let _0: Int;"

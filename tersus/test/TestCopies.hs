@@ -93,7 +93,7 @@ testCopies =
                 , testCase "a pure match index clones only its selected element" (cloneOutput "enum Which { A, B }; rows = push([], Token { n: 7, xs: [1] }); choice = Which::A; copy = clone(get(rows, match choice { Which::A => 0, Which::B => 1 })); return copy.n;" "C" 7)
                 , testCase "a nested clone keeps the earlier container snapshot" (loweredOutput "fn replaceRows(rows: &mut List<List<List<Int>>>) -> Int [{ }] [{ affirm return = 0; }] { *rows = [[[9]]]; return 0; }; rows = [[[7]]]; copy = clone(get(get(rows, 0), replaceRows(&mut rows))); return first(copy);" "" 7)
                 , testCase "a borrow captures an earlier index before a later call" (loweredOutput "fn bump(i: &mut Int) -> Int [{ affirm *i = 0; }] [{ affirm *i = 1; affirm return = 0; }] { *i = 1; return 0; }; rows = [[[7]], [[9]]]; i = 0; r = &get(get(rows, i), bump(&mut i)); return first(*r);" "" 7)
-                , testCase "an owned boxed-array helper is not lent a field" (runs "trait Clone { fn clone(self: &Self) -> Self; }; fn cloneBoxedArray(b: Box<Array<Int>>) -> Box<Array<Int>> { return b; }; struct H { b: Box<Array<Int>> }; h = H { b: Array::boxed(1, 7) }; copy = clone(h.b); return size(copy);" (VInt 1))
+                , testCase "an owned boxed-array helper is not lent a field" (runs "fn cloneBoxedArray(b: Box<Array<Int>>) -> Box<Array<Int>> { return b; }; struct H { b: Box<Array<Int>> }; h = H { b: Array::boxed(1, 7) }; copy = clone(h.b); return size(copy);" (VInt 1))
                 , TestCase "a named intermediate keeps its materialization" $ do
                     result <- (\compiled -> compiled `bindResult` insertOwnership) <$> compileOnce (tokenClone ++ "xs = push([], Token { n: 7, xs: [1] }); tmp = get(xs, 0); copy = clone(tmp); return copy.n;")
                     pure $ case result of
@@ -103,7 +103,7 @@ testCopies =
                                 args = [M.localType decl | M.BasicBlock _ (M.Call (M.Const (M.CFn "<Token as std$core$ownership$Clone>::clone")) [arg] _ _) <- Map.elems (M.fnBlocks main), Just local <- [operandLocal arg], Just decl <- [Map.lookup local (M.fnLocals main)]]
                              in testAssertEq args [TNamed "Token" []]
                 , testCase "two explicit clones call custom Clone twice" (cloneOutput "xs = push([], Token { n: 7, xs: [1] }); copy = clone(clone(get(xs, 0))); return copy.n;" "CC" 7)
-                , testCase "an owned custom Clone signature is not changed" (runs "trait Clone { fn clone(self: Self) -> Self; }; struct S { n: Int }; impl Clone for S { fn clone(self: Self) -> Self { return S { n: self.n }; }; }; s = S { n: 7 }; t = s.clone(); return t.n;" (VInt 7))
+                , testCase "an owned custom Clone signature is not changed" (parseEvalProgramNoPreludeHelper "trait Clone { fn clone(self: Self) -> Self; }; struct S { n: Int }; impl Clone for S { fn clone(self: Self) -> Self { return S { n: self.n }; }; }; s = S { n: 7 }; t = s.clone(); return t.n;" (Just (VInt 7)))
                 , testCase "primitive clone copies the word" (runs "x = 7; y = clone(x); x = 9; return y;" (VInt 7))
                 , testCase "clone of a reference keeps the reference" (runs "x = 7; r = &x; s = clone(r); return *s;" (VInt 7))
                 , testCase "clone through a reference owns its snapshot" (runs "xs = [1]; r = &xs; ys = clone(*r); xs = push(xs, 2); return size(xs) * 10 + size(ys);" (VInt 21))

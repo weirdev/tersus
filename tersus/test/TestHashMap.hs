@@ -46,8 +46,8 @@ testHashMap =
                 "entries by reference"
                 [ testCase "every entry by reference, in some order" (pipelineRuns "m = HashMap::new().insert(1, 10).insert(2, 20).insert(1, 11); s = 0; n = 0; total = m.size(); while n < total [{ affirm n >= 0; affirm n <= total; }] shrinks total - n { e = m.entryRef(n); s = s + (*e).key * 1000 + (*e).value; n = n + 1; }; return s + total * 100000 + m.size();" (VInt 203033))
                 , testCase "entries by reference past the spread" (pipelineRuns "m = HashMap::new(); i = 0; while i < 40 [{ affirm i >= 0; affirm i <= 40; }] shrinks 40 - i { m = m.insert(i, i); i = i + 1; }; s = 0; n = 0; total = m.size(); while n < total [{ affirm n >= 0; affirm n <= total; }] shrinks total - n { e = m.entryRef(n); s = s + (*e).key + (*e).value; n = n + 1; }; return s;" (VInt 1560))
-                , testCase "entryRef where the entry is a precondition" (pipelineValid "fn useIt(m: &HashMap<Int, Int>) -> Int [{ affirm findNth(m.buckets, 1).1 >= 0; }] [{ }] { e = m.entryRef(1); return (*e).key * 1000 + (*e).value; }; return 0;")
-                , testCase "the map cannot be moved while an entryRef is live" (pipelineRejected "fn bad(m: HashMap<Int, Int>) -> Int [{ affirm findNth(m.buckets, 0).1 >= 0; }] [{ }] { e = m.entryRef(0); m = m.insert(9, 9); return (*e).key; }; return 0;" "cannot be moved while that borrow is live")
+                , testCase "entryRef where the entry is a precondition" (pipelineValid "import std::map { findNth }; fn useIt(m: &HashMap<Int, Int>) -> Int [{ affirm findNth(m.buckets, 1).1 >= 0; }] [{ }] { e = m.entryRef(1); return (*e).key * 1000 + (*e).value; }; return 0;")
+                , testCase "the map cannot be moved while an entryRef is live" (pipelineRejected "import std::map { findNth }; fn bad(m: HashMap<Int, Int>) -> Int [{ affirm findNth(m.buckets, 0).1 >= 0; }] [{ }] { e = m.entryRef(0); m = m.insert(9, 9); return (*e).key; }; return 0;" "cannot be moved while that borrow is live")
                 ]
             , TestList
                 "growth"
@@ -56,7 +56,7 @@ testHashMap =
                 ]
             , TestList
                 "contracts"
-                [ testCase "fetch where the key is a precondition" (pipelineValid "fn getIt(m: &HashMap<Int, Int>, k: &Int) -> Int [{ affirm findIn(get(m.buckets, Hash::hash(k) % size(m.buckets)), k) >= 0; }] [{ }] { return m.fetch(k); }; return 0;")
+                [ testCase "fetch where the key is a precondition" (pipelineValid "import std::map { findIn }; fn getIt(m: &HashMap<Int, Int>, k: &Int) -> Int [{ affirm findIn(get(m.buckets, Hash::hash(k) % size(m.buckets)), k) >= 0; }] [{ }] { return m.fetch(k); }; return 0;")
                 , testCase "contains asks no Clone of a function with bounds that calls it" (pipelineRuns "fn has<K: Hash + Eq>(m: &HashMap<K, Int>, k: &K) -> Bool { return m.contains(k); }; m = HashMap::new(); m = m.insert(3, 4); if has(m, 3) { return 1; }; return 0;" (VInt 1))
                 , testCase "a value type without Clone is refused" (pipelineRejected "struct Plain { n: Int }; m = HashMap::new(); x = m.lookup(1, Plain { n: 0 }); return x.n;" "<std$map$map$HashMap>::lookup needs V to implement std$core$ownership$Clone, and Plain does not")
                 , testCase "a key type without Hash is refused" (pipelineRejected "struct Plain { x: Int }; impl Clone for Plain { }; m = HashMap::new().insert(Plain { x: 1 }, 2); return m.size();" "needs K to implement std$prelude$prelude$Hash")

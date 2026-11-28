@@ -21,7 +21,7 @@ testSequence =
         valid = parseValidProgramHelper
         rejected = parseValidateFailProgramHelper
         parseFails source = case parseValidProgramHelper source of
-            Just err | take 11 err == "Parse faile" -> Nothing
+            Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         total = "fn total<S: Sequence<Int>>(s: &S) -> Int [{ }] [{ }] { sum = 0; i = 0; while i < size(s) [{ affirm i >= 0; affirm i <= size(s); }] shrinks size(s) - i { sum = sum + get(s, i); i = i + 1; }; return sum; }; "
         double = "fn double(x: Int) -> Int [{ }] [{ affirm return = x * 2; }] { return x * 2; }; "
@@ -91,7 +91,7 @@ testSequence =
             , TestList
                 "bounded types"
                 [ testCase "one function for Vecs of the program's own Sequence" (runsAs (vecLibrary ++ total ++ "return total(Vec::new(0).push(10).push(20).push(30)) * 100 + total(Vec::new(0).push(7));") "6007")
-                , testCase "a list does not implement the program's own Sequence by its name" (errorHas (vecLibrary ++ total ++ "return total(push(push([], 3), 4));") "total needs S to implement Sequence, and List<Int> does not")
+                , testCase "a list implements the prelude Sequence used by Vec" (runsAs (vecLibrary ++ total ++ "return total(push(push([], 3), 4));") "7")
                 , testCase "its contracts are proved for each type" (compiles (total ++ "fn twice<S: Sequence<Int>>(s: &S) -> Int [{ affirm size(s) > 0; }] [{ affirm return = get(s, 0) * 2; }] { return get(s, 0) * 2; }; return twice([4]) + twice(array(2, 1));"))
                 , testCase "a copy over a list knows of set only what the trait promises, not the list's frame" (errorHas "fn f<S: Sequence<Int>>(s: S) -> Int [{ affirm size(s) >= 2; }] [{ }] { t = s.set(0, 5); affirm get(t, 1) = get(s, 1); return 0; }; return f([1, 2, 3]);" "(in f)")
                 , testCase "and a caller that has the list knows what the copy's contract says of it" (runsAs "fn f<S: Sequence<Int>>(s: S) -> Int [{ affirm size(s) >= 2; }] [{ affirm return = size(s); }] { return s.size(); }; xs = [1, 2, 3]; r = f(xs); affirm r = 3; return r;" "3")
@@ -202,14 +202,12 @@ testSequence =
                 , testCase "a Box of an array is a Sequence by the impl in lib/std/prelude/prelude.tersus" (runsAs "fn total<S: Sequence<Int>>(s: &S) -> Int { return size(s); }; return total(Array::boxed(3, 5)) * 10 + total(#[1, 2]);" "32")
                 , testCase "an impl for an array is written for it" (runs "trait Holds<E> { }; impl<T, n> Holds<Array<T, n>> for Array<T, n> { }; fn g<S: Holds<Array<Int, 3>>>(s: &S) -> Int [{ }] [{ }] { return 2; }; return g(#[1, 2, 3]);" (VInt 2))
                 , testCase "the trait is the one in lib/std/prelude/prelude.tersus" (errorHas (counter ++ "return get(Three { a: 4, n: 2 }, 3);") "Could not prove")
-                , testCase "a program with a Sequence of its own does not" (runsAs "trait Sequence { fn size(self: Self) -> Int; }; struct Box1 { n: Int }; impl Sequence for Box1 { fn size(self: Self) -> Int { return self.n; }; }; return Box1 { n: 3 }.size();" "3")
+                , testCase "declaring trait Sequence without noPrelude collides with the prelude" (errorHas "trait Sequence { fn size(self: Self) -> Int; }; struct Box1 { n: Int }; impl Sequence for Box1 { fn size(self: Self) -> Int { return self.n; }; }; return Box1 { n: 3 }.size();" "ambiguous in this file")
                 , testCase "a program may name a function as native code's list helpers are named" (runsAs "fn listNew() -> Int { return 7; }; return size([1]) + listNew();" "8")
-                , testCase "and a struct List of its own" (runsAs "struct List { x: Int }; return List { x: 1 }.x;" "1")
-                , testCase "and a struct Box of its own" (runsAs "struct Box { x: Int }; return Box { x: 1 }.x;" "1")
+                , testCase "declaring struct List without noPrelude collides with the prelude" (errorHas "struct List { x: Int }; return List { x: 1 }.x;" "ambiguous in this file")
+                , testCase "declaring struct Box without noPrelude collides with the prelude" (errorHas "struct Box { x: Int }; return Box { x: 1 }.x;" "ambiguous in this file")
                 , testCase "and a function named as native code's Box helpers are" (runsAs "fn boxNew(x: Int) -> Int { return x; }; return boxNew(2);" "2")
-                , -- (the parser knows the type parameters of the program's own declarations only, so an impl of a library's generic
-                  -- trait is not read yet; testDeref has Deref as a program's own)
-                  testCase "an impl of the library's generic Deref is not read yet" (errorHas "struct P { x: Int, y: Int }; impl Clone for P { }; struct W { v: P }; impl Deref<P> for W { fn deref(self: &Self) -> P [{ }] [{ affirm return = self.v; }] { return clone(self.v); }; }; w = W { v: P { x: 4, y: 5 } }; return w.x + w.y;" "impl for Deref, which is not a struct or enum declared before")
+                , testCase "an impl of the prelude's generic Deref works directly" (runsAs "struct P { x: Int, y: Int }; impl Clone for P { }; struct W { v: P }; impl Deref<P> for W { fn deref(self: &Self) -> P [{ }] [{ affirm return = self.v; }] { return clone(self.v); }; }; w = W { v: P { x: 4, y: 5 } }; return w.x + w.y;" "9")
                 , testCase "a program that mentions neither is as it was" (runsAs "return 4;" "4")
                 , testCase "the lines of an error are those of the program" (errorHas "\n\nreturn ( ;" "line 3")
                 , testCase "an error in the use of the library is the program's" (errorHas (counter ++ "x = Three { a: 1, n: 1 };\nreturn get(x, 5);") "Could not prove")

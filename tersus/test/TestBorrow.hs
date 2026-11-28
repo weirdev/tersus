@@ -2,7 +2,7 @@
 
 module TestBorrow (testBorrow) where
 
-import Data.List (intercalate, isInfixOf)
+import Data.List (intercalate, isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 
@@ -29,14 +29,35 @@ testBorrow =
         genericHolder = "struct Hg<T> { r: T }; fn put<T>(h: &mut Hg<T>, r: T) -> Int { (*h).r = r; return 0; }; "
         storedThrough fn root = "Move error: in " ++ fn ++ ": a reference cannot be stored through " ++ root ++ ", which is the caller's: return the value that holds it instead"
         callStores fn what holderName = "Move error: in " ++ fn ++ ": this call may store a reference to " ++ what ++ " through " ++ holderName ++ ", which is the caller's: return the value that holds it instead"
-        rejected = parseValidateFailProgramHelper
+        rejected source expected =
+            case parseValidateFailProgramHelper source expected of
+                Nothing -> Nothing
+                Just _ -> case validateSource source of
+                    Ok _ -> Just "Validation succeeded expected failure"
+                    Error err ->
+                        let stripped = stripPositions err
+                         in if expected `isInfixOf` stripped
+                                then Nothing
+                                else Just ("Expected failure containing: " ++ show expected ++ "\nGot: " ++ show err)
+        stripPositions [] = []
+        stripPositions s@(c : cs)
+            | ", line " `isPrefixOf` s =
+                let rest = drop 7 s
+                    (digits1, after1) = span (\ch -> ch >= '0' && ch <= '9') rest
+                    (digits2, after2) = case after1 of
+                        ':' : r -> span (\ch -> ch >= '0' && ch <= '9') r
+                        _ -> ("", after1)
+                 in if not (null digits1) && not (null digits2) && take 1 after2 == ":"
+                        then stripPositions after2
+                        else c : stripPositions cs
+            | otherwise = c : stripPositions cs
         readOnlyIn fn how = "Move error: in " ++ fn ++ ": the value in _2 may be reached through a shared reference or a parameter lent to be read (&T), so nothing can be changed through it: it cannot be " ++ how
         readOnly fn local how = "Move error: in " ++ fn ++ ": " ++ local ++ " may be reached through a shared reference or a parameter lent to be read (&T), so nothing can be changed through it: it cannot be " ++ how
         sharedHolder = "struct W { r: &mut Int }; "
         pairHolder = "struct H { r: &mut Int, n: Int }; "
         nestedHolder = "struct A { r: &mut Int, n: Int }; struct B { a: A, n: Int }; "
         parseFails source = case parseValidProgramHelper source of
-            Just err | take 11 err == "Parse faile" -> Nothing
+            Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         total = "fn total(a: &List<Int>) -> Int [{ define s = size(a); affirm s >= 0; }] [{ }] { t = 0; i = 0; while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i { t = t + get(a, i); i = i + 1; }; return t; }; "
      in TestList
@@ -878,7 +899,7 @@ permissionCases = TestList "loans in permissions and at calls"
     , testCase "a write through another permission's taken reference validates and runs" (pipelineRuns "x = 4; y = 2; (p, b) = Addr::alloc(1); b = Addr::write(p, 0, &x, b); (q, c) = Addr::alloc(1); c = Addr::write(q, 0, &mut y, c); (u, c) = Addr::take(q, 0, c); k = Addr::free(q, c); *u = 3; affirm base(b) = p; (r, b) = Addr::take(p, 0, b); d = Addr::free(p, b); return *r + y + k + d;" (VInt 7))
     , testCase "a bound call without from keeps the storage it lends" (pipelineRejected "fn g<S: Sequence<Int>>(s: S) -> Int [{ affirm size(s) > 0; }] [{ }] { r = s.getRef(0); t = s; return *r + size(t); }; l = push(push([], 4), 5); return g(l);" "s is borrowed by r, so it cannot be moved while that borrow is live")
     , testCase "a bridge holder with no declaration is conservatively reference-bearing" undeclaredBridgeHolder
-    , testCase "a nongeneric user struct named Box stays distinct from builtin Box<T>" (parseEvalProgramHelper "struct Box { item: Int }; b = Box { item: 8 }; return b.item;" (Just (VInt 8)))
+    , testCase "a nongeneric user struct named Box stays distinct from builtin Box<T>" (parseEvalProgramNoPreludeHelper "struct Box { item: Int }; b = Box { item: 8 }; return b.item;" (Just (VInt 8)))
     , testCase "primitive list and Box operations keep scalar behavior" (pipelineRuns "xs = push([], 4); b = Box::new(7); return first(xs) + Box::unbox(b);" (VInt 11))
     , testCase "a no-argument function can return a function value" (pipelineRuns "fn dbl(n: Int) -> Int { return n * 2; }; fn pick() -> fn(Int) -> Int { return dbl; }; g = pick(); return g(4);" (VInt 8))
     ]
