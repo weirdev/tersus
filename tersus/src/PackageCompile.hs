@@ -11,7 +11,7 @@ module PackageCompile
     , packageFailure
     ) where
 
-import Data.List (isPrefixOf)
+import Data.List (foldl', isPrefixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Mir as M
@@ -26,7 +26,7 @@ import MirMoves (finishLowered)
 import qualified Modules as Mod
 import Pretty (renderExpression, renderVarProof)
 import Syntax (Statement (..))
-import Types (OwnershipTransport (..), Storage (..))
+import Types (Arg (..), OwnershipTransport (..), Storage (..), Type (..))
 import Utils
 
 data CompiledModule = CompiledModule
@@ -92,7 +92,13 @@ compileModulesUsing loader libraries snapshot =
                     let needed = closeStd pkg seed
                         unused = Set.difference importedStd needed
                         ordered = [name | name <- libOrder pkg, Set.member name needed, Set.notMember (libModuleId name) present]
-                        trimmed = if Set.null unused then modules else map (stripUnusedStdModule unused) modules
+                        unusedFns =
+                            [ fnName
+                            | u <- Set.toList unused
+                            , Just lp <- [Map.lookup u (libPrograms pkg)]
+                            , fnName <- Map.keys (M.progFunctions lp) ++ Map.keys (M.progBounded lp)
+                            ]
+                        trimmed = if Set.null unused then modules else map (stripUnusedStdModule unused unusedFns) modules
                      in flatResultMap (cachedOne pkg) ordered `bindResult` \cached -> Ok (cached, trimmed)
     closeStd pkg = goClose Set.empty
       where
@@ -109,41 +115,108 @@ compileModulesUsing loader libraries snapshot =
 referencedStdModules :: Set.Set String -> [CompiledModule] -> Set.Set String
 referencedStdModules candidates modules = foldl step Set.empty modules
   where
-    step acc _ | Set.size acc == Set.size candidates = acc
+    done acc = Set.size acc == Set.size candidates
+    step acc _ | done acc = acc
     step acc modu = case compiledLowered modu of
         Error _ -> acc
         Ok lowered ->
             let p = lowProgram lowered
                 stubs = lowStubs lowered
                 fns = M.progMain p : [fn | (name, fn) <- Map.toList (M.progFunctions p), Set.notMember name stubs]
-                userTypes = [(k, v) | (k, v) <- Map.toList (M.progTypes p), not ("std$" `isPrefixOf` k), not ("Tuple" `isPrefixOf` k)]
-                userGenerics = [(k, v) | (k, v) <- Map.toList (M.progGenerics p), not ("std$" `isPrefixOf` k)]
-                userInvs = [(k, v) | (k, v) <- Map.toList (M.progInvariants p), not ("std$" `isPrefixOf` k)]
-                acc1 = scan acc (show (userTypes, userGenerics, userInvs, M.progInstances p, M.progBounded p))
-             in foldl scanFn acc1 fns
-    scanFn acc _ | Set.size acc == Set.size candidates = acc
+                acc1 = foldl scanTypeDecl acc [v | (k, v) <- Map.toList (M.progTypes p), not ("std$" `isPrefixOf` k), not ("Tuple" `isPrefixOf` k)]
+                acc2 = foldl (\a (_, fs) -> foldl (\a' (_, t) -> scanType a' t) a fs) acc1 [v | (k, v) <- Map.toList (M.progGenerics p), not ("std$" `isPrefixOf` k)]
+                acc3 = foldl (\a (k, (fnName, args)) -> foldl scanArg (scanName (scanName a k) fnName) args) acc2 (Map.toList (M.progInstances p))
+                acc4 = foldl scanBounded acc3 (Map.elems (M.progBounded p))
+                acc5 = foldl (\a vs -> scanValStmts a vs) acc4 [vs | (k, vs) <- Map.toList (M.progInvariants p), not ("std$" `isPrefixOf` k)]
+             in foldl scanFn acc5 fns
+    scanTypeDecl acc _ | done acc = acc
+    scanTypeDecl acc (M.StructDecl fs) = foldl (\a (_, t) -> scanType a t) acc fs
+    scanTypeDecl acc (M.EnumDecl vs) = foldl (\a (n, fs) -> foldl (\a' (_, t) -> scanType a' t) (scanName a n) fs) acc vs
+    scanBounded acc _ | done acc = acc
+    scanBounded acc b = foldl (\a (t, _) -> scanType a t) acc (M.boundedFacts b)
+    scanFn acc _ | done acc = acc
     scanFn acc fn =
         let sp = M.fnSpec fn
-            loops = [(M.loopInvariant lp, M.loopTermination lp) | lp <- Map.elems (M.specLoops sp)]
-            acc1 = scan acc (show (M.fnParams fn, M.fnReturns fn, M.fnLocals fn, M.specRequires sp, M.specEnsures sp, loops))
-         in foldl scanBlock acc1 (Map.elems (M.fnBlocks fn))
-    scanBlock acc _ | Set.size acc == Set.size candidates = acc
+            acc1 = maybe acc (scanType acc) (M.fnReturns fn)
+            acc2 = foldl (\a d -> scanType a (M.localType d)) acc1 (Map.elems (M.fnLocals fn))
+            acc3 = scanValStmts (scanValStmts acc2 (M.specRequires sp)) (M.specEnsures sp)
+            acc4 = foldl (\a lp -> scanValStmts a (M.loopInvariant lp)) acc3 (Map.elems (M.specLoops sp))
+         in foldl scanBlock acc4 (Map.elems (M.fnBlocks fn))
+    scanBlock acc _ | done acc = acc
     scanBlock acc (M.BasicBlock stmts term) =
-        let acc1 = foldl (\a s -> if Set.size a == Set.size candidates then a else scanStmt a s) acc stmts
-         in if Set.size acc1 == Set.size candidates then acc1 else scan acc1 (show term)
+        let acc1 = foldl scanStmt acc stmts
+         in if done acc1 then acc1 else scanTerm acc1 term
+    scanStmt acc _ | done acc = acc
+    scanStmt acc (M.Assign _ rv) = scanRvalue acc rv
+    scanStmt acc (M.Peek _ rv) = scanRvalue acc rv
+    scanStmt acc (M.AssignRef _ steps rv) = foldl scanStep (scanRvalue acc rv) steps
+    scanStmt acc (M.Drop _) = acc
     scanStmt acc (M.Ghost _ (M.GhostFunction{})) = acc
-    scanStmt acc (M.Ghost _ g) = scan acc (show g)
-    scanStmt acc s = scan acc (show s)
-    scan acc [] = acc
-    scan acc _ | Set.size acc == Set.size candidates = acc
-    scan acc ('s' : 't' : 'd' : '$' : rest) =
+    scanStmt acc (M.Ghost _ (M.GhostPosition{})) = acc
+    scanStmt acc (M.Ghost _ (M.GhostDissolve{})) = acc
+    scanStmt acc (M.Ghost _ (M.GhostValidation vs)) = scanValStmts acc [vs]
+    scanStmt acc (M.Ghost _ (M.GhostAxiom _ _ ps cs)) = scanValStmts (scanValStmts acc ps) cs
+    scanStmt acc (M.Ghost _ (M.GhostProof _ _ ps cs bs)) = scanValStmts (scanValStmts (scanValStmts acc ps) cs) bs
+    scanTerm acc (M.SwitchBool o _ _) = scanOp acc o
+    scanTerm acc (M.Call f args _ _) = foldl scanOp (scanOp acc f) args
+    scanTerm acc _ = acc
+    scanRvalue acc rv = case rv of
+        M.Use o -> scanOp acc o
+        M.BinaryOp _ a b -> scanOp (scanOp acc a) b
+        M.ListOp _ os -> foldl scanOp acc os
+        M.MakeList os -> foldl scanOp acc os
+        M.MakeBox o -> scanOp acc o
+        M.PackClosure o n -> scanName (scanOp acc o) n
+        M.Unbox o -> scanOp acc o
+        M.Unsize o -> scanOp acc o
+        M.MakeData n fs -> foldl (\a (_, o) -> scanOp a o) (scanName acc n) fs
+        M.ReadField o n _ -> scanName (scanOp acc o) n
+        M.IsVariant o n -> scanName (scanOp acc o) n
+        M.AsVariant o n -> scanName (scanOp acc o) n
+        M.CopyOf o -> scanOp acc o
+        M.TakeField _ n _ -> scanName acc n
+        M.Borrow _ steps _ -> foldl scanStep acc steps
+        M.Deref o -> scanOp acc o
+    scanStep acc (M.RefField n _) = scanName acc n
+    scanStep acc (M.RefIndex o) = scanOp acc o
+    scanOp acc (M.Const c) = scanConst acc c
+    scanOp acc _ = acc
+    scanConst acc c = case c of
+        M.CFn n -> scanName acc n
+        M.CData n fs -> foldl (\a (_, v) -> scanConst a v) (scanName acc n) fs
+        M.CList cs -> foldl scanConst acc cs
+        M.CArray cs -> foldl scanConst acc cs
+        _ -> acc
+    scanArg acc (ArgType t) = scanType acc t
+    scanArg acc _ = acc
+    scanType acc _ | done acc = acc
+    scanType acc ty = case ty of
+        TNamed n args -> foldl scanArg (scanName acc n) args
+        TVariant n -> scanName acc n
+        TArrayOf t _ -> scanType acc t
+        TRef t -> scanType acc t
+        TMutRef t -> scanType acc t
+        TAddr t -> scanType acc t
+        TBlock t -> scanType acc t
+        TUninit t -> scanType acc t
+        TFn ps r -> foldl scanType (scanType acc r) ps
+        TFnContract ps r _ -> foldl scanType (scanType acc r) ps
+        TBoxedClosure _ s -> scanType acc s
+        TForall _ _ t -> scanType acc t
+        _ -> acc
+    scanValStmts acc [] = acc
+    scanValStmts acc _ | done acc = acc
+    scanValStmts acc vs = scanName acc (show vs)
+    scanName acc [] = acc
+    scanName acc _ | done acc = acc
+    scanName acc ('s' : 't' : 'd' : '$' : rest) =
         let (modName, after) = break (== '$') rest
             acc' = if not (null after) && Set.member modName candidates then Set.insert modName acc else acc
-         in scan acc' rest
-    scan acc (_ : rest) = scan acc rest
+         in scanName acc' rest
+    scanName acc (_ : rest) = scanName acc rest
 
-stripUnusedStdModule :: Set.Set String -> CompiledModule -> CompiledModule
-stripUnusedStdModule unused modu = modu
+stripUnusedStdModule :: Set.Set String -> [String] -> CompiledModule -> CompiledModule
+stripUnusedStdModule unused unusedFns modu = modu
     { compiledLowered = mapResult (\l -> l{lowProgram = stripProgram (lowStubs l) (lowProgram l), lowStubs = Set.filter (not . hasUnused) (lowStubs l)}) (compiledLowered modu)
     , compiledOwnership = fmap stripTransport (compiledOwnership modu)
     }
@@ -155,10 +228,31 @@ stripUnusedStdModule unused modu = modu
             let (modName, after) = break (== '$') rest
              in (not (null after) && Set.member modName unused) || go rest
         go (_ : rest) = go rest
+    hasUnusedType ty = case ty of
+        TNamed n args -> hasUnused n || any hasUnusedArg args
+        TVariant n -> hasUnused n
+        TArrayOf t _ -> hasUnusedType t
+        TRef t -> hasUnusedType t
+        TMutRef t -> hasUnusedType t
+        TAddr t -> hasUnusedType t
+        TBlock t -> hasUnusedType t
+        TUninit t -> hasUnusedType t
+        TFn ps r -> hasUnusedType r || any hasUnusedType ps
+        TFnContract ps r _ -> hasUnusedType r || any hasUnusedType ps
+        TBoxedClosure _ s -> hasUnusedType s
+        TForall _ _ t -> hasUnusedType t
+        _ -> False
+    hasUnusedArg (ArgType t) = hasUnusedType t
+    hasUnusedArg _ = False
+    hasUnusedDecl (M.StructDecl fs) = any (hasUnusedType . snd) fs
+    hasUnusedDecl (M.EnumDecl vs) = any (\(n, fs) -> hasUnused n || any (hasUnusedType . snd) fs) vs
+    stripEnv env
+        | Map.null env || null unusedFns = env
+        | otherwise = foldl' (flip Map.delete) env unusedFns
     keepKey k _ = not (hasUnused k)
     stripTransport t = t{transportOwnership = Map.filterWithKey keepKey (transportOwnership t)}
     stripProgram stubs p = p
-        { M.progTypes = Map.filterWithKey (\k v -> not (hasUnused k) && not ("Tuple" `isPrefixOf` k && hasUnused (show v))) (M.progTypes p)
+        { M.progTypes = Map.filterWithKey (\k v -> not (hasUnused k) && not ("Tuple" `isPrefixOf` k && hasUnusedDecl v)) (M.progTypes p)
         , M.progGenerics = Map.filterWithKey keepKey (M.progGenerics p)
         , M.progInvariants = Map.filterWithKey keepKey (M.progInvariants p)
         , M.progProtocols = Map.filter (not . hasUnused) (M.progProtocols p)
@@ -169,13 +263,13 @@ stripUnusedStdModule unused modu = modu
     stripFn fn = fn
         { M.fnBlocks = Map.map stripBlock (M.fnBlocks fn)
         , M.fnSpec = (M.fnSpec fn)
-            { M.specEnv = Map.filterWithKey (\_ op -> not (hasUnused (show op))) (M.specEnv (M.fnSpec fn))
+            { M.specEnv = stripEnv (M.specEnv (M.fnSpec fn))
             , M.specLoops = Map.map stripLoop (M.specLoops (M.fnSpec fn))
             }
         }
-    stripLoop lp = lp{M.loopEnv = Map.filter (\op -> not (hasUnused (show op))) (M.loopEnv lp)}
+    stripLoop lp = lp{M.loopEnv = stripEnv (M.loopEnv lp)}
     stripBlock (M.BasicBlock stmts term) = M.BasicBlock [stripStmt s | s <- stmts, keepStmt s] term
-    stripStmt (M.Ghost env g) = M.Ghost (Map.filter (\op -> not (hasUnused (show op))) env) g
+    stripStmt (M.Ghost env g) = M.Ghost (stripEnv env) g
     stripStmt s = s
     keepStmt (M.Ghost _ (M.GhostFunction name _ _)) = not (hasUnused name)
     keepStmt _ = True

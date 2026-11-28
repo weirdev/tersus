@@ -98,7 +98,7 @@ sourceContainerCapabilities = TestList "logical container layouts"
             [(Map.lookup name (M.progGenerics storageProgram), Map.lookup name (M.progInvariants storageProgram)) | name <- ["List", "Box"]])
     -- (a package's own List is the list syntax makes when its marker binds the role: its layout is std's, its invariant is not)
     , testCase "exact List layout with a user invariant is retained" (alteredPackageLayout [("app/package.tersus", "noPrelude = true;\nList = main::List;"), ("app/main.tersus", "struct List<T> { addr: Addr<T>, len: Int, cap: Int, ghost blk: Block<T> } invariant [{ affirm len >= 99; }]; return [];")])
-    , testCase "exact Box layout with a user invariant is retained" (alteredLayout "Box" "struct Box<T> { addr: Addr<T>, ghost blk: Block<T> } invariant [{ affirm cap(blk) = 2; }]; b = Box::new(1); return Box::unbox(b);")
+    , testCase "exact Box layout with a user invariant is retained" (alteredPackageLayout [("app/package.tersus", "noPrelude = true;\nBox = main::Box;"), ("app/main.tersus", "struct Box<T> { addr: Addr<T>, ghost blk: Block<T> } invariant [{ affirm cap(blk) = 2; }]; b = Box::new(1); return Box::unbox(b);")])
     , testCase "physical Box fields remain unsupported" (eligible "b = Box::new(1); return b.addr;" False)
     , testCase "user address fields remain unsupported" (eligible "struct P { addr: Addr<Int> }; p = P { addr: Addr::null() }; return 0;" False)
     , testCase "user invariants are retained" (case lower "struct P { n: Int } invariant [{ affirm n >= 0; }]; return P { n: 0 - 1 };" of
