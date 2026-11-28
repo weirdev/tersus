@@ -265,7 +265,9 @@ Work from `tersus/`.
   `testFrontendBootstrap` builds the elaborator seed F0 and the stages F1 and
   F2 and checks their fixpoint (`REPLACING_HASKELL.md`, "The frontend seed").
   CI reserves one runner for each of these four bootstrap groups; the
-  remaining groups use six runners, with four worker processes per runner.
+  remaining groups use nine runners, with four worker processes per runner.
+  Native-storage helper, contract, parser and emitter checks are separate
+  groups so their slow checks can run on different runners.
   Each group goes to the runner it lengthens least, by a simulation of how the
   harness runs a runner's groups (`TestScheduling.runnerSpan`: four workers,
   the memory budget, longest first), from `TestScheduling.groupWeight`, the

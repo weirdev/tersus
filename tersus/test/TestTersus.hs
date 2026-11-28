@@ -140,6 +140,7 @@ allGroups = concatMap registered originalGroups
         | groupName original == "testParserBootstrap" = parserBootstrapGroups
         | groupName original == "testHostValidation" = hostValidationGroups
         | groupName original == "testParity" = parityGroups
+        | groupName original == "testNativeStorageModules" = nativeStorageModuleGroups
         | otherwise = case lookup (groupName original) [(groupName tree, split) | (tree, split) <- batchedGroups] of
             Just split -> split
             Nothing -> [original]
