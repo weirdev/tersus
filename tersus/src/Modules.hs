@@ -27,7 +27,7 @@ module Modules
 import Control.Monad (filterM, forM_, when)
 import Control.Exception (IOException, try)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (intercalate, isPrefixOf, nub, sort)
+import Data.List (intercalate, isPrefixOf, isSuffixOf, nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -390,28 +390,59 @@ installedStdMap = Map.fromList installedStdFiles
 installedStdResolver :: Resolver
 installedStdResolver = resolverFromFiles installedStdFiles
 
+installedStdRelMap :: Map.Map FilePath String
+installedStdRelMap = Map.fromList [(drop 4 path, text) | (path, text) <- libPackageFiles]
+
 -- Attach the compiler installation's std package unless the caller supplied --std-root, --package-root std=...,
--- a sibling std/ package, or is compiling package std itself.
+-- a custom sibling std/ package, or is compiling package std itself. A sibling std/ directory whose files match
+-- the built-in installed std byte-for-byte (such as lib/std beside lib/validation) aliases to <std>.
 withInstalledStd :: Snapshot -> Snapshot
 withInstalledStd snap@(Snapshot resolver rawEntry isSource)
     | installedStdRoot opts /= Nothing = snap
     | Map.member "std" (packageRoots opts) = snap
-    | hasExplicitOrSiblingStd = snap
-    | otherwise = Snapshot merged rawEntry isSource
+    | isOwnStd = snap
+    | Just sibling <- siblingStd, not (siblingMatchesInstalledStd sibling) = snap
+    | otherwise = Snapshot (merged siblingStd) rawEntry isSource
   where
     opts = resolverOptions resolver
     entry = normalizePath rawEntry
-    hasExplicitOrSiblingStd = case if isSource then Nothing else findPackageRoot resolver entry of
+    pkgRootM = if isSource then Nothing else findPackageRoot resolver entry
+    isOwnStd = fmap baseNameOf pkgRootM == Just "std"
+    siblingStd = case pkgRootM of
         Just pkgRoot ->
-            baseNameOf pkgRoot == "std"
-                || resolverReadFile resolver (joinPath (joinPath (dirNameOf pkgRoot) "std") "package.tersus") /= Nothing
-        Nothing -> False
-    merged = resolver
-        { resolverOptions = opts{installedStdRoot = Just installedStdMount}
-        , resolverFiles = Map.union (resolverFiles resolver) (resolverFiles installedStdResolver)
-        , resolverDirs = Map.union (resolverDirs resolver) (resolverDirs installedStdResolver)
-        , resolverCanonical = Map.insert installedStdMount installedStdMount (resolverCanonical resolver)
-        }
+            let sib = joinPath (dirNameOf pkgRoot) "std"
+             in if resolverReadFile resolver (joinPath sib "package.tersus") /= Nothing then Just sib else Nothing
+        Nothing -> Nothing
+    siblingMatchesInstalledStd sib =
+        let prefix = sib ++ "/"
+            sibFiles = [(drop (length prefix) p, t) | (p, t) <- Map.toList (resolverFiles resolver), prefix `isPrefixOf` p]
+            expectedRootDirs = Map.findWithDefault ([], []) installedStdMount (resolverDirs installedStdResolver)
+            actualRootDirs = Map.lookup sib (resolverDirs resolver)
+            filesMatch = not (null sibFiles)
+                && Map.lookup (joinPath sib "package.tersus") (resolverFiles resolver) == Map.lookup "package.tersus" installedStdRelMap
+                && all (\(rel, text) -> Map.lookup rel installedStdRelMap == Just text) sibFiles
+            dirsMatch = case actualRootDirs of
+                Nothing -> True
+                Just (subs, rootFs) ->
+                    subs == fst expectedRootDirs
+                        && [f | f <- rootFs, ".tersus" `isSuffixOf` f] == [f | f <- snd expectedRootDirs, ".tersus" `isSuffixOf` f]
+                        && all (\sub ->
+                            let expSub = snd (Map.findWithDefault ([], []) (installedStdMount ++ "/" ++ sub) (resolverDirs installedStdResolver))
+                             in case Map.lookup (joinPath sib sub) (resolverDirs resolver) of
+                                    Nothing -> True
+                                    Just (_, actSub) -> [f | f <- actSub, ".tersus" `isSuffixOf` f] == [f | f <- expSub, ".tersus" `isSuffixOf` f]) subs
+         in filesMatch && dirsMatch
+    merged sibM =
+        let canon0 = Map.insert installedStdMount installedStdMount (resolverCanonical resolver)
+            canon1 = case sibM of
+                Nothing -> canon0
+                Just sib -> Map.insert sib installedStdMount canon0
+         in resolver
+                { resolverOptions = opts{installedStdRoot = Just installedStdMount}
+                , resolverFiles = Map.union (resolverFiles resolver) (resolverFiles installedStdResolver)
+                , resolverDirs = Map.union (resolverDirs resolver) (resolverDirs installedStdResolver)
+                , resolverCanonical = canon1
+                }
 
 usesInstalledStd :: Snapshot -> Bool
 usesInstalledStd snapshot =

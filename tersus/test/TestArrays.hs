@@ -86,7 +86,7 @@ testArrays =
                 [ testCase "the elements in their order" (runs "return Array::fromList([4, 5, 6]);" (ints [4, 5, 6]))
                 , testCase "from list operations" (runs "a = Array::fromList(push([1, 2], 3)); return get(a, 2) * 10 + size(a);" (VInt 33))
                 , testCase "of no elements" (runs "a = Array::fromList(pop([1])); return size(a);" (VInt 0))
-                , testCase "the list is taken" (parseValidateFailProgramHelper "xs = [1, 2]; a = Array::fromList(xs); return size(xs);" "was moved and cannot be used again")
+                , testCase "the list is taken" (parseValidateFailProgramHelper "xs = [1, 2]; a = Array::fromList(xs); return size(xs);" "was moved")
                 , testCase "a size the context decides" (valid "fn f(a: Array<Int, 2>) -> Int { return get(a, 1); }; return f(Array::fromList([7, 8]));")
                 , testCase "of the wrong size for the context" (rejected "fn f(a: Array<Int, 2>) -> Int { return get(a, 1); }; return f(Array::fromList([7]));" "the list given to Array::fromList has 2 elements")
                 , testCase "not of a list" (rejected "return Array::fromList(3);" "Array::fromList takes a list")

@@ -19,7 +19,7 @@ import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..), Res
 import ElaboratorTool (Loader, sourceLoader)
 import Interface (ModuleInterface (..))
 import LibPackage (LibPackage (..), libCatalog, libModuleId, libPackage)
-import Link (linkPrograms)
+import Link (linkWithLibraries)
 import Lowering (lowerAccepted)
 import Mir (Lowered (..))
 import MirMoves (finishLowered)
@@ -39,6 +39,7 @@ data CompiledModule = CompiledModule
 
 data CompiledPackage = CompiledPackage
     { compiledEntryModule :: Mod.ModuleId
+    , compiledCachedCount :: Int
     , compiledModules :: [CompiledModule]
     }
     deriving (Show)
@@ -61,7 +62,7 @@ compileModulesUsing loader libraries snapshot =
                 go answers [] `bindResult` \modules ->
                     if any ((== entry) . compiledModuleId) modules
                         then cachedModules useCache answers modules `bindResult` \(cached, keptModules) ->
-                            Ok (CompiledPackage entry (cached ++ keptModules))
+                            Ok (CompiledPackage entry (length cached) (cached ++ keptModules))
                         else Error ("internal: the loader did not answer for the entry module " ++ Mod.renderModuleId entry)
             NotLoaded err -> Error (normalizeParseError err)
             _ -> Error "internal: the loader did not answer with the package's modules"
@@ -123,7 +124,8 @@ referencedStdModules candidates modules = foldl step Set.empty modules
     scanFn acc _ | Set.size acc == Set.size candidates = acc
     scanFn acc fn =
         let sp = M.fnSpec fn
-            acc1 = scan acc (show (M.fnParams fn, M.fnReturns fn, M.fnLocals fn, M.specRequires sp, M.specEnsures sp, M.specLoops sp))
+            loops = [(M.loopInvariant lp, M.loopTermination lp) | lp <- Map.elems (M.specLoops sp)]
+            acc1 = scan acc (show (M.fnParams fn, M.fnReturns fn, M.fnLocals fn, M.specRequires sp, M.specEnsures sp, loops))
          in foldl scanBlock acc1 (Map.elems (M.fnBlocks fn))
     scanBlock acc _ | Set.size acc == Set.size candidates = acc
     scanBlock acc (M.BasicBlock stmts term) =
@@ -166,8 +168,12 @@ stripUnusedStdModule unused modu = modu
         }
     stripFn fn = fn
         { M.fnBlocks = Map.map stripBlock (M.fnBlocks fn)
-        , M.fnSpec = (M.fnSpec fn){M.specEnv = Map.filterWithKey (\_ op -> not (hasUnused (show op))) (M.specEnv (M.fnSpec fn))}
+        , M.fnSpec = (M.fnSpec fn)
+            { M.specEnv = Map.filterWithKey (\_ op -> not (hasUnused (show op))) (M.specEnv (M.fnSpec fn))
+            , M.specLoops = Map.map stripLoop (M.specLoops (M.fnSpec fn))
+            }
         }
+    stripLoop lp = lp{M.loopEnv = Map.filter (\op -> not (hasUnused (show op))) (M.loopEnv lp)}
     stripBlock (M.BasicBlock stmts term) = M.BasicBlock [stripStmt s | s <- stmts, keepStmt s] term
     stripStmt (M.Ghost env g) = M.Ghost (Map.filter (\op -> not (hasUnused (show op))) env) g
     stripStmt s = s
@@ -204,7 +210,9 @@ compileModulesLinked snapshot = compileModules snapshot `bindResult` lowerCompil
 
 -- Callers must validate the linked program before erasure or execution.
 lowerCompiledPackage :: CompiledPackage -> Result M.Program String
-lowerCompiledPackage compiled = packageLinkInputs compiled `bindResult` linkPrograms
+lowerCompiledPackage compiled = packageLinkInputs compiled `bindResult` \units ->
+    let (cached, own) = splitAt (compiledCachedCount compiled) units
+     in linkWithLibraries cached own
 
 packageLinkInputs :: CompiledPackage -> Result [(Mod.ModuleId, M.Program)] String
 packageLinkInputs compiled = flatResultMap lowerOne (compiledModules compiled)

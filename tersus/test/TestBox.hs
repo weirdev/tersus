@@ -2,6 +2,7 @@ module TestBox (testBox) where
 
 import Compile (lowerSource)
 import Control.Exception (evaluate)
+import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import qualified Mir as M
 import ValidatorNative (validateCompiled, validateLibrary)
@@ -19,7 +20,7 @@ testBox =
         valid = parseValidProgramHelper
         rejected = parseValidateFailProgramHelper
         parseFails source = case parseValidProgramHelper source of
-            Just err | take 11 err == "Parse faile" -> Nothing
+            Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         tree =
             unlines
@@ -114,7 +115,7 @@ testBox =
                 , testCase "unbox takes one argument" (rejected (point ++ "b = Box::new(P { x: 1, y: 2 }); return Box::unbox(b, b);") "Box::unbox takes 1 argument, got 2")
                 , testCase "Box::new takes one value" (rejected (point ++ "return Box::new(P { x: 1, y: 2 }, 3);") "Box::new takes 1 argument, got 2")
                 , testCase "a Box of a Box" (runs "return Box::unbox(Box::unbox(Box::new(Box::new(3))));" (VInt 3))
-                , testCase "a struct named Box of the program's own is its own" (runs "struct Box { x: Int }; b = Box { x: 5 }; return b.x;" (VInt 5))
+                , testCase "a struct named Box collides with the prelude without noPrelude" (rejected "struct Box { x: Int }; b = Box { x: 5 }; return b.x;" "ambiguous in this file")
                 , testCase "a Box needs a type" (parseFails "fn f(b: Box) -> Int { return 0; }; return 0;")
                 ]
             , TestList

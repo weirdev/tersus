@@ -366,6 +366,7 @@ measuredPeaksMiB =
     , ("testMirCopiesFused", 3072)
     , ("testMirCopiesParity", 3072)
     , ("testMirCopyKeys", 3072)
+    , ("testMirEmit:1/4", 9728)
     , ("testMirEmit:2/4", 6400)
     , ("testMirEmit:3/4", 9728)
     , ("testMirEmit:4/4", 9728)

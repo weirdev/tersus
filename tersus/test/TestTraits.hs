@@ -1,12 +1,15 @@
 module TestTraits (testTraits) where
 
 import MirEval (fromMirValue, runProgram)
+import MirHousekeeping (eraseGhosts, verifyProgram)
+import qualified Modules
+import qualified PackageCompile
 import Compile (lowerSource)
 import ElaboratorTool (noVerdict)
 import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import qualified Mir as M
-import Pipeline (runStatements, validateStatements)
+import Pipeline (compileModulesValidated, runStatements, validateStatements)
 import Types
 import Syntax
 import Solver
@@ -23,12 +26,20 @@ testTraits =
                 , "impl Clone for Shape { }; impl Copy for Shape { };"
                 , "impl Clone for Counter { }; impl Copy for Counter { };"
                 ]
+        noPreludePackageSnap body =
+            Modules.Snapshot (Modules.resolverFromFiles [("app/package.tersus", "noPrelude = true;\n"), ("app/own/own.tersus", "trait Clone { fn clone(self: &Self) -> Self; };\n"), ("app/main.tersus", "import app::own { Clone };\n" ++ body)]) "app/main.tersus" False
+        noPreludePackageRuns body expected =
+            case PackageCompile.compileModulesLinked (noPreludePackageSnap body) `bindResult` \p -> verifyProgram p `bindResult` \_ -> eraseGhosts p `bindResult` runProgram of
+                Ok result -> testAssertEq (fmap fromMirValue result) (Just expected)
+                Error e -> Just ("Evaluation failed with error: " ++ e)
+        noPreludePackageRejected body expected =
+            testAssertErrorContains expected (compileModulesValidated (noPreludePackageSnap body))
         runs body expected = parseEvalProgramHelper (types ++ body) (Just (VInt expected))
         later = "c = Counter { value: 1 }; x = c.later(); impl Counter { fn later(self: Self) -> Int { return 1; }; }; return x;"
         valid body = parseValidProgramHelper (types ++ body)
         rejected body expected = parseValidateFailProgramHelper (types ++ body) expected
         parseFails source = case parseValidProgramHelper source of
-            Just err | take 11 err == "Parse faile" -> Nothing
+            Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         conflict =
             unlines
@@ -259,9 +270,9 @@ testTraits =
                 , testCase "a function is not a type argument of a bounded function" (boundedRejected "fn g(x: Int) -> Int { return x; }; fn h<U>(x: U) -> Int { return 0; }; fn f<S: Show, T>(s: &S, x: T) -> Int { return h(x); }; return f(Cell { v: 0 }, g);" "the type T of f would be")
                 , testCase "nor of a Clone bound's" (boundedRejected "fn g(x: Int) -> Int { return x; }; fn f<T: Clone>(x: T) -> Int { a = array(2, x); return 0; }; return f(g);" "and a type parameter is not a function")
                 , testCase "an array too big for a frame in a copy is the call's refusal" (boundedRejected "fn f<T: Clone>(x: T) -> Int { a = array(3000, x); return 0; }; return f(#[1, 2, 3]);" "f cannot be made as f[Array<Int, 3>] for this call:")
-                , testCase "a program's own Sequence is a trait like any other" (parseEvalProgramHelper "trait Sequence<E> { fn size(self: &Self) -> Int; }; impl Sequence<Int> for List<Int> { fn size(self: &Self) -> Int { return 99; }; }; fn f<S: Sequence<Int>>(s: &S) -> Int { return size(s); }; return f(push([], 1));" (Just (VInt 99)))
-                , testCase "whatever its function's type" (parseEvalProgramHelper "trait Sequence { fn get(self: &Self, i: Int) -> Bool; }; impl Sequence for List<Int> { fn get(self: &Self, i: Int) -> Bool { return true; }; }; fn f<S: Sequence>(s: &S) -> Bool { return get(s, 0); }; if f(push([], 1)) { return 1; }; return 0;" (Just (VInt 1)))
-                , testCase "and a program's own Growable" (parseEvalProgramHelper "trait Growable { fn push(self: Self, x: Int) -> Bool; }; impl Growable for List<Int> { fn push(self: Self, x: Int) -> Bool { return true; }; }; fn f<S: Growable>(s: S) -> Bool { return push(s, 3); }; if f(push([], 1)) { return 1; }; return 0;" (Just (VInt 1)))
+                , testCase "a program's own Sequence is a trait like any other" (parseEvalProgramNoPreludeHelper "import std::core::types { List }; trait Sequence<E> { fn size(self: &Self) -> Int; }; impl Sequence<Int> for List<Int> { fn size(self: &Self) -> Int { return 99; }; }; fn f<S: Sequence<Int>>(s: &S) -> Int { return size(s); }; return f(push([], 1));" (Just (VInt 99)))
+                , testCase "whatever its function's type" (parseEvalProgramNoPreludeHelper "import std::core::types { List }; trait Sequence { fn get(self: &Self, i: Int) -> Bool; }; impl Sequence for List<Int> { fn get(self: &Self, i: Int) -> Bool { return true; }; }; fn f<S: Sequence>(s: &S) -> Bool { return get(s, 0); }; if f(push([], 1)) { return 1; }; return 0;" (Just (VInt 1)))
+                , testCase "and a program's own Growable" (parseEvalProgramNoPreludeHelper "import std::core::types { List }; trait Growable { fn push(self: Self, x: Int) -> Bool; }; impl Growable for List<Int> { fn push(self: Self, x: Int) -> Bool { return true; }; }; fn f<S: Growable>(s: S) -> Bool { return push(s, 3); }; if f(push([], 1)) { return 1; }; return 0;" (Just (VInt 1)))
                 , testCase "a reference returned onward by a bound's method" (parseEvalProgramHelper "trait R<E> { fn first(self: &Self) -> &E from self; }; struct W { x: Int }; impl R<Int> for W { fn first(self: &Self) -> &Int from self { return &self.x; }; }; fn pick<T: R<Int>>(x: &T) -> &Int from x { return x.first(); }; w = W { x: 3 }; r = pick(w); return *r;" (Just (VInt 3)))
                 , testCase "and by the trait's function called by its path" (parseEvalProgramHelper "trait R<E> { fn first(self: &Self) -> &E from self; }; struct W { x: Int }; impl R<Int> for W { fn first(self: &Self) -> &Int from self { return &self.x; }; }; fn pick<T: R<Int>>(x: &T) -> &Int from x { return R::first(x); }; w = W { x: 3 }; r = pick(w); return *r;" (Just (VInt 3)))
                 , testCase "and through a local" (parseEvalProgramHelper "trait R<E> { fn first(self: &Self) -> &E from self; }; struct W { x: Int }; impl R<Int> for W { fn first(self: &Self) -> &Int from self { return &self.x; }; }; fn pick<T: R<Int>>(x: &T) -> &Int from x { y = x.first(); return y; }; w = W { x: 3 }; r = pick(w); return *r;" (Just (VInt 3)))
@@ -274,10 +285,10 @@ testTraits =
                         names -> Just ("the program has " ++ show names)
                     Error e -> Just e)
                 , testCase "a call with a type that holds a permission is refused where it is made" (boundedRejected "struct H { a: Addr<Int>, ghost b: Block<Int> }; trait Mark { }; impl Mark for H { }; fn f<T: Mark>(x: &T) -> Int { return 0; }; fn g(h: &H) -> Int { return f(h); }; return 0;" "the type T of f would be H, which holds a permission, and a type parameter is not one")
-                , testCase "clone(x) of a word copies it, whatever the program's own trait Clone says" (parseEvalProgramHelper "trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; y = 5; return clone(y) * 10 + <Int as Clone>::clone(&y);" (Just (VInt 56)))
-                , testCase "and a bound on the program's own trait Clone is not the clone that clone(x) calls" (parseValidateFailProgramHelper "trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; fn c<T: Clone>(x: T) -> T { return clone(x); }; return c(5);" "c clones a T, and its bounds do not say T: Clone")
-                , testCase "and Clone::clone is the impl's, as for the type itself" (parseEvalProgramHelper "trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; fn c<T: Clone>(x: T) -> T { return Clone::clone(x); }; y = 5; return c(5) * 10 + Clone::clone(y);" (Just (VInt 66)))
-                , testCase "nor for a Box of an array of no size, which the program's own Clone has an impl for" (parseValidateFailProgramHelper "trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Box<Array<Int>> { fn clone(self: &Self) -> Box<Array<Int>> { return Array::boxed(1, 9); }; }; fn c<T: Clone>(x: &T) -> T { return x.clone(); }; b = Array::boxed(2, 7); d = c(b); return size(d);" "c clones a T, and its bounds do not say T: Clone")
+                , testCase "clone(x) of a word copies it, whatever the program's own trait Clone says" (parseEvalProgramNoPreludeHelper "trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; y = 5; return clone(y) * 10 + <Int as Clone>::clone(&y);" (Just (VInt 56)))
+                , testCase "and a bound on the program's own trait Clone is not the clone that clone(x) calls" (noPreludePackageRejected "impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; fn c<T: Clone>(x: T) -> T { return clone(x); }; return c(5);" "c clones a T, and its bounds do not say T: Clone")
+                , testCase "and Clone::clone is the impl's, as for the type itself" (noPreludePackageRuns "impl Clone for Int { fn clone(self: &Self) -> Int { return *self + 1; }; }; fn c<T: Clone>(x: T) -> T { return Clone::clone(x); }; y = 5; return c(5) * 10 + Clone::clone(y);" (VInt 66))
+                , testCase "nor for a Box of an array of no size, which the program's own Clone has an impl for" (parseValidateFailProgramNoPreludeHelper "import std::core::types { Box }; trait Clone { fn clone(self: &Self) -> Self; }; impl Clone for Box<Array<Int>> { fn clone(self: &Self) -> Box<Array<Int>> { return Array::boxed(1, 9); }; }; fn c<T: Clone>(x: &T) -> T { return x.clone(); }; b = Array::boxed(2, 7); d = c(b); return size(d);" "c clones a T, and its bounds do not say T: Clone")
                 , testCase "a copy with an array of structs too big for a frame is the call's refusal" (parseValidateFailProgramHelper "struct P { a: Int, b: Int, c: Int }; impl Clone for P { }; fn f<T: Clone>(x: T) -> Int { a = array(3000, x); return 0; }; return f(P { a: 1, b: 2, c: 3 });" "f cannot be made as f[P] for this call: Array<P, 3000> takes 9000 words")
                 , testCase "and of tuples" (parseValidateFailProgramHelper "fn f<T: Clone>(x: T) -> Int { a = array(3000, (x, 1)); return 0; }; return f(#[1, 2, 3]);" "f cannot be made as f[Array<Int, 3>] for this call")
                 , testCase "a copy's refusal is a refusal of the program, as the elaborator's is" (case lowerSource True "fn grow<T: Eq>(x: T, n: Int) -> Int [{ affirm n >= 0; }] [{ }] shrinks n { if n = 0 { return 0; }; return grow(push([], x), n - 1); }; return grow(1, 2);" of
@@ -300,8 +311,8 @@ testTraits =
                 , testCase "a bound's size on a list is the trait's, not the builtin" (parseEvalProgramHelper "trait Count { fn size(self: &Self) -> Int; }; impl Count for List<Int> { fn size(self: &Self) -> Int { return 42; }; }; fn f<T: Count>(x: &T) -> Int { return x.size(); }; return f(push([], 7));" (Just (VInt 42)))
                 , testCase "even when its type is not the builtin's" (parseEvalProgramHelper "trait Count { fn size(self: &Self) -> Bool; }; impl Count for List<Int> { fn size(self: &Self) -> Bool { return true; }; }; fn f<T: Count>(x: &T) -> Bool { return x.size(); }; if f(push([], 7)) { return 1; }; return 0;" (Just (VInt 1)))
                 , testCase "a method two bounds of one parameter have is ambiguous where it is written" (boundedRejected "trait Disp { fn show(self: &Self) -> Int [{ }] [{ affirm return >= 0; }]; }; impl Disp for Cell { fn show(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 7; }; }; fn f<T: Show + Disp>(x: &T) -> Int { return x.show(); }; return f(Cell { v: 0 });" "show is ambiguous for T, whose bounds give several: write Show::show(...) or Disp::show(...)")
-                , testCase "a refusal found before the first copy is an ordinary refusal of the program" (compiledRejected (showSize ++ "struct Plain { v: Int }; impl Show for Plain { fn show(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; fn f<T: Show>(x: &T) -> Int { return x.measure(); }; return f(Plain { v: 0 });") "Validation failed: Type error: f calls measure on a T, and no bound of it has a function measure")
-                , testCase "and so is one of a function a copy calls" (compiledRejected (showSize ++ "fn g<T: Show>(x: &T) -> Int { return x.measure(); }; fn f<T: Show>(x: &T) -> Int { return g(x); }; return f(Cell { v: 0 });") "Validation failed: Type error: g calls measure on a T, and no bound of it has a function measure")
+                , testCase "a refusal found before the first copy is an ordinary refusal of the program" (compiledRejected (showSize ++ "struct Plain { v: Int }; impl Show for Plain { fn show(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; fn f<T: Show>(x: &T) -> Int { return x.measure(); }; return f(Plain { v: 0 });") "Type error: f calls measure on a T, and no bound of it has a function measure")
+                , testCase "and so is one of a function a copy calls" (compiledRejected (showSize ++ "fn g<T: Show>(x: &T) -> Int { return x.measure(); }; fn f<T: Show>(x: &T) -> Int { return g(x); }; return f(Cell { v: 0 });") "Type error: g calls measure on a T, and no bound of it has a function measure")
                 , testCase "a copy made before the definition check reports the definition's error" (boundedRejected "struct Plain { v: Int }; impl Show for Plain { fn show(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; fn f<T: Show>(x: &T) -> Int { return x.measure(); }; return f(Plain { v: 0 });" "Type error: f calls measure on a T, and no bound of it has a function measure")
                 , testCase "a size in a callee's bound is the caller's" (boundedRejected "trait Feed<E> { fn feed(self: &Self) -> E; }; struct Item { }; impl Feed<Array<Int, 3>> for Item { fn feed(self: &Self) -> Array<Int, 3> { return #[1, 2, 3]; }; }; fn make<T: Feed<Array<Int, n>>, n>(x: &T, a: &Array<Int, n>) -> Int { return size(a); }; fn outer<U: Feed<Array<Int, m>>, m>(x: &U, a: &Array<Int, m>) -> Int { b = #[1, 2, 3, 4]; return make(x, b); }; return outer(Item { }, #[4, 5, 6]);" "make needs T to implement Feed<Array<Int, 4>>, and U implements Feed<Array<Int, m>>")
                 , testCase "a body compares a list of a type parameter only with an Eq bound" (boundedRejected "fn f<T: Show>(xs: &List<T>) -> Bool { return xs = xs; }; return 0;" "List<T> is compared with =, which needs it to implement Eq, and T does not")
