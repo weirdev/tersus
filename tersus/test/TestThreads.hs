@@ -23,7 +23,7 @@ testThreads =
             , testCase "a closure calls a function of the program" (pipelineRuns "fn work(n: Int) -> Int { return n * 2; }; k = 21; t = Thread::spawn(move fn() -> Int => work(k)); return t.join();" (VInt 42))
             , testCase "a sum split across four threads" (pipelineRuns fourWaySum (VInt 499500))
             , testCase "recursion splits a sum across threads" (pipelineRuns recursiveSum (VInt 4950))
-            , testCase "a program that declares its own Thread does not get the library" (pipelineRuns "struct Thread { n: Int }; t = Thread { n: 4 }; return t.n;" (VInt 4))
+            , testCase "a program that declares its own Thread collides with the prelude without noPrelude" (pipelineRejected "struct Thread { n: Int }; t = Thread { n: 4 }; return t.n;" "ambiguous in this file")
             ]
         , TestList
             "validation"

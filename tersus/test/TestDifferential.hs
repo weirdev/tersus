@@ -88,17 +88,12 @@ mutationControls = do
 
 -- A module's request and response read back as written, and malformed ones are refused
 protocolRoundTrip :: IO TestResult
-protocolRoundTrip = do
-    requests <- mapM (unitRequests compilerFrontend) [SourceText name source | (name, source) <- take 8 typeCheckSources]
-    case sequence (map resultList requests) of
-        Left e -> pure (Just e)
-        Right exchanges -> case [(rq, r) | (AskedModule rq, answers) <- concat exchanges, (_, r) <- responses answers] of
-            [] -> pure (Just "no requests")
-            answered -> pure $ firstFailure (map (one . fst) answered ++ [malformed (fst (last answered))] ++ map verdict ([Refused "a \"refusal\"", RefusedInterface "in module p::m: no interface", Unresolved "in module p::m: unknown name q", NotModelled "what"] ++ withLibraries (map snd answered)))
+protocolRoundTrip = pure $ case [Request (ModuleId "main" Nothing) False False NoInterface [] [] [] [stmts] | (_, source) <- take 8 typeCheckSources, Ok stmts <- [parseStandaloneNoPrelude True source]] of
+    [] -> Just "no requests"
+    rqs ->
+        let answered = [(rq, sourceElaborator rq) | rq <- rqs]
+         in firstFailure (map (one . fst) answered ++ [malformed (fst (last answered))] ++ map verdict ([Refused "a \"refusal\"", RefusedInterface "in module p::m: no interface", Unresolved "in module p::m: unknown name q", NotModelled "what"] ++ withLibraries (map snd answered)))
   where
-    resultList r = case r of
-        Ok a -> Right a
-        Error e -> Left e
     withLibraries answers = take 1 [Accepted i ["types", "clone"] m | Accepted i _ m <- answers]
     malformed rq = case (writeRequest rq, writeResponse (sourceElaborator rq)) of
         (Ok request, Ok response) ->

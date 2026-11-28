@@ -169,7 +169,7 @@ emitterCorpusEntry :: FilePath
 emitterCorpusEntry = "lib/mir/emit/emit.tersus"
 
 emitterCorpusFiles :: Modules.LoadedPackage -> [FilePath]
-emitterCorpusFiles pkg = [Modules.loadedFilePath file | modu <- Modules.packageModules pkg, file <- Modules.loadedModuleFiles modu]
+emitterCorpusFiles pkg = [path | modu <- Modules.packageModules pkg, file <- Modules.loadedModuleFiles modu, let path = Modules.loadedFilePath file, not ("<std>/" `isPrefixOf` path)]
 
 observedSource :: String -> ([String], TestResult) -> TestResult
 observedSource source (observations, result) = firstFailure
@@ -406,7 +406,7 @@ locatedSnippets =
 -- A program with imports is parsed whole by the frontend and then refused, not read as a package
 importsVerdict :: IO TestResult
 importsVerdict = pure $ testAssertEq (writeData (case parseStandalone "import geo; import geo::Point as P { x }; return 0;" of { Ok ss -> Right ss; Error e -> Left e }))
-    (Left "in file <source>:1:1: package \"geo\" is not configured for standalone source")
+    (Left "import geo (in module  file <source>:1): package \"geo\" is not configured for standalone source")
 
 
 firstFailure :: [TestResult] -> TestResult

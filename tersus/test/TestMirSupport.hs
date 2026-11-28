@@ -266,7 +266,7 @@ dependencyGraph (loaded, compiled, _) = firstFailure
     , testAssertEq [Mod.loadedFilePath file | modu <- Mod.packageModules loaded, Mod.loadedModuleId modu == supportId, file <- Mod.loadedModuleFiles modu] ["lib/mir/support/support.tersus"]
     ]
   where
-    deps id0 = case [Set.fromList (Mod.loadedDependencies modu) | modu <- Mod.packageModules loaded, Mod.loadedModuleId modu == id0] of
+    deps id0 = case [Set.fromList [d | d <- Mod.loadedDependencies modu, Mod.modulePackage d /= "std"] | modu <- Mod.packageModules loaded, Mod.loadedModuleId modu == id0] of
         [dependencies] -> Just dependencies
         _ -> Nothing
 

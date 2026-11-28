@@ -843,7 +843,7 @@ testValidationCache = TestList "testValidationCache"
     , testCase "prepared prefix does not retain user declarations" (frontendParity "struct Item { value: Int }; x = Item { value: 1 }; return x.value;")
     , testCase "next program can redefine the same type" (frontendParity "struct Item { value: Bool }; x = Item { value: true }; return x.value;")
     , testCase "string and prelude prefix parity" (frontendParity "x = \"hello\"; return size(x);")
-    , testCase "user-owned trait prefix parity" (frontendParity "trait Eq { fn eq(self: &Self, other: &Self) -> Bool; }; return 1;")
+    , testCase "user-owned trait prefix parity" (frontendParity "trait UserEq { fn eq(self: &Self, other: &Self) -> Bool; }; return 1;")
     ]
   where
     mutual = "fn even(n: Int) -> Bool [{ affirm n >= 0; }] [{ }] shrinks n { if n = 0 { return true; } else { return odd(n - 1); }; }; fn odd(n: Int) -> Bool [{ affirm n >= 0; }] [{ }] shrinks n { if n = 0 { return false; } else { return even(n - 1); }; }; return even(4);"

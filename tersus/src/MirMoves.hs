@@ -304,7 +304,7 @@ carriedBy cx st start = go Set.empty (heldOf True start)
         | otherwise = (place, holder, updating) : go (Set.insert (place, holder, updating) seen) (rest ++ heldOf updating place)
     heldOf updating place@(root, _) = [(held, root, updating && mutableHolderLoan cx st root held) | held <- heldPlaces place]
     heldPlaces place@(root, steps) = case steps of
-        _ | Just ty <- placeType cx place, not (mayHoldReference (cxProgram cx) ty) -> []
+        _ | Just ty <- placeType cx place, not (cachedMayHoldRef cx ty) -> []
         SField _ f : _ -> fromMaybe (loansOf root) (Map.lookup (root, f) (stFieldLoans st))
         _ -> loansOf root
     loansOf l = case Map.lookup l (stLoans st) of
@@ -370,6 +370,14 @@ overlaps (l, a) (m, b) = l == m && (stepPrefix a b || stepPrefix b a)
     stepCompat (SElem a) (SElem b) = a == b || a == Nothing || b == Nothing
     stepCompat x y = x == y
 
+data MoveCache = MoveCache
+    { mcMayHoldRef :: Map Type Bool
+    , mcLinearParts :: Map Type [[Step]]
+    , mcRefContents :: Map Type Bool
+    , mcRefFieldNames :: Map Type [Variable]
+    , mcCopy :: Map Type Bool
+    }
+
 data Cx = Cx
     { cxProgram :: Program
     , cxCopies :: Set Name
@@ -384,6 +392,8 @@ data Cx = Cx
     , cxLiveNow :: Set Local -- the locals live after the statement or terminator being checked
     , cxCallArgs :: Set Local -- the temporaries given to the call that ends the block being checked
     , cxCloned :: Set Name -- the structs, enums and instances with a Clone of their own (cloneBases), found once for the program
+    , cxCache :: MoveCache
+    , cxBaseCopies :: Bool
     }
 
 -- The locals a statement or a terminator reads, and the local it gives a value
@@ -441,7 +451,17 @@ typeOf :: Cx -> Local -> Type
 typeOf cx l = maybe TInt localType (Map.lookup l (fnLocals (cxFn cx)))
 
 isCopy :: Cx -> Local -> Bool
-isCopy cx = isCopyType (cxCopies cx) (cxProgram cx) . typeOf cx
+isCopy cx l =
+    let ty = typeOf cx l
+     in if cxBaseCopies cx
+            then Map.findWithDefault (isCopyType (cxCopies cx) (cxProgram cx) ty) ty (mcCopy (cxCache cx))
+            else isCopyType (cxCopies cx) (cxProgram cx) ty
+
+cachedMayHoldRef :: Cx -> Type -> Bool
+cachedMayHoldRef cx ty = Map.findWithDefault (mayHoldReference (cxProgram cx) ty) ty (mcMayHoldRef (cxCache cx))
+
+cachedLinearParts :: Cx -> Type -> [[Step]]
+cachedLinearParts cx ty = Map.findWithDefault (linearParts (cxLinear cx) (cxDrops cx) (cxProgram cx) ty) ty (mcLinearParts (cxCache cx))
 
 -- The errors of a program: none if it never uses a value that was moved
 checkMoves :: Set Name -> Set Name -> Set Name -> Program -> [String]
@@ -450,9 +470,20 @@ checkMoves copies linear drops program = checkMovesExcluding copies linear drops
 -- As checkMoves, but the named functions are not checked themselves: they stay in the program so that
 -- calls of them are still seen with their signatures (what they lend, and what a result is from).
 checkMovesExcluding :: Set Name -> Set Name -> Set Name -> Set Name -> Program -> [String]
-checkMovesExcluding copies linear drops excluded program = concatMap (\fn -> checkFunction (copiesIn fn) linear drops cloned program fn) ([fn | fn <- Map.elems (progFunctions program), fnName fn `Set.notMember` excluded] ++ [progMain program])
+checkMovesExcluding copies linear drops excluded program = concatMap (\fn -> let cs = copiesIn fn in checkFunction cs (Set.size cs == Set.size copies) linear drops cloned cache program fn) fns
   where
+    fns = [fn | fn <- Map.elems (progFunctions program), fnName fn `Set.notMember` excluded] ++ [progMain program]
     cloned = cloneBases program
+    allTypes = Set.toList (Set.fromList [localType d | fn <- fns, d <- Map.elems (fnLocals fn)])
+    emptyCache = MoveCache Map.empty Map.empty Map.empty Map.empty Map.empty
+    dummyCx = Cx program copies (progMain program) Set.empty linear drops Nothing Map.empty Map.empty Set.empty Set.empty cloned emptyCache True
+    cache = MoveCache
+        { mcMayHoldRef = Map.fromList [(t, mayHoldReference program t) | t <- allTypes]
+        , mcLinearParts = Map.fromList [(t, linearParts linear drops program t) | t <- allTypes]
+        , mcRefContents = Map.fromList [(t, referenceContentsBy False dummyCx t) | t <- allTypes]
+        , mcRefFieldNames = Map.fromList [(t, refFieldNamesUncached dummyCx t) | t <- allTypes]
+        , mcCopy = Map.fromList [(t, isCopyType copies program t) | t <- allTypes]
+        }
     -- (a type parameter of a function with bounds is Copy in its body, and in the functions lifted out of it that do not
     -- have a type parameter of that name of their own, when a bound says so)
     copiesIn fn = Set.union copies (Set.fromList [parameterCopy p | (name, bounded) <- Map.toList (progBounded program), p <- boundedCopy bounded, name == fnName fn || (fnName fn `elem` boundedLifted bounded && p `notElem` fnTypeParams fn)])
@@ -471,8 +502,8 @@ isPackRoot cx r = case typeOf cx r of
 parameterCopy :: Variable -> Name
 parameterCopy p = "$param " ++ p
 
-checkFunction :: Set Name -> Set Name -> Set Name -> Set Name -> Program -> Function -> [String]
-checkFunction copies linear drops cloned program fn = nub (concat [snd (runBlock cx b st block) | (b, st) <- Map.toList ins, Just block <- [Map.lookup b (fnBlocks fn)]])
+checkFunction :: Set Name -> Bool -> Set Name -> Set Name -> Set Name -> MoveCache -> Program -> Function -> [String]
+checkFunction copies baseCopies linear drops cloned cache program fn = nub (concat [snd (runBlock cx b st block) | (b, st) <- Map.toList ins, Just block <- [Map.lookup b (fnBlocks fn)]])
   where
     -- (the checked drop of a type is given the value to free: it only reads what native code frees after it (its fields), and
     -- it has to use the permissions the value holds, which nothing else will)
@@ -481,9 +512,9 @@ checkFunction copies linear drops cloned program fn = nub (concat [snd (runBlock
         _ -> Nothing
     lent = Set.fromList (fnBorrowed fn ++ [self | Just (_, self) <- [dropOf]])
     (liveAfter, liveOut) = liveness fn
-    cx = Cx program copies fn lent linear drops (snd <$> dropOf) liveAfter liveOut Set.empty Set.empty cloned
+    cx = Cx program copies fn lent linear drops (snd <$> dropOf) liveAfter liveOut Set.empty Set.empty cloned cache baseCopies
     -- (a permission given to the function, and not lent, is the function's to use)
-    entry = emptySt{stHeld = Map.fromList ([((p, steps), Nothing) | p <- fnParams fn, p `Set.notMember` lent, steps <- linearParts linear drops program (typeOf cx p)] ++ [((self, steps), Nothing) | Just (owner, self) <- [dropOf], steps <- linearParts linear (Set.delete owner drops) program (typeOf cx self), not (null steps)]), stFieldLoans = incomingFields, stExtraLoans = incomingExtras}
+    entry = emptySt{stHeld = Map.fromList ([((p, steps), Nothing) | p <- fnParams fn, p `Set.notMember` lent, steps <- cachedLinearParts cx (typeOf cx p)] ++ [((self, steps), Nothing) | Just (owner, self) <- [dropOf], steps <- linearParts linear (Set.delete owner drops) program (typeOf cx self), not (null steps)]), stFieldLoans = incomingFields, stExtraLoans = incomingExtras}
     incomingFields = Map.fromList [((param, field), [incomingRoot]) | param <- fnParams fn, field <- refFieldNames cx (typeOf cx param)]
     incomingExtras = Map.fromList [(param, [incomingRoot]) | param <- fnParams fn, referenceContents cx (typeOf cx param)]
     isSuffixOf' suffix text = reverse suffix == take (length suffix) (reverse text)
@@ -527,7 +558,7 @@ runBlock cx0 b st0 (BasicBlock stmts term) = (st2, reverse errs1 ++ errs2)
         -- (the ownership pass makes these, after this check)
         Drop _ -> (st, pos, errs)
         Peek d _
-            | mayHoldReference (cxProgram cx) (typeOf cx d) -> (st, pos, unmodelledLoan cx pos d : errs)
+            | cachedMayHoldRef cx (typeOf cx d) -> (st, pos, unmodelledLoan cx pos d : errs)
             | otherwise -> (st, pos, errs)
 
 refStepOf :: RefStep -> Step
@@ -768,7 +799,7 @@ assign cx pos st0 d rv = (base{stLoans = loans'', stExtraLoans = extras'', stFie
     (loans'', extras'', fieldLoans'') = fromMaybe none loanRule
     unmodelledErrs = [unmodelledLoan cx pos d | Nothing <- [loanRule], holds ty]
     slotErrs = [message cx pos "Addr::get cannot read a slot that may hold an update reference yet: take the slot instead" | ListOp AddrGet _ <- [rv], mayHoldUpdate (cxProgram cx) ty]
-    holds = mayHoldReference (cxProgram cx)
+    holds = cachedMayHoldRef cx
     none = (loans', Map.delete d (stExtraLoans base), clearedFields)
     keepExtras places = if null places then Map.delete d (stExtraLoans base) else Map.insert d places (stExtraLoans base)
     carry os = Just (loans', keepExtras (concat [loansOf l | Just l <- map operandLocal os]), clearedFields)
@@ -1017,7 +1048,7 @@ updatePlace cx pos st0 root steps rv = (updated, errs ++ placeReads cx pos st1 [
     callersStoreErrs =
         [ message cx pos ("a reference cannot be stored through " ++ describeStoreRoot cx st1 root ++ ", which is the caller's: return the value that holds it instead")
         | Just l <- [source]
-        , mayHoldReference (cxProgram cx) (typeOf cx l)
+        , cachedMayHoldRef cx (typeOf cx l)
         , any (callersPlace cx st1) targets
         ]
     -- (a write through root does not assign root: what it was reborrowed through stays)
@@ -1034,7 +1065,7 @@ updatePlace cx pos st0 root steps rv = (updated, errs ++ placeReads cx pos st1 [
     storeErrs = case rv of
         Use _ -> []
         CopyOf _ -> []
-        _ | any (maybe True (mayHoldReference (cxProgram cx)) . placeType cx) targets -> [unmodelledLoan cx pos root]
+        _ | any (maybe True (cachedMayHoldRef cx) . placeType cx) targets -> [unmodelledLoan cx pos root]
           | otherwise -> []
     source = case rv of Use operand -> operandLocal operand; CopyOf operand -> operandLocal operand; _ -> Nothing
     incoming = case source of
@@ -1256,7 +1287,7 @@ lentAndMovedExcept except cx pos st how lent consumed =
 -- A local that gets a value that is or holds a permission, of its own (not a view of one), holds it
 hold :: Cx -> Pos -> St -> Local -> [Place] -> St
 hold cx pos st d view
-    | null view = st{stHeld = foldl' (\m steps -> Map.insert (d, steps) pos m) (Map.filterWithKey (\(root, _) _ -> root /= d) (stHeld st)) (linearParts (cxLinear cx) (cxDrops cx) (cxProgram cx) (typeOf cx d))}
+    | null view = st{stHeld = foldl' (\m steps -> Map.insert (d, steps) pos m) (Map.filterWithKey (\(root, _) _ -> root /= d) (stHeld st)) (cachedLinearParts cx (typeOf cx d))}
     | otherwise = st{stHeld = Map.filterWithKey (\(root, _) _ -> root /= d) (stHeld st)}
 
 -- The permissions a local still holds when it is given another value, which are lost
@@ -1442,16 +1473,16 @@ terminator cx pos st term = case term of
             -- (a result that is a reference is a borrow of a place of one of the arguments it is from, made here)
             declared = resultFromArgs cx returnedFields callee args
             resultType = typeOf cx dest
-            defaultSources = [(a, b) | (a, b) <- zip args lent, Just l <- [operandLocal a], b || mayHoldReference (cxProgram cx) (typeOf cx l)]
+            defaultSources = [(a, b) | (a, b) <- zip args lent, Just l <- [operandLocal a], b || cachedMayHoldRef cx (typeOf cx l)]
             -- The elaborator's from annotation describes ordinary references, not permission slots.
             sources = [(a, True) | a <- declared] ++
-                (if null declared && mayHoldReference (cxProgram cx) resultType || holdsPermissionReferences (cxProgram cx) resultType
+                (if null declared && cachedMayHoldRef cx resultType || holdsPermissionReferences (cxProgram cx) resultType
                     then defaultSources else [])
             resultPlaces = resultSourcePlaces returnedFields sources
             loaned = case resultPlaces of
                 [] -> defined
                 place : more | (case typeOf cx dest of TRef{} -> True; TMutRef{} -> True; _ -> False) -> defined{stLoans = Map.insert dest (place, case typeOf cx dest of TMutRef _ -> True; _ -> False, pos) (stLoans defined), stExtraLoans = if null more then Map.delete dest (stExtraLoans defined) else Map.insert dest more (stExtraLoans defined)}
-                places | mayHoldReference (cxProgram cx) (typeOf cx dest) -> defined{stLoans = Map.delete dest (stLoans defined), stExtraLoans = Map.insert dest places (stExtraLoans defined)}
+                places | cachedMayHoldRef cx (typeOf cx dest) -> defined{stLoans = Map.delete dest (stLoans defined), stExtraLoans = Map.insert dest places (stExtraLoans defined)}
                 _ -> defined{stLoans = Map.delete dest (stLoans defined), stExtraLoans = Map.delete dest (stExtraLoans defined)}
             -- (a result that holds references: each reference field of it is to one of the same places)
             windowed = case (refFieldNames cx (typeOf cx dest), resultPlaces) of
@@ -1478,10 +1509,10 @@ terminator cx pos st term = case term of
                 _ -> stored
             disturbed = take 1 (viewsDisturbed cx pos st' [dest] "is given another value" (dest, []) ++ concatMap (\l -> concatMap (viewsDisturbed cx pos st' [dest] "is lent for updating") (argPlaces l)) mutLocals)
             callName = knownCallee st callee
-            foreignCall = [message cx pos (drop 7 name ++ " is an extern fn and gives a value that can hold a reference") | Just name <- [callName], "extern " `isPrefixOf` name, mayHoldReference (cxProgram cx) (typeOf cx dest)]
+            foreignCall = [message cx pos (drop 7 name ++ " is an extern fn and gives a value that can hold a reference") | Just name <- [callName], "extern " `isPrefixOf` name, cachedMayHoldRef cx (typeOf cx dest)]
             foreignBlock = [message cx pos (drop 7 name ++ " is an extern fn and cannot accept a Block that may hold a reference") | Just name <- [callName], "extern " `isPrefixOf` name, any (maybe False (foreignBlockType cx . typeOf cx) . operandLocal) args]
             -- (a generic call's result holds what its arguments lend and hold, which may be nothing: a generic body makes no reference of its own)
-            unsourced = [message cx pos ("the loans of " ++ describeLocal cx dest ++ " are not modelled: the call gives a value that can hold a reference and is given nothing it could hold or borrow") | null sources, mayHoldReference (cxProgram cx) (typeOf cx dest), not (genericCallee (cxProgram cx) callName)]
+            unsourced = [message cx pos ("the loans of " ++ describeLocal cx dest ++ " are not modelled: the call gives a value that can hold a reference and is given nothing it could hold or borrow") | null sources, cachedMayHoldRef cx (typeOf cx dest), not (genericCallee (cxProgram cx) callName)]
          in (hold cx pos exactResult dest [], take 1 conflicts ++ take 1 readAndUpdated ++ errs ++ mutErrs ++ heldErrs ++ sharedLentErrs ++ readErrs ++ callersHolderErrs ++ disturbed ++ foreignCall ++ foreignBlock ++ externValues cx pos args ++ unsourced ++ lost cx pos st' dest)
     -- (what a function returns is given to its caller, and a permission it has not used by then is lost)
     Return ->
@@ -1490,7 +1521,7 @@ terminator cx pos st term = case term of
                 [ message cx pos ("the value returned holds a reference to " ++ describe cx place ++ ", which is " ++ fnName (cxFn cx) ++ "'s own and ends with the call")
                 | let dest = Local 0
                 , dest `Map.member` fnLocals (cxFn cx)
-                , mayHoldReference (cxProgram cx) (typeOf cx dest)
+                , cachedMayHoldRef cx (typeOf cx dest)
                 , place <- nub (maybe [] (\(q, _, _) -> [q]) (Map.lookup dest (stLoans st)) ++ Map.findWithDefault [] dest (stExtraLoans st) ++ concat [ps | ((root, _), ps) <- Map.toList (stFieldLoans st), root == dest])
                 , not (callersPlace cx st place)
                 ]
@@ -1516,42 +1547,43 @@ data ReferenceReach = AnyReference | UpdateReference | SlotReference
     deriving (Eq, Ord)
 
 referenceReach :: ReferenceReach -> Program -> Type -> Bool
-referenceReach query program = go query Set.empty
+referenceReach query program startTy = go Set.empty [(query, startTy)]
   where
-    go reach seen ty = case ty of
-        TRef inner -> reach == AnyReference || child inner
-        TMutRef inner -> reach /= SlotReference || child inner
+    go _ [] = False
+    go seen ((reach, ty) : rest) = case ty of
+        TRef inner -> reach == AnyReference || go seen ((reach, inner) : rest)
+        TMutRef inner -> reach /= SlotReference || go seen ((reach, inner) : rest)
         TVar _ -> True
-        TArrayOf t _ -> child t
-        TUninit t -> child t
-        TBlock t -> go (if reach == SlotReference then AnyReference else reach) seen t
-        TNamed base args -> named reach seen (instanceName base args) (loanDeclaration program base args) storedElement
-          where
-            -- (a list's or a Box's element, by the provider the program's storage names, where no declaration says more)
-            storedElement = listElement (progStorage program) ty <|> boxContent (progStorage program) ty
+        TArrayOf t _ -> go seen ((reach, t) : rest)
+        TUninit t -> go seen ((reach, t) : rest)
+        TBlock t -> go seen ((if reach == SlotReference then AnyReference else reach, t) : rest)
+        TNamed base args ->
+            let name = instanceName base args
+                storedElement = listElement (progStorage program) ty <|> boxContent (progStorage program) ty
+             in named reach seen name (loanDeclaration program base args) storedElement rest
         TVariant v -> case ownerOf program v of
-            Just n -> named reach seen n (Map.lookup n (progTypes program)) Nothing
+            Just n -> named reach seen n (Map.lookup n (progTypes program)) Nothing rest
             Nothing -> True
-        TParam _ -> False
-        TFn _ _ -> False
-        TFnContract _ _ _ -> False
-        TBoxedClosure{} -> False
-        TForall _ _ _ -> False
-        TAddr _ -> False
-        TInt -> False
-        TByte -> False
-        TBool -> False
-        TWord _ _ -> False
-      where
-        child = go reach seen
-    named reach seen name decl builtinElement
-        | Set.member (reach, name) seen = False
-        | otherwise = case decl of
-            Just (StructDecl fields) -> any (child . snd) fields
-            Just (EnumDecl variants) -> any (child . snd) (concatMap snd variants)
-            Nothing -> maybe True child builtinElement
-      where
-        child = go reach (Set.insert (reach, name) seen)
+        TParam _ -> go seen rest
+        TFn _ _ -> go seen rest
+        TFnContract _ _ _ -> go seen rest
+        TBoxedClosure{} -> go seen rest
+        TForall _ _ _ -> go seen rest
+        TAddr _ -> go seen rest
+        TInt -> go seen rest
+        TByte -> go seen rest
+        TBool -> go seen rest
+        TWord _ _ -> go seen rest
+    named reach seen name decl builtinElement rest
+        | Set.member (reach, name) seen = go seen rest
+        | otherwise =
+            let seen' = Set.insert (reach, name) seen
+             in case decl of
+                    Just (StructDecl fields) -> go seen' ([(reach, snd f) | f <- fields] ++ rest)
+                    Just (EnumDecl variants) -> go seen' ([(reach, snd f) | (_, fs) <- variants, f <- fs] ++ rest)
+                    Nothing -> case builtinElement of
+                        Nothing -> True
+                        Just child -> go seen' ((reach, child) : rest)
 
 loanDeclaration :: Program -> Name -> [Arg] -> Maybe TypeDecl
 loanDeclaration program base args =
@@ -1718,7 +1750,7 @@ foreignBlockType :: Cx -> Type -> Bool
 foreignBlockType cx ty = case ty of
     TRef inner -> foreignBlockType cx inner
     TMutRef inner -> foreignBlockType cx inner
-    TBlock inner -> mayHoldReference (cxProgram cx) inner
+    TBlock inner -> cachedMayHoldRef cx inner
     _ -> False
 
 externValues :: Cx -> Pos -> [Operand] -> [String]
@@ -1726,7 +1758,7 @@ externValues cx pos operands = concat
     [ case Map.lookup name (progFunctions (cxProgram cx)) of
         Nothing -> [refusal name]
         Just fn
-            | maybe True (mayHoldReference (cxProgram cx)) (fnReturns fn) -> [refusal name]
+            | maybe True (cachedMayHoldRef cx) (fnReturns fn) -> [refusal name]
             | any (foreignBlockType cx . localType) [d | l <- fnParams fn, Just d <- [Map.lookup l (fnLocals fn)]] ->
                 [message cx pos (drop 7 name ++ " is an extern fn that accepts a Block that may hold a reference, so it cannot be used as a value")]
             | otherwise -> []
@@ -1851,27 +1883,38 @@ referenceQualifiers cx = go Set.empty
         _ -> Set.empty
 
 referenceContents :: Cx -> Type -> Bool
-referenceContents = referenceContentsBy False
+referenceContents cx ty = Map.findWithDefault (referenceContentsBy False cx ty) ty (mcRefContents (cxCache cx))
 
 referenceContentsBy :: Bool -> Cx -> Type -> Bool
-referenceContentsBy mutableOnly cx = go Set.empty
+referenceContentsBy mutableOnly cx startTy = go Set.empty [startTy]
   where
-    go seen ty = case ty of
-        TRef inner -> not mutableOnly || go seen inner
+    go _ [] = False
+    go seen (ty : rest) = case ty of
+        TRef inner -> not mutableOnly || go seen (inner : rest)
         TMutRef{} -> True
-        (listElement (progStorage (cxProgram cx)) -> Just inner) -> go seen inner
-        (boxContent (progStorage (cxProgram cx)) -> Just inner) -> go seen inner
-        TArrayOf inner _ -> go seen inner
-        TUninit inner -> go seen inner
-        TBlock inner -> not mutableOnly && go seen inner
-        TNamed name tys -> let key = instanceName name tys in not (Set.member key seen) && any (go (Set.insert key seen) . snd) (referenceFields cx ty)
-        TVariant name -> not (Set.member name seen) && any (go (Set.insert name seen) . snd) (referenceFields cx ty)
-        _ -> False
+        (listElement (progStorage (cxProgram cx)) -> Just inner) -> go seen (inner : rest)
+        (boxContent (progStorage (cxProgram cx)) -> Just inner) -> go seen (inner : rest)
+        TArrayOf inner _ -> go seen (inner : rest)
+        TUninit inner -> go seen (inner : rest)
+        TBlock inner -> (not mutableOnly && go seen (inner : rest)) || (mutableOnly && go seen rest)
+        TNamed name tys ->
+            let key = instanceName name tys
+             in if Set.member key seen
+                    then go seen rest
+                    else go (Set.insert key seen) (map snd (referenceFields cx ty) ++ rest)
+        TVariant name ->
+            if Set.member name seen
+                then go seen rest
+                else go (Set.insert name seen) (map snd (referenceFields cx ty) ++ rest)
+        _ -> go seen rest
+
+refFieldNamesUncached :: Cx -> Type -> [Variable]
+refFieldNamesUncached _ TRef{} = []
+refFieldNamesUncached _ TMutRef{} = []
+refFieldNamesUncached cx ty = [field | (field, fieldTy) <- referenceFields cx ty, referenceContentsBy False cx fieldTy]
 
 refFieldNames :: Cx -> Type -> [Variable]
-refFieldNames _ TRef{} = []
-refFieldNames _ TMutRef{} = []
-refFieldNames cx ty = [field | (field, fieldTy) <- referenceFields cx ty, referenceContents cx fieldTy]
+refFieldNames cx ty = Map.findWithDefault (refFieldNamesUncached cx ty) ty (mcRefFieldNames (cxCache cx))
 
 -- Messages
 

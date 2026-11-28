@@ -2,7 +2,7 @@ module TestLibModules (testLibModules, testNativeStorageModules) where
 
 import Control.Exception (bracket, evaluate)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 
@@ -191,7 +191,7 @@ testNativeStorageModules = TestList "testNativeStorageModules"
         let snap = Modules.Snapshot ((Modules.resolverFromFiles [("driver/package.tersus", "noPrelude = true;"), ("driver/main.tersus", "import std::lists; import std::box; return 0;")]){Modules.resolverOptions = Modules.defaultLoadOptions{Modules.noPrelude = True}}) "driver/main.tersus" False
          in case Modules.loadFromEntryWith bootstrapLoader (Modules.snapshotResolver snap) (Modules.snapshotEntry snap) of
                 Right (Modules.PackageResult pkg) ->
-                    testAssertEq [(m, Modules.loadedDependencies lm) | lm <- Modules.packageModules pkg, Modules.ModuleId "std" (Just m) <- [Modules.loadedModuleId lm], m `elem` ["lists", "box"]]
+                    testAssertEq (sort [(m, Modules.loadedDependencies lm) | lm <- Modules.packageModules pkg, Modules.ModuleId "std" (Just m) <- [Modules.loadedModuleId lm], m `elem` ["lists", "box"]])
                         [("box", [libModuleId "core"]), ("lists", [libModuleId "core"])]
                 other -> Just ("the std native storage graph did not load: " ++ take 300 (show other))
     , testCase "user-library compilation excludes native modules" $ case libPackage of
@@ -241,8 +241,8 @@ testNativeStorageModules = TestList "testNativeStorageModules"
                     mainLocals = [M.localType d | d <- Map.elems (M.fnLocals (M.progMain p))]
                  in both (testAssertTrue (any (\t -> case t of TNamed n _ -> n == list; _ -> False) mainLocals))
                         (testAssertEq [c | c <- calls, ("std$box$box$") `isPrefixOf` c] [])
-    , testCase "custom Box is preserved when only lists need storage" (shadowType "Box" "struct Box { x: Int }; b = Box { x: 3 }; xs = [1]; return b.x + size(xs);")
-    , testCase "custom List is preserved when only Boxes need storage" (shadowType "List" "struct List { x: Int }; l = List { x: 3 }; b = Box::new(4); return l.x + Box::unbox(b);")
+    , testCase "custom Box is preserved when only lists need storage" (shadowType "Box" "import std::core::types { List }; struct Box { x: Int }; b = Box { x: 3 }; xs = [1]; return b.x + size(xs);")
+    , testCase "custom List is preserved when only Boxes need storage" (shadowType "List" "import std::core::types { Box }; struct List { x: Int }; l = List { x: 3 }; b = Box::new(4); return l.x + Box::unbox(b);")
     , testCase "repeated identical helper units link once" $ inspectPackage $ \pkg ->
         let unit = (libModuleId "lists", libPrograms pkg Map.! "lists")
          in case (linkPrograms [coreUnit pkg, unit], linkPrograms [coreUnit pkg, unit, unit]) of
@@ -312,7 +312,9 @@ testNativeStorageModules = TestList "testNativeStorageModules"
         Error e -> Just e
         Ok p -> let of_ modu = [name | name <- Map.keys (M.progFunctions p), ("std$" ++ modu ++ "$" ++ modu ++ "$") `isPrefixOf` name]
                  in if not (null (of_ present)) && null (of_ absent) then Nothing else Just ("helpers: " ++ show (of_ "lists" ++ of_ "box"))
-    shadowType name source = case lowerNative source of
+    shadowType name source = case erasedHelpers `bindResult` \units ->
+        Package.compileModules (Modules.sourceSnapshot Modules.defaultLoadOptions{Modules.noPrelude = True} source)
+            `bindResult` Package.lowerCompiledPackage `bindResult` pruneProgram `bindResult` lowerLists (Ok units) of
         Error e -> Just e
         Ok p -> testAssertEq (Map.lookup name (M.progTypes p)) (Just (M.StructDecl [("x", TInt)]))
     runtimeLayout = case Compile.lowerSource True "xs = [1]; b = Box::new(1); return size(xs) + Box::unbox(b);" of
