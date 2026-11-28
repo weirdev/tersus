@@ -1,6 +1,7 @@
 module TestBootstrap (testBootstrap) where
 
-import Control.Exception (bracket)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (bracket, evaluate)
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf, isPrefixOf, sort)
 import System.Directory (createDirectory, getModificationTime, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, doesDirectoryExist, doesFileExist)
@@ -135,8 +136,19 @@ bootstrap = do
                     case built1 of
                         Error e -> pure (Just ("stage 1: " ++ e))
                         Ok one -> do
-                            nativeParser <- TersusParser.runParserTool False ["return 0;"]
-                            fixpoint <- sameEmitter zero one
+                            -- Overlap independent native subprocesses (parser smoke, stage 0 owning, stage 1 owning) at -N1.
+                            parserSlot <- newEmptyMVar
+                            zeroSlot <- newEmptyMVar
+                            oneSlot <- newEmptyMVar
+                            _ <- boundedConcurrently 3
+                                [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
+                                , ownedToolWith zero emitterEntry >>= putMVar zeroSlot
+                                , evaluate emitterOwnedProgram >>= putMVar oneSlot
+                                ]
+                            nativeParser <- takeMVar parserSlot
+                            fromZero <- takeMVar zeroSlot
+                            fromOne <- takeMVar oneSlot
+                            fixpoint <- sameEmitter zero one fromZero fromOne
                             kept <- cache zero one
                             pure $ case nativeParser of
                                 Left err -> Just ("native parser bootstrap smoke: " ++ err)
@@ -147,25 +159,23 @@ bootstrap = do
     -- Stage 0 and stage 1 each expand and own the emitter's source and write its IR: the same owned MIR, the same IR, and that IR
     -- is the pinned seed, so the emitter built by stage 1 would be stage 1 again
     -- (the pipeline's owned emitter is stage 1's: its ownership tool is the stage 1 executable, which is checked first)
-    sameEmitter zero one = do
-        fromZero <- ownedToolWith zero emitterEntry
+    sameEmitter zero one fromZero fromOne = do
         current <- cachedEmitter
         tool <- ownershipTool
         case (current, tool) of
             (Ok expected, ToolNative path) | path /= expected -> pure ["the pipeline's ownership tool is not the selected current emitter: " ++ path]
-            (Ok _, ToolNative _) -> compareOwned fromZero
+            (Ok _, ToolNative _) -> compareOwned fromZero fromOne
             (Error e, _) -> pure ["the selected current emitter: " ++ e]
             (_, ToolFailed e) -> pure ["the pipeline's ownership tool: " ++ e]
             (_, ToolInterpreted _) -> pure ["the pipeline's ownership tool is interpreted, not native"]
       where
-        compareOwned fromZero = case (fromZero, emitterOwnedProgram) of
+        compareOwned ownedFromZero ownedFromOne = case (ownedFromZero, ownedFromOne) of
             (Error e, _) -> pure ["stage 0 owning the emitter: " ++ e]
             (_, Error e) -> pure ["stage 1 owning the emitter: " ++ e]
             (Ok owned0, Ok owned1)
                 | owned0 /= owned1 -> pure ["stage 0 and stage 1 own the emitter differently"]
                 | otherwise -> do
-                    irZero <- emitOwned zero owned0
-                    irOne <- emitOwned one owned1
+                    [irZero, irOne] <- boundedConcurrently 2 [emitOwned zero owned0, emitOwned one owned1]
                     pinned <- case irOne of
                         Ok text -> isPinnedSeed text
                         Error _ -> pure True
