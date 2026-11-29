@@ -132,7 +132,7 @@ contextMapsBorrowed =
         Error e -> Just e
         Ok owned ->
             let large ty = case ty of
-                    TNamed name _ -> name `elem` ["HashMap", "FunctionIndex", "mir$reader$reader$Function"]
+                    TNamed name _ -> name `elem` ["HashMap", "std$map$map$HashMap", "FunctionIndex", "mir$verify$verify$FunctionIndex", "mir$reader$reader$Function"]
                     _ -> False
                 check name = case Map.lookup name (progFunctions owned) of
                     Nothing -> ["missing " ++ name]
@@ -143,7 +143,7 @@ contextMapsBorrowed =
                         , Just decl <- [Map.lookup dest (fnLocals fn)]
                         , large (localType decl)
                         ]
-                failures = concatMap check ["indexLocals", "functionTypeOfName", "verifyProgram"]
+                failures = concatMap check ["mir$verify$verify$indexLocals", "mir$verify$verify$functionTypeOfName", "mir$verify$verify$verifyProgram"]
              in if null failures then Nothing else Just (unlines failures)
 
 borrowedLookups :: IO TestResult
@@ -158,7 +158,7 @@ borrowedLookups = do
                         let copied = [dest | block <- Map.elems (fnBlocks fn), Assign dest (ReadField _ actualOwner actualField) <- blockStatements block, actualOwner == owner, actualField == field, Just decl <- [Map.lookup dest (fnLocals fn)], localType decl == tableType]
                             elementCopies = [dest | Just raw <- [Map.lookup name (progFunctions program)], block <- Map.elems (fnBlocks raw), Assign dest (ListOp Get _) <- blockStatements block, Just decl <- [Map.lookup dest (fnLocals raw)], localType decl == elementType]
                          in if null (copied ++ elementCopies) then Nothing else Just (name ++ " clones its input aggregate into " ++ show (copied ++ elementCopies))
-                targets = [("ctorInfo", "mir$reader$reader$Program", "types", TList (TNamed "mir$reader$reader$TypeDecl" []), TNamed "mir$reader$reader$TypeDecl" []), ("findBlock", "mir$reader$reader$Function", "blocks", TList (TNamed "mir$reader$reader$MirBlock" []), TNamed "mir$reader$reader$MirBlock" []), ("indexLocals", "mir$reader$reader$Function", "locals", TList (TNamed "mir$reader$reader$LocalDecl" []), TNamed "mir$reader$reader$LocalDecl" [])]
+                targets = [("mir$verify$verify$ctorInfo", "mir$reader$reader$Program", "types", TList (TNamed "mir$reader$reader$TypeDecl" []), TNamed "mir$reader$reader$TypeDecl" []), ("mir$verify$verify$findBlock", "mir$reader$reader$Function", "blocks", TList (TNamed "mir$reader$reader$MirBlock" []), TNamed "mir$reader$reader$MirBlock" []), ("mir$verify$verify$indexLocals", "mir$reader$reader$Function", "locals", TList (TNamed "mir$reader$reader$LocalDecl" []), TNamed "mir$reader$reader$LocalDecl" [])]
                 errors = [message | Just message <- map check targets]
              in if null errors then Nothing else Just (unlines errors)
 

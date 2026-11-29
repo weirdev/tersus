@@ -1,0 +1,140 @@
+import data::codec::codec { Token, isWord };
+import mir::full::full { FullProgram, fullAt };
+import mir::full::tokens { name, word };
+import mir::full::write { outputFull, emitFull };
+import mir::mono::mono { monomorphize };
+import mir::reachability::prune { pruneProgram };
+import mir::ownership::mono { checkedMeta, ownershipRows, protocolOf };
+import mir::ownership::common { blocksWellFormed };
+import mir::ownership::refwrites { expandRefWrites };
+import mir::ownership::rewrite { insertOwnership };
+import mir::reader::reader { Function, MirBlock, Program, Statement, ghostProgramAt, noProgram };
+import mir::verify::verify { verifyProgram };
+import mir::writer::writer { printProgramWithGhosts };
+
+struct FusedEmit { status: Int, error: String, program: Program };
+
+fn failedFused(status: Int, message: &String) -> FusedEmit [{ }] [{ }] {
+    return FusedEmit { status: status, error: clone(message), program: noProgram() };
+};
+
+fn storageMeta(p: &FullProgram) -> List<List<Token>> ~ {
+    list = protocolOf(p, "List");
+    box = protocolOf(p, "Box");
+    if size(list.bytes) = 0 && size(box.bytes) = 0 { return []; };
+    return [[word("storage"), name(list), name(box)]];
+};
+
+fn isPruneExpandRequest(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) = 0 { return false; };
+    header = get(lines, 0);
+    return size(header) = 2 && isWord(&header, 0, "pass") && isWord(&header, 1, "prune-expand");
+};
+
+fn runPruneExpand(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) < 2 {
+        "the input is not full MIR version 3\n".printError();
+        return false;
+    };
+    input = [];
+    for i in 1..size(lines) { input = push(input, clone(get(lines, i))); };
+    parsed = fullAt(&input);
+    if !parsed.ok {
+        "the input is not full MIR version 3\n".printError();
+        return false;
+    };
+    pruned = pruneProgram(parsed.value);
+    meta = storageMeta(&pruned);
+    receipt = outputFull(&pruned);
+    emitFull(&receipt);
+    runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
+    if !runtime.ok {
+        "the ownership input is not the MIR as data\n".printError();
+        return false;
+    };
+    printProgramWithGhosts(expandRefWrites(runtime.value));
+    return true;
+};
+
+fn stripBlockGhosts(b: &MirBlock) -> MirBlock [{ }] [{ }] {
+    stmts = [];
+    for s in &b.stmts {
+        if !(s is Statement::Ghost) { stmts = push(stmts, clone(s)); };
+    };
+    return MirBlock { id: b.id, stmts: stmts, term: clone(b.term) };
+};
+
+fn stripFunctionGhosts(f: &Function) -> Function [{ }] [{ }] {
+    blocks = [];
+    for b in &f.blocks { blocks = push(blocks, stripBlockGhosts(b)); };
+    return Function { blocks: blocks, ..clone(f) };
+};
+
+fn stripProgramGhosts(p: Program) -> Program [{ }] [{ }] {
+    functions = [];
+    for f in &p.functions { functions = push(functions, stripFunctionGhosts(f)); };
+    return Program { functions: functions, entry: stripFunctionGhosts(&p.entry), ..p };
+};
+
+fn isFusedEmitRequest(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) = 0 { return false; };
+    header = get(lines, 0);
+    return (size(header) = 2 || size(header) = 3)
+        && isWord(&header, 0, "pass")
+        && (isWord(&header, 1, "mono-ownership-emit") || isWord(&header, 1, "ownership-emit"));
+};
+
+fn prepareFusedEmit(lines: &List<List<Token>>) -> FusedEmit ~ {
+    if size(lines) < 2 { return failedFused(1, "the fused emit input is empty"); };
+    header = get(lines, 0);
+    verifyMode = 0;
+    if size(header) = 3 {
+        if isWord(&header, 2, "verify") { verifyMode = 1; }
+        else if isWord(&header, 2, "verify-pack") { verifyMode = 2; }
+        else { return failedFused(1, "unknown fused emit verify option"); };
+    };
+    input = [];
+    for i in 1..size(lines) { input = push(input, clone(get(lines, i))); };
+    program = noProgram();
+    if isWord(&header, 1, "mono-ownership-emit") {
+        parsed = fullAt(&input);
+        if !parsed.ok { return failedFused(1, "the input is not full MIR version 3"); };
+        specialized = monomorphize(parsed.value);
+        meta = [];
+        if specialized.checked {
+            m = checkedMeta(&specialized);
+            if !m.ok { return failedFused(1, &m.message); };
+            meta = m.rows;
+        } else {
+            meta = storageMeta(&specialized);
+        };
+        receipt = outputFull(&specialized);
+        runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
+        if !runtime.ok { return failedFused(1, "the ownership input is not the MIR as data"); };
+        program = runtime.value;
+    } else {
+        runtime = ghostProgramAt(input);
+        if !runtime.ok { return failedFused(1, "the ownership input is not the MIR as data"); };
+        program = runtime.value;
+    };
+    if !blocksWellFormed(&program) {
+        return failedFused(1, "the ownership input has a negative block id, no block 0, or a jump to a block that is not there");
+    };
+    owned = insertOwnership(program);
+    if size(owned.errors) > 0 {
+        err = "";
+        for i in 0..size(owned.errors) {
+            if i > 0 { err = err.concat("\n"); };
+            err = err.concat(get(&owned.errors, i));
+        };
+        return failedFused(1, &err);
+    };
+    native = stripProgramGhosts(owned.program);
+    if verifyMode > 0 {
+        problem = verifyProgram(&native);
+        if size(problem.bytes) > 0 && !(verifyMode = 2 && problem = "boxed capture effects require source provenance") {
+            return failedFused(2, &problem);
+        };
+    };
+    return FusedEmit { status: 0, error: "", program: native };
+};
