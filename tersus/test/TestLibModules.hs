@@ -112,13 +112,13 @@ testLibModules =
         , ("core/types", [(["core", "ownership"], ["Drop"])])
         , ("core/clone", [(["core", "types"], ["List", "Box"]), (["core", "ownership"], ["Clone"])])
         , ("eq", [(["core", "types"], ["List", "Box"])])
-        , ("prelude", [(["core", "types"], ["List", "Box"]), (["core", "ownership"], ["Clone"])])
-        , ("string", [(["core", "types"], ["List"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Sequence", "Growable", "Hash", "hashCombine"])])
+        , ("prelude", [(["core", "types"], ["List", "Box"]), (["word"], ["toInt"]), (["core", "ownership"], ["Clone"])])
+        , ("string", [(["core", "types"], ["List"]), (["core", "ownership"], ["Clone"]), (["word"], ["toByte", "toInt"]), (["eq"], ["Eq"]), (["prelude"], ["Sequence", "Growable", "Hash", "hashCombine"])])
         , ("map", [(["core", "types"], ["List"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
         , ("set", [(["core", "types"], ["List"]), (["map"], ["HashMap", "findNth"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
         , ("thread", [])
         ]
-    moduleDependencies = [("core", []), ("eq", ["core"]), ("prelude", ["core"]), ("string", ["core", "eq", "prelude"]), ("map", ["core", "eq", "prelude"]), ("set", ["core", "eq", "map", "prelude"]), ("thread", [])]
+    moduleDependencies = [("core", []), ("word", []), ("eq", ["core"]), ("prelude", ["core", "word"]), ("string", ["core", "eq", "prelude", "word"]), ("map", ["core", "eq", "prelude", "word"]), ("set", ["core", "eq", "map", "prelude", "word"]), ("thread", [])]
     checkedSource source = Compile.lowerSource True source `bindResult` \program ->
         validateCompiled program `bindResult` \_ -> Ok program
     checkedPackage source = case Modules.loadFromEntry (Modules.resolverFromFiles [("app/package.tersus", ""), ("app/main.tersus", source)]) "app/main.tersus" of
@@ -172,7 +172,7 @@ testLibModules =
         Ok _ -> Nothing
     orderIsDependencyFirst = case libPackage of
         Error err -> Just err
-        Ok pkg -> testAssertEq (libOrder pkg) ["core", "eq", "prelude", "string", "map", "set", "thread"]
+        Ok pkg -> testAssertEq (libOrder pkg) ["core", "word", "eq", "prelude", "string", "map", "set", "thread"]
     allIn keys wanted = all (`elem` keys) wanted
     implsIn iface wanted = all (`Set.member` ifImpls iface) wanted
     both (Just err) _ = Just err

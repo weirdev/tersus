@@ -60,15 +60,14 @@ evalBuiltinFunct WriteByte [VInt b] = Ok (VInt b)
 evalBuiltinFunct WriteByte _ = Error "writeByte takes one byte"
 evalBuiltinFunct WriteError [VInt b] = Ok (VInt b)
 evalBuiltinFunct WriteError _ = Error "writeError takes one byte"
-evalBuiltinFunct ToByte [VInt x]
-    | x >= 0 && x < 256 = Ok (VInt x)
-    | otherwise = Error "toByte needs an Int from 0 to 255"
-evalBuiltinFunct ToByte _ = Error "toByte takes one Int"
-evalBuiltinFunct FromByte [VInt b] = Ok (VInt b)
 evalBuiltinFunct (ToWord signed bits) [VInt x]
     | x >= fst (wordRange signed bits) && x < snd (wordRange signed bits) = Ok (VInt x)
-    | otherwise = Error (wordName signed bits ++ "::from needs an Int in the range of " ++ wordName signed bits)
-evalBuiltinFunct FromByte _ = Error "toInt takes one Byte"
+    | otherwise = Error ("intrinsic::narrow" ++ wordName signed bits ++ " needs an Int in the range of " ++ wordName signed bits)
+evalBuiltinFunct (ToWord signed bits) _ = Error ("intrinsic::narrow" ++ wordName signed bits ++ " takes one Int")
+evalBuiltinFunct (FromWord signed bits) [VInt x]
+    | x >= fst (wordRange signed bits) && x < snd (wordRange signed bits) = Ok (VInt x)
+    | otherwise = Error ("intrinsic::widen" ++ wordName signed bits ++ " needs a value in the range of " ++ wordName signed bits)
+evalBuiltinFunct (FromWord signed bits) _ = Error ("intrinsic::widen" ++ wordName signed bits ++ " takes one " ++ wordName signed bits)
 evalBuiltinFunct BytesFrom [VList l]
     | all isByte l = Ok (VList l)
   where

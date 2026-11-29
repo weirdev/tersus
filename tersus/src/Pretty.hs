@@ -123,8 +123,6 @@ builtinName FileLoad = "fileLoad"
 builtinName FileByte = "fileByte"
 builtinName StoreByte = "storeByte"
 builtinName FileStore = "fileStore"
-builtinName ToByte = "toByte"
-builtinName FromByte = "toInt"
 builtinName BytesFrom = "bytes"
 builtinName NewBox = "Box::new"
 builtinName UnBox = "Box::unbox"
@@ -189,7 +187,8 @@ builtinName UninitDiscard = "Uninit::discard"
 builtinName UninitFilled = "filled"
 builtinName UninitAt = "at"
 builtinName Replace = "replace"
-builtinName (ToWord signed bits) = wordName signed bits ++ "::from"
+builtinName (ToWord signed bits) = "intrinsic::narrow" ++ wordName signed bits
+builtinName (FromWord signed bits) = "intrinsic::widen" ++ wordName signed bits
 
 renderValue :: Value -> String
 renderValue (VInt i) = show i

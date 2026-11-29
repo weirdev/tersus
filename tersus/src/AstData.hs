@@ -230,6 +230,7 @@ fixedBuiltins = [(show b, b) | entry <- builtinRegistry, b <- entryInstances ent
         Project{} -> True
         Cast{} -> True
         ToWord{} -> True
+        FromWord{} -> True
         Rel{} -> True
         _ -> False
 
@@ -609,6 +610,7 @@ putBuiltin value b0 = case value of
         let (r0, b1) = putName n b0
          in emit "Cast" [show r0] b1
     ToWord signed bits -> emit "ToWord" [(if signed then "true" else "false"), show bits] b0
+    FromWord signed bits -> emit "FromWord" [(if signed then "true" else "false"), show bits] b0
     Rel r -> emit "Rel" [show r] b0
     b -> emit "Primitive" [quote (show b)] b0
 
@@ -818,7 +820,7 @@ putEntry e b0 = case e of
              in emit "SigValueError" [show s0] c1
 
 spaceWords :: [(NameSpace, String)]
-spaceWords = [(StdName, "std"), (PointerName, "pointer"), (GhostName, "ghost"), (ProofName, "proof"), (MethodName, "method"), (SyntaxName, "syntax")]
+spaceWords = [(StdName, "std"), (PointerName, "pointer"), (GhostName, "ghost"), (ProofName, "proof"), (MethodName, "method"), (SyntaxName, "syntax"), (IntrinsicName, "intrinsic")]
 
 spaceWord :: NameSpace -> String
 spaceWord space = maybe "" id (lookup space spaceWords)
@@ -1336,6 +1338,11 @@ nodeParsers = Map.fromList
         signed <- boolP
         bits <- integer
         pure (NBuiltin (ToWord signed bits), [])
+      )
+    , ("FromWord", \_ -> do
+        signed <- boolP
+        bits <- integer
+        pure (NBuiltin (FromWord signed bits), [])
       )
     , ("Rel", \_ -> do
         r <- relP

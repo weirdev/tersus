@@ -2,17 +2,23 @@ module BuiltinRegistry
     ( BuiltinKind (..)
     , allBuiltinKinds
     , builtinKind
+    , BuiltinRole (..)
+    , IntrinsicEffect (..)
     , NameSpace (..)
     , SigScheme (..)
     , ContractSpec (..)
     , BuiltinEntry (..)
+    , entryReadsWorld
+    , entryGhost
     , builtinRegistry
+    , machineIntrinsics
     , entryForKind
     , entryFor
     , builtinSymbol
     , stdBindings
     , builtinDecls
     , pointerBuiltinByName
+    , intrinsicBuiltinByName
     , ghostBuiltinByName
     , proofBuiltinByName
     , methodBuiltinByName
@@ -52,7 +58,7 @@ data BuiltinKind
     | KNewArray | KArrayFrom | KArrayFromList | KNewBoxedArray | KNewEmptyArray
     | KWriteByte | KWriteError | KReadByte | KArgCount | KArgByte
     | KPathByte | KFileLoad | KFileByte | KStoreByte | KFileStore
-    | KToByte | KFromByte | KBytesFrom | KUnsize | KNewBox | KUnBox | KCloneOf
+    | KBytesFrom | KUnsize | KNewBox | KUnBox | KCloneOf
     | KBorrowOf | KBorrowMutOf | KDerefOf | KOldOf
     | KAddrNull | KAddrOffset | KAddrCast | KAddrToInt | KAddrFromInt
     | KAddrAlloc | KAddrGet | KAddrWrite | KAddrTake | KAddrDropValue | KAddrDropRange | KAddrResize | KAddrFree
@@ -60,7 +66,7 @@ data BuiltinKind
     | KBlockNew | KBlockTaken | KBlockResized | KBlockSplitLo | KBlockSplitHi | KBlockJoin | KBlockAssume | KBlockCast
     | KBlockBase | KBlockCap | KBlockFilled | KBlockContents | KBlockOrigin | KBlockStart | KBlockExtent | KBlockCount
     | KUninitEmpty | KUninitNew | KUninitGet | KUninitTake | KUninitDiscard | KUninitFilled | KUninitAt
-    | KToWord | KReplace | KRel | KAnd | KOr | KNot | KWithin
+    | KToWord | KFromWord | KReplace | KRel | KAnd | KOr | KNot | KWithin
     | KCtor | KField | KIs | KProject | KCast
     deriving (Eq, Ord, Show, Enum, Bounded)
 
@@ -96,8 +102,6 @@ builtinKind b = case b of
     FileByte -> KFileByte
     StoreByte -> KStoreByte
     FileStore -> KFileStore
-    ToByte -> KToByte
-    FromByte -> KFromByte
     BytesFrom -> KBytesFrom
     Unsize -> KUnsize
     NewBox -> KNewBox
@@ -148,6 +152,7 @@ builtinKind b = case b of
     UninitFilled -> KUninitFilled
     UninitAt -> KUninitAt
     ToWord _ _ -> KToWord
+    FromWord _ _ -> KFromWord
     Replace -> KReplace
     Rel _ -> KRel
     And -> KAnd
@@ -160,10 +165,24 @@ builtinKind b = case b of
     Project _ _ -> KProject
     Cast _ -> KCast
 
+data BuiltinRole
+    = LanguageForm
+    | MachineIntrinsic
+    | LegacyStdApi
+    deriving (Eq, Ord, Show)
+
+data IntrinsicEffect
+    = EffectPure
+    | EffectReadsWorld
+    | EffectGhost
+    | EffectGhostReadsWorld
+    deriving (Eq, Ord, Show)
+
 -- Where a surface name is used: a name of the standard context, a qualified name the checker
--- resolves, a name of what a proof knows of a permission, a name a proof calls, a method name, or a
--- syntactic form the checker takes apart itself (Box::new and its kin).
-data NameSpace = StdName | PointerName | GhostName | ProofName | MethodName | SyntaxName
+-- resolves, an explicit machine intrinsic (`intrinsic::...`), a name of what a proof knows of a
+-- permission, a name a proof calls, a method name, or a syntactic form the checker takes apart
+-- itself (Box::new and its kin).
+data NameSpace = StdName | PointerName | GhostName | ProofName | MethodName | SyntaxName | IntrinsicName
     deriving (Eq, Ord, Show)
 
 -- SigDynamic: the signature is made from the declarations of the program (a constructor, a field, a
@@ -188,9 +207,18 @@ data BuiltinEntry = BuiltinEntry
     , entryParams :: BuiltinFunct -> [Variable]
     , entrySignature :: BuiltinFunct -> SigScheme
     , entryContract :: BuiltinFunct -> ContractSpec
-    , entryReadsWorld :: Bool
-    , entryGhost :: Bool
+    , entryRole :: BuiltinRole
+    , entryEffect :: IntrinsicEffect
     }
+
+entryReadsWorld :: BuiltinEntry -> Bool
+entryReadsWorld e = entryEffect e `elem` [EffectReadsWorld, EffectGhostReadsWorld]
+
+entryGhost :: BuiltinEntry -> Bool
+entryGhost e = entryEffect e `elem` [EffectGhost, EffectGhostReadsWorld]
+
+machineIntrinsics :: [BuiltinEntry]
+machineIntrinsics = filter (\e -> entryRole e == MachineIntrinsic) builtinRegistry
 
 entryForKind :: BuiltinKind -> Maybe BuiltinEntry
 entryForKind kind = find (\entry -> entryKind entry == kind) builtinRegistry
@@ -223,6 +251,9 @@ builtinDecls = [(name, b) | entry <- builtinRegistry, b <- entryInstances entry,
 
 pointerBuiltinByName :: Name -> Maybe BuiltinFunct
 pointerBuiltinByName name = lookup name [(n, b) | entry <- builtinRegistry, (PointerName, n, b) <- entrySurface entry]
+
+intrinsicBuiltinByName :: Name -> Maybe BuiltinFunct
+intrinsicBuiltinByName name = lookup name [(n, b) | entry <- builtinRegistry, (IntrinsicName, n, b) <- entrySurface entry]
 
 ghostBuiltinByName :: Name -> Maybe BuiltinFunct
 ghostBuiltinByName name = lookup name [(n, b) | entry <- builtinRegistry, (GhostName, n, b) <- entrySurface entry]
@@ -273,13 +304,22 @@ entry
     -> (BuiltinFunct -> ContractSpec)
     -> BuiltinEntry
 entry kind instances surface paramNames signature contract =
-    BuiltinEntry kind instances surface paramNames signature contract False False
+    BuiltinEntry kind instances surface paramNames signature contract LegacyStdApi EffectPure
+
+langForm :: BuiltinEntry -> BuiltinEntry
+langForm e = e{entryRole = LanguageForm}
+
+intrinsicEntry :: BuiltinEntry -> BuiltinEntry
+intrinsicEntry e = e{entryRole = MachineIntrinsic}
 
 readsW :: BuiltinEntry -> BuiltinEntry
-readsW e = e{entryReadsWorld = True}
+readsW e = e{entryEffect = case entryEffect e of EffectGhost -> EffectGhostReadsWorld; _ -> EffectReadsWorld}
 
 ghostly :: BuiltinEntry -> BuiltinEntry
-ghostly e = e{entryGhost = True}
+ghostly e = e{entryEffect = case entryEffect e of EffectReadsWorld -> EffectGhostReadsWorld; _ -> EffectGhost}
+
+wordSpecs :: [(Bool, Integer)]
+wordSpecs = [(False, 8), (True, 8), (True, 16), (True, 32), (False, 16), (False, 32)]
 
 builtinRegistry :: [BuiltinEntry]
 builtinRegistry =
@@ -290,13 +330,13 @@ builtinRegistry =
     , entry KPush [Push] [(StdName, "push", Push), (ProofName, "push", Push), (MethodName, "push", Push)] (params ["list", "x"]) (sig [SyntaxList tp, tp] (SyntaxList tp)) (parsed "push")
     , entry KPop [Pop] [(StdName, "pop", Pop), (ProofName, "pop", Pop), (MethodName, "pop", Pop)] (params ["list"]) (sig [SyntaxList tp] (SyntaxList tp)) (parsed "pop")
     , entry KSet [Set] [(StdName, "set", Set), (ProofName, "set", Set), (MethodName, "set", Set)] (params ["list", "index", "x"]) (sig [SyntaxList tp, TInt, tp] (SyntaxList tp)) (parsed "set")
-    , entry KPlus [Plus] [(StdName, "+", Plus)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "plus")
-    , entry KMinus [Minus] [(StdName, "-", Minus)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "minus")
-    , entry KTimes [Times] [(StdName, "*", Times)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "times")
-    , entry KDiv [Div] [(StdName, "/", Div)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "div")
-    , entry KMod [Mod] [(StdName, "%", Mod)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "mod")
+    , langForm (entry KPlus [Plus] [(StdName, "+", Plus)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "plus"))
+    , langForm (entry KMinus [Minus] [(StdName, "-", Minus)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "minus"))
+    , langForm (entry KTimes [Times] [(StdName, "*", Times)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "times"))
+    , langForm (entry KDiv [Div] [(StdName, "/", Div)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "div"))
+    , langForm (entry KMod [Mod] [(StdName, "%", Mod)] (params ["a", "b"]) (sig [TInt, TInt] TInt) (parsed "mod"))
     , entry KNewArray [NewArray] [(StdName, "array", NewArray), (ProofName, "array", NewArray)] (params ["n", "x"]) (noSig "Type error: array needs a size that is a constant, so it is written array(3, x) and cannot be used as a value") (parsed "array")
-    , entry KArrayFrom [ArrayFrom] [] (params ["list"]) (noSig "Type error: an array literal #[...] cannot be used as a value") (parsed "arrayFrom")
+    , langForm (entry KArrayFrom [ArrayFrom] [] (params ["list"]) (noSig "Type error: an array literal #[...] cannot be used as a value") (parsed "arrayFrom"))
     , entry KArrayFromList [ArrayFromList] [(SyntaxName, "Array::fromList", ArrayFromList)] (params ["list"]) (noSig "Type error: Array::fromList is called, as in Array::fromList(xs), and cannot be used as a value") (parsed "arrayFromList")
     , entry KNewBoxedArray [NewBoxedArray] [(SyntaxName, "Array::boxed", NewBoxedArray)] (params ["n", "x"]) (noSig "Type error: Array::boxed is called, as in Array::boxed(n, x), and cannot be used as a value") (parsed "arrayBoxed")
     , entry KNewEmptyArray [NewEmptyArray] [(SyntaxName, "Array::empty", NewEmptyArray)] (params []) (noSig "Type error: Array::empty is called, as in Array::empty(), and cannot be used as a value") (parsed "arrayEmpty")
@@ -310,79 +350,84 @@ builtinRegistry =
     , readsW (entry KFileByte [FileByte] [(StdName, "fileByte", FileByte)] (params ["i"]) (sig [TInt] TInt) (parsed "fileByte"))
     , readsW (entry KStoreByte [StoreByte] [(StdName, "storeByte", StoreByte)] (params ["b"]) (sig [TByte] TInt) (parsed "storeByte"))
     , readsW (entry KFileStore [FileStore] [(StdName, "fileStore", FileStore)] (params []) (sig [] TInt) (parsed "fileStore"))
-    , entry KToByte [ToByte] [(StdName, "toByte", ToByte)] (params ["x"]) (sig [TInt] TByte) (parsed "toByte")
-    , entry KFromByte [FromByte] [(StdName, "toInt", FromByte)] (params ["b"]) (sig [TByte] TInt) (parsed "toInt")
-    , entry KBytesFrom [BytesFrom] [] (params ["list"]) (sig [TRef (SyntaxList TInt)] (SyntaxList TByte)) (parsed "bytesFrom")
-    , entry KUnsize [Unsize] [] (params ["box"]) (noSig "Type error: a Box of an array is given the size of its type by the checker, and unsize cannot be used as a value") (parsed "unsize")
-    , entry KNewBox [NewBox] [(SyntaxName, "Box::new", NewBox)] (params ["value"]) (noSig "Type error: Box::new is called, as in Box::new(x), and cannot be used as a value") (parsed "boxNew")
-    , entry KUnBox [UnBox] [(SyntaxName, "Box::unbox", UnBox)] (params ["box"]) (noSig "Type error: Box::unbox is called, as in Box::unbox(b), and cannot be used as a value") (parsed "boxUnbox")
-    , entry KCloneOf [CloneOf] [(SyntaxName, "clone", CloneOf)] (params ["value"]) (noSig "Type error: clone is called, as in clone(x) or x.clone(), and cannot be used as a value") (parsed "cloneOf")
-    , entry KBorrowOf [BorrowOf] [] (params ["place"]) (noSig "Type error: & is written on a place, as in &x, and cannot be used as a value") none
-    , entry KBorrowMutOf [BorrowMutOf] [] (params ["place"]) (noSig "Type error: &mut is written on a place, as in &mut x, and cannot be used as a value") none
-    , entry KDerefOf [DerefOf] [] (params ["reference"]) (noSig "Type error: * is written on a reference, as in *r, and cannot be used as a value") none
-    , entry KOldOf [OldOf] [] (params ["place"]) (noSig "Type error: old(...) is only written in a postcondition, of the place an update parameter is to") none
-    , entry KAddrNull [AddrNull] [(PointerName, "Addr::null", AddrNull), (GhostName, "Addr::null", AddrNull)] (params []) (sig [] (TAddr tp)) none
-    , entry KAddrOffset [AddrOffset] [(PointerName, "Addr::offset", AddrOffset), (GhostName, "Addr::offset", AddrOffset)] (params ["p", "i"]) (sig [TAddr tp, TInt] (TAddr tp)) none
-    , entry KAddrCast [AddrCast] [(PointerName, "Addr::cast", AddrCast), (GhostName, "Addr::cast", AddrCast)] (params ["p"]) (sig [TAddr tp] (TAddr tu)) none
-    , entry KAddrToInt [AddrToInt] [(PointerName, "Addr::toInt", AddrToInt), (GhostName, "Addr::toInt", AddrToInt)] (params ["p"]) (sig [TAddr tp] TInt) none
-    , entry KAddrFromInt [AddrFromInt] [(PointerName, "Addr::fromInt", AddrFromInt), (GhostName, "Addr::fromInt", AddrFromInt)] (params ["n"]) (sig [TInt] (TAddr tp)) (primitive (primAddrFromInt))
-    , readsW (entry KAddrAlloc [AddrAlloc] [] (params ["n"]) (sig [TInt] (TAddr tp)) (primitive primAddrAlloc))
-    , entry KAddrGet [AddrGet] [(PointerName, "Addr::get", AddrGet)] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] tp) (primitive primAddrGet)
-    , entry KAddrWrite [AddrWrite] [(PointerName, "Addr::write", AddrWrite)] (params ["p", "i", "x", "b"]) (sig [TAddr tp, TInt, tp, TBlock tp] (TBlock tp)) (primitive primAddrWrite)
-    , entry KAddrTake [AddrTake] [] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] tp) (primitive primAddrTake)
-    , entry KAddrDropValue [AddrDropValue] [(PointerName, "Addr::dropValue", AddrDropValue)] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] (TBlock tp)) (primitive primAddrDropValue)
-    , entry KAddrDropRange [AddrDropRange] [(PointerName, "Addr::dropRange", AddrDropRange)] (params ["p", "i", "n", "b"]) (sig [TAddr tp, TInt, TInt, TBlock tp] (TBlock tp)) (primitive primAddrDropRange)
-    , readsW (entry KAddrResize [AddrResize] [] (params ["p", "n", "b"]) (sig [TAddr tp, TInt, TBlock tp] (TAddr tp)) (primitive primAddrResize))
-    , entry KAddrFree [AddrFree] [(PointerName, "Addr::free", AddrFree)] (params ["p", "b"]) (sig [TAddr tp, TBlock tp] TInt) (primitive primAddrFree)
-    , entry KAllocPair [AllocPair] [(PointerName, "Addr::alloc", AllocPair)] (params ["a1"]) (sig [TInt] (tupleType [TAddr tp, TBlock tp])) none
-    , entry KTakePair [TakePair] [(PointerName, "Addr::take", TakePair)] (params ["a1", "a2", "a3"]) (sig [TAddr tp, TInt, TBlock tp] (tupleType [tp, TBlock tp])) none
-    , entry KResizePair [ResizePair] [(PointerName, "Addr::resize", ResizePair)] (params ["a1", "a2", "a3"]) (sig [TAddr tp, TInt, TBlock tp] (tupleType [TAddr tp, TBlock tp])) none
-    , entry KSplitPair [SplitPair] [(PointerName, "Block::split", SplitPair)] (params ["a1", "a2"]) (sig [TBlock tp, TInt] (tupleType [TBlock tp, TBlock tp])) none
-    , ghostly (entry KBlockNew [BlockNew] [] (params ["p", "n"]) (sig [TAddr tp, TInt] (TBlock tp)) (primitive primBlockNew))
-    , ghostly (entry KBlockTaken [BlockTaken] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockTaken))
-    , ghostly (entry KBlockResized [BlockResized] [] (params ["b", "q", "n"]) (sig [TBlock tp, TAddr tp, TInt] (TBlock tp)) (primitive primBlockResized))
-    , ghostly (entry KBlockSplitLo [BlockSplitLo] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockSplitLo))
-    , ghostly (entry KBlockSplitHi [BlockSplitHi] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockSplitHi))
-    , ghostly (entry KBlockJoin [BlockJoin] [(PointerName, "Block::join", BlockJoin)] (params ["lo", "hi"]) (sig [TBlock tp, TBlock tp] (TBlock tp)) (primitive primBlockJoin))
-    , readsW (ghostly (entry KBlockAssume [BlockAssume] [(PointerName, "Block::assume", BlockAssume)] (params ["p", "n"]) (sig [TAddr tp, TInt] (TBlock tp)) (primitive primBlockAssume)))
-    , ghostly (entry KBlockCast [BlockCast] [(PointerName, "Block::cast", BlockCast)] (params ["b"]) (sig [TBlock tp] (TBlock tu)) (primitive primBlockCast))
-    , ghostly (entry KBlockBase [BlockBase] [(GhostName, "base", BlockBase)] (params ["a1"]) (sig [TBlock tp] (TAddr tp)) none)
-    , ghostly (entry KBlockCap [BlockCap] [(GhostName, "cap", BlockCap)] (params ["a1"]) (sig [TBlock tp] TInt) none)
-    , ghostly (entry KBlockFilled [BlockFilled] [(GhostName, "filled", BlockFilled)] (params ["a1"]) (sig [TBlock tp] (SyntaxList TBool)) none)
-    , ghostly (entry KBlockContents [BlockContents] [(GhostName, "at", BlockContents)] (params ["a1"]) (sig [TBlock tp] (SyntaxList tp)) none)
-    , ghostly (entry KBlockOrigin [BlockOrigin] [(GhostName, "origin", BlockOrigin)] (params ["a1"]) (sig [TBlock tp] TInt) none)
-    , ghostly (entry KBlockStart [BlockStart] [(GhostName, "start", BlockStart)] (params ["a1"]) (sig [TBlock tp] TInt) none)
-    , ghostly (entry KBlockExtent [BlockExtent] [(GhostName, "extent", BlockExtent)] (params ["a1"]) (sig [TInt] TInt) none)
-    , ghostly (entry KBlockCount [BlockCount] [(GhostName, "count", BlockCount)] (params ["a1"]) (sig [TBlock tp] TInt) none)
-    , entry KUninitEmpty [UninitEmpty] [(PointerName, "Uninit::empty", UninitEmpty)] (params []) (sig [] (TUninit tp)) (primitive primUninitEmpty)
-    , entry KUninitNew [UninitNew] [(PointerName, "Uninit::new", UninitNew)] (params ["x"]) (sig [tp] (TUninit tp)) (primitive primUninitNew)
-    , entry KUninitGet [UninitGet] [(PointerName, "Uninit::get", UninitGet)] (params ["u"]) (sig [TUninit tp] tp) (primitive primUninitGet)
-    , entry KUninitTake [UninitTake] [(PointerName, "Uninit::take", UninitTake)] (params ["u"]) (sig [TUninit tp] tp) (primitive primUninitTake)
-    , entry KUninitDiscard [UninitDiscard] [(PointerName, "Uninit::discard", UninitDiscard)] (params ["u"]) (sig [TUninit tp] TInt) (primitive primUninitDiscard)
-    , entry KUninitFilled [UninitFilled] [] (params ["u"]) (sig [TUninit tp] TBool) none
-    , entry KUninitAt [UninitAt] [] (params ["u"]) (sig [TUninit tp] tp) none
-    , entry KToWord [ToWord True 8, ToWord True 16, ToWord True 32, ToWord False 16, ToWord False 32]
-        [(PointerName, "I8::from", ToWord True 8), (PointerName, "I16::from", ToWord True 16), (PointerName, "I32::from", ToWord True 32), (PointerName, "U16::from", ToWord False 16), (PointerName, "U32::from", ToWord False 32)]
+    , langForm (entry KBytesFrom [BytesFrom] [] (params ["list"]) (sig [TRef (SyntaxList TInt)] (SyntaxList TByte)) (parsed "bytesFrom"))
+    , langForm (entry KUnsize [Unsize] [] (params ["box"]) (noSig "Type error: a Box of an array is given the size of its type by the checker, and unsize cannot be used as a value") (parsed "unsize"))
+    , langForm (entry KNewBox [NewBox] [(SyntaxName, "Box::new", NewBox)] (params ["value"]) (noSig "Type error: Box::new is called, as in Box::new(x), and cannot be used as a value") (parsed "boxNew"))
+    , langForm (entry KUnBox [UnBox] [(SyntaxName, "Box::unbox", UnBox)] (params ["box"]) (noSig "Type error: Box::unbox is called, as in Box::unbox(b), and cannot be used as a value") (parsed "boxUnbox"))
+    , langForm (entry KCloneOf [CloneOf] [(SyntaxName, "clone", CloneOf)] (params ["value"]) (noSig "Type error: clone is called, as in clone(x) or x.clone(), and cannot be used as a value") (parsed "cloneOf"))
+    , langForm (entry KBorrowOf [BorrowOf] [] (params ["place"]) (noSig "Type error: & is written on a place, as in &x, and cannot be used as a value") none)
+    , langForm (entry KBorrowMutOf [BorrowMutOf] [] (params ["place"]) (noSig "Type error: &mut is written on a place, as in &mut x, and cannot be used as a value") none)
+    , langForm (entry KDerefOf [DerefOf] [] (params ["reference"]) (noSig "Type error: * is written on a reference, as in *r, and cannot be used as a value") none)
+    , langForm (entry KOldOf [OldOf] [] (params ["place"]) (noSig "Type error: old(...) is only written in a postcondition, of the place an update parameter is to") none)
+    , intrinsicEntry (entry KAddrNull [AddrNull] [(PointerName, "Addr::null", AddrNull), (GhostName, "Addr::null", AddrNull)] (params []) (sig [] (TAddr tp)) none)
+    , intrinsicEntry (entry KAddrOffset [AddrOffset] [(PointerName, "Addr::offset", AddrOffset), (GhostName, "Addr::offset", AddrOffset)] (params ["p", "i"]) (sig [TAddr tp, TInt] (TAddr tp)) none)
+    , intrinsicEntry (entry KAddrCast [AddrCast] [(PointerName, "Addr::cast", AddrCast), (GhostName, "Addr::cast", AddrCast)] (params ["p"]) (sig [TAddr tp] (TAddr tu)) none)
+    , intrinsicEntry (entry KAddrToInt [AddrToInt] [(PointerName, "Addr::toInt", AddrToInt), (GhostName, "Addr::toInt", AddrToInt)] (params ["p"]) (sig [TAddr tp] TInt) none)
+    , intrinsicEntry (entry KAddrFromInt [AddrFromInt] [(PointerName, "Addr::fromInt", AddrFromInt), (GhostName, "Addr::fromInt", AddrFromInt)] (params ["n"]) (sig [TInt] (TAddr tp)) (primitive (primAddrFromInt)))
+    , intrinsicEntry (readsW (entry KAddrAlloc [AddrAlloc] [] (params ["n"]) (sig [TInt] (TAddr tp)) (primitive primAddrAlloc)))
+    , intrinsicEntry (entry KAddrGet [AddrGet] [(PointerName, "Addr::get", AddrGet)] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] tp) (primitive primAddrGet))
+    , intrinsicEntry (entry KAddrWrite [AddrWrite] [(PointerName, "Addr::write", AddrWrite)] (params ["p", "i", "x", "b"]) (sig [TAddr tp, TInt, tp, TBlock tp] (TBlock tp)) (primitive primAddrWrite))
+    , intrinsicEntry (entry KAddrTake [AddrTake] [] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] tp) (primitive primAddrTake))
+    , intrinsicEntry (entry KAddrDropValue [AddrDropValue] [(PointerName, "Addr::dropValue", AddrDropValue)] (params ["p", "i", "b"]) (sig [TAddr tp, TInt, TBlock tp] (TBlock tp)) (primitive primAddrDropValue))
+    , intrinsicEntry (entry KAddrDropRange [AddrDropRange] [(PointerName, "Addr::dropRange", AddrDropRange)] (params ["p", "i", "n", "b"]) (sig [TAddr tp, TInt, TInt, TBlock tp] (TBlock tp)) (primitive primAddrDropRange))
+    , intrinsicEntry (readsW (entry KAddrResize [AddrResize] [] (params ["p", "n", "b"]) (sig [TAddr tp, TInt, TBlock tp] (TAddr tp)) (primitive primAddrResize)))
+    , intrinsicEntry (entry KAddrFree [AddrFree] [(PointerName, "Addr::free", AddrFree)] (params ["p", "b"]) (sig [TAddr tp, TBlock tp] TInt) (primitive primAddrFree))
+    , intrinsicEntry (entry KAllocPair [AllocPair] [(PointerName, "Addr::alloc", AllocPair)] (params ["a1"]) (sig [TInt] (tupleType [TAddr tp, TBlock tp])) none)
+    , intrinsicEntry (entry KTakePair [TakePair] [(PointerName, "Addr::take", TakePair)] (params ["a1", "a2", "a3"]) (sig [TAddr tp, TInt, TBlock tp] (tupleType [tp, TBlock tp])) none)
+    , intrinsicEntry (entry KResizePair [ResizePair] [(PointerName, "Addr::resize", ResizePair)] (params ["a1", "a2", "a3"]) (sig [TAddr tp, TInt, TBlock tp] (tupleType [TAddr tp, TBlock tp])) none)
+    , intrinsicEntry (entry KSplitPair [SplitPair] [(PointerName, "Block::split", SplitPair)] (params ["a1", "a2"]) (sig [TBlock tp, TInt] (tupleType [TBlock tp, TBlock tp])) none)
+    , intrinsicEntry (ghostly (entry KBlockNew [BlockNew] [] (params ["p", "n"]) (sig [TAddr tp, TInt] (TBlock tp)) (primitive primBlockNew)))
+    , intrinsicEntry (ghostly (entry KBlockTaken [BlockTaken] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockTaken)))
+    , intrinsicEntry (ghostly (entry KBlockResized [BlockResized] [] (params ["b", "q", "n"]) (sig [TBlock tp, TAddr tp, TInt] (TBlock tp)) (primitive primBlockResized)))
+    , intrinsicEntry (ghostly (entry KBlockSplitLo [BlockSplitLo] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockSplitLo)))
+    , intrinsicEntry (ghostly (entry KBlockSplitHi [BlockSplitHi] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockSplitHi)))
+    , intrinsicEntry (ghostly (entry KBlockJoin [BlockJoin] [(PointerName, "Block::join", BlockJoin)] (params ["lo", "hi"]) (sig [TBlock tp, TBlock tp] (TBlock tp)) (primitive primBlockJoin)))
+    , intrinsicEntry (readsW (ghostly (entry KBlockAssume [BlockAssume] [(PointerName, "Block::assume", BlockAssume)] (params ["p", "n"]) (sig [TAddr tp, TInt] (TBlock tp)) (primitive primBlockAssume))))
+    , intrinsicEntry (ghostly (entry KBlockCast [BlockCast] [(PointerName, "Block::cast", BlockCast)] (params ["b"]) (sig [TBlock tp] (TBlock tu)) (primitive primBlockCast)))
+    , intrinsicEntry (ghostly (entry KBlockBase [BlockBase] [(GhostName, "base", BlockBase)] (params ["a1"]) (sig [TBlock tp] (TAddr tp)) none))
+    , intrinsicEntry (ghostly (entry KBlockCap [BlockCap] [(GhostName, "cap", BlockCap)] (params ["a1"]) (sig [TBlock tp] TInt) none))
+    , intrinsicEntry (ghostly (entry KBlockFilled [BlockFilled] [(GhostName, "filled", BlockFilled)] (params ["a1"]) (sig [TBlock tp] (SyntaxList TBool)) none))
+    , intrinsicEntry (ghostly (entry KBlockContents [BlockContents] [(GhostName, "at", BlockContents)] (params ["a1"]) (sig [TBlock tp] (SyntaxList tp)) none))
+    , intrinsicEntry (ghostly (entry KBlockOrigin [BlockOrigin] [(GhostName, "origin", BlockOrigin)] (params ["a1"]) (sig [TBlock tp] TInt) none))
+    , intrinsicEntry (ghostly (entry KBlockStart [BlockStart] [(GhostName, "start", BlockStart)] (params ["a1"]) (sig [TBlock tp] TInt) none))
+    , intrinsicEntry (ghostly (entry KBlockExtent [BlockExtent] [(GhostName, "extent", BlockExtent)] (params ["a1"]) (sig [TInt] TInt) none))
+    , intrinsicEntry (ghostly (entry KBlockCount [BlockCount] [(GhostName, "count", BlockCount)] (params ["a1"]) (sig [TBlock tp] TInt) none))
+    , intrinsicEntry (entry KUninitEmpty [UninitEmpty] [(PointerName, "Uninit::empty", UninitEmpty)] (params []) (sig [] (TUninit tp)) (primitive primUninitEmpty))
+    , intrinsicEntry (entry KUninitNew [UninitNew] [(PointerName, "Uninit::new", UninitNew)] (params ["x"]) (sig [tp] (TUninit tp)) (primitive primUninitNew))
+    , intrinsicEntry (entry KUninitGet [UninitGet] [(PointerName, "Uninit::get", UninitGet)] (params ["u"]) (sig [TUninit tp] tp) (primitive primUninitGet))
+    , intrinsicEntry (entry KUninitTake [UninitTake] [(PointerName, "Uninit::take", UninitTake)] (params ["u"]) (sig [TUninit tp] tp) (primitive primUninitTake))
+    , intrinsicEntry (entry KUninitDiscard [UninitDiscard] [(PointerName, "Uninit::discard", UninitDiscard)] (params ["u"]) (sig [TUninit tp] TInt) (primitive primUninitDiscard))
+    , intrinsicEntry (entry KUninitFilled [UninitFilled] [] (params ["u"]) (sig [TUninit tp] TBool) none)
+    , intrinsicEntry (entry KUninitAt [UninitAt] [] (params ["u"]) (sig [TUninit tp] tp) none)
+    , intrinsicEntry (entry KToWord [ToWord signed bits | (signed, bits) <- wordSpecs]
+        [(IntrinsicName, "intrinsic::narrow" ++ wordName signed bits, ToWord signed bits) | (signed, bits) <- wordSpecs]
         (params ["x"])
-        (\b -> case b of ToWord signed bits -> SigFn [TInt] (TWord signed bits); _ -> SigFn [TInt] TInt)
+        (\b -> case b of ToWord signed bits -> SigFn [TInt] (wordTypeOf signed bits); _ -> SigFn [TInt] TInt)
         (\b -> case b of
             ToWord signed bits -> primToWord signed bits
-            _ -> NoContract)
+            _ -> NoContract))
+    , intrinsicEntry (entry KFromWord [FromWord signed bits | (signed, bits) <- wordSpecs]
+        [(IntrinsicName, "intrinsic::widen" ++ wordName signed bits, FromWord signed bits) | (signed, bits) <- wordSpecs]
+        (params ["x"])
+        (\b -> case b of FromWord signed bits -> SigFn [wordTypeOf signed bits] TInt; _ -> SigFn [TInt] TInt)
+        (\b -> case b of
+            FromWord signed bits -> primFromWord signed bits
+            _ -> NoContract))
     , entry KReplace [Replace] [(PointerName, "replace", Replace)] (params ["list", "index", "x"]) (sig [SyntaxList tp, TInt, tp] (tupleType [SyntaxList tp, tp])) none
-    , entry KRel [Rel Eq, Rel NotEq, Rel Lt, Rel Gt, Rel LtEq, Rel GtEq]
+    , langForm (entry KRel [Rel Eq, Rel NotEq, Rel Lt, Rel Gt, Rel LtEq, Rel GtEq]
         [(StdName, "=", Rel Eq), (StdName, "!=", Rel NotEq), (StdName, "<", Rel Lt), (StdName, ">", Rel Gt), (StdName, "<=", Rel LtEq), (StdName, ">=", Rel GtEq)]
         (params ["a", "b"])
         (\b -> case b of Rel Eq -> SigFn [tp, tp] TBool; Rel NotEq -> SigFn [tp, tp] TBool; _ -> SigFn [TInt, TInt] TBool)
-        none
-    , entry KAnd [And] [] (params ["a", "b"]) (sig [TBool, TBool] TBool) none
-    , entry KOr [Or] [] (params ["a", "b"]) (sig [TBool, TBool] TBool) none
-    , entry KNot [Not] [] (params ["a"]) (sig [TBool] TBool) none
-    , entry KWithin [Within] [] (params ["a", "b"]) (sig [tp, tp] TBool) none
-    , entry KCtor [] [] (\b -> case b of Ctor _ _ fields -> fields; _ -> []) dynamicSig none
-    , entry KField [] [] (params ["struct"]) dynamicSig none
-    , entry KIs [] [] (params ["value"]) dynamicSig none
-    , entry KProject [] [] (params ["value"]) dynamicSig none
-    , entry KCast [] [] (params ["value"]) dynamicSig primCast
+        none)
+    , langForm (entry KAnd [And] [] (params ["a", "b"]) (sig [TBool, TBool] TBool) none)
+    , langForm (entry KOr [Or] [] (params ["a", "b"]) (sig [TBool, TBool] TBool) none)
+    , langForm (entry KNot [Not] [] (params ["a"]) (sig [TBool] TBool) none)
+    , langForm (entry KWithin [Within] [] (params ["a", "b"]) (sig [tp, tp] TBool) none)
+    , langForm (entry KCtor [] [] (\b -> case b of Ctor _ _ fields -> fields; _ -> []) dynamicSig none)
+    , langForm (entry KField [] [] (params ["struct"]) dynamicSig none)
+    , langForm (entry KIs [] [] (params ["value"]) dynamicSig none)
+    , langForm (entry KProject [] [] (params ["value"]) dynamicSig none)
+    , langForm (entry KCast [] [] (params ["value"]) dynamicSig primCast)
     ]
 
 -- Primitive contracts (see the module header for why these are not parsed text)
@@ -397,6 +442,16 @@ primToWord signed bits =
             , ProofAssert (relP Lt (ATerm "x") (CTerm (VInt high)))
             ]
             [relP Eq (ATerm "return") (ATerm "x")]
+
+primFromWord :: Bool -> Integer -> ContractSpec
+primFromWord signed bits =
+    let (low, high) = wordRange signed bits
+     in PrimitiveContract
+            []
+            [ relP Eq (ATerm "return") (ATerm "x")
+            , relP GtEq (ATerm "return") (CTerm (VInt low))
+            , relP Lt (ATerm "return") (CTerm (VInt high))
+            ]
 
 primCast :: BuiltinFunct -> ContractSpec
 primCast (Cast variant) = PrimitiveContract [ProofAssert (FApp (CTerm (builtinSymbol (Is variant))) [ATerm "value"])] []
