@@ -53,7 +53,7 @@ testStdGraph = TestList "testStdGraph"
     , testCase "an aliased std import names the same declarations" $
         runsWith stdRoot (noPreludePackage "import std::core::types as t;\nimport std::core::clone;\nfn count(xs: &t::List<Int>) -> Int { return size(xs); };\nxs = [4, 5];\nys = xs.clone();\nreturn count(&ys);") "2"
     , testCase "explicit listed prelude imports with noPrelude match default prelude compilation" $
-        let body = "s = \"ab\"; t = clone(s); c = \"c\"; u = t.concat(&c); m = HashMap::new(); m = m.insert(1, 2); h = HashSet::new(); h = h.insert(3); k = 1; xs = map([1, 2], fn(x: Int) -> Int => x + 1); return size(u.bytes) + m.size() + h.size() + m.lookup(&k, 0) + size(xs);"
+        let body = "s = \"ab\"; t = clone(s); c = \"c\"; u = t.concat(&c); m = HashMap::new(); m = m.insert(1, 2); h = HashSet::new(); h = h.insert(3); k = 1; xs = map([1, 2], fn(x: Int) -> Int => x + 1); b = toByte(2); w = I8::from(0 - 1); return size(u.bytes) + m.size() + h.size() + m.lookup(&k, 0) + size(xs) + toInt(b) + w.toInt();"
             explicit = unlines
                 [ "import std::core::types::List;"
                 , "import std::core::types::Box;"
@@ -62,6 +62,14 @@ testStdGraph = TestList "testStdGraph"
                 , "import std::core::ownership::Drop;"
                 , "import std::core::ownership::Deref;"
                 , "import std::core::clone::map;"
+                , "import std::word::toByte;"
+                , "import std::word::toInt;"
+                , "import std::word::Byte;"
+                , "import std::word::I8;"
+                , "import std::word::I16;"
+                , "import std::word::I32;"
+                , "import std::word::U16;"
+                , "import std::word::U32;"
                 , "import std::eq::Eq;"
                 , "import std::prelude::Sequence;"
                 , "import std::prelude::Growable;"
@@ -74,11 +82,17 @@ testStdGraph = TestList "testStdGraph"
                 , "import std::thread::Thread;"
                 , body
                 ]
-         in runs [("app/package.tersus", ""), ("app/main.tersus", body)] "9"
-                <> runs (noPreludePackage explicit) "9"
+         in runs [("app/package.tersus", ""), ("app/main.tersus", body)] "10"
+                <> runs (noPreludePackage explicit) "10"
                 <> case Pipeline.compileSource body `bindResult` runProgram of
-                    Ok (Just v) -> testAssertEq (renderMirValue v) "9"
+                    Ok (Just v) -> testAssertEq (renderMirValue v) "10"
                     other -> Just ("standalone source did not run: " ++ show other)
+    , testCase "noPrelude hides std::word helpers until imported explicitly (including qualified and aliased imports)" $
+        refused (noPreludePackage "return toInt(toByte(1));") "Undefined variable: toInt"
+            <> refused (noPreludePackage "return I8::from(1).toInt();") "I8::from is not defined"
+            <> runs (noPreludePackage "import std::word { toByte, toInt, I8 }; return toInt(toByte(5)) + I8::from(0 - 2).toInt();") "3"
+            <> runs (noPreludePackage "import std::word as w; f = w::I8::toInt; return w::toInt(w::toByte(4)) + f(w::I8::from(0 - 1));") "3"
+            <> runs (noPreludePackage "import std::word; return word::I8::from(7).toInt();") "7"
     , testCase "std's interfaces name an imported List by its provider in struct fields" fieldIdentity
     , testCase "programs run with std's strings, maps and sets" $
         runs [("app/package.tersus", ""), ("app/main.tersus", "s = \"ab\"; t = clone(s); c = \"c\"; u = t.concat(&c); m = HashMap::new(); m = m.insert(1, 2); h = HashSet::new(); h = h.insert(3); k = 1; return size(u.bytes) + m.size() + h.size() + m.lookup(&k, 0);")] "7"

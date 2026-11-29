@@ -285,7 +285,7 @@ refused = do
                 | otherwise -> Just ("got output " ++ show output ++ " and errors " ++ show errors)
 
 castSource :: String
-castSource = "struct Two { a: I32, b: I32 }; impl Clone for Two { }; impl Copy for Two { }; (p, b) = Addr::alloc(2); c = Block::cast(b); q = Addr::cast(p); c = Addr::write(q, 0, Two { a: -1, b: 2 }, c); x = Addr::get(q, 0, c); c = Addr::dropValue(q, 0, c); return toInt(x.a) + toInt(x.b) + Addr::free(q, c);"
+castSource = "struct Two { a: I32, b: I32 }; impl Clone for Two { }; impl Copy for Two { }; (p, b) = Addr::alloc(2); c = Block::cast(b); q = Addr::cast(p); c = Addr::write(q, 0, Two { a: -1, b: 2 }, c); x = Addr::get(q, 0, c); c = Addr::dropValue(q, 0, c); d = Addr::free(q, c); return x.a.toInt() + x.b.toInt() + d;"
 
 twoLine :: String
 twoLine = "struct \"Two\" 2 \"a\" i32 \"b\" i32"

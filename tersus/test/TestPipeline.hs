@@ -758,7 +758,7 @@ testStdlibInTersus =
                     VFunct params inputs _ _ exported -> (params, length inputs, exported)
                     _ -> ([], 0, []))
                     == (["list", "index"], 4, [relProof Eq (ATerm "return") (FApp (CTerm (builtinFunct Get)) [ATerm "list", ATerm "index"])])
-                    && Map.size stdLibCtx == 31
+                    && Map.size stdLibCtx == 29
                     && Map.member "get" stdLibCtx
                     && Map.member "push" stdLibCtx
                 )
@@ -1711,7 +1711,7 @@ selfHostedQueryFamilies program =
                       , checkMirSubset "enum E { A, B }; return E::A;" (Just True)
                       , checkMirSubset "extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }]; a = labs(0 - 3); affirm a >= 0; return a;" (Just True)
                       , checkMirSubset "(p, b) = Addr::alloc(1); b = Addr::write(p, 0, 7, b); x = Addr::get(p, 0, b); return x + Addr::free(p, b);" (Just False)
-                      , checkMirSubset "x = I32::from(3); return toInt(x);" (Just True)
+                      , checkMirSubset "x = I32::from(3); return x.toInt();" (Just True)
                       ])
                 , ("MIR list updates",
                       [ checkMirSubset "xs = [4]; xs = push(xs, 5); affirm size(xs) = 2; affirm get(xs, 1) = 5; return 0;" (Just True)

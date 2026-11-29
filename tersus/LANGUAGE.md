@@ -2167,13 +2167,14 @@ bs = push([], b);         // a List<Byte>, a Byte in a struct, a parameter, a re
 struct Header { kind: U16, flags: Byte, length: I32 };
 
 h = Header { kind: 7, flags: 1, length: -5 };    // a number written out is converted where the type is known, and refused out of range
-n = toInt(h.length) + 10;                         // toInt widens any of them
-x = I32::from(n);                                 // I32::from (and U16::from, ...) narrows an Int, whose range the validator proves
-return toInt(x) + toInt(h.kind);                  // 12
+n = h.length.toInt() + 10;                        // each word type provides toInt (e.g. I32::toInt / h.length.toInt())
+x = I32::from(n);                                 // I32::from (and U16::from, Byte::from, ...) narrows an Int, whose range the validator proves
+return x.toInt() + h.kind.toInt();                // 12
 ```
 
 - **Each is a type of its own**: an `I32` is not an `Int` (`x + y` of two `I32`s is `expected Int, got I32`), and they are compared with `=` and `!=` as they are.
-- **The validator knows the range of each** wherever it comes from (a parameter, a field, an element), as it does for a `Byte`, so `toInt(x) < 2147483648` needs no contract.
+- **Ordinary `std::word` helpers over explicit machine intrinsics**: `toByte`, `toInt` (on `Byte`), and inherent `from`/`toInt` methods on `Byte`, `I8`, `I16`, `I32`, `U16` and `U32` are ordinary Tersus functions in `lib/std/word/word.tersus` (exported by the default prelude; under `noPrelude = true`, import them explicitly from `std::word`). Their bodies call the explicit finite machine intrinsics `intrinsic::narrow{U8,I8,I16,I32,U16,U32}` and `intrinsic::widen{U8,I8,I16,I32,U16,U32}`, which have exact typed signatures and lower directly without external helper calls. Direct and indirect calls (`f = I8::from`, `g = I32::toInt`) obey the same ordinary contracts.
+- **The validator knows the range of each** wherever it comes from (a parameter, a field, an element), as it does for a `Byte`, so `x.toInt() < 2147483648` needs no contract.
 - **Natively** each is as many bytes in memory as it has bits over 8 (see Layout), and a 64-bit word in a register: it is truncated when it is stored and widened (with its sign, for a signed one) when it is loaded. There is no `U64`, since it does not fit in an `Int`, and no arithmetic that wraps.
 
 ## Layout

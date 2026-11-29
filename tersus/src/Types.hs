@@ -67,10 +67,6 @@ data BuiltinFunct
     | FileByte
     | StoreByte
     | FileStore
-    | -- ToByte x: toByte(x), the Byte that the Int x is (x from 0 to 255). FromByte b: toInt(b), the Int that the Byte b is. A Byte is an Int that is from
-      -- 0 to 255, and a different type, so nothing makes one by accident: these two are how a value goes from the one to the other.
-      ToByte
-    | FromByte
     | -- BytesFrom list: the List<Byte> that a list of Ints from 0 to 255 written out is. Only the parser writes it, for the bytes of a string literal.
       BytesFrom
     | -- Unsize b: the Box of an array of a size, as a Box of an array of any size (the size goes into the Box, the value is the same)
@@ -148,8 +144,9 @@ data BuiltinFunct
     | UninitDiscard
     | UninitFilled
     | UninitAt
-    | -- ToWord signed bits x: I32::from(x) and the others, the Int x as a fixed-width integer (x in its range). toInt widens one back (FromByte).
+    | -- ToWord signed bits x: narrow an Int to Byte (False, 8) or a fixed-width integer (x in its range); FromWord widens one back to Int.
       ToWord Bool Integer
+    | FromWord Bool Integer
     | -- replace(a, i, x): x put in element i of a list or an array, and the element that was there, as a tuple (set(a, i, x), get(a, i))
       Replace
     | Rel Rel
@@ -564,6 +561,10 @@ wordType name = case name of
     "U16" -> Just (TWord False 16)
     "U32" -> Just (TWord False 32)
     _ -> Nothing
+
+wordTypeOf :: Bool -> Integer -> Type
+wordTypeOf False 8 = TByte
+wordTypeOf signed bits = TWord signed bits
 
 -- The values of a fixed-width integer type: the least, and one more than the greatest
 wordRange :: Bool -> Integer -> (Integer, Integer)

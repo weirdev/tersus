@@ -84,22 +84,31 @@ compileModulesUsing loader libraries snapshot =
     cachedModules True answers modules =
         let present = Set.fromList (map compiledModuleId modules)
             importedStd = Set.fromList [name | (_, deps, _) <- answers, m@(Mod.ModuleId "std" (Just name)) <- deps, Set.notMember m present]
-            referenced = referencedStdModules importedStd modules
-            seed = Set.intersection importedStd (Set.union referenced (Set.singleton "core"))
-         in if Set.null seed
+         in if Set.null importedStd
                 then Ok ([], modules)
                 else libraries `bindResult` \pkg ->
-                    let needed = closeStd pkg seed
-                        unused = Set.difference importedStd needed
-                        ordered = [name | name <- libOrder pkg, Set.member name needed, Set.notMember (libModuleId name) present]
-                        unusedFns =
-                            [ fnName
-                            | u <- Set.toList unused
-                            , Just lp <- [Map.lookup u (libPrograms pkg)]
+                    let fnOwners = Map.fromList
+                            [ (fnName, modName)
+                            | (modName, lp) <- Map.toList (libPrograms pkg)
+                            , Set.member modName importedStd
                             , fnName <- Map.keys (M.progFunctions lp) ++ Map.keys (M.progBounded lp)
                             ]
-                        trimmed = if Set.null unused then modules else map (stripUnusedStdModule unused unusedFns) modules
-                     in flatResultMap (cachedOne pkg) ordered `bindResult` \cached -> Ok (cached, trimmed)
+                        referenced = referencedStdModules importedStd fnOwners modules
+                        seed = Set.intersection importedStd (Set.union referenced (Set.singleton "core"))
+                     in if Set.null seed
+                            then Ok ([], modules)
+                            else
+                                let needed = closeStd pkg seed
+                                    unused = Set.difference importedStd needed
+                                    ordered = [name | name <- libOrder pkg, Set.member name needed, Set.notMember (libModuleId name) present]
+                                    unusedFns =
+                                        [ fnName
+                                        | u <- Set.toList unused
+                                        , Just lp <- [Map.lookup u (libPrograms pkg)]
+                                        , fnName <- Map.keys (M.progFunctions lp) ++ Map.keys (M.progBounded lp)
+                                        ]
+                                    trimmed = if Set.null unused then modules else map (stripUnusedStdModule unused unusedFns) modules
+                                 in flatResultMap (cachedOne pkg) ordered `bindResult` \cached -> Ok (cached, trimmed)
     closeStd pkg = goClose Set.empty
       where
         goClose seen pending
@@ -112,8 +121,8 @@ compileModulesUsing loader libraries snapshot =
         (Just iface, Just lowered) -> Ok (CompiledModule (libModuleId name) iface lowered (Map.findWithDefault Nothing name (libOwnership pkg)))
         _ -> Error ("internal: missing cached std module " ++ name)
 
-referencedStdModules :: Set.Set String -> [CompiledModule] -> Set.Set String
-referencedStdModules candidates modules = foldl step Set.empty modules
+referencedStdModules :: Set.Set String -> Map.Map String String -> [CompiledModule] -> Set.Set String
+referencedStdModules candidates fnOwners modules = foldl step Set.empty modules
   where
     done acc = Set.size acc == Set.size candidates
     step acc _ | done acc = acc
@@ -206,14 +215,34 @@ referencedStdModules candidates modules = foldl step Set.empty modules
         _ -> acc
     scanValStmts acc [] = acc
     scanValStmts acc _ | done acc = acc
-    scanValStmts acc vs = scanName acc (show vs)
-    scanName acc [] = acc
-    scanName acc _ | done acc = acc
-    scanName acc ('s' : 't' : 'd' : '$' : rest) =
+    scanValStmts acc vs = scanProofText acc (show vs)
+    scanProofText acc [] = acc
+    scanProofText acc _ | done acc = acc
+    scanProofText acc ('s' : 't' : 'd' : '$' : rest) =
         let (modName, after) = break (== '$') rest
             acc' = if not (null after) && Set.member modName candidates then Set.insert modName acc else acc
-         in scanName acc' rest
-    scanName acc (_ : rest) = scanName acc rest
+         in acc' `seq` scanProofText acc' rest
+    scanProofText acc ('"' : '<' : rest) =
+        let (q, after) = break (== '"') rest
+            acc' = case Map.lookup ('<' : q) fnOwners of
+                Just modName | Set.member modName candidates -> Set.insert modName acc
+                _ -> acc
+         in acc' `seq` scanProofText acc' (drop 1 after)
+    scanProofText acc (_ : rest) = scanProofText acc rest
+    scanName acc [] = acc
+    scanName acc _ | done acc = acc
+    scanName acc text =
+        let acc0 = case Map.lookup text fnOwners of
+                Just modName | Set.member modName candidates -> Set.insert modName acc
+                _ -> acc
+         in acc0 `seq` scanPrefix acc0 text
+    scanPrefix acc [] = acc
+    scanPrefix acc _ | done acc = acc
+    scanPrefix acc ('s' : 't' : 'd' : '$' : rest) =
+        let (modName, after) = break (== '$') rest
+            acc' = if not (null after) && Set.member modName candidates then Set.insert modName acc else acc
+         in acc' `seq` scanPrefix acc' rest
+    scanPrefix acc (_ : rest) = scanPrefix acc rest
 
 stripUnusedStdModule :: Set.Set String -> [String] -> CompiledModule -> CompiledModule
 stripUnusedStdModule unused unusedFns modu = modu

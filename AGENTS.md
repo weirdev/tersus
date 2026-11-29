@@ -49,6 +49,9 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
   - `core/types`: the structs `List` and `Box` that a list and a Box are values
     of, with their layout invariants and their Drop impls.
   - `core/clone`: the Clone impls of lists, arrays and Boxes.
+  - `word/word`: the ordinary byte and fixed-width integer helpers (`toByte`, `toInt`,
+    and inherent `from`/`toInt` methods on `Byte`, `I8`, `I16`, `I32`, `U16`, `U32`) over
+    the explicit `intrinsic::narrow*`/`intrinsic::widen*` machine intrinsics.
   - `eq/eq`: the trait `Eq` that `=` and `!=` call, and its impls for lists,
     arrays and Boxes.
   - `prelude/prelude`: the traits `Sequence`, `Growable` and `Hash` (with

@@ -159,10 +159,15 @@ proofOperand _ (FApp (CTerm (VFunct _ _ _ (BuiltinFunct ArrayFrom) _)) [CTerm (V
     arrayItem (VInt n) = Just (M.CInt n)
     arrayItem (VBool x) = Just (M.CBool x)
     arrayItem _ = Nothing
-proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct ToByte) _)) [arg]) b = proofOperand env arg b
+proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct (ToWord signed bits)) _)) [arg]) b0 = do
+    (prefix, value, b1) <- proofOperand env arg b0
+    let (lowValue, highValue) = wordRange signed bits
+    (low, b2) <- operand (M.Const (M.CInt lowValue)) b1
+    (high, b3) <- operand (M.Const (M.CInt highValue)) b2
+    pure (prefix ++ [check 3 low value, check 2 value high], value, b3)
+proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct (FromWord _ _)) _)) [arg]) b = proofOperand env arg b
 proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct BytesFrom) _)) [arg]) b = proofOperand env arg b
 proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct DerefOf) _)) [arg]) b = proofOperand env arg b
-proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct FromByte) _)) [arg]) b = proofOperand env arg b
 proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct Size) _)) [arg]) b0 = do
     (prefix, value, b1) <- proofOperand env arg b0
     let (i, b2) = fresh b1
@@ -1436,6 +1441,14 @@ builtinSpecOf funct = case builtinFunct funct of
     VFunct params ins outs _ extra -> Just (params, ins, outs ++ map ProofAssert extra)
     _ -> Nothing
 
+narrowSteps :: Int -> Bool -> Integer -> M.Operand -> Build -> Maybe ([MirValue], Build)
+narrowSteps dest signed width source b0 = do
+    (value, b1) <- operand source b0
+    let (lowValue, highValue) = wordRange signed width
+    (low, b2) <- operand (M.Const (M.CInt lowValue)) b1
+    (high, b3) <- operand (M.Const (M.CInt highValue)) b2
+    pure ([check 3 low value, check 2 value high, step "Assign" [("local", MInt (toInteger dest)), ("value", value)]], b3)
+
 statement :: Rules -> M.Statement -> Build -> Maybe ([MirValue], Build)
 statement rules (M.Assign (M.Local dest) (M.Use source)) b = do
     (v, b') <- operand source b
@@ -1548,11 +1561,8 @@ statement rules (M.Assign (M.Local dest) (M.ListOp M.ReadByte [])) b0 = do
     -- (each read is a value of its own: the input moves on)
     let _ = function
     pure ([step "Havoc" [("local", MInt (toInteger dest))], step "Assume" [("relation", MInt 3), ("left", minusOne), ("right", ref)], step "Assume" [("relation", MInt 2), ("left", ref), ("right", limit)]], b3)
-statement rules (M.Assign (M.Local dest) (M.ListOp M.ToByte [source])) b0 = do
-    (value, b1) <- operand source b0
-    (zero, b2) <- operand (M.Const (M.CInt 0)) b1
-    (limit, b3) <- operand (M.Const (M.CInt 256)) b2
-    pure ([check 3 zero value, check 2 value limit, step "Assign" [("local", MInt (toInteger dest)), ("value", value)]], b3)
+statement rules (M.Assign (M.Local dest) (M.ListOp M.ToByte [source])) b0 =
+    narrowSteps dest False 8 source b0
 statement rules (M.Assign (M.Local dest) (M.ListOp M.FromByte [source])) b = do
     (value, b') <- operand source b
     pure ([step "Assign" [("local", MInt (toInteger dest)), ("value", value)]], b')
@@ -1560,16 +1570,7 @@ statement rules (M.Assign (M.Local dest) (M.ListOp (M.Narrow signed width) [sour
     | width >= 64 && signed = do
         (value, b') <- operand source b0
         pure ([step "Assign" [("local", MInt (toInteger dest)), ("value", value)]], b')
-    | otherwise = do
-        (value, b1) <- operand source b0
-        let (function, b2) = namedFunction "narrow" b1
-            (lowValue, highValue) = if signed
-                then (negate (2 ^ (width - 1)), 2 ^ (width - 1))
-                else (0, 2 ^ width)
-        (low, b3) <- operand (M.Const (M.CInt lowValue)) b2
-        (high, b4) <- operand (M.Const (M.CInt highValue)) b3
-        let ref = record "ValueRef::Local" [("local", MInt (toInteger dest))]
-        pure ([step "ApplyFresh" [("local", MInt (toInteger dest)), ("function", MInt function), ("arguments", MList [value])], step "Assume" [("relation", MInt 3), ("left", low), ("right", ref)], step "Assume" [("relation", MInt 2), ("left", ref), ("right", high)]], b4)
+    | otherwise = narrowSteps dest signed width source b0
 -- (a write gives the byte it was given; what a byte added to a path or to a
 -- file to be stored gives is the length so far, which the clause below havocs)
 statement rules (M.Assign (M.Local dest) (M.ListOp op [source])) b
@@ -1996,10 +1997,13 @@ typeSteps rules types invariants fn local@(M.Local number) b0
   where
     value = record "ValueRef::Local" [("local", MInt (toInteger number))]
     assume relation a b = step "Assume" [("relation", MInt relation), ("left", a), ("right", b)]
-    facts TByte b = do
-        (zero, b1) <- operand (M.Const (M.CInt 0)) b
-        (limit, b2) <- operand (M.Const (M.CInt 256)) b1
-        pure ([assume 3 zero value, assume 2 value limit], b2)
+    wordRangeSteps signed bits b = do
+        let (lowValue, highValue) = wordRange signed bits
+        (low, b1) <- operand (M.Const (M.CInt lowValue)) b
+        (high, b2) <- operand (M.Const (M.CInt highValue)) b1
+        pure ([assume 3 low value, assume 2 value high], b2)
+    facts TByte b = wordRangeSteps False 8 b
+    facts (TWord signed bits) b = wordRangeSteps signed bits b
     facts (TArrayOf _ (SizeConst size)) b = sized size b
     -- (a value lent is a value of its type, with the facts of its type)
     facts (TRef inner) b = facts inner b

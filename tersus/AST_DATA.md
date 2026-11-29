@@ -68,8 +68,8 @@ Builtin values are **not** reconstructed from the standard library: that would
 lose metadata, because `Eq Value` deliberately ignores a builtin's metadata.
 `Ctor` arguments are structural `ArgSize`/`ArgType` nodes, and `Field` preserves
 its optional owner. Primitive names come from `BuiltinRegistry`; parameterized
-builtins (`Ctor`, `Field`, `Is`, `Project`, `Cast`, `ToWord`, `Rel`) have their
-own payloads. All fixed-width converters are covered.
+builtins (`Ctor`, `Field`, `Is`, `Project`, `Cast`, `ToWord`, `FromWord`, `Rel`) have their
+own payloads. All fixed-width narrowing and widening intrinsics are covered.
 
 No `Iota`, solver, term table, rule environment or proof-engine execution state
 is serialized. Syntactic axioms and proofs are `AxiomDef` and `ProofDef`, not
@@ -215,7 +215,7 @@ which is UTF-8 byte order, and a pair by its first name, then its second).
 A builtin-table root is an `Entries` list of `BuiltinEntry BUILTIN SURFACES
 SCHEME VALUE`: the builtin, the names a program calls it by (`SurfaceEntry
 SPACE NAME`, `SPACE` one of `std`, `pointer`, `ghost`, `proof`, `method`,
-`syntax`), its signature scheme (`SigFn TYPES TYPE`, with `param` types for its
+`syntax`, `intrinsic`), its signature scheme (`SigFn TYPES TYPE`, with `param` types for its
 type parameters; `SigDynamic` when the program's declarations give it, as for a
 constructor; `SigValueError MESSAGE` when it cannot be used as a value) and the
 value the checker writes for it (`StdLib.builtinFunct`: its parameter names and,

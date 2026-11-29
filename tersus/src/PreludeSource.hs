@@ -74,6 +74,7 @@ libModules =
     [ ("core/ownership", "the ownership protocols", ownershipSource)
     , ("core/types", "the list and Box types", typesSource)
     , ("core/clone", "the clone library", cloneSource)
+    , ("word", "the byte and fixed-width integer helpers", wordSource)
     , ("eq", "the equality library", eqSource)
     , ("prelude", "the prelude", preludeSource)
     , ("string", "the string library", stringSource)
@@ -133,6 +134,15 @@ typesSource =
     $( do
         addDependentFile "lib/std/core/types.tersus"
         contents <- runIO (readFile "lib/std/core/types.tersus")
+        lift contents
+     )
+
+-- The text of lib/std/word/word.tersus: byte and fixed-width integer helpers
+wordSource :: String
+wordSource =
+    $( do
+        addDependentFile "lib/std/word/word.tersus"
+        contents <- runIO (readFile "lib/std/word/word.tersus")
         lift contents
      )
 

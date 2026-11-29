@@ -354,7 +354,7 @@ filesystemSnapshot options rawEntry source = do
     pure (resolver, files, identity)
 
 preludeImportPaths :: [[String]]
-preludeImportPaths = [["std", m] | m <- ["core", "eq", "prelude", "string", "map", "set", "thread"]]
+preludeImportPaths = [["std", m] | m <- ["core", "word", "eq", "prelude", "string", "map", "set", "thread"]]
 
 markerDisablesPrelude :: String -> Bool
 markerDisablesPrelude text = hasSetting (tokens (stripComments text))
