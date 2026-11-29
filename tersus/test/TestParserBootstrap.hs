@@ -509,7 +509,7 @@ coldStages = do
                         ["parser-seed-" ++ parserSeedHash, "seed-" ++ seedHash, "emitter-" ++ e, "tersus-parser-" ++ p])
                     (Error e, _) -> Just e
                     (_, Error e) -> Just e
-                , testAssertTrue (all (\prefix -> any (prefix `isPrefixOf`) entries) ["mir-verify-", "mir-erase-", "tersus_rt_"])
+                , testAssertTrue (any ("tersus_rt_" `isPrefixOf`) entries && not (any (\prefix -> any (prefix `isPrefixOf`) entries) ["mir-verify-", "mir-erase-"]))
                 ]
   where
     resolver = resolverFromFiles

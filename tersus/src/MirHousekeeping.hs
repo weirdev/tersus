@@ -7,6 +7,7 @@ module MirHousekeeping
     , expandRefWrites
     , monomorphizeWith
     , monomorphizeOwnershipWith
+    , emitFusedWith
     , ownershipTool
     , Tool (..)
     , eraseGhosts
@@ -73,7 +74,7 @@ import Link (linkValidatedPrograms, pruneProgram)
 import LlvmRuntime (runtimeSource)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
-import MirPass (programData, runPassWith, runMonoOwnershipPassWith)
+import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith)
 import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
@@ -245,6 +246,38 @@ monomorphizeOwnershipWith getTool program
         Error e -> pure (Error e)
         Ok input -> runMonoOwnershipPassWith (monoNativeTool getTool) ("pass mono-ownership\n" ++ input)
 
+emitFusedWith :: IO (Result FilePath String) -> Program -> IO (Result String String)
+emitFusedWith getEmitter program = case verifyCaptureEffects program of
+    Error e -> pure (Error ("Ownership failed: " ++ e))
+    Ok hasPack -> case abiView program of
+        Error e -> pure (Error ("Ownership failed: " ++ e))
+        Ok lowered
+            | hasGenericFunctions lowered -> case programData lowered of
+                Error e -> pure (Error e)
+                Ok input -> runFusedEmitPassWith getEmitter ("pass mono-ownership-emit " ++ mode ++ "\n" ++ input)
+            | owner : _ <- uncoveredInstances lowered ->
+                pure (Error ("Type error: " ++ owner ++ " has no checked ownership facts, and its declaration's facts may not apply to it"))
+            | otherwise -> case writeOwnedProgramWithGhosts (ownershipInput lowered) of
+                Error e -> pure (Error e)
+                Ok input -> runFusedEmitPassWith getEmitter ("pass ownership-emit " ++ mode ++ "\n" ++ input)
+          where
+            mode = if hasPack then "verify-pack" else "verify"
+
+hasExpandableWrites :: Program -> Bool
+hasExpandableWrites program = any expandable (progMain program : Map.elems (progFunctions program))
+  where
+    expandable fn = or [not (isReference (Map.lookup root (fnLocals fn))) | BasicBlock stmts _ <- Map.elems (fnBlocks fn), AssignRef root _ _ <- stmts]
+    isReference (Just (LocalDecl (TRef _) _)) = True
+    isReference (Just (LocalDecl (TMutRef _) _)) = True
+    isReference _ = False
+
+pruneExpandWith :: IO Tool -> Program -> IO (Result Program String)
+pruneExpandWith getTool program
+    | not (hasExpandableWrites program) = pure (pruneProgram program)
+    | otherwise = case programData program of
+        Error e -> pure (Error e)
+        Ok input -> runPruneExpandPassWith (monoNativeTool getTool) ("pass prune-expand\n" ++ input)
+
 hasGenericFunctions :: Program -> Bool
 hasGenericFunctions = any generic . Map.elems . progFunctions
   where
@@ -267,13 +300,7 @@ ownershipTool = either' <$> cachedEmitter
 -- (the tool is only asked for when the pass has something to do)
 ownershipPassWith :: IO Tool -> String -> Program -> IO (Result Program String)
 ownershipPassWith _ "expand" program
-    | not (any expandable (progMain program : Map.elems (progFunctions program))) = pure (Ok program)
-  where
-    -- (the expansion rewrites only writes whose root is a value; one through a reference stays as it is)
-    expandable fn = or [not (isReference (Map.lookup root (fnLocals fn))) | BasicBlock stmts _ <- Map.elems (fnBlocks fn), AssignRef root _ _ <- stmts]
-    isReference (Just (LocalDecl (TRef _) _)) = True
-    isReference (Just (LocalDecl (TMutRef _) _)) = True
-    isReference _ = False
+    | not (hasExpandableWrites program) = pure (Ok program)
 ownershipPassWith _ "ownership" program
     | owner : _ <- uncoveredInstances program = pure (Error ("Type error: " ++ owner ++ " has no checked ownership facts, and its declaration's facts may not apply to it"))
 ownershipPassWith getTool pass program = case serialized of
@@ -321,7 +348,7 @@ verifyIO hasPack program = do
     case checkerOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            (code, out, errors) <- runWithInputFull exe (writeProgram program)
+            (code, out, errors) <- runWithInputFull exe ("pass verify\n" ++ writeProgram program)
             pure $ case code of
                 ExitSuccess -> verdict out errors
                 ExitFailure n -> Error ("the MIR checker exited with " ++ show n ++ ": " ++ trimEnd errors)
@@ -341,7 +368,7 @@ eraseIO program = do
     erased <- case eraserOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            let input = writeProgramWithGhosts program
+            let input = "pass erase\n" ++ writeProgramWithGhosts program
             (code, out, errors) <- runWithInputFull exe input
             pure $ case code of
                 ExitFailure n -> Error ("native eraser exited " ++ show n ++ ": " ++ trimEnd errors ++ "; input: " ++ show (take 80 input) ++ "; stdout: " ++ show (take 80 out))
@@ -451,10 +478,9 @@ nativeTools = do
     case initialized of
         Error e -> pure (Tools (ToolFailed e) (ToolFailed e))
         Ok () -> do
-            built <- parallelBuilds [cachedEmitterExe, cachedTool "mir-verify" mirVerifyEntry,
-                cachedTool "mir-erase" mirEraseEntry, cachedUncheckedValidatorExe]
+            built <- parallelBuilds [cachedEmitterExe, cachedUncheckedValidatorExe]
             pure $ case built of
-                [Ok _, Ok checker, Ok eraser, Ok _] -> Tools (ToolNative checker) (ToolNative eraser)
+                [Ok emitter, Ok _] -> Tools (ToolNative emitter) (ToolNative emitter)
                 _ -> case [e | Error e <- built] of
                     e : _ -> Tools (ToolFailed e) (ToolFailed e)
                     [] -> Tools (ToolFailed "incomplete native tool build") (ToolFailed "incomplete native tool build")
@@ -467,29 +493,6 @@ interpretedTools = pure $ case (interpretedTool mirVerifyEntry, interpretedTool 
 
 interpretedTool :: FilePath -> Result Program String
 interpretedTool = toolProgram
-
--- An executable of a program written in Tersus, in the cache: made by the stage 1 emitter if it is not there
-cachedTool :: String -> FilePath -> IO (Result FilePath String)
-cachedTool kind entry = do
-    selected <- emitterIdentity
-    case selected of
-        Error e -> pure (Error e)
-        Ok producer -> guardEmitterDirectory producer $ do
-            key <- cachedEmitterContentKeyFor producer entry [] [(entry, [])] $
-                fmap (mapResult (\(identity, _, _) -> identity)) (preparedDerivedFor producer entry (toolProgram entry) [])
-            case key of
-                Error e -> pure (Error e)
-                Ok identity -> do
-                    existing <- cachedProgramIfPresent kind identity
-                    case existing of
-                        Error e -> pure (Error e)
-                        Ok (Just exe) -> pure (Ok exe)
-                        Ok Nothing -> do
-                            prepared <- preparedDerivedFor producer entry (toolProgram entry) []
-                            case prepared of
-                                Error e -> pure (Error e)
-                                Ok (actual, _, input) -> cachedProgram kind actual "the housekeeping written in Tersus"
-                                    (\output -> buildPreparedFor producer [] output input)
 
 cachedParser :: IO (Result FilePath String)
 cachedParser = do
@@ -994,9 +997,7 @@ nativeProgramUsing tool library raw = case abiView raw of
         case ready of
             Error e -> pure (Error e)
             Ok () -> do
-                expanded <- case pruneProgram program of
-                    Error e -> pure (Error e)
-                    Ok pruned -> ownershipPassWith tool "expand" pruned
+                expanded <- pruneExpandWith tool program
                 case expanded of
                     Error e -> pure (Error e)
                     Ok written

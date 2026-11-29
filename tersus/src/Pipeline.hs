@@ -26,6 +26,7 @@ module Pipeline
     , assumptionsOfPackage
     , ownedSource
     , ownedOfProgram
+    , prepareForNative
     , nativeProgram
     , validateStatements
     , runStatements
@@ -164,14 +165,13 @@ checkedLowered program = case verifyProgram program of
 ownedSource :: String -> Result M.Program String
 ownedSource source = compileSource source `bindResult` ownedOfProgram
 
-ownedOfProgram :: M.Program -> Result M.Program String
-ownedOfProgram program =
+prepareForNative :: M.Program -> Result M.Program String
+prepareForNative program =
     -- (a reference to an unsized value is a pointer and a size together, which the emitter does not
     -- carry yet, so it is refused here rather than miscompiled)
     if any unsizedRef (M.progMain program : Map.elems (M.progFunctions program))
         then Error "a reference to an unsized value (&Array<T>) is not in native code yet: run it with eval, or check it"
-        else nativeProgram program `bindResult` insertOwnership `bindResult` \owned ->
-            stage "Ownership failed: " (verifyProgram owned) `bindResult` \_ -> Ok owned
+        else nativeProgram program
   where
     unsizedRef fn = any (\d -> hasUnsizedRef (M.localType d)) (Map.elems (M.fnLocals fn)) || maybe False hasUnsizedRef (M.fnReturns fn)
     hasUnsizedRef ty = case ty of
@@ -180,6 +180,11 @@ ownedOfProgram program =
         _ -> False
     isUnsized (TArrayOf _ SizeAny) = True
     isUnsized _ = False
+
+ownedOfProgram :: M.Program -> Result M.Program String
+ownedOfProgram program =
+    prepareForNative program `bindResult` insertOwnership `bindResult` \owned ->
+        stage "Ownership failed: " (verifyProgram owned) `bindResult` \_ -> Ok owned
 
 -- The program that native code is made of: a validated program with each list and Box made of the library's structs (see MirLists).
 -- Each Uninit<T> is already a T in it: the erasure makes it one (it is laid out as one: an empty one is the words of a T cleared, which own nothing)
