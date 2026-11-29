@@ -319,10 +319,11 @@ runInParallel jobs names = do
                     result <- try $ restore $ do
                         started <- getMonotonicTime
                         putStrLn ("[START] " ++ name)
-                        -- (the compacting collector for the host's groups: the elaborator's holds 2 GiB of its program and
-                        -- that program's validator data at once, which a copying collection took 8 GiB to hold)
+                        -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
+                        -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name
-                            arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | host] ++ ["-RTS"]
+                            compact = host || name == "testDifferential"
+                            arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host then readHostOutput command else readProcessOutput command "")
                         finished <- getMonotonicTime
