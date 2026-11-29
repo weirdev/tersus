@@ -38,7 +38,7 @@ testMirSupport = TestList "testMirSupport"
         ([ testCase label (call (snd (head toolSnapshots)) fn args expected)
          | (fn, label, args, expected) <- renderingCases
          ] ++
-         [ testCase (name ++ " local LLVM global escaping") (call snapshot "global" [text "fn.", bytes [34, 92, 0, 195, 169]] (text "@\"fn.\\22\\5C\\00\\C3\\A9\""))
+         [ testCase (name ++ " local LLVM global escaping") (call snapshot (phasePrefix name ++ "global") [text "fn.", bytes [34, 92, 0, 195, 169]] (text "@\"fn.\\22\\5C\\00\\C3\\A9\""))
          | (name, snapshot) <- take 2 toolSnapshots
          ])
     , TestList "shared declaration and array helpers"
@@ -100,11 +100,11 @@ testMirSupport = TestList "testMirSupport"
         ]
     , TestList "real phase-local layout controls"
         [ TestList name
-            ([ testCase label (call snapshot "layoutOf" [declarations, ty] (layout size align))
+            ([ testCase label (call snapshot (phasePrefix name ++ "layoutOf") [declarations, ty] (layout size align))
              | (label, ty, outcomes) <- layoutCases
              , let (size, align) = outcomes !! phase
              ] ++
-             [ testCase label (call snapshot "fieldsLayout" [declarations, fields] (expectedForPhase phase))
+             [ testCase label (call snapshot (phasePrefix name ++ "fieldsLayout") [declarations, fields] (expectedForPhase phase))
              | (label, fields, expectedForPhase) <- fieldsLayoutCases
              ])
         | (phase, (name, snapshot)) <- zip [0..] toolSnapshots
@@ -138,16 +138,31 @@ emitterFileLayout (loaded, compiled, program) = firstFailure
     entryId = Mod.packageEntryModule loaded
     files = [file | m <- Mod.packageModules loaded, Mod.loadedModuleId m == entryId, file <- Mod.loadedModuleFiles m]
 
+phasePrefix :: String -> String
+phasePrefix "mir_verify" = "mir$verify$verify$"
+phasePrefix "mir_erase" = "mir$erase$erase$"
+phasePrefix _ = ""
+
+phaseModuleId :: Mod.LoadedPackage -> Mod.ModuleId
+phaseModuleId loaded = case Mod.moduleName (Mod.packageEntryModule loaded) of
+    Just "mir_verify" -> Mod.ModuleId "mir" (Just "verify")
+    Just "mir_erase" -> Mod.ModuleId "mir" (Just "erase")
+    _ -> Mod.packageEntryModule loaded
+
 phaseLocalOwners :: (Mod.LoadedPackage, Package.CompiledPackage, M.Program) -> TestResult
 phaseLocalOwners (loaded, _, _) = firstFailure
     [ testAssertEq [Mod.loadedFileStem file | file <- files, name `elem` Mod.loadedDeclNames file]
         (if phase == Just "mir_erase" && name `elem` ["global", "slotsOf"] then [] else [if name `elem` ["EmitResult", "readEmitterInput"] then "emit" else owner])
-    | name <- ["layoutOf", "fieldsLayout", "global", "slotsOf", "<String>::then"] ++ (if phase == Just "emit" then ["Held", "EmitResult", "readEmitterInput"] else [])
+    | name <- ["layoutOf", "fieldsLayout", "global", "slotsOf"] ++ (if phase == Just "emit" then ["<String>::then", "Held", "EmitResult", "readEmitterInput"] else [])
     ]
   where
     phase = Mod.moduleName (Mod.packageEntryModule loaded)
-    owner = if phase == Just "emit" then "types" else maybe "" id phase
-    files = [file | m <- Mod.packageModules loaded, Mod.loadedModuleId m == Mod.packageEntryModule loaded, file <- Mod.loadedModuleFiles m]
+    owner = case phase of
+        Just "emit" -> "types"
+        Just "mir_verify" -> "verify"
+        Just "mir_erase" -> "erase"
+        _ -> maybe "" id phase
+    files = [file | m <- Mod.packageModules loaded, Mod.loadedModuleId m == phaseModuleId loaded, file <- Mod.loadedModuleFiles m]
 
 emitterSourceSnapshot :: IO TestResult
 emitterSourceSnapshot = do
@@ -262,7 +277,7 @@ dependencyGraph (loaded, compiled, _) = firstFailure
     , testAssertEq (length [() | modu <- Package.compiledModules compiled, Package.compiledModuleId modu == supportId]) 1
     , testAssertEq (deps supportId) (Just (Set.fromList [Mod.ModuleId "data" (Just "codec"), Mod.ModuleId "mir" (Just "reader")]))
     , testAssertEq (deps (Mod.ModuleId "mir" (Just "reader"))) (Just (Set.singleton (Mod.ModuleId "data" (Just "codec"))))
-    , testAssertEq (fmap (Set.member supportId) (deps (Mod.packageEntryModule loaded))) (Just True)
+    , testAssertEq (fmap (Set.member supportId) (deps (phaseModuleId loaded))) (Just True)
     , testAssertEq [Mod.loadedFilePath file | modu <- Mod.packageModules loaded, Mod.loadedModuleId modu == supportId, file <- Mod.loadedModuleFiles modu] ["lib/mir/support/support.tersus"]
     ]
   where
@@ -288,15 +303,18 @@ definitionOwners (loaded, compiled, program) = firstFailure
      , testAssertEq (Map.member "Held" (M.progTypes program)) (Mod.moduleName (Mod.packageEntryModule loaded) == Just "emit")
      , testAssertEq (Map.member "Held" (I.ifTypes entry)) (Mod.moduleName (Mod.packageEntryModule loaded) == Just "emit")
      , testAssertEq (filter (`Map.member` I.ifFunctions support) [supportName "layoutOf", supportName "fieldsLayout", supportName "slotsOf", supportName "global"]) []
-     , testAssertEq (all (`Map.member` I.ifFunctions entry) ["layoutOf", "fieldsLayout"]) True
-     , testAssertEq (Map.member "slotsOf" (I.ifFunctions entry)) (Mod.moduleName (Mod.packageEntryModule loaded) /= Just "mir_erase")
-     , testAssertEq [Package.compiledModuleId modu | modu <- modules, Map.member stringThen (I.ifFunctions (Package.compiledInterface modu))] [Mod.packageEntryModule loaded]
+     , testAssertEq (all (`Map.member` I.ifFunctions phaseIface) [prefix ++ "layoutOf", prefix ++ "fieldsLayout"]) True
+     , testAssertEq (Map.member (prefix ++ "slotsOf") (I.ifFunctions phaseIface)) (Mod.moduleName (Mod.packageEntryModule loaded) /= Just "mir_erase")
+     , testAssertEq [Package.compiledModuleId modu | modu <- modules, Map.member stringThen (I.ifFunctions (Package.compiledInterface modu))]
+         [Mod.packageEntryModule loaded | Mod.moduleName (Mod.packageEntryModule loaded) == Just "emit"]
      , testAssertEq (all (\name -> Map.member ("<" ++ supportName name ++ " as " ++ stdName "core/ownership" "Clone" ++ ">::clone") (M.progFunctions program)) sharedRecords) True
      ])
   where
     modules = Package.compiledModules compiled
     support = interfaceOf supportId compiled
     entry = interfaceOf (Mod.packageEntryModule loaded) compiled
+    phaseIface = interfaceOf (phaseModuleId loaded) compiled
+    prefix = maybe "" phasePrefix (Mod.moduleName (Mod.packageEntryModule loaded))
 
 interfaceOf :: Mod.ModuleId -> Package.CompiledPackage -> I.ModuleInterface
 interfaceOf id0 compiled = case [Package.compiledInterface modu | modu <- Package.compiledModules compiled, Package.compiledModuleId modu == id0] of
@@ -318,7 +336,8 @@ canonicalTypes (_, compiled, program) = firstFailure
 borrowedMetadata :: (Mod.LoadedPackage, Package.CompiledPackage, M.Program) -> TestResult
 borrowedMetadata (loaded, compiled, program) = firstFailure
     [ testAssertEq (Map.member stringThen (I.ifFunctions support)) False
-    , case Map.lookup stringThen (I.ifFunctions (interfaceOf (Mod.packageEntryModule loaded) compiled)) of
+    , if Mod.moduleName (Mod.packageEntryModule loaded) /= Just "emit" then Nothing
+      else case Map.lookup stringThen (I.ifFunctions (interfaceOf (Mod.packageEntryModule loaded) compiled)) of
         Nothing -> Just "consumer does not own String.then"
         Just method -> firstFailure
             [ testAssertEq (I.fnSignature method) (Signature [string, TRef string] string [] [] [] [])
@@ -358,9 +377,9 @@ directCalls (loaded, compiled, program) = firstFailure
         Just fn -> testAssertEq
             [(M.localType local) | local <- Map.elems (M.fnLocals fn), M.localName local == Just "d"]
             [TRef (TNamed "mir$reader$reader$TypeDecl" [])]
-    , testAssertEq (Set.fromList (map supportName ["simpleLayout", "sizedArray", "declaredName", "lookupDecl", "wordLayout", "roundUp"]) `Set.isSubsetOf` calls "layoutOf") True
-    , testAssertEq (Set.member (supportName "roundUp") (calls "fieldsLayout")) True
-    , testAssertEq (Set.member "layoutOf" (calls "fieldsLayout")) True
+    , testAssertEq (Set.fromList (map supportName ["simpleLayout", "sizedArray", "declaredName", "lookupDecl", "wordLayout", "roundUp"]) `Set.isSubsetOf` calls (prefix ++ "layoutOf")) True
+    , testAssertEq (Set.member (supportName "roundUp") (calls (prefix ++ "fieldsLayout"))) True
+    , testAssertEq (Set.member (prefix ++ "layoutOf") (calls (prefix ++ "fieldsLayout"))) True
     , testAssertEq (Set.member (supportName "declNamed") (calls (supportName "lookupDecl"))) True
     , testAssertEq (Set.member ("<" ++ stdName "string" "String" ++ ">::concat") (calls (supportName "joinWith"))) True
     , testAssertEq (Set.member "data$codec$codec$catStrings" (calls (supportName "joinWith"))) False
@@ -368,11 +387,12 @@ directCalls (loaded, compiled, program) = firstFailure
     , testAssertEq (Set.member (supportName "renderTypeWith") (calls (supportName "runtimeTypeKey"))) True
     , testAssertEq (Set.member "data$codec$codec$catStrings" (calls (supportName "renderTypeWith"))) True
     , testAssertEq (Set.member "data$codec$codec$catStrings" (calls (supportName "renderSize"))) True
-    , testAssertEq (Set.member stringThen (calls "global")) (Mod.moduleName (Mod.packageEntryModule loaded) /= Just "mir_erase")
+    , testAssertEq (Set.member (if Mod.moduleName (Mod.packageEntryModule loaded) == Just "emit" then stringThen else "<" ++ stdName "string" "String" ++ ">::concat") (calls (prefix ++ "global"))) (Mod.moduleName (Mod.packageEntryModule loaded) /= Just "mir_erase")
     , testAssertEq [name | name <- Map.keys (I.ifFunctions entry), name `elem` sharedFunctions || any (\local -> ("$" ++ local) `isInfixOf` name && not ("<" `isPrefixOf` name)) sharedFunctions] []
     ]
   where
     entry = interfaceOf (Mod.packageEntryModule loaded) compiled
+    prefix = maybe "" phasePrefix (Mod.moduleName (Mod.packageEntryModule loaded))
     calls name = case Map.lookup name (M.progFunctions program) of
         Nothing -> Set.empty
         Just fn -> Set.fromList [callee | block <- Map.elems (M.fnBlocks fn), M.Call (M.Const (M.CFn callee)) _ _ _ <- [M.blockTerminator block]]

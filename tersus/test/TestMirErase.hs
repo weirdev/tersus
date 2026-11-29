@@ -370,7 +370,7 @@ metadataBorrows =
         Error e -> Just e
         Ok owned ->
             let large ty = case ty of
-                    TNamed name _ -> name `elem` ["HashMap", "mir$reader$reader$Function", "mir$reader$reader$LocalDecl", "data$codec$codec$Type"]
+                    TNamed name _ -> name `elem` ["HashMap", "std$map$map$HashMap", "mir$reader$reader$Function", "mir$reader$reader$LocalDecl", "data$codec$codec$Type"]
                     _ -> False
                 check name = case Map.lookup name (progFunctions owned) of
                     Nothing -> ["missing " ++ name]
@@ -382,7 +382,7 @@ metadataBorrows =
                         , Just decl <- [Map.lookup dest (fnLocals fn)]
                         , large (localType decl)
                         ]
-                failures = concatMap check ["indexLocals", "localInfo", "castProblem", "eraseProgram"]
+                failures = concatMap check ["mir$erase$erase$indexLocals", "mir$erase$erase$localInfo", "mir$erase$erase$castProblem", "mir$erase$erase$eraseProgram"]
              in if null failures then Nothing else Just (unlines failures)
   where
     copies (CopyOf _) = True
