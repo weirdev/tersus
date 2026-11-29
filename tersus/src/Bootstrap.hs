@@ -16,8 +16,8 @@ module Bootstrap
 import qualified Mir as M
 import MirData (writeOwnedProgram)
 import Native (buildExecutable, runWithInput)
-import MirHousekeeping (emitterEntry, ownedToolWith)
-import Pipeline (ownedSource)
+import MirHousekeeping (emitFusedWith, emitterEntry, ownedToolWith)
+import Pipeline (compileSource, prepareForNative)
 import Seed (cachedSeed, compilerSnapshotHash, seedHash, seedSha256, seedUrl, stageZero)
 import ValidatorNative (cachedBootstrapEmitter, cachedBootstrapSourceEmitter)
 import Utils
@@ -65,11 +65,11 @@ cachedEmitter = cachedBootstrapEmitter
 cachedSourceEmitter :: IO (Result FilePath String)
 cachedSourceEmitter = cachedBootstrapSourceEmitter
 
--- The LLVM IR of a program, by the emitter in Tersus
+-- The LLVM IR of a program, by the emitter in Tersus (fused mono/ownership/verify/emit)
 tersusLlvm :: String -> IO (Result String String)
-tersusLlvm source = case ownedSource source of
+tersusLlvm source = case compileSource source `bindResult` prepareForNative of
     Error e -> pure (Error e)
-    Ok owned -> llvmOfOwned owned
+    Ok lowered -> emitFusedWith cachedEmitter lowered
 
 -- The LLVM IR of a program that who owns each value has been made explicit in (the owned MIR of Pipeline), by the emitter in
 -- Tersus: what `tersusLlvm` does with what `ownedSource` gives, for a caller that has the program already.

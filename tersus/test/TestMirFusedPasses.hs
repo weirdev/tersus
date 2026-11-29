@@ -4,7 +4,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import System.Exit (ExitCode (..))
 
-import Bootstrap (cachedSourceEmitter, emitWith)
+import Bootstrap (cachedSourceEmitter, emitWith, llvmOfOwned, tersusLlvm)
 import Link (pruneProgram)
 import qualified Mir as M
 import MirData (readCheckedLowered, readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
@@ -12,7 +12,7 @@ import MirHousekeeping (eraseGhosts, expandRefWrites, insertOwnership, verifyPro
 import MirOwnershipData (ownershipInput, restoreOwnership)
 import MirPass (programData)
 import Native (runWithInputFull)
-import Pipeline (compileSource, nativeProgram, ownedOfProgram, validatedSource)
+import Pipeline (compileSource, nativeProgram, ownedOfProgram, ownedSource, validatedSource)
 import TestHarness
 import TestNative (clangAvailable)
 import Types (Size (..), Type (..))
@@ -25,6 +25,7 @@ testMirFusedPasses = TestList "testMirFusedPasses"
     , TestCase "pass prune-expand matches prune followed by expand and refuses malformed MIR3" pruneExpandParity
     , TestCase "pass mono-ownership-emit matches unfused mono, ownership, verify, and emit" monoOwnershipEmitParity
     , TestCase "pass ownership-emit matches unfused ownership, verify, emit, and exit-code separation" ownershipEmitParity
+    , TestCase "tersusLlvm fused backend matches unfused ownedSource + llvmOfOwned byte-for-byte" endToEndFusedParity
     ]
 
 withSourceEmitter :: (FilePath -> IO TestResult) -> IO TestResult
@@ -245,3 +246,21 @@ splitReceipt out = case break (isPrefixOf "data ") (lines out) of
 
 trimEnd :: String -> String
 trimEnd = reverse . dropWhile (== '\n') . reverse
+
+endToEndFusedParity :: IO TestResult
+endToEndFusedParity = do
+    available <- clangAvailable
+    if not available then pure Nothing else do
+        let sources =
+                [ "struct Wrap<T> { x: T }; fn keep<T>(w: Wrap<T>) -> T { return w.x; }; xs = [1, 2, 3]; return size(keep(Wrap<List<Int>> { x: xs }));"
+                , "struct Pair { a: Int, b: Int }; fn sum(p: Pair) -> Int { return p.a + p.b; }; return sum(Pair { a: 20, b: 22 });"
+                , "fn id<T>(x: T) -> T { return x; }; xs = id([1, 2]); let f: Closure<fn() -> Int> = move fn() -> Int => size(xs); return f();"
+                ]
+            checkOne src = do
+                fused <- tersusLlvm src
+                unfused <- case ownedSource src of
+                    Error e -> pure (Error e)
+                    Ok owned -> llvmOfOwned owned
+                pure (testAssertEq fused unfused)
+        results <- mapM checkOne sources
+        pure (foldr orElse Nothing results)

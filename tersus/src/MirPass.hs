@@ -1,4 +1,4 @@
-module MirPass (programData, runPassWith, validationMonoRequest, runMonoOwnershipPassWith) where
+module MirPass (programData, runPassWith, validationMonoRequest, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith) where
 
 import Data.Char (isSpace)
 import Data.List (isPrefixOf)
@@ -62,6 +62,50 @@ runMonoOwnershipPassWith tool input = do
                             | take 1 (lines owned) /= ["tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
                             | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgram owned) `bindResult` \output ->
                                 agreeing original output `bindResult` \_ -> restoreOwnership original output
+
+runPruneExpandPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
+runPruneExpandPassWith tool input = do
+    made <- tool
+    case made of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            (code, out, errors) <- runWithInputFull executable input
+            pure $ case monoReceipt out of
+                Nothing -> case code of
+                    ExitFailure n -> Error ("the linker written in Tersus exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+                    ExitSuccess
+                        | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                        | not (null (trim errors)) -> Error ("the linker written in Tersus reported: " ++ trimEnd (decodeUtf8 errors))
+                        | otherwise -> stage "the linker written in Tersus wrote unreadable MIR3: " (mapResult lowProgram (readCheckedLowered out)) `bindResult` \_ -> Error "the ownership tool did not write MIR version 2"
+                Just (pruned, expanded) -> case mapResult lowProgram (readCheckedLowered pruned) of
+                    Error e -> case code of
+                        ExitFailure n -> Error ("the linker written in Tersus exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+                        ExitSuccess
+                            | not (null (trim errors)) -> Error ("the linker written in Tersus reported: " ++ trimEnd (decodeUtf8 errors))
+                            | otherwise -> Error ("the linker written in Tersus wrote unreadable MIR3: " ++ e)
+                    Ok original -> case code of
+                        ExitFailure n -> Error ("the ownership tool exited with " ++ show n ++ ": " ++ trimEnd errors)
+                        ExitSuccess
+                            | trim expanded == "1" -> Error ("the ownership tool refused expand: " ++ trimEnd errors)
+                            | not (null (trim errors)) -> Error ("the ownership tool reported: " ++ trimEnd errors)
+                            | take 1 (lines expanded) /= ["tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
+                            | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgram expanded) `bindResult` restoreOwnership original
+
+runFusedEmitPassWith :: IO (Result FilePath String) -> String -> IO (Result String String)
+runFusedEmitPassWith tool input = do
+    made <- tool
+    case made of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            (code, out, errors) <- runWithInputFull executable input
+            pure $ case code of
+                ExitFailure n -> Error ("Native code failed: the emitter exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+                ExitSuccess
+                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                    | trim out == "2" -> Error ("Ownership failed: " ++ trimEnd (decodeUtf8 errors))
+                    | trim out == "3" -> Error ("Native code failed: " ++ trimEnd (decodeUtf8 errors))
+                    | not (null (trim errors)) -> Error ("Native code failed: " ++ trimEnd (decodeUtf8 errors))
+                    | otherwise -> Ok out
 
 monoReceipt :: String -> Maybe (String, String)
 monoReceipt out = case break (isPrefixOf "data ") (lines out) of

@@ -53,9 +53,13 @@ metadata preservation on compiler inputs.
   production Tersus tools hosted by `MirHousekeeping`. `MirVerify.hs` and
   `MirGhost.hs` are deleted. The host restores metadata omitted by their
   runtime data views. The MIR executor runs only the recursive erasure of the
-  List/Box library during tool construction. Cold tool builds (E1, checker,
-  eraser, P1 and the unchecked validator) run concurrently; their prepared
-  owned-MIR inputs are cached per compiler snapshot, entry and flags, and each
+  List/Box library during tool construction. In production `mir::verify` and
+  `mir::erase` dispatch inside the emitter executable (`pass verify` and
+  `pass erase`), eliminating separate checker and eraser tool builds, while
+  `pass prune-expand`, `pass mono-ownership-emit`, and `pass ownership-emit`
+  fuse adjacent backend stages in one emitter process. Cold tool builds (E1,
+  P1, and the unchecked validator) run concurrently; their prepared owned-MIR
+  inputs are cached per compiler snapshot, entry and flags, and each
   executable's identity is the actual prepared bytes.
 - **Parsing:** `lib/parser/` supplies native P1. `Parse.hs` and the
   Haskell-parser selector are deleted. P0 is the pinned native parser seed;

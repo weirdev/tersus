@@ -97,12 +97,15 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     reader, checker, eraser and emitter, and the elaborator, and says what running them with no input does.
     `mir/emit/emit.tersus` is the LLVM emitter written in Tersus, and
     `mir/mir_reader/mir_reader.tersus` / `mir/mir_verify/mir_verify.tersus` /
-    `mir/mir_erase/mir_erase.tersus` are the MIR reader, the MIR checker and
-    the ghost erasure. The host runs the checker and the erasure on the MIR as
-    data (`MirHousekeeping`); they are the production path.
-    `mir/ownership/` holds the ownership and reference-write passes; the
-    emitter's executable runs them when its input starts with `pass ownership`
-    or `pass expand`. `mir/mono/` specializes native generic functions over
+    `mir/mir_erase/mir_erase.tersus` are the standalone MIR reader, checker and
+    ghost-erasure entries; the shared verifier and eraser modules live in
+    `mir/verify/` and `mir/erase/` and are dispatched directly by the emitter
+    (`pass verify`, `pass erase`) so `MirHousekeeping` builds no separate
+    checker or eraser executables.
+    `mir/ownership/` holds the ownership, reference-write, and fused backend
+    passes; the emitter's executable runs `pass ownership`, `pass expand`,
+    `pass prune-expand`, `pass mono-ownership`, `pass mono-ownership-emit`, and
+    `pass ownership-emit`. `mir/mono/` specializes native generic functions over
     the complete `mir/full/` MIR3 codec; the emitter dispatches `pass mono`.
     The native seed contains this dispatcher. Compiled validation uses the
     separate `pass validation-mono` over `mir/validationmono/` before proof
