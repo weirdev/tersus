@@ -44,14 +44,17 @@ module Native
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, withMVar)
-import Control.Exception (Exception (..), IOException, SomeException, bracket, bracketOnError, evaluate, finally, mask, mask_, onException, throwIO, try)
-import Control.Monad (forM)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
+import Control.Exception (Exception (..), IOException, SomeException, bracket, bracketOnError, bracket_, evaluate, finally, mask, mask_, onException, throwIO, try)
+import Control.Monad (forM, forM_, when)
 import Data.Char (isHexDigit)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (foldl', isInfixOf, isPrefixOf, isSuffixOf, sortOn)
+import Data.Maybe (isJust)
+import Data.Ord (Down (..))
 import GHC.Clock (getMonotonicTime)
 import GHC.Conc (getNumProcessors)
 import GHC.IO.Encoding (char8)
-import System.Directory (XdgDirectory (..), createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, getXdgDirectory, removeFile, renameFile)
+import System.Directory (XdgDirectory (..), createDirectoryIfMissing, doesFileExist, findExecutable, getTemporaryDirectory, getXdgDirectory, removeFile, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (..), hClose, hGetContents, hIsTerminalDevice, hPutStr, hPutStrLn, hSetEncoding, openFile, stderr, stdin)
@@ -242,6 +245,19 @@ runFreestanding checked ir args = do
                 Ok <$> waitOwnedProcess (proc exe args){create_group = not terminal, delegate_ctlc = terminal})
         `finally` removeIfExists exe
 
+{-# NOINLINE clangCompileSlots #-}
+clangCompileSlots :: QSem
+clangCompileSlots = unsafePerformIO (availableProcessors >>= newQSem . max 1)
+
+-- Each ThinLTO link runs --thinlto-jobs=N across all cores, so serialize links to avoid oversubscription.
+{-# NOINLINE lldLinkSlot #-}
+lldLinkSlot :: QSem
+lldLinkSlot = unsafePerformIO (newQSem 1)
+
+{-# NOINLINE hasLld #-}
+hasLld :: Bool
+hasLld = unsafePerformIO (isJust <$> findExecutable "ld.lld")
+
 buildWith :: NativeTarget -> Bool -> String -> [String] -> FilePath -> String -> IO (Result () String)
 buildWith target forceFreestanding opt flags output ir = case requireFreestandingTarget target of
     Error e -> pure (Error e)
@@ -257,27 +273,152 @@ buildWith target forceFreestanding opt flags output ir = case requireFreestandin
                 case shimRes of
                     Error e -> pure (Error e)
                     Ok shimObj -> do
-                        tmp <- getTemporaryDirectory
-                        irFile <- writeTemporary tmp "tersus.ll" ir
-                        progObj <- writeTemporary tmp "tersus.o" ""
-                        (do
-                            let compileFlags =
-                                    [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"]
-                                        ++ extraFlags
-                                        ++ ["-c", "-o", progObj, irFile]
-                            (c1, o1, e1) <- runCommandWithInputFull "clang" compileFlags ""
-                            case c1 of
-                                ExitFailure _ -> pure (Error ("clang failed:\n" ++ o1 ++ e1))
-                                ExitSuccess -> do
-                                    let linkFlags =
-                                            if hosted
-                                                then ["-o", output, progObj, coreObj, shimObj]
-                                                else ["-nostdlib", "-static", "-o", output, progObj, coreObj, shimObj]
-                                    (c2, o2, e2) <- runCommandWithInputFull "clang" linkFlags ""
-                                    pure $ case c2 of
-                                        ExitSuccess -> Ok ()
-                                        ExitFailure _ -> Error ("clang failed:\n" ++ o2 ++ e2))
-                            `finally` (removeIfExists irFile >> removeIfExists progObj)
+                        procs <- availableProcessors
+                        case (opt == "-O2", hasLld, procs > 1, not (null (drop 200000 ir))) of
+                            (True, True, True, True) | Just chunks <- splitModuleIr (max 4 procs) ir ->
+                                buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks
+                            _ -> buildSingle hosted opt extraFlags coreObj shimObj output ir
+
+buildSingle :: Bool -> String -> [String] -> FilePath -> FilePath -> FilePath -> String -> IO (Result () String)
+buildSingle hosted opt extraFlags coreObj shimObj output ir = do
+    tmp <- getTemporaryDirectory
+    irFile <- writeTemporary tmp "tersus.ll" ir
+    progObj <- writeTemporary tmp "tersus.o" ""
+    (do
+        let compileFlags =
+                [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"]
+                    ++ extraFlags
+                    ++ ["-c", "-o", progObj, irFile]
+        (c1, o1, e1) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots)
+            (runCommandWithInputFull "clang" compileFlags "")
+        case c1 of
+            ExitFailure _ -> pure (Error ("clang failed:\n" ++ o1 ++ e1))
+            ExitSuccess -> do
+                let linkFlags =
+                        if hosted
+                            then ["-o", output, progObj, coreObj, shimObj]
+                            else ["-nostdlib", "-static", "-o", output, progObj, coreObj, shimObj]
+                (c2, o2, e2) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots)
+                    (runCommandWithInputFull "clang" linkFlags "")
+                pure $ case c2 of
+                    ExitSuccess -> Ok ()
+                    ExitFailure _ -> Error ("clang failed:\n" ++ o2 ++ e2))
+        `finally` (removeIfExists irFile >> removeIfExists progObj)
+
+-- Partition large Tersus-emitted LLVM IR modules into independent translation units and link with
+-- ThinLTO (-flto=thin -fuse-ld=lld) so optimization and codegen run across all cores while preserving
+-- cross-function inlining speed.
+buildSplitThinLto :: Int -> Bool -> String -> [String] -> FilePath -> FilePath -> FilePath -> [String] -> IO (Result () String)
+buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks = do
+    tmp <- getTemporaryDirectory
+    bracket
+        (forM chunks $ \chunk -> do
+            ll <- writeTemporary tmp "tersus_part.ll" chunk
+            return (ll, ll ++ ".o"))
+        (\pairs -> forM_ pairs $ \(ll, obj) -> removeIfPresent ll >> removeIfPresent obj)
+        (\pairs -> do
+            let compileOne (ll, obj) = bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $ do
+                    let compileFlags = [opt, "-flto=thin", "-ffreestanding", "-fno-builtin", "-Wno-override-module"] ++ extraFlags ++ ["-c", ll, "-o", obj]
+                    (code, out, err) <- runCommandWithInputFull "clang" compileFlags ""
+                    return $ case code of
+                        ExitSuccess -> Ok obj
+                        ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err)
+            outcomes <- runConcurrently (max 1 procs) (map compileOne pairs)
+            case [e | Error e <- outcomes] of
+                e : _ -> return (Error e)
+                [] -> do
+                    let objects = [obj | Ok obj <- outcomes]
+                        jobs = "-Wl,--thinlto-jobs=" ++ show (max 1 procs)
+                        linkFlags =
+                            ["-flto=thin", "-fuse-ld=lld", jobs, "-Wno-override-module"]
+                                ++ extraFlags
+                                ++ (if hosted then [] else ["-nostdlib", "-static"])
+                                ++ ["-o", output]
+                                ++ objects
+                                ++ [coreObj, shimObj]
+                    (code, out, err) <- bracket_ (waitQSem lldLinkSlot) (signalQSem lldLinkSlot) $
+                        bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $
+                            runCommandWithInputFull "clang" linkFlags ""
+                    return $ case code of
+                        ExitSuccess -> Ok ()
+                        ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err))
+
+runConcurrently :: Int -> [IO a] -> IO [a]
+runConcurrently limit actions = do
+    queue <- newMVar (zip [0 :: Int ..] actions)
+    results <- newMVar Map.empty
+    let worker = do
+            next <- modifyMVar queue $ \items -> case items of
+                [] -> pure ([], Nothing)
+                item : rest -> pure (rest, Just item)
+            case next of
+                Nothing -> pure ()
+                Just (idx, action) -> do
+                    val <- action
+                    modifyMVar results (\m -> pure (Map.insert idx val m, ()))
+                    worker
+    doneVars <- forM [1 .. max 1 (min limit (length actions))] $ \_ -> do
+        done <- newEmptyMVar
+        tid <- forkIOWithUnmask $ \unmask -> do
+            r <- try (unmask worker) :: IO (Either SomeException ())
+            putMVar done r
+        pure (tid, done)
+    outcomes <- (forM doneVars (takeMVar . snd)) `onException` forM_ doneVars (killThread . fst)
+    case [ex | Left ex <- outcomes] of
+        ex : _ -> throwIO ex
+        [] -> do
+            m <- readMVar results
+            pure [m Map.! idx | idx <- [0 .. length actions - 1]]
+
+removeIfPresent :: FilePath -> IO ()
+removeIfPresent path = do
+    present <- doesFileExist path
+    when present (removeFile path)
+
+splitModuleIr :: Int -> String -> Maybe [String]
+splitModuleIr maxChunks ir = do
+    let (header, funcs) = partitionIr (lines ir)
+    if length funcs < 16 || not (all isSafeHeaderLine header) || not (all (isSafeDefLine . head) funcs)
+        then Nothing
+        else Just (renderChunks (min maxChunks (length funcs)) header funcs)
+  where
+    partitionIr = go [] []
+      where
+        go hdr fns [] = (reverse hdr, reverse fns)
+        go hdr fns (l : rest)
+            | "define " `isPrefixOf` l =
+                let (body, after) = break (== "}") rest
+                 in case after of
+                        "}" : more -> go hdr ((l : body ++ ["}"]) : fns) more
+                        _ -> (["@invalid"], [])
+            | otherwise = go (l : hdr) fns rest
+    isSafeHeaderLine l
+        | "@" `isPrefixOf` l = " = private constant " `isInfixOf` l || " = private unnamed_addr constant " `isInfixOf` l
+        | otherwise = True
+    isSafeDefLine l = ("define internal " `isPrefixOf` l || "define i32 @main(" `isPrefixOf` l) && " {" `isSuffixOf` l
+    toHiddenDef l
+        | "define internal " `isPrefixOf` l = "define hidden " ++ drop (length "define internal ") l
+        | otherwise = l
+    toDecl l =
+        let sig = take (length l - 2) l
+         in if "define internal " `isPrefixOf` sig
+                then "declare hidden " ++ drop (length "define internal ") sig
+                else "declare " ++ drop (length "define ") sig
+    renderChunks k header funcs =
+        let sorted = sortOn (Down . length) funcs
+            buckets = foldl' place (replicate k (0 :: Int, [])) sorted
+            place bs fn =
+                let n = length fn
+                    idx = snd (minimum [(sz, i) | (i, (sz, _)) <- zip [0 :: Int ..] bs])
+                 in [if i == idx then (sz + n, fn : xs) else (sz, xs) | (i, (sz, xs)) <- zip [0 :: Int ..] bs]
+            chunkFns = map (reverse . snd) buckets
+            declsPerChunk = map (map (toDecl . head)) chunkFns
+            headerText = unlines header
+         in [ headerText
+                ++ unlines (concat [ds | (j, ds) <- zip [0 :: Int ..] declsPerChunk, j /= i])
+                ++ unlines (concat [toHiddenDef (head fn) : tail fn | fn <- fns])
+            | (i, fns) <- zip [0 :: Int ..] chunkFns
+            ]
 
 runtimeCoreObject :: IO (Result FilePath String)
 runtimeCoreObject = do
