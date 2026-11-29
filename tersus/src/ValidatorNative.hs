@@ -38,7 +38,7 @@ import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValid
 import MirPass (programData, runPassWith, validationMonoRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputFull, raiseStack)
-import SelfHostedMir (encode, encodeLibrary, encodePrepared, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
+import SelfHostedMir (encode, encodeLibrary, encodePrepared, encodePreparedTasks, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
 
@@ -158,12 +158,12 @@ validationRefusals raw = do
     prepared <- prepareValidationWith (nativeValidationPass Nothing) False raw
     case prepared of
         Error e -> pure (Error e)
-        Ok (producer, view) -> case encodePrepared False view of
+        Ok (producer, view) -> case encodePreparedTasks False view of
             Left what -> pure (Error (unmodeledFeature what))
-            Right functions -> stream producer view functions
+            Right tasks -> stream producer view tasks
   where
-    stream producer view functions = do
-        sized <- evaluate (forcedSizes [(name, function, functionSize function) | (name, function) <- functions])
+    stream producer view tasks = do
+        sized <- evaluate (forcedSpine tasks)
         selected <- maybe emitterIdentity (pure . Ok) producer
         case selected of
             Error e -> pure (Error e)
@@ -175,14 +175,16 @@ validationRefusals raw = do
                     (_, Error e) -> pure (Error e)
                     (Ok key, Ok exe) -> do
                         _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe)
-                        let check (_, function, _) = case serializeFunction function of
-                                Left e -> pure (Left e)
-                                Right text -> Right <$> storedOrChecked key (pure (Ok exe)) text
-                        checked <- inParallelBy (\(_, _, size) -> size) check sized
+                        let check (_, _, encoded) = case encoded of
+                                Left what -> pure (Left (unmodeledFeature what))
+                                Right function -> case serializeFunction function of
+                                    Left e -> pure (Left e)
+                                    Right text -> Right <$> storedOrChecked key (pure (Ok exe)) text
+                        checked <- inParallelBy (\(_, blocks, _) -> blocks) check sized
                         pure $ case [e | Left e <- checked] of
                             e : _ -> Error e
                             [] -> Ok [message | ((name, _, _), Right outcome) <- zip sized checked, Just message <- [failure view name outcome]]
-    forcedSizes items = foldr (\(_, _, size) rest -> size `seq` rest) () items `seq` items
+    forcedSpine items = foldr (\(name, blocks, _) rest -> fullyEvaluated name `seq` blocks `seq` rest) () items `seq` items
     failure _ name (Error e) = Just ("the compiled validator could not check " ++ name ++ ": " ++ e)
     failure view name (Ok verdict@(status, _, _))
         | status /= 0 = Just (refusalMessage False (Just view) name verdict)
