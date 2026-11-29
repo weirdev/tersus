@@ -5,7 +5,7 @@
 -- does not fully model is reported as an Unmodeled verdict, never accepted.
 module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
-    , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
+    , encode, encodeLibrary, encodePrepared, encodePreparedTasks, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     ) where
 
@@ -4113,6 +4113,23 @@ encodeAs physical program = fmap (map withoutFunctionNotes) (encodeNoted physica
 encodePrepared :: Bool -> M.Program -> Either String [(Name, (MirValue, MirValue, Integer))]
 encodePrepared physical program = fmap (map withoutFunctionNotes) (encodeMono physical program)
 
+-- Whole-program structural checks run once up front while each function's encoding stays lazy so
+-- ValidatorNative.validationRefusals can encode, serialize, and check functions in parallel across cores.
+encodePreparedTasks :: Bool -> M.Program -> Either String [(Name, Int, Either String (MirValue, MirValue, Integer))]
+encodePreparedTasks physical program = do
+    (functions, invariants, types, rules', effects, checkedFns, witnesses) <- prepareMono physical program
+    let encodeOne fn = case encodeFunction physical (M.progStorage program) types invariants functions effects rules' True fn of
+            Nothing -> Left ("an operation in " ++ M.fnName fn)
+            Just (blocks, state, entry) -> Right (withoutNotes blocks, state, entry)
+        fnTasks = [(M.fnName fn, Map.size (M.fnBlocks fn), encodeOne fn) | fn <- checkedFns]
+        witnessTasks = [(M.fnName fn, Map.size (M.fnBlocks fn), encodeOne fn) | fn <- witnesses]
+        ruleTasks = [("rule " ++ name, 1, Right (withoutNotes blocks, state, entry)) | entry@(name, _) <- Map.toList rules', Just (blocks, state, entry) <- [encodeRule rules' entry]]
+        mainFn = M.progMain program
+        mainTask = (M.fnName mainFn, Map.size (M.fnBlocks mainFn), encodeOne mainFn)
+    -- Force shared whole-program structures before parallel workers touch them.
+    seq (Map.size functions + Map.size invariants + Map.size types + Map.size rules' + Set.size (fst effects) + Set.size (snd effects))
+        (Right (fnTasks ++ witnessTasks ++ ruleTasks ++ [mainTask]))
+
 withoutFunctionNotes :: (Name, (MirValue, MirValue, Integer)) -> (Name, (MirValue, MirValue, Integer))
 withoutFunctionNotes (name, (blocks, state, entry)) = (name, (withoutNotes blocks, state, entry))
 
@@ -4207,7 +4224,17 @@ retainValidationTemplates original mono = mono
     }
 
 encodeMono :: Bool -> M.Program -> Either String [(Name, (MirValue, MirValue, Integer))]
-encodeMono physical program
+encodeMono physical program = do
+    (functions, invariants, types, rules', effects, checkedFns, witnesses) <- prepareMono physical program
+    let encodeOne fn = maybe (Left ("an operation in " ++ M.fnName fn)) (\v -> Right (M.fnName fn, v)) (encodeFunction physical (M.progStorage program) types invariants functions effects rules' True fn)
+    checked <- traverse encodeOne checkedFns
+    checkedConversions <- traverse encodeOne witnesses
+    main <- encodeOne (M.progMain program)
+    let ruleEntries = [("rule " ++ name, v) | entry@(name, _) <- Map.toList rules', Just v <- [encodeRule rules' entry]]
+    pure (checked ++ checkedConversions ++ ruleEntries ++ [main])
+
+prepareMono :: Bool -> M.Program -> Either String (Map.Map Name M.Function, Map.Map Name [ValidationStatement], Map.Map Name M.TypeDecl, Rules, (Set.Set Name, Set.Set Name), [M.Function], [M.Function])
+prepareMono physical program
     | Just fn <- find unsupportedFunction allFunctions = Left ("a type of a local, the result or a reference result of " ++ M.fnName fn)
     | Just (name, _) <- find (unsupportedDecl . snd) (Map.toList (M.progTypes program)) = Left ("a field type of " ++ name)
     | Just (whereUsed, _) <- find (not . validAnnotation . snd) declaredTypes = Left ("an invalid function type contract in " ++ whereUsed)
@@ -4228,7 +4255,6 @@ encodeMono physical program
             types = M.progTypes program
         rules' <- maybe (Left "an axiom or proof rule") Right (collectRules program)
         let effects = (M.readersOfInput program, inputReadersOf functions)
-            encodeOne fn = maybe (Left ("an operation in " ++ M.fnName fn)) (\v -> Right (M.fnName fn, v)) (encodeFunction physical (M.progStorage program) types invariants functions effects rules' True fn)
         conversions <- fmap (Set.toAscList . Set.fromList . concat) (traverse fnConversions allFunctions)
         case indirectCycle functions (M.progMain program) conversions of
             Just name -> Left ("potential recursion through a function value in " ++ name)
@@ -4239,11 +4265,8 @@ encodeMono physical program
             _ -> maybe (Left ("an unsupported function conversion: " ++ show (conversionName coercion))) Right
                 (conversionWitness (M.progStorage program) types functions index coercion)) (zip [1 ..] conversions)
         -- Bounded bodies and their check functions are validated generically, not again in every copy.
-        checked <- traverse encodeOne [fn | fn <- Map.elems functions, not (externFunction fn), not ("builtin::" `isPrefixOf` M.fnName fn), validated fn]
-        checkedConversions <- traverse encodeOne witnesses
-        main <- encodeOne (M.progMain program)
-        let ruleEntries = [("rule " ++ name, v) | entry@(name, _) <- Map.toList rules', Just v <- [encodeRule rules' entry]]
-        pure (checked ++ checkedConversions ++ ruleEntries ++ [main])
+        let checkedFns = [fn | fn <- Map.elems functions, not (externFunction fn), not ("builtin::" `isPrefixOf` M.fnName fn), validated fn]
+        pure (functions, invariants, types, rules', effects, checkedFns, witnesses)
   where
     allFunctions = M.progMain program : Map.elems (M.progFunctions program)
     declaredTypes = [(M.fnName f, ty) | f <- allFunctions, ty <- map M.localType (Map.elems (M.fnLocals f)) ++ maybe [] pure (M.fnReturns f)]
