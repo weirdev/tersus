@@ -398,7 +398,7 @@ measuredPeaksMiB =
     , ("testMirOwnership", 4096)
     , ("testMirPacks", 4608)
     , ("testMirReader", 1536)
-    , ("testMirSupport", 8448)
+    , ("testMirSupport", 11264)
     , ("testMirVerify:1/4", 3328)
     , ("testMirVerify:2/4", 3840)
     , ("testMirVerify:3/4", 2816)
