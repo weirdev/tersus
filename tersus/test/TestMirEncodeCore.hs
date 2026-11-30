@@ -1,10 +1,12 @@
 module TestMirEncodeCore (testMirEncodeCore) where
 
 import Control.Concurrent.MVar (MVar, newMVar)
+import Data.Char (toLower)
 import Data.List (isInfixOf)
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
+import AstData (readParsed)
 import FieldPaths (fieldPaths)
 import qualified Mir as M
 import MirEval (MirValue (..))
@@ -12,10 +14,13 @@ import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
 import SelfHostedMir (encodePrepared)
+import StdLib (builtinFunct)
+import qualified Syntax as S
 import TestHarness
 import TestMirReader (programExecutable)
 import TestNative (clangAvailable)
 import Types (Type (..))
+import qualified Types as T
 import Utils
 import ValidatorNative (prepareEncodedTexts)
 
@@ -33,6 +38,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "an unrepresentable forall template leaves no steps or term allocations" templateRollbackParity
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     , TestCase "variant assumptions, casts and checked forall bodies match Haskell" variantProofParity
+    , TestCase "all pointer builtin specs preserve parameter and clause order" builtinSpecParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -229,6 +235,30 @@ variantProofParity = withProbe $ \exe -> compareProofRuleWith exe "variantTerms"
     , "};"
     , "return 0;"
     ]
+
+builtinSpecParity :: IO TestResult
+builtinSpecParity = withProbe $ \exe -> foldr orElse Nothing <$> mapM (check exe) builtins
+  where
+    builtins =
+        [ T.AddrNull, T.AddrOffset, T.AddrCast, T.AddrToInt, T.AddrFromInt, T.AddrAlloc, T.AddrGet, T.AddrWrite
+        , T.AddrTake, T.AddrDropValue, T.AddrDropRange, T.AddrResize, T.AddrFree
+        , T.BlockNew, T.BlockTaken, T.BlockResized, T.BlockSplitLo, T.BlockSplitHi, T.BlockJoin
+        , T.BlockAssume, T.BlockAssumeShared, T.BlockCast
+        , T.UninitEmpty, T.UninitNew, T.UninitGet, T.UninitTake, T.UninitDiscard
+        ]
+    wireName (c : cs) = toLower c : cs
+    wireName [] = []
+    check exe builtin = do
+        let key = wireName (show builtin)
+        (code, out, err) <- runWithInputFull exe ("builtin-spec " ++ key ++ "\nunused\n")
+        if code /= ExitSuccess || not (null err)
+            then pure (Just (key ++ ": " ++ show code ++ ": " ++ err))
+            else case builtinFunct builtin of
+                S.VFunct params ins outs _ extra -> pure $ case readParsed out of
+                    Error e -> Just (key ++ ": " ++ e)
+                    Ok actual -> fmap ((key ++ ": ") ++) $
+                        testAssertEq actual [S.ProofDef key params ins (outs ++ map S.ProofAssert extra) []]
+                _ -> pure (Just (key ++ ": Haskell registry returned a non-function value"))
 
 compareProofRule :: FilePath -> String -> String -> IO TestResult
 compareProofRule exe rule = compareProofRuleWith exe rule []
