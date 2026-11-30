@@ -696,6 +696,23 @@ sharedTransfer cx st moved rv = case rv of
         AddrToInt -> False
         AddrFromInt -> False
         Narrow _ _ -> False
+        BitAnd -> False
+        BitOr -> False
+        BitXor -> False
+        Shl -> False
+        Lshr -> False
+        Syscall0 -> False
+        Syscall1 -> False
+        Syscall2 -> False
+        Syscall3 -> False
+        Syscall4 -> False
+        Syscall5 -> False
+        Syscall6 -> False
+        RuntimeState -> False
+        RawLoadInt -> False
+        RawStoreInt -> False
+        RawLoadByte -> False
+        RawStoreByte -> False
   where
     -- (a move of what may be reached through a shared path is refused, so only what is read is carried on)
     carries os = any (sharedHeld cx st) [l | Just l <- map operandLocal os, l `notElem` moved]
@@ -906,6 +923,23 @@ assign cx pos st0 d rv = (base{stLoans = loans'', stExtraLoans = extras'', stFie
         AddrToInt -> Just none
         AddrFromInt -> Just none
         Narrow _ _ -> Just none
+        BitAnd -> Just none
+        BitOr -> Just none
+        BitXor -> Just none
+        Shl -> Just none
+        Lshr -> Just none
+        Syscall0 -> Just none
+        Syscall1 -> Just none
+        Syscall2 -> Just none
+        Syscall3 -> Just none
+        Syscall4 -> Just none
+        Syscall5 -> Just none
+        Syscall6 -> Just none
+        RuntimeState -> Just none
+        RawLoadInt -> Just none
+        RawStoreInt -> Just none
+        RawLoadByte -> Just none
+        RawStoreByte -> Just none
       where
         readOutOfList = maybe (Just none) (readOut . extrasOf) (listOperand >>= operandLocal)
         readOutOfLast = maybe (Just none) (readOut . loansOf) readOutSource

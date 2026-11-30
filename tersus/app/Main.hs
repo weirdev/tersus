@@ -8,6 +8,7 @@ import System.IO (hPutStr, hPutStrLn, stderr)
 
 import Bootstrap (llvmOfOwned)
 import Cli
+import Freestanding (buildFreestanding, runFreestanding)
 import qualified Modules
 import Native (buildExecutable, runExecutable)
 import Pipeline (compileModulesToOwned)
@@ -19,9 +20,9 @@ main = do
     -- (the arguments are the bytes they were given as, whatever the locale is: they are the arguments of the program too)
     setFileSystemEncoding char8
     args <- getArgs
-    case parseCompilerOptions args >>= \(options, rest) -> (\(command, file, programArgs) -> (options, command, file, programArgs)) <$> parseProgramArguments rest of
+    case parseCliOptions args >>= \(mode, options, rest) -> (\(command, file, programArgs) -> (mode, options, command, file, programArgs)) <$> parseProgramArguments rest of
         Nothing -> hPutStr stderr usage >> exitWith (ExitFailure 2)
-        Just (options, command, file, programArgs) -> do
+        Just (mode, options, command, file, programArgs) -> do
             source <- if file == "-" then Just <$> readSource file else pure Nothing
             captured <- Modules.captureSnapshot options file source
             case captured of
@@ -40,12 +41,16 @@ main = do
                         Error e -> failWith e
                         Ok ((output, errors), files) -> case command of
                             Build executable -> do
-                                built <- buildExecutable executable output
+                                built <- case mode of
+                                    PortableRuntime -> buildExecutable executable output
+                                    FreestandingRuntime checked -> buildFreestanding checked executable output
                                 case built of
                                     Error e -> failWith e
                                     Ok () -> return ()
                             Run -> do
-                                ran <- runExecutable output programArgs
+                                ran <- case mode of
+                                    PortableRuntime -> runExecutable output programArgs
+                                    FreestandingRuntime checked -> runFreestanding checked output programArgs
                                 case ran of
                                     Error e -> failWith e
                                     Ok ExitSuccess -> return ()

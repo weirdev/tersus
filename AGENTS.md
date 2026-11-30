@@ -60,6 +60,7 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `HashMap` (and its `Entry`) and `HashSet`, each importing what it uses from
     `std` explicitly.
   - `thread/thread`: the linear `Thread`, selected for programs that mention it.
+  - `sys/{mem,linux,console,alloc,io,sha256,runtime}`: zero-container freestanding OS, raw-page/fixed allocator (`System`, `Checked`, `Arena`, `Fixed`), buffered I/O, diagnostics, and SHA-256 modules built over explicit `intrinsic::*` machine/kernel ABI intrinsics (`src/Freestanding.hs`, `test/TestFreestanding.hs`). Not in the default prelude; links freestanding static Linux x86-64 binaries (`--freestanding`, `--freestanding-checked`) while preserving `LlvmRuntime` for default and non-Linux targets.
   - `lists/lists` and `box/box`: native-only List/Box helper modules, the
     temporary storage-operation hooks. `LibPackage` checks and lowers them
     separately; `MirHousekeeping` links them with `core`, which owns the structs

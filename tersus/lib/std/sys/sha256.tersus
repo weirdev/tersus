@@ -1,0 +1,250 @@
+// Pure Tersus FIPS 180-4 SHA-256 over raw byte buffers and files (zero allocating containers, zero List/Array/Box, zero external hash utilities).
+// Pulled forward from Phase 8 specifically for Phase 7 isolated seed verification (REQ-007).
+import std::word { toByte, toInt };
+import std::sys::mem { rtScratchBuf };
+import std::sys::linux { oRdonly, pageAlloc, pageFree, sysOpenAt, sysRead, sysClose };
+
+fn u32Add(a: Int, b: Int) -> Int [{ }] [{ affirm return >= 0; affirm return <= 4294967295; }] {
+    return intrinsic::bitAnd(intrinsic::bitAnd(a, 4294967295) + intrinsic::bitAnd(b, 4294967295), 4294967295);
+};
+
+fn u32Not(x: Int) -> Int [{ }] [{ affirm return >= 0; affirm return <= 4294967295; }] {
+    return intrinsic::bitAnd(intrinsic::bitXor(x, 4294967295), 4294967295);
+};
+
+fn rotr32(x: Int, n: Int) -> Int [{ affirm n >= 1; affirm n <= 31; }] [{ affirm return >= 0; affirm return <= 4294967295; }] {
+    v = intrinsic::bitAnd(x, 4294967295);
+    return intrinsic::bitAnd(intrinsic::bitOr(intrinsic::lshr(v, n), intrinsic::shl(v, 32 - n)), 4294967295);
+};
+
+fn shr32(x: Int, n: Int) -> Int [{ affirm n >= 1; affirm n <= 31; }] [{ affirm return >= 0; affirm return <= 4294967295; }] {
+    return intrinsic::bitAnd(intrinsic::lshr(intrinsic::bitAnd(x, 4294967295), n), 4294967295);
+};
+
+fn sha256K(i: Int) -> Int [{ affirm i >= 0; affirm i < 64; }] [{ }] {
+    if i < 16 {
+        if i = 0 { return 1116352408; }; if i = 1 { return 1899447441; };
+        if i = 2 { return 3049323471; }; if i = 3 { return 3921009573; };
+        if i = 4 { return 961987163; };  if i = 5 { return 1508970993; };
+        if i = 6 { return 2453635748; }; if i = 7 { return 2870763221; };
+        if i = 8 { return 3624381080; }; if i = 9 { return 310598401; };
+        if i = 10 { return 607225278; }; if i = 11 { return 1426881987; };
+        if i = 12 { return 1925078388; }; if i = 13 { return 2162078206; };
+        if i = 14 { return 2614888103; }; return 3248222580;
+    };
+    if i < 32 {
+        if i = 16 { return 3835390401; }; if i = 17 { return 4022224774; };
+        if i = 18 { return 264347078; };  if i = 19 { return 604807628; };
+        if i = 20 { return 770255983; };  if i = 21 { return 1249150122; };
+        if i = 22 { return 1555081692; }; if i = 23 { return 1996064986; };
+        if i = 24 { return 2554220882; }; if i = 25 { return 2821834349; };
+        if i = 26 { return 2952996808; }; if i = 27 { return 3210313671; };
+        if i = 28 { return 3336571891; }; if i = 29 { return 3584528711; };
+        if i = 30 { return 113926993; };  return 338241895;
+    };
+    if i < 48 {
+        if i = 32 { return 666307205; };  if i = 33 { return 773529912; };
+        if i = 34 { return 1294757372; }; if i = 35 { return 1396182291; };
+        if i = 36 { return 1695183700; }; if i = 37 { return 1986661051; };
+        if i = 38 { return 2177026350; }; if i = 39 { return 2456956037; };
+        if i = 40 { return 2730485921; }; if i = 41 { return 2820302411; };
+        if i = 42 { return 3259730800; }; if i = 43 { return 3345764771; };
+        if i = 44 { return 3516065817; }; if i = 45 { return 3600352804; };
+        if i = 46 { return 4094571909; }; return 275423344;
+    };
+    if i = 48 { return 430227734; };  if i = 49 { return 506948616; };
+    if i = 50 { return 659060556; };  if i = 51 { return 883997877; };
+    if i = 52 { return 958139571; };  if i = 53 { return 1322822218; };
+    if i = 54 { return 1537002063; }; if i = 55 { return 1747873779; };
+    if i = 56 { return 1955562222; }; if i = 57 { return 2024104815; };
+    if i = 58 { return 2227730452; }; if i = 59 { return 2361852424; };
+    if i = 60 { return 2428436474; }; if i = 61 { return 2756734187; };
+    if i = 62 { return 3204031479; }; return 3329325298;
+};
+
+// Fixed scratch regions inside rtScratchBuf() (bytes 2048..2688, disjoint from console/wait4 scratch at 0..256 and 3400..3584)
+fn sha256BlockBuf() -> Int [{ }] [{ }] { return rtScratchBuf() + 2048; };
+fn sha256SchedBuf() -> Int [{ }] [{ }] { return rtScratchBuf() + 2176; };
+
+struct Sha256State {
+    h0: Int, h1: Int, h2: Int, h3: Int,
+    h4: Int, h5: Int, h6: Int, h7: Int,
+    bufLen: Int,
+    totalBytes: Int,
+};
+
+fn sha256Init() -> Sha256State [{ }] [{ affirm return.bufLen = 0; affirm return.totalBytes = 0; }] {
+    return Sha256State {
+        h0: 1779033703, h1: 3144134277, h2: 1013904242, h3: 2773480762,
+        h4: 1359893119, h5: 2600822924, h6: 528734635,  h7: 1541459225,
+        bufLen: 0,
+        totalBytes: 0,
+    };
+};
+
+fn readBe32Raw(base: Int, offset: Int) -> Int [{ affirm offset >= 0; }] [{ affirm return >= 0; affirm return <= 4294967295; }] {
+    b0 = toInt(intrinsic::rawLoadByte(base + offset));
+    b1 = toInt(intrinsic::rawLoadByte(base + offset + 1));
+    b2 = toInt(intrinsic::rawLoadByte(base + offset + 2));
+    b3 = toInt(intrinsic::rawLoadByte(base + offset + 3));
+    return intrinsic::bitAnd(
+        intrinsic::bitOr(
+            intrinsic::bitOr(intrinsic::shl(b0, 24), intrinsic::shl(b1, 16)),
+            intrinsic::bitOr(intrinsic::shl(b2, 8), b3)
+        ),
+        4294967295
+    );
+};
+
+fn sha256Compress(st: Sha256State, blockAddr: Int) -> Sha256State [{ }] [{ affirm return.bufLen = 0; affirm return.totalBytes = st.totalBytes; }] {
+    sched = sha256SchedBuf();
+    i = 0;
+    while i < 16 [{ affirm i >= 0; affirm i <= 16; }] shrinks 16 - i {
+        d0 = intrinsic::rawStoreInt(sched + i * 8, readBe32Raw(blockAddr, i * 4));
+        i = i + 1;
+    };
+    while i < 64 [{ affirm i >= 16; affirm i <= 64; }] shrinks 64 - i {
+        w15 = intrinsic::rawLoadInt(sched + (i - 15) * 8);
+        w2 = intrinsic::rawLoadInt(sched + (i - 2) * 8);
+        w16 = intrinsic::rawLoadInt(sched + (i - 16) * 8);
+        w7 = intrinsic::rawLoadInt(sched + (i - 7) * 8);
+        s0 = intrinsic::bitXor(intrinsic::bitXor(rotr32(w15, 7), rotr32(w15, 18)), shr32(w15, 3));
+        s1 = intrinsic::bitXor(intrinsic::bitXor(rotr32(w2, 17), rotr32(w2, 19)), shr32(w2, 10));
+        d1 = intrinsic::rawStoreInt(sched + i * 8, u32Add(u32Add(w16, s0), u32Add(w7, s1)));
+        i = i + 1;
+    };
+    a = st.h0; b = st.h1; c = st.h2; d = st.h3;
+    e = st.h4; f = st.h5; g = st.h6; hh = st.h7;
+    r = 0;
+    while r < 64 [{ affirm r >= 0; affirm r <= 64; }] shrinks 64 - r {
+        bigS1 = intrinsic::bitXor(intrinsic::bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
+        ch = intrinsic::bitXor(intrinsic::bitAnd(e, f), intrinsic::bitAnd(u32Not(e), g));
+        wr = intrinsic::rawLoadInt(sched + r * 8);
+        temp1 = u32Add(u32Add(u32Add(hh, bigS1), ch), u32Add(sha256K(r), wr));
+        bigS0 = intrinsic::bitXor(intrinsic::bitXor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22));
+        maj = intrinsic::bitXor(intrinsic::bitXor(intrinsic::bitAnd(a, b), intrinsic::bitAnd(a, c)), intrinsic::bitAnd(b, c));
+        temp2 = u32Add(bigS0, maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = u32Add(d, temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = u32Add(temp1, temp2);
+        r = r + 1;
+    };
+    return Sha256State {
+        h0: u32Add(st.h0, a), h1: u32Add(st.h1, b), h2: u32Add(st.h2, c), h3: u32Add(st.h3, d),
+        h4: u32Add(st.h4, e), h5: u32Add(st.h5, f), h6: u32Add(st.h6, g), h7: u32Add(st.h7, hh),
+        bufLen: 0,
+        totalBytes: st.totalBytes,
+    };
+};
+
+fn sha256UpdateByte(st: Sha256State, b: Byte) -> Sha256State [{ affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] [{ affirm return.bufLen >= 0; affirm return.bufLen < 64; affirm return.totalBytes = st.totalBytes + 1; }] {
+    buf = sha256BlockBuf();
+    d0 = intrinsic::rawStoreByte(buf + st.bufLen, b);
+    nextLen = st.bufLen + 1;
+    nextTotal = st.totalBytes + 1;
+    nextSt = Sha256State { bufLen: nextLen, totalBytes: nextTotal, ..st };
+    if nextLen >= 64 {
+        return sha256Compress(nextSt, buf);
+    };
+    return nextSt;
+};
+
+fn sha256UpdateRaw(st: Sha256State, dataAddr: Int, len: Int) -> Sha256State [{ affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; affirm len >= 0; }] [{ affirm return.bufLen >= 0; affirm return.bufLen < 64; affirm return.totalBytes >= 0; }] {
+    cur = st;
+    i = 0;
+    while i < len [{ affirm i >= 0; affirm i <= len; affirm cur.bufLen >= 0; affirm cur.bufLen < 64; affirm cur.totalBytes >= 0; }] shrinks len - i {
+        cur = sha256UpdateByte(cur, intrinsic::rawLoadByte(dataAddr + i));
+        i = i + 1;
+    };
+    return cur;
+};
+
+fn hexDigitByte(nibble: Int) -> Byte [{ affirm nibble >= 0; affirm nibble < 16; }] [{ }] {
+    if nibble < 10 { return toByte(48 + nibble); };
+    return toByte(87 + nibble);
+};
+
+fn writeWordHex(word: Int, outAddr: Int) -> Int [{ }] [{ }] {
+    d = 0;
+    while d < 8 [{ affirm d >= 0; affirm d <= 8; }] shrinks 8 - d {
+        shift = (7 - d) * 4;
+        nib = intrinsic::bitAnd(intrinsic::lshr(word, shift), 15);
+        dummy = intrinsic::rawStoreByte(outAddr + d, hexDigitByte(nib));
+        d = d + 1;
+    };
+    return 0;
+};
+
+// Finalize SHA-256 and write 64 lowercase ASCII hex bytes to `outHexAddr`.
+fn sha256FinalHex(st: Sha256State, outHexAddr: Int) -> Int [{ affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] [{ }] ~ {
+    totalBits = st.totalBytes * 8;
+    cur = sha256UpdateByte(st, toByte(128));
+    while cur.bufLen != 56 [{ affirm cur.bufLen >= 0; affirm cur.bufLen < 64; affirm cur.totalBytes >= 0; }] ~ {
+        cur = sha256UpdateByte(cur, toByte(0));
+    };
+    s = 56;
+    while s >= 0 [{ affirm s >= 0 - 8; affirm s <= 56; affirm cur.bufLen >= 0; affirm cur.bufLen < 64; affirm cur.totalBytes >= 0; }] ~ {
+        if s >= 0 && s < 64 {
+            cur = sha256UpdateByte(cur, toByte(intrinsic::bitAnd(intrinsic::lshr(totalBits, s), 255)));
+        };
+        s = s - 8;
+    };
+    d0 = writeWordHex(cur.h0, outHexAddr);
+    d1 = writeWordHex(cur.h1, outHexAddr + 8);
+    d2 = writeWordHex(cur.h2, outHexAddr + 16);
+    d3 = writeWordHex(cur.h3, outHexAddr + 24);
+    d4 = writeWordHex(cur.h4, outHexAddr + 32);
+    d5 = writeWordHex(cur.h5, outHexAddr + 40);
+    d6 = writeWordHex(cur.h6, outHexAddr + 48);
+    d7 = writeWordHex(cur.h7, outHexAddr + 56);
+    return 0;
+};
+
+// Hash a raw byte buffer `[dataAddr .. dataAddr + len)` into 64 hex bytes at `outHexAddr`.
+fn sha256BufferHex(dataAddr: Int, len: Int, outHexAddr: Int) -> Int [{ affirm len >= 0; }] [{ }] ~ {
+    st = sha256Init();
+    st = sha256UpdateRaw(st, dataAddr, len);
+    return sha256FinalHex(st, outHexAddr);
+};
+
+// Stream-hash a file at NUL-terminated `pathAddr` into 64 hex bytes at `outHexAddr` using O(1) memory.
+// Returns 0 on success, -1 on open/read error.
+fn sha256FileHex(pathAddr: Int, outHexAddr: Int) -> Int [{ }] [{ }] ~ {
+    fd = sysOpenAt(pathAddr, oRdonly(), 0);
+    if fd < 0 { return 0 - 1; };
+    chunk = pageAlloc(4096);
+    if chunk = 0 {
+        dc = sysClose(fd);
+        return 0 - 1;
+    };
+    st = sha256Init();
+    failed = 0;
+    done = 0;
+    while done = 0 [{ affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] ~ {
+        got = sysRead(fd, chunk, 4096);
+        if got < 0 {
+            failed = 1;
+            done = 1;
+        } else {
+            if got = 0 {
+                done = 1;
+            } else {
+                if got > 4096 {
+                    failed = 1;
+                    done = 1;
+                } else {
+                    st = sha256UpdateRaw(st, chunk, got);
+                };
+            };
+        };
+    };
+    dp = pageFree(chunk, 4096);
+    dc = sysClose(fd);
+    if failed != 0 { return 0 - 1; };
+    return sha256FinalHex(st, outHexAddr);
+};

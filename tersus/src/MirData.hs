@@ -294,6 +294,10 @@ listOps =
     , ("narrowI8", Narrow True 8), ("narrowI16", Narrow True 16), ("narrowI32", Narrow True 32), ("narrowU16", Narrow False 16), ("narrowU32", Narrow False 32)
     , ("uninitEmpty", UninitEmpty), ("uninitNew", UninitNew), ("uninitGet", UninitGet), ("uninitTake", UninitTake), ("uninitDiscard", UninitDiscard)
     , ("blockAssumeShared", BlockAssumeShared)
+    , ("bitAnd", BitAnd), ("bitOr", BitOr), ("bitXor", BitXor), ("shl", Shl), ("lshr", Lshr)
+    , ("syscall0", Syscall0), ("syscall1", Syscall1), ("syscall2", Syscall2), ("syscall3", Syscall3), ("syscall4", Syscall4), ("syscall5", Syscall5), ("syscall6", Syscall6)
+    , ("runtimeState", RuntimeState)
+    , ("rawLoadInt", RawLoadInt), ("rawStoreInt", RawStoreInt), ("rawLoadByte", RawLoadByte), ("rawStoreByte", RawStoreByte)
     ]
 
 listOpWord :: ListOp -> String

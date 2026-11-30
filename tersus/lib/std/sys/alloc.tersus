@@ -1,0 +1,452 @@
+// Tersus allocators built directly from raw OS pages and fixed storage, with no List/Box allocations.
+// Follows ALLOCATORS.md:
+//   - System: global size-class free lists (16..512 bytes cut from 1 MiB raw mmap chunks) + direct mmap/munmap for large blocks.
+//   - Checked: raw-page guard-page allocator replacing -DTERSUS_CHECK and Valgrind bounds/UAF/double-free/leak checks.
+//     Layout per checked allocation:
+//       Page 0 (metaPage = pageAlignDown(userPtr) - 4096): [state, reqSize, alignedSize, dataBytes, userPtr, totalMapped]
+//       Page 1..k (dataBytes): payload right-aligned before trailing guard page; 0..15 trailing slack bytes hold 0xCC canary.
+//       Page k+1 (4096 bytes): PROT_NONE guard page (hardware SIGSEGV on page-crossing buffer overflow).
+//     On free: validates LIVE state, userPtr match, and 0xCC canary; poisons with 0xDD; marks FREED; mprotects data pages
+//       PROT_NONE (hardware SIGSEGV on use-after-free read/write while keeping metaPage readable to diagnose double-free/grow).
+//   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
+//   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
+import std::word { toByte, toInt };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect };
+import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
+
+// Runtime state word indices for System and Checked allocators
+fn slotChunkNext() -> Int [{ }] [{ affirm return = 33; }] { return 33; };
+fn slotChunkEnd() -> Int [{ }] [{ affirm return = 34; }] { return 34; };
+fn slotLastChunk() -> Int [{ }] [{ affirm return = 35; }] { return 35; };
+fn slotCheckMode() -> Int [{ }] [{ affirm return = 36; }] { return 36; };
+fn slotLiveBlocks() -> Int [{ }] [{ affirm return = 37; }] { return 37; };
+
+// Constants
+fn smallStep() -> Int [{ }] [{ affirm return = 16; }] { return 16; };
+fn smallClasses() -> Int [{ }] [{ affirm return = 32; }] { return 32; };
+fn chunkBytes() -> Int [{ }] [{ affirm return = 1048576; }] { return 1048576; };
+fn blockMagicLive() -> Int [{ }] [{ }] { return 1296490784588042750; };
+fn blockMagicFreed() -> Int [{ }] [{ }] { return 1366337425251013; };
+
+// Diagnostics helpers (implemented in io.tersus; called on OOM or memory check failure)
+fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
+    return rtFailOutOfMemory();
+};
+
+// ---------------- System allocator (raw pages + fixed size-class free lists) ----------------
+
+fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] {
+    if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
+    req = if size = 0 { 1 } else { size };
+    sizeClass = (req + 15) / 16;
+    if sizeClass >= 1 && sizeClass <= 32 {
+        head = rtLoadWord(sizeClass);
+        if head != 0 {
+            nextFree = intrinsic::rawLoadInt(head);
+            d0 = rtStoreWord(sizeClass, nextFree);
+            return head;
+        };
+        total = 16 + sizeClass * 16;
+        cnext = rtLoadWord(slotChunkNext());
+        cend = rtLoadWord(slotChunkEnd());
+        if cnext = 0 || cend - cnext < total {
+            chunk = pageAlloc(chunkBytes());
+            if chunk = 0 { return 0; };
+            prevChunk = rtLoadWord(slotLastChunk());
+            d1 = intrinsic::rawStoreInt(chunk, prevChunk);
+            d2 = rtStoreWord(slotLastChunk(), chunk);
+            cnext = chunk + 16;
+            cend = chunk + chunkBytes();
+            d3 = rtStoreWord(slotChunkEnd(), cend);
+        };
+        header = cnext;
+        d4 = rtStoreWord(slotChunkNext(), cnext + total);
+        d5 = intrinsic::rawStoreInt(header, sizeClass);
+        d6 = intrinsic::rawStoreInt(header + 8, req);
+        return header + 16;
+    };
+    mapped = alignUp(16 + req, 4096);
+    if mapped <= 0 { return 0; };
+    page = pageAlloc(mapped);
+    if page = 0 { return 0; };
+    d7 = intrinsic::rawStoreInt(page, 0);
+    d8 = intrinsic::rawStoreInt(page + 8, req);
+    return page + 16;
+};
+
+fn systemAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+    p = systemTryAlloc(size);
+    if p = 0 { return failOutOfMemory(); };
+    return p;
+};
+
+fn systemFree(addr: Int) -> Int [{ }] [{ }] {
+    if addr = 0 { return 0; };
+    header = addr - 16;
+    sizeClass = intrinsic::rawLoadInt(header);
+    if sizeClass = 0 {
+        req = intrinsic::rawLoadInt(header + 8);
+        mapped = alignUp(16 + req, 4096);
+        if mapped > 0 {
+            d0 = pageFree(header, mapped);
+        };
+        return 0;
+    };
+    if sizeClass >= 1 && sizeClass <= 32 {
+        prev = rtLoadWord(sizeClass);
+        d1 = intrinsic::rawStoreInt(addr, prev);
+        d2 = rtStoreWord(sizeClass, addr);
+    };
+    return 0;
+};
+
+fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] {
+    if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
+    if addr = 0 { return systemTryAlloc(newSize); };
+    req = if newSize = 0 { 1 } else { newSize };
+    header = addr - 16;
+    sizeClass = intrinsic::rawLoadInt(header);
+    if sizeClass >= 1 && sizeClass <= 32 {
+        room = sizeClass * 16;
+        if req <= room {
+            d0 = intrinsic::rawStoreInt(header + 8, req);
+            return addr;
+        };
+        grown = systemTryAlloc(req);
+        if grown = 0 { return 0; };
+        d1 = memCopy(grown, addr, room);
+        d2 = systemFree(addr);
+        return grown;
+    };
+    oldReq = intrinsic::rawLoadInt(header + 8);
+    if oldReq < 0 { return 0; };
+    oldMapped = alignUp(16 + oldReq, 4096);
+    if oldMapped > 0 && 16 + req <= oldMapped {
+        d3 = intrinsic::rawStoreInt(header + 8, req);
+        return addr;
+    };
+    grown = systemTryAlloc(req);
+    if grown = 0 { return 0; };
+    copyBytes = if oldReq < req { oldReq } else { req };
+    d4 = memCopy(grown, addr, copyBytes);
+    d5 = systemFree(addr);
+    return grown;
+};
+
+fn systemResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+    p = systemTryResize(addr, newSize);
+    if p = 0 { return failOutOfMemory(); };
+    return p;
+};
+
+// Release all 1 MiB System small-block chunks back to the OS.
+fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
+    cur = rtLoadWord(slotLastChunk());
+    while cur != 0 [{ }] ~ {
+        prev = intrinsic::rawLoadInt(cur);
+        d0 = pageFree(cur, chunkBytes());
+        cur = prev;
+    };
+    d1 = rtStoreWord(slotLastChunk(), 0);
+    d2 = rtStoreWord(slotChunkNext(), 0);
+    d3 = rtStoreWord(slotChunkEnd(), 0);
+    i = 1;
+    while i <= 32 [{ affirm i >= 1; affirm i <= 33; }] shrinks 33 - i {
+        d4 = rtStoreWord(i, 0);
+        i = i + 1;
+    };
+    return 0;
+};
+
+// ---------------- Checked allocator (raw pages, guard pages, canaries, UAF trap, leak check) ----------------
+
+fn setCheckedMode(enabled: Bool) -> Int [{ }] [{ }] {
+    return rtStoreWord(slotCheckMode(), if enabled { 1 } else { 0 });
+};
+
+fn isCheckedMode() -> Bool [{ }] [{ }] {
+    return rtLoadWord(slotCheckMode()) != 0;
+};
+
+fn checkedLiveBlocks() -> Int [{ }] [{ }] {
+    return rtLoadWord(slotLiveBlocks());
+};
+
+fn checkedTryAlloc(size: Int) -> Int [{ }] [{ }] {
+    if size < 0 || size > maxAllocBytes() - 16384 { return 0; };
+    req = if size = 0 { 1 } else { size };
+    alignedSize = alignUp(req, 16);
+    if alignedSize <= 0 { return 0; };
+    dataBytes = alignUp(alignedSize, 4096);
+    if dataBytes <= 0 { return 0; };
+    // Page 0 (meta) + dataBytes (payload, right-aligned) + Page k+1 (PROT_NONE guard)
+    totalMapped = 4096 + dataBytes + 4096;
+    base = pageAlloc(totalMapped);
+    if base = 0 { return 0; };
+    // Protect trailing guard page as PROT_NONE for hardware overflow detection
+    guardAddr = base + 4096 + dataBytes;
+    gp = pageProtect(guardAddr, 4096, protNone());
+    if isSysError(gp) {
+        d0 = pageFree(base, totalMapped);
+        return 0;
+    };
+    // Right-align alignedSize inside dataBytes; slack is always in [0, 4080], so userPtr lies in Page 1
+    // and pageAlignDown(userPtr) - 4096 == base for EVERY allocation size.
+    slack = dataBytes - alignedSize;
+    userPtr = base + 4096 + slack;
+    // Fill any 0..15 trailing sub-alignment bytes between userPtr + req and guardAddr with 0xCC canary
+    canaryLen = alignedSize - req;
+    if canaryLen > 0 {
+        d1 = memSet(userPtr + req, toByte(204), canaryLen);
+    };
+    // Write metadata header in Page 0
+    d2 = intrinsic::rawStoreInt(base, blockMagicLive());
+    d3 = intrinsic::rawStoreInt(base + 8, req);
+    d4 = intrinsic::rawStoreInt(base + 16, alignedSize);
+    d5 = intrinsic::rawStoreInt(base + 24, dataBytes);
+    d6 = intrinsic::rawStoreInt(base + 32, userPtr);
+    d7 = intrinsic::rawStoreInt(base + 40, totalMapped);
+    live = rtLoadWord(slotLiveBlocks());
+    d8 = rtStoreWord(slotLiveBlocks(), live + 1);
+    return userPtr;
+};
+
+fn checkedAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+    p = checkedTryAlloc(size);
+    if p = 0 { return failOutOfMemory(); };
+    return p;
+};
+
+// Verify trailing 0xCC canary bytes are intact; exits 99 on sub-alignment buffer overflow.
+fn verifyCanary(userPtr: Int, req: Int, alignedSize: Int) -> Int [{ affirm req >= 0; affirm alignedSize >= req; }] [{ }] ~ {
+    i = req;
+    while i < alignedSize [{ affirm i >= req; affirm i <= alignedSize; }] shrinks alignedSize - i {
+        if toInt(intrinsic::rawLoadByte(userPtr + i)) != 204 {
+            return rtMemoryCheckFailedCode(3);
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+fn checkedFree(userPtr: Int) -> Int [{ }] [{ }] ~ {
+    if userPtr = 0 { return rtMemoryCheckFailedCode(1); };
+    if userPtr < 8192 { return rtMemoryCheckFailedCode(1); };
+    meta = pageAlignDown(userPtr) - 4096;
+    state = intrinsic::rawLoadInt(meta);
+    recordedPtr = intrinsic::rawLoadInt(meta + 32);
+    if state != blockMagicLive() || recordedPtr != userPtr {
+        return rtMemoryCheckFailedCode(1);
+    };
+    req = intrinsic::rawLoadInt(meta + 8);
+    alignedSize = intrinsic::rawLoadInt(meta + 16);
+    dataBytes = intrinsic::rawLoadInt(meta + 24);
+    if req < 0 || alignedSize < req || dataBytes <= 0 {
+        return rtMemoryCheckFailedCode(1);
+    };
+    d0 = verifyCanary(userPtr, req, alignedSize);
+    // Poison freed bytes with 0xDD before protecting data pages PROT_NONE for hardware UAF trapping.
+    d1 = memSet(userPtr, toByte(221), req);
+    d2 = intrinsic::rawStoreInt(meta, blockMagicFreed());
+    live = rtLoadWord(slotLiveBlocks());
+    d3 = rtStoreWord(slotLiveBlocks(), live - 1);
+    d4 = pageProtect(meta + 4096, dataBytes, protNone());
+    return 0;
+};
+
+fn checkedResize(userPtr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+    if userPtr = 0 { return checkedAlloc(newSize); };
+    if userPtr < 8192 { return rtMemoryCheckFailedCode(2); };
+    meta = pageAlignDown(userPtr) - 4096;
+    state = intrinsic::rawLoadInt(meta);
+    recordedPtr = intrinsic::rawLoadInt(meta + 32);
+    if state != blockMagicLive() || recordedPtr != userPtr {
+        return rtMemoryCheckFailedCode(2);
+    };
+    oldReq = intrinsic::rawLoadInt(meta + 8);
+    alignedSize = intrinsic::rawLoadInt(meta + 16);
+    if oldReq < 0 || alignedSize < oldReq {
+        return rtMemoryCheckFailedCode(2);
+    };
+    d0 = verifyCanary(userPtr, oldReq, alignedSize);
+    grown = checkedAlloc(newSize);
+    req = if newSize <= 0 { 1 } else { newSize };
+    copyBytes = if oldReq < req { oldReq } else { req };
+    d1 = memCopy(grown, userPtr, copyBytes);
+    d2 = checkedFree(userPtr);
+    return grown;
+};
+
+fn checkedCheckLeaks() -> Int [{ }] [{ }] ~ {
+    if rtLoadWord(slotStopped()) = 0 {
+        live = rtLoadWord(slotLiveBlocks());
+        if live != 0 {
+            return rtMemoryLeakFailed(live);
+        };
+    };
+    return 0;
+};
+
+// Dispatching entry points used by runtime.tersus (respecting check_mode)
+fn rtAllocBytes(bytes: Int) -> Int [{ }] [{ }] ~ {
+    if bytes < 0 || bytes > maxAllocBytes() - 16384 { return failOutOfMemory(); };
+    req = if bytes < 1 { 1 } else { bytes };
+    if isCheckedMode() { return checkedAlloc(req); };
+    return systemAlloc(req);
+};
+
+fn rtAllocSlots(count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+    total = checkedSlotBytes(count, elemBytes);
+    if total < 0 { return failOutOfMemory(); };
+    if isCheckedMode() { return checkedAlloc(total); };
+    return systemAlloc(total);
+};
+
+fn rtResizeSlots(addr: Int, count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+    total = checkedSlotBytes(count, elemBytes);
+    if total < 0 { return failOutOfMemory(); };
+    if isCheckedMode() { return checkedResize(addr, total); };
+    return systemResize(addr, total);
+};
+
+fn rtFreePtr(addr: Int) -> Int [{ }] [{ }] ~ {
+    if isCheckedMode() { return checkedFree(addr); };
+    return systemFree(addr);
+};
+
+// ---------------- Local Arena bump allocator (ALLOCATORS.md, raw OS pages) ----------------
+
+struct Arena {
+    lastChunk: Int,
+    next: Int,
+    end: Int,
+    lastPtr: Int,
+    lastSize: Int,
+    chunkSize: Int,
+};
+
+fn arenaNew(chunkSize: Int) -> Arena [{ }] [{ }] {
+    cs = if chunkSize < 4096 { 4096 } else { alignUp(chunkSize, 4096) };
+    if cs <= 0 { cs = 65536; };
+    return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: cs };
+};
+
+// Chunk header layout: [prevChunk (0), chunkMappedBytes (8)], usable payload starts at chunk + 16.
+fn arenaTryAlloc(a: &mut Arena, size: Int) -> Int [{ }] [{ }] {
+    if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
+    req = if size = 0 { 1 } else { size };
+    aligned = alignUp(req, 16);
+    if aligned <= 0 { return 0; };
+    if a.next = 0 || a.end - a.next < aligned {
+        need = alignUp(16 + aligned, 4096);
+        if need <= 0 { return 0; };
+        mapped = if need > a.chunkSize { need } else { a.chunkSize };
+        chunk = pageAlloc(mapped);
+        if chunk = 0 { return 0; };
+        d0 = intrinsic::rawStoreInt(chunk, a.lastChunk);
+        d1 = intrinsic::rawStoreInt(chunk + 8, mapped);
+        (*a).lastChunk = chunk;
+        (*a).next = chunk + 16;
+        (*a).end = chunk + mapped;
+    };
+    p = a.next;
+    (*a).next = p + aligned;
+    (*a).lastPtr = p;
+    (*a).lastSize = aligned;
+    return p;
+};
+
+fn arenaFree(a: &mut Arena, ptr: Int) -> Int [{ }] [{ }] {
+    if ptr != 0 && ptr = a.lastPtr && a.lastSize > 0 && a.next = ptr + a.lastSize {
+        (*a).next = ptr;
+        (*a).lastPtr = 0;
+        (*a).lastSize = 0;
+    };
+    return 0;
+};
+
+fn arenaTryResize(a: &mut Arena, ptr: Int, oldSize: Int, newSize: Int) -> Int [{ }] [{ }] {
+    if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
+    if ptr = 0 { return arenaTryAlloc(a, newSize); };
+    req = if newSize = 0 { 1 } else { newSize };
+    aligned = alignUp(req, 16);
+    if aligned <= 0 { return 0; };
+    if ptr = a.lastPtr && a.next = ptr + a.lastSize && ptr + aligned <= a.end {
+        (*a).next = ptr + aligned;
+        (*a).lastSize = aligned;
+        return ptr;
+    };
+    grown = arenaTryAlloc(a, req);
+    if grown = 0 { return 0; };
+    copyBytes = if oldSize < 0 { 0 } else { if oldSize < req { oldSize } else { req } };
+    d0 = memCopy(grown, ptr, copyBytes);
+    return grown;
+};
+
+// Keep the oldest chunk (if any) and release all newer chunks back to the OS.
+fn arenaReset(a: &mut Arena) -> Int [{ }] [{ }] ~ {
+    cur = a.lastChunk;
+    if cur = 0 { return 0; };
+    prev = intrinsic::rawLoadInt(cur);
+    while prev != 0 [{ }] ~ {
+        mapped = intrinsic::rawLoadInt(cur + 8);
+        d0 = pageFree(cur, mapped);
+        cur = prev;
+        prev = intrinsic::rawLoadInt(cur);
+    };
+    mapped = intrinsic::rawLoadInt(cur + 8);
+    (*a).lastChunk = cur;
+    (*a).next = cur + 16;
+    (*a).end = cur + mapped;
+    (*a).lastPtr = 0;
+    (*a).lastSize = 0;
+    return 0;
+};
+
+fn arenaDestroy(a: &mut Arena) -> Int [{ }] [{ }] ~ {
+    cur = a.lastChunk;
+    while cur != 0 [{ }] ~ {
+        prev = intrinsic::rawLoadInt(cur);
+        mapped = intrinsic::rawLoadInt(cur + 8);
+        d0 = pageFree(cur, mapped);
+        cur = prev;
+    };
+    (*a).lastChunk = 0;
+    (*a).next = 0;
+    (*a).end = 0;
+    (*a).lastPtr = 0;
+    (*a).lastSize = 0;
+    return 0;
+};
+
+// ---------------- Local Fixed bump allocator (ALLOCATORS.md, zero syscalls) ----------------
+
+struct Fixed {
+    base: Int,
+    cap: Int,
+    used: Int,
+};
+
+fn fixedNew(base: Int, cap: Int) -> Fixed [{ affirm cap >= 0; }] [{ }] {
+    return Fixed { base: base, cap: cap, used: 0 };
+};
+
+fn fixedRemaining(f: &Fixed) -> Int [{ }] [{ }] {
+    return f.cap - f.used;
+};
+
+fn fixedTryAlloc(f: &mut Fixed, size: Int) -> Int [{ }] [{ }] {
+    if size < 0 || f.base = 0 { return 0; };
+    req = if size = 0 { 1 } else { size };
+    aligned = alignUp(req, 16);
+    if aligned <= 0 || aligned > f.cap - f.used { return 0; };
+    p = f.base + f.used;
+    (*f).used = f.used + aligned;
+    return p;
+};
+
+fn fixedReset(f: &mut Fixed) -> Int [{ }] [{ }] {
+    (*f).used = 0;
+    return 0;
+};

@@ -1,0 +1,145 @@
+// Explicit Linux x86-64 kernel ABI wrappers over intrinsic::syscall0..6.
+// No libc, no CRT, no allocating containers.
+// Only valid on Linux x86-64; native compilation gates non-Linux targets fail-closed.
+import std::sys::mem { alignUp, rtScratchBuf };
+
+fn sysPageSize() -> Int [{ }] [{ affirm return = 4096; }] { return 4096; };
+
+// Linux x86-64 syscall numbers
+fn nrRead() -> Int [{ }] [{ }] { return 0; };
+fn nrWrite() -> Int [{ }] [{ }] { return 1; };
+fn nrClose() -> Int [{ }] [{ }] { return 3; };
+fn nrMmap() -> Int [{ }] [{ }] { return 9; };
+fn nrMprotect() -> Int [{ }] [{ }] { return 10; };
+fn nrMunmap() -> Int [{ }] [{ }] { return 11; };
+fn nrGetpid() -> Int [{ }] [{ }] { return 39; };
+fn nrFork() -> Int [{ }] [{ }] { return 57; };
+fn nrExecve() -> Int [{ }] [{ }] { return 59; };
+fn nrWait4() -> Int [{ }] [{ }] { return 61; };
+fn nrExitGroup() -> Int [{ }] [{ }] { return 231; };
+fn nrOpenat() -> Int [{ }] [{ }] { return 257; };
+fn nrMkdirat() -> Int [{ }] [{ }] { return 258; };
+fn nrUnlinkat() -> Int [{ }] [{ }] { return 263; };
+fn nrRenameat() -> Int [{ }] [{ }] { return 264; };
+
+// Linux x86-64 mmap / mprotect / openat constants
+fn protNone() -> Int [{ }] [{ }] { return 0; };
+fn protReadWrite() -> Int [{ }] [{ }] { return 3; };
+fn mapPrivateAnon() -> Int [{ }] [{ }] { return 34; };
+fn atFdcwd() -> Int [{ }] [{ }] { return 0 - 100; };
+fn oRdonly() -> Int [{ }] [{ }] { return 0; };
+fn oWronlyCreatTrunc() -> Int [{ }] [{ }] { return 577; };
+fn errIntr() -> Int [{ }] [{ }] { return 0 - 4; };
+
+// Kernel returns [-4095, -1] to signal -errno.
+fn isSysError(ret: Int) -> Bool [{ }] [{ }] {
+    return ret < 0 && ret >= 0 - 4095;
+};
+
+// Allocate `bytes` (rounded up to 4096) of anonymous RW pages via mmap. Returns 0 on failure.
+fn pageAlloc(bytes: Int) -> Int [{ }] [{ }] {
+    aligned = alignUp(bytes, 4096);
+    if aligned <= 0 { return 0; };
+    addr = intrinsic::syscall6(nrMmap(), 0, aligned, protReadWrite(), mapPrivateAnon(), 0 - 1, 0);
+    if isSysError(addr) { return 0; };
+    return addr;
+};
+
+// Release `bytes` (rounded up to 4096) previously mapped at `addr`. Returns 0 on success or -errno.
+fn pageFree(addr: Int, bytes: Int) -> Int [{ }] [{ }] {
+    if addr = 0 { return 0; };
+    aligned = alignUp(bytes, 4096);
+    if aligned <= 0 { return 0 - 22; };
+    return intrinsic::syscall2(nrMunmap(), addr, aligned);
+};
+
+// Change page protection (e.g. protNone() = 0 for guard / quarantined pages).
+fn pageProtect(addr: Int, bytes: Int, prot: Int) -> Int [{ }] [{ }] {
+    if addr = 0 { return 0 - 22; };
+    aligned = alignUp(bytes, 4096);
+    if aligned <= 0 { return 0 - 22; };
+    return intrinsic::syscall3(nrMprotect(), addr, aligned, prot);
+};
+
+fn sysRead(fd: Int, buf: Int, count: Int) -> Int [{ affirm count >= 0; }] [{ }] ~ {
+    r = intrinsic::syscall3(nrRead(), fd, buf, count);
+    while r = errIntr() [{ }] ~ {
+        r = intrinsic::syscall3(nrRead(), fd, buf, count);
+    };
+    return r;
+};
+
+fn sysWrite(fd: Int, buf: Int, count: Int) -> Int [{ affirm count >= 0; }] [{ }] ~ {
+    r = intrinsic::syscall3(nrWrite(), fd, buf, count);
+    while r = errIntr() [{ }] ~ {
+        r = intrinsic::syscall3(nrWrite(), fd, buf, count);
+    };
+    return r;
+};
+
+// Write all `count` bytes to `fd`, retrying EINTR and short writes. Returns 0 on success, -1 on error.
+fn sysWriteAll(fd: Int, buf: Int, count: Int) -> Int [{ affirm count >= 0; }] [{ }] ~ {
+    done = 0;
+    while done < count [{ affirm done >= 0; affirm done <= count; }] ~ {
+        got = sysWrite(fd, buf + done, count - done);
+        if got <= 0 { return 0 - 1; };
+        if got > count - done { return 0 - 1; };
+        done = done + got;
+    };
+    return 0;
+};
+
+fn sysOpenAt(path: Int, flags: Int, mode: Int) -> Int [{ }] [{ }] ~ {
+    r = intrinsic::syscall4(nrOpenat(), atFdcwd(), path, flags, mode);
+    while r = errIntr() [{ }] ~ {
+        r = intrinsic::syscall4(nrOpenat(), atFdcwd(), path, flags, mode);
+    };
+    return r;
+};
+
+fn sysClose(fd: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall1(nrClose(), fd);
+};
+
+fn sysExit(code: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall1(nrExitGroup(), code);
+};
+
+fn sysGetPid() -> Int [{ }] [{ }] {
+    return intrinsic::syscall0(nrGetpid());
+};
+
+// Minimal filesystem and subprocess primitives pulled forward for Phase 7 isolated bootstrap.
+fn sysUnlink(path: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall3(nrUnlinkat(), atFdcwd(), path, 0);
+};
+
+fn sysRename(oldPath: Int, newPath: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall4(nrRenameat(), atFdcwd(), oldPath, atFdcwd(), newPath);
+};
+
+fn sysMkdir(path: Int, mode: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall3(nrMkdirat(), atFdcwd(), path, mode);
+};
+
+// Fork, execve(exePath, argv, envp), wait4, and return child exit status (0..255), or 128+signal, or negative -errno.
+fn sysSpawnWait(exePath: Int, argv: Int, envp: Int) -> Int [{ }] [{ }] ~ {
+    pid = intrinsic::syscall0(nrFork());
+    if pid < 0 { return pid; };
+    if pid = 0 {
+        e = intrinsic::syscall3(nrExecve(), exePath, argv, envp);
+        d = sysExit(127);
+        return 127;
+    };
+    statusAddr = rtScratchBuf() + 3568;
+    d0 = intrinsic::rawStoreInt(statusAddr, 0);
+    waited = intrinsic::syscall4(nrWait4(), pid, statusAddr, 0, 0);
+    while waited = errIntr() [{ }] ~ {
+        waited = intrinsic::syscall4(nrWait4(), pid, statusAddr, 0, 0);
+    };
+    if waited < 0 { return waited; };
+    wstatus = intrinsic::bitAnd(intrinsic::rawLoadInt(statusAddr), 65535);
+    sig = intrinsic::bitAnd(wstatus, 127);
+    if sig != 0 { return 128 + sig; };
+    return intrinsic::bitAnd(intrinsic::lshr(wstatus, 8), 255);
+};

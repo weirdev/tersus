@@ -66,7 +66,11 @@ data BuiltinKind
     | KBlockNew | KBlockTaken | KBlockResized | KBlockSplitLo | KBlockSplitHi | KBlockJoin | KBlockAssume | KBlockAssumeShared | KBlockCast
     | KBlockBase | KBlockCap | KBlockFilled | KBlockContents | KBlockOrigin | KBlockStart | KBlockExtent | KBlockCount
     | KUninitEmpty | KUninitNew | KUninitGet | KUninitTake | KUninitDiscard | KUninitFilled | KUninitAt
-    | KToWord | KFromWord | KReplace | KRel | KAnd | KOr | KNot | KWithin
+    | KToWord | KFromWord
+    | KBitAnd | KBitOr | KBitXor | KShl | KLshr
+    | KSyscall0 | KSyscall1 | KSyscall2 | KSyscall3 | KSyscall4 | KSyscall5 | KSyscall6 | KRuntimeState
+    | KRawLoadInt | KRawStoreInt | KRawLoadByte | KRawStoreByte
+    | KReplace | KRel | KAnd | KOr | KNot | KWithin
     | KCtor | KField | KIs | KProject | KCast
     deriving (Eq, Ord, Show, Enum, Bounded)
 
@@ -154,6 +158,23 @@ builtinKind b = case b of
     UninitAt -> KUninitAt
     ToWord _ _ -> KToWord
     FromWord _ _ -> KFromWord
+    BitAnd -> KBitAnd
+    BitOr -> KBitOr
+    BitXor -> KBitXor
+    Shl -> KShl
+    Lshr -> KLshr
+    Syscall0 -> KSyscall0
+    Syscall1 -> KSyscall1
+    Syscall2 -> KSyscall2
+    Syscall3 -> KSyscall3
+    Syscall4 -> KSyscall4
+    Syscall5 -> KSyscall5
+    Syscall6 -> KSyscall6
+    RuntimeState -> KRuntimeState
+    RawLoadInt -> KRawLoadInt
+    RawStoreInt -> KRawStoreInt
+    RawLoadByte -> KRawLoadByte
+    RawStoreByte -> KRawStoreByte
     Replace -> KReplace
     Rel _ -> KRel
     And -> KAnd
@@ -415,6 +436,23 @@ builtinRegistry =
         (\b -> case b of
             FromWord signed bits -> primFromWord signed bits
             _ -> NoContract))
+    , intrinsicEntry (entry KBitAnd [BitAnd] [(IntrinsicName, "intrinsic::bitAnd", BitAnd)] (params ["a", "b"]) (sig [TInt, TInt] TInt) none)
+    , intrinsicEntry (entry KBitOr [BitOr] [(IntrinsicName, "intrinsic::bitOr", BitOr)] (params ["a", "b"]) (sig [TInt, TInt] TInt) none)
+    , intrinsicEntry (entry KBitXor [BitXor] [(IntrinsicName, "intrinsic::bitXor", BitXor)] (params ["a", "b"]) (sig [TInt, TInt] TInt) none)
+    , intrinsicEntry (entry KShl [Shl] [(IntrinsicName, "intrinsic::shl", Shl)] (params ["a", "n"]) (sig [TInt, TInt] TInt) (primitive primShift))
+    , intrinsicEntry (entry KLshr [Lshr] [(IntrinsicName, "intrinsic::lshr", Lshr)] (params ["a", "n"]) (sig [TInt, TInt] TInt) (primitive primShift))
+    , intrinsicEntry (readsW (entry KSyscall0 [Syscall0] [(IntrinsicName, "intrinsic::syscall0", Syscall0)] (params ["nr"]) (sig [TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall1 [Syscall1] [(IntrinsicName, "intrinsic::syscall1", Syscall1)] (params ["nr", "a1"]) (sig [TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall2 [Syscall2] [(IntrinsicName, "intrinsic::syscall2", Syscall2)] (params ["nr", "a1", "a2"]) (sig [TInt, TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall3 [Syscall3] [(IntrinsicName, "intrinsic::syscall3", Syscall3)] (params ["nr", "a1", "a2", "a3"]) (sig [TInt, TInt, TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall4 [Syscall4] [(IntrinsicName, "intrinsic::syscall4", Syscall4)] (params ["nr", "a1", "a2", "a3", "a4"]) (sig [TInt, TInt, TInt, TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall5 [Syscall5] [(IntrinsicName, "intrinsic::syscall5", Syscall5)] (params ["nr", "a1", "a2", "a3", "a4", "a5"]) (sig [TInt, TInt, TInt, TInt, TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KSyscall6 [Syscall6] [(IntrinsicName, "intrinsic::syscall6", Syscall6)] (params ["nr", "a1", "a2", "a3", "a4", "a5", "a6"]) (sig [TInt, TInt, TInt, TInt, TInt, TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KRuntimeState [RuntimeState] [(IntrinsicName, "intrinsic::runtimeState", RuntimeState)] (params []) (sig [] TInt) none))
+    , intrinsicEntry (readsW (entry KRawLoadInt [RawLoadInt] [(IntrinsicName, "intrinsic::rawLoadInt", RawLoadInt)] (params ["addr"]) (sig [TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KRawStoreInt [RawStoreInt] [(IntrinsicName, "intrinsic::rawStoreInt", RawStoreInt)] (params ["addr", "value"]) (sig [TInt, TInt] TInt) none))
+    , intrinsicEntry (readsW (entry KRawLoadByte [RawLoadByte] [(IntrinsicName, "intrinsic::rawLoadByte", RawLoadByte)] (params ["addr"]) (sig [TInt] TByte) none))
+    , intrinsicEntry (readsW (entry KRawStoreByte [RawStoreByte] [(IntrinsicName, "intrinsic::rawStoreByte", RawStoreByte)] (params ["addr", "value"]) (sig [TInt, TByte] TInt) none))
     , entry KReplace [Replace] [(PointerName, "replace", Replace)] (params ["list", "index", "x"]) (sig [SyntaxList tp, TInt, tp] (tupleType [SyntaxList tp, tp])) none
     , langForm (entry KRel [Rel Eq, Rel NotEq, Rel Lt, Rel Gt, Rel LtEq, Rel GtEq]
         [(StdName, "=", Rel Eq), (StdName, "!=", Rel NotEq), (StdName, "<", Rel Lt), (StdName, ">", Rel Gt), (StdName, "<=", Rel LtEq), (StdName, ">=", Rel GtEq)]
@@ -454,6 +492,16 @@ primFromWord signed bits =
             , relP GtEq (ATerm "return") (CTerm (VInt low))
             , relP Lt (ATerm "return") (CTerm (VInt high))
             ]
+
+primShift :: ([ValidationStatement], [VariableProof])
+primShift =
+    ( [ Rewrite (CheckRel (relP GtEq (ATerm "n") (CTerm (VInt 0))))
+      , ProofAssert (relP GtEq (ATerm "n") (CTerm (VInt 0)))
+      , Rewrite (CheckRel (relP Lt (ATerm "n") (CTerm (VInt 64))))
+      , ProofAssert (relP Lt (ATerm "n") (CTerm (VInt 64)))
+      ]
+    , []
+    )
 
 primCast :: BuiltinFunct -> ContractSpec
 primCast (Cast variant) = PrimitiveContract [ProofAssert (FApp (CTerm (builtinSymbol (Is variant))) [ATerm "value"])] []

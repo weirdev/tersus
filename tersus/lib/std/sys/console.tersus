@@ -1,0 +1,215 @@
+// Buffered stdin/stdout, unbuffered stderr, and zero-allocation diagnostics (OOM, overflow, memory checks).
+// Depends only on std::word, std::sys::mem, and std::sys::linux (zero allocator or container dependencies).
+import std::word { toByte, toInt };
+import std::sys::mem { rtLoadWord, rtStoreWord, rtStdoutBuf, rtStdinBuf, rtScratchBuf };
+import std::sys::linux { sysRead, sysWriteAll, sysExit };
+
+fn slotStopped() -> Int [{ }] [{ affirm return = 38; }] { return 38; };
+fn slotStdoutLen() -> Int [{ }] [{ affirm return = 42; }] { return 42; };
+fn slotStdinPos() -> Int [{ }] [{ affirm return = 43; }] { return 43; };
+fn slotStdinLen() -> Int [{ }] [{ affirm return = 44; }] { return 44; };
+
+// ---------------- Buffered stdout, unbuffered stderr, buffered stdin ----------------
+
+fn rtFlushStdout() -> Int [{ }] [{ }] ~ {
+    len = rtLoadWord(slotStdoutLen());
+    if len <= 0 { return 0; };
+    d0 = rtStoreWord(slotStdoutLen(), 0);
+    if len > 4096 { len = 4096; };
+    return sysWriteAll(1, rtStdoutBuf(), len);
+};
+
+fn rtWriteByte(byte: Int) -> Int [{ }] [{ }] ~ {
+    b = intrinsic::bitAnd(byte, 255);
+    len = rtLoadWord(slotStdoutLen());
+    if len < 0 || len >= 4096 {
+        d0 = rtFlushStdout();
+        len = 0;
+    };
+    d1 = intrinsic::rawStoreByte(rtStdoutBuf() + len, toByte(b));
+    len = len + 1;
+    d2 = rtStoreWord(slotStdoutLen(), len);
+    if b = 10 || len >= 4096 {
+        d3 = rtFlushStdout();
+    };
+    return byte;
+};
+
+fn rtWriteError(byte: Int) -> Int [{ }] [{ }] ~ {
+    b = intrinsic::bitAnd(byte, 255);
+    buf = rtScratchBuf() + 3500;
+    d0 = intrinsic::rawStoreByte(buf, toByte(b));
+    d1 = sysWriteAll(2, buf, 1);
+    return byte;
+};
+
+fn rtReadByte() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
+    pos = rtLoadWord(slotStdinPos());
+    len = rtLoadWord(slotStdinLen());
+    if pos >= 0 && pos < len && len <= 4096 {
+        b = toInt(intrinsic::rawLoadByte(rtStdinBuf() + pos));
+        d0 = rtStoreWord(slotStdinPos(), pos + 1);
+        return b;
+    };
+    got = sysRead(0, rtStdinBuf(), 4096);
+    if got <= 0 || got > 4096 {
+        d1 = rtStoreWord(slotStdinPos(), 0);
+        d2 = rtStoreWord(slotStdinLen(), 0);
+        return 0 - 1;
+    };
+    b = toInt(intrinsic::rawLoadByte(rtStdinBuf()));
+    d3 = rtStoreWord(slotStdinPos(), 1);
+    d4 = rtStoreWord(slotStdinLen(), got);
+    return b;
+};
+
+// ---------------- Diagnostics (zero allocation, safe under OOM) ----------------
+
+fn putAscii(buf: Int, pos: Int, c: Int) -> Int [{ affirm pos >= 0; affirm c >= 0; affirm c < 256; }] [{ affirm return = pos + 1; }] {
+    d = intrinsic::rawStoreByte(buf + pos, toByte(c));
+    return pos + 1;
+};
+
+// Append signed decimal integer `n` into `buf` at `pos`. Returns new position.
+fn putIntAscii(buf: Int, pos: Int, n: Int) -> Int [{ affirm pos >= 0; }] [{ affirm return >= pos; }] ~ {
+    p = pos;
+    if n = 0 {
+        return putAscii(buf, p, 48);
+    };
+    if n < 0 - 9223372036854775807 {
+        p = putAscii(buf, p, 45);
+        p = putAscii(buf, p, 57); p = putAscii(buf, p, 50); p = putAscii(buf, p, 50);
+        p = putAscii(buf, p, 51); p = putAscii(buf, p, 51); p = putAscii(buf, p, 55);
+        p = putAscii(buf, p, 50); p = putAscii(buf, p, 48); p = putAscii(buf, p, 51);
+        p = putAscii(buf, p, 54); p = putAscii(buf, p, 56); p = putAscii(buf, p, 53);
+        p = putAscii(buf, p, 52); p = putAscii(buf, p, 55); p = putAscii(buf, p, 55);
+        p = putAscii(buf, p, 53); p = putAscii(buf, p, 56); p = putAscii(buf, p, 48);
+        return putAscii(buf, p, 56);
+    };
+    val = n;
+    if val < 0 {
+        p = putAscii(buf, p, 45);
+        val = 0 - val;
+    };
+    tmp = rtScratchBuf() + 3400;
+    k = 0;
+    while val > 0 && k < 24 [{ affirm val >= 0; affirm k >= 0; affirm k <= 24; }] ~ {
+        digit = val % 10;
+        d0 = intrinsic::rawStoreByte(tmp + k, toByte(48 + digit));
+        val = val / 10;
+        k = k + 1;
+    };
+    while k > 0 [{ affirm k >= 0; affirm p >= pos; }] shrinks k {
+        k = k - 1;
+        b = toInt(intrinsic::rawLoadByte(tmp + k));
+        p = putAscii(buf, p, b);
+    };
+    return p;
+};
+
+fn putEvalFailedPrefix(buf: Int) -> Int [{ }] [{ affirm return = 19; }] {
+    p = 0;
+    p = putAscii(buf, p, 69); p = putAscii(buf, p, 118); p = putAscii(buf, p, 97); p = putAscii(buf, p, 108);
+    p = putAscii(buf, p, 117); p = putAscii(buf, p, 97); p = putAscii(buf, p, 116); p = putAscii(buf, p, 105);
+    p = putAscii(buf, p, 111); p = putAscii(buf, p, 110); p = putAscii(buf, p, 32); p = putAscii(buf, p, 102);
+    p = putAscii(buf, p, 97); p = putAscii(buf, p, 105); p = putAscii(buf, p, 108); p = putAscii(buf, p, 101);
+    p = putAscii(buf, p, 100); p = putAscii(buf, p, 58); p = putAscii(buf, p, 32);
+    return p;
+};
+
+fn putMemCheckPrefix(buf: Int) -> Int [{ }] [{ affirm return = 21; }] {
+    p = 0;
+    p = putAscii(buf, p, 77); p = putAscii(buf, p, 101); p = putAscii(buf, p, 109); p = putAscii(buf, p, 111);
+    p = putAscii(buf, p, 114); p = putAscii(buf, p, 121); p = putAscii(buf, p, 32); p = putAscii(buf, p, 99);
+    p = putAscii(buf, p, 104); p = putAscii(buf, p, 101); p = putAscii(buf, p, 99); p = putAscii(buf, p, 107);
+    p = putAscii(buf, p, 32); p = putAscii(buf, p, 102); p = putAscii(buf, p, 97); p = putAscii(buf, p, 105);
+    p = putAscii(buf, p, 108); p = putAscii(buf, p, 101); p = putAscii(buf, p, 100); p = putAscii(buf, p, 58);
+    p = putAscii(buf, p, 32);
+    return p;
+};
+
+fn rtFailOverflow() -> Int [{ }] [{ }] ~ {
+    d0 = rtFlushStdout();
+    d1 = rtStoreWord(slotStopped(), 1);
+    buf = rtScratchBuf();
+    p = putEvalFailedPrefix(buf);
+    p = putAscii(buf, p, 73); p = putAscii(buf, p, 110); p = putAscii(buf, p, 116); p = putAscii(buf, p, 101);
+    p = putAscii(buf, p, 103); p = putAscii(buf, p, 101); p = putAscii(buf, p, 114); p = putAscii(buf, p, 32);
+    p = putAscii(buf, p, 111); p = putAscii(buf, p, 118); p = putAscii(buf, p, 101); p = putAscii(buf, p, 114);
+    p = putAscii(buf, p, 102); p = putAscii(buf, p, 108); p = putAscii(buf, p, 111); p = putAscii(buf, p, 119);
+    p = putAscii(buf, p, 10);
+    d2 = sysWriteAll(2, buf, p);
+    d3 = sysExit(1);
+    return 0;
+};
+
+fn rtFailOutOfMemory() -> Int [{ }] [{ }] ~ {
+    d0 = rtFlushStdout();
+    d1 = rtStoreWord(slotStopped(), 1);
+    buf = rtScratchBuf();
+    p = putEvalFailedPrefix(buf);
+    p = putAscii(buf, p, 79); p = putAscii(buf, p, 117); p = putAscii(buf, p, 116); p = putAscii(buf, p, 32);
+    p = putAscii(buf, p, 111); p = putAscii(buf, p, 102); p = putAscii(buf, p, 32); p = putAscii(buf, p, 109);
+    p = putAscii(buf, p, 101); p = putAscii(buf, p, 109); p = putAscii(buf, p, 111); p = putAscii(buf, p, 114);
+    p = putAscii(buf, p, 121); p = putAscii(buf, p, 10);
+    d2 = sysWriteAll(2, buf, p);
+    d3 = sysExit(1);
+    return 0;
+};
+
+fn rtMemoryCheckFailedCode(code: Int) -> Int [{ }] [{ }] ~ {
+    d0 = rtFlushStdout();
+    buf = rtScratchBuf();
+    p = putMemCheckPrefix(buf);
+    if code = 2 {
+        p = putAscii(buf, p, 97); p = putAscii(buf, p, 32); p = putAscii(buf, p, 118); p = putAscii(buf, p, 97);
+        p = putAscii(buf, p, 108); p = putAscii(buf, p, 117); p = putAscii(buf, p, 101); p = putAscii(buf, p, 32);
+        p = putAscii(buf, p, 116); p = putAscii(buf, p, 104); p = putAscii(buf, p, 97); p = putAscii(buf, p, 116);
+        p = putAscii(buf, p, 32); p = putAscii(buf, p, 119); p = putAscii(buf, p, 97); p = putAscii(buf, p, 115);
+        p = putAscii(buf, p, 32); p = putAscii(buf, p, 102); p = putAscii(buf, p, 114); p = putAscii(buf, p, 101);
+        p = putAscii(buf, p, 101); p = putAscii(buf, p, 100); p = putAscii(buf, p, 32); p = putAscii(buf, p, 105);
+        p = putAscii(buf, p, 115); p = putAscii(buf, p, 32); p = putAscii(buf, p, 103); p = putAscii(buf, p, 114);
+        p = putAscii(buf, p, 111); p = putAscii(buf, p, 119); p = putAscii(buf, p, 110); p = putAscii(buf, p, 10);
+    } else {
+        if code = 3 {
+            p = putAscii(buf, p, 98); p = putAscii(buf, p, 117); p = putAscii(buf, p, 102); p = putAscii(buf, p, 102);
+            p = putAscii(buf, p, 101); p = putAscii(buf, p, 114); p = putAscii(buf, p, 32); p = putAscii(buf, p, 111);
+            p = putAscii(buf, p, 118); p = putAscii(buf, p, 101); p = putAscii(buf, p, 114); p = putAscii(buf, p, 102);
+            p = putAscii(buf, p, 108); p = putAscii(buf, p, 111); p = putAscii(buf, p, 119); p = putAscii(buf, p, 10);
+        } else {
+            p = putAscii(buf, p, 97); p = putAscii(buf, p, 32); p = putAscii(buf, p, 118); p = putAscii(buf, p, 97);
+            p = putAscii(buf, p, 108); p = putAscii(buf, p, 117); p = putAscii(buf, p, 101); p = putAscii(buf, p, 32);
+            p = putAscii(buf, p, 105); p = putAscii(buf, p, 115); p = putAscii(buf, p, 32); p = putAscii(buf, p, 102);
+            p = putAscii(buf, p, 114); p = putAscii(buf, p, 101); p = putAscii(buf, p, 101); p = putAscii(buf, p, 100);
+            p = putAscii(buf, p, 32); p = putAscii(buf, p, 116); p = putAscii(buf, p, 119); p = putAscii(buf, p, 105);
+            p = putAscii(buf, p, 99); p = putAscii(buf, p, 101); p = putAscii(buf, p, 44); p = putAscii(buf, p, 32);
+            p = putAscii(buf, p, 111); p = putAscii(buf, p, 114); p = putAscii(buf, p, 32); p = putAscii(buf, p, 119);
+            p = putAscii(buf, p, 104); p = putAscii(buf, p, 97); p = putAscii(buf, p, 116); p = putAscii(buf, p, 32);
+            p = putAscii(buf, p, 105); p = putAscii(buf, p, 115); p = putAscii(buf, p, 32); p = putAscii(buf, p, 102);
+            p = putAscii(buf, p, 114); p = putAscii(buf, p, 101); p = putAscii(buf, p, 101); p = putAscii(buf, p, 100);
+            p = putAscii(buf, p, 32); p = putAscii(buf, p, 105); p = putAscii(buf, p, 115); p = putAscii(buf, p, 32);
+            p = putAscii(buf, p, 110); p = putAscii(buf, p, 111); p = putAscii(buf, p, 116); p = putAscii(buf, p, 32);
+            p = putAscii(buf, p, 97); p = putAscii(buf, p, 32); p = putAscii(buf, p, 118); p = putAscii(buf, p, 97);
+            p = putAscii(buf, p, 108); p = putAscii(buf, p, 117); p = putAscii(buf, p, 101); p = putAscii(buf, p, 10);
+        };
+    };
+    d1 = sysWriteAll(2, buf, p);
+    d2 = sysExit(99);
+    return 0;
+};
+
+fn rtMemoryLeakFailed(live: Int) -> Int [{ }] [{ }] ~ {
+    d0 = rtFlushStdout();
+    buf = rtScratchBuf();
+    p = putMemCheckPrefix(buf);
+    p = putIntAscii(buf, p, live);
+    p = putAscii(buf, p, 32); p = putAscii(buf, p, 118); p = putAscii(buf, p, 97); p = putAscii(buf, p, 108);
+    p = putAscii(buf, p, 117); p = putAscii(buf, p, 101); p = putAscii(buf, p, 115); p = putAscii(buf, p, 32);
+    p = putAscii(buf, p, 119); p = putAscii(buf, p, 101); p = putAscii(buf, p, 114); p = putAscii(buf, p, 101);
+    p = putAscii(buf, p, 32); p = putAscii(buf, p, 110); p = putAscii(buf, p, 111); p = putAscii(buf, p, 116);
+    p = putAscii(buf, p, 32); p = putAscii(buf, p, 102); p = putAscii(buf, p, 114); p = putAscii(buf, p, 101);
+    p = putAscii(buf, p, 101); p = putAscii(buf, p, 100); p = putAscii(buf, p, 10);
+    d1 = sysWriteAll(2, buf, p);
+    d2 = sysExit(99);
+    return 0;
+};
