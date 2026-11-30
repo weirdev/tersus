@@ -12,6 +12,7 @@ module MirData
     , writeCheckedLowered
     , readLowered
     , readCheckedLowered
+    , readCheckedLoweredBytes
     , readLoweredBytes
     ) where
 
@@ -736,7 +737,10 @@ readLowered = readLoweredBytes . map B.pack . lines
 
 -- The unit as a native pass writes it back (writeCheckedLowered): its checked providers and facts are the unit's
 readCheckedLowered :: String -> Result Lowered String
-readCheckedLowered = readLoweredBytesWith True . map B.pack . lines
+readCheckedLowered = readCheckedLoweredBytes . map B.pack . lines
+
+readCheckedLoweredBytes :: [B.ByteString] -> Result Lowered String
+readCheckedLoweredBytes = readLoweredBytesWith True
 
 readLoweredBytes :: [B.ByteString] -> Result Lowered String
 readLoweredBytes = readLoweredBytesWith False
