@@ -303,6 +303,7 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/encode/types.tersus"
                 , "lib/mir/encode/analysis.tersus"
                 , "lib/mir/encode/checks.tersus"
+                , "lib/mir/encode/proofs.tersus"
                 , "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
                 , "lib/mir/mir_verify/mir_verify.tersus"
                 , "lib/mir/mir_erase/mir_erase.tersus"
