@@ -32,6 +32,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "assumed forall emits constant sequence facts before registering its template" sequenceForallParity
     , TestCase "an unrepresentable forall template leaves no steps or term allocations" templateRollbackParity
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
+    , TestCase "variant assumptions, casts and checked forall bodies match Haskell" variantProofParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -214,6 +215,17 @@ sequenceOperationsParity = withProbe $ \exe -> compareProofRule exe "sequenceUpd
     , "    affirm size(push([3, 7], 9)) = 3;"
     , "    affirm size(pop([3, 7])) = 1;"
     , "    affirm get(set([3, 7], i, 9), i) = 9;"
+    , "};"
+    , "return 0;"
+    ]
+
+variantProofParity :: IO TestResult
+variantProofParity = withProbe $ \exe -> compareProofRuleWith exe "variantTerms" ["ExecutionStep::AssumeVariant", "ExecutionStep::RequireVariant", "ExecutionStep::Scoped", "ExecutionStep::ApplyFresh", "ExecutionStep::Assign"] $ unlines
+    [ "enum Choice { Left, Right };"
+    , "proof variantTerms(x, n) [{ affirm x is Choice::Right; }] [{ }] {"
+    , "    affirm forall j in 0..n: x is Choice::Right;"
+    , "    affirm (x as Choice::Right) = x;"
+    , "    define matches = x is Choice::Right;"
     , "};"
     , "return 0;"
     ]
