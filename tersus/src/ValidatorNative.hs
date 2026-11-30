@@ -20,12 +20,13 @@ import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.Map.Strict as Map
 import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import GHC.IO.Handle.Lock (LockMode (..), hLock)
-import System.IO (hClose, hPutStr)
+import System.IO (hClose)
 import System.IO.Unsafe (unsafePerformIO)
 
 import qualified Mir as M
@@ -314,28 +315,35 @@ oneAtATime namespace exe (text : rest) found = do
              in if status /= 0 then pure (Ok found') else oneAtATime namespace exe rest found'
 
 storedOrChecked :: String -> IO (Result FilePath String) -> String -> IO (Result (Int, Int, Int) String)
-storedOrChecked namespace exe text = withVerdictLock namespace text $ do
-    stored <- diskVerdict namespace text
-    case stored of
+storedOrChecked namespace exe text = do
+    file <- verdictFile namespace text
+    let textBytes = BS.pack text
+    -- Verdict files are published atomically via renameFile, so a cache hit needs no lock.
+    fast <- diskVerdictAt file textBytes
+    case fast of
         Just v -> pure (Ok v)
-        Nothing -> do
-            checked <- checkOne exe text
-            case checked of
-                Error e -> pure (Error e)
-                Ok v -> storeVerdict namespace text v >> pure (Ok v)
+        Nothing -> withVerdictLockAt file $ do
+            stored <- diskVerdictAt file textBytes
+            case stored of
+                Just v -> pure (Ok v)
+                Nothing -> do
+                    checked <- checkOne exe text
+                    case checked of
+                        Error e -> pure (Error e)
+                        Ok v -> storeVerdictAt file textBytes v >> pure (Ok v)
 
 withVerdictLock :: String -> String -> IO a -> IO a
-withVerdictLock namespace text action = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> action
-        Just path -> do
-            createDirectoryIfMissing True (takeDirectory path)
-            -- (the threads of one process take turns first: a process may not open one file for writing twice, and
-            -- the second open fails instead of waiting)
-            lock <- cacheLock ("verdict " ++ path)
-            withMVar lock $ \_ ->
-                bracket (openLockHandle (path ++ ".lock")) hClose (\handle -> hLock handle ExclusiveLock >> action)
+withVerdictLock namespace text action = verdictFile namespace text >>= (`withVerdictLockAt` action)
+
+withVerdictLockAt :: Maybe FilePath -> IO a -> IO a
+withVerdictLockAt Nothing action = action
+withVerdictLockAt (Just path) action = do
+    createDirectoryIfMissing True (takeDirectory path)
+    -- (the threads of one process take turns first: a process may not open one file for writing twice, and
+    -- the second open fails instead of waiting)
+    lock <- cacheLock ("verdict " ++ path)
+    withMVar lock $ \_ ->
+        bracket (openLockHandle (path ++ ".lock")) hClose (\handle -> hLock handle ExclusiveLock >> action)
 
 -- Each text checked, as many at once as the machine has processors, the longest first
 inParallel :: (String -> IO (Result a String)) -> [String] -> IO [Result a String]
@@ -603,39 +611,38 @@ verdictFile namespace text = do
         Error _ -> Nothing
 
 diskVerdict :: String -> String -> IO (Maybe (Int, Int, Int))
-diskVerdict namespace text = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> pure Nothing
-        Just path -> do
-            present <- doesFileExist path
-            if not present
-                then pure Nothing
-                else do
-                    contents <- try (readFileStrict path) :: IO (Either IOException String)
-                    pure $ case contents of
-                        Right body -> case break (== '\n') body of
-                            (header, '\n' : stored) | stored == text -> case map reads (words header) of
-                                [[(status, "")], [(block, "")], [(step, "")]] -> Just (status, block, step)
-                                _ -> Nothing
+diskVerdict namespace text = verdictFile namespace text >>= (`diskVerdictAt` BS.pack text)
+
+diskVerdictAt :: Maybe FilePath -> BS.ByteString -> IO (Maybe (Int, Int, Int))
+diskVerdictAt Nothing _ = pure Nothing
+diskVerdictAt (Just path) expected = do
+    present <- doesFileExist path
+    if not present
+        then pure Nothing
+        else do
+            contents <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+            pure $ case contents of
+                Right body -> case BS.break (== '\n') body of
+                    (header, rest)
+                        | Just ('\n', stored) <- BS.uncons rest
+                        , stored == expected -> case map reads (words (BS.unpack header)) of
+                            [[(status, "")], [(block, "")], [(step, "")]] -> Just (status, block, step)
                             _ -> Nothing
-                        Left _ -> Nothing
-  where
-    readFileStrict path = do
-        body <- readFile path
-        length body `seq` pure body
+                    _ -> Nothing
+                Left _ -> Nothing
 
 storeVerdict :: String -> String -> (Int, Int, Int) -> IO ()
-storeVerdict namespace text (status, block, step) = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> pure ()
-        Just path -> do
-            let dir = takeDirectory path
-            outcome <- try (do
-                createDirectoryIfMissing True dir
-                (temporary, handle) <- openTempFileCloexec dir "verdict.tmp"
-                hPutStr handle (unwords (map show [status, block, step]) ++ "\n" ++ text)
-                hClose handle
-                renameFile temporary path) :: IO (Either IOException ())
-            pure (either (const ()) id outcome)
+storeVerdict namespace text verdict = verdictFile namespace text >>= (\f -> storeVerdictAt f (BS.pack text) verdict)
+
+storeVerdictAt :: Maybe FilePath -> BS.ByteString -> (Int, Int, Int) -> IO ()
+storeVerdictAt Nothing _ _ = pure ()
+storeVerdictAt (Just path) textBytes (status, block, step) = do
+    let dir = takeDirectory path
+    outcome <- try (do
+        createDirectoryIfMissing True dir
+        (temporary, handle) <- openTempFileCloexec dir "verdict.tmp"
+        BS.hPutStr handle (BS.pack (unwords (map show [status, block, step]) ++ "\n"))
+        BS.hPutStr handle textBytes
+        hClose handle
+        renameFile temporary path) :: IO (Either IOException ())
+    pure (either (const ()) id outcome)
