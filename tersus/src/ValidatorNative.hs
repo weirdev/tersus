@@ -20,7 +20,9 @@ import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as BS
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.Exit (ExitCode (..))
@@ -317,7 +319,7 @@ oneAtATime namespace exe (text : rest) found = do
 storedOrChecked :: String -> IO (Result FilePath String) -> String -> IO (Result (Int, Int, Int) String)
 storedOrChecked namespace exe text = do
     file <- verdictFile namespace text
-    let textBytes = BS.pack text
+    let textBytes = verdictBytes text
     -- Verdict files are published atomically via renameFile, so a cache hit needs no lock.
     fast <- diskVerdictAt file textBytes
     case fast of
@@ -411,18 +413,19 @@ serializeFunction :: (MirValue, MirValue, Integer) -> Either String String
 serializeFunction (blocks, initial, entry) = do
     stateText <- serializeValue initial
     blocksText <- serializeValue blocks
-    pure (show entry ++ "\n" ++ stateText ++ blocksText)
+    pure (shows entry . showChar '\n' . stateText . blocksText $ "")
 
-serializeValue :: MirValue -> Either String String
+-- Keep the output as a difference list until the root so nested values don't recopy their children's text.
+serializeValue :: MirValue -> Either String ShowS
 serializeValue value = case value of
-    MInt n -> Right ("i " ++ show n ++ " ")
-    MBool b -> Right ("b " ++ (if b then "1 " else "0 "))
+    MInt n -> Right (showString "i " . shows n . showChar ' ')
+    MBool b -> Right (showString (if b then "b 1 " else "b 0 "))
     MList values -> do
         parts <- mapM serializeValue values
-        Right ("l " ++ show (length values) ++ " " ++ concat parts)
+        Right (showString "l " . shows (length values) . showChar ' ' . foldr (.) id parts)
     MData name fields -> do
         parts <- mapM (serializeValue . snd) fields
-        Right ("d n " ++ show (length name) ++ " " ++ name ++ " " ++ show (length fields) ++ " " ++ concat parts)
+        Right (showString "d n " . shows (length name) . showChar ' ' . showString name . showChar ' ' . shows (length fields) . showChar ' ' . foldr (.) id parts)
     MFn name -> Left ("a function value (" ++ name ++ ") in the data for the validator")
     MEmpty -> Left "an empty value in the data for the validator"
     MRef _ _ -> Left "a reference value in the data for the validator"
@@ -610,8 +613,12 @@ verdictFile namespace text = do
         Ok dir -> Just (dir </> ("verdicts-" ++ namespace) </> fingerprint [text])
         Error _ -> Nothing
 
+-- Compare the full request; Char8.pack would discard the high bits of characters.
+verdictBytes :: String -> BS.ByteString
+verdictBytes = BL.toStrict . Builder.toLazyByteString . Builder.stringUtf8
+
 diskVerdict :: String -> String -> IO (Maybe (Int, Int, Int))
-diskVerdict namespace text = verdictFile namespace text >>= (`diskVerdictAt` BS.pack text)
+diskVerdict namespace text = verdictFile namespace text >>= (`diskVerdictAt` verdictBytes text)
 
 diskVerdictAt :: Maybe FilePath -> BS.ByteString -> IO (Maybe (Int, Int, Int))
 diskVerdictAt Nothing _ = pure Nothing
@@ -632,7 +639,7 @@ diskVerdictAt (Just path) expected = do
                 Left _ -> Nothing
 
 storeVerdict :: String -> String -> (Int, Int, Int) -> IO ()
-storeVerdict namespace text verdict = verdictFile namespace text >>= (\f -> storeVerdictAt f (BS.pack text) verdict)
+storeVerdict namespace text verdict = verdictFile namespace text >>= (\f -> storeVerdictAt f (verdictBytes text) verdict)
 
 storeVerdictAt :: Maybe FilePath -> BS.ByteString -> (Int, Int, Int) -> IO ()
 storeVerdictAt Nothing _ _ = pure ()
