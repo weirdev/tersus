@@ -3,6 +3,7 @@ module TestMirEncodeCore (testMirEncodeCore) where
 import Control.Concurrent.MVar (MVar, newMVar)
 import Data.Char (toLower)
 import Data.List (isInfixOf)
+import qualified Data.Map.Strict as Map
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -39,6 +40,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     , TestCase "variant assumptions, casts and checked forall bodies match Haskell" variantProofParity
     , TestCase "all pointer builtin specs preserve parameter and clause order" builtinSpecParity
+    , TestCase "permission accessors emit applications and array size facts in Haskell order" accessorProofParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -260,20 +262,39 @@ builtinSpecParity = withProbe $ \exe -> foldr orElse Nothing <$> mapM (check exe
                         testAssertEq actual [S.ProofDef key params ins (outs ++ map S.ProofAssert extra) []]
                 _ -> pure (Just (key ++ ": Haskell registry returned a non-function value"))
 
+-- Untyped rule parameters make cap and filled ordinary calls during elaboration.
+-- Use MIR builtin terms here to test the encoder rather than inference.
+accessorProofParity :: IO TestResult
+accessorProofParity = withProbe $ \exe -> case compileSource "return 0;" of
+    Error e -> pure (Just e)
+    Ok p -> compareProofRuleProgram exe "permissionAccessors" ["i -13 ", "i -14 ", "ExecutionStep::Assume"] (addRule p)
+  where
+    app builtin = S.FApp (S.CTerm (builtinFunct builtin))
+    equal x y = S.ProofAssert (app (T.Rel T.Eq) [x, y])
+    cap = app T.BlockCap [S.ATerm "b"]
+    filled = app T.Get [app T.BlockFilled [S.ATerm "b"], S.ATerm "i"]
+    rule = M.Ghost Map.empty (M.GhostProof "permissionAccessors" ["b", "i"]
+        [equal filled (S.CTerm (S.VBool True))] [] [equal cap cap, equal filled filled])
+    addRule p = p { M.progMain = (M.progMain p) { M.fnBlocks = Map.adjust add (M.BlockId 0) (M.fnBlocks (M.progMain p)) } }
+    add block = block { M.blockStatements = rule : M.blockStatements block }
+
 compareProofRule :: FilePath -> String -> String -> IO TestResult
 compareProofRule exe rule = compareProofRuleWith exe rule []
 
 compareProofRuleWith :: FilePath -> String -> [String] -> String -> IO TestResult
-compareProofRuleWith exe rule required source =
-    case compileSource source of
-        Error e -> pure (Just e)
-        Ok program -> case (programData program, prepareEncodedTexts (encodePrepared False program)) of
-            (Ok input, Ok encoded) -> case lookup ("rule " ++ rule) encoded of
-                Just expected -> case filter (not . (`isInfixOf` expected)) required of
-                    [] -> do
-                        actual <- runWithInputFull exe ("proof-rule " ++ rule ++ "\n" ++ input)
-                        pure (testAssertEq actual (ExitSuccess, expected, ""))
-                    missing -> pure (Just ("Haskell omitted the expected proof steps: " ++ show missing))
-                Nothing -> pure (Just ("Haskell did not encode rule " ++ rule))
-            (Error e, _) -> pure (Just e)
-            (_, Error e) -> pure (Just e)
+compareProofRuleWith exe rule required source = case compileSource source of
+    Error e -> pure (Just e)
+    Ok program -> compareProofRuleProgram exe rule required program
+
+compareProofRuleProgram :: FilePath -> String -> [String] -> M.Program -> IO TestResult
+compareProofRuleProgram exe rule required program =
+    case (programData program, prepareEncodedTexts (encodePrepared False program)) of
+        (Ok input, Ok encoded) -> case lookup ("rule " ++ rule) encoded of
+            Just expected -> case filter (not . (`isInfixOf` expected)) required of
+                [] -> do
+                    actual <- runWithInputFull exe ("proof-rule " ++ rule ++ "\n" ++ input)
+                    pure (testAssertEq actual (ExitSuccess, expected, ""))
+                missing -> pure (Just ("Haskell omitted the expected proof steps: " ++ show missing))
+            Nothing -> pure (Just ("Haskell did not encode rule " ++ rule))
+        (Error e, _) -> pure (Just e)
+        (_, Error e) -> pure (Just e)
