@@ -30,6 +30,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "checked forall uses the same scoped symbolic steps as Haskell" checkedForallParity
     , TestCase "assumed forall captures free locals and emits the same template as Haskell" assumedForallParity
     , TestCase "assumed forall emits constant sequence facts before registering its template" sequenceForallParity
+    , TestCase "an unrepresentable forall template leaves no steps or term allocations" templateRollbackParity
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     ]
 
@@ -191,6 +192,17 @@ sequenceForallParity = withProbe $ \exe -> compareProofRuleWith exe "sequenceRan
     [ "proof sequenceRanges(xs, lo, hi, offset) [{"
     , "    affirm forall j in lo..hi: get(xs, j) = 7;"
     , "    affirm forall j in lo..hi: get(xs, offset + j) != 3;"
+    , "}] [{ }] { };"
+    , "return 0;"
+    ]
+
+templateRollbackParity :: IO TestResult
+templateRollbackParity = withProbe $ \exe -> compareProofRuleWith exe "templateRollback" ["ExecutionStep::AssumeForall"] $ unlines
+    [ "proof templateRollback(n) [{"
+    , "    affirm forall j in 0..n: j + 1 > j;"
+    , "    affirm forall j in 7..n: j / n > 123;"
+    , "    affirm forall j in 0..n: j + 2 > j;"
+    , "    affirm forall j in 0..n: j = j;"
     , "}] [{ }] { };"
     , "return 0;"
     ]
