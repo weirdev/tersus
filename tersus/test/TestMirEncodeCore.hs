@@ -26,6 +26,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
+    , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -154,6 +155,15 @@ ruleClausesParity = withProbe $ \exe -> compareProofRule exe "nextIsPositive" $ 
     [ "proof nextIsPositive(x) [{ affirm x >= 0; define next = x + 1; }] [{ affirm after > 0; }] {"
     , "    define after = next * 2;"
     , "    affirm after > x;"
+    , "};"
+    , "return 0;"
+    ]
+
+sequenceProofParity :: IO TestResult
+sequenceProofParity = withProbe $ \exe -> compareProofRule exe "sequenceTerms" $ unlines
+    [ "proof sequenceTerms(i) [{ affirm i = 1; }] [{ }] {"
+    , "    affirm size(#[4, 5, 6]) = 3;"
+    , "    affirm get([10, 20], i) = 20;"
     , "};"
     , "return 0;"
     ]
