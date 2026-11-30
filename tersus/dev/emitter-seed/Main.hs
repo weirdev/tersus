@@ -9,7 +9,8 @@ import EmitterProvenance (ordinaryBuildProfile, emitterBuildDescription, emitter
 import Seed (emitterSeedFile)
 import PreludeSource (emitterSourceFiles)
 import MirData (writeOwnedProgram)
-import MirHousekeeping (emitterConstruction, emitterEntry, emitterOwnedProgram, ownedToolWith)
+import MirHousekeeping (emitterConstruction, emitterEntry, emitterIdentity, emitterOwnedProgram, ownedToolWith)
+import qualified ValidatorNative
 import Mir (Program)
 import Utils
 
@@ -30,6 +31,18 @@ main = do
         ["source-executable"] -> do
             source <- cachedSourceEmitter
             case source of Error e -> fail e; Ok path -> putStrLn path
+        ["check-validator-operation"] -> do
+            producer <- emitterIdentity
+            namespace <- ValidatorNative.validatorKey
+            case (producer, namespace) of
+                (Error e, _) -> fail e
+                (_, Error e) -> fail e
+                (Ok selected@(pinned, _, _), Ok key) -> do
+                    putStrLn ("[VALIDATOR_OPERATION_MODE] " ++ if pinned then "PIN" else "SOURCE")
+                    checked <- ValidatorNative.withValidatorOperation selected key (\get -> get >> pure (Ok ()))
+                    case checked of
+                        Error e -> fail e
+                        Ok () -> pure ()
         ["advance", output] -> do
             one <- cachedSourceEmitter
             case one of
