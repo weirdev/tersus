@@ -5,6 +5,7 @@ import mir::full::records { EnvEntry, entryAt, nodeAt };
 import mir::full::tokens { word, intToken, appendTokens };
 import mir::pack::proofs { PackTerm, termView, termItems };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
+import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
 import mir::encode::wire { WireVal, BuildState, StepsResult, wInt, wList, step, localRef, checkStep, fresh, operandAt };
 
 struct ProofResult { ok: Bool, steps: List<WireVal>, value: WireVal, state: BuildState };
@@ -116,6 +117,8 @@ fn proofOperand(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: Bui
         if entryAt(env, &name) >= 0 { return unmodeledProof(state); };
         if name = "size" { return sizeOperand(arena, env, &args, state); };
         if name = "get" { return binaryOperand(arena, env, -14, &args, state); };
+        prim = proofSequenceName(&name);
+        if prim != "" { return sequenceOperand(arena, env, &prim, &args, state); };
         return unmodeledProof(state);
     };
     if symbol.value is AstBuiltin::ToWord {
@@ -141,10 +144,75 @@ fn proofOperand(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: Bui
             if size(&args) != 1 { return unmodeledProof(state); };
             return arrayLiteralOperand(arena, get(&args, 0), state);
         };
+        if sequenceArity(&primitive.name) > 0 {
+            return sequenceOperand(arena, env, &primitive.name, &args, state);
+        };
         fnId = arithmeticId(&primitive.name);
     };
     if fnId = 0 { return unmodeledProof(state); };
     return binaryOperand(arena, env, fnId, &args, state);
+};
+
+fn proofSequenceName(name: &String) -> String ~ {
+    if name = "first" { return "First"; };
+    if name = "last" { return "Last"; };
+    if name = "pop" { return "Pop"; };
+    if name = "push" { return "Push"; };
+    if name = "newArray" { return "NewArray"; };
+    if name = "set" { return "Set"; };
+    return "";
+};
+
+fn sequenceArity(op: &String) -> Int ~ {
+    if op = "First" || op = "Last" || op = "Pop" { return 1; };
+    if op = "Push" || op = "NewArray" { return 2; };
+    if op = "Set" { return 3; };
+    return 0;
+};
+
+struct ProofArgs { ok: Bool, steps: List<WireVal>, values: List<WireVal>, state: BuildState };
+
+fn proofArg(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, args: ProofArgs) -> ProofArgs ~ {
+    result = proofOperand(arena, env, id, args.state);
+    if !result.ok { return ProofArgs { ok: false, steps: [], values: [], state: result.state }; };
+    steps = args.steps;
+    for s in &result.steps { steps = push(steps, clone(s)); };
+    return ProofArgs { ok: true, steps: steps, values: push(args.values, result.value), state: result.state };
+};
+
+fn sequenceOperand(arena: &List<AstNode>, env: &List<EnvEntry>, op: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    n = sequenceArity(op);
+    if n = 0 || size(ids) != n { return unmodeledProof(state); };
+    args = ProofArgs { ok: true, steps: [], values: [], state: state };
+    for id in ids {
+        args = proofArg(arena, env, id, args);
+        if !args.ok { return unmodeledProof(args.state); };
+    };
+    allocated = fresh(args.state);
+    local = -1 - allocated.id;
+    result = sequenceSteps(op, local, &args.values, allocated.state);
+    if !result.ok { return unmodeledProof(result.state); };
+    steps = args.steps;
+    for s in &result.steps { steps = push(steps, clone(s)); };
+    return ProofResult { ok: true, steps: steps, value: localRef(local), state: result.state };
+};
+
+fn sequenceSteps(op: &String, local: Int, args: &List<WireVal>, state: BuildState) -> StepsResult ~ {
+    if size(args) >= 1 {
+        a = get(args, 0);
+        if op = "First" { return firstSteps(local, clone(a), state); };
+        if op = "Last" { return proofLastSteps(local, clone(a), state); };
+        if op = "Pop" { return popSteps(local, clone(a), state); };
+        if size(args) >= 2 {
+            b = get(args, 1);
+            if op = "Push" { return pushSteps(local, clone(a), clone(b), state); };
+            if op = "NewArray" { return arraySteps(local, clone(a), clone(b), state); };
+            if op = "Set" && size(args) >= 3 {
+                return setSteps(local, clone(a), clone(b), clone(get(args, 2)), state);
+            };
+        };
+    };
+    return StepsResult { ok: false, steps: [], state: state };
 };
 
 fn sizeOperand(arena: &List<AstNode>, env: &List<EnvEntry>, args: &List<Int>, state: BuildState) -> ProofResult ~ {
@@ -174,7 +242,7 @@ fn binaryOperand(arena: &List<AstNode>, env: &List<EnvEntry>, fnId: Int, args: &
 fn finishApplication(fnId: Int, steps: List<WireVal>, args: List<WireVal>, state: BuildState) -> ProofResult ~ {
     allocated = fresh(state);
     local = -1 - allocated.id;
-    apply = step("ApplyFresh", [wInt(local), wInt(fnId), wList(args)]);
+    apply = applyStep(local, fnId, args);
     return ProofResult { ok: true, steps: push(steps, apply), value: localRef(local), state: allocated.state };
 };
 
