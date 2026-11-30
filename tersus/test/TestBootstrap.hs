@@ -1,5 +1,6 @@
 module TestBootstrap (testBootstrap) where
 
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (bracket)
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf, isPrefixOf, sort)
@@ -113,7 +114,7 @@ coldBootstrap = do
             self <- getExecutablePath
             inherited <- getEnvironment
             let environment = [("TERSUS_EMITTER_BOOTSTRAP_WORKER", "1"), ("XDG_CACHE_HOME", home)] ++ [(key, value) | (key, value) <- inherited, key `notElem` ["TERSUS_EMITTER_BOOTSTRAP_WORKER", "XDG_CACHE_HOME"]]
-            (status, out, err) <- readProcessOutput (proc self ["testBootstrap", "--child", "+RTS", "-N1", "-RTS"]){env = Just environment} ""
+            (status, out, err) <- readProcessOutput (proc self ["testBootstrap", "--child", "+RTS", "-N1", "-A64m", "-RTS"]){env = Just environment} ""
             pure $ case status of
                 ExitSuccess -> Nothing
                 _ -> Just ("fresh emitter bootstrap worker: " ++ out ++ err)
@@ -135,8 +136,14 @@ bootstrap = do
                     case built1 of
                         Error e -> pure (Just ("stage 1: " ++ e))
                         Ok one -> do
-                            nativeParser <- TersusParser.runParserTool False ["return 0;"]
-                            fixpoint <- sameEmitter zero one
+                            parserSlot <- newEmptyMVar
+                            fixpointSlot <- newEmptyMVar
+                            _ <- boundedConcurrently 2
+                                [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
+                                , sameEmitter zero one >>= putMVar fixpointSlot
+                                ]
+                            nativeParser <- takeMVar parserSlot
+                            fixpoint <- takeMVar fixpointSlot
                             kept <- cache zero one
                             pure $ case nativeParser of
                                 Left err -> Just ("native parser bootstrap smoke: " ++ err)

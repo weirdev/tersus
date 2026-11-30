@@ -147,7 +147,7 @@ allGroups = concatMap registered originalGroups
             Nothing -> [original]
 
 batchedGroups :: [(Test, [Test])]
-batchedGroups = [(original, splitTestGroups 4 original) | original <- [testNative, testMirEmit, testMirVerify, testMirSelfHosted, testAstData, testParser, testAstReader, testSharedCache, testMirLowered, testModules]]
+batchedGroups = [(original, splitTestGroups 4 original) | original <- [testNative, testMirEmit, testMirVerify, testMirSelfHosted, testAstData, testParser, testAstReader, testSharedCache, testMirLowered, testModules, testDifferential, testMirSupport, testLink]]
 
 originalGroups :: [Test]
 originalGroups =
@@ -302,8 +302,10 @@ runInParallel jobs names = do
     let isolated = if bootstrapOverlapAllowed False jobs processors names False then show parent else ""
         environment = ("TERSUS_PARSER_BOOTSTRAP_ISOLATED", isolated) : [(key, value) | (key, value) <- inherited, key /= "TERSUS_PARSER_BOOTSTRAP_ISOLATED"]
         share = childCapabilities jobs processors (length names)
+        -- Larger nursery on dedicated multi-capability runners avoids 100k+ Gen 0 stop-the-world pauses.
+        nurseryOptions = if share >= 2 then ["-A128m", "-n4m"] else ["-A32m"]
         -- (sequential GC: the parallel collector's threads only spin beside the other groups' processes)
-        rtsOptions = ["-N" ++ show share, "-qg"] ++ ["-s" | statistics == Just "1"]
+        rtsOptions = ["-N" ++ show share, "-qg"] ++ nurseryOptions ++ ["-s" | statistics == Just "1"]
     putStrLn ("Running " ++ show (length names) ++ " test groups in " ++ show jobs ++ " processes")
     slots <- forM names $ \name -> do
         done <- newEmptyMVar
@@ -324,7 +326,7 @@ runInParallel jobs names = do
                         -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name
-                            compact = host || name == "testDifferential"
+                            compact = host || "testDifferential" `isPrefixOf` name
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host then readHostOutput command else readProcessOutput command "")
