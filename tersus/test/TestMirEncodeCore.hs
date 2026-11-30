@@ -28,6 +28,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
     , TestCase "checked forall uses the same scoped symbolic steps as Haskell" checkedForallParity
+    , TestCase "assumed forall captures free locals and emits the same template as Haskell" assumedForallParity
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     ]
 
@@ -175,6 +176,12 @@ checkedForallParity = withProbe $ \exe -> compareProofRule exe "rangeTerms" $ un
     [ "proof rangeTerms(n) [{ affirm n >= 0; }] [{ }] {"
     , "    affirm forall j in 0..n: j + 1 > j;"
     , "};"
+    , "return 0;"
+    ]
+
+assumedForallParity :: IO TestResult
+assumedForallParity = withProbe $ \exe -> compareProofRule exe "rangeTemplate" $ unlines
+    [ "proof rangeTemplate(n, lo) [{ affirm forall j in lo..n: j + n > lo; }] [{ }] { };"
     , "return 0;"
     ]
 

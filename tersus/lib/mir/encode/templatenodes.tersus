@@ -1,0 +1,105 @@
+import std::map::map { HashMap };
+import mir::encode::wire { WireVal, wInt, wList, wData, termRef };
+
+struct TemplateNodes { nodes: List<WireVal>, locals: HashMap<Int, Int> };
+struct TemplatePut { state: TemplateNodes, id: Int, ok: Bool };
+struct TemplateStep { state: TemplateNodes, ok: Bool };
+struct TemplateRelation { state: TemplateNodes, value: WireVal, ok: Bool };
+
+fn templateNode(kind: Int, symbol: Int, value: WireVal, args: List<WireVal>) -> WireVal ~ {
+    return wData("TemplateNode", [wInt(kind), wInt(symbol), value, wList(args)]);
+};
+
+fn templateStart(marker: Int) -> TemplateNodes ~ {
+    let locals: HashMap<Int, Int> = HashMap::new();
+    return TemplateNodes {
+        nodes: [templateNode(0, 0, termRef(0), [])],
+        locals: locals.insert(marker, 0)
+    };
+};
+
+fn templateRef(state: TemplateNodes, value: &WireVal) -> TemplatePut ~ {
+    if !(value is WireVal::WData) { return TemplatePut { state: state, id: 0, ok: false }; };
+    datum = value as WireVal::WData;
+    if datum.name != "ValueRef::Term" && datum.name != "ValueRef::Local" {
+        return TemplatePut { state: state, id: 0, ok: false };
+    };
+    if size(&datum.fields) != 1 { return TemplatePut { state: state, id: 0, ok: false }; };
+    field = get(&datum.fields, 0);
+    if !(field is WireVal::WInt) { return TemplatePut { state: state, id: 0, ok: false }; };
+    local = (field as WireVal::WInt).n;
+    if datum.name = "ValueRef::Local" && state.locals.contains(&local) {
+        id = state.locals.lookup(&local, 0);
+        return TemplatePut { state: state, id: id, ok: true };
+    };
+    id = size(&state.nodes);
+    out = push(state.nodes, templateNode(1, 0, clone(value), []));
+    return TemplatePut { state: TemplateNodes { nodes: out, ..state }, id: id, ok: true };
+};
+
+struct TemplateArguments { state: TemplateNodes, ids: List<WireVal>, ok: Bool };
+
+fn templateArgOne(acc: TemplateArguments, value: &WireVal) -> TemplateArguments ~ {
+    r = templateRef(acc.state, value);
+    if !r.ok { return TemplateArguments { state: r.state, ids: [], ok: false }; };
+    return TemplateArguments { state: r.state, ids: push(acc.ids, wInt(r.id)), ok: true };
+};
+
+fn templateArgs(state: TemplateNodes, values: &List<WireVal>) -> TemplateArguments ~ {
+    acc = TemplateArguments { state: state, ids: [], ok: true };
+    for value in values {
+        acc = templateArgOne(acc, value);
+        if !acc.ok { return acc; };
+    };
+    return acc;
+};
+
+fn addTemplateStep(state: TemplateNodes, input: &WireVal) -> TemplateStep ~ {
+    if !(input is WireVal::WData) { return TemplateStep { state: state, ok: false }; };
+    datum = input as WireVal::WData;
+    if datum.name = "ExecutionStep::Assume" { return TemplateStep { state: state, ok: true }; };
+    if (datum.name = "ExecutionStep::ApplyFresh" && size(&datum.fields) = 3) ||
+       (datum.name = "ExecutionStep::Assign" && size(&datum.fields) = 2) {
+        localWire = get(&datum.fields, 0);
+        if !(localWire is WireVal::WInt) { return TemplateStep { state: state, ok: false }; };
+        local = (localWire as WireVal::WInt).n;
+        if datum.name = "ExecutionStep::Assign" {
+            r = templateRef(state, get(&datum.fields, 1));
+            out = r.state;
+            ids = out.locals.insert(local, r.id);
+            return TemplateStep { state: TemplateNodes { locals: ids, ..out }, ok: r.ok };
+        };
+        if size(&datum.fields) != 3 { return TemplateStep { state: state, ok: false }; };
+        call = get(&datum.fields, 1);
+        args = get(&datum.fields, 2);
+        if !(call is WireVal::WInt) || !(args is WireVal::WList) {
+            return TemplateStep { state: state, ok: false };
+        };
+        list = args as WireVal::WList;
+        r = templateArgs(state, &list.items);
+        if !r.ok { return TemplateStep { state: r.state, ok: false }; };
+        out = r.state;
+        id = size(&out.nodes);
+        nodes = push(out.nodes, templateNode(2, (call as WireVal::WInt).n, termRef(0), r.ids));
+        ids = out.locals.insert(local, id);
+        return TemplateStep { state: TemplateNodes { nodes: nodes, locals: ids }, ok: true };
+    };
+    return TemplateStep { state: state, ok: false };
+};
+
+fn templateRelation(state: TemplateNodes, check: &WireVal) -> TemplateRelation ~ {
+    bad = wInt(0);
+    if !(check is WireVal::WData) { return TemplateRelation { state: state, value: bad, ok: false }; };
+    datum = check as WireVal::WData;
+    if datum.name != "ExecutionStep::Check" || size(&datum.fields) != 3 {
+        return TemplateRelation { state: state, value: bad, ok: false };
+    };
+    kind = get(&datum.fields, 0);
+    if !(kind is WireVal::WInt) { return TemplateRelation { state: state, value: bad, ok: false }; };
+    left = templateRef(state, get(&datum.fields, 1));
+    if !left.ok { return TemplateRelation { state: left.state, value: bad, ok: false }; };
+    right = templateRef(left.state, get(&datum.fields, 2));
+    if !right.ok { return TemplateRelation { state: right.state, value: bad, ok: false }; };
+    relation = wData("TemplateRelation", [clone(kind), wInt(left.id), wInt(right.id)]);
+    return TemplateRelation { state: right.state, value: relation, ok: true };
+};

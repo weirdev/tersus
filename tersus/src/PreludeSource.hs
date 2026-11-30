@@ -306,6 +306,8 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/encode/constants.tersus"
                 , "lib/mir/encode/sequence.tersus"
                 , "lib/mir/encode/proofs.tersus"
+                , "lib/mir/encode/templatenodes.tersus"
+                , "lib/mir/encode/quantifiers.tersus"
                 , "lib/mir/encode/contracts.tersus"
                 , "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
                 , "lib/mir/mir_verify/mir_verify.tersus"

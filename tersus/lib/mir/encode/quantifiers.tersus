@@ -1,0 +1,117 @@
+import data::ast::ast { AstNode, AstBuiltin };
+import data::reader::reader { nameValue };
+import mir::full::records { EnvEntry, entryAt };
+import mir::full::tokens { word, intToken, wordIs };
+import mir::pack::proofs { PackTerm, termView, termItems };
+import mir::encode::proofs { proofBuiltin, proofCheck, proofValue };
+import mir::encode::wire { BuildState, StepsResult, WireVal, fresh, wInt, wList, wData, step };
+import mir::encode::templatenodes { TemplateStep, templateStart, addTemplateStep, templateRelation };
+
+fn addFreeNames(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, found: List<String>) -> List<String> ~ {
+    p = termView(arena, id);
+    if p is PackTerm::Atom {
+        name = nameValue(arena, (p as PackTerm::Atom).n);
+        for old in &found { if old = name { return found; }; };
+        at = entryAt(env, &name);
+        if at >= 0 && at < size(env) {
+            tokens = &get(env, at).value;
+            if wordIs(tokens, 0, "const") && wordIs(tokens, 1, "fn") { return found; };
+        };
+        return push(found, name);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        out = addFreeNames(arena, env, call.f, found);
+        for id in termItems(arena, call.xs) { out = addFreeNames(arena, env, id, out); };
+        return out;
+    };
+    return found;
+};
+
+struct Capture { ok: Bool, state: BuildState, env: List<EnvEntry>, steps: List<WireVal> };
+
+fn copyFreeName(env: &List<EnvEntry>, name: &String, acc: Capture) -> Capture ~ {
+    at = entryAt(env, name);
+    if at < 0 || at >= size(env) { return Capture { ok: false, ..acc }; };
+    value = proofValue(&get(env, at).value, acc.state);
+    if !value.ok { return Capture { ok: false, state: value.state, ..acc }; };
+    allocated = fresh(value.state);
+    local = -1 - allocated.id;
+    binding = EnvEntry { name: clone(name), value: [word("copy"), intToken(local)] };
+    copied = step("Assign", [wInt(local), value.value]);
+    return Capture { ok: true, env: push(acc.env, binding), steps: push(acc.steps, copied), state: allocated.state };
+};
+
+struct Relations { ok: Bool, state: BuildState, steps: List<WireVal>, checks: List<WireVal> };
+
+fn addRelation(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, acc: Relations) -> Relations ~ {
+    result = proofCheck(arena, env, id, acc.state);
+    if !result.ok { return Relations { ok: false, state: result.state, ..acc }; };
+    if !(result.value is WireVal::WData) || (result.value as WireVal::WData).name != "ExecutionStep::Check" {
+        return Relations { ok: false, state: result.state, ..acc };
+    };
+    steps = acc.steps;
+    for s in &result.steps { steps = push(steps, clone(s)); };
+    return Relations { ok: true, state: result.state, steps: steps, checks: push(acc.checks, result.value) };
+};
+
+fn supportedTemplateBody(arena: &List<AstNode>, id: Int) -> Bool ~ {
+    p = termView(arena, id);
+    if !(p is PackTerm::Call) { return false; };
+    symbol = proofBuiltin(arena, (p as PackTerm::Call).f);
+    if !symbol.found || !(symbol.value is AstBuiltin::Rel) { return false; };
+    // Equality and disequality can also emit specialized sequence facts.
+    return (symbol.value as AstBuiltin::Rel).r >= 2;
+};
+
+fn assumedForall(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, guards: Int, body: Int, state: BuildState) -> StepsResult ~ {
+    if !supportedTemplateBody(arena, body) { return StepsResult { ok: false, steps: [], state: state }; };
+    if !state.keepForalls || state.inlineDepth > 0 { return StepsResult { ok: true, steps: [], state: state }; };
+    guardIds = termItems(arena, guards);
+    names = addFreeNames(arena, env, body, []);
+    for id in &guardIds { names = addFreeNames(arena, env, id, names); };
+    capture = Capture { ok: true, state: state, env: [], steps: [] };
+    for key in &names {
+        capture = copyFreeName(env, key, capture);
+        if !capture.ok { return StepsResult { ok: false, steps: [], state: capture.state }; };
+    };
+    allocated = fresh(capture.state);
+    marker = -1 - allocated.id;
+    bound = [EnvEntry { name: nameValue(arena, name), value: [word("copy"), intToken(marker)] }];
+    for entry in &capture.env { bound = push(bound, clone(entry)); };
+    checked = Relations { ok: true, state: allocated.state, steps: [], checks: [] };
+    for id in &guardIds {
+        checked = addRelation(arena, &bound, id, checked);
+        if !checked.ok { return StepsResult { ok: false, steps: [], state: checked.state }; };
+    };
+    result = addRelation(arena, &bound, body, checked);
+    if !result.ok { return StepsResult { ok: false, steps: [], state: result.state }; };
+    return finishForall(marker, capture.steps, &result.checks, &result.steps, result.state);
+};
+
+struct TemplateGuards { current: TemplateStep, guards: List<WireVal> };
+
+fn putGuard(acc: TemplateGuards, check: &WireVal) -> TemplateGuards ~ {
+    relation = templateRelation(acc.current.state, check);
+    return TemplateGuards { current: TemplateStep { ok: relation.ok, state: relation.state }, guards: push(acc.guards, relation.value) };
+};
+
+fn finishForall(marker: Int, copies: List<WireVal>, checks: &List<WireVal>, apps: &List<WireVal>, state: BuildState) -> StepsResult ~ {
+    nodes = TemplateStep { ok: true, state: templateStart(marker) };
+    for s in apps {
+        nodes = addTemplateStep(nodes.state, s);
+        if !nodes.ok { return StepsResult { ok: false, steps: [], state: state }; };
+    };
+    count = size(checks);
+    if count = 0 { return StepsResult { ok: false, steps: [], state: state }; };
+    guards = TemplateGuards { current: nodes, guards: [] };
+    for i in 0..count - 1 {
+        guards = putGuard(guards, get(checks, i));
+        if !guards.current.ok { return StepsResult { ok: false, steps: [], state: state }; };
+    };
+    body = templateRelation(guards.current.state, get(checks, count - 1));
+    if !body.ok { return StepsResult { ok: false, steps: [], state: state }; };
+    allocated = fresh(state);
+    template = wData("ForallTemplate", [wInt(allocated.id), wList(body.state.nodes), wList(guards.guards), body.value]);
+    return StepsResult { ok: true, steps: push(copies, step("AssumeForall", [template])), state: allocated.state };
+};
