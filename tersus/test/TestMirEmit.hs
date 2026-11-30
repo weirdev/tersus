@@ -12,7 +12,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import Bootstrap (compilerSnapshotHash, emitWith, llvmOfOwned)
 import Native (runtimeIdentity)
 import qualified Modules
-import Native (buildExecutable, cachedProgram)
+import Native (buildExecutableFast, cachedProgram)
 import qualified TersusParser
 
 import Cli (World (..), noWorld, runProgramIn)
@@ -381,12 +381,12 @@ outlineDispatch = withEmitter $ \exe -> do
                                 (fnBlocks fn)
                             }
                         instrumented = program{progFunctions = Map.insert "outline" marked (progFunctions program)}
-                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity]
+                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity, "-O0"]
                         build output = do
                             ir <- llvmOfOwned instrumented
                             case ir of
                                 Error e -> pure (Error e)
-                                Ok outlineProbeIr -> buildExecutable output outlineProbeIr
+                                Ok outlineProbeIr -> buildExecutableFast [] output outlineProbeIr
                     key <- nativeCacheKey inputs
                     built <- case key of
                         Error err -> pure (Error err)

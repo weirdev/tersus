@@ -245,7 +245,7 @@ Work from `tersus/`.
   `stack test --test-arguments='testBorrow testCopies'` runs only those groups.
   `testNative`, `testMirEmit`, `testMirVerify`, `testMirSelfHosted`,
   `testAstData`, `testParser`, `testAstReader`, `testSharedCache`,
-  `testMirLowered` and `testModules` each
+  `testMirLowered`, `testModules`, `testDifferential`, `testMirSupport` and `testLink` each
   register four batches named `<original>:1/4` through `<original>:4/4`. The AST/parser corpora partition
   samples without splitting package declaration contexts; all emitter
   helper files share one prepared-parser comparison.
@@ -259,14 +259,14 @@ Work from `tersus/`.
   `testParserBootstrap:2/2` for repair and fixpoint checks from independent
   private copies of the runner's ordinary tool cache. Ordinary preparation
   is counted in the latter group and never credited to the cold pair.
-  `testParity` registers `testParity:validation:1/2` and `testParity:validation:2/2`
+  `testParity` registers `testParity:validation:1/4` through `testParity:validation:4/4`
   (the compiled and interpreted validator compared over the corpus, split in
-  half) and `testParity:mirReader` (the Tersus MIR reader's round trips), which
+  four) and `testParity:mirReader` (the Tersus MIR reader's round trips), which
   build none of the same programs.
   `testFrontendBootstrap` builds the elaborator seed F0 and the stages F1 and
   F2 and checks their fixpoint (`REPLACING_HASKELL.md`, "The frontend seed").
   CI reserves one runner for each of these four bootstrap groups; the
-  remaining groups use nine runners, with four worker processes per runner.
+  remaining groups use eleven runners, with four worker processes per runner.
   Native-storage helper, contract, parser and emitter checks are separate
   groups so their slow checks can run on different runners.
   Each group goes to the runner it lengthens least, by a simulation of how the
