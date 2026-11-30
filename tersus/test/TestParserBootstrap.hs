@@ -28,7 +28,7 @@ import MirEval (runProgram, MirValue (..))
 import Modules (LoadResult (..), resolverFromFiles)
 import qualified Modules
 import qualified PackageCompile
-import MirHousekeeping (listLibrary)
+import MirHousekeeping (listLibrary, prepareBootstrap)
 import qualified MirHousekeeping as Housekeeping
 import MirLists (lowerLists)
 import MirHousekeeping (expandRefWrites, insertOwnership)
@@ -130,7 +130,7 @@ worker mode home overrides = timed ("worker " ++ mode) $ do
     inherited <- getEnvironment
     let changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
         environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed, key /= "TERSUS_PARSER"]
-        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N1", "-RTS"])
+        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N2", "-qg", "-A64m", "-n4m", "-RTS"])
             {env = Just environment, create_group = True, std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
     withSpawnedProcess command $ \(input, output, errors, process) -> mask $ \restore -> (do
         pid <- getPid process >>= maybe (fail "bootstrap worker has no process group") pure
@@ -470,6 +470,7 @@ coldStages = do
         Ok home -> do
             before <- listDirectory home
             waitForColdPeer home
+            _ <- timed "seeds" prepareBootstrap
             seed <- timed "P0" cachedParserSeed
             case ParserSeed.parseImportPrefix userMain of
                 Right [Import ["bootstrapprobe", "math"] Nothing (Just ["twice"]) 1 1] -> pure ()
