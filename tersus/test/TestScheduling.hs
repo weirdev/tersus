@@ -207,7 +207,7 @@ measuredWeights =
     , ("testDataCodec", 389)
     , ("testDeref", 8)
     , ("testDifferential:1/4", 7)
-    , ("testDifferential:2/4", 308)
+    , ("testDifferential:2/4", 379)
     , ("testDifferential:3/4", 52)
     , ("testDifferential:4/4", 9)
     , ("testEmitterProvenance", 2)
@@ -273,10 +273,10 @@ measuredWeights =
     , ("testMirOwnership", 216)
     , ("testMirPacks", 3)
     , ("testMirReader", 12)
-    , ("testMirSelfHosted:1/4", 193)
-    , ("testMirSelfHosted:2/4", 172)
-    , ("testMirSelfHosted:3/4", 252)
-    , ("testMirSelfHosted:4/4", 409)
+    , ("testMirSelfHosted:1/4", 295)
+    , ("testMirSelfHosted:2/4", 295)
+    , ("testMirSelfHosted:3/4", 295)
+    , ("testMirSelfHosted:4/4", 295)
     , ("testMirSupport", 380)
     , ("testMirValidationMono", 4)
     , ("testMirVerify:1/4", 93)
@@ -460,7 +460,7 @@ measuredPeaksMiB =
     , ("testMirVerify:3/4", 12032)
     , ("testMirVerify:4/4", 4864)
     , ("testMirVerifyPrograms", 1280)
-    , ("testModules:1/4", 7680)
+    , ("testModules:1/4", 12288)
     , ("testModules:2/4", 2048)
     , ("testModules:3/4", 2560)
     , ("testModules:4/4", 1792)
@@ -592,6 +592,12 @@ splitTestGroups count original
         path | "native-module-loader" `elem` path && "lib/parser/parser.tersus" `elem` path -> 85
         path | "lib/mir/emit/emit.tersus" `elem` path || "lib/mir/mir_reader/mir_reader.tersus" `elem` path -> 30
         path | "the IR of a loop, interpreted" `elem` path || "raw lists and Boxes library" `elem` path -> 30
+        path | "products" `elem` path && last path == "3" -> 70
+        path | "MIR sequences" `elem` path && last path `elem` ["19", "11", "23"] -> 50
+        path | "MIR sequences" `elem` path && last path `elem` ["27", "3"] -> 25
+        path | "MIR loops" `elem` path && last path `elem` ["19", "11"] -> 32
+        path | "MIR data" `elem` path && last path == "19" -> 32
+        path | "MIR list updates" `elem` path && last path `elem` ["6", "14", "2"] -> 24
         path | "MIR loops" `elem` path -> 32
         path | "corpus" `elem` path && any (`elem` path) ["examples", "lib/elaborate/elaborate.tersus"] -> 60
         path | "diagnostic observation borrows the parser state without copying its arena" `elem` path -> 40

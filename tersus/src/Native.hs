@@ -79,6 +79,11 @@ buildExecutableFast = buildWith "-O0"
 clangCompileSlots :: QSem
 clangCompileSlots = unsafePerformIO (availableProcessors >>= newQSem . max 1)
 
+-- Each ThinLTO link runs --thinlto-jobs=N across all cores, so serialize links to avoid oversubscription.
+{-# NOINLINE lldLinkSlot #-}
+lldLinkSlot :: QSem
+lldLinkSlot = unsafePerformIO (newQSem 1)
+
 {-# NOINLINE hasLld #-}
 hasLld :: Bool
 hasLld = unsafePerformIO (isJust <$> findExecutable "ld.lld")
@@ -134,7 +139,7 @@ buildSplitThinLto procs opt flags output chunks = do
                         [] -> do
                             let objects = [obj | Ok obj <- outcomes]
                                 jobs = "-Wl,--thinlto-jobs=" ++ show (max 1 procs)
-                            (code, out, err) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots)
+                            (code, out, err) <- bracket_ (waitQSem lldLinkSlot) (signalQSem lldLinkSlot)
                                 (runCommandWithInputFull "clang" ([opt, "-flto=thin", "-fuse-ld=lld", jobs, "-Wno-override-module"] ++ flags ++ ["-o", output] ++ objects ++ [object]) "")
                             return $ case code of
                                 ExitSuccess -> Ok ()
