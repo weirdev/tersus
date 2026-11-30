@@ -299,6 +299,11 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/ownership/drops.tersus"
                 , "lib/mir/verify/verify.tersus"
                 , "lib/mir/erase/erase.tersus"
+                , "lib/mir/encode/wire.tersus"
+                , "lib/mir/encode/types.tersus"
+                , "lib/mir/encode/analysis.tersus"
+                , "lib/mir/encode/checks.tersus"
+                , "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
                 , "lib/mir/mir_verify/mir_verify.tersus"
                 , "lib/mir/mir_erase/mir_erase.tersus"
                 ]

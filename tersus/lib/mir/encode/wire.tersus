@@ -1,0 +1,650 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token, parseInt, isWord, catStrings };
+import data::ast::ast { AstNode };
+import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
+import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, operandEnd, rvalueEnd };
+import mir::copies::keys { parseImplCheckName };
+
+// Wire-format value matching ValidatorNative.serializeValue byte-for-byte.
+// Field names are omitted on the wire; only field order matters.
+enum WireVal {
+    WInt { n: Int },
+    WBool { v: Bool },
+    WList { items: List<WireVal> },
+    WData { name: String, fields: List<WireVal> }
+};
+impl Clone for WireVal { };
+
+fn wInt(n: Int) -> WireVal ~ { return WireVal::WInt { n: n }; };
+fn wBool(v: Bool) -> WireVal ~ { return WireVal::WBool { v: v }; };
+fn wList(items: List<WireVal>) -> WireVal ~ { return WireVal::WList { items: items }; };
+fn wData(name: String, fields: List<WireVal>) -> WireVal ~ { return WireVal::WData { name: name, fields: fields }; };
+
+fn step(name: String, fields: List<WireVal>) -> WireVal ~ {
+    return wData("ExecutionStep::".concat(&name), fields);
+};
+
+fn localRef(local: Int) -> WireVal ~ {
+    return wData("ValueRef::Local", [wInt(local)]);
+};
+
+fn termRef(term: Int) -> WireVal ~ {
+    return wData("ValueRef::Term", [wInt(term)]);
+};
+
+fn checkStep(relation: Int, left: WireVal, right: WireVal) -> WireVal ~ {
+    return step("Check", [wInt(relation), left, right]);
+};
+
+fn assumeStep(relation: Int, left: WireVal, right: WireVal) -> WireVal ~ {
+    return step("Assume", [wInt(relation), left, right]);
+};
+
+fn serializeInto(out: List<String>, value: &WireVal) -> List<String> ~ {
+    match value {
+        WireVal::WInt { n: n } => {
+            out = push(out, "i ");
+            out = push(out, String::fromInt(n));
+            out = push(out, " ");
+            return out;
+        },
+        WireVal::WBool { v: v } => {
+            if v { return push(out, "b 1 "); };
+            return push(out, "b 0 ");
+        },
+        WireVal::WList { items: items } => {
+            out = push(out, "l ");
+            out = push(out, String::fromInt(size(items)));
+            out = push(out, " ");
+            for item in items { out = serializeInto(out, item); };
+            return out;
+        },
+        WireVal::WData { name: name, fields: fields } => {
+            out = push(out, "d n ");
+            out = push(out, String::fromInt(size(name.bytes)));
+            out = push(out, " ");
+            out = push(out, clone(name));
+            out = push(out, " ");
+            out = push(out, String::fromInt(size(fields)));
+            out = push(out, " ");
+            for field in fields { out = serializeInto(out, field); };
+            return out;
+        },
+    };
+};
+
+// Join a list of chunks in O(N log N) via pairwise concatenation so large functions serialize linearly.
+fn joinChunks(parts: List<String>) -> String ~ {
+    if size(&parts) = 0 { return ""; };
+    while size(&parts) > 1 ~ {
+        next = [];
+        n = size(&parts);
+        i = 0;
+        while i + 1 < n [{ affirm i >= 0; }] ~ {
+            next = push(next, clone(get(&parts, i)).concat(get(&parts, i + 1)));
+            i = i + 2;
+        };
+        if i >= 0 && i < n { next = push(next, clone(get(&parts, i))); };
+        parts = next;
+    };
+    if size(&parts) = 0 { return ""; };
+    return clone(get(&parts, 0));
+};
+
+fn serializeWire(value: &WireVal) -> String ~ {
+    return joinChunks(serializeInto([], value));
+};
+
+fn serializeFunction(entry: Int, initial: &WireVal, blocks: &WireVal) -> String ~ {
+    chunks = [String::fromInt(entry), "\n"];
+    chunks = serializeInto(chunks, initial);
+    chunks = serializeInto(chunks, blocks);
+    return joinChunks(chunks);
+};
+
+// The function symbol the validator sees for a name: a check function `Tr for O::g`
+// maps to its impl function `<O as Tr>::g`.
+fn validatorSymbol(name: &String) -> String ~ {
+    parsed = parseImplCheckName(name);
+    if parsed.found {
+        return "<".concat(&parsed.value.owner).concat(" as ").concat(&parsed.value.trait).concat(">::").concat(&parsed.value.method);
+    };
+    return clone(name);
+};
+
+struct NamedId { name: String, id: Int };
+impl Clone for NamedId { };
+
+struct CtorFieldId { ctor: Int, field: Int, index: Int };
+impl Clone for CtorFieldId { };
+
+struct LambdaInfo { id: Int, param: String, bodyNode: Int, envTokens: List<Token> };
+impl Clone for LambdaInfo { };
+
+struct StorageInfo { listName: String, boxName: String };
+impl Clone for StorageInfo { };
+
+fn noStorage() -> StorageInfo ~ { return StorageInfo { listName: "", boxName: "" }; };
+
+struct BuildState {
+    nextTerm: Int,
+    literalIds: HashMap<String, Int>,
+    literalTerms: List<WireVal>,
+    literalApps: List<WireVal>,
+    namedFunctions: List<NamedId>,
+    namedIndex: HashMap<String, Int>,
+    ctorFields: List<CtorFieldId>,
+    inlineDepth: Int,
+    readers: HashSet<String>,
+    inputReaders: HashSet<String>,
+    exports: HashMap<String, List<Token>>,
+    lambdas: List<LambdaInfo>,
+    keepForalls: Bool,
+    hasDefined: Bool,
+    defined: HashSet<Int>,
+    physical: Bool,
+    isCopy: Bool,
+    isGeneric: Bool,
+    hasLive: Bool,
+    live: HashSet<Int>,
+    storage: StorageInfo
+};
+impl Clone for BuildState { };
+
+fn emptyBuild() -> BuildState ~ {
+    return BuildState {
+        nextTerm: 0,
+        literalIds: HashMap::new(),
+        literalTerms: [],
+        literalApps: [],
+        namedFunctions: [],
+        namedIndex: HashMap::new(),
+        ctorFields: [],
+        inlineDepth: 0,
+        readers: HashSet::new(),
+        inputReaders: HashSet::new(),
+        exports: HashMap::new(),
+        lambdas: [],
+        keepForalls: true,
+        hasDefined: false,
+        defined: HashSet::new(),
+        physical: false,
+        isCopy: false,
+        isGeneric: false,
+        hasLive: false,
+        live: HashSet::new(),
+        storage: noStorage()
+    };
+};
+
+struct IdResult { id: Int, state: BuildState, ok: Bool };
+struct StepsResult { steps: List<WireVal>, state: BuildState, ok: Bool };
+struct RefResult { refVal: WireVal, state: BuildState, ok: Bool };
+
+fn fresh(b: BuildState) -> IdResult ~ {
+    i = b.nextTerm;
+    return IdResult { id: i, state: BuildState { nextTerm: i + 1, ..b }, ok: true };
+};
+
+fn namedFunction(name: &String, b: BuildState) -> IdResult ~ {
+    if b.namedIndex.contains(name) {
+        return IdResult { id: b.namedIndex.lookup(name, 0), state: b, ok: true };
+    };
+    i = b.nextTerm;
+    nextIndex = b.namedIndex.insert(clone(name), i);
+    nextList = push(b.namedFunctions, NamedId { name: clone(name), id: i });
+    return IdResult {
+        id: i,
+        state: BuildState { nextTerm: i + 1, namedFunctions: nextList, namedIndex: nextIndex, ..b },
+        ok: true
+    };
+};
+
+// Matches SelfHostedMir.arraySizeSteps
+fn arraySizeSteps(arrayRef: WireVal, blockRef: WireVal, b0: BuildState) -> StepsResult ~ {
+    cap = namedFunction("blockcap", b0);
+    c = fresh(cap.state);
+    capLocal = 0 - c.id - 1;
+    s = fresh(c.state);
+    sizeLocal = 0 - s.id - 1;
+    st1 = step("ApplyFresh", [wInt(capLocal), wInt(cap.id), wList([blockRef])]);
+    st2 = step("ApplyFresh", [wInt(sizeLocal), wInt(-13), wList([arrayRef])]);
+    st3 = assumeStep(0, localRef(sizeLocal), localRef(capLocal));
+    return StepsResult { steps: [st1, st2, st3], state: s.state, ok: true };
+};
+
+fn fieldKey(b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> String ~ {
+    if hasOwner && size(b.storage.boxName.bytes) > 0 && owner = b.storage.boxName {
+        return "field:".concat(owner).concat(".").concat(field);
+    };
+    return "field:".concat(field);
+};
+
+// Serialize a MIR3 constant token span starting at `pos` into a canonical map key
+// matching Haskell `Eq M.Constant`.
+fn constKeyAt(ts: &List<Token>, pos: Int, end: Int) -> String ~ {
+    chunks = [];
+    if pos < 0 || end < pos || end > size(ts) { return ""; };
+    for i in pos..end {
+        t = get(ts, i);
+        if t.quoted { chunks = push(chunks, "Q"); } else { chunks = push(chunks, "W"); };
+        chunks = push(chunks, String::fromInt(size(t.text.bytes)));
+        chunks = push(chunks, ":");
+        chunks = push(chunks, clone(t.text));
+        chunks = push(chunks, ";");
+    };
+    return joinChunks(chunks);
+};
+
+fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
+    key = "W3:int;W".concat(String::fromInt(size(String::fromInt(n).bytes))).concat(":").concat(String::fromInt(n)).concat(";");
+    if b.literalIds.contains(&key) {
+        return IdResult { id: b.literalIds.lookup(&key, 0), state: b, ok: true };
+    };
+    i = b.nextTerm;
+    entry = wData("ConstantTerm", [wInt(i), wInt(0), wInt(n)]);
+    return IdResult {
+        id: i,
+        state: BuildState {
+            nextTerm: i + 1,
+            literalIds: b.literalIds.insert(key, i),
+            literalTerms: push(b.literalTerms, entry),
+            ..b
+        },
+        ok: true
+    };
+};
+
+// Allocate a MIR3 constant starting at `ts[at]` (after the `const` keyword).
+fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
+    if at < 0 || end <= at || end > size(ts) { return IdResult { id: 0, state: b, ok: false }; };
+    key = constKeyAt(ts, at, end);
+    if b.literalIds.contains(&key) {
+        return IdResult { id: b.literalIds.lookup(&key, 0), state: b, ok: true };
+    };
+    tag = textAt(ts, at);
+    if tag = "list" || tag = "array" {
+        ctor = -12;
+        if tag = "array" { ctor = -15; };
+        n = numberAt(ts, at + 1);
+        if n < 0 { return IdResult { id: 0, state: b, ok: false }; };
+        cur = b;
+        ids = [];
+        p = at + 2;
+        for idx in 0..n {
+            nextP = constItemEnd(ts, p);
+            if nextP <= p || nextP > end { return IdResult { id: 0, state: cur, ok: false }; };
+            elem = literalAt(ts, p, nextP, cur);
+            if !elem.ok { return elem; };
+            ids = push(ids, elem.id);
+            cur = elem.state;
+            p = nextP;
+        };
+        lenRes = literalInt(n, cur);
+        if !lenRes.ok { return lenRes; };
+        fRes = fresh(lenRes.state);
+        i = fRes.id;
+        cur = fRes.state;
+        argVals = [];
+        for id in &ids { argVals = push(argVals, wInt(id)); };
+        listApp = wData("ApplicationTerm", [wInt(i), wInt(ctor), wList(argVals)]);
+        sizeApp = wData("ApplicationTerm", [wInt(lenRes.id), wInt(-13), wList([wInt(i)])]);
+        // Haskell stores newest-first via `listApp : sizeApp : literalApps`; we append reversed and reverse in contextOf.
+        apps = push(push(cur.literalApps, sizeApp), listApp);
+        cur = BuildState { literalIds: cur.literalIds.insert(key, i), literalApps: apps, ..cur };
+        for idx in 0..size(&ids) {
+            idxRes = literalInt(idx, cur);
+            if !idxRes.ok { return idxRes; };
+            cur = idxRes.state;
+            elemApp = wData("ApplicationTerm", [wInt(get(&ids, idx)), wInt(-14), wList([wInt(i), wInt(idxRes.id)])]);
+            cur = BuildState { literalApps: push(cur.literalApps, elemApp), ..cur };
+        };
+        return IdResult { id: i, state: cur, ok: true };
+    };
+    if tag = "fn" {
+        fRes = fresh(b);
+        st = fRes.state;
+        idsMap = st.literalIds.insert(key, fRes.id);
+        return IdResult {
+            id: fRes.id,
+            state: BuildState { literalIds: idsMap, ..st },
+            ok: true
+        };
+    };
+    if tag = "int" {
+        parsed = integerAt(ts, at + 1);
+        if !parsed.ok { return IdResult { id: 0, state: b, ok: false }; };
+        fRes = fresh(b);
+        st = fRes.state;
+        entry = wData("ConstantTerm", [wInt(fRes.id), wInt(0), wInt(parsed.value)]);
+        idsMap = st.literalIds.insert(key, fRes.id);
+        termsList = push(st.literalTerms, entry);
+        return IdResult {
+            id: fRes.id,
+            state: BuildState {
+                literalIds: idsMap,
+                literalTerms: termsList,
+                ..st
+            },
+            ok: true
+        };
+    };
+    if tag = "bool" {
+        bv = 0;
+        if wordIs(ts, at + 1, "true") { bv = 1; } else if !wordIs(ts, at + 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
+        fRes = fresh(b);
+        st = fRes.state;
+        entry = wData("ConstantTerm", [wInt(fRes.id), wInt(1), wInt(bv)]);
+        idsMap = st.literalIds.insert(key, fRes.id);
+        termsList = push(st.literalTerms, entry);
+        return IdResult {
+            id: fRes.id,
+            state: BuildState {
+                literalIds: idsMap,
+                literalTerms: termsList,
+                ..st
+            },
+            ok: true
+        };
+    };
+    return IdResult { id: 0, state: b, ok: false };
+};
+
+// Advance past one MIR3 constant token span starting at `at`.
+fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
+    tag = textAt(ts, at);
+    if tag = "int" || tag = "bool" || tag = "fn" { return at + 2; };
+    if tag = "list" || tag = "array" {
+        n = numberAt(ts, at + 1);
+        if n < 0 { return 0 - 1; };
+        p = at + 2;
+        for i in 0..n {
+            p = constItemEnd(ts, p);
+            if p < 0 { return 0 - 1; };
+        };
+        return p;
+    };
+    if tag = "data" {
+        n = numberAt(ts, at + 2);
+        if n < 0 { return 0 - 1; };
+        p = at + 3;
+        for i in 0..n {
+            p = constItemEnd(ts, p + 1);
+            if p < 0 { return 0 - 1; };
+        };
+        return p;
+    };
+    return 0 - 1;
+};
+
+fn operandAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> RefResult ~ {
+    if wordIs(ts, at, "copy") {
+        loc = integerAt(ts, at + 1);
+        if !loc.ok { return RefResult { refVal: wInt(0), state: b, ok: false }; };
+        return RefResult { refVal: localRef(loc.value), state: b, ok: true };
+    };
+    if wordIs(ts, at, "const") {
+        lit = literalAt(ts, at + 1, end, b);
+        if !lit.ok { return RefResult { refVal: wInt(0), state: lit.state, ok: false }; };
+        return RefResult { refVal: termRef(lit.id), state: lit.state, ok: true };
+    };
+    return RefResult { refVal: wInt(0), state: b, ok: false };
+};
+
+fn reverseWire(items: &List<WireVal>) -> List<WireVal> ~ {
+    out = [];
+    n = size(items);
+    for i in 0..n { out = push(out, clone(get(items, n - 1 - i))); };
+    return out;
+};
+
+// Matches SelfHostedMir.contextOf field-for-field and order-for-order.
+fn contextOf(b: &BuildState) -> WireVal ~ {
+    fieldFns = [];
+    ctorFns = [];
+    n = size(&b.namedFunctions);
+    for i in 0..n {
+        entry = get(&b.namedFunctions, n - 1 - i);
+        if entry.name.startsWith("field:") { fieldFns = push(fieldFns, wInt(entry.id)); };
+        if entry.name.startsWith("ctor:") { ctorFns = push(ctorFns, wInt(entry.id)); };
+    };
+    cFields = [];
+    m = size(&b.ctorFields);
+    for i in 0..m {
+        cf = get(&b.ctorFields, m - 1 - i);
+        cFields = push(cFields, wData("ConstructorField", [wInt(cf.ctor), wInt(cf.field), wInt(cf.index)]));
+    };
+    return wData("ValidatorContext", [
+        wList([]),
+        wList(reverseWire(&b.literalApps)),
+        wList(reverseWire(&b.literalTerms)),
+        wList([]),
+        wList([]),
+        wList([]),
+        wList(fieldFns),
+        wList(ctorFns),
+        wList(cFields),
+        wList([])
+    ]);
+};
+
+// Structured representation of a parsed MIR3 function header, locals, and spec metadata.
+struct LocalInfo { id: Int, hasName: Bool, name: String, ty: List<Token> };
+impl Clone for LocalInfo { };
+
+struct LoopInfo { header: Int, body: Int, invariantNode: Int, hasTerm: Bool, termNode: Int, envTokens: List<Token> };
+impl Clone for LoopInfo { };
+
+struct FnInfo {
+    name: String,
+    isMain: Bool,
+    params: List<Int>,
+    hasReturn: Bool,
+    retType: List<Token>,
+    sizeParams: List<String>,
+    typeParams: List<String>,
+    borrowed: List<Int>,
+    mutBorrowed: List<Int>,
+    fromLocals: List<Int>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    hasTerm: Bool,
+    termNode: Int,
+    specWrites: List<String>,
+    specMutParams: List<String>,
+    specFrom: List<String>,
+    envTokens: List<Token>,
+    localIds: List<Int>,
+    locals: HashMap<Int, LocalInfo>,
+    loops: List<LoopInfo>,
+    blocks: List<FullBlock>
+};
+impl Clone for FnInfo { };
+
+struct ParsedIntList { values: List<Int>, next: Int, ok: Bool };
+
+fn parseIntList(ts: &List<Token>, start: Int) -> ParsedIntList ~ {
+    n = numberAt(ts, start);
+    if n < 0 { return ParsedIntList { values: [], next: start, ok: false }; };
+    out = [];
+    p = start + 1;
+    for i in 0..n {
+        v = integerAt(ts, p);
+        if !v.ok { return ParsedIntList { values: [], next: p, ok: false }; };
+        out = push(out, v.value);
+        p = p + 1;
+    };
+    return ParsedIntList { values: out, next: p, ok: true };
+};
+
+struct ParsedNameList { values: List<String>, next: Int, ok: Bool };
+
+fn parseNameList(ts: &List<Token>, start: Int) -> ParsedNameList ~ {
+    n = numberAt(ts, start);
+    if n < 0 { return ParsedNameList { values: [], next: start, ok: false }; };
+    out = [];
+    p = start + 1;
+    for i in 0..n {
+        if !quotedAt(ts, p) { return ParsedNameList { values: [], next: p, ok: false }; };
+        out = push(out, textAt(ts, p));
+        p = p + 1;
+    };
+    return ParsedNameList { values: out, next: p, ok: true };
+};
+
+fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
+    h = &f.header;
+    isMain = wordIs(h, 0, "main");
+    fname = textAt(h, 1);
+    p = 2;
+    params = [];
+    if wordIs(h, p, "params") {
+        pr = parseIntList(h, p + 1);
+        params = pr.values;
+        p = pr.next;
+    };
+    hasRet = false;
+    retType = [];
+    if wordIs(h, p, "returns") {
+        if wordIs(h, p + 1, "some") {
+            hasRet = true;
+            te = typeEnd(h, p + 2);
+            retType = sliceTokens(h, p + 2, te);
+            p = te;
+        } else {
+            p = p + 2;
+        };
+    };
+    sizeParams = [];
+    if wordIs(h, p, "sizeparams") {
+        sr = parseNameList(h, p + 1);
+        sizeParams = sr.values;
+        p = sr.next;
+    };
+    typeParams = [];
+    if wordIs(h, p, "typeparams") {
+        tr = parseNameList(h, p + 1);
+        typeParams = tr.values;
+        p = tr.next;
+    };
+    borrowed = [];
+    if wordIs(h, p, "borrowed") {
+        br = parseIntList(h, p + 1);
+        borrowed = br.values;
+        p = br.next;
+    };
+    mutBorrowed = [];
+    if wordIs(h, p, "mutborrowed") {
+        mr = parseIntList(h, p + 1);
+        mutBorrowed = mr.values;
+        p = mr.next;
+    };
+    fromLocals = [];
+    if wordIs(h, p, "from") {
+        fr = parseIntList(h, p + 1);
+        fromLocals = fr.values;
+        p = fr.next;
+    };
+
+    // Parse spec line: spec requires R ensures E termination T writes N... mutparams N... from N...
+    sp = &f.spec;
+    reqNode = 0 - 1;
+    ensNode = 0 - 1;
+    hasTerm = false;
+    termNode = 0 - 1;
+    writes = [];
+    mutParams = [];
+    specFrom = [];
+    if size(sp) > 0 && wordIs(sp, 0, "spec") {
+        q = 1;
+        if wordIs(sp, q, "requires") { reqNode = integerAt(sp, q + 1).value; q = q + 2; };
+        if wordIs(sp, q, "ensures") { ensNode = integerAt(sp, q + 1).value; q = q + 2; };
+        if wordIs(sp, q, "termination") {
+            if wordIs(sp, q + 1, "none") { q = q + 2; }
+            else { hasTerm = true; termNode = integerAt(sp, q + 1).value; q = q + 2; };
+        };
+        if wordIs(sp, q, "writes") { wr = parseNameList(sp, q + 1); writes = wr.values; q = wr.next; };
+        if wordIs(sp, q, "mutparams") { mpr = parseNameList(sp, q + 1); mutParams = mpr.values; q = mpr.next; };
+        if wordIs(sp, q, "from") { sfr = parseNameList(sp, q + 1); specFrom = sfr.values; q = sfr.next; };
+    };
+
+    // Parse locals
+    localIds = [];
+    let locals: HashMap<Int, LocalInfo> = HashMap::new();
+    for rec in &f.locals {
+        ts = &rec.tokens;
+        lid = integerAt(ts, 1).value;
+        hasN = false;
+        lname = "";
+        tyStart = 3;
+        if wordIs(ts, 2, "some") {
+            hasN = true;
+            lname = textAt(ts, 3);
+            tyStart = 4;
+        };
+        lty = sliceTokens(ts, tyStart, size(ts));
+        localIds = push(localIds, lid);
+        locals = locals.insert(lid, LocalInfo { id: lid, hasName: hasN, name: lname, ty: lty });
+    };
+
+    // Parse loops: loop B body B invariant P termination T env ...
+    loops = [];
+    for rec in &f.loops {
+        ts = &rec.tokens;
+        hdr = integerAt(ts, 1).value;
+        body = integerAt(ts, 3).value;
+        inv = integerAt(ts, 5).value;
+        lHasTerm = false;
+        lTerm = 0 - 1;
+        envStart = 9;
+        if wordIs(ts, 7, "none") { envStart = 9; }
+        else { lHasTerm = true; lTerm = integerAt(ts, 7).value; envStart = 9; };
+        loops = push(loops, LoopInfo {
+            header: hdr,
+            body: body,
+            invariantNode: inv,
+            hasTerm: lHasTerm,
+            termNode: lTerm,
+            envTokens: sliceTokens(ts, envStart, size(ts))
+        });
+    };
+
+    return FnInfo {
+        name: fname,
+        isMain: isMain,
+        params: params,
+        hasReturn: hasRet,
+        retType: retType,
+        sizeParams: sizeParams,
+        typeParams: typeParams,
+        borrowed: borrowed,
+        mutBorrowed: mutBorrowed,
+        fromLocals: fromLocals,
+        requiresNode: reqNode,
+        ensuresNode: ensNode,
+        hasTerm: hasTerm,
+        termNode: termNode,
+        specWrites: writes,
+        specMutParams: mutParams,
+        specFrom: specFrom,
+        envTokens: clone(f.env),
+        localIds: localIds,
+        locals: locals,
+        loops: loops,
+        blocks: clone(f.blocks)
+    };
+};
+
+fn storageOf(program: &FullProgram) -> StorageInfo ~ {
+    l = "";
+    b = "";
+    if !program.checked && size(&program.protocols) = 0 {
+        return StorageInfo { listName: "List", boxName: "Box" };
+    };
+    for row in &program.protocols {
+        if row.name = "List" { l = textAt(&row.tokens, 2); };
+        if row.name = "Box" { b = textAt(&row.tokens, 2); };
+    };
+    return StorageInfo { listName: l, boxName: b };
+};

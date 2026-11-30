@@ -1,0 +1,118 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token, tokenize };
+import mir::reader::reader { readLines };
+import mir::full::full { FullProgram, fullAt };
+import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd };
+import mir::encode::wire {
+    WireVal, wInt, wBool, wList, wData, serializeWire, emptyBuild,
+    literalAt, contextOf, FnInfo, parseFnInfo, storageOf, validatorSymbol
+};
+import mir::encode::types { buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, typeContainsReferences };
+import mir::encode::analysis { predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, referenceLeaves };
+import mir::encode::checks { fnConversions, indirectCycle };
+
+// Standalone PR 1 probe entry for differential testing of lib/mir/encode/ core
+// modules against Haskell SelfHostedMir.hs and FieldPaths.hs.
+fn runProbe(lines: &List<List<Token>>) -> Int ~ {
+    if size(lines) < 2 {
+        "missing encode probe request\n".printError();
+        return 1;
+    };
+    header = clone(get(lines, 0));
+    cmd = textAt(&header, 0);
+
+    if cmd = "wire-test" {
+        b0 = emptyBuild();
+        toks = tokenize("list 2 int 10 bool true").value;
+        r1 = literalAt(&toks, 0, size(&toks), b0);
+        if !r1.ok { "literal failed\n".printError(); return 1; };
+        ctx = contextOf(&r1.state);
+        String::fromInt(r1.id).concat("\n").print();
+        serializeWire(&ctx).concat("\n").print();
+        return 0;
+    };
+
+    mirLines = [];
+    for i in 1..size(lines) { mirLines = push(mirLines, clone(get(lines, i))); };
+    parsed = fullAt(&mirLines);
+    if !parsed.ok {
+        "invalid MIR3 input\n".printError();
+        return 1;
+    };
+    prog = parsed.value;
+    storage = storageOf(&prog);
+    table = buildTypeTable(&prog);
+
+    if cmd = "fieldpaths" {
+        t1End = typeEnd(&header, 1);
+        t2End = typeEnd(&header, t1End);
+        t1 = sliceTokens(&header, 1, t1End);
+        t2 = sliceTokens(&header, t1End, t2End);
+        fp = fieldPaths(&storage, true, &table, &t1, &t2);
+        if !fp.ok { "NONE\n".print(); return 0; };
+        "OK ".concat(String::fromInt(size(&fp.paths))).concat("\n").print();
+        for path in &fp.paths {
+            line = "";
+            for st in path { line = line.concat(&st.owner).concat(".").concat(&st.field).concat(";"); };
+            line.concat("\n").print();
+        };
+        return 0;
+    };
+
+    if cmd = "summary" {
+        let allFns: HashMap<String, FnInfo> = HashMap::new();
+        fnNames = [];
+        allConvs = [];
+        for f in &prog.functions {
+            info = parseFnInfo(f);
+            allFns = allFns.insert(clone(info.name), clone(info));
+            fnNames = push(fnNames, clone(info.name));
+            cr = fnConversions(&info);
+            if !cr.ok { cr.error.concat("\n").printError(); return 1; };
+            for c in &cr.conversions { allConvs = push(allConvs, clone(c)); };
+        };
+        mainInfo = parseFnInfo(&prog.entry);
+        allFns = allFns.insert(clone(mainInfo.name), clone(mainInfo));
+        fnNames = push(fnNames, clone(mainInfo.name));
+        mcr = fnConversions(&mainInfo);
+        if !mcr.ok { mcr.error.concat("\n").printError(); return 1; };
+        for c in &mcr.conversions { allConvs = push(allConvs, clone(c)); };
+
+        cyc = indirectCycle(&allFns, &fnNames, &allConvs);
+        if size(cyc.bytes) > 0 {
+            "CYCLE ".concat(&cyc).concat("\n").print();
+            return 0;
+        };
+
+        "CONVS ".concat(String::fromInt(size(&allConvs))).concat("\n").print();
+        for name in &fnNames {
+            info = allFns.lookup(name, clone(mainInfo));
+            preds = predecessorEdges(&info);
+            regs = loopRegions(&info);
+            ba = borrowsAgreed(&storage, &table, &allFns, &info);
+            da = definitelyAssigned(&ba.known, &info);
+            "FN ".concat(name)
+                .concat(" sym=").concat(validatorSymbol(name))
+                .concat(" blocks=").concat(String::fromInt(size(&info.blocks)))
+                .concat(" loops=").concat(String::fromInt(size(&info.loops)))
+                .concat(" borrows=").concat(String::fromInt(size(&ba.knownKeys)))
+                .concat(" conf=").concat(String::fromInt(ba.conflicted.size()))
+                .concat(" pred0=").concat(String::fromInt(preds.lookup(0, 0)))
+                .concat(" da0=").concat(String::fromInt(da.lookup(0, HashSet::new()).size()))
+                .concat("\n").print();
+        };
+        return 0;
+    };
+
+    "unknown probe command\n".printError();
+    return 1;
+};
+
+read = readLines();
+if !read.ok {
+    "missing encode probe request\n".printError();
+    return 1;
+};
+code = runProbe(&read.value);
+if code != 0 { return code; };

@@ -1,0 +1,137 @@
+module TestMirEncodeCore (testMirEncodeCore) where
+
+import Control.Concurrent.MVar (MVar, newMVar)
+import Data.List (isInfixOf)
+import System.Exit (ExitCode (..))
+import System.IO.Unsafe (unsafePerformIO)
+
+import FieldPaths (fieldPaths)
+import qualified Mir as M
+import MirEval (MirValue (..))
+import MirPass (programData)
+import Native (runWithInputFull)
+import Pipeline (compileSource, validatedSource)
+import TestHarness
+import TestMirReader (programExecutable)
+import TestNative (clangAvailable)
+import Types (Type (..))
+import Utils
+import ValidatorNative (prepareEncodedTexts)
+
+testMirEncodeCore :: Test
+testMirEncodeCore = TestList "testMirEncodeCore"
+    [ TestCase "wire serializer and constant-term allocation match ValidatorNative.serializeValue byte-for-byte" wireParity
+    , TestCase "fieldPaths matches Haskell FieldPaths across nested structs, enums, and containers" fieldPathsParity
+    , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
+    ]
+
+{-# NOINLINE probeExecutable #-}
+probeExecutable :: MVar (Maybe FilePath)
+probeExecutable = unsafePerformIO (newMVar Nothing)
+
+withProbe :: (FilePath -> IO TestResult) -> IO TestResult
+withProbe run = do
+    available <- clangAvailable
+    if not available then pure Nothing else do
+        built <- memoizedTestExecutable probeExecutable
+            (programExecutable "lib/mir/mir_encode_probe/mir_encode_probe.tersus" "mir-encode-probe")
+        case built of
+            Error e -> pure (Just ("mir-encode-probe: " ++ e))
+            Ok exe -> run exe
+
+orElse :: TestResult -> TestResult -> TestResult
+orElse Nothing other = other
+orElse failure _ = failure
+
+wireParity :: IO TestResult
+wireParity = withProbe $ \exe -> do
+    r <- runWithInputFull exe "wire-test\nunused\n"
+    -- Mirrors SelfHostedMir.literal (CList [CInt 10, CBool True]) + contextOf:
+    -- 0: CInt 10, 1: CBool True, 2: CInt 2 (len), 3: list term, 4: CInt 0 (idx 0), 5: CInt 1 (idx 1)
+    let app i f args = MData "ApplicationTerm" [("id", MInt i), ("function", MInt f), ("arguments", MList (map MInt args))]
+        ct i k v = MData "ConstantTerm" [("id", MInt i), ("kind", MInt k), ("value", MInt v)]
+        expectedCtx = MData "ValidatorContext"
+            [ ("equalities", MList [])
+            , ("applications", MList
+                [ app 1 (-14) [3, 5]
+                , app 0 (-14) [3, 4]
+                , app 3 (-12) [0, 1]
+                , app 2 (-13) [3]
+                ])
+            , ("constants", MList
+                [ ct 5 0 1
+                , ct 4 0 0
+                , ct 2 0 2
+                , ct 1 1 1
+                , ct 0 0 10
+                ])
+            , ("orders", MList [])
+            , ("different", MList [])
+            , ("variants", MList [])
+            , ("fieldFunctions", MList [])
+            , ("constructorFunctions", MList [])
+            , ("constructorFields", MList [])
+            , ("differences", MList [])
+            ]
+    pure $ case prepareEncodedTexts (Right [("ctx", (MList [], expectedCtx, 0))]) of
+        Error e -> Just e
+        Ok [(_, serialized)] ->
+            -- prepareEncodedTexts prepends "0\n" and appends "l 0 " for empty blocks
+            let expectedWire = drop 2 (take (length serialized - 4) serialized)
+             in testAssertEq r (ExitSuccess, "3\n" ++ expectedWire ++ "\n", "")
+        Ok other -> Just ("unexpected serialized list: " ++ show other)
+
+fieldPathsParity :: IO TestResult
+fieldPathsParity = withProbe $ \exe -> do
+    let src = unlines
+            [ "struct Leaf { a: Int, b: Bool };"
+            , "struct Node { left: Leaf, right: Int };"
+            , "n = Node { left: Leaf { a: 1, b: true }, right: 2 };"
+            , "return n.left.a + n.right;"
+            ]
+    case validatedSource src of
+        Error e -> pure (Just e)
+        Ok prog -> case programData prog of
+            Error e -> pure (Just e)
+            Ok mir3 -> do
+                r1 <- runWithInputFull exe ("fieldpaths int named \"Node\" 0\n" ++ mir3)
+                r2 <- runWithInputFull exe ("fieldpaths bool named \"Node\" 0\n" ++ mir3)
+                let h1 = fieldPaths (M.progStorage prog) True (M.progTypes prog) TInt (TNamed "Node" [])
+                    h2 = fieldPaths (M.progStorage prog) True (M.progTypes prog) TBool (TNamed "Node" [])
+                    fmt Nothing = "NONE\n"
+                    fmt (Just ps) = "OK " ++ show (length ps) ++ "\n"
+                        ++ unlines [concat [o ++ "." ++ f ++ ";" | (o, f) <- p] | p <- ps]
+                pure $ testAssertEq r1 (ExitSuccess, fmt h1, "")
+                    `orElse` testAssertEq r2 (ExitSuccess, fmt h2, "")
+
+analysisParity :: IO TestResult
+analysisParity = withProbe $ \exe -> do
+    let loopBorrowSrc = unlines
+            [ "fn addOne(x: &mut Int) -> Int ~ { *x = *x + 1; return *x; };"
+            , "n = 0; i = 0;"
+            , "while i < 3 ~ { r = &mut n; addOne(r); i = i + 1; };"
+            , "return n;"
+            ]
+        indirectCycleSrc = unlines
+            [ "fn f(g: fn(Int) -> Int, x: Int) -> Int { return g(x); };"
+            , "fn h(x: Int) -> Int { return f(h, x); };"
+            , "return h(1);"
+            ]
+    r1 <- case compileSource loopBorrowSrc `bindResult` programData of
+        Error e -> pure (Just e)
+        Ok mir3 -> do
+            res <- runWithInputFull exe ("summary\n" ++ mir3)
+            pure $ case res of
+                (ExitSuccess, out, "")
+                    | "CONVS 0\n" `isInfixOf` out && "FN main " `isInfixOf` out && "loops=1" `isInfixOf` out && "borrows=1" `isInfixOf` out -> Nothing
+                other -> Just ("unexpected loop/borrow summary: " ++ show other)
+    r2 <- case validatedSource indirectCycleSrc of
+        Error e -> pure (if "recursion" `isInfixOf` e then Nothing else Just e)
+        Ok prog -> case programData prog of
+            Error e -> pure (Just e)
+            Ok mir3 -> do
+                res <- runWithInputFull exe ("summary\n" ++ mir3)
+                pure $ case res of
+                    (ExitSuccess, out, "") | "CYCLE " `isInfixOf` out -> Nothing
+                    other -> Just ("expected indirect cycle detection, got: " ++ show other)
+    pure (r1 `orElse` r2)

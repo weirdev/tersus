@@ -1,0 +1,445 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token };
+import mir::full::full { FullProgram, FullBlock };
+import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, operandEnd, fnReturnEnd };
+import mir::copies::keys { sameTokens, copyFind };
+import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, constItemEnd };
+import mir::encode::types { TypeTable, boxedLoan, isFnValueType, unref, holdsRefStored };
+import mir::encode::analysis {
+    OptInt, ParsedCall, blockTermLine, parseCallTerm, operandLocalAt, operandLocalTok,
+    rvalueOperands, parseRefSteps, RefStepVal, intListHas, pushUniqueInt
+};
+
+// Structural pre-checks, function conversion discovery, indirect-call cycle
+// detection, and call-graph reachability matching SelfHostedMir.hs.
+
+struct FnConversion {
+    isBoxed: Bool,
+    name: String,
+    mutable: Bool,
+    captureType: List<Token>,
+    targetType: List<Token>
+};
+impl Clone for FnConversion { };
+
+struct ConversionsResult { ok: Bool, error: String, conversions: List<FnConversion> };
+
+
+fn emptyStringList() -> List<String> ~ { return []; };
+fn emptyOpList() -> List<List<Token>> ~ { return []; };
+
+fn constContainsFn(ts: &List<Token>, at: Int) -> Bool ~ {
+    tag = textAt(ts, at);
+    if tag = "fn" { return true; };
+    if tag = "list" || tag = "array" {
+        n = numberAt(ts, at + 1);
+        if n < 0 { return false; };
+        p = at + 2;
+        for i in 0..n {
+            if constContainsFn(ts, p) { return true; };
+            p = constItemEnd(ts, p);
+        };
+        return false;
+    };
+    if tag = "data" {
+        n = numberAt(ts, at + 2);
+        if n < 0 { return false; };
+        p = at + 3;
+        for i in 0..n {
+            if constContainsFn(ts, p + 1) { return true; };
+            p = constItemEnd(ts, p + 1);
+        };
+        return false;
+    };
+    return false;
+};
+
+fn operandContainsFn(op: &List<Token>) -> Bool ~ {
+    if wordIs(op, 0, "const") { return constContainsFn(op, 1); };
+    return false;
+};
+
+fn anyOperandContainsFn(ops: &List<List<Token>>) -> Bool ~ {
+    for op in ops { if operandContainsFn(op) { return true; }; };
+    return false;
+};
+
+struct OptTypeRes { found: Bool, ty: List<Token> };
+
+fn localTypeOf(fnInfo: &FnInfo, loc: Int) -> OptTypeRes ~ {
+    if !fnInfo.locals.contains(&loc) { return OptTypeRes { found: false, ty: [] }; };
+    d = fnInfo.locals.lookup(&loc, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    return OptTypeRes { found: true, ty: d.ty };
+};
+
+// Matches SelfHostedMir.fnConversions
+fn fnConversions(fnInfo: &FnInfo) -> ConversionsResult ~ {
+    out = [];
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                if anyOperandContainsFn(&call.args) {
+                    return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                };
+            } else if wordIs(term, 0, "switch") {
+                oe = operandEnd(term, 1);
+                op = sliceTokens(term, 1, oe);
+                if operandContainsFn(&op) {
+                    return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                };
+            };
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assign") {
+                    dest = integerAt(line, 1).value;
+                    if wordIs(line, 2, "use") && wordIs(line, 3, "const") && wordIs(line, 4, "fn") {
+                        cname = textAt(line, 5);
+                        dt = localTypeOf(fnInfo, dest);
+                        if dt.found && isFnValueType(&dt.ty) {
+                            out = push(out, FnConversion { isBoxed: false, name: cname, mutable: false, captureType: [], targetType: dt.ty });
+                        } else {
+                            return ConversionsResult { ok: false, error: "a function pointer without a function type in ".concat(&fnInfo.name), conversions: [] };
+                        };
+                    } else if wordIs(line, 2, "packclosure") {
+                        if !wordIs(line, 3, "move") {
+                            return ConversionsResult { ok: false, error: "a boxed closure must move its capture in ".concat(&fnInfo.name), conversions: [] };
+                        };
+                        src = integerAt(line, 4).value;
+                        thunk = textAt(line, 7);
+                        st = localTypeOf(fnInfo, src);
+                        dt = localTypeOf(fnInfo, dest);
+                        bl = boxedLoan(&dt.ty);
+                        if st.found && dt.found && bl.found && !intListHas(&fnInfo.borrowed, src) && !intListHas(&fnInfo.mutBorrowed, src) {
+                            out = push(out, FnConversion { isBoxed: true, name: thunk, mutable: bl.mutable, captureType: st.ty, targetType: bl.signature });
+                        } else {
+                            return ConversionsResult { ok: false, error: "an invalid boxed closure allocation in ".concat(&fnInfo.name), conversions: [] };
+                        };
+                    } else if wordIs(line, 2, "use") {
+                        ol = operandLocalAt(line, 3);
+                        if ol.found {
+                            st = localTypeOf(fnInfo, ol.value);
+                            dt = localTypeOf(fnInfo, dest);
+                            if st.found && dt.found && !sameTokens(&st.ty, &dt.ty) && isFnValueType(&st.ty) && isFnValueType(&dt.ty) {
+                                return ConversionsResult { ok: false, error: "a local function value retyped in ".concat(&fnInfo.name), conversions: [] };
+                            };
+                        } else {
+                            ops = rvalueOperands(line, 2);
+                            if anyOperandContainsFn(&ops) {
+                                return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                            };
+                        };
+                    } else {
+                        ops = rvalueOperands(line, 2);
+                        if anyOperandContainsFn(&ops) {
+                            return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                        };
+                    };
+                } else if wordIs(line, 0, "assignref") {
+                    pr = parseRefSteps(line, 2);
+                    for st in &pr.steps {
+                        match st {
+                            RefStepVal::RefIndex { op: op } => {
+                                if operandContainsFn(op) {
+                                    return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                                };
+                            },
+                            RefStepVal::RefField { owner: uo, field: uf } => { },
+                        };
+                    };
+                    ops = rvalueOperands(line, pr.next);
+                    if anyOperandContainsFn(&ops) {
+                        return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                    };
+                } else if wordIs(line, 0, "peek") {
+                    ops = rvalueOperands(line, 2);
+                    if anyOperandContainsFn(&ops) {
+                        return ConversionsResult { ok: false, error: "a function pointer not materialized with its declared type in ".concat(&fnInfo.name), conversions: [] };
+                    };
+                };
+            };
+        };
+    };
+    return ConversionsResult { ok: true, error: "", conversions: out };
+};
+
+fn callNamesOf(fnInfo: &FnInfo) -> List<String> ~ {
+    out = [];
+    for blk in &fnInfo.blocks {
+        term = blockTermLine(blk);
+        call = parseCallTerm(&term);
+        if call.isCall && call.isDirectFn { out = push(out, call.calleeName); };
+    };
+    return out;
+};
+
+fn reachesName(fns: &HashMap<String, FnInfo>, caller: &FnInfo, start: &String, target: &String) -> Bool ~ {
+    seen = HashSet::new();
+    work = [clone(start)];
+    while size(&work) > 0 ~ {
+        cur = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        if cur = target { return true; };
+        if !HashSet::contains(&seen, &cur) {
+            seen = seen.insert(clone(cur));
+            if cur = caller.name {
+                cs = callNamesOf(caller);
+                for c in &cs { work = push(work, clone(c)); };
+            } else if fns.contains(&cur) {
+                f = fns.lookup(&cur, clone(caller));
+                cs = callNamesOf(&f);
+                for c in &cs { work = push(work, clone(c)); };
+            };
+        };
+    };
+    return false;
+};
+
+// Direct port of SelfHostedMir.localTerminationTargets
+struct TargetsResult { ok: Bool, targets: HashSet<String> };
+
+fn localTerminationTargets(allFns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, local: Int) -> TargetsResult ~ {
+    let defs: HashMap<Int, List<List<Token>>> = HashMap::new();
+    let badDef: HashSet<Int> = HashSet::new();
+    let escaped: HashSet<Int> = HashSet::new();
+    for p in &fnInfo.params { escaped = escaped.insert(p); };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assign") {
+                    d = integerAt(line, 1).value;
+                    if wordIs(line, 2, "use") {
+                        oe = operandEnd(line, 3);
+                        op = sliceTokens(line, 3, oe);
+                        cur = defs.lookup(&d, emptyOpList());
+                        defs = defs.insert(d, push(cur, op));
+                    } else {
+                        badDef = badDef.insert(d);
+                    };
+                    if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
+                        escaped = escaped.insert(integerAt(line, 3).value);
+                    };
+                } else if wordIs(line, 0, "peek") {
+                    d = integerAt(line, 1).value;
+                    badDef = badDef.insert(d);
+                    if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
+                        escaped = escaped.insert(integerAt(line, 3).value);
+                    };
+                } else if wordIs(line, 0, "assignref") {
+                    escaped = escaped.insert(integerAt(line, 1).value);
+                    pr = parseRefSteps(line, 2);
+                    if wordIs(line, pr.next, "borrow") || wordIs(line, pr.next, "borrowmut") {
+                        escaped = escaped.insert(integerAt(line, pr.next + 1).value);
+                    };
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall {
+                badDef = badDef.insert(call.dest);
+                if call.isDirectFn && allFns.contains(&call.calleeName) {
+                    callee = allFns.lookup(&call.calleeName, clone(fnInfo));
+                    for idx in 0..size(&callee.params) {
+                        if idx < size(&call.args) {
+                            param = get(&callee.params, idx);
+                            if intListHas(&callee.mutBorrowed, param) {
+                                ol = operandLocalTok(get(&call.args, idx));
+                                if ol.found { escaped = escaped.insert(ol.value); };
+                            };
+                        };
+                    };
+                } else {
+                    for arg in &call.args {
+                        ol = operandLocalTok(arg);
+                        if ol.found { escaped = escaped.insert(ol.value); };
+                    };
+                };
+            };
+        };
+    };
+
+    seen = HashSet::new();
+    targets = HashSet::new();
+    todo = [local];
+    while size(&todo) > 0 ~ {
+        l = get(&todo, size(&todo) - 1);
+        todo = pop(todo);
+        if !HashSet::contains(&seen, &l) {
+            if HashSet::contains(&escaped, &l) || HashSet::contains(&badDef, &l) || !defs.contains(&l) {
+                return TargetsResult { ok: false, targets: HashSet::new() };
+            };
+            seen = seen.insert(l);
+            writes = defs.lookup(&l, emptyOpList());
+            for op in &writes {
+                if wordIs(op, 0, "const") && wordIs(op, 1, "fn") {
+                    targets = targets.insert(textAt(op, 2));
+                } else {
+                    ol = operandLocalTok(op);
+                    if !ol.found { return TargetsResult { ok: false, targets: HashSet::new() }; };
+                    todo = push(todo, ol.value);
+                };
+            };
+        };
+    };
+    if targets.size() = 0 { return TargetsResult { ok: false, targets: HashSet::new() }; };
+    return TargetsResult { ok: true, targets: targets };
+};
+
+// Direct port of SelfHostedMir.indirectCycle (using SCC / reachability over indirect edges).
+fn functionShapeKey(fnInfo: &FnInfo) -> String ~ {
+    if !fnInfo.hasReturn { return ""; };
+    out = "SHAPE:";
+    for p in &fnInfo.params {
+        if !fnInfo.locals.contains(p) { return ""; };
+        d = fnInfo.locals.lookup(p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+        prefix = "";
+        if intListHas(&fnInfo.mutBorrowed, p) { prefix = "mutref "; }
+        else if intListHas(&fnInfo.borrowed, p) { prefix = "ref "; };
+        out = out.concat(&prefix);
+        for t in &d.ty { out = out.concat(&t.text).concat(" "); };
+        out = out.concat("|");
+    };
+    out = out.concat("->");
+    for t in &fnInfo.retType { out = out.concat(&t.text).concat(" "); };
+    return out;
+};
+
+fn fnTypeShapeKey(ty: &List<Token>) -> String ~ {
+    start = 0;
+    if wordIs(ty, 0, "closure") || wordIs(ty, 0, "closuremut") { start = 1; };
+    if !wordIs(ty, start, "fn") && !wordIs(ty, start, "fnc") { return ""; };
+    argc = numberAt(ty, start + 1);
+    if argc < 0 { return ""; };
+    out = "SHAPE:";
+    p = start + 2;
+    for i in 0..argc {
+        e = typeEnd(ty, p);
+        if e >= p { for k in p..e { out = out.concat(textAt(ty, k)).concat(" "); }; };
+        out = out.concat("|");
+        p = e;
+    };
+    re = typeEnd(ty, p);
+    out = out.concat("->");
+    if re >= p { for k in p..re { out = out.concat(textAt(ty, k)).concat(" "); }; };
+    return out;
+};
+
+fn boxedKey(mutable: Bool, sig: &List<Token>) -> String ~ {
+    prefix = "B0:";
+    if mutable { prefix = "B1:"; };
+    for t in sig { prefix = prefix.concat(&t.text).concat(" "); };
+    return prefix;
+};
+
+// Returns the name of a function in an indirect cycle, or "" if none.
+fn indirectCycle(allFns: &HashMap<String, FnInfo>, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+    let addrTaken: HashMap<String, List<String>> = HashMap::new();
+    let boxedTaken: HashMap<String, List<String>> = HashMap::new();
+    for conv in conversions {
+        if conv.isBoxed {
+            k = boxedKey(conv.mutable, &conv.targetType);
+            bc = boxedTaken.lookup(&k, emptyStringList());
+            boxedTaken = boxedTaken.insert(k, push(bc, clone(conv.name)));
+        } else if allFns.contains(&conv.name) {
+            f = allFns.lookup(&conv.name, FnInfo {
+                name: "", isMain: false, params: [], hasReturn: false, retType: [], sizeParams: [], typeParams: [],
+                borrowed: [], mutBorrowed: [], fromLocals: [], requiresNode: -1, ensuresNode: -1, hasTerm: false,
+                termNode: -1, specWrites: [], specMutParams: [], specFrom: [], envTokens: [], localIds: [],
+                locals: HashMap::new(), loops: [], blocks: []
+            });
+            sk = functionShapeKey(&f);
+            if size(sk.bytes) > 0 {
+                cur = addrTaken.lookup(&sk, emptyStringList());
+                addrTaken = addrTaken.insert(sk, push(cur, clone(conv.name)));
+            };
+        };
+    };
+
+    // Build direct + indirect adjacency lists
+    let directMap: HashMap<String, List<String>> = HashMap::new();
+    let indirectMap: HashMap<String, List<String>> = HashMap::new();
+    for name in fnNames {
+        f = allFns.lookup(name, FnInfo {
+            name: "", isMain: false, params: [], hasReturn: false, retType: [], sizeParams: [], typeParams: [],
+            borrowed: [], mutBorrowed: [], fromLocals: [], requiresNode: -1, ensuresNode: -1, hasTerm: false,
+            termNode: -1, specWrites: [], specMutParams: [], specFrom: [], envTokens: [], localIds: [],
+            locals: HashMap::new(), loops: [], blocks: []
+        });
+        directMap = directMap.insert(clone(name), callNamesOf(&f));
+        ind = [];
+        let indSet: HashSet<String> = HashSet::new();
+        for blk in &f.blocks {
+            term = blockTermLine(blk);
+            call = parseCallTerm(&term);
+            if call.isCall && !call.isDirectFn {
+                ol = operandLocalTok(&call.calleeOp);
+                if ol.found {
+                    lt = localTypeOf(&f, ol.value);
+                    if lt.found {
+                        bl = boxedLoan(&lt.ty);
+                        if bl.found {
+                            bk = boxedKey(bl.mutable, &bl.signature);
+                            cands = boxedTaken.lookup(&bk, emptyStringList());
+                            for c in &cands {
+                                if !HashSet::contains(&indSet, c) { indSet = indSet.insert(clone(c)); ind = push(ind, clone(c)); };
+                            };
+                        } else if isFnValueType(&lt.ty) {
+                            ltt = localTerminationTargets(allFns, &f, ol.value);
+                            if ltt.ok {
+                                for cand in fnNames {
+                                    if HashSet::contains(&ltt.targets, cand) && !HashSet::contains(&indSet, cand) {
+                                        indSet = indSet.insert(clone(cand));
+                                        ind = push(ind, clone(cand));
+                                    };
+                                };
+                            } else {
+                                sk = fnTypeShapeKey(&lt.ty);
+                                cands = addrTaken.lookup(&sk, emptyStringList());
+                                for c in &cands {
+                                    if !HashSet::contains(&indSet, c) { indSet = indSet.insert(clone(c)); ind = push(ind, clone(c)); };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        indirectMap = indirectMap.insert(clone(name), ind);
+    };
+
+    // A node `u` is in an indirect cycle iff there exists an indirect edge `u -> v` such that `v` can reach `u`
+    // in the combined (direct U indirect) call graph! (Mathematically identical to CyclicSCC containing an indirect edge from u.)
+    for name in fnNames {
+        inds = indirectMap.lookup(name, emptyStringList());
+        if size(&inds) > 0 {
+            for target in &inds {
+                if canReachCombined(&directMap, &indirectMap, target, name) {
+                    return clone(name);
+                };
+            };
+        };
+    };
+    return "";
+};
+
+fn canReachCombined(directMap: &HashMap<String, List<String>>, indirectMap: &HashMap<String, List<String>>, start: &String, goal: &String) -> Bool ~ {
+    seen = HashSet::new();
+    work = [clone(start)];
+    while size(&work) > 0 ~ {
+        cur = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        if cur = goal { return true; };
+        if !HashSet::contains(&seen, &cur) {
+            seen = seen.insert(clone(cur));
+            ds = directMap.lookup(&cur, emptyStringList());
+            for d in &ds { work = push(work, clone(d)); };
+            is = indirectMap.lookup(&cur, emptyStringList());
+            for x in &is { work = push(work, clone(x)); };
+        };
+    };
+    return false;
+};
