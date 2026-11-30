@@ -148,6 +148,25 @@ data BuiltinFunct
     | -- ToWord signed bits x: narrow an Int to Byte (False, 8) or a fixed-width integer (x in its range); FromWord widens one back to Int.
       ToWord Bool Integer
     | FromWord Bool Integer
+    | -- Bitwise 64-bit machine operations (two's complement, logical right shift; shift count in 0..63).
+      BitAnd
+    | BitOr
+    | BitXor
+    | Shl
+    | Lshr
+    | -- Explicit Linux x86-64 kernel ABI syscall intrinsics (0..6 arguments) and static runtime state address.
+      Syscall0
+    | Syscall1
+    | Syscall2
+    | Syscall3
+    | Syscall4
+    | Syscall5
+    | Syscall6
+    | RuntimeState
+    | RawLoadInt
+    | RawStoreInt
+    | RawLoadByte
+    | RawStoreByte
     | -- replace(a, i, x): x put in element i of a list or an array, and the element that was there, as a tuple (set(a, i, x), get(a, i))
       Replace
     | Rel Rel
@@ -173,7 +192,7 @@ data BuiltinFunct
 -- so a validator does not say that two calls are the same value, and a proof may not call one
 readsWorld :: BuiltinFunct -> Bool
 -- An allocation is new each time, so a call of one that makes one is not a function of its arguments either (two blocks of 4 slots are not the same).
-readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared]
+readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte]
 
 -- The builtins of permissions that give a ghost value or speak of one: they are not in the program that runs
 ghostBuiltin :: BuiltinFunct -> Bool

@@ -381,6 +381,11 @@ proofOperand env (FApp (CTerm (VFunct _ _ _ (BuiltinFunct f) _)) args) b0
         AddrCast -> Just "ghostop:addrcast"
         AddrToInt -> Just "ghostop:addrtoint"
         AddrFromInt -> Just "ghostop:addrfromint"
+        BitAnd -> Just "bitAnd"
+        BitOr -> Just "bitOr"
+        BitXor -> Just "bitXor"
+        Shl -> Just "shl"
+        Lshr -> Just "lshr"
         _ -> Nothing
 -- An operation on a permission in a proof (the parts of one, in the
 -- contract of another): an application, with what the operation needs
@@ -537,7 +542,7 @@ ensuresOf spec = [clause | clause@(AssignProofVar _ _) <- M.specRequires spec] +
 inputReadersOf :: Map.Map Name M.Function -> Set.Set Name
 inputReadersOf = M.worldReadersBy (`elem` inputOps)
   where
-    inputOps = [M.ReadByte, M.ArgCount, M.ArgByte, M.PathByte, M.FileLoad, M.FileByte, M.StoreByte, M.FileStore]
+    inputOps = [M.ReadByte, M.ArgCount, M.ArgByte, M.PathByte, M.FileLoad, M.FileByte, M.StoreByte, M.FileStore, M.Syscall0, M.Syscall1, M.Syscall2, M.Syscall3, M.Syscall4, M.Syscall5, M.Syscall6, M.RuntimeState, M.RawLoadInt, M.RawStoreInt, M.RawLoadByte, M.RawStoreByte]
 
 -- The names a contract defines (define s = size(lst);), each as the term it
 -- stands for, with the names defined before it put in
@@ -1573,6 +1578,49 @@ statement rules (M.Assign (M.Local dest) (M.ListOp (M.Narrow signed width) [sour
         (value, b') <- operand source b0
         pure ([step "Assign" [("local", MInt (toInteger dest)), ("value", value)]], b')
     | otherwise = narrowSteps dest signed width source b0
+statement _ (M.Assign (M.Local dest) (M.ListOp op [lhs, rhs])) b0
+    | op `elem` [M.BitAnd, M.BitOr, M.BitXor] = do
+        let name = case op of M.BitAnd -> "bitAnd"; M.BitOr -> "bitOr"; _ -> "bitXor"
+            (function, b1) = namedFunction name b0
+        (lRef, b2) <- operand lhs b1
+        (rRef, b3) <- operand rhs b2
+        let destRef = record "ValueRef::Local" [("local", MInt (toInteger dest))]
+            applyStep = step "ApplyFresh" [("local", MInt (toInteger dest)), ("function", MInt function), ("arguments", MList [lRef, rRef])]
+        case (op, lhs, rhs) of
+            (M.BitAnd, _, M.Const (M.CInt k)) | k >= 0 -> do
+                (zero, b4) <- operand (M.Const (M.CInt 0)) b3
+                (maskRef, b5) <- operand (M.Const (M.CInt k)) b4
+                pure ([applyStep, step "Assume" [("relation", MInt 3), ("left", zero), ("right", destRef)], step "Assume" [("relation", MInt 3), ("left", destRef), ("right", maskRef)]], b5)
+            (M.BitAnd, M.Const (M.CInt k), _) | k >= 0 -> do
+                (zero, b4) <- operand (M.Const (M.CInt 0)) b3
+                (maskRef, b5) <- operand (M.Const (M.CInt k)) b4
+                pure ([applyStep, step "Assume" [("relation", MInt 3), ("left", zero), ("right", destRef)], step "Assume" [("relation", MInt 3), ("left", destRef), ("right", maskRef)]], b5)
+            _ -> pure ([applyStep], b3)
+statement _ (M.Assign (M.Local dest) (M.ListOp op [lhs, rhs])) b0
+    | op `elem` [M.Shl, M.Lshr] = do
+        let name = case op of M.Shl -> "shl"; _ -> "lshr"
+            (function, b1) = namedFunction name b0
+        (lRef, b2) <- operand lhs b1
+        (rRef, b3) <- operand rhs b2
+        (zero, b4) <- operand (M.Const (M.CInt 0)) b3
+        (limit, b5) <- operand (M.Const (M.CInt 64)) b4
+        let destRef = record "ValueRef::Local" [("local", MInt (toInteger dest))]
+            applyStep = step "ApplyFresh" [("local", MInt (toInteger dest)), ("function", MInt function), ("arguments", MList [lRef, rRef])]
+            checks = [check 3 zero rRef, check 2 rRef limit]
+        case (op, rhs) of
+            (M.Lshr, M.Const (M.CInt k)) | k >= 1 && k < 64 ->
+                pure (checks ++ [applyStep, step "Assume" [("relation", MInt 3), ("left", zero), ("right", destRef)]], b5)
+            _ -> pure (checks ++ [applyStep], b5)
+statement _ (M.Assign (M.Local dest) (M.ListOp M.RawLoadByte [addr])) b0 = do
+    (_, b1) <- operand addr b0
+    (zero, b2) <- operand (M.Const (M.CInt 0)) b1
+    (limit, b3) <- operand (M.Const (M.CInt 256)) b2
+    let ref = record "ValueRef::Local" [("local", MInt (toInteger dest))]
+    pure ([step "Havoc" [("local", MInt (toInteger dest))], step "Assume" [("relation", MInt 3), ("left", zero), ("right", ref)], step "Assume" [("relation", MInt 2), ("left", ref), ("right", limit)]], b3)
+statement _ (M.Assign (M.Local dest) (M.ListOp op args)) b0
+    | op `elem` [M.Syscall0, M.Syscall1, M.Syscall2, M.Syscall3, M.Syscall4, M.Syscall5, M.Syscall6, M.RuntimeState, M.RawLoadInt, M.RawStoreInt, M.RawStoreByte] = do
+        (_, b1) <- foldM (\(rs, bb) a -> do (r, bb') <- operand a bb; pure (rs ++ [r], bb')) ([], b0) args
+        pure ([step "Havoc" [("local", MInt (toInteger dest))]], b1)
 -- (a write gives the byte it was given; what a byte added to a path or to a
 -- file to be stored gives is the length so far, which the clause below havocs)
 statement rules (M.Assign (M.Local dest) (M.ListOp op [source])) b

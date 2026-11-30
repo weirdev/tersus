@@ -25,6 +25,9 @@ representatives =
     , BlockBase, BlockCap, BlockFilled, BlockContents, BlockOrigin, BlockStart, BlockExtent, BlockCount
     , UninitEmpty, UninitNew, UninitGet, UninitTake, UninitDiscard, UninitFilled, UninitAt
     , ToWord True 8, FromWord True 8, Replace, Rel Eq, And, Or, Not, Within
+    , BitAnd, BitOr, BitXor, Shl, Lshr
+    , Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6
+    , RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte
     , Ctor "Thing" [] ["x"], Field Nothing "x", Is "Thing", Project "Thing" "x", Cast "Thing"
     ]
 
@@ -89,6 +92,32 @@ testBuiltinRegistry =
                     ( all (\(n, b) -> intrinsicBuiltinByName n == Just b && entryRole (entryFor b) == MachineIntrinsic && entryEffect (entryFor b) == EffectPure) (expectedNarrow ++ expectedWiden)
                         && entryInstances (entryFor (ToWord False 8)) == map snd expectedNarrow
                         && entryInstances (entryFor (FromWord False 8)) == map snd expectedWiden
+                    )
+        , testCase "Phase 6 machine and kernel ABI intrinsics are typed MachineIntrinsics with explicit effects" $
+            let pureBits =
+                    [ ("intrinsic::bitAnd", BitAnd)
+                    , ("intrinsic::bitOr", BitOr)
+                    , ("intrinsic::bitXor", BitXor)
+                    , ("intrinsic::shl", Shl)
+                    , ("intrinsic::lshr", Lshr)
+                    ]
+                worldSys =
+                    [ ("intrinsic::syscall0", Syscall0)
+                    , ("intrinsic::syscall1", Syscall1)
+                    , ("intrinsic::syscall2", Syscall2)
+                    , ("intrinsic::syscall3", Syscall3)
+                    , ("intrinsic::syscall4", Syscall4)
+                    , ("intrinsic::syscall5", Syscall5)
+                    , ("intrinsic::syscall6", Syscall6)
+                    , ("intrinsic::runtimeState", RuntimeState)
+                    , ("intrinsic::rawLoadInt", RawLoadInt)
+                    , ("intrinsic::rawStoreInt", RawStoreInt)
+                    , ("intrinsic::rawLoadByte", RawLoadByte)
+                    , ("intrinsic::rawStoreByte", RawStoreByte)
+                    ]
+             in testAssertTrue
+                    ( all (\(n, b) -> intrinsicBuiltinByName n == Just b && entryRole (entryFor b) == MachineIntrinsic && entryEffect (entryFor b) == EffectPure) pureBits
+                        && all (\(n, b) -> intrinsicBuiltinByName n == Just b && entryRole (entryFor b) == MachineIntrinsic && entryEffect (entryFor b) == EffectReadsWorld) worldSys
                     )
         ]
   where

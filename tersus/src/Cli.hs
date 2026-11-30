@@ -1,8 +1,10 @@
 module Cli
     ( Command (..)
+    , RuntimeMode (..)
     , parseCommandLine
     , parseProgramArguments
     , parseCompilerOptions
+    , parseCliOptions
     , makesIr
     , World (..)
     , noWorld
@@ -53,10 +55,12 @@ import Utils
 -- `Assumptions` lists what the program takes on trust, which the validator does not prove.
 data Command = Check | Run | Interpret | Mir | MirText | GhostText | Owned | Llvm | Build FilePath | Assumptions deriving (Show, Eq)
 
+data RuntimeMode = PortableRuntime | FreestandingRuntime Bool deriving (Show, Eq)
+
 usage :: String
 usage =
     unlines
-        [ "Usage: tersus [--package-root <name>=<directory>] [--std-root <directory>] [--no-prelude] <command> <file> [-o <output>]"
+        [ "Usage: tersus [--package-root <name>=<directory>] [--std-root <directory>] [--no-prelude] [--freestanding|--freestanding-checked] <command> <file> [-o <output>]"
         , ""
         , "Commands:"
         , "  check <file>  Parse and validate a program"
@@ -110,23 +114,32 @@ parseProgramArguments ("eval" : file : args) = Just (Interpret, file, args)
 parseProgramArguments args = (\(command, file) -> (command, file, [])) <$> parseCommandLine args
 
 parseCompilerOptions :: [String] -> Maybe (Modules.LoadOptions, [String])
-parseCompilerOptions = go Modules.defaultLoadOptions
+parseCompilerOptions args = case parseCliOptions args of
+    Just (PortableRuntime, opts, rest) -> Just (opts, rest)
+    _ -> Nothing
+
+parseCliOptions :: [String] -> Maybe (RuntimeMode, Modules.LoadOptions, [String])
+parseCliOptions = go PortableRuntime Modules.defaultLoadOptions
   where
-    go options ("--no-prelude" : rest)
-        | not (Modules.noPrelude options) = go options{Modules.noPrelude = True} rest
+    go PortableRuntime options ("--freestanding" : rest) = go (FreestandingRuntime False) options rest
+    go PortableRuntime options ("--freestanding-checked" : rest) = go (FreestandingRuntime True) options rest
+    go (FreestandingRuntime _) _ ("--freestanding" : _) = Nothing
+    go (FreestandingRuntime _) _ ("--freestanding-checked" : _) = Nothing
+    go mode options ("--no-prelude" : rest)
+        | not (Modules.noPrelude options) = go mode options{Modules.noPrelude = True} rest
         | otherwise = Nothing
-    go options ("--std-root" : root : rest)
-        | not (null root), Modules.installedStdRoot options == Nothing = go options{Modules.installedStdRoot = Just root} rest
+    go mode options ("--std-root" : root : rest)
+        | not (null root), Modules.installedStdRoot options == Nothing = go mode options{Modules.installedStdRoot = Just root} rest
         | otherwise = Nothing
-    go options ("--package-root" : binding : rest) = case break (== '=') binding of
+    go mode options ("--package-root" : binding : rest) = case break (== '=') binding of
         (name, '=' : root)
             | validName name, not (null root) -> case Map.lookup name (Modules.packageRoots options) of
                 Just old | Modules.normalizePath old /= Modules.normalizePath root -> Nothing
-                _ -> go options{Modules.packageRoots = Map.insert name root (Modules.packageRoots options)} rest
+                _ -> go mode options{Modules.packageRoots = Map.insert name root (Modules.packageRoots options)} rest
         _ -> Nothing
-    go _ ("--std-root" : []) = Nothing
-    go _ ("--package-root" : []) = Nothing
-    go options rest = Just (options, rest)
+    go _ _ ("--std-root" : []) = Nothing
+    go _ _ ("--package-root" : []) = Nothing
+    go mode options rest = Just (mode, options, rest)
     validName (first : rest) = (isLetter first || first == '_') && all (\c -> isAlphaNum c || c == '_') rest
     validName [] = False
 

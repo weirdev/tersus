@@ -81,6 +81,13 @@ libModules =
     , ("map", "the map library", mapSource)
     , ("set", "the set library", setSource)
     , ("thread", "the thread library", threadSource)
+    , ("sys/mem", "raw memory primitives", sysMemSource)
+    , ("sys/linux", "Linux x86-64 kernel ABI", sysLinuxSource)
+    , ("sys/console", "buffered stdio and zero-allocation diagnostics", sysConsoleSource)
+    , ("sys/alloc", "raw-page and fixed allocators", sysAllocSource)
+    , ("sys/io", "entry, arguments, buffered I/O and diagnostics", sysIoSource)
+    , ("sys/sha256", "Tersus SHA-256", sysSha256Source)
+    , ("sys/runtime", "freestanding runtime entry points", sysRuntimeSource)
     , ("lists", "the native list helpers", listsSource)
     , ("box", "the native Box helpers", boxSource)
     ]
@@ -143,6 +150,62 @@ wordSource =
     $( do
         addDependentFile "lib/std/word/word.tersus"
         contents <- runIO (readFile "lib/std/word/word.tersus")
+        lift contents
+     )
+
+sysMemSource :: String
+sysMemSource =
+    $( do
+        addDependentFile "lib/std/sys/mem.tersus"
+        contents <- runIO (readFile "lib/std/sys/mem.tersus")
+        lift contents
+     )
+
+sysLinuxSource :: String
+sysLinuxSource =
+    $( do
+        addDependentFile "lib/std/sys/linux.tersus"
+        contents <- runIO (readFile "lib/std/sys/linux.tersus")
+        lift contents
+     )
+
+sysConsoleSource :: String
+sysConsoleSource =
+    $( do
+        addDependentFile "lib/std/sys/console.tersus"
+        contents <- runIO (readFile "lib/std/sys/console.tersus")
+        lift contents
+     )
+
+sysAllocSource :: String
+sysAllocSource =
+    $( do
+        addDependentFile "lib/std/sys/alloc.tersus"
+        contents <- runIO (readFile "lib/std/sys/alloc.tersus")
+        lift contents
+     )
+
+sysIoSource :: String
+sysIoSource =
+    $( do
+        addDependentFile "lib/std/sys/io.tersus"
+        contents <- runIO (readFile "lib/std/sys/io.tersus")
+        lift contents
+     )
+
+sysSha256Source :: String
+sysSha256Source =
+    $( do
+        addDependentFile "lib/std/sys/sha256.tersus"
+        contents <- runIO (readFile "lib/std/sys/sha256.tersus")
+        lift contents
+     )
+
+sysRuntimeSource :: String
+sysRuntimeSource =
+    $( do
+        addDependentFile "lib/std/sys/runtime.tersus"
+        contents <- runIO (readFile "lib/std/sys/runtime.tersus")
         lift contents
      )
 

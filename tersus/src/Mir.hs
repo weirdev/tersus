@@ -260,6 +260,10 @@ data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBox
       UninitEmpty | UninitNew | UninitGet | UninitTake | UninitDiscard
     | -- An Int as a fixed-width integer (signed, bits), with its range proved: the same number
       Narrow Bool Integer
+    | -- Explicit machine/kernel intrinsics (Phase 6)
+      BitAnd | BitOr | BitXor | Shl | Lshr
+    | Syscall0 | Syscall1 | Syscall2 | Syscall3 | Syscall4 | Syscall5 | Syscall6
+    | RuntimeState | RawLoadInt | RawStoreInt | RawLoadByte | RawStoreByte
     deriving (Show, Eq, Read)
 
 -- The operations that make a permission, which are erased with it
@@ -729,7 +733,7 @@ renderTerminator Unreachable = "unreachable;"
 
 -- The operations that give something outside the program: the input and the arguments, and a new allocation
 readsWorldOp :: ListOp -> Bool
-readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared]
+readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte]
 
 -- `Tr for O::g`, the check of the impl function `<O as Tr>::g` against its trait.
 companionOf :: Name -> Maybe Name

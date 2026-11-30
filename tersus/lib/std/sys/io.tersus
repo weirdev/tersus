@@ -1,0 +1,242 @@
+// Freestanding Linux x86-64 entry/argv/envp and file I/O (raw openat/read/write/close + System allocator).
+// Zero libc, zero stdio, zero List/Box/String allocations.
+import std::word { toByte, toInt };
+import std::sys::mem { maxAllocBytes, memCopy, cstrLen, rtLoadWord, rtStoreWord, rtPathBuf };
+import std::sys::linux { oRdonly, oWronlyCreatTrunc, sysOpenAt, sysRead, sysWriteAll, sysClose };
+import std::sys::console { rtFailOutOfMemory };
+import std::sys::alloc { systemTryAlloc, systemTryResize, systemResize, systemFree };
+
+fn slotArgc() -> Int [{ }] [{ affirm return = 39; }] { return 39; };
+fn slotArgv() -> Int [{ }] [{ affirm return = 40; }] { return 40; };
+fn slotEnvp() -> Int [{ }] [{ affirm return = 41; }] { return 41; };
+fn slotPathLen() -> Int [{ }] [{ affirm return = 45; }] { return 45; };
+fn slotLoadedPtr() -> Int [{ }] [{ affirm return = 46; }] { return 46; };
+fn slotLoadedLen() -> Int [{ }] [{ affirm return = 47; }] { return 47; };
+fn slotStoredPtr() -> Int [{ }] [{ affirm return = 48; }] { return 48; };
+fn slotStoredLen() -> Int [{ }] [{ affirm return = 49; }] { return 49; };
+fn slotStoredCap() -> Int [{ }] [{ affirm return = 50; }] { return 50; };
+
+// Parse Linux x86-64 initial stack pointer (%rsp at _start):
+//   [sp]                 = argc (i64)
+//   [sp + 8]             = argv[0], ..., argv[argc - 1], 0
+//   [sp + (argc + 2) * 8] = envp[0], ..., 0
+fn rtInitFromStack(sp: Int) -> Int [{ }] [{ }] {
+    if sp = 0 { return 0; };
+    argc = intrinsic::rawLoadInt(sp);
+    if argc < 0 { argc = 0; };
+    argv = sp + 8;
+    envp = sp + (argc + 2) * 8;
+    d0 = rtStoreWord(slotArgc(), argc);
+    d1 = rtStoreWord(slotArgv(), argv);
+    d2 = rtStoreWord(slotEnvp(), envp);
+    return 0;
+};
+
+fn rtInitArgs(argc: Int, argv: Int) -> Int [{ }] [{ }] {
+    c = if argc < 0 { 0 } else { argc };
+    d0 = rtStoreWord(slotArgc(), c);
+    d1 = rtStoreWord(slotArgv(), argv);
+    return 0;
+};
+
+fn rtArgCount() -> Int [{ }] [{ affirm return >= 0; }] {
+    argc = rtLoadWord(slotArgc());
+    if argc > 0 { return argc - 1; };
+    return 0;
+};
+
+fn rtArgByte(i: Int, j: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
+    count = rtArgCount();
+    if i < 0 || i >= count || j < 0 { return 0 - 1; };
+    argv = rtLoadWord(slotArgv());
+    if argv = 0 { return 0 - 1; };
+    argPtr = intrinsic::rawLoadInt(argv + (i + 1) * 8);
+    if argPtr = 0 { return 0 - 1; };
+    k = 0;
+    while k < j [{ affirm k >= 0; affirm k <= j; }] shrinks j - k {
+        if toInt(intrinsic::rawLoadByte(argPtr + k)) = 0 { return 0 - 1; };
+        k = k + 1;
+    };
+    b = toInt(intrinsic::rawLoadByte(argPtr + j));
+    if b = 0 { return 0 - 1; };
+    return b;
+};
+
+// Look up environment variable `name[0..nameLen)` in Linux x86-64 envp.
+// Copies value (plus NUL terminator) into `outBuf[0..outCap)`. Returns length >= 0 on hit, -1 on miss/overflow.
+fn rtEnvLookup(namePtr: Int, nameLen: Int, outBuf: Int, outCap: Int) -> Int [{ affirm nameLen >= 0; affirm outCap >= 0; }] [{ }] ~ {
+    envp = rtLoadWord(slotEnvp());
+    if envp = 0 || namePtr = 0 || nameLen = 0 { return 0 - 1; };
+    idx = 0;
+    entry = intrinsic::rawLoadInt(envp);
+    while entry != 0 [{ affirm idx >= 0; }] ~ {
+        matched = true;
+        k = 0;
+        while k < nameLen && matched [{ affirm k >= 0; affirm k <= nameLen; }] shrinks nameLen - k {
+            eb = toInt(intrinsic::rawLoadByte(entry + k));
+            nb = toInt(intrinsic::rawLoadByte(namePtr + k));
+            if eb = 0 || eb != nb { matched = false; };
+            k = k + 1;
+        };
+        if matched && toInt(intrinsic::rawLoadByte(entry + nameLen)) = 61 {
+            valPtr = entry + nameLen + 1;
+            vlen = cstrLen(valPtr);
+            if vlen >= outCap { return 0 - 1; };
+            d0 = memCopy(outBuf, valPtr, vlen);
+            d1 = intrinsic::rawStoreByte(outBuf + vlen, toByte(0));
+            return vlen;
+        };
+        idx = idx + 1;
+        entry = intrinsic::rawLoadInt(envp + idx * 8);
+    };
+    return 0 - 1;
+};
+
+// ---------------- File I/O ----------------
+
+fn rtPathByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+    len = rtLoadWord(slotPathLen());
+    if len < 0 { len = 0; };
+    if len < 4095 {
+        b = intrinsic::bitAnd(byte, 255);
+        d0 = intrinsic::rawStoreByte(rtPathBuf() + len, toByte(b));
+        len = len + 1;
+        d1 = rtStoreWord(slotPathLen(), len);
+    };
+    return len;
+};
+
+fn rtFileLoad() -> Int [{ }] [{ affirm return >= 0 - 1; }] ~ {
+    plen = rtLoadWord(slotPathLen());
+    if plen < 0 { plen = 0; };
+    if plen > 4095 { plen = 4095; };
+    d0 = intrinsic::rawStoreByte(rtPathBuf() + plen, toByte(0));
+    d1 = rtStoreWord(slotPathLen(), 0);
+    oldPtr = rtLoadWord(slotLoadedPtr());
+    if oldPtr != 0 {
+        d2 = systemFree(oldPtr);
+        d3 = rtStoreWord(slotLoadedPtr(), 0);
+        d4 = rtStoreWord(slotLoadedLen(), 0);
+    };
+    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 { return 0 - 1; };
+    fd = sysOpenAt(rtPathBuf(), oRdonly(), 0);
+    if fd < 0 { return 0 - 1; };
+    cap = 4096;
+    len = 0;
+    contents = systemTryAlloc(cap);
+    if contents = 0 {
+        dc = sysClose(fd);
+        return 0 - 1;
+    };
+    failed = 0;
+    done = 0;
+    while done = 0 [{ affirm len >= 0; affirm cap > 0; affirm len <= cap; }] ~ {
+        if len = cap {
+            if cap > maxAllocBytes() / 2 {
+                failed = 1;
+                done = 1;
+            } else {
+                newCap = cap * 2;
+                grown = systemTryResize(contents, newCap);
+                if grown = 0 {
+                    failed = 1;
+                    done = 1;
+                } else {
+                    contents = grown;
+                    cap = newCap;
+                };
+            };
+        };
+        if done = 0 {
+            got = sysRead(fd, contents + len, cap - len);
+            if got < 0 {
+                failed = 1;
+                done = 1;
+            } else {
+                if got = 0 {
+                    done = 1;
+                } else {
+                    if got > cap - len {
+                        failed = 1;
+                        done = 1;
+                    } else {
+                        len = len + got;
+                    };
+                };
+            };
+        };
+    };
+    dc = sysClose(fd);
+    if failed != 0 {
+        df = systemFree(contents);
+        return 0 - 1;
+    };
+    d5 = rtStoreWord(slotLoadedPtr(), contents);
+    d6 = rtStoreWord(slotLoadedLen(), len);
+    return len;
+};
+
+fn rtFileByte(index: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] {
+    len = rtLoadWord(slotLoadedLen());
+    ptr = rtLoadWord(slotLoadedPtr());
+    if ptr = 0 || index < 0 || index >= len { return 0 - 1; };
+    return toInt(intrinsic::rawLoadByte(ptr + index));
+};
+
+fn rtStoreByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+    len = rtLoadWord(slotStoredLen());
+    cap = rtLoadWord(slotStoredCap());
+    ptr = rtLoadWord(slotStoredPtr());
+    if len < 0 { len = 0; };
+    if cap < 0 { cap = 0; };
+    if len >= cap {
+        newCap = if cap = 0 { 4096 } else { if cap > maxAllocBytes() / 2 { rtFailOutOfMemory() } else { cap * 2 } };
+        ptr = systemResize(ptr, newCap);
+        d0 = rtStoreWord(slotStoredPtr(), ptr);
+        d1 = rtStoreWord(slotStoredCap(), newCap);
+        cap = newCap;
+    };
+    b = intrinsic::bitAnd(byte, 255);
+    d2 = intrinsic::rawStoreByte(ptr + len, toByte(b));
+    len = len + 1;
+    d3 = rtStoreWord(slotStoredLen(), len);
+    return len;
+};
+
+fn rtFileStore() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] ~ {
+    plen = rtLoadWord(slotPathLen());
+    if plen < 0 { plen = 0; };
+    if plen > 4095 { plen = 4095; };
+    d0 = intrinsic::rawStoreByte(rtPathBuf() + plen, toByte(0));
+    d1 = rtStoreWord(slotPathLen(), 0);
+    len = rtLoadWord(slotStoredLen());
+    d2 = rtStoreWord(slotStoredLen(), 0);
+    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 { return 0 - 1; };
+    fd = sysOpenAt(rtPathBuf(), oWronlyCreatTrunc(), 438);
+    if fd < 0 { return 0 - 1; };
+    ok = true;
+    if len > 0 {
+        ptr = rtLoadWord(slotStoredPtr());
+        if ptr = 0 || sysWriteAll(fd, ptr, len) != 0 { ok = false; };
+    };
+    closed = sysClose(fd);
+    if ok && closed = 0 { return 0; };
+    return 0 - 1;
+};
+
+fn rtCleanupIoBuffers() -> Int [{ }] [{ }] ~ {
+    lp = rtLoadWord(slotLoadedPtr());
+    if lp != 0 {
+        d0 = systemFree(lp);
+        d1 = rtStoreWord(slotLoadedPtr(), 0);
+        d2 = rtStoreWord(slotLoadedLen(), 0);
+    };
+    sp = rtLoadWord(slotStoredPtr());
+    if sp != 0 {
+        d3 = systemFree(sp);
+        d4 = rtStoreWord(slotStoredPtr(), 0);
+        d5 = rtStoreWord(slotStoredLen(), 0);
+        d6 = rtStoreWord(slotStoredCap(), 0);
+    };
+    return 0;
+};

@@ -190,6 +190,23 @@ builtinName UninitAt = "at"
 builtinName Replace = "replace"
 builtinName (ToWord signed bits) = "intrinsic::narrow" ++ wordName signed bits
 builtinName (FromWord signed bits) = "intrinsic::widen" ++ wordName signed bits
+builtinName BitAnd = "intrinsic::bitAnd"
+builtinName BitOr = "intrinsic::bitOr"
+builtinName BitXor = "intrinsic::bitXor"
+builtinName Shl = "intrinsic::shl"
+builtinName Lshr = "intrinsic::lshr"
+builtinName Syscall0 = "intrinsic::syscall0"
+builtinName Syscall1 = "intrinsic::syscall1"
+builtinName Syscall2 = "intrinsic::syscall2"
+builtinName Syscall3 = "intrinsic::syscall3"
+builtinName Syscall4 = "intrinsic::syscall4"
+builtinName Syscall5 = "intrinsic::syscall5"
+builtinName Syscall6 = "intrinsic::syscall6"
+builtinName RuntimeState = "intrinsic::runtimeState"
+builtinName RawLoadInt = "intrinsic::rawLoadInt"
+builtinName RawStoreInt = "intrinsic::rawStoreInt"
+builtinName RawLoadByte = "intrinsic::rawLoadByte"
+builtinName RawStoreByte = "intrinsic::rawStoreByte"
 
 renderValue :: Value -> String
 renderValue (VInt i) = show i

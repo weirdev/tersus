@@ -17,9 +17,12 @@ module MirEval
     , fromMirValue
     ) where
 
+import Data.Bits ((.&.), (.|.), shiftL, shiftR, xor)
 import Data.Char (chr)
 import Data.Foldable (toList)
+import Data.Int (Int64)
 import Data.List (elemIndex, intercalate)
+import Data.Word (Word64)
 import Data.Sequence (Seq, ViewL (..), ViewR (..), (|>))
 import qualified Data.Sequence as Seq
 import Data.Map.Strict (Map)
@@ -823,6 +826,20 @@ listOp (Narrow signed bits) [MInt x]
     | otherwise = Error ("The Int is not in the range of the fixed-width integer it is made")
   where
     (low, high) = if signed then (negate (2 ^ (bits - 1)), 2 ^ (bits - 1)) else (0, 2 ^ bits)
+listOp BitAnd [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) .&. (fromInteger b :: Int64))))
+listOp BitOr [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) .|. (fromInteger b :: Int64))))
+listOp BitXor [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) `xor` (fromInteger b :: Int64))))
+listOp Shl [MInt a, MInt n]
+    | n >= 0 && n < 64 = Ok (MInt (toInteger ((fromInteger a :: Int64) `shiftL` fromInteger n)))
+    | otherwise = Error "intrinsic::shl shift count must be from 0 to 63"
+listOp Lshr [MInt a, MInt n]
+    | n >= 0 && n < 64 = Ok (MInt (toInteger (fromIntegral ((fromInteger a :: Word64) `shiftR` fromInteger n) :: Int64)))
+    | otherwise = Error "intrinsic::lshr shift count must be from 0 to 63"
+listOp op _ | op `elem` [Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6] =
+    Error "kernel syscall intrinsics require native Linux x86-64 execution"
+listOp RuntimeState [] = Error "intrinsic::runtimeState requires native execution"
+listOp op _ | op `elem` [RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte] =
+    Error "raw memory intrinsics require native execution"
 listOp ReadByte _ = Error "readByte is run by the statement that calls it"
 listOp ArgCount _ = Error "argCount is run by the statement that calls it"
 listOp ArgByte _ = Error "argByte is run by the statement that calls it"

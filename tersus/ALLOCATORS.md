@@ -246,3 +246,8 @@ Stage 1 is where the cost to users shows: every message about a type is now able
 - `README.md`: step 32 points here. When stage 3 is begun, step 30 (c) says that it is done here.
 - `POINTERS.md`, when step 25 is built: the region of `Block<T, a>` (ghost, so erased with it), `allocator(origin(b))` and `fresh(origin)` in its table of ghost functions, `Addr::alloc`, `resize` and `free` as the primitives of `System`, and the library's containers calling their region.
 - `LANGUAGE.md`, at stage 1: regions, where they are left out, borrows and equality; at stage 2: `with`, its scope, and the messages.
+
+## Status
+
+- **Phase 6 raw-page allocators (`lib/std/sys/alloc.tersus`)**: The low-level `System`, `Checked`, `Arena`, and `Fixed` allocators are implemented in ordinary validated Tersus over raw Linux x86-64 `mmap`/`mprotect`/`munmap` pages and static `.bss` state (`intrinsic::runtimeState`), with no `List` or `Box` allocations and no C `malloc`. `Checked` uses per-allocation metadata pages, right-aligned payloads before trailing `PROT_NONE` guard pages, `0xCC` sub-alignment canaries, `0xDD` poison + `PROT_NONE` quarantine for hardware use-after-free trapping, and exit-time leak checks (`--freestanding-checked`).
+- **Step 32 region/`with` type system**: Deferred; the `std::sys::alloc` handles (`Arena`, `Fixed`) and runtime entry points are structured to remain compatible with step 32 when region types and `with` blocks land.

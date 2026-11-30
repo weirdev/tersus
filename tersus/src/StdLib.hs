@@ -8,7 +8,10 @@ module StdLib
     , stdLibRuleCtx
     ) where
 
+import Data.Bits ((.&.), (.|.), shiftL, shiftR, xor)
+import Data.Int (Int64)
 import Data.Map (fromList)
+import Data.Word (Word64)
 
 import BuiltinRegistry
 import Types
@@ -142,6 +145,25 @@ evalBuiltinFunct (Rel LtEq) [VInt v1, VInt v2] = Ok $ VBool (v1 <= v2)
 evalBuiltinFunct (Rel LtEq) _ = Error "LtEq only valid for two ints"
 evalBuiltinFunct (Rel GtEq) [VInt v1, VInt v2] = Ok $ VBool (v1 >= v2)
 evalBuiltinFunct (Rel GtEq) _ = Error "GtEq only valid for two ints"
+evalBuiltinFunct BitAnd [VInt a, VInt b] = Ok $ VInt (toInteger ((fromInteger a :: Int64) .&. (fromInteger b :: Int64)))
+evalBuiltinFunct BitAnd _ = Error "intrinsic::bitAnd requires two Ints"
+evalBuiltinFunct BitOr [VInt a, VInt b] = Ok $ VInt (toInteger ((fromInteger a :: Int64) .|. (fromInteger b :: Int64)))
+evalBuiltinFunct BitOr _ = Error "intrinsic::bitOr requires two Ints"
+evalBuiltinFunct BitXor [VInt a, VInt b] = Ok $ VInt (toInteger ((fromInteger a :: Int64) `xor` (fromInteger b :: Int64)))
+evalBuiltinFunct BitXor _ = Error "intrinsic::bitXor requires two Ints"
+evalBuiltinFunct Shl [VInt a, VInt n]
+    | n >= 0 && n < 64 = Ok $ VInt (toInteger ((fromInteger a :: Int64) `shiftL` fromInteger n))
+    | otherwise = Error "intrinsic::shl shift count must be from 0 to 63"
+evalBuiltinFunct Shl _ = Error "intrinsic::shl requires two Ints"
+evalBuiltinFunct Lshr [VInt a, VInt n]
+    | n >= 0 && n < 64 = Ok $ VInt (toInteger (fromIntegral ((fromInteger a :: Word64) `shiftR` fromInteger n) :: Int64))
+    | otherwise = Error "intrinsic::lshr shift count must be from 0 to 63"
+evalBuiltinFunct Lshr _ = Error "intrinsic::lshr requires two Ints"
+evalBuiltinFunct b _ | b `elem` [Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6] =
+    Error "kernel syscall intrinsics require native Linux x86-64 execution"
+evalBuiltinFunct RuntimeState _ = Error "intrinsic::runtimeState requires native execution"
+evalBuiltinFunct b _ | b `elem` [RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte] =
+    Error "raw memory intrinsics require native execution"
 -- (an address is not a value a proof works out: it is new at each allocation, and memory is what a permission says)
 evalBuiltinFunct b _ = Error (show b ++ " is an operation on memory, so it has no value to evaluate")
 
