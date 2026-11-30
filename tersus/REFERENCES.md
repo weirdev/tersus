@@ -658,8 +658,11 @@ mid-implementation:
    Returned permissions cannot carry callee-local loans. Allocation and
    `Block::assume` start with empty slots; casting into a reference-bearing
    permission requires empty slots. Foreign calls cannot receive or return
-   reference-bearing permissions; an obligation for untracked provenance is
-   deferred. Writable `Addr::get` views and their permission-child handling
+   reference-bearing permissions. `Block::assumeShared` can import fully
+   initialized slots containing shared references to scalars, with an explicit
+   assumption that their pointees are immutable and live for the whole program.
+   Mutable and nested reference imports are still refused. Writable `Addr::get`
+   views and their permission-child handling
    are deferred (reference-safety design D9/DB20); take the value with
    `Addr::take` instead.*
    *Shared paths are read-only (rule 6): `MirMoves` keeps, for every local, whether

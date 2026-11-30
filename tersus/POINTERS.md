@@ -151,6 +151,7 @@ A block comes from one of these, and from nothing else:
 | `Block::cast` of a block the program holds | yes, when the layouts match (below) |
 | a ghost field or tuple part of a value that is taken apart | yes: it is a move |
 | `Block::assume(p, n)` | no: an assumption |
+| `Block::assumeShared(p, n)` | no: an assumption for initialized slots holding shared references to scalars |
 | the contract of an `extern fn` that returns one | no: an assumption; the slot type must not hold references |
 
 Since a program cannot write a `Block` and cannot copy one, it can only use memory it was given a permission for. This is what makes `Box`, `Vec` and the rest safe to build by hand: a struct literal with a ghost `Block` field needs a block from one of these sources, and the struct's invariant ties it to the address.
@@ -210,20 +211,46 @@ Natively every value is held in 64-bit words today: an `Int`, a `Bool` and a `By
 
 ## Assumptions
 
-What the validator cannot prove, a program says explicitly, in one of four ways:
+What the validator cannot prove, a program says explicitly:
 
 | Form | What is assumed |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
 | `Block::assume(p, n)` | a whole block of `n` slots of `T` at `p`, with a new origin and no slot filled, for memory the program did not allocate |
+| `Block::assumeShared(p, n)` | a whole, exclusively owned slot buffer at `p` with `n` initialized shared references to immutable scalars that live for the whole program |
 | `extern fn` | the contract of a function with no body that the emitter declares (step 30: `write`, `exit`, the system's allocator, a C library) |
 | `axiom` | a rule of proof, as now |
 
 `tersus assumptions <file>` prints every one in the program and its prelude, with its line. That list is everything the program's proofs take on trust, besides the builtins.
 
+### Importing a table of shared references
+
+Use `Block::assumeShared(p, n)` once when foreign code transfers an initialized
+slot buffer to Tersus, for example after a C function returns an `Addr<&Int>`.
+The caller verifies `n >= 0`. The assumption covers the rest: `p` has the layout
+and allocation ownership required for an ordinary `Block`, and each slot holds
+a non-null, aligned, dereferenceable reference to a value in the native layout
+of its Tersus type (`Bool`, for example, is a byte containing 0 or 1). Pointees
+are separate from the slot buffer and from any storage the program or foreign
+code can mutate or free. The pointees
+must remain valid for the entire program, including after `Addr::take` moves a
+reference out and the slot buffer is freed. Do not import the same slot buffer
+under another permission. Release the slot buffer with the deallocator that
+matches its allocator. To pass the emptied permission to a foreign deallocator,
+cast it and the address to a reference-free slot type with the same layout.
+There is no runtime check for any of these promises.
+
+This operation admits only shared references to scalars (`Int`, `Bool`, `Byte`
+and fixed-width integers). There is no corresponding import operation for
+mutable, nested or abstract reference types. Use ordinary `Addr::get` and
+`Addr::take` afterwards; the usual bounds, initialization and permission checks
+still apply. An ordinary `Block::assume` starts with empty slots. A separate
+`assume` about `filled` remains unchecked trust; it does not record where any
+reference came from. Reference-free imports do not need the new operation.
+
 **What needs an assumption, at first:**
 
-- **Memory that `alloc` did not make**: from C, the system, `mmap`, memory-mapped I/O. An `extern fn` that returns `(Addr<T>, ghost Block<T>)` gives the permission in its contract (with the slots it says are filled), or the program uses `Block::assume`.
+- **Memory that `alloc` did not make**: from C, the system, `mmap`, memory-mapped I/O. Use `Block::assume` for empty slots or `Block::assumeShared` for the initialized shared-reference layout above. Foreign functions still cannot supply a reference-bearing permission directly.
 - **Shared memory that is written**: a reference count over a mutable value, or memory shared between threads. Shared memory that is only read can be proved later with fractional permissions (a permission split into read-only parts that join back).
 - **Reinterpretation** beyond what `Block::cast` checks.
 - **A structure spread over many blocks**, such as a linked list of nodes allocated one by one. Each node has its own permission, so the structure needs a ghost collection of permissions (Verus uses ghost maps). Until that exists, a structure inside one block is proved (an arena, where links are indexes into the same block), and one over many blocks uses `Block::assume`.

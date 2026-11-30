@@ -477,7 +477,13 @@ functionCases =
         ]
 
 blockCases :: [(String, String, Bool)]
-blockCases = concatMap cases signatures
+blockCases = concatMap cases signatures ++
+    [ ("blockAssumeShared accepts shared scalar slots", fixture "blockAssumeShared" "block ref int" ["addr ref int", "int"] ["addr ref int", "int"], True)
+    , ("blockAssumeShared refuses mutable slots", fixture "blockAssumeShared" "block mutref int" ["addr mutref int", "int"] ["addr mutref int", "int"], False)
+    , ("blockAssumeShared refuses nested references", fixture "blockAssumeShared" "block ref ref int" ["addr ref ref int", "int"] ["addr ref ref int", "int"], False)
+    , ("blockAssumeShared checks its address element type", fixture "blockAssumeShared" "block ref int" ["addr ref bool", "int"] ["addr ref bool", "int"], False)
+    , ("blockAssumeShared requires a length", fixture "blockAssumeShared" "block ref int" ["addr ref int", "int"] ["addr ref int"], False)
+    ]
   where
     signatures =
         [ ("blockNew", ["addr int", "int"])

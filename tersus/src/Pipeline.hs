@@ -68,9 +68,7 @@ import Utils
 -- The program is type checked once, by `elaborate`; the lowering takes its result and the validator the MIR. Errors name
 -- the stage that refused the program, as the command line prints them.
 
--- What a program takes on trust (POINTERS.md, Assumptions): each `assume e;`, each `Block::assume(p, n)` (the permission to memory it did not
--- allocate), each `extern fn` (whose contract is assumed) and each `axiom`, in the program and the libraries in front of it, with the place it is written at (a library's have none). The
--- validator proves everything else, so this is the list to read to know what a program's proofs rest on.
+-- What a program takes on trust (POINTERS.md, Assumptions), with the place it is written at. The validator proves everything else.
 assumptionsOf :: String -> Result [String] String
 assumptionsOf = assumptionsOfNoPrelude False
 
@@ -104,7 +102,7 @@ assumptionsOfStatements = snd . statements Nothing
         BoundedDef _ s -> (place, snd (statement place s))
         _ -> (place, [])
     expression place e = case e of
-        F (Var "Block::assume") args -> at place (renderExpression e) : concatMap (expression place) args
+        F (Var name) args | name `elem` ["Block::assume", "Block::assumeShared"] -> at place (renderExpression e) : concatMap (expression place) args
         F f args -> concatMap (expression place) (f : args)
         IfExpr c yes no -> concatMap (expression place) [c, yes, no]
         BlockExpr body result -> snd (statements place body) ++ expression place result

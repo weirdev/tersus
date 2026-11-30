@@ -1395,6 +1395,7 @@ pointerSpec op = do
         M.BlockSplitHi -> Just BlockSplitHi
         M.BlockJoin -> Just BlockJoin
         M.BlockAssume -> Just BlockAssume
+        M.BlockAssumeShared -> Just BlockAssumeShared
         M.BlockCast -> Just BlockCast
         M.UninitEmpty -> Just UninitEmpty
         M.UninitNew -> Just UninitNew
@@ -1428,6 +1429,7 @@ ghostOpShort op = case op of
     M.BlockSplitHi -> "blocksplithi"
     M.BlockJoin -> "blockjoin"
     M.BlockAssume -> "blockassume"
+    M.BlockAssumeShared -> "blockassumeshared"
     M.BlockCast -> "blockcast"
     M.UninitEmpty -> "uninitempty"
     M.UninitNew -> "uninitnew"
@@ -1624,7 +1626,7 @@ statement rules (M.Assign (M.Local dest) (M.ListOp op args)) b0
         -- An operation that makes a new address or permission is not a
         -- function of its arguments: doing it twice makes two things, so
         -- its application carries a tag no other application has.
-        (argRefs, b3) <- if op `elem` [M.AddrAlloc, M.BlockNew, M.BlockAssume, M.UninitNew, M.UninitEmpty]
+        (argRefs, b3) <- if op `elem` [M.AddrAlloc, M.BlockNew, M.BlockAssume, M.BlockAssumeShared, M.UninitNew, M.UninitEmpty]
             then do
                 let (tag, bx) = fresh b3
                 (tagRef, bx') <- operand (M.Const (M.CInt tag)) bx

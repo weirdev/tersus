@@ -254,7 +254,7 @@ data BinOp = Add | Sub | Mul | Div | Mod | Compare Rel
 -- and AddrDropRange, which give the permission after, give 0.
 data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBoxed | NewEmptyBoxed | FromList | WriteByte | WriteError | ReadByte | ArgCount | ArgByte | PathByte | FileLoad | FileByte | StoreByte | FileStore | ToByte | FromByte
     | AddrNull | AddrOffset | AddrCast | AddrToInt | AddrFromInt | AddrAlloc | AddrGet | AddrWrite | AddrTake | AddrDropValue | AddrDropRange | AddrResize | AddrFree
-    | BlockNew | BlockTaken | BlockResized | BlockSplitLo | BlockSplitHi | BlockJoin | BlockAssume | BlockCast
+    | BlockNew | BlockTaken | BlockResized | BlockSplitLo | BlockSplitHi | BlockJoin | BlockAssume | BlockAssumeShared | BlockCast
     | -- Uninit<T>: an empty one, one that holds x, a view of what one holds, what one holds moved out, and an empty one used up. Natively
       -- an Uninit<T> is a T (see Pipeline.nativeProgram), an empty one its words cleared.
       UninitEmpty | UninitNew | UninitGet | UninitTake | UninitDiscard
@@ -264,7 +264,7 @@ data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBox
 
 -- The operations that make a permission, which are erased with it
 ghostOp :: ListOp -> Bool
-ghostOp op = op `elem` [BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockCast]
+ghostOp op = op `elem` [BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockAssumeShared, BlockCast]
 
 -- Move reads the local and leaves it holding nothing (the ownership pass); it is the last use of what the local owns
 data Operand = Copy Local | Move Local | Const Constant
@@ -729,7 +729,7 @@ renderTerminator Unreachable = "unreachable;"
 
 -- The operations that give something outside the program: the input and the arguments, and a new allocation
 readsWorldOp :: ListOp -> Bool
-readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume]
+readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared]
 
 -- `Tr for O::g`, the check of the impl function `<O as Tr>::g` against its trait.
 companionOf :: Name -> Maybe Name
