@@ -37,6 +37,7 @@ module Native
     , runExecutable
     , runWithInput
     , runWithInputFull
+    , runWithInputFullBytes
     , runCommandWithInputFull
     , raiseStack
     ) where
@@ -668,13 +669,22 @@ runWithInputFull exe = runCommandWithInputFull exe []
 runCommandWithInputFull :: FilePath -> [String] -> String -> IO (ExitCode, String, String)
 runCommandWithInputFull exe args = runProcessWithInputFull exe (proc exe args)
 
+-- Use the same file-backed transport without expanding bulk output into a String.
+runWithInputFullBytes :: FilePath -> String -> IO (ExitCode, B.ByteString, String)
+runWithInputFullBytes exe = runProcessWithOutput B.readFile B.empty exe (proc exe [])
+
 runProcessWithInputFull :: String -> CreateProcess -> String -> IO (ExitCode, String, String)
-runProcessWithInputFull exe command input = do
-    outcome <- try run :: IO (Either IOException (ExitCode, String, String))
+runProcessWithInputFull = runProcessWithOutput readBytes ""
+
+runProcessWithOutput :: (FilePath -> IO a) -> a -> String -> CreateProcess -> String -> IO (ExitCode, a, String)
+runProcessWithOutput readOutput empty exe command input = do
+    outcome <- tryIO run
     pure $ case outcome of
-        Left e -> (ExitFailure 1, "", "Could not run " ++ exe ++ ": " ++ show e)
+        Left e -> (ExitFailure 1, empty, "Could not run " ++ exe ++ ": " ++ show e)
         Right done -> done
   where
+    tryIO :: IO b -> IO (Either IOException b)
+    tryIO = try
     run = withTemporary "tersus-run-in.tmp" $ \(inPath, inHandle) ->
         withTemporary "tersus-run-out.tmp" $ \(outPath, outHandle) ->
             withTemporary "tersus-run-err.tmp" $ \(errPath, errHandle) -> do
@@ -689,15 +699,17 @@ runProcessWithInputFull exe command input = do
                         std_err = UseHandle errHandle}
                 hClose outHandle
                 hClose errHandle
-                out <- readBytes outPath
+                out <- readOutput outPath
                 err <- readBytes errPath
                 pure (code, out, err)
     withTemporary name = bracket (getTemporaryDirectory >>= \dir -> openTempFileCloexec dir name) cleanupTemporary
-    readBytes path = bracket (openFile path ReadMode) hClose $ \handle -> do
-        hSetEncoding handle char8
-        contents <- hGetContents handle
-        _ <- evaluate (length contents)
-        pure contents
+
+readBytes :: FilePath -> IO String
+readBytes path = bracket (openFile path ReadMode) hClose $ \handle -> do
+    hSetEncoding handle char8
+    contents <- hGetContents handle
+    _ <- evaluate (length contents)
+    pure contents
 
 spawnShared :: CreateProcess -> IO (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)
 spawnShared command = withSpawnShared (createProcess command)
