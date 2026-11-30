@@ -119,21 +119,51 @@ struct Owned { owner: String, facts: List<String> };
 
 impl Clone for Owned { };
 
-struct ProgramMeta { checked: Bool, owned: List<Owned>, listName: String, boxName: String };
+struct ProgramMeta {
+    checked: Bool,
+    owned: List<Owned>,
+    ownedIndex: HashMap<String, Int>,
+    dropNames: HashSet<String>,
+    typeIndex: HashMap<String, Int>,
+    listName: String,
+    boxName: String,
+};
 
 impl Clone for ProgramMeta { };
 
+fn emptyNameIndex() -> HashMap<String, Int> [{ }] [{ }] {
+    return HashMap::new();
+};
+
 fn noMeta() -> ProgramMeta [{ }] [{ }] {
-    return ProgramMeta { checked: false, owned: [], listName: "List", boxName: "Box" };
+    return ProgramMeta {
+        checked: false,
+        owned: [],
+        ownedIndex: emptyNameIndex(),
+        dropNames: HashSet::new(),
+        typeIndex: emptyNameIndex(),
+        listName: "List",
+        boxName: "Box",
+    };
 };
 
 struct Program { types: List<TypeDecl>, functions: List<Function>, entry: Function, meta: ProgramMeta };
 
 impl Clone for Program { };
 
+fn declIndex(p: &Program, name: &String) -> Int [{ }] [{ affirm return >= -1; affirm return < size(p.types); }] {
+    i = HashMap::lookup(&p.meta.typeIndex, name, 0 - 1);
+    if i >= 0 && i < size(p.types) { return i; };
+    return 0 - 1;
+};
+
 // The checked ownership facts of a type, or seven empty names
 fn ownershipOf(p: &Program, owner: &String) -> List<String> ~ {
-    for o in &p.meta.owned { if o.owner = owner { return clone(o.facts); }; };
+    i = HashMap::lookup(&p.meta.ownedIndex, owner, 0 - 1);
+    if i >= 0 && i < size(p.meta.owned) {
+        o = get(&p.meta.owned, i);
+        return clone(o.facts);
+    };
     return push(push(push(push(push(push(push([], ""), ""), ""), ""), ""), ""), "");
 };
 
@@ -149,7 +179,14 @@ fn hasFunction(p: &Program, name: &String) -> Bool [{ }] [{ }] {
 
 // The drop of a type, or "": its checked Drop function, or `<T as Drop>::drop` when the program has that
 fn dropOf(p: &Program, owner: &String) -> String ~ {
-    if p.meta.checked { facts = ownershipOf(p, owner); return factAt(&facts, 2); };
+    if p.meta.checked {
+        i = HashMap::lookup(&p.meta.ownedIndex, owner, 0 - 1);
+        if i >= 0 && i < size(p.meta.owned) {
+            o = get(&p.meta.owned, i);
+            return factAt(&o.facts, 2);
+        };
+        return "";
+    };
     target = "<".concat(owner).concat(" as Drop>::drop");
     if hasFunction(p, &target) { return target; };
     return "";
@@ -159,8 +196,7 @@ fn dropOf(p: &Program, owner: &String) -> String ~ {
 fn isDropOf(p: &Program, name: &String) -> Bool ~ {
     if p.meta.checked {
         if size(name.bytes) = 0 { return false; };
-        for o in &p.meta.owned { if factAt(&o.facts, 2) = name { return true; }; };
-        return false;
+        return HashSet::contains(&p.meta.dropNames, name);
     };
     suffix = " as Drop>::drop";
     n = size(name.bytes); s = size(suffix.bytes);
@@ -169,7 +205,14 @@ fn isDropOf(p: &Program, name: &String) -> Bool ~ {
 
 // The checked Clone function of a type, or "" (a program without the facts has none to say)
 fn cloneOf(p: &Program, owner: &String) -> String ~ {
-    if p.meta.checked { facts = ownershipOf(p, owner); return factAt(&facts, 4); };
+    if p.meta.checked {
+        i = HashMap::lookup(&p.meta.ownedIndex, owner, 0 - 1);
+        if i >= 0 && i < size(p.meta.owned) {
+            o = get(&p.meta.owned, i);
+            return factAt(&o.facts, 4);
+        };
+        return "";
+    };
     return "";
 };
 
@@ -880,13 +923,20 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
     if size(first) != 2 || !isWord(first, 0, "tersus-mir") || !isWord(first, 1, version) { return bad; };
     j = 1;
     types = [];
+    typeIndex = emptyNameIndex();
     while j < size(lines) && (functionKeyword(lines, j) = "struct" || functionKeyword(lines, j) = "enum") [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
         d = declAt(get(lines, j));
         if !d.ok { return bad; };
+        dname = "";
+        if d.value is TypeDecl::DStruct { dname = clone((d.value as TypeDecl::DStruct).name); };
+        if d.value is TypeDecl::DEnum { dname = clone((d.value as TypeDecl::DEnum).name); };
+        if !HashMap::contains(&typeIndex, &dname) {
+            typeIndex = HashMap::insert(typeIndex, dname, size(types));
+        };
         types = push(types, d.value);
         j = j + 1;
     };
-    meta = noMeta();
+    meta = ProgramMeta { typeIndex: typeIndex, ..noMeta() };
     if j < size(lines) && functionKeyword(lines, j) = "storage" {
         ts = get(lines, j);
         if size(ts) != 3 { return bad; };
@@ -905,16 +955,23 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         if !n.ok || n.value < 0 || n.value > size(lines) { return bad; };
         j = j + 1;
         owned = [];
+        ownedIndex = emptyNameIndex();
+        dropNames = HashSet::new();
         k = 0;
         while k < n.value [{ affirm k >= 0; affirm j >= 1; affirm j <= size(lines); }] shrinks n.value - k {
             if j >= size(lines) { return bad; };
             o = ownedAt(get(lines, j));
             if !o.ok { return bad; };
+            if !HashMap::contains(&ownedIndex, &o.value.owner) {
+                ownedIndex = HashMap::insert(ownedIndex, clone(o.value.owner), size(owned));
+            };
+            dropFn = factAt(&o.value.facts, 2);
+            if size(dropFn.bytes) > 0 { dropNames = HashSet::insert(dropNames, dropFn); };
             owned = push(owned, o.value);
             j = j + 1;
             k = k + 1;
         };
-        meta = ProgramMeta { checked: true, owned: owned, ..meta };
+        meta = ProgramMeta { checked: true, owned: owned, ownedIndex: ownedIndex, dropNames: dropNames, ..meta };
     };
     functions = [];
     while j < size(lines) && functionKeyword(lines, j) = "function" [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
