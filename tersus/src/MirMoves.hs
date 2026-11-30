@@ -671,6 +671,7 @@ sharedTransfer cx st moved rv = case rv of
         AddrAlloc -> False
         BlockNew -> False
         BlockAssume -> False
+        BlockAssumeShared -> False
         NewEmptyBoxed -> False
         UninitEmpty -> False
         UninitDiscard -> False
@@ -799,6 +800,7 @@ assign cx pos st0 d rv = (base{stLoans = loans'', stExtraLoans = extras'', stFie
     (loans'', extras'', fieldLoans'') = fromMaybe none loanRule
     unmodelledErrs = [unmodelledLoan cx pos d | Nothing <- [loanRule], holds ty]
     slotErrs = [message cx pos "Addr::get cannot read a slot that may hold an update reference yet: take the slot instead" | ListOp AddrGet _ <- [rv], mayHoldUpdate (cxProgram cx) ty]
+        ++ [message cx pos "Block::assumeShared requires a block of shared references to scalars" | ListOp BlockAssumeShared _ <- [rv], not (foreignSharedBlock ty)]
     holds = cachedMayHoldRef cx
     none = (loans', Map.delete d (stExtraLoans base), clearedFields)
     keepExtras places = if null places then Map.delete d (stExtraLoans base) else Map.insert d places (stExtraLoans base)
@@ -878,6 +880,7 @@ assign cx pos st0 d rv = (base{stLoans = loans'', stExtraLoans = extras'', stFie
         AddrAlloc -> Just none
         BlockNew -> Just none
         BlockAssume -> Just none
+        BlockAssumeShared -> Just (loans', keepExtras [incomingRoot | foreignSharedBlock ty], clearedFields)
         NewEmptyBoxed -> Just none
         UninitEmpty -> Just none
         -- (numbers, bytes, addresses, and lists of bytes)
@@ -1745,6 +1748,15 @@ knownCallee st operand = case operand of
     Const _ -> Nothing
     Copy l -> Map.lookup l (stFnAlias st)
     Move l -> Map.lookup l (stFnAlias st)
+
+foreignSharedBlock :: Type -> Bool
+foreignSharedBlock (TBlock (TRef target)) = case target of
+    TInt -> True
+    TBool -> True
+    TByte -> True
+    TWord{} -> True
+    _ -> False
+foreignSharedBlock _ = False
 
 foreignBlockType :: Cx -> Type -> Bool
 foreignBlockType cx ty = case ty of

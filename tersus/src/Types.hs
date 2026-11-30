@@ -121,6 +121,7 @@ data BuiltinFunct
     | BlockSplitHi
     | BlockJoin
     | BlockAssume
+    | BlockAssumeShared
     | BlockCast
     | -- What the validator knows of a permission, which a contract or an affirm says (`base(b)`, `cap(b)`, `filled(b, i)` is
       -- get(BlockFilled(b), i) and `at(b, i)` get(BlockContents(b), i), so what is known of arrays is known of them, `origin(b)`, and the
@@ -172,11 +173,11 @@ data BuiltinFunct
 -- so a validator does not say that two calls are the same value, and a proof may not call one
 readsWorld :: BuiltinFunct -> Bool
 -- An allocation is new each time, so a call of one that makes one is not a function of its arguments either (two blocks of 4 slots are not the same).
-readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume]
+readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared]
 
 -- The builtins of permissions that give a ghost value or speak of one: they are not in the program that runs
 ghostBuiltin :: BuiltinFunct -> Bool
-ghostBuiltin b = b `elem` [BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockCast, BlockBase, BlockCap, BlockFilled, BlockContents, BlockOrigin, BlockStart, BlockExtent, BlockCount]
+ghostBuiltin b = b `elem` [BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockAssumeShared, BlockCast, BlockBase, BlockCap, BlockFilled, BlockContents, BlockOrigin, BlockStart, BlockExtent, BlockCount]
 
 
 -- The types the checker (lib/elaborate) knows. They are erased after checking: validation and evaluation never

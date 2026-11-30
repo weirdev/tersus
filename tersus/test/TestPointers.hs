@@ -143,14 +143,31 @@ testPointers =
             , testCase "a value with a drop is not copied" (rejected (dropper ++ "impl Clone for V { }; return 0;") "Block<Int> is a permission, which is never copied")
             ]
         , TestList
+            "imported shared references"
+            [ testCase "a foreign table is admitted once before two reads" (valid (foreignTable ++ "b = Block::assumeShared(p, 2); r = Addr::get(p, 0, b); x = *r; s = Addr::get(p, 1, b); y = *s; b = Addr::dropRange(p, 0, 2, b); d = Addr::free(p, b); return x + y;"))
+            , testCase "a taken reference can be read after the slot buffer is freed" (valid (foreignTable ++ "b = Block::assumeShared(p, 1); (r, b) = Addr::take(p, 0, b); n = Addr::free(p, b); return *r;"))
+            , testCase "ordinary permission assumptions do not fill reference slots" (rejected (foreignTable ++ "b = Block::assume(p, 1); r = Addr::get(p, 0, b); x = *r; n = Addr::free(p, b); return x;") "Could not prove: filled(b, i) = true")
+            , testCase "a reference import does not prove an out-of-bounds read safe" (rejected (foreignTable ++ "b = Block::assumeShared(p, 1); r = Addr::get(p, 1, b); x = *r; b = Addr::dropValue(p, 0, b); d = Addr::free(p, b); return x;") "Could not prove: i < cap(b)")
+            , testCase "a reference import cannot free a filled table" (rejected (foreignTable ++ "b = Block::assumeShared(p, 1); return Addr::free(p, b);") "Could not prove: count(b) = 0")
+            , testCase "references to aggregates are refused" (rejected "struct Pair { n: Int }; extern fn table() -> Addr<&Pair> [{ }] [{ }]; p = table(); b = Block::assumeShared(p, 1); b = Addr::dropValue(p, 0, b); return Addr::free(p, b);" "Block::assumeShared requires a block of shared references to scalars")
+            , testCase "mutable reference imports are refused" (rejected "extern fn table() -> Addr<&mut Int> [{ }] [{ }]; p = table(); b = Block::assumeShared(p, 0); return Addr::free(p, b);" "&mut Int")
+            , testCase "import length must be nonnegative" (rejected (foreignTable ++ "b = Block::assumeShared(p, 0 - 1); return Addr::free(p, b);") "Could not prove: n >= 0")
+            , testCase "the reference import is not a first-class value" (rejected "f = Block::assumeShared; return 0;" "Undefined variable: Block::assumeShared")
+            , testCase "the permission assumption is not a first-class value" (rejected "f = Block::assume; return 0;" "Undefined variable: Block::assume")
+            ]
+        , TestList
             "assumptions"
             [ testCase "assume gives a fact" (valid "fn f(x: Int) -> Int [{ }] [{ affirm return > 0; }] { assume x > 0; return x; }; return f(1);")
             , testCase "the assumptions of a program are listed" (testAssertEq (assumptionsOf "assume 1 > 0;\nfn f(n: Int) -> Int { assume n = n; return n; };\n(p, b) = Addr::alloc(1);\nc = Block::assume(p, 0);\naxiom twice(x) [{ }] [{ affirm x + x = 2 * x; }];\nd = Addr::free(p, b);\nreturn d;") (Ok ["line 1:1: assume 1 > 0", "line 2:23: assume n = n", "line 4:1: Block::assume(p, 0)", "line 5:1: axiom twice(x)"]))
+            , testCase "importing reference slots is an explicit assumption" (case assumptionsOf "fn f(p: Addr<&Int>) -> Int { b = Block::assumeShared(p, 0); return Addr::free(p, b); }; return 0;" of
+                Ok [assumption] | "Block::assumeShared(p, 0)" `isInfixOf` assumption -> Nothing
+                other -> Just ("Expected one reference import assumption, got: " ++ show other))
             , testCase "none" (testAssertEq (runSource Assumptions "return 1;") (Ok "No assumptions"))
             , testCase "each assumption of a permission is a permission of its own" (rejected "p = Addr::fromInt(4096); b1 = Block::assume(p, 2); b2 = Block::assume(p, 2); affirm origin(b1) = origin(b2); x = Addr::free(p, b1); return x + Addr::free(p, b2);" "Could not prove: origin(b1) = origin(b2)")
             ]
         ]
   where
+    foreignTable = "extern fn table() -> Addr<&Int> [{ }] [{ }]; p = table(); "
     runs source expected = testAssertEq (runSource Interpret source) (Ok expected)
     valid source = case runSource Check source of
         Ok _ -> Nothing

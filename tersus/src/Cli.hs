@@ -50,7 +50,7 @@ import Utils
 -- prints that as data for a program to read (MirData).
 -- `Llvm` prints the LLVM IR of the validated program, and `Build` compiles that to the
 -- executable at the path.
--- `Assumptions` lists what the program takes on trust (`assume`, `Block::assume` and `axiom`), which the validator does not prove.
+-- `Assumptions` lists what the program takes on trust, which the validator does not prove.
 data Command = Check | Run | Interpret | Mir | MirText | GhostText | Owned | Llvm | Build FilePath | Assumptions deriving (Show, Eq)
 
 usage :: String
@@ -72,7 +72,7 @@ usage =
         , "  owned <file>  Validate a program, then print its MIR with moves, copies and frees for native code"
         , "  llvm <file>   Validate a program, then print its LLVM IR"
         , "  assumptions <file>"
-        , "                Print what the program takes on trust, which the validator does not prove: each assume, Block::assume, extern fn and axiom"
+        , "                Print what the program takes on trust, which the validator does not prove: each assume, Block::assume, Block::assumeShared, extern fn and axiom"
         , "  build <file> -o <output>"
         , "                Validate a program, then compile it to an executable with clang"
         , ""

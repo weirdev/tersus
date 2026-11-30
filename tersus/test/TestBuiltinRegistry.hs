@@ -21,7 +21,7 @@ representatives =
     , BorrowOf, BorrowMutOf, DerefOf, OldOf
     , AddrNull, AddrOffset, AddrCast, AddrToInt, AddrFromInt, AddrAlloc, AddrGet, AddrWrite, AddrTake
     , AddrDropValue, AddrDropRange, AddrResize, AddrFree, AllocPair, TakePair, ResizePair, SplitPair
-    , BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockCast
+    , BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin, BlockAssume, BlockAssumeShared, BlockCast
     , BlockBase, BlockCap, BlockFilled, BlockContents, BlockOrigin, BlockStart, BlockExtent, BlockCount
     , UninitEmpty, UninitNew, UninitGet, UninitTake, UninitDiscard, UninitFilled, UninitAt
     , ToWord True 8, FromWord True 8, Replace, Rel Eq, And, Or, Not, Within

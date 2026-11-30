@@ -549,12 +549,13 @@ fn total() -> Int {
 
 ## Assumptions
 
-What the validator cannot prove, a program says, in one of four ways:
+What the validator cannot prove, a program says explicitly:
 
 | Form | What is taken on trust |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
 | `Block::assume(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate |
+| `Block::assumeShared(p, n)` | the permission to `n` initialized shared-reference slots in an exclusively owned allocation at `p`; each is non-null and aligned, and points to a valid immutable scalar in Tersus’s native layout, separate from the buffer and live for the whole program |
 | `extern fn` | the contract of a function of C, which has no body: `extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];` |
 | `axiom` | a rule of proof (see Axioms And Proof Rules) |
 
