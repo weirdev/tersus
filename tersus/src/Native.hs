@@ -87,7 +87,7 @@ buildWith :: String -> [String] -> FilePath -> String -> IO (Result () String)
 buildWith opt flags output ir = do
     procs <- availableProcessors
     case (opt == "-O2", hasLld, procs > 1, not (null (drop 200000 ir))) of
-        (True, True, True, True) | Just chunks <- splitModuleIr (max 4 (procs * 2)) ir ->
+        (True, True, True, True) | Just chunks <- splitModuleIr (max 4 procs) ir ->
             buildSplitThinLto procs opt flags output chunks
         _ -> buildSingle opt flags output ir
 
