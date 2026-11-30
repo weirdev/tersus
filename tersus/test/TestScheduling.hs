@@ -377,7 +377,7 @@ measuredPeaksMiB =
     , ("testAstReader:3/4", 4608)
     , ("testAstReader:4/4", 2560)
     , ("testBootstrap", 11776)
-    , ("testBorrow", 1280)
+    , ("testBorrow", 9728)
     , ("testBox", 1280)
     , ("testBytes", 1280)
     , ("testCallsAndReturnJoin", 1280)
@@ -458,7 +458,7 @@ measuredPeaksMiB =
     , ("testMirOwnership", 2048)
     , ("testMirPacks", 8704)
     , ("testMirReader", 2560)
-    , ("testMirSupport", 10240)
+    , ("testMirSupport", 11776)
     , ("testMirVerify:1/4", 4864)
     , ("testMirVerify:2/4", 5632)
     , ("testMirVerify:3/4", 12032)
@@ -880,16 +880,12 @@ testScheduling names batches = TestList "testScheduling"
             fmap (any isOptIn) (selectGroupNames (Arguments Nothing [] False (Just (index, count))) names) == Right False)
             [1 .. count]) [1, 3, 7])
     , testCase "a memory-heavy emitter check admits a small filler, not another large MIR group" $
-<<<<<<< HEAD
-        testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testMirSupport:1/4", "testCli"]) ["testMirEmit:1/4", "testCli"]
+        testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testMirSupport", "testCli"]) ["testMirEmit:1/4", "testCli"]
     , testCase "cold CFG validation and arrays each run apart from the emitter check" $
         testAssertEq [admitWhileRoom ["testMirEmit:1/4", group] | group <- ["testCfgValidation", "testArrays"]]
             [["testMirEmit:1/4"], ["testMirEmit:1/4"]]
-=======
-        testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testMirSupport", "testCli"]) ["testMirEmit:1/4", "testCli"]
-    , testCase "cold CFG validation and the emitter check do not overlap" $
-        testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testCfgValidation"]) ["testMirEmit:1/4"]
->>>>>>> 7e90cab (Unlock multi-core coldBootstrap, overlap Verify, unsplit CAF-heavy groups, and rebalance shards)
+    , testCase "cold MIR snapshots and borrow checks do not share a worker-memory budget" $
+        testAssertEq (admitWhileRoom ["testMirSupport", "testBorrow"]) ["testMirSupport"]
     , testCase "an oversized group runs alone, and launch order is longest work first with stable ties" $
         testAssertEq
             ( admitGroup 1000 snd 0 [("big", 4000 :: Int), ("small", 10)]
