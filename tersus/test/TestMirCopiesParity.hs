@@ -579,7 +579,7 @@ keyProbeSource :: String
 keyProbeSource = unlines
         [ "import copiesprobe::profile::reader { readNameProfile };"
         , "import data::reader::reader { readRecords };"
-        , "import mir::copies::keys { CopyBinding, CopyInstance, NamedCopy, concreteKey, copyName, nameOf };"
+        , "import mir::copies::keys { CopyBinding, CopyInstance, concreteKey, copyKeyId, copyName, nameOf };"
         , "import mir::copies::types { substituteType };"
         , "import mir::full::tokens { name, tokenLine, word };"
         , "fn keyProbe() -> Int ~ {"
@@ -587,7 +587,7 @@ keyProbeSource = unlines
         , "    profile = readNameProfile(&input.value); if !profile.ok || profile.end != size(input.value) { return 2; };"
         , "    a = " ++ key TInt wide ++ "; b = " ++ key TInt wider ++ "; c = " ++ key distinct wide ++ ";"
         , "    if !a.found || !b.found || !c.found { return 1; };"
-        , "    aliases = [NamedCopy { key: clone(a.value), name: \"first\" }, NamedCopy { key: clone(a.value), name: \"last\" }, NamedCopy { key: clone(c.value), name: \"named\" }];"
+        , "    aliases = HashMap::insert(HashMap::insert(HashMap::insert(HashMap::new(), copyKeyId(&a.value), \"first\"), copyKeyId(&a.value), \"last\"), copyKeyId(&c.value), \"named\");"
         , "    nameOf(&profile.classes, &aliases, &a.value).print(); \"\\n\".print(); nameOf(&profile.classes, &aliases, &c.value).print(); \"\\n\".print();"
         , "    nameOf(&profile.classes, &aliases, &b.value).print(); \"\\n\".print(); copyName(&profile.classes, &a.value).print(); \"\\n\".print(); copyName(&profile.classes, &c.value).print(); \"\\n\".print();"
         , "    sizes = [CopyBinding { name: \"n\", tokens: " ++ tokens (sizeTokens sizeArg) ++ " }];"
