@@ -250,7 +250,8 @@ stripUnusedStdModule unused unusedFns modu = modu
     , compiledOwnership = fmap stripTransport (compiledOwnership modu)
     }
   where
-    hasUnused text = go text
+    unusedFnSet = Set.fromList unusedFns
+    hasUnused text = Set.member text unusedFnSet || go text
       where
         go [] = False
         go ('s' : 't' : 'd' : '$' : rest) =
