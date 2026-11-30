@@ -245,7 +245,7 @@ Work from `tersus/`.
   `stack test --test-arguments='testBorrow testCopies'` runs only those groups.
   `testNative`, `testMirEmit`, `testMirVerify`, `testMirSelfHosted`,
   `testAstData`, `testParser`, `testAstReader`, `testSharedCache`,
-  `testMirLowered`, `testModules`, `testDifferential`, `testMirSupport` and `testLink` each
+  `testMirLowered`, `testModules` and `testDifferential` each
   register four batches named `<original>:1/4` through `<original>:4/4`. The AST/parser corpora partition
   samples without splitting package declaration contexts; all emitter
   helper files share one prepared-parser comparison.
