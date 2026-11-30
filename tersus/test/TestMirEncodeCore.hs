@@ -29,6 +29,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
     , TestCase "checked forall uses the same scoped symbolic steps as Haskell" checkedForallParity
     , TestCase "assumed forall captures free locals and emits the same template as Haskell" assumedForallParity
+    , TestCase "assumed forall emits constant sequence facts before registering its template" sequenceForallParity
     , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     ]
 
@@ -185,6 +186,15 @@ assumedForallParity = withProbe $ \exe -> compareProofRule exe "rangeTemplate" $
     , "return 0;"
     ]
 
+sequenceForallParity :: IO TestResult
+sequenceForallParity = withProbe $ \exe -> compareProofRuleWith exe "sequenceRanges" ["i -32 ", "i -31 ", "ExecutionStep::AssumeForall"] $ unlines
+    [ "proof sequenceRanges(xs, lo, hi, offset) [{"
+    , "    affirm forall j in lo..hi: get(xs, j) = 7;"
+    , "    affirm forall j in lo..hi: get(xs, offset + j) != 3;"
+    , "}] [{ }] { };"
+    , "return 0;"
+    ]
+
 sequenceOperationsParity :: IO TestResult
 sequenceOperationsParity = withProbe $ \exe -> compareProofRule exe "sequenceUpdates" $ unlines
     [ "proof sequenceUpdates(i) [{ affirm i = 1; }] [{ }] {"
@@ -197,14 +207,19 @@ sequenceOperationsParity = withProbe $ \exe -> compareProofRule exe "sequenceUpd
     ]
 
 compareProofRule :: FilePath -> String -> String -> IO TestResult
-compareProofRule exe rule source =
+compareProofRule exe rule = compareProofRuleWith exe rule []
+
+compareProofRuleWith :: FilePath -> String -> [String] -> String -> IO TestResult
+compareProofRuleWith exe rule required source =
     case compileSource source of
         Error e -> pure (Just e)
         Ok program -> case (programData program, prepareEncodedTexts (encodePrepared False program)) of
             (Ok input, Ok encoded) -> case lookup ("rule " ++ rule) encoded of
-                Just expected -> do
-                    actual <- runWithInputFull exe ("proof-rule " ++ rule ++ "\n" ++ input)
-                    pure (testAssertEq actual (ExitSuccess, expected, ""))
+                Just expected -> case filter (not . (`isInfixOf` expected)) required of
+                    [] -> do
+                        actual <- runWithInputFull exe ("proof-rule " ++ rule ++ "\n" ++ input)
+                        pure (testAssertEq actual (ExitSuccess, expected, ""))
+                    missing -> pure (Just ("Haskell omitted the expected proof steps: " ++ show missing))
                 Nothing -> pure (Just ("Haskell did not encode rule " ++ rule))
             (Error e, _) -> pure (Just e)
             (_, Error e) -> pure (Just e)

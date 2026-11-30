@@ -1,0 +1,132 @@
+import data::ast::ast { AstNode, AstBuiltin };
+import data::reader::reader { nameValue };
+import mir::full::records { EnvEntry };
+import mir::full::tokens { word, intToken };
+import mir::pack::proofs { PackTerm, termView, termItems };
+import mir::encode::proofs { ProofArgs, proofArg, proofBuiltin, proofValue };
+import mir::encode::sequence { applyStep };
+import mir::encode::wire { BuildState, StepsResult, WireVal, fresh };
+
+struct BinaryProof { args: List<Int>, relation: Int, primitive: String };
+
+fn binaryProof(arena: &List<AstNode>, id: Int) -> BinaryProof ~ {
+    p = termView(arena, id);
+    if !(p is PackTerm::Call) { return BinaryProof { args: [], relation: -1, primitive: "" }; };
+    call = p as PackTerm::Call;
+    args = termItems(arena, call.xs);
+    if size(&args) != 2 { return BinaryProof { args: [], relation: -1, primitive: "" }; };
+    symbol = proofBuiltin(arena, call.f);
+    if !symbol.found { return BinaryProof { args: args, relation: -1, primitive: "" }; };
+    if symbol.value is AstBuiltin::Rel {
+        return BinaryProof { args: args, relation: (symbol.value as AstBuiltin::Rel).r, primitive: "" };
+    };
+    if symbol.value is AstBuiltin::Primitive {
+        return BinaryProof { args: args, relation: -1, primitive: (symbol.value as AstBuiltin::Primitive).name };
+    };
+    return BinaryProof { args: args, relation: -1, primitive: "" };
+};
+
+fn boundAt(arena: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
+    p = termView(arena, id);
+    return p is PackTerm::Bound && nameValue(arena, (p as PackTerm::Bound).n) = index;
+};
+
+fn mentionsIndex(arena: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
+    if boundAt(arena, id, index) { return true; };
+    p = termView(arena, id);
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        if mentionsIndex(arena, call.f, index) { return true; };
+        for argId in termItems(arena, call.xs) { if mentionsIndex(arena, argId, index) { return true; }; };
+    };
+    return false;
+};
+
+struct IndexedRead { sequence: Int, offset: Int };
+
+fn indexedRead(arena: &List<AstNode>, id: Int, index: &String) -> IndexedRead ~ {
+    bad = IndexedRead { sequence: -1, offset: -1 };
+    read = binaryProof(arena, id);
+    if read.primitive != "Get" || size(&read.args) != 2 { return bad; };
+    sequence = get(&read.args, 0);
+    at = get(&read.args, 1);
+    if boundAt(arena, at, index) { return IndexedRead { sequence: sequence, offset: -1 }; };
+    sum = binaryProof(arena, at);
+    if sum.primitive != "Plus" || size(&sum.args) != 2 { return bad; };
+    x = get(&sum.args, 0);
+    y = get(&sum.args, 1);
+    if boundAt(arena, y, index) && !mentionsIndex(arena, x, index) { return IndexedRead { sequence: sequence, offset: x }; };
+    if boundAt(arena, x, index) && !mentionsIndex(arena, y, index) { return IndexedRead { sequence: sequence, offset: y }; };
+    return bad;
+};
+
+struct RangeBounds { lo: Int, hi: Int, excluded: Bool };
+
+fn rangeBounds(arena: &List<AstNode>, guards: &List<Int>, index: &String) -> RangeBounds ~ {
+    lo = -1; loAlt = -1; hi = -1; hiAlt = -1; excluded = false;
+    for guardId in guards {
+        g = binaryProof(arena, guardId);
+        if size(&g.args) = 2 {
+            x = get(&g.args, 0); y = get(&g.args, 1);
+            bx = boundAt(arena, x, index); by = boundAt(arena, y, index);
+            if g.relation = 1 && (bx || by) { excluded = true; };
+            if g.relation = 5 && bx && lo < 0 { lo = y; };
+            if g.relation = 2 && by && loAlt < 0 { loAlt = x; };
+            if g.relation = 2 && bx && hi < 0 { hi = y; };
+            if g.relation = 3 && by && hiAlt < 0 { hiAlt = x; };
+        };
+    };
+    if lo < 0 { lo = loAlt; };
+    if hi < 0 { hi = hiAlt; };
+    return RangeBounds { lo: lo, hi: hi, excluded: excluded };
+};
+
+struct SequenceFact { symbol: Int, sequence: Int, offset: Int, value: Int, lo: Int, hi: Int };
+
+fn constantSequenceFact(arena: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> SequenceFact ~ {
+    bad = SequenceFact { symbol: 0, sequence: -1, offset: -1, value: -1, lo: -1, hi: -1 };
+    relation = binaryProof(arena, body);
+    if (relation.relation != 0 && relation.relation != 1) || size(&relation.args) != 2 { return bad; };
+    lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
+    read = indexedRead(arena, lhs, index);
+    value = rhs;
+    if relation.relation = 0 && (read.sequence < 0 || mentionsIndex(arena, value, index)) {
+        read = indexedRead(arena, rhs, index);
+        value = lhs;
+    };
+    if read.sequence < 0 || mentionsIndex(arena, value, index) { return bad; };
+    bounds = rangeBounds(arena, guards, index);
+    if bounds.excluded || bounds.lo < 0 || bounds.hi < 0 { return bad; };
+    symbol = -32;
+    if relation.relation = 1 { symbol = -31; };
+    return SequenceFact { symbol: symbol, sequence: read.sequence, offset: read.offset, value: value, lo: bounds.lo, hi: bounds.hi };
+};
+
+fn factOperands(arena: &List<AstNode>, env: &List<EnvEntry>, ids: &List<Int>, state: BuildState) -> ProofArgs ~ {
+    acc = ProofArgs { ok: true, steps: [], values: [], state: state };
+    for id in ids {
+        acc = proofArg(arena, env, id, acc);
+        if !acc.ok { return acc; };
+    };
+    return acc;
+};
+
+fn emitSequenceFact(arena: &List<AstNode>, env: &List<EnvEntry>, fact: &SequenceFact, state: BuildState) -> StepsResult ~ {
+    args = factOperands(arena, env, [fact.sequence, fact.value, fact.lo, fact.hi], state);
+    if !args.ok || size(&args.values) != 4 { return StepsResult { ok: false, steps: [], state: args.state }; };
+    if fact.offset < 0 {
+        offset = proofValue([word("const"), word("int"), intToken(0)], args.state);
+        if !offset.ok { return StepsResult { ok: false, steps: [], state: offset.state }; };
+        return finishSequenceFact(fact.symbol, &args.values, offset.value, args.steps, offset.state);
+    };
+    offset = proofArg(arena, env, fact.offset, args);
+    if !offset.ok || size(&offset.values) != 5 { return StepsResult { ok: false, steps: [], state: offset.state }; };
+    return finishSequenceFact(fact.symbol, &offset.values, clone(get(&offset.values, 4)), offset.steps, offset.state);
+};
+
+fn finishSequenceFact(symbol: Int, values: &List<WireVal>, offset: WireVal, steps: List<WireVal>, state: BuildState) -> StepsResult ~ {
+    if size(values) < 4 { return StepsResult { ok: false, steps: [], state: state }; };
+    dest = fresh(state);
+    args = [clone(get(values, 0)), clone(get(values, 2)), clone(get(values, 3)), offset, clone(get(values, 1))];
+    return StepsResult { ok: true, steps: push(steps, applyStep(-1 - dest.id, symbol, args)), state: dest.state };
+};
