@@ -25,6 +25,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "fieldPaths matches Haskell FieldPaths across nested structs, enums, and containers" fieldPathsParity
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
+    , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -139,22 +140,33 @@ analysisParity = withProbe $ \exe -> do
     pure (r1 `orElse` r2)
 
 proofRuleParity :: IO TestResult
-proofRuleParity = withProbe $ \exe -> do
-    let source = unlines
-            [ "proof arithmetic(x) [{ }] [{ }] {"
-            , "    affirm x + 3 > x;"
-            , "    affirm (8 / 2) * 2 = 8;"
-            , "    affirm x - 1 <= x;"
-            , "};"
-            , "return 0;"
-            ]
+proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines
+    [ "proof arithmetic(x) [{ }] [{ }] {"
+    , "    affirm x + 3 > x;"
+    , "    affirm (8 / 2) * 2 = 8;"
+    , "    affirm x - 1 <= x;"
+    , "};"
+    , "return 0;"
+    ]
+
+ruleClausesParity :: IO TestResult
+ruleClausesParity = withProbe $ \exe -> compareProofRule exe "nextIsPositive" $ unlines
+    [ "proof nextIsPositive(x) [{ affirm x >= 0; define next = x + 1; }] [{ affirm after > 0; }] {"
+    , "    define after = next * 2;"
+    , "    affirm after > x;"
+    , "};"
+    , "return 0;"
+    ]
+
+compareProofRule :: FilePath -> String -> String -> IO TestResult
+compareProofRule exe rule source =
     case compileSource source of
         Error e -> pure (Just e)
         Ok program -> case (programData program, prepareEncodedTexts (encodePrepared False program)) of
-            (Ok input, Ok encoded) -> case lookup "rule arithmetic" encoded of
+            (Ok input, Ok encoded) -> case lookup ("rule " ++ rule) encoded of
                 Just expected -> do
-                    actual <- runWithInputFull exe ("proof-rule arithmetic\n" ++ input)
+                    actual <- runWithInputFull exe ("proof-rule " ++ rule ++ "\n" ++ input)
                     pure (testAssertEq actual (ExitSuccess, expected, ""))
-                Nothing -> pure (Just "Haskell did not encode the arithmetic rule")
+                Nothing -> pure (Just ("Haskell did not encode rule " ++ rule))
             (Error e, _) -> pure (Just e)
             (_, Error e) -> pure (Just e)
