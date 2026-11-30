@@ -55,6 +55,7 @@ import TestMirMono
 import TestMirMonoOwnership
 import TestMirValidationMono
 import TestMirFusedPasses
+import TestMirEncodeCore
 import TestMirEval
 import TestMirReader
 import TestMirVerify
@@ -231,6 +232,7 @@ originalGroups =
     , testMirMonoOwnership
     , testMirValidationMono
     , testMirFusedPasses
+    , testMirEncodeCore
     , testOwnershipMetadata
     , testOwnershipInterpreted
     , testMirEvalLists

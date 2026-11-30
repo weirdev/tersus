@@ -1,0 +1,628 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd };
+import mir::copies::keys { sameTokens, copyFind };
+import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
+import mir::encode::types {
+    TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType,
+    referenceType, isMutRef, unref, scalarType, listElement, boxContent,
+    fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
+    typeContainsReferences, listHasString
+};
+
+// Static analyses for SelfHostedMir: CFG predecessors, loop regions, liveness,
+// borrowsAgreed, candidatePlaces (RefTargets/RefMembers), aliasingOf, modelled,
+// definitelyAssigned, invariantParents, and input/world readers.
+
+enum RefStepVal {
+    RefField { owner: String, field: String },
+    RefIndex { op: List<Token> }
+};
+impl Clone for RefStepVal { };
+
+
+fn emptyIntList() -> List<Int> ~ { return []; };
+fn emptyPlaceList() -> List<PlaceVal> ~ { return []; };
+
+fn sameRefStep(a: &RefStepVal, b: &RefStepVal) -> Bool ~ {
+    match a {
+        RefStepVal::RefField { owner: oa, field: fa } => {
+            match b {
+                RefStepVal::RefField { owner: ob, field: fb } => { return oa = ob && fa = fb; },
+                RefStepVal::RefIndex { op: uop } => { return false; },
+            };
+        },
+        RefStepVal::RefIndex { op: xa } => {
+            match b {
+                RefStepVal::RefField { owner: uo, field: uf } => { return false; },
+                RefStepVal::RefIndex { op: xb } => { return sameTokens(xa, xb); },
+            };
+        },
+    };
+};
+
+fn sameRefPath(a: &List<RefStepVal>, b: &List<RefStepVal>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) { if !sameRefStep(get(a, i), get(b, i)) { return false; }; };
+    return true;
+};
+
+fn refStepPrefixOf(prefix: &List<RefStepVal>, path: &List<RefStepVal>) -> Bool ~ {
+    if size(prefix) > size(path) { return false; };
+    for i in 0..size(prefix) { if !sameRefStep(get(prefix, i), get(path, i)) { return false; }; };
+    return true;
+};
+
+fn concatRefPaths(a: &List<RefStepVal>, b: &List<RefStepVal>) -> List<RefStepVal> ~ {
+    out = [];
+    for x in a { out = push(out, clone(x)); };
+    for y in b { out = push(out, clone(y)); };
+    return out;
+};
+
+struct ParsedRefSteps { steps: List<RefStepVal>, next: Int, ok: Bool };
+
+fn parseRefSteps(ts: &List<Token>, countPos: Int) -> ParsedRefSteps ~ {
+    n = numberAt(ts, countPos);
+    if n < 0 { return ParsedRefSteps { steps: [], next: countPos, ok: false }; };
+    out = [];
+    p = countPos + 1;
+    for i in 0..n {
+        if wordIs(ts, p, "field") {
+            out = push(out, RefStepVal::RefField { owner: textAt(ts, p + 1), field: textAt(ts, p + 2) });
+            p = p + 3;
+        } else if wordIs(ts, p, "index") {
+            oe = operandEnd(ts, p + 1);
+            if oe <= p + 1 { return ParsedRefSteps { steps: [], next: p, ok: false }; };
+            out = push(out, RefStepVal::RefIndex { op: sliceTokens(ts, p + 1, oe) });
+            p = oe;
+        } else {
+            return ParsedRefSteps { steps: [], next: p, ok: false };
+        };
+    };
+    return ParsedRefSteps { steps: out, next: p, ok: true };
+};
+
+struct OptInt { found: Bool, value: Int };
+impl Clone for OptInt { };
+
+fn intListHas(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn pushUniqueInt(xs: List<Int>, v: Int) -> List<Int> ~ {
+    if intListHas(&xs, v) { return xs; };
+    return push(xs, v);
+};
+
+fn operandLocalAt(ts: &List<Token>, at: Int) -> OptInt ~ {
+    if wordIs(ts, at, "copy") || wordIs(ts, at, "move") {
+        v = integerAt(ts, at + 1);
+        if v.ok { return OptInt { found: true, value: v.value }; };
+    };
+    return OptInt { found: false, value: 0 };
+};
+
+fn operandLocalTok(op: &List<Token>) -> OptInt ~ {
+    return operandLocalAt(op, 0);
+};
+
+fn blockTermLine(blk: &FullBlock) -> List<Token> ~ {
+    n = size(&blk.lines);
+    if n = 0 { return []; };
+    return clone(get(&blk.lines, n - 1));
+};
+
+// Extract CFG successor block IDs from a terminator line.
+fn termSuccessors(term: &List<Token>) -> List<Int> ~ {
+    if wordIs(term, 0, "goto") {
+        return [integerAt(term, 1).value];
+    };
+    if wordIs(term, 0, "switch") {
+        oe = operandEnd(term, 1);
+        return [integerAt(term, oe).value, integerAt(term, oe + 1).value];
+    };
+    if wordIs(term, 0, "call") {
+        ce = operandEnd(term, 1);
+        argc = numberAt(term, ce);
+        p = ce + 1;
+        if argc > 0 { for i in 0..argc { p = operandEnd(term, p); }; };
+        return [integerAt(term, p + 1).value];
+    };
+    return [];
+};
+
+struct ParsedCall {
+    isCall: Bool,
+    isDirectFn: Bool,
+    calleeName: String,
+    calleeOp: List<Token>,
+    args: List<List<Token>>,
+    dest: Int,
+    nextBlock: Int
+};
+impl Clone for ParsedCall { };
+
+fn parseCallTerm(term: &List<Token>) -> ParsedCall ~ {
+    empty = ParsedCall { isCall: false, isDirectFn: false, calleeName: "", calleeOp: [], args: [], dest: 0, nextBlock: 0 };
+    if !wordIs(term, 0, "call") { return empty; };
+    ce = operandEnd(term, 1);
+    calleeOp = sliceTokens(term, 1, ce);
+    isDirect = wordIs(&calleeOp, 0, "const") && wordIs(&calleeOp, 1, "fn");
+    cname = "";
+    if isDirect { cname = textAt(&calleeOp, 2); };
+    argc = numberAt(term, ce);
+    args = [];
+    p = ce + 1;
+    if argc > 0 { for i in 0..argc {
+        ae = operandEnd(term, p);
+        args = push(args, sliceTokens(term, p, ae));
+        p = ae;
+    }; };
+    dest = integerAt(term, p).value;
+    nextB = integerAt(term, p + 1).value;
+    return ParsedCall { isCall: true, isDirectFn: isDirect, calleeName: cname, calleeOp: calleeOp, args: args, dest: dest, nextBlock: nextB };
+};
+
+// Extract all operands of an rvalue starting at `ts[rvPos]`.
+fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
+    tag = textAt(ts, rvPos);
+    if tag = "use" || tag = "makebox" || tag = "unbox" || tag = "unsize" || tag = "clone" || tag = "deref" || tag = "readfield" || tag = "isvariant" || tag = "asvariant" {
+        oe = operandEnd(ts, rvPos + 1);
+        return [sliceTokens(ts, rvPos + 1, oe)];
+    };
+    if tag = "packclosure" {
+        oe = operandEnd(ts, rvPos + 1);
+        return [sliceTokens(ts, rvPos + 1, oe)];
+    };
+    if tag = "binary" {
+        aEnd = operandEnd(ts, rvPos + 2);
+        bEnd = operandEnd(ts, aEnd);
+        return [sliceTokens(ts, rvPos + 2, aEnd), sliceTokens(ts, aEnd, bEnd)];
+    };
+    if tag = "listop" {
+        n = numberAt(ts, rvPos + 2);
+        out = [];
+        p = rvPos + 3;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p);
+            out = push(out, sliceTokens(ts, p, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag = "makelist" {
+        n = numberAt(ts, rvPos + 1);
+        out = [];
+        p = rvPos + 2;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p);
+            out = push(out, sliceTokens(ts, p, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag = "makedata" {
+        n = numberAt(ts, rvPos + 2);
+        out = [];
+        p = rvPos + 3;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p + 1);
+            out = push(out, sliceTokens(ts, p + 1, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag = "borrow" || tag = "borrowmut" {
+        pr = parseRefSteps(ts, rvPos + 2);
+        out = [];
+        for st in &pr.steps {
+            match st {
+                RefStepVal::RefIndex { op: op } => { out = push(out, clone(op)); },
+                RefStepVal::RefField { owner: uo, field: uf } => { },
+            };
+        };
+        return out;
+    };
+    return [];
+};
+
+// Matches SelfHostedMir.predecessorEdges
+fn predecessorEdges(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
+    let counts: HashMap<Int, Int> = HashMap::new();
+    counts = counts.insert(0, 1);
+    for blk in &fnInfo.blocks {
+        term = blockTermLine(blk);
+        succs = termSuccessors(&term);
+        for t in &succs {
+            prev = counts.lookup(t, 0);
+            counts = counts.insert(t, prev + 1);
+        };
+    };
+    return counts;
+};
+
+struct BlockEdge { from: Int, to: Int };
+impl Clone for BlockEdge { };
+
+struct DfsState {
+    seen: HashSet<Int>,
+    edges: List<BlockEdge>
+};
+
+fn loopDfs(succMap: &HashMap<Int, List<Int>>, active: HashSet<Int>, st: DfsState, b: Int) -> DfsState ~ {
+    if HashSet::contains(&st.seen, &b) { return st; };
+    cur = DfsState { seen: st.seen.insert(b), edges: st.edges };
+    nextActive = active.insert(b);
+    succs = succMap.lookup(&b, emptyIntList());
+    for nxt in &succs {
+        if HashSet::contains(&nextActive, nxt) {
+            cur = DfsState { seen: cur.seen, edges: push(cur.edges, BlockEdge { from: b, to: nxt }) };
+        } else {
+            cur = loopDfs(succMap, clone(nextActive), cur, nxt);
+        };
+    };
+    return cur;
+};
+
+// Matches SelfHostedMir.loopRegions
+fn loopRegions(fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
+    let succMap: HashMap<Int, List<Int>> = HashMap::new();
+    let predMap: HashMap<Int, List<Int>> = HashMap::new();
+    for blk in &fnInfo.blocks {
+        term = blockTermLine(blk);
+        succs = termSuccessors(&term);
+        succMap = succMap.insert(blk.id, clone(succs));
+        for t in &succs {
+            ps = predMap.lookup(t, emptyIntList());
+            predMap = predMap.insert(t, push(ps, blk.id));
+        };
+    };
+    dfsRes = loopDfs(&succMap, HashSet::new(), DfsState { seen: HashSet::new(), edges: [] }, 0);
+    let backSources: HashMap<Int, List<Int>> = HashMap::new();
+    for e in &dfsRes.edges {
+        bs = backSources.lookup(&e.to, emptyIntList());
+        backSources = backSources.insert(e.to, push(bs, e.from));
+    };
+    let regions: HashMap<Int, HashSet<Int>> = HashMap::new();
+    for lp in &fnInfo.loops {
+        hdr = lp.header;
+        reg = HashSet::new().insert(hdr);
+        work = backSources.lookup(&hdr, emptyIntList());
+        while size(&work) > 0 ~ {
+            b = get(&work, size(&work) - 1);
+            work = pop(work);
+            if !HashSet::contains(&reg, &b) {
+                reg = reg.insert(b);
+                ps = predMap.lookup(&b, emptyIntList());
+                for p in &ps { work = push(work, p); };
+            };
+        };
+        regions = regions.insert(hdr, reg);
+    };
+    return regions;
+};
+
+fn paramNamesOf(fnInfo: &FnInfo) -> List<String> ~ {
+    out = [];
+    for p in &fnInfo.params {
+        if fnInfo.locals.contains(p) {
+            d = fnInfo.locals.lookup(p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName { out = push(out, clone(d.name)); };
+        };
+    };
+    return out;
+};
+
+fn indexOfName(names: &List<String>, target: &String) -> Int ~ {
+    for i in 0..size(names) { if get(names, i) = target { return i; }; };
+    return 0 - 1;
+};
+
+// Matches SelfHostedMir.identityResult
+fn identityResult(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo, idx: Int) -> Bool ~ {
+    if !callee.hasReturn || idx < 0 || idx >= size(&callee.params) { return false; };
+    param = get(&callee.params, idx);
+    if size(&callee.fromLocals) != 1 || get(&callee.fromLocals, 0) != param { return false; };
+    if !callee.locals.contains(&param) { return false; };
+    decl = callee.locals.lookup(&param, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    fp = fieldPaths(storage, true, table, unref(&callee.retType), unref(&decl.ty));
+    return fp.ok && size(&fp.paths) = 1 && size(get(&fp.paths, 0)) = 0;
+};
+
+struct PlaceVal { root: Int, steps: List<RefStepVal> };
+impl Clone for PlaceVal { };
+
+fn samePlace(a: &PlaceVal, b: &PlaceVal) -> Bool ~ {
+    return a.root = b.root && sameRefPath(&a.steps, &b.steps);
+};
+
+struct BorrowSeed { dest: Int, place: PlaceVal };
+impl Clone for BorrowSeed { };
+
+struct BorrowEdge { dest: Int, src: Int };
+impl Clone for BorrowEdge { };
+
+struct BorrowsAgreedResult {
+    known: HashMap<Int, PlaceVal>,
+    knownKeys: List<Int>,
+    conflicted: HashSet<Int>
+};
+impl Clone for BorrowsAgreedResult { };
+
+// Matches SelfHostedMir.borrowsAgreed
+fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
+    seeds = [];
+    edges = [];
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assign") {
+                    d = integerAt(line, 1).value;
+                    if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
+                        root = integerAt(line, 3).value;
+                        pr = parseRefSteps(line, 4);
+                        seeds = push(seeds, BorrowSeed { dest: d, place: PlaceVal { root: root, steps: pr.steps } });
+                    } else if wordIs(line, 2, "use") {
+                        ol = operandLocalAt(line, 3);
+                        if ol.found { edges = push(edges, BorrowEdge { dest: d, src: ol.value }); };
+                    };
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall && call.isDirectFn && fns.contains(&call.calleeName) {
+                callee = fns.lookup(&call.calleeName, clone(fnInfo));
+                if size(&callee.specFrom) = 1 {
+                    pnames = paramNamesOf(&callee);
+                    idx = indexOfName(&pnames, get(&callee.specFrom, 0));
+                    if idx >= 0 && idx < size(&call.args) && identityResult(storage, table, &callee, idx) {
+                        arg = get(&call.args, idx);
+                        if wordIs(arg, 0, "copy") {
+                            src = integerAt(arg, 1).value;
+                            edges = push(edges, BorrowEdge { dest: call.dest, src: src });
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    let known: HashMap<Int, PlaceVal> = HashMap::new();
+    knownKeys = [];
+    let conflicted: HashSet<Int> = HashSet::new();
+    changed = true;
+    while changed ~ {
+        let placesMap: HashMap<Int, List<PlaceVal>> = HashMap::new();
+        placeKeys = [];
+        for s in &seeds {
+            cur = placesMap.lookup(&s.dest, emptyPlaceList());
+            has = false;
+            for p in &cur { if samePlace(p, &s.place) { has = true; }; };
+            if !has {
+                if !placesMap.contains(&s.dest) { placeKeys = push(placeKeys, s.dest); };
+                placesMap = placesMap.insert(s.dest, push(cur, clone(s.place)));
+            };
+        };
+        for e in &edges {
+            if known.contains(&e.src) {
+                pl = known.lookup(&e.src, PlaceVal { root: 0, steps: [] });
+                cur = placesMap.lookup(&e.dest, emptyPlaceList());
+                has = false;
+                for p in &cur { if samePlace(p, &pl) { has = true; }; };
+                if !has {
+                    if !placesMap.contains(&e.dest) { placeKeys = push(placeKeys, e.dest); };
+                    placesMap = placesMap.insert(e.dest, push(cur, pl));
+                };
+            };
+        };
+        nextConf = clone(conflicted);
+        for k in &placeKeys {
+            ps = placesMap.lookup(k, emptyPlaceList());
+            if size(&ps) > 1 { nextConf = nextConf.insert(k); };
+        };
+        for e in &edges {
+            if HashSet::contains(&conflicted, &e.src) { nextConf = nextConf.insert(e.dest); };
+        };
+        let nextKnown: HashMap<Int, PlaceVal> = HashMap::new();
+        nextKeys = [];
+        for k in &placeKeys {
+            ps = placesMap.lookup(k, emptyPlaceList());
+            if size(&ps) = 1 && !HashSet::contains(&nextConf, k) {
+                nextKnown = nextKnown.insert(k, clone(get(&ps, 0)));
+                nextKeys = push(nextKeys, k);
+            };
+        };
+        // Check fixpoint convergence.
+        same = size(&nextKeys) = size(&knownKeys) && nextConf.size() = conflicted.size();
+        if same {
+            for k in &nextKeys {
+                if !known.contains(k) { same = false; }
+                else {
+                    a = known.lookup(k, PlaceVal { root: 0, steps: [] });
+                    b = nextKnown.lookup(k, PlaceVal { root: 0, steps: [] });
+                    if !samePlace(&a, &b) { same = false; };
+                };
+            };
+        };
+        known = nextKnown;
+        knownKeys = nextKeys;
+        conflicted = nextConf;
+        changed = !same;
+    };
+    return BorrowsAgreedResult { known: known, knownKeys: knownKeys, conflicted: conflicted };
+};
+
+// Matches SelfHostedMir.resolveRef
+fn resolveRef(borrows: &HashMap<Int, PlaceVal>, l: Int) -> PlaceVal ~ {
+    return resolveRefGo(borrows, HashSet::new(), l);
+};
+
+fn resolveRefGo(borrows: &HashMap<Int, PlaceVal>, seen: HashSet<Int>, l: Int) -> PlaceVal ~ {
+    if !borrows.contains(&l) || HashSet::contains(&seen, &l) {
+        return PlaceVal { root: l, steps: [] };
+    };
+    entry = borrows.lookup(&l, PlaceVal { root: l, steps: [] });
+    above = resolveRefGo(borrows, seen.insert(l), entry.root);
+    return PlaceVal { root: above.root, steps: concatRefPaths(&above.steps, &entry.steps) };
+};
+
+// Matches SelfHostedMir.definitelyAssigned
+fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
+    let everything: HashSet<Int> = HashSet::new();
+    for lid in &fnInfo.localIds { everything = everything.insert(lid); };
+    let paramSet: HashSet<Int> = HashSet::new();
+    for p in &fnInfo.params { paramSet = paramSet.insert(p); };
+    let ins: HashMap<Int, HashSet<Int>> = HashMap::new();
+    let predMap: HashMap<Int, List<Int>> = HashMap::new();
+    for blk in &fnInfo.blocks {
+        if blk.id = 0 { ins = ins.insert(0, clone(paramSet)); }
+        else { ins = ins.insert(blk.id, clone(everything)); };
+        term = blockTermLine(blk);
+        succs = termSuccessors(&term);
+        for t in &succs {
+            ps = predMap.lookup(t, emptyIntList());
+            predMap = predMap.insert(t, push(ps, blk.id));
+        };
+    };
+    limit = size(&fnInfo.blocks) + 2;
+    iter = 0;
+    changed = true;
+    while changed && iter < limit ~ {
+        let outs: HashMap<Int, HashSet<Int>> = HashMap::new();
+        for blk in &fnInfo.blocks {
+            cur = clone(ins.lookup(&blk.id, HashSet::new()));
+            n = size(&blk.lines);
+            if n > 0 {
+                for si in 0..n - 1 {
+                    line = get(&blk.lines, si);
+                    if wordIs(line, 0, "assign") {
+                        cur = cur.insert(integerAt(line, 1).value);
+                    } else if wordIs(line, 0, "assignref") {
+                        r = integerAt(line, 1).value;
+                        cur = cur.insert(resolveRef(borrows, r).root);
+                    };
+                };
+                call = parseCallTerm(get(&blk.lines, n - 1));
+                if call.isCall { cur = cur.insert(call.dest); };
+            };
+            outs = outs.insert(blk.id, cur);
+        };
+        let nextIns: HashMap<Int, HashSet<Int>> = HashMap::new();
+        diff = false;
+        for blk in &fnInfo.blocks {
+            old = ins.lookup(&blk.id, HashSet::new());
+            if blk.id = 0 {
+                nextIns = nextIns.insert(0, old);
+            } else if predMap.contains(&blk.id) {
+                ps = predMap.lookup(&blk.id, emptyIntList());
+                if size(&ps) = 0 { nextIns = nextIns.insert(blk.id, old); } else {
+                inter = clone(outs.lookup(get(&ps, 0), HashSet::new()));
+                for pi in 1..size(&ps) {
+                    other = outs.lookup(get(&ps, pi), HashSet::new());
+                    let kept: HashSet<Int> = HashSet::new();
+                    for lid in &fnInfo.localIds {
+                        if HashSet::contains(&inter, lid) && HashSet::contains(&other, lid) {
+                            kept = kept.insert(lid);
+                        };
+                    };
+                    inter = kept;
+                };
+                if inter.size() != old.size() { diff = true; }
+                else {
+                    for lid in &fnInfo.localIds {
+                        if HashSet::contains(&inter, lid) != HashSet::contains(&old, lid) { diff = true; };
+                    };
+                };
+                nextIns = nextIns.insert(blk.id, inter);
+                };
+            } else {
+                nextIns = nextIns.insert(blk.id, old);
+            };
+        };
+        ins = nextIns;
+        changed = diff;
+        iter = iter + 1;
+    };
+    return ins;
+};
+
+// Reference-leaf analysis matching SelfHostedMir.referenceLeaves
+struct RefLeaf { path: List<RefStepVal>, ty: List<Token> };
+impl Clone for RefLeaf { };
+
+struct RefLeavesResult { ok: Bool, leaves: List<RefLeaf> };
+impl Clone for RefLeavesResult { };
+
+fn prependLeafStep(st: RefStepVal, leaves: &List<RefLeaf>) -> List<RefLeaf> ~ {
+    out = [];
+    for lf in leaves {
+        p = [clone(st)];
+        for x in &lf.path { p = push(p, clone(x)); };
+        out = push(out, RefLeaf { path: p, ty: clone(lf.ty) });
+    };
+    return out;
+};
+
+fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String>, depth: Int, ty: &List<Token>) -> RefLeavesResult ~ {
+    if !typeContainsReferences(storage, table, ty) { return RefLeavesResult { ok: true, leaves: [] }; };
+    if referenceType(ty) {
+        if typeContainsReferences(storage, table, unref(ty)) { return RefLeavesResult { ok: false, leaves: [] }; };
+        return RefLeavesResult { ok: true, leaves: [RefLeaf { path: [], ty: clone(ty) }] };
+    };
+    le = listElement(storage, ty);
+    if le.found {
+        return RefLeavesResult { ok: false, leaves: [] };
+    };
+    be = boxContent(storage, ty);
+    if be.found { return referenceLeavesGo(storage, table, seen, depth + 1, &be.ty); };
+    fr = fieldsOf(table, ty);
+    if fr.found {
+        if listHasString(&seen, &fr.owner) || depth >= 16 {
+            return RefLeavesResult { ok: false, leaves: [] };
+        };
+        nextSeen = push(seen, clone(fr.owner));
+        out = [];
+        for f in &fr.fields {
+            sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
+            if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
+            prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(fr.owner), field: clone(f.name) }, &sub.leaves);
+            for lf in &prefixed { out = push(out, clone(lf)); };
+        };
+        return RefLeavesResult { ok: true, leaves: out };
+    };
+    if wordIs(ty, 0, "named") {
+        inst = textAt(ty, 1);
+        base = textAt(ty, 1);
+        key = clone(inst);
+        if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
+        if table.decls.contains(&key) {
+            d = table.decls.lookup(&key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
+            if !d.isStruct {
+                if depth >= 16 || listHasString(&seen, &base) { return RefLeavesResult { ok: false, leaves: [] }; };
+                nextSeen = push(seen, clone(base));
+                out = [];
+                for v in &d.enumVariants {
+                    vctor = clone(v.name);
+                    if copyFind(&vctor, "::", 0) < 0 { vctor = clone(base).concat("::").concat(&v.name); };
+                    for f in &v.fields {
+                        sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
+                        if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
+                        prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(vctor), field: clone(f.name) }, &sub.leaves);
+                        for lf in &prefixed { out = push(out, clone(lf)); };
+                    };
+                };
+                return RefLeavesResult { ok: true, leaves: out };
+            };
+        };
+    };
+    return RefLeavesResult { ok: false, leaves: [] };
+};
+
+fn referenceLeaves(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> RefLeavesResult ~ {
+    return referenceLeavesGo(storage, table, [], 0, ty);
+};
