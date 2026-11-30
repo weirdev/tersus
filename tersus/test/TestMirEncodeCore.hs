@@ -10,6 +10,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import AstData (readParsed)
 import FieldPaths (fieldPaths)
 import qualified Mir as M
+import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
 import MirPass (programData)
 import Native (runWithInputFull)
@@ -41,6 +42,9 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "variant assumptions, casts and checked forall bodies match Haskell" variantProofParity
     , TestCase "all pointer builtin specs preserve parameter and clause order" builtinSpecParity
     , TestCase "permission accessors emit applications and array size facts in Haskell order" accessorProofParity
+    , TestCase "scalar blocks serialize in numeric order with shared literal IDs" scalarBlockOrderParity
+    , TestCase "boolean branches and non-main returns match Haskell" scalarBranchParity
+    , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -277,6 +281,71 @@ accessorProofParity = withProbe $ \exe -> case compileSource "return 0;" of
         [equal filled (S.CTerm (S.VBool True))] [] [equal cap cap, equal filled filled])
     addRule p = p { M.progMain = (M.progMain p) { M.fnBlocks = Map.adjust add (M.BlockId 0) (M.fnBlocks (M.progMain p)) } }
     add block = block { M.blockStatements = rule : M.blockStatements block }
+
+scalarBlockOrderParity :: IO TestResult
+scalarBlockOrderParity = withProbe $ \exe -> case compileSource "return 0;" of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" reorderBlocks (withScalarMain p
+        [ (0, M.BasicBlock [setInt 1 (-7), M.Assign (M.Local 2) (M.Use (M.Copy (M.Local 1)))] (M.Goto (M.BlockId 10)))
+        , (2, M.BasicBlock [setInt 0 11] M.Return)
+        , (10, M.BasicBlock [setInt 2 22, setInt 1 (-7)] (M.SwitchBool (M.Const (M.CBool False)) (M.BlockId 0) (M.BlockId 2)))
+        ])
+  where
+    reorderBlocks input = case break (== "block 2") (lines input) of
+        (before, lo : rest) -> case break (== "block 10") rest of
+            (lowBody, hi : afterHi) -> case break (== "end") afterHi of
+                (highBody, end : afterEnd) -> unlines (before ++ [hi] ++ highBody ++ [lo] ++ lowBody ++ [end] ++ afterEnd)
+                _ -> input
+            _ -> input
+        _ -> input
+
+scalarBranchParity :: IO TestResult
+scalarBranchParity = withProbe $ \exe -> case compileSource "fn pick(flag: Bool) -> Int { if flag { return 5; }; return 7; }; return 0;" of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "pick" id p
+
+scalarBlockRefusalParity :: IO TestResult
+scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
+    Error e -> pure (Just e)
+    Ok p -> check exe (withScalarMain p [(0, M.BasicBlock [setInt 0 1] M.Return), (10, M.BasicBlock [] M.Unreachable)]) >>= \first ->
+        case first of
+            Just _ -> pure first
+            Nothing -> check exe (withScalarMain p [(0, M.BasicBlock [setInt 2 1, M.Assign (M.Local 1) (M.Use (M.Move (M.Local 2))), setInt 0 1] M.Return)])
+  where
+    check exe p = case scalarFixture id p of
+        Error e -> pure (Just e)
+        Ok (input, decoded) -> case encodePrepared False decoded of
+            Left "an operation in main" -> do
+                actual <- runWithInputFull exe ("execution-blocks main\n" ++ input)
+                pure (testAssertEq actual (ExitSuccess, "1\n", "an operation in main\n"))
+            Left e -> pure (Just ("Different Haskell refusal: " ++ e))
+            Right _ -> pure (Just "Haskell did not refuse the scalar fixture")
+
+setInt :: Int -> Integer -> M.Statement
+setInt local value = M.Assign (M.Local local) (M.Use (M.Const (M.CInt value)))
+
+withScalarMain :: M.Program -> [(Int, M.BasicBlock)] -> M.Program
+withScalarMain p blocks = p { M.progFunctions = Map.empty, M.progMain = (M.progMain p)
+    { M.fnLocals = Map.fromList [(M.Local i, M.LocalDecl TInt Nothing) | i <- [0..2]]
+    , M.fnBlocks = Map.fromList [(M.BlockId i, body) | (i, body) <- blocks]
+    , M.fnSpec = M.emptySpec
+    } }
+
+scalarFixture :: (String -> String) -> M.Program -> Result (String, M.Program) String
+scalarFixture modifyWire p = programData p `bindResult` \raw ->
+    let input = modifyWire raw
+    in mapResult (\decoded -> (input, M.lowProgram decoded)) (readCheckedLowered input)
+
+compareScalarProgram :: FilePath -> String -> (String -> String) -> M.Program -> IO TestResult
+compareScalarProgram exe name modifyWire p = case scalarFixture modifyWire p of
+    Error e -> pure (Just e)
+    Ok (input, decoded) -> case prepareEncodedTexts (encodePrepared False decoded) of
+        Error e -> pure (Just e)
+        Ok functions -> case lookup name functions of
+            Nothing -> pure (Just ("Haskell did not encode function " ++ name))
+            Just expected -> do
+                actual <- runWithInputFull exe ("execution-blocks " ++ name ++ "\n" ++ input)
+                pure (testAssertEq actual (ExitSuccess, expected, ""))
 
 compareProofRule :: FilePath -> String -> String -> IO TestResult
 compareProofRule exe rule = compareProofRuleWith exe rule []

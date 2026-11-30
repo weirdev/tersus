@@ -1,0 +1,156 @@
+import data::ast::ast { AstNode, AstStatement, AstStatements };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock, FullFunction };
+import mir::full::records { nodeAt, statementAt };
+import mir::full::tokens { integerAt, operandEnd, wordIs, word };
+import mir::encode::checks { localTypeOf };
+import mir::encode::wire { BuildState, FnInfo, RefResult, StepsResult, WireVal, contextOf, emptyBuild, fresh, localRef, operandAt, parseFnInfo, serializeFunction, step, wData, wInt, wList };
+
+fn blockWire(id: Int, steps: List<WireVal>, ending: WireVal) -> WireVal ~ {
+    return wData("ExecutionBlock", [wInt(id), wList(steps), ending]);
+};
+
+fn blockJump(target: Int) -> WireVal ~ {
+    return wData("ExecutionEnd::Jump", [wInt(target)]);
+};
+
+fn scalarOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
+    if start < 0 || end > size(tokens) { return false; };
+    if end - start = 2 && wordIs(tokens, start, "copy") { return integerAt(tokens, start + 1).ok; };
+    if end - start != 3 || !wordIs(tokens, start, "const") { return false; };
+    if wordIs(tokens, start + 1, "int") { return integerAt(tokens, start + 2).ok; };
+    return wordIs(tokens, start + 1, "bool") && (wordIs(tokens, start + 2, "true") || wordIs(tokens, start + 2, "false"));
+};
+
+fn scalarAssignment(fnInfo: &FnInfo, row: &List<Token>, acc: StepsResult) -> StepsResult ~ {
+    if !wordIs(row, 0, "assign") || !wordIs(row, 2, "use") || !scalarOperand(row, 3, size(row)) {
+        return StepsResult { ok: false, ..acc };
+    };
+    dest = integerAt(row, 1);
+    if !dest.ok || !fnInfo.locals.contains(&dest.value) { return StepsResult { ok: false, ..acc }; };
+    for p in &fnInfo.params { if p = dest.value { return StepsResult { ok: false, ..acc }; }; };
+    source = operandAt(row, 3, size(row), acc.state);
+    if !source.ok { return StepsResult { ok: false, state: source.state, ..acc }; };
+    assign = step("Assign", [wInt(dest.value), source.refVal]);
+    return StepsResult { ok: true, steps: push(acc.steps, assign), state: source.state };
+};
+
+struct BlockEncoding { ok: Bool, value: WireVal, state: BuildState };
+
+fn rejectedBlock(state: BuildState) -> BlockEncoding ~ {
+    return BlockEncoding { ok: false, value: wInt(0), state: state };
+};
+
+fn finishScalarBlock(fnInfo: &FnInfo, id: Int, row: &List<Token>, acc: StepsResult) -> BlockEncoding ~ {
+    if size(row) = 1 && wordIs(row, 0, "return") {
+        steps = acc.steps;
+        if fnInfo.hasReturn && (fnInfo.name != "main" || size(&fnInfo.params) != 0) {
+            steps = push(steps, step("RequireDefined", [localRef(0)]));
+        };
+        return BlockEncoding { ok: true, value: blockWire(id, steps, wData("ExecutionEnd::Done", [])), state: acc.state };
+    };
+    if size(row) = 2 && wordIs(row, 0, "goto") {
+        target = integerAt(row, 1);
+        if !target.ok { return rejectedBlock(acc.state); };
+        return BlockEncoding { ok: true, value: blockWire(id, acc.steps, blockJump(target.value)), state: acc.state };
+    };
+    if !wordIs(row, 0, "switch") { return rejectedBlock(acc.state); };
+    end = operandEnd(row, 1);
+    if end + 2 != size(row) || !scalarOperand(row, 1, end) { return rejectedBlock(acc.state); };
+    yes = integerAt(row, end);
+    no = integerAt(row, end + 1);
+    if !yes.ok || !no.ok { return rejectedBlock(acc.state); };
+    if wordIs(row, 1, "const") {
+        if !wordIs(row, 2, "bool") { return rejectedBlock(acc.state); };
+        target = no.value;
+        if wordIs(row, 3, "true") { target = yes.value; };
+        return BlockEncoding { ok: true, value: blockWire(id, acc.steps, blockJump(target)), state: acc.state };
+    };
+    ref = operandAt(row, 1, end, acc.state);
+    if !ref.ok { return rejectedBlock(ref.state); };
+    return scalarBranch(id, yes.value, no.value, ref, acc.steps);
+};
+
+fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
+    text = "false";
+    if value { text = "true"; };
+    return operandAt([word("const"), word("bool"), word(text)], 0, 3, state);
+};
+
+fn scalarBranch(id: Int, yes: Int, no: Int, condition: RefResult, steps: List<WireVal>) -> BlockEncoding ~ {
+    yesRef = boolOperand(true, condition.state);
+    if !yesRef.ok { return rejectedBlock(yesRef.state); };
+    noRef = boolOperand(false, yesRef.state);
+    if !noRef.ok { return rejectedBlock(noRef.state); };
+    requirement = step("RequireDefined", [clone(condition.refVal)]);
+    ending = wData("ExecutionEnd::BooleanBranch", [wInt(yes), wInt(no), condition.refVal, yesRef.refVal, noRef.refVal]);
+    return BlockEncoding { ok: true, value: blockWire(id, push(steps, requirement), ending), state: noRef.state };
+};
+
+fn scalarBlock(fnInfo: &FnInfo, block: &FullBlock, state: BuildState) -> BlockEncoding ~ {
+    n = size(&block.lines);
+    if n = 0 || block.id < 0 { return rejectedBlock(state); };
+    acc = StepsResult { ok: true, steps: [], state: state };
+    for i in 0..n - 1 {
+        acc = scalarAssignment(fnInfo, get(&block.lines, i), acc);
+        if !acc.ok { return rejectedBlock(acc.state); };
+    };
+    return finishScalarBlock(fnInfo, block.id, get(&block.lines, n - 1), acc);
+};
+
+fn emptyContractAt(arena: &List<AstNode>, id: Int) -> Bool ~ {
+    payload = statementAt(arena, id);
+    if !(payload is AstStatement::Block) { return false; };
+    body = nodeAt(arena, (payload as AstStatement::Block).xs);
+    return body is AstNode::Statements && (body as AstNode::Statements).value is AstStatements::End;
+};
+
+fn scalarTypeTokens(ty: &List<Token>) -> Bool ~ {
+    return size(ty) = 1 && (wordIs(ty, 0, "int") || wordIs(ty, 0, "bool"));
+};
+
+fn supportedScalarFunction(arena: &List<AstNode>, info: &FnInfo) -> Bool ~ {
+    if size(&info.loops) != 0 || size(&info.sizeParams) != 0 || size(&info.typeParams) != 0 || info.hasTerm { return false; };
+    if size(&info.borrowed) != 0 || size(&info.mutBorrowed) != 0 || size(&info.fromLocals) != 0 { return false; };
+    if size(&info.specWrites) != 0 || size(&info.specMutParams) != 0 || size(&info.specFrom) != 0 { return false; };
+    if !emptyContractAt(arena, info.requiresNode) || !emptyContractAt(arena, info.ensuresNode) { return false; };
+    if info.hasReturn && !scalarTypeTokens(&info.retType) { return false; };
+    for id in &info.localIds {
+        if id < 0 { return false; };
+        localType = localTypeOf(info, id);
+        if !localType.found || !scalarTypeTokens(&localType.ty) { return false; };
+    };
+    seen = [];
+    for param in &info.params {
+        if param <= 0 || !info.locals.contains(&param) { return false; };
+        for previous in &seen { if param = previous { return false; }; };
+        seen = push(seen, param);
+    };
+    return true;
+};
+
+struct ScalarEncoding { ok: Bool, text: String };
+
+fn encodeScalarFunction(arena: &List<AstNode>, fnValue: &FullFunction) -> ScalarEncoding ~ {
+    bad = ScalarEncoding { ok: false, text: "" };
+    info = parseFnInfo(fnValue);
+    if !supportedScalarFunction(arena, &info) { return bad; };
+    state = emptyBuild();
+    bindings = [];
+    for param in &info.params {
+        alloc = fresh(state);
+        bindings = push(bindings, wData("Entry", [wInt(param), wInt(alloc.id)]));
+        state = alloc.state;
+    };
+    locals = wData("HashMap", [wList([wList(bindings)]), wInt(size(&info.params))]);
+    encoded = BlockEncoding { ok: true, value: wInt(0), state: state };
+    blocks = [blockWire(-1, [], blockJump(0))];
+    for block in &info.blocks {
+        encoded = scalarBlock(&info, block, encoded.state);
+        if !encoded.ok { return bad; };
+        blocks = push(blocks, clone(encoded.value));
+    };
+    initial = wData("ExecutionState", [contextOf(&encoded.state), locals, wList([]), wInt(0)]);
+    wire = wList(blocks);
+    return ScalarEncoding { ok: true, text: serializeFunction(-1, &initial, &wire) };
+};
