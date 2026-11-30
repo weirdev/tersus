@@ -28,6 +28,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
     , TestCase "checked forall uses the same scoped symbolic steps as Haskell" checkedForallParity
+    , TestCase "sequence operations in proofs preserve Haskell checks and term allocation" sequenceOperationsParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -173,6 +174,17 @@ checkedForallParity :: IO TestResult
 checkedForallParity = withProbe $ \exe -> compareProofRule exe "rangeTerms" $ unlines
     [ "proof rangeTerms(n) [{ affirm n >= 0; }] [{ }] {"
     , "    affirm forall j in 0..n: j + 1 > j;"
+    , "};"
+    , "return 0;"
+    ]
+
+sequenceOperationsParity :: IO TestResult
+sequenceOperationsParity = withProbe $ \exe -> compareProofRule exe "sequenceUpdates" $ unlines
+    [ "proof sequenceUpdates(i) [{ affirm i = 1; }] [{ }] {"
+    , "    affirm first([3, 7]) + last([3, 7]) = 10;"
+    , "    affirm size(push([3, 7], 9)) = 3;"
+    , "    affirm size(pop([3, 7])) = 1;"
+    , "    affirm get(set([3, 7], i, 9), i) = 9;"
     , "};"
     , "return 0;"
     ]
