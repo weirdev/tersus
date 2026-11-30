@@ -4,10 +4,10 @@ import data::codec::codec { Token, tokenize };
 import mir::reader::reader { readLines };
 import mir::full::full { FullProgram, fullAt };
 import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd, integerAt, word, intToken };
-import mir::full::records { EnvEntry, nodeAt, statementAt };
-import data::ast::ast { AstNode, AstStatement, AstValidation, AstValidations };
+import mir::full::records { EnvEntry, statementAt };
+import data::ast::ast { AstStatement };
 import data::reader::reader { nameValue, transportNames };
-import mir::encode::proofs { proofCheck };
+import mir::encode::contracts { RuleState, genericClauses };
 import mir::encode::wire {
     WireVal, wInt, wBool, wList, wData, serializeWire, emptyBuild,
     literalAt, contextOf, FnInfo, parseFnInfo, storageOf, validatorSymbol,
@@ -16,11 +16,6 @@ import mir::encode::wire {
 import mir::encode::types { buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, typeContainsReferences };
 import mir::encode::analysis { predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, referenceLeaves };
 import mir::encode::checks { fnConversions, indirectCycle };
-
-fn noValidations(arena: &List<AstNode>, id: Int) -> Bool ~ {
-    node = nodeAt(arena, id);
-    return node is AstNode::Validations && (node as AstNode::Validations).value is AstValidations::End;
-};
 
 fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
     arena = &prog.arena;
@@ -33,7 +28,6 @@ fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
                 if decl is AstStatement::ProofDef {
                     p = decl as AstStatement::ProofDef;
                     if nameValue(arena, p.n) = rule {
-                        if !noValidations(arena, p.ins) || !noValidations(arena, p.outs) { return false; };
                         let env: List<EnvEntry> = [];
                         state = emptyBuild();
                         bindings = [];
@@ -44,31 +38,13 @@ fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
                             bindings = push(bindings, wData("LocalBinding", [wInt(i), wInt(allocated.id)]));
                             state = allocated.state;
                         };
-                        steps = [];
-                        at = p.body;
-                        bodyDone = false;
-                        while !bodyDone ~ {
-                            bodyNode = nodeAt(arena, at);
-                            if !(bodyNode is AstNode::Validations) { return false; };
-                            clauses = (bodyNode as AstNode::Validations).value;
-                            if clauses is AstValidations::End { bodyDone = true; }
-                            else {
-                                clause = clauses as AstValidations::Cons;
-                                node = nodeAt(arena, clause.head);
-                                if !(node is AstNode::Validation) { return false; };
-                                check = (node as AstNode::Validation).value;
-                                if !(check is AstValidation::ProofAssert) { return false; };
-                                proofId = (check as AstValidation::ProofAssert).p;
-                                result = proofCheck(arena, &env, proofId, state);
-                                if !result.ok { return false; };
-                                for s in &result.steps { steps = push(steps, clone(s)); };
-                                steps = push(steps, result.value);
-                                state = result.state;
-                                at = clause.tail;
-                            };
-                        };
-                        start = wData("ExecutionState", [contextOf(&state), wList(bindings), wList([]), wInt(0)]);
-                        blocks = wList([wData("ExecutionBlock", [wInt(0), wList(steps), wData("ExecutionEnd::Done", [])])]);
+                        initial = RuleState { ok: true, steps: [], state: state, env: env, nextLocal: size(&params) };
+                        inputs = genericClauses(arena, true, p.ins, initial);
+                        body = genericClauses(arena, false, p.body, inputs);
+                        outputs = genericClauses(arena, false, p.outs, body);
+                        if !outputs.ok { return false; };
+                        start = wData("ExecutionState", [contextOf(&outputs.state), wList(bindings), wList([]), wInt(0)]);
+                        blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
                         serializeFunction(0, &start, &blocks).print();
                         return true;
                     };

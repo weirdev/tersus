@@ -1,0 +1,86 @@
+import data::ast::ast { AstNode, AstValidation, AstValidations };
+import data::reader::reader { nameValue };
+import mir::full::records { EnvEntry, entryAt, nodeAt };
+import mir::full::tokens { word, intToken };
+import mir::encode::wire { BuildState, WireVal, step, wInt };
+import mir::encode::proofs { proofCheck, proofOperand };
+
+struct RuleState { ok: Bool, steps: List<WireVal>, state: BuildState, env: List<EnvEntry>, nextLocal: Int };
+struct AssumedSteps { ok: Bool, steps: List<WireVal> };
+
+fn appendSteps(out: List<WireVal>, more: &List<WireVal>) -> List<WireVal> ~ {
+    for s in more { out = push(out, clone(s)); };
+    return out;
+};
+
+fn bindRuleLocal(env: List<EnvEntry>, name: String, local: Int) -> List<EnvEntry> ~ {
+    at = entryAt(&env, &name);
+    binding = EnvEntry { name: name, value: [word("copy"), intToken(local)] };
+    if at >= 0 && at < size(&env) { return set(env, at, binding); };
+    return push(env, binding);
+};
+
+fn assumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal) -> AssumedSteps ~ {
+    for part in prefix {
+        if !(part is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
+        data = part as WireVal::WData;
+        if data.name = "ExecutionStep::ApplyFresh" { out = push(out, clone(part)); }
+        else if data.name != "ExecutionStep::Check" { return AssumedSteps { ok: false, steps: out }; };
+    };
+    if !(check is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
+    data = check as WireVal::WData;
+    if data.name != "ExecutionStep::Check" { return AssumedSteps { ok: false, steps: out }; };
+    return AssumedSteps { ok: true, steps: push(out, step("Assume", clone(data.fields))) };
+};
+
+fn ruleAssertion(arena: &List<AstNode>, assumeMode: Bool, proofId: Int, input: RuleState) -> RuleState ~ {
+    result = proofCheck(arena, &input.env, proofId, input.state);
+    if !result.ok { return RuleState { ok: false, state: result.state, ..input }; };
+    if assumeMode {
+        assumed = assumedSteps(input.steps, &result.steps, &result.value);
+        return RuleState { ok: assumed.ok, steps: assumed.steps, state: result.state, ..input };
+    };
+    return RuleState { steps: push(appendSteps(input.steps, &result.steps), result.value), state: result.state, ..input };
+};
+
+fn ruleDefinition(arena: &List<AstNode>, nameId: Int, exprId: Int, input: RuleState) -> RuleState ~ {
+    rhs = proofOperand(arena, &input.env, exprId, input.state);
+    if !rhs.ok { return RuleState { ok: false, state: rhs.state, ..input }; };
+    local = input.nextLocal;
+    steps = push(appendSteps(input.steps, &rhs.steps), step("Assign", [wInt(local), rhs.value]));
+    return RuleState {
+        ok: true, steps: steps, state: rhs.state, nextLocal: local + 1,
+        env: bindRuleLocal(input.env, nameValue(arena, nameId), local)
+    };
+};
+
+fn ruleClause(arena: &List<AstNode>, assumeMode: Bool, clauseId: Int, input: RuleState) -> RuleState ~ {
+    node = nodeAt(arena, clauseId);
+    if !(node is AstNode::Validation) { return RuleState { ok: false, ..input }; };
+    clause = (node as AstNode::Validation).value;
+    if clause is AstValidation::ProofAssert {
+        return ruleAssertion(arena, assumeMode, (clause as AstValidation::ProofAssert).p, input);
+    };
+    if clause is AstValidation::Assume {
+        return ruleAssertion(arena, true, (clause as AstValidation::Assume).p, input);
+    };
+    if clause is AstValidation::AssignProofVar {
+        def = clause as AstValidation::AssignProofVar;
+        return ruleDefinition(arena, def.n, def.e, input);
+    };
+    return RuleState { ok: false, ..input };
+};
+
+fn genericClauses(arena: &List<AstNode>, assumeMode: Bool, root: Int, input: RuleState) -> RuleState ~ {
+    at = root;
+    while input.ok ~ {
+        node = nodeAt(arena, at);
+        if !(node is AstNode::Validations) { return RuleState { ok: false, ..input }; };
+        vals = (node as AstNode::Validations).value;
+        if vals is AstValidations::End { return input; };
+        clause = vals as AstValidations::Cons;
+        input = ruleClause(arena, assumeMode, clause.head, input);
+        at = clause.tail;
+    };
+    return input;
+};
