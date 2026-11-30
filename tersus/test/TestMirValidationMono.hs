@@ -13,6 +13,7 @@ import ElaboratorTool (bootstrapLoader)
 import LibPackage (libPackage)
 import qualified Mir as M
 import MirData (readCheckedLowered, writeOwnedProgram)
+import MirEval (MirValue (..))
 import MirHousekeeping (ownedWith, ownedContentKey)
 import MirMono (monomorphizeForValidation)
 import MirPass (programData, runPassWith, validationMonoRequest)
@@ -350,7 +351,12 @@ receiptRefusal = case lowerFixture "affirm 1 = 2; return 0;" of
 
 testMirValidationMono :: Test
 testMirValidationMono = TestList "testMirValidationMono"
-    [ TestList "direct Haskell validation mono parity" [TestCase label (compareMono p (const Nothing)) | (label, p) <- monoFixtures]
+    [ testCase "nested proof requests preserve their exact wire text" $
+        let state = MData "Example::State" [("count", MInt (-7)), ("items", MList [MBool False, MList []])]
+            blocks = MList [MData "Example::Block" [("flag", MBool True)]]
+         in testAssertEq (prepareEncodedTexts (Right [("example", (blocks, state, -1))]))
+                (Ok [("example", "-1\nd n 14 Example::State 2 i -7 l 2 b 0 l 0 l 1 d n 14 Example::Block 1 b 1 ")])
+    , TestList "direct Haskell validation mono parity" [TestCase label (compareMono p (const Nothing)) | (label, p) <- monoFixtures]
     , TestCase "fnc structural collisions; wide and undersupplied sizes; frozen payloads and rewritten environments" $
         compareMono callbackAndShortSizes $ \p -> testAssertEq (Map.size (M.progFunctions p)) 3
     , TestCase "exactly four Drop discovery rounds retain instance permissions" $ compareMono dropRounds $ \p ->
