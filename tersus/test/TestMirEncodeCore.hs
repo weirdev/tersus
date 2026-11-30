@@ -11,6 +11,7 @@ import MirEval (MirValue (..))
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
+import SelfHostedMir (encodePrepared)
 import TestHarness
 import TestMirReader (programExecutable)
 import TestNative (clangAvailable)
@@ -23,6 +24,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     [ TestCase "wire serializer and constant-term allocation match ValidatorNative.serializeValue byte-for-byte" wireParity
     , TestCase "fieldPaths matches Haskell FieldPaths across nested structs, enums, and containers" fieldPathsParity
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
+    , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -135,3 +137,24 @@ analysisParity = withProbe $ \exe -> do
                     (ExitSuccess, out, "") | "CYCLE " `isInfixOf` out -> Nothing
                     other -> Just ("expected indirect cycle detection, got: " ++ show other)
     pure (r1 `orElse` r2)
+
+proofRuleParity :: IO TestResult
+proofRuleParity = withProbe $ \exe -> do
+    let source = unlines
+            [ "proof arithmetic(x) [{ }] [{ }] {"
+            , "    affirm x + 3 > x;"
+            , "    affirm (8 / 2) * 2 = 8;"
+            , "    affirm x - 1 <= x;"
+            , "};"
+            , "return 0;"
+            ]
+    case compileSource source of
+        Error e -> pure (Just e)
+        Ok program -> case (programData program, prepareEncodedTexts (encodePrepared False program)) of
+            (Ok input, Ok encoded) -> case lookup "rule arithmetic" encoded of
+                Just expected -> do
+                    actual <- runWithInputFull exe ("proof-rule arithmetic\n" ++ input)
+                    pure (testAssertEq actual (ExitSuccess, expected, ""))
+                Nothing -> pure (Just "Haskell did not encode the arithmetic rule")
+            (Error e, _) -> pure (Just e)
+            (_, Error e) -> pure (Just e)
