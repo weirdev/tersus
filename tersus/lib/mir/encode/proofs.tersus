@@ -5,7 +5,7 @@ import mir::full::records { EnvEntry, entryAt, nodeAt };
 import mir::full::tokens { word, intToken, appendTokens };
 import mir::pack::proofs { PackTerm, termView, termItems };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
-import mir::encode::wire { WireVal, BuildState, wInt, wList, step, localRef, checkStep, fresh, operandAt };
+import mir::encode::wire { WireVal, BuildState, StepsResult, wInt, wList, step, localRef, checkStep, fresh, operandAt };
 
 struct ProofResult { ok: Bool, steps: List<WireVal>, value: WireVal, state: BuildState };
 
@@ -180,6 +180,10 @@ fn finishApplication(fnId: Int, steps: List<WireVal>, args: List<WireVal>, state
 
 fn proofCheck(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: BuildState) -> ProofResult ~ {
     p = termView(arena, id);
+    if p is PackTerm::Quantifier {
+        q = p as PackTerm::Quantifier;
+        return checkForall(arena, env, q.n, q.gs, q.b, state);
+    };
     if !(p is PackTerm::Call) { return unmodeledProof(state); };
     call = p as PackTerm::Call;
     symbol = proofBuiltin(arena, call.f);
@@ -202,4 +206,40 @@ fn proofCheck(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: Build
         return ProofResult { ok: true, steps: steps, value: checkStep(relation, right.value, left.value), state: right.state };
     };
     return ProofResult { ok: true, steps: steps, value: checkStep(relation, left.value, right.value), state: right.state };
+};
+
+fn checkForall(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, guards: Int, body: Int, state: BuildState) -> ProofResult ~ {
+    allocated = fresh(state);
+    local = -1 - allocated.id;
+    bound = [EnvEntry { name: nameValue(arena, name), value: [word("copy"), intToken(local)] }];
+    for entry in env { bound = push(bound, clone(entry)); };
+    let prefix: StepsResult = StepsResult { ok: true, steps: [step("Havoc", [wInt(local)])], state: allocated.state };
+    for guardId in termItems(arena, guards) {
+        prefix = checkForallGuard(arena, &bound, guardId, prefix);
+        if !prefix.ok { return unmodeledProof(prefix.state); };
+    };
+    checked = proofCheck(arena, &bound, body, prefix.state);
+    if !checked.ok { return checked; };
+    steps = prefix.steps;
+    for s in &checked.steps { steps = push(steps, clone(s)); };
+    steps = push(steps, checked.value);
+    return ProofResult { ok: true, steps: [], value: step("Scoped", [wList(steps)]), state: checked.state };
+};
+
+fn checkForallGuard(arena: &List<AstNode>, env: &List<EnvEntry>, guardId: Int, prefix: StepsResult) -> StepsResult ~ {
+    checked = proofCheck(arena, env, guardId, prefix.state);
+    if !checked.ok { return StepsResult { ok: false, steps: [], state: checked.state }; };
+    steps = prefix.steps;
+    for s in &checked.steps {
+        if !(s is WireVal::WData) || (s as WireVal::WData).name != "ExecutionStep::ApplyFresh" {
+            return StepsResult { ok: false, steps: [], state: checked.state };
+        };
+        steps = push(steps, clone(s));
+    };
+    guardStep = checked.value;
+    if !(guardStep is WireVal::WData) || (guardStep as WireVal::WData).name != "ExecutionStep::Check" {
+        return StepsResult { ok: false, steps: [], state: checked.state };
+    };
+    steps = push(steps, step("Assume", (guardStep as WireVal::WData).fields));
+    return StepsResult { ok: true, steps: steps, state: checked.state };
 };
