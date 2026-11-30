@@ -300,6 +300,7 @@ runInParallel :: Int -> [String] -> IO (TestSummary, Bool)
 runInParallel jobs names = do
     self <- getExecutablePath
     statistics <- lookupEnv "TERSUS_TEST_RTS_STATS"
+    liveDiagnostics <- lookupEnv "TERSUS_TEST_LIVE_DIAGNOSTICS"
     inherited <- getEnvironment
     processors <- availableProcessors
     parent <- getProcessID
@@ -333,7 +334,7 @@ runInParallel jobs names = do
                             compact = host || "testDifferential" `isPrefixOf` name
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
-                        outcome <- try (if host then readHostOutput command else readProcessOutput command "")
+                        outcome <- try (if host || liveDiagnostics == Just "1" then readWorkerOutput command else readProcessOutput command "")
                         finished <- getMonotonicTime
                         putStrLn ("[DONE] " ++ name ++ " " ++ elapsedText (finished - started))
                         pure (name, finished - started, outcome)
@@ -347,9 +348,9 @@ runInParallel jobs names = do
     outcomes <- forM slots $ \(_, done) -> takeMVar done >>= printOutcome
     pure (foldr combineSummaries (testSummary 0 0) (map fst outcomes), all snd outcomes)
 
--- Host workers may time out; keep their diagnostics live without changing stdout summary accounting.
-readHostOutput :: CreateProcess -> IO (ExitCode, String, String)
-readHostOutput command =
+-- A timed-out worker's stdout never reaches summary accounting; keep its diagnostic stream live.
+readWorkerOutput :: CreateProcess -> IO (ExitCode, String, String)
+readWorkerOutput command =
     withSpawnedProcess command{std_in = CreatePipe, std_out = CreatePipe, std_err = Inherit} $ \spawned ->
         case spawned of
             (Just input, Just output, Nothing, process) -> do
