@@ -1,0 +1,590 @@
+import data::ast::ast { AstNode };
+import mir::pack::proofs { PackPayload };
+import mir::encode::proofbuilders { mkInt, mkBool, mkAtom, mkBVar, mkPrimApp, mkRel, mkForall, mkAssert };
+
+// Exact port of BuiltinRegistry.hs pointer/block/uninit primitive contracts
+// into the AstNode arena so builtinCallFacts and statement(ListOp) use the
+// identical contractSteps path as SelfHostedMir.hs.
+// Relation codes: 0=Eq, 1=NotEq, 2=Lt, 3=Gt, 4=LtEq, 5=GtEq.
+
+struct BuiltinSpec {
+    found: Bool,
+    arena: List<AstNode>,
+    params: List<String>,
+    ins: List<Int>,
+    outs: List<Int>
+};
+
+fn noSpec(arena: List<AstNode>) -> BuiltinSpec ~ {
+    return BuiltinSpec { found: false, arena: arena, params: [], ins: [], outs: [] };
+};
+
+fn pBlockField(arena: List<AstNode>, prim: String, varName: String) -> PackPayload ~ {
+    v = mkAtom(arena, varName);
+    return mkPrimApp(v.arena, prim, [v.id]);
+};
+
+fn pBlockFilled(arena: List<AstNode>, bVar: String, idxNode: Int) -> PackPayload ~ {
+    arr = pBlockField(arena, "BlockFilled", bVar);
+    return mkPrimApp(arr.arena, "Get", [arr.id, idxNode]);
+};
+
+fn pBlockAt(arena: List<AstNode>, bVar: String, idxNode: Int) -> PackPayload ~ {
+    arr = pBlockField(arena, "BlockContents", bVar);
+    return mkPrimApp(arr.arena, "Get", [arr.id, idxNode]);
+};
+
+fn pPlus(arena: List<AstNode>, x: Int, y: Int) -> PackPayload ~ {
+    return mkPrimApp(arena, "Plus", [x, y]);
+};
+
+fn pMinus(arena: List<AstNode>, x: Int, y: Int) -> PackPayload ~ {
+    return mkPrimApp(arena, "Minus", [x, y]);
+};
+
+fn pIndexIn(arena: List<AstNode>, j: String, lo: Int, hi: Int, body: Int) -> PackPayload ~ {
+    vj1 = mkBVar(arena, clone(j));
+    g1 = mkRel(vj1.arena, 5, vj1.id, lo);
+    vj2 = mkBVar(g1.arena, clone(j));
+    g2 = mkRel(vj2.arena, 2, vj2.id, hi);
+    return mkForall(g2.arena, j, [g1.id, g2.id], body);
+};
+
+struct ClausesAcc { arena: List<AstNode>, clauses: List<Int> };
+
+fn addClause(acc: ClausesAcc, proofNode: Int) -> ClausesAcc ~ {
+    a = mkAssert(acc.arena, proofNode);
+    return ClausesAcc { arena: a.arena, clauses: push(acc.clauses, a.id) };
+};
+
+fn addAtLeastZero(acc: ClausesAcc, x: Int) -> ClausesAcc ~ {
+    z = mkInt(acc.arena, 0);
+    r = mkRel(z.arena, 5, x, z.id);
+    return addClause(ClausesAcc { arena: r.arena, clauses: acc.clauses }, r.id);
+};
+
+fn addSlotOf(acc: ClausesAcc, bVar: String) -> ClausesAcc ~ {
+    base = pBlockField(acc.arena, "BlockBase", clone(bVar));
+    vp = mkAtom(base.arena, "p");
+    r1 = mkRel(vp.arena, 0, base.id, vp.id);
+    acc = addClause(ClausesAcc { arena: r1.arena, clauses: acc.clauses }, r1.id);
+    vi1 = mkAtom(acc.arena, "i");
+    acc = addAtLeastZero(ClausesAcc { arena: vi1.arena, clauses: acc.clauses }, vi1.id);
+    vi2 = mkAtom(acc.arena, "i");
+    cap = pBlockField(vi2.arena, "BlockCap", bVar);
+    r2 = mkRel(cap.arena, 2, vi2.id, cap.id);
+    return addClause(ClausesAcc { arena: r2.arena, clauses: acc.clauses }, r2.id);
+};
+
+fn addIsFilled(acc: ClausesAcc, bVar: String, idxNode: Int, flag: Bool) -> ClausesAcc ~ {
+    f = pBlockFilled(acc.arena, bVar, idxNode);
+    bv = mkBool(f.arena, flag);
+    r = mkRel(bv.arena, 0, f.id, bv.id);
+    return addClause(ClausesAcc { arena: r.arena, clauses: acc.clauses }, r.id);
+};
+
+fn addIsWhole(acc: ClausesAcc, bVar: String) -> ClausesAcc ~ {
+    st = pBlockField(acc.arena, "BlockStart", clone(bVar));
+    z = mkInt(st.arena, 0);
+    r1 = mkRel(z.arena, 0, st.id, z.id);
+    acc = addClause(ClausesAcc { arena: r1.arena, clauses: acc.clauses }, r1.id);
+    cap = pBlockField(acc.arena, "BlockCap", clone(bVar));
+    orig = pBlockField(cap.arena, "BlockOrigin", bVar);
+    ext = mkPrimApp(orig.arena, "BlockExtent", [orig.id]);
+    r2 = mkRel(ext.arena, 0, cap.id, ext.id);
+    return addClause(ClausesAcc { arena: r2.arena, clauses: acc.clauses }, r2.id);
+};
+
+fn addAllEmpty(acc: ClausesAcc, bVar: String) -> ClausesAcc ~ {
+    z = mkInt(acc.arena, 0);
+    cap = pBlockField(z.arena, "BlockCap", clone(bVar));
+    vj = mkBVar(cap.arena, "j");
+    fl = pBlockFilled(vj.arena, bVar, vj.id);
+    bf = mkBool(fl.arena, false);
+    eq = mkRel(bf.arena, 0, fl.id, bf.id);
+    fa = pIndexIn(eq.arena, "j", z.id, cap.id, eq.id);
+    return addClause(ClausesAcc { arena: fa.arena, clauses: acc.clauses }, fa.id);
+};
+
+fn addNoneFilled(acc: ClausesAcc, bVar: String) -> ClausesAcc ~ {
+    cnt = pBlockField(acc.arena, "BlockCount", bVar);
+    z = mkInt(cnt.arena, 0);
+    r = mkRel(z.arena, 0, cnt.id, z.id);
+    return addClause(ClausesAcc { arena: r.arena, clauses: acc.clauses }, r.id);
+};
+
+fn addNewBlockFacts(acc: ClausesAcc, pNode: Int, nNode: Int) -> ClausesAcc ~ {
+    b1 = pBlockField(acc.arena, "BlockBase", "return");
+    r1 = mkRel(b1.arena, 0, b1.id, pNode);
+    acc = addClause(ClausesAcc { arena: r1.arena, clauses: acc.clauses }, r1.id);
+    c1 = pBlockField(acc.arena, "BlockCap", "return");
+    r2 = mkRel(c1.arena, 0, c1.id, nNode);
+    acc = addClause(ClausesAcc { arena: r2.arena, clauses: acc.clauses }, r2.id);
+    c2 = pBlockField(acc.arena, "BlockCap", "return");
+    z1 = mkInt(c2.arena, 0);
+    r3 = mkRel(z1.arena, 5, c2.id, z1.id);
+    acc = addClause(ClausesAcc { arena: r3.arena, clauses: acc.clauses }, r3.id);
+    s1 = pBlockField(acc.arena, "BlockStart", "return");
+    z2 = mkInt(s1.arena, 0);
+    r4 = mkRel(z2.arena, 0, s1.id, z2.id);
+    acc = addClause(ClausesAcc { arena: r4.arena, clauses: acc.clauses }, r4.id);
+    o1 = pBlockField(acc.arena, "BlockOrigin", "return");
+    ext = mkPrimApp(o1.arena, "BlockExtent", [o1.id]);
+    r5 = mkRel(ext.arena, 0, ext.id, nNode);
+    return addClause(ClausesAcc { arena: r5.arena, clauses: acc.clauses }, r5.id);
+};
+
+fn addNewBlock(acc: ClausesAcc, pNode: Int, nNode: Int) -> ClausesAcc ~ {
+    acc = addNewBlockFacts(acc, pNode, nNode);
+    acc = addNoneFilled(acc, "return");
+    return addAllEmpty(acc, "return");
+};
+
+fn addKeeps(acc: ClausesAcc, rVar: String, bVar: String) -> ClausesAcc ~ {
+    prims = ["BlockBase", "BlockCap", "BlockOrigin", "BlockStart"];
+    for pr in &prims {
+        lhs = pBlockField(acc.arena, clone(pr), clone(rVar));
+        rhs = pBlockField(lhs.arena, clone(pr), clone(bVar));
+        eq = mkRel(rhs.arena, 0, lhs.id, rhs.id);
+        acc = addClause(ClausesAcc { arena: eq.arena, clauses: acc.clauses }, eq.id);
+    };
+    return acc;
+};
+
+fn addSameExcept(acc: ClausesAcc, rVar: String, bVar: String, iNode: Int) -> ClausesAcc ~ {
+    // filled
+    z1 = mkInt(acc.arena, 0);
+    cap1 = pBlockField(z1.arena, "BlockCap", clone(bVar));
+    j1a = mkBVar(cap1.arena, "j"); g1a = mkRel(j1a.arena, 5, j1a.id, z1.id);
+    j1b = mkBVar(g1a.arena, "j"); g1b = mkRel(j1b.arena, 2, j1b.id, cap1.id);
+    j1c = mkBVar(g1b.arena, "j"); g1c = mkRel(j1c.arena, 1, j1c.id, iNode);
+    j1d = mkBVar(g1c.arena, "j"); lhs1 = pBlockFilled(j1d.arena, clone(rVar), j1d.id);
+    j1e = mkBVar(lhs1.arena, "j"); rhs1 = pBlockFilled(j1e.arena, clone(bVar), j1e.id);
+    eq1 = mkRel(rhs1.arena, 0, lhs1.id, rhs1.id);
+    fa1 = mkForall(eq1.arena, "j", [g1a.id, g1b.id, g1c.id], eq1.id);
+    acc = addClause(ClausesAcc { arena: fa1.arena, clauses: acc.clauses }, fa1.id);
+    // contents
+    z2 = mkInt(acc.arena, 0);
+    cap2 = pBlockField(z2.arena, "BlockCap", clone(bVar));
+    j2a = mkBVar(cap2.arena, "j"); g2a = mkRel(j2a.arena, 5, j2a.id, z2.id);
+    j2b = mkBVar(g2a.arena, "j"); g2b = mkRel(j2b.arena, 2, j2b.id, cap2.id);
+    j2c = mkBVar(g2b.arena, "j"); g2c = mkRel(j2c.arena, 1, j2c.id, iNode);
+    j2d = mkBVar(g2c.arena, "j"); lhs2 = pBlockAt(j2d.arena, rVar, j2d.id);
+    j2e = mkBVar(lhs2.arena, "j"); rhs2 = pBlockAt(j2e.arena, bVar, j2e.id);
+    eq2 = mkRel(rhs2.arena, 0, lhs2.id, rhs2.id);
+    fa2 = mkForall(eq2.arena, "j", [g2a.id, g2b.id, g2c.id], eq2.id);
+    return addClause(ClausesAcc { arena: fa2.arena, clauses: acc.clauses }, fa2.id);
+};
+
+fn addEmptied(acc: ClausesAcc, rVar: String, bVar: String, iNode: Int) -> ClausesAcc ~ {
+    acc = addKeeps(acc, clone(rVar), clone(bVar));
+    acc = addIsFilled(acc, clone(rVar), iNode, false);
+    c1 = pBlockField(acc.arena, "BlockCount", clone(rVar));
+    c2 = pBlockField(c1.arena, "BlockCount", clone(bVar));
+    one = mkInt(c2.arena, 1);
+    sub = pMinus(one.arena, c2.id, one.id);
+    eq = mkRel(sub.arena, 0, c1.id, sub.id);
+    acc = addClause(ClausesAcc { arena: eq.arena, clauses: acc.clauses }, eq.id);
+    return addSameExcept(acc, rVar, bVar, iNode);
+};
+
+// Look up primitive contract by MIR listOp word or AstBuiltin Primitive name.
+fn builtinSpecFor(arena: List<AstNode>, name: &String) -> BuiltinSpec ~ {
+    if name = "addrNull" || name = "AddrNull" {
+        return BuiltinSpec { found: true, arena: arena, params: [], ins: [], outs: [] };
+    };
+    if name = "addrOffset" || name = "AddrOffset" {
+        return BuiltinSpec { found: true, arena: arena, params: ["p", "i"], ins: [], outs: [] };
+    };
+    if name = "addrCast" || name = "AddrCast" {
+        return BuiltinSpec { found: true, arena: arena, params: ["p"], ins: [], outs: [] };
+    };
+    if name = "addrToInt" || name = "AddrToInt" {
+        return BuiltinSpec { found: true, arena: arena, params: ["p"], ins: [], outs: [] };
+    };
+    if name = "addrFromInt" || name = "AddrFromInt" {
+        ret = mkAtom(arena, "return");
+        ti = mkPrimApp(ret.arena, "AddrToInt", [ret.id]);
+        vn = mkAtom(ti.arena, "n");
+        eq = mkRel(vn.arena, 0, ti.id, vn.id);
+        out = addClause(ClausesAcc { arena: eq.arena, clauses: [] }, eq.id);
+        return BuiltinSpec { found: true, arena: out.arena, params: ["n"], ins: [], outs: out.clauses };
+    };
+    if name = "addrAlloc" || name = "AddrAlloc" {
+        vn = mkAtom(arena, "n");
+        ins = addAtLeastZero(ClausesAcc { arena: vn.arena, clauses: [] }, vn.id);
+        return BuiltinSpec { found: true, arena: ins.arena, params: ["n"], ins: ins.clauses, outs: [] };
+    };
+    if name = "blockNew" || name = "BlockNew" {
+        vp = mkAtom(arena, "p");
+        vn = mkAtom(vp.arena, "n");
+        outs = addNewBlock(ClausesAcc { arena: vn.arena, clauses: [] }, vp.id, vn.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "n"], ins: [], outs: outs.clauses };
+    };
+    if name = "addrGet" || name = "AddrGet" || name = "addrTake" || name = "AddrTake" {
+        ins = addSlotOf(ClausesAcc { arena: arena, clauses: [] }, "b");
+        vi = mkAtom(ins.arena, "i");
+        ins = addIsFilled(ClausesAcc { arena: vi.arena, clauses: ins.clauses }, "b", vi.id, true);
+        ret = mkAtom(ins.arena, "return");
+        vi2 = mkAtom(ret.arena, "i");
+        at = pBlockAt(vi2.arena, "b", vi2.id);
+        eq = mkRel(at.arena, 0, ret.id, at.id);
+        outs = addClause(ClausesAcc { arena: eq.arena, clauses: [] }, eq.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "i", "b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "addrWrite" || name = "AddrWrite" {
+        ins = addSlotOf(ClausesAcc { arena: arena, clauses: [] }, "b");
+        vi = mkAtom(ins.arena, "i");
+        ins = addIsFilled(ClausesAcc { arena: vi.arena, clauses: ins.clauses }, "b", vi.id, false);
+        outs = addKeeps(ClausesAcc { arena: ins.arena, clauses: [] }, "return", "b");
+        c1 = pBlockField(outs.arena, "BlockCount", "return");
+        c2 = pBlockField(c1.arena, "BlockCount", "b");
+        one = mkInt(c2.arena, 1);
+        pl = pPlus(one.arena, c2.id, one.id);
+        eq1 = mkRel(pl.arena, 0, c1.id, pl.id);
+        outs = addClause(ClausesAcc { arena: eq1.arena, clauses: outs.clauses }, eq1.id);
+        vi2 = mkAtom(outs.arena, "i");
+        outs = addIsFilled(ClausesAcc { arena: vi2.arena, clauses: outs.clauses }, "return", vi2.id, true);
+        vi3 = mkAtom(outs.arena, "i");
+        at = pBlockAt(vi3.arena, "return", vi3.id);
+        vx = mkAtom(at.arena, "x");
+        eq2 = mkRel(vx.arena, 0, at.id, vx.id);
+        outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        vi4 = mkAtom(outs.arena, "i");
+        outs = addSameExcept(ClausesAcc { arena: vi4.arena, clauses: outs.clauses }, "return", "b", vi4.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "i", "x", "b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockTaken" || name = "BlockTaken" {
+        vi = mkAtom(arena, "i");
+        outs = addEmptied(ClausesAcc { arena: vi.arena, clauses: [] }, "return", "b", vi.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["b", "i"], ins: [], outs: outs.clauses };
+    };
+    if name = "addrDropValue" || name = "AddrDropValue" {
+        ins = addSlotOf(ClausesAcc { arena: arena, clauses: [] }, "b");
+        vi = mkAtom(ins.arena, "i");
+        ins = addIsFilled(ClausesAcc { arena: vi.arena, clauses: ins.clauses }, "b", vi.id, true);
+        vi2 = mkAtom(ins.arena, "i");
+        outs = addEmptied(ClausesAcc { arena: vi2.arena, clauses: [] }, "return", "b", vi2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "i", "b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "addrDropRange" || name = "AddrDropRange" {
+        base = pBlockField(arena, "BlockBase", "b");
+        vp = mkAtom(base.arena, "p");
+        r1 = mkRel(vp.arena, 0, base.id, vp.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: [] }, r1.id);
+        vi = mkAtom(ins.arena, "i"); ins = addAtLeastZero(ClausesAcc { arena: vi.arena, clauses: ins.clauses }, vi.id);
+        vn = mkAtom(ins.arena, "n"); ins = addAtLeastZero(ClausesAcc { arena: vn.arena, clauses: ins.clauses }, vn.id);
+        vi2 = mkAtom(ins.arena, "i"); vn2 = mkAtom(vi2.arena, "n");
+        inSum = pPlus(vn2.arena, vi2.id, vn2.id);
+        cap = pBlockField(inSum.arena, "BlockCap", "b");
+        r2 = mkRel(cap.arena, 4, inSum.id, cap.id);
+        ins = addClause(ClausesAcc { arena: r2.arena, clauses: ins.clauses }, r2.id);
+        vi3 = mkAtom(ins.arena, "i"); vi4 = mkAtom(vi3.arena, "i"); vn3 = mkAtom(vi4.arena, "n");
+        hi1 = pPlus(vn3.arena, vi4.id, vn3.id);
+        vj1 = mkBVar(hi1.arena, "j"); fl1 = pBlockFilled(vj1.arena, "b", vj1.id);
+        bt = mkBool(fl1.arena, true); eqf1 = mkRel(bt.arena, 0, fl1.id, bt.id);
+        fa1 = pIndexIn(eqf1.arena, "j", vi3.id, hi1.id, eqf1.id);
+        ins = addClause(ClausesAcc { arena: fa1.arena, clauses: ins.clauses }, fa1.id);
+
+        outs = addKeeps(ClausesAcc { arena: ins.arena, clauses: [] }, "return", "b");
+        // j in i..i+n => filled(return, j) = false
+        oi1 = mkAtom(outs.arena, "i"); oi2 = mkAtom(oi1.arena, "i"); on1 = mkAtom(oi2.arena, "n");
+        ohi1 = pPlus(on1.arena, oi2.id, on1.id);
+        oj1 = mkBVar(ohi1.arena, "j"); ofl1 = pBlockFilled(oj1.arena, "return", oj1.id);
+        obf = mkBool(ofl1.arena, false); oeq1 = mkRel(obf.arena, 0, ofl1.id, obf.id);
+        ofa1 = pIndexIn(oeq1.arena, "j", oi1.id, ohi1.id, oeq1.id);
+        outs = addClause(ClausesAcc { arena: ofa1.arena, clauses: outs.clauses }, ofa1.id);
+        // j in 0..i => filled(return, j) = filled(b, j)
+        oz = mkInt(outs.arena, 0); oi3 = mkAtom(oz.arena, "i");
+        oj2 = mkBVar(oi3.arena, "j"); olhs2 = pBlockFilled(oj2.arena, "return", oj2.id);
+        oj2b = mkBVar(olhs2.arena, "j"); orhs2 = pBlockFilled(oj2b.arena, "b", oj2b.id);
+        oeq2 = mkRel(orhs2.arena, 0, olhs2.id, orhs2.id);
+        ofa2 = pIndexIn(oeq2.arena, "j", oz.id, oi3.id, oeq2.id);
+        outs = addClause(ClausesAcc { arena: ofa2.arena, clauses: outs.clauses }, ofa2.id);
+        // j in i+n..cap(b) => filled(return, j) = filled(b, j)
+        oi4 = mkAtom(outs.arena, "i"); on2 = mkAtom(oi4.arena, "n"); olo3 = pPlus(on2.arena, oi4.id, on2.id);
+        ocap = pBlockField(olo3.arena, "BlockCap", "b");
+        oj3 = mkBVar(ocap.arena, "j"); olhs3 = pBlockFilled(oj3.arena, "return", oj3.id);
+        oj3b = mkBVar(olhs3.arena, "j"); orhs3 = pBlockFilled(oj3b.arena, "b", oj3b.id);
+        oeq3 = mkRel(orhs3.arena, 0, olhs3.id, orhs3.id);
+        ofa3 = pIndexIn(oeq3.arena, "j", olo3.id, ocap.id, oeq3.id);
+        outs = addClause(ClausesAcc { arena: ofa3.arena, clauses: outs.clauses }, ofa3.id);
+        // contents(return) = contents(b)
+        oc1 = pBlockField(outs.arena, "BlockContents", "return");
+        oc2 = pBlockField(oc1.arena, "BlockContents", "b");
+        oeq4 = mkRel(oc2.arena, 0, oc1.id, oc2.id);
+        outs = addClause(ClausesAcc { arena: oeq4.arena, clauses: outs.clauses }, oeq4.id);
+        // count(return) = count(b) - n
+        ok1 = pBlockField(outs.arena, "BlockCount", "return");
+        ok2 = pBlockField(ok1.arena, "BlockCount", "b");
+        on3 = mkAtom(ok2.arena, "n");
+        osub = pMinus(on3.arena, ok2.id, on3.id);
+        oeq5 = mkRel(osub.arena, 0, ok1.id, osub.id);
+        outs = addClause(ClausesAcc { arena: oeq5.arena, clauses: outs.clauses }, oeq5.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "i", "n", "b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "addrResize" || name = "AddrResize" {
+        base = pBlockField(arena, "BlockBase", "b");
+        vp = mkAtom(base.arena, "p");
+        r1 = mkRel(vp.arena, 0, base.id, vp.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: [] }, r1.id);
+        vn = mkAtom(ins.arena, "n");
+        ins = addAtLeastZero(ClausesAcc { arena: vn.arena, clauses: ins.clauses }, vn.id);
+        ins = addIsWhole(ins, "b");
+        vn2 = mkAtom(ins.arena, "n");
+        cap = pBlockField(vn2.arena, "BlockCap", "b");
+        vj = mkBVar(cap.arena, "j"); fl = pBlockFilled(vj.arena, "b", vj.id);
+        bf = mkBool(fl.arena, false); eq = mkRel(bf.arena, 0, fl.id, bf.id);
+        fa = pIndexIn(eq.arena, "j", vn2.id, cap.id, eq.id);
+        ins = addClause(ClausesAcc { arena: fa.arena, clauses: ins.clauses }, fa.id);
+        return BuiltinSpec { found: true, arena: ins.arena, params: ["p", "n", "b"], ins: ins.clauses, outs: [] };
+    };
+    if name = "blockResized" || name = "BlockResized" {
+        vq = mkAtom(arena, "q"); vn = mkAtom(vq.arena, "n");
+        outs = addNewBlockFacts(ClausesAcc { arena: vn.arena, clauses: [] }, vq.id, vn.id);
+        c1 = pBlockField(outs.arena, "BlockCount", "return");
+        c2 = pBlockField(c1.arena, "BlockCount", "b");
+        eqc = mkRel(c2.arena, 0, c1.id, c2.id);
+        outs = addClause(ClausesAcc { arena: eqc.arena, clauses: outs.clauses }, eqc.id);
+        // filled preserved for 0 <= j < n && j < cap(b)
+        z1 = mkInt(outs.arena, 0); n1 = mkAtom(z1.arena, "n"); cap1 = pBlockField(n1.arena, "BlockCap", "b");
+        j1a = mkBVar(cap1.arena, "j"); g1a = mkRel(j1a.arena, 5, j1a.id, z1.id);
+        j1b = mkBVar(g1a.arena, "j"); g1b = mkRel(j1b.arena, 2, j1b.id, n1.id);
+        j1c = mkBVar(g1b.arena, "j"); g1c = mkRel(j1c.arena, 2, j1c.id, cap1.id);
+        j1d = mkBVar(g1c.arena, "j"); lhs1 = pBlockFilled(j1d.arena, "return", j1d.id);
+        j1e = mkBVar(lhs1.arena, "j"); rhs1 = pBlockFilled(j1e.arena, "b", j1e.id);
+        eq1 = mkRel(rhs1.arena, 0, lhs1.id, rhs1.id);
+        fa1 = mkForall(eq1.arena, "j", [g1a.id, g1b.id, g1c.id], eq1.id);
+        outs = addClause(ClausesAcc { arena: fa1.arena, clauses: outs.clauses }, fa1.id);
+        // contents preserved for 0 <= j < n && j < cap(b)
+        z2 = mkInt(outs.arena, 0); n2 = mkAtom(z2.arena, "n"); cap2 = pBlockField(n2.arena, "BlockCap", "b");
+        j2a = mkBVar(cap2.arena, "j"); g2a = mkRel(j2a.arena, 5, j2a.id, z2.id);
+        j2b = mkBVar(g2a.arena, "j"); g2b = mkRel(j2b.arena, 2, j2b.id, n2.id);
+        j2c = mkBVar(g2b.arena, "j"); g2c = mkRel(j2c.arena, 2, j2c.id, cap2.id);
+        j2d = mkBVar(g2c.arena, "j"); lhs2 = pBlockAt(j2d.arena, "return", j2d.id);
+        j2e = mkBVar(lhs2.arena, "j"); rhs2 = pBlockAt(j2e.arena, "b", j2e.id);
+        eq2 = mkRel(rhs2.arena, 0, lhs2.id, rhs2.id);
+        fa2 = mkForall(eq2.arena, "j", [g2a.id, g2b.id, g2c.id], eq2.id);
+        outs = addClause(ClausesAcc { arena: fa2.arena, clauses: outs.clauses }, fa2.id);
+        // cap(b) <= j < n => filled(return, j) = false
+        cap3 = pBlockField(outs.arena, "BlockCap", "b"); n3 = mkAtom(cap3.arena, "n");
+        j3a = mkBVar(n3.arena, "j"); g3a = mkRel(j3a.arena, 5, j3a.id, cap3.id);
+        j3b = mkBVar(g3a.arena, "j"); g3b = mkRel(j3b.arena, 2, j3b.id, n3.id);
+        j3c = mkBVar(g3b.arena, "j"); lhs3 = pBlockFilled(j3c.arena, "return", j3c.id);
+        bf = mkBool(lhs3.arena, false); eq3 = mkRel(bf.arena, 0, lhs3.id, bf.id);
+        fa3 = mkForall(eq3.arena, "j", [g3a.id, g3b.id], eq3.id);
+        outs = addClause(ClausesAcc { arena: fa3.arena, clauses: outs.clauses }, fa3.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["b", "q", "n"], ins: [], outs: outs.clauses };
+    };
+    if name = "addrFree" || name = "AddrFree" {
+        base = pBlockField(arena, "BlockBase", "b");
+        vp = mkAtom(base.arena, "p");
+        r1 = mkRel(vp.arena, 0, base.id, vp.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: [] }, r1.id);
+        ins = addIsWhole(ins, "b");
+        ins = addNoneFilled(ins, "b");
+        ret = mkAtom(ins.arena, "return");
+        z = mkInt(ret.arena, 0);
+        eq = mkRel(z.arena, 0, ret.id, z.id);
+        outs = addClause(ClausesAcc { arena: eq.arena, clauses: [] }, eq.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockSplitLo" || name = "BlockSplitLo" {
+        vi = mkAtom(arena, "i"); ins = addAtLeastZero(ClausesAcc { arena: vi.arena, clauses: [] }, vi.id);
+        vi2 = mkAtom(ins.arena, "i"); cap = pBlockField(vi2.arena, "BlockCap", "b");
+        r1 = mkRel(cap.arena, 4, vi2.id, cap.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: ins.clauses }, r1.id);
+        outs = ClausesAcc { arena: ins.arena, clauses: [] };
+        b1 = pBlockField(outs.arena, "BlockBase", "return"); b2 = pBlockField(b1.arena, "BlockBase", "b");
+        eq1 = mkRel(b2.arena, 0, b1.id, b2.id); outs = addClause(ClausesAcc { arena: eq1.arena, clauses: outs.clauses }, eq1.id);
+        c1 = pBlockField(outs.arena, "BlockCap", "return"); vi3 = mkAtom(c1.arena, "i");
+        eq2 = mkRel(vi3.arena, 0, c1.id, vi3.id); outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        o1 = pBlockField(outs.arena, "BlockOrigin", "return"); o2 = pBlockField(o1.arena, "BlockOrigin", "b");
+        eq3 = mkRel(o2.arena, 0, o1.id, o2.id); outs = addClause(ClausesAcc { arena: eq3.arena, clauses: outs.clauses }, eq3.id);
+        s1 = pBlockField(outs.arena, "BlockStart", "return"); s2 = pBlockField(s1.arena, "BlockStart", "b");
+        eq4 = mkRel(s2.arena, 0, s1.id, s2.id); outs = addClause(ClausesAcc { arena: eq4.arena, clauses: outs.clauses }, eq4.id);
+        k1 = pBlockField(outs.arena, "BlockCount", "return"); z1 = mkInt(k1.arena, 0);
+        eq5 = mkRel(z1.arena, 5, k1.id, z1.id); outs = addClause(ClausesAcc { arena: eq5.arena, clauses: outs.clauses }, eq5.id);
+        k2 = pBlockField(outs.arena, "BlockCount", "return"); k3 = pBlockField(k2.arena, "BlockCount", "b");
+        eq6 = mkRel(k3.arena, 4, k2.id, k3.id); outs = addClause(ClausesAcc { arena: eq6.arena, clauses: outs.clauses }, eq6.id);
+        z2 = mkInt(outs.arena, 0); vi4 = mkAtom(z2.arena, "i");
+        j1 = mkBVar(vi4.arena, "j"); fl1 = pBlockFilled(j1.arena, "return", j1.id);
+        j1b = mkBVar(fl1.arena, "j"); fl2 = pBlockFilled(j1b.arena, "b", j1b.id);
+        eq7 = mkRel(fl2.arena, 0, fl1.id, fl2.id); fa1 = pIndexIn(eq7.arena, "j", z2.id, vi4.id, eq7.id);
+        outs = addClause(ClausesAcc { arena: fa1.arena, clauses: outs.clauses }, fa1.id);
+        z3 = mkInt(outs.arena, 0); vi5 = mkAtom(z3.arena, "i");
+        j2 = mkBVar(vi5.arena, "j"); at1 = pBlockAt(j2.arena, "return", j2.id);
+        j2b = mkBVar(at1.arena, "j"); at2 = pBlockAt(j2b.arena, "b", j2b.id);
+        eq8 = mkRel(at2.arena, 0, at1.id, at2.id); fa2 = pIndexIn(eq8.arena, "j", z3.id, vi5.id, eq8.id);
+        outs = addClause(ClausesAcc { arena: fa2.arena, clauses: outs.clauses }, fa2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["b", "i"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockSplitHi" || name = "BlockSplitHi" {
+        vi = mkAtom(arena, "i"); ins = addAtLeastZero(ClausesAcc { arena: vi.arena, clauses: [] }, vi.id);
+        vi2 = mkAtom(ins.arena, "i"); cap = pBlockField(vi2.arena, "BlockCap", "b");
+        r1 = mkRel(cap.arena, 4, vi2.id, cap.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: ins.clauses }, r1.id);
+        outs = ClausesAcc { arena: ins.arena, clauses: [] };
+        b1 = pBlockField(outs.arena, "BlockBase", "return"); b2 = pBlockField(b1.arena, "BlockBase", "b");
+        vi3 = mkAtom(b2.arena, "i"); off = mkPrimApp(vi3.arena, "AddrOffset", [b2.id, vi3.id]);
+        eq1 = mkRel(off.arena, 0, b1.id, off.id); outs = addClause(ClausesAcc { arena: eq1.arena, clauses: outs.clauses }, eq1.id);
+        c1 = pBlockField(outs.arena, "BlockCap", "return"); c2 = pBlockField(c1.arena, "BlockCap", "b");
+        vi4 = mkAtom(c2.arena, "i"); cdiff = pMinus(vi4.arena, c2.id, vi4.id);
+        eq2 = mkRel(cdiff.arena, 0, c1.id, cdiff.id); outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        o1 = pBlockField(outs.arena, "BlockOrigin", "return"); o2 = pBlockField(o1.arena, "BlockOrigin", "b");
+        eq3 = mkRel(o2.arena, 0, o1.id, o2.id); outs = addClause(ClausesAcc { arena: eq3.arena, clauses: outs.clauses }, eq3.id);
+        s1 = pBlockField(outs.arena, "BlockStart", "return"); s2 = pBlockField(s1.arena, "BlockStart", "b");
+        vi5 = mkAtom(s2.arena, "i"); ssum = pPlus(vi5.arena, s2.id, vi5.id);
+        eq4 = mkRel(ssum.arena, 0, s1.id, ssum.id); outs = addClause(ClausesAcc { arena: eq4.arena, clauses: outs.clauses }, eq4.id);
+        k1 = pBlockField(outs.arena, "BlockCount", "return"); k2 = pBlockField(k1.arena, "BlockCount", "b");
+        vb = mkAtom(k2.arena, "b"); vi6 = mkAtom(vb.arena, "i");
+        slo = mkPrimApp(vi6.arena, "BlockSplitLo", [vb.id, vi6.id]);
+        klo = mkPrimApp(slo.arena, "BlockCount", [slo.id]);
+        kdiff = pMinus(klo.arena, k2.id, klo.id);
+        eq5 = mkRel(kdiff.arena, 0, k1.id, kdiff.id); outs = addClause(ClausesAcc { arena: eq5.arena, clauses: outs.clauses }, eq5.id);
+        k3 = pBlockField(outs.arena, "BlockCount", "return"); z1 = mkInt(k3.arena, 0);
+        eq6 = mkRel(z1.arena, 5, k3.id, z1.id); outs = addClause(ClausesAcc { arena: eq6.arena, clauses: outs.clauses }, eq6.id);
+        // filled
+        z2 = mkInt(outs.arena, 0); cap3 = pBlockField(z2.arena, "BlockCap", "b"); vi7 = mkAtom(cap3.arena, "i");
+        hi1 = pMinus(vi7.arena, cap3.id, vi7.id);
+        j1 = mkBVar(hi1.arena, "j"); fl1 = pBlockFilled(j1.arena, "return", j1.id);
+        vi8 = mkAtom(fl1.arena, "i"); j1b = mkBVar(vi8.arena, "j"); sh1 = pPlus(j1b.arena, vi8.id, j1b.id);
+        fl2 = pBlockFilled(sh1.arena, "b", sh1.id);
+        eq7 = mkRel(fl2.arena, 0, fl1.id, fl2.id); fa1 = pIndexIn(eq7.arena, "j", z2.id, hi1.id, eq7.id);
+        outs = addClause(ClausesAcc { arena: fa1.arena, clauses: outs.clauses }, fa1.id);
+        // contents
+        z3 = mkInt(outs.arena, 0); cap4 = pBlockField(z3.arena, "BlockCap", "b"); vi9 = mkAtom(cap4.arena, "i");
+        hi2 = pMinus(vi9.arena, cap4.id, vi9.id);
+        j2 = mkBVar(hi2.arena, "j"); at1 = pBlockAt(j2.arena, "return", j2.id);
+        vi10 = mkAtom(at1.arena, "i"); j2b = mkBVar(vi10.arena, "j"); sh2 = pPlus(j2b.arena, vi10.id, j2b.id);
+        at2 = pBlockAt(sh2.arena, "b", sh2.id);
+        eq8 = mkRel(at2.arena, 0, at1.id, at2.id); fa2 = pIndexIn(eq8.arena, "j", z3.id, hi2.id, eq8.id);
+        outs = addClause(ClausesAcc { arena: fa2.arena, clauses: outs.clauses }, fa2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["b", "i"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockJoin" || name = "BlockJoin" {
+        o1 = pBlockField(arena, "BlockOrigin", "lo"); o2 = pBlockField(o1.arena, "BlockOrigin", "hi");
+        r1 = mkRel(o2.arena, 0, o1.id, o2.id);
+        ins = addClause(ClausesAcc { arena: r1.arena, clauses: [] }, r1.id);
+        sh = pBlockField(ins.arena, "BlockStart", "hi"); sl = pBlockField(sh.arena, "BlockStart", "lo");
+        cl = pBlockField(sl.arena, "BlockCap", "lo"); sum1 = pPlus(cl.arena, sl.id, cl.id);
+        r2 = mkRel(sum1.arena, 0, sh.id, sum1.id);
+        ins = addClause(ClausesAcc { arena: r2.arena, clauses: ins.clauses }, r2.id);
+        outs = ClausesAcc { arena: ins.arena, clauses: [] };
+        b1 = pBlockField(outs.arena, "BlockBase", "return"); b2 = pBlockField(b1.arena, "BlockBase", "lo");
+        eq1 = mkRel(b2.arena, 0, b1.id, b2.id); outs = addClause(ClausesAcc { arena: eq1.arena, clauses: outs.clauses }, eq1.id);
+        c1 = pBlockField(outs.arena, "BlockCap", "return"); clo = pBlockField(c1.arena, "BlockCap", "lo");
+        chi = pBlockField(clo.arena, "BlockCap", "hi"); csum = pPlus(chi.arena, clo.id, chi.id);
+        eq2 = mkRel(csum.arena, 0, c1.id, csum.id); outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        or1 = pBlockField(outs.arena, "BlockOrigin", "return"); or2 = pBlockField(or1.arena, "BlockOrigin", "lo");
+        eq3 = mkRel(or2.arena, 0, or1.id, or2.id); outs = addClause(ClausesAcc { arena: eq3.arena, clauses: outs.clauses }, eq3.id);
+        sr1 = pBlockField(outs.arena, "BlockStart", "return"); sr2 = pBlockField(sr1.arena, "BlockStart", "lo");
+        eq4 = mkRel(sr2.arena, 0, sr1.id, sr2.id); outs = addClause(ClausesAcc { arena: eq4.arena, clauses: outs.clauses }, eq4.id);
+        kr1 = pBlockField(outs.arena, "BlockCount", "return"); klo = pBlockField(kr1.arena, "BlockCount", "lo");
+        khi = pBlockField(klo.arena, "BlockCount", "hi"); ksum = pPlus(khi.arena, klo.id, khi.id);
+        eq5 = mkRel(ksum.arena, 0, kr1.id, ksum.id); outs = addClause(ClausesAcc { arena: eq5.arena, clauses: outs.clauses }, eq5.id);
+        // lo filled & contents
+        z1 = mkInt(outs.arena, 0); clo1 = pBlockField(z1.arena, "BlockCap", "lo");
+        j1 = mkBVar(clo1.arena, "j"); fl1 = pBlockFilled(j1.arena, "return", j1.id);
+        j1b = mkBVar(fl1.arena, "j"); fl2 = pBlockFilled(j1b.arena, "lo", j1b.id);
+        eq6 = mkRel(fl2.arena, 0, fl1.id, fl2.id); fa1 = pIndexIn(eq6.arena, "j", z1.id, clo1.id, eq6.id);
+        outs = addClause(ClausesAcc { arena: fa1.arena, clauses: outs.clauses }, fa1.id);
+        z2 = mkInt(outs.arena, 0); clo2 = pBlockField(z2.arena, "BlockCap", "lo");
+        j2 = mkBVar(clo2.arena, "j"); at1 = pBlockAt(j2.arena, "return", j2.id);
+        j2b = mkBVar(at1.arena, "j"); at2 = pBlockAt(j2b.arena, "lo", j2b.id);
+        eq7 = mkRel(at2.arena, 0, at1.id, at2.id); fa2 = pIndexIn(eq7.arena, "j", z2.id, clo2.id, eq7.id);
+        outs = addClause(ClausesAcc { arena: fa2.arena, clauses: outs.clauses }, fa2.id);
+        // hi filled & contents
+        clo3 = pBlockField(outs.arena, "BlockCap", "lo"); clo3b = pBlockField(clo3.arena, "BlockCap", "lo");
+        chi3 = pBlockField(clo3b.arena, "BlockCap", "hi"); hi3 = pPlus(chi3.arena, clo3b.id, chi3.id);
+        j3 = mkBVar(hi3.arena, "j"); fl3 = pBlockFilled(j3.arena, "return", j3.id);
+        j3b = mkBVar(fl3.arena, "j"); clo3c = pBlockField(j3b.arena, "BlockCap", "lo");
+        sh3 = pMinus(clo3c.arena, j3b.id, clo3c.id); fl4 = pBlockFilled(sh3.arena, "hi", sh3.id);
+        eq8 = mkRel(fl4.arena, 0, fl3.id, fl4.id); fa3 = pIndexIn(eq8.arena, "j", clo3.id, hi3.id, eq8.id);
+        outs = addClause(ClausesAcc { arena: fa3.arena, clauses: outs.clauses }, fa3.id);
+        clo4 = pBlockField(outs.arena, "BlockCap", "lo"); clo4b = pBlockField(clo4.arena, "BlockCap", "lo");
+        chi4 = pBlockField(clo4b.arena, "BlockCap", "hi"); hi4 = pPlus(chi4.arena, clo4b.id, chi4.id);
+        j4 = mkBVar(hi4.arena, "j"); at3 = pBlockAt(j4.arena, "return", j4.id);
+        j4b = mkBVar(at3.arena, "j"); clo4c = pBlockField(j4b.arena, "BlockCap", "lo");
+        sh4 = pMinus(clo4c.arena, j4b.id, clo4c.id); at4 = pBlockAt(sh4.arena, "hi", sh4.id);
+        eq9 = mkRel(at4.arena, 0, at3.id, at4.id); fa4 = pIndexIn(eq9.arena, "j", clo4.id, hi4.id, eq9.id);
+        outs = addClause(ClausesAcc { arena: fa4.arena, clauses: outs.clauses }, fa4.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["lo", "hi"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockAssume" || name = "BlockAssume" {
+        vn = mkAtom(arena, "n"); ins = addAtLeastZero(ClausesAcc { arena: vn.arena, clauses: [] }, vn.id);
+        vp = mkAtom(ins.arena, "p"); vn2 = mkAtom(vp.arena, "n");
+        outs = addNewBlock(ClausesAcc { arena: vn2.arena, clauses: [] }, vp.id, vn2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "n"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockAssumeShared" || name = "BlockAssumeShared" {
+        vn = mkAtom(arena, "n");
+        ins = addAtLeastZero(ClausesAcc { arena: vn.arena, clauses: [] }, vn.id);
+        vp = mkAtom(ins.arena, "p");
+        vn2 = mkAtom(vp.arena, "n");
+        facts = addNewBlockFacts(ClausesAcc { arena: vn2.arena, clauses: [] }, vp.id, vn2.id);
+        cnt = pBlockField(facts.arena, "BlockCount", "return");
+        eq1 = mkRel(cnt.arena, 0, cnt.id, vn2.id);
+        facts = addClause(ClausesAcc { arena: eq1.arena, clauses: facts.clauses }, eq1.id);
+        zero = mkInt(facts.arena, 0);
+        j = mkBVar(zero.arena, "j");
+        filled = pBlockFilled(j.arena, "return", j.id);
+        truth = mkBool(filled.arena, true);
+        eq2 = mkRel(truth.arena, 0, filled.id, truth.id);
+        range = pIndexIn(eq2.arena, "j", zero.id, vn2.id, eq2.id);
+        outs = addClause(ClausesAcc { arena: range.arena, clauses: facts.clauses }, range.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["p", "n"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "blockCast" || name = "BlockCast" {
+        ins = addNoneFilled(ClausesAcc { arena: arena, clauses: [] }, "b");
+        outs = ClausesAcc { arena: ins.arena, clauses: [] };
+        b1 = pBlockField(outs.arena, "BlockBase", "return"); b2 = pBlockField(b1.arena, "BlockBase", "b");
+        bc = mkPrimApp(b2.arena, "AddrCast", [b2.id]);
+        eq1 = mkRel(bc.arena, 0, b1.id, bc.id); outs = addClause(ClausesAcc { arena: eq1.arena, clauses: outs.clauses }, eq1.id);
+        c1 = pBlockField(outs.arena, "BlockCap", "return"); c2 = pBlockField(c1.arena, "BlockCap", "b");
+        eq2 = mkRel(c2.arena, 0, c1.id, c2.id); outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        o1 = pBlockField(outs.arena, "BlockOrigin", "return"); o2 = pBlockField(o1.arena, "BlockOrigin", "b");
+        eq3 = mkRel(o2.arena, 0, o1.id, o2.id); outs = addClause(ClausesAcc { arena: eq3.arena, clauses: outs.clauses }, eq3.id);
+        s1 = pBlockField(outs.arena, "BlockStart", "return"); s2 = pBlockField(s1.arena, "BlockStart", "b");
+        eq4 = mkRel(s2.arena, 0, s1.id, s2.id); outs = addClause(ClausesAcc { arena: eq4.arena, clauses: outs.clauses }, eq4.id);
+        outs = addNoneFilled(outs, "return");
+        outs = addAllEmpty(outs, "return");
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["b"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "uninitEmpty" || name = "UninitEmpty" {
+        uf = pBlockField(arena, "UninitFilled", "return");
+        bf = mkBool(uf.arena, false);
+        eq = mkRel(bf.arena, 0, uf.id, bf.id);
+        outs = addClause(ClausesAcc { arena: eq.arena, clauses: [] }, eq.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: [], ins: [], outs: outs.clauses };
+    };
+    if name = "uninitNew" || name = "UninitNew" {
+        uf = pBlockField(arena, "UninitFilled", "return");
+        bt = mkBool(uf.arena, true); eq1 = mkRel(bt.arena, 0, uf.id, bt.id);
+        outs = addClause(ClausesAcc { arena: eq1.arena, clauses: [] }, eq1.id);
+        ua = pBlockField(outs.arena, "UninitAt", "return");
+        vx = mkAtom(ua.arena, "x"); eq2 = mkRel(vx.arena, 0, ua.id, vx.id);
+        outs = addClause(ClausesAcc { arena: eq2.arena, clauses: outs.clauses }, eq2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["x"], ins: [], outs: outs.clauses };
+    };
+    if name = "uninitGet" || name = "UninitGet" || name = "uninitTake" || name = "UninitTake" {
+        uf = pBlockField(arena, "UninitFilled", "u");
+        bt = mkBool(uf.arena, true); eq1 = mkRel(bt.arena, 0, uf.id, bt.id);
+        ins = addClause(ClausesAcc { arena: eq1.arena, clauses: [] }, eq1.id);
+        ret = mkAtom(ins.arena, "return");
+        ua = pBlockField(ret.arena, "UninitAt", "u");
+        eq2 = mkRel(ua.arena, 0, ret.id, ua.id);
+        outs = addClause(ClausesAcc { arena: eq2.arena, clauses: [] }, eq2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["u"], ins: ins.clauses, outs: outs.clauses };
+    };
+    if name = "uninitDiscard" || name = "UninitDiscard" {
+        uf = pBlockField(arena, "UninitFilled", "u");
+        bf = mkBool(uf.arena, false); eq1 = mkRel(bf.arena, 0, uf.id, bf.id);
+        ins = addClause(ClausesAcc { arena: eq1.arena, clauses: [] }, eq1.id);
+        ret = mkAtom(ins.arena, "return"); z = mkInt(ret.arena, 0);
+        eq2 = mkRel(z.arena, 0, ret.id, z.id);
+        outs = addClause(ClausesAcc { arena: eq2.arena, clauses: [] }, eq2.id);
+        return BuiltinSpec { found: true, arena: outs.arena, params: ["u"], ins: ins.clauses, outs: outs.clauses };
+    };
+    return noSpec(arena);
+};
