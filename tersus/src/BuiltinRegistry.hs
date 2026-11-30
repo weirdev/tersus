@@ -63,7 +63,7 @@ data BuiltinKind
     | KAddrNull | KAddrOffset | KAddrCast | KAddrToInt | KAddrFromInt
     | KAddrAlloc | KAddrGet | KAddrWrite | KAddrTake | KAddrDropValue | KAddrDropRange | KAddrResize | KAddrFree
     | KAllocPair | KTakePair | KResizePair | KSplitPair
-    | KBlockNew | KBlockTaken | KBlockResized | KBlockSplitLo | KBlockSplitHi | KBlockJoin | KBlockAssume | KBlockCast
+    | KBlockNew | KBlockTaken | KBlockResized | KBlockSplitLo | KBlockSplitHi | KBlockJoin | KBlockAssume | KBlockAssumeShared | KBlockCast
     | KBlockBase | KBlockCap | KBlockFilled | KBlockContents | KBlockOrigin | KBlockStart | KBlockExtent | KBlockCount
     | KUninitEmpty | KUninitNew | KUninitGet | KUninitTake | KUninitDiscard | KUninitFilled | KUninitAt
     | KToWord | KFromWord | KReplace | KRel | KAnd | KOr | KNot | KWithin
@@ -135,6 +135,7 @@ builtinKind b = case b of
     BlockSplitHi -> KBlockSplitHi
     BlockJoin -> KBlockJoin
     BlockAssume -> KBlockAssume
+    BlockAssumeShared -> KBlockAssumeShared
     BlockCast -> KBlockCast
     BlockBase -> KBlockBase
     BlockCap -> KBlockCap
@@ -383,6 +384,7 @@ builtinRegistry =
     , intrinsicEntry (ghostly (entry KBlockSplitHi [BlockSplitHi] [] (params ["b", "i"]) (sig [TBlock tp, TInt] (TBlock tp)) (primitive primBlockSplitHi)))
     , intrinsicEntry (ghostly (entry KBlockJoin [BlockJoin] [(PointerName, "Block::join", BlockJoin)] (params ["lo", "hi"]) (sig [TBlock tp, TBlock tp] (TBlock tp)) (primitive primBlockJoin)))
     , intrinsicEntry (readsW (ghostly (entry KBlockAssume [BlockAssume] [(PointerName, "Block::assume", BlockAssume)] (params ["p", "n"]) (sig [TAddr tp, TInt] (TBlock tp)) (primitive primBlockAssume))))
+    , intrinsicEntry (readsW (ghostly (entry KBlockAssumeShared [BlockAssumeShared] [(PointerName, "Block::assumeShared", BlockAssumeShared)] (params ["p", "n"]) (sig [TAddr (TRef tp), TInt] (TBlock (TRef tp))) (primitive primBlockAssumeShared))))
     , intrinsicEntry (ghostly (entry KBlockCast [BlockCast] [(PointerName, "Block::cast", BlockCast)] (params ["b"]) (sig [TBlock tp] (TBlock tu)) (primitive primBlockCast)))
     , intrinsicEntry (ghostly (entry KBlockBase [BlockBase] [(GhostName, "base", BlockBase)] (params ["a1"]) (sig [TBlock tp] (TAddr tp)) none))
     , intrinsicEntry (ghostly (entry KBlockCap [BlockCap] [(GhostName, "cap", BlockCap)] (params ["a1"]) (sig [TBlock tp] TInt) none))
@@ -660,6 +662,15 @@ primBlockJoin =
 
 primBlockAssume :: ([ValidationStatement], [VariableProof])
 primBlockAssume = ([atLeastZero (ATerm "n")], newBlock (ATerm "p") (ATerm "n"))
+
+primBlockAssumeShared :: ([ValidationStatement], [VariableProof])
+primBlockAssumeShared =
+    ( [atLeastZero (ATerm "n")]
+    , newBlockFacts (ATerm "p") (ATerm "n") ++
+        [ relP Eq (blockCount (ATerm "return")) (ATerm "n")
+        , indexIn "j" (CTerm (VInt 0)) (ATerm "n") (relP Eq (blockFilled (ATerm "return") (BVar "j")) (CTerm (VBool True)))
+        ]
+    )
 
 primBlockCast :: ([ValidationStatement], [VariableProof])
 primBlockCast =
