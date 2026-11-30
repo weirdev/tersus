@@ -291,7 +291,10 @@ Work from `tersus/`.
   tools. A pull request reuses verdicts for unchanged functions (a function's
   data holds the contracts of what it calls; a new validator invalidates its
   verdict namespace). A push to master proves every function again.
-  The required aggregate check requires every runner to pass.
+  The required aggregate check requires every runner to pass. Ordinary PR
+  shards stop a timed-out test step before the runner deadline so CI can
+  retain its log. Live `[SLOW_CASE]` lines identify cases still running after
+  30 seconds without changing the test summary.
 - `ghci` then `:load Pipeline`: quick interactive workflow noted in
   `tersus/README.md`.
 
