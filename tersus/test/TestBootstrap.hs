@@ -8,7 +8,7 @@ import System.Directory (createDirectory, getModificationTime, getTemporaryDirec
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.Process (CreateProcess (..), proc)
-import Native (cacheDirectory, readProcessOutput)
+import Native (availableProcessors, cacheDirectory, readProcessOutput)
 import System.IO (hClose)
 import CacheLock (openTempFileCloexec)
 import System.FilePath (takeFileName, (</>))
@@ -113,8 +113,10 @@ coldBootstrap = do
         _ -> withDirectory "tersus-bootstrap-cold" $ \home -> do
             self <- getExecutablePath
             inherited <- getEnvironment
+            procs <- availableProcessors
             let environment = [("TERSUS_EMITTER_BOOTSTRAP_WORKER", "1"), ("XDG_CACHE_HOME", home)] ++ [(key, value) | (key, value) <- inherited, key `notElem` ["TERSUS_EMITTER_BOOTSTRAP_WORKER", "XDG_CACHE_HOME"]]
-            (status, out, err) <- readProcessOutput (proc self ["testBootstrap", "--child", "+RTS", "-N1", "-A64m", "-RTS"]){env = Just environment} ""
+                rts = ["-N" ++ show procs, "-qg", "-A128m", "-n4m"]
+            (status, out, err) <- readProcessOutput (proc self (["testBootstrap", "--child", "+RTS"] ++ rts ++ ["-RTS"])){env = Just environment} ""
             pure $ case status of
                 ExitSuccess -> Nothing
                 _ -> Just ("fresh emitter bootstrap worker: " ++ out ++ err)

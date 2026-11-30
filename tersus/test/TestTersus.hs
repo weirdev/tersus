@@ -149,7 +149,7 @@ allGroups = concatMap registered originalGroups
             Nothing -> [original]
 
 batchedGroups :: [(Test, [Test])]
-batchedGroups = [(original, splitTestGroups 4 original) | original <- [testNative, testMirEmit, testMirVerify, testMirSelfHosted, testAstData, testParser, testAstReader, testSharedCache, testMirLowered, testModules, testDifferential, testMirSupport, testLink]]
+batchedGroups = [(original, splitTestGroups 4 original) | original <- [testNative, testMirEmit, testMirVerify, testMirSelfHosted, testAstData, testParser, testAstReader, testSharedCache, testMirLowered, testModules, testDifferential]]
 
 originalGroups :: [Test]
 originalGroups =
@@ -330,7 +330,7 @@ runInParallel jobs names = do
                         -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name
-                            compact = host || "testDifferential" `isPrefixOf` name
+                            compact = host || "testDifferential" `isPrefixOf` name || name == "testModules:1/4"
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host then readHostOutput command else readProcessOutput command "")
