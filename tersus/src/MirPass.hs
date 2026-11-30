@@ -2,15 +2,16 @@ module MirPass (programData, runPassWith, validationMonoRequest, runMonoOwnershi
 
 import Data.Char (isSpace)
 import Data.List (isPrefixOf)
+import qualified Data.ByteString.Char8 as Bytes
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
 import Mir (Lowered (..), Program (..))
 import MirCopiesNameProfile (nameProfilePrefix)
-import MirData (readCheckedLowered, readProgram, writeCheckedLowered)
+import MirData (readCheckedLowered, readCheckedLoweredBytes, readProgram, writeCheckedLowered)
 import Types (OwnershipFacts (..), tupleGeneric)
 import MirOwnershipData (restoreOwnership)
-import Native (runWithInputFull)
+import Native (runWithInputFull, runWithInputFullBytes)
 import Utils
 
 -- The program as the native passes are given it, with its checked providers and facts (MirData.writeCheckedLowered)
@@ -26,13 +27,17 @@ runPassWith tool label input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFull executable input
+            (code, out, errors) <- runWithInputFullBytes executable input
             pure $ case code of
                 ExitFailure n -> Error (label ++ " exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
-                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                    | refused out -> Error (trimEnd (decodeUtf8 errors))
                     | not (null (trim errors)) -> Error (label ++ " reported: " ++ trimEnd (decodeUtf8 errors))
-                    | otherwise -> stage (label ++ " wrote unreadable MIR3: ") (mapResult lowProgram (readCheckedLowered out))
+                    | otherwise -> stage (label ++ " wrote unreadable MIR3: ") (mapResult lowProgram (readCheckedLoweredBytes (Bytes.lines out)))
+  where
+    refused bytes = case Bytes.uncons (Bytes.dropWhile isSpace bytes) of
+        Just ('1', rest) -> Bytes.all isSpace rest
+        _ -> False
 
 runMonoOwnershipPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
 runMonoOwnershipPassWith tool input = do
