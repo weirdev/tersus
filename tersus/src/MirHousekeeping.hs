@@ -336,10 +336,22 @@ ownedWith emitter program = do
         Error e -> pure (Error e)
         Ok lowered -> monomorphizeOwnershipWith (pure (ToolNative emitter)) lowered
 
+{-# NOINLINE ownedToolCache #-}
+ownedToolCache :: MVar (Map.Map (FilePath, FilePath) Program)
+ownedToolCache = unsafePerformIO (newMVar Map.empty)
+
 ownedToolWith :: FilePath -> FilePath -> IO (Result Program String)
-ownedToolWith emitter entry = case toolProgram entry of
-    Error e -> pure (Error e)
-    Ok program -> ownedWith emitter program
+ownedToolWith emitter entry = do
+    cached <- modifyMVar ownedToolCache (\m -> pure (m, Map.lookup (emitter, entry) m))
+    case cached of
+        Just owned -> pure (Ok owned)
+        Nothing -> case toolProgram entry of
+            Error e -> pure (Error e)
+            Ok program -> do
+                result <- ownedWith emitter program
+                case result of
+                    Ok owned -> modifyMVar ownedToolCache (\m -> pure (Map.insert (emitter, entry) owned m, Ok owned))
+                    Error e -> pure (Error e)
 
 verifyIO :: Bool -> Program -> IO (Result () String)
 verifyIO hasPack program = do
@@ -718,7 +730,13 @@ prepareProgram entry raw = do
                     zero <- cachedSeed
                     case zero of
                         Error e -> pure (Error e)
-                        Ok seed -> (`bindResult` writeOwnedProgram) <$> ownedWith seed program
+                        Ok seed -> do
+                            owned <- ownedWith seed program
+                            case owned of
+                                Error e -> pure (Error e)
+                                Ok readyOwned -> do
+                                    modifyMVar ownedToolCache (\m -> pure (Map.insert (seed, entry) readyOwned m, ()))
+                                    pure (writeOwnedProgram readyOwned)
             case input of
                 Error e -> pure (Nothing, Error e)
                 Ok text -> do
