@@ -409,9 +409,16 @@ supportUnitIdentity (loaded, compiled, _) = inspect inputs $ \(libs, units, unit
     libraries = Ok []
     inputs = libraries `bindResult` \libs ->
         imported `bindResult` \units -> mapResult (\unit -> (libs, units, unit)) (lowerSupportUnit loaded compiled)
-    -- (and the frames of the functions of the modules it imports, data::codec's among them, from those modules' units)
+    -- The support unit needs the imported frames, not the rest of the emitter's dependency tree.
+    dependencies = Map.fromList [(Mod.loadedModuleId modu, Mod.loadedDependencies modu) | modu <- Mod.packageModules loaded]
+    reachable = visit Set.empty [supportId]
+    visit seen [] = seen
+    visit seen (modu : pending)
+        | Set.member modu seen = visit seen pending
+        | otherwise = visit (Set.insert modu seen) (Map.findWithDefault [] modu dependencies ++ pending)
     imported = flatResultMap (\modu -> mapResult ((,) (Package.compiledModuleId modu)) (Package.compiledLowered modu `bindResult` finishLowered))
-        [modu | modu <- Package.compiledModules compiled, Package.compiledModuleId modu `notElem` [supportId, Mod.packageEntryModule loaded]]
+        [modu | modu <- Package.compiledModules compiled, let id0 = Package.compiledModuleId modu,
+            id0 /= supportId, Mod.modulePackage id0 == "std" || Set.member id0 reachable]
 
 lowerSupportUnit :: Mod.LoadedPackage -> Package.CompiledPackage -> Result (Mod.ModuleId, M.Program) String
 lowerSupportUnit loaded compiled =
