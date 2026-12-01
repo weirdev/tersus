@@ -372,7 +372,7 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/encode/proofbuilders.tersus"
                 , "lib/mir/encode/specs.tersus"
                 , "lib/mir/encode/scalarblocks.tersus"
-                , "lib/mir/encode/addresssteps.tersus"
+                , "lib/mir/encode/pointersteps.tersus"
                 , "lib/mir/encode/variants.tersus"
                 , "lib/mir/encode/proofs.tersus"
                 , "lib/mir/encode/templatenodes.tersus"
