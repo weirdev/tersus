@@ -1,6 +1,7 @@
 module TestDataCodec (testDataCodec) where
 
 import Data.List (nub, sort)
+import ElaboratorTool (bootstrapLoader)
 import qualified Modules as Mod
 import qualified PackageCompile
 import PreludeSource (toolPackageFiles, parserPackageFiles)
@@ -46,8 +47,10 @@ sharing entry = case Mod.loadFromEntry (Mod.resolverFromFiles toolPackageFiles) 
 codecRun :: String -> (Outcome -> TestResult) -> IO TestResult
 codecRun source check = pure $ case Mod.loadFromEntry (Mod.resolverFromFiles (toolPackageFiles ++ [("lib/codec_test/package.tersus", ""), ("lib/codec_test/main.tersus", source)])) "lib/codec_test/main.tersus" of
     Left err -> Just err
-    Right (Mod.PackageResult pkg) -> -- (the codec is the compiler's own code, built as the host builds it, not validated)
-        case PackageCompile.compileModulesLinked (Mod.packageSnapshot pkg) `bindResult` runProgramEnv RunEnv{envArgs = [], envInput = "", envFile = const Nothing} of
+    Right (Mod.PackageResult pkg) ->
+        -- The compiler's own code uses the bootstrap loader, not the end-user validation setup.
+        case PackageCompile.compileModulesWith bootstrapLoader (Mod.packageSnapshot pkg) `bindResult` PackageCompile.lowerCompiledPackage
+                `bindResult` runProgramEnv RunEnv{envArgs = [], envInput = "", envFile = const Nothing} of
         Error err -> Just err
         Ok outcome -> check outcome
     Right _ -> Just "codec fixture is standalone"
