@@ -1,13 +1,14 @@
 import data::ast::ast { AstNode, AstStatement, AstStatements, AstValidation };
 import data::codec::codec { Token };
+import data::reader::reader { nameValue };
 import mir::full::full { FullBlock, FullFunction };
-import mir::full::records { envEntries, nodeAt, statementAt };
-import mir::full::tokens { integerAt, operandEnd, textAt, wordIs, word };
-import mir::pack::proofs { ghostValidationAt, validationAt };
+import mir::full::records { EnvEntry, envEntries, nodeAt, statementAt };
+import mir::full::tokens { integerAt, intToken, operandEnd, textAt, wordIs, word };
+import mir::pack::proofs { ghostValidationAt, validationAt, withoutAscription };
 import mir::encode::addresssteps { addressStatement };
 import mir::encode::checks { localTypeOf };
 import mir::encode::contracts { appendSteps };
-import mir::encode::proofs { proofCheck };
+import mir::encode::proofs { proofCheck, proofOperand };
 import mir::encode::sequence { applyStep };
 import mir::encode::wire { BuildState, FnInfo, RefResult, StepsResult, WireVal, checkStep, contextOf, emptyBuild, fresh, literalInt, localRef, operandAt, parseFnInfo, serializeFunction, step, termRef, wData, wInt, wList };
 
@@ -146,14 +147,36 @@ fn scalarBranch(id: Int, yes: Int, no: Int, condition: RefResult, steps: List<Wi
     return BlockEncoding { ok: true, value: blockWire(id, push(steps, requirement), ending), state: noRef.state };
 };
 
+fn definitionEnv(env: List<EnvEntry>, state: &BuildState) -> List<EnvEntry> ~ {
+    for binding in state.exports.entries() {
+        env = push(env, EnvEntry { name: clone(binding.key), value: clone(binding.value) });
+    };
+    return env;
+};
+
+fn blockDefinition(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, expr: Int, acc: StepsResult) -> StepsResult ~ {
+    term = proofOperand(arena, env, withoutAscription(arena, expr), acc.state);
+    if !term.ok { return StepsResult { ok: false, steps: [], state: term.state }; };
+    saved = fresh(term.state);
+    local = -1 - saved.id;
+    assign = step("Assign", [wInt(local), term.value]);
+    state = saved.state;
+    next = BuildState { exports: state.exports.insert(nameValue(arena, name), [word("copy"), intToken(local)]), ..state };
+    return StepsResult { ok: true, steps: push(appendSteps(acc.steps, &term.steps), assign), state: next };
+};
+
 fn scalarStatement(arena: &List<AstNode>, fnInfo: &FnInfo, row: &List<Token>, acc: StepsResult) -> StepsResult ~ {
     if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
         payload = ghostValidationAt(row);
         node = nodeAt(arena, validationAt(arena, payload));
         if !(node is AstNode::Validation) { return StepsResult { ok: false, ..acc }; };
         clause = (node as AstNode::Validation).value;
+        env = definitionEnv(envEntries(row, 2), &acc.state);
+        if clause is AstValidation::AssignProofVar {
+            binding = clause as AstValidation::AssignProofVar;
+            return blockDefinition(arena, &env, binding.n, binding.e, acc);
+        };
         if !(clause is AstValidation::ProofAssert) { return StepsResult { ok: false, ..acc }; };
-        env = envEntries(row, 2);
         checked = proofCheck(arena, &env, (clause as AstValidation::ProofAssert).p, acc.state);
         if !checked.ok { return StepsResult { ok: false, state: checked.state, ..acc }; };
         steps = push(appendSteps(acc.steps, &checked.steps), checked.value);
