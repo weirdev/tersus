@@ -51,6 +51,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "block proof definitions retain their value when source locals change" blockDefinitionParity
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
+    , TestCase "block literal facts preserve first-use and nested sequence order" literalBlockParity
     , TestCase "builtin rewrites preserve proof steps in blocks and rules" builtinRewriteParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
@@ -424,6 +425,19 @@ builtinRewriteParity = withProbe $ \exe -> do
             ]) of
             Error e -> pure (Just e)
             Ok p -> compareScalarProgram exe "main" id p
+
+literalBlockParity :: IO TestResult
+literalBlockParity = withProbe $ \exe -> case compileSource (unlines
+    [ "fn pick(flag: Bool) -> Int"
+    , "    [{ affirm size(#[4, 5]) = 2; }] [{ affirm return >= 0; }] {"
+    , "    if flag { affirm get(get([[11, 12], [21, 22]], 1), 0) = 21; return 1; };"
+    , "    affirm get(#[4, 5], 0) = 4;"
+    , "    return 0;"
+    , "};"
+    , "return 0;"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "pick" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
