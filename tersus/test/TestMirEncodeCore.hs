@@ -47,6 +47,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar arithmetic preserves division and remainder checks before applications" scalarArithmeticParity
     , TestCase "scalar comparisons preserve operand snapshots before a branch" scalarComparisonParity
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
+    , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
@@ -346,6 +347,17 @@ scalarComparisonParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "pick" id p
+
+blockAssertionParity :: IO TestResult
+blockAssertionParity = withProbe $ \exe -> case compileSource (unlines
+    [ "v = 11;"
+    , "affirm v + 3 > v;"
+    , "v = 5;"
+    , "affirm v = 5;"
+    , "return v;"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
