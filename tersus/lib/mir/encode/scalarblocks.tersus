@@ -7,7 +7,7 @@ import mir::full::tokens { integerAt, intToken, operandEnd, textAt, wordIs, word
 import mir::pack::proofs { ghostValidationAt, validationAt, withoutAscription };
 import mir::encode::addresssteps { addressStatement };
 import mir::encode::checks { localTypeOf };
-import mir::encode::contracts { appendSteps };
+import mir::encode::contracts { RuleState, appendSteps, bindRuleLocal, functionAssertions };
 import mir::encode::proofs { proofCheck, proofOperand };
 import mir::encode::sequence { applyStep };
 import mir::encode::wire { BuildState, FnInfo, RefResult, StepsResult, WireVal, checkStep, contextOf, emptyBuild, fresh, literalInt, localRef, operandAt, parseFnInfo, serializeFunction, step, termRef, wData, wInt, wList };
@@ -101,13 +101,17 @@ fn rejectedBlock(state: BuildState) -> BlockEncoding ~ {
     return BlockEncoding { ok: false, value: wInt(0), state: state };
 };
 
-fn finishScalarBlock(fnInfo: &FnInfo, id: Int, row: &List<Token>, acc: StepsResult) -> BlockEncoding ~ {
+fn finishScalarBlock(arena: &List<AstNode>, fnInfo: &FnInfo, id: Int, row: &List<Token>, acc: StepsResult) -> BlockEncoding ~ {
     if size(row) = 1 && wordIs(row, 0, "return") {
         steps = acc.steps;
         if fnInfo.hasReturn && (fnInfo.name != "main" || size(&fnInfo.params) != 0) {
             steps = push(steps, step("RequireDefined", [localRef(0)]));
         };
-        return BlockEncoding { ok: true, value: blockWire(id, steps, wData("ExecutionEnd::Done", [])), state: acc.state };
+        env = bindRuleLocal(envEntries(&fnInfo.envTokens, 1), "return", 0);
+        initial = RuleState { ok: true, steps: steps, state: acc.state, env: env, nextLocal: 0 };
+        checked = functionAssertions(arena, fnInfo.ensuresNode, false, initial);
+        if !checked.ok { return rejectedBlock(checked.state); };
+        return BlockEncoding { ok: true, value: blockWire(id, checked.steps, wData("ExecutionEnd::Done", [])), state: checked.state };
     };
     if size(row) = 2 && wordIs(row, 0, "goto") {
         target = integerAt(row, 1);
@@ -193,7 +197,7 @@ fn scalarBlock(arena: &List<AstNode>, fnInfo: &FnInfo, block: &FullBlock, state:
         acc = scalarStatement(arena, fnInfo, get(&block.lines, i), acc);
         if !acc.ok { return rejectedBlock(acc.state); };
     };
-    return finishScalarBlock(fnInfo, block.id, get(&block.lines, n - 1), acc);
+    return finishScalarBlock(arena, fnInfo, block.id, get(&block.lines, n - 1), acc);
 };
 
 fn emptyContractAt(arena: &List<AstNode>, id: Int) -> Bool ~ {
@@ -212,7 +216,7 @@ fn supportedScalarFunction(arena: &List<AstNode>, info: &FnInfo) -> Bool ~ {
     if size(&info.loops) != 0 || size(&info.sizeParams) != 0 || size(&info.typeParams) != 0 || info.hasTerm { return false; };
     if size(&info.borrowed) != 0 || size(&info.mutBorrowed) != 0 || size(&info.fromLocals) != 0 { return false; };
     if size(&info.specWrites) != 0 || size(&info.specMutParams) != 0 || size(&info.specFrom) != 0 { return false; };
-    if !emptyContractAt(arena, info.requiresNode) || !emptyContractAt(arena, info.ensuresNode) { return false; };
+    if info.name = "main" && (!emptyContractAt(arena, info.requiresNode) || !emptyContractAt(arena, info.ensuresNode)) { return false; };
     if info.hasReturn && !scalarTypeTokens(&info.retType) { return false; };
     for id in &info.localIds {
         if id < 0 { return false; };
@@ -242,13 +246,17 @@ fn encodeScalarFunction(arena: &List<AstNode>, fnValue: &FullFunction) -> Scalar
         state = alloc.state;
     };
     locals = wData("HashMap", [wList([wList(bindings)]), wInt(size(&info.params))]);
-    encoded = BlockEncoding { ok: true, value: wInt(0), state: state };
-    blocks = [blockWire(-1, [], blockJump(0))];
+    initialContract = RuleState { ok: true, steps: [], state: state, env: envEntries(&info.envTokens, 1), nextLocal: 0 };
+    required = functionAssertions(arena, info.requiresNode, true, initialContract);
+    if !required.ok { return bad; };
+    encoded = BlockEncoding { ok: true, value: wInt(0), state: required.state };
+    blocks = [blockWire(-1, required.steps, blockJump(0))];
     for block in &info.blocks {
         encoded = scalarBlock(arena, &info, block, encoded.state);
         if !encoded.ok { return bad; };
         blocks = push(blocks, clone(encoded.value));
     };
+    if size(&encoded.state.literalApps) != 0 { return bad; };
     initial = wData("ExecutionState", [contextOf(&encoded.state), locals, wList([]), wInt(0)]);
     wire = wList(blocks);
     return ScalarEncoding { ok: true, text: serializeFunction(-1, &initial, &wire) };
