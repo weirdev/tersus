@@ -1,0 +1,104 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import mir::encode::wire { WireVal, step, termRef, wData, wInt, wList };
+
+struct LiteralFact { result: Int, symbol: Int, args: List<Int> };
+impl Clone for LiteralFact { };
+
+fn indexLiteralApp(index: HashMap<Int, List<LiteralFact>>, app: &WireVal) -> HashMap<Int, List<LiteralFact>> ~ {
+    if !(app is WireVal::WData) { return index; };
+    data = app as WireVal::WData;
+    if data.name != "ApplicationTerm" || size(&data.fields) != 3 { return index; };
+    result = get(&data.fields, 0);
+    symbol = get(&data.fields, 1);
+    args = get(&data.fields, 2);
+    if !(result is WireVal::WInt) || !(symbol is WireVal::WInt) || !(args is WireVal::WList) { return index; };
+    id = (result as WireVal::WInt).n;
+    fnId = (symbol as WireVal::WInt).n;
+    fields = args as WireVal::WList;
+    ids = [];
+    for item in &fields.items {
+        if !(item is WireVal::WInt) { return index; };
+        ids = push(ids, (item as WireVal::WInt).n);
+    };
+    owner = id;
+    if fnId != -12 && fnId != -15 {
+        if size(&ids) = 0 { return index; };
+        owner = get(&ids, 0);
+    };
+    fact = LiteralFact { result: id, symbol: fnId, args: ids };
+    facts = index.lookup(&owner, []);
+    return index.insert(owner, push(facts, fact));
+};
+
+fn indexLiteralApps(apps: &List<WireVal>) -> HashMap<Int, List<LiteralFact>> ~ {
+    let index: HashMap<Int, List<LiteralFact>> = HashMap::new();
+    for app in apps { index = indexLiteralApp(index, app); };
+    return index;
+};
+
+struct LiteralPrefix { seen: HashSet<Int>, steps: List<WireVal> };
+
+fn visitLiteral(index: &HashMap<Int, List<LiteralFact>>, term: Int, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    if prefix.seen.contains(&term) || !index.contains(&term) { return prefix; };
+    facts = index.lookup(&term, []);
+    prefix = LiteralPrefix { seen: prefix.seen.insert(term), ..prefix };
+    for fact in &facts {
+        refs = [];
+        for arg in &fact.args { refs = push(refs, termRef(arg)); };
+        literal = step("Literal", [wInt(fact.result), wInt(fact.symbol), wList(refs)]);
+        prefix = LiteralPrefix { steps: push(prefix.steps, literal), ..prefix };
+    };
+    for fact in &facts {
+        if fact.symbol = -12 || fact.symbol = -15 {
+            for child in &fact.args { prefix = visitLiteral(index, child, prefix); };
+        };
+    };
+    return prefix;
+};
+
+fn visitLiteralRefs(index: &HashMap<Int, List<LiteralFact>>, value: &WireVal, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    if value is WireVal::WData {
+        record = value as WireVal::WData;
+        if record.name = "ValueRef::Term" && size(&record.fields) = 1 {
+            id = get(&record.fields, 0);
+            if id is WireVal::WInt { return visitLiteral(index, (id as WireVal::WInt).n, prefix); };
+        };
+        for child in &record.fields { prefix = visitLiteralRefs(index, child, prefix); };
+        return prefix;
+    };
+    if value is WireVal::WList {
+        list = value as WireVal::WList;
+        for child in &list.items { prefix = visitLiteralRefs(index, child, prefix); };
+    };
+    return prefix;
+};
+
+fn blockLiteralFacts(index: &HashMap<Int, List<LiteralFact>>, steps: &List<WireVal>, ending: &WireVal) -> List<WireVal> ~ {
+    prefix = LiteralPrefix { seen: HashSet::new(), steps: [] };
+    for s in steps { prefix = visitLiteralRefs(index, s, prefix); };
+    prefix = visitLiteralRefs(index, ending, prefix);
+    return prefix.steps;
+};
+
+struct LiteralBlockSet { ok: Bool, blocks: List<WireVal> };
+
+fn placeBlockLiterals(blocks: &List<WireVal>, apps: &List<WireVal>) -> LiteralBlockSet ~ {
+    // A literal's applications are all allocated on its first use, so the completed index also serves earlier blocks.
+    index = indexLiteralApps(apps);
+    out = [];
+    for block in blocks {
+        if !(block is WireVal::WData) { return LiteralBlockSet { ok: false, blocks: [] }; };
+        data = block as WireVal::WData;
+        if data.name != "ExecutionBlock" || size(&data.fields) != 3 { return LiteralBlockSet { ok: false, blocks: [] }; };
+        id = get(&data.fields, 0);
+        body = get(&data.fields, 1);
+        ending = get(&data.fields, 2);
+        if !(body is WireVal::WList) { return LiteralBlockSet { ok: false, blocks: [] }; };
+        bodyList = body as WireVal::WList;
+        steps = blockLiteralFacts(&index, &bodyList.items, ending);
+        for s in &bodyList.items { steps = push(steps, clone(s)); };
+        out = push(out, wData("ExecutionBlock", [clone(id), wList(steps), clone(ending)]));
+    };
+    return LiteralBlockSet { ok: true, blocks: out };
+};
