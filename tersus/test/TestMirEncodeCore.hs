@@ -49,6 +49,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
     , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "block proof definitions retain their value when source locals change" blockDefinitionParity
+    , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
@@ -372,6 +373,19 @@ blockDefinitionParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "main" id p
+
+scalarContractParity :: IO TestResult
+scalarContractParity = withProbe $ \exe -> case compileSource (unlines
+    [ "fn pick(flag: Bool, x: Int) -> Int"
+    , "    [{ affirm x >= 0; affirm x + 1 > x; }]"
+    , "    [{ affirm return >= x; }] {"
+    , "    if flag { return x + 1; };"
+    , "    return x;"
+    , "};"
+    , "return 0;"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "pick" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
