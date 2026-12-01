@@ -47,6 +47,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar arithmetic preserves division and remainder checks before applications" scalarArithmeticParity
     , TestCase "scalar comparisons preserve operand snapshots before a branch" scalarComparisonParity
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
+    , TestCase "uninit operations keep constructor tags and contract steps" uninitStatementParity
     , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "block proof definitions retain their value when source locals change" blockDefinitionParity
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
@@ -316,6 +317,17 @@ addressOperandParity = withProbe $ \exe -> case compileSource (unlines
     [ "let p: Addr<Int> = Addr::fromInt(4096);"
     , "p = Addr::offset(p, 1);"
     , "return Addr::toInt(p);"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" id p
+
+uninitStatementParity :: IO TestResult
+uninitStatementParity = withProbe $ \exe -> case compileSource (unlines
+    [ "let empty: Uninit<Int> = Uninit::empty();"
+    , "unused = Uninit::discard(empty);"
+    , "filled = Uninit::new(7);"
+    , "before = Uninit::get(filled);"
+    , "return Uninit::take(filled);"
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "main" id p
