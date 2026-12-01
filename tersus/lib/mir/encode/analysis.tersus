@@ -231,6 +231,153 @@ fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
     return [];
 };
 
+struct LocalLiveTransfer { uses: List<Int>, def: OptInt };
+struct LocalLiveBlock {
+    id: Int,
+    successors: List<Int>,
+    statements: List<LocalLiveTransfer>,
+    terminator: LocalLiveTransfer
+};
+struct LocalBlockLiveness { afters: List<HashSet<Int>>, liveOut: HashSet<Int> };
+impl Clone for LocalBlockLiveness { };
+struct LocalLiveScan { liveIn: HashSet<Int>, result: LocalBlockLiveness };
+
+fn addLocalUse(uses: List<Int>, op: OptInt) -> List<Int> ~ {
+    if op.found { return push(uses, op.value); };
+    return uses;
+};
+
+fn localRvalueUses(line: &List<Token>, at: Int) -> List<Int> ~ {
+    uses = [];
+    if wordIs(line, at, "borrow") || wordIs(line, at, "borrowmut") || wordIs(line, at, "takefield") {
+        uses = push(uses, integerAt(line, at + 1).value);
+    };
+    for op in rvalueOperands(line, at) { uses = addLocalUse(uses, operandLocalTok(op)); };
+    return uses;
+};
+
+fn localStmtTransfer(line: &List<Token>) -> LocalLiveTransfer ~ {
+    noDef = OptInt { found: false, value: 0 };
+    if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") {
+        return LocalLiveTransfer { uses: localRvalueUses(line, 2), def: OptInt { found: true, value: integerAt(line, 1).value } };
+    };
+    if wordIs(line, 0, "assignref") {
+        path = parseRefSteps(line, 2);
+        uses = push(localRvalueUses(line, path.next), integerAt(line, 1).value);
+        for step in &path.steps {
+            if step is RefStepVal::RefIndex {
+                uses = addLocalUse(uses, operandLocalTok((step as RefStepVal::RefIndex).op));
+            };
+        };
+        return LocalLiveTransfer { uses: uses, def: noDef };
+    };
+    return LocalLiveTransfer { uses: [], def: noDef };
+};
+
+fn localTermTransfer(term: &List<Token>, call: &ParsedCall) -> LocalLiveTransfer ~ {
+    uses = [];
+    if call.isCall {
+        uses = addLocalUse(uses, operandLocalTok(&call.calleeOp));
+        for op in &call.args { uses = addLocalUse(uses, operandLocalTok(op)); };
+    } else if wordIs(term, 0, "switch") {
+        uses = addLocalUse(uses, operandLocalAt(term, 1));
+    };
+    return LocalLiveTransfer { uses: uses, def: OptInt { found: call.isCall, value: call.dest } };
+};
+
+fn localLiveBlocks(blocks: &List<FullBlock>) -> List<LocalLiveBlock> ~ {
+    result = [];
+    for block in blocks {
+        stmts = [];
+        n = size(&block.lines);
+        if n > 0 {
+            for i in 0..n - 1 { stmts = push(stmts, localStmtTransfer(get(&block.lines, i))); };
+        };
+        term = blockTermLine(block);
+        call = parseCallTerm(&term);
+        successors = [];
+        if call.isCall { successors = [call.nextBlock]; }
+        else { successors = termSuccessors(&term); };
+        result = push(result, LocalLiveBlock {
+            id: block.id, successors: successors, statements: stmts, terminator: localTermTransfer(&term, &call)
+        });
+    };
+    return result;
+};
+
+fn localLiveBefore(after: HashSet<Int>, transfer: &LocalLiveTransfer) -> HashSet<Int> ~ {
+    before = after;
+    if transfer.def.found { before = before.remove(&transfer.def.value); };
+    for local in &transfer.uses { before = before.insert(local); };
+    return before;
+};
+
+fn scanLocalLiveness(block: &LocalLiveBlock, out: HashSet<Int>) -> LocalLiveScan ~ {
+    live = localLiveBefore(clone(&out), &block.terminator);
+    reversed = [];
+    i = size(&block.statements);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(block.statements); }] ~ {
+        i = i - 1;
+        reversed = push(reversed, clone(&live));
+        live = localLiveBefore(live, get(&block.statements, i));
+    };
+    afters = [];
+    n = size(&reversed);
+    for j in 0..n { afters = push(afters, clone(get(&reversed, n - 1 - j))); };
+    return LocalLiveScan { liveIn: live, result: LocalBlockLiveness { afters: afters, liveOut: out } };
+};
+
+// Validation observations can extend the statement transfers before solving.
+fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
+    let predecessors: HashMap<Int, List<Int>> = HashMap::new();
+    let queued: HashSet<Int> = HashSet::new();
+    ids = [];
+    for i in 0..size(blocks) {
+        block = get(blocks, i);
+        ids = push(ids, block.id);
+        queued = queued.insert(i);
+        for succ in &block.successors {
+            ps = predecessors.lookup(succ, emptyIntList());
+            predecessors = predecessors.insert(succ, push(ps, i));
+        };
+    };
+    pending = sortedOrder(&ids);
+    let entries: HashMap<Int, HashSet<Int>> = HashMap::new();
+    let results: HashMap<Int, LocalBlockLiveness> = HashMap::new();
+    while size(&pending) > 0 ~ {
+        i = intAt(&pending, size(&pending) - 1);
+        pending = pop(pending);
+        queued = queued.remove(&i);
+        if i >= 0 && i < size(blocks) {
+            block = get(blocks, i);
+            let out: HashSet<Int> = HashSet::new();
+            for succ in &block.successors {
+                succIn = entries.lookup(succ, HashSet::new());
+                for local in succIn.elements() { out = out.insert(local); };
+            };
+            scan = scanLocalLiveness(block, out);
+            results = results.insert(block.id, scan.result);
+            old = entries.lookup(&block.id, HashSet::new());
+            // Entry sets only grow from bottom, so equal cardinality means equal sets.
+            if scan.liveIn.size() != old.size() {
+                entries = entries.insert(block.id, scan.liveIn);
+                for pred in predecessors.lookup(&block.id, emptyIntList()) {
+                    if !queued.contains(pred) {
+                        queued = queued.insert(pred);
+                        pending = push(pending, pred);
+                    };
+                };
+            };
+        };
+    };
+    return results;
+};
+
+fn localLiveness(blocks: &List<FullBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
+    inputs = localLiveBlocks(blocks);
+    return solveLocalLiveness(&inputs);
+};
+
 // Matches SelfHostedMir.predecessorEdges
 fn predecessorEdges(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
     let counts: HashMap<Int, Int> = HashMap::new();
