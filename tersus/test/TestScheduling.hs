@@ -370,6 +370,7 @@ measuredPeaksMiB =
     , ("testAstReader:4/4", 4096)
     , ("testBorrow", 1536)
     , ("testCallsUseContracts", 1792)
+    , ("testCfgValidation", 10240)
     , ("testClosures", 1280)
     , ("testControlFlow", 1280)
     , ("testDataCodec", 4096)
@@ -787,6 +788,8 @@ testScheduling names batches = TestList "testScheduling"
             [1 .. count]) [1, 3, 7])
     , testCase "a memory-heavy emitter check admits a small filler, not another large MIR group" $
         testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testMirSupport", "testCli"]) ["testMirEmit:1/4", "testCli"]
+    , testCase "cold CFG validation and the emitter check do not overlap" $
+        testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testCfgValidation"]) ["testMirEmit:1/4"]
     , testCase "an oversized group runs alone, and launch order is longest work first with stable ties" $
         testAssertEq
             ( admitGroup 1000 snd 0 [("big", 4000 :: Int), ("small", 10)]
