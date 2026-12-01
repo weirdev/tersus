@@ -1,7 +1,12 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
-import mir::full::full { FullBlock };
+import data::ast::ast { AstNode, AstStatement, AstValidation };
+import data::reader::reader { nameValue };
+import mir::full::full { FullBlock, FullProgram };
+import mir::full::environments { resolveEnv, resolveEnvAt };
+import mir::full::records { EnvEntry, entryAt, listItems, nodeAt, statementAt };
+import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
@@ -294,16 +299,17 @@ fn localLiveBlocks(blocks: &List<FullBlock>) -> List<LocalLiveBlock> ~ {
         if n > 0 {
             for i in 0..n - 1 { stmts = push(stmts, localStmtTransfer(get(&block.lines, i))); };
         };
-        term = blockTermLine(block);
-        call = parseCallTerm(&term);
-        successors = [];
-        if call.isCall { successors = [call.nextBlock]; }
-        else { successors = termSuccessors(&term); };
-        result = push(result, LocalLiveBlock {
-            id: block.id, successors: successors, statements: stmts, terminator: localTermTransfer(&term, &call)
-        });
+        result = push(result, localLiveBlock(block.id, blockTermLine(block), stmts));
     };
     return result;
+};
+
+fn localLiveBlock(id: Int, term: List<Token>, stmts: List<LocalLiveTransfer>) -> LocalLiveBlock ~ {
+    call = parseCallTerm(&term);
+    successors = [];
+    if call.isCall { successors = [call.nextBlock]; }
+    else { successors = termSuccessors(&term); };
+    return LocalLiveBlock { id: id, successors: successors, statements: stmts, terminator: localTermTransfer(&term, &call) };
 };
 
 fn localLiveBefore(after: HashSet<Int>, transfer: &LocalLiveTransfer) -> HashSet<Int> ~ {
@@ -377,6 +383,123 @@ fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockL
 fn localLiveness(blocks: &List<FullBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
     inputs = localLiveBlocks(blocks);
     return solveLocalLiveness(&inputs);
+};
+
+struct ValidationUses { ok: Bool, observed: Bool, locals: List<Int> };
+
+fn noValidationUses() -> ValidationUses ~ {
+    return ValidationUses { ok: true, observed: false, locals: [] };
+};
+
+fn useValidationOperand(op: &List<Token>, uses: ValidationUses) -> ValidationUses ~ {
+    return ValidationUses { observed: true, locals: addLocalUse(uses.locals, operandLocalTok(op)), ..uses };
+};
+
+fn validationTermUses(arena: &List<AstNode>, env: &List<EnvEntry>, bound: &List<String>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+    if !uses.ok { return uses; };
+    term = termView(arena, withoutAscription(arena, id));
+    match term {
+        PackTerm::Atom { n: n } => {
+            key = nameValue(arena, n);
+            for binder in bound { if binder = key { return uses; }; };
+            at = entryAt(env, &key);
+            if at >= 0 && at < size(env) { return useValidationOperand(&get(env, at).value, uses); };
+            return uses;
+        },
+        PackTerm::Call { f: f, xs: xs } => {
+            out = validationTermUses(arena, env, bound, f, uses);
+            for arg in termItems(arena, xs) { out = validationTermUses(arena, env, bound, arg, out); };
+            return out;
+        },
+        PackTerm::Quantifier { n: n, gs: gs, b: b } => {
+            scope = push(clone(bound), nameValue(arena, n));
+            out = uses;
+            for guard in termItems(arena, gs) { out = validationTermUses(arena, env, &scope, guard, out); };
+            return validationTermUses(arena, env, &scope, b, out);
+        },
+        PackTerm::Bound { n: n } => { return uses; },
+        PackTerm::Constant { v: v } => { return uses; },
+        // exprToProof is undefined for IfExpr and BlockExpr.
+        PackTerm::Other => { return ValidationUses { ok: false, ..uses }; },
+    };
+};
+
+fn validationUses(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+    node = nodeAt(arena, validationAt(arena, id));
+    if !(node is AstNode::Validation) { return ValidationUses { ok: false, ..uses }; };
+    v = (node as AstNode::Validation).value;
+    match v {
+        AstValidation::ProofAssert { p: p } => { return validationTermUses(arena, env, &[], p, uses); },
+        AstValidation::Assume { p: p } => { return validationTermUses(arena, env, &[], p, uses); },
+        AstValidation::AssignProofVar { n: n, e: e } => { return validationTermUses(arena, env, &[], e, uses); },
+        AstValidation::Rewrite { r: r } => {
+            out = uses;
+            for entry in env { out = useValidationOperand(&entry.value, out); };
+            return out;
+        },
+    };
+};
+
+fn validationClauseUses(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+    payload = statementAt(arena, id);
+    if !(payload is AstStatement::Block) { return ValidationUses { ok: false, ..uses }; };
+    out = uses;
+    for clause in listItems(arena, (payload as AstStatement::Block).xs) {
+        out = validationUses(arena, env, clause, out);
+    };
+    return out;
+};
+
+fn validationPeek(locals: List<Int>) -> LocalLiveTransfer ~ {
+    return LocalLiveTransfer { uses: locals, def: OptInt { found: true, value: -1 } };
+};
+
+struct ValidationLivenessResult { ok: Bool, blocks: HashMap<Int, LocalBlockLiveness> };
+
+fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> ValidationLivenessResult ~ {
+    arena = &prog.arena;
+    shared = &prog.shared;
+    held = heldParams(storage, table, fns, fnInfo);
+    blocks = [];
+    for block in &fnInfo.blocks {
+        stmts = [];
+        n = size(&block.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                row = get(&block.lines, i);
+                id = ghostValidationAt(row);
+                if id >= 0 {
+                    env = resolveEnv(row, shared);
+                    uses = validationUses(arena, &env, id, noValidationUses());
+                    if !uses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
+                    stmts = push(stmts, validationPeek(uses.locals));
+                } else { stmts = push(stmts, localStmtTransfer(row)); };
+            };
+        };
+        term = blockTermLine(block);
+        endUses = noValidationUses();
+        for loop in &fnInfo.loops {
+            if loop.header = block.id {
+                env = resolveEnvAt(&loop.envTokens, 0, shared);
+                endUses = validationClauseUses(arena, &env, loop.invariantNode, endUses);
+            };
+        };
+        if wordIs(&term, 0, "return") {
+            if held.ok {
+                for param in &held.params {
+                    endUses = ValidationUses { observed: true, locals: push(endUses.locals, param.localId), ..endUses };
+                };
+            };
+            env = resolveEnv(&fnInfo.envTokens, shared);
+            endUses = validationClauseUses(arena, &env, fnInfo.ensuresNode, endUses);
+            if fnInfo.hasReturn { endUses = ValidationUses { observed: true, locals: push(endUses.locals, 0), ..endUses }; };
+        };
+        if !endUses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
+        // A resolved constant still causes Haskell to append the Peek and its after slot.
+        if endUses.observed { stmts = push(stmts, validationPeek(endUses.locals)); };
+        blocks = push(blocks, localLiveBlock(block.id, term, stmts));
+    };
+    return ValidationLivenessResult { ok: true, blocks: solveLocalLiveness(&blocks) };
 };
 
 // Matches SelfHostedMir.predecessorEdges

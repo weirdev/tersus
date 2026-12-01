@@ -7,7 +7,7 @@ module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
-    , trackedBorrowsForTest, heldParamsForTest
+    , trackedBorrowsForTest, heldParamsForTest, validationLivenessForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2641,6 +2641,9 @@ validationLiveness storage types functions fn = liveness fn{M.fnBlocks = Map.map
                 M.Return -> map M.Copy held ++ concatMap (proofUse (M.specEnv (M.fnSpec fn))) (M.specEnsures (M.fnSpec fn)) ++ [M.Copy (M.Local 0) | isJust (M.fnReturns fn)]
                 _ -> []
          in M.BasicBlock (map statement stmts ++ [peek (clauses ++ outputs) | not (null clauses && null outputs)]) end
+
+validationLivenessForTest :: M.Program -> M.Function -> (Map.Map M.BlockId [Set.Set M.Local], Map.Map M.BlockId (Set.Set M.Local))
+validationLivenessForTest p = validationLiveness (M.progStorage p) (M.progTypes p) (M.progFunctions p)
 
 
 -- Where a function's references go. A write through a reference is a write
