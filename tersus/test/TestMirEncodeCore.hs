@@ -4,6 +4,7 @@ import Control.Concurrent.MVar (MVar, newMVar)
 import Data.Char (toLower)
 import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -12,6 +13,7 @@ import FieldPaths (fieldPaths)
 import qualified Mir as M
 import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
+import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
@@ -33,6 +35,8 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
     , TestCase "tracked borrows prune mixed assignments and transitive dependencies" (trackedBorrowParity "assignments")
     , TestCase "tracked call results follow only copied arguments of direct identity callees" (trackedBorrowParity "calls")
+    , TestCase "local liveness follows sparse numeric CFG edges and kills call destinations" (localLivenessParity "cfg")
+    , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
@@ -236,6 +240,55 @@ trackedBorrowFixture name = scalarFixture id program `bindResult` \(input, decod
     survivors = case name of
         "assignments" -> [(8, 10, [])] ++ [(d, 1, pathToItem) | d <- [3, 10, 19, 20, 22]]
         _ -> (21, 1, []) : [(d, 1, pathToItem) | d <- [3, 10]]
+
+localLivenessParity :: String -> IO TestResult
+localLivenessParity name = withProbe $ \exe -> case localLivenessFixture name of
+    Error e -> pure (Just e)
+    Ok (input, expected) -> do
+        actual <- runWithInputFull exe ("local-liveness " ++ name ++ "\n" ++ input)
+        pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+localLivenessFixture :: String -> Result (String, String) String
+localLivenessFixture name = scalarFixture id program `bindResult` \(input, decoded) ->
+    let fn = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+        (afters, outs) = liveness fn
+        row prefix index locals = unwords (prefix : show index : [show n | M.Local n <- Set.toAscList locals])
+        rows (bid@(M.BlockId n), out) = row "out" n out : zipWith (row "after") [0 :: Int ..] (afters Map.! bid)
+    in Ok (input, unlines (concatMap rows (Map.toAscList outs)))
+  where
+    l = M.Local
+    bb = M.BlockId
+    copy = M.Copy . l
+    move = M.Move . l
+    constant = M.Const . M.CInt
+    assign = M.Assign . l
+    go = M.Goto . bb
+    locals = Map.fromList [(l n, M.LocalDecl TInt Nothing) | n <- [0..30]]
+    fn n blocks = M.Function n [] (Just TInt) locals (Map.fromList [(bb b, body) | (b, body) <- blocks]) [] [] [] [] [] M.emptySpec
+    cfg = fn "cfg"
+        [ (0, M.BasicBlock [setInt 30 0] (go 2))
+        , (2, M.BasicBlock [setInt 30 0] (M.SwitchBool (copy 3) (bb 10) (bb 15)))
+        , (10, M.BasicBlock [setInt 30 0] (M.Call (copy 8) [constant 99, move 6, copy 6] (l 12) (bb 11)))
+        , (11, M.BasicBlock [assign 30 (M.Use (copy 12)), setInt 4 0] (go 2))
+        , (15, M.BasicBlock [] (go 20))
+        , (20, M.BasicBlock [assign 0 (M.Use (copy 4)), M.Drop (l 9)] M.Return)
+        , (40, M.BasicBlock [setInt 30 0] (M.Call (M.Const (M.CFn "cfg")) [move 12] (l 12) (bb 11)))
+        , (50, M.BasicBlock [setInt 30 0, assign 0 (M.Use (copy 28))] M.Unreachable)
+        ]
+    mainFn = fn "main" [(0, M.BasicBlock
+        [ M.Drop (l 29)
+        , M.Peek (l 5) (M.ReadField (copy 2) "Pair" "items")
+        , M.AssignRef (l 5) [M.RefField "Pair" "items", M.RefIndex (move 10), M.RefIndex (constant 0)]
+            (M.Borrow (l 7) [M.RefIndex (copy 11)] True)
+        , assign 16 (M.TakeField (l 3) "Pair" "items")
+        , assign 17 (M.MakeData "Pair" [("items", copy 16), ("value", move 9)])
+        , assign 18 (M.BinaryOp M.Add (copy 17) (move 19))
+        , assign 20 (M.ListOp M.Set [copy 18, constant 0, copy 22])
+        , assign 21 (M.MakeList [copy 20, copy 25])
+        , M.Ghost (Map.singleton "ghostOnly" (copy 24)) (M.GhostDissolve (l 23))
+        , assign 0 (M.Use (copy 21))
+        ] M.Return)]
+    program = M.Program Map.empty (Map.singleton "cfg" cfg) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines
