@@ -55,6 +55,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
     , TestCase "block literal facts preserve first-use and nested sequence order" literalBlockParity
     , TestCase "builtin rewrites preserve proof steps in blocks and rules" builtinRewriteParity
+    , TestCase "scalar calls snapshot arguments before checking and applying contracts" scalarCallParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
@@ -507,6 +508,19 @@ literalBlockParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "pick" id p
+
+scalarCallParity :: IO TestResult
+scalarCallParity = withProbe $ \exe -> case compileSource (unlines
+    [ "fn bump(x: Int, flag: Bool) -> Int"
+    , "    [{ affirm x >= 0; }] [{ affirm return = x + 1; }] { return x + 1; };"
+    , "x = 4;"
+    , "y = bump(x, true);"
+    , "y = bump(y, false);"
+    , "affirm y = 6;"
+    , "return y;"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
