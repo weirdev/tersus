@@ -50,6 +50,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "block proof definitions retain their value when source locals change" blockDefinitionParity
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
+    , TestCase "builtin rewrites preserve proof steps in blocks and rules" builtinRewriteParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
@@ -386,6 +387,31 @@ scalarContractParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "pick" id p
+
+builtinRewriteParity :: IO TestResult
+builtinRewriteParity = withProbe $ \exe -> do
+    ruleResult <- compareProofRuleWith exe "positiveRewrite" ["ExecutionStep::Check", "ExecutionStep::Assume"] $ unlines
+        [ "proof positiveRewrite(x) [{ affirm x > 0; }] [{ }] {"
+        , "    rewrite refl x + 1;"
+        , "    rewrite checkGtZero x + 1;"
+        , "    rewrite checkRel x + 1 > x;"
+        , "};"
+        , "return 0;"
+        ]
+    case ruleResult of
+        Just _ -> pure ruleResult
+        Nothing -> case compileSource (unlines
+            [ "x = 4;"
+            , "define saved = x + 1;"
+            , "rewrite refl saved + 2;"
+            , "rewrite checkGtZero saved;"
+            , "rewrite checkRel saved > x;"
+            , "rewrite eval x;"
+            , "rewrite evalAll;"
+            , "return x;"
+            ]) of
+            Error e -> pure (Just e)
+            Ok p -> compareScalarProgram exe "main" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
