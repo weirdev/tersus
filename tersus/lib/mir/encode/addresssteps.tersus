@@ -1,0 +1,73 @@
+import data::ast::ast { AstNode };
+import data::codec::codec { Token };
+import mir::full::records { EnvEntry };
+import mir::full::tokens { operandEnd, wordIs };
+import mir::encode::contracts { RuleState, bindRuleLocal, ruleClause };
+import mir::encode::sequence { applyStep };
+import mir::encode::specs { builtinSpecFor };
+import mir::encode::wire { BuildState, StepsResult, WireVal, fresh, localRef, namedFunction, operandAt, step, wInt };
+
+fn addressOperationSymbol(op: &String) -> String ~ {
+    if op = "addrNull" { return "ghostop:addrnull"; };
+    if op = "addrFromInt" { return "ghostop:addrfromint"; };
+    if op = "addrToInt" { return "ghostop:addrtoint"; };
+    if op = "addrOffset" { return "ghostop:addroffset"; };
+    if op = "addrCast" { return "ghostop:addrcast"; };
+    return "";
+};
+
+fn refusedAddressStep(state: BuildState) -> StepsResult ~ {
+    return StepsResult { ok: false, state: state, steps: [] };
+};
+
+struct Snapshots { ok: Bool, env: List<EnvEntry>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState, at: Int };
+
+fn snapshotOperandRow(row: &List<Token>, param: &String, acc: Snapshots) -> Snapshots ~ {
+    end = operandEnd(row, acc.at);
+    if end <= acc.at || end > size(row) { return Snapshots { ok: false, ..acc }; };
+    copied = end - acc.at = 2 && wordIs(row, acc.at, "copy");
+    literal = end - acc.at = 3 && wordIs(row, acc.at, "const") && wordIs(row, acc.at + 1, "int");
+    if !copied && !literal { return Snapshots { ok: false, ..acc }; };
+    arg = operandAt(row, acc.at, end, acc.state);
+    if !arg.ok { return Snapshots { ok: false, state: arg.state, ..acc }; };
+    saved = fresh(arg.state);
+    local = -1 - saved.id;
+    assign = step("Assign", [wInt(local), arg.refVal]);
+    env = bindRuleLocal(acc.env, clone(param), local);
+    return Snapshots { ok: true, env: env, refs: push(acc.refs, localRef(local)), steps: push(acc.steps, assign), state: saved.state, at: end };
+};
+
+fn encodeContractList(arena: &List<AstNode>, clauses: &List<Int>, assumed: Bool, acc: RuleState) -> RuleState ~ {
+    for id in clauses {
+        acc = ruleClause(arena, assumed, id, acc);
+        if !acc.ok { return acc; };
+    };
+    return acc;
+};
+
+fn addressStatement(op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, state: BuildState) -> StepsResult ~ {
+    symbol = addressOperationSymbol(op);
+    if symbol = "" || dest < 0 { return refusedAddressStep(state); };
+    spec = builtinSpecFor([], op);
+    if !spec.found || size(&spec.params) != argc { return refusedAddressStep(state); };
+    snapped = Snapshots { ok: true, env: [], refs: [], steps: [], state: state, at: argStart };
+    for param in &spec.params {
+        snapped = snapshotOperandRow(row, param, snapped);
+        if !snapped.ok { return refusedAddressStep(snapped.state); };
+    };
+    if snapped.at != size(row) { return refusedAddressStep(snapped.state); };
+    env = bindRuleLocal(snapped.env, "return", dest);
+    callee = namedFunction(&symbol, snapped.state);
+    initial = RuleState { ok: true, steps: snapped.steps, state: callee.state, env: env, nextLocal: 0 };
+    required = encodeContractList(&spec.arena, &spec.ins, false, initial);
+    if !required.ok { return refusedAddressStep(required.state); };
+    steps = push(required.steps, applyStep(dest, callee.id, snapped.refs));
+    keep = required.state.keepForalls;
+    promised = encodeContractList(&spec.arena, &spec.outs, true, RuleState {
+        steps: steps,
+        state: BuildState { keepForalls: false, ..required.state },
+        ..required
+    });
+    if !promised.ok { return refusedAddressStep(promised.state); };
+    return StepsResult { ok: true, steps: promised.steps, state: BuildState { keepForalls: keep, ..promised.state } };
+};
