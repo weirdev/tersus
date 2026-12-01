@@ -44,6 +44,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "permission accessors emit applications and array size facts in Haskell order" accessorProofParity
     , TestCase "scalar blocks serialize in numeric order with shared literal IDs" scalarBlockOrderParity
     , TestCase "boolean branches and non-main returns match Haskell" scalarBranchParity
+    , TestCase "scalar arithmetic preserves division and remainder checks before applications" scalarArithmeticParity
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
@@ -313,6 +314,23 @@ addressOperandParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "main" id p
+
+scalarArithmeticParity :: IO TestResult
+scalarArithmeticParity = withProbe $ \exe -> case compileSource "return 0;" of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" id (withScalarMain p [(0, M.BasicBlock statements M.Return)])
+  where
+    bin dest op lhs rhs = M.Assign (M.Local dest) (M.BinaryOp op lhs rhs)
+    local = M.Copy . M.Local
+    int = M.Const . M.CInt
+    statements =
+        [ setInt 1 11
+        , bin 2 M.Add (local 1) (int 3)
+        , bin 2 M.Sub (local 2) (int 2)
+        , bin 2 M.Mul (local 2) (local 1)
+        , bin 2 M.Div (local 2) (int 2)
+        , bin 0 M.Mod (local 2) (int 0)
+        ]
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
