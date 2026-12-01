@@ -682,8 +682,10 @@ Leave `MirLists` and `MirMoves` replacements until that design settles; the MIR
 lowering (above) keeps the check of moves in Haskell and does not touch them.
 Check fresh master before implementing each.
 
-`SelfHostedMir` is large but still tracks active validator changes. Preserve it
-until a Tersus frontend can supply the validator's complete input. Retire
+`SelfHostedMir` is large but still tracks active validator changes. The standalone
+MIR3 encoder probe compares conservative tracked-borrow pruning with Haskell;
+the production encoder is unchanged. Preserve `SelfHostedMir` until a Tersus
+frontend can supply the validator's complete input. Retire
 `MirEval` rather than port it: it is the reference executor and cold-bootstrap
 runner until native replacements can build themselves without it.
 
