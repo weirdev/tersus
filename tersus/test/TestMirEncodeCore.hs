@@ -17,7 +17,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (encodePrepared, trackedBorrowsForTest)
+import SelfHostedMir (encodePrepared, heldParamsForTest, trackedBorrowsForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -37,6 +37,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "tracked call results follow only copied arguments of direct identity callees" (trackedBorrowParity "calls")
     , TestCase "local liveness follows sparse numeric CFG edges and kills call destinations" (localLivenessParity "cfg")
     , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
+    , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
@@ -289,6 +290,104 @@ localLivenessFixture name = scalarFixture id program `bindResult` \(input, decod
         , assign 0 (M.Use (copy 21))
         ] M.Return)]
     program = M.Program Map.empty (Map.singleton "cfg" cfg) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+
+heldParamsParity :: IO TestResult
+heldParamsParity = withProbe $ \exe -> case heldParamsFixtures of
+    Error e -> pure (Just e)
+    Ok (input, cases) -> do
+        failures <- mapM (compareCase exe input) cases
+        pure (foldr orElse Nothing failures)
+  where
+    compareCase exe input (name, expected) = do
+        actual <- runWithInputFull exe ("held-params " ++ T.quoteWireName name ++ "\n" ++ input)
+        pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+
+heldParamsFixtures :: Result (String, [(String, String)]) String
+heldParamsFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, expected) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            actual = heldParamsForTest decoded target
+        in if actual == expected then Ok (name, format actual)
+           else Error (name ++ ": Haskell heldParams returned " ++ show actual ++ "; wanted " ++ show expected)
+    format Nothing = "NONE\n"
+    format (Just params) = unlines ("OK" :
+        [unwords ([show i, show (length path)] ++ concatMap stepTokens path ++ T.typeTokens ty)
+        | (M.Local i, leaves) <- params, (path, ty) <- leaves])
+    stepTokens (M.RefField owner field) = ["field", T.quoteWireName owner, T.quoteWireName field]
+    stepTokens (M.RefIndex op) = ["unexpected index", show op]
+    l = M.Local
+    bb = M.BlockId
+    nameType n = TNamed n []
+    mr = TMutRef TInt
+    box ty = TNamed "StorageBox" [T.ArgType ty]
+    opaque = nameType "Opaque"
+    holder = nameType "Holder"
+    holderPath = [M.RefField "Holder" "slot"]
+    holderResult = Just [(l 3, [(holderPath, mr)])]
+    useInt = M.Use (M.Const (M.CInt 1))
+    direct = M.Const . M.CFn
+    write root path = M.AssignRef (l root) path
+    fn n ps mut more = M.Function n (map l ps) (Just TInt) locals
+        (Map.fromList [(bb b, body) | (b, body) <- (0, M.BasicBlock [] M.Return) : more]) [] [] [] (map l mut) [] M.emptySpec
+    stmts n rows = fn n [3] [] [(7, M.BasicBlock rows M.Unreachable)]
+    calls n op dest = fn n [3] [] [(7, M.BasicBlock [] (M.Call op [] (l dest) (bb 0)))]
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        [ (0, TInt), (3, holder), (4, nameType "Shared"), (5, nameType "Outer"), (6, mr)
+        , (7, opaque), (8, TArrayOf mr (T.SizeConst 2)), (9, nameType "Pair"), (10, TMutRef (TArrayOf TInt (T.SizeConst 2)))
+        , (11, TMutRef holder), (12, TMutRef opaque), (13, nameType "Nonscalar")
+        , (14, TNamed "Choice" [T.ArgType TInt]), (15, TFn [] TInt), (16, box mr), (17, box holder)
+        ]]
+    mainFn = fn "main" [] [] []
+    cases =
+        [ (mainFn, Just [])
+        , (fn "ordered" [14, 5, 3] [] [], Just
+            [ (l 14, [([M.RefField "Choice::Pick" "v"], TMutRef (TWord True 16))])
+            , (l 5, [(M.RefField "Outer" "inner" : holderPath, mr)])
+            , (l 3, [(holderPath, mr)])
+            ])
+        , (fn "extern empty" [6, 8, 7, 4, 3] [3] [(7, M.BasicBlock [] (M.Call (direct "missing") [] (l 0) (bb 0)))], Just [])
+        , (fn "extern holder" [3] [] [], Nothing)
+        , (fn "missingParam" [99] [99] [], Nothing)
+        , (fn "multipleLeaves" [9] [] [], Nothing)
+        , (fn "nonscalarLeaf" [13] [] [], Nothing)
+        , (fn "emptyPath" [16] [] [], Nothing)
+        , (fn "boxedHolder" [17] [] [], Just [(l 17, [(holderPath, mr)])])
+        , (stmts "assigned" [M.Assign (l 3) useInt], Nothing)
+        , (stmts "peeked" [M.Peek (l 3) useInt], Nothing)
+        , (stmts "plainWrites"
+            [ M.Assign (l 0) useInt, write 0 [] useInt
+            , write 10 [M.RefIndex (M.Copy (l 0))] (M.Use (M.Move (l 0)))
+            , write 98 [] (M.Use (M.Copy (l 99)))
+            ], holderResult)
+        , (stmts "rootMayHold" [write 11 [M.RefField "Holder" "slot"] useInt], Nothing)
+        , (stmts "referenceSource" [write 0 [] (M.Use (M.Copy (l 6)))], Nothing)
+        , (stmts "opaqueSource" [write 0 [] (M.Use (M.Move (l 7)))], Nothing)
+        , (stmts "nonUseWrite" [write 0 [] (M.CopyOf (M.Copy (l 0)))], Nothing)
+        , (calls "safeCall" (direct "plainCallee") 0, holderResult)
+        , (calls "byValueCall" (direct "byValueCallee") 0, holderResult)
+        , (calls "callDest" (direct "plainCallee") 3, Nothing)
+        , (calls "loanCall" (direct "loanCallee") 0, Nothing)
+        , (calls "opaqueCall" (direct "opaqueCallee") 0, Nothing)
+        , (calls "missingParamCall" (direct "missingParam") 0, Nothing)
+        , (calls "missingCall" (direct "missing") 0, Nothing)
+        , (calls "entryCall" (direct "main") 0, Nothing)
+        , (calls "indirectCall" (M.Copy (l 15)) 0, Nothing)
+        ]
+    callees = [fn "plainCallee" [10] [10, 99] [], fn "byValueCallee" [3] [] [], fn "loanCallee" [11] [11] [], fn "opaqueCallee" [12] [12] []]
+    types = Map.fromList
+        [ ("Holder", M.StructDecl [("slot", mr)])
+        , ("Shared", M.StructDecl [("shared", TRef TInt)])
+        , ("Outer", M.StructDecl [("inner", holder)])
+        , ("Pair", M.StructDecl [("a", mr), ("b", TRef TInt)])
+        , ("Nonscalar", M.StructDecl [("slot", TMutRef (TArrayOf TInt (T.SizeConst 2)))])
+        , ("Choice<Int>", M.EnumDecl [("Pick", [("v", TMutRef (TWord True 16))]), ("Empty", [])])
+        ]
+    functions = [f | (f, _) <- cases, M.fnName f /= "main"] ++ callees
+    program = M.Program types (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn
+        Map.empty Map.empty Map.empty Map.empty Map.empty (Map.singleton "Box" "StorageBox") Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines
