@@ -44,6 +44,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "permission accessors emit applications and array size facts in Haskell order" accessorProofParity
     , TestCase "scalar blocks serialize in numeric order with shared literal IDs" scalarBlockOrderParity
     , TestCase "boolean branches and non-main returns match Haskell" scalarBranchParity
+    , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
 
@@ -303,6 +304,15 @@ scalarBranchParity :: IO TestResult
 scalarBranchParity = withProbe $ \exe -> case compileSource "fn pick(flag: Bool) -> Int { if flag { return 5; }; return 7; }; return 0;" of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "pick" id p
+
+addressOperandParity :: IO TestResult
+addressOperandParity = withProbe $ \exe -> case compileSource (unlines
+    [ "let p: Addr<Int> = Addr::fromInt(4096);"
+    , "p = Addr::offset(p, 1);"
+    , "return Addr::toInt(p);"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "main" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
