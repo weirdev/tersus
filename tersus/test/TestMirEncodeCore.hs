@@ -17,7 +17,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (encodePrepared, heldParamsForTest, trackedBorrowsForTest)
+import SelfHostedMir (encodePrepared, heldParamsForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -38,6 +38,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "local liveness follows sparse numeric CFG edges and kills call destinations" (localLivenessParity "cfg")
     , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
     , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
+    , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
@@ -253,9 +254,7 @@ localLivenessFixture :: String -> Result (String, String) String
 localLivenessFixture name = scalarFixture id program `bindResult` \(input, decoded) ->
     let fn = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
         (afters, outs) = liveness fn
-        row prefix index locals = unwords (prefix : show index : [show n | M.Local n <- Set.toAscList locals])
-        rows (bid@(M.BlockId n), out) = row "out" n out : zipWith (row "after") [0 :: Int ..] (afters Map.! bid)
-    in Ok (input, unlines (concatMap rows (Map.toAscList outs)))
+    in Ok (input, formatLiveness (afters, outs))
   where
     l = M.Local
     bb = M.BlockId
@@ -290,6 +289,105 @@ localLivenessFixture name = scalarFixture id program `bindResult` \(input, decod
         , assign 0 (M.Use (copy 21))
         ] M.Return)]
     program = M.Program Map.empty (Map.singleton "cfg" cfg) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+
+formatLiveness :: (Map.Map M.BlockId [Set.Set M.Local], Map.Map M.BlockId (Set.Set M.Local)) -> String
+formatLiveness (afters, outs) = unlines (concatMap rows (Map.toAscList outs))
+  where
+    row prefix index locals = unwords (prefix : show index : [show n | M.Local n <- Set.toAscList locals])
+    rows (bid@(M.BlockId n), out) = row "out" n out : zipWith (row "after") [0 :: Int ..] (afters Map.! bid)
+
+validationLivenessParity :: IO TestResult
+validationLivenessParity = withProbe $ \exe -> case validationLivenessFixtures of
+    Error e -> pure (Just e)
+    Ok (input, cases) -> do
+        failures <- mapM (compareCase exe input) cases
+        pure (foldr orElse Nothing failures)
+  where
+    compareCase exe input (name, expected) = do
+        actual <- runWithInputFull exe ("validation-liveness " ++ name ++ "\n" ++ input)
+        pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+
+validationLivenessFixtures :: Result (String, [(String, String)]) String
+validationLivenessFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, rows) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            actual = validationLivenessForTest decoded target
+            expected = (Map.fromList [(bb b, map localSet after) | (b, after, _) <- rows],
+                        Map.fromList [(bb b, localSet out) | (b, _, out) <- rows])
+        in if actual == expected then Ok (name, formatLiveness actual)
+           else Error (name ++ ": Haskell validation liveness:\n" ++ formatLiveness actual ++ "Wanted:\n" ++ formatLiveness expected)
+    localSet = Set.fromList . map l
+    l = M.Local
+    bb = M.BlockId
+    copy = M.Copy . l
+    move = M.Move . l
+    int = M.Const . M.CInt
+    go = M.Goto . bb
+    envCopy pairs = Map.fromList [(name, copy local) | (name, local) <- pairs]
+    ghost env = M.Ghost env . M.GhostValidation
+    assert = S.ProofAssert . S.ATerm
+    rw = S.Rewrite S.EvalAll
+    specFn name ret params locals blocks spec = M.Function name (map l params) ret
+        (Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <- locals])
+        (Map.fromList [(bb b, body) | (b, body) <- blocks]) [] [] [] [] [] spec
+    scalarLocals = [(i, TInt) | i <- [-1..30]]
+    mainFn = specFn "main" Nothing [] scalarLocals [(0, M.BasicBlock
+        [ setInt 30 0
+        , ghost (Map.insert "guard" (M.Const (M.CFn "held")) (envCopy
+            [("pred", 2), ("limit", 3), ("nestedFree", 4), ("j", 5), ("i", 20), ("unused", 21), ("bound", 22)]))
+            (S.ProofAssert (S.FApp (S.ATerm "pred") [quantified, S.ATerm "missing", S.CTerm (S.VInt 42)]))
+        , ghost (envCopy [("used", 6), ("captured", 23)]) (S.Assume (S.ATerm "used"))
+        , ghost (Map.insert "input" (move 8) (envCopy [("combine", 7), ("definition", 25), ("captured", 26)]))
+            (S.AssignProofVar "definition" (S.F (S.Ascribed (S.Var "combine") (TFn [TInt, TInt] TInt))
+                [S.Ascribed (S.Ascribed (S.Var "input") TInt) TInt, S.Val (S.VInt 1)]))
+        , ghost (Map.fromList [("unmentioned", copy 9), ("alsoUnmentioned", move 10), ("constant", int 1)]) rw
+        , M.Ghost (envCopy [("dissolveIgnored", 27)]) (M.GhostDissolve (l 28))
+        , ghost Map.empty (assert "missing")
+        , ghost (envCopy [("sentinel", -1)]) (assert "sentinel")
+        ] M.Return)] M.emptySpec
+    quantified = S.Forall "i" [S.FApp (S.ATerm "guard") [S.ATerm "i", S.ATerm "limit", S.BVar "bound"]]
+        (S.FApp (S.ATerm "missingBody")
+            [ S.Forall "j" [S.ATerm "i", S.ATerm "nestedFree"] (S.FApp (S.ATerm "i") [S.ATerm "j", S.ATerm "nestedFree"])
+            , S.ATerm "j"
+            ])
+    loops = specFn "loops" (Just TInt) [] ((11, TBool) : filter ((/= 11) . fst) scalarLocals)
+        [ (0, M.BasicBlock [setInt 30 0] (go 2))
+        , (2, M.BasicBlock [setInt 30 0] (M.SwitchBool (copy 11) (bb 3) (bb 4)))
+        , (3, M.BasicBlock [setInt 12 1] (go 2))
+        , (4, M.BasicBlock [setInt 0 1, setInt 30 0] M.Return)
+        ] M.emptySpec
+        { M.specLoops = Map.singleton (bb 2) (M.LoopSpec [assert "invariant"] (Just (S.Counting (S.Var "termination")))
+            (envCopy [("invariant", 12), ("termination", 15), ("captured", 16)]) (bb 3))
+        , M.specEnv = envCopy [("output", 13), ("entry", 14), ("captured", 24)]
+        , M.specRequires = [assert "entry"], M.specEnsures = [assert "output"]
+        }
+    holder = TNamed "Holder" []
+    holderLocals = [(3, holder), (4, holder), (13, TInt), (30, TInt)]
+    returnBlock = (0, M.BasicBlock [setInt 30 0] M.Return)
+    held = specFn "held" Nothing [3, 4] holderLocals [returnBlock] M.emptySpec
+    refused = specFn "refused" Nothing [3, 4] holderLocals
+        [returnBlock, (7, M.BasicBlock [M.Assign (l 4) (M.Use (copy 4))] M.Unreachable)]
+        M.emptySpec { M.specEnv = envCopy [("output", 13)], M.specEnsures = [assert "output"] }
+    constantEnv = Map.singleton "sharedFn" (M.Const (M.CFn "held"))
+    constantOnly = specFn "constantOnly" Nothing [] scalarLocals
+        [(0, M.BasicBlock [setInt 30 0] (go 2)), (2, M.BasicBlock [] M.Return), (4, M.BasicBlock [] M.Return)] M.emptySpec
+        { M.specLoops = Map.fromList [(bb b, M.LoopSpec [assert "sharedFn"] Nothing constantEnv (bb 2)) | b <- [0, 2]]
+        , M.specEnv = constantEnv, M.specEnsures = [rw]
+        }
+    cases =
+        [ (mainFn, [(0, [[2,3,4,5,6,7,8,9,10], [6,7,8,9,10], [7,8,9,10], [9,10], [], [], [-1], []], [])])
+        , (loops, [(0, [[11,12,13]], [11,12,13]), (2, [[11,12,13], [11,13]], [11,13]),
+                   (3, [[11,12,13]], [11,12,13]), (4, [[0,13], [0,13], []], [])])
+        , (held, [(0, [[3,4], []], [])])
+        , (refused, [(0, [[13], []], []), (7, [[]], [])])
+        , (constantOnly, [(0, [[], []], []), (2, [[]], []), (4, [[]], [])])
+        ]
+    types = Map.singleton "Holder" (M.StructDecl [("slot", TMutRef TInt)])
+    program = M.Program types (Map.fromList [(M.fnName f, f) | f <- [loops, held, refused, constantOnly]])
+        mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 heldParamsParity :: IO TestResult
 heldParamsParity = withProbe $ \exe -> case heldParamsFixtures of

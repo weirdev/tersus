@@ -646,9 +646,11 @@ The validator is written in Tersus (`lib/validation/`, one root module with expl
 
 The encoder port's `local-liveness FUNCTION` probe prints whole-local
 live-after and live-out sets on decoded MIR3. `testMirEncodeCore` compares
-those sets with `MirMoves.liveness`. The baseline does not include
-`SelfHostedMir.validationLiveness`'s ghost, loop-invariant or output
-observations and is not used by production validation.
+those sets with `MirMoves.liveness`. The `validation-liveness FUNCTION`
+mode uses the same solver with the ghost, loop-invariant and return observations
+from `SelfHostedMir.validationLiveness`, including the extra live-after slot
+for the synthetic observation at the end of a block. Neither probe is used
+by production validation.
 
 The standalone encoder probe's `held-params FUNCTION` mode reports refusal
 separately from a successful empty result. On success it prints the held
