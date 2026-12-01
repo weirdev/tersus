@@ -1,9 +1,9 @@
-import data::ast::ast { AstNode, AstStatement, AstStatements, AstValidation, AstValidations };
+import data::ast::ast { AstNode, AstRule, AstStatement, AstStatements, AstValidation, AstValidations };
 import data::reader::reader { nameValue };
 import mir::full::records { EnvEntry, entryAt, nodeAt, statementAt };
 import mir::full::tokens { word, intToken };
-import mir::encode::wire { BuildState, WireVal, step, wBool, wInt };
-import mir::encode::proofs { proofCheck, proofOperand };
+import mir::encode::wire { BuildState, StepsResult, WireVal, assumeStep, checkStep, step, wBool, wInt };
+import mir::encode::proofs { proofCheck, proofOperand, proofValue };
 import mir::encode::quantifiers { assumedForall };
 import mir::pack::proofs { PackTerm, termView };
 
@@ -70,6 +70,38 @@ fn ruleDefinition(arena: &List<AstNode>, nameId: Int, exprId: Int, input: RuleSt
     };
 };
 
+fn rewriteBuiltin(arena: &List<AstNode>, env: &List<EnvEntry>, ruleId: Int, acc: StepsResult) -> StepsResult ~ {
+    node = nodeAt(arena, ruleId);
+    if !(node is AstNode::Rule) { return StepsResult { ok: false, ..acc }; };
+    rule = (node as AstNode::Rule).value;
+    if rule is AstRule::Eval || rule is AstRule::EvalAll { return acc; };
+    if rule is AstRule::CheckRel {
+        checked = proofCheck(arena, env, (rule as AstRule::CheckRel).p, acc.state);
+        if !checked.ok { return StepsResult { ok: false, state: checked.state, ..acc }; };
+        return StepsResult { ok: true, steps: push(appendSteps(acc.steps, &checked.steps), checked.value), state: checked.state };
+    };
+    if rule is AstRule::CheckGtZero {
+        value = proofOperand(arena, env, (rule as AstRule::CheckGtZero).p, acc.state);
+        if !value.ok { return StepsResult { ok: false, state: value.state, ..acc }; };
+        zero = proofValue([word("const"), word("int"), intToken(0)], value.state);
+        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        steps = push(appendSteps(acc.steps, &value.steps), checkStep(2, zero.value, value.value));
+        return StepsResult { ok: true, steps: steps, state: zero.state };
+    };
+    if rule is AstRule::Refl {
+        p = (rule as AstRule::Refl).p;
+        lhs = proofOperand(arena, env, p, acc.state);
+        if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+        rhs = proofOperand(arena, env, p, lhs.state);
+        if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+        steps = appendSteps(appendSteps(acc.steps, &lhs.steps), &rhs.steps);
+        steps = push(steps, checkStep(0, clone(lhs.value), clone(rhs.value)));
+        steps = push(steps, assumeStep(0, lhs.value, rhs.value));
+        return StepsResult { ok: true, steps: steps, state: rhs.state };
+    };
+    return StepsResult { ok: false, ..acc };
+};
+
 fn ruleClause(arena: &List<AstNode>, assumeMode: Bool, clauseId: Int, input: RuleState) -> RuleState ~ {
     node = nodeAt(arena, clauseId);
     if !(node is AstNode::Validation) { return RuleState { ok: false, ..input }; };
@@ -79,6 +111,11 @@ fn ruleClause(arena: &List<AstNode>, assumeMode: Bool, clauseId: Int, input: Rul
     };
     if clause is AstValidation::Assume {
         return ruleAssertion(arena, true, (clause as AstValidation::Assume).p, input);
+    };
+    if clause is AstValidation::Rewrite {
+        acc = StepsResult { ok: input.ok, steps: input.steps, state: input.state };
+        rewritten = rewriteBuiltin(arena, &input.env, (clause as AstValidation::Rewrite).r, acc);
+        return RuleState { ok: rewritten.ok, steps: rewritten.steps, state: rewritten.state, ..input };
     };
     if clause is AstValidation::AssignProofVar {
         def = clause as AstValidation::AssignProofVar;
