@@ -39,6 +39,7 @@ module MirHousekeeping
     , cachedParser
     , parserInput
     , parserIr
+    , prepareEmitterInput
     , emitterKey
     , parserKey
     , validationEntry
