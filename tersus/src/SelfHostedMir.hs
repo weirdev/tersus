@@ -7,7 +7,7 @@ module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
-    , trackedBorrowsForTest
+    , trackedBorrowsForTest, heldParamsForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2359,6 +2359,9 @@ heldParams storage types functions fn = do
         Nothing -> False
     slotWrite M.AssignRef{} = True
     slotWrite _ = False
+
+heldParamsForTest :: M.Program -> M.Function -> Maybe [(M.Local, [([M.RefStep], Type)])]
+heldParamsForTest p = heldParams (M.progStorage p) (M.progTypes p) (M.progFunctions p)
 
 literalListLength :: M.Function -> M.Operand -> Maybe Integer
 literalListLength fn = operandLength []

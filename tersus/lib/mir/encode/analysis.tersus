@@ -2,7 +2,8 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd };
+import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
@@ -834,7 +835,7 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
         return RefLeavesResult { ok: true, leaves: out };
     };
     if wordIs(ty, 0, "named") {
-        inst = textAt(ty, 1);
+        inst = instanceNameAt(&table.classes, ty, 0);
         base = textAt(ty, 1);
         key = clone(inst);
         if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
@@ -863,4 +864,97 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
 
 fn referenceLeaves(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> RefLeavesResult ~ {
     return referenceLeavesGo(storage, table, [], 0, ty);
+};
+
+struct HeldParam { localId: Int, leaf: RefLeaf };
+struct HeldParamsResult { ok: Bool, params: List<HeldParam> };
+
+fn heldParamAssigned(fnInfo: &FnInfo, param: Int) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                row = get(&blk.lines, i);
+                if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && integerAt(row, 1).value = param {
+                    return true;
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall && call.dest = param { return true; };
+        };
+    };
+    return false;
+};
+
+fn mayHaveReferenceLeaves(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    result = referenceLeaves(storage, table, ty);
+    return !result.ok || size(&result.leaves) != 0;
+};
+
+fn heldSlotWrite(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, row: &List<Token>) -> Bool ~ {
+    if !wordIs(row, 0, "assignref") { return false; };
+    rhs = stepsEnd(row, 2);
+    if !wordIs(row, rhs, "use") { return true; };
+    root = integerAt(row, 1).value;
+    if fnInfo.locals.contains(&root) {
+        decl = fnInfo.locals.lookupRef(&root);
+        if typeContainsReferences(storage, table, unref(&decl.ty)) { return true; };
+    };
+    source = operandLocalAt(row, rhs + 1);
+    if source.found && fnInfo.locals.contains(&source.value) {
+        decl = fnInfo.locals.lookupRef(&source.value);
+        return mayHaveReferenceLeaves(storage, table, &decl.ty);
+    };
+    return false;
+};
+
+fn heldCallWritesSlots(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, call: &ParsedCall) -> Bool ~ {
+    if !call.isCall { return false; };
+    if !call.isDirectFn || !fns.contains(&call.calleeName) { return true; };
+    callee = fns.lookupRef(&call.calleeName);
+    for param in &callee.params {
+        if intListHas(&callee.mutBorrowed, param) {
+            if !callee.locals.contains(param) { return true; };
+            decl = callee.locals.lookupRef(param);
+            if mayHaveReferenceLeaves(storage, table, unref(&decl.ty)) { return true; };
+        };
+    };
+    return false;
+};
+
+fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HeldParamsResult ~ {
+    params = [];
+    for param in &fnInfo.params {
+        if !fnInfo.locals.contains(param) { return HeldParamsResult { ok: false, params: [] }; };
+        decl = fnInfo.locals.lookupRef(param);
+        if !referenceType(&decl.ty) && !intListHas(&fnInfo.mutBorrowed, param) {
+            leaves = referenceLeaves(storage, table, &decl.ty);
+            if leaves.ok {
+                for leaf in &leaves.leaves {
+                    if isMutRef(&leaf.ty) {
+                        if size(&leaves.leaves) != 1 || size(&leaf.path) = 0 || !scalarType(unref(&leaf.ty)) || heldParamAssigned(fnInfo, param) {
+                            return HeldParamsResult { ok: false, params: [] };
+                        };
+                        params = push(params, HeldParam { localId: param, leaf: clone(leaf) });
+                    };
+                };
+            };
+        };
+    };
+    if size(&params) > 0 {
+        if copyFind(&fnInfo.name, "extern ", 0) = 0 { return HeldParamsResult { ok: false, params: [] }; };
+        for blk in &fnInfo.blocks {
+            n = size(&blk.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    if heldSlotWrite(storage, table, fnInfo, get(&blk.lines, i)) {
+                        return HeldParamsResult { ok: false, params: [] };
+                    };
+                };
+                call = parseCallTerm(get(&blk.lines, n - 1));
+                if heldCallWritesSlots(storage, table, fns, &call) { return HeldParamsResult { ok: false, params: [] }; };
+            };
+        };
+    };
+    return HeldParamsResult { ok: true, params: params };
 };
