@@ -1,11 +1,13 @@
-import data::ast::ast { AstNode, AstStatement, AstStatements };
+import data::ast::ast { AstNode, AstStatement, AstStatements, AstValidation };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock, FullFunction };
-import mir::full::records { nodeAt, statementAt };
+import mir::full::records { envEntries, nodeAt, statementAt };
 import mir::full::tokens { integerAt, operandEnd, textAt, wordIs, word };
+import mir::pack::proofs { ghostValidationAt, validationAt };
 import mir::encode::addresssteps { addressStatement };
 import mir::encode::checks { localTypeOf };
 import mir::encode::contracts { appendSteps };
+import mir::encode::proofs { proofCheck };
 import mir::encode::sequence { applyStep };
 import mir::encode::wire { BuildState, FnInfo, RefResult, StepsResult, WireVal, checkStep, contextOf, emptyBuild, fresh, literalInt, localRef, operandAt, parseFnInfo, serializeFunction, step, termRef, wData, wInt, wList };
 
@@ -144,12 +146,28 @@ fn scalarBranch(id: Int, yes: Int, no: Int, condition: RefResult, steps: List<Wi
     return BlockEncoding { ok: true, value: blockWire(id, push(steps, requirement), ending), state: noRef.state };
 };
 
-fn scalarBlock(fnInfo: &FnInfo, block: &FullBlock, state: BuildState) -> BlockEncoding ~ {
+fn scalarStatement(arena: &List<AstNode>, fnInfo: &FnInfo, row: &List<Token>, acc: StepsResult) -> StepsResult ~ {
+    if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+        payload = ghostValidationAt(row);
+        node = nodeAt(arena, validationAt(arena, payload));
+        if !(node is AstNode::Validation) { return StepsResult { ok: false, ..acc }; };
+        clause = (node as AstNode::Validation).value;
+        if !(clause is AstValidation::ProofAssert) { return StepsResult { ok: false, ..acc }; };
+        env = envEntries(row, 2);
+        checked = proofCheck(arena, &env, (clause as AstValidation::ProofAssert).p, acc.state);
+        if !checked.ok { return StepsResult { ok: false, state: checked.state, ..acc }; };
+        steps = push(appendSteps(acc.steps, &checked.steps), checked.value);
+        return StepsResult { ok: true, steps: steps, state: checked.state };
+    };
+    return scalarAssignment(fnInfo, row, acc);
+};
+
+fn scalarBlock(arena: &List<AstNode>, fnInfo: &FnInfo, block: &FullBlock, state: BuildState) -> BlockEncoding ~ {
     n = size(&block.lines);
     if n = 0 || block.id < 0 { return rejectedBlock(state); };
     acc = StepsResult { ok: true, steps: [], state: state };
     for i in 0..n - 1 {
-        acc = scalarAssignment(fnInfo, get(&block.lines, i), acc);
+        acc = scalarStatement(arena, fnInfo, get(&block.lines, i), acc);
         if !acc.ok { return rejectedBlock(acc.state); };
     };
     return finishScalarBlock(fnInfo, block.id, get(&block.lines, n - 1), acc);
@@ -204,7 +222,7 @@ fn encodeScalarFunction(arena: &List<AstNode>, fnValue: &FullFunction) -> Scalar
     encoded = BlockEncoding { ok: true, value: wInt(0), state: state };
     blocks = [blockWire(-1, [], blockJump(0))];
     for block in &info.blocks {
-        encoded = scalarBlock(&info, block, encoded.state);
+        encoded = scalarBlock(arena, &info, block, encoded.state);
         if !encoded.ok { return bad; };
         blocks = push(blocks, clone(encoded.value));
     };
