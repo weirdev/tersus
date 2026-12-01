@@ -178,7 +178,9 @@ elaboratorChecks :: IO TestResult
 elaboratorChecks = pure $ case Mod.loadFromEntry (Mod.resolverFromFiles files) entry of
     _ | length [() | (path, text) <- elaboratePackageFiles, path == entry, marker `elem` lines text] /= 1 -> Just "the elaborator's program does not start where expected"
     Left err -> Just err
-    Right (Mod.PackageResult pkg) -> case Package.compileModulesLinked (Mod.packageSnapshot pkg) `bindResult` runProgramEnv RunEnv{envArgs = [], envInput = "", envFile = const Nothing} of
+    -- This fixture runs in the interpreter; the protocol tests above exercise the production tool route.
+    Right (Mod.PackageResult pkg) -> case Package.compileModulesWith bootstrapLoader (Mod.packageSnapshot pkg) `bindResult` Package.lowerCompiledPackage
+            `bindResult` runProgramEnv RunEnv{envArgs = [], envInput = "", envFile = const Nothing} of
         Error err -> Just err
         Ok outcome ->
             let expected = [line | ty <- types, line <- [show ty, renderType ty]] ++ map show strings ++ arenaLines
