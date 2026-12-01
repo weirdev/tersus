@@ -2,7 +2,7 @@ module TestMirEncodeCore (testMirEncodeCore) where
 
 import Control.Concurrent.MVar (MVar, newMVar)
 import Data.Char (toLower)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
@@ -15,7 +15,7 @@ import MirEval (MirValue (..))
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (encodePrepared)
+import SelfHostedMir (encodePrepared, trackedBorrowsForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -31,6 +31,8 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     [ TestCase "wire serializer and constant-term allocation match ValidatorNative.serializeValue byte-for-byte" wireParity
     , TestCase "fieldPaths matches Haskell FieldPaths across nested structs, enums, and containers" fieldPathsParity
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
+    , TestCase "tracked borrows prune mixed assignments and transitive dependencies" (trackedBorrowParity "assignments")
+    , TestCase "tracked call results follow only copied arguments of direct identity callees" (trackedBorrowParity "calls")
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
     , TestCase "list and array literals, size and get match the Haskell proof encoder byte-for-byte" sequenceProofParity
@@ -166,6 +168,73 @@ analysisParity = withProbe $ \exe -> do
                     (ExitSuccess, out, "") | "CYCLE " `isInfixOf` out -> Nothing
                     other -> Just ("expected indirect cycle detection, got: " ++ show other)
     pure (r1 `orElse` r2)
+
+trackedBorrowParity :: String -> IO TestResult
+trackedBorrowParity name = withProbe $ \exe -> case trackedBorrowFixture name of
+    Error e -> pure (Just e)
+    Ok (input, expected) -> do
+        actual <- runWithInputFull exe ("tracked-borrows " ++ name ++ "\n" ++ input)
+        pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+trackedBorrowFixture :: String -> Result (String, String) String
+trackedBorrowFixture name = scalarFixture id program `bindResult` \(input, decoded) ->
+    let actual = trackedBorrowsForTest decoded (M.progFunctions decoded Map.! name)
+        expected = Map.fromList [(l d, (l root, path)) | (d, root, path) <- survivors]
+        projected = mainFn { M.fnBlocks = Map.singleton (bb 0) (M.BasicBlock
+            [M.Assign d (M.Borrow root path False) | (d, (root, path)) <- Map.toAscList actual] M.Return) }
+    in if actual /= expected
+        then Error ("Unexpected Haskell tracked borrows: " ++ show actual ++ "; expected " ++ show expected)
+        else mapResult (\wire -> (input, unlines (filter ("assign " `isPrefixOf`) (lines wire))))
+            (programData (decoded { M.progFunctions = Map.empty, M.progMain = projected }))
+  where
+    l = M.Local
+    bb = M.BlockId
+    copy = M.Copy . l
+    move = M.Move . l
+    set d = M.Assign (l d)
+    pathToItem = [M.RefField "Pair" "items", M.RefIndex (copy 2)]
+    loan = M.Borrow (l 1) pathToItem False
+    seeded ds = [set d loan | d <- ds]
+    localDecl ty = M.LocalDecl ty Nothing
+    pair = TNamed "Pair" []
+    ref = TRef TInt
+    locals = Map.fromList ([(l i, localDecl ref) | i <- [3..30]] ++
+        [(l 0, localDecl TInt), (l 1, localDecl pair), (l 2, localDecl TInt),
+         (l 21, localDecl (TRef pair)), (l 31, localDecl (TFn [ref] ref))])
+    fn n params ty ds blocks = M.Function n params (Just ty) ds (Map.fromList (zip (map bb [0..]) blocks)) [] [] [] [] [] M.emptySpec
+    mainFn = fn "main" [] TInt locals [M.BasicBlock [setInt 0 0] M.Return]
+    statements = fn "assignments" [l 4] TInt locals
+        [ M.BasicBlock
+            (seeded [10, 4, 11, 13, 15, 17, 19] ++
+                [ set 3 (M.Use (copy 10)), set 20 (M.Use (move 3)), set 8 (M.Borrow (l 10) [] True)
+                , set 5 (M.Use (copy 4)), set 6 (M.Use (copy 5))
+                , M.Peek (l 11) loan, set 12 (M.Use (copy 11))
+                , set 13 (M.CopyOf (copy 10)), set 14 (M.Use (copy 13))
+                , set 15 (M.Use (copy 30)), set 16 (M.Use (copy 15))
+                , set 17 (M.Borrow (l 2) [] False), set 18 (M.Use (copy 17))
+                , set 19 (M.Use (copy 22)), set 22 (M.Use (copy 19))
+                ]) M.Return
+        ]
+    calls = fn "calls" [] TInt locals
+        [ M.BasicBlock (seeded [10, 4, 5, 6, 7, 8, 9] ++ [set 21 (M.Borrow (l 1) [] False)]) (direct "identity" (copy 10) 3 1)
+        , M.BasicBlock [] (direct "identity" (move 10) 4 2)
+        , M.BasicBlock [] (direct "missing" (copy 10) 5 3)
+        , M.BasicBlock [] (M.Call (copy 31) [copy 10] (l 6) (bb 4))
+        , M.BasicBlock [] (direct "fieldResult" (copy 21) 7 5)
+        , M.BasicBlock [] (direct "wrongOrigin" (copy 10) 8 6)
+        , M.BasicBlock [] (direct "identity" (copy 4) 9 7)
+        , M.BasicBlock [] M.Return
+        ]
+    direct callee arg d b = M.Call (M.Const (M.CFn callee)) [M.Const (M.CInt 0), arg] (l d) (bb b)
+    callee n ty origins = (fn n [l 7, l 4] ref (Map.fromList
+        [(l 0, localDecl ref), (l 7, M.LocalDecl TInt (Just "n")), (l 4, M.LocalDecl ty (Just "r"))])
+        [M.BasicBlock [] M.Return]) { M.fnFrom = origins, M.fnSpec = M.emptySpec { M.specFrom = ["r"] } }
+    functions = [statements, calls, callee "identity" ref [l 4], callee "fieldResult" (TRef pair) [l 4], callee "wrongOrigin" ref [l 7]]
+    program = M.Program (Map.singleton "Pair" (M.StructDecl [("items", TArrayOf TInt (T.SizeConst 2)), ("value", TInt)]))
+        (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    survivors = case name of
+        "assignments" -> [(8, 10, [])] ++ [(d, 1, pathToItem) | d <- [3, 10, 19, 20, 22]]
+        _ -> (21, 1, []) : [(d, 1, pathToItem) | d <- [3, 10]]
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines

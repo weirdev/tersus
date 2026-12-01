@@ -1,9 +1,9 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::codec::codec { Token, tokenize };
+import data::codec::codec { Token, tokenize, quoteName };
 import mir::reader::reader { readLines };
 import mir::full::full { FullProgram, fullAt };
-import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd, integerAt, word, intToken };
+import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd, integerAt, word, intToken, tokenLine };
 import mir::full::records { EnvEntry, statementAt };
 import data::arena::arena { reorderArena };
 import data::ast::ast { AstNames, AstNode, AstStatement, AstStatements, AstValidations, printAst };
@@ -18,7 +18,7 @@ import mir::encode::wire {
     fresh, serializeFunction
 };
 import mir::encode::types { buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, typeContainsReferences };
-import mir::encode::analysis { predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, referenceLeaves };
+import mir::encode::analysis { predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, referenceLeaves, trackedBorrows, PlaceVal, RefStepVal };
 import mir::encode::checks { fnConversions, indirectCycle };
 
 fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
@@ -114,6 +114,40 @@ fn encodeScalarProbe(prog: &FullProgram, name: &String) -> Int ~ {
     return 1;
 };
 
+fn printTrackedPlace(dest: Int, place: &PlaceVal) -> Int ~ {
+    line = "assign ".concat(String::fromInt(dest)).concat(" borrow ")
+        .concat(String::fromInt(place.root)).concat(" ").concat(String::fromInt(size(&place.steps)));
+    for step in &place.steps {
+        match step {
+            RefStepVal::RefField { owner: owner, field: field } => {
+                line = line.concat(" field ").concat(quoteName(owner)).concat(" ").concat(quoteName(field));
+            },
+            RefStepVal::RefIndex { op: op } => { line = line.concat(" index ").concat(tokenLine(op)); },
+        };
+    };
+    return line.concat("\n").print();
+};
+
+fn trackedBorrowProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+    let allFns: HashMap<String, FnInfo> = HashMap::new();
+    for f in &prog.functions {
+        info = parseFnInfo(f);
+        allFns = allFns.insert(clone(info.name), info);
+    };
+    entry = parseFnInfo(&prog.entry);
+    if name != &entry.name && !allFns.contains(name) {
+        "unknown MIR function\n".printError();
+        return 1;
+    };
+    info = allFns.lookup(name, entry);
+    tracked = trackedBorrows(storage, table, &allFns, &info);
+    for dest in &tracked.keys {
+        place = tracked.places.lookup(dest, PlaceVal { root: 0, steps: [] });
+        printTrackedPlace(dest, &place);
+    };
+    return 0;
+};
+
 fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     if size(lines) < 2 {
         "missing encode probe request\n".printError();
@@ -159,6 +193,10 @@ fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     };
     storage = storageOf(&prog);
     table = buildTypeTable(&prog);
+
+    if cmd = "tracked-borrows" {
+        return trackedBorrowProbe(&prog, textAt(&header, 1), &storage, &table);
+    };
 
     if cmd = "fieldpaths" {
         t1End = typeEnd(&header, 1);

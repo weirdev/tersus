@@ -7,6 +7,7 @@ module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
+    , trackedBorrowsForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2666,6 +2667,9 @@ data Aliasing = Aliasing
     , aliasJoined :: Set.Set M.Local -- the references lent more than one place, or copied from one that is
     , aliasCandidates :: Maybe (RefTargets, RefMembers) -- every place each reference and each held reference may be to, when all of the function is described
     }
+
+trackedBorrowsForTest :: M.Program -> M.Function -> Map.Map M.Local (M.Local, [M.RefStep])
+trackedBorrowsForTest p fn = aliasBorrows (aliasingOf (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn)
 
 aliasingOf :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Aliasing
 aliasingOf storage types functions fn = alias

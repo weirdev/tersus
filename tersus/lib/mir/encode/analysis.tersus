@@ -4,6 +4,7 @@ import data::codec::codec { Token };
 import mir::full::full { FullBlock };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd };
 import mir::copies::keys { sameTokens, copyFind };
+import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType,
@@ -353,6 +354,20 @@ struct BorrowsAgreedResult {
 };
 impl Clone for BorrowsAgreedResult { };
 
+fn identityCallSource(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, call: &ParsedCall) -> OptInt ~ {
+    absent = OptInt { found: false, value: 0 };
+    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return absent; };
+    callee = fns.lookup(&call.calleeName, clone(fnInfo));
+    if size(&callee.specFrom) != 1 { return absent; };
+    pnames = paramNamesOf(&callee);
+    idx = indexOfName(&pnames, get(&callee.specFrom, 0));
+    if idx < 0 || idx >= size(&call.args) { return absent; };
+    if !identityResult(storage, table, &callee, idx) { return absent; };
+    arg = get(&call.args, idx);
+    if !wordIs(arg, 0, "copy") { return absent; };
+    return operandLocalTok(arg);
+};
+
 // Matches SelfHostedMir.borrowsAgreed
 fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
     seeds = [];
@@ -375,20 +390,8 @@ fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String,
                 };
             };
             call = parseCallTerm(get(&blk.lines, n - 1));
-            if call.isCall && call.isDirectFn && fns.contains(&call.calleeName) {
-                callee = fns.lookup(&call.calleeName, clone(fnInfo));
-                if size(&callee.specFrom) = 1 {
-                    pnames = paramNamesOf(&callee);
-                    idx = indexOfName(&pnames, get(&callee.specFrom, 0));
-                    if idx >= 0 && idx < size(&call.args) && identityResult(storage, table, &callee, idx) {
-                        arg = get(&call.args, idx);
-                        if wordIs(arg, 0, "copy") {
-                            src = integerAt(arg, 1).value;
-                            edges = push(edges, BorrowEdge { dest: call.dest, src: src });
-                        };
-                    };
-                };
-            };
+            src = identityCallSource(storage, table, fns, fnInfo, &call);
+            if src.found { edges = push(edges, BorrowEdge { dest: call.dest, src: src.value }); };
         };
     };
 
@@ -455,6 +458,94 @@ fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String,
         changed = !same;
     };
     return BorrowsAgreedResult { known: known, knownKeys: knownKeys, conflicted: conflicted };
+};
+
+enum BorrowSource { Direct, FromLocal { local: Int }, Unfollowed };
+impl Clone for BorrowSource { };
+
+fn assignedBorrowSource(line: &List<Token>) -> BorrowSource ~ {
+    if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") { return BorrowSource::Direct; };
+    if wordIs(line, 2, "use") {
+        src = operandLocalAt(line, 3);
+        if src.found { return BorrowSource::FromLocal { local: src.value }; };
+    };
+    return BorrowSource::Unfollowed;
+};
+
+fn addBorrowSource(sources: HashMap<Int, List<BorrowSource>>, dest: Int, src: BorrowSource) -> HashMap<Int, List<BorrowSource>> ~ {
+    previous = sources.lookup(&dest, []);
+    return sources.insert(dest, push(previous, src));
+};
+
+fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
+    let sources: HashMap<Int, List<BorrowSource>> = HashMap::new();
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                line = get(&blk.lines, i);
+                if wordIs(line, 0, "assign") {
+                    sources = addBorrowSource(sources, integerAt(line, 1).value, assignedBorrowSource(line));
+                } else if wordIs(line, 0, "peek") {
+                    sources = addBorrowSource(sources, integerAt(line, 1).value, BorrowSource::Unfollowed);
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall {
+                arg = identityCallSource(storage, table, fns, fnInfo, &call);
+                src = BorrowSource::Unfollowed;
+                if arg.found { src = BorrowSource::FromLocal { local: arg.value }; };
+                sources = addBorrowSource(sources, call.dest, src);
+            };
+        };
+    };
+    return sources;
+};
+
+fn allBorrowSourcesFollowed(sources: &List<BorrowSource>, tracked: &HashMap<Int, PlaceVal>) -> Bool ~ {
+    for src in sources {
+        match src {
+            BorrowSource::Direct => { },
+            BorrowSource::FromLocal { local: local } => {
+                if !tracked.contains(local) { return false; };
+            },
+            BorrowSource::Unfollowed => { return false; },
+        };
+    };
+    return true;
+};
+
+struct TrackedBorrows { places: HashMap<Int, PlaceVal>, keys: List<Int> };
+
+fn pruneTrackedBorrows(sources: &HashMap<Int, List<BorrowSource>>, params: &List<Int>, initial: TrackedBorrows) -> TrackedBorrows ~ {
+    tracked = initial;
+    changed = true;
+    while changed ~ {
+        let kept: HashMap<Int, PlaceVal> = HashMap::new();
+        keptKeys = [];
+        for localId in &tracked.keys {
+            if !intListHas(params, localId) {
+                assignments = sources.lookup(localId, [BorrowSource::Unfollowed]);
+                if allBorrowSourcesFollowed(&assignments, &tracked.places) {
+                    place = tracked.places.lookup(localId, PlaceVal { root: 0, steps: [] });
+                    kept = kept.insert(localId, place);
+                    keptKeys = push(keptKeys, localId);
+                };
+            };
+        };
+        changed = size(&keptKeys) != size(&tracked.keys);
+        tracked = TrackedBorrows { places: kept, keys: keptKeys };
+    };
+    return tracked;
+};
+
+fn trackedBorrows(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> TrackedBorrows ~ {
+    agreed = borrowsAgreed(storage, table, fns, fnInfo);
+    sources = borrowSources(storage, table, fns, fnInfo);
+    keys = [];
+    order = sortedOrder(&agreed.knownKeys);
+    for i in &order { keys = push(keys, intAt(&agreed.knownKeys, i)); };
+    return pruneTrackedBorrows(&sources, &fnInfo.params, TrackedBorrows { places: agreed.known, keys: keys });
 };
 
 // Matches SelfHostedMir.resolveRef
