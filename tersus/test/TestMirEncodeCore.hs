@@ -45,6 +45,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar blocks serialize in numeric order with shared literal IDs" scalarBlockOrderParity
     , TestCase "boolean branches and non-main returns match Haskell" scalarBranchParity
     , TestCase "scalar arithmetic preserves division and remainder checks before applications" scalarArithmeticParity
+    , TestCase "scalar comparisons preserve operand snapshots before a branch" scalarComparisonParity
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
@@ -331,6 +332,20 @@ scalarArithmeticParity = withProbe $ \exe -> case compileSource "return 0;" of
         , bin 2 M.Div (local 2) (int 2)
         , bin 0 M.Mod (local 2) (int 0)
         ]
+
+scalarComparisonParity :: IO TestResult
+scalarComparisonParity = withProbe $ \exe -> case compileSource (unlines
+    [ "fn pick(x: Int, y: Int) -> Int {"
+    , "    t = x;"
+    , "    flag = t >= y;"
+    , "    t = 0;"
+    , "    if flag { return t; };"
+    , "    return y;"
+    , "};"
+    , "return 0;"
+    ]) of
+    Error e -> pure (Just e)
+    Ok p -> compareScalarProgram exe "pick" id p
 
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
