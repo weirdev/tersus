@@ -9,6 +9,7 @@ import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
 import AstData (readParsed)
+import DataCodec (quote)
 import FieldPaths (fieldPaths)
 import qualified Mir as M
 import MirData (readCheckedLowered)
@@ -17,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -35,6 +36,8 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "static analyses summarize loops, borrows, conversions, and indirect cycles" analysisParity
     , TestCase "tracked borrows prune mixed assignments and transitive dependencies" (trackedBorrowParity "assignments")
     , TestCase "tracked call results follow only copied arguments of direct identity callees" (trackedBorrowParity "calls")
+    , TestCase "alias escapes preserve lender operands, slot types, and ordered duplicate paths" (aliasEffectsParity "leaks")
+    , TestCase "alias writes and calls conservatively invalidate held values in Haskell order" (aliasEffectsParity "main")
     , TestCase "local liveness follows sparse numeric CFG edges and kills call destinations" (localLivenessParity "cfg")
     , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
     , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
@@ -243,6 +246,104 @@ trackedBorrowFixture name = scalarFixture id program `bindResult` \(input, decod
     survivors = case name of
         "assignments" -> [(8, 10, [])] ++ [(d, 1, pathToItem) | d <- [3, 10, 19, 20, 22]]
         _ -> (21, 1, []) : [(d, 1, pathToItem) | d <- [3, 10]]
+
+aliasEffectsParity :: String -> IO TestResult
+aliasEffectsParity name = withProbe $ \exe -> case aliasEffectsFixture name of
+    Error e -> pure (Just e)
+    Ok (input, expected) -> do
+        actual <- runWithInputFull exe ("alias-effects " ++ name ++ "\n" ++ input)
+        pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+aliasEffectsFixture :: String -> Result (String, String) String
+aliasEffectsFixture name = scalarFixture id aliasEffectsProgram `bindResult` \(input, decoded) ->
+    let fn = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+        (escaped, paths, unplaced, refRoots, holders, calls, writes) = aliasEffectsForTest decoded fn
+        local (M.Local n) = show n
+        row prefix ls = unwords (prefix : map local ls)
+        path ps = unwords (show (length ps) : map step ps)
+        step (M.RefField owner field) = unwords ["field", quote owner, quote field]
+        step (M.RefIndex (M.Copy l)) = "index copy " ++ local l
+        step (M.RefIndex (M.Move l)) = "index move " ++ local l
+        step (M.RefIndex (M.Const (M.CInt n))) = "index const int " ++ show n
+        step other = error ("Unexpected index in alias fixture: " ++ show other)
+        rows = [row "escaped" (Set.toAscList escaped), row "unplaced" (Set.toAscList unplaced),
+                row "ref-roots" (Set.toAscList refRoots), row "holders" (Set.toAscList holders)]
+            ++ ["path " ++ local l ++ " " ++ path ps | (l, pss) <- Map.toAscList paths, ps <- pss]
+            ++ [row ("call " ++ show b) ls | (M.BlockId b, ls) <- Map.toAscList calls]
+            ++ concat [[unwords ["target", local l, local top, if placed then "1" else "0", path ps],
+                        row ("stale " ++ local l) stale, row ("reach " ++ local l) reach]
+                      | (l, (top, ps, placed), stale, reach) <- writes]
+        checks = if name == "main"
+            then ["escaped 7 8 30 40", "unplaced 7 27 29 30", "ref-roots 27 30", "holders 26 27 29",
+                  "call 0", "call 2 40 7 27 29 30 8", "call 10", "call 20 7 8 27 29 30 40", "call 30", "call 40 7 8 27 29 30 40", "call 50",
+                  "target 31 30 0 0", "reach 31 30 7 8 27 29 40", "reach 7 7 27 29 30"]
+            else ["escaped 1 3 4 5", "holders 22 23 25 26", "unplaced 23 24 25 26", "ref-roots 23",
+                  "path 1 3 field \"Owner\" \"items\" index copy 2 field \"Leaf\" \"value\"",
+                  "stale 1 23 24 25 26", "target 12 1 1 2 field \"Owner\" \"items\" index copy 2"]
+    in case filter (`notElem` rows) checks of
+        [] -> Ok (input, unlines rows)
+        missing -> Error ("Unexpected Haskell alias summary: missing " ++ show missing ++ " in " ++ show rows)
+
+aliasEffectsProgram :: M.Program
+aliasEffectsProgram = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    b = M.BlockId
+    copy = M.Copy . l
+    move = M.Move . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    ref = TMutRef TInt
+    shared = TRef TInt
+    owner = TNamed "Owner" []
+    leaf = TNamed "Leaf" []
+    arr = TArrayOf leaf (T.SizeConst 2)
+    types = Map.fromList [("Owner", M.StructDecl [("items", arr)]), ("Leaf", M.StructDecl [("value", TInt)])]
+    locals ds = Map.fromList [(l n, M.LocalDecl ty Nothing) | (n, ty) <- ds]
+    fn name params ds blocks = M.Function name (map l params) (Just TInt) ds
+        (Map.fromList [(b n, M.BasicBlock ss term) | (n, ss, term) <- blocks]) [] [] [] [] [] M.emptySpec
+    field = M.RefField "Owner" "items"
+    index = M.RefIndex (copy 2)
+    loan dest root steps = set dest (M.Borrow (l root) steps True)
+    direct name args next = M.Call (M.Const (M.CFn name)) args (l 0) (b next)
+    through root steps = M.AssignRef (l root) steps
+    leaks = fn "leaks" [] (locals ([(n, TInt) | n <- [0, 2, 3, 4, 5, 6, 7]] ++
+            [(1, owner), (11, TMutRef arr), (12, TMutRef leaf), (22, TBlock ref), (23, TMutRef (TBlock ref)),
+             (24, shared), (25, TNamed "UnknownHolder" []), (26, TNamed "List" [T.ArgType TInt])] ++ [(n, ref) | n <- [13..17]]))
+        [ (0, [loan 11 1 [field], loan 12 11 [index]] ++ [loan d r [] | (d, r) <- zip [13..17] [3..7]] ++
+              [loan 24 12 [M.RefField "Leaf" "value"], set 24 (M.CopyOf (copy 12)),
+               set 22 (M.ListOp M.AddrWrite [int 0, int 1, move 13, copy 22]),
+               through 23 [M.RefIndex (copy 16)] (M.MakeList [copy 11, move 12]),
+               M.Peek (l 22) (M.Borrow (l 6) [M.RefIndex (copy 14)] False),
+               through 23 [] (M.Borrow (l 6) [M.RefIndex (move 15)] True),
+               set 25 (M.PackClosure (copy 12) "sink"), set 25 (M.MakeData "Leaf" [("value", move 12)]),
+               set 25 (M.MakeBox (copy 11)), set 25 (M.Unbox (move 11)), set 25 (M.Unsize (copy 11)),
+               set 25 (M.AsVariant (copy 11) "Choice::Yes"), set 22 (M.Use (copy 12)),
+               set 0 (M.MakeBox (copy 17)), through 7 [] (M.Use (copy 17)),
+               set 25 (M.Deref (copy 17)), set 25 (M.ReadField (copy 17) "Leaf" "value"),
+               set 25 (M.BinaryOp M.Add (copy 17) (move 17)), set 25 (M.IsVariant (copy 17) "Choice::Yes"),
+               set 25 (M.TakeField (l 17) "Leaf" "value")], direct "sink" [copy 12, move 11] 8)
+        , (8, [set 22 (M.MakeList [copy 12, move 11])], M.Return)
+        ]
+    mainFn = (fn "main" [7] (locals [(0, TInt), (7, ref), (8, TInt), (26, TBlock ref),
+            (27, TMutRef (TBlock ref)), (28, TBlock shared), (29, TRef (TBlock ref)),
+            (30, ref), (31, ref), (40, owner), (41, TMutRef arr), (42, TMutRef leaf), (44, ref),
+            (98, TFn [TBlock ref] TInt)])
+        [ (0, [loan 41 40 [field], loan 42 41 [M.RefIndex (int 1)], loan 44 8 [], loan 31 30 []],
+              direct "builtin::writes" [copy 42, move 26] 2)
+        , (2, [], direct "writes" [copy 41, move 31, copy 44, int 0, copy 26] 10)
+        , (10, [], direct "missing" [move 7, copy 26] 20)
+        , (20, [], M.Call (copy 98) [move 26] (l 0) (b 30))
+        , (30, [], direct "sink" [copy 28] 40)
+        , (40, [], direct "sink" [move 29] 50)
+        , (50, [], direct "main" [copy 26] 60)
+        , (60, [], M.Return)
+        ]) { M.fnMutBorrowed = [l 7] }
+    writes n = (fn n [1..5]
+        (Map.fromList [(l i, M.LocalDecl ref pname) | (i, pname) <- zip [0..] (Nothing : Nothing : map Just ["p", "q", "r", "s"])])
+        [(0, [], M.Return)]) { M.fnSpec = M.emptySpec { M.specMutParams = ["s", "q", "p", "r"] } }
+    fs = [leaks, writes "writes", writes "builtin::writes", fn "sink" [] (locals [(0, TInt)]) [(0, [], M.Return)]]
+    functions = Map.fromList [(M.fnName f, f) | f <- fs]
 
 localLivenessParity :: String -> IO TestResult
 localLivenessParity name = withProbe $ \exe -> case localLivenessFixture name of

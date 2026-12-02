@@ -834,6 +834,173 @@ fn resolveRefGo(borrows: &HashMap<Int, PlaceVal>, seen: HashSet<Int>, l: Int) ->
     return PlaceVal { root: above.root, steps: concatRefPaths(&above.steps, &entry.steps) };
 };
 
+struct AliasEffects {
+    borrows: TrackedBorrows,
+    escaped: HashSet<Int>,
+    escapedPaths: HashMap<Int, List<List<RefStepVal>>>,
+    unplaced: HashSet<Int>,
+    refRoots: HashSet<Int>,
+    holders: HashSet<Int>,
+    callChanges: HashMap<Int, List<Int>>
+};
+
+struct AliasWrite { place: PlaceVal, placed: Bool };
+struct AliasCall { block: Int, call: ParsedCall };
+
+fn appendLenderLeaks(leaks: List<PlaceVal>, ops: &List<List<Token>>, borrows: &TrackedBorrows, fnInfo: &FnInfo) -> List<PlaceVal> ~ {
+    out = leaks;
+    for op in ops {
+        l = operandLocalTok(op);
+        if l.found && (borrows.places.contains(&l.value) || intListHas(&fnInfo.mutBorrowed, l.value)) {
+            out = push(out, PlaceVal { root: l.value, steps: [] });
+        };
+    };
+    return out;
+};
+
+fn statementLeaks(leaks: List<PlaceVal>, line: &List<Token>, borrows: &TrackedBorrows, fnInfo: &FnInfo, storage: &StorageInfo, table: &TypeTable) -> List<PlaceVal> ~ {
+    assign = wordIs(line, 0, "assign");
+    through = wordIs(line, 0, "assignref");
+    if !assign && !through && !wordIs(line, 0, "peek") { return leaks; };
+    dest = integerAt(line, 1).value;
+    if assign {
+        tracked = borrows.places.contains(&dest);
+        if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
+            if tracked { return leaks; };
+            path = parseRefSteps(line, 4);
+            return push(leaks, PlaceVal { root: integerAt(line, 3).value, steps: path.steps });
+        };
+        if tracked && wordIs(line, 2, "use") { return leaks; };
+    };
+    rv = 2;
+    if through { rv = parseRefSteps(line, 2).next; };
+    if wordIs(line, rv, "deref") || wordIs(line, rv, "readfield") || wordIs(line, rv, "binary") || wordIs(line, rv, "isvariant") {
+        return leaks;
+    };
+    if fnInfo.locals.contains(&dest) {
+        d = fnInfo.locals.lookup(&dest, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+        ty = d.ty;
+        if through { ty = unref(&ty); };
+        if !holdsRefStored(storage, table, &ty) { return leaks; };
+    };
+    ops = rvalueOperands(line, rv);
+    return appendLenderLeaks(leaks, &ops, borrows, fnInfo);
+};
+
+fn writeTarget(alias: &AliasEffects, root: Int) -> AliasWrite ~ {
+    place = resolveRef(&alias.borrows.places, root);
+    placed = !HashSet::contains(&alias.refRoots, &place.root);
+    return AliasWrite { place: place, placed: placed };
+};
+
+fn staleLocals(alias: &AliasEffects, includeEscaped: Bool, skip: OptInt) -> List<Int> ~ {
+    reached = clone(alias.unplaced);
+    if includeEscaped {
+        for l in alias.escaped.elements() { reached = reached.insert(l); };
+    };
+    if skip.found { reached = reached.remove(&skip.value); };
+    keys = reached.elements();
+    out = [];
+    for i in sortedOrder(&keys) { out = push(out, intAt(&keys, i)); };
+    return out;
+};
+
+fn staleAfter(alias: &AliasEffects, placed: Bool, top: Int) -> List<Int> ~ {
+    if placed && !HashSet::contains(&alias.escaped, &top) { return []; };
+    return staleLocals(alias, !placed, OptInt { found: true, value: top });
+};
+
+fn writeReach(alias: &AliasEffects, root: Int) -> List<Int> ~ {
+    target = writeTarget(alias, root);
+    out = [target.place.root];
+    for l in staleAfter(alias, target.placed, target.place.root) { out = push(out, l); };
+    return out;
+};
+
+fn skipsHeldEffects(fns: &HashMap<String, FnInfo>, call: &ParsedCall) -> Bool ~ {
+    return call.isDirectFn && (call.calleeName.startsWith("builtin::") || !fns.contains(&call.calleeName));
+};
+
+fn heldStale(fns: &HashMap<String, FnInfo>, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+    if skipsHeldEffects(fns, call) { return []; };
+    for arg in &call.args {
+        l = operandLocalTok(arg);
+        if l.found && HashSet::contains(&alias.holders, &l.value) {
+            return staleLocals(alias, true, OptInt { found: false, value: 0 });
+        };
+    };
+    return [];
+};
+
+fn callChangesOf(fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+    out = [];
+    if call.isDirectFn && !skipsHeldEffects(fns, call) {
+        callee = fns.lookup(&call.calleeName, clone(fnInfo));
+        names = paramNamesOf(&callee);
+        for i in 0..size(&names) {
+            if i < size(&call.args) && listHasString(&callee.specMutParams, get(&names, i)) {
+                l = operandLocalTok(get(&call.args, i));
+                if l.found {
+                    for reached in writeReach(alias, l.value) { out = pushUniqueInt(out, reached); };
+                };
+            };
+        };
+    };
+    for l in heldStale(fns, alias, call) { out = pushUniqueInt(out, l); };
+    return out;
+};
+
+fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> AliasEffects ~ {
+    borrows = trackedBorrows(storage, table, fns, fnInfo);
+    let unplaced: HashSet<Int> = HashSet::new();
+    let refRoots: HashSet<Int> = HashSet::new();
+    let holders: HashSet<Int> = HashSet::new();
+    for l in &fnInfo.localIds {
+        d = fnInfo.locals.lookup(l, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+        if !borrows.places.contains(l) {
+            if holdsRef(storage, table, &d.ty) { unplaced = unplaced.insert(l); };
+            if isMutRef(&d.ty) && !intListHas(&fnInfo.mutBorrowed, l) { refRoots = refRoots.insert(l); };
+        };
+        referent = unref(&d.ty);
+        if holdsMutRef(storage, table, &referent) { holders = holders.insert(l); };
+    };
+    ids = [];
+    for block in &fnInfo.blocks { ids = push(ids, block.id); };
+    leaks = [];
+    calls = [];
+    for i in sortedOrder(&ids) {
+        if i >= 0 && i < size(&fnInfo.blocks) {
+            block = get(&fnInfo.blocks, i);
+            n = size(&block.lines);
+            if n > 0 {
+                for s in 0..n - 1 {
+                    leaks = statementLeaks(leaks, get(&block.lines, s), &borrows, fnInfo, storage, table);
+                };
+                call = parseCallTerm(get(&block.lines, n - 1));
+                if call.isCall { calls = push(calls, AliasCall { block: block.id, call: call }); };
+            };
+        };
+    };
+    for row in &calls { leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo); };
+    let escaped: HashSet<Int> = HashSet::new();
+    let escapedPaths: HashMap<Int, List<List<RefStepVal>>> = HashMap::new();
+    // Map.fromListWith (++) puts each later path first, without removing duplicates.
+    for i in 0..size(&leaks) {
+        leak = get(&leaks, size(&leaks) - 1 - i);
+        top = resolveRef(&borrows.places, leak.root);
+        path = concatRefPaths(&top.steps, &leak.steps);
+        paths = escapedPaths.lookup(&top.root, []);
+        escapedPaths = escapedPaths.insert(top.root, push(paths, path));
+        escaped = escaped.insert(top.root);
+    };
+    alias = AliasEffects { borrows: borrows, escaped: escaped, escapedPaths: escapedPaths, unplaced: unplaced, refRoots: refRoots, holders: holders, callChanges: HashMap::new() };
+    let callChanges: HashMap<Int, List<Int>> = HashMap::new();
+    for row in &calls {
+        callChanges = callChanges.insert(row.block, callChangesOf(fns, fnInfo, &alias, &row.call));
+    };
+    return AliasEffects { callChanges: callChanges, ..alias };
+};
+
 // Matches SelfHostedMir.definitelyAssigned
 fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
     let everything: HashSet<Int> = HashSet::new();

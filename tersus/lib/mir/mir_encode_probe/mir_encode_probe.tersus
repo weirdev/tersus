@@ -14,11 +14,15 @@ import mir::encode::specs { builtinSpecFor };
 import mir::encode::scalarblocks { encodeScalarFunction };
 import mir::encode::wire {
     WireVal, wInt, wBool, wList, wData, serializeWire, emptyBuild,
-    literalAt, contextOf, FnInfo, StorageInfo, parseFnInfo, storageOf, validatorSymbol,
+    literalAt, contextOf, FnInfo, StorageInfo, parseFnInfo, storageOf, protocolStorageOf, validatorSymbol,
     fresh, serializeFunction
 };
 import mir::encode::types { TypeTable, buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, typeContainsReferences };
-import mir::encode::analysis { predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, heldParams, trackedBorrows, PlaceVal, RefStepVal, LocalBlockLiveness, localLiveness, validationLiveness, literalListLength, localReferenceLeaves };
+import mir::encode::analysis {
+    predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, heldParams, trackedBorrows,
+    PlaceVal, RefStepVal, LocalBlockLiveness, localLiveness, validationLiveness, literalListLength,
+    localReferenceLeaves, AliasEffects, aliasingOf, writeTarget, staleAfter, writeReach
+};
 import mir::encode::checks { fnConversions, indirectCycle };
 import mir::ownership::common { sortedOrder, intAt };
 
@@ -133,6 +137,55 @@ fn printTrackedPlace(dest: Int, place: &PlaceVal) -> Int ~ {
         .concat(String::fromInt(place.root)).concat(" ").concat(refPathLine(&place.steps)).concat("\n").print();
 };
 
+fn aliasLocalRow(prefix: String, locals: &List<Int>) -> Int ~ {
+    line = prefix;
+    for l in locals { line = line.concat(" ").concat(String::fromInt(l)); };
+    return line.concat("\n").print();
+};
+
+fn aliasSetRow(prefix: String, locals: &HashSet<Int>) -> Int ~ {
+    keys = locals.elements();
+    ordered = [];
+    for i in sortedOrder(&keys) { ordered = push(ordered, intAt(&keys, i)); };
+    return aliasLocalRow(prefix, &ordered);
+};
+
+fn printAliasEffects(alias: &AliasEffects, info: &FnInfo) -> Int ~ {
+    aliasSetRow("escaped", &alias.escaped);
+    aliasSetRow("unplaced", &alias.unplaced);
+    aliasSetRow("ref-roots", &alias.refRoots);
+    aliasSetRow("holders", &alias.holders);
+    escaped = alias.escaped.elements();
+    for i in sortedOrder(&escaped) {
+        root = intAt(&escaped, i);
+        paths = alias.escapedPaths.lookup(&root, []);
+        for path in &paths {
+            "path ".concat(String::fromInt(root)).concat(" ").concat(refPathLine(path)).concat("\n").print();
+        };
+    };
+    ids = [];
+    for row in alias.callChanges.entries() { ids = push(ids, row.key); };
+    for i in sortedOrder(&ids) {
+        bid = intAt(&ids, i);
+        changes = alias.callChanges.lookup(&bid, []);
+        aliasLocalRow("call ".concat(String::fromInt(bid)), &changes);
+    };
+    for i in sortedOrder(&info.localIds) {
+        root = intAt(&info.localIds, i);
+        id = String::fromInt(root);
+        target = writeTarget(alias, root);
+        placed = "0";
+        if target.placed { placed = "1"; };
+        "target ".concat(&id).concat(" ").concat(String::fromInt(target.place.root)).concat(" ")
+            .concat(&placed).concat(" ").concat(refPathLine(&target.place.steps)).concat("\n").print();
+        stale = staleAfter(alias, true, root);
+        reached = writeReach(alias, root);
+        aliasLocalRow("stale ".concat(&id), &stale);
+        aliasLocalRow("reach ".concat(&id), &reached);
+    };
+    return 0;
+};
+
 fn probeFunctions(prog: &FullProgram) -> HashMap<String, FnInfo> ~ {
     let allFns: HashMap<String, FnInfo> = HashMap::new();
     for f in &prog.functions {
@@ -160,7 +213,7 @@ fn heldParamsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, tab
     return 0;
 };
 
-fn trackedBorrowProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+fn borrowAnalysisProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable, effects: Bool) -> Int ~ {
     allFns = probeFunctions(prog);
     entry = parseFnInfo(&prog.entry);
     if name != &entry.name && !allFns.contains(name) {
@@ -168,6 +221,10 @@ fn trackedBorrowProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, 
         return 1;
     };
     info = allFns.lookup(name, entry);
+    if effects {
+        alias = aliasingOf(storage, table, &allFns, &info);
+        return printAliasEffects(&alias, &info);
+    };
     tracked = trackedBorrows(storage, table, &allFns, &info);
     for dest in &tracked.keys {
         place = tracked.places.lookup(dest, PlaceVal { root: 0, steps: [] });
@@ -304,8 +361,12 @@ fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     storage = storageOf(&prog);
     table = buildTypeTable(&prog);
 
+    if cmd = "alias-effects" {
+        protocols = protocolStorageOf(&prog);
+        return borrowAnalysisProbe(&prog, textAt(&header, 1), &protocols, &table, true);
+    };
     if cmd = "tracked-borrows" {
-        return trackedBorrowProbe(&prog, textAt(&header, 1), &storage, &table);
+        return borrowAnalysisProbe(&prog, textAt(&header, 1), &storage, &table, false);
     };
     if cmd = "held-params" {
         return heldParamsProbe(&prog, textAt(&header, 1), &storage, &table);
