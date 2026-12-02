@@ -1,18 +1,35 @@
 import std::map::map { HashMap };
 import data::codec::codec { Token };
 import mir::full::records { EnvEntry };
-import mir::full::tokens { operandEnd, wordIs };
-import mir::encode::contracts { ProofRule, RuleState, bindRuleLocal, contractSteps };
+import mir::full::tokens { operandEnd, word, wordIs };
+import mir::encode::contracts { ProofRule, RuleState, appendSteps, bindRuleLocal, contractSteps };
 import mir::encode::sequence { applyStep };
 import mir::encode::specs { BuiltinSpec, builtinSpecFor };
-import mir::encode::wire { BuildState, StepsResult, WireVal, fresh, literalInt, localRef, namedFunction, operandAt, step, termRef, wInt };
+import mir::encode::wire { BuildState, StepsResult, WireVal, arraySizeSteps, assumeStep, fresh, literalInt, localRef, namedFunction, operandAt, step, termRef, wInt };
 
 fn pointerOperationSymbol(op: &String) -> String ~ {
     if op = "addrNull" { return "ghostop:addrnull"; };
-    if op = "addrFromInt" { return "ghostop:addrfromint"; };
-    if op = "addrToInt" { return "ghostop:addrtoint"; };
     if op = "addrOffset" { return "ghostop:addroffset"; };
     if op = "addrCast" { return "ghostop:addrcast"; };
+    if op = "addrToInt" { return "ghostop:addrtoint"; };
+    if op = "addrFromInt" { return "ghostop:addrfromint"; };
+    if op = "addrAlloc" { return "ghostop:addralloc"; };
+    if op = "addrGet" { return "ghostop:addrget"; };
+    if op = "addrWrite" { return "ghostop:addrwrite"; };
+    if op = "addrTake" { return "ghostop:addrtake"; };
+    if op = "addrDropValue" { return "ghostop:addrdropvalue"; };
+    if op = "addrDropRange" { return "ghostop:addrdroprange"; };
+    if op = "addrResize" { return "ghostop:addrresize"; };
+    if op = "addrFree" { return "ghostop:addrfree"; };
+    if op = "blockNew" { return "ghostop:blocknew"; };
+    if op = "blockTaken" { return "ghostop:blocktaken"; };
+    if op = "blockResized" { return "ghostop:blockresized"; };
+    if op = "blockSplitLo" { return "ghostop:blocksplitlo"; };
+    if op = "blockSplitHi" { return "ghostop:blocksplithi"; };
+    if op = "blockJoin" { return "ghostop:blockjoin"; };
+    if op = "blockAssume" { return "ghostop:blockassume"; };
+    if op = "blockAssumeShared" { return "ghostop:blockassumeshared"; };
+    if op = "blockCast" { return "ghostop:blockcast"; };
     if op = "uninitEmpty" { return "ghostop:uninitempty"; };
     if op = "uninitNew" { return "ghostop:uninitnew"; };
     if op = "uninitGet" { return "ghostop:uninitget"; };
@@ -21,17 +38,21 @@ fn pointerOperationSymbol(op: &String) -> String ~ {
     return "";
 };
 
+fn hasAllocTag(op: &String) -> Bool ~ {
+    return op = "addrAlloc" || op = "blockNew" || op = "blockAssume" || op = "blockAssumeShared" || op = "uninitNew" || op = "uninitEmpty";
+};
+
 fn refusedPointerStep(state: BuildState) -> StepsResult ~ {
     return StepsResult { ok: false, state: state, steps: [] };
 };
 
-struct Snapshots { ok: Bool, env: List<EnvEntry>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState, at: Int };
+struct Snapshots { ok: Bool, env: List<EnvEntry>, locals: List<Int>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState, at: Int };
 
 fn snapshotOperandRow(row: &List<Token>, param: &String, acc: Snapshots) -> Snapshots ~ {
     end = operandEnd(row, acc.at);
     if end <= acc.at || end > size(row) { return Snapshots { ok: false, ..acc }; };
     copied = end - acc.at = 2 && wordIs(row, acc.at, "copy");
-    literal = end - acc.at = 3 && wordIs(row, acc.at, "const") && wordIs(row, acc.at + 1, "int");
+    literal = end - acc.at = 3 && wordIs(row, acc.at, "const") && (wordIs(row, acc.at + 1, "int") || wordIs(row, acc.at + 1, "bool"));
     if !copied && !literal { return Snapshots { ok: false, ..acc }; };
     arg = operandAt(row, acc.at, end, acc.state);
     if !arg.ok { return Snapshots { ok: false, state: arg.state, ..acc }; };
@@ -39,7 +60,69 @@ fn snapshotOperandRow(row: &List<Token>, param: &String, acc: Snapshots) -> Snap
     local = -1 - saved.id;
     assign = step("Assign", [wInt(local), arg.refVal]);
     env = bindRuleLocal(acc.env, clone(param), local);
-    return Snapshots { ok: true, env: env, refs: push(acc.refs, localRef(local)), steps: push(acc.steps, assign), state: saved.state, at: end };
+    return Snapshots {
+        ok: true,
+        env: env,
+        locals: push(acc.locals, local),
+        refs: push(acc.refs, localRef(local)),
+        steps: push(acc.steps, assign),
+        state: saved.state,
+        at: end
+    };
+};
+
+struct FrameAppResult { steps: List<WireVal>, refVal: WireVal, state: BuildState };
+
+fn ghostApp(name: String, argRef: WireVal, state: BuildState) -> FrameAppResult ~ {
+    called = namedFunction(&name, state);
+    alloc = fresh(called.state);
+    local = -1 - alloc.id;
+    refVal = localRef(local);
+    apply = applyStep(local, called.id, [clone(argRef)]);
+    if name = "blockfilled" || name = "blockcontents" {
+        sized = arraySizeSteps(clone(refVal), argRef, alloc.state);
+        return FrameAppResult { steps: appendSteps([apply], &sized.steps), refVal: refVal, state: sized.state };
+    };
+    return FrameAppResult { steps: [apply], refVal: refVal, state: alloc.state };
+};
+
+fn setResult(listRef: WireVal, indexRef: WireVal, valueRef: WireVal, state: BuildState) -> FrameAppResult ~ {
+    alloc = fresh(state);
+    local = -1 - alloc.id;
+    apply = applyStep(local, -17, [listRef, indexRef, valueRef]);
+    return FrameAppResult { steps: [apply], refVal: localRef(local), state: alloc.state };
+};
+
+fn writtenFrame(dest: Int, blockLocal: Int, indexLocal: Int, hasValue: Bool, valueLocal: Int, filled: Bool, state: BuildState) -> StepsResult ~ {
+    blockRef = localRef(blockLocal);
+    indexRef = localRef(indexLocal);
+    destRef = localRef(dest);
+    f1 = ghostApp("blockfilled", clone(blockRef), state);
+    f2 = ghostApp("blockfilled", clone(destRef), f1.state);
+    flagText = "false";
+    if filled { flagText = "true"; };
+    flagRef = operandAt([word("const"), word("bool"), word(flagText)], 0, 3, f2.state);
+    if !flagRef.ok { return refusedPointerStep(flagRef.state); };
+    f3 = setResult(f1.refVal, clone(indexRef), flagRef.refVal, flagRef.state);
+    steps = appendSteps(appendSteps(f1.steps, &f2.steps), &f3.steps);
+    steps = push(steps, assumeStep(0, f2.refVal, f3.refVal));
+    if !hasValue { return StepsResult { ok: true, steps: steps, state: f3.state }; };
+    g1 = ghostApp("blockcontents", blockRef, f3.state);
+    g2 = ghostApp("blockcontents", destRef, g1.state);
+    g3 = setResult(g1.refVal, indexRef, localRef(valueLocal), g2.state);
+    steps = appendSteps(appendSteps(appendSteps(steps, &g1.steps), &g2.steps), &g3.steps);
+    steps = push(steps, assumeStep(0, g2.refVal, g3.refVal));
+    return StepsResult { ok: true, steps: steps, state: g3.state };
+};
+
+fn frameSteps(op: &String, dest: Int, snappedLocals: &List<Int>, state: BuildState) -> StepsResult ~ {
+    if op = "addrWrite" && size(snappedLocals) = 4 {
+        return writtenFrame(dest, get(snappedLocals, 3), get(snappedLocals, 1), true, get(snappedLocals, 2), true, state);
+    };
+    if op = "addrDropValue" && size(snappedLocals) = 3 {
+        return writtenFrame(dest, get(snappedLocals, 2), get(snappedLocals, 1), false, 0, false, state);
+    };
+    return StepsResult { ok: true, steps: [], state: state };
 };
 
 fn pointerStatement(op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, state: BuildState) -> StepsResult ~ {
@@ -47,7 +130,7 @@ fn pointerStatement(op: &String, dest: Int, row: &List<Token>, argStart: Int, ar
     if symbol = "" || dest < 0 { return refusedPointerStep(state); };
     spec = builtinSpecFor([], op);
     if !spec.found || size(&spec.params) != argc { return refusedPointerStep(state); };
-    snapped = Snapshots { ok: true, env: [], refs: [], steps: [], state: state, at: argStart };
+    snapped = Snapshots { ok: true, env: [], locals: [], refs: [], steps: [], state: state, at: argStart };
     for param in &spec.params {
         snapped = snapshotOperandRow(row, param, snapped);
         if !snapped.ok { return refusedPointerStep(snapped.state); };
@@ -55,16 +138,16 @@ fn pointerStatement(op: &String, dest: Int, row: &List<Token>, argStart: Int, ar
     if snapped.at != size(row) { return refusedPointerStep(snapped.state); };
     env = bindRuleLocal(snapped.env, "return", dest);
     callee = namedFunction(&symbol, snapped.state);
-    if op = "uninitEmpty" || op = "uninitNew" {
+    if hasAllocTag(op) {
         tag = fresh(callee.state);
         key = literalInt(tag.id, tag.state);
         if !key.ok { return refusedPointerStep(key.state); };
-        return finishPointerStatement(spec, dest, callee.id, push(snapped.refs, termRef(key.id)), env, snapped.steps, key.state);
+        return finishPointerStatement(op, spec, dest, callee.id, push(snapped.refs, termRef(key.id)), &snapped.locals, env, snapped.steps, key.state);
     };
-    return finishPointerStatement(spec, dest, callee.id, snapped.refs, env, snapped.steps, callee.state);
+    return finishPointerStatement(op, spec, dest, callee.id, snapped.refs, &snapped.locals, env, snapped.steps, callee.state);
 };
 
-fn finishPointerStatement(spec: BuiltinSpec, dest: Int, symbol: Int, args: List<WireVal>, env: List<EnvEntry>, steps0: List<WireVal>, state0: BuildState) -> StepsResult ~ {
+fn finishPointerStatement(op: &String, spec: BuiltinSpec, dest: Int, symbol: Int, args: List<WireVal>, snappedLocals: &List<Int>, env: List<EnvEntry>, steps0: List<WireVal>, state0: BuildState) -> StepsResult ~ {
     let emptyRules: HashMap<String, ProofRule> = HashMap::new();
     initial = RuleState { ok: true, arena: spec.arena, steps: steps0, state: state0, env: env, nextLocal: 0 };
     required = contractSteps(&emptyRules, false, &spec.ins, initial);
@@ -77,5 +160,8 @@ fn finishPointerStatement(spec: BuiltinSpec, dest: Int, symbol: Int, args: List<
         ..required
     });
     if !promised.ok { return refusedPointerStep(promised.state); };
-    return StepsResult { ok: true, steps: promised.steps, state: BuildState { keepForalls: keep, ..promised.state } };
+    restored = BuildState { keepForalls: keep, ..promised.state };
+    framed = frameSteps(op, dest, snappedLocals, restored);
+    if !framed.ok { return refusedPointerStep(framed.state); };
+    return StepsResult { ok: true, steps: appendSteps(promised.steps, &framed.steps), state: framed.state };
 };

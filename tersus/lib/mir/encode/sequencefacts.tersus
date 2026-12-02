@@ -1,11 +1,27 @@
-import data::ast::ast { AstNode, AstBuiltin };
+import data::ast::ast { AstBody, AstBuiltin, AstNode, AstValue };
 import data::reader::reader { nameValue };
-import mir::full::records { EnvEntry };
-import mir::full::tokens { word, intToken };
+import mir::full::records { EnvEntry, entryAt, nodeAt };
+import mir::full::tokens { wordIs };
 import mir::pack::proofs { PackTerm, termView, termItems };
-import mir::encode::proofs { ProofArgs, proofArg, proofBuiltin, proofValue };
-import mir::encode::sequence { applyStep };
-import mir::encode::wire { BuildState, StepsResult, WireVal, fresh };
+
+struct ProofBuiltin { found: Bool, value: AstBuiltin };
+
+fn proofBuiltin(arena: &List<AstNode>, head: Int) -> ProofBuiltin ~ {
+    bad = ProofBuiltin { found: false, value: AstBuiltin::Primitive { name: "" } };
+    p = termView(arena, head);
+    if !(p is PackTerm::Constant) { return bad; };
+    v = nodeAt(arena, (p as PackTerm::Constant).v);
+    if !(v is AstNode::Value) { return bad; };
+    value = (v as AstNode::Value).value;
+    if !(value is AstValue::VFunct) { return bad; };
+    body = nodeAt(arena, (value as AstValue::VFunct).body);
+    if !(body is AstNode::Body) { return bad; };
+    b = (body as AstNode::Body).value;
+    if !(b is AstBody::BuiltinFunct) { return bad; };
+    symbol = nodeAt(arena, (b as AstBody::BuiltinFunct).b);
+    if !(symbol is AstNode::Builtin) { return bad; };
+    return ProofBuiltin { found: true, value: (symbol as AstNode::Builtin).value };
+};
 
 struct BinaryProof { args: List<Int>, relation: Int, primitive: String };
 
@@ -42,6 +58,109 @@ fn mentionsIndex(arena: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
     return false;
 };
 
+fn addFreeNames(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, found: List<String>) -> List<String> ~ {
+    p = termView(arena, id);
+    if p is PackTerm::Atom {
+        name = nameValue(arena, (p as PackTerm::Atom).n);
+        for old in &found { if old = name { return found; }; };
+        at = entryAt(env, &name);
+        if at >= 0 && at < size(env) {
+            tokens = &get(env, at).value;
+            if wordIs(tokens, 0, "const") && wordIs(tokens, 1, "fn") { return found; };
+        };
+        return push(found, name);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        out = addFreeNames(arena, env, call.f, found);
+        for argId in termItems(arena, call.xs) { out = addFreeNames(arena, env, argId, out); };
+        return out;
+    };
+    return found;
+};
+
+fn builtinKey(arena: &List<AstNode>, builtin: &AstBuiltin) -> String ~ {
+    if builtin is AstBuiltin::Primitive {
+        prim = builtin as AstBuiltin::Primitive;
+        return "P:".concat(&prim.name);
+    };
+    if builtin is AstBuiltin::Rel {
+        return "R:".concat(String::fromInt((builtin as AstBuiltin::Rel).r));
+    };
+    if builtin is AstBuiltin::Is {
+        return "Is:".concat(nameValue(arena, (builtin as AstBuiltin::Is).n));
+    };
+    if builtin is AstBuiltin::Cast {
+        return "Cast:".concat(nameValue(arena, (builtin as AstBuiltin::Cast).n));
+    };
+    if builtin is AstBuiltin::ToWord {
+        tw = builtin as AstBuiltin::ToWord;
+        s = "u";
+        if tw.signed { s = "s"; };
+        return "TW:".concat(&s).concat(String::fromInt(tw.bits));
+    };
+    if builtin is AstBuiltin::FromWord {
+        fw = builtin as AstBuiltin::FromWord;
+        s = "u";
+        if fw.signed { s = "s"; };
+        return "FW:".concat(&s).concat(String::fromInt(fw.bits));
+    };
+    if builtin is AstBuiltin::FieldBuiltin {
+        fb = builtin as AstBuiltin::FieldBuiltin;
+        return "Fld:".concat(nameValue(arena, fb.owner)).concat(".").concat(nameValue(arena, fb.n));
+    };
+    if builtin is AstBuiltin::Project {
+        pr = builtin as AstBuiltin::Project;
+        return "Proj:".concat(nameValue(arena, pr.n)).concat(".").concat(nameValue(arena, pr.f));
+    };
+    if builtin is AstBuiltin::Ctor {
+        return "Ctor:".concat(nameValue(arena, (builtin as AstBuiltin::Ctor).n));
+    };
+    return "B";
+};
+
+fn lambdaTermKey(arena: &List<AstNode>, index: &String, id: Int) -> String ~ {
+    p = termView(arena, id);
+    if p is PackTerm::Atom {
+        return "A(".concat(nameValue(arena, (p as PackTerm::Atom).n)).concat(")");
+    };
+    if p is PackTerm::Bound {
+        name = nameValue(arena, (p as PackTerm::Bound).n);
+        if name = index { return "B(#)"; };
+        return "B(".concat(&name).concat(")");
+    };
+    if p is PackTerm::Constant {
+        symbol = proofBuiltin(arena, id);
+        if symbol.found { return "K(".concat(builtinKey(arena, &symbol.value)).concat(")"); };
+        valId = (p as PackTerm::Constant).v;
+        v = nodeAt(arena, valId);
+        if v is AstNode::Value {
+            value = (v as AstNode::Value).value;
+            if value is AstValue::VInt { return "I(".concat(String::fromInt((value as AstValue::VInt).n)).concat(")"); };
+            if value is AstValue::VBool {
+                if (value as AstValue::VBool).b { return "Z(1)"; };
+                return "Z(0)";
+            };
+        };
+        return "C(".concat(String::fromInt(valId)).concat(")");
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        out = "F(".concat(lambdaTermKey(arena, index, call.f)).concat(";[");
+        args = termItems(arena, call.xs);
+        for i in 0..size(&args) {
+            if i > 0 { out = out.concat(","); };
+            out = out.concat(lambdaTermKey(arena, index, get(&args, i)));
+        };
+        return out.concat("])");
+    };
+    return "T(".concat(String::fromInt(id)).concat(")");
+};
+
+fn lambdaNameKey(arena: &List<AstNode>, index: &String, id: Int) -> String ~ {
+    return "lambda:".concat(lambdaTermKey(arena, index, id));
+};
+
 struct IndexedRead { sequence: Int, offset: Int };
 
 fn indexedRead(arena: &List<AstNode>, id: Int, index: &String) -> IndexedRead ~ {
@@ -60,16 +179,20 @@ fn indexedRead(arena: &List<AstNode>, id: Int, index: &String) -> IndexedRead ~ 
     return bad;
 };
 
-struct RangeBounds { lo: Int, hi: Int, excluded: Bool };
+struct RangeBounds { lo: Int, hi: Int, excluded: Bool, excl: Int };
 
 fn rangeBounds(arena: &List<AstNode>, guards: &List<Int>, index: &String) -> RangeBounds ~ {
-    lo = -1; loAlt = -1; hi = -1; hiAlt = -1; excluded = false;
+    lo = -1; loAlt = -1; hi = -1; hiAlt = -1; excluded = false; excl = -1; exclAlt = -1;
     for guardId in guards {
         g = binaryProof(arena, guardId);
         if size(&g.args) = 2 {
             x = get(&g.args, 0); y = get(&g.args, 1);
             bx = boundAt(arena, x, index); by = boundAt(arena, y, index);
-            if g.relation = 1 && (bx || by) { excluded = true; };
+            if g.relation = 1 && (bx || by) {
+                excluded = true;
+                if bx && !mentionsIndex(arena, y, index) && excl < 0 { excl = y; };
+                if by && !mentionsIndex(arena, x, index) && exclAlt < 0 { exclAlt = x; };
+            };
             if g.relation = 5 && bx && lo < 0 { lo = y; };
             if g.relation = 2 && by && loAlt < 0 { loAlt = x; };
             if g.relation = 2 && bx && hi < 0 { hi = y; };
@@ -78,7 +201,8 @@ fn rangeBounds(arena: &List<AstNode>, guards: &List<Int>, index: &String) -> Ran
     };
     if lo < 0 { lo = loAlt; };
     if hi < 0 { hi = hiAlt; };
-    return RangeBounds { lo: lo, hi: hi, excluded: excluded };
+    if excl < 0 { excl = exclAlt; };
+    return RangeBounds { lo: lo, hi: hi, excluded: excluded, excl: excl };
 };
 
 struct SequenceFact { symbol: Int, sequence: Int, offset: Int, value: Int, lo: Int, hi: Int };
@@ -102,31 +226,48 @@ fn constantSequenceFact(arena: &List<AstNode>, guards: &List<Int>, body: Int, in
     return SequenceFact { symbol: symbol, sequence: read.sequence, offset: read.offset, value: value, lo: bounds.lo, hi: bounds.hi };
 };
 
-fn factOperands(arena: &List<AstNode>, env: &List<EnvEntry>, ids: &List<Int>, state: BuildState) -> ProofArgs ~ {
-    acc = ProofArgs { ok: true, steps: [], values: [], state: state };
-    for id in ids {
-        acc = proofArg(arena, env, id, acc);
-        if !acc.ok { return acc; };
+struct PairSequenceFact { found: Bool, first: Int, second: Int, offset: Int, lo: Int, hi: Int, excl: Int };
+
+fn pairSequenceFact(arena: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> PairSequenceFact ~ {
+    bad = PairSequenceFact { found: false, first: -1, second: -1, offset: -1, lo: -1, hi: -1, excl: -1 };
+    relation = binaryProof(arena, body);
+    if relation.relation != 0 || size(&relation.args) != 2 { return bad; };
+    lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
+    left = indexedRead(arena, lhs, index);
+    right = indexedRead(arena, rhs, index);
+    if left.sequence < 0 || right.sequence < 0 { return bad; };
+    first = left.sequence;
+    second = right.sequence;
+    offset = -1;
+    if left.offset >= 0 && right.offset >= 0 { return bad; };
+    if left.offset >= 0 { offset = left.offset; };
+    if right.offset >= 0 {
+        first = right.sequence;
+        second = left.sequence;
+        offset = right.offset;
     };
-    return acc;
+    bounds = rangeBounds(arena, guards, index);
+    if bounds.lo < 0 || bounds.hi < 0 { return bad; };
+    if bounds.excl < 0 && bounds.excluded { return bad; };
+    return PairSequenceFact { found: true, first: first, second: second, offset: offset, lo: bounds.lo, hi: bounds.hi, excl: bounds.excl };
 };
 
-fn emitSequenceFact(arena: &List<AstNode>, env: &List<EnvEntry>, fact: &SequenceFact, state: BuildState) -> StepsResult ~ {
-    args = factOperands(arena, env, [fact.sequence, fact.value, fact.lo, fact.hi], state);
-    if !args.ok || size(&args.values) != 4 { return StepsResult { ok: false, steps: [], state: args.state }; };
-    if fact.offset < 0 {
-        offset = proofValue([word("const"), word("int"), intToken(0)], args.state);
-        if !offset.ok { return StepsResult { ok: false, steps: [], state: offset.state }; };
-        return finishSequenceFact(fact.symbol, &args.values, offset.value, args.steps, offset.state);
-    };
-    offset = proofArg(arena, env, fact.offset, args);
-    if !offset.ok || size(&offset.values) != 5 { return StepsResult { ok: false, steps: [], state: offset.state }; };
-    return finishSequenceFact(fact.symbol, &offset.values, clone(get(&offset.values, 4)), offset.steps, offset.state);
-};
+struct LambdaSequenceFact { found: Bool, sequence: Int, offset: Int, expr: Int, lo: Int, hi: Int };
 
-fn finishSequenceFact(symbol: Int, values: &List<WireVal>, offset: WireVal, steps: List<WireVal>, state: BuildState) -> StepsResult ~ {
-    if size(values) < 4 { return StepsResult { ok: false, steps: [], state: state }; };
-    dest = fresh(state);
-    args = [clone(get(values, 0)), clone(get(values, 2)), clone(get(values, 3)), offset, clone(get(values, 1))];
-    return StepsResult { ok: true, steps: push(steps, applyStep(-1 - dest.id, symbol, args)), state: dest.state };
+fn lambdaSequenceFact(arena: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> LambdaSequenceFact ~ {
+    bad = LambdaSequenceFact { found: false, sequence: -1, offset: -1, expr: -1, lo: -1, hi: -1 };
+    relation = binaryProof(arena, body);
+    if relation.relation != 0 || size(&relation.args) != 2 { return bad; };
+    bounds = rangeBounds(arena, guards, index);
+    if bounds.excluded || bounds.lo < 0 || bounds.hi < 0 { return bad; };
+    lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
+    left = indexedRead(arena, lhs, index);
+    right = indexedRead(arena, rhs, index);
+    if left.sequence >= 0 && mentionsIndex(arena, rhs, index) && right.sequence < 0 {
+        return LambdaSequenceFact { found: true, sequence: left.sequence, offset: left.offset, expr: rhs, lo: bounds.lo, hi: bounds.hi };
+    };
+    if right.sequence >= 0 && mentionsIndex(arena, lhs, index) && left.sequence < 0 {
+        return LambdaSequenceFact { found: true, sequence: right.sequence, offset: right.offset, expr: lhs, lo: bounds.lo, hi: bounds.hi };
+    };
+    return bad;
 };
