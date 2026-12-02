@@ -1,14 +1,13 @@
 module MirPass (programData, runPassWith, validationMonoRequest, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith) where
 
 import Data.Char (isSpace)
-import Data.List (isPrefixOf)
 import qualified Data.ByteString.Char8 as Bytes
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
 import Mir (Lowered (..), Program (..))
 import MirCopiesNameProfile (nameProfilePrefix)
-import MirData (readCheckedLowered, readCheckedLoweredBytes, readProgram, writeCheckedLowered)
+import MirData (readCheckedLoweredBytes, readProgramBytes, writeCheckedLowered)
 import Types (OwnershipFacts (..), tupleGeneric)
 import MirOwnershipData (restoreOwnership)
 import Native (runWithInputFull, runWithInputFullBytes)
@@ -31,13 +30,19 @@ runPassWith tool label input = do
             pure $ case code of
                 ExitFailure n -> Error (label ++ " exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
-                    | refused out -> Error (trimEnd (decodeUtf8 errors))
+                    | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
                     | not (null (trim errors)) -> Error (label ++ " reported: " ++ trimEnd (decodeUtf8 errors))
                     | otherwise -> stage (label ++ " wrote unreadable MIR3: ") (mapResult lowProgram (readCheckedLoweredBytes (Bytes.lines out)))
-  where
-    refused bytes = case Bytes.uncons (Bytes.dropWhile isSpace bytes) of
-        Just ('1', rest) -> Bytes.all isSpace rest
-        _ -> False
+
+refusedLine :: Bytes.ByteString -> Bool
+refusedLine bytes = case Bytes.uncons (Bytes.dropWhile isSpace bytes) of
+    Just ('1', rest) -> Bytes.all isSpace rest
+    _ -> False
+
+refusedReceipt :: [Bytes.ByteString] -> Bool
+refusedReceipt bytes = case dropWhile (Bytes.all isSpace) bytes of
+    code : rest -> refusedLine code && all (Bytes.all isSpace) rest
+    [] -> False
 
 runMonoOwnershipPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
 runMonoOwnershipPassWith tool input = do
@@ -45,15 +50,16 @@ runMonoOwnershipPassWith tool input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFull executable input
-            pure $ case monoReceipt out of
+            (code, out, errors) <- runWithInputFullBytes executable input
+            let rows = Bytes.lines out
+            pure $ case monoReceipt rows of
                 Nothing -> case code of
                     ExitFailure n -> Error ("the monomorphization tool exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                     ExitSuccess
-                        | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                        | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
                         | not (null (trim errors)) -> Error ("the monomorphization tool reported: " ++ trimEnd (decodeUtf8 errors))
-                        | otherwise -> stage "the monomorphization tool wrote unreadable MIR3: " (mapResult lowProgram (readCheckedLowered out)) `bindResult` \_ -> Error "the ownership tool did not write MIR version 2"
-                Just (mono, owned) -> case mapResult lowProgram (readCheckedLowered mono) of
+                        | otherwise -> stage "the monomorphization tool wrote unreadable MIR3: " (mapResult lowProgram (readCheckedLoweredBytes rows)) `bindResult` \_ -> Error "the ownership tool did not write MIR version 2"
+                Just (mono, owned) -> case mapResult lowProgram (readCheckedLoweredBytes mono) of
                     Error e -> case code of
                         ExitFailure n -> Error ("the monomorphization tool exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                         ExitSuccess
@@ -62,10 +68,10 @@ runMonoOwnershipPassWith tool input = do
                     Ok original -> case code of
                         ExitFailure n -> Error ("the ownership tool exited with " ++ show n ++ ": " ++ trimEnd errors)
                         ExitSuccess
-                            | trim owned == "1" -> Error ("the ownership tool refused ownership: " ++ trimEnd errors)
+                            | refusedReceipt owned -> Error ("the ownership tool refused ownership: " ++ trimEnd errors)
                             | not (null (trim errors)) -> Error ("the ownership tool reported: " ++ trimEnd errors)
-                            | take 1 (lines owned) /= ["tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
-                            | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgram owned) `bindResult` \output ->
+                            | take 1 owned /= [Bytes.pack "tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
+                            | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgramBytes owned) `bindResult` \output ->
                                 agreeing original output `bindResult` \_ -> restoreOwnership original output
 
 runPruneExpandPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
@@ -74,15 +80,16 @@ runPruneExpandPassWith tool input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFull executable input
-            pure $ case monoReceipt out of
+            (code, out, errors) <- runWithInputFullBytes executable input
+            let rows = Bytes.lines out
+            pure $ case monoReceipt rows of
                 Nothing -> case code of
                     ExitFailure n -> Error ("the linker written in Tersus exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                     ExitSuccess
-                        | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                        | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
                         | not (null (trim errors)) -> Error ("the linker written in Tersus reported: " ++ trimEnd (decodeUtf8 errors))
-                        | otherwise -> stage "the linker written in Tersus wrote unreadable MIR3: " (mapResult lowProgram (readCheckedLowered out)) `bindResult` \_ -> Error "the ownership tool did not write MIR version 2"
-                Just (pruned, expanded) -> case mapResult lowProgram (readCheckedLowered pruned) of
+                        | otherwise -> stage "the linker written in Tersus wrote unreadable MIR3: " (mapResult lowProgram (readCheckedLoweredBytes rows)) `bindResult` \_ -> Error "the ownership tool did not write MIR version 2"
+                Just (pruned, expanded) -> case mapResult lowProgram (readCheckedLoweredBytes pruned) of
                     Error e -> case code of
                         ExitFailure n -> Error ("the linker written in Tersus exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                         ExitSuccess
@@ -91,10 +98,10 @@ runPruneExpandPassWith tool input = do
                     Ok original -> case code of
                         ExitFailure n -> Error ("the ownership tool exited with " ++ show n ++ ": " ++ trimEnd errors)
                         ExitSuccess
-                            | trim expanded == "1" -> Error ("the ownership tool refused expand: " ++ trimEnd errors)
+                            | refusedReceipt expanded -> Error ("the ownership tool refused expand: " ++ trimEnd errors)
                             | not (null (trim errors)) -> Error ("the ownership tool reported: " ++ trimEnd errors)
-                            | take 1 (lines expanded) /= ["tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
-                            | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgram expanded) `bindResult` restoreOwnership original
+                            | take 1 expanded /= [Bytes.pack "tersus-mir 2"] -> Error "the ownership tool did not write MIR version 2"
+                            | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgramBytes expanded) `bindResult` restoreOwnership original
 
 runFusedEmitPassWith :: IO (Result FilePath String) -> String -> IO (Result String String)
 runFusedEmitPassWith tool input = do
@@ -112,14 +119,15 @@ runFusedEmitPassWith tool input = do
                     | not (null (trim errors)) -> Error ("Native code failed: " ++ trimEnd (decodeUtf8 errors))
                     | otherwise -> Ok out
 
-monoReceipt :: String -> Maybe (String, String)
-monoReceipt out = case break (isPrefixOf "data ") (lines out) of
+monoReceipt :: [Bytes.ByteString] -> Maybe ([Bytes.ByteString], [Bytes.ByteString])
+monoReceipt rows = case break (Bytes.isPrefixOf (Bytes.pack "data ")) rows of
     (records, header : remaining)
-        | take 1 records == ["tersus-mir 3"] -> case words header of
+        | take 1 records == [Bytes.pack "tersus-mir 3"] -> case words (Bytes.unpack header) of
             ["data", digits] -> case reads digits :: [(Integer, String)] of
-                [(count, "")] | count >= 0 && show count == digits && header == "data " ++ digits && count <= toInteger (length remaining) ->
-                    let (payload, owned) = splitAt (fromInteger count) remaining
-                     in Just (unlines (records ++ header : payload), unlines owned)
+                [(count, "")] | count >= 0 && count <= toInteger (maxBound :: Int) && show count == digits && header == Bytes.pack ("data " ++ digits) ->
+                    let size = fromInteger count
+                        (payload, owned) = splitAt size remaining
+                     in if length payload == size then Just (records ++ (header : payload), owned) else Nothing
                 _ -> Nothing
             _ -> Nothing
     _ -> Nothing
