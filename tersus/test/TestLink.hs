@@ -200,7 +200,7 @@ realInputChecks = do
                         , testAssertTrue (not (null [() | f <- M.progMain p : Map.elems (M.progFunctions p), b <- Map.elems (M.fnBlocks f), M.Call (M.Const (M.CFn name)) _ _ _ <- [M.blockTerminator b], name `elem` map nativeHelperName ["listNew", "listPush"]]))
                         ])
                     pure (firstFailure
-                        [ testAssertTrue (any (\(m, _) -> m == ModuleId "std" (Just "lists")) actualUnits)
+                        [ testAssertTrue (any (\(m, _) -> m == ModuleId "std" (Just "core")) actualUnits)
                         , testAssertTrue (Map.member (nativeHelperName "listNew") (M.progFunctions native))
                         , compared
                         ])

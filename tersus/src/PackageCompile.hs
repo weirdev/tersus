@@ -18,7 +18,7 @@ import qualified Mir as M
 import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..), Response (..), acceptedOwnership)
 import ElaboratorTool (Loader, sourceLoader)
 import Interface (ModuleInterface (..))
-import LibPackage (LibPackage (..), libCatalog, libModuleId, libPackage)
+import LibPackage (LibPackage (..), coreStorageHelpers, libCatalog, libModuleId, libPackage, stripCoreStorageHelpers)
 import Link (linkWithLibraries)
 import Lowering (lowerAccepted)
 import Mir (Lowered (..))
@@ -118,7 +118,12 @@ compileModulesUsing loader libraries snapshot =
                     deps = Set.fromList [d | n <- Set.toList next, d <- Map.findWithDefault [] n (libImports pkg)]
                  in goClose (Set.union seen next) (Set.difference deps (Set.union seen next))
     cachedOne pkg name = case (Map.lookup name (libInterfaces pkg), Map.lookup name (libLowered pkg)) of
-        (Just iface, Just lowered) -> Ok (CompiledModule (libModuleId name) iface lowered (Map.findWithDefault Nothing name (libOwnership pkg)))
+        (Just iface, Just lowered) ->
+            let trimmedLowered =
+                    if name == "core"
+                        then mapResult (\l -> l{M.lowProgram = stripCoreStorageHelpers (M.lowProgram l), M.lowDeclared = Set.difference (M.lowDeclared l) coreStorageHelpers}) lowered
+                        else lowered
+             in Ok (CompiledModule (libModuleId name) iface trimmedLowered (Map.findWithDefault Nothing name (libOwnership pkg)))
         _ -> Error ("internal: missing cached std module " ++ name)
 
 referencedStdModules :: Set.Set String -> Map.Map String String -> [CompiledModule] -> Set.Set String

@@ -19,6 +19,21 @@ module Native
     , buildExecutable
     , buildExecutableWith
     , buildExecutableFast
+    , buildFreestanding
+    , buildFreestandingFor
+    , runFreestanding
+    , auditFreestandingBinary
+    , NativeTarget (..)
+    , hostTarget
+    , requireFreestandingTarget
+    , runtimeIdentity
+    , runtimeSeedUrl
+    , runtimeSeedHash
+    , runtimeSeedFile
+    , assetUrl
+    , seedFile
+    , readSeedText
+    , verifySeedFile
     , runExecutable
     , runWithInput
     , runWithInputFull
@@ -28,9 +43,11 @@ module Native
 
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
-import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, withMVar)
 import Control.Exception (Exception (..), IOException, SomeException, bracket, bracketOnError, evaluate, finally, mask, mask_, onException, throwIO, try)
 import Control.Monad (forM)
+import Data.Char (isHexDigit)
+import Data.List (isInfixOf, isPrefixOf)
 import GHC.Clock (getMonotonicTime)
 import GHC.Conc (getNumProcessors)
 import GHC.IO.Encoding (char8)
@@ -39,13 +56,13 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (..), hClose, hGetContents, hIsTerminalDevice, hPutStr, hPutStrLn, hSetEncoding, openFile, stderr, stdin)
 import System.IO.Error (ioeGetLocation, ioeSetLocation, isDoesNotExistError, isResourceVanishedError)
-import System.Environment (getEnvironment)
+import System.Environment (lookupEnv)
 import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
 import System.Posix.Types (ProcessID)
 import System.Posix.Process (getProcessID, getProcessGroupID, getProcessGroupIDOf)
 import GHC.IO.Handle.Lock (LockMode (..), hLock)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Info (os)
+import System.Info (arch, os)
 
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as Map
@@ -54,62 +71,403 @@ import System.Process (CmdSpec (..), CreateProcess (..), ProcessHandle, StdStrea
 import CacheLock (openLockHandle, openTempFileCloexec, withSpawnShared)
 import Hash (fingerprint)
 import EmitterProvenance (emitterBuildInputs)
-import LlvmRuntime (runtimeSource)
+import PreludeSource (runtimeSeedSha256)
 import Utils
 
--- Compiles LLVM IR (written by the emitter in Tersus, see Bootstrap) and the runtime to an executable with clang. The two sources are written to files with
--- names no other program has, in the temporary directory, and only those files are removed afterwards.
+-- Supported native targets. Linux x86-64 is first; other targets fail closed until their
+-- freestanding platform backend exists.
+data NativeTarget
+    = LinuxX86_64
+    | OtherTarget String String
+    deriving (Eq, Show)
+
+hostTarget :: NativeTarget
+hostTarget = case (os, arch) of
+    ("linux", "x86_64") -> LinuxX86_64
+    _ -> OtherTarget os arch
+
+requireFreestandingTarget :: NativeTarget -> Result () String
+requireFreestandingTarget LinuxX86_64 = Ok ()
+requireFreestandingTarget (OtherTarget otherOs otherArch) =
+    Error
+        ( "Freestanding Tersus runtime currently supports linux-x86_64 only (got "
+            ++ otherOs
+            ++ "-"
+            ++ otherArch
+            ++ "); other targets are not supported on the freestanding runtime."
+        )
+
+assetUrl :: String -> String -> String
+assetUrl name digest = "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 digest ++ "/" ++ name ++ ".ll"
+
+runtimeSeedUrl :: String
+runtimeSeedUrl = assetUrl "runtime" runtimeSeedSha256
+
+runtimeIdentity :: String
+runtimeIdentity =
+    fingerprint
+        [ runtimeSeedSha256
+        , freestandingEntryShimIr False
+        , freestandingEntryShimIr True
+        , hostedEntryShimIr False
+        , hostedEntryShimIr True
+        ]
+
+runtimeSeedHash :: String
+runtimeSeedHash = fingerprint ([runtimeSeedSha256, runtimeIdentity] ++ emitterBuildInputs)
+
+runtimeSeedFile :: IO (Result FilePath String)
+runtimeSeedFile = seedFile "runtime" runtimeSeedSha256 runtimeSeedHash "TERSUS_RUNTIME_SEED_FILE"
+
+freestandingEntryShimIr :: Bool -> String
+freestandingEntryShimIr checked =
+    unlines
+        [ "declare void @tersus_freestanding_start(i64, i64) noreturn"
+        , ""
+        , "define void @_start() naked noreturn {"
+        , "entry:"
+        , "    call void asm sideeffect \"movq %rsp, %rdi\\0Aandq $$-16, %rsp\\0Acall tersus_entry_thunk\", \"\"()"
+        , "    unreachable"
+        , "}"
+        , ""
+        , "define void @tersus_entry_thunk(i64 %sp) noreturn {"
+        , "entry:"
+        , "    call void @tersus_freestanding_start(i64 %sp, i64 " ++ (if checked then "1" else "0") ++ ")"
+        , "    unreachable"
+        , "}"
+        , ""
+        , "define ptr @memcpy(ptr %dst, ptr %src, i64 %n) nobuiltin {"
+        , "entry:"
+        , "    %empty = icmp eq i64 %n, 0"
+        , "    br i1 %empty, label %done, label %copy"
+        , "copy:"
+        , "    %r = call { ptr, ptr, i64 } asm sideeffect \"cld\\0Arep movsb\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, ptr %src, i64 %n)"
+        , "    br label %done"
+        , "done:"
+        , "    ret ptr %dst"
+        , "}"
+        , ""
+        , "define ptr @memmove(ptr %dst, ptr %src, i64 %n) nobuiltin {"
+        , "entry:"
+        , "    %empty = icmp eq i64 %n, 0"
+        , "    %same = icmp eq ptr %dst, %src"
+        , "    %skip = or i1 %empty, %same"
+        , "    br i1 %skip, label %done, label %check"
+        , "check:"
+        , "    %di = ptrtoint ptr %dst to i64"
+        , "    %si = ptrtoint ptr %src to i64"
+        , "    %end = add i64 %si, %n"
+        , "    %lt = icmp ult i64 %di, %si"
+        , "    %ge = icmp uge i64 %di, %end"
+        , "    %fwd = or i1 %lt, %ge"
+        , "    br i1 %fwd, label %forward, label %backward"
+        , "forward:"
+        , "    %rf = call { ptr, ptr, i64 } asm sideeffect \"cld\\0Arep movsb\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, ptr %src, i64 %n)"
+        , "    br label %done"
+        , "backward:"
+        , "    %last = sub i64 %n, 1"
+        , "    %dlast = getelementptr i8, ptr %dst, i64 %last"
+        , "    %slast = getelementptr i8, ptr %src, i64 %last"
+        , "    %rb = call { ptr, ptr, i64 } asm sideeffect \"std\\0Arep movsb\\0Acld\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dlast, ptr %slast, i64 %n)"
+        , "    br label %done"
+        , "done:"
+        , "    ret ptr %dst"
+        , "}"
+        , ""
+        , "define ptr @memset(ptr %dst, i32 %c, i64 %n) nobuiltin {"
+        , "entry:"
+        , "    %empty = icmp eq i64 %n, 0"
+        , "    br i1 %empty, label %done, label %fill"
+        , "fill:"
+        , "    %b = and i32 %c, 255"
+        , "    %r = call { ptr, i64 } asm sideeffect \"cld\\0Arep stosb\", \"={rdi},={rcx},0,{eax},1,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, i32 %b, i64 %n)"
+        , "    br label %done"
+        , "done:"
+        , "    ret ptr %dst"
+        , "}"
+        ]
+
+hostedEntryShimIr :: Bool -> String
+hostedEntryShimIr checked =
+    unlines
+        [ "declare void @tersus_hosted_ctor(i64)"
+        , "declare void @tersus_hosted_dtor()"
+        , ""
+        , "define internal void @tersus_ffi_init() {"
+        , "entry:"
+        , "    call void @tersus_hosted_ctor(i64 " ++ (if checked then "1" else "0") ++ ")"
+        , "    ret void"
+        , "}"
+        , ""
+        , "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @tersus_ffi_init, ptr null }]"
+        , "@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @tersus_hosted_dtor, ptr null }]"
+        ]
+
+-- Detect explicit user `extern fn` declarations (anything declared outside @llvm.* and @tersus_*).
+irUsesForeignExtern :: String -> Bool
+irUsesForeignExtern ir = any isForeignDecl (lines ir)
+  where
+    isForeignDecl l = "declare " `isPrefixOf` l && not ("@llvm." `isInfixOf` l || "@tersus_" `isInfixOf` l)
+
+-- Compiles LLVM IR and links it with the pinned freestanding Tersus runtime (zero C runtime / libc / CRT).
+-- Programs declaring explicit foreign `extern fn` link against the host libc while keeping all @tersus_*
+-- runtime services in pure-Tersus runtime.ll.
 buildExecutable :: FilePath -> String -> IO (Result () String)
 buildExecutable = buildExecutableWith []
 
--- With more flags for clang (the tests build with -DTERSUS_CHECK, which makes the runtime check its use of memory)
 buildExecutableWith :: [String] -> FilePath -> String -> IO (Result () String)
-buildExecutableWith = buildWith "-O2"
+buildExecutableWith = buildWith hostTarget False "-O2"
 
--- The same without optimizing: an executable that is built to be run once (a test) is made sooner, and does what it does as
--- slowly as it does; what the language defines (the overflow checks of the IR, the checks of the runtime) is the same.
 buildExecutableFast :: [String] -> FilePath -> String -> IO (Result () String)
-buildExecutableFast = buildWith "-O0"
+buildExecutableFast = buildWith hostTarget False "-O0"
 
-buildWith :: String -> [String] -> FilePath -> String -> IO (Result () String)
-buildWith opt flags output ir = do
+buildFreestanding :: Bool -> FilePath -> String -> IO (Result () String)
+buildFreestanding = buildFreestandingFor hostTarget
+
+buildFreestandingFor :: NativeTarget -> Bool -> FilePath -> String -> IO (Result () String)
+buildFreestandingFor target checked output ir =
+    buildWith target True "-O2" (if checked then ["-DTERSUS_CHECK"] else []) output ir
+
+runFreestanding :: Bool -> String -> [String] -> IO (Result ExitCode String)
+runFreestanding checked ir args = do
     tmp <- getTemporaryDirectory
-    irFile <- writeTemporary tmp "tersus.ll" ir
+    exe <- writeTemporary tmp "tersus_freestanding_run" ""
+    removeFile exe
     (do
-        runtime <- runtimeObject flags
-        case runtime of
-            Error e -> return (Error e)
-            Ok object -> do
-                (code, out, err) <- runCommandWithInputFull "clang" ([opt, "-Wno-override-module"] ++ flags ++ ["-o", output, irFile, object]) ""
-                return $ case code of
-                    ExitSuccess -> Ok ()
-                    ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err))
-        `finally` removeFile irFile
+        built <- buildFreestanding checked exe ir
+        case built of
+            Error e -> pure (Error e)
+            Ok () -> do
+                terminal <- hIsTerminalDevice stdin
+                Ok <$> waitOwnedProcess (proc exe args){create_group = not terminal, delegate_ctlc = terminal})
+        `finally` removeIfExists exe
 
--- The runtime compiled once for a set of flags, kept in the cache directory of the user under a name made of what it is made
--- of: the temporary directory is shared, and another user could put an object of their own at a name that can be worked out
--- from the runtime and the flags, which would then be linked into a program and run. A build that is cut short leaves its
--- object under another name, and one that is there is used as it is.
-runtimeObject :: [String] -> IO (Result FilePath String)
-runtimeObject flags = do
+buildWith :: NativeTarget -> Bool -> String -> [String] -> FilePath -> String -> IO (Result () String)
+buildWith target forceFreestanding opt flags output ir = case requireFreestandingTarget target of
+    Error e -> pure (Error e)
+    Ok () -> do
+        let checked = "-DTERSUS_CHECK" `elem` flags
+            hosted = not forceFreestanding && irUsesForeignExtern ir
+            extraFlags = [f | f <- flags, f /= "-DTERSUS_CHECK", f /= "-DTERSUS_SYSTEM_MALLOC"]
+        coreRes <- runtimeCoreObject
+        case coreRes of
+            Error e -> pure (Error e)
+            Ok coreObj -> do
+                shimRes <- entryShimObject hosted checked
+                case shimRes of
+                    Error e -> pure (Error e)
+                    Ok shimObj -> do
+                        tmp <- getTemporaryDirectory
+                        irFile <- writeTemporary tmp "tersus.ll" ir
+                        progObj <- writeTemporary tmp "tersus.o" ""
+                        (do
+                            let compileFlags =
+                                    [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"]
+                                        ++ extraFlags
+                                        ++ ["-c", "-o", progObj, irFile]
+                            (c1, o1, e1) <- runCommandWithInputFull "clang" compileFlags ""
+                            case c1 of
+                                ExitFailure _ -> pure (Error ("clang failed:\n" ++ o1 ++ e1))
+                                ExitSuccess -> do
+                                    let linkFlags =
+                                            if hosted
+                                                then ["-o", output, progObj, coreObj, shimObj]
+                                                else ["-nostdlib", "-static", "-o", output, progObj, coreObj, shimObj]
+                                    (c2, o2, e2) <- runCommandWithInputFull "clang" linkFlags ""
+                                    pure $ case c2 of
+                                        ExitSuccess -> Ok ()
+                                        ExitFailure _ -> Error ("clang failed:\n" ++ o2 ++ e2))
+                            `finally` (removeIfExists irFile >> removeIfExists progObj)
+
+runtimeCoreObject :: IO (Result FilePath String)
+runtimeCoreObject = do
     cache <- cacheDirectory
     case cache of
-        Error e -> return (Error e)
+        Error e -> pure (Error e)
         Ok dir -> do
-            let object = dir </> ("tersus_rt_" ++ fingerprint (runtimeSource : flags ++ emitterBuildInputs) ++ ".o")
+            seedPathRes <- runtimeSeedFile
+            case seedPathRes of
+                Error e -> pure (Error e)
+                Ok seedPath -> do
+                    let object = dir </> ("tersus_rt_core_" ++ runtimeSeedHash ++ ".o")
+                    present <- doesFileExist object
+                    if present
+                        then pure (Ok object)
+                        else do
+                            (partial, handle) <- openTempFileCloexec dir "tersus_rt_core.tmp"
+                            hClose handle
+                            removeFile partial
+                            (code, out, err) <-
+                                runCommandWithInputFull
+                                    "clang"
+                                    ["-O2", "-ffreestanding", "-fno-builtin", "-Wno-override-module", "-c", "-o", partial, seedPath]
+                                    ""
+                            case code of
+                                ExitSuccess -> renameFile partial object >> pure (Ok object)
+                                ExitFailure _ -> removeIfExists partial >> pure (Error ("clang failed:\n" ++ out ++ err))
+
+entryShimObject :: Bool -> Bool -> IO (Result FilePath String)
+entryShimObject hosted checked = do
+    cache <- cacheDirectory
+    case cache of
+        Error e -> pure (Error e)
+        Ok dir -> do
+            let shimIr = if hosted then hostedEntryShimIr checked else freestandingEntryShimIr checked
+                tag = (if hosted then "ffi_" else "fs_") ++ (if checked then "checked_" else "fast_")
+                object = dir </> ("tersus_entry_" ++ tag ++ fingerprint (shimIr : emitterBuildInputs) ++ ".o")
             present <- doesFileExist object
             if present
-                then return (Ok object)
+                then pure (Ok object)
                 else do
                     tmp <- getTemporaryDirectory
-                    runtimeFile <- writeTemporary tmp "tersus_rt.c" runtimeSource
-                    (partial, handle) <- openTempFileCloexec dir "tersus_rt.tmp"
+                    shimFile <- writeTemporary tmp "tersus_entry.ll" shimIr
+                    (partial, handle) <- openTempFileCloexec dir "tersus_entry.tmp"
                     hClose handle
                     removeFile partial
-                    (code, out, err) <- runCommandWithInputFull "clang" (["-O2", "-Wno-override-module"] ++ flags ++ ["-c", "-o", partial, runtimeFile]) "" `finally` removeFile runtimeFile
+                    (code, out, err) <-
+                        runCommandWithInputFull
+                            "clang"
+                            ["-O2", "-ffreestanding", "-fno-builtin", "-Wno-override-module", "-c", "-o", partial, shimFile]
+                            ""
+                            `finally` removeIfExists shimFile
                     case code of
-                        ExitSuccess -> renameFile partial object >> return (Ok object)
-                        ExitFailure _ -> removeIfExists partial >> return (Error ("clang failed:\n" ++ out ++ err))
+                        ExitSuccess -> renameFile partial object >> pure (Ok object)
+                        ExitFailure _ -> removeIfExists partial >> pure (Error ("clang failed:\n" ++ out ++ err))
+
+-- Verify that a freestanding ELF binary has no dynamic interpreter, no NEEDED shared libraries,
+-- no undefined symbols, and no libc/CRT symbols.
+auditFreestandingBinary :: FilePath -> IO (Result () String)
+auditFreestandingBinary binary = do
+    (c1, out1, err1) <- runCommandWithInputFull "readelf" ["-l", "-d", binary] ""
+    case c1 of
+        ExitFailure _ -> pure (Error ("readelf failed: " ++ out1 ++ err1))
+        ExitSuccess -> do
+            let badDyn = [l | l <- lines out1, "(NEEDED)" `isInfixOf` l || "INTERP" `isInfixOf` l]
+            if not (null badDyn)
+                then pure (Error ("Freestanding binary has dynamic dependencies:\n" ++ unlines badDyn))
+                else do
+                    (c2, out2, err2) <- runCommandWithInputFull "nm" ["-u", binary] ""
+                    case c2 of
+                        ExitFailure _ -> pure (Error ("nm -u failed: " ++ out2 ++ err2))
+                        ExitSuccess ->
+                            if not (null (words out2))
+                                then pure (Error ("Freestanding binary has undefined symbols:\n" ++ out2))
+                                else do
+                                    (c3, out3, err3) <- runCommandWithInputFull "nm" [binary] ""
+                                    case c3 of
+                                        ExitFailure _ -> pure (Error ("nm failed: " ++ out3 ++ err3))
+                                        ExitSuccess -> do
+                                            let symNames = [last (words l) | l <- lines out3, not (null (words l))]
+                                                forbidden = ["__libc_start_main", "malloc", "free", "realloc", "calloc", "printf", "fopen", "exit", "abort"]
+                                                found = [s | s <- forbidden, s `elem` symNames]
+                                            if not (null found)
+                                                then pure (Error ("Freestanding binary links forbidden C runtime symbols: " ++ unwords found))
+                                                else pure (Ok ())
+
+-- Seed file lookup, download and SHA-256 verification (shared by runtime.ll, emitter.ll, parser.ll, frontend.ll).
+seedFile :: String -> String -> String -> String -> IO (Result FilePath String)
+seedFile name digest hash variable = do
+    override <- lookupEnv variable
+    case override of
+        Just path -> verified path
+        Nothing -> do
+            local <- firstExisting ["bootstrap" </> name ++ ".ll", "tersus" </> "bootstrap" </> name ++ ".ll"]
+            case local of
+                Just path -> verified path
+                Nothing -> cachedFile
+  where
+    verified path = mapResult (const path) <$> verifySeedFile name digest path
+    firstExisting [] = pure Nothing
+    firstExisting (path : rest) = do
+        present <- doesFileExist path
+        if present then pure (Just path) else firstExisting rest
+    cachedFile = do
+        cache <- cacheDirectory
+        case cache of
+            Error e -> pure (Error e)
+            Ok dir -> do
+                let path = dir </> ((if name == "emitter" then "seed-" else name ++ "-seed-") ++ hash ++ ".ll")
+                present <- doesFileExist path
+                if present
+                    then verified path
+                    else do
+                        fetched <- downloadSeed name digest variable dir path
+                        case fetched of
+                            Error e -> pure (Error e)
+                            Ok () -> verified path
+
+downloadSeed :: String -> String -> String -> FilePath -> FilePath -> IO (Result () String)
+downloadSeed name digest variable dir path = do
+    (partial, handle) <- openTempFileCloexec dir (name ++ ".ll.tmp")
+    hClose handle
+    let url = assetUrl name digest
+    outcome <- try (readProcessOutput (proc "curl" ["-fsSL", "-o", partial, url]) "") :: IO (Either IOException (ExitCode, String, String))
+    case outcome of
+        Left e -> removeIfExists partial >> pure (Error ("Could not run curl to fetch the " ++ name ++ " bootstrap seed from " ++ url ++ ": " ++ show e ++ ". Install curl, or set " ++ variable ++ " to a seed file."))
+        Right (ExitFailure _, _, err) -> removeIfExists partial >> pure (Error ("Could not fetch the " ++ name ++ " bootstrap seed from " ++ url ++ ": " ++ err ++ "Set " ++ variable ++ " to a seed file to work without a network."))
+        Right (ExitSuccess, _, _) -> do
+            verified <- verifyFile name digest partial
+            case verified of
+                Error e -> removeIfExists partial >> pure (Error e)
+                Ok () -> renameFile partial path >> pure (Ok ())
+
+readSeedText :: String -> FilePath -> IO (Result String String)
+readSeedText name path = do
+    read' <- try (readBytes path) :: IO (Either IOException String)
+    pure $ case read' of
+        Left e -> Error ("Could not read the " ++ name ++ " bootstrap seed " ++ path ++ ": " ++ show e)
+        Right text -> Ok text
+  where
+    readBytes p = do
+        handle <- openFile p ReadMode
+        hSetEncoding handle char8
+        contents <- hGetContents handle
+        _ <- evaluate (length contents)
+        hClose handle
+        pure contents
+
+verifyFile :: String -> String -> FilePath -> IO (Result () String)
+verifyFile name digest path = digestVerdict name digest path <$> sha256Of (`readProcessOutput` "") [path]
+
+{-# NOINLINE verifiedSeeds #-}
+verifiedSeeds :: MVar (Map.Map (String, FilePath) B.ByteString)
+verifiedSeeds = unsafePerformIO (newMVar Map.empty)
+
+verifySeedFile :: String -> String -> FilePath -> IO (Result () String)
+verifySeedFile name digest path = do
+    read' <- try (B.readFile path) :: IO (Either IOException B.ByteString)
+    case read' of
+        Left _ -> verifyFile name digest path
+        Right bytes -> do
+            known <- Map.lookup (digest, path) <$> readMVar verifiedSeeds
+            if known == Just bytes
+                then digestVerdict name digest path . fmap (const digest) <$> hash B.empty
+                else do
+                    checked <- digestVerdict name digest path <$> hash bytes
+                    case checked of
+                        Ok () -> modifyMVar_ verifiedSeeds (pure . Map.insert (digest, path) bytes)
+                        Error _ -> pure ()
+                    pure checked
+  where
+    hash bytes = sha256Of (`readProcessOutputBytes` bytes) []
+
+sha256Of :: (CreateProcess -> IO (ExitCode, String, String)) -> [String] -> IO (Maybe String)
+sha256Of run arguments = do
+    outcome <- try (run (proc "sha256sum" arguments)) :: IO (Either IOException (ExitCode, String, String))
+    case outcome of
+        Right (ExitSuccess, out, _) -> pure (Just out)
+        _ -> do
+            fallback <- try (run (proc "shasum" (["-a", "256"] ++ arguments))) :: IO (Either IOException (ExitCode, String, String))
+            pure $ case fallback of
+                Right (ExitSuccess, out, _) -> Just out
+                _ -> Nothing
+
+digestVerdict :: String -> String -> FilePath -> Maybe String -> Result () String
+digestVerdict name digest path bySum = case bySum of
+    Nothing -> Error ("Could not run sha256sum or shasum to verify the " ++ name ++ " bootstrap seed " ++ path ++ ".")
+    Just out
+        | takeWhile (/= ' ') out == digest && length digest == 64 && all isHexDigit digest -> Ok ()
+        | otherwise -> Error ("The " ++ name ++ " bootstrap seed " ++ path ++ " does not match bootstrap/" ++ name ++ ".sha256 (" ++ digest ++ "): got " ++ takeWhile (/= ' ') out ++ ". Refusing to build it.")
 
 -- Where the runtime objects are kept: the cache directory of the user, as for the emitter (see Bootstrap). There is no
 -- fallback to a shared directory such as /tmp, where another user could have put an object of their own under the name of

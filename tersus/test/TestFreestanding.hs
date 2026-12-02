@@ -2,15 +2,16 @@
 -- freestanding Linux x86-64 ELF linkage, target-matrix gating, and Checked raw-page memory checks.
 module TestFreestanding (testFreestanding) where
 
-import Control.Exception (finally)
+import Control.Exception (bracket, finally)
 import Data.List (isInfixOf)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hClose)
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 
-import Bootstrap (tersusLlvm)
+import Bootstrap (cachedEmitter, cachedSeed, tersusLlvm)
 import CacheLock (openTempFileCloexec)
 import Cli (Command (..), RuntimeMode (..), parseCliOptions, runSource)
 import Compile (lowerSourceNoPrelude)
@@ -19,13 +20,14 @@ import Freestanding
     , auditFreestandingBinary
     , buildFreestanding
     , buildFreestandingFor
+    , freestandingRuntimeIr
     , hostTarget
     , requireFreestandingTarget
     )
-import MirHousekeeping (emitFusedWith)
-import Bootstrap (cachedEmitter)
-import Native (runCommandWithInputFull)
+import MirHousekeeping (cachedParser, emitFusedWith)
+import Native (readSeedText, runCommandWithInputFull, runtimeSeedFile)
 import Pipeline (prepareForNative)
+import Seed (cachedFrontendSeed, cachedParserSeed)
 import TestHarness
 import Utils (Result (..), bindResult)
 
@@ -394,5 +396,55 @@ testFreestanding =
                                                                 then pure Nothing
                                                                 else pure (Just ("OS services probe failed: " ++ show (code, out, err))))
                     `finally` removeDirectoryRecursive dir
+            , TestCase "runtime.ll seed fixpoint matches bootstrap/runtime.sha256" $ onlyOnLinuxX86_64 $ do
+                pinnedPathRes <- runtimeSeedFile
+                case pinnedPathRes of
+                    Error e -> pure (Just ("runtimeSeedFile failed: " ++ e))
+                    Ok pinnedPath -> do
+                        pinnedTextRes <- readSeedText "runtime" pinnedPath
+                        case pinnedTextRes of
+                            Error e -> pure (Just ("readSeedText failed: " ++ e))
+                            Ok pinnedText -> do
+                                emittedRes <- freestandingRuntimeIr
+                                pure $ case emittedRes of
+                                    Error e -> Just ("freestandingRuntimeIr failed: " ++ e)
+                                    Ok emittedText
+                                        | emittedText == pinnedText -> Nothing
+                                        | otherwise -> Just ("runtime.ll diverged from pinned bootstrap/runtime.sha256 (" ++ show (length emittedText) ++ " vs " ++ show (length pinnedText) ++ " bytes)")
+            , TestCase "active compiler seeds and validator binaries pass freestanding ELF audit" $ onlyOnLinuxX86_64 $ do
+                let checkTool label getExe = do
+                        res <- getExe
+                        case res of
+                            Error e -> pure (Just (label ++ " build failed: " ++ e))
+                            Ok exe -> do
+                                aud <- auditFreestandingBinary exe
+                                pure $ case aud of
+                                    Ok () -> Nothing
+                                    Error e -> Just (label ++ " (" ++ exe ++ ") failed freestanding audit:\n" ++ e)
+                results <- sequence
+                    [ checkTool "emitter-seed" cachedSeed
+                    , checkTool "emitter" cachedEmitter
+                    , checkTool "parser-seed" cachedParserSeed
+                    , checkTool "frontend-seed" cachedFrontendSeed
+                    , checkTool "parser" cachedParser
+                    ]
+                pure $ case [e | Just e <- results] of
+                    e : _ -> Just e
+                    [] -> Nothing
+            , TestCase "runtime seed refuses corrupt override" $ do
+                tmp <- getTemporaryDirectory
+                (bad, handle) <- openTempFileCloexec tmp "tersus_bad_rt.ll"
+                hClose handle
+                writeFile bad "not valid runtime IR\n"
+                let withOverride action =
+                        bracket
+                            (lookupEnv "TERSUS_RUNTIME_SEED_FILE")
+                            (maybe (unsetEnv "TERSUS_RUNTIME_SEED_FILE") (setEnv "TERSUS_RUNTIME_SEED_FILE"))
+                            (\_ -> setEnv "TERSUS_RUNTIME_SEED_FILE" bad >> action)
+                res <- withOverride runtimeSeedFile `finally` removeIfPresent bad
+                pure $ case res of
+                    Error e | "does not match bootstrap/runtime.sha256" `isInfixOf` e -> Nothing
+                            | otherwise -> Just ("unexpected runtime seed refusal: " ++ e)
+                    Ok p -> Just ("corrupt runtime seed was accepted: " ++ p)
             ]
         ]

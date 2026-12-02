@@ -6,14 +6,12 @@ module PreludeSource
     , preludeSource
     , eqSource
     , cloneSource
-    , listsSource
-    , boxSource
+    , storageSource
     , stringSource
     , mapSource
     , setSource
     , threadSource
     , libModules
-    , nativeStorageModules
     , nativeHelperName
     , stdName
     , libModuleOf
@@ -36,6 +34,7 @@ module PreludeSource
     , parserSeedSha256
     , frontendSeedSha256
     , frontendSeedSources
+    , runtimeSeedSha256
     ) where
 
 import Data.List (isSuffixOf, sort)
@@ -74,6 +73,7 @@ libModules =
     [ ("core/ownership", "the ownership protocols", ownershipSource)
     , ("core/types", "the list and Box types", typesSource)
     , ("core/clone", "the clone library", cloneSource)
+    , ("core/storage", "ordinary List and Box storage operations", storageSource)
     , ("word", "the byte and fixed-width integer helpers", wordSource)
     , ("eq", "the equality library", eqSource)
     , ("prelude", "the prelude", preludeSource)
@@ -88,17 +88,11 @@ libModules =
     , ("sys/io", "entry, arguments, buffered I/O and diagnostics", sysIoSource)
     , ("sys/sha256", "Tersus SHA-256", sysSha256Source)
     , ("sys/runtime", "freestanding runtime entry points", sysRuntimeSource)
-    , ("lists", "the native list helpers", listsSource)
-    , ("box", "the native Box helpers", boxSource)
     ]
 
-nativeStorageModules :: [String]
-nativeStorageModules = ["lists", "box"]
-
--- The canonical name of a function of the native storage helpers that native list and Box operations call (`boxNew` and
--- `boxUnbox` are of box, the others of lists), as the std package names a declaration of a module's one file
+-- The canonical name of an ordinary List/Box storage function in std::core::storage
 nativeHelperName :: String -> String
-nativeHelperName local = stdName (if take 3 local == "box" then "box" else "lists") local
+nativeHelperName = stdName "core/storage"
 
 -- The canonical name of a declaration of a std library (`stdName "map" "HashMap"`, `stdName "core/types" "List"`), as the std
 -- package names a declaration of a module's file
@@ -245,21 +239,12 @@ stdlibSource =
         lift contents
      )
 
--- The text of lib/std/lists/lists.tersus: the list that native code is made of (see MirLists)
-listsSource :: String
-listsSource =
+-- The text of lib/std/core/storage.tersus: ordinary List and Box storage operations
+storageSource :: String
+storageSource =
     $( do
-        addDependentFile "lib/std/lists/lists.tersus"
-        contents <- runIO (readFile "lib/std/lists/lists.tersus")
-        lift contents
-     )
-
--- The text of lib/std/box/box.tersus: the Box that native code is made of (see MirLists)
-boxSource :: String
-boxSource =
-    $( do
-        addDependentFile "lib/std/box/box.tersus"
-        contents <- runIO (readFile "lib/std/box/box.tersus")
+        addDependentFile "lib/std/core/storage.tersus"
+        contents <- runIO (readFile "lib/std/core/storage.tersus")
         lift contents
      )
 
@@ -442,6 +427,14 @@ frontendSeedSha256 =
     $( do
         addDependentFile "bootstrap/frontend.sha256"
         contents <- runIO (readFile "bootstrap/frontend.sha256")
+        lift (head (words contents))
+     )
+
+runtimeSeedSha256 :: String
+runtimeSeedSha256 =
+    $( do
+        addDependentFile "bootstrap/runtime.sha256"
+        contents <- runIO (readFile "bootstrap/runtime.sha256")
         lift (head (words contents))
      )
 

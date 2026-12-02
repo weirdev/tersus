@@ -13,7 +13,7 @@ import Compile (elaborateStatements)
 import Differential (Unit (..), suiteUnits, toolPackages)
 import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..), Response (..))
 import ElaboratorTool (bootstrapLoader, sourceLoader)
-import LibPackage (LibPackage (..), libCatalog, libPackage, nativeStorageUnits)
+import LibPackage (LibPackage (..), libCatalog, libPackage)
 import Lowering (lowerAccepted)
 import Mir
 import MirHousekeeping (validationEntry)
@@ -426,7 +426,7 @@ packageLowerings files entry =
 
 -- As LibPackage compiles each std module; every std module answers
 libraryLowerings :: Result [UnitLowering] String
-libraryLowerings = libPackage `bindResult` \pkg -> nativeStorageUnits `bindResult` \_ ->
+libraryLowerings = libPackage `bindResult` \pkg ->
     Ok [("std::" ++ label, lowered) | label <- libOrder pkg, Just lowered <- [Map.lookup label (libLowered pkg)]]
 
 -- The lowering succeeded and round trips

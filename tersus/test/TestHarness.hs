@@ -114,7 +114,7 @@ import Lowering (lowerAccepted)
 import MirEval (MirValue, fromMirValue, runProgram)
 import MirHousekeeping (eraseGhosts, toolProgram, validationEntry, verifyProgram)
 import MirMoves (finishLowered)
-import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, parserSeedSha256, seedSha256, stdlibSource, toolPackageFiles, validationPackageFiles, elaboratePackageFiles, frontendSeedSha256)
+import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, parserSeedSha256, runtimeSeedSha256, seedSha256, stdlibSource, toolPackageFiles, validationPackageFiles, elaboratePackageFiles, frontendSeedSha256)
 import Hash (fingerprint)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, runIO)
 import MirData (writeProgram)
@@ -786,7 +786,7 @@ cacheBuildScope = do
     backend <- lookupEnv "TERSUS_PARSER"
     path <- lookupEnv "PATH"
     overrides <- mapM seedIdentity
-        [("TERSUS_PARSER_SEED_FILE", parserSeedSha256), ("TERSUS_SEED_FILE", seedSha256), ("TERSUS_FRONTEND_SEED_FILE", frontendSeedSha256)]
+        [("TERSUS_PARSER_SEED_FILE", parserSeedSha256), ("TERSUS_SEED_FILE", seedSha256), ("TERSUS_FRONTEND_SEED_FILE", frontendSeedSha256), ("TERSUS_RUNTIME_SEED_FILE", runtimeSeedSha256)]
     pure $ (\b seeds -> show (b, backend, path, seeds)) <$> build <*> sequence overrides
   where
     seedIdentity (variable, expected) = do
@@ -803,6 +803,7 @@ cacheBuildScope = do
     seedName variable = case variable of
         "TERSUS_PARSER_SEED_FILE" -> "parser"
         "TERSUS_FRONTEND_SEED_FILE" -> "frontend"
+        "TERSUS_RUNTIME_SEED_FILE" -> "runtime"
         _ -> "emitter"
     firstExisting [] = pure Nothing
     firstExisting (file : rest) = do
@@ -858,6 +859,7 @@ compilerIdentity =
     fingerprint $
         [ compilerSourceHash
         , frontendSeedSha256
+        , runtimeSeedSha256
         , fingerprint (concatMap (\(path, text) -> [path, text]) elaboratePackageFiles)
         , harnessSourceHash
         , concreteBuildIdentity

@@ -49,6 +49,7 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
   - `core/types`: the structs `List` and `Box` that a list and a Box are values
     of, with their layout invariants and their Drop impls.
   - `core/clone`: the Clone impls of lists, arrays and Boxes.
+  - `core/storage`: ordinary `List` and `Box` storage operations (`listNew`..`listFilled`, `boxNew`, `boxUnbox`) compiled in the single ordinary `std` `LoadPackage` pass (`src/LibPackage.hs`) alongside `core/types` and `core/clone`, validated by `ValidatorNative` before use, and linked by `MirLists` in ghost-erased form after user validation.
   - `word/word`: the ordinary byte and fixed-width integer helpers (`toByte`, `toInt`,
     and inherent `from`/`toInt` methods on `Byte`, `I8`, `I16`, `I32`, `U16`, `U32`) over
     the explicit `intrinsic::narrow*`/`intrinsic::widen*` machine intrinsics.
@@ -60,17 +61,7 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `HashMap` (and its `Entry`) and `HashSet`, each importing what it uses from
     `std` explicitly.
   - `thread/thread`: the linear `Thread`, selected for programs that mention it.
-  - `sys/{mem,linux,console,alloc,io,sha256,runtime}`: zero-container freestanding OS, raw-page/fixed allocator (`System`, `Checked`, `Arena`, `Fixed`), buffered I/O, diagnostics, and SHA-256 modules built over explicit `intrinsic::*` machine/kernel ABI intrinsics (`src/Freestanding.hs`, `test/TestFreestanding.hs`). Not in the default prelude; links freestanding static Linux x86-64 binaries (`--freestanding`, `--freestanding-checked`) while preserving `LlvmRuntime` for default and non-Linux targets.
-  - `lists/lists` and `box/box`: native-only List/Box helper modules, the
-    temporary storage-operation hooks. `LibPackage` checks and lowers them
-    separately; `MirHousekeeping` links them with `core`, which owns the structs
-    and their drops, and erases their ghosts. Native code of the validator is
-    made with them, so they are built unvalidated, and the validator, once
-    built, validates that raw program (with a List and a Box as the structs
-    they are) before it is used (`ValidatorNative.validatorExecutable`).
-    `MirLists` links only the helper units native lowering needs, after user
-    validation, with core's List and Box drops in their erased form. Their
-    bodies are never implicit user imports.
+  - `sys/{mem,linux,console,alloc,io,sha256,runtime}`: zero-container freestanding OS, raw-page/fixed allocator (`System` with 16 B–2 MiB pooled free lists, `Checked`, `Arena`, `Fixed`), buffered I/O, diagnostics, and SHA-256 modules built over explicit `intrinsic::*` machine/kernel ABI intrinsics (`src/Native.hs`, `src/Freestanding.hs`, `test/TestFreestanding.hs`). Not in the default prelude; provides the default freestanding Linux x86-64 static ELF runtime pinned by `bootstrap/runtime.sha256` (`$TERSUS_RUNTIME_SEED_FILE`, `dev/runtime-seed/Main.hs`) with zero C runtime (`LlvmRuntime.hs` deleted), zero default libc/CRT linkage, and fail-closed target gating for non-`linux-x86_64` hosts. Programs with explicit foreign `extern fn` declarations link against host libc while keeping all `@tersus_*` runtime services in pure-Tersus `runtime.ll`.
   - `stdlib.tersus`: the standard library written in Tersus. Embedded by
     `PreludeSource` and parsed by `StdLibDefs`, which is where the builtins it
     declares get their contracts; it is not linked into user programs.
@@ -197,8 +188,10 @@ Work from `tersus/`.
     `Block::assume`, `extern fn` and `axiom`), which the validator does not
     prove.
   - Use `-` as the file to read the program from standard input.
-  `testNative` also runs some programs under `valgrind` when it is installed;
-  the heap model of `testOwnership` needs neither.
+  `testNative` runs native programs under the freestanding raw-page `Checked`
+  allocator (guard pages, `0xCC` canaries, `0xDD` poison + `PROT_NONE` UAF
+  quarantine, exit-time leak checks) and audits freestanding ELF binaries;
+  the heap model of `testOwnership` needs no compiler.
 - If a change alters what the emitter in Tersus produces (a change to
   `lib/mir/emit/emit.tersus` or to what it is built from), regenerate the seed
   into a temporary file only when that succeeds:

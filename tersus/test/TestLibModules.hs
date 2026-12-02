@@ -10,7 +10,7 @@ import qualified Compile
 import qualified Modules
 import qualified ParserSeed as Parse
 import qualified ParsedFile as Parse
-import PreludeSource (ownershipSource, typesSource, eqSource, cloneSource, preludeSource, stringSource, mapSource, setSource, threadSource, listsSource, boxSource, nativeHelperName, stdName)
+import PreludeSource (ownershipSource, typesSource, eqSource, cloneSource, storageSource, preludeSource, stringSource, mapSource, setSource, threadSource, nativeHelperName, stdName)
 import qualified Mir as M
 import ValidatorNative (validateCompiled, validateLibrary)
 import Interface (ModuleInterface (..))
@@ -18,7 +18,7 @@ import Lowering (lowerAccepted)
 import MirMoves (finishLowered)
 import ElaborateRequest (Extraction (..), Request (..), Response (..))
 import ElaboratorTool (sourceElaborator)
-import LibPackage (LibPackage (..), libPackage, libModuleId, nativeStorageUnits, compileLibPackageWith, nativeStorageUnitsWith)
+import LibPackage (LibPackage (..), libPackage, libModuleId, compileLibPackageWith)
 import PreludeSource (libPackageFiles)
 import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..))
 import ElaboratorTool (bootstrapLoader, sourceLoader)
@@ -218,75 +218,52 @@ bootstrapOwned entry = case Modules.loadFromEntry (Modules.resolverFromFiles too
 
 nativeStorageHelperCases :: [Test]
 nativeStorageHelperCases =
-    [ testCase "snapshot uses the embedded helper texts without concatenating bodies" $
-        testAssertEq (map (\path -> lookup path libPackageFiles) ["std/lists/lists.tersus", "std/box/box.tersus"]) [Just listsSource, Just boxSource]
-    , testCase "native imports are the compiled dependency graph" $
-        let snap = Modules.Snapshot ((Modules.resolverFromFiles [("driver/package.tersus", "noPrelude = true;"), ("driver/main.tersus", "import std::lists; import std::box; return 0;")]){Modules.resolverOptions = Modules.defaultLoadOptions{Modules.noPrelude = True}}) "driver/main.tersus" False
-         in case Modules.loadFromEntryWith bootstrapLoader (Modules.snapshotResolver snap) (Modules.snapshotEntry snap) of
-                Right (Modules.PackageResult pkg) ->
-                    testAssertEq (sort [(m, Modules.loadedDependencies lm) | lm <- Modules.packageModules pkg, Modules.ModuleId "std" (Just m) <- [Modules.loadedModuleId lm], m `elem` ["lists", "box"]])
-                        [("box", [libModuleId "core"]), ("lists", [libModuleId "core"])]
-                other -> Just ("the std native storage graph did not load: " ++ take 300 (show other))
-    , testCase "user-library compilation excludes native modules" $ case libPackage of
-        Ok pkg -> testAssertTrue (all (\name -> name `notElem` libOrder pkg && Map.notMember name (libPrograms pkg) && Map.notMember name (libImports pkg)) ["lists", "box"])
+    [ testCase "snapshot embeds ordinary std::core::storage without separate lists/box modules" $
+        testAssertEq (map (\path -> lookup path libPackageFiles) ["std/core/storage.tersus", "std/lists/lists.tersus", "std/box/box.tersus"]) [Just storageSource, Nothing, Nothing]
+    , testCase "std catalog compiles core storage in one ordinary LoadPackage pass" $ case libPackage of
+        Ok pkg -> testAssertTrue ("core" `elem` libOrder pkg && all (\name -> name `notElem` libOrder pkg && Map.notMember name (libPrograms pkg)) ["lists", "box"])
         Error e -> Just e
     , testCase "physical generic constructor owners are not user import types" $ case libPackage of
         Error e -> Just e
         Ok pkg -> let iface = libInterfaces pkg Map.! "core"
                    in testAssertTrue (all (`Map.notMember` ifTypes iface) [list ++ "<'T>", box ++ "<'T>"])
-    , testCase "core owns the List and Box drops, and the helpers expose none" $ inspectPackage $ \pkg ->
+    , testCase "core owns List/Box drops and storage functions in one ordinary unit" $ inspectPackage $ \pkg ->
         let core = libInterfaces pkg Map.! "core"
-         in testAssertTrue (ifDrops core == Set.fromList [list, box] && all (\name -> Set.null (ifDrops (libInterfaces pkg Map.! name))) ["lists", "box"])
-    , testCase "implicit selection never reaches helper interfaces or units" $
+            coreProg = libPrograms pkg Map.! "core"
+         in testAssertTrue (ifDrops core == Set.fromList [list, box] && all (`Map.member` M.progFunctions coreProg) (map nativeHelperName ["listNew", "listPush", "boxNew", "boxUnbox"]))
+    , testCase "implicit selection never reaches helper definitions without storage" $
         case Compile.lowerSourceUsing bootstrapLoader libPackage False False "s = \"a\"; return size(s.bytes);" of
             Error err -> Just err
             Ok p -> testAssertEq (runProgram p) (Ok (Just (MInt 1)))
                 <> testAssertTrue (all (`Map.notMember` M.progFunctions p) (map nativeHelperName ["listNew", "boxNew"]))
-    , testCase "a native helper failure does not fail the regular catalog" $
-        let loader rq = case lrLibraries rq of
-                [] -> bootstrapLoader rq
-                _ -> NotLoaded "deliberate native storage failure"
-         in testAssertEq (mapResult libOrder (compileLibPackageWith loader)) (mapResult libOrder libPackage)
-            <> testAssertEq (mapResult (const ()) (nativeStorageUnitsWith loader)) (Error "deliberate native storage failure")
-    , testCase "the helpers implement no trait, and core's types have their Drop impls" $ inspectPackage $ \pkg ->
-        both (testAssertEq [ifImpls (libInterfaces pkg Map.! name) | name <- ["lists", "box"]] [Set.empty, Set.empty])
-            (testAssertTrue (all (`Set.member` ifImpls (libInterfaces pkg Map.! "core")) [(dropTrait, list), (dropTrait, box)]))
-    , testCase "helper declarations use the authoritative type interfaces" $ inspectPackage $ \pkg ->
-        let types = libPrograms pkg Map.! "core"
-         in testAssertTrue (all (\name -> let p = libPrograms pkg Map.! name in M.progGenerics p == M.progGenerics types && M.progInvariants p == M.progInvariants types) ["lists", "box"])
+    , testCase "core types have their Drop impls" $ inspectPackage $ \pkg ->
+        testAssertTrue (all (`Set.member` ifImpls (libInterfaces pkg Map.! "core")) [(dropTrait, list), (dropTrait, box)])
     , testCase "erased List and Box instances retain exact fields and offsets" runtimeLayout
-    , -- (native code is made of what the program reaches: std's core, which every program is given, is pruned first)
-      testCase "native lowering is a no-op without storage and does not force helpers" $ case Compile.lowerSource True "return 7;" of
+    , testCase "native lowering is a no-op without storage and does not force helpers" $ case Compile.lowerSource True "return 7;" of
         Error e -> Just e
         Ok p -> case pruneProgram p `bindResult` lowerLists (error "unused helper graph forced") of
             Error e -> Just e
             Ok native -> testAssertEq (Ok native) (pruneProgram p)
-    , testCase "a list selects only list helpers" (selectedHelpers "return [1];" "lists" "box")
-    , testCase "a scalar Box selects only Box helpers" (selectedHelpers "return Box::unbox(Box::new(3));" "box" "lists")
-    -- (a Box of an array is a List in native code: the operation calls no scalar Box helper, whatever helper definitions the
-    -- conservative selection links)
+    , testCase "a list selects only list helpers" (selectedHelpers "return [1];" "list" "box")
+    , testCase "a scalar Box selects only Box helpers" (selectedHelpers "return Box::unbox(Box::new(3));" "box" "list")
     , testCase "an array-backed Box is a list in native code" $ case lowerNative "return Box::unbox(Box::new(#[1, 2]));" of
         Error e -> Just e
         Ok p -> let calls = [callee | b <- Map.elems (M.fnBlocks (M.progMain p)), M.Call (M.Const (M.CFn callee)) _ _ _ <- [M.blockTerminator b]]
                     mainLocals = [M.localType d | d <- Map.elems (M.fnLocals (M.progMain p))]
                  in both (testAssertTrue (any (\t -> case t of TNamed n _ -> n == list; _ -> False) mainLocals))
-                        (testAssertEq [c | c <- calls, ("std$box$box$") `isPrefixOf` c] [])
+                        (testAssertEq [c | c <- calls, c `elem` map nativeHelperName ["boxNew", "boxUnbox"]] [])
     , testCase "custom Box is preserved when only lists need storage" (shadowType "Box" "import std::core::types { List }; struct Box { x: Int }; b = Box { x: 3 }; xs = [1]; return b.x + size(xs);")
     , testCase "custom List is preserved when only Boxes need storage" (shadowType "List" "import std::core::types { Box }; struct List { x: Int }; l = List { x: 3 }; b = Box::new(4); return l.x + Box::unbox(b);")
-    , testCase "repeated identical helper units link once" $ inspectPackage $ \pkg ->
-        let unit = (libModuleId "lists", libPrograms pkg Map.! "lists")
-         in case (linkPrograms [coreUnit pkg, unit], linkPrograms [coreUnit pkg, unit, unit]) of
+    , testCase "repeated identical core units link once" $ inspectPackage $ \pkg ->
+        let unit = coreUnit pkg
+         in case (linkPrograms [unit], linkPrograms [unit, unit]) of
             (Ok a, Ok b) -> testAssertEq a b
             (Error e, _) -> Just e
             (_, Error e) -> Just e
-    , testCase "inconsistent copies cannot share helper unit identity" $ inspectPackage $ \pkg ->
-        let p = libPrograms pkg Map.! "lists"
-            id0 = libModuleId "lists"
-         in rejectedResult "inconsistent units" (linkPrograms [coreUnit pkg, (id0, p), (id0, p{M.progFunctions = Map.delete (nativeHelperName "listPush") (M.progFunctions p)})])
-    , testCase "copying a helper body does not confer its provenance" $ inspectPackage $ \pkg ->
-        let p = libPrograms pkg Map.! "lists"
-            user = p{M.progFunctions = Map.restrictKeys (M.progFunctions p) (Set.singleton (nativeHelperName "listNew"))}
-         in rejectedResult "listNew" (linkPrograms [coreUnit pkg, (libModuleId "lists", p), (Modules.ModuleId "app" Nothing, user)])
+    , testCase "inconsistent copies cannot share core unit identity" $ inspectPackage $ \pkg ->
+        let p = libPrograms pkg Map.! "core"
+            id0 = libModuleId "core"
+         in rejectedResult "inconsistent units" (linkPrograms [(id0, p), (id0, p{M.progFunctions = Map.delete (nativeHelperName "listPush") (M.progFunctions p)})])
     , testCase "an imported List invariant still rejects unfilled live slots" (badImportedLayout "fn bad() -> List<Int> { (a, b) = Addr::alloc(0); return List<Int> { addr: a, len: 1, cap: 0, blk: b }; };")
     , testCase "an imported Box invariant still requires one filled slot" (badImportedLayout "fn bad() -> Box<Int> { (a, b) = Addr::alloc(0); return Box<Int> { addr: a, blk: b }; };")
     , testCase "helper declaration seeds and raw tool input share a native phase" $ case Compile.lowerSource True "fn probe<T>(xs: &Box<Array<T>>) -> Int { return size(xs); }; b = Array::boxed(2, 1); return probe(&b);" of
@@ -294,15 +271,11 @@ nativeStorageHelperCases =
         Ok p -> case (erasedHelpers, libPackage) of
             (Error e, _) -> Just e
             (_, Error e) -> Just e
-            -- (with core's unit, whose Clone the helpers' frames name, as native lowering links them)
             (Ok units, Ok pkg) -> case linkPrograms (units ++ [coreUnit pkg, (Modules.ModuleId "native" Nothing, p)]) of
                 Ok _ -> Just "fixture no longer reproduces mixed ghost/native declarations"
-                -- (the raw program's generic Box still has its ghost permission, which the helpers' erased one does not)
-                Error e | not ((box ++ "<'T> is defined by both") `isInfixOf` e && ghostBox p) -> Just e
-                -- (native lowering is given the program pruned to what it reaches, as nativeProgramUsing gives it)
+                Error e | not ((box ++ "<'T> is defined by both") `isInfixOf` e || "inconsistent units" `isInfixOf` e) || not (ghostBox p) -> Just e
                 Error _ -> case pruneProgram p `bindResult` lowerLists (Ok units) of
                     Error e -> Just e
-                    -- (where the generic Box is the helpers' erased one: a Box of an array is a list in native code)
                     Ok native -> testAssertEq (Map.lookup (box ++ "<'T>") (M.progTypes native)) (Just (M.StructDecl [("addr", TAddr (TParam "T"))]))
     , testCase "generic permission fields are erased before linking, not before validation" $ case libPackage of
         Error e -> Just e
@@ -318,26 +291,19 @@ nativeStorageHelperCases =
     dropTrait = stdName "core/ownership" "Drop"
     both (Just err) _ = Just err
     both Nothing other = other
-    -- (the units of the helpers name core's List and Box, and the frames of core's Clone of a list, which core's unit has)
     coreUnit pkg = (libModuleId "core", libPrograms pkg Map.! "core")
     ghostBox p = case Map.lookup box (M.progGenerics p) of
         Just (_, fields) -> any (\(_, t) -> case t of TBlock _ -> True; _ -> False) fields
         Nothing -> False
-    inspectPackage check = case nativeStorageUnits of
+    inspectPackage check = case libPackage of
         Error e -> Just e
-        Ok native -> case libPackage of
-            Error e -> Just e
-            Ok pkg -> check pkg
-                { libInterfaces = foldr (\(Modules.ModuleId _ (Just name), iface, _) -> Map.insert name iface) (libInterfaces pkg) native
-                , libPrograms = foldr (\(Modules.ModuleId _ (Just name), _, p) -> Map.insert name p) (libPrograms pkg) native
-                }
+        Ok pkg -> check pkg
     lowerNative source = erasedHelpers `bindResult` \units ->
         Compile.lowerSource False source `bindResult` pruneProgram `bindResult` lowerLists (Ok units)
-    -- (the helpers of a module, by their canonical names)
     selectedHelpers source present absent = case lowerNative source of
         Error e -> Just e
-        Ok p -> let of_ modu = [name | name <- Map.keys (M.progFunctions p), ("std$" ++ modu ++ "$" ++ modu ++ "$") `isPrefixOf` name]
-                 in if not (null (of_ present)) && null (of_ absent) then Nothing else Just ("helpers: " ++ show (of_ "lists" ++ of_ "box"))
+        Ok p -> let of_ kind = [name | name <- Map.keys (M.progFunctions p), ("std$core$storage$" ++ kind) `isPrefixOf` name]
+                 in if not (null (of_ present)) && null (of_ absent) then Nothing else Just ("helpers: " ++ show (of_ "list" ++ of_ "box"))
     shadowType name source = case erasedHelpers `bindResult` \units ->
         Package.compileModules (Modules.sourceSnapshot Modules.defaultLoadOptions{Modules.noPrelude = True} source)
             `bindResult` Package.lowerCompiledPackage `bindResult` pruneProgram `bindResult` lowerLists (Ok units) of

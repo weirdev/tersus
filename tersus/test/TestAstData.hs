@@ -35,7 +35,7 @@ import ParsedFile (emptyDecls, locating)
 import TestParserFragments (parseStatementBlockWith)
 import Pipeline (nativeProgram, runStatements)
 import Seed (cachedSeed, compilerSnapshotHash, seedHash)
-import LlvmRuntime (runtimeSource)
+import Native (runtimeIdentity)
 import MirEval (fromMirValue)
 import StdLibDefs (stdlibBuiltin)
 import Syntax
@@ -510,7 +510,7 @@ buildAstReaderExe = do
                 (Error e, _) -> pure (Error e)
                 (_, Error e) -> pure (Error e)
                 (Ok identity, Ok compiler) -> do
-                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, seedHash, runtimeSource]
+                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, seedHash, runtimeIdentity]
                     let build completeKey output = do
                             owned <- sharedProgram "ast-reader-owned" completeKey $ do
                                 checked <- cachedFilesystemSnapshot "program" captured
