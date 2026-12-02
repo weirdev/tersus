@@ -5,7 +5,7 @@ import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRec
 import elaborate::builtins { loadBuiltins };
 import elaborate::check { checkStatements, fnSigOf, functionValue, localScopes, stmtOf };
 import elaborate::exports { checkOwnFinite, extractInterface, predeclareOwn };
-import elaborate::libraries { entryOf, localName };
+import elaborate::libraries { Blocks, entryOf, localName, readBlockWith };
 import elaborate::resolve { Line, Pkg, countAt, moduleKey, noPackage, readLine, wordIs };
 import elaborate::rewrite { Prepared, declaredTypeNames, prepareModule, storageBound };
 import elaborate::out { emit, emitStatements, emitTypes, hexText, quotedName };
@@ -16,7 +16,7 @@ import data::codec::codec { wireRoles };
 import data::reader::reader { before };
 import elaborate::wire { wireComplete, wireOwnBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
 import elaborate::traits { argListOf, boundsOf, checkDefinitions, emitInstances, isClosureValue };
-import elaborate::units { answerLoad };
+import elaborate::units { answerLoad, answerLoadWith };
 import elaborate::lowerout { MirOut, lowerUnit, noMir };
 
 // The elaborator written in Tersus: a `tersus-elaborate 1` request on standard input, a `tersus-elaborated 1`
@@ -55,30 +55,8 @@ fn readBlockAfter(line: &Line) -> Parsed<AstProgram> ~ {
 
 // A block whose records are the same as an earlier one's is not read again: a request carries an interface once for
 // the module and once in the defining context of each module that depends on it
-struct Blocks { seen: HashMap<String, AstProgram>, block: Parsed<AstProgram>, key: String };
-
 fn readCachedBlock(seen: HashMap<String, AstProgram>) -> Blocks ~ {
-    bad = Parsed<AstProgram> { value: AstProgram { stage: "", nodes: [], root: 0 }, pos: 0, ok: false };
-    line = readLine();
-    if !wordIs(&line, 0, "data") || size(line.words) != 2 { return Blocks { seen: seen, block: bad, key: "" }; };
-    n = intAt(&line.words, 1);
-    if !n.ok || n.value < 2 { return Blocks { seen: seen, block: bad, key: "" }; };
-    lines = readRecords(n.value);
-    if !lines.ok { return Blocks { seen: seen, block: bad, key: "" }; };
-    keyBytes = [];
-    for l in &lines.value {
-        for c in &l.bytes { keyBytes = push(keyBytes, c); };
-        keyBytes = push(keyBytes, toByte(10));
-    };
-    key = String { bytes: keyBytes };
-    if HashMap::contains(&seen, &key) {
-        known = HashMap::lookup(&seen, &key, AstProgram { stage: "", nodes: [], root: 0 });
-        return Blocks { seen: seen, block: done(known, 0), key: key };
-    };
-    parsed = parseAstLines(&lines.value);
-    if !parsed.ok { return Blocks { seen: seen, block: parsed, key: "" }; };
-    kept = clone(parsed.value);
-    return Blocks { seen: seen.insert(clone(key), kept), block: parsed, key: key };
+    return readBlockWith(seen, false, true);
 };
 
 // The interface's records joined to the program's, so that what refers to them, a trait's functions or a template's body,
@@ -374,14 +352,23 @@ fn joinBlock(p: Program, block: &AstProgram) -> Program ~ {
 
 struct Sections { ok: Bool, pkg: Pkg, program: Program };
 
-fn readSections() -> Sections ~ {
+fn readSectionsWith(worker: Bool) -> Sections ~ {
     bad = Sections { ok: false, pkg: noPackage(), program: Program { nodes: [], roots: [] } };
     next = readLine();
     block = readBlockAfter(&next);
     if !block.ok || block.value.stage != "parsed" { return bad; };
-    end = readRecord();
-    if !end.ok || end.pos != 0 { return bad; };
+    if worker {
+        endLine = readLine();
+        if !wordIs(&endLine, 0, "end-request") || size(endLine.words) != 1 { return bad; };
+    } else {
+        end = readRecord();
+        if !end.ok || end.pos != 0 { return bad; };
+    };
     return Sections { ok: true, pkg: noPackage(), program: joinBlock(Program { nodes: [], roots: [] }, &block.value) };
+};
+
+fn readSections() -> Sections ~ {
+    return readSectionsWith(false);
 };
 
 fn statementsOf(program: &Program) -> List<Int> ~ {
@@ -654,57 +641,62 @@ fn withMir(a: Answer, ifaces: &List<AstProgram>, table: &AstProgram) -> Answer ~
     return Answer { lowered: lowered, mir: m, ..a };
 };
 
+struct ModuleOutcome { code: Int, seen: HashMap<String, AstProgram> };
+
+fn ownSeen(s: HashMap<String, AstProgram>) -> HashMap<String, AstProgram> ~ { return s; };
+
 // A module request (AST_DATA.md, "Elaboration requests"), after its header and module lines
-fn answerModule(moduleLine: &Line, version2: Bool) -> Int ~ {
+fn answerModuleWith(moduleLine: &Line, version2: Bool, seenBlocks: HashMap<String, AstProgram>, worker: Bool) -> ModuleOutcome ~ {
     predeclare = readLine();
     library = readLine();
     extract = readLine();
-    if !wordIs(moduleLine, 0, "module") || size(moduleLine.words) != 3 || !get(moduleLine.words, 1).quoted || size(predeclare.words) != 2 || size(library.words) != 2 || size(extract.words) != 2 || !wordIs(&predeclare, 0, "predeclare") || !wordIs(&library, 0, "library") || !wordIs(&extract, 0, "extract") { return malformed(); };
+    if !wordIs(moduleLine, 0, "module") || size(moduleLine.words) != 3 || !get(moduleLine.words, 1).quoted || size(predeclare.words) != 2 || size(library.words) != 2 || size(extract.words) != 2 || !wordIs(&predeclare, 0, "predeclare") || !wordIs(&library, 0, "library") || !wordIs(&extract, 0, "extract") { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     hasModule = get(moduleLine.words, 2).quoted;
-    if !hasModule && !wordIs(moduleLine, 2, "none") { return malformed(); };
+    if !hasModule && !wordIs(moduleLine, 2, "none") { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     wire = noWire();
     if version2 {
         read = readProtocols();
-        if !read.ok { return malformed(); };
+        if !read.ok { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
         wire = read.wire;
     };
     builtinsLine = readLine();
-    if !wordIs(&builtinsLine, 0, "builtins") || size(builtinsLine.words) != 1 { return malformed(); };
-    table = readBlock();
-    if !table.ok { return malformed(); };
+    if !wordIs(&builtinsLine, 0, "builtins") || size(builtinsLine.words) != 1 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
+    tableRead = readBlockWith(seenBlocks, worker, false);
+    seenBlocks = ownSeen(tableRead.seen);
+    table = tableRead.block;
+    if !table.ok { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     countLine = readLine();
-    if !wordIs(&countLine, 0, "interfaces") || size(countLine.words) != 2 { return malformed(); };
+    if !wordIs(&countLine, 0, "interfaces") || size(countLine.words) != 2 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     count = intAt(&countLine.words, 1);
-    if !count.ok || count.value < 0 { return malformed(); };
+    if !count.ok || count.value < 0 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     ifaces = [];
     ifaceKeys = [];
-    seenBlocks = HashMap::new();
     for i in 0..count.value {
-        read = readCachedBlock(seenBlocks);
-        seenBlocks = read.seen;
+        read = readBlockWith(seenBlocks, worker, true);
+        seenBlocks = ownSeen(read.seen);
         b = read.block;
-        if !b.ok || b.value.stage != "interface" { return malformed(); };
+        if !b.ok || b.value.stage != "interface" { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
         ifaces = push(ifaces, b.value);
         ifaceKeys = push(ifaceKeys, read.key);
     };
     definitionsLine = readLine();
-    if !wordIs(&definitionsLine, 0, "definitions") || size(definitionsLine.words) != 2 { return malformed(); };
+    if !wordIs(&definitionsLine, 0, "definitions") || size(definitionsLine.words) != 2 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     definitionCount = intAt(&definitionsLine.words, 1);
-    if !definitionCount.ok || definitionCount.value < 0 { return malformed(); };
+    if !definitionCount.ok || definitionCount.value < 0 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     definitions = [];
     definitionKeys = [];
     for i in 0..definitionCount.value {
         contextLine = readLine();
-        if !wordIs(&contextLine, 0, "definition") || size(contextLine.words) != 2 { return malformed(); };
+        if !wordIs(&contextLine, 0, "definition") || size(contextLine.words) != 2 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
         contextCount = intAt(&contextLine.words, 1);
-        if !contextCount.ok || contextCount.value < 1 { return malformed(); };
+        if !contextCount.ok || contextCount.value < 1 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
         context = [];
         keys = [];
         for j in 0..contextCount.value {
-            read = readCachedBlock(seenBlocks);
-            seenBlocks = read.seen;
+            read = readBlockWith(seenBlocks, worker, true);
+            seenBlocks = ownSeen(read.seen);
             b = read.block;
-            if !b.ok || b.value.stage != "interface" { return malformed(); };
+            if !b.ok || b.value.stage != "interface" { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
             context = push(context, b.value);
             keys = push(keys, read.key);
         };
@@ -714,31 +706,86 @@ fn answerModule(moduleLine: &Line, version2: Bool) -> Int ~ {
     pkgName = clone(get(moduleLine.words, 1).text);
     modu = "";
     if hasModule { modu = clone(get(moduleLine.words, 2).text); };
-    modKey = moduleKey(&pkgName, &modu, hasModule);
-    sections = readSections();
-    if !sections.ok { return malformed(); };
+    sections = readSectionsWith(worker);
+    if !sections.ok { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     predeclaring = wordIs(&predeclare, 1, "true");
     viewing = wordIs(&library, 1, "true");
     extracting = !wordIs(&extract, 1, "none");
-    if (!predeclaring && !wordIs(&predeclare, 1, "false")) || (!viewing && !wordIs(&library, 1, "false")) || (extracting && !wordIs(&extract, 1, "module") && !wordIs(&extract, 1, "lib")) { return malformed(); };
+    if (!predeclaring && !wordIs(&predeclare, 1, "false")) || (!viewing && !wordIs(&library, 1, "false")) || (extracting && !wordIs(&extract, 1, "module") && !wordIs(&extract, 1, "lib")) { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     loweringIfaces = clone(ifaces);
     unit = Unit { pkgName: pkgName, modu: modu, hasModule: hasModule, predeclaring: predeclaring, viewing: viewing, extracting: extracting, keepOrder: false,
         ifaces: ifaces, ifaceKeys: ifaceKeys, definitions: definitions, definitionKeys: definitionKeys,
         pkg: sections.pkg, program: sections.program,
         wireVersion: wire.version, wireProtocols: wire.protocols, ownRoles: [], ownProviders: [], boundMsg: "" };
     answer = elaborateUnit(&table.value, unit);
-    if answer.status < 0 { return malformed(); };
+    if answer.status < 0 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     answer = withMir(answer, &loweringIfaces, &table.value);
     printAnswer(&answer);
+    return ModuleOutcome { code: 0, seen: seenBlocks };
+};
+
+fn answerModule(moduleLine: &Line, version2: Bool) -> Int ~ {
+    return answerModuleWith(moduleLine, version2, HashMap::new(), false).code;
+};
+
+fn runWorker() -> Int ~ {
+    hello = readLine();
+    if size(hello.words) != 2 || !wordIs(&hello, 0, "tersus-worker-hello") || !wordIs(&hello, 1, "1") { return malformed(); };
+    "tersus-worker-ready 1\n".print();
+    seen = HashMap::new();
+    while true [{ }] ~ {
+        first = readRecord();
+        if !first.ok {
+            "not an elaboration request\n".printError();
+            "tersus-worker-end 1\n".print();
+            return 1;
+        };
+        if first.pos = 0 { return 0; };
+        t = tokenize(&first.value);
+        if !t.ok {
+            "not an elaboration request\n".printError();
+            "tersus-worker-end 1\n".print();
+            return 1;
+        };
+        header = Line { words: t.value, ok: true };
+        if size(header.words) != 2 || !wordIs(&header, 0, "tersus-elaborate") || (!wordIs(&header, 1, "1") && !wordIs(&header, 1, "2")) {
+            "not an elaboration request\n".printError();
+            "tersus-worker-end 1\n".print();
+            return 1;
+        };
+        version2 = wordIs(&header, 1, "2");
+        second = readLine();
+        code = 0;
+        if wordIs(&second, 0, "load") {
+            outcome = answerLoadWith(&second, version2, seen, true);
+            seen = ownSeen(outcome.seen);
+            code = outcome.code;
+        } else {
+            outcome = answerModuleWith(&second, version2, seen, true);
+            seen = ownSeen(outcome.seen);
+            code = outcome.code;
+        };
+        if code != 0 {
+            "tersus-worker-end 1\n".print();
+            return 1;
+        };
+        "tersus-worker-end 0\n".print();
+    };
     return 0;
 };
 
-header = readLine();
-if size(header.words) != 2 || !wordIs(&header, 0, "tersus-elaborate") || (!wordIs(&header, 1, "1") && !wordIs(&header, 1, "2")) { return malformed(); };
-version2 = wordIs(&header, 1, "2");
-second = readLine();
-if wordIs(&second, 0, "load") {
-    if answerLoad(&second, version2) != 0 { return 1; };
+mode = "";
+if argCount() > 0 { mode = String::arg(0, 32); };
+if mode = "worker" {
+    if runWorker() != 0 { return 1; };
 } else {
-    if answerModule(&second, version2) != 0 { return 1; };
+    header = readLine();
+    if size(header.words) != 2 || !wordIs(&header, 0, "tersus-elaborate") || (!wordIs(&header, 1, "1") && !wordIs(&header, 1, "2")) { return malformed(); };
+    version2 = wordIs(&header, 1, "2");
+    second = readLine();
+    if wordIs(&second, 0, "load") {
+        if answerLoad(&second, version2) != 0 { return 1; };
+    } else {
+        if answerModule(&second, version2) != 0 { return 1; };
+    };
 };

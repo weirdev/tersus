@@ -1,3 +1,4 @@
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PatternSynonyms #-}
 -- The elaborator's request and response (AST_DATA.md, "Elaboration requests"): what a host gives an
 -- elaborator to elaborate one module, and what it gets back (ElaboratorTool runs the elaborator written in Tersus).
@@ -28,15 +29,24 @@ module ElaborateRequest
     , GraphFile (..)
     , writeLoadRequest
     , readLoadResponseBytes
+    , CachedBlock (..)
+    , WorkerPart (..)
+    , prepareWorkerRequest
+    , prepareWorkerLoadRequest
+    , renderWorkerPayload
     ) where
 
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar, readMVar)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.Set as Set
 import qualified Data.Map as Map
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
+import System.IO.Unsafe (unsafePerformIO)
 
 import AstData (readOwnershipFactsBytes, readParsedBytes, readParsedLines, writeOwnershipFactsLines, writeParsedLines)
 import BuiltinTable (builtinTableLines)
 import DataCodec (Token (..), quote, strictTokenize)
+import Hash (fingerprint)
 import Interface (ModuleInterface (..))
 import InterfaceData (readInterfaceBytes, readInterfaceLines, writeInterfaceLines)
 import PackageData (ImportLevel (..), LoadOptions (..), ModuleId (..), Resolver (..))
@@ -636,3 +646,156 @@ readLoadResponseBytes rq ls = checkCatalog rq `bindResult` \() -> case ls of
         "true" -> Ok True
         "false" -> Ok False
         _ -> Error "ElaborateRequest: malformed flag"
+
+-- ---------------------------------------------------------------------------
+-- Persistent worker request encoding with memoized AST blocks (data-put / data-use)
+
+data CachedBlock = CachedBlock
+    { cbKey :: !String
+    , cbLines :: !Int
+    , cbBytes :: !B.ByteString
+    }
+
+data WorkerPart
+    = RawBytes !B.ByteString
+    | BlockRef !CachedBlock
+
+makeCachedBlock :: [String] -> CachedBlock
+makeCachedBlock ls =
+    let key = fingerprint ls
+        bytes = B.pack (unlines ls)
+     in CachedBlock key (length ls) bytes
+
+{-# NOINLINE builtinTableBlock #-}
+builtinTableBlock :: Result CachedBlock String
+builtinTableBlock = mapResult makeCachedBlock builtinTableLines
+
+{-# NOINLINE interfaceBlockCache #-}
+interfaceBlockCache :: MVar (Map.Map ModuleId (ModuleInterface, CachedBlock))
+interfaceBlockCache = unsafePerformIO (newMVar Map.empty)
+
+sameInterface :: ModuleInterface -> ModuleInterface -> Bool
+sameInterface a b = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+
+cachedInterfaceBlock :: ModuleInterface -> IO (Result CachedBlock String)
+cachedInterfaceBlock iface = do
+    cache <- readMVar interfaceBlockCache
+    case Map.lookup (ifModule iface) cache of
+        Just (known, cb) | sameInterface known iface -> pure (Ok cb)
+        _ -> case writeInterfaceLines iface of
+            Error e -> pure (Error e)
+            Ok ls -> do
+                let cb = makeCachedBlock ls
+                cb `seq` modifyMVar_ interfaceBlockCache (pure . Map.insert (ifModule iface) (iface, cb))
+                pure (Ok cb)
+
+mapAllIO :: (a -> IO (Result b String)) -> [a] -> IO (Result [b] String)
+mapAllIO _ [] = pure (Ok [])
+mapAllIO f (x : xs) = do
+    r <- f x
+    case r of
+        Error e -> pure (Error e)
+        Ok y -> do
+            rest <- mapAllIO f xs
+            pure $ case rest of
+                Error e -> Error e
+                Ok ys -> Ok (y : ys)
+
+prepareWorkerRequest :: Request -> IO (Result [WorkerPart] String)
+prepareWorkerRequest rq
+    | length (rqStatements rq) /= 1 = pure (Error "ElaborateRequest: the syntax is not one block")
+    | otherwise = case (protocolRecords (rqProtocols rq), builtinTableBlock, mapAll writeParsedLines (rqStatements rq)) of
+        (Error e, _, _) -> pure (Error e)
+        (_, Error e, _) -> pure (Error e)
+        (_, _, Error e) -> pure (Error e)
+        (Ok protocols, Ok builtins, Ok asts) -> do
+            ifacesRes <- mapAllIO cachedInterfaceBlock (rqInterfaces rq)
+            case ifacesRes of
+                Error e -> pure (Error e)
+                Ok ifaces -> do
+                    defsRes <- mapAllIO prepDef (rqDefinitions rq)
+                    case defsRes of
+                        Error e -> pure (Error e)
+                        Ok defs -> do
+                            libsRes <- mapAllIO prepLib (rqLibraries rq)
+                            pure $ case libsRes of
+                                Error e -> Error e
+                                Ok libs ->
+                                    let ModuleId pkg modu = rqModule rq
+                                        hdr =
+                                            RawBytes $ B.pack $ unlines $
+                                                [ if rqProtocols rq == Nothing then requestHeader else "tersus-elaborate 2"
+                                                , unwords ["module", quote pkg, maybe "none" quote modu]
+                                                , "predeclare " ++ boolWord (rqPredeclare rq)
+                                                , "library " ++ boolWord (rqLibrary rq)
+                                                , "extract " ++ extractionWord (rqExtraction rq)
+                                                ] ++ protocols ++ ["builtins"]
+                                        ifaceParts = RawBytes (B.pack ("interfaces " ++ show (length ifaces) ++ "\n")) : map BlockRef ifaces
+                                        defParts = RawBytes (B.pack ("definitions " ++ show (length defs) ++ "\n")) : concat defs
+                                        libParts = if null libs then [] else RawBytes (B.pack ("libraries " ++ show (length libs) ++ "\n")) : concat libs
+                                        tailBytes = RawBytes (B.pack (unlines (concatMap block asts ++ ["end-request"])))
+                                     in Ok ([hdr, BlockRef builtins] ++ ifaceParts ++ defParts ++ libParts ++ [tailBytes])
+  where
+    prepDef [] = pure (Error "ElaborateRequest: empty defining context")
+    prepDef context = do
+        cbs <- mapAllIO cachedInterfaceBlock context
+        pure $ mapResult (\bs -> RawBytes (B.pack ("definition " ++ show (length bs) ++ "\n")) : map BlockRef bs) cbs
+    prepLib (Library name imports iface) = do
+        cb <- cachedInterfaceBlock iface
+        pure $ mapResult (\b -> [RawBytes (B.pack (unwords (["library", quote name, show (length imports)] ++ map quote imports) ++ "\n")), BlockRef b]) cb
+
+prepareWorkerLoadRequest :: LoadRequest -> IO (Result [WorkerPart] String)
+prepareWorkerLoadRequest rq = case (checkCatalog rq, protocolRecords (lrProtocols rq), builtinTableBlock) of
+    (Error e, _, _) -> pure (Error e)
+    (_, Error e, _) -> pure (Error e)
+    (_, _, Error e) -> pure (Error e)
+    (Ok (), Ok protocols, Ok builtins) -> do
+        libsRes <- mapAllIO prepLib (lrLibraries rq)
+        pure $ case libsRes of
+            Error e -> Error e
+            Ok libs ->
+                let resolver = lrResolver rq
+                    options = resolverOptions resolver
+                    roots = Map.toList (packageRoots options)
+                    canonical = resolverCanonical resolver
+                    dirs = resolverDirs resolver
+                    counted header text = let bytes = encodeUtf8 text in header ++ " " ++ show (length bytes) ++ "\n" ++ bytes ++ "\n"
+                    prefix =
+                        RawBytes $ B.pack $ concat
+                            ( map (++ "\n")
+                                ( [ if lrProtocols rq == Nothing then requestHeader else "tersus-elaborate 2"
+                                  , "load " ++ loadKindWord (lrKind rq)
+                                  ] ++ protocols ++
+                                  [ "noPrelude " ++ boolWord (noPrelude options)
+                                  , "reserving " ++ boolWord (lrReserving rq)
+                                  , unwords (["roots", show (length roots)] ++ concat [[quote name, quote root] | (name, root) <- roots])
+                                  , "std " ++ maybe "none" quote (installedStdRoot options)
+                                  , "entry " ++ maybe "none" (\(path, source) -> quote path ++ (if source then " source" else " file")) (lrEntry rq)
+                                  , unwords (["canonical", show (Map.size canonical)] ++ concat [[quote from, quote to] | (from, to) <- Map.toList canonical])
+                                  , "dirs " ++ show (Map.size dirs)
+                                  ]
+                                    ++ [unwords (["dir", quote dir, show (length subdirs)] ++ map quote subdirs ++ [show (length files)] ++ map quote files) | (dir, (subdirs, files)) <- Map.toList dirs]
+                                    ++ ["files " ++ show (Map.size (resolverFiles resolver))]
+                                )
+                                ++ [counted ("file " ++ quote path) text | (path, text) <- Map.toList (resolverFiles resolver)]
+                                ++ ["sources 0\n", "builtins\n"]
+                            )
+                    libParts = if null libs then [] else RawBytes (B.pack ("libraries " ++ show (length libs) ++ "\n")) : concat libs
+                 in Ok ([prefix, BlockRef builtins] ++ libParts ++ [RawBytes (B.pack "end-request\n")])
+  where
+    prepLib (Library name imports iface) = do
+        cb <- cachedInterfaceBlock iface
+        pure $ mapResult (\b -> [RawBytes (B.pack (unwords (["library", quote name, show (length imports)] ++ map quote imports) ++ "\n")), BlockRef b]) cb
+
+renderWorkerPayload :: Set.Set String -> [WorkerPart] -> (B.ByteString, Set.Set String, Int, Int)
+renderWorkerPayload sent0 = go sent0 0 0 []
+  where
+    go sent hits misses acc [] = (B.concat (reverse acc), sent, hits, misses)
+    go sent hits misses acc (RawBytes bs : rest) = go sent hits misses (bs : acc) rest
+    go sent hits misses acc (BlockRef cb : rest)
+        | Set.member (cbKey cb) sent =
+            let chunk = B.pack ("data-use " ++ cbKey cb ++ "\n")
+             in go sent (hits + 1) misses (chunk : acc) rest
+        | otherwise =
+            let hdr = B.pack ("data-put " ++ cbKey cb ++ " " ++ show (cbLines cb) ++ "\n")
+             in go (Set.insert (cbKey cb) sent) hits (misses + 1) (cbBytes cb : hdr : acc) rest

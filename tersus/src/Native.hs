@@ -940,4 +940,4 @@ cachedProgramWithArtifacts artifacts kind hash what build = withCachedProgram ki
 -- Run $0 with the largest stack the system allows (macOS caps it at 64 MB): the validator and the elaborator
 -- written in Tersus recurse over the nesting of what they read
 raiseStack :: String
-raiseStack = "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\""
+raiseStack = "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\" \"$@\""

@@ -2,8 +2,8 @@ import data::ast::ast { AstProgram, printAst };
 import data::codec::codec { catStrings };
 import data::reader::reader { parseAstLines };
 import elaborate::decls { fileDeclarations };
-import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, noWire, printAnswerBody, printIntWord, printQuoted, readBlock, readProtocols, withMir };
-import elaborate::libraries { Catalog, libIndex, readCatalog };
+import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, noWire, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
+import elaborate::libraries { Catalog, libIndex, readBlockWith, readCatalogWith };
 import elaborate::load { MarkerBinding, LFile, LS, Loaded, ModId, PMod, RImp, dependenciesOf, emptyMod, layoutNames, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram };
 import elaborate::resolve { Decl, Imp, Line, PFile, Pkg, finishPackage, readLine, textAt, wordIs };
 import elaborate::snapshot { Snap, hasFile, joinPath, readSnapshot };
@@ -12,32 +12,45 @@ import elaborate::state { indexIn, joinWith };
 // A load request (AST_DATA.md, "Loading"): the snapshot is loaded, parsed in process and answered as a whole: either
 // the module graph or every module of a package/standalone compilation unit elaborated in order.
 
-fn answerLoad(line: &Line, version2: Bool) -> Int ~ {
-    if size(line.words) != 2 { return malformed(); };
+struct LoadOutcome { code: Int, seen: HashMap<String, AstProgram> };
+
+fn answerLoadWith(line: &Line, version2: Bool, seen: HashMap<String, AstProgram>, worker: Bool) -> LoadOutcome ~ {
+    if size(line.words) != 2 { return LoadOutcome { code: malformed(), seen: seen }; };
     wire = noWire();
     if version2 {
         read = readProtocols();
-        if !read.ok { return malformed(); };
+        if !read.ok { return LoadOutcome { code: malformed(), seen: seen }; };
         wire = read.wire;
     };
     snap = readSnapshot(textAt(line, 1));
-    if !snap.ok { return malformed(); };
+    if !snap.ok { return LoadOutcome { code: malformed(), seen: seen }; };
     builtinsLine = readLine();
-    if !wordIs(&builtinsLine, 0, "builtins") { return malformed(); };
-    table = readBlock();
-    if !table.ok { return malformed(); };
-    catalog = Catalog { ok: true, libs: [] };
+    if !wordIs(&builtinsLine, 0, "builtins") { return LoadOutcome { code: malformed(), seen: seen }; };
+    tableRead = readBlockWith(seen, worker, false);
+    seen = tableRead.seen;
+    table = tableRead.block;
+    if !table.ok { return LoadOutcome { code: malformed(), seen: seen }; };
+    catalog = Catalog { ok: true, libs: [], seen: seen };
     next = readLine();
     if wordIs(&next, 0, "libraries") {
-        catalog = readCatalog(&next);
-        if !catalog.ok { return malformed(); };
+        catalog = readCatalogWith(&next, catalog.seen, worker);
+        if !catalog.ok { return LoadOutcome { code: malformed(), seen: catalog.seen }; };
         next = readLine();
     };
-    if next.ok || size(next.words) != 0 { return malformed(); };
-    if snap.kind != "graph" && snap.kind != "package" { return malformed(); };
+    if worker {
+        if !wordIs(&next, 0, "end-request") || size(next.words) != 1 { return LoadOutcome { code: malformed(), seen: catalog.seen }; };
+    } else {
+        if next.ok || size(next.words) != 0 { return LoadOutcome { code: malformed(), seen: catalog.seen }; };
+    };
+    if snap.kind != "graph" && snap.kind != "package" { return LoadOutcome { code: malformed(), seen: catalog.seen }; };
     "tersus-elaborated 1\n".print();
-    if snap.kind = "graph" { return answerGraph(&snap); };
-    return answerPackage(&snap, &table.value, &catalog, &wire);
+    code = 0;
+    if snap.kind = "graph" { code = answerGraph(&snap); } else { code = answerPackage(&snap, &table.value, &catalog, &wire); };
+    return LoadOutcome { code: code, seen: catalog.seen };
+};
+
+fn answerLoad(line: &Line, version2: Bool) -> Int ~ {
+    return answerLoadWith(line, version2, HashMap::new(), false).code;
 };
 
 // ---- the graph (Modules.LoadResult) ----
@@ -270,9 +283,11 @@ fn answerPackage(snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire
     cachedStd = snap.hasStd && snap.std = "<std>" && size(catalog.libs) > 0;
     if cachedStd {
         for lib in &catalog.libs {
-            parsed = parseAstLines(&lib.lines);
-            if !parsed.ok { return malformed(); };
-            t = Ifaces { programs: t.programs.insert(clone(lib.key), parsed.value), ids: t.ids.insert(clone(lib.key), ModId { pkg: "std", modu: clone(lib.name), has: true }) };
+            if !lib.cached {
+                parsed = parseAstLines(&lib.lines);
+                if !parsed.ok { return malformed(); };
+                t = Ifaces { programs: t.programs.insert(clone(lib.key), parsed.value), ids: t.ids.insert(clone(lib.key), ModId { pkg: "std", modu: clone(lib.name), has: true }) };
+            };
         };
     };
     compiled = [];
@@ -294,6 +309,10 @@ fn answerPackage(snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire
         if cacheIdx >= 0 && cacheIdx < size(catalog.libs) {
             lib = get(&catalog.libs, cacheIdx);
             own = clone(lib.key);
+            if lib.cached && !HashMap::contains(&t.programs, &own) {
+                prog = HashMap::lookup(&catalog.seen, &own, noProgram("interface"));
+                t = Ifaces { programs: t.programs.insert(clone(own), prog), ids: t.ids.insert(clone(own), ModId { pkg: "std", modu: clone(lib.name), has: true }) };
+            };
             lowering = [];
             for k in &depKeys { lowering = push(lowering, clone(k)); };
             for ctx in &defining { for k in ctx { lowering = push(lowering, clone(k)); }; };
