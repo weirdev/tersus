@@ -30,9 +30,12 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (BufferMode (..), Handle, hClose, hFlush, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr)
+import System.IO (BufferMode (..), Handle, IOMode (ReadMode), hClose, hFlush, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFileStatus, modificationTime, statusChangeTime)
+import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), cleanupProcess, proc, waitForProcess, withCreateProcess)
+import System.Timeout (timeout)
 
 import BuiltinTable (builtinTableText)
 import ElaborateRequest
@@ -57,12 +60,32 @@ data ExePool = ExePool
     , epSlots :: !QSem
     }
 
+type ExeKey = (FilePath, DeviceID, FileID, EpochTime, EpochTime, FileOffset)
+
+isNativeBinary :: FilePath -> IO Bool
+isNativeBinary exe = do
+    hdr <- try (withBinaryFile exe ReadMode (`B.hGet` 4)) :: IO (Either IOException B.ByteString)
+    pure $ case hdr of
+        Right bs -> bs == B.pack "\x7fELF"
+        Left _ -> False
+
+executableKey :: FilePath -> IO (Maybe ExeKey)
+executableKey exe = do
+    status <- try (getFileStatus exe) :: IO (Either IOException FileStatus)
+    case status of
+        Right st | fileSize st >= 4096 -> do
+            native <- isNativeBinary exe
+            pure $ if native
+                then Just (exe, deviceID st, fileID st, modificationTime st, statusChangeTime st, fileSize st)
+                else Nothing
+        _ -> pure Nothing
+
 {-# NOINLINE workerPools #-}
-workerPools :: MVar (Map.Map FilePath ExePool)
+workerPools :: MVar (Map.Map ExeKey ExePool)
 workerPools = unsafePerformIO (newMVar Map.empty)
 
 {-# NOINLINE workerSupport #-}
-workerSupport :: MVar (Map.Map FilePath Bool)
+workerSupport :: MVar (Map.Map ExeKey Bool)
 workerSupport = unsafePerformIO (newMVar Map.empty)
 
 {-# NOINLINE logWorkerStats #-}
@@ -89,15 +112,15 @@ recordStat (dr, ds, dh, dm, df)
             then hPutStrLn stderr ("[fe-worker] reqs=" ++ show r ++ " spawns=" ++ show s ++ " hits=" ++ show h ++ " misses=" ++ show m ++ " fallbacks=" ++ show f)
             else pure ()
 
-getExePool :: FilePath -> IO ExePool
-getExePool exe = modifyMVar workerPools $ \pools -> case Map.lookup exe pools of
+getExePool :: ExeKey -> IO ExePool
+getExePool key = modifyMVar workerPools $ \pools -> case Map.lookup key pools of
     Just pool -> pure (pools, pool)
     Nothing -> do
         procs <- availableProcessors
         idle <- newMVar []
         slots <- newQSem (max 1 procs)
         let pool = ExePool idle slots
-        pure (Map.insert exe pool pools, pool)
+        pure (Map.insert key pool pools, pool)
 
 closeWorker :: Worker -> IO ()
 closeWorker w = mask_ $ do
@@ -115,13 +138,13 @@ spawnWorker exe = do
             hSetBuffering hout (BlockBuffering Nothing)
             seenRef <- newIORef Set.empty
             let w = Worker hin hout herr ph seenRef
-            ok <- try (do
+            ok <- try (timeout 5000000 $ do
                 B.hPut hin (B.pack "tersus-worker-hello 1\n")
                 hFlush hin
                 line <- B.hGetLine hout
-                pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException Bool)
+                pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))
             case ok of
-                Right True -> do
+                Right (Just True) -> do
                     recordStat (0, 1, 0, 0, 0)
                     pure (Right w)
                 _ -> do
@@ -151,46 +174,50 @@ callWorker w payload = do
 
 runViaWorker :: FilePath -> [WorkerPart] -> IO (Maybe [B.ByteString])
 runViaWorker exe parts = do
-    supported <- Map.lookup exe <$> readMVar workerSupport
-    if supported == Just False
-        then recordStat (0, 0, 0, 0, 1) >> pure Nothing
-        else do
-            pool <- getExePool exe
-            bracket_ (waitQSem (epSlots pool)) (signalQSem (epSlots pool)) $ mask $ \restore -> do
-                mIdle <- modifyMVar (epIdle pool) $ \ws -> case ws of
-                    [] -> pure ([], Nothing)
-                    w : rest -> pure (rest, Just w)
-                mWorker <- case mIdle of
-                    Just w -> pure (Just w)
-                    Nothing -> do
-                        spawned <- restore (spawnWorker exe)
-                        case spawned of
-                            Right w -> do
-                                modifyMVar_ workerSupport (pure . Map.insert exe True)
-                                pure (Just w)
-                            Left _ -> do
-                                modifyMVar_ workerSupport (pure . Map.insert exe False)
-                                recordStat (0, 0, 0, 0, 1)
-                                pure Nothing
-                case mWorker of
-                    Nothing -> pure Nothing
-                    Just w -> do
-                        seen0 <- readIORef (wSeen w)
-                        let (payload, seen1, hits, misses) = renderWorkerPayload seen0 parts
-                        res <- restore (callWorker w payload) `onException` closeWorker w
-                        case res of
-                            Right linesOut -> do
-                                if B.length payload > 2097152 || length linesOut > 20000
-                                    then closeWorker w
-                                    else do
-                                        writeIORef (wSeen w) seen1
-                                        modifyMVar_ (epIdle pool) (pure . (w :))
-                                recordStat (1, 0, hits, misses, 0)
-                                pure (Just linesOut)
-                            Left _ -> do
-                                closeWorker w
-                                recordStat (0, 0, 0, 0, 1)
-                                pure Nothing
+    mKey <- executableKey exe
+    case mKey of
+        Nothing -> recordStat (0, 0, 0, 0, 1) >> pure Nothing
+        Just key -> do
+            supported <- Map.lookup key <$> readMVar workerSupport
+            if supported == Just False
+                then recordStat (0, 0, 0, 0, 1) >> pure Nothing
+                else do
+                    pool <- getExePool key
+                    bracket_ (waitQSem (epSlots pool)) (signalQSem (epSlots pool)) $ mask $ \restore -> do
+                        mIdle <- modifyMVar (epIdle pool) $ \ws -> case ws of
+                            [] -> pure ([], Nothing)
+                            w : rest -> pure (rest, Just w)
+                        mWorker <- case mIdle of
+                            Just w -> pure (Just w)
+                            Nothing -> do
+                                spawned <- restore (spawnWorker exe)
+                                case spawned of
+                                    Right w -> do
+                                        modifyMVar_ workerSupport (pure . Map.insert key True)
+                                        pure (Just w)
+                                    Left _ -> do
+                                        modifyMVar_ workerSupport (pure . Map.insert key False)
+                                        recordStat (0, 0, 0, 0, 1)
+                                        pure Nothing
+                        case mWorker of
+                            Nothing -> pure Nothing
+                            Just w -> do
+                                seen0 <- readIORef (wSeen w)
+                                let (payload, seen1, hits, misses) = renderWorkerPayload seen0 parts
+                                res <- restore (callWorker w payload) `onException` closeWorker w
+                                case res of
+                                    Right linesOut -> do
+                                        if B.length payload > 2097152 || length linesOut > 20000
+                                            then closeWorker w
+                                            else do
+                                                writeIORef (wSeen w) seen1
+                                                modifyMVar_ (epIdle pool) (pure . (w :))
+                                        recordStat (1, 0, hits, misses, 0)
+                                        pure (Just linesOut)
+                                    Left _ -> do
+                                        closeWorker w
+                                        recordStat (0, 0, 0, 0, 1)
+                                        pure Nothing
 
 runElaborator :: FilePath -> Request -> IO (Result Response String)
 runElaborator exe rq

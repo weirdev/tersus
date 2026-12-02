@@ -21,10 +21,13 @@ import qualified Data.ByteString.Char8 as Bytes
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
-import System.IO (Handle, hClose, hFlush, hSetBinaryMode)
+import System.IO (Handle, IOMode (ReadMode), hClose, hFlush, hSetBinaryMode, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFileStatus, modificationTime, statusChangeTime)
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, fdToHandle, setFdOption)
+import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc)
+import System.Timeout (timeout)
 
 import Mir (Lowered (..), Program (..))
 import MirCopiesNameProfile (nameProfilePrefix)
@@ -51,23 +54,43 @@ data Worker = Worker
     , wCached :: !(IORef (Set.Set String))
     }
 
+type ExeKey = (FilePath, DeviceID, FileID, EpochTime, EpochTime, FileOffset)
+
+isNativeBinary :: FilePath -> IO Bool
+isNativeBinary exe = do
+    hdr <- try (withBinaryFile exe ReadMode (`B.hGet` 4)) :: IO (Either IOException B.ByteString)
+    pure $ case hdr of
+        Right bs -> bs == Bytes.pack "\x7fELF"
+        Left _ -> False
+
+executableKey :: FilePath -> IO (Maybe ExeKey)
+executableKey exe = do
+    status <- try (getFileStatus exe) :: IO (Either IOException FileStatus)
+    case status of
+        Right st | fileSize st >= 4096 -> do
+            native <- isNativeBinary exe
+            pure $ if native
+                then Just (exe, deviceID st, fileID st, modificationTime st, statusChangeTime st, fileSize st)
+                else Nothing
+        _ -> pure Nothing
+
 {-# NOINLINE workerSupportCache #-}
-workerSupportCache :: MVar (Map.Map FilePath Bool)
+workerSupportCache :: MVar (Map.Map ExeKey Bool)
 workerSupportCache = unsafePerformIO (newMVar Map.empty)
 
 {-# NOINLINE workerPool #-}
-workerPool :: MVar (Map.Map FilePath [Worker])
+workerPool :: MVar (Map.Map ExeKey [Worker])
 workerPool = unsafePerformIO (newMVar Map.empty)
 
-supportsWorker :: FilePath -> IO Bool
-supportsWorker exe = do
-    known <- Map.lookup exe <$> readMVar workerSupportCache
+supportsWorker :: FilePath -> ExeKey -> IO Bool
+supportsWorker exe key = do
+    known <- Map.lookup key <$> readMVar workerSupportCache
     case known of
         Just ok -> pure ok
         Nothing -> do
             (code, out, _) <- runCommandWithInputFull exe ["worker"] ""
             let ok = code == ExitSuccess && out == "tersus-worker 1\n"
-            modifyMVar_ workerSupportCache (pure . Map.insert exe ok)
+            modifyMVar_ workerSupportCache (pure . Map.insert key ok)
             pure ok
 
 newCloexecPipe :: IO (Handle, Handle)
@@ -158,27 +181,27 @@ startWorker exe = do
                     errBuf <- newIORef B.empty
                     cached <- newIORef Set.empty
                     let worker = Worker hInW hOutR hErrR outBuf errBuf procHandle cached
-                    greeting <- readLineIntoBuf hOutR outBuf `onException` closeWorker worker
-                    if greeting == Just (Bytes.pack "tersus-worker 1")
+                    greeting <- timeout 5000000 (readLineIntoBuf hOutR outBuf) `onException` closeWorker worker
+                    if greeting == Just (Just (Bytes.pack "tersus-worker 1"))
                         then pure (Just worker)
                         else closeWorker worker >> pure Nothing
     case outcome :: Either SomeException (Maybe Worker) of
         Right res -> pure res
         Left _ -> pure Nothing
 
-checkoutWorker :: FilePath -> IO (Maybe Worker)
-checkoutWorker exe = do
-    idle <- modifyMVar workerPool $ \pool -> case Map.lookup exe pool of
-        Just (w : ws) -> pure (Map.insert exe ws pool, Just w)
+checkoutWorker :: FilePath -> ExeKey -> IO (Maybe Worker)
+checkoutWorker exe key = do
+    idle <- modifyMVar workerPool $ \pool -> case Map.lookup key pool of
+        Just (w : ws) -> pure (Map.insert key ws pool, Just w)
         _ -> pure (pool, Nothing)
     case idle of
         Just w -> pure (Just w)
         Nothing -> startWorker exe
 
-returnWorker :: FilePath -> Worker -> IO ()
-returnWorker exe worker =
+returnWorker :: ExeKey -> Worker -> IO ()
+returnWorker key worker =
     modifyMVar_ workerPool $ \pool ->
-        pure (Map.insertWith (++) exe [worker] pool)
+        pure (Map.insertWith (++) key [worker] pool)
 
 isFrameSafe :: B.ByteString -> Bool
 isFrameSafe bs =
@@ -219,77 +242,89 @@ runToolBytes exe input = do
     if not (isFrameSafe body) || B.length body > workerRetainLimitBytes
         then runWithInputFullBytes exe input
         else do
-            supported <- supportsWorker exe
-            if not supported
-                then runWithInputFullBytes exe input
-                else do
-                    res <- mask $ \restore -> do
-                        mw <- restore (checkoutWorker exe)
-                        case mw of
-                            Nothing -> pure Nothing
-                            Just worker -> do
-                                reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
-                                case reply of
-                                    Just (outBytes, errBytes, code) -> do
-                                        if B.length outBytes > workerRetainLimitBytes
-                                            then closeWorker worker
-                                            else returnWorker exe worker
-                                        pure (Just (formatWorkerReply outBytes errBytes code))
-                                    Nothing -> do
-                                        closeWorker worker
-                                        pure Nothing
-                    case res of
-                        Just done -> pure done
-                        Nothing -> runWithInputFullBytes exe input
+            mKey <- executableKey exe
+            case mKey of
+                Nothing -> runWithInputFullBytes exe input
+                Just key -> do
+                    supported <- supportsWorker exe key
+                    if not supported
+                        then runWithInputFullBytes exe input
+                        else do
+                            res <- mask $ \restore -> do
+                                mw <- restore (checkoutWorker exe key)
+                                case mw of
+                                    Nothing -> pure Nothing
+                                    Just worker -> do
+                                        reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
+                                        case reply of
+                                            Just (outBytes, errBytes, code) -> do
+                                                if B.length outBytes > workerRetainLimitBytes
+                                                    then closeWorker worker
+                                                    else returnWorker key worker
+                                                pure (Just (formatWorkerReply outBytes errBytes code))
+                                            Nothing -> do
+                                                closeWorker worker
+                                                pure Nothing
+                            case res of
+                                Just done -> pure done
+                                Nothing -> runWithInputFullBytes exe input
 
 runToolString :: FilePath -> String -> IO (ExitCode, String, String)
 runToolString exe input = do
     let body = Bytes.pack input
-    if not (isFrameSafe body)
+    if not (isFrameSafe body) || B.length body > workerRetainLimitBytes
         then runWithInputFull exe input
         else do
-            supported <- supportsWorker exe
-            if not supported
-                then runWithInputFull exe input
-                else do
-                    (code, outBytes, errs) <- runToolBytes exe input
-                    pure (code, Bytes.unpack outBytes, errs)
+            mKey <- executableKey exe
+            case mKey of
+                Nothing -> runWithInputFull exe input
+                Just key -> do
+                    supported <- supportsWorker exe key
+                    if not supported
+                        then runWithInputFull exe input
+                        else do
+                            (code, outBytes, errs) <- runToolBytes exe input
+                            pure (code, Bytes.unpack outBytes, errs)
 
 runToolWithWorker :: FilePath -> (Set.Set String -> IO (B.ByteString, Set.Set String)) -> String -> IO (ExitCode, Bytes.ByteString, String)
 runToolWithWorker exe buildBody fallbackInput = do
-    supported <- supportsWorker exe
-    if not supported
-        then runWithInputFullBytes exe fallbackInput
-        else do
-            res <- mask $ \restore -> do
-                mw <- restore (checkoutWorker exe)
-                case mw of
-                    Nothing -> pure Nothing
-                    Just worker -> do
-                        cached <- readIORef (wCached worker)
-                        (body, newPuts) <- restore (buildBody cached) `onException` returnWorker exe worker
-                        if not (isFrameSafe body)
-                            then do
-                                returnWorker exe worker
-                                pure Nothing
-                            else do
-                                reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
-                                case reply of
-                                    Just (outBytes, errBytes, code) -> do
-                                        if B.length body > workerRetainLimitBytes || B.length outBytes > workerRetainLimitBytes
-                                            then closeWorker worker
-                                            else do
-                                                if code == 0 && B.null errBytes && not (Set.null newPuts)
-                                                    then writeIORef (wCached worker) (Set.union cached newPuts)
-                                                    else pure ()
-                                                returnWorker exe worker
-                                        pure (Just (formatWorkerReply outBytes errBytes code))
-                                    Nothing -> do
-                                        closeWorker worker
+    mKey <- executableKey exe
+    case mKey of
+        Nothing -> runWithInputFullBytes exe fallbackInput
+        Just key -> do
+            supported <- supportsWorker exe key
+            if not supported
+                then runWithInputFullBytes exe fallbackInput
+                else do
+                    res <- mask $ \restore -> do
+                        mw <- restore (checkoutWorker exe key)
+                        case mw of
+                            Nothing -> pure Nothing
+                            Just worker -> do
+                                cached <- readIORef (wCached worker)
+                                (body, newPuts) <- restore (buildBody cached) `onException` returnWorker key worker
+                                if not (isFrameSafe body)
+                                    then do
+                                        returnWorker key worker
                                         pure Nothing
-            case res of
-                Just done -> pure done
-                Nothing -> runWithInputFullBytes exe fallbackInput
+                                    else do
+                                        reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
+                                        case reply of
+                                            Just (outBytes, errBytes, code) -> do
+                                                if B.length body > workerRetainLimitBytes || B.length outBytes > workerRetainLimitBytes
+                                                    then closeWorker worker
+                                                    else do
+                                                        if code == 0 && B.null errBytes && not (Set.null newPuts)
+                                                            then writeIORef (wCached worker) (Set.union cached newPuts)
+                                                            else pure ()
+                                                        returnWorker key worker
+                                                pure (Just (formatWorkerReply outBytes errBytes code))
+                                            Nothing -> do
+                                                closeWorker worker
+                                                pure Nothing
+                    case res of
+                        Just done -> pure done
+                        Nothing -> runWithInputFullBytes exe fallbackInput
 
 -- The program as the native passes are given it, with its checked providers and facts (MirData.writeCheckedLowered)
 programData :: Program -> Result String String
