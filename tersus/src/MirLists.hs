@@ -13,7 +13,7 @@ import qualified Data.Set as Set
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe, listToMaybe)
 
-import PreludeSource (nativeStorageModules, nativeHelperName)
+import PreludeSource (nativeHelperName)
 import Link (linkWithLibraries)
 import MirMono (namedTypesByName)
 import LibPackage (libModuleId)
@@ -50,7 +50,7 @@ hasLists = not . null . storageModules
 
 storageModules :: Program -> [String]
 storageModules program =
-    [name | name <- nativeStorageModules, name `elem` concatMap storageTypes (programTypes program) || name == "lists" && any hasListConstant functions]
+    [name | name <- ["lists", "box"], name `elem` concatMap storageTypes (programTypes program) || name == "lists" && any hasListConstant functions]
   where
     functions = progMain program : Map.elems (progFunctions program)
     st = progStorage program
@@ -127,31 +127,37 @@ lowerLists = lowerListsWith linkWithLibraries
 lowerListsWith :: ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
 lowerListsWith linker library program
     | not (hasLists program) = Ok program
-    | otherwise = library `bindResult` \units -> mapResult completeErasedInstances (linker (selected units ++ owned units) [(ModuleId "native" Nothing, completeErasedInstances (lowered units))])
+    | otherwise = library `bindResult` \units -> mapResult completeErasedInstances (linker (selected units) [(ModuleId "native" Nothing, completeErasedInstances (lowered units))])
   where
-    -- (the drops of a list and a Box are their owning module's, core's, and native code has them as the native storage
-    -- does: physical, without their ghosts. A function of the program is taken in that form only where it is that very
-    -- function, as core's unit has it before the erasure or after it; any other stays the program's own)
     ownerId = libModuleId "core"
     sources units = Map.unions [progFunctions unit | (modu, unit) <- units, modu == ownerSourceId]
     same units name erasedFn = case (Map.lookup name (progFunctions program), Map.lookup name (sources units)) of
         (Just own, Just original) -> body own == body original || body own == body erasedFn
         _ -> False
     body f = (fnParams f, fnReturns f, fnTypeParams f, fnSizeParams f, fnLocals f, fnBlocks f)
-    owned units = [(modu, unit{progFunctions = Map.filterWithKey (same units) (progFunctions unit)}) | (modu, unit) <- units, modu == ownerId]
-    ownedNames units = Set.unions [Map.keysSet (progFunctions unit) | (_, unit) <- owned units]
+    listHelperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled"])
+    boxHelperNames = Set.fromList (map nativeHelperName ["boxNew", "boxUnbox"])
     wanted = storageModules program
+    wantedHelpers =
+        (if "lists" `elem` wanted then listHelperNames else Set.empty)
+            <> (if "box" `elem` wanted then boxHelperNames else Set.empty)
     st = progStorage program
     unusedTypes = Set.fromList [ty | (modu, ty) <- [("lists", storageList st), ("box", storageBox st)], modu `notElem` wanted]
-    withoutUnused (modu, unit) =
+    ownedNames units = Set.unions
+        [ Set.fromList [name | (name, fn) <- Map.toList (progFunctions unit), Set.notMember name (listHelperNames <> boxHelperNames), same units name fn]
+        | (modu, unit) <- units
+        , modu == ownerId
+        ]
+    selectCore units (modu, unit) =
         ( modu
         , unit
             { progTypes = Map.withoutKeys (progTypes unit) unusedTypes
             , progGenerics = Map.withoutKeys (progGenerics unit) unusedTypes
             , progInvariants = Map.withoutKeys (progInvariants unit) unusedTypes
+            , progFunctions = Map.filterWithKey (\n f -> Set.member n wantedHelpers || (Set.notMember n (listHelperNames <> boxHelperNames) && same units n f)) (progFunctions unit)
             }
         )
-    selected units = map withoutUnused [(modu, unit) | (modu, unit) <- units, modu `elem` map libModuleId wanted]
+    selected units = [selectCore units pair | pair@(modu, _) <- units, modu == ownerId]
     lowered units =
         program
             { progTypes = Map.fromList [(renameName renames n, renameDecl d) | (n, d) <- Map.toList (progTypes program), Set.notMember n boxedArrays]

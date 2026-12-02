@@ -39,7 +39,7 @@ import qualified ParserSeed
 import qualified Pipeline
 import PreludeSource (compilerSourceHash, libPackageFiles, stdlibSource, toolPackageFiles, mirPackageFiles)
 import Hash (fingerprint)
-import Seed (cachedParserSeed, frontendSeedHash, parserSeedHash, seedHash, compilerSnapshotHash)
+import Seed (cachedParserSeed, frontendSeedHash, parserSeedHash, runtimeSeedHash, seedHash, compilerSnapshotHash)
 import qualified TersusParser
 import TestParser (libraryDecls, packageFileDecls, pairedWith)
 import TestHarness
@@ -433,7 +433,7 @@ emitterRetryStages = inPrimedWorker "emitter-repair" ["parser-seed-", "seed-"] $
 
 bootstrapLibraryHash :: IO TestResult
 bootstrapLibraryHash = pure $ testAssertEq compilerSnapshotHash
-    (fingerprint ([seedHash, parserSeedHash, frontendSeedHash] ++ concatMap (\(path, text) -> [path, text]) (mirPackageFiles ++ libPackageFiles)
+    (fingerprint ([seedHash, parserSeedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, text) -> [path, text]) (mirPackageFiles ++ libPackageFiles)
         ++ [stdlibSource, compilerSourceHash]))
 
 timed :: String -> IO a -> IO a

@@ -39,7 +39,7 @@ import qualified Compile
 import MirHousekeeping (insertOwnership, ownedWith, verifyProgram)
 import MirData (writeProgram)
 import Types (Type (..))
-import Native (buildExecutableFast, readProcessOutput, runExecutable, spawnShared, withPipeReader)
+import Native (auditFreestandingBinary, buildExecutableFast, readProcessOutput, runExecutable, spawnShared, withPipeReader)
 import TestParserFragments (parseStatementBlock)
 import Modules (LoadResult (..))
 import Pipeline
@@ -357,13 +357,13 @@ testNativeIr =
         , TestCase "an enum value is a tag (a U32) and the widest of its variants, in the frame" $
             withIr "enum S { A, B { w: Int } }; x = S::B { w: 2 }; return x is S::B;" (\ir -> testAssertTrue ("= alloca [2 x i64]" `isInfixOf` ir && "store i32 1, ptr" `isInfixOf` ir && "icmp eq i32" `isInfixOf` ir))
         , TestCase "a Box takes room on the heap for what it holds" $
-            withIr "struct P { x: Int, y: Int }; b = Box::new(P { x: 1, y: 2 }); return b.y;" (\ir -> testAssertTrue ("call i64 @tersus_addr_alloc(i64 1, i64 16)" `isInfixOf` ir && "call void @\"fn.std$box$box$boxNew<P>\"" `isInfixOf` ir))
+            withIr "struct P { x: Int, y: Int }; b = Box::new(P { x: 1, y: 2 }); return b.y;" (\ir -> testAssertTrue ("call i64 @tersus_addr_alloc(i64 1, i64 16)" `isInfixOf` ir && "call void @\"fn.std$core$storage$boxNew<P>\"" `isInfixOf` ir))
         , TestCase "a Box of an array is a list of the library" $
-            withIr "a = Array::boxed(3, 1); b = Box::new(#[1, 2]); return size(a) + get(b, 1);" (\ir -> testAssertTrue ("@\"fn.std$lists$lists$listFilled<Int>\"" `isInfixOf` ir && "call i64 @tersus_addr_alloc(i64 2, i64 8)" `isInfixOf` ir))
+            withIr "a = Array::boxed(3, 1); b = Box::new(#[1, 2]); return size(a) + get(b, 1);" (\ir -> testAssertTrue ("@\"fn.std$core$storage$listFilled<Int>\"" `isInfixOf` ir && "call i64 @tersus_addr_alloc(i64 2, i64 8)" `isInfixOf` ir))
         , TestCase "a string literal is copied from a constant array of its bytes" $
             withIr "s = \"hello\"; return size(s);" (\ir -> testAssertTrue ("private constant [5 x i8] [i8 104, i8 101, i8 108, i8 108, i8 111]" `isInfixOf` ir && "call i64 @tersus_addr_alloc(i64 5, i64 1)" `isInfixOf` ir))
         , TestCase "a Box is the struct of the library, freed by its drop" $
-            withIr "b = Box::new(5); return Box::unbox(b);" (\ir -> testAssertTrue ("@\"fn.<std$core$types$Box as std$core$ownership$Drop>::drop<Int>\"" `isInfixOf` ir && "@\"fn.std$box$box$boxUnbox<Int>\"" `isInfixOf` ir))
+            withIr "b = Box::new(5); return Box::unbox(b);" (\ir -> testAssertTrue ("@\"fn.<std$core$types$Box as std$core$ownership$Drop>::drop<Int>\"" `isInfixOf` ir && "@\"fn.std$core$storage$boxUnbox<Int>\"" `isInfixOf` ir))
         , TestCase "names with non-ASCII letters are written as their UTF-8 bytes" $
             withIr "struct P { \x00e9: Int }; return P { \x00e9: 1 };" (\ir -> testAssertTrue (all isAscii ir && "@tersus_writeByte(i64 195)" `isInfixOf` ir && "@tersus_writeByte(i64 169)" `isInfixOf` ir))
         , TestCase "a letter of four bytes" $
@@ -1407,10 +1407,11 @@ buildsOnly source = do
 checkedBuild :: [String]
 checkedBuild = ["-DTERSUS_CHECK"]
 
--- The programs that are run again under valgrind, which finds the same mistakes without the help of the runtime: those that
--- take values apart, change them in place, or call through a function value
-valgrindCases :: [String]
-valgrindCases =
+-- The programs additionally audited as freestanding static ELF binaries (zero PT_INTERP, zero NEEDED,
+-- zero undefined symbols, zero libc/CRT symbols). All programs run under the freestanding raw-page Checked
+-- allocator (guard pages, 0xCC canaries, 0xDD poison + PROT_NONE UAF quarantine, exit-time leak check).
+freestandingAuditCases :: [String]
+freestandingAuditCases =
     [ "examples/enums.tersus", "examples/structs.tersus", "examples/linked_list.tersus", "examples/update_list.tersus"
     , "examples/termination.tersus", "examples/packet_parser.tersus"
     , "recursive function", "data built in a loop", "struct update", "match", "build in a loop", "set a list in a list"
@@ -1418,14 +1419,9 @@ valgrindCases =
     , "an element borrowed for updating is written through", "a Box's payload is written through a reborrow of it"
     ] ++ map fst boxedStoragePrograms ++ map fst partialTakePrograms ++ map fst takenApartPrograms ++ map fst lookPrograms ++ map fst ownRolePrograms ++ [name | (name, _, _, _) <- boxedClonePrograms] ++ [name | (name, _, _) <- boxedArrayClonePrograms] ++ map fst referenceWritePrograms ++ map fst lentPartPrograms
 
--- Builds the program with the memory checks of the runtime and runs it, and for some programs builds it again as it is
--- built for use and runs that under valgrind, which finds the same mistakes without the help of the runtime. It has to
--- print what the executor prints, and have nothing to say to valgrind.
 buildAndRun :: String -> [String] -> String -> String -> String -> (ExitCode, String, String) -> IO TestResult
 buildAndRun = buildAndRunWith False
 
--- A program given as MIR (one the source checker refuses to write now, or one written as list lowering leaves it), owned,
--- built and run natively with the memory checks of the runtime and under valgrind
 nativeMirCase :: String -> M.Program -> String -> IO TestResult
 nativeMirCase name program output = do
     available <- clangAvailable
@@ -1438,15 +1434,14 @@ nativeMirCase name program output = do
                 Ok text -> buildAndRunWith True "" [] (map safeChar name) name text (ExitSuccess, output, "")
 
 buildAndRunWith :: Bool -> String -> [String] -> String -> String -> String -> (ExitCode, String, String) -> IO TestResult
-buildAndRunWith alwaysValgrind input args file name ir expectation = do
+buildAndRunWith alwaysAudit input args file name ir expectation = do
     tmp <- getTemporaryDirectory
     let dir = tmp </> "tersus-native-test"
     createDirectoryIfMissing True dir
-    -- (a name of this build only: cases of the same name in other groups build at the same time, and each has its own executable)
     (exe, handle) <- openTempFileCloexec dir (file ++ ".")
     hClose handle
     removeFile exe
-    buildAndRunHere exe `finally` (removeQuietly exe >> removeQuietly (exe ++ "_plain"))
+    buildAndRunHere exe `finally` removeQuietly exe
   where
     removeQuietly path = do
         _ <- try (removeFile path) :: IO (Either IOException ())
@@ -1459,17 +1454,14 @@ buildAndRunWith alwaysValgrind input args file name ir expectation = do
                 plain <- runExecutableBytes exe args input
                 case testAssertEq plain expectation of
                     Just failure -> pure (Just failure)
-                    Nothing -> do
-                        available <- if alwaysValgrind || name `elem` valgrindCases then valgrindAvailable else pure False
-                        if not available
-                            then pure Nothing
-                            else do
-                                built <- buildExecutableFast ["-DTERSUS_SYSTEM_MALLOC"] (exe ++ "_plain") ir
-                                case built of
-                                    Error e -> pure (Just e)
-                                    Ok () -> do
-                                        result <- runExecutableBytes "valgrind" ["-q", "--error-exitcode=99", "--leak-check=full", "--errors-for-leak-kinds=definite,possible", exe ++ "_plain"] input
-                                        pure (fmap ("under valgrind:\n" ++) (testAssertEq result expectation))
+                    Nothing ->
+                        if alwaysAudit || name `elem` freestandingAuditCases
+                            then do
+                                audited <- auditFreestandingBinary exe
+                                pure $ case audited of
+                                    Ok () -> Nothing
+                                    Error e -> Just ("freestanding audit failed:\n" ++ e)
+                            else pure Nothing
 
 -- The one thing the MIR run does not know: a file that cannot be written (it keeps the file to itself and the command line writes it when the program has
 -- ended). Natively the write says -1.
@@ -1563,9 +1555,6 @@ runProcessBytes directory exe args input = do
   where
     readAll handle = hGetContents handle >>= \contents -> length contents `seq` pure contents
 
-valgrindAvailable :: IO Bool
-valgrindAvailable = probeOnce valgrindProbe "valgrind"
-
 clangAvailable :: IO Bool
 clangAvailable = probeOnce clangProbe "clang"
 
@@ -1583,10 +1572,6 @@ probeOnce cache exe = modifyMVar cache $ \known -> case known of
 {-# NOINLINE clangProbe #-}
 clangProbe :: MVar (Maybe Bool)
 clangProbe = unsafePerformIO (newMVar Nothing)
-
-{-# NOINLINE valgrindProbe #-}
-valgrindProbe :: MVar (Maybe Bool)
-valgrindProbe = unsafePerformIO (newMVar Nothing)
 
 -- The same for a program that is lowered without being validated
 sameAsUnvalidated :: String -> String -> IO TestResult

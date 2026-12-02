@@ -2,11 +2,11 @@ module LibPackage
     ( LibPackage (..)
     , libPackage
     , compileLibPackageWith
-    , nativeStorageUnits
-    , nativeStorageUnitsWith
     , libModuleNames
     , libModuleId
     , libUnit
+    , coreStorageHelpers
+    , stripCoreStorageHelpers
     , libCatalog
     , libraryBoundedNames
     ) where
@@ -25,15 +25,15 @@ import Lowering (lowerAccepted)
 import MirMoves (finishLowered)
 import Modules (Snapshot (..), loadRequest)
 import PackageData (ModuleId (..), defaultLoadOptions, renderModuleId, resolverFromFiles, resolverOptions, noPrelude)
-import PreludeSource (libModuleOf, libModules, nativeStorageModules, stdName)
+import PreludeSource (libModuleOf, libModules, nativeHelperName, stdName)
 import Types (OwnershipTransport)
 import Utils (Result (..), bindResult)
 
--- Installed std package compilation cache: every std module and native storage helper compiles through the ordinary
--- LoadPackage path over the embedded std package with noPrelude = true. Native storage units never enter the prelude.
+-- Installed std package compilation cache: every std module (including ordinary List/Box storage
+-- functions in std::core::storage) compiles once through the ordinary LoadPackage path with noPrelude = true.
 
 libModuleNames :: [String]
-libModuleNames = nub [libModuleOf name | (name, _, _) <- libModules, libModuleOf name `notElem` nativeStorageModules]
+libModuleNames = nub [libModuleOf name | (name, _, _) <- libModules]
 
 libModuleId :: String -> ModuleId
 libModuleId name = ModuleId "std" (Just name)
@@ -48,8 +48,6 @@ data LibPackage = LibPackage
     }
     deriving (Show)
 
-type NativeUnits = [(ModuleId, ModuleInterface, M.Program)]
-
 driverSnapshot :: [String] -> Snapshot
 driverSnapshot modules =
     Snapshot
@@ -60,18 +58,11 @@ driverSnapshot modules =
         "driver/main.tersus"
         False
 
-compiledLibraries :: Loader -> (Result LibPackage String, Result NativeUnits String)
-compiledLibraries loader = case loader (loadRequest LoadPackage (driverSnapshot libModuleNames)) of
-    NotLoaded e -> (Error e, Error e)
-    LoadedModules answers -> case collectStd answers (LibPackage Map.empty Map.empty Map.empty Map.empty [] Map.empty) of
-        Error e -> (Error e, Error e)
-        Ok pkg ->
-            let natives = case loader ((loadRequest LoadPackage (driverSnapshot nativeStorageModules)){lrLibraries = libCatalog pkg}) of
-                    NotLoaded e -> Error e
-                    LoadedModules nAnswers -> collectNatives nAnswers []
-                    _ -> Error "internal: the loader did not answer with the std native storage modules"
-             in (Ok pkg, natives)
-    _ -> let e = "internal: the loader did not answer with the installed std package" in (Error e, Error e)
+compileLibPackageWith :: Loader -> Result LibPackage String
+compileLibPackageWith loader = case loader (loadRequest LoadPackage (driverSnapshot libModuleNames)) of
+    NotLoaded e -> Error e
+    LoadedModules answers -> collectStd answers (LibPackage Map.empty Map.empty Map.empty Map.empty [] Map.empty)
+    _ -> Error "internal: the loader did not answer with the installed std package"
   where
     collectStd [] pkg = Ok pkg{libOrder = reverse (libOrder pkg)}
     collectStd ((ModuleId "driver" Nothing, _, Accepted{}) : rest) pkg = collectStd rest pkg
@@ -99,46 +90,20 @@ compiledLibraries loader = case loader (loadRequest LoadPackage (driverSnapshot 
                 NotModelled what -> Error (inModule ("the elaborator does not handle this module yet: " ++ what))
     collectStd ((moduId, _, response) : _) _ = Error ("in module " ++ renderModuleId moduId ++ ": " ++ show response)
 
-    collectNatives [] done = Ok (reverse done)
-    collectNatives ((ModuleId "driver" Nothing, _, Accepted{}) : rest) done = collectNatives rest done
-    collectNatives ((moduId@(ModuleId "std" (Just name)), _, response) : rest) done
-        | name `elem` nativeStorageModules =
-            let inModule err = "in std module " ++ renderModuleId moduId ++ ": " ++ err
-             in case response of
-                    Accepted (Just iface) _ _ -> case lowerAccepted response `bindResult` finishLowered of
-                        Error err -> Error (inModule err)
-                        Ok program -> collectNatives rest ((moduId, iface, program) : done)
-                    Accepted Nothing _ _ -> Error (inModule "the elaborator gave no interface")
-                    Refused err -> Error (inModule err)
-                    RefusedInterface err -> Error err
-                    Unresolved err -> Error err
-                    NotModelled what -> Error (inModule ("the elaborator does not handle this module yet: " ++ what))
-        | otherwise = collectNatives rest done
-    collectNatives ((moduId, _, response) : _) _ = Error ("in module " ++ renderModuleId moduId ++ ": " ++ show response)
-
-compileLibPackageWith :: Loader -> Result LibPackage String
-compileLibPackageWith loader = fst (compiledLibraries loader)
-
-nativeStorageUnitsWith :: Loader -> Result NativeUnits String
-nativeStorageUnitsWith loader = snd (compiledLibraries loader)
-
 {-# NOINLINE libraryCache #-}
-libraryCache :: MVar (Maybe (Result LibPackage String, Result NativeUnits String))
+libraryCache :: MVar (Maybe (Result LibPackage String))
 libraryCache = unsafePerformIO (newMVar Nothing)
 
-bootstrapLibraries :: (Result LibPackage String, Result NativeUnits String)
-bootstrapLibraries = unsafePerformIO $ modifyMVar libraryCache $ \cached -> case cached of
+libPackage :: Result LibPackage String
+libPackage = unsafePerformIO $ modifyMVar libraryCache $ \cached -> case cached of
     Just result -> pure (cached, result)
     Nothing ->
-        let result@(libraries, natives) = compiledLibraries bootstrapLoader
-            forced = either' (Map.size . libInterfaces) libraries `seq` either' length natives `seq` result
+        let result = compileLibPackageWith bootstrapLoader
+            forced = either' (Map.size . libInterfaces) result `seq` result
          in pure (Just forced, forced)
   where
     either' f (Ok a) = f a
     either' _ (Error e) = length e
-
-libPackage :: Result LibPackage String
-libPackage = fst bootstrapLibraries
 
 {-# NOINLINE libraryBoundedNames #-}
 libraryBoundedNames :: Int -> Set.Set String
@@ -147,20 +112,41 @@ libraryBoundedNames for = for `seq` unsafePerformIO (do
     pure $ case state of
         Nothing -> Set.empty
         Just Nothing -> names libPackage
-        Just (Just (libraries, _)) -> names libraries)
+        Just (Just libraries) -> names libraries)
   where
     names (Ok pkg) = Set.fromList [name | library <- libOrder pkg, name <- Map.keys (M.progBounded (libPrograms pkg Map.! library))]
     names (Error _) = Set.empty
 
-nativeStorageUnits :: Result NativeUnits String
-nativeStorageUnits = snd bootstrapLibraries
-
 libCatalog :: LibPackage -> [Library]
 libCatalog pkg = [Library name (Map.findWithDefault [] name (libImports pkg)) iface | name <- libOrder pkg, Just iface <- [Map.lookup name (libInterfaces pkg)]]
+
+coreStorageHelpers :: Set.Set String
+coreStorageHelpers =
+    Set.fromList
+        (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled", "boxNew", "boxUnbox"])
+
+stripCoreStorageHelpers :: M.Program -> M.Program
+stripCoreStorageHelpers program =
+    let mainFn = M.progMain program
+        keepStmt stmt = case stmt of
+            M.Ghost _ (M.GhostFunction name _ _) -> Set.notMember name coreStorageHelpers
+            _ -> True
+        cleanMain = mainFn{M.fnBlocks = Map.map (\b -> b{M.blockStatements = filter keepStmt (M.blockStatements b)}) (M.fnBlocks mainFn)}
+     in program
+            { M.progFunctions = Map.withoutKeys (M.progFunctions program) coreStorageHelpers
+            , M.progMain = cleanMain
+            }
 
 libUnit :: LibPackage -> String -> Result (ModuleId, M.Program) String
 libUnit pkg name = case Map.lookup name (libPrograms pkg) of
     Just program
-        | name == "core" -> Ok (libModuleId name, program{M.progCaptureStorage = Map.restrictKeys (M.progGenerics program) (Set.fromList [stdName "core/types" "List", stdName "core/types" "Box"])})
+        | name == "core" ->
+            let cleaned = stripCoreStorageHelpers program
+             in Ok
+                    ( libModuleId name
+                    , cleaned
+                        { M.progCaptureStorage = Map.restrictKeys (M.progGenerics cleaned) (Set.fromList [stdName "core/types" "List", stdName "core/types" "Box"])
+                        }
+                    )
         | otherwise -> Ok (libModuleId name, program)
     Nothing -> Error ("internal: no compiled unit for std module " ++ name)

@@ -69,16 +69,15 @@ import System.Exit (ExitCode (..))
 
 import Hash (fingerprint)
 import ElaboratorTool (Loader, bootstrapLoader)
-import LibPackage (LibPackage (..), libModuleId, libPackage, nativeStorageUnits)
-import Link (linkValidatedPrograms, pruneProgram)
-import LlvmRuntime (runtimeSource)
+import LibPackage (LibPackage (..), libModuleId, libPackage)
+import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
 import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith)
 import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
-import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runWithInputFull)
+import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runWithInputFull, runtimeIdentity)
 import Seed (emitterSeedFile, seedSha256, frontendSeedSha256, parserSeedSha256,
     cachedFrontendSeed, cachedSeed, cachedParserSeed, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
@@ -87,7 +86,7 @@ import Compile (lowerSource)
 import Modules (ModuleId, Snapshot (..), resolverFromFiles)
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)
 import PreludeSource (emitterSourceFiles, emitterSeedConstruction, frontendSeedSources,
-    boxSource, listsSource, toolPackageFiles, validationPackageFiles)
+    nativeHelperName, toolPackageFiles, validationPackageFiles)
 import qualified Types as T
 import Types (Arg (..), Type (..), instanceFields, instanceName)
 import Utils
@@ -590,7 +589,7 @@ preparationSnapshot :: String
 preparationSnapshot = fingerprint (seedHash : preparationInputs)
 
 preparationInputs :: [String]
-preparationInputs = [show (emitterSourceFiles, seedSha256, parserSeedSha256, frontendSeedSha256, frontendSeedSources, runtimeSource)]
+preparationInputs = [show (emitterSourceFiles, seedSha256, parserSeedSha256, frontendSeedSha256, frontendSeedSources, runtimeIdentity)]
 
 emitterConstruction :: IO (Result (Maybe String) String)
 emitterConstruction = pure capturedEmitterConstruction
@@ -731,7 +730,7 @@ prepareProgram entry raw = do
 
 ownedContentKey :: String -> String -> [String] -> String
 ownedContentKey producer input flags = fingerprint [show
-    (producer, input, runtimeSource, os, arch, ["-O2", "-Wno-override-module"] ++ flags)]
+    (producer, input, runtimeIdentity, os, arch, ["-O2", "-Wno-override-module"] ++ flags)]
 
 {-# NOINLINE preparedKeys #-}
 preparedKeys :: MVar (Map.Map (FilePath, String, [String]) String)
@@ -1014,18 +1013,27 @@ emitterOwnedProgram = unsafePerformIO (toolOwnedProgramUsing sourceTool emitterE
         emitter <- cachedSourceEmitter
         pure $ case emitter of Error e -> ToolFailed e; Ok exe -> ToolNative exe
 
--- The library of lists and Boxes (lib/std/lists/lists.tersus and lib/std/box/box.tersus): its
--- units as native code is linked with them, and the program they link to.
--- Native code of every program, the validator's included, is made with it,
--- so it is built here without being validated; the validator, once built,
--- validates it before it is used (ValidatorNative.validatorExecutable).
--- The native storage helpers, and the program they make with the module that declares the List and Box they work on
--- (core, whose drops of them their values are freed by)
+-- Ordinary std::core storage (List, Box, their Drop impls, and lib/std/core/storage.tersus).
+-- Compiled once through the ordinary std LoadPackage path and validated by ValidatorNative before use.
 nativeStorage :: Result ([(ModuleId, Program)], Program) String
-nativeStorage = nativeStorageUnits `bindResult` \modules -> libPackage `bindResult` \pkg ->
-    let units = [(modu, program) | (modu, _, program) <- modules]
-        owners = [(libModuleId "core", program) | Just program <- [Map.lookup "core" (libPrograms pkg)]]
-     in linkValidatedPrograms (owners ++ units) `bindResult` \program -> Ok (units, program)
+nativeStorage = libPackage `bindResult` \pkg -> case Map.lookup "core" (libPrograms pkg) of
+    Nothing -> Error "internal: no compiled std::core unit"
+    Just core ->
+        let storage = progStorage core
+            dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction core owner]]
+            helperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled", "boxNew", "boxUnbox"])
+            keepFns = dropNames <> helperNames
+            storageTypeNames = Set.fromList [T.storageList storage, T.storageBox storage]
+            templateTypeNames = Set.fromList [T.storageList storage ++ "<'T>", T.storageBox storage ++ "<'T>"]
+            storageProg = core
+                { progTypes = Map.filterWithKey (\k _ -> Set.member k templateTypeNames || "Tuple" `isPrefixOf` k) (progTypes core)
+                , progGenerics = Map.restrictKeys (progGenerics core) storageTypeNames
+                , progInvariants = Map.restrictKeys (progInvariants core) storageTypeNames
+                , progBounded = Map.empty
+                , progInstances = Map.empty
+                , progFunctions = Map.restrictKeys (progFunctions core) keepFns
+                }
+         in Ok ([(libModuleId "core", storageProg)], storageProg)
 
 storageProgram :: Program
 storageProgram = case nativeStorage of
@@ -1041,7 +1049,7 @@ listLibrary = do
             Just units -> pure (saved, Ok units)
             Nothing -> do
                 result <- bracket_ (writeIORef buildingRef True) (writeIORef buildingRef False) $
-                    case nativeStorage `bindResult` \(units, program) -> flatResultMap eraseUnit units `bindResult` \erased -> ownerDrops program `bindResult` \drops -> Ok (erased ++ drops) of
+                    case nativeStorage `bindResult` \(_, storageProg) -> eraseCoreStorage storageProg of
                         Error e -> pure (Error e)
                         Ok units -> do
                             _ <- evaluate (sum [length (writeProgram program) | (_, program) <- units])
@@ -1049,14 +1057,20 @@ listLibrary = do
                 let keep = case result of Ok units -> Just units; Error _ -> Nothing
                 pure (keep, result)
   where
-    eraseUnit (modu, program) = mapResult ((,) modu) (eraseGhosts program)
-    -- (the checked drops of the List and the Box, from the storage program erased as the helpers are: a unit of core
-    -- with those functions alone, which native code of a program takes in place of its own copies)
-    ownerDrops program = eraseGhosts program `bindResult` \erased ->
-        let storage = progStorage program
-            names = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction program owner]]
-            only p = p{progTypes = Map.empty, progGenerics = Map.empty, progInvariants = Map.empty, progBounded = Map.empty, progInstances = Map.empty, progFunctions = Map.restrictKeys (progFunctions p) names, progOwnership = Just Map.empty}
-         in Ok [(libModuleId "core", only erased), (ownerSourceId, only program)]
+    eraseCoreStorage storageProg = eraseGhosts storageProg `bindResult` \erased ->
+        let storage = progStorage storageProg
+            dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction storageProg owner]]
+            coreUnit = erased{progOwnership = Just Map.empty}
+            dropSourceUnit = storageProg
+                { progTypes = Map.empty
+                , progGenerics = Map.empty
+                , progInvariants = Map.empty
+                , progBounded = Map.empty
+                , progInstances = Map.empty
+                , progFunctions = Map.restrictKeys (progFunctions storageProg) dropNames
+                , progOwnership = Just Map.empty
+                }
+         in Ok [(libModuleId "core", coreUnit), (ownerSourceId, dropSourceUnit)]
 
 -- Runs a program of the housekeeping with what a user of it gives on the standard input: what it wrote, what
 -- it wrote to the standard error, and its value. The interpreter reads the world the program is not given, so

@@ -9,7 +9,7 @@ import System.Exit (ExitCode (..))
 import Bootstrap (compilerSnapshotHash, llvmOfOwned, tersusLlvm)
 import Cli (Command (..), World (..), noWorld, runProgramIn, runSourceIn)
 import MirHousekeeping (toolOwnedProgram)
-import LlvmRuntime (runtimeSource)
+import Native (runtimeIdentity)
 import Native (buildExecutable, cachedProgram)
 import qualified Modules
 import TestHarness
@@ -166,7 +166,7 @@ programExecutable path name = do
             case parser of
                 Error e -> pure (Error e)
                 Ok identity -> do
-                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, runtimeSource]
+                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, runtimeIdentity]
                     case key of
                         Error err -> pure (Error err)
                         Ok completeKey -> cachedProgram ("test-" ++ name) completeKey ("the test " ++ name) build

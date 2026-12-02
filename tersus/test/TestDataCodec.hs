@@ -8,7 +8,7 @@ import qualified TersusParser
 import qualified MirHousekeeping
 import MirData (writeOwnedProgram)
 import Seed (compilerSnapshotHash)
-import LlvmRuntime (runtimeSource)
+import Native (runtimeIdentity)
 import Hash (fingerprint)
 import DataCodec (parseLine, tokenize, typeP, typeTokens)
 import MirEval (fromMirValue, runProgramEnv, RunEnv (..), Outcome (..))
@@ -165,7 +165,7 @@ testDataCodec = TestList "testDataCodec"
     , TestCase "parser cache covers the complete package snapshot" $ do
         producer <- MirHousekeeping.emitterKey
         actual <- TersusParser.parserKey
-        let hash files = fingerprint ([compilerSnapshotHash] ++ concatMap (\(path, source) -> [path, source]) files ++ [runtimeSource])
+        let hash files = fingerprint ([compilerSnapshotHash] ++ concatMap (\(path, source) -> [path, source]) files ++ [runtimeIdentity])
             original = hash parserPackageFiles
             changed target = [(path, source ++ if path == target then "\n" else "") | (path, source) <- parserPackageFiles]
             manifest = testAssertTrue (all (\(path, _) -> hash (changed path) /= original) parserPackageFiles)

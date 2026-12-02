@@ -10,7 +10,7 @@ import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
 import Bootstrap (compilerSnapshotHash, emitWith, llvmOfOwned)
-import LlvmRuntime (runtimeSource)
+import Native (runtimeIdentity)
 import qualified Modules
 import Native (buildExecutable, cachedProgram)
 import qualified TersusParser
@@ -381,7 +381,7 @@ outlineDispatch = withEmitter $ \exe -> do
                                 (fnBlocks fn)
                             }
                         instrumented = program{progFunctions = Map.insert "outline" marked (progFunctions program)}
-                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeSource]
+                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity]
                         build output = do
                             ir <- llvmOfOwned instrumented
                             case ir of

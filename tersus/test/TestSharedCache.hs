@@ -21,8 +21,7 @@ import Numeric (showHex)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import Hash (fingerprint)
-import LlvmRuntime (runtimeSource)
-import PreludeSource (mirPackageFiles, listsSource, boxSource, validationPackageFiles)
+import PreludeSource (mirPackageFiles, validationPackageFiles)
 import Seed (compilerSnapshotHash, parserSeedHash)
 import qualified TestMirReader
 import TestNative (runExecutableBytes)
@@ -630,7 +629,7 @@ nativeLocalEmitterKey = do
             let bootstrap = home </> "bootstrap"
             createDirectoryIfMissing True bootstrap
             copyFileCloexec source (bootstrap </> "emitter.ll")
-            withCurrentDirectory home $ without "TERSUS_SEED_FILE" $ without "TERSUS_FRONTEND_SEED_FILE" $ without "TERSUS_PARSER_SEED_FILE" $ do
+            withCurrentDirectory home $ without "TERSUS_SEED_FILE" $ without "TERSUS_FRONTEND_SEED_FILE" $ without "TERSUS_PARSER_SEED_FILE" $ without "TERSUS_RUNTIME_SEED_FILE" $ do
                 first <- nativeCacheKey ["local-emitter"]
                 case first of
                     Error e -> pure (Just e)
