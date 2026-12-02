@@ -176,12 +176,36 @@ fn renameRow(classes: &InstanceNameClasses, row: List<Token>, program: &FullProg
     };
     return row;
 };
+fn blockHasConst(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines {
+        for i in 0..size(row) {
+            if wordIs(row, i, "const") { return true; };
+        };
+    };
+    return false;
+};
+fn rowHasConst(row: &List<Token>) -> Bool ~ {
+    for i in 0..size(row) {
+        if wordIs(row, i, "const") { return true; };
+    };
+    return false;
+};
+fn renameBlock(classes: &InstanceNameClasses, b: &FullBlock, program: &FullProgram, named: &HashMap<String, String>) -> FullBlock ~ {
+    rows = [];
+    for row in &b.lines {
+        if rowHasConst(row) { rows = push(rows, renameRow(classes, clone(row), program, named)); } else { rows = push(rows, clone(row)); };
+    };
+    return FullBlock { id: b.id, lines: rows };
+};
 fn renameFunction(classes: &InstanceNameClasses, fun: FullFunction, program: &FullProgram, named: &HashMap<String, String>) -> FullFunction ~ {
-    env = renameRow(classes, fun.env, program, named); loops = []; blocks = [];
-    for l in fun.loops { loops = push(loops, FullRecord { name: clone(l.name), tokens: renameRow(classes, clone(l.tokens), program, named) }); };
-    for b in fun.blocks {
-        rows = []; for row in b.lines { rows = push(rows, renameRow(classes, clone(row), program, named)); };
-        blocks = push(blocks, FullBlock { id: b.id, lines: rows });
+    env = renameRow(classes, fun.env, program, named); loops = [];
+    for l in &fun.loops { loops = push(loops, FullRecord { name: clone(l.name), tokens: renameRow(classes, clone(l.tokens), program, named) }); };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasConst(get(&blocks, i)) {
+            updated = renameBlock(classes, get(&blocks, i), program, named);
+            blocks = set(blocks, i, updated);
+        };
     };
     return FullFunction { env: env, loops: loops, blocks: blocks, ..fun };
 };
@@ -231,22 +255,6 @@ fn isDerived(generics: &HashSet<String>, n: &String) -> Bool ~ {
     base = n.slice(0, at);
     return HashSet::contains(generics, &base) || tupleArity(&base) > 0;
 };
-fn addMarkerRows(entry: FullFunction, ix: &FinishIndex, markers: &HashSet<String>, markerEnv: &List<EnvEntry>) -> FullFunction ~ {
-    prefix = [];
-    for n in orderedNames(markers) {
-        row = appendTokens(push(push([], word("ghost")), word("function")), envTokens(markerEnv));
-        prefix = push(prefix, push(push(push(row, name(clone(n))), name(clone(n))), word("true")));
-    };
-    blocks = [];
-    for b in entry.blocks {
-        rows = []; if b.id = 0 { rows = clone(prefix); };
-        for row in b.lines {
-            if !(wordIs(row, 0, "ghost") && wordIs(row, 1, "function") && HashMap::contains(&ix.bounded, textAt(row, envEnd(row, 2)))) { rows = push(rows, clone(row)); };
-        };
-        blocks = push(blocks, FullBlock { id: b.id, lines: rows });
-    };
-    return FullFunction { blocks: blocks, ..entry };
-};
 
 struct FinishEnv { alive: HashSet<String>, instances: HashSet<String>, checkTargets: HashMap<String, ImplBinding>, checkOverlays: HashMap<String, List<EnvEntry>>, mainName: String };
 struct ImplBinding { owner: String, check: String };
@@ -278,12 +286,11 @@ fn checkOperand(ctx: &FinishEnv, owner: &String, callee: &String, value: &List<T
     };
     return clone(value);
 };
-fn scrubEnv(row: &List<Token>, ctx: &FinishEnv, generic: Bool, renameOwner: &String) -> List<Token> ~ {
-    at = envStart(row); if at < 0 { return clone(row); };
+fn scrubEntries(entries: &List<EnvEntry>, ctx: &FinishEnv, generic: Bool, renameOwner: &String) -> List<EnvEntry> ~ {
     kept = [];
-    for e in envEntries(row, at) {
+    for e in entries {
         if !HashSet::contains(&ctx.instances, &e.name) && !(generic && boundCallParts(&e.name).found) {
-            if functionEntry(&e) {
+            if functionEntry(e) {
                 callee = textAt(&e.value, 2);
                 if HashSet::contains(&ctx.alive, &callee) && (e.name != callee || e.name = ctx.mainName) {
                     kept = push(kept, EnvEntry { name: clone(e.name), value: checkOperand(ctx, renameOwner, &callee, &e.value) });
@@ -291,9 +298,30 @@ fn scrubEnv(row: &List<Token>, ctx: &FinishEnv, generic: Bool, renameOwner: &Str
             } else { kept = push(kept, clone(e)); };
         };
     };
+    return kept;
+};
+fn scrubEnv(row: &List<Token>, ctx: &FinishEnv, generic: Bool, renameOwner: &String) -> List<Token> ~ {
+    at = envStart(row); if at < 0 { return clone(row); };
+    entries = envEntries(row, at);
+    kept = scrubEntries(&entries, ctx, generic, renameOwner);
     if renameOwner = "" { return replaceEnvBase(row, intToken(0), &kept); };
     overrides = HashMap::lookup(&ctx.checkOverlays, renameOwner, []);
     return replaceEnvBase(row, intToken(0), mergeEntries(&kept, &overrides));
+};
+fn blockHasEnv(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines { if envStart(row) >= 0 { return true; }; };
+    return false;
+};
+fn loopHasEnv(l: &FullRecord) -> Bool ~ { return envStart(&l.tokens) >= 0; };
+fn scrubLoop(l: &FullRecord, ctx: &FinishEnv, generic: Bool) -> FullRecord ~ {
+    return FullRecord { name: clone(l.name), tokens: scrubEnv(&l.tokens, ctx, generic, "") };
+};
+fn scrubBlock(b: &FullBlock, ctx: &FinishEnv, generic: Bool) -> FullBlock ~ {
+    lines = [];
+    for row in &b.lines {
+        if envStart(row) >= 0 { lines = push(lines, scrubEnv(row, ctx, generic, "")); } else { lines = push(lines, clone(row)); };
+    };
+    return FullBlock { id: b.id, lines: lines };
 };
 fn completeEnvs(fun: FullFunction, ctx: &FinishEnv, generic: Bool, contracts: Bool) -> FullFunction ~ {
     owner = "";
@@ -302,13 +330,57 @@ fn completeEnvs(fun: FullFunction, ctx: &FinishEnv, generic: Bool, contracts: Bo
         if c.found && c.value.owner != "$Self" { owner = clone(c.value.owner); };
     };
     env = scrubEnv(&fun.env, ctx, generic, &owner);
-    loops = []; blocks = [];
-    for l in fun.loops { loops = push(loops, FullRecord { name: clone(l.name), tokens: scrubEnv(&l.tokens, ctx, generic, "") }); };
-    for b in fun.blocks {
-        lines = []; for row in b.lines { lines = push(lines, scrubEnv(row, ctx, generic, "")); };
-        blocks = push(blocks, FullBlock { id: b.id, lines: lines });
+    loops = fun.loops;
+    for i in 0..size(loops) {
+        if loopHasEnv(get(&loops, i)) {
+            updated = scrubLoop(get(&loops, i), ctx, generic);
+            loops = set(loops, i, updated);
+        };
+    };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasEnv(get(&blocks, i)) {
+            updated = scrubBlock(get(&blocks, i), ctx, generic);
+            blocks = set(blocks, i, updated);
+        };
     };
     return FullFunction { env: env, loops: loops, blocks: blocks, ..fun };
+};
+fn completeEntryBlock(b: &FullBlock, ix: &FinishIndex, prefix: &List<List<Token>>, ctx: &FinishEnv) -> FullBlock ~ {
+    rows = [];
+    if b.id = 0 { rows = clone(prefix); };
+    for row in &b.lines {
+        if !(wordIs(row, 0, "ghost") && wordIs(row, 1, "function") && HashMap::contains(&ix.bounded, textAt(row, envEnd(row, 2)))) {
+            if envStart(row) >= 0 { rows = push(rows, scrubEnv(row, ctx, false, "")); } else { rows = push(rows, clone(row)); };
+        };
+    };
+    return FullBlock { id: b.id, lines: rows };
+};
+fn completeEntry(entry: FullFunction, ix: &FinishIndex, markers: &HashSet<String>, markerEnv: &List<EnvEntry>, ctx: &FinishEnv) -> FullFunction ~ {
+    scrubbed = scrubEntries(markerEnv, ctx, false, "");
+    envToks = envTokens(&scrubbed);
+    if size(envToks) > 0 { envToks = set(envToks, 0, intToken(0)); };
+    head = appendTokens(push(push([], word("ghost")), word("function")), &envToks);
+    prefix = [];
+    for n in orderedNames(markers) {
+        prefix = push(prefix, push(push(push(clone(head), name(clone(n))), name(clone(n))), word("true")));
+    };
+    env = scrubEnv(&entry.env, ctx, false, "");
+    loops = entry.loops;
+    for i in 0..size(loops) {
+        if loopHasEnv(get(&loops, i)) {
+            updated = scrubLoop(get(&loops, i), ctx, false);
+            loops = set(loops, i, updated);
+        };
+    };
+    blocks = entry.blocks;
+    for i in 0..size(blocks) {
+        if get(&blocks, i).id = 0 || blockHasEnv(get(&blocks, i)) {
+            updated = completeEntryBlock(get(&blocks, i), ix, &prefix, ctx);
+            blocks = set(blocks, i, updated);
+        };
+    };
+    return FullFunction { env: env, loops: loops, blocks: blocks, ..entry };
 };
 struct FinishProofRow { arena: List<AstNode>, row: List<Token>, env: List<Token> };
 fn nameProofRow(arena: List<AstNode>, row: List<Token>, env: List<Token>, instances: &HashSet<String>) -> FinishProofRow ~ {
@@ -328,23 +400,38 @@ fn proofsNamed(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<Stri
     r = nameProofRow(arena, fun.spec, fun.env, instances);
     return nameProofsInBody(r.arena, FullFunction { spec: r.row, env: r.env, ..fun }, instances);
 };
+struct NamedProofBlock { arena: List<AstNode>, block: FullBlock };
+fn blockHasGhostValidation(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") { return true; };
+    };
+    return false;
+};
+fn nameProofBlock(arena: List<AstNode>, b: &FullBlock, instances: &HashSet<String>) -> NamedProofBlock ~ {
+    lines = [];
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+            p = nameProofRow(arena, clone(row), clone(row), instances);
+            lines = push(lines, replaceEnv(&p.row, envEntries(&p.env, 2))); arena = p.arena;
+        } else { lines = push(lines, clone(row)); };
+    };
+    return NamedProofBlock { arena: arena, block: FullBlock { id: b.id, lines: lines } };
+};
 fn nameProofsInBody(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<String>) -> FinishedFunction ~ {
-    loops = []; blocks = [];
-    for l in fun.loops {
+    loops = [];
+    for l in &fun.loops {
         p = nameProofRow(arena, clone(l.tokens), clone(l.tokens), instances);
         entries = envEntries(&p.env, 9);
         loops = push(loops, FullRecord { name: clone(l.name), tokens: replaceEnv(&p.row, &entries) });
         arena = p.arena;
     };
-    for b in fun.blocks {
-        lines = [];
-        for row in b.lines {
-            if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
-                p = nameProofRow(arena, clone(row), clone(row), instances);
-                lines = push(lines, replaceEnv(&p.row, envEntries(&p.env, 2))); arena = p.arena;
-            } else { lines = push(lines, clone(row)); };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasGhostValidation(get(&blocks, i)) {
+            nb = nameProofBlock(arena, get(&blocks, i), instances);
+            arena = nb.arena;
+            blocks = set(blocks, i, nb.block);
         };
-        blocks = push(blocks, FullBlock { id: b.id, lines: lines });
     };
     return FinishedFunction { arena: arena, fun: FullFunction { loops: loops, blocks: blocks, ..fun } };
 };
@@ -456,7 +543,7 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
             };
         };
     };
-    newEntry = completeEnvs(addMarkerRows(entry, ix, &markers, &markerEnv), &ctx, false, false);
+    newEntry = completeEntry(entry, ix, &markers, &markerEnv, &ctx);
     generics = HashSet::new(); for g in &program.generics { generics = generics.insert(clone(g.name)); };
     types = []; for t in &program.types { if !isDerived(&generics, &t.name) { types = push(types, clone(t)); }; };
     return FullProgram { types: types, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };

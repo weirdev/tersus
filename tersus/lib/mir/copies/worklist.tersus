@@ -1,8 +1,8 @@
 import data::ast::ast { AstNode, AstTermination, AstOptTermination, AstStatement, AstStatements, AstValidations, AstValue, AstExpression };
-import data::codec::codec { Token, utf8Point };
+import data::codec::codec { Token, parseInt, utf8Point };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, rowIndex };
-import mir::full::environments { baseIndex, functionEntry, resolveEnv };
-import mir::full::records { envEntries, envTokens, keyOrder, nodeAt, replaceEnv, statementAt };
+import mir::full::environments { baseIndex, functionEntry };
+import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
 import mir::full::tokens { appendTokens, integerAt, intToken, intsEnd, name, namesEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstancesWith };
 import mir::instances::names { InstanceNameClasses, instanceNameAt };
@@ -52,7 +52,16 @@ fn copyTypeParams(fun: &FullFunction) -> List<String> ~ {
     if wordIs(row, ret, "some") { after = typeEnd(row, after); };
     return copyNamesAt(row, namesEnd(row, after + 1) + 1);
 };
+fn recordsAreSortedNumeric(rows: &List<FullRecord>) -> Bool ~ {
+    if size(rows) <= 1 { return true; };
+    for i in 1..size(rows) {
+        a = get(rows, i - 1); b = get(rows, i);
+        if parseInt(&a.name).value > parseInt(&b.name).value { return false; };
+    };
+    return true;
+};
 fn sortedCopyRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
+    if recordsAreSortedNumeric(&rows) { return rows; };
     keys = []; for r in &rows { keys = push(keys, clone(r.name)); };
     out = [];
     for i in keyOrder(&keys, true) {
@@ -60,52 +69,107 @@ fn sortedCopyRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
     };
     return out;
 };
-fn materializeCopyEnv(row: &List<Token>, shared: &List<List<Token>>) -> List<Token> ~ {
-    if baseIndex(row) < 0 { return clone(row); };
-    return replaceEnv(row, resolveEnv(row, shared));
-};
-fn prepareCopyFunction(fun: FullFunction, shared: &List<List<Token>>) -> FullFunction ~ {
-    env = materializeCopyEnv(&fun.env, shared);
-    loops = [];
-    for l in &fun.loops { loops = push(loops, FullRecord { name: clone(l.name), tokens: materializeCopyEnv(&l.tokens, shared) }); };
-    blocks = []; keys = [];
-    for b in fun.blocks {
-        rows = [];
-        for row in b.lines { rows = push(rows, materializeCopyEnv(&row, shared)); };
-        keys = push(keys, String::fromInt(b.id)); blocks = push(blocks, FullBlock { id: b.id, lines: rows });
+fn blocksAreSorted(blocks: &List<FullBlock>) -> Bool ~ {
+    if size(blocks) <= 1 { return true; };
+    for i in 1..size(blocks) {
+        if get(blocks, i - 1).id > get(blocks, i).id { return false; };
     };
-    ordered = [];
-    for i in keyOrder(&keys, true) {
-        if i >= 0 && i < size(blocks) { ordered = push(ordered, clone(get(&blocks, i))); };
-    };
-    return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: ordered, ..fun };
+    return true;
 };
-fn rootCopyBases(program: &FullProgram) -> List<List<Token>> ~ {
+fn materializeCopyEnv(row: &List<Token>, shared: &List<List<EnvEntry>>) -> List<Token> ~ {
+    id = baseIndex(row);
+    if id < 0 { return clone(row); };
+    at = envStart(row);
+    own = envEntries(row, at);
+    if id < size(shared) { return replaceEnv(row, mergeEntries(&own, get(shared, id))); };
+    return replaceEnv(row, &own);
+};
+fn blockHasBase(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines { if baseIndex(row) >= 0 { return true; }; };
+    return false;
+};
+fn loopHasBase(l: &FullRecord) -> Bool ~ { return baseIndex(&l.tokens) >= 0; };
+fn materializeCopyLoop(l: &FullRecord, shared: &List<List<EnvEntry>>) -> FullRecord ~ {
+    return FullRecord { name: clone(l.name), tokens: materializeCopyEnv(&l.tokens, shared) };
+};
+fn materializeCopyBlock(b: &FullBlock, shared: &List<List<EnvEntry>>) -> FullBlock ~ {
+    rows = [];
+    for row in &b.lines {
+        if baseIndex(row) >= 0 { rows = push(rows, materializeCopyEnv(row, shared)); } else { rows = push(rows, clone(row)); };
+    };
+    return FullBlock { id: b.id, lines: rows };
+};
+fn prepareCopyFunction(fun: FullFunction, shared: &List<List<EnvEntry>>) -> FullFunction ~ {
+    env = fun.env;
+    if baseIndex(&env) >= 0 { env = materializeCopyEnv(&env, shared); };
+    loops = fun.loops;
+    for i in 0..size(loops) {
+        if loopHasBase(get(&loops, i)) {
+            updated = materializeCopyLoop(get(&loops, i), shared);
+            loops = set(loops, i, updated);
+        };
+    };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasBase(get(&blocks, i)) {
+            updated = materializeCopyBlock(get(&blocks, i), shared);
+            blocks = set(blocks, i, updated);
+        };
+    };
+    if !blocksAreSorted(&blocks) {
+        keys = []; for b in &blocks { keys = push(keys, String::fromInt(b.id)); };
+        ordered = [];
+        for i in keyOrder(&keys, true) {
+            if i >= 0 && i < size(blocks) { ordered = push(ordered, clone(get(&blocks, i))); };
+        };
+        blocks = ordered;
+    };
+    return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: blocks, ..fun };
+};
+fn rootCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>) -> List<List<EnvEntry>> ~ {
+    mainName = textAt(&program.entry.header, 1);
+    bases = [];
+    for entries in sharedEntries {
+        kept = [];
+        for e in entries {
+            // Finish restores surviving self-bindings and drops instance aliases; transformEnv drops bound calls.
+            if !functionEntry(e) || e.name != textAt(&e.value, 2) || e.name = mainName {
+                kept = push(kept, clone(e));
+            };
+        };
+        bases = push(bases, kept);
+    };
+    return bases;
+};
+fn boundedCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>, lifted: &HashSet<String>) -> List<List<EnvEntry>> ~ {
     mainName = textAt(&program.entry.header, 1);
     aliases = HashSet::new();
     for r in &program.instances { aliases = aliases.insert(clone(r.name)); };
     bases = [];
-    for row in &program.shared {
+    for entries in sharedEntries {
         kept = [];
-        for e in envEntries(row, 0) {
-            // Finish supplies surviving self-bindings for ordinary names again. Keep the entry and any binding that can be rewritten.
-            if !functionEntry(&e) || e.name != textAt(&e.value, 2) || e.name = mainName || HashSet::contains(&aliases, &e.name) || boundCallParts(&e.name).found {
+        for e in entries {
+            // Ordinary self-bindings are never rewritten by transformEnv/renameFunction/proofsNamed and are dropped by scrubEnv.
+            if !functionEntry(e) || e.name != textAt(&e.value, 2) || e.name = mainName || HashSet::contains(&aliases, &e.name) || boundCallParts(&e.name).found || isStubName(&e.name) || HashSet::contains(lifted, &e.name) {
                 kept = push(kept, clone(e));
             };
         };
-        bases = push(bases, envTokens(&kept));
+        bases = push(bases, kept);
     };
     return bases;
 };
 fn prepareCopies(program: FullProgram, lifted: &HashSet<String>) -> FullProgram ~ {
-    rootBases = rootCopyBases(&program);
+    sharedEntries = [];
+    for row in &program.shared { sharedEntries = push(sharedEntries, envEntries(row, 0)); };
+    rootBases = rootCopyBases(&program, &sharedEntries);
+    boundedBases = boundedCopyBases(&program, &sharedEntries, lifted);
     bounded = HashSet::new();
     for r in &program.bounded { bounded = bounded.insert(clone(r.name)); };
     functions = [];
     for f in &program.functions {
         n = textAt(&f.header, 1);
         if HashSet::contains(&bounded, &n) || HashSet::contains(lifted, &n) {
-            functions = push(functions, prepareCopyFunction(clone(f), &program.shared));
+            functions = push(functions, prepareCopyFunction(clone(f), &boundedBases));
         } else {
             functions = push(functions, prepareCopyFunction(clone(f), &rootBases));
         };
