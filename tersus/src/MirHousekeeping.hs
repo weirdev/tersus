@@ -73,11 +73,11 @@ import LibPackage (LibPackage (..), libModuleId, libPackage)
 import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
-import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith)
+import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith, runToolString)
 import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
-import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runWithInputFull, runtimeIdentity)
+import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runtimeIdentity)
 import Seed (emitterSeedFile, seedSha256, frontendSeedSha256, parserSeedSha256,
     cachedFrontendSeed, cachedSeed, cachedParserSeed, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
@@ -310,7 +310,7 @@ ownershipPassWith getTool pass program = case serialized of
     output <- case tool of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            (code, out, errors) <- runWithInputFull exe request
+            (code, out, errors) <- runToolString exe request
             pure $ case code of
                 ExitFailure n -> Error ("the ownership tool exited with " ++ show n ++ ": " ++ trimEnd errors)
                 ExitSuccess
@@ -359,7 +359,7 @@ verifyIO hasPack program = do
     case checkerOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            (code, out, errors) <- runWithInputFull exe ("pass verify\n" ++ writeProgram program)
+            (code, out, errors) <- runToolString exe ("pass verify\n" ++ writeProgram program)
             pure $ case code of
                 ExitSuccess -> verdict out errors
                 ExitFailure n -> Error ("the MIR checker exited with " ++ show n ++ ": " ++ trimEnd errors)
@@ -383,7 +383,7 @@ eraseIOWith getTools program = do
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
             let input = "pass erase\n" ++ writeProgramWithGhosts program
-            (code, out, errors) <- runWithInputFull exe input
+            (code, out, errors) <- runToolString exe input
             pure $ case code of
                 ExitFailure n -> Error ("native eraser exited " ++ show n ++ ": " ++ trimEnd errors ++ "; input: " ++ show (take 80 input) ++ "; stdout: " ++ show (take 80 out))
                 ExitSuccess -> if trim out == "1" then Error ("Validation failed: " ++ trimEnd errors) else Ok out

@@ -1,17 +1,285 @@
-module MirPass (programData, runPassWith, validationMonoRequest, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith) where
+{-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
+module MirPass
+    ( programData
+    , runPassWith
+    , runPassWithWorker
+    , validationMonoRequest
+    , runMonoOwnershipPassWith
+    , runPruneExpandPassWith
+    , runFusedEmitPassWith
+    , runToolBytes
+    , runToolString
+    , runToolWithWorker
+    ) where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (IOException, SomeException, bracketOnError, mask, mask_, onException, try)
 import Data.Char (isSpace)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as Bytes
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
+import System.IO (Handle, hClose, hFlush, hSetBinaryMode)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, fdToHandle, setFdOption)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc)
+
 import Mir (Lowered (..), Program (..))
 import MirCopiesNameProfile (nameProfilePrefix)
 import MirData (readCheckedLoweredBytes, readProgramBytes, writeCheckedLowered)
 import Types (OwnershipFacts (..), tupleGeneric)
 import MirOwnershipData (restoreOwnership)
-import Native (runWithInputFull, runWithInputFullBytes)
+import Native
+    ( runCommandWithInputFull
+    , runWithInputFull
+    , runWithInputFullBytes
+    , spawnShared
+    , stopOwnedProcess
+    , withPipeReader
+    )
 import Utils
+
+data Worker = Worker
+    { wIn :: !Handle
+    , wOut :: !Handle
+    , wErr :: !Handle
+    , wOutBuf :: !(IORef B.ByteString)
+    , wErrBuf :: !(IORef B.ByteString)
+    , wProc :: !ProcessHandle
+    , wCached :: !(IORef (Set.Set String))
+    }
+
+{-# NOINLINE workerSupportCache #-}
+workerSupportCache :: MVar (Map.Map FilePath Bool)
+workerSupportCache = unsafePerformIO (newMVar Map.empty)
+
+{-# NOINLINE workerPool #-}
+workerPool :: MVar (Map.Map FilePath [Worker])
+workerPool = unsafePerformIO (newMVar Map.empty)
+
+supportsWorker :: FilePath -> IO Bool
+supportsWorker exe = do
+    known <- Map.lookup exe <$> readMVar workerSupportCache
+    case known of
+        Just ok -> pure ok
+        Nothing -> do
+            (code, out, _) <- runCommandWithInputFull exe ["worker"] ""
+            let ok = code == ExitSuccess && out == "tersus-worker 1\n"
+            modifyMVar_ workerSupportCache (pure . Map.insert exe ok)
+            pure ok
+
+newCloexecPipe :: IO (Handle, Handle)
+newCloexecPipe = mask_ $ do
+    (rFd, wFd) <- createPipe
+    setFdOption rFd CloseOnExec True `onException` (closeFd rFd >> closeFd wFd)
+    setFdOption wFd CloseOnExec True `onException` (closeFd rFd >> closeFd wFd)
+    rH <- fdToHandle rFd `onException` (closeFd rFd >> closeFd wFd)
+    wH <- fdToHandle wFd `onException` (hClose rH >> closeFd wFd)
+    hSetBinaryMode rH True
+    hSetBinaryMode wH True
+    pure (rH, wH)
+
+closeQuietly :: Handle -> IO ()
+closeQuietly h = do
+    _ <- try (hClose h) :: IO (Either IOException ())
+    pure ()
+
+closeWorker :: Worker -> IO ()
+closeWorker worker = mask_ $ do
+    closeQuietly (wIn worker)
+    closeQuietly (wOut worker)
+    closeQuietly (wErr worker)
+    _ <- try (stopOwnedProcess False (wProc worker)) :: IO (Either SomeException ())
+    pure ()
+
+readLineIntoBuf :: Handle -> IORef B.ByteString -> IO (Maybe B.ByteString)
+readLineIntoBuf handle bufRef = do
+    initial <- readIORef bufRef
+    go [] initial
+  where
+    go acc chunk = case B.elemIndex 10 chunk of
+        Just idx -> do
+            writeIORef bufRef (B.drop (idx + 1) chunk)
+            pure (Just (B.concat (reverse (B.take idx chunk : acc))))
+        Nothing -> do
+            let acc' = if B.null chunk then acc else chunk : acc
+            next <- B.hGetSome handle 4096
+            if B.null next
+                then pure Nothing
+                else go acc' next
+
+readUntilMarker :: Handle -> IORef B.ByteString -> IO (Maybe (B.ByteString, B.ByteString))
+readUntilMarker handle bufRef = do
+    initial <- readIORef bufRef
+    readPayload [] initial
+  where
+    readPayload acc chunk = case B.elemIndex 30 chunk of
+        Just idx ->
+            let payload = B.concat (reverse (B.take idx chunk : acc))
+                after = B.drop (idx + 1) chunk
+             in readCode payload [] after
+        Nothing -> do
+            let acc' = if B.null chunk then acc else chunk : acc
+            next <- B.hGetSome handle 65536
+            if B.null next
+                then pure Nothing
+                else readPayload acc' next
+    readCode payload acc chunk = case B.elemIndex 10 chunk of
+        Just idx -> do
+            writeIORef bufRef (B.drop (idx + 1) chunk)
+            let codeBytes = B.concat (reverse (B.take idx chunk : acc))
+            pure (Just (payload, codeBytes))
+        Nothing -> do
+            let acc' = if B.null chunk then acc else chunk : acc
+            next <- B.hGetSome handle 4096
+            if B.null next
+                then pure Nothing
+                else readCode payload acc' next
+
+startWorker :: FilePath -> IO (Maybe Worker)
+startWorker exe = do
+    outcome <- try $
+        bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hInR, hInW) ->
+            bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hOutR, hOutW) ->
+                bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hErrR, hErrW) -> do
+                    (_, _, _, procHandle) <-
+                        spawnShared
+                            (proc exe ["worker"])
+                                { std_in = UseHandle hInR
+                                , std_out = UseHandle hOutW
+                                , std_err = UseHandle hErrW
+                                }
+                    closeQuietly hInR
+                    closeQuietly hOutW
+                    closeQuietly hErrW
+                    outBuf <- newIORef B.empty
+                    errBuf <- newIORef B.empty
+                    cached <- newIORef Set.empty
+                    let worker = Worker hInW hOutR hErrR outBuf errBuf procHandle cached
+                    greeting <- readLineIntoBuf hOutR outBuf `onException` closeWorker worker
+                    if greeting == Just (Bytes.pack "tersus-worker 1")
+                        then pure (Just worker)
+                        else closeWorker worker >> pure Nothing
+    case outcome :: Either SomeException (Maybe Worker) of
+        Right res -> pure res
+        Left _ -> pure Nothing
+
+checkoutWorker :: FilePath -> IO (Maybe Worker)
+checkoutWorker exe = do
+    idle <- modifyMVar workerPool $ \pool -> case Map.lookup exe pool of
+        Just (w : ws) -> pure (Map.insert exe ws pool, Just w)
+        _ -> pure (pool, Nothing)
+    case idle of
+        Just w -> pure (Just w)
+        Nothing -> startWorker exe
+
+returnWorker :: FilePath -> Worker -> IO ()
+returnWorker exe worker =
+    modifyMVar_ workerPool $ \pool ->
+        pure (Map.insertWith (++) exe [worker] pool)
+
+isFrameSafe :: B.ByteString -> Bool
+isFrameSafe bs =
+    (B.null bs || B.last bs == 10)
+        && B.all (\b -> b == 10 || (b >= 32 && b <= 126)) bs
+
+exchangeWorker :: Worker -> B.ByteString -> IO (Maybe (B.ByteString, B.ByteString, Int))
+exchangeWorker worker body = do
+    let header = Bytes.pack ("mir-records " ++ show (B.count 10 body) ++ "\n")
+    outcome <- try $
+        withPipeReader "reading worker stdout" (wOut worker) (readUntilMarker (wOut worker) (wOutBuf worker)) $ \waitOut ->
+            withPipeReader "reading worker stderr" (wErr worker) (readUntilMarker (wErr worker) (wErrBuf worker)) $ \waitErr -> do
+                B.hPut (wIn worker) header
+                B.hPut (wIn worker) body
+                hFlush (wIn worker)
+                outRes <- waitOut
+                errRes <- waitErr
+                pure (outRes, errRes)
+    case outcome :: Either SomeException (Maybe (B.ByteString, B.ByteString), Maybe (B.ByteString, B.ByteString)) of
+        Right (Just (outBytes, codeBytes), Just (errBytes, _)) -> case Bytes.readInt codeBytes of
+            Just (code, rest) | B.null rest -> pure (Just (outBytes, errBytes, code))
+            _ -> pure Nothing
+        _ -> pure Nothing
+
+formatWorkerReply :: B.ByteString -> B.ByteString -> Int -> (ExitCode, B.ByteString, String)
+formatWorkerReply outBytes errBytes code =
+    let fullOut = if code == 0 then outBytes else outBytes <> Bytes.pack (show code ++ "\n")
+     in (ExitSuccess, fullOut, Bytes.unpack errBytes)
+
+runToolBytes :: FilePath -> String -> IO (ExitCode, Bytes.ByteString, String)
+runToolBytes exe input = do
+    let body = Bytes.pack input
+    if not (isFrameSafe body)
+        then runWithInputFullBytes exe input
+        else do
+            supported <- supportsWorker exe
+            if not supported
+                then runWithInputFullBytes exe input
+                else do
+                    res <- mask $ \restore -> do
+                        mw <- restore (checkoutWorker exe)
+                        case mw of
+                            Nothing -> pure Nothing
+                            Just worker -> do
+                                reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
+                                case reply of
+                                    Just (outBytes, errBytes, code) -> do
+                                        returnWorker exe worker
+                                        pure (Just (formatWorkerReply outBytes errBytes code))
+                                    Nothing -> do
+                                        closeWorker worker
+                                        pure Nothing
+                    case res of
+                        Just done -> pure done
+                        Nothing -> runWithInputFullBytes exe input
+
+runToolString :: FilePath -> String -> IO (ExitCode, String, String)
+runToolString exe input = do
+    let body = Bytes.pack input
+    if not (isFrameSafe body)
+        then runWithInputFull exe input
+        else do
+            supported <- supportsWorker exe
+            if not supported
+                then runWithInputFull exe input
+                else do
+                    (code, outBytes, errs) <- runToolBytes exe input
+                    pure (code, Bytes.unpack outBytes, errs)
+
+runToolWithWorker :: FilePath -> (Set.Set String -> IO (B.ByteString, Set.Set String)) -> String -> IO (ExitCode, Bytes.ByteString, String)
+runToolWithWorker exe buildBody fallbackInput = do
+    supported <- supportsWorker exe
+    if not supported
+        then runWithInputFullBytes exe fallbackInput
+        else do
+            res <- mask $ \restore -> do
+                mw <- restore (checkoutWorker exe)
+                case mw of
+                    Nothing -> pure Nothing
+                    Just worker -> do
+                        cached <- readIORef (wCached worker)
+                        (body, newPuts) <- restore (buildBody cached) `onException` returnWorker exe worker
+                        if not (isFrameSafe body)
+                            then do
+                                returnWorker exe worker
+                                pure Nothing
+                            else do
+                                reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
+                                case reply of
+                                    Just (outBytes, errBytes, code) -> do
+                                        if code == 0 && B.null errBytes && not (Set.null newPuts)
+                                            then writeIORef (wCached worker) (Set.union cached newPuts)
+                                            else pure ()
+                                        returnWorker exe worker
+                                        pure (Just (formatWorkerReply outBytes errBytes code))
+                                    Nothing -> do
+                                        closeWorker worker
+                                        pure Nothing
+            case res of
+                Just done -> pure done
+                Nothing -> runWithInputFullBytes exe fallbackInput
 
 -- The program as the native passes are given it, with its checked providers and facts (MirData.writeCheckedLowered)
 programData :: Program -> Result String String
@@ -26,13 +294,25 @@ runPassWith tool label input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFullBytes executable input
-            pure $ case code of
-                ExitFailure n -> Error (label ++ " exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
-                ExitSuccess
-                    | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
-                    | not (null (trim errors)) -> Error (label ++ " reported: " ++ trimEnd (decodeUtf8 errors))
-                    | otherwise -> stage (label ++ " wrote unreadable MIR3: ") (mapResult lowProgram (readCheckedLoweredBytes (Bytes.lines out)))
+            (code, out, errors) <- runToolBytes executable input
+            pure (decodePassResult label code out errors)
+
+runPassWithWorker :: IO (Result FilePath String) -> String -> (Set.Set String -> IO (B.ByteString, Set.Set String)) -> String -> IO (Result Program String)
+runPassWithWorker tool label buildBody fallbackInput = do
+    made <- tool
+    case made of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            (code, out, errors) <- runToolWithWorker executable buildBody fallbackInput
+            pure (decodePassResult label code out errors)
+
+decodePassResult :: String -> ExitCode -> Bytes.ByteString -> String -> Result Program String
+decodePassResult label code out errors = case code of
+    ExitFailure n -> Error (label ++ " exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+    ExitSuccess
+        | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
+        | not (null (trim errors)) -> Error (label ++ " reported: " ++ trimEnd (decodeUtf8 errors))
+        | otherwise -> stage (label ++ " wrote unreadable MIR3: ") (mapResult lowProgram (readCheckedLoweredBytes (Bytes.lines out)))
 
 refusedLine :: Bytes.ByteString -> Bool
 refusedLine bytes = case Bytes.uncons (Bytes.dropWhile isSpace bytes) of
@@ -50,7 +330,7 @@ runMonoOwnershipPassWith tool input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFullBytes executable input
+            (code, out, errors) <- runToolBytes executable input
             let rows = Bytes.lines out
             pure $ case monoReceipt rows of
                 Nothing -> case code of
@@ -80,7 +360,7 @@ runPruneExpandPassWith tool input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFullBytes executable input
+            (code, out, errors) <- runToolBytes executable input
             let rows = Bytes.lines out
             pure $ case monoReceipt rows of
                 Nothing -> case code of
@@ -109,7 +389,7 @@ runFusedEmitPassWith tool input = do
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runWithInputFull executable input
+            (code, out, errors) <- runToolString executable input
             pure $ case code of
                 ExitFailure n -> Error ("Native code failed: the emitter exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
