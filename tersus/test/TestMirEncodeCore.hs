@@ -18,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest, worldReadersForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -46,6 +46,8 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "candidate seeds and the ordered statement sweep match decoded MIR3" candidateStatementsParity
     , TestCase "candidate calls use the full statement sweep and numeric call order" candidateRoundParity
     , TestCase "candidate closure, Haskell ordering, and modelled refusals match decoded MIR3" candidateResultParity
+    , TestCase "invariant parents match decoded MIR3 across tuples, invariants, calls, and fixed-point closure" invariantParentsParity
+    , TestCase "world and input readers match decoded MIR3 across Phase 6 ops, dispatch stubs, and transitive closure" worldReadersParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -1138,6 +1140,346 @@ candidateResultFixtures = scalarFixture id program `bindResult` \(input, decoded
     types = Map.fromList [("Holder", M.StructDecl [("slot", ref)]), ("Private", M.StructDecl [("slot", mut), ("other", TInt)])]
     functions = Map.fromList [(M.fnName f, f) | f <- scalarUpdate : [f | (f, _, _) <- drop 1 cases]]
     program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+
+invariantParentsParity :: IO TestResult
+invariantParentsParity = candidatePassParity "invariant-parents" invariantParentsFixtures
+
+invariantParentsFixtures :: Result (String, [(String, String)]) String
+invariantParentsFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (check decoded) cases)
+  where
+    check decoded (f, expectedRows) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            rows =
+                [ unwords ("parent" : show dest : [show p | M.Local p <- Set.toAscList ps])
+                | (M.Local dest, ps) <- Map.toAscList (invariantParentsForTest decoded target)
+                ]
+         in if rows == expectedRows
+                then Ok (name, unlines rows)
+                else Error (name ++ ": unexpected Haskell invariant parents " ++ show rows ++ " /= " ++ show expectedRows)
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    block n rows term = (b n, M.BasicBlock rows term)
+    direct = M.Const . M.CFn
+    call name args dest next = M.Call (direct name) args (l dest) (b next)
+    fn name params blocks = M.Function name (map l params) (Just TInt) locals
+        (Map.fromList blocks) [] [] [] [] [] M.emptySpec
+    one name params rows = fn name params [block 0 rows M.Return]
+    callee name params from = (fn name params [block 0 [] M.Return]) { M.fnFrom = map l from }
+    ref = TRef TInt
+    mut = TMutRef TInt
+    named name = TNamed name []
+    holder = named "Holder"
+    tupleTy base a b' = TNamed base [T.ArgType a, T.ArgType b']
+    tupleRef = tupleTy "Tuple2" ref (TBlock ref)
+    tupleMut = tupleTy "Tuple2" mut (TBlock mut)
+    tupleBaseInv = tupleTy "Tuple3" ref (TBlock ref)
+    tupleEmptyInv = tupleTy "Tuple4" ref (TBlock ref)
+    tupleMismatch = tupleTy "Tuple2" ref (TBlock mut)
+    tupleNonRef = tupleTy "Tuple2" holder (TBlock holder)
+    tupleInstName base a b' = T.instanceName base [T.ArgType a, T.ArgType b']
+    locals = Map.fromList
+        [ (l (-5), M.LocalDecl holder Nothing)
+        , (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl TInt Nothing)
+        , (l 2, M.LocalDecl holder Nothing)
+        , (l 3, M.LocalDecl (TRef holder) Nothing)
+        , (l 4, M.LocalDecl ref Nothing)
+        , (l 5, M.LocalDecl mut Nothing)
+        , (l 6, M.LocalDecl ref Nothing)
+        , (l 7, M.LocalDecl ref Nothing)
+        , (l 8, M.LocalDecl holder Nothing)
+        , (l 9, M.LocalDecl holder Nothing)
+        , (l 10, M.LocalDecl holder Nothing)
+        , (l 11, M.LocalDecl (TNamed "StorageBox" [T.ArgType holder]) Nothing)
+        , (l 12, M.LocalDecl holder Nothing)
+        , (l 13, M.LocalDecl (TRef holder) Nothing)
+        , (l 14, M.LocalDecl holder Nothing)
+        , (l 15, M.LocalDecl (TNamed "Choice" []) Nothing)
+        , (l 16, M.LocalDecl (TVariant "Choice::Hold") Nothing)
+        , (l 17, M.LocalDecl ref Nothing)
+        , (l 18, M.LocalDecl ref Nothing)
+        , (l 19, M.LocalDecl (TNamed "StorageList" [T.ArgType ref]) Nothing)
+        , (l 20, M.LocalDecl ref Nothing)
+        , (l 21, M.LocalDecl ref Nothing)
+        , (l 22, M.LocalDecl (TFn [holder] ref) Nothing)
+        , (l 23, M.LocalDecl ref Nothing)
+        , (l 30, M.LocalDecl tupleRef (Just "$tuple 0"))
+        , (l 31, M.LocalDecl tupleMut (Just "$tuple 1"))
+        , (l 32, M.LocalDecl tupleBaseInv (Just "$tuple 2"))
+        , (l 33, M.LocalDecl tupleEmptyInv (Just "$tuple 3"))
+        , (l 34, M.LocalDecl tupleRef (Just "pair"))
+        , (l 35, M.LocalDecl tupleRef Nothing)
+        , (l 36, M.LocalDecl tupleMismatch (Just "$tuple 4"))
+        , (l 37, M.LocalDecl tupleNonRef (Just "$tuple 5"))
+        , (l 40, M.LocalDecl ref Nothing)
+        , (l 41, M.LocalDecl mut Nothing)
+        , (l 42, M.LocalDecl ref Nothing)
+        , (l 43, M.LocalDecl ref Nothing)
+        , (l 44, M.LocalDecl ref Nothing)
+        , (l 45, M.LocalDecl ref Nothing)
+        , (l 46, M.LocalDecl ref Nothing)
+        , (l 47, M.LocalDecl holder Nothing)
+        , (l 48, M.LocalDecl mut Nothing)
+        ]
+    mainFn = one "main" [] []
+    borrowAndField = one "borrowAndField" [1, 2]
+        [ set 4 (M.Borrow (l 1) [] False)
+        , set 5 (M.Borrow (l 1) [] True)
+        , set 3 (M.Borrow (l 2) [] False)
+        , set 6 (M.ReadField (c 2) "Holder" "slot")
+        , set 7 (M.ReadField (c 3) "Holder" "slot")
+        , set 0 (M.ReadField (c 2) "Holder" "other")
+        ]
+    passThroughAndData = one "passThroughAndData" [-5, 2]
+        [ set 4 (M.ReadField (c (-5)) "Holder" "slot")
+        , set 6 (M.ReadField (c 2) "Holder" "slot")
+        , set 8 (M.MakeData "Holder" [("slot", c 4), ("other", int 1)])
+        , set 9 (M.MakeData "Holder" [("slot", c 6)])
+        , set 10 (M.Use (c 8))
+        , set 12 (M.CopyOf (c 10))
+        , set 11 (M.MakeBox (m 12))
+        , set 14 (M.Unbox (m 11))
+        , set 13 (M.Borrow (l 14) [] False)
+        , set 9 (M.Deref (c 13))
+        , set 15 (M.MakeData "Choice::Hold" [("slot", c 4), ("extra", c 6)])
+        , set 16 (M.AsVariant (m 15) "Choice::Hold")
+        , set 17 (M.ReadField (c 16) "Choice::Hold" "slot")
+        , set 19 (M.MakeList [c 4])
+        , set 18 (M.ListOp M.First [c 19])
+        , M.Peek (l 20) (M.Use (c 4))
+        ]
+    callsAndClosure = fn "callsAndClosure" [-5, 2, 22]
+        [ block 0 [set 6 (M.Use (c 4))] (M.Goto (b 20))
+        , block 2 [] (call "emptyFrom" [c 2] 17 3)
+        , block 3 [] (call "notFound" [c 2] 18 4)
+        , block 4 [] (M.Call (c 22) [c 2] (l 20) (b 5))
+        , block 5 [] M.Return
+        , block 10 [set 4 (M.Use (c 21))] (M.Goto (b 2))
+        , block 20 [] (call "pickSecond" [c (-5), c 2, int 7] 21 10)
+        ]
+    takenTuples = one "takenTuples" [-5, 2]
+        [ set 4 (M.ReadField (c (-5)) "Holder" "slot")
+        , set 5 (M.Borrow (l 2) [] True)
+        , set 30 (M.MakeData (tupleInstName "Tuple2" ref (TBlock ref)) [("0", c 4)])
+        , set 31 (M.MakeData (tupleInstName "Tuple2" mut (TBlock mut)) [("0", c 5)])
+        , set 32 (M.MakeData (tupleInstName "Tuple3" ref (TBlock ref)) [("0", c 4)])
+        , set 33 (M.MakeData (tupleInstName "Tuple4" ref (TBlock ref)) [("0", c 4)])
+        , set 34 (M.MakeData (tupleInstName "Tuple2" ref (TBlock ref)) [("0", c 4)])
+        , set 35 (M.MakeData (tupleInstName "Tuple2" ref (TBlock ref)) [("0", c 4)])
+        , set 36 (M.MakeData (tupleInstName "Tuple2" ref (TBlock mut)) [("0", c 4)])
+        , set 37 (M.MakeData (tupleInstName "Tuple2" holder (TBlock holder)) [("0", c 2)])
+        , set 40 (M.ReadField (c 30) (tupleInstName "Tuple2" ref (TBlock ref)) "0")
+        , set 41 (M.ReadField (c 31) (tupleInstName "Tuple2" mut (TBlock mut)) "0")
+        , set 42 (M.ReadField (c 32) (tupleInstName "Tuple3" ref (TBlock ref)) "0")
+        , set 43 (M.ReadField (c 33) (tupleInstName "Tuple4" ref (TBlock ref)) "0")
+        , set 44 (M.ReadField (c 34) (tupleInstName "Tuple2" ref (TBlock ref)) "0")
+        , set 45 (M.ReadField (c 35) (tupleInstName "Tuple2" ref (TBlock ref)) "0")
+        , set 46 (M.ReadField (c 36) (tupleInstName "Tuple2" ref (TBlock mut)) "0")
+        , set 47 (M.ReadField (c 37) (tupleInstName "Tuple2" holder (TBlock holder)) "0")
+        , set 48 (M.ReadField (c 30) (tupleInstName "Tuple2" ref (TBlock ref)) "0")
+        ]
+    cases =
+        [ (mainFn, [])
+        , (borrowAndField,
+            [ "parent 3 2"
+            , "parent 4"
+            , "parent 5"
+            , "parent 6 2"
+            , "parent 7 2 3"
+            ])
+        , (passThroughAndData,
+            [ "parent 4 -5"
+            , "parent 6 2"
+            , "parent 8 -5"
+            , "parent 9 -5 2 14"
+            , "parent 10 -5"
+            , "parent 11 -5"
+            , "parent 12 -5"
+            , "parent 13 -5 14"
+            , "parent 14 -5"
+            , "parent 15 -5 2"
+            , "parent 16 -5 2"
+            , "parent 17 -5 2 16"
+            ])
+        , (callsAndClosure,
+            [ "parent 4 2"
+            , "parent 6 2"
+            , "parent 17"
+            , "parent 21 2"
+            ])
+        , (takenTuples,
+            [ "parent 4 -5"
+            , "parent 5 2"
+            , "parent 30 -5"
+            , "parent 31 2"
+            , "parent 32 -5"
+            , "parent 33 -5"
+            , "parent 34 -5"
+            , "parent 35 -5"
+            , "parent 36 -5"
+            , "parent 37"
+            , "parent 40 -5"
+            , "parent 41 2 31"
+            , "parent 42 -5 32"
+            , "parent 43 -5"
+            , "parent 44 -5 34"
+            , "parent 45 -5 35"
+            , "parent 46 -5 36"
+            , "parent 47 37"
+            , "parent 48 -5 30"
+            ])
+        ]
+    callees =
+        [ callee "pickSecond" [-5, 2, 1] [2, 1]
+        , callee "emptyFrom" [2] []
+        ]
+    types = Map.fromList
+        [ ("Holder", M.StructDecl [("slot", ref), ("other", TInt)])
+        , ("Choice", M.EnumDecl [("Hold", [("slot", ref), ("extra", ref)])])
+        , (tupleInstName "Tuple2" ref (TBlock ref), M.StructDecl [("0", ref), ("1", TBlock ref)])
+        , (tupleInstName "Tuple2" mut (TBlock mut), M.StructDecl [("0", mut), ("1", TBlock mut)])
+        , (tupleInstName "Tuple3" ref (TBlock ref), M.StructDecl [("0", ref), ("1", TBlock ref)])
+        , (tupleInstName "Tuple4" ref (TBlock ref), M.StructDecl [("0", ref), ("1", TBlock ref)])
+        , (tupleInstName "Tuple2" ref (TBlock mut), M.StructDecl [("0", ref), ("1", TBlock mut)])
+        , (tupleInstName "Tuple2" holder (TBlock holder), M.StructDecl [("0", holder), ("1", TBlock holder)])
+        ]
+    truth = S.ProofAssert (S.CTerm (S.VBool True))
+    invariants = Map.fromList
+        [ (tupleInstName "Tuple2" mut (TBlock mut), [truth])
+        , ("Tuple3", [truth])
+        , ("Tuple4", [])
+        ]
+    functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
+    program = M.Program types functions mainFn Map.empty invariants Map.empty Map.empty Map.empty
+        (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
+
+worldReadersParity :: IO TestResult
+worldReadersParity = withProbe $ \exe -> case worldReadersFixtures of
+    Error e -> pure (Just e)
+    Ok (input, expected) -> do
+        actual <- runWithInputFull exe ("world-readers\n" ++ input)
+        pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+worldReadersFixtures :: Result (String, String) String
+worldReadersFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    let (world, inputOnly) = worldReadersForTest decoded
+        actualWorld = Set.toAscList world
+        actualInput = Set.toAscList inputOnly
+        rows = ["world " ++ quote n | n <- actualWorld] ++ ["input " ++ quote n | n <- actualInput]
+     in if actualWorld == expectedWorld && actualInput == expectedInput
+            then Ok (input, unlines rows)
+            else Error ("unexpected Haskell world readers:\nworld=" ++ show actualWorld ++ "\nexpectedWorld=" ++ show expectedWorld ++ "\ninput=" ++ show actualInput ++ "\nexpectedInput=" ++ show expectedInput)
+  where
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    block n rows term = (b n, M.BasicBlock rows term)
+    fnSpecWith env = M.emptySpec { M.specEnv = Map.fromList env }
+    mkFn name blocks spec = M.Function name [] (Just TInt) locals (Map.fromList blocks) [] [] [] [] [] spec
+    one name rows = mkFn name [block 0 rows M.Return] M.emptySpec
+    locals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl (TMutRef TInt) Nothing)
+        , (l 2, M.LocalDecl (TFn [] TInt) Nothing)
+        ]
+    inputOpSpecs =
+        [ ("op_readByte", M.ReadByte, 0)
+        , ("op_argCount", M.ArgCount, 0)
+        , ("op_argByte", M.ArgByte, 0)
+        , ("op_pathByte", M.PathByte, 1)
+        , ("op_fileLoad", M.FileLoad, 1)
+        , ("op_fileByte", M.FileByte, 1)
+        , ("op_storeByte", M.StoreByte, 2)
+        , ("op_fileStore", M.FileStore, 2)
+        , ("op_syscall0", M.Syscall0, 0)
+        , ("op_syscall1", M.Syscall1, 0)
+        , ("op_syscall2", M.Syscall2, 0)
+        , ("op_syscall3", M.Syscall3, 1)
+        , ("op_syscall4", M.Syscall4, 1)
+        , ("op_syscall5", M.Syscall5, 1)
+        , ("op_syscall6", M.Syscall6, 2)
+        , ("op_runtimeState", M.RuntimeState, 0)
+        , ("op_rawLoadInt", M.RawLoadInt, 0)
+        , ("op_rawStoreInt", M.RawStoreInt, 1)
+        , ("op_rawLoadByte", M.RawLoadByte, 2)
+        , ("op_rawStoreByte", M.RawStoreByte, 2)
+        ]
+    allocOpSpecs =
+        [ ("op_addrAlloc", M.AddrAlloc, 0)
+        , ("op_addrResize", M.AddrResize, 1)
+        , ("op_blockAssume", M.BlockAssume, 2)
+        , ("op_blockAssumeShared", M.BlockAssumeShared, 0)
+        ]
+    opStmt :: Int -> M.ListOp -> M.Statement
+    opStmt 0 op = set 0 (M.ListOp op [])
+    opStmt 1 op = M.Peek (l 0) (M.ListOp op [])
+    opStmt _ op = M.AssignRef (l 1) [] (M.ListOp op [])
+    opFn (name, op, kind) = one name [opStmt kind op]
+    closedWith ts = fnSpecWith (("$dispatch", int 0) : [("$dispatch " ++ t, M.Const (M.CFn t)) | t <- ts])
+    mainFn = one "main" [set 0 (M.ListOp M.ReadByte [])]
+    allFns =
+        map opFn inputOpSpecs
+        ++ map opFn allocOpSpecs
+        ++ [ one "pure_leaf" [set 0 (M.ListOp M.Length []), set 0 (M.ListOp M.BitAnd [int 1, int 2]), set 0 (M.ListOp M.BlockNew [])]
+           , mkFn "indirect_copy" [block 0 [] (M.Call (c 2) [] (l 0) (b 1)), block 1 [] M.Return] M.emptySpec
+           , mkFn "indirect_move" [block 0 [] (M.Call (m 2) [] (l 0) (b 1)), block 1 [] M.Return] M.emptySpec
+           , mkFn "Fn$0 for $Self::call" [block 0 [] M.Return] (closedWith [])
+           , mkFn "FnMut$1 for $Self::call_mut" [block 0 [] M.Return] (closedWith [])
+           , mkFn "FnOnce$2 for $Self::call_once" [block 0 [] M.Return] (closedWith [])
+           , mkFn "Fn for $Self::plain" [block 0 [] M.Return] (closedWith ["pure_leaf"])
+           , mkFn "Fn$0 for Concrete::call" [block 0 [] M.Return] M.emptySpec
+           , mkFn "Show for $Self::open_stub" [block 0 [] M.Return] M.emptySpec
+           , mkFn "Show for $Self::closed_empty" [block 0 [] M.Return] (closedWith [])
+           , mkFn "Show for $Self::missing_target" [block 0 [] M.Return] (closedWith ["ghost_missing"])
+           , mkFn "Show for $Self::pure_target" [block 0 [] M.Return] (closedWith ["pure_leaf"])
+           , mkFn "Show for $Self::alloc_target" [block 0 [] M.Return] (closedWith ["op_addrAlloc"])
+           , mkFn "Show for $Self::input_target" [block 0 [] M.Return] (closedWith ["op_syscall6"])
+           , mkFn "ordinary_with_dispatch_target" [block 0 [] M.Return] (fnSpecWith [("$dispatch op_readByte", M.Const (M.CFn "op_readByte"))])
+           , mkFn "call_direct_input" [block 0 [] (M.Call (M.Const (M.CFn "op_readByte")) [] (l 0) (b 1)), block 1 [] M.Return] M.emptySpec
+           , mkFn "call_arg_alloc" [block 0 [] (M.Call (M.Const (M.CFn "pure_leaf")) [M.Const (M.CFn "op_addrAlloc")] (l 0) (b 1)), block 1 [] M.Return] M.emptySpec
+           , mkFn "switch_input" [block 0 [] (M.SwitchBool (M.Const (M.CFn "op_rawLoadByte")) (b 1) (b 1)), block 1 [] M.Return] M.emptySpec
+           , one "nested_const_input" [set 0 (M.Use (M.Const (M.CList [M.CArray [M.CData "Wrap" [("f", M.CFn "op_runtimeState")]]])))]
+           , one "borrow_index_input" [set 0 (M.Borrow (l 0) [M.RefIndex (M.Const (M.CFn "op_syscall0"))] False)]
+           , one "borrowmut_index_alloc" [set 0 (M.Borrow (l 0) [M.RefIndex (M.Const (M.CFn "op_addrResize"))] True)]
+           , one "assignref_path_ignored" [M.AssignRef (l 1) [M.RefIndex (M.Const (M.CFn "op_readByte"))] (M.Use (int 0))]
+           , one "packclosure_thunk_ignored" [set 0 (M.PackClosure (c 0) "op_readByte")]
+           , one "assignref_rv_input" [M.AssignRef (l 1) [] (M.MakeData "Wrap" [("f", M.Const (M.CFn "op_rawStoreByte"))])]
+           , one "peek_rv_alloc" [M.Peek (l 0) (M.BinaryOp M.Add (int 1) (M.Const (M.CFn "op_blockAssumeShared")))]
+           , one "chain_c" [set 0 (M.Use (M.Const (M.CFn "op_rawLoadInt")))]
+           , one "chain_b" [set 0 (M.Use (M.Const (M.CFn "chain_c")))]
+           , one "chain_a" [set 0 (M.Use (M.Const (M.CFn "chain_b")))]
+           , one "cycle_a" [set 0 (M.Use (M.Const (M.CFn "cycle_b")))]
+           , one "cycle_b" [set 0 (M.Use (M.Const (M.CFn "cycle_a")))]
+           , one "quoted\"fn" [set 0 (M.Use (M.Const (M.CFn "op_argCount")))]
+           , one "caf\233\&_fn" [set 0 (M.Use (M.Const (M.CFn "op_blockAssume")))]
+           ]
+    expectedInputSet = Set.fromList $
+        [name | (name, _, _) <- inputOpSpecs]
+        ++ [ "indirect_copy", "indirect_move"
+           , "Fn$0 for $Self::call", "FnMut$1 for $Self::call_mut", "FnOnce$2 for $Self::call_once"
+           , "Show for $Self::open_stub", "Show for $Self::missing_target", "Show for $Self::input_target"
+           , "ordinary_with_dispatch_target", "call_direct_input", "switch_input"
+           , "nested_const_input", "borrow_index_input", "assignref_rv_input"
+           , "chain_c", "chain_b", "chain_a", "quoted\"fn"
+           ]
+    expectedWorldSet = Set.union expectedInputSet $ Set.fromList $
+        [name | (name, _, _) <- allocOpSpecs]
+        ++ [ "Show for $Self::alloc_target", "call_arg_alloc", "borrowmut_index_alloc"
+           , "peek_rv_alloc", "caf\233\&_fn"
+           ]
+    expectedInput = Set.toAscList expectedInputSet
+    expectedWorld = Set.toAscList expectedWorldSet
+    functions = Map.fromList [(M.fnName f, f) | f <- allFns]
+    program = M.Program Map.empty functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines

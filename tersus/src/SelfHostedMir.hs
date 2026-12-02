@@ -9,7 +9,7 @@ module SelfHostedMir
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
     , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest, candidateRoundForTest
-    , candidateResultForTest
+    , candidateResultForTest, invariantParentsForTest, worldReadersForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2703,6 +2703,15 @@ invariantParents storage alias types invariants functions fn = close Map.empty
     close parents =
         let next = foldl (\p (bid, blk) -> call (foldl transfer p (M.blockStatements blk)) bid (M.blockTerminator blk)) parents (Map.toList (M.fnBlocks fn))
          in if next == parents then parents else close next
+
+invariantParentsForTest :: M.Program -> M.Function -> Map.Map M.Local (Set.Set M.Local)
+invariantParentsForTest p fn = invariantParents storage alias (M.progTypes p) (M.progInvariants p) (M.progFunctions p) fn
+  where
+    storage = M.progStorage p
+    alias = aliasingOf storage (M.progTypes p) (M.progFunctions p) fn
+
+worldReadersForTest :: M.Program -> (Set.Set Name, Set.Set Name)
+worldReadersForTest p = (M.readersOfInput p, inputReadersOf (M.progFunctions p))
 
 validationLiveness :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> (Map.Map M.BlockId [Set.Set M.Local], Map.Map M.BlockId (Set.Set M.Local))
 validationLiveness storage types functions fn = liveness fn{M.fnBlocks = Map.mapWithKey observes (M.fnBlocks fn)}
