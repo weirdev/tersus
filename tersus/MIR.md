@@ -658,6 +658,11 @@ locals in parameter order, with their reference paths and leaf types.
 `testMirEncodeCore` compares it with `SelfHostedMir.heldParams` on the same
 MIR3 input, without wiring the analysis into production validation.
 
+The same probe compares `list-length FUNCTION OPERAND` and
+`local-reference-leaves FUNCTION LOCAL` with the Haskell analysis on decoded
+MIR3. It distinguishes refusal from a known length of zero or an empty set
+of leaves. These helpers do not compute candidate places or change validation.
+
 - **Reuse.** A verdict on a function is kept for the rest of the process under the data the bridge makes of it (its blocks, its contracts and the contracts of what it calls, the invariants of the types it makes and the rules it uses), so a verdict is reused only where it would be the same; `testValidationCache` checks hits and cached/uncached parity. See [README.md, Interpreter flow](README.md#interpreter-flow).
 - **Container proofs.** Validation keeps the logical List/Box model: list facts come from operation contracts, and a Box has the value of its payload (the bridge leaves the library's physical `List` and Box structs out of what it reads, `SelfHostedMir.sourceContainerView`). The native library itself, `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus`, is validated with its physical layouts instead (`SelfHostedMir.encodeLibrary`): a List and a Box are the structs they are, with their invariants, an operation of the logical list or Box is refused there, and its generic functions are checked as written, for any type. Native code of the validator is made with the library, so the validator is built first without validation and then validates the library before it is used (`ValidatorNative.validatorExecutable`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
 - **Checks.** A check asks about the facts near its goal, not the whole state: its slice, walked from the goal's terms within a budget, with the write chain behind a list or block it reads (LANGUAGE.md, What a check sees). Code after an assumption that its nearby facts contradict is not checked.

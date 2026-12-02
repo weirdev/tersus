@@ -17,7 +17,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (encodePrepared, heldParamsForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -38,6 +38,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "local liveness follows sparse numeric CFG edges and kills call destinations" (localLivenessParity "cfg")
     , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
     , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
+    , TestCase "literal list lengths and local reference leaves match decoded MIR3" localReferenceLeavesParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -486,6 +487,95 @@ heldParamsFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
     functions = [f | (f, _) <- cases, M.fnName f /= "main"] ++ callees
     program = M.Program types (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn
         Map.empty Map.empty Map.empty Map.empty Map.empty (Map.singleton "Box" "StorageBox") Nothing
+
+localReferenceLeavesParity :: IO TestResult
+localReferenceLeavesParity = withProbe $ \exe -> case localReferenceLeavesFixtures of
+    Error e -> pure (Just e)
+    Ok (input, cases) -> do
+        failures <- mapM (compareCase exe input) cases
+        pure (foldr orElse Nothing failures)
+  where
+    compareCase exe input (request, expected) = do
+        actual <- runWithInputFull exe (request ++ "\n" ++ input)
+        pure (fmap ((request ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+
+localReferenceLeavesFixtures :: Result (String, [(String, String)]) String
+localReferenceLeavesFixtures = scalarFixture reorderBlocks program `bindResult` \(input, decoded) ->
+    let fn = M.progMain decoded
+        lengths = [check ("list-length main " ++ row) (literalListLength fn op) expected (maybe "NONE\n" ((++ "\n") . show))
+                  | (row, op, expected) <- lengthCases]
+        leaves = [check ("local-reference-leaves main " ++ show i) (localReferenceLeavesForTest decoded fn (l i)) expected formatLeaves
+                 | (i, expected) <- leafCases]
+    in mapResult ((,) input) (flatResultMap id (lengths ++ leaves))
+  where
+    check request actual expected format
+        | actual == expected = Ok (request, format actual)
+        | otherwise = Error (request ++ ": Haskell returned " ++ show actual ++ "; wanted " ++ show expected)
+    formatLeaves Nothing = "NONE\n"
+    formatLeaves (Just leaves) = unlines ("OK" :
+        [unwords (show (length path) : concatMap stepTokens path ++ T.typeTokens ty) | (path, ty) <- leaves])
+    stepTokens (M.RefField owner field) = ["field", T.quoteWireName owner, T.quoteWireName field]
+    stepTokens (M.RefIndex (M.Const (M.CInt i))) = ["index", "const", "int", show i]
+    stepTokens (M.RefIndex op) = error ("unexpected reference index: " ++ show op)
+    reorderBlocks input = case break (== "block 2") (lines input) of
+        (before, two@(_:_)) -> case break (== "block 10") two of
+            (body2, ten@(_:_)) -> let (body10, rest) = break (== "end") ten
+                                 in unlines (before ++ body10 ++ body2 ++ rest)
+            _ -> input
+        _ -> input
+    l = M.Local
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.CInt
+    constant = M.Const . M.CList
+    assign = M.Assign . l
+    make n = M.MakeList (replicate n (c 30))
+    pushList source = M.ListOp M.Push [source, c 30]
+    use = M.Use
+    copy = M.CopyOf
+    mr = TMutRef TInt
+    sr = TRef TBool
+    named name ty = TNamed name [T.ArgType ty]
+    list = named "StorageList"
+    choice = named "Choice"
+    refList = list (choice TInt)
+    path = M.RefField "Choice::Pick" "value"
+    at i ty = ([M.RefIndex (M.Const (int i)), path], ty)
+    ints n = Just [at i mr | i <- [0 .. n - 1]]
+    lengthCases =
+        [("const list 2 list 1 int 4 int 5", constant [M.CList [int 4], int 5], Just 2)
+        , ("const list 0", constant [], Just 0)
+        , ("const array 0", M.Const (M.CArray []), Nothing)
+        , ("move 4", m 4, Just 3)] ++
+        [("copy " ++ show i, c i, expected) | (i, expected) <-
+            [(1, Just 2), (3, Just 3), (5, Just 2), (6, Just 0), (7, Nothing), (8, Nothing), (9, Nothing)
+            , (10, Nothing), (11, Nothing), (12, Nothing), (13, Nothing), (16, Just 2), (17, Nothing)
+            , (18, Just 1), (31, Just 1), (99, Nothing)]]
+    leafCases =
+        [(1, ints 2), (2, Just [at 0 sr, at 1 sr]), (3, ints 3), (4, ints 3), (5, ints 2), (6, Just [])
+        , (7, ints 2), (8, Nothing), (9, Nothing), (10, Nothing), (11, Nothing), (12, Nothing), (13, Nothing)
+        , (14, Just []), (15, Just [([path], mr)]), (16, Just [at 0 mr, at 1 mr, at 0 sr, at 1 sr])
+        , (17, Nothing), (18, Nothing), (30, Just [([path], mr)]), (31, Nothing)
+        , (32, Just [([M.RefField "List<Int>" "ordinary"], mr)]), (99, Nothing)]
+    blocks = Map.fromList [(M.BlockId i, M.BasicBlock rows term) | (i, rows, term) <-
+        [(0, [assign 1 (make 2), assign 2 (make 2), assign 3 (pushList (m 1)), assign 4 (copy (c 3))
+             , assign 5 (pushList (constant [int 10])), assign 6 (make 0), assign 8 (copy (m 9)), assign 9 (use (c 8))
+             , assign 10 (make 1), assign 11 (make 1), assign 13 (M.ListOp M.Pop [c 1]), assign 17 (pushList (c 7))
+             , assign 18 (use (constant [int 10])), assign 31 (make 1)], M.Goto (M.BlockId 2))
+        , (2, [assign 7 (make 1), assign 16 (use (c 1)), assign 16 (copy (m 2))], M.Goto (M.BlockId 10))
+        , (10, [assign 7 (make 2), assign 16 (copy (c 2)), assign 16 (use (c 1))], M.Call (M.Const (M.CFn "produce")) [] (l 11) (M.BlockId 20))
+        , (20, [], M.Return)]]
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        ((0, TInt) : [(i, refList) | i <- [1] ++ [3..13] ++ [16..18]]) ++
+        [(2, list (choice TBool)), (14, list TInt), (15, TMutRef (choice TInt)), (30, choice TInt)
+        , (31, list refList), (32, named "List" TInt)]]
+    types = Map.fromList
+        [("Choice<Int>", M.EnumDecl [("Pick", [("value", mr)])])
+        , ("Choice<Bool>", M.EnumDecl [("Pick", [("value", sr)])])
+        , ("List<Int>", M.StructDecl [("ordinary", mr)])]
+    mainFn = M.Function "main" [l 10, l 14, l 15] (Just TInt) locals blocks [] [] [] [] [] M.emptySpec
+    program = M.Program types Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
+        (Map.singleton "List" "StorageList") Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines

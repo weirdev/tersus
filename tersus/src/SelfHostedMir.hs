@@ -8,6 +8,7 @@ module SelfHostedMir
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, heldParamsForTest, validationLivenessForTest
+    , literalListLength, localReferenceLeavesForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2405,6 +2406,9 @@ localReferenceLeaves storage types fn = go []
     shape seen _ (M.Use op) = operandLocal op >>= go seen
     shape seen _ (M.CopyOf op) = operandLocal op >>= go seen
     shape _ _ _ = Nothing
+
+localReferenceLeavesForTest :: M.Program -> M.Function -> M.Local -> Maybe [([M.RefStep], Type)]
+localReferenceLeavesForTest p = localReferenceLeaves (M.progStorage p) (M.progTypes p)
 
 candidatePlaces :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe (RefTargets, RefMembers)
 candidatePlaces storage alias types functions fn = do
