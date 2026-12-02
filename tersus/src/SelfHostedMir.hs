@@ -8,7 +8,7 @@ module SelfHostedMir
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
-    , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest
+    , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest, candidateRoundForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2488,32 +2488,15 @@ candidateStatement storage types fn = transfer
             | isReference src = memberInsert (root, path) (roots targets src) table
             | otherwise = foldl (\m ((r, sub), points) -> if r == src then memberInsert (root, path ++ sub) points m else m) table (members)
 
-candidateStatementsForTest :: M.Program -> M.Function -> Maybe (RefTargets, RefMembers)
-candidateStatementsForTest p fn = do
-    guard (candidateInputsSupported storage types functions fn)
-    (_, initial) <- candidateInitial storage types functions fn
-    pure (foldl (candidateStatement storage types fn) initial (concatMap M.blockStatements (Map.elems (M.fnBlocks fn))))
+candidateCall :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> (RefTargets, RefMembers) -> M.Terminator -> (RefTargets, RefMembers)
+candidateCall storage types functions fn = call
   where
-    storage = M.progStorage p
-    types = M.progTypes p
-    functions = M.progFunctions p
-
-candidatePlaces :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe (RefTargets, RefMembers)
-candidatePlaces storage alias types functions fn = do
-    (held, initial) <- candidateInitial storage types functions fn
-    close held 0 initial
-  where
-    stmts = concatMap M.blockStatements (Map.elems (M.fnBlocks fn))
-    terms = [(bid, M.blockTerminator blk) | (bid, blk) <- Map.toList (M.fnBlocks fn)]
     localTy l = M.localType <$> Map.lookup l (M.fnLocals fn)
     isReference l = maybe False referenceType (localTy l)
-    produced = [d | M.Assign d _ <- stmts, isReference d] ++ [d | (_, M.Call _ _ d _) <- terms, isReference d]
-    heldProduced = nub [d | d <- [d' | M.Assign d' _ <- stmts] ++ [d' | (_, M.Call _ _ d' _) <- terms], not (isReference d), maybe False (typeContainsReferences storage types . unref) (localTy d)]
     roots = candidateRoots isReference
     bounded targets members source = nub (roots targets source ++ concat
         [points | (root, Just prefix) <- roots targets source, ((owner, path), points) <- members, owner == root, prefix `isPrefixOf` path])
-    calleeAt _ = candidateCallee functions
-    call (targets, members) (bid, M.Call called args dest _) = case calleeAt bid called of
+    call (targets, members) (M.Call called args dest _) = case candidateCallee functions called of
         Just callee ->
             let sources = [(src, scalarIdentity callee p) | (p, arg) <- zip (M.fnParams callee) args, p `elem` M.fnFrom callee, Just src <- [operandLocal arg]]
                 points = case exactPoint targets members callee sources of
@@ -2556,6 +2539,44 @@ candidatePlaces storage alias types functions fn = do
     scalarIdentity callee param = case (M.fnReturns callee, M.localType <$> Map.lookup param (M.fnLocals callee)) of
         (Just result, Just source) -> referenceType result && scalarType (unref result) && unref result == unref source
         _ -> False
+
+candidateStatements :: Storage -> Map.Map Name M.TypeDecl -> M.Function -> (RefTargets, RefMembers) -> (RefTargets, RefMembers)
+candidateStatements storage types fn initial =
+    foldl (candidateStatement storage types fn) initial (concatMap M.blockStatements (Map.elems (M.fnBlocks fn)))
+
+candidateRound :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> (RefTargets, RefMembers) -> (RefTargets, RefMembers)
+candidateRound storage types functions fn initial =
+    foldl (candidateCall storage types functions fn) (candidateStatements storage types fn initial) (map M.blockTerminator (Map.elems (M.fnBlocks fn)))
+
+candidateStatementsForTest, candidateRoundForTest :: M.Program -> M.Function -> Maybe (RefTargets, RefMembers)
+candidateStatementsForTest = candidatePassForTest $ \storage types _ -> candidateStatements storage types
+candidateRoundForTest = candidatePassForTest candidateRound
+
+candidatePassForTest
+    :: (Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> (RefTargets, RefMembers) -> (RefTargets, RefMembers))
+    -> M.Program -> M.Function -> Maybe (RefTargets, RefMembers)
+candidatePassForTest pass p fn = do
+    guard (candidateInputsSupported storage types functions fn)
+    (_, initial) <- candidateInitial storage types functions fn
+    pure (pass storage types functions fn initial)
+  where
+    storage = M.progStorage p
+    types = M.progTypes p
+    functions = M.progFunctions p
+
+candidatePlaces :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe (RefTargets, RefMembers)
+candidatePlaces storage alias types functions fn = do
+    (held, initial) <- candidateInitial storage types functions fn
+    close held 0 initial
+  where
+    stmts = concatMap M.blockStatements (Map.elems (M.fnBlocks fn))
+    terms = [(bid, M.blockTerminator blk) | (bid, blk) <- Map.toList (M.fnBlocks fn)]
+    localTy l = M.localType <$> Map.lookup l (M.fnLocals fn)
+    isReference l = maybe False referenceType (localTy l)
+    produced = [d | M.Assign d _ <- stmts, isReference d] ++ [d | (_, M.Call _ _ d _) <- terms, isReference d]
+    heldProduced = nub [d | d <- [d' | M.Assign d' _ <- stmts] ++ [d' | (_, M.Call _ _ d' _) <- terms], not (isReference d), maybe False (typeContainsReferences storage types . unref) (localTy d)]
+    roots = candidateRoots isReference
+    calleeAt _ = candidateCallee functions
     unstable = unstableIndexLocals fn
     stabilize (root, Just path) | any (\s -> case s of M.RefIndex o -> maybe False (`Set.member` unstable) (operandLocal o); _ -> False) path = (root, Nothing)
     stabilize point = point
@@ -2571,7 +2592,7 @@ candidatePlaces storage alias types functions fn = do
     preservesCall _ _ _ = True
     close held count info@(targets, members) = do
         guard (count <= 100 && candidateInputsSupported storage types functions fn)
-        let (nextTargets, nextMembers) = foldl call (foldl (candidateStatement storage types fn) info stmts) terms
+        let (nextTargets, nextMembers) = candidateRound storage types functions fn info
             next = (Map.map (sortOn show . nub . map stabilize) nextTargets, sortOn (show . fst) [(key, sortOn show (nub (map stabilize values))) | (key, values) <- nextMembers])
             points = concat (Map.elems (fst next)) ++ concatMap snd (snd next)
         guard (all (\(_, path) -> maybe True ((<= 16) . length) path) points)

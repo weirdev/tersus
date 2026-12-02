@@ -13,7 +13,7 @@ import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
 import mir::encode::types {
-    TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType,
+    TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType, noType,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
     fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
     typeContainsReferences, listHasString
@@ -1528,7 +1528,7 @@ struct CandidatePlacesState {
     targets: HashMap<Int, List<CandidatePoint>>,
     members: List<CandidateMember>
 };
-struct CandidateStatementSweep { ok: Bool, places: CandidatePlacesState };
+struct CandidatePassResult { ok: Bool, places: CandidatePlacesState };
 
 fn emptyCandidatePlaces() -> CandidatePlacesState ~ {
     return CandidatePlacesState { targets: HashMap::new(), members: [] };
@@ -1806,23 +1806,23 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
     return places;
 };
 
-fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidateStatementSweep ~ {
+fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     if !candidateInputsSupported(storage, table, fns, fnInfo) {
-        return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() };
+        return CandidatePassResult { ok: false, places: emptyCandidatePlaces() };
     };
     held = heldParams(storage, table, fns, fnInfo);
-    if !held.ok { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+    if !held.ok { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
     private = [];
     for param in &held.params { private = push(private, param.localId); };
     places = emptyCandidatePlaces();
     for param in &fnInfo.params {
-        if !fnInfo.locals.contains(param) { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+        if !fnInfo.locals.contains(param) { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
         decl = fnInfo.locals.lookupRef(param);
         if referenceType(&(*decl).ty) {
             places = CandidatePlacesState { targets: places.targets.insert(param, [CandidatePoint { root: param, known: false, path: [] }]), ..places };
         };
         leaves = referenceLeaves(storage, table, unref(&(*decl).ty));
-        if !leaves.ok { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+        if !leaves.ok { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
         known = intListHas(&private, param);
         for leaf in &leaves.leaves {
             path = [];
@@ -1831,9 +1831,7 @@ fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashM
             places = CandidatePlacesState { members: push(places.members, CandidateMember { owner: param, path: clone(leaf.path), points: [point] }), ..places };
         };
     };
-    ids = [];
-    for blk in &fnInfo.blocks { ids = push(ids, blk.id); };
-    for index in sortedOrder(&ids) {
+    for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
             blk = get(&fnInfo.blocks, index);
             n = size(&blk.lines);
@@ -1844,5 +1842,188 @@ fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashM
             };
         };
     };
-    return CandidateStatementSweep { ok: true, places: places };
+    return CandidatePassResult { ok: true, places: places };
+};
+
+fn candidateBlockOrder(fnInfo: &FnInfo) -> List<Int> ~ {
+    ids = [];
+    for blk in &fnInfo.blocks { ids = push(ids, blk.id); };
+    return sortedOrder(&ids);
+};
+
+fn candidateBounded(fnInfo: &FnInfo, places: &CandidatePlacesState, source: Int) -> List<CandidatePoint> ~ {
+    roots = candidateRoots(fnInfo, places, source);
+    nested = [];
+    for point in &roots {
+        if point.known {
+            for row in &places.members {
+                if row.owner = point.root && refStepPrefixOf(&point.path, &row.path) {
+                    nested = appendCandidatePoints(nested, &row.points);
+                };
+            };
+        };
+    };
+    return uniqueCandidatePoints(&roots, &nested);
+};
+
+struct CandidateSource { localId: Int, scalarIdentity: Bool };
+
+fn candidateScalarIdentity(callee: &FnInfo, param: Int) -> Bool ~ {
+    if !callee.hasReturn || !referenceType(&callee.retType) || !callee.locals.contains(&param) { return false; };
+    result = unref(&callee.retType);
+    decl = callee.locals.lookupRef(&param);
+    return scalarType(&result) && sameTokens(&result, unref(&(*decl).ty));
+};
+
+fn candidateSources(callee: &FnInfo, args: &List<List<Token>>) -> List<CandidateSource> ~ {
+    sources = [];
+    for i in 0..size(&callee.params) {
+        if i >= size(args) { return sources; };
+        param = get(&callee.params, i);
+        if intListHas(&callee.fromLocals, param) {
+            source = operandLocalTok(get(args, i));
+            if source.found {
+                sources = push(sources, CandidateSource { localId: source.value, scalarIdentity: candidateScalarIdentity(callee, param) });
+            };
+        };
+    };
+    return sources;
+};
+
+fn candidatePlaceType(table: &TypeTable, fnInfo: &FnInfo, place: &CandidatePoint) -> OptType ~ {
+    if !place.known || !fnInfo.locals.contains(&place.root) { return noType(); };
+    decl = fnInfo.locals.lookupRef(&place.root);
+    current = unref(&(*decl).ty);
+    for step in &place.path {
+        match step {
+            RefStepVal::RefField { owner: owner, field: field } => {
+                fields = fieldsOf(table, &current);
+                if !fields.found || fields.owner != owner { return noType(); };
+                next = fieldTypeLookup(&fields.fields, field);
+                if !next.found { return noType(); };
+                current = next.ty;
+            },
+            RefStepVal::RefIndex { op: index } => { return noType(); },
+        };
+    };
+    return OptType { found: true, ty: current };
+};
+
+fn candidateExactPoint(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, places: &CandidatePlacesState, callee: &FnInfo, sources: &List<CandidateSource>) -> List<CandidatePoint> ~ {
+    if !callee.hasReturn || !referenceType(&callee.retType) || size(sources) = 0 { return []; };
+    for source in sources { if source.scalarIdentity { return []; }; };
+    target = unref(&callee.retType);
+    found = [];
+    for source in sources {
+        bounded = candidateBounded(fnInfo, places, source.localId);
+        for point in &bounded {
+            ty = candidatePlaceType(table, fnInfo, point);
+            if !ty.found { return []; };
+            paths = fieldPaths(storage, true, table, &target, &ty.ty);
+            if !paths.ok { return []; };
+            for suffix in &paths.paths {
+                path = clone(point.path);
+                for step in suffix { path = push(path, RefStepVal::RefField { owner: clone(step.owner), field: clone(step.field) }); };
+                found = push(found, CandidatePoint { root: point.root, known: true, path: path });
+            };
+        };
+    };
+    let empty: List<CandidatePoint> = [];
+    unique = uniqueCandidatePoints(&found, &empty);
+    if size(&unique) = 1 { return unique; };
+    return [];
+};
+
+fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, places: &CandidatePlacesState, callee: &FnInfo, args: &List<List<Token>>) -> List<CandidatePoint> ~ {
+    sources = candidateSources(callee, args);
+    exact = candidateExactPoint(storage, table, fnInfo, places, callee, &sources);
+    if size(&exact) > 0 { return exact; };
+    points = [];
+    for source in &sources {
+        bounded = candidateBounded(fnInfo, places, source.localId);
+        for point in &bounded {
+            if source.scalarIdentity { points = push(points, clone(point)); }
+            else { points = push(points, CandidatePoint { root: point.root, known: false, path: [] }); };
+        };
+    };
+    return points;
+};
+
+fn candidateCallUnknown(fnInfo: &FnInfo, places: &CandidatePlacesState, args: &List<List<Token>>) -> List<CandidatePoint> ~ {
+    let roots: HashSet<Int> = HashSet::new();
+    points = [];
+    for arg in args {
+        source = operandLocalTok(arg);
+        if source.found {
+            bounded = candidateBounded(fnInfo, places, source.value);
+            for point in &bounded {
+                if !HashSet::contains(&roots, &point.root) {
+                    roots = roots.insert(point.root);
+                    points = push(points, CandidatePoint { root: point.root, known: false, path: [] });
+                };
+            };
+        };
+    };
+    return points;
+};
+
+fn candidateInvalidateParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, callee: &FnInfo, param: Int, arg: &List<Token>, unknown: &List<CandidatePoint>) -> CandidatePlacesState ~ {
+    if !intListHas(&callee.mutBorrowed, param) || !callee.locals.contains(&param) { return state; };
+    source = operandLocalTok(arg);
+    if !source.found { return state; };
+    decl = callee.locals.lookupRef(&param);
+    ty = unref(&(*decl).ty);
+    if !typeContainsReferences(storage, table, &ty) { return state; };
+    leaves = referenceLeaves(storage, table, &ty);
+    if !leaves.ok { return state; };
+    roots = candidateRoots(fnInfo, &state, source.value);
+    places = state;
+    for point in &roots {
+        if point.known {
+            for leaf in &leaves.leaves {
+                path = concatRefPaths(&point.path, &leaf.path);
+                places = CandidatePlacesState { members: candidateMemberInsert(places.members, point.root, path, unknown), ..places };
+            };
+        };
+    };
+    return places;
+};
+
+fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, callee: &FnInfo, call: &ParsedCall) -> CandidatePlacesState ~ {
+    points = candidateCallPoints(storage, table, fnInfo, &state, callee, &call.args);
+    unknown = candidateCallUnknown(fnInfo, &state, &call.args);
+    places = state;
+    for i in 0..size(&callee.params) {
+        if i < size(&call.args) {
+            places = candidateInvalidateParam(storage, table, fnInfo, places, callee, get(&callee.params, i), get(&call.args, i), &unknown);
+        };
+    };
+    if candidateIsRef(fnInfo, call.dest) { return addCandidateTargets(places, call.dest, points); };
+    leaves = localReferenceLeaves(storage, table, fnInfo, call.dest);
+    if leaves.ok {
+        for leaf in &leaves.leaves {
+            places = CandidatePlacesState { members: candidateMemberInsert(places.members, call.dest, clone(leaf.path), &points), ..places };
+        };
+    };
+    return places;
+};
+
+fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall) -> CandidatePlacesState ~ {
+    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return state; };
+    return candidateApplyCall(storage, table, fnInfo, state, fns.lookupRef(&call.calleeName), call);
+};
+
+fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+    sweep = candidateStatementSweep(storage, table, fns, fnInfo);
+    if !sweep.ok { return sweep; };
+    places = sweep.places;
+    for index in candidateBlockOrder(fnInfo) {
+        if index >= 0 && index < size(&fnInfo.blocks) {
+            blk = get(&fnInfo.blocks, index);
+            term = blockTermLine(blk);
+            call = parseCallTerm(&term);
+            places = candidateTransferCall(storage, table, fns, fnInfo, places, &call);
+        };
+    };
+    return CandidatePassResult { ok: true, places: places };
 };

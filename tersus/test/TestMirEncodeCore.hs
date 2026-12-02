@@ -18,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -44,6 +44,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "literal list lengths and local reference leaves match decoded MIR3" localReferenceLeavesParity
     , TestCase "candidate input refusals and unstable index locals match decoded MIR3" candidateInputsParity
     , TestCase "candidate seeds and the ordered statement sweep match decoded MIR3" candidateStatementsParity
+    , TestCase "candidate calls use the full statement sweep and numeric call order" candidateRoundParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -798,31 +799,25 @@ candidateInputFixtures = scalarFixture id program `bindResult` \(input, decoded)
     program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
 
-candidateStatementsParity :: IO TestResult
-candidateStatementsParity = withProbe $ \exe -> case candidateStatementFixtures of
+candidateStatementsParity, candidateRoundParity :: IO TestResult
+candidateStatementsParity = candidatePassParity "candidate-statements" candidateStatementFixtures
+candidateRoundParity = candidatePassParity "candidate-round" candidateRoundFixtures
+
+candidatePassParity :: String -> Result (String, [(String, String)]) String -> IO TestResult
+candidatePassParity mode fixtures = withProbe $ \exe -> case fixtures of
     Error e -> pure (Just e)
     Ok (input, cases) -> foldr orElse Nothing <$> mapM (compareCase exe input) cases
   where
     compareCase exe input (name, expected) = do
-        actual <- runWithInputFull exe ("candidate-statements " ++ T.quoteWireName name ++ "\n" ++ input)
+        actual <- runWithInputFull exe (mode ++ " " ++ T.quoteWireName name ++ "\n" ++ input)
         pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
 
-candidateStatementFixtures :: Result (String, [(String, String)]) String
-candidateStatementFixtures = scalarFixture reorderBlocks program `bindResult` \(input, decoded) ->
-    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+candidateRows :: Maybe (Map.Map M.Local [(M.Local, Maybe [M.RefStep])], [((M.Local, [M.RefStep]), [(M.Local, Maybe [M.RefStep])])]) -> [String]
+candidateRows Nothing = ["NONE"]
+candidateRows (Just (targets, members)) = "OK" :
+    [unwords ["target", local dest, points ps] | (dest, ps) <- Map.toAscList targets]
+    ++ [unwords ["member", local owner, path steps, points ps] | ((owner, steps), ps) <- members]
   where
-    checkOracle decoded (f, accepted, mustContain) =
-        let name = M.fnName f
-            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
-            actual = candidateStatementsForTest decoded target
-            rows = case actual of
-                Nothing -> ["NONE"]
-                Just (targets, members) -> "OK" :
-                    [unwords ["target", local dest, points ps] | (dest, ps) <- Map.toAscList targets]
-                    ++ [unwords ["member", local owner, path steps, points ps] | ((owner, steps), ps) <- members]
-         in if (head rows == "OK") == accepted && all (`elem` rows) mustContain
-            then Ok (name, unlines rows)
-            else Error (name ++ ": unexpected Haskell statement sweep " ++ show rows)
     local (M.Local n) = show n
     path steps = unwords (show (length steps) : map step steps)
     step (M.RefField owner field) = unwords ["field", quote owner, quote field]
@@ -831,12 +826,26 @@ candidateStatementFixtures = scalarFixture reorderBlocks program `bindResult` \(
     step (M.RefIndex (M.Const (M.CInt n))) = "index const int " ++ show n
     step other = error ("Unexpected reference index in candidate fixture: " ++ show other)
     points ps = unwords (show (length ps) : [local root ++ " " ++ maybe "?" path steps | (root, steps) <- ps])
-    reorderBlocks input = case break (== "block 2") (lines input) of
-        (before, two@(_:_)) -> case break (== "block 10") two of
-            (body2, ten@(_:_)) -> let (body10, rest) = break (== "block 20") ten
-                                 in unlines (before ++ body10 ++ body2 ++ rest)
-            _ -> input
+
+reorderCandidateBlocks :: String -> String
+reorderCandidateBlocks input = case break (== "block 2") (lines input) of
+    (before, two@(_:_)) -> case break (== "block 10") two of
+        (body2, ten@(_:_)) -> let (body10, rest) = break (== "block 20") ten
+                             in unlines (before ++ body10 ++ body2 ++ rest)
         _ -> input
+    _ -> input
+
+candidateStatementFixtures :: Result (String, [(String, String)]) String
+candidateStatementFixtures = scalarFixture reorderCandidateBlocks program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, accepted, mustContain) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            rows = candidateRows (candidateStatementsForTest decoded target)
+         in if (head rows == "OK") == accepted && all (`elem` rows) mustContain
+            then Ok (name, unlines rows)
+            else Error (name ++ ": unexpected Haskell statement sweep " ++ show rows)
     l = M.Local
     b = M.BlockId
     c = M.Copy . l
@@ -919,6 +928,111 @@ candidateStatementFixtures = scalarFixture reorderBlocks program `bindResult` \(
     functions = Map.fromList [(M.fnName f, f) | (f, _, _) <- drop 1 cases]
     program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
+
+candidateRoundFixtures :: Result (String, [(String, String)]) String
+candidateRoundFixtures = scalarFixture reorderCandidateBlocks program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, expected) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            rows = candidateRows (candidateRoundForTest decoded target)
+            matches = case expected of
+                Nothing -> rows == ["NONE"]
+                Just [] -> rows == ["OK"]
+                Just wanted -> head rows == "OK" && all (`elem` rows) wanted
+         in if matches then Ok (name, unlines rows) else Error (name ++ ": unexpected Haskell candidate round " ++ show rows)
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    field = M.RefField
+    loan dest root steps mutable = set dest (M.Borrow (l root) steps mutable)
+    block n rows term = (b n, M.BasicBlock rows term)
+    direct = M.Const . M.CFn
+    invoke callee args dest next = M.Call (direct callee) args (l dest) (b next)
+    fn name params ret blocks = M.Function name (map l params) (Just ret) locals
+        (Map.fromList blocks) [] [] [] [] [] M.emptySpec
+    once name params rows called args dest = fn name params TInt
+        [block 0 rows (M.Call called args (l dest) (b 1)), block 1 [] M.Return]
+    callee name params result from updates = (fn name params result [block 0 [] M.Return])
+        { M.fnFrom = map l from, M.fnMutBorrowed = map l updates }
+    shared = TRef TInt
+    named name = TNamed name []
+    node = named "Node"
+    holder = named "Holder"
+    locals = Map.fromList [(l n, M.LocalDecl ty Nothing) | (n, ty) <-
+        [(0, TInt), (1, node), (2, named "Outer"), (3, TInt), (4, TInt), (5, TRef TBool), (6, TBool), (7, TBool),
+         (8, holder), (9, holder), (10, TArrayOf node (T.SizeConst 2)), (11, named "Family"),
+         (12, TMutRef holder), (13, TMutRef holder), (14, TRef TBool), (15, named "Ambiguous"),
+         (16, named "Sealed"), (17, TRef holder), (18, TRef holder), (19, holder), (20, named "Opaque"),
+         (25, TFn [shared] TInt), (26, TFn [shared] shared), (30, TRef node), (31, TRef node)]
+        ++ [(n, shared) | n <- [40..46]]]
+    mainFn = fn "main" [] TInt [block 0 [] M.Return]
+    ordered = fn "ordered" [] TInt
+        [ block 0 [] (M.Goto (b 2))
+        , block 2 [] (invoke "identity" [int 0, m 40] 41 10)
+        , block 10 [] (invoke "identity" [int 0, c 41] 42 20)
+        , block 20 [set 43 (M.Use (c 41)), loan 40 1 [field "Node" "value"] False] M.Return
+        ]
+    family =
+        [ loan 5 6 [] False, loan 14 7 [] False
+        , set 8 (M.MakeData "Holder" [("slot", c 5)]), set 9 (M.MakeData "Holder" [("slot", c 14)])
+        , set 11 (M.MakeData "Family" [("left", c 8), ("right", c 9)])
+        , loan 12 11 [field "Family" "left"] True, loan 13 11 [field "Family" "right"] True
+        ]
+    snapshot = fn "snapshot" [] TInt
+        [ block 0 family (invoke "mutProject" [c 12, c 13, c 3] 40 1)
+        , block 1 [] (invoke "projectHolder" [c 12] 41 2)
+        , block 2 [] M.Return
+        ]
+    unknownUpdate = once "unknownUpdateRoot" [12] [] (direct "mutProject") [c 12, int 0, c 3] 40
+    cases =
+        [ (mainFn, Just [])
+        , (ordered, Just ["target 41 1 1 1 field \"Node\" \"value\"", "target 42 1 1 1 field \"Node\" \"value\"", "target 43 0"])
+        , (once "uniqueNestedAndDeduped" [] [loan 30 2 [field "Outer" "inner"] False] (direct "projectPair") [c 30, c 30] 40,
+             Just ["target 40 1 2 2 field \"Outer\" \"inner\" field \"Node\" \"value\""])
+        , (once "unknownAmongKnown" [31] [loan 30 2 [field "Outer" "inner"] False] (direct "projectPair") [c 30, c 31] 40,
+             Just ["target 40 2 2 ? 31 ?"])
+        , (once "indexedRoot" [] [loan 30 10 [M.RefIndex (int 0)] False] (direct "projectPair") [c 30, c 30] 40,
+             Just ["target 40 2 10 ? 10 ?"])
+        , (once "ambiguousFields" [] [] (direct "projectAmbiguous") [c 15] 40, Just ["target 40 1 15 ?"])
+        , (once "incompleteFieldPaths" [] [] (direct "projectSealed") [c 16] 40, Just ["target 40 1 16 ?"])
+        , (once "mixedFromKeepsScalarIdentity" [] [loan 40 1 [field "Node" "value"] False] (direct "mixed") [c 40, c 1] 41,
+             Just ["target 41 2 1 1 field \"Node\" \"value\" 1 ?"])
+        , (snapshot, Just
+            [ "target 40 1 11 2 field \"Family\" \"left\" field \"Holder\" \"value\""
+            , "target 41 6 11 ? 11 ? 6 ? 7 ? 3 ? 6 ?"
+            , "member 11 2 field \"Family\" \"left\" field \"Holder\" \"slot\" 5 11 ? 6 ? 7 ? 3 ? 6 0"
+            , "member 11 2 field \"Family\" \"right\" field \"Holder\" \"slot\" 5 11 ? 6 ? 7 ? 3 ? 7 0"
+            ])
+        , (once "aggregateResult" [] family (direct "carry") [c 12] 9,
+             Just ["member 9 1 field \"Holder\" \"slot\" 3 11 ? 6 ? 7 0"])
+        , (unknownUpdate, Just ["target 40 1 12 ?", "member 12 1 field \"Holder\" \"slot\" 1 12 ?"])
+        , (once "missingDirectScalar" [] [] (direct "notFound") [c 40] 0, Just [])
+        , (once "indirectScalar" [] [] (c 25) [c 40] 0, Just [])
+        , (once "missingDirectReference" [] [] (direct "notFound") [c 40] 41, Nothing)
+        , (once "indirectReference" [] [] (c 26) [c 40] 41, Nothing)
+        , (once "indirectHolder" [] [] (c 25) [c 8] 0, Nothing)
+        ]
+    types = Map.fromList [(name, M.StructDecl fields) | (name, fields) <-
+        [("Node", [("value", TInt)]), ("Outer", [("inner", node)]), ("Holder", [("value", TInt), ("slot", TRef TBool)]),
+         ("Family", [("left", holder), ("right", holder)]), ("Ambiguous", [("a", TInt), ("b", TInt)]),
+         ("Sealed", [("value", TInt), ("others", TArrayOf TInt (T.SizeConst 2))])]]
+    callees =
+        [ callee "identity" [4, 40] shared [40] []
+        , callee "projectPair" [30, 31] shared [30, 31] []
+        , callee "projectAmbiguous" [15] shared [15] []
+        , callee "projectSealed" [16] shared [16] []
+        , callee "mixed" [40, 1] shared [40, 1] []
+        , callee "mutProject" [12, 13, 4] shared [12] [12, 13]
+        , callee "projectHolder" [17] shared [17] []
+        , callee "carry" [17] holder [17] []
+        ]
+    functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
+    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines
