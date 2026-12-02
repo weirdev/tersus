@@ -7,6 +7,7 @@ module MirData
     , writeProgramWithGhosts
     , writeOwnedProgramWithGhosts
     , readProgram
+    , readProgramBytes
     , forNative
     , writeLowered
     , writeCheckedLowered
@@ -428,7 +429,13 @@ localDeclP = do
     pure (l, LocalDecl t source)
 
 readProgram :: String -> Result Program String
-readProgram text = case lines text of
+readProgram = readProgramLines . lines
+
+readProgramBytes :: [B.ByteString] -> Result Program String
+readProgramBytes = readProgramLines . map B.unpack
+
+readProgramLines :: [String] -> Result Program String
+readProgramLines input = case input of
     "tersus-mir 1" : rest -> readRecords rest
     "tersus-mir 2" : rest -> readRecords rest
     _ -> Error "not the MIR as data: the first line should be tersus-mir 1 or 2"
