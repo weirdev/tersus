@@ -4,7 +4,7 @@ import Control.Exception (evaluate)
 import Control.Monad (foldM, forM)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import System.Directory (doesDirectoryExist, listDirectory)
-import System.FilePath ((</>), takeFileName)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.Exit (ExitCode (..))
 
 import qualified AstData as A
@@ -138,14 +138,29 @@ corpusParity batch = do
                                 else comparePreparedPackage processors resolver entry
                             else pure ([], Nothing)
                         pure [(path, report) | path <- members]
-                    let prepared = Map.fromList (concat reports)
+                    let prepared0 = Map.fromList (concat reports)
+                        workers = max 1 (min 4 processors)
+                        unpreparedDirs = Map.fromListWith (\_ old -> old)
+                            [ (takeDirectory path, path)
+                            | (path, _) <- sources
+                            , Modules.InPackage _ _ <- [Modules.discoverEntry resolver path]
+                            , takeFileName path /= "package.tersus"
+                            , Map.notMember path prepared0
+                            ]
+                    extraReports <- boundedConcurrently workers
+                        [ (,) dir <$> comparePreparedPackage 1 resolver entryPath
+                        | (dir, entryPath) <- Map.toList unpreparedDirs
+                        ]
+                    let extraByDir = Map.fromList extraReports
                     mapM_ (putStrLn . ("Native corpus file: " ++) . fst) sources
-                    results <- boundedConcurrently processors $ flip map sources $ \(path, source) -> do
+                    results <- boundedConcurrently workers $ flip map sources $ \(path, source) -> do
                         result <- case Modules.discoverEntry resolver path of
                             Modules.InPackage _ _ | takeFileName path /= "package.tersus" ->
-                                case Map.lookup path prepared of
+                                case Map.lookup path prepared0 of
                                     Just report -> pure (observedSource source report)
-                                    Nothing -> observedSource source <$> comparePreparedPackage 1 resolver path
+                                    Nothing -> case Map.lookup (takeDirectory path) extraByDir of
+                                        Just report -> pure (observedSource source report)
+                                        Nothing -> observedSource source <$> comparePreparedPackage 1 resolver path
                             _ -> do
                                 ast <- compareSource tersusData source
                                 wire <- pairedFile source
@@ -260,7 +275,9 @@ pairedWith reading parsers decls source = do
     pure result
 
 sameParserFile :: Either String (ParsedFile, Decls) -> Either String (ParsedFile, Decls) -> TestResult
-sameParserFile (Right (a, da)) (Right (b, db)) = testAssertEq a b <> testAssertEq (File.writeParsedFile a da) (File.writeParsedFile b db)
+sameParserFile (Right (a, da)) (Right (b, db))
+    | a == b && da == db = Nothing
+    | otherwise = testAssertEq a b <> testAssertEq (File.writeParsedFile a da) (File.writeParsedFile b db)
 sameParserFile (Left a) (Left b) | not (ParserSeed.toolFailure a || ParserSeed.toolFailure b) = Nothing
 sameParserFile (Left e) _ = Just ("first parser: " ++ e)
 sameParserFile _ (Left e) = Just ("second parser: " ++ e)
