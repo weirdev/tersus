@@ -208,10 +208,15 @@ formatWorkerReply outBytes errBytes code =
     let fullOut = if code == 0 then outBytes else outBytes <> Bytes.pack (show code ++ "\n")
      in (ExitSuccess, fullOut, Bytes.unpack errBytes)
 
+-- Recycle persistent workers after large requests/replies so the freestanding pool allocator
+-- never retains multi-gigabyte peaks from full-compiler links across subsequent small tests.
+workerRetainLimitBytes :: Int
+workerRetainLimitBytes = 4194304
+
 runToolBytes :: FilePath -> String -> IO (ExitCode, Bytes.ByteString, String)
 runToolBytes exe input = do
     let body = Bytes.pack input
-    if not (isFrameSafe body)
+    if not (isFrameSafe body) || B.length body > workerRetainLimitBytes
         then runWithInputFullBytes exe input
         else do
             supported <- supportsWorker exe
@@ -226,7 +231,9 @@ runToolBytes exe input = do
                                 reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
                                 case reply of
                                     Just (outBytes, errBytes, code) -> do
-                                        returnWorker exe worker
+                                        if B.length outBytes > workerRetainLimitBytes
+                                            then closeWorker worker
+                                            else returnWorker exe worker
                                         pure (Just (formatWorkerReply outBytes errBytes code))
                                     Nothing -> do
                                         closeWorker worker
@@ -269,10 +276,13 @@ runToolWithWorker exe buildBody fallbackInput = do
                                 reply <- restore (exchangeWorker worker body) `onException` closeWorker worker
                                 case reply of
                                     Just (outBytes, errBytes, code) -> do
-                                        if code == 0 && B.null errBytes && not (Set.null newPuts)
-                                            then writeIORef (wCached worker) (Set.union cached newPuts)
-                                            else pure ()
-                                        returnWorker exe worker
+                                        if B.length body > workerRetainLimitBytes || B.length outBytes > workerRetainLimitBytes
+                                            then closeWorker worker
+                                            else do
+                                                if code == 0 && B.null errBytes && not (Set.null newPuts)
+                                                    then writeIORef (wCached worker) (Set.union cached newPuts)
+                                                    else pure ()
+                                                returnWorker exe worker
                                         pure (Just (formatWorkerReply outBytes errBytes code))
                                     Nothing -> do
                                         closeWorker worker

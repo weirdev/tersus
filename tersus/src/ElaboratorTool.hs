@@ -180,8 +180,11 @@ runViaWorker exe parts = do
                         res <- restore (callWorker w payload) `onException` closeWorker w
                         case res of
                             Right linesOut -> do
-                                writeIORef (wSeen w) seen1
-                                modifyMVar_ (epIdle pool) (pure . (w :))
+                                if B.length payload > 2097152 || length linesOut > 20000
+                                    then closeWorker w
+                                    else do
+                                        writeIORef (wSeen w) seen1
+                                        modifyMVar_ (epIdle pool) (pure . (w :))
                                 recordStat (1, 0, hits, misses, 0)
                                 pure (Just linesOut)
                             Left _ -> do
