@@ -2,7 +2,7 @@ module TestMirEncodeCore (testMirEncodeCore) where
 
 import Control.Concurrent.MVar (MVar, newMVar)
 import Data.Char (toLower)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, sortOn)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
@@ -18,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -45,6 +45,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "candidate input refusals and unstable index locals match decoded MIR3" candidateInputsParity
     , TestCase "candidate seeds and the ordered statement sweep match decoded MIR3" candidateStatementsParity
     , TestCase "candidate calls use the full statement sweep and numeric call order" candidateRoundParity
+    , TestCase "candidate closure, Haskell ordering, and modelled refusals match decoded MIR3" candidateResultParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -1032,6 +1033,110 @@ candidateRoundFixtures = scalarFixture reorderCandidateBlocks program `bindResul
         , callee "carry" [17] holder [17] []
         ]
     functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
+    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+
+candidateResultParity :: IO TestResult
+candidateResultParity = candidatePassParity "candidate-result" candidateResultFixtures
+
+candidateResultFixtures :: Result (String, [(String, String)]) String
+candidateResultFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (check decoded) cases)
+  where
+    check decoded (f, expectedModelled, expectedRows) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            (modelled, result) = candidateResultForTest decoded target
+            rows = case result of
+                Nothing -> ["NONE"]
+                Just (targets, members) -> "OK" :
+                    [unwords ("target" : show n : map show ps) | (M.Local n, ps) <- Map.toAscList targets]
+                    ++ [unwords ("member" : show key : map show ps) | (key, ps) <- members]
+            agrees = case expectedRows of
+                Nothing -> rows == ["NONE"]
+                Just [] -> rows == ["OK"]
+                Just wanted -> head rows == "OK" && all (`elem` rows) wanted
+            status = if modelled then "MODELLED 1" else "MODELLED 0"
+         in if agrees && expectedModelled == modelled then Ok (name, unlines (status : rows))
+            else Error (name ++ ": Haskell candidate result " ++ show (status, take 16 rows))
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    plain = M.Use (int 0)
+    field = M.RefField
+    loan dest root steps = set dest (M.Borrow (l root) steps False)
+    block n rows term = (b n, M.BasicBlock rows term)
+    call name args dest next = M.Call (M.Const (M.CFn name)) args (l dest) (b next)
+    fn name params blocks = M.Function name (map l params) (Just TInt) locals
+        (Map.fromList blocks) [] [] [] [] [] M.emptySpec
+    one name params rows = fn name params [block 0 rows M.Return]
+    invoke name params rows callee args = fn name params [block 0 rows (call callee args 0 1), block 1 [] M.Return]
+    point root path = (l root, path) :: (M.Local, Maybe [M.RefStep])
+    target dest ps = unwords ("target" : show (dest :: Int) : map show ps)
+    member owner path ps = unwords ("member" : show (l owner, path) : map show ps)
+    ref = TRef TInt
+    mut = TMutRef TInt
+    named name = TNamed name []
+    locals = Map.fromList [(l n, M.LocalDecl ty Nothing) | (n, ty) <-
+        [(n, TInt) | n <- [-10, -2, 0, 1, 2, 3, 5, 10]] ++
+        [(4, TArrayOf TInt (T.SizeConst 2)), (6, named "Private"), (7, mut), (8, mut),
+         (9, named "Holder"), (11, named "Holder"), (12, TMutRef (named "Private")),
+         (-4, named "Holder"), (-11, named "Holder")]
+        ++ [(n, ref) | n <- [20..35] ++ [100..200]]]
+    mainFn = one "main" [] []
+    reverseChain name edges = one name []
+        ([set n (M.Use (c (n + 1))) | n <- [100..99 + edges]] ++ [loan (100 + edges) 1 []])
+    orderRoots = [l (-10), l (-2), l 10, l 2]
+    knownTargets = [(root, Just ([] :: [M.RefStep])) | root <- orderRoots]
+    names = ["z", "a", "\233\&2", "\14\&H", "quot\"e", "a\\b", "\DEL", "\n"]
+    paths = map (\name -> [field "Weird" name]) names
+    weirdConst = M.CData "caf\233\&9" [("x\"", M.CList [M.CInt (-23), M.CBool False]), ("y", M.CArray [M.CFn "escaped\\fn", M.CInt (10 ^ (25 :: Int))])]
+    constPath = [M.RefIndex (M.Const weirdConst), M.RefIndex (M.Move (l (-2))), M.RefIndex (int (-10))]
+    quotedPaths = constPath : paths
+    unstable = [set 3 plain, set 3 plain]
+    stablePath = [M.RefIndex (c 5)]
+    unstablePath = [M.RefIndex (c 3)]
+    pathAt n = replicate n (M.RefIndex (int 0))
+    slot = [field "Private" "slot"]
+    privateRead = set 7 (M.ReadField (c 6) "Private" "slot")
+    write root suffix = M.AssignRef (l root) suffix plain
+    scalarUpdate = (one "scalarUpdate" [8] []) { M.fnMutBorrowed = [l 8] }
+    cases =
+        [ (mainFn, True, Just [])
+        , (reverseChain "needsLaterRounds" 3, True, Just [target 100 [point 1 (Just [])]])
+        , (reverseChain "exactRoundCap" 99, True, Just [target 100 [point 1 (Just [])]])
+        , (reverseChain "exceedsRoundCap" 100, True, Nothing)
+        , (one "joinedKnownOrdered" [] [loan 20 root [] | root <- [2, 10, -2, -10]], True, Just [target 20 knownTargets])
+        , (one "quotedAndCompoundShowKeys" [] [loan 20 1 path | path <- quotedPaths], True,
+             Just [target 20 (sortOn show [point 1 (Just path) | path <- quotedPaths])])
+        , (one "orderedMembers" [11, -4, 9, -11] [], True,
+             Just [member n [field "Holder" "slot"] [point n Nothing] | n <- [-11, -4, 11, 9]])
+        , (one "joinedUnknown" [] (unstable ++ [loan 20 4 unstablePath, loan 20 4 stablePath]), False,
+             Just [target 20 [point 4 (Just stablePath), point 4 Nothing]])
+        , (one "joinedMissing" [] [loan 20 1 [], loan 20 2 [], set 0 (M.Use (c 20))], False,
+             Just [target 20 [point 1 (Just []), point 2 (Just [])]])
+        , (one "joinedWithCandidateRefusal" [] [loan 20 1 [], loan 20 2 [], set 21 (M.Use (c 22))], False, Nothing)
+        , (one "emptyExpectedMember" [] [set 9 (M.MakeData "Holder" [("slot", c 20)])], True, Nothing)
+        , (one "omittedExpectedMember" [] [set 9 (M.MakeData "Holder" [])], True, Nothing)
+        , (one "stablePeekIsNotAssignment" [] [set 5 plain, M.Peek (l 5) plain, loan 20 4 stablePath], True,
+             Just [target 20 [point 4 (Just stablePath)]])
+        , (one "degradeAndDedup" [] (unstable ++ [loan 20 4 unstablePath, loan 20 4 [M.RefIndex (M.Move (l 3))]]), False,
+             Just [target 20 [point 4 Nothing]])
+        , (one "length16" [] [loan 20 4 (pathAt 16)], True, Just [target 20 [point 4 (Just (pathAt 16))]])
+        , (one "length17" [] [loan 20 4 (pathAt 17)], True, Nothing)
+        , (one "degradeBeforeLengthCheck" [] (unstable ++ [loan 20 4 (replicate 17 (head unstablePath))]), True,
+             Just [target 20 [point 4 Nothing]])
+        , (one "privateLeafWrite" [6] [privateRead, write 7 []], True, Just [target 7 [point 6 (Just slot)]])
+        , (one "otherPrivateWrite" [6] [loan 7 6 [field "Private" "other"], write 7 []], True, Nothing)
+        , (one "wrongSuffixOnPrivate" [6] [privateRead, write 7 [field "Private" "other"]], True, Nothing)
+        , (invoke "privateLeafUpdate" [6] [privateRead] "scalarUpdate" [c 7], True, Just [target 7 [point 6 (Just slot)]])
+        , (invoke "otherPrivateUpdate" [6] [loan 7 6 [field "Private" "other"]] "scalarUpdate" [c 7], True, Nothing)
+        , (invoke "constantUpdateRefusesEvenWithoutHeld" [] [] "scalarUpdate" [int 0], True, Nothing)
+        , (invoke "uncoveredPrivateCall" [6] [] "notFound" [] , True, Nothing)
+        ]
+    types = Map.fromList [("Holder", M.StructDecl [("slot", ref)]), ("Private", M.StructDecl [("slot", mut), ("other", TInt)])]
+    functions = Map.fromList [(M.fnName f, f) | f <- scalarUpdate : [f | (f, _, _) <- drop 1 cases]]
     program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 proofRuleParity :: IO TestResult

@@ -9,6 +9,7 @@ module SelfHostedMir
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
     , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest, candidateRoundForTest
+    , candidateResultForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2757,6 +2758,11 @@ data Aliasing = Aliasing
     , aliasJoined :: Set.Set M.Local -- the references lent more than one place, or copied from one that is
     , aliasCandidates :: Maybe (RefTargets, RefMembers) -- every place each reference and each held reference may be to, when all of the function is described
     }
+
+candidateResultForTest :: M.Program -> M.Function -> (Bool, Maybe (RefTargets, RefMembers))
+candidateResultForTest p fn = (modelled alias, aliasCandidates alias)
+  where
+    alias = aliasingOf (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn
 
 trackedBorrowsForTest :: M.Program -> M.Function -> Map.Map M.Local (M.Local, [M.RefStep])
 trackedBorrowsForTest p fn = aliasBorrows (aliasingOf (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn)
