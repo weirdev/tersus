@@ -262,7 +262,7 @@ measuredWeights =
     , ("testMirEmit:4/4", 3)
     , ("testMirEmitPrograms", 4)
     , ("testMirEmitRecords", 3)
-    , ("testMirEncodeCore", 180)
+    , ("testMirEncodeCore", 662)
     , ("testMirErase", 114)
     , ("testMirEvalLists", 19)
     , ("testMirFusedPasses", 73)
@@ -445,7 +445,7 @@ measuredPeaksMiB =
     , ("testMirEmit:4/4", 1280)
     , ("testMirEmitPrograms", 1280)
     , ("testMirEmitRecords", 1280)
-    , ("testMirEncodeCore", 3584)
+    , ("testMirEncodeCore", 9728)
     , ("testMirErase", 5632)
     , ("testMirEvalLists", 1280)
     , ("testMirFusedPasses", 2048)
@@ -881,6 +881,8 @@ testScheduling names batches = TestList "testScheduling"
             [1 .. count]) [1, 3, 7])
     , testCase "a memory-heavy emitter check admits a small filler, not another large MIR group" $
         testAssertEq (admitWhileRoom ["testMirEmit:1/4", "testMirSupport", "testCli"]) ["testMirEmit:1/4", "testCli"]
+    , testCase "the cold MIR encoder probe cannot overlap the emitter snapshot" $
+        testAssertEq (admitWhileRoom ["testMirEncodeCore", "testMirEmit:1/4"]) ["testMirEncodeCore"]
     , testCase "cold CFG validation and arrays each run apart from the emitter check" $
         testAssertEq [admitWhileRoom ["testMirEmit:1/4", group] | group <- ["testCfgValidation", "testArrays"]]
             [["testMirEmit:1/4"], ["testMirEmit:1/4"]]
