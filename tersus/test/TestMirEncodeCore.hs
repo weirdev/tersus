@@ -723,7 +723,8 @@ candidateInputFixtures = scalarFixture id program `bindResult` \(input, decoded)
         [(20, ref), (21, TRef ref), (22, holder), (23, TMutRef holder), (24, listOf ref), (25, listOf TInt),
          (26, TMutRef (listOf ref)), (27, TFn [holder] TInt), (28, TArrayOf ref (T.SizeConst 2)),
          (29, TVariant "Choice::Pick"), (30, TNamed "Choice" []), (31, TNamed "StorageBox" [T.ArgType ref]),
-         (32, listOf ref), (33, listOf ref), (34, ref), (35, ref), (36, ref), (37, ref), (38, TArrayOf TInt (T.SizeConst 4))]]
+         (32, listOf ref), (33, listOf ref), (34, ref), (35, ref), (36, ref), (37, ref),
+         (38, TArrayOf TInt (T.SizeConst 4)), (39, TMutRef TInt)]]
     known = direct "fromSecond"
     knownUpdate = direct "updateUnknownShape"
     absent = direct "absent"
@@ -751,6 +752,7 @@ candidateInputFixtures = scalarFixture id program `bindResult` \(input, decoded)
             , set 29 (M.AsVariant (m 30) "Choice::Pick"), set 22 (M.Deref (c 23))
             , set 31 (M.MakeBox (c 20)), set 37 (M.Unbox (m 31))
             ], Just [22,37])
+        , (stmts "mutableBorrow" [set 39 (M.Borrow (l 1) [] True)], Just [])
         , (stmts "noReferenceLeafIsNotRefusal" [set 20 (M.ListOp M.First [c 25])], Just [])
         , (stmts "unavailableDestinationLeaves" [set 28 (M.MakeList [c 20])], Nothing)
         , (stmts "nestedReferenceDestination" [set 21 loan], Nothing)
