@@ -220,8 +220,8 @@ safeSizeP = word >>= \tag -> case tag of
 records :: String -> P a -> Records [a]
 records label parser = do
     n <- record (expect label >> nonnegativeP)
-    available <- length <$> Reader.getInput
-    if n > available then Reader.parserFail "count exceeds available records" else replicateM n (record parser)
+    remaining <- Reader.getInput
+    if length (take n remaining) < n then Reader.parserFail "count exceeds available records" else replicateM n (record parser)
 
 body :: String -> Records String
 body label = do

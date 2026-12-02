@@ -34,7 +34,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.Set as Set
 import qualified Data.Map as Map
 
-import AstData (readOwnershipFactsBytes, readParsedLines, writeOwnershipFactsLines, writeParsedLines)
+import AstData (readOwnershipFactsBytes, readParsedBytes, readParsedLines, writeOwnershipFactsLines, writeParsedLines)
 import BuiltinTable (builtinTableLines)
 import DataCodec (Token (..), quote, strictTokenize)
 import Interface (ModuleInterface (..))
@@ -558,7 +558,7 @@ readLoadResponseBytes rq ls = checkCatalog rq `bindResult` \() -> case ls of
             | Ok d <- countOf declCount, length more == d + 1, Just decls <- mapM strOf (take d more), [Word importCount] <- drop d more, Ok k <- countOf importCount ->
                 mapAll importOf (take k rest) `bindResult` \imports ->
                     blocksWith text 1 (drop k rest) `bindResult` \(asts, after) -> case asts of
-                        [ast] -> readParsedLines (map text ast) `bindResult` \body -> graphFiles (n - 1) after `bindResult` \(files, after') ->
+                        [ast] -> readParsedBytes ast `bindResult` \body -> graphFiles (n - 1) after `bindResult` \(files, after') ->
                             Ok (GraphFile name stem path decls imports body : files, after')
                         _ -> Error "ElaborateRequest: malformed graph file"
         _ -> Error "ElaborateRequest: malformed graph file"
