@@ -2,9 +2,8 @@
 -- elaborator as it is now elaborated by F0, and F2 the same elaborated by F1.
 module TestFrontendBootstrap (testFrontendBootstrap) where
 
-import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, bracket, evaluate, throwIO, try)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
+import Control.Exception (bracket, evaluate)
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf)
 import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
@@ -92,18 +91,16 @@ requestsOfTheSeed = modifyMVar seedRequests $ \known -> case known of
 -- there is nothing to ask it)
 stageAgrees :: Int -> IO TestResult
 stageAgrees n = do
-    asked <- newEmptyMVar
-    asking <- forkIO (try requestsOfTheSeed >>= putMVar asked)
     stage <- frontendStage n
     one <- frontendStage 1
     seed <- frontendStageIsSeed n
     case (stage, one) of
-        (Error e, _) -> killThread asking >> pure (Just ("stage " ++ show n ++ ": " ++ e))
-        (_, Error e) -> killThread asking >> pure (Just ("stage 1: " ++ e))
+        (Error e, _) -> pure (Just ("stage " ++ show n ++ ": " ++ e))
+        (_, Error e) -> pure (Just ("stage 1: " ++ e))
         (Ok (exe, _), Ok (stageOne, _))
-            | seed || (n > 1 && exe == stageOne) -> killThread asking >> pure Nothing
+            | seed || (n > 1 && exe == stageOne) -> pure Nothing
             | otherwise -> do
-                requests <- takeMVar asked >>= either (\e -> throwIO (e :: SomeException)) pure
+                requests <- requestsOfTheSeed
                 case requests of
                     Error e -> pure (Just ("the requests: " ++ e))
                     Ok answered

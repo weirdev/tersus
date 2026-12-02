@@ -54,8 +54,7 @@ module MirHousekeeping
 import MirCopies (withoutGeneric)
 import Data.List (isPrefixOf)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar, withMVar)
-import Control.Exception (IOException, bracket, bracket_, evaluate, finally, try)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Control.Exception (IOException, bracket, evaluate, finally, try)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Directory (doesFileExist, getFileSize, getModificationTime, removeFile, renameFile)
@@ -376,8 +375,11 @@ verifyIO hasPack program = do
     verdict out _ = Error ("the checker written in Tersus answered " ++ show (take 40 out) ++ ", which is not a verdict")
 
 eraseIO :: Program -> IO (Result Program String)
-eraseIO program = do
-    tools <- housekeepingTools
+eraseIO = eraseIOWith housekeepingTools
+
+eraseIOWith :: IO Tools -> Program -> IO (Result Program String)
+eraseIOWith getTools program = do
+    tools <- getTools
     erased <- case eraserOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
@@ -414,12 +416,6 @@ data Tools = Tools
 toolsBox :: MVar (Maybe Tools)
 toolsBox = unsafePerformIO (newMVar Nothing)
 
--- Whether recursive storage erasure is initializing the tools' common library.
--- That bootstrap reentry uses the interpreter, before taking any emitter lock.
-{-# NOINLINE buildingRef #-}
-buildingRef :: IORef Bool
-buildingRef = unsafePerformIO (newIORef False)
-
 -- Fail before forcing or memoizing any library/tool CAF on invalid seeds.
 housekeepingTools :: IO Tools
 housekeepingTools = do
@@ -429,43 +425,21 @@ housekeepingTools = do
         Ok _ -> cachedSeed
     case zero of
         Error e -> pure (Tools (ToolFailed e) (ToolFailed e))
-        Ok _ -> do
-            building <- readIORef buildingRef
-            if building
-                then interpretedToolsOnce
-                else modifyMVar toolsBox $ \made -> do
-                    live <- case made of
-                        Just tools@(Tools (ToolNative checker) (ToolNative eraser)) -> do
-                            checkerPresent <- doesFileExist checker
-                            eraserPresent <- doesFileExist eraser
-                            pure (if checkerPresent && eraserPresent then Just tools else Nothing)
-                        _ -> pure Nothing
-                    tools <- case live of
-                        Just ready -> pure ready
-                        Nothing -> nativeTools
-                    let keep = case tools of
-                            Tools (ToolNative _) (ToolNative _) -> Just tools
-                            _ -> Nothing
-                    pure (keep, tools)
-
--- The tools run by the executor, made once in this process (they are also what a call is answered with
--- while the executables are being made, when making them erases a program itself)
-{-# NOINLINE interpretedBox #-}
-interpretedBox :: MVar (Maybe Tools)
-interpretedBox = unsafePerformIO (newMVar Nothing)
-
-interpretedToolsOnce :: IO Tools
-interpretedToolsOnce = modifyMVar interpretedBox $ \made ->
-    case made of
-        Just tools -> pure (made, tools)
-        Nothing -> do
-            tools <- interpretedTools
+        Ok _ -> modifyMVar toolsBox $ \made -> do
+            live <- case made of
+                Just tools@(Tools (ToolNative checker) (ToolNative eraser)) -> do
+                    checkerPresent <- doesFileExist checker
+                    eraserPresent <- doesFileExist eraser
+                    pure (if checkerPresent && eraserPresent then Just tools else Nothing)
+                _ -> pure Nothing
+            tools <- case live of
+                Just ready -> pure ready
+                Nothing -> nativeTools
             let keep = case tools of
-                    Tools (ToolInterpreted _) (ToolInterpreted _) -> Just tools
+                    Tools (ToolNative _) (ToolNative _) -> Just tools
                     _ -> Nothing
             pure (keep, tools)
 
--- Storage erasure must use bootstrap reentry even when prepared tool inputs are cached.
 {-# NOINLINE storageBox #-}
 storageBox :: MVar (Maybe [(ModuleId, Program)])
 storageBox = unsafePerformIO (newMVar Nothing)
@@ -497,15 +471,6 @@ nativeTools = do
                 _ -> case [e | Error e <- built] of
                     e : _ -> Tools (ToolFailed e) (ToolFailed e)
                     [] -> Tools (ToolFailed "incomplete native tool build") (ToolFailed "incomplete native tool build")
-
-interpretedTools :: IO Tools
-interpretedTools = pure $ case (interpretedTool mirVerifyEntry, interpretedTool mirEraseEntry) of
-    (Error e, _) -> Tools (ToolFailed e) (ToolFailed e)
-    (_, Error e) -> Tools (ToolFailed e) (ToolFailed e)
-    (Ok checker, Ok eraser) -> Tools (ToolInterpreted checker) (ToolInterpreted eraser)
-
-interpretedTool :: FilePath -> Result Program String
-interpretedTool = toolProgram
 
 cachedParser :: IO (Result FilePath String)
 cachedParser = do
@@ -1059,23 +1024,36 @@ listLibrary = do
         Ok () -> modifyMVar storageBox $ \saved -> case saved of
             Just units -> pure (saved, Ok units)
             Nothing -> do
-                result <- bracket_ (writeIORef buildingRef True) (writeIORef buildingRef False) $
-                    case nativeStorage `bindResult` \(units, program) -> flatResultMap eraseUnit units `bindResult` \erased -> ownerDrops program `bindResult` \drops -> Ok (erased ++ drops) of
-                        Error e -> pure (Error e)
-                        Ok units -> do
-                            _ <- evaluate (sum [length (writeProgram program) | (_, program) <- units])
-                            pure (Ok units)
+                -- Use stage 0's native `pass erase` directly so initializing storage does not cycle through stage 1 or the Haskell interpreter.
+                seed <- cachedSeed
+                result <- case (seed, nativeStorage) of
+                    (Error e, _) -> pure (Error e)
+                    (_, Error e) -> pure (Error e)
+                    (Ok seedExe, Ok (units, program)) -> do
+                        let eraseSeed p = case abiView (withoutGeneric p) of
+                                Error e -> pure (Error e)
+                                Ok view -> eraseIOWith (pure (Tools (ToolNative seedExe) (ToolNative seedExe))) view
+                            eraseUnit (modu, unit) = mapResult ((,) modu) <$> eraseSeed unit
+                            ownerDrops erased =
+                                let storage = progStorage program
+                                    names = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction program owner]]
+                                    only p = p{progTypes = Map.empty, progGenerics = Map.empty, progInvariants = Map.empty, progBounded = Map.empty, progInstances = Map.empty, progFunctions = Map.restrictKeys (progFunctions p) names, progOwnership = Just Map.empty}
+                                 in [(libModuleId "core", only erased), (ownerSourceId, only program)]
+                        erasedUnits <- mapM eraseUnit units
+                        erasedProgram <- eraseSeed program
+                        case (sequenceResults erasedUnits, erasedProgram) of
+                            (Error e, _) -> pure (Error e)
+                            (_, Error e) -> pure (Error e)
+                            (Ok readyUnits, Ok readyProgram) -> do
+                                let combined = readyUnits ++ ownerDrops readyProgram
+                                _ <- evaluate (sum [length (writeProgram p) | (_, p) <- combined])
+                                pure (Ok combined)
                 let keep = case result of Ok units -> Just units; Error _ -> Nothing
                 pure (keep, result)
   where
-    eraseUnit (modu, program) = mapResult ((,) modu) (eraseGhosts program)
-    -- (the checked drops of the List and the Box, from the storage program erased as the helpers are: a unit of core
-    -- with those functions alone, which native code of a program takes in place of its own copies)
-    ownerDrops program = eraseGhosts program `bindResult` \erased ->
-        let storage = progStorage program
-            names = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction program owner]]
-            only p = p{progTypes = Map.empty, progGenerics = Map.empty, progInvariants = Map.empty, progBounded = Map.empty, progInstances = Map.empty, progFunctions = Map.restrictKeys (progFunctions p) names, progOwnership = Just Map.empty}
-         in Ok [(libModuleId "core", only erased), (ownerSourceId, only program)]
+    sequenceResults [] = Ok []
+    sequenceResults (Error e : _) = Error e
+    sequenceResults (Ok x : xs) = mapResult (x :) (sequenceResults xs)
 
 -- Runs a program of the housekeeping with what a user of it gives on the standard input: what it wrote, what
 -- it wrote to the standard error, and its value. The interpreter reads the world the program is not given, so
