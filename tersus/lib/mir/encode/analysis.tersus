@@ -1374,3 +1374,148 @@ fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, Fn
     };
     return HeldParamsResult { ok: true, params: params };
 };
+
+fn candidateLocalHolds(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if !fnInfo.locals.contains(&local) { return false; };
+    decl = fnInfo.locals.lookupRef(&local);
+    return typeContainsReferences(storage, table, unref(&(*decl).ty));
+};
+
+fn candidateSupported(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, row: &List<Token>) -> Bool ~ {
+    assign = wordIs(row, 0, "assign");
+    if !assign && !wordIs(row, 0, "peek") { return true; };
+    dest = integerAt(row, 1).value;
+    if !fnInfo.locals.contains(&dest) { return true; };
+    decl = fnInfo.locals.lookupRef(&dest);
+    isRef = referenceType(&(*decl).ty);
+    inner = unref(&(*decl).ty);
+    holds = typeContainsReferences(storage, table, &inner);
+    if !isRef && !holds { return true; };
+    if !assign { return false; };
+    if holds && !localReferenceLeaves(storage, table, fnInfo, dest).ok { return false; };
+    if isRef && referenceType(&inner) { return false; };
+    tag = textAt(row, 2);
+    if tag = "borrow" { return true; };
+    if tag = "makedata" || tag = "makelist" { return !isRef; };
+    if tag = "listop" {
+        op = textAt(row, 3);
+        count = numberAt(row, 4);
+        if op = "push" && count = 2 {
+            afterSource = operandEnd(row, 5);
+            source = sliceTokens(row, 5, afterSource);
+            return !isRef && literalListLength(fnInfo, &source).found && operandLocalAt(row, afterSource).found;
+        };
+        if op = "first" && count = 1 || op = "get" && count = 2 {
+            if op = "get" {
+                index = operandEnd(row, 5);
+                if !wordIs(row, index, "const") || !wordIs(row, index + 1, "int") { return false; };
+            };
+            source = operandLocalAt(row, 5);
+            return source.found && localReferenceLeaves(storage, table, fnInfo, source.value).ok;
+        };
+        return false;
+    };
+    if tag = "use" || tag = "clone" || tag = "readfield" || tag = "unbox" {
+        return operandLocalAt(row, 3).found;
+    };
+    if tag = "asvariant" || tag = "deref" || tag = "makebox" {
+        return !isRef && operandLocalAt(row, 3).found;
+    };
+    return false;
+};
+
+fn candidateFromArgument(callee: &FnInfo, args: &List<List<Token>>, param: Int) -> Bool ~ {
+    for i in 0..size(&callee.params) {
+        if get(&callee.params, i) = param {
+            return i < size(args) && operandLocalTok(get(args, i)).found;
+        };
+    };
+    return false;
+};
+
+fn candidateUpdatesDescribed(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
+    for i in 0..size(&callee.params) {
+        if i >= size(args) { return true; };
+        param = get(&callee.params, i);
+        if intListHas(&callee.mutBorrowed, param) && callee.locals.contains(&param) {
+            decl = callee.locals.lookupRef(&param);
+            inner = unref(&(*decl).ty);
+            if typeContainsReferences(storage, table, &inner) && !referenceLeaves(storage, table, &inner).ok { return false; };
+        };
+    };
+    return true;
+};
+
+fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, call: &ParsedCall) -> Bool ~ {
+    if !call.isCall { return true; };
+    dest = call.dest;
+    tracked = false;
+    if fnInfo.locals.contains(&dest) {
+        decl = fnInfo.locals.lookupRef(&dest);
+        tracked = referenceType(&(*decl).ty) || typeContainsReferences(storage, table, unref(&(*decl).ty));
+    };
+    if !call.isDirectFn || !fns.contains(&call.calleeName) {
+        if tracked { return false; };
+        for arg in &call.args {
+            local = operandLocalTok(arg);
+            if local.found && candidateLocalHolds(storage, table, fnInfo, local.value) { return false; };
+        };
+        return true;
+    };
+    callee = fns.lookupRef(&call.calleeName);
+    if tracked {
+        if !localReferenceLeaves(storage, table, fnInfo, dest).ok || size(&(*callee).fromLocals) = 0 { return false; };
+        for param in &(*callee).fromLocals {
+            if !candidateFromArgument(callee, &call.args, param) { return false; };
+        };
+    };
+    return candidateUpdatesDescribed(storage, table, callee, &call.args);
+};
+
+fn candidateInputsSupported(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                if !candidateSupported(storage, table, fnInfo, get(&blk.lines, i)) { return false; };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if !candidateCovered(storage, table, fns, fnInfo, &call) { return false; };
+        };
+    };
+    return true;
+};
+
+fn candidateLoopBlock(fnInfo: &FnInfo, regions: &HashMap<Int, HashSet<Int>>, block: Int) -> Bool ~ {
+    for lp in &fnInfo.loops {
+        region = regions.lookup(&lp.header, HashSet::new());
+        if HashSet::contains(&region, &block) { return true; };
+    };
+    return false;
+};
+
+fn unstableIndexLocals(fnInfo: &FnInfo) -> HashSet<Int> ~ {
+    regions = loopRegions(fnInfo);
+    let seen: HashSet<Int> = HashSet::new();
+    let unstable: HashSet<Int> = HashSet::new();
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            inLoop = candidateLoopBlock(fnInfo, &regions, blk.id);
+            for i in 0..n - 1 {
+                row = get(&blk.lines, i);
+                if wordIs(row, 0, "assign") {
+                    dest = integerAt(row, 1).value;
+                    if inLoop || HashSet::contains(&seen, &dest) { unstable = unstable.insert(dest); };
+                    seen = seen.insert(dest);
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall {
+                if HashSet::contains(&seen, &call.dest) { unstable = unstable.insert(call.dest); };
+                seen = seen.insert(call.dest);
+            };
+        };
+    };
+    return unstable;
+};

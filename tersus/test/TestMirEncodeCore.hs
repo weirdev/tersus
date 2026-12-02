@@ -18,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -42,6 +42,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "local liveness includes Peek, indexed reference and TakeField reads" (localLivenessParity "main")
     , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
     , TestCase "literal list lengths and local reference leaves match decoded MIR3" localReferenceLeavesParity
+    , TestCase "candidate input refusals and unstable index locals match decoded MIR3" candidateInputsParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -677,6 +678,122 @@ localReferenceLeavesFixtures = scalarFixture reorderBlocks program `bindResult` 
     mainFn = M.Function "main" [l 10, l 14, l 15] (Just TInt) locals blocks [] [] [] [] [] M.emptySpec
     program = M.Program types Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.singleton "List" "StorageList") Nothing
+
+candidateInputsParity :: IO TestResult
+candidateInputsParity = withProbe $ \exe -> case candidateInputFixtures of
+    Error e -> pure (Just e)
+    Ok (input, cases) -> foldr orElse Nothing <$> mapM (compareCase exe input) cases
+  where
+    compareCase exe input (name, expected) = do
+        actual <- runWithInputFull exe ("candidate-inputs " ++ T.quoteWireName name ++ "\n" ++ input)
+        pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+
+candidateInputFixtures :: Result (String, [(String, String)]) String
+candidateInputFixtures = scalarFixture id program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, expected) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            actual = fmap (map (\(M.Local i) -> i) . Set.toAscList) (candidateInputsForTest decoded target)
+            format = maybe "NONE\n" (\ids -> unwords ("OK" : map show ids) ++ "\n")
+         in if actual == expected then Ok (name, format actual)
+            else Error (name ++ ": Haskell candidate inputs returned " ++ show actual ++ "; wanted " ++ show expected)
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.Const . M.CInt
+    listConst = M.Const . M.CList
+    set = M.Assign . l
+    plain = M.Use (int 0)
+    loan = M.Borrow (l 1) [] False
+    direct = M.Const . M.CFn
+    call called args dest next = M.Call called args (l dest) (b next)
+    block n rows term = (b n, M.BasicBlock rows term)
+    fn name blocks = M.Function name [] (Just TInt) locals (Map.fromList blocks) [] [] [] [] [] M.emptySpec
+    stmts name rows = fn name [block 0 rows M.Return]
+    invoke name called args dest = fn name [block 0 [] (call called args dest 4), block 4 [] M.Return]
+    callee name params mut from = (stmts name []) { M.fnParams = map l params, M.fnMutBorrowed = map l mut, M.fnFrom = map l from }
+    ref = TRef TInt
+    holder = TNamed "Holder" []
+    listOf t = TNamed "StorageList" [T.ArgType t]
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        [(i, TInt) | i <- [0..15]] ++
+        [(20, ref), (21, TRef ref), (22, holder), (23, TMutRef holder), (24, listOf ref), (25, listOf TInt),
+         (26, TMutRef (listOf ref)), (27, TFn [holder] TInt), (28, TArrayOf ref (T.SizeConst 2)),
+         (29, TVariant "Choice::Pick"), (30, TNamed "Choice" []), (31, TNamed "StorageBox" [T.ArgType ref]),
+         (32, listOf ref), (33, listOf ref), (34, ref), (35, ref), (36, ref), (37, ref), (38, TArrayOf TInt (T.SizeConst 4))]]
+    known = direct "fromSecond"
+    knownUpdate = direct "updateUnknownShape"
+    absent = direct "absent"
+    mainFn = stmts "main" []
+    loopFn = (fn "loopAndDuplicates"
+        [ block 0 [set 1 plain, set 3 plain, set 4 plain, M.Peek (l 4) plain] (call absent [] 2 2)
+        , block 2 [set 5 plain, M.Peek (l 4) plain, M.Peek (l 8) plain] (M.SwitchBool (M.Const (M.CBool True)) (b 10) (b 20))
+        , block 10 [set 6 plain, M.AssignRef (l 9) [] plain] (call absent [] 7 2)
+        , block 20 [set 1 plain, set 10 plain, set 20 (M.Borrow (l 38) [M.RefIndex (c 6)] False),
+            set 34 (M.Borrow (l 38) [M.RefIndex (c 4)] False)] (call absent [] 2 30)
+        , block 30 [] (call absent [] 3 40)
+        , block 40 [set 11 plain] (M.Goto (b 40))
+        , block 90 [set 12 plain] M.Unreachable
+        , block 99 [set 13 plain, set 13 plain] M.Unreachable
+        ]) { M.fnSpec = M.emptySpec { M.specLoops = Map.fromList
+            [(b 2, M.LoopSpec [] Nothing Map.empty (b 10)), (b 90, M.LoopSpec [] Nothing Map.empty (b 90))] } }
+    cases =
+        [ (mainFn, Just [])
+        , (loopFn, Just [1,2,3,5,6,12,13])
+        , (stmts "supportedReferenceAssignments"
+            [ set 20 loan, set 22 (M.MakeData "Holder" [("slot", c 20)]), set 24 (M.MakeList [])
+            , set 32 (M.ListOp M.Push [listConst [], m 20]), set 33 (M.ListOp M.Push [c 32, c 20])
+            , set 34 (M.ListOp M.First [c 32]), set 35 (M.ListOp M.Get [m 33, int 1])
+            , set 36 (M.Use (m 35)), set 37 (M.CopyOf (c 36)), set 37 (M.ReadField (c 22) "Holder" "slot")
+            , set 29 (M.AsVariant (m 30) "Choice::Pick"), set 22 (M.Deref (c 23))
+            , set 31 (M.MakeBox (c 20)), set 37 (M.Unbox (m 31))
+            ], Just [22,37])
+        , (stmts "noReferenceLeafIsNotRefusal" [set 20 (M.ListOp M.First [c 25])], Just [])
+        , (stmts "unavailableDestinationLeaves" [set 28 (M.MakeList [c 20])], Nothing)
+        , (stmts "nestedReferenceDestination" [set 21 loan], Nothing)
+        , (stmts "referencePeek" [M.Peek (l 20) loan], Nothing)
+        , (stmts "holderPeek" [M.Peek (l 22) (M.Use (c 22))], Nothing)
+        , (stmts "constantReferenceCopy" [set 20 (M.CopyOf (int 0))], Nothing)
+        , (stmts "referenceDeref" [set 20 (M.Deref (c 21))], Nothing)
+        , (stmts "referenceGetDynamic" [set 24 (M.MakeList [c 20]), set 34 (M.ListOp M.Get [c 24, c 1])], Nothing)
+        , (stmts "referenceGetNonInteger" [set 24 (M.MakeList [c 20]), set 34 (M.ListOp M.Get [c 24, M.Const (M.CBool True)])], Nothing)
+        , (stmts "referenceGetWrongArity" [set 34 (M.ListOp M.Get [c 25, int 0, int 1])], Nothing)
+        , (stmts "firstWithUnknownLeaves" [set 34 (M.ListOp M.First [c 24])], Nothing)
+        , (stmts "firstWithConstantSource" [set 34 (M.ListOp M.First [listConst []])], Nothing)
+        , (stmts "pushWithAmbiguousLength"
+            [set 25 (M.MakeList []), set 25 (M.MakeList [int 0]), set 22 (M.ListOp M.Push [c 25, c 20])], Nothing)
+        , (stmts "pushWithConstantValue" [set 22 (M.ListOp M.Push [listConst [], int 0])], Nothing)
+        , (invoke "fromUsesParameterPosition" known [int 0, m 1] 20, Just [])
+        , (invoke "fromArgumentMissing" known [c 1] 20, Nothing)
+        , (invoke "fromArgumentConstant" known [c 1, int 0] 20, Nothing)
+        , (invoke "fromUnknownParameter" (direct "strayFrom") [c 1] 20, Nothing)
+        , (invoke "fromEmpty" (direct "noFrom") [c 1] 20, Nothing)
+        , (invoke "referenceListCallHasNoLocalShape" known [int 0, c 1] 24, Nothing)
+        , (invoke "unknownCallReturnsReference" absent [c 1] 20, Nothing)
+        , (invoke "indirectCallReturnsReference" (c 27) [c 1] 20, Nothing)
+        , (invoke "unknownCallBorrowsScalar" absent [m 20] 0, Just [])
+        , (invoke "entryIsNotStaticCallee" (direct "main") [c 22] 0, Nothing)
+        , (invoke "indirectCallWithHolder" (c 27) [m 22] 0, Nothing)
+        , (invoke "knownCallWithHolderByValue" (direct "byValue") [m 22] 0, Just [])
+        , (invoke "updateShapeDescribed" (direct "updateHolder") [c 23] 0, Just [])
+        , (invoke "updateShapeUnknownForScalarResult" knownUpdate [c 26] 0, Nothing)
+        , (invoke "updateShapeUnknownEvenWithConstantArgument" knownUpdate [int 1] 0, Nothing)
+        , (invoke "updateShapeUnknownForReferenceResult" knownUpdate [c 26] 20, Nothing)
+        , (invoke "updateOnlyPairsSuppliedArgs" knownUpdate [] 0, Just [])
+        , (invoke "updateWithMissingParameterType" (direct "missingUpdateType") [c 26] 0, Just [])
+        ]
+    callees =
+        [ callee "fromSecond" [1,2] [] [2], callee "strayFrom" [1] [] [2], callee "noFrom" [1] [] []
+        , callee "byValue" [22] [] [], callee "updateHolder" [23] [23] []
+        , callee "updateUnknownShape" [26] [26] [26], callee "missingUpdateType" [98] [98] []
+        ]
+    types = Map.fromList [("Holder", M.StructDecl [("slot", ref)]), ("Choice", M.EnumDecl [("Pick", [("slot", ref)])])]
+    functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
+    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
+        (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
 
 proofRuleParity :: IO TestResult
 proofRuleParity = withProbe $ \exe -> compareProofRule exe "arithmetic" $ unlines

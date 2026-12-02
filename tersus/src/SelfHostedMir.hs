@@ -8,7 +8,7 @@ module SelfHostedMir
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
-    , literalListLength, localReferenceLeavesForTest
+    , literalListLength, localReferenceLeavesForTest, candidateInputsForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2483,9 +2483,7 @@ candidatePlaces storage alias types functions fn = do
         replace src table (root, path)
             | isReference src = memberInsert (root, path) (roots targets src) table
             | otherwise = foldl (\m ((r, sub), points) -> if r == src then memberInsert (root, path ++ sub) points m else m) table (members)
-    calleeAt _ called = case called of
-        M.Const (M.CFn name) -> Map.lookup name functions
-        _ -> Nothing
+    calleeAt _ = candidateCallee functions
     call (targets, members) (bid, M.Call called args dest _) = case calleeAt bid called of
         Just callee ->
             let sources = [(src, scalarIdentity callee p) | (p, arg) <- zip (M.fnParams callee) args, p `elem` M.fnFrom callee, Just src <- [operandLocal arg]]
@@ -2529,38 +2527,7 @@ candidatePlaces storage alias types functions fn = do
     scalarIdentity callee param = case (M.fnReturns callee, M.localType <$> Map.lookup param (M.fnLocals callee)) of
         (Just result, Just source) -> referenceType result && scalarType (unref result) && unref result == unref source
         _ -> False
-    supported st = case st of
-        M.Assign d _ | maybe False (typeContainsReferences storage types . unref) (localTy d), not (isJust (localReferenceLeaves storage types fn d)) -> False
-        M.Assign d _ | isReference d && maybe False (referenceType . unref) (localTy d) -> False
-        M.Assign d rv | maybe False (typeContainsReferences storage types . unref) (localTy d) || isReference d -> case rv of
-            M.Borrow{} -> True
-            M.MakeData{} -> not (isReference d)
-            M.MakeList{} -> not (isReference d)
-            M.ListOp M.Push [source, value] -> not (isReference d) && isJust (literalListLength fn source) && isJust (operandLocal value)
-            M.ListOp M.First [source] -> isJust (operandLocal source >>= localReferenceLeaves storage types fn)
-            M.ListOp M.Get [source, M.Const (M.CInt _)] -> isJust (operandLocal source >>= localReferenceLeaves storage types fn)
-            M.AsVariant o _ -> not (isReference d) && isJust (operandLocal o)
-            M.Use o -> isJust (operandLocal o)
-            M.CopyOf o -> isJust (operandLocal o)
-            M.ReadField o _ _ -> isJust (operandLocal o)
-            M.Deref o -> not (isReference d) && isJust (operandLocal o)
-            M.MakeBox o -> not (isReference d) && isJust (operandLocal o)
-            M.Unbox o -> isJust (operandLocal o)
-            _ -> False
-        M.Peek d _ | isReference d || maybe False (typeContainsReferences storage types . unref) (localTy d) -> False
-        _ -> True
-    covered term@(bid, M.Call called args dest _) | isReference dest || maybe False (typeContainsReferences storage types . unref) (localTy dest) = case calleeAt bid called of
-        Just callee -> isJust (localReferenceLeaves storage types fn dest) && not (null (M.fnFrom callee)) && all (\param -> case lookup param (zip (M.fnParams callee) [0 ..]) of Just idx -> idx < length args && isJust (operandLocal (args !! idx)); Nothing -> False) (M.fnFrom callee) && updatesDescribed term
-        Nothing -> False
-    covered term = updatesDescribed term
-    -- (what a call may store through an update parameter that holds references is described only when the
-    -- parameter's type shows every place in it that holds one, and only of a callee known here)
-    updatesDescribed (bid, M.Call called args _ _) = case calleeAt bid called of
-        Just callee -> and [isJust (referenceLeaves storage types (unref ty)) | (param, _) <- zip (M.fnParams callee) args, param `elem` M.fnMutBorrowed callee, Just ty <- [M.localType <$> Map.lookup param (M.fnLocals callee)], typeContainsReferences storage types (unref ty)]
-        Nothing -> not (any (\arg -> maybe False (typeContainsReferences storage types . unref) (operandLocal arg >>= localTy)) args)
-    updatesDescribed _ = True
-    assigned = [d | M.Assign d _ <- stmts] ++ [d | (_, M.Call _ _ d _) <- terms]
-    unstable = Set.fromList ([d | d <- assigned, length (filter (== d) assigned) > 1] ++ [d | (bid, blk) <- Map.toList (M.fnBlocks fn), any (Set.member bid) (Map.elems (loopRegions fn)), M.Assign d _ <- M.blockStatements blk])
+    unstable = unstableIndexLocals fn
     stabilize (root, Just path) | any (\s -> case s of M.RefIndex o -> maybe False (`Set.member` unstable) (operandLocal o); _ -> False) path = (root, Nothing)
     stabilize point = point
     permitted held targets root suffix = all (\(owner, prefix) -> case lookup owner held of
@@ -2574,7 +2541,7 @@ candidatePlaces storage alias types functions fn = do
         Nothing -> null held
     preservesCall _ _ _ = True
     close held count info@(targets, members) = do
-        guard (count <= 100 && all supported stmts && all covered terms)
+        guard (count <= 100 && candidateInputsSupported storage types functions fn)
         let (nextTargets, nextMembers) = foldl call (foldl transfer info stmts) terms
             next = (Map.map (sortOn show . nub . map stabilize) nextTargets, sortOn (show . fst) [(key, sortOn show (nub (map stabilize values))) | (key, values) <- nextMembers])
             points = concat (Map.elems (fst next)) ++ concatMap snd (snd next)
@@ -2589,6 +2556,69 @@ candidatePlaces storage alias types functions fn = do
             guard (all (preservesPrivate held targets) stmts && all (preservesCall held targets) terms)
             pure (targets, members)
         else close held (count + 1) next
+
+candidateCallee :: Map.Map Name M.Function -> M.Operand -> Maybe M.Function
+candidateCallee functions (M.Const (M.CFn name)) = Map.lookup name functions
+candidateCallee _ _ = Nothing
+
+candidateInputsSupported :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Bool
+candidateInputsSupported storage types functions fn = all supported stmts && all covered terms
+  where
+    blocks = Map.elems (M.fnBlocks fn)
+    stmts = concatMap M.blockStatements blocks
+    terms = map M.blockTerminator blocks
+    localTy l = M.localType <$> Map.lookup l (M.fnLocals fn)
+    isReference l = maybe False referenceType (localTy l)
+    holdsReferences = typeContainsReferences storage types . unref
+    hasLeaves l = isJust (localReferenceLeaves storage types fn l)
+    tracked d = isReference d || maybe False holdsReferences (localTy d)
+    supported st = case st of
+        M.Assign d _ | maybe False holdsReferences (localTy d), not (hasLeaves d) -> False
+        M.Assign d _ | isReference d && maybe False (referenceType . unref) (localTy d) -> False
+        M.Assign d rv | tracked d -> case rv of
+            M.Borrow{} -> True
+            M.MakeData{} -> not (isReference d)
+            M.MakeList{} -> not (isReference d)
+            M.ListOp M.Push [source, value] -> not (isReference d) && isJust (literalListLength fn source) && isJust (operandLocal value)
+            M.ListOp M.First [source] -> maybe False hasLeaves (operandLocal source)
+            M.ListOp M.Get [source, M.Const (M.CInt _)] -> maybe False hasLeaves (operandLocal source)
+            M.AsVariant o _ -> not (isReference d) && isJust (operandLocal o)
+            M.Use o -> isJust (operandLocal o)
+            M.CopyOf o -> isJust (operandLocal o)
+            M.ReadField o _ _ -> isJust (operandLocal o)
+            M.Deref o -> not (isReference d) && isJust (operandLocal o)
+            M.MakeBox o -> not (isReference d) && isJust (operandLocal o)
+            M.Unbox o -> isJust (operandLocal o)
+            _ -> False
+        M.Peek d _ | tracked d -> False
+        _ -> True
+    covered (M.Call called args dest _) = case candidateCallee functions called of
+        Just callee -> (not (tracked dest) || (hasLeaves dest && fromArguments callee args)) && updatesDescribed callee args
+        Nothing -> not (tracked dest) && not (any (\arg -> maybe False holdsReferences (operandLocal arg >>= localTy)) args)
+    covered _ = True
+    fromArguments callee args = not (null (M.fnFrom callee)) && all supplied (M.fnFrom callee)
+      where
+        supplied param = case lookup param (zip (M.fnParams callee) [0 ..]) of
+            Just idx -> idx < length args && isJust (operandLocal (args !! idx))
+            Nothing -> False
+    -- An update parameter must describe every place it may store a reference.
+    updatesDescribed callee args = and
+        [isJust (referenceLeaves storage types (unref ty)) | (param, _) <- zip (M.fnParams callee) args, param `elem` M.fnMutBorrowed callee, Just ty <- [M.localType <$> Map.lookup param (M.fnLocals callee)], holdsReferences ty]
+
+unstableIndexLocals :: M.Function -> Set.Set M.Local
+unstableIndexLocals fn = Set.fromList (repeated ++ loopAssigned)
+  where
+    blocks = Map.toList (M.fnBlocks fn)
+    assigned = [d | (_, blk) <- blocks, M.Assign d _ <- M.blockStatements blk]
+        ++ [d | (_, blk) <- blocks, M.Call _ _ d _ <- [M.blockTerminator blk]]
+    repeated = [d | d <- assigned, length (filter (== d) assigned) > 1]
+    regions = Map.elems (loopRegions fn)
+    loopAssigned = [d | (bid, blk) <- blocks, any (Set.member bid) regions, M.Assign d _ <- M.blockStatements blk]
+
+candidateInputsForTest :: M.Program -> M.Function -> Maybe (Set.Set M.Local)
+candidateInputsForTest p fn = do
+    guard (candidateInputsSupported (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn)
+    pure (unstableIndexLocals fn)
 
 invariantParents :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> M.Function -> Map.Map M.Local (Set.Set M.Local)
 invariantParents storage alias types invariants functions fn = close Map.empty
