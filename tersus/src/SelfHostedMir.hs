@@ -8,7 +8,7 @@ module SelfHostedMir
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
-    , literalListLength, localReferenceLeavesForTest, candidateInputsForTest
+    , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest
     ) where
 
 import Control.Monad (foldM, guard)
@@ -2410,27 +2410,31 @@ localReferenceLeaves storage types fn = go []
 localReferenceLeavesForTest :: M.Program -> M.Function -> M.Local -> Maybe [([M.RefStep], Type)]
 localReferenceLeavesForTest p = localReferenceLeaves (M.progStorage p) (M.progTypes p)
 
-candidatePlaces :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe (RefTargets, RefMembers)
-candidatePlaces storage alias types functions fn = do
+candidateInitial :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe ([(M.Local, [([M.RefStep], Type)])], (RefTargets, RefMembers))
+candidateInitial storage types functions fn = do
     paramLeaves <- mapM (\p -> do ty <- localTy p; leaves <- referenceLeaves storage types (unref ty); pure (p, leaves)) (M.fnParams fn)
     held <- heldParams storage types functions fn
     let virtual = [p | (p, _) <- held]
         initialMembers = [((p, path), [(p, if p `elem` virtual then Just path else Nothing)]) | (p, leaves) <- paramLeaves, (path, _) <- leaves]
-    close held 0 (initialTargets, initialMembers)
+    pure (held, (initialTargets, initialMembers))
   where
-    stmts = concatMap M.blockStatements (Map.elems (M.fnBlocks fn))
-    terms = [(bid, M.blockTerminator blk) | (bid, blk) <- Map.toList (M.fnBlocks fn)]
     localTy l = M.localType <$> Map.lookup l (M.fnLocals fn)
     isReference l = maybe False referenceType (localTy l)
     initialTargets = Map.fromList [(p, [(p, Nothing)]) | p <- M.fnParams fn, isReference p]
-    produced = [d | M.Assign d _ <- stmts, isReference d] ++ [d | (_, M.Call _ _ d _) <- terms, isReference d]
-    heldProduced = nub [d | d <- [d' | M.Assign d' _ <- stmts] ++ [d' | (_, M.Call _ _ d' _) <- terms], not (isReference d), maybe False (typeContainsReferences storage types . unref) (localTy d)]
-    add table key values = Map.insertWith (\a b -> nub (a ++ b)) key values table
-    roots targets source
-        | not (isReference source) = [(source, Just [])]
-        | otherwise = Map.findWithDefault [] source targets
-    bounded targets members source = nub (roots targets source ++ concat
-        [points | (root, Just prefix) <- roots targets source, ((owner, path), points) <- members, owner == root, prefix `isPrefixOf` path])
+
+addCandidateTargets :: RefTargets -> M.Local -> [(M.Local, Maybe [M.RefStep])] -> RefTargets
+addCandidateTargets table key values = Map.insertWith (\a b -> nub (a ++ b)) key values table
+
+candidateRoots :: (M.Local -> Bool) -> RefTargets -> M.Local -> [(M.Local, Maybe [M.RefStep])]
+candidateRoots isReference targets source
+    | not (isReference source) = [(source, Just [])]
+    | otherwise = Map.findWithDefault [] source targets
+
+candidateStatement :: Storage -> Map.Map Name M.TypeDecl -> M.Function -> (RefTargets, RefMembers) -> M.Statement -> (RefTargets, RefMembers)
+candidateStatement storage types fn = transfer
+  where
+    isReference l = maybe False (referenceType . M.localType) (Map.lookup l (M.fnLocals fn))
+    roots = candidateRoots isReference
     member targets members source path = concat [case prefix of
         Just steps -> memberLookup (root, steps ++ path) members
         Nothing -> [(root, Nothing)] | (root, prefix) <- roots targets source]
@@ -2438,17 +2442,17 @@ candidatePlaces storage alias types functions fn = do
         Just leaves -> foldl (\m (path, _) -> memberInsert (dest, path) (member targets members source (prefix ++ path)) m) members leaves
         Nothing -> members
     transfer (targets, members) stmt = case stmt of
-        M.Assign dest (M.Borrow root steps _) -> (add targets dest [(base, (++) <$> prefix <*> Just steps) | (base, prefix) <- roots targets root], members)
+        M.Assign dest (M.Borrow root steps _) -> (addCandidateTargets targets dest [(base, (++) <$> prefix <*> Just steps) | (base, prefix) <- roots targets root], members)
         M.Assign dest (M.Use source) | Just src <- operandLocal source -> copy dest src
         M.Assign dest (M.CopyOf source) | Just src <- operandLocal source -> copy dest src
         M.Assign dest (M.Deref source) | Just src <- operandLocal source -> copy dest src
         M.Assign dest (M.MakeBox source) | Just src <- operandLocal source ->
             if isReference src then (targets, memberInsert (dest, []) (roots targets src) members) else (targets, copies targets members dest src [])
         M.Assign dest (M.Unbox source) | Just src <- operandLocal source ->
-            if isReference dest then (add targets dest (member targets members src []), members) else (targets, copies targets members dest src [])
+            if isReference dest then (addCandidateTargets targets dest (member targets members src []), members) else (targets, copies targets members dest src [])
         M.Assign dest (M.AsVariant source _) | Just src <- operandLocal source -> copy dest src
         M.Assign dest (M.ReadField source owner field) | Just src <- operandLocal source ->
-            let path = [M.RefField owner field] in if isReference dest then (add targets dest (member targets members src path), members) else (targets, copies targets members dest src path)
+            let path = [M.RefField owner field] in if isReference dest then (addCandidateTargets targets dest (member targets members src path), members) else (targets, copies targets members dest src path)
         M.Assign dest (M.MakeData ctor fields) -> (targets, foldl (made ctor dest) members fields)
         M.Assign dest (M.MakeList values) -> (targets, foldl (\table (index, op) -> case operandLocal op of
             Just source | isReference source -> memberInsert (dest, [M.RefIndex (M.Const (M.CInt index))]) (roots targets source) table
@@ -2469,13 +2473,13 @@ candidatePlaces storage alias types functions fn = do
         -- (an element that is a reference is the reference stored there: the places the members of that element are to;
         -- at an index not known here, those of every element)
         element dest src index
-            | isReference dest = (add targets dest (storedAt src index), members)
+            | isReference dest = (addCandidateTargets targets dest (storedAt src index), members)
             | otherwise = (targets, copies targets members dest src [M.RefIndex index])
         storedAt src index = case index of
             M.Const (M.CInt _) -> member targets members src [M.RefIndex index]
             _ -> concat [points | (root, Just prefix) <- roots targets src, ((owner, path), points) <- members, owner == root, Just (M.RefIndex _ : rest) <- [stripPrefix' prefix path], null rest] ++ [(root, Nothing) | (root, Nothing) <- roots targets src]
         stripPrefix' prefix path = if prefix `isPrefixOf` path then Just (drop (length prefix) path) else Nothing
-        copy dest src = if isReference dest then (add targets dest (roots targets src), members) else (targets, copies targets members dest src [])
+        copy dest src = if isReference dest then (addCandidateTargets targets dest (roots targets src), members) else (targets, copies targets members dest src [])
         made ctor dest table (field, source) = case (operandLocal source, (fieldsOf types (TNamed ctor []) <|> fieldsOf types (TVariant ctor)) >>= lookup field . snd) of
             (Just src, Just ty) | referenceType ty -> memberInsert (dest, [M.RefField ctor field]) (roots targets src) table
             (Just src, Just ty) | typeContainsReferences storage types ty -> foldl (\m ((root, path), points) -> if root == src then memberInsert (dest, M.RefField ctor field : path) points m else m) table (members)
@@ -2483,6 +2487,31 @@ candidatePlaces storage alias types functions fn = do
         replace src table (root, path)
             | isReference src = memberInsert (root, path) (roots targets src) table
             | otherwise = foldl (\m ((r, sub), points) -> if r == src then memberInsert (root, path ++ sub) points m else m) table (members)
+
+candidateStatementsForTest :: M.Program -> M.Function -> Maybe (RefTargets, RefMembers)
+candidateStatementsForTest p fn = do
+    guard (candidateInputsSupported storage types functions fn)
+    (_, initial) <- candidateInitial storage types functions fn
+    pure (foldl (candidateStatement storage types fn) initial (concatMap M.blockStatements (Map.elems (M.fnBlocks fn))))
+  where
+    storage = M.progStorage p
+    types = M.progTypes p
+    functions = M.progFunctions p
+
+candidatePlaces :: Storage -> Aliasing -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Maybe (RefTargets, RefMembers)
+candidatePlaces storage alias types functions fn = do
+    (held, initial) <- candidateInitial storage types functions fn
+    close held 0 initial
+  where
+    stmts = concatMap M.blockStatements (Map.elems (M.fnBlocks fn))
+    terms = [(bid, M.blockTerminator blk) | (bid, blk) <- Map.toList (M.fnBlocks fn)]
+    localTy l = M.localType <$> Map.lookup l (M.fnLocals fn)
+    isReference l = maybe False referenceType (localTy l)
+    produced = [d | M.Assign d _ <- stmts, isReference d] ++ [d | (_, M.Call _ _ d _) <- terms, isReference d]
+    heldProduced = nub [d | d <- [d' | M.Assign d' _ <- stmts] ++ [d' | (_, M.Call _ _ d' _) <- terms], not (isReference d), maybe False (typeContainsReferences storage types . unref) (localTy d)]
+    roots = candidateRoots isReference
+    bounded targets members source = nub (roots targets source ++ concat
+        [points | (root, Just prefix) <- roots targets source, ((owner, path), points) <- members, owner == root, prefix `isPrefixOf` path])
     calleeAt _ = candidateCallee functions
     call (targets, members) (bid, M.Call called args dest _) = case calleeAt bid called of
         Just callee ->
@@ -2497,7 +2526,7 @@ candidatePlaces storage alias types functions fn = do
                         foldl (\table ((owner, prefix), (path, _)) -> memberInsert (owner, prefix ++ path) unknown table) m
                             [((owner, prefix), leaf) | (owner, Just prefix) <- roots targets source, leaf <- fromMaybe [] (referenceLeaves storage types (unref ty))]
                     _ -> m) members (zip (M.fnParams callee) args)
-             in if isReference dest then (add targets dest points, invalidated) else (targets, foldl (\m (path, _) -> memberInsert (dest, path) points m) invalidated leaves)
+             in if isReference dest then (addCandidateTargets targets dest points, invalidated) else (targets, foldl (\m (path, _) -> memberInsert (dest, path) points m) invalidated leaves)
         Nothing -> (targets, members)
     call info _ = info
     -- The one place a result under `from` is to, when the declared types show it: every place it may be in is a known
@@ -2542,7 +2571,7 @@ candidatePlaces storage alias types functions fn = do
     preservesCall _ _ _ = True
     close held count info@(targets, members) = do
         guard (count <= 100 && candidateInputsSupported storage types functions fn)
-        let (nextTargets, nextMembers) = foldl call (foldl transfer info stmts) terms
+        let (nextTargets, nextMembers) = foldl call (foldl (candidateStatement storage types fn) info stmts) terms
             next = (Map.map (sortOn show . nub . map stabilize) nextTargets, sortOn (show . fst) [(key, sortOn show (nub (map stabilize values))) | (key, values) <- nextMembers])
             points = concat (Map.elems (fst next)) ++ concatMap snd (snd next)
         guard (all (\(_, path) -> maybe True ((<= 16) . length) path) points)
