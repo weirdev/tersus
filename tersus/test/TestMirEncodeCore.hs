@@ -69,6 +69,11 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar comparisons preserve operand snapshots before a branch" scalarComparisonParity
     , TestCase "address ops snapshot overwritten arguments before emitting contracts" addressOperandParity
     , TestCase "uninit operations keep constructor tags and contract steps" uninitStatementParity
+    , TestCase "block allocation, write/drop frame steps, read, take, cast, and assumeShared match Haskell" blockLifecycleParity
+    , TestCase "block split, join, resize, and dropRange match Haskell" blockSplitJoinResizeParity
+    , TestCase "bitwise and shift statements and proofs match Haskell" bitwiseShiftParity
+    , TestCase "phase 6 raw memory, syscall, and IO listops match Haskell" systemIoListOpParity
+    , TestCase "byte and fixed-width narrow/fromByte operations and word type facts match Haskell" wordNarrowParity
     , TestCase "block assertions use the statement's current proof environment" blockAssertionParity
     , TestCase "block proof definitions retain their value when source locals change" blockDefinitionParity
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
@@ -1666,6 +1671,198 @@ uninitStatementParity = withProbe $ \exe -> case compileSource (unlines
     ]) of
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "main" id p
+
+blockLifecycleParity :: IO TestResult
+blockLifecycleParity = withProbe $ \exe -> compareScalarProgram exe "main" id blockLifecycleProgram
+
+blockLifecycleProgram :: M.Program
+blockLifecycleProgram = M.Program Map.empty Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    bconst = M.Const . M.CBool
+    set d = M.Assign (l d)
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        [ (0, TInt), (1, TAddr TInt), (2, TBlock TInt), (3, TBlock TInt)
+        , (4, TAddr TBool), (5, TBlock TBool), (6, TUninit TBool)
+        , (7, TBool), (8, TInt)
+        ]]
+    stmts =
+        [ set 1 (M.ListOp M.AddrNull [])
+        , set 1 (M.ListOp M.AddrAlloc [int 4])
+        , set 2 (M.ListOp M.BlockNew [c 1, int 4])
+        , set 2 (M.ListOp M.AddrWrite [c 1, int 0, int 42, c 2])
+        , set 8 (M.ListOp M.AddrGet [c 1, int 0, c 2])
+        , set 8 (M.ListOp M.AddrTake [c 1, int 0, c 2])
+        , set 3 (M.ListOp M.BlockTaken [c 2, int 0])
+        , set 3 (M.ListOp M.AddrWrite [c 1, int 1, int 99, c 3])
+        , set 3 (M.ListOp M.AddrDropValue [c 1, int 1, c 3])
+        , set 4 (M.ListOp M.AddrCast [c 1])
+        , set 5 (M.ListOp M.BlockCast [c 3])
+        , set 5 (M.ListOp M.AddrWrite [c 4, int 0, bconst True, c 5])
+        , set 5 (M.ListOp M.AddrDropValue [c 4, int 0, c 5])
+        , set 2 (M.ListOp M.BlockAssume [c 1, int 4])
+        , set 2 (M.ListOp M.BlockAssumeShared [c 1, int 4])
+        , set 6 (M.ListOp M.UninitNew [bconst True])
+        , set 7 (M.ListOp M.UninitGet [c 6])
+        , set 8 (M.ListOp M.AddrFree [c 1, c 3])
+        , set 0 (M.Use (c 8))
+        ]
+    mainFn = M.Function "main" [] (Just TInt) locals (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
+
+blockSplitJoinResizeParity :: IO TestResult
+blockSplitJoinResizeParity = withProbe $ \exe -> do
+    r1 <- compareScalarProgram exe "resizeDrop" id blockSplitJoinResizeProgram
+    r2 <- compareScalarProgram exe "splitJoin" id blockSplitJoinResizeProgram
+    pure (r1 `orElse` r2)
+
+blockSplitJoinResizeProgram :: M.Program
+blockSplitJoinResizeProgram = M.Program Map.empty (Map.fromList [("resizeDrop", resizeDropFn), ("splitJoin", splitJoinFn)]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        [ (0, TInt), (1, TAddr TInt), (2, TBlock TInt), (3, TBlock TInt)
+        , (4, TBlock TInt), (5, TBlock TInt), (6, TInt)
+        ]]
+    mkFn name stmts = M.Function name [] (Just TInt) locals (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
+    resizeDropFn = mkFn "resizeDrop"
+        [ set 1 (M.ListOp M.AddrAlloc [int 4])
+        , set 2 (M.ListOp M.BlockNew [c 1, int 4])
+        , set 3 (M.ListOp M.AddrDropRange [c 1, int 0, int 2, c 2])
+        , set 1 (M.ListOp M.AddrResize [c 1, int 8, c 3])
+        , set 4 (M.ListOp M.BlockResized [c 3, c 1, int 8])
+        , set 0 (M.ListOp M.AddrFree [c 1, c 4])
+        ]
+    splitJoinFn = mkFn "splitJoin"
+        [ set 1 (M.ListOp M.AddrAlloc [int 4])
+        , set 2 (M.ListOp M.BlockNew [c 1, int 4])
+        , set 3 (M.ListOp M.BlockSplitLo [c 2, int 2])
+        , set 4 (M.ListOp M.BlockSplitHi [c 2, int 2])
+        , set 5 (M.ListOp M.BlockJoin [c 3, c 4])
+        , set 0 (M.ListOp M.AddrFree [c 1, c 5])
+        ]
+    mainFn = mkFn "main"
+        [ M.Ghost Map.empty (M.GhostFunction "resizeDrop" "resizeDrop" False)
+        , M.Ghost Map.empty (M.GhostFunction "splitJoin" "splitJoin" False)
+        , set 0 (M.Use (int 0))
+        ]
+
+bitwiseShiftParity :: IO TestResult
+bitwiseShiftParity = withProbe $ \exe -> do
+    r1 <- compareScalarProgram exe "bitwise" id bitwiseShiftProgram
+    r2 <- compareProofRuleProgram exe "bitwiseProof" ["ExecutionStep::ApplyFresh"] bitwiseShiftProgram
+    pure (r1 `orElse` r2)
+
+bitwiseShiftProgram :: M.Program
+bitwiseShiftProgram = M.Program Map.empty (Map.singleton "bitwise" bitwiseFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    locals = Map.fromList [(l i, M.LocalDecl TInt Nothing) | i <- [0..4]]
+    bitwiseFn = M.Function "bitwise" [l 1, l 2] (Just TInt) locals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ set 3 (M.ListOp M.BitAnd [c 1, int 255])
+            , set 3 (M.ListOp M.BitAnd [int 15, c 1])
+            , set 3 (M.ListOp M.BitAnd [int 31, int 7])
+            , set 3 (M.ListOp M.BitAnd [c 1, int (-1)])
+            , set 3 (M.ListOp M.BitAnd [c 1, c 2])
+            , set 3 (M.ListOp M.BitOr [c 3, int 1])
+            , set 3 (M.ListOp M.BitXor [c 3, c 2])
+            , set 4 (M.ListOp M.Shl [c 3, int 3])
+            , set 4 (M.ListOp M.Shl [c 4, c 2])
+            , set 4 (M.ListOp M.Lshr [c 4, int 1])
+            , set 4 (M.ListOp M.Lshr [c 4, int 0])
+            , set 0 (M.ListOp M.Lshr [c 4, c 2])
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+    app builtin = S.FApp (S.CTerm (builtinFunct builtin))
+    equal x y = S.ProofAssert (app (T.Rel T.Eq) [x, y])
+    x = S.ATerm "x"
+    y = S.ATerm "y"
+    rule = M.Ghost Map.empty (M.GhostProof "bitwiseProof" ["x", "y"] [] []
+        [ equal (app T.BitAnd [x, y]) (app T.BitAnd [x, y])
+        , equal (app T.BitOr [x, y]) (app T.BitOr [x, y])
+        , equal (app T.BitXor [x, y]) (app T.BitXor [x, y])
+        , equal (app T.Shl [x, y]) (app T.Shl [x, y])
+        , equal (app T.Lshr [x, y]) (app T.Lshr [x, y])
+        ])
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "bitwise" "bitwise" False)
+            , rule
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+
+systemIoListOpParity :: IO TestResult
+systemIoListOpParity = withProbe $ \exe -> compareScalarProgram exe "main" id systemIoListOpProgram
+
+systemIoListOpProgram :: M.Program
+systemIoListOpProgram = M.Program Map.empty Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    locals = Map.fromList [(l i, M.LocalDecl TInt Nothing) | i <- [0..3]]
+    stmts =
+        [ set 1 (M.ListOp M.ReadByte [])
+        , set 2 (M.ListOp M.WriteByte [c 1])
+        , set 2 (M.ListOp M.WriteError [int 65])
+        , set 2 (M.ListOp M.ArgCount [])
+        , set 2 (M.ListOp M.FileLoad [])
+        , set 2 (M.ListOp M.ArgByte [int 0, c 1])
+        , set 2 (M.ListOp M.PathByte [int 47])
+        , set 2 (M.ListOp M.FileByte [int 0])
+        , set 2 (M.ListOp M.StoreByte [int 10])
+        , set 2 (M.ListOp M.FileStore [])
+        , set 3 (M.ListOp M.RawLoadByte [c 1])
+        , set 3 (M.ListOp M.Syscall0 [int 39])
+        , set 3 (M.ListOp M.Syscall1 [int 60, int 0])
+        , set 3 (M.ListOp M.Syscall6 [int 9, int 0, int 4096, int 3, int 34, int (-1), int 0])
+        , set 3 (M.ListOp M.RuntimeState [])
+        , set 3 (M.ListOp M.RawLoadInt [c 1])
+        , set 3 (M.ListOp M.RawStoreInt [c 1, c 2])
+        , set 0 (M.ListOp M.RawStoreByte [c 1, int 7])
+        ]
+    mainFn = M.Function "main" [] (Just TInt) locals (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
+
+wordNarrowParity :: IO TestResult
+wordNarrowParity = withProbe $ \exe -> compareScalarProgram exe "narrowing" id wordNarrowProgram
+
+wordNarrowProgram :: M.Program
+wordNarrowProgram = M.Program Map.empty (Map.singleton "narrowing" narrowFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    locals = Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <-
+        [ (0, TInt), (1, TInt), (2, TByte), (3, TWord True 16)
+        , (4, TByte), (5, TWord True 8), (6, TWord True 16), (7, TWord True 32)
+        , (8, TWord False 16), (9, TWord False 32), (10, TInt)
+        ]]
+    narrowFn = M.Function "narrowing" [l 1, l 2, l 3] (Just TInt) locals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ set 4 (M.ListOp M.ToByte [c 1])
+            , set 10 (M.ListOp M.FromByte [c 4])
+            , set 5 (M.ListOp (M.Narrow True 8) [c 1])
+            , set 6 (M.ListOp (M.Narrow True 16) [c 1])
+            , set 7 (M.ListOp (M.Narrow True 32) [c 1])
+            , set 8 (M.ListOp (M.Narrow False 16) [c 1])
+            , set 9 (M.ListOp (M.Narrow False 32) [c 1])
+            , set 10 (M.ListOp M.ToByte [c 10])
+            , set 0 (M.ListOp M.FromByte [c 2])
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "narrowing" "narrowing" False)
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
 
 scalarArithmeticParity :: IO TestResult
 scalarArithmeticParity = withProbe $ \exe -> case compileSource "return 0;" of

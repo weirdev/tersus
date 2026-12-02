@@ -1,4 +1,4 @@
-import data::ast::ast { AstNode, AstValue, AstBody, AstBuiltin };
+import data::ast::ast { AstNode, AstValue, AstBuiltin, AstValidation };
 import data::codec::codec { Token };
 import data::reader::reader { nameValue };
 import mir::full::records { EnvEntry, entryAt, nodeAt };
@@ -6,8 +6,13 @@ import mir::full::tokens { word, intToken, appendTokens };
 import mir::pack::proofs { PackTerm, termView, termItems };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
+import mir::encode::sequencefacts {
+    ProofBuiltin, proofBuiltin, SequenceFact, PairSequenceFact, LambdaSequenceFact,
+    constantSequenceFact, pairSequenceFact, lambdaSequenceFact, addFreeNames, lambdaNameKey
+};
+import mir::encode::specs { BuiltinSpec, builtinSpecFor };
 import mir::encode::variants { variantPredicate, variantRequirement };
-import mir::encode::wire { WireVal, BuildState, StepsResult, wInt, wList, step, localRef, checkStep, fresh, operandAt, namedFunction, arraySizeSteps };
+import mir::encode::wire { WireVal, BuildState, LambdaInfo, StepsResult, wBool, wInt, wList, step, localRef, checkStep, fresh, operandAt, namedFunction, arraySizeSteps };
 
 struct ProofResult { ok: Bool, steps: List<WireVal>, value: WireVal, state: BuildState };
 
@@ -43,25 +48,6 @@ fn arrayLiteralOperand(arena: &List<AstNode>, arg: Int, state: BuildState) -> Pr
     tokens = sequenceConstant(arena, (value as AstValue::VList).xs, true);
     if !tokens.ok { return unmodeledProof(state); };
     return proofValue(appendTokens([word("const")], &tokens.tokens), state);
-};
-
-struct ProofBuiltin { found: Bool, value: AstBuiltin };
-
-fn proofBuiltin(arena: &List<AstNode>, head: Int) -> ProofBuiltin ~ {
-    bad = ProofBuiltin { found: false, value: AstBuiltin::Primitive { name: "" } };
-    p = termView(arena, head);
-    if !(p is PackTerm::Constant) { return bad; };
-    v = nodeAt(arena, (p as PackTerm::Constant).v);
-    if !(v is AstNode::Value) { return bad; };
-    value = (v as AstNode::Value).value;
-    if !(value is AstValue::VFunct) { return bad; };
-    body = nodeAt(arena, (value as AstValue::VFunct).body);
-    if !(body is AstNode::Body) { return bad; };
-    b = (body as AstNode::Body).value;
-    if !(b is AstBody::BuiltinFunct) { return bad; };
-    symbol = nodeAt(arena, (b as AstBody::BuiltinFunct).b);
-    if !(symbol is AstNode::Builtin) { return bad; };
-    return ProofBuiltin { found: true, value: (symbol as AstNode::Builtin).value };
 };
 
 fn arithmeticId(name: &String) -> Int ~ {
@@ -160,6 +146,10 @@ fn proofOperand(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: Bui
             sized = primitive.name = "BlockFilled" || primitive.name = "BlockContents";
             return proofAccessor(arena, env, &accessor, sized, &args, state);
         };
+        pointerSym = pointerFunctSymbol(&primitive.name);
+        if pointerSym != "" {
+            return proofPointerFunct(arena, env, &primitive.name, &pointerSym, &args, state);
+        };
         if primitive.name = "ArrayFrom" {
             if size(&args) != 1 { return unmodeledProof(state); };
             return arrayLiteralOperand(arena, get(&args, 0), state);
@@ -215,6 +205,23 @@ fn proofAccessorSymbol(name: &String) -> String ~ {
     if name = "AddrCast" { return "ghostop:addrcast"; };
     if name = "AddrToInt" { return "ghostop:addrtoint"; };
     if name = "AddrFromInt" { return "ghostop:addrfromint"; };
+    if name = "BitAnd" { return "bitAnd"; };
+    if name = "BitOr" { return "bitOr"; };
+    if name = "BitXor" { return "bitXor"; };
+    if name = "Shl" { return "shl"; };
+    if name = "Lshr" { return "lshr"; };
+    return "";
+};
+
+fn pointerFunctSymbol(name: &String) -> String ~ {
+    if name = "BlockNew" { return "ghostop:blocknew"; };
+    if name = "BlockTaken" { return "ghostop:blocktaken"; };
+    if name = "BlockResized" { return "ghostop:blockresized"; };
+    if name = "BlockSplitLo" { return "ghostop:blocksplitlo"; };
+    if name = "BlockSplitHi" { return "ghostop:blocksplithi"; };
+    if name = "BlockJoin" { return "ghostop:blockjoin"; };
+    if name = "BlockAssume" { return "ghostop:blockassume"; };
+    if name = "BlockCast" { return "ghostop:blockcast"; };
     return "";
 };
 
@@ -234,6 +241,265 @@ fn proofAccessor(arena: &List<AstNode>, env: &List<EnvEntry>, symbol: &String, s
         return ProofResult { ok: facts.ok, steps: steps, value: result.value, state: facts.state };
     };
     return finishApplication(called.id, args.steps, args.values, called.state);
+};
+
+struct RefTokens { found: Bool, tokens: List<Token> };
+
+fn refOperandTokens(state: &BuildState, refVal: &WireVal) -> RefTokens ~ {
+    bad = RefTokens { found: false, tokens: [] };
+    if !(refVal is WireVal::WData) { return bad; };
+    data = refVal as WireVal::WData;
+    if size(&data.fields) != 1 { return bad; };
+    f0 = get(&data.fields, 0);
+    if !(f0 is WireVal::WInt) { return bad; };
+    n = (f0 as WireVal::WInt).n;
+    if data.name = "ValueRef::Local" {
+        return RefTokens { found: true, tokens: [word("copy"), intToken(n)] };
+    };
+    if data.name = "ValueRef::Term" {
+        for entry in &state.literalTerms {
+            if entry is WireVal::WData {
+                cd = entry as WireVal::WData;
+                if cd.name = "ConstantTerm" && size(&cd.fields) = 3 {
+                    c0 = get(&cd.fields, 0);
+                    c1 = get(&cd.fields, 1);
+                    c2 = get(&cd.fields, 2);
+                    if c0 is WireVal::WInt && c1 is WireVal::WInt && c2 is WireVal::WInt {
+                        if (c0 as WireVal::WInt).n = n {
+                            kind = (c1 as WireVal::WInt).n;
+                            val = (c2 as WireVal::WInt).n;
+                            if kind = 0 {
+                                return RefTokens { found: true, tokens: [word("const"), word("int"), intToken(val)] };
+                            };
+                            if kind = 1 {
+                                btext = "false";
+                                if val != 0 { btext = "true"; };
+                                return RefTokens { found: true, tokens: [word("const"), word("bool"), word(btext)] };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return bad;
+};
+
+struct ProofAssumedSteps { ok: Bool, steps: List<WireVal> };
+
+fn appendAssumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal) -> ProofAssumedSteps ~ {
+    for part in prefix {
+        if !(part is WireVal::WData) { return ProofAssumedSteps { ok: false, steps: out }; };
+        data = part as WireVal::WData;
+        if data.name = "ExecutionStep::ApplyFresh" || data.name = "ExecutionStep::Assume" || data.name = "ExecutionStep::Havoc" || data.name = "ExecutionStep::Assign" || data.name = "ExecutionStep::AssumeForall" {
+            out = push(out, clone(part));
+        } else if data.name != "ExecutionStep::Check" && data.name != "ExecutionStep::RequireVariant" {
+            return ProofAssumedSteps { ok: false, steps: out };
+        };
+    };
+    if !(check is WireVal::WData) { return ProofAssumedSteps { ok: false, steps: out }; };
+    data = check as WireVal::WData;
+    if data.name = "ExecutionStep::RequireVariant" {
+        fields = push(clone(data.fields), wBool(true));
+        return ProofAssumedSteps { ok: true, steps: push(out, step("AssumeVariant", fields)) };
+    };
+    if data.name != "ExecutionStep::Check" { return ProofAssumedSteps { ok: false, steps: out }; };
+    return ProofAssumedSteps { ok: true, steps: push(out, step("Assume", clone(data.fields))) };
+};
+
+fn builtinContractClause(arena: &List<AstNode>, env: &List<EnvEntry>, clauseId: Int, assumeMode: Bool, acc: StepsResult) -> StepsResult ~ {
+    node = nodeAt(arena, clauseId);
+    if !(node is AstNode::Validation) { return StepsResult { ok: false, steps: [], state: acc.state }; };
+    clause = (node as AstNode::Validation).value;
+    if !(clause is AstValidation::ProofAssert) { return StepsResult { ok: false, steps: [], state: acc.state }; };
+    proofId = (clause as AstValidation::ProofAssert).p;
+    if assumeMode {
+        tv = termView(arena, proofId);
+        if tv is PackTerm::Quantifier {
+            q = tv as PackTerm::Quantifier;
+            idx = nameValue(arena, q.n);
+            gs = termItems(arena, q.gs);
+            ff = forallFactSteps(arena, env, &idx, &gs, q.b, acc.state);
+            if ff.matched {
+                if !ff.ok { return StepsResult { ok: false, steps: [], state: ff.state }; };
+                steps = acc.steps;
+                for s in &ff.steps { steps = push(steps, clone(s)); };
+                return StepsResult { ok: true, steps: steps, state: ff.state };
+            };
+            return StepsResult { ok: acc.ok, steps: acc.steps, state: ff.state };
+        };
+    };
+    checked = proofCheck(arena, env, proofId, acc.state);
+    if !checked.ok { return StepsResult { ok: false, steps: [], state: checked.state }; };
+    if assumeMode {
+        assumed = appendAssumedSteps(acc.steps, &checked.steps, &checked.value);
+        return StepsResult { ok: assumed.ok, steps: assumed.steps, state: checked.state };
+    };
+    steps = acc.steps;
+    for s in &checked.steps { steps = push(steps, clone(s)); };
+    return StepsResult { ok: true, steps: push(steps, checked.value), state: checked.state };
+};
+
+fn builtinCallFacts(opName: &String, refs: &List<WireVal>, resultLocal: Int, state: BuildState) -> StepsResult ~ {
+    if state.inlineDepth > 0 { return StepsResult { ok: true, steps: [], state: state }; };
+    spec = builtinSpecFor([], opName);
+    if !spec.found || size(&spec.params) != size(refs) {
+        return StepsResult { ok: true, steps: [], state: state };
+    };
+    env = [];
+    for i in 0..size(&spec.params) {
+        tok = refOperandTokens(&state, get(refs, i));
+        if !tok.found { return StepsResult { ok: true, steps: [], state: state }; };
+        env = push(env, EnvEntry { name: clone(get(&spec.params, i)), value: tok.tokens });
+    };
+    env = push(env, EnvEntry { name: "return", value: [word("copy"), intToken(resultLocal)] });
+    savedDepth = state.inlineDepth;
+    acc = StepsResult { ok: true, steps: [], state: BuildState { inlineDepth: savedDepth + 1, ..state } };
+    for id in &spec.ins {
+        acc = builtinContractClause(&spec.arena, &env, id, false, acc);
+        if !acc.ok { return StepsResult { ok: false, steps: [], state: BuildState { inlineDepth: savedDepth, ..acc.state } }; };
+    };
+    for id in &spec.outs {
+        acc = builtinContractClause(&spec.arena, &env, id, true, acc);
+        if !acc.ok { return StepsResult { ok: false, steps: [], state: BuildState { inlineDepth: savedDepth, ..acc.state } }; };
+    };
+    return StepsResult { ok: true, steps: acc.steps, state: BuildState { inlineDepth: savedDepth, ..acc.state } };
+};
+
+fn proofPointerFunct(arena: &List<AstNode>, env: &List<EnvEntry>, opName: &String, symbol: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    args = ProofArgs { ok: true, steps: [], values: [], state: state };
+    for id in ids {
+        args = proofArg(arena, env, id, args);
+        if !args.ok { return unmodeledProof(args.state); };
+    };
+    called = namedFunction(symbol, args.state);
+    allocated = fresh(called.state);
+    local = -1 - allocated.id;
+    apply = applyStep(local, called.id, clone(args.values));
+    facts = builtinCallFacts(opName, &args.values, local, allocated.state);
+    if !facts.ok { return unmodeledProof(facts.state); };
+    steps = push(args.steps, apply);
+    for s in &facts.steps { steps = push(steps, clone(s)); };
+    return ProofResult { ok: true, steps: steps, value: localRef(local), state: facts.state };
+};
+
+struct ForallFactResult { matched: Bool, ok: Bool, steps: List<WireVal>, state: BuildState };
+
+fn factOperands(arena: &List<AstNode>, env: &List<EnvEntry>, ids: &List<Int>, state: BuildState) -> ProofArgs ~ {
+    acc = ProofArgs { ok: true, steps: [], values: [], state: state };
+    for id in ids {
+        acc = proofArg(arena, env, id, acc);
+        if !acc.ok { return acc; };
+    };
+    return acc;
+};
+
+fn emitConstantFact(arena: &List<AstNode>, env: &List<EnvEntry>, fact: &SequenceFact, state: BuildState) -> ForallFactResult ~ {
+    args = factOperands(arena, env, [fact.sequence, fact.value, fact.lo, fact.hi], state);
+    if !args.ok || size(&args.values) != 4 { return ForallFactResult { matched: true, ok: false, steps: [], state: args.state }; };
+    if fact.offset < 0 {
+        offset = proofValue([word("const"), word("int"), intToken(0)], args.state);
+        if !offset.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: offset.state }; };
+        dest = fresh(offset.state);
+        appArgs = [clone(get(&args.values, 0)), clone(get(&args.values, 2)), clone(get(&args.values, 3)), offset.value, clone(get(&args.values, 1))];
+        return ForallFactResult { matched: true, ok: true, steps: push(args.steps, applyStep(-1 - dest.id, fact.symbol, appArgs)), state: dest.state };
+    };
+    offset = proofArg(arena, env, fact.offset, args);
+    if !offset.ok || size(&offset.values) != 5 { return ForallFactResult { matched: true, ok: false, steps: [], state: offset.state }; };
+    dest = fresh(offset.state);
+    appArgs = [clone(get(&offset.values, 0)), clone(get(&offset.values, 2)), clone(get(&offset.values, 3)), clone(get(&offset.values, 4)), clone(get(&offset.values, 1))];
+    return ForallFactResult { matched: true, ok: true, steps: push(offset.steps, applyStep(-1 - dest.id, fact.symbol, appArgs)), state: dest.state };
+};
+
+struct LambdaArgAcc { ok: Bool, refs: List<WireVal>, state: BuildState };
+
+fn addLambdaArg(env: &List<EnvEntry>, name: &String, acc: LambdaArgAcc) -> LambdaArgAcc ~ {
+    at = entryAt(env, name);
+    if at < 0 || at >= size(env) { return LambdaArgAcc { ok: false, ..acc }; };
+    val = proofValue(&get(env, at).value, acc.state);
+    if !val.ok { return LambdaArgAcc { ok: false, state: val.state, ..acc }; };
+    return LambdaArgAcc { ok: true, refs: push(acc.refs, val.value), state: val.state };
+};
+
+fn factOffsetOperand(arena: &List<AstNode>, env: &List<EnvEntry>, offset: Int, state: BuildState) -> ProofResult ~ {
+    if offset >= 0 { return proofOperand(arena, env, offset, state); };
+    return proofValue([word("const"), word("int"), intToken(0)], state);
+};
+
+fn emitLambdaFact(arena: &List<AstNode>, env: &List<EnvEntry>, index: &String, fact: &LambdaSequenceFact, state: BuildState) -> ForallFactResult ~ {
+    sA = proofOperand(arena, env, fact.sequence, state);
+    if !sA.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: sA.state }; };
+    key = lambdaNameKey(arena, index, fact.expr);
+    lamFn = namedFunction(&key, sA.state);
+    freeNames = addFreeNames(arena, env, fact.expr, []);
+    argAcc = LambdaArgAcc { ok: true, refs: [], state: lamFn.state };
+    for name in &freeNames {
+        argAcc = addLambdaArg(env, name, argAcc);
+        if !argAcc.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: argAcc.state }; };
+    };
+    lamAlloc = fresh(argAcc.state);
+    lamLocal = -1 - lamAlloc.id;
+    lamStep = applyStep(lamLocal, lamFn.id, argAcc.refs);
+    lamRef = localRef(lamLocal);
+    sLo = proofOperand(arena, env, fact.lo, lamAlloc.state);
+    if !sLo.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: sLo.state }; };
+    sHi = proofOperand(arena, env, fact.hi, sLo.state);
+    if !sHi.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: sHi.state }; };
+    sBase = factOffsetOperand(arena, env, fact.offset, sHi.state);
+    if !sBase.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: sBase.state }; };
+    dest = fresh(sBase.state);
+    steps = push(sA.steps, lamStep);
+    for s in &sLo.steps { steps = push(steps, clone(s)); };
+    for s in &sHi.steps { steps = push(steps, clone(s)); };
+    for s in &sBase.steps { steps = push(steps, clone(s)); };
+    apply = applyStep(-1 - dest.id, -30, [sA.value, lamRef, sLo.value, sHi.value, sBase.value]);
+    st = dest.state;
+    info = LambdaInfo { id: lamFn.id, param: clone(index), bodyNode: fact.expr, envTokens: [] };
+    nextState = BuildState { lambdas: push(st.lambdas, info), ..st };
+    return ForallFactResult { matched: true, ok: true, steps: push(steps, apply), state: nextState };
+};
+
+fn emitPairFact(arena: &List<AstNode>, env: &List<EnvEntry>, fact: &PairSequenceFact, state: BuildState) -> ForallFactResult ~ {
+    args = factOperands(arena, env, [fact.first, fact.second, fact.lo, fact.hi], state);
+    if !args.ok || size(&args.values) != 4 { return ForallFactResult { matched: true, ok: false, steps: [], state: args.state }; };
+    base = factOffsetOperand(arena, env, fact.offset, args.state);
+    if !base.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: base.state }; };
+    steps = args.steps;
+    for s in &base.steps { steps = push(steps, clone(s)); };
+    refA = clone(get(&args.values, 0));
+    refB = clone(get(&args.values, 1));
+    refLo = clone(get(&args.values, 2));
+    refHi = clone(get(&args.values, 3));
+    refBase = base.value;
+    if fact.excl >= 0 {
+        excl = proofOperand(arena, env, fact.excl, base.state);
+        if !excl.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: excl.state }; };
+        one = proofValue([word("const"), word("int"), intToken(1)], excl.state);
+        if !one.ok { return ForallFactResult { matched: true, ok: false, steps: [], state: one.state }; };
+        pi = fresh(one.state);
+        plocal = -1 - pi.id;
+        plus = applyStep(plocal, -1, [clone(excl.value), one.value]);
+        i1 = fresh(pi.state);
+        below = applyStep(-1 - i1.id, -30, [clone(refA), clone(refB), refLo, excl.value, clone(refBase)]);
+        i2 = fresh(i1.state);
+        above = applyStep(-1 - i2.id, -30, [refA, refB, localRef(plocal), refHi, refBase]);
+        for s in &excl.steps { steps = push(steps, clone(s)); };
+        steps = push(push(push(steps, plus), below), above);
+        return ForallFactResult { matched: true, ok: true, steps: steps, state: i2.state };
+    };
+    dest = fresh(base.state);
+    apply = applyStep(-1 - dest.id, -30, [refA, refB, refLo, refHi, refBase]);
+    return ForallFactResult { matched: true, ok: true, steps: push(steps, apply), state: dest.state };
+};
+
+fn forallFactSteps(arena: &List<AstNode>, env: &List<EnvEntry>, index: &String, guards: &List<Int>, body: Int, state: BuildState) -> ForallFactResult ~ {
+    constFact = constantSequenceFact(arena, guards, body, index);
+    if constFact.symbol != 0 { return emitConstantFact(arena, env, &constFact, state); };
+    lamFact = lambdaSequenceFact(arena, guards, body, index);
+    if lamFact.found { return emitLambdaFact(arena, env, index, &lamFact, state); };
+    pairFact = pairSequenceFact(arena, guards, body, index);
+    if pairFact.found { return emitPairFact(arena, env, &pairFact, state); };
+    return ForallFactResult { matched: false, ok: false, steps: [], state: state };
 };
 
 fn sequenceOperand(arena: &List<AstNode>, env: &List<EnvEntry>, op: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
@@ -343,6 +609,7 @@ fn proofCheck(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, state: Build
 };
 
 fn checkForall(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, guards: Int, body: Int, state: BuildState) -> ProofResult ~ {
+    if size(&state.lambdas) != 0 { return unmodeledProof(state); };
     allocated = fresh(state);
     local = -1 - allocated.id;
     bound = [EnvEntry { name: nameValue(arena, name), value: [word("copy"), intToken(local)] }];
