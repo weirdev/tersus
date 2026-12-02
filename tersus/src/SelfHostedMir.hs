@@ -7,7 +7,7 @@ module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
     , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
-    , trackedBorrowsForTest, heldParamsForTest, validationLivenessForTest
+    , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
     , literalListLength, localReferenceLeavesForTest
     ) where
 
@@ -2680,6 +2680,16 @@ data Aliasing = Aliasing
 
 trackedBorrowsForTest :: M.Program -> M.Function -> Map.Map M.Local (M.Local, [M.RefStep])
 trackedBorrowsForTest p fn = aliasBorrows (aliasingOf (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn)
+
+aliasEffectsForTest :: M.Program -> M.Function
+    -> ( Set.Set M.Local, Map.Map M.Local [[M.RefStep]], Set.Set M.Local, Set.Set M.Local, Set.Set M.Local
+       , Map.Map M.BlockId [M.Local], [(M.Local, (M.Local, [M.RefStep], Bool), [M.Local], [M.Local])] )
+aliasEffectsForTest p fn =
+    ( aliasEscaped alias, aliasEscapedPaths alias, aliasUnplaced alias, aliasRefRoots alias, aliasHolders alias
+    , aliasCallChanges alias
+    , [(l, writeTarget alias l, staleAfter alias True l, writeReach alias l) | l <- Map.keys (M.fnLocals fn)] )
+  where
+    alias = aliasingOf (M.progStorage p) (M.progTypes p) (M.progFunctions p) fn
 
 aliasingOf :: Storage -> Map.Map Name M.TypeDecl -> Map.Map Name M.Function -> M.Function -> Aliasing
 aliasingOf storage types functions fn = alias
