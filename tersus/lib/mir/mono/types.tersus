@@ -126,19 +126,103 @@ fn monoInstanceDecl(generics: &List<FullRecord>, named: &MonoBinding) -> FullRec
     return FullRecord { name: clone(named.name), tokens: full::tokens::appendTokens(out, monoFieldTokens(monoEraseFields(instantiated))) };
 };
 
-fn monoComplete(program: FullProgram) -> FullProgram ~ {
-    namedAcc = monoProgramNamedAcc(program, false); generics = []; types = [];
-    for g in program.generics { generics = push(generics, monoEraseGeneric(clone(g))); };
-    for d in program.types { types = push(types, monoEraseDecl(clone(d))); };
+fn monoEmptyIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
+fn monoBuildGenericMap(generics: &List<FullRecord>) -> HashMap<String, Int> ~ {
+    m = monoEmptyIntMap();
+    for i in 0..size(generics) {
+        n = clone(get(generics, i).name);
+        if !HashMap::contains(&m, &n) { m = HashMap::insert(m, n, i); };
+    };
+    return m;
+};
+fn monoEraseGenerics(generics: &List<FullRecord>) -> List<FullRecord> ~ {
+    out = [];
+    for g in generics { out = push(out, monoEraseGeneric(clone(g))); };
+    return out;
+};
+fn monoEraseDecls(types: &List<FullRecord>) -> List<FullRecord> ~ {
+    out = [];
+    for d in types { out = push(out, monoEraseDecl(clone(d))); };
+    return out;
+};
+fn monoNamedAddFnLocals(f: &FullFunction, acc: MonoNamed) -> MonoNamed ~ {
+    for d in &f.locals { acc = monoNamedTypesInto(&d.tokens, acc); };
+    return acc;
+};
+fn monoNamedAddFnReturn(f: &FullFunction, acc: MonoNamed) -> MonoNamed ~ {
+    return monoNamedTypesInto(monoReturn(f), acc);
+};
+fn monoNamedAddTypes(types: &List<FullRecord>, acc: MonoNamed) -> MonoNamed ~ {
+    for d in types { if full::tokens::wordIs(&d.tokens, 0, "struct") { acc = monoNamedTypesInto(&d.tokens, acc); }; };
+    for d in types { if full::tokens::wordIs(&d.tokens, 0, "enum") { acc = monoNamedTypesInto(&d.tokens, acc); }; };
+    return acc;
+};
+fn monoNamedAddGenerics(generics: &List<FullRecord>, acc: MonoNamed) -> MonoNamed ~ {
+    for g in generics { acc = monoNamedTypesInto(&g.tokens, acc); };
+    return acc;
+};
+
+fn monoInstanceDeclIndexed(generics: &List<FullRecord>, genericMap: &HashMap<String, Int>, named: &MonoBinding) -> FullRecord ~ {
+    bad = FullRecord { name: "", tokens: [] };
+    base = full::tokens::textAt(named.tokens, 1); n = full::tokens::numberAt(named.tokens, 2);
+    if n < 0 { return bad; };
+    gi = HashMap::lookup(genericMap, &base, 0 - 1); g = monoTuple(base);
+    if gi >= 0 && gi < size(generics) { g = clone(get(generics, gi)); };
+    if size(g.tokens) = 0 || full::tokens::numberAt(g.tokens, 2) != n { return bad; };
+    sizes = []; types = []; at = 3;
+    for i in 0..n {
+        name = full::tokens::textAt(g.tokens, 3 + i);
+        if full::tokens::wordIs(named.tokens, at, "size") && !isUpperName(name) {
+            end = full::tokens::sizeEnd(named.tokens, at + 1);
+            if end < 0 { return bad; };
+            sizes = push(sizes, MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
+        } else {
+            if !full::tokens::wordIs(named.tokens, at, "type") || !isUpperName(name) { return bad; };
+            end = full::tokens::typeEnd(named.tokens, at + 1); if end < 0 { return bad; };
+            types = push(types, MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
+        };
+    };
+    fp = 3 + n; fields = monoFields(g.tokens, fp + 1, full::tokens::numberAt(g.tokens, fp)); instantiated = [];
+    for f in fields { instantiated = push(instantiated, MonoBinding { name: clone(f.name), tokens: monoSubstitute(f.tokens, sizes, types) }); };
+    out = push(push([], full::tokens::word("struct")), full::tokens::name(clone(named.name)));
+    return FullRecord { name: clone(named.name), tokens: full::tokens::appendTokens(out, monoFieldTokens(monoEraseFields(instantiated))) };
+};
+
+fn monoCompleteFromNamed(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>) -> List<FullRecord> ~ {
+    types = clone(erasedTypes);
+    typeSet = HashSet::new();
+    for d in &types { typeSet = typeSet.insert(clone(d.name)); };
     i = 0;
     while i < size(namedAcc.items) [{ affirm i >= 0; affirm i <= size(namedAcc.items); }] ~ {
         item = clone(get(&namedAcc.items, i));
-        if monoRecordIndex(types, &item.name) < 0 {
-            d = monoInstanceDecl(generics, &item);
-            if size(d.tokens) > 0 { namedAcc = monoNamedTypesInto(&d.tokens, namedAcc); types = push(types, d); };
+        if !HashSet::contains(&typeSet, &item.name) {
+            d = monoInstanceDeclIndexed(erasedGenerics, genericMap, &item);
+            if size(d.tokens) > 0 {
+                namedAcc = monoNamedTypesInto(&d.tokens, namedAcc);
+                typeSet = typeSet.insert(clone(d.name));
+                types = push(types, d);
+            };
         };
         i = i + 1;
     };
+    return types;
+};
+
+fn monoFilterTypes(types: &List<FullRecord>, origNamedMap: &HashMap<String, List<Token>>) -> List<FullRecord> ~ {
+    kept = [];
+    for d in types {
+        ty = HashMap::lookup(origNamedMap, &d.name, []);
+        if !monoSymbolic(&ty) { kept = push(kept, clone(d)); };
+    };
+    return kept;
+};
+
+fn monoComplete(program: FullProgram) -> FullProgram ~ {
+    namedAcc = monoProgramNamedAcc(program, false);
+    generics = monoEraseGenerics(&program.generics);
+    genericMap = monoBuildGenericMap(&generics);
+    erasedTypes = monoEraseDecls(&program.types);
+    types = monoCompleteFromNamed(namedAcc, &generics, &genericMap, &erasedTypes);
     return FullProgram { types: types, generics: generics, ..program };
 };
 

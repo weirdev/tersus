@@ -40,7 +40,7 @@ impl Clone for Rewrite { };
 struct TypeKind { ty: Type, reference: Bool, owns: Bool };
 impl Clone for TypeKind { };
 fn noTypeKinds() -> List<TypeKind> { return []; };
-struct LocalKinds { references: List<Int>, owners: List<Int>, names: List<FieldName> };
+struct LocalKinds { references: List<Int>, owners: List<Int> };
 impl Clone for LocalKinds { };
 struct RefSearch { found: Bool, seen: List<String> };
 impl Clone for RefSearch { };
@@ -50,9 +50,82 @@ fn emptyKeys() -> List<Key> { return []; };
 struct BlockLives { block: Int, entry: List<Key>, out: List<Key>, afters: List<List<Key>> };
 impl Clone for BlockLives { };
 impl Eq for BlockLives { };
-struct Context { function: Function, names: List<FieldName>, projected: List<Int>, defs: List<Count>, uses: List<UseSite>, afters: List<BlockLives>, takes: List<Site>, taken: List<Int>, loans: List<BlockLoans>, borrowRoots: List<Int>, holders: List<String> };
+struct OwnIndex {
+    names: List<FieldName>,
+    holders: List<String>,
+    holderSet: HashSet<String>,
+    fnIdx: HashMap<String, Int>,
+    ctorOwner: HashMap<String, Int>,
+    typeNeedsDrop: List<Bool>,
+    typeHasRef: List<Bool>,
+};
+struct LocalInfo {
+    span: Int,
+    pos: List<Int>,
+    isRef: List<Bool>,
+    isMutRef: List<Bool>,
+    needsDrop: List<Bool>,
+    isRefType: List<Bool>,
+    holdsOwnDrop: List<Bool>,
+    isBorrowed: List<Bool>,
+    isMutBorrowed: List<Bool>,
+};
+impl Clone for LocalInfo { };
+struct Context {
+    function: Function,
+    info: LocalInfo,
+    blockPos: List<Int>,
+    projected: List<Int>,
+    isProjected: List<Bool>,
+    defCounts: List<Int>,
+    uses: List<UseSite>,
+    afters: List<BlockLives>,
+    takes: List<Site>,
+    taken: List<Int>,
+    isTaken: List<Bool>,
+    loans: List<BlockLoans>,
+    borrowRoots: List<Int>,
+    isBorrowRoot: List<Bool>,
+};
 // (taken: the locals given their only value by a field taken out of another value, which own what they hold)
 impl Clone for Context { };
+
+fn boolAt(xs: &List<Bool>, i: Int) -> Bool ~ {
+    if i >= 0 && i < size(xs) { return get(xs, i); };
+    return false;
+};
+fn intAtDef(xs: &List<Int>, i: Int, def: Int) -> Int ~ {
+    if i >= 0 && i < size(xs) { return get(xs, i); };
+    return def;
+};
+fn makeBools(n: Int, val: Bool) -> List<Bool> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        out = push(out, val);
+        i = i + 1;
+    };
+    return out;
+};
+fn makeInts(n: Int, val: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        out = push(out, val);
+        i = i + 1;
+    };
+    return out;
+};
+fn localSpan(locals: &List<LocalDecl>) -> Int [{ }] [{ affirm return >= 1; }] ~ {
+    n = 1;
+    i = 0;
+    while i < size(locals) [{ affirm n >= 1; affirm i >= 0; affirm i <= size(locals); }] ~ {
+        d = get(locals, i);
+        if d.id >= n { n = d.id + 1; affirm n >= 1; };
+        i = i + 1;
+    };
+    return n;
+};
 
 fn whole(l: Int) -> Key { return Key { local: l, kind: 0, name: 0 }; };
 fn variantKey(l: Int) -> Key { return Key { local: l, kind: 1, name: 0 }; };
@@ -125,9 +198,19 @@ fn statementNames(out: List<FieldName>, f: &Function) -> List<FieldName> ~ {
 // Every (constructor, field) a key can be made of: the fields of the declared types and those the statements read, take and borrow
 fn fieldNames(p: &Program) -> List<FieldName> ~ {
     out = [];
-    for d in p.types { for v in variantsOf(p.types, declName(d)) { for f in v.fields { out = push(out, FieldName { ctor: clone(v.name), field: clone(f.name) }); }; }; };
-    for f in p.functions { out = statementNames(out, f); };
-    return sortNames(statementNames(out, p.entry));
+    for d in &p.types {
+        if d is TypeDecl::DStruct {
+            s = d as TypeDecl::DStruct;
+            for f in &s.fields { out = push(out, FieldName { ctor: clone(s.name), field: clone(f.name) }); };
+        } else {
+            e = d as TypeDecl::DEnum;
+            for v in &e.variants {
+                for f in &v.fields { out = push(out, FieldName { ctor: clone(v.name), field: clone(f.name) }); };
+            };
+        };
+    };
+    for f in &p.functions { out = statementNames(out, f); };
+    return sortNames(statementNames(out, &p.entry));
 };
 fn keyLess(a: &Key, b: &Key) -> Bool ~ {
     if a.local != b.local { return a.local < b.local; };
@@ -135,10 +218,15 @@ fn keyLess(a: &Key, b: &Key) -> Bool ~ {
     return a.name < b.name;
 };
 fn keySetHas(xs: &List<Key>, x: &Key) -> Bool ~ {
-    for k in xs { if k = x { return true; }; };
-    return false;
+    lo = 0; hi = size(xs);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(xs); }] ~ {
+        mid = (lo + hi) / 2;
+        if keyLess(get(xs, mid), x) { lo = mid + 1; } else { hi = mid; };
+    };
+    return lo < size(xs) && get(xs, lo) = x;
 };
 fn keySetAdd(xs: &List<Key>, x: Key) -> List<Key> ~ {
+    if keySetHas(xs, &x) { return clone(xs); };
     out = []; added = false;
     for k in xs {
         if !added && !keyLess(k, x) { out = push(out, clone(x)); added = true; };
@@ -148,6 +236,8 @@ fn keySetAdd(xs: &List<Key>, x: Key) -> List<Key> ~ {
     return out;
 };
 fn keySetUnion(a: &List<Key>, b: &List<Key>) -> List<Key> ~ {
+    if size(a) = 0 { return clone(b); };
+    if size(b) = 0 { return clone(a); };
     out = []; i = 0; j = 0;
     while i + j < size(a) + size(b) [{ affirm i >= 0; affirm j >= 0; affirm i <= size(a); affirm j <= size(b); }] ~ {
         if j >= size(b) { out = push(out, clone(get(a, i))); i = i + 1; }
@@ -159,9 +249,40 @@ fn keySetUnion(a: &List<Key>, b: &List<Key>) -> List<Key> ~ {
     };
     return out;
 };
+fn keySetUnionVal(a: List<Key>, b: &List<Key>) -> List<Key> ~ {
+    if size(b) = 0 { return a; };
+    if size(a) = 0 { return clone(b); };
+    if size(b) = 1 && keySetHas(&a, get(b, 0)) { return a; };
+    return keySetUnion(&a, b);
+};
+fn keySetUnionLeft(a: &List<Key>, b: List<Key>) -> List<Key> ~ {
+    if size(a) = 0 { return b; };
+    if size(b) = 0 { return clone(a); };
+    if size(a) = 1 && keySetHas(&b, get(a, 0)) { return b; };
+    return keySetUnion(a, &b);
+};
 fn forgetLocal(xs: &List<Key>, l: Int) -> List<Key> ~ {
+    if l < 0 || size(xs) = 0 { return clone(xs); };
+    lo = 0; hi = size(xs);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(xs); }] ~ {
+        mid = (lo + hi) / 2;
+        if get(xs, mid).local < l { lo = mid + 1; } else { hi = mid; };
+    };
+    if lo >= size(xs) || get(xs, lo).local != l { return clone(xs); };
     out = [];
     for k in xs { if k.local != l { out = push(out, clone(k)); }; };
+    return out;
+};
+fn forgetLocalVal(xs: List<Key>, l: Int) -> List<Key> ~ {
+    if l < 0 || size(xs) = 0 { return xs; };
+    lo = 0; hi = size(xs);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(xs); }] ~ {
+        mid = (lo + hi) / 2;
+        if get(&xs, mid).local < l { lo = mid + 1; } else { hi = mid; };
+    };
+    if lo >= size(xs) || get(&xs, lo).local != l { return xs; };
+    out = [];
+    for k in &xs { if k.local != l { out = push(out, clone(k)); }; };
     return out;
 };
 fn intSetHas(xs: &List<Int>, x: Int) -> Bool ~ {
@@ -509,7 +630,24 @@ fn borrowKey(names: &List<FieldName>, root: Int, steps: &List<RefStep>) -> Key ~
     return whole(root);
 };
 fn noLoan(l: Int) -> Loan { return Loan { local: l, refs: [], view: [], isView: false }; };
-fn loanLookup(loans: &List<Loan>, l: Int) -> Loan ~ { for x in loans { if x.local = l { return clone(x); }; }; return noLoan(l); };
+fn loanLookup(loans: &List<Loan>, l: Int) -> Loan ~ {
+    lo = 0; hi = size(loans);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(loans); }] ~ {
+        mid = (lo + hi) / 2;
+        if get(loans, mid).local < l { lo = mid + 1; } else { hi = mid; };
+    };
+    if lo < size(loans) && get(loans, lo).local = l { return clone(get(loans, lo)); };
+    return noLoan(l);
+};
+fn loanFindPos(loans: &List<Loan>, l: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(loans); }] ~ {
+    lo = 0; hi = size(loans);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(loans); }] ~ {
+        mid = (lo + hi) / 2;
+        if get(loans, mid).local < l { lo = mid + 1; } else { hi = mid; };
+    };
+    if lo < size(loans) && get(loans, lo).local = l { return lo; };
+    return 0 - 1;
+};
 // (by value: a loan that is replaced in place, added after the last, or not kept and not there, copies nothing)
 fn loanPut(loans: List<Loan>, value: Loan) -> List<Loan> ~ {
     keep = size(value.refs) + size(value.view) > 0;
@@ -552,6 +690,238 @@ fn sortedOrder(keys: &List<Int>) -> List<Int> ~ {
     };
     return order;
 };
+fn emptyOwnIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
+fn typeNeedsDropStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
+    if t is Type::TBox || t is Type::TBoxedClosure || t is Type::TList { return true; };
+    if t is Type::TArray { return typeNeedsDropStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        if isStorageBox(p, &n.base) && n.argc = 1 { return true; };
+        if isStorageList(p, &n.base) || hasDrop(p, &n.name) { return true; };
+        at = declIndex(p, &n.name);
+        if at >= 0 && at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at >= 0 && at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    return false;
+};
+fn declNeedsDropStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
+    if d is TypeDecl::DStruct {
+        for f in (d as TypeDecl::DStruct).fields { if typeNeedsDropStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+        return false;
+    };
+    for v in (d as TypeDecl::DEnum).variants {
+        for f in &v.fields { if typeNeedsDropStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+    };
+    return false;
+};
+fn typeHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
+    if t is Type::TRef || t is Type::TMutRef || t is Type::TParam || t is Type::TVar { return true; };
+    if t is Type::TList { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TList).elem)); };
+    if t is Type::TBox { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TBox).inner)); };
+    if t is Type::TArray { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
+            arg = soleTypeArgument(t);
+            if arg.ok { return typeHasRefStep(p, ctorOwner, flags, &arg.value); };
+        };
+        at = declIndex(p, &n.name);
+        if at < 0 { return true; };
+        if at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at < 0 { return true; };
+        if at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    return false;
+};
+fn declHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
+    if d is TypeDecl::DStruct {
+        for f in (d as TypeDecl::DStruct).fields { if typeHasRefStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+        return false;
+    };
+    for v in (d as TypeDecl::DEnum).variants {
+        for f in &v.fields { if typeHasRefStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+    };
+    return false;
+};
+fn needsDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    return typeNeedsDropStep(p, &ix.ctorOwner, &ix.typeNeedsDrop, t);
+};
+fn referenceTypeFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    return typeHasRefStep(p, &ix.ctorOwner, &ix.typeHasRef, t);
+};
+fn holdsOwnDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    if t is Type::TBoxedClosure { return true; };
+    if t is Type::TUninit { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TArray { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TList { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TList).elem)); };
+    if t is Type::TBox { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TBox).inner)); };
+    if t is Type::TAddr { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TAddr).inner)); };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
+            held = soleTypeArgument(t);
+            return held.ok && holdsOwnDropFast(p, ix, &held.value);
+        };
+        return HashSet::contains(&ix.holderSet, &n.name);
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(&ix.ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at >= 0 && at < size(p.types) {
+            d = get(&p.types, at);
+            if d is TypeDecl::DStruct { return HashSet::contains(&ix.holderSet, (d as TypeDecl::DStruct).name); };
+            return HashSet::contains(&ix.holderSet, (d as TypeDecl::DEnum).name);
+        };
+    };
+    return false;
+};
+fn ownDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    if t is Type::TNamed { return hasDrop(p, (t as Type::TNamed).name); };
+    if t is Type::TVariant {
+        at = HashMap::lookup(&ix.ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at >= 0 && at < size(p.types) {
+            d = get(&p.types, at);
+            if d is TypeDecl::DStruct { return hasDrop(p, (d as TypeDecl::DStruct).name); };
+            return hasDrop(p, (d as TypeDecl::DEnum).name);
+        };
+    };
+    return false;
+};
+fn ownClonesIndexed(p: &Program, fnIdx: &HashMap<String, Int>) -> List<OwnClone> ~ {
+    out = [];
+    suffix = " as Clone>::clone";
+    if p.meta.checked {
+        for d in &p.types {
+            dn = declName(d);
+            callee = cloneOf(p, &dn);
+            if size(callee.bytes) > 0 {
+                fi = HashMap::lookup(fnIdx, &callee, 0 - 1);
+                if fi >= 0 && fi < size(p.functions) {
+                    f = get(&p.functions, fi);
+                    if f.returns is Type::TNamed { out = push(out, OwnClone { name: dn, ty: clone(f.returns) }); };
+                };
+            };
+        };
+        return out;
+    };
+    return ownClones(p);
+};
+fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
+    fnIdx = emptyOwnIntMap();
+    for i in 0..size(p.functions) {
+        n = clone(get(&p.functions, i).name);
+        if !HashMap::contains(&fnIdx, &n) { fnIdx = HashMap::insert(fnIdx, n, i); };
+    };
+    ctorOwner = emptyOwnIntMap();
+    for i in 0..size(p.types) {
+        d = get(&p.types, i);
+        if d is TypeDecl::DStruct {
+            n = clone((d as TypeDecl::DStruct).name);
+            if !HashMap::contains(&ctorOwner, &n) { ctorOwner = HashMap::insert(ctorOwner, n, i); };
+        };
+    };
+    for i in 0..size(p.types) {
+        d = get(&p.types, i);
+        if d is TypeDecl::DEnum {
+            for v in (d as TypeDecl::DEnum).variants {
+                if !HashMap::contains(&ctorOwner, &v.name) { ctorOwner = HashMap::insert(ctorOwner, clone(v.name), i); };
+            };
+        };
+    };
+    nt = size(p.types);
+    typeNeedsDrop = makeBools(nt, false);
+    for i in 0..nt [{ affirm size(typeNeedsDrop) = nt; }] {
+        d = get(&p.types, i);
+        dn = declName(d);
+        base = beforeAngle(&dn);
+        if isStorageList(p, &base) || hasDrop(p, &dn) { typeNeedsDrop = set(typeNeedsDrop, i, true); };
+    };
+    changed = true;
+    while changed [{ affirm size(typeNeedsDrop) = nt; }] ~ {
+        changed = false;
+        for i in 0..nt [{ affirm size(typeNeedsDrop) = nt; }] {
+            if !get(&typeNeedsDrop, i) {
+                if declNeedsDropStep(p, &ctorOwner, &typeNeedsDrop, get(&p.types, i)) {
+                    typeNeedsDrop = set(typeNeedsDrop, i, true);
+                    changed = true;
+                };
+            };
+        };
+    };
+    typeHasRef = makeBools(nt, false);
+    changed = true;
+    while changed [{ affirm size(typeHasRef) = nt; }] ~ {
+        changed = false;
+        for i in 0..nt [{ affirm size(typeHasRef) = nt; }] {
+            if !get(&typeHasRef, i) {
+                if declHasRefStep(p, &ctorOwner, &typeHasRef, get(&p.types, i)) {
+                    typeHasRef = set(typeHasRef, i, true);
+                    changed = true;
+                };
+            };
+        };
+    };
+    holders = dropHolders(p);
+    holderSet = HashSet::new();
+    for h in &holders { holderSet = holderSet.insert(clone(h)); };
+    return OwnIndex {
+        names: fieldNames(p),
+        holders: holders,
+        holderSet: holderSet,
+        fnIdx: fnIdx,
+        ctorOwner: ctorOwner,
+        typeNeedsDrop: typeNeedsDrop,
+        typeHasRef: typeHasRef,
+    };
+};
+fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed: &List<Int>, mutBorrowed: &List<Int>) -> LocalInfo ~ {
+    span = localSpan(locals);
+    pos = makeInts(span, 0 - 1);
+    isRef = makeBools(span, false);
+    isMutRef = makeBools(span, false);
+    nd = makeBools(span, false);
+    rt = makeBools(span, false);
+    hod = makeBools(span, false);
+    bor = makeBools(span, false);
+    mbor = makeBools(span, false);
+    for i in 0..size(locals) [{
+        affirm size(pos) = span; affirm size(isRef) = span; affirm size(isMutRef) = span;
+        affirm size(nd) = span; affirm size(rt) = span; affirm size(hod) = span;
+    }] {
+        d = get(locals, i);
+        if d.id >= 0 && d.id < span {
+            pos = set(pos, d.id, i);
+            if d.ty is Type::TRef { isRef = set(isRef, d.id, true); };
+            if d.ty is Type::TMutRef { isRef = set(isRef, d.id, true); isMutRef = set(isMutRef, d.id, true); };
+            if needsDropFast(p, ix, &d.ty) { nd = set(nd, d.id, true); };
+            if referenceTypeFast(p, ix, &d.ty) { rt = set(rt, d.id, true); };
+            if holdsOwnDropFast(p, ix, &d.ty) { hod = set(hod, d.id, true); };
+        };
+    };
+    for l in borrowed [{ affirm size(bor) = span; }] { if l >= 0 && l < span { bor = set(bor, l, true); }; };
+    for l in mutBorrowed [{ affirm size(mbor) = span; }] { if l >= 0 && l < span { mbor = set(mbor, l, true); }; };
+    return LocalInfo {
+        span: span,
+        pos: pos,
+        isRef: isRef,
+        isMutRef: isMutRef,
+        needsDrop: nd,
+        isRefType: rt,
+        holdsOwnDrop: hod,
+        isBorrowed: bor,
+        isMutBorrowed: mbor,
+    };
+};
+
 // Sorted by id; of blocks with one id the last is kept
 fn sortBlocks(blocks: &List<MirBlock>) -> List<MirBlock> ~ {
     sorted = true;

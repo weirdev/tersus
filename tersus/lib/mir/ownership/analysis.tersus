@@ -1,178 +1,167 @@
 import data::codec::codec { Type };
 import mir::reader::reader { declIndex, isStorageBox, isStorageList, TypeDecl, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep };
 import mir::support::support { ownerOf, lookupDecl, variantsOf };
-import mir::ownership::common { Key, FieldName, TypeKind, noTypeKinds, variantKey, soleTypeArgument, Loan, LoanEntry, LoanSlot, LocalKinds, RefSearch, BlockLoans, emptyKeys, BlockLives, Count, Alias, keySetAdd, keySetUnion, loanLookup, loanPut, whole, fieldKey, getLocal, needsDrop, borrowKey, operandLocal, intSetHas, intSetAdd, intSetInsert, roles, stmtDef, termDef, successors, forgetLocal, localsOf, singleton, noOwnershipAliases, statementRoles };
+import mir::ownership::common {
+    Key, FieldName, TypeKind, noTypeKinds, variantKey, soleTypeArgument, Loan, LoanEntry, LoanSlot,
+    LocalKinds, RefSearch, BlockLoans, emptyKeys, BlockLives, Count, Alias, OwnIndex, LocalInfo,
+    boolAt, intAtDef, makeBools, makeInts,
+    keySetAdd, keySetUnion, keySetUnionVal, keySetUnionLeft, loanLookup, loanFindPos, loanPut,
+    whole, fieldKey, getLocal, needsDrop, borrowKey, operandLocal,
+    intSetHas, intSetAdd, intSetInsert, roles, stmtDef, termDef, successors,
+    forgetLocal, forgetLocalVal, localsOf, singleton, noOwnershipAliases, statementRoles
+};
 
-// One search over the type graph: a declaration already searched holds no reference
-fn referenceSearch(p: &Program, t: &Type, seen: List<String>) -> RefSearch ~ {
-    if t is Type::TRef || t is Type::TMutRef || t is Type::TParam || t is Type::TVar { return RefSearch { found: true, seen: seen }; };
-    if t is Type::TList { return referenceSearch(p, Box::unbox((t as Type::TList).elem), seen); };
-    if t is Type::TBox { return referenceSearch(p, Box::unbox((t as Type::TBox).inner), seen); };
-    if t is Type::TArray { return referenceSearch(p, Box::unbox((t as Type::TArray).elem), seen); };
-    if t is Type::TNamed {
-        n = t as Type::TNamed;
-        if isStorageList(p, &n.base) || isStorageBox(p, &n.base) { arg = soleTypeArgument(t); if arg.ok { return referenceSearch(p, arg.value, seen); }; };
-    };
-    name = ""; found = false;
-    if t is Type::TNamed { name = clone((t as Type::TNamed).name); found = true; };
-    if t is Type::TVariant {
-        owner = ownerOf(p.types, (t as Type::TVariant).name);
-        if !owner.ok { return RefSearch { found: true, seen: seen }; };
-        name = owner.text; found = true;
-    };
-    if !found { return RefSearch { found: false, seen: seen }; };
-    for n in seen { if n = name { return RefSearch { found: false, seen: seen }; }; };
-    at = declIndex(p, &name);
-    if at < 0 { return RefSearch { found: true, seen: seen }; };
-    return declarationSearch(p, get(p.types, at), push(seen, clone(name)));
-};
-// (the declaration's fields are read where they are, not copied out as variantsOf would)
-fn declarationSearch(p: &Program, d: &TypeDecl, seen: List<String>) -> RefSearch ~ {
-    searched = seen;
-    if d is TypeDecl::DStruct {
-        for f in (d as TypeDecl::DStruct).fields {
-            r = referenceSearch(p, f.ty, searched);
-            if r.found { return r; };
-            searched = r.seen;
-        };
-        return RefSearch { found: false, seen: searched };
-    };
-    for v in (d as TypeDecl::DEnum).variants {
-        for f in v.fields {
-            r = referenceSearch(p, f.ty, searched);
-            if r.found { return r; };
-            searched = r.seen;
-        };
-    };
-    return RefSearch { found: false, seen: searched };
-};
-fn referenceType(p: &Program, t: &Type) -> Bool ~ { return referenceSearch(p, t, []).found; };
-// (most locals share a few types, so each type is classified once)
-fn localKinds(p: &Program, names: &List<FieldName>, locals: &List<LocalDecl>) -> LocalKinds ~ {
-    references = []; owners = []; seen = noTypeKinds();
-    for d in locals {
-        found = false; reference = false; owns = false;
-        for k in seen { if !found && k.ty = d.ty { found = true; reference = k.reference; owns = k.owns; }; };
-        if !found {
-            reference = referenceType(p, d.ty); owns = needsDrop(p, d.ty);
-            seen = push(seen, TypeKind { ty: clone(d.ty), reference: reference, owns: owns });
-        };
-        if reference { references = intSetInsert(references, d.id); };
-        if owns { owners = intSetInsert(owners, d.id); };
-    };
-    return LocalKinds { references: references, owners: owners, names: clone(names) };
-};
-fn borrowRoots(f: &Function, names: &List<FieldName>, loans: &List<Loan>, root: Int, steps: &List<RefStep>) -> List<Key> ~ {
-    origin = loanLookup(loans, root);
-    ty = getLocal(f, root).ty;
-    if ty is Type::TRef || ty is Type::TMutRef {
+fn emptyInts() -> List<Int> { return []; };
+
+fn borrowRoots(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: &List<Loan>, root: Int, steps: &List<RefStep>) -> List<Key> ~ {
+    originPos = loanFindPos(loans, root);
+    if boolAt(&info.isRef, root) {
+        if originPos < 0 { return []; };
+        origin = get(loans, originPos);
+        if size(origin.refs) = 0 { return []; };
+        rpos = intAtDef(&info.pos, root, 0 - 1);
+        if rpos < 0 || rpos >= size(locals) { return []; };
+        rty = get(locals, rpos).ty;
         target = Type::TInt;
-        if ty is Type::TRef { target = clone(Box::unbox((ty as Type::TRef).inner)); }
-        else if ty is Type::TMutRef { target = clone(Box::unbox((ty as Type::TMutRef).inner)); };
+        if rty is Type::TRef { target = clone(Box::unbox((rty as Type::TRef).inner)); }
+        else if rty is Type::TMutRef { target = clone(Box::unbox((rty as Type::TMutRef).inner)); };
         out = [];
-        for key in origin.refs {
+        for key in &origin.refs {
             k = clone(key);
-            if k.kind = 0 && getLocal(f, k.local).ty = target { k = borrowKey(names, k.local, steps); };
-            out = keySetAdd(out, k);
+            if k.kind = 0 {
+                kpos = intAtDef(&info.pos, k.local, 0 - 1);
+                kMatches = false;
+                if kpos >= 0 && kpos < size(locals) { kMatches = get(locals, kpos).ty = target; }
+                else { kMatches = target is Type::TInt; };
+                if kMatches { k = borrowKey(names, k.local, steps); };
+            };
+            out = keySetAdd(&out, k);
         };
         return out;
     };
-    out = keySetUnion(origin.refs, origin.view);
-    if !origin.isView { out = keySetAdd(out, borrowKey(names, root, steps)); };
+    if originPos < 0 {
+        return singleton(borrowKey(names, root, steps));
+    };
+    origin = get(loans, originPos);
+    out = keySetUnion(&origin.refs, &origin.view);
+    if !origin.isView { out = keySetAdd(&out, borrowKey(names, root, steps)); };
     return out;
 };
-fn placeOf(f: &Function, names: &List<FieldName>, loans: &List<Loan>, o: &Operand, steps: &List<RefStep>) -> List<Key> ~ {
-    l = operandLocal(o); if l < 0 { return []; }; return borrowRoots(f, names, loans, l, steps);
+
+fn placeOf(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: &List<Loan>, o: &Operand, steps: &List<RefStep>) -> List<Key> ~ {
+    l = operandLocal(o); if l < 0 { return []; }; return borrowRoots(locals, info, names, loans, l, steps);
 };
-fn loanStatement(f: &Function, kinds: &LocalKinds, loans: List<Loan>, st: &Statement) -> List<Loan> ~ {
+
+fn loanStatement(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, st: &Statement) -> List<Loan> ~ {
     if st is Statement::AssignRef {
         a = st as Statement::AssignRef;
         incoming = [];
-        for ro in roles(a.rv) {
-            source = operandLocal(ro.operand);
-            if source >= 0 { incoming = keySetUnion(incoming, loanLookup(loans, source).refs); };
+        for ro in roles(&a.rv) {
+            source = operandLocal(&ro.operand);
+            if source >= 0 {
+                spos = loanFindPos(&loans, source);
+                if spos >= 0 { incoming = keySetUnionVal(incoming, get(&loans, spos).refs); };
+            };
         };
         if size(incoming) = 0 { return loans; };
-        destinations = borrowRoots(f, kinds.names, loans, a.local, a.steps);
-        for key in destinations {
-            if intSetHas(kinds.references, key.local) {
-                old = loanLookup(loans, key.local);
-                loans = loanPut(loans, Loan { refs: keySetUnion(old.refs, incoming), ..old });
+        destinations = borrowRoots(locals, info, names, &loans, a.local, &a.steps);
+        for key in &destinations {
+            if boolAt(&info.isRefType, key.local) {
+                old = loanLookup(&loans, key.local);
+                loans = loanPut(loans, Loan { refs: keySetUnion(&old.refs, &incoming), ..old });
             };
         };
         return loans;
     };
-    if st is Statement::Assign { return loanRvalue(f, kinds, loans, (st as Statement::Assign).local, (st as Statement::Assign).rv, false); };
-    if st is Statement::Peek { return loanRvalue(f, kinds, loans, (st as Statement::Peek).local, (st as Statement::Peek).rv, true); };
+    if st is Statement::Assign { return loanRvalue(locals, info, names, loans, (st as Statement::Assign).local, (st as Statement::Assign).rv, false); };
+    if st is Statement::Peek { return loanRvalue(locals, info, names, loans, (st as Statement::Peek).local, (st as Statement::Peek).rv, true); };
     return loans;
 };
-fn loanRvalue(f: &Function, kinds: &LocalKinds, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool) -> List<Loan> ~ {
+
+fn loanRvalue(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool) -> List<Loan> ~ {
     refs = [];
-    if intSetHas(kinds.references, dest) {
+    if boolAt(&info.isRefType, dest) {
         if rv is Rvalue::Borrow {
             b = rv as Rvalue::Borrow;
-            refs = borrowRoots(f, kinds.names, loans, b.root, b.steps);
+            refs = borrowRoots(locals, info, names, &loans, b.root, &b.steps);
         } else {
             for ro in roles(rv) {
-                l = operandLocal(ro.operand);
-                if l >= 0 { refs = keySetUnion(refs, loanLookup(loans, l).refs); };
+                l = operandLocal(&ro.operand);
+                if l >= 0 {
+                    lpos = loanFindPos(&loans, l);
+                    if lpos >= 0 { refs = keySetUnionVal(refs, get(&loans, lpos).refs); };
+                };
             };
         };
     };
     view = [];
     // (a reference type owns nothing, so an owner is never a reference itself)
-    if intSetHas(kinds.owners, dest) {
-        if rv is Rvalue::ReadField { r = rv as Rvalue::ReadField; view = placeOf(f, kinds.names, loans, r.o, singleton(RefStep::Field { ctor: clone(r.name), field: clone(r.field) })); };
+    if boolAt(&info.needsDrop, dest) {
+        if rv is Rvalue::ReadField { r = rv as Rvalue::ReadField; view = placeOf(locals, info, names, &loans, &r.o, singleton(RefStep::Field { ctor: clone(r.name), field: clone(r.field) })); };
         if rv is Rvalue::ListOp {
             r = rv as Rvalue::ListOp;
-            if (r.op = 1 || r.op = 2 || r.op = 3) && size(r.args) > 0 { view = placeOf(f, kinds.names, loans, get(r.args, 0), []); };
+            if (r.op = 1 || r.op = 2 || r.op = 3) && size(r.args) > 0 { view = placeOf(locals, info, names, &loans, get(&r.args, 0), []); };
         };
-        if rv is Rvalue::Deref { view = placeOf(f, kinds.names, loans, (rv as Rvalue::Deref).o, []); };
-        if rv is Rvalue::Unbox { view = placeOf(f, kinds.names, loans, (rv as Rvalue::Unbox).o, []); };
-        if rv is Rvalue::AsVariant { view = placeOf(f, kinds.names, loans, (rv as Rvalue::AsVariant).o, []); };
-        if peek && rv is Rvalue::Use { view = placeOf(f, kinds.names, loans, (rv as Rvalue::Use).o, []); };
+        if rv is Rvalue::Deref { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Deref).o, []); };
+        if rv is Rvalue::Unbox { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Unbox).o, []); };
+        if rv is Rvalue::AsVariant { view = placeOf(locals, info, names, &loans, (rv as Rvalue::AsVariant).o, []); };
+        if peek && rv is Rvalue::Use { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Use).o, []); };
     };
     isView = size(view) > 0;
     return loanPut(loans, Loan { local: dest, refs: refs, view: view, isView: isView });
 };
-fn loanTerminator(p: &Program, f: &Function, kinds: &LocalKinds, loans: List<Loan>, term: &Terminator) -> List<Loan> ~ {
+
+fn loanTerminator(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, loans: List<Loan>, term: &Terminator) -> List<Loan> ~ {
     if !(term is Terminator::Call) { return loans; };
     c = term as Terminator::Call;
     refs = [];
-    if intSetHas(kinds.references, c.dest) {
+    if boolAt(&info.isRefType, c.dest) {
         fromArgs = []; specific = false; found = false;
         if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
             name = ((c.callee as Operand::Const).value as Constant::CFn).name;
-            for target in p.functions {
-                if target.name = name {
-                    froms = clone(target.from);
-                    if size(froms) = 0 { for l in target.borrowed { froms = push(froms, l); }; for l in target.mutBorrowed { froms = push(froms, l); }; };
-                    for param in target.params { fromArgs = push(fromArgs, intSetHas(froms, param)); };
-                    specific = size(target.from) > 0; found = true;
+            fi = HashMap::lookup(&ix.fnIdx, name, 0 - 1);
+            if fi >= 0 && fi < size(p.functions) {
+                target = get(&p.functions, fi);
+                froms = clone(target.from);
+                if size(froms) = 0 {
+                    for l in &target.borrowed { froms = push(froms, l); };
+                    for l in &target.mutBorrowed { froms = push(froms, l); };
                 };
+                for param in &target.params { fromArgs = push(fromArgs, intSetHas(&froms, param)); };
+                specific = size(target.from) > 0; found = true;
             };
         };
         if !found {
-            local = operandLocal(c.callee);
+            local = operandLocal(&c.callee);
             if local >= 0 {
-                ty = getLocal(f, local).ty;
-                if ty is Type::TFn {
-                    for a in (ty as Type::TFn).args { fromArgs = push(fromArgs, a is Type::TRef || a is Type::TMutRef); };
-                    found = true;
+                lpos = intAtDef(&info.pos, local, 0 - 1);
+                if lpos >= 0 && lpos < size(locals) {
+                    ty = get(locals, lpos).ty;
+                    if ty is Type::TFn {
+                        for a in (ty as Type::TFn).args { fromArgs = push(fromArgs, a is Type::TRef || a is Type::TMutRef); };
+                        found = true;
+                    };
                 };
             };
         };
-        if !found { for a in c.args { fromArgs = push(fromArgs, false); }; };
+        if !found { for a in &c.args { fromArgs = push(fromArgs, false); }; };
         if !specific {
-            for a in c.args { l = operandLocal(a); if l >= 0 { refs = keySetUnion(refs, loanLookup(loans, l).refs); }; };
+            for a in &c.args {
+                l = operandLocal(a);
+                if l >= 0 {
+                    lpos = loanFindPos(&loans, l);
+                    if lpos >= 0 { refs = keySetUnionVal(refs, get(&loans, lpos).refs); };
+                };
+            };
         };
         for i in 0..size(c.args) {
-            l = operandLocal(get(c.args, i));
-            if i < size(fromArgs) && get(fromArgs, i) && l >= 0 { refs = keySetUnion(refs, borrowRoots(f, kinds.names, loans, l, [])); };
+            l = operandLocal(get(&c.args, i));
+            if i < size(fromArgs) && get(&fromArgs, i) && l >= 0 { refs = keySetUnionVal(refs, borrowRoots(locals, info, &ix.names, &loans, l, [])); };
         };
     };
     return loanPut(loans, Loan { local: c.dest, refs: refs, view: [], isView: false });
 };
+
 // Both are sorted by local, so they are merged in one walk; a loan on one side only is joined with no loan
 fn joinLoans(a: &List<Loan>, b: &List<Loan>) -> List<Loan> ~ {
     out = []; i = 0; j = 0;
@@ -182,7 +171,7 @@ fn joinLoans(a: &List<Loan>, b: &List<Loan>) -> List<Loan> ~ {
         else {
             if i < size(a) && get(a, i).local = get(b, j).local {
                 x = get(a, i); y = get(b, j);
-                out = push(out, Loan { local: x.local, refs: keySetUnion(x.refs, y.refs), view: keySetUnion(x.view, y.view), isView: x.isView && y.isView });
+                out = push(out, Loan { local: x.local, refs: keySetUnion(&x.refs, &y.refs), view: keySetUnion(&x.view, &y.view), isView: x.isView && y.isView });
                 i = i + 1;
             } else { out = push(out, loneLoan(get(b, j))); };
             j = j + 1;
@@ -191,73 +180,147 @@ fn joinLoans(a: &List<Loan>, b: &List<Loan>) -> List<Loan> ~ {
     return out;
 };
 fn loneLoan(x: &Loan) -> Loan ~ { return Loan { local: x.local, refs: clone(x.refs), view: clone(x.view), isView: false }; };
-fn loansAt(entries: &List<LoanEntry>, id: Int) -> List<Loan> ~ { for e in entries { if e.block = id { return clone(e.loans); }; }; return []; };
+
 // The dataflow state is a slot per block number, so that a join rewrites one block's loans rather than every block's
 fn blockSpan(blocks: &List<MirBlock>) -> Int [{ }] [{ affirm return >= 1; }] ~ {
     n = 1; i = 0;
     while i < size(blocks) [{ affirm n >= 1; affirm i >= 0; }] ~ {
         id = get(blocks, i).id;
         if id >= n { n = id + 1; affirm n >= 1; };
-        targets = successors(get(blocks, i).term); j = 0;
-        while j < size(targets) [{ affirm n >= 1; affirm j >= 0; }] ~ { s = get(targets, j); if s >= n { n = s + 1; affirm n >= 1; }; j = j + 1; };
+        targets = successors(&get(blocks, i).term); j = 0;
+        while j < size(targets) [{ affirm n >= 1; affirm j >= 0; }] ~ { s = get(&targets, j); if s >= n { n = s + 1; affirm n >= 1; }; j = j + 1; };
         i = i + 1;
     };
     return n;
 };
-fn slotJoin(slots: List<LoanSlot>, id: Int, loans: List<Loan>) -> List<LoanSlot> ~ {
-    if id < 0 || id >= size(slots) { return slots; };
-    old = get(slots, id);
-    value = loans; if old.present { value = joinLoans(old.loans, value); };
-    return set(slots, id, LoanSlot { present: true, loans: value });
-};
-fn loanEntries(p: &Program, kinds: &LocalKinds, f: &Function) -> List<LoanEntry> ~ {
-    initial = [];
-    for l in f.borrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
-    for l in f.mutBorrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
-    span = blockSpan(f.blocks);
-    empty = []; for i in 0..span { empty = push(empty, LoanSlot { present: false, loans: [] }); };
-    known = slotJoin(clone(empty), 0, clone(initial)); done = false;
-    while done = false ~ {
-        next = clone(empty);
-        for b in f.blocks {
-            if b.id >= 0 && b.id < size(known) && get(known, b.id).present {
-                entry = get(known, b.id);
-                loans = clone(entry.loans);
-                for st in b.stmts { loans = loanStatement(f, kinds, loans, st); };
-                loans = loanTerminator(p, f, kinds, loans, b.term);
-                // (the last successor takes the loans themselves)
-                targets = successors(b.term);
-                if size(targets) = 2 { next = slotJoin(slotJoin(next, get(targets, 0), clone(loans)), get(targets, 1), loans); }
-                else if size(targets) = 1 { next = slotJoin(next, get(targets, 0), loans); };
+
+fn buildPredsById(blocks: &List<MirBlock>, span: Int) -> List<List<Int>> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
+    preds = [];
+    i = 0;
+    while i < span [{ affirm i >= 0; affirm i <= span; affirm size(preds) = i; }] ~ {
+        preds = push(preds, emptyInts());
+        i = i + 1;
+    };
+    for b in blocks [{ affirm size(preds) = span; }] {
+        for s in successors(&b.term) [{ affirm size(preds) = span; }] {
+            if s >= 0 && s < span {
+                cur = clone(get(&preds, s));
+                preds = set(preds, s, push(cur, b.id));
             };
         };
-        next = slotJoin(next, 0, clone(initial));
-        done = next = known; known = next;
     };
+    return preds;
+};
+
+fn buildPredsByIdx(blocks: &List<MirBlock>, span: Int) -> List<List<Int>> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
+    preds = [];
+    i = 0;
+    while i < span [{ affirm i >= 0; affirm i <= span; affirm size(preds) = i; }] ~ {
+        preds = push(preds, emptyInts());
+        i = i + 1;
+    };
+    for bi in 0..size(blocks) [{ affirm size(preds) = span; }] {
+        b = get(blocks, bi);
+        for s in successors(&b.term) [{ affirm size(preds) = span; }] {
+            if s >= 0 && s < span {
+                cur = clone(get(&preds, s));
+                preds = set(preds, s, push(cur, bi));
+            };
+        };
+    };
+    return preds;
+};
+
+fn emptyLoanSlots(span: Int) -> List<LoanSlot> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
     out = [];
-    for i in 0..span { if i < size(known) { e = get(known, i); if e.present { out = push(out, LoanEntry { block: i, loans: clone(e.loans) }); }; }; };
+    i = 0;
+    while i < span [{ affirm i >= 0; affirm i <= span; affirm size(out) = i; }] ~ {
+        out = push(out, LoanSlot { present: false, loans: [] });
+        i = i + 1;
+    };
     return out;
 };
+
+fn loanEntriesFast(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, borrowed: &List<Int>, mutBorrowed: &List<Int>, blocks: &List<MirBlock>) -> List<LoanSlot> ~ {
+    initial = [];
+    for l in borrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
+    for l in mutBorrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
+    span = blockSpan(blocks);
+    preds = buildPredsById(blocks, span);
+    known = emptyLoanSlots(span);
+    known = set(known, 0, LoanSlot { present: true, loans: clone(initial) });
+    outLoans = emptyLoanSlots(span);
+    changed = makeBools(span, false);
+    changed = set(changed, 0, true);
+    anyChanged = true;
+    while anyChanged [{ affirm size(known) = span; affirm size(outLoans) = span; affirm size(changed) = span; affirm size(preds) = span; }] ~ {
+        needJoin = makeBools(span, false);
+        anyJoin = false;
+        for b in blocks [{ affirm size(known) = span; affirm size(outLoans) = span; affirm size(changed) = span; affirm size(needJoin) = span; }] {
+            bid = b.id;
+            if bid >= 0 && bid < span && get(&changed, bid) && get(&known, bid).present {
+                loans = clone(get(&known, bid).loans);
+                for st in &b.stmts { loans = loanStatement(locals, info, &ix.names, loans, st); };
+                loans = loanTerminator(p, ix, locals, info, loans, &b.term);
+                oldOut = get(&outLoans, bid);
+                if !oldOut.present || oldOut.loans != loans {
+                    outLoans = set(outLoans, bid, LoanSlot { present: true, loans: loans });
+                    for s in successors(&b.term) [{ affirm size(needJoin) = span; }] {
+                        if s >= 0 && s < span { needJoin = set(needJoin, s, true); anyJoin = true; };
+                    };
+                };
+            };
+        };
+        nextChanged = makeBools(span, false);
+        anyChanged = false;
+        if anyJoin {
+            for v in 0..span [{ affirm size(known) = span; affirm size(outLoans) = span; affirm size(nextChanged) = span; affirm size(needJoin) = span; affirm size(preds) = span; }] {
+                if get(&needJoin, v) {
+                    acc = LoanSlot { present: false, loans: [] };
+                    for pid in get(&preds, v) {
+                        if pid >= 0 && pid < span && get(&outLoans, pid).present {
+                            pLoans = get(&outLoans, pid).loans;
+                            if !acc.present { acc = LoanSlot { present: true, loans: clone(pLoans) }; }
+                            else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, pLoans) }; };
+                        };
+                    };
+                    if v = 0 {
+                        if !acc.present { acc = LoanSlot { present: true, loans: clone(initial) }; }
+                        else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, &initial) }; };
+                    };
+                    if acc != get(&known, v) {
+                        known = set(known, v, acc);
+                        nextChanged = set(nextChanged, v, true);
+                        anyChanged = true;
+                    };
+                };
+            };
+        };
+        changed = nextChanged;
+    };
+    return known;
+};
+
 fn rvalueUses(names: &List<FieldName>, rv: &Rvalue) -> List<Key> ~ {
     if rv is Rvalue::ReadField && (rv as Rvalue::ReadField).o is Operand::Copy {
-        r = rv as Rvalue::ReadField; return singleton(fieldKey(names, operandLocal(r.o), r.name, r.field));
+        r = rv as Rvalue::ReadField; return singleton(fieldKey(names, operandLocal(&r.o), &r.name, &r.field));
     };
     if rv is Rvalue::IsVariant && (rv as Rvalue::IsVariant).o is Operand::Copy {
         return singleton(variantKey(operandLocal((rv as Rvalue::IsVariant).o)));
     };
     if rv is Rvalue::Borrow {
-        b = rv as Rvalue::Borrow; out = singleton(borrowKey(names, b.root, b.steps));
-        for s in b.steps { if s is RefStep::Index { l = operandLocal((s as RefStep::Index).o); if l >= 0 { out = keySetAdd(out, whole(l)); }; }; };
+        b = rv as Rvalue::Borrow; out = singleton(borrowKey(names, b.root, &b.steps));
+        for s in &b.steps { if s is RefStep::Index { l = operandLocal((s as RefStep::Index).o); if l >= 0 { out = keySetAdd(&out, whole(l)); }; }; };
         return out;
     };
-    out = []; for r in roles(rv) { l = operandLocal(r.operand); if l >= 0 { out = keySetAdd(out, whole(l)); }; }; return out;
+    out = []; for r in roles(rv) { l = operandLocal(&r.operand); if l >= 0 { out = keySetAdd(&out, whole(l)); }; }; return out;
 };
 fn stmtUses(names: &List<FieldName>, st: &Statement) -> List<Key> ~ {
     if st is Statement::Assign { return rvalueUses(names, (st as Statement::Assign).rv); };
     if st is Statement::AssignRef {
         a = st as Statement::AssignRef;
-        out = keySetAdd(rvalueUses(names, a.rv), whole(a.local));
-        for step in a.steps { if step is RefStep::Index { l = operandLocal((step as RefStep::Index).o); if l >= 0 { out = keySetAdd(out, whole(l)); }; }; };
+        out = keySetAdd(rvalueUses(names, &a.rv), whole(a.local));
+        for step in &a.steps { if step is RefStep::Index { l = operandLocal((step as RefStep::Index).o); if l >= 0 { out = keySetAdd(&out, whole(l)); }; }; };
         return out;
     };
     return [];
@@ -265,84 +328,161 @@ fn stmtUses(names: &List<FieldName>, st: &Statement) -> List<Key> ~ {
 fn termUses(t: &Terminator) -> List<Key> ~ {
     if t is Terminator::Return { return singleton(whole(0)); };
     out = [];
-    if t is Terminator::Switch { l = operandLocal((t as Terminator::Switch).cond); if l >= 0 { out = keySetAdd(out, whole(l)); }; };
-    if t is Terminator::Call { c = t as Terminator::Call; l = operandLocal(c.callee); if l >= 0 { out = keySetAdd(out, whole(l)); }; for a in c.args { l = operandLocal(a); if l >= 0 { out = keySetAdd(out, whole(l)); }; }; };
+    if t is Terminator::Switch { l = operandLocal((t as Terminator::Switch).cond); if l >= 0 { out = keySetAdd(&out, whole(l)); }; };
+    if t is Terminator::Call { c = t as Terminator::Call; l = operandLocal(&c.callee); if l >= 0 { out = keySetAdd(&out, whole(l)); }; for a in &c.args { l = operandLocal(a); if l >= 0 { out = keySetAdd(&out, whole(l)); }; }; };
     return out;
 };
+
 // (both are sorted by local, so one walk pairs each live key with its loan)
-fn withLoanRoots(loans: &List<Loan>, live: &List<Key>) -> List<Key> ~ {
-    out = clone(live); i = 0; j = 0;
-    while i < size(live) && j < size(loans) [{ affirm i >= 0; affirm j >= 0; }] ~ {
-        if get(loans, j).local < get(live, i).local { j = j + 1; }
+fn withLoanRootsVal(loans: &List<Loan>, live: List<Key>) -> List<Key> ~ {
+    if size(loans) = 0 || size(live) = 0 { return live; };
+    hasAny = false; i = 0; j = 0;
+    while i < size(live) && j < size(loans) && !hasAny [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if get(loans, j).local < get(&live, i).local { j = j + 1; }
         else {
-            if get(loans, j).local = get(live, i).local && size(get(loans, j).refs) > 0 { out = keySetUnion(out, get(loans, j).refs); };
+            if get(loans, j).local = get(&live, i).local && size(get(loans, j).refs) > 0 { hasAny = true; };
+            i = i + 1;
+        };
+    };
+    if !hasAny { return live; };
+    out = clone(live);
+    i = 0; j = 0;
+    while i < size(live) && j < size(loans) [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if get(loans, j).local < get(&live, i).local { j = j + 1; }
+        else {
+            if get(loans, j).local = get(&live, i).local && size(get(loans, j).refs) > 0 { out = keySetUnionVal(out, &get(loans, j).refs); };
             i = i + 1;
         };
     };
     return out;
 };
-fn blockLoans(p: &Program, f: &Function, kinds: &LocalKinds, entries: &List<LoanEntry>, b: &MirBlock) -> BlockLoans ~ {
-    loans = loansAt(entries, b.id); states = [];
-    for st in b.stmts { states = push(states, clone(loans)); loans = loanStatement(f, kinds, loans, st); };
-    afterTerm = loanTerminator(p, f, kinds, clone(loans), b.term);
+
+fn blockLoans(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, entries: &List<LoanSlot>, b: &MirBlock) -> BlockLoans ~ {
+    loans = [];
+    if b.id >= 0 && b.id < size(entries) && get(entries, b.id).present { loans = clone(get(entries, b.id).loans); };
+    states = [];
+    for st in &b.stmts { states = push(states, clone(loans)); loans = loanStatement(locals, info, &ix.names, loans, st); };
+    afterTerm = loanTerminator(p, ix, locals, info, clone(loans), &b.term);
     return BlockLoans { states: states, last: loans, afterTerm: afterTerm };
 };
+
 fn blockLiveness(names: &List<FieldName>, bl: &BlockLoans, b: &MirBlock, out: &List<Key>, withAfters: Bool) -> BlockLives ~ {
-    live = withLoanRoots(bl.last, keySetUnion(termUses(b.term), forgetLocal(withLoanRoots(bl.afterTerm, out), termDef(b.term))));
+    live = withLoanRootsVal(&bl.last, keySetUnionLeft(termUses(&b.term), forgetLocalVal(withLoanRootsVal(&bl.afterTerm, clone(out)), termDef(&b.term))));
     backwards = [];
     i = size(b.stmts);
     while i > 0 [{ affirm i >= 0; affirm i <= size(b.stmts); }] ~ {
         i = i - 1;
         if withAfters { backwards = push(backwards, clone(live)); };
-        if i < size(bl.states) { live = withLoanRoots(get(bl.states, i), keySetUnion(stmtUses(names, get(b.stmts, i)), forgetLocal(live, stmtDef(get(b.stmts, i))))); };
+        if i < size(bl.states) {
+            st = get(&b.stmts, i);
+            live = withLoanRootsVal(get(&bl.states, i), keySetUnionLeft(stmtUses(names, st), forgetLocalVal(live, stmtDef(st))));
+        };
     };
-    afters = []; i = size(backwards);
-    while i > 0 [{ affirm i >= 0; affirm i <= size(backwards); }] ~ { i = i - 1; afters = push(afters, clone(get(backwards, i))); };
+    afters = [];
+    if withAfters {
+        i = size(backwards);
+        while i > 0 [{ affirm i >= 0; affirm i <= size(backwards); }] ~ { i = i - 1; afters = push(afters, clone(get(&backwards, i))); };
+    };
     return BlockLives { block: b.id, entry: live, out: clone(out), afters: afters };
 };
+
 fn livesAt(lives: &List<BlockLives>, id: Int) -> BlockLives ~ { for b in lives { if b.block = id { return clone(b); }; }; return BlockLives { block: id, entry: [], out: [], afters: [] }; };
+
 // The loans before each statement of each block, a slot per block number; they do not depend on liveness
-fn loanStates(p: &Program, names: &List<FieldName>, f: &Function) -> List<BlockLoans> ~ {
-    kinds = localKinds(p, names, f.locals);
-    entries = loanEntries(p, kinds, f);
+fn loanStates(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo) -> List<BlockLoans> ~ {
+    entries = loanEntriesFast(p, ix, &f.locals, info, &f.borrowed, &f.mutBorrowed, &f.blocks);
+    span = size(entries);
     loans = [];
-    for i in 0..blockSpan(f.blocks) { loans = push(loans, BlockLoans { states: [], last: [], afterTerm: [] }); };
-    for b in f.blocks { if b.id >= 0 && b.id < size(loans) { loans = set(loans, b.id, blockLoans(p, f, kinds, entries, b)); }; };
+    for i in 0..span { loans = push(loans, BlockLoans { states: [], last: [], afterTerm: [] }); };
+    for b in &f.blocks { if b.id >= 0 && b.id < size(loans) { loans = set(loans, b.id, blockLoans(p, ix, &f.locals, info, &entries, b)); }; };
     return loans;
 };
+
 fn liveness(f: &Function, names: &List<FieldName>, loans: &List<BlockLoans>) -> List<BlockLives> ~ {
-    noKeys = [];
-    for i in 0..size(loans) { noKeys = push(noKeys, emptyKeys()); };
-    outs = clone(noKeys);
-    done = false;
-    while done = false ~ {
-        ins = clone(noKeys);
-        for b in f.blocks { if b.id >= 0 && b.id < size(loans) && b.id < size(outs) && b.id < size(ins) { ins = set(ins, b.id, blockLiveness(names, get(loans, b.id), b, get(outs, b.id), false).entry); }; };
-        done = true;
-        for b in f.blocks {
-            out = []; for id in successors(b.term) { if id >= 0 && id < size(ins) { out = keySetUnion(out, get(ins, id)); }; };
-            if b.id >= 0 && b.id < size(outs) {
-                if get(outs, b.id) != out { done = false; };
-                outs = set(outs, b.id, out);
+    span = size(loans);
+    if span <= 0 { return []; };
+    preds = buildPredsByIdx(&f.blocks, span);
+    ins = []; outs = [];
+    i = 0;
+    while i < span [{ affirm i >= 0; affirm i <= span; affirm size(ins) = i; affirm size(outs) = i; }] ~ {
+        ins = push(ins, emptyKeys());
+        outs = push(outs, emptyKeys());
+        i = i + 1;
+    };
+    computed = makeBools(span, false);
+    nb = size(f.blocks);
+    inWork = makeBools(nb, true);
+    work = [];
+    bi = nb;
+    while bi > 0 [{ affirm bi >= 0; affirm bi <= nb; }] ~ {
+        bi = bi - 1;
+        work = push(work, bi);
+    };
+    head = 0;
+    while head < size(work) [{ affirm head >= 0; affirm size(ins) = span; affirm size(outs) = span; affirm size(computed) = span; affirm size(inWork) = nb; affirm size(preds) = span; }] ~ {
+        idx = get(&work, head);
+        head = head + 1;
+        if idx >= 0 && idx < nb {
+            inWork = set(inWork, idx, false);
+            b = get(&f.blocks, idx);
+            if b.id >= 0 && b.id < span {
+                out = emptyKeys();
+                for sid in successors(&b.term) {
+                    if sid >= 0 && sid < span { out = keySetUnionVal(out, get(&ins, sid)); };
+                };
+                if !get(&computed, b.id) || out != get(&outs, b.id) {
+                    outs = set(outs, b.id, out);
+                    newIn = blockLiveness(names, get(loans, b.id), b, get(&outs, b.id), false).entry;
+                    computed = set(computed, b.id, true);
+                    if newIn != get(&ins, b.id) {
+                        ins = set(ins, b.id, newIn);
+                        for pbi in get(&preds, b.id) [{ affirm size(inWork) = nb; }] {
+                            if pbi >= 0 && pbi < nb && !get(&inWork, pbi) {
+                                inWork = set(inWork, pbi, true);
+                                work = push(work, pbi);
+                            };
+                        };
+                    };
+                };
             };
         };
     };
-    result = []; for b in f.blocks { if b.id >= 0 && b.id < size(loans) && b.id < size(outs) { result = push(result, blockLiveness(names, get(loans, b.id), b, get(outs, b.id), true)); }; }; return result;
+    result = [];
+    for b in &f.blocks {
+        if b.id >= 0 && b.id < span {
+            result = push(result, blockLiveness(names, get(loans, b.id), b, get(&outs, b.id), true));
+        };
+    };
+    return result;
 };
+
 // Whether local is source, or a place that source refers to or looks at (through the references local holds, when through is set),
 // by the loans before statement index of the block (the terminator after the last)
 fn reaches(loans: &List<BlockLoans>, block: Int, index: Int, local: Int, source: Int, through: Bool) -> Bool ~ {
     if block < 0 || block >= size(loans) { return false; };
-    if index >= 0 && index < size(get(loans, block).states) { return reachesIn(get(get(loans, block).states, index), local, source, through); };
-    return reachesIn(get(loans, block).last, local, source, through);
+    if index >= 0 && index < size(get(loans, block).states) { return reachesIn(get(&get(loans, block).states, index), local, source, through); };
+    return reachesIn(&get(loans, block).last, local, source, through);
 };
 fn reachesIn(loans: &List<Loan>, local: Int, source: Int, through: Bool) -> Bool ~ {
-    origin = loanLookup(loans, source);
-    reached = intSetAdd(localsOf(keySetUnion(origin.refs, origin.view)), source);
-    if intSetHas(reached, local) { return true; };
-    if through { for k in loanLookup(loans, local).refs { if intSetHas(reached, k.local) { return true; }; }; };
+    spos = loanFindPos(loans, source);
+    if spos < 0 {
+        if local = source { return true; };
+        if through {
+            lpos = loanFindPos(loans, local);
+            if lpos >= 0 { for k in &get(loans, lpos).refs { if k.local = source { return true; }; }; };
+        };
+        return false;
+    };
+    origin = get(loans, spos);
+    reached = intSetAdd(localsOf(keySetUnion(&origin.refs, &origin.view)), source);
+    if intSetHas(&reached, local) { return true; };
+    if through {
+        lpos = loanFindPos(loans, local);
+        if lpos >= 0 { for k in &get(loans, lpos).refs { if intSetHas(&reached, k.local) { return true; }; }; };
+    };
     return false;
 };
+
 fn countOf(counts: &List<Count>, id: Int) -> Int ~ { for c in counts { if c.local = id { return c.count; }; }; return 0; };
 fn countAdd(counts: &List<Count>, id: Int) -> List<Count> ~ {
     out = []; found = false;
@@ -350,56 +490,101 @@ fn countAdd(counts: &List<Count>, id: Int) -> List<Count> ~ {
     if !found { out = push(out, Count { local: id, count: 1 }); };
     return out;
 };
-fn definitions(f: &Function, includePeek: Bool) -> List<Count> ~ {
-    defs = []; for p in f.params { defs = countAdd(defs, p); };
-    for b in f.blocks {
-        for st in b.stmts { if st is Statement::Assign || (includePeek && st is Statement::Peek) { defs = countAdd(defs, stmtDef(st)); }; };
-        d = termDef(b.term); if d >= 0 { defs = countAdd(defs, d); };
+
+fn definitionsFast(f: &Function, span: Int, includePeek: Bool) -> List<Int> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
+    defs = makeInts(span, 0);
+    for p in &f.params [{ affirm size(defs) = span; }] {
+        if p >= 0 && p < span { defs = set(defs, p, get(&defs, p) + 1); };
+    };
+    for b in &f.blocks [{ affirm size(defs) = span; }] {
+        for st in &b.stmts [{ affirm size(defs) = span; }] {
+            if st is Statement::Assign || (includePeek && st is Statement::Peek) {
+                d = stmtDef(st);
+                if d >= 0 && d < span { defs = set(defs, d, get(&defs, d) + 1); };
+            };
+        };
+        d = termDef(&b.term);
+        if d >= 0 && d < span { defs = set(defs, d, get(&defs, d) + 1); };
     };
     return defs;
 };
+
+fn hasCopyAsVariant(f: &Function) -> Bool ~ {
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::AsVariant && ((st as Statement::Assign).rv as Rvalue::AsVariant).o is Operand::Copy {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
 fn fuseCasts(f: &Function) -> Function ~ {
-    defs = definitions(f, false); fused = [];
-    for b in f.blocks {
+    if !hasCopyAsVariant(f) { return clone(f); };
+    span = 1;
+    for d in &f.locals { if d.id >= span { span = d.id + 1; }; };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            sd = stmtDef(st);
+            if sd >= span { span = sd + 1; };
+        };
+        td = termDef(&b.term);
+        if td >= span { span = td + 1; };
+    };
+    if span < 1 { span = 1; };
+    defs = definitionsFast(f, span, false);
+    fused = [];
+    for b in &f.blocks {
         subst = noOwnershipAliases(); stmts = [];
-        for st in b.stmts {
+        for st in &b.stmts {
             value = clone(st);
             if st is Statement::Assign {
                 a = st as Statement::Assign; d = a.local; rv = clone(a.rv);
                 source = 0 - 1;
                 if rv is Rvalue::ReadField && (rv as Rvalue::ReadField).o is Operand::Copy { source = operandLocal((rv as Rvalue::ReadField).o); };
                 if rv is Rvalue::IsVariant && (rv as Rvalue::IsVariant).o is Operand::Copy { source = operandLocal((rv as Rvalue::IsVariant).o); };
-                for s in subst {
+                for s in &subst {
                     if s.local = source {
                         if rv is Rvalue::ReadField { r = rv as Rvalue::ReadField; rv = Rvalue::ReadField { o: Operand::Copy { local: s.source }, name: clone(r.name), field: clone(r.field) }; }
                         else if rv is Rvalue::IsVariant { r = rv as Rvalue::IsVariant; rv = Rvalue::IsVariant { o: Operand::Copy { local: s.source }, name: clone(r.name) }; };
                     };
                 };
-                kept = []; for s in subst { if s.local != d && s.source != d { kept = push(kept, clone(s)); }; }; subst = kept;
+                kept = []; for s in &subst { if s.local != d && s.source != d { kept = push(kept, clone(s)); }; }; subst = kept;
                 if rv is Rvalue::AsVariant && (rv as Rvalue::AsVariant).o is Operand::Copy {
                     s = operandLocal((rv as Rvalue::AsVariant).o);
-                    if countOf(defs, d) = 1 && d != s { subst = push(subst, Alias { local: d, block: b.id, source: s }); };
+                    if intAtDef(&defs, d, 0) = 1 && d != s { subst = push(subst, Alias { local: d, block: b.id, source: s }); };
                 };
                 value = Statement::Assign { local: d, rv: rv };
             };
             stmts = push(stmts, value);
         };
-        base = clone(b);
-        fused = push(fused, MirBlock { stmts: stmts, ..base });
+        fused = push(fused, MirBlock { id: b.id, stmts: stmts, term: clone(b.term) });
     };
-    used = [];
-    for b in fused { used = keySetUnion(used, termUses(b.term)); for st in b.stmts { for ro in statementRoles(st) { l = operandLocal(ro.operand); if l >= 0 { used = keySetAdd(used, whole(l)); }; }; }; };
+    used = makeBools(span, false);
+    for b in &fused [{ affirm size(used) = span; }] {
+        for k in termUses(&b.term) [{ affirm size(used) = span; }] {
+            if k.local >= 0 && k.local < span { used = set(used, k.local, true); };
+        };
+        for st in &b.stmts [{ affirm size(used) = span; }] {
+            for ro in statementRoles(st) [{ affirm size(used) = span; }] {
+                l = operandLocal(&ro.operand);
+                if l >= 0 && l < span { used = set(used, l, true); };
+            };
+        };
+    };
     blocks = [];
-    for b in fused {
-        kept = []; for st in b.stmts {
+    for b in &fused {
+        kept = [];
+        for st in &b.stmts {
             dead = false;
             if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::AsVariant && ((st as Statement::Assign).rv as Rvalue::AsVariant).o is Operand::Copy {
-                d = (st as Statement::Assign).local; dead = !intSetHas(localsOf(used), d) && countOf(defs, d) = 1;
+                d = (st as Statement::Assign).local;
+                dead = !boolAt(&used, d) && intAtDef(&defs, d, 0) = 1;
             };
             if !dead { kept = push(kept, clone(st)); };
         };
-        base = clone(b);
-        blocks = push(blocks, MirBlock { stmts: kept, ..base });
+        blocks = push(blocks, MirBlock { id: b.id, stmts: kept, term: clone(b.term) });
     };
     base = clone(f);
     return Function { blocks: blocks, ..base };
