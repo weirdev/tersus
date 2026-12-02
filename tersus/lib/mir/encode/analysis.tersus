@@ -1,16 +1,16 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::codec::codec { Token };
+import data::codec::codec { Token, utf8Point };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::reader::reader { nameValue };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, entryAt, envEntries, listItems, mergeEntries, nodeAt, statementAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, name, intToken };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
-import mir::ownership::common { sortedOrder, intAt };
+import mir::ownership::common { sortedOrder, intAt, stringLess };
 import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType, noType,
@@ -1528,6 +1528,7 @@ struct CandidatePlacesState {
     targets: HashMap<Int, List<CandidatePoint>>,
     members: List<CandidateMember>
 };
+impl Clone for CandidatePlacesState { };
 struct CandidatePassResult { ok: Bool, places: CandidatePlacesState };
 
 fn emptyCandidatePlaces() -> CandidatePlacesState ~ {
@@ -1811,6 +1812,12 @@ fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashM
         return CandidatePassResult { ok: false, places: emptyCandidatePlaces() };
     };
     held = heldParams(storage, table, fns, fnInfo);
+    seed = candidateSeed(storage, table, fnInfo, &held);
+    if !seed.ok { return seed; };
+    return CandidatePassResult { ok: true, places: candidateStatementsFrom(storage, table, fnInfo, seed.places) };
+};
+
+fn candidateSeed(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, held: &HeldParamsResult) -> CandidatePassResult ~ {
     if !held.ok { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
     private = [];
     for param in &held.params { private = push(private, param.localId); };
@@ -1831,6 +1838,11 @@ fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashM
             places = CandidatePlacesState { members: push(places.members, CandidateMember { owner: param, path: clone(leaf.path), points: [point] }), ..places };
         };
     };
+    return CandidatePassResult { ok: true, places: places };
+};
+
+fn candidateStatementsFrom(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState) -> CandidatePlacesState ~ {
+    places = state;
     for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
             blk = get(&fnInfo.blocks, index);
@@ -1842,7 +1854,7 @@ fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashM
             };
         };
     };
-    return CandidatePassResult { ok: true, places: places };
+    return places;
 };
 
 fn candidateBlockOrder(fnInfo: &FnInfo) -> List<Int> ~ {
@@ -2016,7 +2028,11 @@ fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &HashMap
 fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     sweep = candidateStatementSweep(storage, table, fns, fnInfo);
     if !sweep.ok { return sweep; };
-    places = sweep.places;
+    return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, fnInfo, sweep.places) };
+};
+
+fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, state: CandidatePlacesState) -> CandidatePlacesState ~ {
+    places = state;
     for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
             blk = get(&fnInfo.blocks, index);
@@ -2025,5 +2041,282 @@ fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String
             places = candidateTransferCall(storage, table, fns, fnInfo, places, &call);
         };
     };
-    return CandidatePassResult { ok: true, places: places };
+    return places;
+};
+
+fn candidateShowName(value: &String) -> String ~ {
+    controls = ["NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "a", "b", "t", "n", "v", "f", "r", "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US"];
+    out = "\"";
+    at = 0;
+    while at < size(value.bytes) ~ {
+        cp = utf8Point(value, at);
+        code = cp.value; end = cp.next;
+        if !cp.ok { code = 65533; end = at + 1; };
+        if code > 127 {
+            out = out.concat("\\").concat(String::fromInt(code));
+            next = utf8Point(value, end);
+            if next.ok && next.value >= 48 && next.value <= 57 { out = out.concat("\\&"); };
+        } else if code = 127 { out = out.concat("\\DEL"); }
+        else if code = 34 { out = out.concat("\\\""); }
+        else if code = 92 { out = out.concat("\\\\"); }
+        else if code >= 0 && code < size(&controls) {
+            out = out.concat("\\").concat(get(&controls, code));
+            next = utf8Point(value, end);
+            if code = 14 && next.ok && next.value = 72 { out = out.concat("\\&"); };
+        } else { out = out.concat(value.slice(at, end)); };
+        at = end;
+    };
+    return out.concat("\"");
+};
+
+fn candidateShowConstant(ts: &List<Token>, at: Int) -> String ~ {
+    tag = textAt(ts, at);
+    if tag = "int" {
+        raw = textAt(ts, at + 1);
+        value = decimalText(&raw);
+        if copyFind(&value, "-", 0) = 0 { return "CInt (".concat(&value).concat(")"); };
+        return "CInt ".concat(&value);
+    };
+    if tag = "bool" {
+        if wordIs(ts, at + 1, "true") { return "CBool True"; };
+        return "CBool False";
+    };
+    if tag = "fn" { return "CFn ".concat(candidateShowName(textAt(ts, at + 1))); };
+    countAt = at + 1;
+    out = "CList [";
+    if tag = "array" { out = "CArray ["; };
+    if tag = "data" {
+        out = "CData ".concat(candidateShowName(textAt(ts, at + 1))).concat(" [");
+        countAt = at + 2;
+    };
+    n = numberAt(ts, countAt);
+    pos = countAt + 1;
+    if n > 0 {
+        for i in 0..n {
+            if i > 0 { out = out.concat(","); };
+            if tag = "data" {
+                out = out.concat("(").concat(candidateShowName(textAt(ts, pos))).concat(",");
+                pos = pos + 1;
+            };
+            out = out.concat(candidateShowConstant(ts, pos));
+            if tag = "data" { out = out.concat(")"); };
+            pos = constantEnd(ts, pos);
+        };
+    };
+    return out.concat("]");
+};
+
+fn candidateShowStep(step: &RefStepVal) -> String ~ {
+    match step {
+        RefStepVal::RefField { owner: owner, field: field } => {
+            return "RefField ".concat(candidateShowName(owner)).concat(" ").concat(candidateShowName(field));
+        },
+        RefStepVal::RefIndex { op: op } => {
+            if wordIs(op, 0, "const") { return "RefIndex (Const (".concat(candidateShowConstant(op, 1)).concat("))"); };
+            prefix = "RefIndex (Copy _";
+            if wordIs(op, 0, "move") { prefix = "RefIndex (Move _"; };
+            return prefix.concat(String::fromInt(integerAt(op, 1).value)).concat(")");
+        },
+    };
+};
+
+fn candidateShowPath(path: &List<RefStepVal>) -> String ~ {
+    key = "[";
+    for i in 0..size(path) {
+        if i > 0 { key = key.concat(","); };
+        key = key.concat(candidateShowStep(get(path, i)));
+    };
+    return key.concat("]");
+};
+
+fn candidatePointKey(point: &CandidatePoint) -> String ~ {
+    prefix = "(_".concat(String::fromInt(point.root));
+    if !point.known { return prefix.concat(",Nothing)"); };
+    return prefix.concat(",Just ").concat(candidateShowPath(&point.path)).concat(")");
+};
+
+fn candidateMemberKey(member: &CandidateMember) -> String ~ {
+    return "(_".concat(String::fromInt(member.owner)).concat(",").concat(candidateShowPath(&member.path)).concat(")");
+};
+
+struct CandidateOrderKey { index: Int, text: String };
+impl Clone for CandidateOrderKey { };
+
+fn candidateKeyLess(a: CandidateOrderKey, b: CandidateOrderKey) -> Bool ~ { return stringLess(&a.text, &b.text); };
+
+fn candidateStabilize(point: &CandidatePoint, unstable: &HashSet<Int>) -> CandidatePoint ~ {
+    if point.known {
+        for step in &point.path {
+            match step {
+                RefStepVal::RefIndex { op: op } => {
+                    local = operandLocalTok(op);
+                    if local.found && HashSet::contains(unstable, &local.value) {
+                        return CandidatePoint { root: point.root, known: false, path: [] };
+                    };
+                },
+                RefStepVal::RefField { owner: owner, field: field } => { },
+            };
+        };
+    };
+    return clone(point);
+};
+
+fn candidateCanonicalPoints(points: &List<CandidatePoint>, unstable: &HashSet<Int>) -> List<CandidatePoint> ~ {
+    changed = [];
+    for point in points { changed = push(changed, candidateStabilize(point, unstable)); };
+    let empty: List<CandidatePoint> = [];
+    unique = uniqueCandidatePoints(&changed, &empty);
+    keys = [];
+    for i in 0..size(&unique) { keys = push(keys, CandidateOrderKey { index: i, text: candidatePointKey(get(&unique, i)) }); };
+    ordered = sortBy(&keys, candidateKeyLess);
+    result = [];
+    for key in &ordered {
+        if key.index >= 0 && key.index < size(&unique) { result = push(result, clone(get(&unique, key.index))); };
+    };
+    return result;
+};
+
+fn candidateCanonicalize(places: &CandidatePlacesState, unstable: &HashSet<Int>) -> CandidatePlacesState ~ {
+    let targets: HashMap<Int, List<CandidatePoint>> = HashMap::new();
+    for entry in places.targets.entries() { targets = targets.insert(entry.key, candidateCanonicalPoints(&entry.value, unstable)); };
+    keys = [];
+    for i in 0..size(&places.members) {
+        keys = push(keys, CandidateOrderKey { index: i, text: candidateMemberKey(get(&places.members, i)) });
+    };
+    ordered = sortBy(&keys, candidateKeyLess);
+    members = [];
+    for key in &ordered {
+        if key.index >= 0 && key.index < size(&places.members) {
+            row = get(&places.members, key.index);
+            members = push(members, CandidateMember { owner: row.owner, path: clone(row.path), points: candidateCanonicalPoints(&row.points, unstable) });
+        };
+    };
+    return CandidatePlacesState { targets: targets, members: members };
+};
+
+fn sameCandidatePoints(a: &List<CandidatePoint>, b: &List<CandidatePoint>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        x = get(a, i); y = get(b, i);
+        if x.root != y.root || x.known != y.known || !sameRefPath(&x.path, &y.path) { return false; };
+    };
+    return true;
+};
+
+fn sameCandidatePlaces(a: &CandidatePlacesState, b: &CandidatePlacesState) -> Bool ~ {
+    if a.targets.size() != b.targets.size() || size(&a.members) != size(&b.members) { return false; };
+    for entry in a.targets.entries() {
+        if !b.targets.contains(&entry.key) { return false; };
+        points = b.targets.lookup(&entry.key, []);
+        if !sameCandidatePoints(&entry.value, &points) { return false; };
+    };
+    for i in 0..size(&a.members) {
+        x = get(&a.members, i); y = get(&b.members, i);
+        if x.owner != y.owner || !sameRefPath(&x.path, &y.path) || !sameCandidatePoints(&x.points, &y.points) { return false; };
+    };
+    return true;
+};
+
+fn candidatePathsFit(points: &List<CandidatePoint>) -> Bool ~ {
+    for point in points { if point.known && size(&point.path) > 16 { return false; }; };
+    return true;
+};
+
+fn candidateProducedCovered(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, places: &CandidatePlacesState, dest: Int) -> Bool ~ {
+    if candidateIsRef(fnInfo, dest) { return size(places.targets.lookup(&dest, [])) > 0; };
+    if !candidateLocalHolds(storage, table, fnInfo, dest) { return true; };
+    leaves = localReferenceLeaves(storage, table, fnInfo, dest);
+    if !leaves.ok { return false; };
+    for leaf in &leaves.leaves {
+        if size(candidateMemberLookup(&places.members, dest, &leaf.path)) = 0 { return false; };
+    };
+    return true;
+};
+
+fn candidatePermitted(fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>, root: Int, suffix: &List<RefStepVal>) -> Bool ~ {
+    roots = candidateRoots(fnInfo, places, root);
+    for point in &roots {
+        for param in held {
+            if param.localId = point.root {
+                if !point.known { return false; };
+                path = concatRefPaths(&point.path, suffix);
+                if !sameRefPath(&param.leaf.path, &path) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn candidatePreservesCallee(fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
+    let empty: List<RefStepVal> = [];
+    for i in 0..size(&callee.params) {
+        if i >= size(args) { return true; };
+        if intListHas(&callee.mutBorrowed, get(&callee.params, i)) {
+            arg = operandLocalTok(get(args, i));
+            if !arg.found || !candidatePermitted(fnInfo, places, held, arg.value, &empty) { return false; };
+        };
+    };
+    return true;
+};
+
+fn candidatePreservesCall(fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>, call: &ParsedCall) -> Bool ~ {
+    if !call.isCall { return true; };
+    if !call.isDirectFn || !fns.contains(&call.calleeName) { return size(held) = 0; };
+    return candidatePreservesCallee(fnInfo, places, held, fns.lookupRef(&call.calleeName), &call.args);
+};
+
+fn candidateFinalCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>) -> Bool ~ {
+    for row in &places.members { if size(&row.points) = 0 { return false; }; };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                row = get(&blk.lines, i);
+                root = integerAt(row, 1).value;
+                if wordIs(row, 0, "assign") && !candidateProducedCovered(storage, table, fnInfo, places, root) { return false; };
+                if wordIs(row, 0, "assignref") {
+                    suffix = parseRefSteps(row, 2);
+                    if !candidatePermitted(fnInfo, places, held, root, &suffix.steps) { return false; };
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall && !candidateProducedCovered(storage, table, fnInfo, places, call.dest) { return false; };
+            if !candidatePreservesCall(fns, fnInfo, places, held, &call) { return false; };
+        };
+    };
+    return true;
+};
+
+fn candidateRefusal() -> CandidatePassResult ~ { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
+
+fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+    if !candidateInputsSupported(storage, table, fns, fnInfo) { return candidateRefusal(); };
+    held = heldParams(storage, table, fns, fnInfo);
+    seed = candidateSeed(storage, table, fnInfo, &held);
+    if !seed.ok { return seed; };
+    unstable = unstableIndexLocals(fnInfo);
+    places = seed.places;
+    for count in 0..101 {
+        stmt = candidateStatementsFrom(storage, table, fnInfo, clone(places));
+        round = candidateCallSweep(storage, table, fns, fnInfo, stmt);
+        next = candidateCanonicalize(&round, &unstable);
+        for entry in next.targets.entries() { if !candidatePathsFit(&entry.value) { return candidateRefusal(); }; };
+        for row in &next.members { if !candidatePathsFit(&row.points) { return candidateRefusal(); }; };
+        if sameCandidatePlaces(&places, &next) {
+            if !candidateFinalCovered(storage, table, fns, fnInfo, &places, &held.params) { return candidateRefusal(); };
+            return CandidatePassResult { ok: true, places: places };
+        };
+        places = next;
+    };
+    return candidateRefusal();
+};
+
+fn candidateModelled(joined: &HashSet<Int>, result: &CandidatePassResult) -> Bool ~ {
+    for local in joined.elements() {
+        if !result.ok { return false; };
+        points = result.places.targets.lookup(local, []);
+        if size(&points) = 0 { return false; };
+        for point in &points { if !point.known { return false; }; };
+    };
+    return true;
 };

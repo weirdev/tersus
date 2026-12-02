@@ -667,12 +667,11 @@ of leaves. These helpers do not compute candidate places or change validation.
 sweep with `SelfHostedMir` on the same decoded MIR3, distinguishing unknown paths
 (`?`) from the root itself (a zero-length path). `candidate-round FUNCTION`
 also applies call terminators in numeric block order, after every statement has
-run. It reports the raw state before stabilization, not a solver result.
-Before the encoder can use candidates, the port still needs unstable-index
-degradation, Haskell `sortOn show` ordering, the `count <= 100` and known-path
-length `<= 16` guards, coverage of produced references and held members,
-private-held write/call checks, and `modelled`'s refusal of missing or unknown
-joined targets.
+run. `candidate-result FUNCTION` runs the same sweeps to convergence, applies
+the final coverage and private-held checks, and reports `modelled` separately
+from candidate refusal. The result probe prints Haskell `Show` keys for points
+and member paths, in their canonical order. These probes do not change production
+encoding.
 
 - **Reuse.** A verdict on a function is kept for the rest of the process under the data the bridge makes of it (its blocks, its contracts and the contracts of what it calls, the invariants of the types it makes and the rules it uses), so a verdict is reused only where it would be the same; `testValidationCache` checks hits and cached/uncached parity. See [README.md, Interpreter flow](README.md#interpreter-flow).
 - **Container proofs.** Validation keeps the logical List/Box model: list facts come from operation contracts, and a Box has the value of its payload (the bridge leaves the library's physical `List` and Box structs out of what it reads, `SelfHostedMir.sourceContainerView`). The native library itself, `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus`, is validated with its physical layouts instead (`SelfHostedMir.encodeLibrary`): a List and a Box are the structs they are, with their invariants, an operation of the logical list or Box is refused there, and its generic functions are checked as written, for any type. Native code of the validator is made with the library, so the validator is built first without validation and then validates the library before it is used (`ValidatorNative.validatorExecutable`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
