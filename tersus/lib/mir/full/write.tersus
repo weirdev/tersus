@@ -18,7 +18,17 @@ fn sortRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
     for i in keyOrder(&keys, false) { if i >= 0 && i < size(rows) { out = push(out, clone(get(&rows, i))); }; };
     return out;
 };
+fn functionsAreSorted(fns: &List<FullFunction>) -> Bool ~ {
+    if size(fns) <= 1 { return true; };
+    for i in 1..size(fns) {
+        fa = get(fns, i - 1); fb = get(fns, i);
+        a = textAt(&fa.header, 1); b = textAt(&fb.header, 1);
+        if beforeText(&b, &a) { return false; };
+    };
+    return true;
+};
 fn sortFunctions(fns: List<FullFunction>) -> List<FullFunction> ~ {
+    if functionsAreSorted(&fns) { return fns; };
     keys = []; for f in &fns { keys = push(keys, textAt(&f.header, 1)); };
     out = emptyFunctions();
     for i in keyOrder(&keys, false) { if i >= 0 && i < size(fns) { out = push(out, clone(get(&fns, i))); }; };
@@ -28,18 +38,31 @@ fn appendRecords(out: List<List<Token>>, rows: &List<FullRecord>) -> List<List<T
     for r in sortRecords(clone(rows)) { out = push(out, clone(r.tokens)); };
     return out;
 };
+fn blocksSortedById(blocks: &List<FullBlock>) -> Bool ~ {
+    if size(blocks) <= 1 { return true; };
+    for i in 1..size(blocks) {
+        if get(blocks, i - 1).id > get(blocks, i).id { return false; };
+    };
+    return true;
+};
 fn functionLines(out: List<List<Token>>, fun: &FullFunction, main: Bool) -> List<List<Token>> ~ {
     header = clone(fun.header);
     if size(header) > 0 { if main { header = set(header, 0, word("main")); } else { header = set(header, 0, word("function")); }; };
     out = push(push(push(out, header), clone(fun.spec)), clone(fun.env));
     // Numeric maps cannot use the lexicographic order of their wire keys.
-    locals = clone(fun.locals); loops = clone(fun.loops);
-    out = appendNumericRecords(out, &locals); out = appendNumericRecords(out, &loops);
-    keys = []; for b in &fun.blocks { keys = push(keys, String::fromInt(b.id)); };
-    for i in keyOrder(&keys, true) {
-        if i >= 0 && i < size(fun.blocks) {
-            b = get(fun.blocks, i); out = push(out, push(push([], word("block")), intToken(b.id)));
+    out = appendNumericRecords(out, &fun.locals); out = appendNumericRecords(out, &fun.loops);
+    if blocksSortedById(&fun.blocks) {
+        for b in &fun.blocks {
+            out = push(out, push(push([], word("block")), intToken(b.id)));
             for l in &b.lines { out = push(out, clone(l)); };
+        };
+    } else {
+        keys = []; for b in &fun.blocks { keys = push(keys, String::fromInt(b.id)); };
+        for i in keyOrder(&keys, true) {
+            if i >= 0 && i < size(fun.blocks) {
+                b = get(fun.blocks, i); out = push(out, push(push([], word("block")), intToken(b.id)));
+                for l in &b.lines { out = push(out, clone(l)); };
+            };
         };
     };
     return push(out, push([], word("end")));
@@ -54,7 +77,11 @@ fn programLines(p: &FullProgram) -> List<List<Token>> ~ {
     out = appendRecords(out, &p.types); out = appendRecords(out, &p.generics); out = appendRecords(out, &p.invariants); out = appendRecords(out, &p.bounded); out = appendRecords(out, &p.boundedFacts); out = appendRecords(out, &p.instances);
     out = appendRecords(out, &p.protocols);
     if p.checked { out = push(out, push(push([], word("ownership")), intToken(size(p.ownership)))); out = appendRecords(out, &p.ownership); };
-    for f in sortFunctions(clone(p.functions)) { out = functionLines(out, &f, false); };
+    if functionsAreSorted(&p.functions) {
+        for f in &p.functions { out = functionLines(out, f, false); };
+    } else {
+        for f in sortFunctions(clone(p.functions)) { out = functionLines(out, &f, false); };
+    };
     out = functionLines(out, &p.entry, true);
     for l in &p.trailer { out = push(out, clone(l)); };
     return out;
@@ -68,22 +95,50 @@ fn rootList(nodes: List<AstNode>, roots: &List<Int>) -> AstProgram ~ {
     };
     return reorderArena(&nodes, tail, "mir");
 };
-fn outputFull(p: &FullProgram) -> FullOutput ~ {
+fn lineNeedsPayloadOrEnv(row: &List<Token>) -> Bool ~ {
+    if envStart(row) >= 0 { return true; };
+    return wordIs(row, 0, "invariant") || wordIs(row, 0, "spec") || wordIs(row, 0, "assumes");
+};
+struct RenderedProgram { records: List<List<Token>>, tables: List<List<Token>>, data: AstProgram };
+fn renderProgram(p: &FullProgram) -> RenderedProgram ~ {
     lines = programLines(p); bases = envBases(&p.shared);
-    rendered = EnvRendered { context: emptyEnvOutput(), row: [] };
-    records = []; roots = [];
-    for row in &lines {
-        out = clone(row);
-        for slot in payloadSlots(row) {
-            r = integerAt(row, slot);
-            if slot >= 0 && slot < size(out) && r.ok {
-                ordinal = size(roots); roots = push(roots, r.value); out = set(out, slot, intToken(ordinal));
+    ctx = emptyEnvOutput();
+    roots = [];
+    for i in 0..size(lines) {
+        if lineNeedsPayloadOrEnv(get(&lines, i)) {
+            out = clone(get(&lines, i));
+            for slot in payloadSlots(&out) {
+                r = integerAt(&out, slot);
+                if slot >= 0 && slot < size(out) && r.ok {
+                    ordinal = size(roots); roots = push(roots, r.value); out = set(out, slot, intToken(ordinal));
+                };
             };
+            rendered = renderEnv(out, &bases, ctx);
+            ctx = rendered.context;
+            lines = set(lines, i, rendered.row);
         };
-        rendered = renderEnv(out, &bases, rendered.context);
-        records = push(records, rendered.row);
     };
-    return FullOutput { records: insertShared(records, &rendered.context.tables), data: rootList(clone(p.arena), &roots) };
+    return RenderedProgram { records: lines, tables: ctx.tables, data: rootList(clone(p.arena), &roots) };
+};
+fn outputFull(p: &FullProgram) -> FullOutput ~ {
+    rp = renderProgram(p);
+    return FullOutput { records: insertShared(rp.records, &rp.tables), data: rp.data };
+};
+fn emitProgram(p: &FullProgram) -> Int ~ {
+    rp = renderProgram(p);
+    n = 0; emitted = false;
+    for row in &rp.records {
+        if !emitted && (wordIs(row, 0, "function") || wordIs(row, 0, "main")) {
+            for table in &rp.tables {
+                r = clone(table); if size(r) > 0 { r = set(r, 0, word("shared")); };
+                n = n + tokenLine(&r).print(); writeByte(toByte(10)); n = n + 1;
+            };
+            emitted = true;
+        };
+        n = n + tokenLine(row).print(); writeByte(toByte(10)); n = n + 1;
+    };
+    n = n + "data ".print() + String::fromInt(size(rp.data.nodes) + 2).print(); writeByte(toByte(10));
+    return n + 1 + printAst(&rp.data);
 };
 fn insertShared(records: List<List<Token>>, tables: &List<List<Token>>) -> List<List<Token>> ~ {
     out = []; emitted = false;
@@ -102,11 +157,29 @@ fn emitFull(out: &FullOutput) -> Int ~ {
     n = n + "data ".print() + String::fromInt(size(out.data.nodes) + 2).print(); writeByte(toByte(10));
     return n + 1 + printAst(&out.data);
 };
+fn blockHasPayload(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) { return true; };
+        if wordIs(row, 0, "invariant") || wordIs(row, 0, "spec") || wordIs(row, 0, "loop") || wordIs(row, 0, "assumes") { return true; };
+    };
+    return false;
+};
+fn mapPayloadBlock(b: &FullBlock, map: &List<Int>) -> FullBlock ~ {
+    lines = [];
+    for row in &b.lines { lines = push(lines, mapPayloadLine(clone(row), map)); };
+    return FullBlock { id: b.id, lines: lines };
+};
 fn mapFunctionPayloads(fun: FullFunction, map: &List<Int>) -> FullFunction ~ {
     fun = FullFunction { spec: mapPayloadLine(fun.spec, map), ..fun };
-    loops = []; blocks = [];
+    loops = [];
     for row in &fun.loops { loops = push(loops, FullRecord { name: clone(row.name), tokens: mapPayloadLine(clone(row.tokens), map) }); };
-    for b in &fun.blocks { lines = []; for row in &b.lines { lines = push(lines, mapPayloadLine(clone(row), map)); }; blocks = push(blocks, FullBlock { lines: lines, ..b }); };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasPayload(get(&blocks, i)) {
+            updated = mapPayloadBlock(get(&blocks, i), map);
+            blocks = set(blocks, i, updated);
+        };
+    };
     return FullFunction { loops: loops, blocks: blocks, ..fun };
 };
 fn mapProgramPayloads(p: FullProgram, map: &List<Int>) -> FullProgram ~ {
@@ -116,13 +189,33 @@ fn mapProgramPayloads(p: FullProgram, map: &List<Int>) -> FullProgram ~ {
     for row in &p.trailer { trailer = push(trailer, mapPayloadLine(clone(row), map)); };
     return FullProgram { invariants: invariants, functions: functions, entry: mapFunctionPayloads(p.entry, map), trailer: trailer, ..p };
 };
+fn blockHasEnvRef(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines { if envStart(row) >= 0 { return true; }; };
+    return false;
+};
+fn mapEnvRefBlock(b: &FullBlock, mapping: &List<Int>, default: Int) -> FullBlock ~ {
+    rows = [];
+    for row in &b.lines { rows = push(rows, mapEnvReference(clone(row), mapping, default)); };
+    return FullBlock { id: b.id, lines: rows };
+};
 fn mapFunctionEnvRefs(fun: FullFunction, mapping: &List<Int>, default: Int, main: Bool) -> FullFunction ~ {
-    env = clone(fun.env); loops = []; blocks = [];
+    env = fun.env;
     if !main { env = mapEnvReference(env, mapping, default); };
-    for row in &fun.loops {
-        r = clone(row); if !main { r = FullRecord { tokens: mapEnvReference(r.tokens, mapping, default), ..r }; }; loops = push(loops, r);
+    loops = fun.loops;
+    if !main {
+        mappedLoops = [];
+        for row in &loops {
+            r = clone(row); r = FullRecord { tokens: mapEnvReference(r.tokens, mapping, default), ..r }; mappedLoops = push(mappedLoops, r);
+        };
+        loops = mappedLoops;
     };
-    for b in &fun.blocks { rows = []; for row in &b.lines { rows = push(rows, mapEnvReference(clone(row), mapping, default)); }; blocks = push(blocks, FullBlock { lines: rows, ..b }); };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasEnvRef(get(&blocks, i)) {
+            updated = mapEnvRefBlock(get(&blocks, i), mapping, default);
+            blocks = set(blocks, i, updated);
+        };
+    };
     return FullFunction { env: env, loops: loops, blocks: blocks, ..fun };
 };
 fn mapProgramEnvRefs(p: FullProgram, mapping: &List<Int>, default: Int) -> FullProgram ~ {
