@@ -7,7 +7,7 @@ import mir::full::full { FullBlock, FullProgram };
 import mir::full::environments { resolveEnv, resolveEnvAt };
 import mir::full::records { EnvEntry, entryAt, listItems, nodeAt, statementAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, intToken };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
@@ -987,6 +987,118 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
 
 fn referenceLeaves(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> RefLeavesResult ~ {
     return referenceLeavesGo(storage, table, [], 0, ty);
+};
+
+fn localListDefinitions(fnInfo: &FnInfo, local: Int) -> List<List<Token>> ~ {
+    if intListHas(&fnInfo.params, local) { return []; };
+    out = [];
+    for block in &fnInfo.blocks {
+        n = size(&block.lines);
+        if n > 0 {
+            call = parseCallTerm(get(&block.lines, n - 1));
+            if call.isCall && call.dest = local { return []; };
+            for i in 0..n - 1 {
+                row = get(&block.lines, i);
+                if wordIs(row, 0, "assign") && integerAt(row, 1).value = local {
+                    out = push(out, sliceTokens(row, 2, size(row)));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn listPushRvalue(rv: &List<Token>) -> Bool ~ {
+    return wordIs(rv, 0, "listop") && wordIs(rv, 1, "push") && numberAt(rv, 2) = 2;
+};
+
+fn literalListLengthAt(fnInfo: &FnInfo, ts: &List<Token>, at: Int, seen: &List<Int>) -> OptInt ~ {
+    missing = OptInt { found: false, value: 0 };
+    if wordIs(ts, at, "const") && wordIs(ts, at + 1, "list") {
+        n = numberAt(ts, at + 2);
+        return OptInt { found: n >= 0, value: n };
+    };
+    local = operandLocalAt(ts, at);
+    if !local.found || intListHas(seen, local.value) { return missing; };
+    defs = localListDefinitions(fnInfo, local.value);
+    nextSeen = push(clone(seen), local.value);
+    count = clone(missing);
+    for rv in &defs {
+        length = clone(missing);
+        if wordIs(rv, 0, "makelist") {
+            n = numberAt(rv, 1);
+            length = OptInt { found: n >= 0, value: n };
+        } else if listPushRvalue(rv) {
+            source = literalListLengthAt(fnInfo, rv, 3, &nextSeen);
+            if !source.found { return missing; };
+            length = OptInt { found: true, value: source.value + 1 };
+        } else if wordIs(rv, 0, "use") || wordIs(rv, 0, "clone") {
+            length = literalListLengthAt(fnInfo, rv, 1, &nextSeen);
+        };
+        if !length.found || (count.found && count.value != length.value) { return missing; };
+        count = length;
+    };
+    return count;
+};
+
+fn literalListLength(fnInfo: &FnInfo, op: &List<Token>) -> OptInt ~ {
+    return literalListLengthAt(fnInfo, op, 0, []);
+};
+
+fn indexedReferenceLeaves(count: Int, leaves: RefLeavesResult) -> RefLeavesResult ~ {
+    if !leaves.ok { return leaves; };
+    out = [];
+    for i in 0..count {
+        step = RefStepVal::RefIndex { op: [word("const"), word("int"), intToken(i)] };
+        for leaf in prependLeafStep(step, &leaves.leaves) { out = push(out, clone(leaf)); };
+    };
+    return RefLeavesResult { ok: true, leaves: out };
+};
+
+fn hasReferenceLeaf(leaves: &List<RefLeaf>, leaf: &RefLeaf) -> Bool ~ {
+    for existing in leaves {
+        if sameRefPath(&existing.path, &leaf.path) && sameTokens(&existing.ty, &leaf.ty) { return true; };
+    };
+    return false;
+};
+
+fn localReferenceLeavesGo(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int, seen: &List<Int>) -> RefLeavesResult ~ {
+    missing = RefLeavesResult { ok: false, leaves: [] };
+    if intListHas(seen, local) || !fnInfo.locals.contains(&local) { return missing; };
+    decl = fnInfo.locals.lookupRef(&local);
+    ty = unref(&decl.ty);
+    element = listElement(storage, &ty);
+    if !element.found || !typeContainsReferences(storage, table, &element.ty) {
+        return referenceLeaves(storage, table, &ty);
+    };
+    defs = localListDefinitions(fnInfo, local);
+    if size(&defs) = 0 { return missing; };
+    nextSeen = push(clone(seen), local);
+    out = [];
+    for rv in &defs {
+        shape = clone(missing);
+        if wordIs(rv, 0, "makelist") {
+            n = numberAt(rv, 1);
+            shape = indexedReferenceLeaves(n, referenceLeaves(storage, table, &element.ty));
+        } else if listPushRvalue(rv) {
+            length = literalListLengthAt(fnInfo, rv, 3, []);
+            if !length.found { return missing; };
+            shape = indexedReferenceLeaves(length.value + 1, referenceLeaves(storage, table, &element.ty));
+        } else if wordIs(rv, 0, "use") || wordIs(rv, 0, "clone") {
+            source = operandLocalAt(rv, 1);
+            if !source.found { return missing; };
+            shape = localReferenceLeavesGo(storage, table, fnInfo, source.value, &nextSeen);
+        };
+        if !shape.ok { return missing; };
+        for leaf in &shape.leaves {
+            if !hasReferenceLeaf(&out, leaf) { out = push(out, clone(leaf)); };
+        };
+    };
+    return RefLeavesResult { ok: true, leaves: out };
+};
+
+fn localReferenceLeaves(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int) -> RefLeavesResult ~ {
+    return localReferenceLeavesGo(storage, table, fnInfo, local, []);
 };
 
 struct HeldParam { localId: Int, leaf: RefLeaf };
