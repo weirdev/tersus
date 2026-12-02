@@ -13,14 +13,13 @@ import Bootstrap (cachedSeed, compilerSnapshotHash, llvmOfOwned)
 import DataCodec (quote)
 import EmitterProvenance (emitterSourcesMatch)
 import FieldPaths (fieldPaths)
-import LlvmRuntime (runtimeSource)
 import qualified Mir as M
 import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
 import MirHousekeeping (ownedToolWith)
 import MirMoves (liveness)
 import MirPass (programData)
-import Native (buildExecutable, cachedProgram, runWithInputFull)
+import Native (buildExecutable, cachedProgram, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
 import SelfHostedMir (aliasEffectsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
@@ -90,7 +89,7 @@ buildProbe :: IO (Result FilePath String)
 buildProbe = do
     same <- emitterSourcesMatch
     if not same then programExecutable entry "mir-encode-probe" else do
-        key <- nativeCacheKey ["bootstrap-owned", entry, compilerSnapshotHash, runtimeSource]
+        key <- nativeCacheKey ["bootstrap-owned", entry, compilerSnapshotHash, runtimeIdentity]
         case key of
             Error e -> pure (Error e)
             Ok complete -> cachedProgram "test-mir-encode-probe" complete "the test mir-encode-probe" $ \output -> do
