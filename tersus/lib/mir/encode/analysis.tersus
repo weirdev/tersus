@@ -1,17 +1,17 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::codec::codec { Token, utf8Point };
+import data::codec::codec { Token, utf8Point, parseInt };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::reader::reader { nameValue };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, entryAt, envEntries, listItems, mergeEntries, nodeAt, statementAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
-import mir::copies::keys { sameTokens, copyFind };
+import mir::copies::keys { sameTokens, copyFind, parseImplCheckName };
 import mir::ownership::common { sortedOrder, intAt, stringLess };
-import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt };
+import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt, parseFnInfo };
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType, noType,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
@@ -2319,4 +2319,425 @@ fn candidateModelled(joined: &HashSet<Int>, result: &CandidatePassResult) -> Boo
         for point in &points { if !point.known { return false; }; };
     };
     return true;
+};
+
+struct ParsedTupleParts { found: Bool, parts: List<List<Token>> };
+
+fn noTupleParts() -> ParsedTupleParts ~ { return ParsedTupleParts { found: false, parts: [] }; };
+
+fn isTupleBase(base: &String) -> Bool ~ {
+    if size(base.bytes) < 6 || base.slice(0, 5) != "Tuple" { return false; };
+    digits = base.slice(5, size(base.bytes));
+    n = parseInt(&digits);
+    return n.ok && n.value >= 2 && n.value <= 16 && String::fromInt(n.value) = digits;
+};
+
+fn tupleParts(ty: &List<Token>) -> ParsedTupleParts ~ {
+    if !wordIs(ty, 0, "named") { return noTupleParts(); };
+    base = textAt(ty, 1);
+    if !isTupleBase(&base) { return noTupleParts(); };
+    n = numberAt(ty, 2);
+    if n < 0 { return noTupleParts(); };
+    parts = [];
+    p = 3;
+    if n > 0 {
+        for i in 0..n {
+            if !wordIs(ty, p, "type") { return noTupleParts(); };
+            end = typeEnd(ty, p + 1);
+            if end <= p + 1 || end > size(ty) { return noTupleParts(); };
+            parts = push(parts, sliceTokens(ty, p + 1, end));
+            p = end;
+        };
+    };
+    return ParsedTupleParts { found: true, parts: parts };
+};
+
+fn nonEmptyInvariants(prog: &FullProgram) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for rec in &prog.invariants {
+        id = integerAt(&rec.tokens, 2);
+        if id.ok {
+            stmt = statementAt(&prog.arena, id.value);
+            if stmt is AstStatement::Block {
+                clauses = listItems(&prog.arena, (stmt as AstStatement::Block).xs);
+                if size(&clauses) > 0 { out = out.insert(clone(rec.name)); };
+            };
+        };
+    };
+    return out;
+};
+
+fn takenPermissionTuple(table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInfo: &FnInfo, source: Int, dest: Int) -> Bool ~ {
+    if !fnInfo.locals.contains(&source) || !fnInfo.locals.contains(&dest) { return false; };
+    decl = fnInfo.locals.lookupRef(&source);
+    if !(*decl).hasName || !(*decl).name.startsWith("$tuple ") { return false; };
+    if !wordIs(&(*decl).ty, 0, "named") { return false; };
+    parts = tupleParts(&(*decl).ty);
+    if !parts.found || size(&parts.parts) != 2 { return false; };
+    value = get(&parts.parts, 0);
+    second = get(&parts.parts, 1);
+    if !wordIs(second, 0, "block") { return false; };
+    element = sliceTokens(second, 1, size(second));
+    if !sameTokens(value, &element) || !referenceType(value) { return false; };
+    base = textAt(&(*decl).ty, 1);
+    inst = instanceNameAt(&table.classes, &(*decl).ty, 0);
+    if HashSet::contains(nonEmptyInvs, &base) || HashSet::contains(nonEmptyInvs, &inst) { return false; };
+    destDecl = fnInfo.locals.lookupRef(&dest);
+    return sameTokens(&(*destDecl).ty, value);
+};
+
+fn invariantTracked(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if !fnInfo.locals.contains(&local) { return false; };
+    decl = fnInfo.locals.lookupRef(&local);
+    return referenceType(&(*decl).ty) || typeContainsReferences(storage, table, &(*decl).ty);
+};
+
+fn invariantHolder(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if !fnInfo.locals.contains(&local) { return false; };
+    decl = fnInfo.locals.lookupRef(&local);
+    inner = unref(&(*decl).ty);
+    return typeContainsReferences(storage, table, &inner);
+};
+
+fn unionIntSets(target: HashSet<Int>, add: &HashSet<Int>) -> HashSet<Int> ~ {
+    out = target;
+    for x in add.elements() { out = out.insert(x); };
+    return out;
+};
+
+fn invariantParentsOf(parents: &HashMap<Int, HashSet<Int>>, local: Int) -> HashSet<Int> ~ {
+    let empty: HashSet<Int> = HashSet::new();
+    return parents.lookup(&local, empty);
+};
+
+fn invariantOwner(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, parents: &HashMap<Int, HashSet<Int>>, local: Int) -> HashSet<Int> ~ {
+    out = invariantParentsOf(parents, local);
+    if invariantHolder(storage, table, fnInfo, local) { out = out.insert(local); };
+    return out;
+};
+
+fn invariantPut(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, dest: Int, sources: HashSet<Int>) -> HashMap<Int, HashSet<Int>> ~ {
+    if !invariantTracked(storage, table, fnInfo, dest) { return parents; };
+    merged = unionIntSets(invariantParentsOf(&parents, dest), &sources);
+    return parents.insert(dest, merged);
+};
+
+fn invariantTransferStmt(storage: &StorageInfo, table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, line: &List<Token>) -> HashMap<Int, HashSet<Int>> ~ {
+    if !wordIs(line, 0, "assign") { return parents; };
+    destTok = integerAt(line, 1);
+    if !destTok.ok { return parents; };
+    dest = destTok.value;
+    tag = textAt(line, 2);
+    if tag = "readfield" {
+        source = operandLocalAt(line, 3);
+        if !source.found { return parents; };
+        if takenPermissionTuple(table, nonEmptyInvs, fnInfo, source.value, dest) {
+            sources = invariantParentsOf(&parents, source.value);
+            return invariantPut(storage, table, fnInfo, parents, dest, sources);
+        };
+        sources = invariantOwner(storage, table, fnInfo, &parents, source.value);
+        return invariantPut(storage, table, fnInfo, parents, dest, sources);
+    };
+    if tag = "borrow" || tag = "borrowmut" {
+        sourceTok = integerAt(line, 3);
+        if !sourceTok.ok { return parents; };
+        sources = invariantOwner(storage, table, fnInfo, &parents, sourceTok.value);
+        return invariantPut(storage, table, fnInfo, parents, dest, sources);
+    };
+    if tag = "makedata" {
+        let sources: HashSet<Int> = HashSet::new();
+        for op in rvalueOperands(line, 2) {
+            source = operandLocalTok(op);
+            if source.found {
+                part = invariantParentsOf(&parents, source.value);
+                sources = unionIntSets(sources, &part);
+            };
+        };
+        return invariantPut(storage, table, fnInfo, parents, dest, sources);
+    };
+    if tag = "use" || tag = "clone" || tag = "makebox" || tag = "unbox" || tag = "deref" || tag = "asvariant" {
+        source = operandLocalAt(line, 3);
+        if !source.found { return parents; };
+        sources = invariantParentsOf(&parents, source.value);
+        return invariantPut(storage, table, fnInfo, parents, dest, sources);
+    };
+    return parents;
+};
+
+fn invariantTransferCallee(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, callee: &FnInfo, call: &ParsedCall) -> HashMap<Int, HashSet<Int>> ~ {
+    let sources: HashSet<Int> = HashSet::new();
+    limit = size(&callee.params);
+    if size(&call.args) < limit { limit = size(&call.args); };
+    if limit > 0 {
+        for i in 0..limit {
+            param = get(&callee.params, i);
+            if intListHas(&callee.fromLocals, param) {
+                source = operandLocalTok(get(&call.args, i));
+                if source.found {
+                    part = invariantOwner(storage, table, fnInfo, &parents, source.value);
+                    sources = unionIntSets(sources, &part);
+                };
+            };
+        };
+    };
+    return invariantPut(storage, table, fnInfo, parents, call.dest, sources);
+};
+
+fn invariantTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, call: &ParsedCall) -> HashMap<Int, HashSet<Int>> ~ {
+    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return parents; };
+    return invariantTransferCallee(storage, table, fnInfo, parents, fns.lookupRef(&call.calleeName), call);
+};
+
+fn sameIntSet(a: &HashSet<Int>, b: &HashSet<Int>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for x in a.elements() { if !HashSet::contains(b, &x) { return false; }; };
+    return true;
+};
+
+fn sameParentMap(a: &HashMap<Int, HashSet<Int>>, b: &HashMap<Int, HashSet<Int>>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for entry in a.entries() {
+        if !b.contains(&entry.key) { return false; };
+        let empty: HashSet<Int> = HashSet::new();
+        other = b.lookup(&entry.key, empty);
+        if !sameIntSet(&entry.value, &other) { return false; };
+    };
+    return true;
+};
+
+fn invariantParents(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
+    nonEmptyInvs = nonEmptyInvariants(prog);
+    order = candidateBlockOrder(fnInfo);
+    let parents: HashMap<Int, HashSet<Int>> = HashMap::new();
+    changed = true;
+    while changed ~ {
+        next = clone(parents);
+        for index in &order {
+            if index >= 0 && index < size(&fnInfo.blocks) {
+                blk = get(&fnInfo.blocks, index);
+                n = size(&blk.lines);
+                if n > 0 {
+                    for i in 0..n - 1 {
+                        next = invariantTransferStmt(storage, table, &nonEmptyInvs, fnInfo, next, get(&blk.lines, i));
+                    };
+                    call = parseCallTerm(get(&blk.lines, n - 1));
+                    next = invariantTransferCall(storage, table, fns, fnInfo, next, &call);
+                };
+            };
+        };
+        if sameParentMap(&next, &parents) { changed = false; }
+        else { parents = next; };
+    };
+    return parents;
+};
+
+fn isInputOp(op: &String) -> Bool ~ {
+    return op = "readByte" || op = "argCount" || op = "argByte" || op = "pathByte"
+        || op = "fileLoad" || op = "fileByte" || op = "storeByte" || op = "fileStore"
+        || op = "syscall0" || op = "syscall1" || op = "syscall2" || op = "syscall3"
+        || op = "syscall4" || op = "syscall5" || op = "syscall6"
+        || op = "runtimeState" || op = "rawLoadInt" || op = "rawStoreInt"
+        || op = "rawLoadByte" || op = "rawStoreByte";
+};
+
+fn isReadsWorldOp(op: &String) -> Bool ~ {
+    return isInputOp(op) || op = "addrAlloc" || op = "addrResize"
+        || op = "blockAssume" || op = "blockAssumeShared";
+};
+
+fn readsOpMatch(includeAlloc: Bool, op: &String) -> Bool ~ {
+    if includeAlloc { return isReadsWorldOp(op); };
+    return isInputOp(op);
+};
+
+fn statementRvaluePos(line: &List<Token>) -> Int ~ {
+    if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") { return 2; };
+    if wordIs(line, 0, "assignref") { return stepsEnd(line, 2); };
+    return 0 - 1;
+};
+
+fn readsStatement(includeAlloc: Bool, line: &List<Token>) -> Bool ~ {
+    rvPos = statementRvaluePos(line);
+    if rvPos < 0 || !wordIs(line, rvPos, "listop") { return false; };
+    op = textAt(line, rvPos + 1);
+    return readsOpMatch(includeAlloc, &op);
+};
+
+fn collectConstantFns(ts: &List<Token>, at: Int, out: List<String>) -> List<String> ~ {
+    if at < 0 || at >= size(ts) { return out; };
+    if wordIs(ts, at, "fn") {
+        return push(out, textAt(ts, at + 1));
+    };
+    if wordIs(ts, at, "list") || wordIs(ts, at, "array") {
+        n = numberAt(ts, at + 1);
+        if n <= 0 { return out; };
+        p = at + 2;
+        for i in 0..n {
+            out = collectConstantFns(ts, p, out);
+            next = constantEnd(ts, p);
+            if next <= p { return out; };
+            p = next;
+        };
+        return out;
+    };
+    if wordIs(ts, at, "data") {
+        n = numberAt(ts, at + 2);
+        if n <= 0 { return out; };
+        p = at + 3;
+        for i in 0..n {
+            out = collectConstantFns(ts, p + 1, out);
+            next = constantEnd(ts, p + 1);
+            if next <= p + 1 { return out; };
+            p = next;
+        };
+        return out;
+    };
+    return out;
+};
+
+fn collectOperandFns(op: &List<Token>, out: List<String>) -> List<String> ~ {
+    if wordIs(op, 0, "const") { return collectConstantFns(op, 1, out); };
+    return out;
+};
+
+fn functionsNamed(fnInfo: &FnInfo) -> List<String> ~ {
+    let seen: HashSet<String> = HashSet::new();
+    names = [];
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                line = get(&blk.lines, i);
+                rvPos = statementRvaluePos(line);
+                if rvPos >= 0 {
+                    for op in rvalueOperands(line, rvPos) {
+                        names = collectOperandFns(op, names);
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                names = collectOperandFns(&call.calleeOp, names);
+                for arg in &call.args { names = collectOperandFns(arg, names); };
+            } else if wordIs(term, 0, "switch") {
+                oe = operandEnd(term, 1);
+                if oe > 1 {
+                    cond = sliceTokens(term, 1, oe);
+                    names = collectOperandFns(&cond, names);
+                };
+            };
+        };
+    };
+    unique = [];
+    for name in &names {
+        if !HashSet::contains(&seen, name) {
+            seen = seen.insert(clone(name));
+            unique = push(unique, clone(name));
+        };
+    };
+    return unique;
+};
+
+struct DispatchEnvInfo { hasComplete: Bool, targets: List<String> };
+
+fn dispatchEnvOf(prog: &FullProgram, fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
+    env = resolveEnv(&fnInfo.envTokens, &prog.shared);
+    hasComplete = false;
+    let seen: HashSet<String> = HashSet::new();
+    targets = [];
+    for entry in &env {
+        if entry.name = "$dispatch" { hasComplete = true; };
+        if entry.name.startsWith("$dispatch ") && size(&entry.value) = 3 && wordIs(&entry.value, 0, "const") && wordIs(&entry.value, 1, "fn") {
+            target = textAt(&entry.value, 2);
+            if !HashSet::contains(&seen, &target) {
+                seen = seen.insert(clone(target));
+                targets = push(targets, target);
+            };
+        };
+    };
+    return DispatchEnvInfo { hasComplete: hasComplete, targets: targets };
+};
+
+fn unknownDispatch(fnName: &String, dispatch: &DispatchEnvInfo, fnNames: &HashSet<String>) -> Bool ~ {
+    parsed = parseImplCheckName(fnName);
+    if !parsed.found || parsed.value.owner != "$Self" { return false; };
+    if parsed.value.trait.startsWith("Fn$") || parsed.value.trait.startsWith("FnMut$") || parsed.value.trait.startsWith("FnOnce$") { return true; };
+    if !dispatch.hasComplete { return true; };
+    for target in &dispatch.targets {
+        if !HashSet::contains(fnNames, target) { return true; };
+    };
+    return false;
+};
+
+struct WorldReaderNode { name: String, deps: List<String> };
+
+fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
+    let fnNames: HashSet<String> = HashSet::new();
+    infos = [];
+    for f in &prog.functions {
+        info = parseFnInfo(f);
+        fnNames = fnNames.insert(clone(info.name));
+        infos = push(infos, info);
+    };
+    let known: HashSet<String> = HashSet::new();
+    nodes = [];
+    for info in &infos {
+        dispatch = dispatchEnvOf(prog, info);
+        direct = unknownDispatch(&info.name, &dispatch, &fnNames);
+        if !direct {
+            for blk in &info.blocks {
+                n = size(&blk.lines);
+                if n > 0 {
+                    term = get(&blk.lines, n - 1);
+                    call = parseCallTerm(term);
+                    if call.isCall && !call.isDirectFn { direct = true; };
+                    if !direct {
+                        for i in 0..n - 1 {
+                            if readsStatement(includeAlloc, get(&blk.lines, i)) { direct = true; };
+                        };
+                    };
+                };
+            };
+        };
+        if direct {
+            known = known.insert(clone(info.name));
+        } else {
+            deps = functionsNamed(info);
+            for target in &dispatch.targets { deps = push(deps, clone(target)); };
+            nodes = push(nodes, WorldReaderNode { name: clone(info.name), deps: deps });
+        };
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for node in &nodes {
+            if !HashSet::contains(&known, &node.name) {
+                reached = false;
+                for dep in &node.deps {
+                    if HashSet::contains(&known, dep) { reached = true; };
+                };
+                if reached {
+                    known = known.insert(clone(node.name));
+                    changed = true;
+                };
+            };
+        };
+    };
+    return known;
+};
+
+fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {
+    return worldReadersBy(prog, true);
+};
+
+fn inputReadersOf(prog: &FullProgram) -> HashSet<String> ~ {
+    return worldReadersBy(prog, false);
+};
+
+fn stringOrderLess(a: String, b: String) -> Bool ~ { return stringLess(&a, &b); };
+
+fn sortedStrings(items: &HashSet<String>) -> List<String> ~ {
+    raw = items.elements();
+    return sortBy(&raw, stringOrderLess);
 };
