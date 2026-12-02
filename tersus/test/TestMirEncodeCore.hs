@@ -74,6 +74,9 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "scalar contracts preserve entry assumptions and checks on each return" scalarContractParity
     , TestCase "block literal facts preserve first-use and nested sequence order" literalBlockParity
     , TestCase "builtin rewrites preserve proof steps in blocks and rules" builtinRewriteParity
+    , TestCase "user rewrites in scalar blocks and contracts match Haskell byte-for-byte" userRewriteBlockParity
+    , TestCase "user rewrites inside proof rules match Haskell across inputs and bodies" userRewriteRuleParity
+    , TestCase "user rewrites refuse forall arguments and arity mismatches" userRewriteRefusalParity
     , TestCase "scalar calls snapshot arguments before checking and applying contracts" scalarCallParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
     ]
@@ -1756,6 +1759,129 @@ builtinRewriteParity = withProbe $ \exe -> do
             ]) of
             Error e -> pure (Just e)
             Ok p -> compareScalarProgram exe "main" id p
+
+userRewriteBlockFixture :: Result (String, M.Program) String
+userRewriteBlockFixture = compileSource (unlines
+    [ "proof shiftBounds(x, y)"
+    , "    [{ define sum = x + y; affirm sum > 0; }]"
+    , "    [{ define next = sum + 1; affirm next > x; }] {"
+    , "    define sum = x + y;"
+    , "    affirm sum > 0;"
+    , "};"
+    , "axiom nonnegAx(n) [{ affirm n >= 0; }] [{ affirm n + 1 > 0; }];"
+    , "fn bounded(a: Int) -> Int"
+    , "    [{ rewrite nonnegAx a; }]"
+    , "    [{ rewrite shiftBounds return 1; }] {"
+    , "    return a + 1;"
+    , "};"
+    , "x = 4;"
+    , "define saved = x + 1;"
+    , "rewrite shiftBounds saved 2;"
+    , "rewrite nonnegAx x;"
+    , "rewrite eqToLtPlus1 x;"
+    , "y = bounded(x);"
+    , "return y;"
+    ]) `bindResult` scalarFixture id
+
+userRewriteBlockParity :: IO TestResult
+userRewriteBlockParity = withProbe $ \exe -> case userRewriteBlockFixture of
+    Error e -> pure (Just e)
+    Ok (input, decoded) -> case prepareEncodedTexts (encodePrepared False decoded) of
+        Error e -> pure (Just e)
+        Ok functions -> do
+            mainRes <- checkFn exe input functions "main"
+            case mainRes of
+                Just _ -> pure mainRes
+                Nothing -> checkFn exe input functions "bounded"
+  where
+    checkFn exe input functions name = case lookup name functions of
+        Nothing -> pure (Just ("Haskell did not encode function " ++ name))
+        Just expected -> do
+            actual <- runWithInputFull exe ("execution-blocks " ++ name ++ "\n" ++ input)
+            pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+userRewriteRuleFixture :: Result (String, M.Program) String
+userRewriteRuleFixture = compileSource (unlines
+    [ "proof stepRule(x)"
+    , "    [{ define next = x + 1; affirm next > 0; }]"
+    , "    [{ define twice = next + 1; affirm twice > x; }] {"
+    , "    define next = x + 1;"
+    , "    affirm next > 0;"
+    , "};"
+    , "axiom boundRule(j, n)"
+    , "    [{ affirm j >= 0; affirm forall j in 0..n: j + 1 > j; }]"
+    , "    [{ affirm j + 1 > 0; affirm forall j in 0..n: j + 2 > j; }];"
+    , "proof composed(a, m)"
+    , "    [{ affirm a >= 0; rewrite stepRule a; }]"
+    , "    [{ affirm a + 2 > a; }] {"
+    , "    define shifted = a + 1;"
+    , "    rewrite stepRule shifted;"
+    , "    rewrite boundRule a m;"
+    , "    rewrite eqToGtZero shifted;"
+    , "};"
+    , "return 0;"
+    ]) `bindResult` scalarFixture id
+
+userRewriteRuleParity :: IO TestResult
+userRewriteRuleParity = withProbe $ \exe -> case userRewriteRuleFixture of
+    Error e -> pure (Just e)
+    Ok (input, decoded) -> case prepareEncodedTexts (encodePrepared False decoded) of
+        Error e -> pure (Just e)
+        Ok encoded -> case lookup "rule composed" encoded of
+            Nothing -> pure (Just "Haskell did not encode rule composed")
+            Just expected -> case filter (not . (`isInfixOf` expected)) ["ExecutionStep::Check", "ExecutionStep::Assume", "ExecutionStep::Scoped", "ExecutionStep::AssumeForall"] of
+                [] -> do
+                    actual <- runWithInputFull exe ("proof-rule composed\n" ++ input)
+                    pure (testAssertEq actual (ExitSuccess, expected, ""))
+                missing -> pure (Just ("Haskell omitted expected rewrite steps: " ++ show missing))
+
+userRewriteRefusalParity :: IO TestResult
+userRewriteRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
+    Error e -> pure (Just e)
+    Ok base -> foldr orElse Nothing <$> mapM (checkCase exe) (cases base)
+  where
+    app b = S.FApp (S.CTerm (builtinFunct b))
+    gt x y = app (T.Rel T.Gt) [x, y]
+    ge x y = app (T.Rel T.GtEq) [x, y]
+    lt x y = app (T.Rel T.Lt) [x, y]
+    zero = S.CTerm (S.VInt 0)
+    one = S.CTerm (S.VInt 1)
+    forallTerm = S.Forall "j" [ge (S.BVar "j") zero, lt (S.BVar "j") one] (gt (S.BVar "j") zero)
+    nestedForall = app T.Plus [forallTerm, one]
+    ruleOne = M.Ghost Map.empty (M.GhostProof "needOne" ["x"] [S.ProofAssert (gt (S.ATerm "x") zero)] [S.ProofAssert (ge (S.ATerm "x") zero)] [])
+    ruleTwo = M.Ghost Map.empty (M.GhostProof "needTwo" ["x", "y"] [S.ProofAssert (gt (S.ATerm "x") (S.ATerm "y"))] [] [])
+    envMain = Map.singleton "v" (M.Copy (M.Local 1))
+    rewriteStmt r = M.Ghost envMain (M.GhostValidation (S.Rewrite r))
+    withMain base stmts = withScalarMain base [(0, M.BasicBlock (ruleOne : ruleTwo : setInt 1 5 : stmts ++ [setInt 0 0]) M.Return)]
+    withBadRule base name badClause = withScalarMain base
+        [(0, M.BasicBlock [ruleOne, ruleTwo, M.Ghost Map.empty (M.GhostProof name ["a"] [] [] [badClause]), setInt 0 0] M.Return)]
+    withBadReq base badClause =
+        let helper = M.Function "badReq" [M.Local 1] (Just TInt)
+                (Map.fromList [(M.Local 0, M.LocalDecl TInt Nothing), (M.Local 1, M.LocalDecl TInt (Just "a"))])
+                (Map.singleton (M.BlockId 0) (M.BasicBlock [setInt 0 0] M.Return))
+                [] [] [] [] []
+                (M.emptySpec { M.specRequires = [badClause], M.specEnv = Map.singleton "a" (M.Copy (M.Local 1)) })
+         in (withScalarMain base [(0, M.BasicBlock [ruleOne, ruleTwo, M.Ghost Map.empty (M.GhostFunction "badReq" "badReq" True), setInt 0 0] M.Return)])
+                { M.progFunctions = Map.singleton "badReq" helper }
+    cases base =
+        [ ("execution-blocks main", Left "an operation in main", "an operation in main\n", withMain base [rewriteStmt (S.UserRewrite "needOne" [forallTerm])])
+        , ("execution-blocks main", Left "an operation in main", "an operation in main\n", withMain base [rewriteStmt (S.UserRewrite "needOne" [nestedForall])])
+        , ("execution-blocks main", Left "an operation in main", "an operation in main\n", withMain base [rewriteStmt (S.UserRewrite "needTwo" [S.ATerm "v"])])
+        , ("execution-blocks badReq", Left "an operation in badReq", "an operation in badReq\n", withBadReq base (S.Rewrite (S.UserRewrite "needOne" [forallTerm])))
+        , ("execution-blocks badReq", Left "an operation in badReq", "an operation in badReq\n", withBadReq base (S.Rewrite (S.UserRewrite "needTwo" [S.ATerm "a"])))
+        , ("proof-rule badForall", Right "rule badForall", "unmodeled proof rule\n", withBadRule base "badForall" (S.Rewrite (S.UserRewrite "needOne" [forallTerm])))
+        , ("proof-rule badArity", Right "rule badArity", "unmodeled proof rule\n", withBadRule base "badArity" (S.Rewrite (S.UserRewrite "needTwo" [S.ATerm "a"])))
+        ]
+    checkCase exe (req, expectedHaskell, expectedErr, prog) = case scalarFixture id prog of
+        Error e -> pure (Just e)
+        Ok (input, decoded) -> case (expectedHaskell, encodePrepared False decoded) of
+            (Left want, Left got) | got == want -> runCheck exe req input expectedErr
+            (Left want, other) -> pure (Just (req ++ ": expected Haskell Left " ++ show want ++ ", got " ++ show (fmap (map fst) other)))
+            (Right absentRule, Right entries) | Nothing == lookup absentRule entries -> runCheck exe req input expectedErr
+            (Right absentRule, other) -> pure (Just (req ++ ": expected Haskell to omit " ++ absentRule ++ ", got " ++ show (fmap (map fst) other)))
+    runCheck exe req input expectedErr = do
+        actual <- runWithInputFull exe (req ++ "\n" ++ input)
+        pure (fmap ((req ++ ": ") ++) (testAssertEq actual (ExitSuccess, "1\n", expectedErr)))
 
 literalBlockParity :: IO TestResult
 literalBlockParity = withProbe $ \exe -> case compileSource (unlines

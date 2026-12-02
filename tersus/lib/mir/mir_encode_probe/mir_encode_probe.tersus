@@ -4,12 +4,11 @@ import data::codec::codec { Token, tokenize, quoteName };
 import mir::reader::reader { readLines };
 import mir::full::full { FullBlock, FullFunction, FullProgram, fullAt, fnIndex };
 import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd, integerAt, word, intToken, tokenLine };
-import mir::full::records { EnvEntry, statementAt };
+import mir::full::records { EnvEntry };
 import data::arena::arena { reorderArena };
 import data::ast::ast { AstNames, AstNode, AstStatement, AstStatements, AstValidations, printAst };
-import data::reader::reader { nameValue, transportNames };
 import mir::pack::proofs { PackPayload, addName, addPayload };
-import mir::encode::contracts { RuleState, genericClauses };
+import mir::encode::contracts { RuleState, collectRules, emptyProofRule, genericClauses };
 import mir::encode::specs { builtinSpecFor };
 import mir::encode::scalarblocks { encodeScalarFunction };
 import mir::encode::wire {
@@ -30,41 +29,28 @@ import mir::encode::checks { fnConversions, indirectCycle };
 import mir::ownership::common { sortedOrder, intAt };
 
 fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
-    arena = &prog.arena;
-    for block in &prog.entry.blocks {
-        for row in &block.lines {
-            if wordIs(row, 0, "ghost") && wordIs(row, 1, "proof") && size(row) > 2 {
-                payload = integerAt(row, size(row) - 1);
-                if !payload.ok { return false; };
-                decl = statementAt(arena, payload.value);
-                if decl is AstStatement::ProofDef {
-                    p = decl as AstStatement::ProofDef;
-                    if nameValue(arena, p.n) = rule {
-                        let env: List<EnvEntry> = [];
-                        state = emptyBuild();
-                        bindings = [];
-                        params = transportNames(arena, p.ps);
-                        for i in 0..size(&params) {
-                            env = push(env, EnvEntry { name: clone(get(&params, i)), value: [word("copy"), intToken(i)] });
-                            allocated = fresh(state);
-                            bindings = push(bindings, wData("LocalBinding", [wInt(i), wInt(allocated.id)]));
-                            state = allocated.state;
-                        };
-                        initial = RuleState { ok: true, steps: [], state: state, env: env, nextLocal: size(&params) };
-                        inputs = genericClauses(arena, true, p.ins, initial);
-                        body = genericClauses(arena, false, p.body, inputs);
-                        outputs = genericClauses(arena, false, p.outs, body);
-                        if !outputs.ok { return false; };
-                        start = wData("ExecutionState", [contextOf(&outputs.state), wList(bindings), wList([]), wInt(0)]);
-                        blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
-                        serializeFunction(0, &start, &blocks).print();
-                        return true;
-                    };
-                };
-            };
-        };
+    registry = collectRules(prog);
+    if !registry.ok || !registry.rules.contains(rule) { return false; };
+    found = registry.rules.lookup(rule, emptyProofRule());
+    if !found.hasBody { return false; };
+    let env: List<EnvEntry> = [];
+    state = emptyBuild();
+    bindings = [];
+    for i in 0..size(&found.params) {
+        env = push(env, EnvEntry { name: clone(get(&found.params, i)), value: [word("copy"), intToken(i)] });
+        allocated = fresh(state);
+        bindings = push(bindings, wData("LocalBinding", [wInt(i), wInt(allocated.id)]));
+        state = allocated.state;
     };
-    return false;
+    initial = RuleState { ok: true, arena: registry.arena, steps: [], state: state, env: env, nextLocal: size(&found.params) };
+    inputs = genericClauses(&registry.rules, true, &found.ins, initial);
+    body = genericClauses(&registry.rules, false, &found.body, inputs);
+    outputs = genericClauses(&registry.rules, false, &found.outs, body);
+    if !outputs.ok { return false; };
+    start = wData("ExecutionState", [contextOf(&outputs.state), wList(bindings), wList([]), wInt(0)]);
+    blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
+    serializeFunction(0, &start, &blocks).print();
+    return true;
 };
 
 fn contractNames(arena: List<AstNode>, names: &List<String>) -> PackPayload ~ {
@@ -104,19 +90,23 @@ fn printContractProbe(key: &String) -> Bool ~ {
 };
 
 fn encodeScalarProbe(prog: &FullProgram, name: &String) -> Int ~ {
+    registry = collectRules(prog);
+    if !registry.ok {
+        "an axiom or proof rule\n".printError();
+        return 1;
+    };
     if name = textAt(&prog.entry.header, 1) {
-        encoded = encodeScalarFunction(&prog.arena, &prog.functions, &prog.entry);
+        encoded = encodeScalarFunction(registry.arena, &registry.rules, &prog.functions, &prog.entry);
         if encoded.ok { encoded.text.print(); return 0; };
         "an operation in ".concat(name).concat("\n").printError();
         return 1;
     };
-    for fnValue in &prog.functions {
-        if name = textAt(&fnValue.header, 1) {
-            encoded = encodeScalarFunction(&prog.arena, &prog.functions, fnValue);
-            if encoded.ok { encoded.text.print(); return 0; };
-            "an operation in ".concat(name).concat("\n").printError();
-            return 1;
-        };
+    idx = fnIndex(&prog.functions, name);
+    if idx >= 0 && idx < size(&prog.functions) {
+        encoded = encodeScalarFunction(registry.arena, &registry.rules, &prog.functions, get(&prog.functions, idx));
+        if encoded.ok { encoded.text.print(); return 0; };
+        "an operation in ".concat(name).concat("\n").printError();
+        return 1;
     };
     "unknown MIR function\n".printError();
     return 1;
