@@ -7,7 +7,7 @@ import mir::full::full { FullBlock, FullProgram };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, entryAt, envEntries, listItems, mergeEntries, nodeAt, statementAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, intToken };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd, rvalueEnd, stepsEnd, word, name, intToken };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
@@ -1518,4 +1518,331 @@ fn unstableIndexLocals(fnInfo: &FnInfo) -> HashSet<Int> ~ {
         };
     };
     return unstable;
+};
+
+struct CandidatePoint { root: Int, known: Bool, path: List<RefStepVal> };
+impl Clone for CandidatePoint { };
+struct CandidateMember { owner: Int, path: List<RefStepVal>, points: List<CandidatePoint> };
+impl Clone for CandidateMember { };
+struct CandidatePlacesState {
+    targets: HashMap<Int, List<CandidatePoint>>,
+    members: List<CandidateMember>
+};
+struct CandidateStatementSweep { ok: Bool, places: CandidatePlacesState };
+
+fn emptyCandidatePlaces() -> CandidatePlacesState ~ {
+    return CandidatePlacesState { targets: HashMap::new(), members: [] };
+};
+
+fn candidateIsRef(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if !fnInfo.locals.contains(&local) { return false; };
+    decl = fnInfo.locals.lookupRef(&local);
+    return referenceType(&(*decl).ty);
+};
+
+fn candidateRoots(fnInfo: &FnInfo, places: &CandidatePlacesState, source: Int) -> List<CandidatePoint> ~ {
+    if !candidateIsRef(fnInfo, source) { return [CandidatePoint { root: source, known: true, path: [] }]; };
+    return places.targets.lookup(&source, []);
+};
+
+fn appendCandidatePoints(out: List<CandidatePoint>, points: &List<CandidatePoint>) -> List<CandidatePoint> ~ {
+    result = out;
+    for point in points { result = push(result, clone(point)); };
+    return result;
+};
+
+fn uniqueCandidatePoints(points: &List<CandidatePoint>, more: &List<CandidatePoint>) -> List<CandidatePoint> ~ {
+    result = [];
+    all = appendCandidatePoints(clone(points), more);
+    for point in &all {
+        seen = false;
+        for prior in &result {
+            if prior.root = point.root && prior.known = point.known && sameRefPath(&prior.path, &point.path) { seen = true; };
+        };
+        if !seen { result = push(result, clone(point)); };
+    };
+    return result;
+};
+
+fn addCandidateTargets(state: CandidatePlacesState, dest: Int, points: List<CandidatePoint>) -> CandidatePlacesState ~ {
+    places = state;
+    values = points;
+    if places.targets.contains(&dest) {
+        old = places.targets.lookup(&dest, []);
+        values = uniqueCandidatePoints(&values, &old);
+    };
+    places = CandidatePlacesState { targets: places.targets.insert(dest, values), ..places };
+    return places;
+};
+
+fn candidateMemberLookup(members: &List<CandidateMember>, owner: Int, path: &List<RefStepVal>) -> List<CandidatePoint> ~ {
+    for row in members {
+        if row.owner = owner && sameRefPath(&row.path, path) { return clone(row.points); };
+    };
+    return [];
+};
+
+fn candidateMemberInsert(members: List<CandidateMember>, owner: Int, path: List<RefStepVal>, points: &List<CandidatePoint>) -> List<CandidateMember> ~ {
+    old = candidateMemberLookup(&members, owner, &path);
+    row = CandidateMember { owner: owner, path: clone(path), points: uniqueCandidatePoints(points, &old) };
+    result = [row];
+    for prior in &members {
+        if prior.owner != owner || !sameRefPath(&prior.path, &path) { result = push(result, clone(prior)); };
+    };
+    return result;
+};
+
+fn candidateMemberAt(members: &List<CandidateMember>, roots: &List<CandidatePoint>, path: &List<RefStepVal>) -> List<CandidatePoint> ~ {
+    result = [];
+    for point in roots {
+        if point.known {
+            fullPath = concatRefPaths(&point.path, path);
+            found = candidateMemberLookup(members, point.root, &fullPath);
+            result = appendCandidatePoints(result, &found);
+        } else { result = push(result, clone(point)); };
+    };
+    return result;
+};
+
+fn candidateCopyLeaves(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, dest: Int, source: Int, prefix: &List<RefStepVal>) -> CandidatePlacesState ~ {
+    places = state;
+    leaves = localReferenceLeaves(storage, table, fnInfo, dest);
+    if !leaves.ok { return places; };
+    roots = candidateRoots(fnInfo, &places, source);
+    before = clone(places.members);
+    for leaf in &leaves.leaves {
+        fullPath = concatRefPaths(prefix, &leaf.path);
+        points = candidateMemberAt(&before, &roots, &fullPath);
+        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, clone(leaf.path), &points), ..places };
+    };
+    return places;
+};
+
+fn candidateCopyMembers(members: List<CandidateMember>, before: &List<CandidateMember>, dest: Int, source: Int, prefix: &List<RefStepVal>) -> List<CandidateMember> ~ {
+    result = members;
+    for row in before {
+        if row.owner = source {
+            path = concatRefPaths(prefix, &row.path);
+            result = candidateMemberInsert(result, dest, path, &row.points);
+        };
+    };
+    return result;
+};
+
+fn candidateStoreSource(fnInfo: &FnInfo, state: CandidatePlacesState, before: &List<CandidateMember>, dest: Int, source: Int, path: List<RefStepVal>) -> CandidatePlacesState ~ {
+    places = state;
+    if candidateIsRef(fnInfo, source) {
+        points = candidateRoots(fnInfo, &places, source);
+        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, path, &points), ..places };
+    } else {
+        places = CandidatePlacesState { members: candidateCopyMembers(places.members, before, dest, source, &path), ..places };
+    };
+    return places;
+};
+
+fn candidateStoreType(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, before: &List<CandidateMember>, dest: Int, source: Int, path: List<RefStepVal>, ty: &List<Token>) -> CandidatePlacesState ~ {
+    places = state;
+    if referenceType(ty) {
+        points = candidateRoots(fnInfo, &places, source);
+        places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, path, &points), ..places };
+    } else if typeContainsReferences(storage, table, ty) {
+        places = CandidatePlacesState { members: candidateCopyMembers(places.members, before, dest, source, &path), ..places };
+    };
+    return places;
+};
+
+fn candidateIndex(index: Int) -> RefStepVal ~ {
+    return RefStepVal::RefIndex { op: [word("const"), word("int"), intToken(index)] };
+};
+
+fn candidateStoredElement(members: &List<CandidateMember>, roots: &List<CandidatePoint>, index: &List<Token>) -> List<CandidatePoint> ~ {
+    if wordIs(index, 0, "const") && wordIs(index, 1, "int") {
+        path = [RefStepVal::RefIndex { op: clone(index) }];
+        return candidateMemberAt(members, roots, &path);
+    };
+    result = [];
+    for point in roots {
+        if point.known {
+            n = size(&point.path);
+            for row in members {
+                if row.owner = point.root && size(&row.path) = n + 1 && refStepPrefixOf(&point.path, &row.path) {
+                    if get(&row.path, n) is RefStepVal::RefIndex {
+                        result = appendCandidatePoints(result, &row.points);
+                    };
+                };
+            };
+        };
+    };
+    for point in roots { if !point.known { result = push(result, clone(point)); }; };
+    return result;
+};
+
+fn candidateTransferList(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, dest: Int, row: &List<Token>) -> CandidatePlacesState ~ {
+    places = state;
+    tag = textAt(row, 3);
+    count = numberAt(row, 4);
+    afterSource = operandEnd(row, 5);
+    source = operandLocalAt(row, 5);
+    if tag = "push" && count = 2 {
+        len = literalListLength(fnInfo, sliceTokens(row, 5, afterSource));
+        child = operandLocalAt(row, afterSource);
+        if !len.found || !child.found { return places; };
+        before = clone(places.members);
+        if source.found {
+            places = CandidatePlacesState { members: candidateCopyMembers(places.members, &before, dest, source.value, []), ..places };
+        };
+        return candidateStoreSource(fnInfo, places, &before, dest, child.value, [candidateIndex(len.value)]);
+    };
+    if source.found && (tag = "first" && count = 1 || tag = "get" && count = 2) {
+        index = [word("const"), word("int"), intToken(0)];
+        if tag = "get" { index = sliceTokens(row, afterSource, operandEnd(row, afterSource)); };
+        if candidateIsRef(fnInfo, dest) {
+            roots = candidateRoots(fnInfo, &places, source.value);
+            points = candidateStoredElement(&places.members, &roots, &index);
+            return addCandidateTargets(places, dest, points);
+        };
+        return candidateCopyLeaves(storage, table, fnInfo, places, dest, source.value, [RefStepVal::RefIndex { op: index }]);
+    };
+    return places;
+};
+
+fn candidateTransferConstruct(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, dest: Int, row: &List<Token>) -> CandidatePlacesState ~ {
+    places = state;
+    before = clone(places.members);
+    if wordIs(row, 2, "makelist") {
+        at = 4;
+        for i in 0..numberAt(row, 3) {
+            source = operandLocalAt(row, at);
+            if source.found {
+                places = candidateStoreSource(fnInfo, places, &before, dest, source.value, [candidateIndex(i)]);
+            };
+            at = operandEnd(row, at);
+        };
+    } else {
+        ctor = textAt(row, 3);
+        fields = fieldsOf(table, [word("named"), name(clone(ctor)), intToken(0)]);
+        if !fields.found { fields = fieldsOf(table, [word("variant"), name(clone(ctor))]); };
+        at = 5;
+        for i in 0..numberAt(row, 4) {
+            field = textAt(row, at);
+            source = operandLocalAt(row, at + 1);
+            ty = fieldTypeLookup(&fields.fields, &field);
+            if source.found && ty.found {
+                path = [RefStepVal::RefField { owner: clone(ctor), field: field }];
+                places = candidateStoreType(storage, table, fnInfo, places, &before, dest, source.value, path, &ty.ty);
+            };
+            at = operandEnd(row, at + 1);
+        };
+    };
+    return places;
+};
+
+fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, row: &List<Token>) -> CandidatePlacesState ~ {
+    places = state;
+    dest = integerAt(row, 1).value;
+    if wordIs(row, 0, "assignref") {
+        suffix = parseRefSteps(row, 2);
+        if !wordIs(row, suffix.next, "use") { return places; };
+        source = operandLocalAt(row, suffix.next + 1);
+        if !source.found { return places; };
+        before = clone(places.members);
+        roots = candidateRoots(fnInfo, &places, dest);
+        for point in &roots {
+            if point.known {
+                path = concatRefPaths(&point.path, &suffix.steps);
+                places = candidateStoreSource(fnInfo, places, &before, point.root, source.value, path);
+            };
+        };
+        return places;
+    };
+    if !wordIs(row, 0, "assign") { return places; };
+    tag = textAt(row, 2);
+    if tag = "borrow" || tag = "borrowmut" {
+        root = integerAt(row, 3).value;
+        suffix = parseRefSteps(row, 4);
+        roots = candidateRoots(fnInfo, &places, root);
+        points = [];
+        for point in &roots {
+            next = clone(point);
+            if next.known { next = CandidatePoint { path: concatRefPaths(&point.path, &suffix.steps), ..next }; };
+            points = push(points, next);
+        };
+        return addCandidateTargets(places, dest, points);
+    };
+    if tag = "makelist" || tag = "makedata" {
+        return candidateTransferConstruct(storage, table, fnInfo, places, dest, row);
+    };
+    if tag = "listop" { return candidateTransferList(storage, table, fnInfo, places, dest, row); };
+    source = operandLocalAt(row, 3);
+    if !source.found { return places; };
+    if tag = "use" || tag = "clone" || tag = "deref" || tag = "asvariant" {
+        if candidateIsRef(fnInfo, dest) {
+            points = candidateRoots(fnInfo, &places, source.value);
+            return addCandidateTargets(places, dest, points);
+        };
+        return candidateCopyLeaves(storage, table, fnInfo, places, dest, source.value, []);
+    };
+    if tag = "makebox" {
+        if candidateIsRef(fnInfo, source.value) {
+            points = candidateRoots(fnInfo, &places, source.value);
+            places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, [], &points), ..places };
+            return places;
+        };
+        return candidateCopyLeaves(storage, table, fnInfo, places, dest, source.value, []);
+    };
+    if tag = "unbox" || tag = "readfield" {
+        path = [];
+        if tag = "readfield" {
+            at = operandEnd(row, 3);
+            path = [RefStepVal::RefField { owner: textAt(row, at), field: textAt(row, at + 1) }];
+        };
+        if candidateIsRef(fnInfo, dest) {
+            roots = candidateRoots(fnInfo, &places, source.value);
+            points = candidateMemberAt(&places.members, &roots, &path);
+            return addCandidateTargets(places, dest, points);
+        };
+        return candidateCopyLeaves(storage, table, fnInfo, places, dest, source.value, &path);
+    };
+    return places;
+};
+
+fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidateStatementSweep ~ {
+    if !candidateInputsSupported(storage, table, fns, fnInfo) {
+        return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() };
+    };
+    held = heldParams(storage, table, fns, fnInfo);
+    if !held.ok { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+    private = [];
+    for param in &held.params { private = push(private, param.localId); };
+    places = emptyCandidatePlaces();
+    for param in &fnInfo.params {
+        if !fnInfo.locals.contains(param) { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+        decl = fnInfo.locals.lookupRef(param);
+        if referenceType(&(*decl).ty) {
+            places = CandidatePlacesState { targets: places.targets.insert(param, [CandidatePoint { root: param, known: false, path: [] }]), ..places };
+        };
+        leaves = referenceLeaves(storage, table, unref(&(*decl).ty));
+        if !leaves.ok { return CandidateStatementSweep { ok: false, places: emptyCandidatePlaces() }; };
+        known = intListHas(&private, param);
+        for leaf in &leaves.leaves {
+            path = [];
+            if known { path = clone(leaf.path); };
+            point = CandidatePoint { root: param, known: known, path: path };
+            places = CandidatePlacesState { members: push(places.members, CandidateMember { owner: param, path: clone(leaf.path), points: [point] }), ..places };
+        };
+    };
+    ids = [];
+    for blk in &fnInfo.blocks { ids = push(ids, blk.id); };
+    for index in sortedOrder(&ids) {
+        if index >= 0 && index < size(&fnInfo.blocks) {
+            blk = get(&fnInfo.blocks, index);
+            n = size(&blk.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    places = candidateTransferStatement(storage, table, fnInfo, places, get(&blk.lines, i));
+                };
+            };
+        };
+    };
+    return CandidateStatementSweep { ok: true, places: places };
 };

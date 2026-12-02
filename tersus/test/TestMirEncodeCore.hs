@@ -18,7 +18,7 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (runWithInputFull)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -43,6 +43,7 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "held parameters preserve ordered leaves, successful empty results, and refusals" heldParamsParity
     , TestCase "literal list lengths and local reference leaves match decoded MIR3" localReferenceLeavesParity
     , TestCase "candidate input refusals and unstable index locals match decoded MIR3" candidateInputsParity
+    , TestCase "candidate seeds and the ordered statement sweep match decoded MIR3" candidateStatementsParity
     , TestCase "validation liveness observes ghost uses, loop invariants and return outputs" validationLivenessParity
     , TestCase "arithmetic proof rule matches the Haskell encoder byte-for-byte" proofRuleParity
     , TestCase "rule inputs, definitions, body and outputs match the Haskell encoder byte-for-byte" ruleClausesParity
@@ -794,6 +795,128 @@ candidateInputFixtures = scalarFixture id program `bindResult` \(input, decoded)
         ]
     types = Map.fromList [("Holder", M.StructDecl [("slot", ref)]), ("Choice", M.EnumDecl [("Pick", [("slot", ref)])])]
     functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
+    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
+        (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
+
+candidateStatementsParity :: IO TestResult
+candidateStatementsParity = withProbe $ \exe -> case candidateStatementFixtures of
+    Error e -> pure (Just e)
+    Ok (input, cases) -> foldr orElse Nothing <$> mapM (compareCase exe input) cases
+  where
+    compareCase exe input (name, expected) = do
+        actual <- runWithInputFull exe ("candidate-statements " ++ T.quoteWireName name ++ "\n" ++ input)
+        pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+
+candidateStatementFixtures :: Result (String, [(String, String)]) String
+candidateStatementFixtures = scalarFixture reorderBlocks program `bindResult` \(input, decoded) ->
+    mapResult ((,) input) (flatResultMap (checkOracle decoded) cases)
+  where
+    checkOracle decoded (f, accepted, mustContain) =
+        let name = M.fnName f
+            target = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
+            actual = candidateStatementsForTest decoded target
+            rows = case actual of
+                Nothing -> ["NONE"]
+                Just (targets, members) -> "OK" :
+                    [unwords ["target", local dest, points ps] | (dest, ps) <- Map.toAscList targets]
+                    ++ [unwords ["member", local owner, path steps, points ps] | ((owner, steps), ps) <- members]
+         in if (head rows == "OK") == accepted && all (`elem` rows) mustContain
+            then Ok (name, unlines rows)
+            else Error (name ++ ": unexpected Haskell statement sweep " ++ show rows)
+    local (M.Local n) = show n
+    path steps = unwords (show (length steps) : map step steps)
+    step (M.RefField owner field) = unwords ["field", quote owner, quote field]
+    step (M.RefIndex (M.Copy x)) = "index copy " ++ local x
+    step (M.RefIndex (M.Move x)) = "index move " ++ local x
+    step (M.RefIndex (M.Const (M.CInt n))) = "index const int " ++ show n
+    step other = error ("Unexpected reference index in candidate fixture: " ++ show other)
+    points ps = unwords (show (length ps) : [local root ++ " " ++ maybe "?" path steps | (root, steps) <- ps])
+    reorderBlocks input = case break (== "block 2") (lines input) of
+        (before, two@(_:_)) -> case break (== "block 10") two of
+            (body2, ten@(_:_)) -> let (body10, rest) = break (== "block 20") ten
+                                 in unlines (before ++ body10 ++ body2 ++ rest)
+            _ -> input
+        _ -> input
+    l = M.Local
+    b = M.BlockId
+    c = M.Copy . l
+    m = M.Move . l
+    int = M.Const . M.CInt
+    set = M.Assign . l
+    field = M.RefField
+    loan dest root steps = set dest (M.Borrow (l root) steps False)
+    updateLoan dest root steps = set dest (M.Borrow (l root) steps True)
+    block n rows term = (b n, M.BasicBlock rows term)
+    fn name params blocks = M.Function name (map l params) (Just TInt) locals
+        (Map.fromList blocks) [] [] [] [] [] M.emptySpec
+    stmts name params rows = fn name params [block 0 rows M.Return]
+    shared = TRef TInt
+    update = TMutRef TInt
+    named name = TNamed name []
+    holder = named "Holder"
+    privateHolder = named "Private"
+    list ty = TNamed "StorageList" [T.ArgType ty]
+    box ty = TNamed "StorageBox" [T.ArgType ty]
+    variant = TVariant "Choice::Hold"
+    locals = Map.fromList [(l n, M.LocalDecl ty Nothing) | (n, ty) <-
+        [(n, TInt) | n <- [0, 2, 3, 10]] ++ [(4, TArrayOf TInt (T.SizeConst 8)), (12, privateHolder),
+        (15, holder), (20, shared), (21, TRef holder), (22, update), (23, TMutRef holder), (24, TMutRef holder),
+        (25, holder), (26, holder), (27, named "Outer"), (28, variant), (29, named "Choice"),
+        (30, update), (37, box shared), (38, box holder), (39, list shared), (40, list shared),
+        (41, list holder), (42, list holder), (43, holder), (44, list shared), (45, holder)]
+        ++ [(n, shared) | n <- [31..36] ++ [46..55]]]
+    mainFn = stmts "main" [] []
+    joined = fn "joined" []
+        [ block 0 [loan 31 10 [], loan 32 2 []] (M.SwitchBool (M.Const (M.CBool True)) (b 2) (b 10))
+        , block 2 [set 33 (M.Use (c 31))] (M.Goto (b 20))
+        , block 10 [set 33 (M.CopyOf (m 32))] (M.Goto (b 20))
+        , block 20 [set 34 (M.Use (c 33)), set 3 (M.Use (int 0)), set 3 (M.Use (int 1)),
+            loan 35 4 [M.RefIndex (c 3)], loan 36 4 [M.RefIndex (m 3)]] M.Return
+        ]
+    seeds = stmts "seeds" [12, 15, 20, 21]
+        [set 30 (M.ReadField (c 12) "Private" "slot"), set 31 (M.ReadField (c 15) "Holder" "slot"),
+         loan 32 20 [], loan 33 2 [], set 34 (M.ReadField (c 21) "Holder" "slot"),
+         set 35 (M.Use (c 31)), set 35 (M.Use (c 33))]
+    containers = stmts "containers" []
+        [ loan 31 2 [], loan 32 10 [], updateLoan 22 3 []
+        , set 25 (M.MakeData "Holder" [("slot", c 31)]), set 26 (M.Deref (c 23))
+        , set 27 (M.MakeData "Outer" [("inner", m 25)]), set 43 (M.ReadField (c 27) "Outer" "inner")
+        , set 29 (M.MakeData "Choice::Hold" [("slot", c 32)]), set 28 (M.AsVariant (m 29) "Choice::Hold")
+        , set 33 (M.ReadField (c 28) "Choice::Hold" "slot")
+        , set 37 (M.MakeBox (c 31)), set 34 (M.Unbox (m 37)), set 38 (M.MakeBox (c 25)), set 45 (M.Unbox (m 38))
+        , set 39 (M.MakeList [c 31, m 32]), set 40 (M.ListOp M.Push [m 39, c 31])
+        , set 35 (M.ListOp M.First [c 40]), set 36 (M.ListOp M.Get [c 40, int 1])
+        , set 41 (M.MakeList [c 25]), set 42 (M.ListOp M.Push [c 41, c 43])
+        , set 26 (M.ListOp M.Get [c 42, int 1]), set 46 (M.ReadField (c 26) "Holder" "slot")
+        , set 44 (M.ListOp M.Push [M.Const (M.CList []), c 31]), set 47 (M.ListOp M.Get [c 44, int 0])
+        , updateLoan 23 25 [], updateLoan 24 27 [field "Outer" "inner"], updateLoan 24 25 []
+        , M.AssignRef (l 24) [] (M.Use (c 25))
+        , M.AssignRef (l 23) [field "Holder" "slot"] (M.Use (m 32))
+        , set 48 (M.ReadField (c 23) "Holder" "slot"), set 49 (M.ReadField (c 24) "Holder" "slot")
+        , set 50 (M.ReadField (c 15) "Holder" "slot")
+        ]
+    snapshot = stmts "snapshot" []
+        [ loan 31 2 [], set 25 (M.MakeData "Holder" [("slot", c 31)])
+        , updateLoan 24 25 [field "Holder" "slot"], updateLoan 24 25 []
+        , M.AssignRef (l 24) [field "Holder" "slot"] (M.Use (c 25))
+        ]
+    cases =
+        [ (mainFn, True, [])
+        , (joined, True, ["target 34 2 2 0 10 0", "target 35 1 4 1 index copy 3", "target 36 1 4 1 index move 3"])
+        , (seeds, True, ["target 30 1 12 1 field \"Private\" \"slot\"", "target 31 1 15 ?", "target 32 1 20 ?",
+              "target 33 1 2 0", "target 34 1 21 ?", "target 35 2 2 0 15 ?"])
+        , (containers, True, ["target 22 1 3 0", "target 33 1 10 0", "target 34 1 2 0", "target 35 1 2 0",
+              "target 36 1 10 0", "target 46 1 2 0", "target 47 1 2 0", "target 48 2 10 0 2 0",
+              "target 49 3 10 0 2 0 2 0", "target 50 0"])
+        , (snapshot, True, ["member 25 3 field \"Holder\" \"slot\" field \"Holder\" \"slot\" field \"Holder\" \"slot\" 1 2 0"])
+        , (stmts "unsupportedPeek" [] [M.Peek (l 31) (M.Borrow (l 2) [] False)], False, [])
+        , (stmts "unseedableList" [39] [], False, [])
+        , (stmts "heldReassigned" [12] [set 12 (M.MakeData "Private" [("slot", c 22)])], False, [])
+        ]
+    types = Map.fromList
+        [("Holder", M.StructDecl [("slot", shared)]), ("Private", M.StructDecl [("slot", update)]),
+         ("Outer", M.StructDecl [("inner", holder)]), ("Choice", M.EnumDecl [("Hold", [("slot", shared)])])]
+    functions = Map.fromList [(M.fnName f, f) | (f, _, _) <- drop 1 cases]
     program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
 
