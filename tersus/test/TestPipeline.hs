@@ -140,13 +140,11 @@ testHostProgram path = TestCase path $ do
                 ++ " host_cpu_ms=" ++ show (hostCpu cpu) ++ " child_cpu_ms=" ++ show (childCpu cpu))
             hFlush stderr
     phase "load"
-    loaded <- if path == "lib/parser/parser.tersus"
-        then pure (Modules.loadFromEntry (Modules.resolverFromFiles parserPackageFiles) path)
-        else loadFromFilesystem path
-    case loaded of
-        Right (PackageResult pkg) -> do
+    snapshot <- hostSnapshot path
+    case snapshot of
+        Right pkg -> do
             phase "compile"
-            case compileModules (Modules.packageSnapshot pkg) of
+            case compileModules pkg of
                 Error err -> pure (Just ("does not compile: " ++ err))
                 Ok compiled -> do
                     phase "link"
@@ -170,8 +168,25 @@ testHostProgram path = TestCase path $ do
                                                 Ok value -> testAssertEq (fmap fromMirValue value) (Just (VInt 1))
                                             phase "complete"
                                             pure result
-        Right _ -> pure (Just "not a package")
         Left err -> pure (Just err)
+
+hostSnapshot :: FilePath -> IO (Either String Modules.Snapshot)
+hostSnapshot path
+    | path == "lib/elaborate/elaborate.tersus" = do
+        -- The graph was used only to recover the snapshot. LoadPackage still discovers and checks the package.
+        captured <- Modules.captureSnapshot Modules.defaultLoadOptions path Nothing
+        pure $ do
+            snap <- captured
+            case Modules.discoverEntry (Modules.snapshotResolver snap) (Modules.snapshotEntry snap) of
+                Modules.InPackage{} -> Right (Modules.withInstalledStd snap)
+                Modules.Standalone{} -> Left "not a package"
+    | otherwise = do
+        loaded <- if path == "lib/parser/parser.tersus"
+            then pure (Modules.loadFromEntry (Modules.resolverFromFiles parserPackageFiles) path)
+            else loadFromFilesystem path
+        pure $ loaded >>= \result -> case result of
+            PackageResult pkg -> Right (Modules.packageSnapshot pkg)
+            _ -> Left "not a package"
 
 testExamples :: Test
 testExamples =
