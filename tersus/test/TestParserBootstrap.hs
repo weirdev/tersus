@@ -4,6 +4,7 @@ import Control.Concurrent (MVar, forkFinally, killThread, myThreadId, newEmptyMV
 import Control.Concurrent.MVar (modifyMVar, swapMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeAsyncException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask, onException, throwIO, try)
 import Control.Monad (forM, when)
+import qualified Data.ByteString as B
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import GHC.Clock (getMonotonicTime)
@@ -32,14 +33,14 @@ import MirHousekeeping (listLibrary, prepareBootstrap)
 import qualified MirHousekeeping as Housekeeping
 import MirLists (lowerLists)
 import MirHousekeeping (expandRefWrites, insertOwnership)
-import Native (buildExecutable, cacheDirectory, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
+import Native (buildExecutable, cacheDirectory, seedBytes, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
 import Syntax (Expression (..), Statement (..), Value (..))
 import ParsedFile
 import qualified ParserSeed
 import qualified Pipeline
 import PreludeSource (compilerSourceHash, libPackageFiles, stdlibSource, toolPackageFiles, mirPackageFiles)
 import Hash (fingerprint)
-import Seed (cachedParserSeed, frontendSeedHash, parserSeedHash, runtimeSeedHash, seedHash, compilerSnapshotHash)
+import Seed (cachedParserSeed, frontendSeedHash, parserSeedHash, parserSeedSha256, runtimeSeedHash, seedHash, compilerSnapshotHash)
 import qualified TersusParser
 import TestParser (libraryDecls, packageFileDecls, pairedWith)
 import TestHarness
@@ -82,7 +83,7 @@ withParserBootstrapFixture group overlap action = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
         Just name | name `elem` ["emitter-corrupt", "parser-corrupt", "parser-missing", "interpreted-corrupt",
-            "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "repair", "emitter-repair", "fixpoint"] -> action
+            "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair", "fixpoint"] -> action
         Just name -> fail ("unknown parser bootstrap worker: " ++ name)
         Nothing -> withDirectory $ \home -> do
             let ordinary = group == "testParserBootstrap:2/2"
@@ -253,8 +254,7 @@ wrongSeed variable home = do
 
 failureCase :: String -> String -> IO TestResult
 failureCase mode expected = inFreshWorker mode setup $ do
-    -- (the backend selects the parser executable; compiling a program does not run one)
-    result <- if mode == "haskell-refused"
+    result <- if mode `elem` ["haskell-refused", "interpreted-corrupt"]
         then evaluate (either Error (const (Ok ())) (TersusParser.parseFileWith emptyDecls "return 17;"))
         else evaluate (mapResult (const ()) (Pipeline.compileSource "return 17;"))
     pure $ case result of
@@ -541,6 +541,39 @@ warmStages = do
     pure $ firstFailure [case emitter of Error e -> Just e; Ok _ -> Nothing,
         either Just (const Nothing) answer, case ir of Error e -> Just e; Ok _ -> Nothing]
 
+warmSnapshotParserOverride :: IO TestResult
+warmSnapshotParserOverride = withDirectory $ \home -> do
+    seed <- seedBytes "parser" parserSeedSha256 parserSeedHash variable
+    case seed of
+        Error e -> pure (Just e)
+        Ok bytes -> do
+            let path = home </> "parser.ll"
+                entry = home </> "main.tersus"
+                capture = fmap (either Error (const (Ok ()))) $
+                    Modules.captureSnapshot Modules.defaultLoadOptions entry Nothing
+            writeFile entry "return 0;"
+            B.writeFile path bytes
+            modified <- getModificationTime path
+            withSetting variable (Just path) $ do
+                before <- capture
+                B.writeFile path (B.cons 0 (B.drop 1 bytes))
+                setModificationTime path modified
+                corrupt <- capture
+                removeFile path
+                missing <- capture
+                B.writeFile path bytes
+                repaired <- capture
+                pure $ firstFailure
+                    [ testAssertEq before (Ok ())
+                    , testAssertErrorContains "Parser tool failure:" corrupt
+                    , testAssertErrorContains "does not match bootstrap/parser.sha256" corrupt
+                    , testAssertErrorContains "Parser tool failure:" missing
+                    , testAssertErrorContains "could not read it" missing
+                    , testAssertEq repaired (Ok ())
+                    ]
+  where
+    variable = "TERSUS_PARSER_SEED_FILE"
+
 {-# NOINLINE coldReuseResults #-}
 coldReuseResults :: MVar (Maybe (TestResult, TestResult, TestResult))
 coldReuseResults = unsafePerformIO (newMVar Nothing)
@@ -616,7 +649,12 @@ cacheReuse :: IO TestResult
 cacheReuse = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
-        Just "reuse" -> warmStages
+        Just "reuse" -> do
+            warmed <- warmStages
+            case warmed of
+                Just e -> pure (Just e)
+                Nothing -> warmSnapshotParserOverride
+        Just "snapshot-authority" -> warmSnapshotParserOverride
         Just _ -> pure Nothing
         Nothing -> do
             (_, reused, _) <- coldAndReuse

@@ -17,6 +17,8 @@ module ElaboratorTool
     , runLoader
     , nativeLoader
     , bootstrapLoader
+    , bootstrapLoaderFor
+    , usesFrontendSeed
     , sourceLoader
     ) where
 
@@ -44,7 +46,7 @@ import Hash (fingerprint)
 import Native (availableProcessors, raiseStack, spawnShared, withPipeReader)
 import PreludeSource (elaboratePackageFiles, frontendSeedSources)
 import qualified ParserSeed
-import Seed (cachedFrontendSeed, cachedParserSeed)
+import Seed (cachedFrontendSeed, cachedParserSeed, cachedParserSeedWith, selectFrontendSeed)
 import Utils
 
 data Worker = Worker
@@ -293,21 +295,30 @@ loaded (Ok response) = response
 loaded (Error e) = NotLoaded (toolFailurePrefix ++ e)
 
 bootstrapLoader :: Loader
-bootstrapLoader = withStageLoader 0
+bootstrapLoader = withStageLoader (stageExecutable 0)
+
+bootstrapLoaderFor :: FilePath -> Loader
+bootstrapLoaderFor executable = withStageLoaderUsing (cachedParserSeedWith (pure selected)) (pure selected)
+  where selected = Ok executable
 
 -- (a program or package it loads is checked and validated next, with the tools made beforehand, side by side; a tool
 -- that fails refuses the load in its own words)
 {-# NOINLINE sourceLoader #-}
 sourceLoader :: Loader
-sourceLoader rq
-    | needsTools (lrKind rq) = unsafePerformIO $ do
+sourceLoader rq = case lrKind rq of
+    LoadPackage -> unsafePerformIO $ do
         ready <- sourceTools
         pure $ case ready of
             Error e -> NotLoaded e
-            Ok () -> withStageLoader sourceStage rq
-    | otherwise = withStageLoader sourceStage rq
+            Ok () -> withStageLoader (stageExecutable sourceStage) rq
+    LoadGraph -> withStageLoader graphExecutable rq
   where
-    needsTools kind = kind == LoadPackage
+    graphExecutable
+        | sourceStage == 0 = selectFrontendSeed
+        | otherwise = stageExecutable sourceStage
+
+usesFrontendSeed :: Bool
+usesFrontendSeed = sourceStage == 0
 
 {-# NOINLINE sourceToolsReady #-}
 sourceToolsReady :: MVar Bool
@@ -327,14 +338,18 @@ sourceTools = modifyMVar sourceToolsReady $ \ready ->
     succeeded (Error _) = False
 
 {-# NOINLINE withStageLoader #-}
-withStageLoader :: Int -> Loader
-withStageLoader n rq = unsafePerformIO $ do
+withStageLoader :: IO (Result FilePath String) -> Loader
+withStageLoader = withStageLoaderUsing cachedParserSeed
+
+{-# NOINLINE withStageLoaderUsing #-}
+withStageLoaderUsing :: IO (Result FilePath String) -> IO (Result FilePath String) -> Loader
+withStageLoaderUsing parser selectExecutable rq = unsafePerformIO $ do
     -- (a request carries the builtin table, which P0 reads from lib/stdlib.tersus)
-    reader <- cachedParserSeed
+    reader <- parser
     case reader of
         Error e -> pure (NotLoaded (ParserSeed.failure e))
         Ok _ -> do
-            exe <- stageExecutable n
+            exe <- selectExecutable
             case exe of
                 Ok path -> loaded <$> runLoader path rq
                 Error e -> pure (NotLoaded (toolFailurePrefix ++ e))

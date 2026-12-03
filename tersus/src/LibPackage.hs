@@ -2,6 +2,7 @@
 module LibPackage
     ( LibPackage (..)
     , libPackage
+    , libPackageWith
     , compileLibPackageWith
     , libModuleNames
     , libModuleId
@@ -13,6 +14,7 @@ module LibPackage
     ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, tryReadMVar)
+import Control.Exception (evaluate)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -93,19 +95,22 @@ compileLibPackageWith loader = case loader (loadRequest LoadPackage (driverSnaps
     collectStd ((moduId, _, response) : _) _ = Error ("in module " ++ renderModuleId moduId ++ ": " ++ show response)
 
 {-# NOINLINE libraryCache #-}
-libraryCache :: MVar (Maybe (Result LibPackage String))
+libraryCache :: MVar (Maybe LibPackage)
 libraryCache = unsafePerformIO (newMVar Nothing)
 
+{-# NOINLINE libPackage #-}
 libPackage :: Result LibPackage String
-libPackage = unsafePerformIO $ modifyMVar libraryCache $ \cached -> case cached of
-    Just result -> pure (cached, result)
-    Nothing ->
-        let result = compileLibPackageWith bootstrapLoader
-            forced = either' (Map.size . libInterfaces) result `seq` result
-         in pure (Just forced, forced)
-  where
-    either' f (Ok a) = f a
-    either' _ (Error e) = length e
+libPackage = libPackageWith bootstrapLoader
+
+{-# NOINLINE libPackageWith #-}
+libPackageWith :: Loader -> Result LibPackage String
+libPackageWith loader = unsafePerformIO $ modifyMVar libraryCache $ \cached -> case cached of
+    Just libraries -> pure (cached, Ok libraries)
+    Nothing -> case compileLibPackageWith loader of
+        Error e -> pure (Nothing, Error e)
+        Ok libraries -> do
+            _ <- evaluate (Map.size (libInterfaces libraries))
+            pure (Just libraries, Ok libraries)
 
 {-# NOINLINE libraryBoundedNames #-}
 libraryBoundedNames :: Int -> Set.Set String
@@ -114,7 +119,7 @@ libraryBoundedNames for = for `seq` unsafePerformIO (do
     pure $ case state of
         Nothing -> Set.empty
         Just Nothing -> names libPackage
-        Just (Just libraries) -> names libraries)
+        Just (Just libraries) -> names (Ok libraries))
   where
     names (Ok pkg) = Set.fromList [name | library <- libOrder pkg, name <- Map.keys (M.progBounded (libPrograms pkg Map.! library))]
     names (Error _) = Set.empty

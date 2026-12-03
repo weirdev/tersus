@@ -1,9 +1,11 @@
 {-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
 module MirHousekeeping
     ( verifyProgram
+    , verifyProgramUsing
     , verifyCaptureEffects
     , boxedSignatureStable
     , insertOwnership
+    , insertOwnershipUsing
     , expandRefWrites
     , monomorphizeWith
     , monomorphizeOwnershipWith
@@ -11,21 +13,31 @@ module MirHousekeeping
     , ownershipTool
     , Tool (..)
     , eraseGhosts
+    , eraseGhostsUsing
     , storageProgram
     , nativeStorage
+    , nativeStorageUsing
     , cachedEmitter
+    , cachedEmitterUsing
     , cachedSourceEmitter
+    , cachedSourceEmitterUsing
     , emitterConstruction
     , emitterIdentity
+    , emitterIdentityUsing
     , emitterIdentityAgainst
     , cachedEmitterContentKeyFor
     , emitterForIdentity
+    , emitterForIdentityUsing
     , guardEmitterDirectory
     , prepareValidatorFor
+    , prepareValidatorForUsing
     , cachedUncheckedValidatorFrom
+    , cachedUncheckedValidatorFromUsing
     , listLibrary
+    , listLibraryUsing
     , nativeProgram
     , nativeProgramWith
+    , nativeProgramWithUsing
     , prepareStorageInputWith
     , emitterEntry
     , mirVerifyEntry
@@ -51,18 +63,25 @@ module MirHousekeeping
     , cachedUncheckedValidator
     , prepareBootstrap
     , prepareColdToolInputs
+    , prepareBootstrapUsing
+    , prepareBootstrapSelecting
+    , BootstrapInputs
+    , bootstrapInputs
+    , bootstrapInputsFor
+    , bootstrapLibraries
+    , bootstrapPackageLoader
     ) where
 
 import MirCopies (withoutGeneric)
 import Data.List (isPrefixOf)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar, withMVar)
-import Control.Exception (IOException, bracket, evaluate, finally, try)
+import Control.Exception (IOException, bracket, evaluate, try)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Directory (doesFileExist, getFileSize, getModificationTime, removeFile, renameFile)
 import Data.Char (isHexDigit, isSpace)
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (ReadMode), hClose, hGetLine, hPutStr, hPutStrLn, stderr, withFile)
+import System.IO (Handle, IOMode (ReadMode), hClose, hGetLine, hPutStr, withFile)
 import GHC.IO.Handle.Lock (LockMode (..), hLock)
 import CacheLock (openLockHandle, openTempFileCloexec, withExecutableTempFile)
 import System.IO.Unsafe (unsafePerformIO)
@@ -70,18 +89,17 @@ import System.Info (os, arch)
 import System.Exit (ExitCode (..))
 
 import Hash (fingerprint)
-import ElaboratorTool (Loader, bootstrapLoader)
-import LibPackage (LibPackage (..), libModuleId, libPackage)
+import ElaboratorTool (Loader, bootstrapLoader, bootstrapLoaderFor)
+import LibPackage (LibPackage (..), libModuleId, libPackage, libPackageWith)
 import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
 import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith, runToolString)
-import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
 import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runtimeIdentity)
 import Seed (emitterSeedFile, seedSha256, frontendSeedSha256, parserSeedSha256,
-    cachedFrontendSeed, cachedSeed, cachedParserSeed, seedHash)
+    cachedFrontendSeed, cachedSeed, cachedParserSeedWith, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
 import BuiltinTable (builtinTableText)
 import Compile (lowerSource)
@@ -93,8 +111,7 @@ import qualified Types as T
 import Types (Arg (..), Type (..), instanceFields, instanceName)
 import Utils
 
--- MIR checking and ghost erasure use the programs written in Tersus. Native
--- builds are cached; recursive erasure during their bootstrap uses the MIR executor.
+-- MIR checking and ghost erasure use the programs written in Tersus.
 --
 -- The data the two programs read and write does not carry everything a program holds (see MirData): a
 -- function's specification, the structs with sizes (progGenerics) and the invariants are not in it, and a
@@ -111,8 +128,12 @@ import Utils
 -- block that is there, that a name of a specification stands for a declared local) is not in the data, and
 -- is the validator's (the validator written in Tersus), which runs after this in the pipeline.
 verifyProgram :: Program -> Result () String
-verifyProgram program = verifyCaptureEffects program `bindResult` \hasPack ->
-    abiView program `bindResult` (unsafePerformIO . verifyIO hasPack)
+verifyProgram = verifyProgramUsing bootstrapInputs
+
+{-# NOINLINE verifyProgramUsing #-}
+verifyProgramUsing :: BootstrapInputs -> Program -> Result () String
+verifyProgramUsing inputs program = verifyCaptureEffects program `bindResult` \hasPack ->
+    abiView program `bindResult` (unsafePerformIO . verifyIO inputs hasPack)
 
 verifyCaptureEffects :: Program -> Result Bool String
 verifyCaptureEffects program = case [fnName fn | (fn, operand) <- packs, not (safeOperand fn operand)] of
@@ -221,13 +242,22 @@ boxedSignatureStable ty = case ty of
 -- is refused, with the eraser's reason.
 eraseGhosts :: Program -> Result Program String
 -- (a generic body and a stub are only for the validator, which has run)
-eraseGhosts program = abiView (withoutGeneric program) `bindResult` (unsafePerformIO . eraseIO)
+eraseGhosts = eraseGhostsUsing bootstrapInputs
+
+eraseGhostsUsing :: BootstrapInputs -> Program -> Result Program String
+eraseGhostsUsing inputs program = erasureInput program `bindResult` (unsafePerformIO . eraseWith (housekeepingEmitterUsing inputs))
+
+erasureInput :: Program -> Result Program String
+erasureInput = abiView . withoutGeneric
 
 -- The ownership passes (OWNERSHIP in MIR.md) are run by the emitter's executable (lib/mir/emit/emit.tersus):
 -- stage 0 owns what the host builds for itself, stage 1 owns everything else; they never run in the executor.
-{-# NOINLINE insertOwnership #-}
 insertOwnership :: Program -> Result Program String
-insertOwnership program = unsafePerformIO (monomorphizeOwnershipWith ownershipTool program)
+insertOwnership = insertOwnershipUsing bootstrapInputs
+
+{-# NOINLINE insertOwnershipUsing #-}
+insertOwnershipUsing :: BootstrapInputs -> Program -> Result Program String
+insertOwnershipUsing inputs program = unsafePerformIO (monomorphizeOwnershipWith (ownershipToolUsing inputs) program)
 
 {-# NOINLINE expandRefWrites #-}
 expandRefWrites :: Program -> Result Program String
@@ -293,7 +323,10 @@ monoNativeTool getTool = do
         ToolNative exe -> Ok exe
 
 ownershipTool :: IO Tool
-ownershipTool = either' <$> cachedEmitter
+ownershipTool = ownershipToolUsing bootstrapInputs
+
+ownershipToolUsing :: BootstrapInputs -> IO Tool
+ownershipToolUsing inputs = either' <$> cachedEmitterUsing inputs
   where
     either' (Ok exe) = ToolNative exe
     either' (Error e) = ToolFailed e
@@ -332,8 +365,11 @@ ownershipPassWith getTool pass program = case serialized of
 
 -- A program expanded, lowered and owned by one emitter executable (the seed's, for what the host builds itself)
 ownedWith :: FilePath -> Program -> IO (Result Program String)
-ownedWith emitter program = do
-    native <- nativeProgramUsing (pure (ToolNative emitter)) listLibrary program
+ownedWith = ownedWithInputs bootstrapInputs
+
+ownedWithInputs :: BootstrapInputs -> FilePath -> Program -> IO (Result Program String)
+ownedWithInputs inputs emitter program = do
+    native <- nativeProgramWithInputs inputs (pure (ToolNative emitter)) (listLibraryUsing inputs) program
     case native of
         Error e -> pure (Error e)
         Ok lowered -> monomorphizeOwnershipWith (pure (ToolNative emitter)) lowered
@@ -355,19 +391,16 @@ ownedToolWith emitter entry = do
                     Ok owned -> modifyMVar ownedToolCache (\m -> pure (Map.insert (emitter, entry) owned m, Ok owned))
                     Error e -> pure (Error e)
 
-verifyIO :: Bool -> Program -> IO (Result () String)
-verifyIO hasPack program = do
-    tools <- housekeepingTools
-    case checkerOf tools of
-        ToolFailed e -> pure (Error e)
-        ToolNative exe -> do
+verifyIO :: BootstrapInputs -> Bool -> Program -> IO (Result () String)
+verifyIO inputs hasPack program = do
+    emitter <- housekeepingEmitterUsing inputs
+    case emitter of
+        Error e -> pure (Error e)
+        Ok exe -> do
             (code, out, errors) <- runToolString exe ("pass verify\n" ++ writeProgram program)
             pure $ case code of
                 ExitSuccess -> verdict out errors
                 ExitFailure n -> Error ("the MIR checker exited with " ++ show n ++ ": " ++ trimEnd errors)
-        ToolInterpreted checker -> pure $ case runInterpreted checker (writeProgram program) of
-            Error e -> Error e
-            Ok (out, errors, _) -> verdict out errors
   where
     verdict "OK\n" "" = Ok ()
     verdict "2\n" "boxed capture effects require source provenance\n" | hasPack = Ok ()
@@ -375,78 +408,77 @@ verifyIO hasPack program = do
     verdict "2\n" errors = Error (trimEnd errors)
     verdict out _ = Error ("the checker written in Tersus answered " ++ show (take 40 out) ++ ", which is not a verdict")
 
-eraseIO :: Program -> IO (Result Program String)
-eraseIO = eraseIOWith housekeepingTools
-
-eraseIOWith :: IO Tools -> Program -> IO (Result Program String)
-eraseIOWith getTools program = do
-    tools <- getTools
-    erased <- case eraserOf tools of
-        ToolFailed e -> pure (Error e)
-        ToolNative exe -> do
+eraseWith :: IO (Result FilePath String) -> Program -> IO (Result Program String)
+eraseWith getEmitter program = do
+    emitter <- getEmitter
+    case emitter of
+        Error e -> pure (Error e)
+        Ok exe -> do
             let input = "pass erase\n" ++ writeProgramWithGhosts program
             (code, out, errors) <- runToolString exe input
             pure $ case code of
                 ExitFailure n -> Error ("native eraser exited " ++ show n ++ ": " ++ trimEnd errors ++ "; input: " ++ show (take 80 input) ++ "; stdout: " ++ show (take 80 out))
-                ExitSuccess -> if trim out == "1" then Error ("Validation failed: " ++ trimEnd errors) else Ok out
-        ToolInterpreted eraser -> pure $ case runInterpreted eraser (writeProgramWithGhosts program) of
-            Error e -> Error e
-            Ok (out, errors, value)
-                | value == Just (MInt 1) -> Error ("Validation failed: " ++ trimEnd errors)
-                | otherwise -> Ok out
-    pure $ case erased of
-        Error e -> Error e
-        Ok text -> case readProgram text of
-            Error e -> Error ("the eraser written in Tersus wrote what cannot be read back: " ++ e ++ "; stdout: " ++ show (take 80 text))
-            Ok dataProgram -> Ok (mergeErased program dataProgram)
+                ExitSuccess
+                    | trim out == "1" -> Error ("Validation failed: " ++ trimEnd errors)
+                    | otherwise -> case readProgram out of
+                        Error e -> Error ("the eraser written in Tersus wrote what cannot be read back: " ++ e ++ "; stdout: " ++ show (take 80 out))
+                        Ok dataProgram -> Ok (mergeErased program dataProgram)
 
--- A tool of the housekeeping: an executable of the program in the cache, or the program itself for the executor
 data Tool
     = ToolNative FilePath
     | ToolInterpreted Program
     | ToolFailed String
 
-data Tools = Tools
-    { checkerOf :: Tool
-    , eraserOf :: Tool
-    }
-
--- The tools, made once in this process. One making at a time: callers that reach a cold cache together
--- would otherwise each make them.
-{-# NOINLINE toolsBox #-}
-toolsBox :: MVar (Maybe Tools)
-toolsBox = unsafePerformIO (newMVar Nothing)
+{-# NOINLINE housekeepingBox #-}
+housekeepingBox :: MVar (Maybe FilePath)
+housekeepingBox = unsafePerformIO (newMVar Nothing)
 
 -- Fail before forcing or memoizing any library/tool CAF on invalid seeds.
-housekeepingTools :: IO Tools
-housekeepingTools = do
-    parser <- cachedParserSeed
+housekeepingEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
+housekeepingEmitterUsing inputs = do
+    parser <- cachedParserSeedWith (bootstrapExecutable inputs)
     zero <- case parser of
         Error e -> pure (Error e)
         Ok _ -> cachedSeed
     case zero of
-        Error e -> pure (Tools (ToolFailed e) (ToolFailed e))
-        Ok _ -> modifyMVar toolsBox $ \made -> do
-            live <- case made of
-                Just tools@(Tools (ToolNative checker) (ToolNative eraser)) -> do
-                    checkerPresent <- doesFileExist checker
-                    eraserPresent <- doesFileExist eraser
-                    pure (if checkerPresent && eraserPresent then Just tools else Nothing)
-                _ -> pure Nothing
-            tools <- case live of
-                Just ready -> pure ready
-                Nothing -> nativeTools
-            let keep = case tools of
-                    Tools (ToolNative _) (ToolNative _) -> Just tools
-                    _ -> Nothing
-            pure (keep, tools)
+        Error e -> pure (Error e)
+        Ok _ -> modifyMVar housekeepingBox $ \made -> do
+            live <- maybe (pure False) doesFileExist made
+            case (live, made) of
+                (True, Just exe) -> pure (made, Ok exe)
+                _ -> do
+                    emitter <- buildHousekeepingEmitter inputs
+                    let keep = case emitter of Ok exe -> Just exe; Error _ -> Nothing
+                    pure (keep, emitter)
 
 {-# NOINLINE storageBox #-}
 storageBox :: MVar (Maybe [(ModuleId, Program)])
 storageBox = unsafePerformIO (newMVar Nothing)
 
+data BootstrapInputs = BootstrapInputs
+    { bootstrapExecutable :: IO (Result FilePath String)
+    , bootstrapLibraries :: Result LibPackage String
+    , bootstrapPackageLoader :: Loader
+    , bootstrapProgram :: FilePath -> Result Program String
+    }
+
+bootstrapInputs :: BootstrapInputs
+bootstrapInputs = BootstrapInputs cachedFrontendSeed libPackage bootstrapLoader toolProgram
+
+bootstrapInputsFor :: FilePath -> BootstrapInputs
+bootstrapInputsFor executable = BootstrapInputs (pure (Ok executable)) libraries loader (cachedToolProgram loader libraries)
+  where
+    loader = bootstrapLoaderFor executable
+    libraries = libPackageWith loader
+
 prepareBootstrap :: IO (Result () String)
-prepareBootstrap = do
+prepareBootstrap = prepareBootstrapUsing bootstrapInputs
+
+prepareBootstrapUsing :: BootstrapInputs -> IO (Result () String)
+prepareBootstrapUsing inputs = mapResult (const ()) <$> prepareBootstrapSelecting (bootstrapExecutable inputs)
+
+prepareBootstrapSelecting :: IO (Result FilePath String) -> IO (Result FilePath String)
+prepareBootstrapSelecting frontend = do
     -- Fail fast on a missing or corrupt emitter seed before compiling the large elaborator seed in parallel.
     present <- cachedProgramIfPresent "seed" seedHash
     ready <- case present of
@@ -456,18 +488,15 @@ prepareBootstrap = do
     case ready of
         Error e -> pure (Error e)
         Ok () -> do
-            -- (the elaborator seed, the largest of the three, needs neither of the others)
-            built <- parallelBuilds [seeds, mapResult (const ()) <$> cachedFrontendSeed]
-            pure (case [e | Error e <- built] of
-                e : _ -> Error e
-                [] -> Ok ())
+            built <- parallelBuilds [parserThenEmitter, frontend]
+            pure $ case built of
+                [Error e, _] -> Error e
+                [Ok _, selected] -> selected
+                _ -> Error "incomplete seed bootstrap"
   where
-    seeds = do
-        parser <- cachedParserSeed
-        zero <- case parser of Error e -> pure (Error e); Ok _ -> cachedSeed
-        case zero of
-            Error e -> pure (Error e)
-            Ok _ -> pure (Ok ())
+    parserThenEmitter = do
+        parser <- cachedParserSeedWith frontend
+        case parser of Error e -> pure (Error e); Ok _ -> cachedSeed
 
 -- On a cold cache where the emitter association does not match, overlap the three single-threaded
 -- frontend+seed preparations (emitter, validator, parser) across cores before building executables.
@@ -499,18 +528,18 @@ prepareColdToolInputs = do
                                 e : _ -> Error e
                                 [] -> Ok ()
 
-nativeTools :: IO Tools
-nativeTools = do
-    initialized <- prepareBootstrap
+buildHousekeepingEmitter :: BootstrapInputs -> IO (Result FilePath String)
+buildHousekeepingEmitter inputs = do
+    initialized <- prepareBootstrapUsing inputs
     case initialized of
-        Error e -> pure (Tools (ToolFailed e) (ToolFailed e))
+        Error e -> pure (Error e)
         Ok () -> do
-            built <- parallelBuilds [cachedEmitterExe, cachedUncheckedValidatorExe]
+            built <- parallelBuilds [cachedEmitterExe inputs, cachedUncheckedValidatorExe inputs]
             pure $ case built of
-                [Ok emitter, Ok _] -> Tools (ToolNative emitter) (ToolNative emitter)
+                [Ok emitter, Ok _] -> Ok emitter
                 _ -> case [e | Error e <- built] of
-                    e : _ -> Tools (ToolFailed e) (ToolFailed e)
-                    [] -> Tools (ToolFailed "incomplete native tool build") (ToolFailed "incomplete native tool build")
+                    e : _ -> Error e
+                    [] -> Error "incomplete native tool build"
 
 cachedParser :: IO (Result FilePath String)
 cachedParser = do
@@ -580,16 +609,16 @@ cachedUncheckedValidator = do
     ready <- prepareBootstrap
     case ready of
         Error e -> pure (Error e)
-        Ok _ -> cachedUncheckedValidatorExe
+        Ok _ -> cachedUncheckedValidatorExe bootstrapInputs
 
-cachedUncheckedValidatorExe :: IO (Result FilePath String)
-cachedUncheckedValidatorExe = do
-    selected <- emitterIdentity
+cachedUncheckedValidatorExe :: BootstrapInputs -> IO (Result FilePath String)
+cachedUncheckedValidatorExe inputs = do
+    selected <- emitterIdentityUsing inputs
     case selected of
         Error e -> pure (Error e)
         Ok producer -> guardEmitterDirectory producer $ do
             key <- cachedEmitterContentKeyFor producer "validator" ["-O2"] [("validator", [])] $
-                fmap (mapResult (\(identity, _, _) -> identity)) (prepareValidatorFor producer)
+                fmap (mapResult (\(identity, _, _) -> identity)) (prepareValidatorForUsing inputs producer)
             case key of
                 Error e -> pure (Error e)
                 Ok identity -> do
@@ -598,10 +627,10 @@ cachedUncheckedValidatorExe = do
                         Error e -> pure (Error e)
                         Ok (Just exe) -> pure (Ok exe)
                         Ok Nothing -> do
-                            prepared <- prepareValidatorFor producer
+                            prepared <- prepareValidatorForUsing inputs producer
                             case prepared of
                                 Error e -> pure (Error e)
-                                Ok (actual, _, input) -> cachedUncheckedValidatorFrom producer actual input
+                                Ok (actual, _, input) -> cachedUncheckedValidatorFromUsing inputs producer actual input
 
 {-# NOINLINE preparationSnapshot #-}
 preparationSnapshot :: String
@@ -718,27 +747,30 @@ cachedPreparedInput entry flags valid build = do
                                     rememberInput path input
 
 {-# NOINLINE preparedPrograms #-}
-preparedPrograms :: MVar (Map.Map FilePath (MVar (Maybe (Program, String))))
+preparedPrograms :: MVar (Map.Map FilePath (MVar (Maybe String)))
 preparedPrograms = unsafePerformIO (newMVar Map.empty)
 
 prepareProgram :: FilePath -> Result Program String -> IO (Result (Program, String) String)
-prepareProgram entry raw = do
+prepareProgram = prepareProgramUsing bootstrapInputs
+
+prepareProgramUsing :: BootstrapInputs -> FilePath -> Result Program String -> IO (Result (Program, String) String)
+prepareProgramUsing inputs entry raw = do
     slot <- modifyMVar preparedPrograms $ \made -> case Map.lookup entry made of
         Just box -> pure (made, box)
         Nothing -> do
             box <- newMVar Nothing
             pure (Map.insert entry box made, box)
     modifyMVar slot $ \made -> case made of
-        Just ready -> pure (made, Ok ready)
+        Just text -> pure (made, Ok (program, text))
         Nothing -> do
             input <- cachedPreparedInput entry [] valid $ case raw of
                 Error e -> pure (Error e)
-                Ok program -> do
+                Ok source -> do
                     zero <- cachedSeed
                     case zero of
                         Error e -> pure (Error e)
                         Ok seed -> do
-                            owned <- ownedWith seed program
+                            owned <- ownedWithInputs inputs seed source
                             case owned of
                                 Error e -> pure (Error e)
                                 Ok readyOwned -> do
@@ -746,11 +778,9 @@ prepareProgram entry raw = do
                                     pure (writeOwnedProgram readyOwned)
             case input of
                 Error e -> pure (Nothing, Error e)
-                Ok text -> do
-                    let program = case raw of Ok value -> value; Error e -> error e
-                        ready = (program, text)
-                    pure (Just ready, Ok ready)
+                Ok text -> pure (Just text, Ok (program, text))
   where
+    program = case raw of Ok value -> value; Error e -> error e
     valid input = case readProgram input of Ok _ -> True; Error _ -> False
 
 ownedContentKey :: String -> String -> [String] -> String
@@ -771,7 +801,10 @@ preparedContentKey entry producer input flags = modifyMVar preparedKeys $ \known
             pure (Map.insert (entry, producer, flags) key known, key)
 
 prepareEmitterInput :: IO (Result (Program, String) String)
-prepareEmitterInput = prepareProgram emitterEntry (toolProgram emitterEntry)
+prepareEmitterInput = prepareEmitterInputUsing bootstrapInputs
+
+prepareEmitterInputUsing :: BootstrapInputs -> IO (Result (Program, String) String)
+prepareEmitterInputUsing inputs = prepareProgramUsing inputs emitterEntry (bootstrapProgram inputs emitterEntry)
 
 derivedKey :: FilePath -> Result Program String -> [String] -> IO (Result String String)
 derivedKey entry raw flags = do
@@ -801,8 +834,11 @@ cachedEmitterContentKeyFor selected@(pinned, producer, _) entry flags dependenci
         (if pinned then dependencies else (emitterEntry, []) : dependencies) (guardEmitterDirectory selected make)
 
 preparedDerivedFor :: (Bool, String, FilePath) -> FilePath -> Result Program String -> [String] -> IO (Result (String, Program, String) String)
-preparedDerivedFor selected@(_, producer, _) entry raw flags = guardEmitterDirectory selected $ do
-    prepared <- prepareProgram entry raw
+preparedDerivedFor = preparedDerivedUsing bootstrapInputs
+
+preparedDerivedUsing :: BootstrapInputs -> (Bool, String, FilePath) -> FilePath -> Result Program String -> [String] -> IO (Result (String, Program, String) String)
+preparedDerivedUsing inputs selected@(_, producer, _) entry raw flags = guardEmitterDirectory selected $ do
+    prepared <- prepareProgramUsing inputs entry raw
     case prepared of
         Error e -> pure (Error e)
         Ok (program, input) -> do
@@ -813,7 +849,10 @@ emitterKey :: IO (Result String String)
 emitterKey = mapResult (\(_, key, _) -> key) <$> emitterIdentity
 
 emitterIdentity :: IO (Result (Bool, String, FilePath) String)
-emitterIdentity = emitterIdentityAgainst emitterSeedConstruction
+emitterIdentity = emitterIdentityUsing bootstrapInputs
+
+emitterIdentityUsing :: BootstrapInputs -> IO (Result (Bool, String, FilePath) String)
+emitterIdentityUsing inputs = emitterIdentityAgainstUsing inputs emitterSeedConstruction
 
 -- The published emitter is the one used when this build knows the association
 -- the pin carries and the source it was written for is the source here; an
@@ -821,8 +860,11 @@ emitterIdentity = emitterIdentityAgainst emitterSeedConstruction
 -- from source instead. (The association is the pin's second word; the tests
 -- give one of their own.)
 emitterIdentityAgainst :: String -> IO (Result (Bool, String, FilePath) String)
-emitterIdentityAgainst association = do
-    ready <- prepareBootstrap
+emitterIdentityAgainst = emitterIdentityAgainstUsing bootstrapInputs
+
+emitterIdentityAgainstUsing :: BootstrapInputs -> String -> IO (Result (Bool, String, FilePath) String)
+emitterIdentityAgainstUsing inputs association = do
+    ready <- prepareBootstrapUsing inputs
     case ready of
         Error e -> pure (Error e)
         Ok () -> do
@@ -836,12 +878,12 @@ emitterIdentityAgainst association = do
                     verified <- guardEmitterDirectory (True, seedHash, dir) emitterSeedFile
                     pure (mapResult (const (True, seedHash, dir)) verified)
                 Ok dir -> do
-                    source <- guardEmitterDirectory (False, "source", dir) sourceEmitterKey
+                    source <- guardEmitterDirectory (False, "source", dir) (sourceEmitterKey inputs)
                     pure (mapResult (\key -> (False, key, dir)) source)
 
-sourceEmitterKey :: IO (Result String String)
-sourceEmitterKey = cachedContentKey emitterEntry [] [(emitterEntry, [])] $ do
-    prepared <- prepareEmitterInput
+sourceEmitterKey :: BootstrapInputs -> IO (Result String String)
+sourceEmitterKey inputs = cachedContentKey emitterEntry [] [(emitterEntry, [])] $ do
+    prepared <- prepareEmitterInputUsing inputs
     case prepared of
         Error e -> pure (Error e)
         Ok (_, input) -> Ok <$> preparedContentKey emitterEntry seedHash input []
@@ -862,55 +904,66 @@ prepareValidator = do
     case selected of Error e -> pure (Error e); Ok producer -> prepareValidatorFor producer
 
 prepareValidatorFor :: (Bool, String, FilePath) -> IO (Result (String, Program, String) String)
-prepareValidatorFor producer = preparedDerivedFor producer "validator" (toolProgram validationEntry) ["-O2"]
+prepareValidatorFor = prepareValidatorForUsing bootstrapInputs
+
+prepareValidatorForUsing :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result (String, Program, String) String)
+prepareValidatorForUsing inputs producer = preparedDerivedUsing inputs producer "validator" (bootstrapProgram inputs validationEntry) ["-O2"]
 
 cachedUncheckedValidatorFrom :: (Bool, String, FilePath) -> String -> String -> IO (Result FilePath String)
-cachedUncheckedValidatorFrom producer@(_, identity, _) key input
+cachedUncheckedValidatorFrom = cachedUncheckedValidatorFromUsing bootstrapInputs
+
+cachedUncheckedValidatorFromUsing :: BootstrapInputs -> (Bool, String, FilePath) -> String -> String -> IO (Result FilePath String)
+cachedUncheckedValidatorFromUsing inputs producer@(_, identity, _) key input
     | ownedContentKey identity input ["-O2"] /= key = pure (Error "unchecked validator producer changed during preparation")
     | otherwise = guardEmitterDirectory producer $ cachedProgram "validator-unchecked" key "the validator written in Tersus"
-        (\output -> buildPreparedFor producer ["-O2"] output input)
+        (\output -> buildPreparedUsing inputs producer ["-O2"] output input)
 
--- Stage 1 (the emitter as it is now) in the cache: stage 0 expands, owns and emits the emitter's source (prepareProgram,
--- with no erasure first), so the prepared inputs of every host tool are made by stage 0 alone and concurrently; stage 1
--- emits the other tools and owns user programs. Making the list library needs the eraser; initialize the tools before
--- taking the emitter lock.
+-- Stage 0 owns the prepared host tools, including the emitter. Its storage erasure
+-- does not depend on this gate; ordinary callers still require the validator build.
 cachedEmitter :: IO (Result FilePath String)
-cachedEmitter = do
-    tools <- housekeepingTools
-    case (checkerOf tools, eraserOf tools) of
-        (ToolFailed e, _) -> pure (Error e)
-        (_, ToolFailed e) -> pure (Error e)
-        _ -> cachedEmitterExe
+cachedEmitter = cachedEmitterUsing bootstrapInputs
 
-cachedEmitterExe :: IO (Result FilePath String)
-cachedEmitterExe = do
-    selected <- emitterIdentity
+cachedEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
+cachedEmitterUsing inputs = do
+    ready <- housekeepingEmitterUsing inputs
+    case ready of
+        Error e -> pure (Error e)
+        Ok _ -> cachedEmitterExe inputs
+
+cachedEmitterExe :: BootstrapInputs -> IO (Result FilePath String)
+cachedEmitterExe inputs = do
+    selected <- emitterIdentityUsing inputs
     case selected of
         Error e -> pure (Error e)
-        Ok identity -> emitterForIdentity identity
+        Ok identity -> emitterForIdentityUsing inputs identity
 
 emitterForIdentity :: (Bool, String, FilePath) -> IO (Result FilePath String)
-emitterForIdentity selected@(pinned, identity, _) = guardEmitterDirectory selected $
-    if pinned then cachedSeed else buildSourceEmitter identity
+emitterForIdentity = emitterForIdentityUsing bootstrapInputs
+
+emitterForIdentityUsing :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result FilePath String)
+emitterForIdentityUsing inputs selected@(pinned, identity, _) = guardEmitterDirectory selected $
+    if pinned then cachedSeed else buildSourceEmitter inputs identity
 
 cachedSourceEmitter :: IO (Result FilePath String)
-cachedSourceEmitter = do
-    tools <- housekeepingTools
-    case (checkerOf tools, eraserOf tools) of
-        (ToolFailed e, _) -> pure (Error e)
-        (_, ToolFailed e) -> pure (Error e)
-        _ -> do
-            source <- sourceEmitterKey
-            case source of Error e -> pure (Error e); Ok identity -> buildSourceEmitter identity
+cachedSourceEmitter = cachedSourceEmitterUsing bootstrapInputs
 
-buildSourceEmitter :: String -> IO (Result FilePath String)
-buildSourceEmitter identity = do
+cachedSourceEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
+cachedSourceEmitterUsing inputs = do
+    ready <- housekeepingEmitterUsing inputs
+    case ready of
+        Error e -> pure (Error e)
+        Ok _ -> do
+            source <- sourceEmitterKey inputs
+            case source of Error e -> pure (Error e); Ok identity -> buildSourceEmitter inputs identity
+
+buildSourceEmitter :: BootstrapInputs -> String -> IO (Result FilePath String)
+buildSourceEmitter inputs identity = do
     existing <- cachedProgramIfPresent "emitter" identity
     case existing of
         Error e -> pure (Error e)
         Ok (Just exe) -> pure (Ok exe)
         Ok Nothing -> do
-            prepared <- prepareEmitterInput
+            prepared <- prepareEmitterInputUsing inputs
             case prepared of
                 Error e -> pure (Error e)
                 Ok (_, input) -> do
@@ -926,9 +979,9 @@ buildSourceEmitter identity = do
                                         Error e -> pure (Error e)
                                         Ok text -> buildExecutable output text
 
-buildPreparedFor :: (Bool, String, FilePath) -> [String] -> FilePath -> String -> IO (Result () String)
-buildPreparedFor identity flags output input = guardEmitterDirectory identity $ do
-    emitter <- emitterForIdentity identity
+buildPreparedUsing :: BootstrapInputs -> (Bool, String, FilePath) -> [String] -> FilePath -> String -> IO (Result () String)
+buildPreparedUsing inputs identity flags output input = guardEmitterDirectory identity $ do
+    emitter <- emitterForIdentityUsing inputs identity
     case emitter of
         Error e -> pure (Error e)
         Ok exe -> do
@@ -961,7 +1014,11 @@ linkedPrograms = unsafePerformIO (newMVar Map.empty)
 
 {-# NOINLINE toolProgram #-}
 toolProgram :: FilePath -> Result Program String
-toolProgram entry = unsafePerformIO $ do
+toolProgram = cachedToolProgram bootstrapLoader libPackage
+
+{-# NOINLINE cachedToolProgram #-}
+cachedToolProgram :: Loader -> Result LibPackage String -> FilePath -> Result Program String
+cachedToolProgram loader libraries entry = unsafePerformIO $ do
     slot <- modifyMVar linkedPrograms $ \made -> case Map.lookup entry made of
         Just box -> pure (made, box)
         Nothing -> do
@@ -969,12 +1026,9 @@ toolProgram entry = unsafePerformIO $ do
             pure (Map.insert entry box made, box)
     modifyMVar slot $ \made -> case made of
         Just program -> pure (made, Ok program)
-        Nothing -> case compileToolProgram entry of
+        Nothing -> case toolProgramWith loader libraries entry of
             Error e -> pure (made, Error e)
             Ok program -> pure (Just program, Ok program)
-
-compileToolProgram :: FilePath -> Result Program String
-compileToolProgram entry = toolProgramWith bootstrapLoader libPackage entry
 
 -- A program the host compiles itself, with the given loader and the compiler libraries it elaborated
 toolProgramWith :: Loader -> Result LibPackage String -> FilePath -> Result Program String
@@ -1011,11 +1065,17 @@ nativeProgram program = unsafePerformIO (nativeProgramWith listLibrary program)
 -- The program native code is made of: its writes through places expanded, and each list and Box made of the
 -- structs of the given library (the pipeline gives the library it has validated)
 nativeProgramWith :: IO (Result [(ModuleId, Program)] String) -> Program -> IO (Result Program String)
-nativeProgramWith = nativeProgramUsing ownershipTool
+nativeProgramWith = nativeProgramWithUsing bootstrapInputs
+
+nativeProgramWithUsing :: BootstrapInputs -> IO (Result [(ModuleId, Program)] String) -> Program -> IO (Result Program String)
+nativeProgramWithUsing inputs = nativeProgramWithInputs inputs (ownershipToolUsing inputs)
 
 nativeProgramUsing :: IO Tool -> IO (Result [(ModuleId, Program)] String) -> Program -> IO (Result Program String)
-nativeProgramUsing tool library raw = do
-    expanded <- prepareStorageInputWith tool raw
+nativeProgramUsing = nativeProgramWithInputs bootstrapInputs
+
+nativeProgramWithInputs :: BootstrapInputs -> IO Tool -> IO (Result [(ModuleId, Program)] String) -> Program -> IO (Result Program String)
+nativeProgramWithInputs inputs tool library raw = do
+    expanded <- prepareStorageInputWithUsing inputs tool raw
     case expanded of
         Error e -> pure (Error e)
         Ok written
@@ -1025,10 +1085,13 @@ nativeProgramUsing tool library raw = do
                 pure (lowerLists units written)
 
 prepareStorageInputWith :: IO Tool -> Program -> IO (Result Program String)
-prepareStorageInputWith tool raw = case abiView raw of
+prepareStorageInputWith = prepareStorageInputWithUsing bootstrapInputs
+
+prepareStorageInputWithUsing :: BootstrapInputs -> IO Tool -> Program -> IO (Result Program String)
+prepareStorageInputWithUsing inputs tool raw = case abiView raw of
     Error e -> pure (Error e)
     Ok program -> do
-        ready <- prepareBootstrap
+        ready <- prepareBootstrapUsing inputs
         case ready of
             Error e -> pure (Error e)
             Ok () -> pruneExpandWith tool program
@@ -1044,7 +1107,10 @@ emitterOwnedProgram = unsafePerformIO (toolOwnedProgramUsing sourceTool emitterE
 -- Ordinary std::core storage (List, Box, their Drop impls, and lib/std/core/storage.tersus).
 -- Compiled once through the ordinary std LoadPackage path and validated by ValidatorNative before use.
 nativeStorage :: Result ([(ModuleId, Program)], Program) String
-nativeStorage = libPackage `bindResult` \pkg -> case Map.lookup "core" (libPrograms pkg) of
+nativeStorage = nativeStorageUsing bootstrapInputs
+
+nativeStorageUsing :: BootstrapInputs -> Result ([(ModuleId, Program)], Program) String
+nativeStorageUsing inputs = bootstrapLibraries inputs `bindResult` \pkg -> case Map.lookup "core" (libPrograms pkg) of
     Nothing -> Error "internal: no compiled std::core unit"
     Just core ->
         let storage = progStorage core
@@ -1069,32 +1135,33 @@ storageProgram = case nativeStorage of
     Ok (_, program) -> program
 
 listLibrary :: IO (Result [(ModuleId, Program)] String)
-listLibrary = do
-    ready <- prepareBootstrap
+listLibrary = listLibraryUsing bootstrapInputs
+
+listLibraryUsing :: BootstrapInputs -> IO (Result [(ModuleId, Program)] String)
+listLibraryUsing inputs = do
+    ready <- prepareBootstrapUsing inputs
     case ready of
         Error e -> pure (Error e)
         Ok () -> modifyMVar storageBox $ \saved -> case saved of
             Just units -> pure (saved, Ok units)
             Nothing -> do
-                -- Use stage 0's native `pass erase` directly so initializing storage does not cycle through stage 1 or the Haskell interpreter.
-                seed <- cachedSeed
-                result <- case (seed, nativeStorage) of
-                    (Error e, _) -> pure (Error e)
-                    (_, Error e) -> pure (Error e)
-                    (Ok seedExe, Ok (_, storageProg)) -> do
-                        erasedRes <- case abiView (withoutGeneric storageProg) of
+                result <- case nativeStorageUsing inputs of
+                    Error e -> pure (Error e)
+                    Ok (_, storageProg) -> do
+                        erased <- case erasureInput storageProg of
                             Error e -> pure (Error e)
-                            Ok view -> eraseIOWith (pure (Tools (ToolNative seedExe) (ToolNative seedExe))) view
-                        case erasedRes of
+                            -- E1 and the validator both need these units before they can be built.
+                            Ok input -> eraseWith cachedSeed input
+                        case erased of
                             Error e -> pure (Error e)
-                            Ok erased -> do
-                                let units = coreStorageUnits storageProg erased
+                            Ok core -> do
+                                let units = storageProviders storageProg core
                                 _ <- evaluate (sum [length (writeProgram program) | (_, program) <- units])
                                 pure (Ok units)
                 let keep = case result of Ok units -> Just units; Error _ -> Nothing
                 pure (keep, result)
   where
-    coreStorageUnits storageProg erased =
+    storageProviders storageProg erased =
         let storage = progStorage storageProg
             dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction storageProg owner]]
             coreUnit = erased{progOwnership = Just Map.empty}
@@ -1108,14 +1175,6 @@ listLibrary = do
                 , progOwnership = Just Map.empty
                 }
          in [(libModuleId "core", coreUnit), (ownerSourceId, dropSourceUnit)]
-
--- Runs a program of the housekeeping with what a user of it gives on the standard input: what it wrote, what
--- it wrote to the standard error, and its value. The interpreter reads the world the program is not given, so
--- it is given none.
-runInterpreted :: Program -> String -> Result (String, String, Maybe MirValue) String
-runInterpreted program input = case runProgramEnv RunEnv{envArgs = [], envInput = input, envFile = const Nothing} program of
-    Error e -> Error ("Evaluation failed: " ++ e)
-    Ok outcome -> Ok (outStdout outcome, outStderr outcome, outValue outcome)
 
 -- The erased program and the program it was erased from, joined: the types and the functions are the
 -- eraser's, and what the data does not carry is the program's own, scrubbed of its permissions

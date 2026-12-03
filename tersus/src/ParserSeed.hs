@@ -5,24 +5,32 @@ module ParserSeed
     , fileResponse
     , responseWithTool
     , parseImportPrefix
+    , newImportPrefixParser
+    , newImportPrefixParserWith
+    , parseFileWithLeaf
     , parseDeclarationNames
     , toolFailure
     , failure
     , stageParseError
     ) where
 
+import Data.IORef (newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Exit (ExitCode (..))
 import Data.List (isPrefixOf)
 import qualified FileParserProtocol as File
 import Native (runWithInputFull)
 import ParsedFile (Decls, ParsedFile, Import)
-import Seed (cachedParserSeed)
+import Seed (cachedParserSeed, cachedParserSeedLeaf, selectParserSeedForSnapshot)
 import Utils
 
 {-# NOINLINE parseFileWith #-}
 parseFileWith :: Decls -> String -> Either String (ParsedFile, Decls)
 parseFileWith declarations source = unsafePerformIO (parseFileNative declarations source)
+
+{-# NOINLINE parseFileWithLeaf #-}
+parseFileWithLeaf :: Decls -> String -> Either String (ParsedFile, Decls)
+parseFileWithLeaf declarations source = unsafePerformIO (parseFileWithTool cachedParserSeedLeaf declarations source)
 
 parseFileNative :: Decls -> String -> IO (Either String (ParsedFile, Decls))
 parseFileNative = parseFileWithTool cachedParserSeed
@@ -32,7 +40,28 @@ parseFileWithTool makeTool declarations source = responseWithTool makeTool fileR
 
 {-# NOINLINE parseImportPrefix #-}
 parseImportPrefix :: String -> Either String [Import]
-parseImportPrefix source = unsafePerformIO (responseWithTool cachedParserSeed (replyResponse "imports" File.readImportPrefix) (File.writeImportPrefixRequest source))
+parseImportPrefix source = unsafePerformIO (parseImportsWith cachedParserSeed source)
+
+newImportPrefixParser :: IO (String -> IO (Either String [Import]))
+newImportPrefixParser = newImportPrefixParserWith selectParserSeedForSnapshot
+
+newImportPrefixParserWith :: IO (Result FilePath String) -> IO (String -> IO (Either String [Import]))
+newImportPrefixParserWith select = do
+    selected <- newIORef Nothing
+    let getTool = do
+            saved <- readIORef selected
+            case saved of
+                Just exe -> pure (Ok exe)
+                Nothing -> do
+                    result <- select
+                    case result of
+                        Ok exe -> writeIORef selected (Just exe)
+                        Error _ -> pure ()
+                    pure result
+    pure (parseImportsWith getTool)
+
+parseImportsWith :: IO (Result FilePath String) -> String -> IO (Either String [Import])
+parseImportsWith makeTool source = responseWithTool makeTool (replyResponse "imports" File.readImportPrefix) (File.writeImportPrefixRequest source)
 
 {-# NOINLINE parseDeclarationNames #-}
 parseDeclarationNames :: String -> Either String [String]

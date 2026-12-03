@@ -12,7 +12,7 @@ import Native (availableProcessors, readProcessOutput, withSpawnedProcess)
 import Utils (Result (..))
 import qualified ValidatorNative
 import System.Environment (getArgs, getEnvironment, getExecutablePath, lookupEnv)
-import System.Exit (ExitCode (..), exitFailure)
+import System.Exit (ExitCode (..), die, exitFailure)
 import System.IO (BufferMode (LineBuffering), hClose, hGetContents, hPutStr, hSetBuffering, stderr, stdout)
 import System.Process (CreateProcess (..), StdStream (..), proc, waitForProcess)
 import System.Posix.Process (ProcessTimes (..), getParentProcessID, getProcessID, getProcessTimes)
@@ -107,7 +107,13 @@ main = do
 runTestMain :: IO ()
 runTestMain = do
     args <- getArgs
-    case parseArguments args >>= select of
+    case args of
+        ["--frontend-check-authority"] -> frontendCheckAuthority >>= maybe (pure ()) die
+        ["--frontend-check-worker", mode, home, seed] -> frontendCheckWorker mode home seed >>= maybe (pure ()) die
+        _ -> runTests args
+
+runTests :: [String] -> IO ()
+runTests args = case parseArguments args >>= select of
         Left message -> do
             hPutStr stderr (message ++ "\n")
             hPutStr stderr "Usage: tersus-test [-j <n>] [--shard k/n] [group...]\n"
@@ -258,6 +264,7 @@ originalGroups =
     , testMirReader
     , testMirVerify
     , testMirErase
+    , testStorageErasureRetry
     , testMirCopies
     , testMirCopiesParity
     , testFncReview
@@ -286,6 +293,7 @@ originalGroups =
     , testOwnershipCodec
     , testDataCodec
     , testParser
+    , testParserOracle
     , testParserBootstrap
     , testParserUnicode
     , testAstReader

@@ -30,7 +30,7 @@ import MirHousekeeping (eraseGhosts)
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)
 import Pipeline (ownedModuleProgram)
 import PreludeSource (elaboratePackageFiles)
-import Seed (cachedFrontendSeed, compilerSnapshotHash, frontendSeedFile, frontendSeedHash)
+import Seed (cachedFrontendSeed, compilerSnapshotHash, frontendSeedBytes, frontendSeedHash)
 import Utils
 import ValidatorNative (cachedBootstrapEmitter)
 
@@ -141,12 +141,10 @@ stageIsSeed exe = do
 -- The IR is the seed's, the comments of the seed's header aside (the pin is the digest of the file with them)
 isSeedIr :: B.ByteString -> IO Bool
 isSeedIr ir = do
-    file <- frontendSeedFile
-    case file of
-        Error _ -> pure False
-        Ok path -> do
-            seed <- try (B.readFile path) :: IO (Either IOException B.ByteString)
-            pure (either (const False) ((== ir) . withoutHeader) seed)
+    seed <- frontendSeedBytes
+    pure $ case seed of
+        Error _ -> False
+        Ok bytes -> withoutHeader bytes == ir
   where
     withoutHeader bytes
         | B.pack ";" `B.isPrefixOf` bytes = withoutHeader (B.drop 1 (B.dropWhile (/= '\n') bytes))

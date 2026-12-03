@@ -1,29 +1,36 @@
 -- REPLACING_HASKELL.md, "The frontend seed": F0 is the elaborator written in Tersus built from pinned IR, F1 the
 -- elaborator as it is now elaborated by F0, and F2 the same elaborated by F1.
-module TestFrontendBootstrap (testFrontendBootstrap) where
+module TestFrontendBootstrap (testFrontendBootstrap, frontendCheckAuthority, frontendCheckWorker) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (bracket, evaluate)
+import Control.Monad (forM_, when)
+import qualified Data.ByteString as B
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf)
-import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
-import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.FilePath ((</>))
+import System.Directory (copyFile, createDirectory, doesFileExist, getModificationTime, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, setModificationTime)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode (..))
+import System.FilePath (takeFileName, (</>))
 import System.IO (hClose, hPutStr)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Process (CreateProcess (env), proc)
+import System.Timeout (timeout)
 
 import CacheLock (openTempFileCloexec)
+import qualified Cli
 import Differential (Answers, Asked (..), Outcome (..), Unit (..), bootstrapFrontend, compareAnswers, executableCandidate, unitRequests)
 import qualified Modules as Mod
 import ElaborateRequest (Extraction (..), LoadKind (..), LoadResponse (..), Request (..), Response (..))
 import Syntax (Expression (..), Statement (..), Value (..))
 import ElaboratorNative (frontendStage, frontendStageIsSeed)
 import ElaboratorTool (frontendSources, frontendToolFailure, nativeElaborator, nativeLoader)
-import LibPackage (compileLibPackageWith)
+import LibPackage (compileLibPackageWith, libPackage, libPackageWith)
 import MirHousekeeping (emitterEntry, toolProgram, toolProgramWith, validationEntry)
-import Native (cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts)
+import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, readProcessOutput)
+import Pipeline (checkSourceInput)
 import PreludeSource (frontendSeedSha256, frontendSeedSources)
-import Seed (cachedFrontendSeed, frontendSeedHash)
+import Seed (cachedFrontendSeed, cachedParserSeed, frontendSeedBytes, frontendSeedHash)
 import TestHarness
 import Utils
 
@@ -42,8 +49,153 @@ testFrontendBootstrap =
             , TestCase "the host's programs elaborated by stage 1 are the ones the seed gives" toolsAgree
             ]
         , TestCase "the seed and the stages are kept in the cache" kept
+        , TestCase "a source graph rechecks the explicit override before reusing F0" warmGraphOverride
+        , TestCase "check retries explicit F0 in one process without sharing legacy std failures" frontendCheckAuthority
         , TestCase "a missing or corrupt seed is refused, and an elaborator that fails refuses the module" refusals
         ]
+
+warmGraphOverride :: IO TestResult
+warmGraphOverride = withScratch $ \home -> do
+    parser <- cachedParserSeed
+    frontend <- cachedFrontendSeed
+    seed <- frontendSeedBytes
+    case (parser, frontend, seed) of
+        (Ok p0, Ok f0, Ok bytes) | not (B.null bytes) -> do
+            let dir = home </> "tersus"
+                override = home </> "frontend.ll"
+                options = Mod.defaultLoadOptions{Mod.noPrelude = True}
+                graph source = evaluate $ Cli.runPackageFiles Cli.noWorld Cli.Assumptions
+                    (Mod.sourceSnapshot options source)
+                expected = Ok (("No assumptions", ""), [])
+            createDirectory dir
+            copyFile p0 (dir </> takeFileName p0)
+            copyFile f0 (dir </> takeFileName f0)
+            B.writeFile override bytes
+            modified <- getModificationTime override
+            withEnv [("XDG_CACHE_HOME", Just home), ("TERSUS_FRONTEND_SEED_FILE", Just override)] $ do
+                before <- graph "return 1;"
+                B.writeFile override (B.cons (B.head bytes + 1) (B.tail bytes))
+                setModificationTime override modified
+                corrupt <- graph "return 2;"
+                removeFile override
+                missing <- graph "return 3;"
+                B.writeFile override bytes
+                repaired <- graph "return 4;"
+                pure $ firstFailure
+                    [ testAssertEq before expected
+                    , testAssertErrorContains "Elaborator tool failure: The frontend bootstrap seed" corrupt
+                    , testAssertErrorContains "does not match bootstrap/frontend.sha256" corrupt
+                    , testAssertErrorContains "Elaborator tool failure: Could not verify the frontend bootstrap seed" missing
+                    , testAssertErrorContains "could not read it" missing
+                    , testAssertEq repaired expected
+                    ]
+        (Error e, _, _) -> pure (Just e)
+        (_, Error e, _) -> pure (Just e)
+        (_, _, Error e) -> pure (Just e)
+        _ -> pure (Just "empty frontend seed")
+
+frontendCheckAuthority :: IO TestResult
+frontendCheckAuthority = withScratch $ \home -> do
+    seed <- frontendSeedBytes
+    cache <- cacheDirectory
+    case (seed, cache) of
+        (Error e, _) -> pure (Just e)
+        (_, Error e) -> pure (Just e)
+        (Ok bytes, Ok source) -> do
+            let warm = home </> "warm"
+                cold = home </> "cold"
+                input = home </> "verified-frontend.ll"
+            B.writeFile input bytes
+            copyTools (const True) source warm
+            ready <- worker "warm" warm input
+            case ready of
+                Just e -> pure (Just e)
+                Nothing -> do
+                    copyTools (/= "frontend-seed-" ++ frontendSeedHash) (warm </> "tersus") cold
+                    worker "legacy-failure" cold input
+  where
+    copyTools keep source home = do
+        let target = home </> "tersus"
+        createDirectory home
+        createDirectory target
+        createDirectory (home </> "tmp")
+        names <- listDirectory source
+        forM_ (filter keep names) $ \name -> do
+            let input = source </> name
+                output = target </> name
+            regular <- doesFileExist input
+            when regular $ do
+                copyFile input output
+                getModificationTime input >>= setModificationTime output
+    worker mode home seed = do
+        self <- getExecutablePath
+        inherited <- getEnvironment
+        let settings = [("XDG_CACHE_HOME", home), ("TMPDIR", home </> "tmp"),
+                        ("TERSUS_FRONTEND_SEED_FILE", home </> "frontend.ll")]
+            environment = settings ++ filter ((`notElem` map fst settings) . fst) inherited
+            command = (proc self ["--frontend-check-worker", mode, home, seed, "+RTS", "-N2", "-RTS"]){env = Just environment}
+        result <- timeout (1500 * 1000000) (readProcessOutput command "")
+        pure $ case result of
+            Just (ExitSuccess, _, _) -> Nothing
+            Just (_, out, err) -> Just (mode ++ " frontend check worker: " ++ out ++ err)
+            Nothing -> Just (mode ++ " frontend check worker timed out")
+
+frontendCheckWorker :: String -> FilePath -> FilePath -> IO TestResult
+frontendCheckWorker mode home seed = do
+    bytes <- B.readFile seed
+    let entry = home </> "entry.tersus"
+        override = home </> "frontend.ll"
+        check = checkSourceInput Mod.defaultLoadOptions entry Nothing >>= evaluate
+        restore = B.writeFile override bytes
+    writeFile entry "return 0;"
+    case mode of
+        "warm" -> do
+            restore
+            first <- check
+            case first of
+                Error e -> pure (Just ("initial scoped check: " ++ e))
+                Ok () -> do
+                    modified <- getModificationTime override
+                    B.writeFile override (B.cons (B.head bytes + 1) (B.tail bytes))
+                    setModificationTime override modified
+                    corrupt <- check
+                    removeFile override
+                    missing <- check
+                    restore
+                    repaired <- check
+                    implicit <- withEnv [("TERSUS_FRONTEND_SEED_FILE", Nothing)] check
+                    writeFile entry "fn bad() -> Int { affirm 1 = 2; return 0; }; return bad();"
+                    failedProof <- check
+                    implicitProof <- withEnv [("TERSUS_FRONTEND_SEED_FILE", Nothing)] check
+                    pure $ firstFailure
+                        [ testAssertErrorContains "does not match bootstrap/frontend.sha256" corrupt
+                        , testAssertErrorContains "Could not verify the frontend bootstrap seed" missing
+                        , testAssertErrorContains "could not read it" missing
+                        , testAssertEq repaired (Ok ())
+                        , testAssertEq implicit (Ok ())
+                        , testAssertErrorContains "Could not prove:" failedProof
+                        , testAssertEq implicitProof failedProof
+                        ]
+        "legacy-failure" -> do
+            present <- cachedProgramIfPresent "frontend-seed" frontendSeedHash
+            case present of
+                Ok Nothing -> do
+                    failed <- evaluate libPackage
+                    case failed of
+                        Error e | override `isInfixOf` e && "could not read it" `isInfixOf` e -> do
+                            restore
+                            repaired <- check
+                            shared <- evaluate (libPackageWith (const (NotLoaded "scoped check did not initialize std")))
+                            legacy <- evaluate libPackage
+                            pure $ firstFailure
+                                [ testAssertEq repaired (Ok ())
+                                , case shared of Ok _ -> Nothing; Error err -> Just err
+                                , testAssertEq (mapResult (const ()) legacy) (Error e)
+                                ]
+                        Error e -> pure (Just ("wrong legacy std failure: " ++ e))
+                        Ok _ -> pure (Just "legacy std unexpectedly loaded without F0")
+                other -> pure (Just ("expected no cached F0 at worker start: " ++ show other))
+        _ -> pure (Just ("unknown frontend check worker: " ++ mode))
 
 -- (with a cache of its own, so that the seed in the shared cache is not what answers)
 refusals :: IO TestResult

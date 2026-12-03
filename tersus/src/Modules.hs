@@ -13,6 +13,7 @@ module Modules
     , snapshotFromFilesystemWith
     , captureFilesystemInput
     , captureSnapshot
+    , captureSnapshotWithParser
     , entryModuleOf
     , findPackageRootIO
     , installedStdMount
@@ -199,10 +200,15 @@ loadFilesystemInput loader options rawEntry source = do
         Right (resolver, entry, _) -> graphResult (Snapshot resolver entry (source /= Nothing)) loader
 
 captureFilesystemInput :: LoadOptions -> FilePath -> Maybe String -> IO (Either String (Resolver, FilePath, String))
-captureFilesystemInput options rawEntry source = do
+captureFilesystemInput = captureFilesystemInputWith ParserSeed.newImportPrefixParser
+
+type ImportParser = String -> IO (Either String [Import])
+
+captureFilesystemInputWith :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Either String (Resolver, FilePath, String))
+captureFilesystemInputWith newParser options rawEntry source = do
     snapshot <- try (do
         (resolved, entry) <- resolveFilesystemInputs options rawEntry
-        (resolver, _, identity) <- filesystemSnapshot resolved entry source
+        (resolver, _, identity) <- filesystemSnapshot newParser resolved entry source
         pure (resolver, entry, identity)) :: IO (Either IOException (Resolver, FilePath, String))
     pure $ case snapshot of
         Left err -> Left ("source snapshot for " ++ rawEntry ++ ": " ++ show err)
@@ -227,17 +233,18 @@ snapshotFromFilesystem = snapshotFromFilesystemWith defaultLoadOptions
 snapshotFromFilesystemWith :: LoadOptions -> FilePath -> IO [(FilePath, String)]
 snapshotFromFilesystemWith options rawEntry = do
     (resolved, entry) <- resolveFilesystemInputs options rawEntry
-    (_, files, _) <- filesystemSnapshot resolved entry Nothing
+    (_, files, _) <- filesystemSnapshot ParserSeed.newImportPrefixParser resolved entry Nothing
     pure files
 
-filesystemSnapshot :: LoadOptions -> FilePath -> Maybe String -> IO (Resolver, [(FilePath, String)], String)
-filesystemSnapshot options rawEntry source = do
+filesystemSnapshot :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Resolver, [(FilePath, String)], String)
+filesystemSnapshot newParser options rawEntry source = do
     contents <- newIORef Map.empty
     directories <- newIORef Map.empty
     visited <- newIORef Set.empty
     roots <- newIORef Map.empty
     canonicalRoots <- newIORef Map.empty
     cwd <- getCurrentDirectory
+    parser <- newParser
     let canonicalRoot root = do
             physical <- canonicalizePath root
             let path = normalizePath (if isRelative rawEntry then makeRelative cwd physical else physical)
@@ -318,12 +325,14 @@ filesystemSnapshot options rawEntry source = do
                         _ -> Nothing
                 readRootProbes target targetPkg rest
                 walkModule target targetPkg name False
-        walkImports root pkg unitNoPrelude text = case ParserSeed.parseImportPrefix text of
-            Left err | ParserSeed.toolFailure err -> ioError (userError err)
-                     | otherwise -> pure ()
-            Right imports -> do
-                when (not unitNoPrelude) $ forM_ preludeImportPaths (walkImportPath root pkg)
-                forM_ imports (walkImportPath root pkg . importPath)
+        walkImports root pkg unitNoPrelude text = do
+            imports <- parser text
+            case imports of
+                Left err | ParserSeed.toolFailure err -> ioError (userError err)
+                         | otherwise -> pure ()
+                Right paths -> do
+                    when (not unitNoPrelude) $ forM_ preludeImportPaths (walkImportPath root pkg)
+                    forM_ paths (walkImportPath root pkg . importPath)
     case source of
         Just text -> do
             modifyIORef' contents (Map.insert entry text)
@@ -464,8 +473,11 @@ loadRequest kind snapshot =
 -- A snapshot of the filesystem as loading the entry reads it (or of the given source as the entry, read from standard
 -- input)
 captureSnapshot :: LoadOptions -> FilePath -> Maybe String -> IO (Either String Snapshot)
-captureSnapshot options rawEntry source = do
-    captured <- captureFilesystemInput options (maybe rawEntry (const "<stdin>.tersus") source) source
+captureSnapshot = captureSnapshotWithParser ParserSeed.newImportPrefixParser
+
+captureSnapshotWithParser :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Either String Snapshot)
+captureSnapshotWithParser newParser options rawEntry source = do
+    captured <- captureFilesystemInputWith newParser options (maybe rawEntry (const "<stdin>.tersus") source) source
     pure (fmap (\(resolver, entry, _) -> Snapshot resolver entry (source /= Nothing)) captured)
 
 -- The module a load of the snapshot enters at (loadLayout in load.tersus): a program alone, or one from standard input,
