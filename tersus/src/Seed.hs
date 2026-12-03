@@ -107,7 +107,7 @@ cachedParserSeed = do
     case present of
         Ok (Just exe) -> pure (Ok exe)
         _ -> do
-            built <- try (parallelBuilds [buildParserSeed >>= stopOnRefusal, besides cachedSeed, besides cachedFrontendSeed])
+            built <- try (parallelBuilds [buildParserSeed >>= stopOnRefusal, besides cachedSeed, besidesFrontend])
             pure $ case built of
                 Left (SeedRefused e) -> Error e
                 Right results -> head results
@@ -117,6 +117,11 @@ cachedParserSeed = do
         Error e -> throwIO (SeedRefused e)
         ok -> pure ok
     besides build = (try build :: IO (Either SomeException (Result FilePath String))) >> pure (Error "unused")
+    besidesFrontend = do
+        ok <- try emitterSeedFile :: IO (Either SomeException (Result FilePath String))
+        case ok of
+            Right (Ok _) -> besides cachedFrontendSeed
+            _ -> pure (Error "unused")
 
 newtype SeedRefused = SeedRefused String
     deriving (Show)

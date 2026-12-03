@@ -13,9 +13,12 @@ module Bootstrap
     , emitWith
     ) where
 
+import System.Exit (ExitCode (..))
+
 import qualified Mir as M
 import MirData (writeOwnedProgram)
-import Native (buildExecutable, runWithInput)
+import MirPass (runToolString)
+import Native (buildExecutable)
 import MirHousekeeping (emitFusedWith, emitterEntry, ownedToolWith)
 import Pipeline (compileSource, prepareForNative)
 import Seed (cachedSeed, compilerSnapshotHash, seedHash, seedSha256, seedUrl, stageZero)
@@ -56,7 +59,15 @@ stageOne compiler output = do
 
 -- What the emitter at the path writes for the MIR as data: its IR, or its reason (on the standard error) for refusing the program (Native.runWithInput)
 emitWith :: FilePath -> String -> IO (Result String String)
-emitWith = runWithInput
+emitWith exe input = do
+    (code, out, err) <- runToolString exe input
+    pure $ case code of
+        ExitSuccess
+            | out == "1\n" && not (null err) -> Error (dropWhileEnd' (== '\n') (decodeUtf8 err))
+            | otherwise -> Ok out
+        ExitFailure _ -> Error (dropWhileEnd' (== '\n') (decodeUtf8 err))
+  where
+    dropWhileEnd' p = reverse . dropWhile p . reverse
 
 -- Stage 1 in the cache, built (from stage 0, which is built too if it is not there) if it is not there yet
 cachedEmitter :: IO (Result FilePath String)

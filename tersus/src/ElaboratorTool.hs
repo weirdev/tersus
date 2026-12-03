@@ -20,29 +20,221 @@ module ElaboratorTool
     , sourceLoader
     ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (IOException, finally, try)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
+import Control.Exception (IOException, bracket_, finally, mask, mask_, onException, try)
 import qualified Data.ByteString.Char8 as B
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (dropWhileEnd, isInfixOf)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (Handle, hClose, hSetBinaryMode)
+import System.IO (BufferMode (..), Handle, IOMode (ReadMode), hClose, hFlush, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Process (CreateProcess (..), StdStream (..), proc, waitForProcess, withCreateProcess)
+import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFileStatus, modificationTime, statusChangeTime)
+import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), cleanupProcess, proc, waitForProcess, withCreateProcess)
+import System.Timeout (timeout)
 
 import BuiltinTable (builtinTableText)
 import ElaborateRequest
 import {-# SOURCE #-} ElaboratorNative (frontendStage, productionTools)
 import Hash (fingerprint)
-import Native (raiseStack, withPipeReader)
+import Native (availableProcessors, raiseStack, spawnShared, withPipeReader)
 import PreludeSource (elaboratePackageFiles, frontendSeedSources)
 import qualified ParserSeed
 import Seed (cachedFrontendSeed, cachedParserSeed)
 import Utils
 
+data Worker = Worker
+    { wIn :: !Handle
+    , wOut :: !Handle
+    , wErr :: !Handle
+    , wProc :: !ProcessHandle
+    , wSeen :: !(IORef (Set.Set String))
+    }
+
+data ExePool = ExePool
+    { epIdle :: !(MVar [Worker])
+    , epSlots :: !QSem
+    }
+
+type ExeKey = (FilePath, DeviceID, FileID, EpochTime, EpochTime, FileOffset)
+
+isNativeBinary :: FilePath -> IO Bool
+isNativeBinary exe = do
+    hdr <- try (withBinaryFile exe ReadMode (`B.hGet` 4)) :: IO (Either IOException B.ByteString)
+    pure $ case hdr of
+        Right bs -> bs == B.pack "\x7fELF"
+        Left _ -> False
+
+executableKey :: FilePath -> IO (Maybe ExeKey)
+executableKey exe = do
+    status <- try (getFileStatus exe) :: IO (Either IOException FileStatus)
+    case status of
+        Right st | fileSize st >= 4096 -> do
+            native <- isNativeBinary exe
+            pure $ if native
+                then Just (exe, deviceID st, fileID st, modificationTime st, statusChangeTime st, fileSize st)
+                else Nothing
+        _ -> pure Nothing
+
+{-# NOINLINE workerPools #-}
+workerPools :: MVar (Map.Map ExeKey ExePool)
+workerPools = unsafePerformIO (newMVar Map.empty)
+
+{-# NOINLINE workerSupport #-}
+workerSupport :: MVar (Map.Map ExeKey Bool)
+workerSupport = unsafePerformIO (newMVar Map.empty)
+
+{-# NOINLINE logWorkerStats #-}
+logWorkerStats :: Bool
+logWorkerStats = unsafePerformIO ((== Just "1") <$> lookupEnv "TERSUS_WORKER_STATS")
+
+-- (requests, spawns, blockHits, blockMisses, fallbacks)
+{-# NOINLINE workerStats #-}
+workerStats :: IORef (Int, Int, Int, Int, Int)
+workerStats = unsafePerformIO (newIORef (0, 0, 0, 0, 0))
+
+recordStat :: (Int, Int, Int, Int, Int) -> IO ()
+recordStat (dr, ds, dh, dm, df)
+    | not logWorkerStats = pure ()
+    | otherwise = do
+        (r, s, h, m, f) <- atomicModifyIORef' workerStats $ \(r0, s0, h0, m0, f0) ->
+            let r1 = r0 + dr
+                s1 = s0 + ds
+                h1 = h0 + dh
+                m1 = m0 + dm
+                f1 = f0 + df
+             in ((r1, s1, h1, m1, f1), (r1, s1, h1, m1, f1))
+        if dr > 0 && (r == 1 || r `mod` 100 == 0)
+            then hPutStrLn stderr ("[fe-worker] reqs=" ++ show r ++ " spawns=" ++ show s ++ " hits=" ++ show h ++ " misses=" ++ show m ++ " fallbacks=" ++ show f)
+            else pure ()
+
+getExePool :: ExeKey -> IO ExePool
+getExePool key = modifyMVar workerPools $ \pools -> case Map.lookup key pools of
+    Just pool -> pure (pools, pool)
+    Nothing -> do
+        procs <- availableProcessors
+        idle <- newMVar []
+        slots <- newQSem (max 1 procs)
+        let pool = ExePool idle slots
+        pure (Map.insert key pool pools, pool)
+
+closeWorker :: Worker -> IO ()
+closeWorker w = mask_ $ do
+    _ <- try (cleanupProcess (Just (wIn w), Just (wOut w), Just (wErr w), wProc w)) :: IO (Either IOException ())
+    pure ()
+
+spawnWorker :: FilePath -> IO (Either String Worker)
+spawnWorker exe = do
+    created <- try (spawnShared (proc "/bin/sh" ["-c", raiseStack, exe, "worker"]){std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
+    case created of
+        Left e -> pure (Left (show e))
+        Right (Just hin, Just hout, Just herr, ph) -> do
+            mapM_ (`hSetBinaryMode` True) [hin, hout, herr]
+            hSetBuffering hin (BlockBuffering Nothing)
+            hSetBuffering hout (BlockBuffering Nothing)
+            seenRef <- newIORef Set.empty
+            let w = Worker hin hout herr ph seenRef
+            ok <- try (timeout 5000000 $ do
+                B.hPut hin (B.pack "tersus-worker-hello 1\n")
+                hFlush hin
+                line <- B.hGetLine hout
+                pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))
+            case ok of
+                Right (Just True) -> do
+                    recordStat (0, 1, 0, 0, 0)
+                    pure (Right w)
+                _ -> do
+                    closeWorker w
+                    pure (Left "worker mode not supported")
+        Right handles -> do
+            _ <- try (cleanupProcess handles) :: IO (Either IOException ())
+            pure (Left "no pipes to the elaborator worker")
+
+callWorker :: Worker -> B.ByteString -> IO (Either String [B.ByteString])
+callWorker w payload = do
+    wrote <- try (B.hPut (wIn w) payload >> hFlush (wIn w)) :: IO (Either IOException ())
+    case wrote of
+        Left e -> pure (Left ("write failed: " ++ show e))
+        Right () -> readUntilMarker (wOut w) []
+  where
+    endOk = B.pack "tersus-worker-end 0"
+    endErr = B.pack "tersus-worker-end 1"
+    readUntilMarker hout acc = do
+        mline <- try (B.hGetLine hout) :: IO (Either IOException B.ByteString)
+        case mline of
+            Left e -> pure (Left ("read failed: " ++ show e))
+            Right line
+                | line == endOk -> pure (Right (reverse acc))
+                | line == endErr -> pure (Left "worker reported malformed request")
+                | otherwise -> readUntilMarker hout (line : acc)
+
+runViaWorker :: FilePath -> [WorkerPart] -> IO (Maybe [B.ByteString])
+runViaWorker exe parts = do
+    mKey <- executableKey exe
+    case mKey of
+        Nothing -> recordStat (0, 0, 0, 0, 1) >> pure Nothing
+        Just key -> do
+            supported <- Map.lookup key <$> readMVar workerSupport
+            if supported == Just False
+                then recordStat (0, 0, 0, 0, 1) >> pure Nothing
+                else do
+                    pool <- getExePool key
+                    bracket_ (waitQSem (epSlots pool)) (signalQSem (epSlots pool)) $ mask $ \restore -> do
+                        mIdle <- modifyMVar (epIdle pool) $ \ws -> case ws of
+                            [] -> pure ([], Nothing)
+                            w : rest -> pure (rest, Just w)
+                        mWorker <- case mIdle of
+                            Just w -> pure (Just w)
+                            Nothing -> do
+                                spawned <- restore (spawnWorker exe)
+                                case spawned of
+                                    Right w -> do
+                                        modifyMVar_ workerSupport (pure . Map.insert key True)
+                                        pure (Just w)
+                                    Left _ -> do
+                                        modifyMVar_ workerSupport (pure . Map.insert key False)
+                                        recordStat (0, 0, 0, 0, 1)
+                                        pure Nothing
+                        case mWorker of
+                            Nothing -> pure Nothing
+                            Just w -> do
+                                seen0 <- readIORef (wSeen w)
+                                let (payload, seen1, hits, misses) = renderWorkerPayload seen0 parts
+                                res <- restore (callWorker w payload) `onException` closeWorker w
+                                case res of
+                                    Right linesOut -> do
+                                        if B.length payload > 2097152 || length linesOut > 20000
+                                            then closeWorker w
+                                            else do
+                                                writeIORef (wSeen w) seen1
+                                                modifyMVar_ (epIdle pool) (pure . (w :))
+                                        recordStat (1, 0, hits, misses, 0)
+                                        pure (Just linesOut)
+                                    Left _ -> do
+                                        closeWorker w
+                                        recordStat (0, 0, 0, 0, 1)
+                                        pure Nothing
+
 runElaborator :: FilePath -> Request -> IO (Result Response String)
-runElaborator exe rq = case writeRequest rq of
-    Error e -> pure (Error e)
-    Ok text -> (`bindResult` transportMatches (rqProtocols rq /= Nothing)) <$> runElaboratorText exe text
+runElaborator exe rq
+    | not (null (rqLibraries rq)) = singleShot
+    | otherwise = do
+        prepared <- prepareWorkerRequest rq
+        case prepared of
+            Error e -> pure (Error e)
+            Ok parts -> do
+                mOut <- runViaWorker exe parts
+                case mOut of
+                    Just ls -> pure (readResponseBytes ls `bindResult` transportMatches (rqProtocols rq /= Nothing))
+                    Nothing -> singleShot
+  where
+    singleShot = case writeRequest rq of
+        Error e -> pure (Error e)
+        Ok text -> (`bindResult` transportMatches (rqProtocols rq /= Nothing)) <$> runElaboratorText exe text
 
 runElaboratorText :: FilePath -> String -> IO (Result Response String)
 runElaboratorText exe text = (`bindResult` readResponseBytes) <$> runElaboratorRaw exe text
@@ -77,9 +269,19 @@ runElaboratorReading readStream exe text = do
 type Loader = LoadRequest -> LoadResponse
 
 runLoader :: FilePath -> LoadRequest -> IO (Result LoadResponse String)
-runLoader exe rq = case writeLoadRequest rq of
-    Error e -> pure (Error e)
-    Ok text -> (`bindResult` (\ls -> readLoadResponseBytes rq ls `bindResult` loadTransportMatches (lrProtocols rq /= Nothing))) <$> runElaboratorRaw exe text
+runLoader exe rq = do
+    prepared <- prepareWorkerLoadRequest rq
+    case prepared of
+        Error e -> pure (Error e)
+        Ok parts -> do
+            mOut <- runViaWorker exe parts
+            case mOut of
+                Just ls -> pure (readLoadResponseBytes rq ls `bindResult` loadTransportMatches (lrProtocols rq /= Nothing))
+                Nothing -> singleShot
+  where
+    singleShot = case writeLoadRequest rq of
+        Error e -> pure (Error e)
+        Ok text -> (`bindResult` (\ls -> readLoadResponseBytes rq ls `bindResult` loadTransportMatches (lrProtocols rq /= Nothing))) <$> runElaboratorRaw exe text
 
 -- A load the executable cannot answer refuses it, with a reason that says the tool failed
 {-# NOINLINE nativeLoader #-}
