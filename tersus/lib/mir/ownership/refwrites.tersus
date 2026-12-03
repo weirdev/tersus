@@ -1,10 +1,31 @@
 import data::codec::codec { Type };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl };
 import mir::support::support { lookupDecl, ownerOf, variantsOf };
-import mir::ownership::common { Rewrite, fieldsOf, stepsType, localTypeIn, getLocal, freshLocal, concatStatements, nextLocal, singleton, pair, triple };
+import mir::ownership::common { Rewrite, fieldsOf, stepsType, localTypeIn, getLocal, freshLocal, concatStatements, nextLocal, singleton, pair, triple, intSetHas };
 import mir::ownership::rewrite { sortLocals };
 
 fn placeType(p: &Program, locals: &List<LocalDecl>, root: Int, steps: &List<RefStep>) -> Type ~ { return stepsType(p, localTypeIn(locals, root), steps); };
+fn isRefOrParam(ty: &Type) -> Bool [{ }] [{ }] {
+    return ty is Type::TRef || ty is Type::TMutRef || ty is Type::TParam || ty is Type::TVar;
+};
+fn mustExpandMutPlace(p: &Program, locals: &List<LocalDecl>, root: Int, steps: &List<RefStep>) -> Bool ~ {
+    ty = localTypeIn(locals, root);
+    if isRefOrParam(&ty) { return true; };
+    for step in steps {
+        if step is RefStep::Field {
+            f = step as RefStep::Field;
+            found = false;
+            for field in fieldsOf(p, f.ctor) {
+                if field.name = f.field { ty = clone(field.ty); found = true; };
+            };
+            if !found { return true; };
+        } else {
+            ty = stepsType(p, &ty, singleton(clone(step)));
+        };
+        if isRefOrParam(&ty) { return true; };
+    };
+    return false;
+};
 fn tailSteps(steps: &List<RefStep>) -> List<RefStep> ~ { out = []; if size(steps) > 0 { for i in 1..size(steps) { out = push(out, clone(get(steps, i))); }; }; return out; };
 fn expandPlace(p: &Program, root: Int, steps: &List<RefStep>, value: &Operand, r: &mut Rewrite) -> List<Statement> ~ {
     if size(steps) = 0 { return singleton(Statement::Assign { local: root, rv: Rvalue::Use { o: clone(value) } }); };
@@ -38,6 +59,14 @@ fn expandStatement(p: &Program, f: &Function, st: &Statement, r: &mut Rewrite) -
     if !(st is Statement::AssignRef) { return singleton(clone(st)); };
     a = st as Statement::AssignRef; ty = getLocal(f, a.local).ty;
     if ty is Type::TRef || ty is Type::TMutRef { return singleton(clone(st)); };
+    if intSetHas(f.mutBorrowed, a.local) && !mustExpandMutPlace(p, r.locals, a.local, a.steps) {
+        if !(a.rv is Rvalue::Use) && !(a.rv is Rvalue::Deref) {
+            targetType = placeType(p, r.locals, a.local, a.steps);
+            temp = freshLocal(&mut *r, targetType);
+            return pair(Statement::Assign { local: temp, rv: clone(a.rv) }, Statement::AssignRef { local: a.local, steps: clone(a.steps), rv: Rvalue::Use { o: Operand::Copy { local: temp } } });
+        };
+        return singleton(clone(st));
+    };
     before = []; value = Operand::Copy { local: 0 };
     if a.rv is Rvalue::Use { value = clone((a.rv as Rvalue::Use).o); }
     else {
@@ -47,19 +76,24 @@ fn expandStatement(p: &Program, f: &Function, st: &Statement, r: &mut Rewrite) -
     };
     return concatStatements(before, expandPlace(p, a.local, a.steps, value, &mut *r));
 };
-fn hasExpandableWrites(f: &Function) -> Bool ~ {
+fn hasExpandableWrites(p: &Program, f: &Function) -> Bool ~ {
     for b in f.blocks {
         for st in b.stmts {
             if st is Statement::AssignRef {
-                ty = getLocal(f, (st as Statement::AssignRef).local).ty;
-                if !(ty is Type::TRef) && !(ty is Type::TMutRef) { return true; };
+                a = st as Statement::AssignRef;
+                ty = getLocal(f, a.local).ty;
+                if !(ty is Type::TRef) && !(ty is Type::TMutRef) {
+                    if !intSetHas(f.mutBorrowed, a.local) { return true; };
+                    if mustExpandMutPlace(p, f.locals, a.local, a.steps) { return true; };
+                    if !(a.rv is Rvalue::Use) && !(a.rv is Rvalue::Deref) { return true; };
+                };
             };
         };
     };
     return false;
 };
 fn expandFunction(p: &Program, f: &Function) -> Function ~ {
-    if !hasExpandableWrites(f) { return clone(f); };
+    if !hasExpandableWrites(p, f) { return clone(f); };
     r = Rewrite { next: nextLocal(f.locals), locals: clone(f.locals), aliases: [], sources: [] };
     blocks = [];
     for b in f.blocks {
