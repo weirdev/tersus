@@ -151,7 +151,7 @@ planListLowering library program
         (Just own, Just original) -> body own == body original || body own == body erasedFn
         _ -> False
     body f = (fnParams f, fnReturns f, fnTypeParams f, fnSizeParams f, fnLocals f, fnBlocks f)
-    listHelperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled"])
+    listHelperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled"])
     boxHelperNames = Set.fromList (map nativeHelperName ["boxNew", "boxUnbox"])
     wanted = storageModules program
     wantedHelpers =
