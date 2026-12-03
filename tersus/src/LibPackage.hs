@@ -1,3 +1,4 @@
+{-# LANGUAGE MagicHash #-}
 module LibPackage
     ( LibPackage (..)
     , libPackage
@@ -15,6 +16,7 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, tryReadMVar)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import System.IO.Unsafe (unsafePerformIO)
 
 import ElaborateRequest (Library (..), LoadKind (..), LoadRequest (..), LoadResponse (..), Response (..), acceptedOwnership)
@@ -137,16 +139,24 @@ stripCoreStorageHelpers program =
             , M.progMain = cleanMain
             }
 
+{-# NOINLINE coreUnitCache #-}
+coreUnitCache :: MVar (Maybe (M.Program, M.Program))
+coreUnitCache = unsafePerformIO (newMVar Nothing)
+
+cachedCoreExport :: M.Program -> M.Program
+cachedCoreExport program = unsafePerformIO $ modifyMVar coreUnitCache $ \cached -> case cached of
+    Just (raw, exported) | isTrue# (reallyUnsafePtrEquality# raw program) || raw == program -> pure (cached, exported)
+    _ ->
+        let cleaned = stripCoreStorageHelpers program
+            exported =
+                cleaned
+                    { M.progCaptureStorage = Map.restrictKeys (M.progGenerics cleaned) (Set.fromList [stdName "core/types" "List", stdName "core/types" "Box"])
+                    }
+         in pure (Just (program, exported), exported)
+
 libUnit :: LibPackage -> String -> Result (ModuleId, M.Program) String
 libUnit pkg name = case Map.lookup name (libPrograms pkg) of
     Just program
-        | name == "core" ->
-            let cleaned = stripCoreStorageHelpers program
-             in Ok
-                    ( libModuleId name
-                    , cleaned
-                        { M.progCaptureStorage = Map.restrictKeys (M.progGenerics cleaned) (Set.fromList [stdName "core/types" "List", stdName "core/types" "Box"])
-                        }
-                    )
+        | name == "core" -> Ok (libModuleId name, cachedCoreExport program)
         | otherwise -> Ok (libModuleId name, program)
     Nothing -> Error ("internal: no compiled unit for std module " ++ name)

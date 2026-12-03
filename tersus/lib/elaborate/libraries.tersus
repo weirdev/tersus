@@ -1,37 +1,104 @@
-import data::ast::ast { AstEntry, AstNode };
-import data::reader::reader { readRecords };
+import data::ast::ast { AstEntry, AstNode, AstProgram };
+import data::codec::codec { Parsed, catStrings, done };
+import data::reader::reader { parseAstLines, readRecords };
 import elaborate::records { nodeIn };
 import elaborate::resolve { Line, countAt, quotedAt, readLine, textAt, wordIs };
 
 // Precompiled installed-std interface cache entries and interface helpers shared by elaborate and units.
 
-struct Lib { name: String, imports: List<String>, key: String, lines: List<String> };
+struct Blocks { seen: HashMap<String, AstProgram>, block: Parsed<AstProgram>, key: String };
+
+fn badAstBlock() -> Parsed<AstProgram> ~ {
+    return Parsed<AstProgram> { value: AstProgram { stage: "", nodes: [], root: 0 }, pos: 0, ok: false };
+};
+
+fn readBlockWith(seen: HashMap<String, AstProgram>, worker: Bool, cacheData: Bool) -> Blocks ~ {
+    bad = badAstBlock();
+    line = readLine();
+    if worker && wordIs(&line, 0, "data-use") && size(line.words) = 2 && !quotedAt(&line, 1) {
+        key = catStrings("k:", textAt(&line, 1));
+        if !HashMap::contains(&seen, &key) { return Blocks { seen: seen, block: bad, key: "" }; };
+        known = HashMap::lookup(&seen, &key, AstProgram { stage: "", nodes: [], root: 0 });
+        return Blocks { seen: seen, block: done(known, 0), key: key };
+    };
+    if worker && wordIs(&line, 0, "data-put") && size(line.words) = 3 && !quotedAt(&line, 1) {
+        n = countAt(&line, 2);
+        if n < 2 { return Blocks { seen: seen, block: bad, key: "" }; };
+        lines = readRecords(n);
+        if !lines.ok { return Blocks { seen: seen, block: bad, key: "" }; };
+        parsed = parseAstLines(&lines.value);
+        if !parsed.ok { return Blocks { seen: seen, block: parsed, key: "" }; };
+        key = catStrings("k:", textAt(&line, 1));
+        kept = clone(parsed.value);
+        return Blocks { seen: seen.insert(clone(key), kept), block: parsed, key: key };
+    };
+    if !wordIs(&line, 0, "data") || size(line.words) != 2 { return Blocks { seen: seen, block: bad, key: "" }; };
+    n = countAt(&line, 1);
+    if n < 2 { return Blocks { seen: seen, block: bad, key: "" }; };
+    lines = readRecords(n);
+    if !lines.ok { return Blocks { seen: seen, block: bad, key: "" }; };
+    if !cacheData {
+        parsed = parseAstLines(&lines.value);
+        if !parsed.ok { return Blocks { seen: seen, block: parsed, key: "" }; };
+        return Blocks { seen: seen, block: parsed, key: "" };
+    };
+    key = blockKey(&lines.value);
+    if HashMap::contains(&seen, &key) {
+        known = HashMap::lookup(&seen, &key, AstProgram { stage: "", nodes: [], root: 0 });
+        return Blocks { seen: seen, block: done(known, 0), key: key };
+    };
+    parsed = parseAstLines(&lines.value);
+    if !parsed.ok { return Blocks { seen: seen, block: parsed, key: "" }; };
+    kept = clone(parsed.value);
+    return Blocks { seen: seen.insert(clone(key), kept), block: parsed, key: key };
+};
+
+struct Lib { name: String, imports: List<String>, key: String, cached: Bool, lines: List<String> };
 impl Clone for Lib { };
 
-struct Catalog { ok: Bool, libs: List<Lib> };
+struct Catalog { ok: Bool, libs: List<Lib>, seen: HashMap<String, AstProgram> };
 
-fn readCatalog(header: &Line) -> Catalog ~ {
-    bad = Catalog { ok: false, libs: [] };
+fn readCatalogWith(header: &Line, seen: HashMap<String, AstProgram>, worker: Bool) -> Catalog ~ {
     n = countAt(header, 1);
-    if n < 1 || size(header.words) != 2 { return bad; };
+    if n < 1 || size(header.words) != 2 { return Catalog { ok: false, libs: [], seen: seen }; };
     libs = [];
     for i in 0..n {
         line = readLine();
         k = countAt(&line, 2);
-        if !wordIs(&line, 0, "library") || !quotedAt(&line, 1) || k < 0 || size(line.words) != 3 + k { return bad; };
+        if !wordIs(&line, 0, "library") || !quotedAt(&line, 1) || k < 0 || size(line.words) != 3 + k { return Catalog { ok: false, libs: [], seen: seen }; };
         imports = [];
         for j in 0..k {
-            if !quotedAt(&line, 3 + j) { return bad; };
+            if !quotedAt(&line, 3 + j) { return Catalog { ok: false, libs: [], seen: seen }; };
             imports = push(imports, textAt(&line, 3 + j));
         };
         dataLine = readLine();
-        count = countAt(&dataLine, 1);
-        if !wordIs(&dataLine, 0, "data") || size(dataLine.words) != 2 || count < 2 { return bad; };
-        lines = readRecords(count);
-        if !lines.ok { return bad; };
-        libs = push(libs, Lib { name: textAt(&line, 1), imports: imports, key: blockKey(&lines.value), lines: lines.value });
+        if worker && wordIs(&dataLine, 0, "data-use") && size(dataLine.words) = 2 && !quotedAt(&dataLine, 1) {
+            key = catStrings("k:", textAt(&dataLine, 1));
+            if !HashMap::contains(&seen, &key) { return Catalog { ok: false, libs: [], seen: seen }; };
+            libs = push(libs, Lib { name: textAt(&line, 1), imports: imports, key: key, cached: true, lines: [] });
+        } else if worker && wordIs(&dataLine, 0, "data-put") && size(dataLine.words) = 3 && !quotedAt(&dataLine, 1) {
+            count = countAt(&dataLine, 2);
+            if count < 2 { return Catalog { ok: false, libs: [], seen: seen }; };
+            lines = readRecords(count);
+            if !lines.ok { return Catalog { ok: false, libs: [], seen: seen }; };
+            parsed = parseAstLines(&lines.value);
+            if !parsed.ok { return Catalog { ok: false, libs: [], seen: seen }; };
+            key = catStrings("k:", textAt(&dataLine, 1));
+            seen = seen.insert(clone(key), parsed.value);
+            libs = push(libs, Lib { name: textAt(&line, 1), imports: imports, key: key, cached: true, lines: [] });
+        } else {
+            count = countAt(&dataLine, 1);
+            if !wordIs(&dataLine, 0, "data") || size(dataLine.words) != 2 || count < 2 { return Catalog { ok: false, libs: [], seen: seen }; };
+            lines = readRecords(count);
+            if !lines.ok { return Catalog { ok: false, libs: [], seen: seen }; };
+            libs = push(libs, Lib { name: textAt(&line, 1), imports: imports, key: blockKey(&lines.value), cached: false, lines: lines.value });
+        };
     };
-    return Catalog { ok: true, libs: libs };
+    return Catalog { ok: true, libs: libs, seen: seen };
+};
+
+fn readCatalog(header: &Line) -> Catalog ~ {
+    return readCatalogWith(header, HashMap::new(), false);
 };
 
 fn blockKey(lines: &List<String>) -> String ~ {

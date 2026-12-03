@@ -39,6 +39,7 @@ module MirHousekeeping
     , cachedParser
     , parserInput
     , parserIr
+    , prepareEmitterInput
     , emitterKey
     , parserKey
     , validationEntry
@@ -53,8 +54,7 @@ module MirHousekeeping
 import MirCopies (withoutGeneric)
 import Data.List (isPrefixOf)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar, withMVar)
-import Control.Exception (IOException, bracket, bracket_, evaluate, finally, try)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Control.Exception (IOException, bracket, evaluate, finally, try)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Directory (doesFileExist, getFileSize, getModificationTime, removeFile, renameFile)
@@ -73,11 +73,11 @@ import LibPackage (LibPackage (..), libModuleId, libPackage)
 import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
-import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith)
+import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith, runToolString)
 import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
-import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runWithInputFull, runtimeIdentity)
+import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runtimeIdentity)
 import Seed (emitterSeedFile, seedSha256, frontendSeedSha256, parserSeedSha256,
     cachedFrontendSeed, cachedSeed, cachedParserSeed, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
@@ -310,7 +310,7 @@ ownershipPassWith getTool pass program = case serialized of
     output <- case tool of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            (code, out, errors) <- runWithInputFull exe request
+            (code, out, errors) <- runToolString exe request
             pure $ case code of
                 ExitFailure n -> Error ("the ownership tool exited with " ++ show n ++ ": " ++ trimEnd errors)
                 ExitSuccess
@@ -336,10 +336,22 @@ ownedWith emitter program = do
         Error e -> pure (Error e)
         Ok lowered -> monomorphizeOwnershipWith (pure (ToolNative emitter)) lowered
 
+{-# NOINLINE ownedToolCache #-}
+ownedToolCache :: MVar (Map.Map (FilePath, FilePath) Program)
+ownedToolCache = unsafePerformIO (newMVar Map.empty)
+
 ownedToolWith :: FilePath -> FilePath -> IO (Result Program String)
-ownedToolWith emitter entry = case toolProgram entry of
-    Error e -> pure (Error e)
-    Ok program -> ownedWith emitter program
+ownedToolWith emitter entry = do
+    cached <- modifyMVar ownedToolCache (\m -> pure (m, Map.lookup (emitter, entry) m))
+    case cached of
+        Just owned -> pure (Ok owned)
+        Nothing -> case toolProgram entry of
+            Error e -> pure (Error e)
+            Ok program -> do
+                result <- ownedWith emitter program
+                case result of
+                    Ok owned -> modifyMVar ownedToolCache (\m -> pure (Map.insert (emitter, entry) owned m, Ok owned))
+                    Error e -> pure (Error e)
 
 verifyIO :: Bool -> Program -> IO (Result () String)
 verifyIO hasPack program = do
@@ -347,7 +359,7 @@ verifyIO hasPack program = do
     case checkerOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
-            (code, out, errors) <- runWithInputFull exe ("pass verify\n" ++ writeProgram program)
+            (code, out, errors) <- runToolString exe ("pass verify\n" ++ writeProgram program)
             pure $ case code of
                 ExitSuccess -> verdict out errors
                 ExitFailure n -> Error ("the MIR checker exited with " ++ show n ++ ": " ++ trimEnd errors)
@@ -362,13 +374,16 @@ verifyIO hasPack program = do
     verdict out _ = Error ("the checker written in Tersus answered " ++ show (take 40 out) ++ ", which is not a verdict")
 
 eraseIO :: Program -> IO (Result Program String)
-eraseIO program = do
-    tools <- housekeepingTools
+eraseIO = eraseIOWith housekeepingTools
+
+eraseIOWith :: IO Tools -> Program -> IO (Result Program String)
+eraseIOWith getTools program = do
+    tools <- getTools
     erased <- case eraserOf tools of
         ToolFailed e -> pure (Error e)
         ToolNative exe -> do
             let input = "pass erase\n" ++ writeProgramWithGhosts program
-            (code, out, errors) <- runWithInputFull exe input
+            (code, out, errors) <- runToolString exe input
             pure $ case code of
                 ExitFailure n -> Error ("native eraser exited " ++ show n ++ ": " ++ trimEnd errors ++ "; input: " ++ show (take 80 input) ++ "; stdout: " ++ show (take 80 out))
                 ExitSuccess -> if trim out == "1" then Error ("Validation failed: " ++ trimEnd errors) else Ok out
@@ -400,12 +415,6 @@ data Tools = Tools
 toolsBox :: MVar (Maybe Tools)
 toolsBox = unsafePerformIO (newMVar Nothing)
 
--- Whether recursive storage erasure is initializing the tools' common library.
--- That bootstrap reentry uses the interpreter, before taking any emitter lock.
-{-# NOINLINE buildingRef #-}
-buildingRef :: IORef Bool
-buildingRef = unsafePerformIO (newIORef False)
-
 -- Fail before forcing or memoizing any library/tool CAF on invalid seeds.
 housekeepingTools :: IO Tools
 housekeepingTools = do
@@ -415,54 +424,41 @@ housekeepingTools = do
         Ok _ -> cachedSeed
     case zero of
         Error e -> pure (Tools (ToolFailed e) (ToolFailed e))
-        Ok _ -> do
-            building <- readIORef buildingRef
-            if building
-                then interpretedToolsOnce
-                else modifyMVar toolsBox $ \made -> do
-                    live <- case made of
-                        Just tools@(Tools (ToolNative checker) (ToolNative eraser)) -> do
-                            checkerPresent <- doesFileExist checker
-                            eraserPresent <- doesFileExist eraser
-                            pure (if checkerPresent && eraserPresent then Just tools else Nothing)
-                        _ -> pure Nothing
-                    tools <- case live of
-                        Just ready -> pure ready
-                        Nothing -> nativeTools
-                    let keep = case tools of
-                            Tools (ToolNative _) (ToolNative _) -> Just tools
-                            _ -> Nothing
-                    pure (keep, tools)
-
--- The tools run by the executor, made once in this process (they are also what a call is answered with
--- while the executables are being made, when making them erases a program itself)
-{-# NOINLINE interpretedBox #-}
-interpretedBox :: MVar (Maybe Tools)
-interpretedBox = unsafePerformIO (newMVar Nothing)
-
-interpretedToolsOnce :: IO Tools
-interpretedToolsOnce = modifyMVar interpretedBox $ \made ->
-    case made of
-        Just tools -> pure (made, tools)
-        Nothing -> do
-            tools <- interpretedTools
+        Ok _ -> modifyMVar toolsBox $ \made -> do
+            live <- case made of
+                Just tools@(Tools (ToolNative checker) (ToolNative eraser)) -> do
+                    checkerPresent <- doesFileExist checker
+                    eraserPresent <- doesFileExist eraser
+                    pure (if checkerPresent && eraserPresent then Just tools else Nothing)
+                _ -> pure Nothing
+            tools <- case live of
+                Just ready -> pure ready
+                Nothing -> nativeTools
             let keep = case tools of
-                    Tools (ToolInterpreted _) (ToolInterpreted _) -> Just tools
+                    Tools (ToolNative _) (ToolNative _) -> Just tools
                     _ -> Nothing
             pure (keep, tools)
 
--- Storage erasure must use bootstrap reentry even when prepared tool inputs are cached.
 {-# NOINLINE storageBox #-}
 storageBox :: MVar (Maybe [(ModuleId, Program)])
 storageBox = unsafePerformIO (newMVar Nothing)
 
 prepareBootstrap :: IO (Result () String)
 prepareBootstrap = do
-    -- (the elaborator seed, the largest of the three, needs neither of the others)
-    built <- parallelBuilds [seeds, mapResult (const ()) <$> cachedFrontendSeed]
-    pure (case [e | Error e <- built] of
-        e : _ -> Error e
-        [] -> Ok ())
+    -- Fail fast on a missing or corrupt emitter seed before compiling the large elaborator seed in parallel.
+    present <- cachedProgramIfPresent "seed" seedHash
+    ready <- case present of
+        Ok (Just _) -> pure (Ok ())
+        Error e -> pure (Error e)
+        Ok Nothing -> mapResult (const ()) <$> emitterSeedFile
+    case ready of
+        Error e -> pure (Error e)
+        Ok () -> do
+            -- (the elaborator seed, the largest of the three, needs neither of the others)
+            built <- parallelBuilds [seeds, mapResult (const ()) <$> cachedFrontendSeed]
+            pure (case [e | Error e <- built] of
+                e : _ -> Error e
+                [] -> Ok ())
   where
     seeds = do
         parser <- cachedParserSeed
@@ -483,15 +479,6 @@ nativeTools = do
                 _ -> case [e | Error e <- built] of
                     e : _ -> Tools (ToolFailed e) (ToolFailed e)
                     [] -> Tools (ToolFailed "incomplete native tool build") (ToolFailed "incomplete native tool build")
-
-interpretedTools :: IO Tools
-interpretedTools = pure $ case (interpretedTool mirVerifyEntry, interpretedTool mirEraseEntry) of
-    (Error e, _) -> Tools (ToolFailed e) (ToolFailed e)
-    (_, Error e) -> Tools (ToolFailed e) (ToolFailed e)
-    (Ok checker, Ok eraser) -> Tools (ToolInterpreted checker) (ToolInterpreted eraser)
-
-interpretedTool :: FilePath -> Result Program String
-interpretedTool = toolProgram
 
 cachedParser :: IO (Result FilePath String)
 cachedParser = do
@@ -718,7 +705,13 @@ prepareProgram entry raw = do
                     zero <- cachedSeed
                     case zero of
                         Error e -> pure (Error e)
-                        Ok seed -> (`bindResult` writeOwnedProgram) <$> ownedWith seed program
+                        Ok seed -> do
+                            owned <- ownedWith seed program
+                            case owned of
+                                Error e -> pure (Error e)
+                                Ok readyOwned -> do
+                                    modifyMVar ownedToolCache (\m -> pure (Map.insert (seed, entry) readyOwned m, ()))
+                                    pure (writeOwnedProgram readyOwned)
             case input of
                 Error e -> pure (Nothing, Error e)
                 Ok text -> do
@@ -1048,16 +1041,25 @@ listLibrary = do
         Ok () -> modifyMVar storageBox $ \saved -> case saved of
             Just units -> pure (saved, Ok units)
             Nothing -> do
-                result <- bracket_ (writeIORef buildingRef True) (writeIORef buildingRef False) $
-                    case nativeStorage `bindResult` \(_, storageProg) -> eraseCoreStorage storageProg of
-                        Error e -> pure (Error e)
-                        Ok units -> do
-                            _ <- evaluate (sum [length (writeProgram program) | (_, program) <- units])
-                            pure (Ok units)
+                -- Use stage 0's native `pass erase` directly so initializing storage does not cycle through stage 1 or the Haskell interpreter.
+                seed <- cachedSeed
+                result <- case (seed, nativeStorage) of
+                    (Error e, _) -> pure (Error e)
+                    (_, Error e) -> pure (Error e)
+                    (Ok seedExe, Ok (_, storageProg)) -> do
+                        erasedRes <- case abiView (withoutGeneric storageProg) of
+                            Error e -> pure (Error e)
+                            Ok view -> eraseIOWith (pure (Tools (ToolNative seedExe) (ToolNative seedExe))) view
+                        case erasedRes of
+                            Error e -> pure (Error e)
+                            Ok erased -> do
+                                let units = coreStorageUnits storageProg erased
+                                _ <- evaluate (sum [length (writeProgram program) | (_, program) <- units])
+                                pure (Ok units)
                 let keep = case result of Ok units -> Just units; Error _ -> Nothing
                 pure (keep, result)
   where
-    eraseCoreStorage storageProg = eraseGhosts storageProg `bindResult` \erased ->
+    coreStorageUnits storageProg erased =
         let storage = progStorage storageProg
             dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction storageProg owner]]
             coreUnit = erased{progOwnership = Just Map.empty}
@@ -1070,7 +1072,7 @@ listLibrary = do
                 , progFunctions = Map.restrictKeys (progFunctions storageProg) dropNames
                 , progOwnership = Just Map.empty
                 }
-         in Ok [(libModuleId "core", coreUnit), (ownerSourceId, dropSourceUnit)]
+         in [(libModuleId "core", coreUnit), (ownerSourceId, dropSourceUnit)]
 
 -- Runs a program of the housekeeping with what a user of it gives on the standard input: what it wrote, what
 -- it wrote to the standard error, and its value. The interpreter reads the world the program is not given, so
