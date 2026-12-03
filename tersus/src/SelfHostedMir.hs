@@ -5,7 +5,7 @@
 -- does not fully model is reported as an Unmodeled verdict, never accepted.
 module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
-    , encode, encodeLibrary, encodePrepared, obligationNote, obligationNotePrepared
+    , encode, encodeLibrary, encodePrepared, encodePreparedTasks, obligationNote, obligationNotePrepared
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     , trackedBorrowsForTest, aliasEffectsForTest, heldParamsForTest, validationLivenessForTest
     , literalListLength, localReferenceLeavesForTest, candidateInputsForTest, candidateStatementsForTest, candidateRoundForTest
@@ -3184,8 +3184,23 @@ reachesName functions caller from target = go Set.empty [from]
         | Set.member x seen = go seen xs
         | otherwise = go (Set.insert x seen) (maybe [] callNamesOf (Map.lookup x allFns) ++ xs)
 
-block :: Aliasing -> Map.Map M.Local (Set.Set M.Local) -> Map.Map M.BlockId [Set.Set M.Local] -> Map.Map M.BlockId (Set.Set M.Local) -> Map.Map M.BlockId (Set.Set M.Local) -> [(Name, M.Local)] -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> Rules -> Maybe (Bool, MirValue) -> Bool -> M.Function -> Map.Map M.BlockId Int -> Map.Map M.BlockId (Set.Set M.BlockId) -> (M.BlockId, M.BasicBlock) -> Build -> Maybe (MirValue, Build)
-block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned types invariants functions rules termInfo allowCalls fn predecessors regions (blockId@(M.BlockId n), M.BasicBlock stmts end) b0' = do
+-- Direct-call strongly connected components over progFunctions: a call from a
+-- declared function to another declared function can reach the caller iff both
+-- belong to the same SCC.
+directRecursion :: Map.Map Name M.Function -> Map.Map Name Int
+directRecursion functions =
+    Map.fromList
+        [ (name, componentId)
+        | (componentId, scc) <- zip [0 :: Int ..] (stronglyConnComp nodes)
+        , name <- case scc of
+            AcyclicSCC n -> [n]
+            CyclicSCC ns -> ns
+        ]
+  where
+    nodes = [(name, name, [callee | callee <- callNamesOf fn, Map.member callee functions]) | (name, fn) <- Map.toList functions]
+
+block :: Aliasing -> Map.Map M.Local (Set.Set M.Local) -> Map.Map M.BlockId [Set.Set M.Local] -> Map.Map M.BlockId (Set.Set M.Local) -> Map.Map M.BlockId (Set.Set M.Local) -> [(Name, M.Local)] -> (Name -> Bool) -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> Rules -> Maybe (Bool, MirValue) -> Bool -> M.Function -> Map.Map M.BlockId Int -> Map.Map M.BlockId (Set.Set M.BlockId) -> (M.BlockId, M.BasicBlock) -> Build -> Maybe (MirValue, Build)
+block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned recurses types invariants functions rules termInfo allowCalls fn predecessors regions (blockId@(M.BlockId n), M.BasicBlock stmts end) b0' = do
     -- (the locals every path to a statement has assigned: a reference to an
     -- element is refreshed after a write of its root only where it exists)
     let b0 = b0'{buildDefined = Just (Map.findWithDefault Set.empty blockId defAssigned)}
@@ -3360,7 +3375,7 @@ block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned
         Nothing -> live `Set.union` Set.fromList [top | ref <- Set.toList live, let (top, _) = resolveRef (aliasBorrows alias) ref]
     callProof calleeOp args dest b = case calleeOp of
         M.Const (M.CFn name) -> case Map.lookup name functions of
-            Just callee | not ("builtin::" `isPrefixOf` name) -> directCall types invariants rules fn callee args dest termInfo (reachesName functions fn name (M.fnName fn)) b
+            Just callee | not ("builtin::" `isPrefixOf` name) -> directCall types invariants rules fn callee args dest termInfo (recurses name) b
             _ -> do
                 (cs, next) <- builtinCall (stripBuiltin name) args dest b
                 pure (cs, [], [], next)
@@ -4139,8 +4154,8 @@ genericClauses rules assumeMode env0 clauses b0 next0 = do
         (more, b') <- contractSteps rules True env [ProofAssert proof] b
         pure (more : chunks, b', env, next)
 
-encodeFunction :: Bool -> Storage -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> (Set.Set Name, Set.Set Name) -> Rules -> Bool -> M.Function -> Maybe (MirValue, MirValue, Integer)
-encodeFunction physical storage types invariants functions (worldReaders, inputReaders) rules allowCalls fn
+encodeFunction :: Bool -> Storage -> Map.Map Name M.TypeDecl -> Map.Map Name [ValidationStatement] -> Map.Map Name M.Function -> Map.Map Name Int -> (Set.Set Name, Set.Set Name) -> Rules -> Bool -> M.Function -> Maybe (MirValue, MirValue, Integer)
+encodeFunction physical storage types invariants functions recursionComponents (worldReaders, inputReaders) rules allowCalls fn
     | any (\(M.Local n) -> n < 0) (Map.keys (M.fnLocals fn)) = Nothing
     | length (M.fnParams fn) /= length (nub (M.fnParams fn)) = Nothing
     | M.Local 0 `elem` M.fnParams fn = Nothing
@@ -4163,7 +4178,13 @@ encodeFunction physical storage types invariants functions (worldReaders, inputR
         -- which the output contract may name)
         let (entryChunks, withRequires) = foldl (defineLocal False (M.specEnv spec)) ([], withRequires0) (contractDefinitions (M.specRequires spec))
             requires = requires0 ++ concat (reverse entryChunks)
-        let recursive = any (\name -> reachesName functions fn name (M.fnName fn)) (callNamesOf fn)
+        let callerComponent = case Map.lookup (M.fnName fn) functions of
+                Just declared | declared == fn -> Map.lookup (M.fnName fn) recursionComponents
+                _ -> Nothing
+            recurses callee = case callerComponent of
+                Just cid -> Map.lookup callee recursionComponents == Just cid
+                Nothing -> reachesName functions fn callee (M.fnName fn)
+            recursive = any recurses (callNamesOf fn)
         (variantSteps, termInfo, withVariant) <- case M.specTermination spec of
             Just (Counting expr) -> do
                 (steps, variantRef, b1) <- exprOperand (M.specEnv spec) expr withRequires
@@ -4181,7 +4202,7 @@ encodeFunction physical storage types invariants functions (worldReaders, inputR
             defAssigned = definitelyAssigned alias fn
             reassigned = reassignedParamsWith alias storage types functions fn
             addBlock (blocks, b) entry = do
-                (v, b') <- block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned types invariants functions rules termInfo allowCalls fn predecessors regions entry b
+                (v, b') <- block alias parentsOfLocals liveAfterStatements liveAtEnd defAssigned reassigned recurses types invariants functions rules termInfo allowCalls fn predecessors regions entry b
                 pure (v : blocks, b')
         (blocksNewestFirst, b) <- foldM addBlock ([], withVariant) (Map.toList (M.fnBlocks fn))
         let blocks = reverse blocksNewestFirst
@@ -4282,6 +4303,24 @@ encodeAs physical program = fmap (map withoutFunctionNotes) (encodeNoted physica
 encodePrepared :: Bool -> M.Program -> Either String [(Name, (MirValue, MirValue, Integer))]
 encodePrepared physical program = fmap (map withoutFunctionNotes) (encodeMono physical program)
 
+-- Whole-program structural checks run once up front while each function's encoding stays lazy so
+-- ValidatorNative.validationRefusals can encode, serialize, and check functions in parallel across cores.
+encodePreparedTasks :: Bool -> M.Program -> Either String [(Name, Int, Either String (MirValue, MirValue, Integer))]
+encodePreparedTasks physical program = do
+    (functions, invariants, types, rules', effects, checkedFns, witnesses) <- prepareMono physical program
+    let recursionComponents = directRecursion functions
+        encodeOne fn = case encodeFunction physical (M.progStorage program) types invariants functions recursionComponents effects rules' True fn of
+            Nothing -> Left ("an operation in " ++ M.fnName fn)
+            Just (blocks, state, entry) -> Right (withoutNotes blocks, state, entry)
+        fnTasks = [(M.fnName fn, Map.size (M.fnBlocks fn), encodeOne fn) | fn <- checkedFns]
+        witnessTasks = [(M.fnName fn, Map.size (M.fnBlocks fn), encodeOne fn) | fn <- witnesses]
+        ruleTasks = [("rule " ++ name, 1, Right (withoutNotes blocks, state, entry)) | entry@(name, _) <- Map.toList rules', Just (blocks, state, entry) <- [encodeRule rules' entry]]
+        mainFn = M.progMain program
+        mainTask = (M.fnName mainFn, Map.size (M.fnBlocks mainFn), encodeOne mainFn)
+    -- Force shared whole-program structures before parallel workers touch them.
+    seq (Map.size functions + Map.size invariants + Map.size types + Map.size rules' + Map.size recursionComponents + Set.size (fst effects) + Set.size (snd effects))
+        (Right (fnTasks ++ witnessTasks ++ ruleTasks ++ [mainTask]))
+
 withoutFunctionNotes :: (Name, (MirValue, MirValue, Integer)) -> (Name, (MirValue, MirValue, Integer))
 withoutFunctionNotes (name, (blocks, state, entry)) = (name, (withoutNotes blocks, state, entry))
 
@@ -4376,7 +4415,18 @@ retainValidationTemplates original mono = mono
     }
 
 encodeMono :: Bool -> M.Program -> Either String [(Name, (MirValue, MirValue, Integer))]
-encodeMono physical program
+encodeMono physical program = do
+    (functions, invariants, types, rules', effects, checkedFns, witnesses) <- prepareMono physical program
+    let recursionComponents = directRecursion functions
+        encodeOne fn = maybe (Left ("an operation in " ++ M.fnName fn)) (\v -> Right (M.fnName fn, v)) (encodeFunction physical (M.progStorage program) types invariants functions recursionComponents effects rules' True fn)
+    checked <- traverse encodeOne checkedFns
+    checkedConversions <- traverse encodeOne witnesses
+    main <- encodeOne (M.progMain program)
+    let ruleEntries = [("rule " ++ name, v) | entry@(name, _) <- Map.toList rules', Just v <- [encodeRule rules' entry]]
+    pure (checked ++ checkedConversions ++ ruleEntries ++ [main])
+
+prepareMono :: Bool -> M.Program -> Either String (Map.Map Name M.Function, Map.Map Name [ValidationStatement], Map.Map Name M.TypeDecl, Rules, (Set.Set Name, Set.Set Name), [M.Function], [M.Function])
+prepareMono physical program
     | Just fn <- find unsupportedFunction allFunctions = Left ("a type of a local, the result or a reference result of " ++ M.fnName fn)
     | Just (name, _) <- find (unsupportedDecl . snd) (Map.toList (M.progTypes program)) = Left ("a field type of " ++ name)
     | Just (whereUsed, _) <- find (not . validAnnotation . snd) declaredTypes = Left ("an invalid function type contract in " ++ whereUsed)
@@ -4397,7 +4447,6 @@ encodeMono physical program
             types = M.progTypes program
         rules' <- maybe (Left "an axiom or proof rule") Right (collectRules program)
         let effects = (M.readersOfInput program, inputReadersOf functions)
-            encodeOne fn = maybe (Left ("an operation in " ++ M.fnName fn)) (\v -> Right (M.fnName fn, v)) (encodeFunction physical (M.progStorage program) types invariants functions effects rules' True fn)
         conversions <- fmap (Set.toAscList . Set.fromList . concat) (traverse fnConversions allFunctions)
         case indirectCycle functions (M.progMain program) conversions of
             Just name -> Left ("potential recursion through a function value in " ++ name)
@@ -4408,11 +4457,8 @@ encodeMono physical program
             _ -> maybe (Left ("an unsupported function conversion: " ++ show (conversionName coercion))) Right
                 (conversionWitness (M.progStorage program) types functions index coercion)) (zip [1 ..] conversions)
         -- Bounded bodies and their check functions are validated generically, not again in every copy.
-        checked <- traverse encodeOne [fn | fn <- Map.elems functions, not (externFunction fn), not ("builtin::" `isPrefixOf` M.fnName fn), validated fn]
-        checkedConversions <- traverse encodeOne witnesses
-        main <- encodeOne (M.progMain program)
-        let ruleEntries = [("rule " ++ name, v) | entry@(name, _) <- Map.toList rules', Just v <- [encodeRule rules' entry]]
-        pure (checked ++ checkedConversions ++ ruleEntries ++ [main])
+        let checkedFns = [fn | fn <- Map.elems functions, not (externFunction fn), not ("builtin::" `isPrefixOf` M.fnName fn), validated fn]
+        pure (functions, invariants, types, rules', effects, checkedFns, witnesses)
   where
     allFunctions = M.progMain program : Map.elems (M.progFunctions program)
     declaredTypes = [(M.fnName f, ty) | f <- allFunctions, ty <- map M.localType (Map.elems (M.fnLocals f)) ++ maybe [] pure (M.fnReturns f)]

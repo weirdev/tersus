@@ -20,12 +20,15 @@ import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import qualified Data.ByteString.Builder as Builder
+import qualified Data.ByteString.Char8 as BS
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import GHC.IO.Handle.Lock (LockMode (..), hLock)
-import System.IO (hClose, hPutStr)
+import System.IO (hClose)
 import System.IO.Unsafe (unsafePerformIO)
 
 import qualified Mir as M
@@ -38,7 +41,7 @@ import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValid
 import MirPass (programData, runPassWith, validationMonoRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputFull, raiseStack)
-import SelfHostedMir (encode, encodeLibrary, encodePrepared, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
+import SelfHostedMir (encode, encodeLibrary, encodePrepared, encodePreparedTasks, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
 
@@ -158,12 +161,12 @@ validationRefusals raw = do
     prepared <- prepareValidationWith (nativeValidationPass Nothing) False raw
     case prepared of
         Error e -> pure (Error e)
-        Ok (producer, view) -> case encodePrepared False view of
+        Ok (producer, view) -> case encodePreparedTasks False view of
             Left what -> pure (Error (unmodeledFeature what))
-            Right functions -> stream producer view functions
+            Right tasks -> stream producer view tasks
   where
-    stream producer view functions = do
-        sized <- evaluate (forcedSizes [(name, function, functionSize function) | (name, function) <- functions])
+    stream producer view tasks = do
+        sized <- evaluate (forcedSpine tasks)
         selected <- maybe emitterIdentity (pure . Ok) producer
         case selected of
             Error e -> pure (Error e)
@@ -175,14 +178,16 @@ validationRefusals raw = do
                     (_, Error e) -> pure (Error e)
                     (Ok key, Ok exe) -> do
                         _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe)
-                        let check (_, function, _) = case serializeFunction function of
-                                Left e -> pure (Left e)
-                                Right text -> Right <$> storedOrChecked key (pure (Ok exe)) text
-                        checked <- inParallelBy (\(_, _, size) -> size) check sized
+                        let check (_, _, encoded) = case encoded of
+                                Left what -> pure (Left (unmodeledFeature what))
+                                Right function -> case serializeFunction function of
+                                    Left e -> pure (Left e)
+                                    Right text -> Right <$> storedOrChecked key (pure (Ok exe)) text
+                        checked <- inParallelBy (\(_, blocks, _) -> blocks) check sized
                         pure $ case [e | Left e <- checked] of
                             e : _ -> Error e
                             [] -> Ok [message | ((name, _, _), Right outcome) <- zip sized checked, Just message <- [failure view name outcome]]
-    forcedSizes items = foldr (\(_, _, size) rest -> size `seq` rest) () items `seq` items
+    forcedSpine items = foldr (\(name, blocks, _) rest -> fullyEvaluated name `seq` blocks `seq` rest) () items `seq` items
     failure _ name (Error e) = Just ("the compiled validator could not check " ++ name ++ ": " ++ e)
     failure view name (Ok verdict@(status, _, _))
         | status /= 0 = Just (refusalMessage False (Just view) name verdict)
@@ -312,28 +317,35 @@ oneAtATime namespace exe (text : rest) found = do
              in if status /= 0 then pure (Ok found') else oneAtATime namespace exe rest found'
 
 storedOrChecked :: String -> IO (Result FilePath String) -> String -> IO (Result (Int, Int, Int) String)
-storedOrChecked namespace exe text = withVerdictLock namespace text $ do
-    stored <- diskVerdict namespace text
-    case stored of
+storedOrChecked namespace exe text = do
+    file <- verdictFile namespace text
+    let textBytes = verdictBytes text
+    -- Verdict files are published atomically via renameFile, so a cache hit needs no lock.
+    fast <- diskVerdictAt file textBytes
+    case fast of
         Just v -> pure (Ok v)
-        Nothing -> do
-            checked <- checkOne exe text
-            case checked of
-                Error e -> pure (Error e)
-                Ok v -> storeVerdict namespace text v >> pure (Ok v)
+        Nothing -> withVerdictLockAt file $ do
+            stored <- diskVerdictAt file textBytes
+            case stored of
+                Just v -> pure (Ok v)
+                Nothing -> do
+                    checked <- checkOne exe text
+                    case checked of
+                        Error e -> pure (Error e)
+                        Ok v -> storeVerdictAt file textBytes v >> pure (Ok v)
 
 withVerdictLock :: String -> String -> IO a -> IO a
-withVerdictLock namespace text action = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> action
-        Just path -> do
-            createDirectoryIfMissing True (takeDirectory path)
-            -- (the threads of one process take turns first: a process may not open one file for writing twice, and
-            -- the second open fails instead of waiting)
-            lock <- cacheLock ("verdict " ++ path)
-            withMVar lock $ \_ ->
-                bracket (openLockHandle (path ++ ".lock")) hClose (\handle -> hLock handle ExclusiveLock >> action)
+withVerdictLock namespace text action = verdictFile namespace text >>= (`withVerdictLockAt` action)
+
+withVerdictLockAt :: Maybe FilePath -> IO a -> IO a
+withVerdictLockAt Nothing action = action
+withVerdictLockAt (Just path) action = do
+    createDirectoryIfMissing True (takeDirectory path)
+    -- (the threads of one process take turns first: a process may not open one file for writing twice, and
+    -- the second open fails instead of waiting)
+    lock <- cacheLock ("verdict " ++ path)
+    withMVar lock $ \_ ->
+        bracket (openLockHandle (path ++ ".lock")) hClose (\handle -> hLock handle ExclusiveLock >> action)
 
 -- Each text checked, as many at once as the machine has processors, the longest first
 inParallel :: (String -> IO (Result a String)) -> [String] -> IO [Result a String]
@@ -401,18 +413,19 @@ serializeFunction :: (MirValue, MirValue, Integer) -> Either String String
 serializeFunction (blocks, initial, entry) = do
     stateText <- serializeValue initial
     blocksText <- serializeValue blocks
-    pure (show entry ++ "\n" ++ stateText ++ blocksText)
+    pure (shows entry . showChar '\n' . stateText . blocksText $ "")
 
-serializeValue :: MirValue -> Either String String
+-- Keep the output as a difference list until the root so nested values don't recopy their children's text.
+serializeValue :: MirValue -> Either String ShowS
 serializeValue value = case value of
-    MInt n -> Right ("i " ++ show n ++ " ")
-    MBool b -> Right ("b " ++ (if b then "1 " else "0 "))
+    MInt n -> Right (showString "i " . shows n . showChar ' ')
+    MBool b -> Right (showString (if b then "b 1 " else "b 0 "))
     MList values -> do
         parts <- mapM serializeValue values
-        Right ("l " ++ show (length values) ++ " " ++ concat parts)
+        Right (showString "l " . shows (length values) . showChar ' ' . foldr (.) id parts)
     MData name fields -> do
         parts <- mapM (serializeValue . snd) fields
-        Right ("d n " ++ show (length name) ++ " " ++ name ++ " " ++ show (length fields) ++ " " ++ concat parts)
+        Right (showString "d n " . shows (length name) . showChar ' ' . showString name . showChar ' ' . shows (length fields) . showChar ' ' . foldr (.) id parts)
     MFn name -> Left ("a function value (" ++ name ++ ") in the data for the validator")
     MEmpty -> Left "an empty value in the data for the validator"
     MRef _ _ -> Left "a reference value in the data for the validator"
@@ -600,40 +613,43 @@ verdictFile namespace text = do
         Ok dir -> Just (dir </> ("verdicts-" ++ namespace) </> fingerprint [text])
         Error _ -> Nothing
 
+-- Compare the full request; Char8.pack would discard the high bits of characters.
+verdictBytes :: String -> BS.ByteString
+verdictBytes = BL.toStrict . Builder.toLazyByteString . Builder.stringUtf8
+
 diskVerdict :: String -> String -> IO (Maybe (Int, Int, Int))
-diskVerdict namespace text = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> pure Nothing
-        Just path -> do
-            present <- doesFileExist path
-            if not present
-                then pure Nothing
-                else do
-                    contents <- try (readFileStrict path) :: IO (Either IOException String)
-                    pure $ case contents of
-                        Right body -> case break (== '\n') body of
-                            (header, '\n' : stored) | stored == text -> case map reads (words header) of
-                                [[(status, "")], [(block, "")], [(step, "")]] -> Just (status, block, step)
-                                _ -> Nothing
+diskVerdict namespace text = verdictFile namespace text >>= (`diskVerdictAt` verdictBytes text)
+
+diskVerdictAt :: Maybe FilePath -> BS.ByteString -> IO (Maybe (Int, Int, Int))
+diskVerdictAt Nothing _ = pure Nothing
+diskVerdictAt (Just path) expected = do
+    present <- doesFileExist path
+    if not present
+        then pure Nothing
+        else do
+            contents <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+            pure $ case contents of
+                Right body -> case BS.break (== '\n') body of
+                    (header, rest)
+                        | Just ('\n', stored) <- BS.uncons rest
+                        , stored == expected -> case map reads (words (BS.unpack header)) of
+                            [[(status, "")], [(block, "")], [(step, "")]] -> Just (status, block, step)
                             _ -> Nothing
-                        Left _ -> Nothing
-  where
-    readFileStrict path = do
-        body <- readFile path
-        length body `seq` pure body
+                    _ -> Nothing
+                Left _ -> Nothing
 
 storeVerdict :: String -> String -> (Int, Int, Int) -> IO ()
-storeVerdict namespace text (status, block, step) = do
-    file <- verdictFile namespace text
-    case file of
-        Nothing -> pure ()
-        Just path -> do
-            let dir = takeDirectory path
-            outcome <- try (do
-                createDirectoryIfMissing True dir
-                (temporary, handle) <- openTempFileCloexec dir "verdict.tmp"
-                hPutStr handle (unwords (map show [status, block, step]) ++ "\n" ++ text)
-                hClose handle
-                renameFile temporary path) :: IO (Either IOException ())
-            pure (either (const ()) id outcome)
+storeVerdict namespace text verdict = verdictFile namespace text >>= (\f -> storeVerdictAt f (verdictBytes text) verdict)
+
+storeVerdictAt :: Maybe FilePath -> BS.ByteString -> (Int, Int, Int) -> IO ()
+storeVerdictAt Nothing _ _ = pure ()
+storeVerdictAt (Just path) textBytes (status, block, step) = do
+    let dir = takeDirectory path
+    outcome <- try (do
+        createDirectoryIfMissing True dir
+        (temporary, handle) <- openTempFileCloexec dir "verdict.tmp"
+        BS.hPutStr handle (BS.pack (unwords (map show [status, block, step]) ++ "\n"))
+        BS.hPutStr handle textBytes
+        hClose handle
+        renameFile temporary path) :: IO (Either IOException ())
+    pure (either (const ()) id outcome)
