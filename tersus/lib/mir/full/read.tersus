@@ -3,7 +3,7 @@ import data::reader::reader { parseAstLines };
 import data::ast::ast { AstNode, AstStatement, AstValidations };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
 import mir::full::tokens { argsEnd, integerAt, intsEnd, namesEnd, numberAt, operandsEnd, operandEnd, quotedAt, rvalueEnd, stepsEnd, textAt, tokenLine, typeEnd, word, wordIs, normalizeNumbers, normalizeTypes, sliceTokens };
-import mir::full::records { EnvEntry, envEnd, envEntries, expandEnv, listItems, mapPayloadLine, payloadMatches, payloadSlots, uniqueEntries, orderEntries, envTokens, keyOrder };
+import mir::full::records { EnvEntry, envStart, envEnd, envEntries, expandEnv, listItems, mapPayloadLine, payloadMatches, payloadSlots, uniqueEntries, orderEntries, envTokens, keyOrder };
 import mir::full::write { mapProgramPayloads };
 
 fn noFunction() -> FullFunction ~ { return FullFunction { header: [], spec: [], env: [], locals: [], loops: [], blocks: [] }; };
@@ -183,25 +183,33 @@ fn functionAt(lines: &List<List<Token>>, start: Int, shared: &List<List<EnvEntry
             while active [{ affirm at >= 0; }] ~ {
                 if at >= size(lines) { return bad; };
                 row = recordAt(lines, at); if !lineOk(&row, linkTransport) { return bad; };
-                e = expandEnv(&row, shared); if !e.ok { return bad; };
+                if envStart(&row) >= 0 {
+                    e = expandEnv(&row, shared); if !e.ok { return bad; };
+                    row = e.value;
+                };
                 if terminator(&row) { active = false; };
-                block = FullBlock { lines: push(block.lines, e.value), ..block }; at = at + 1;
+                block = FullBlock { lines: push(block.lines, row), ..block }; at = at + 1;
             };
             fun = FullFunction { blocks: push(fun.blocks, block), ..fun };
         };
     };
     end = recordAt(lines, at);
     if !wordIs(&end, 0, "end") || size(end) != 1 || !uniqueNumericRecords(&fun.locals) || !uniqueNumericRecords(&fun.loops) { return bad; };
-    ids = HashSet::new(); keys = [];
+    ids = HashSet::new(); sorted = true; prev = 0 - 1; first = true;
     for b in &fun.blocks {
         if HashSet::contains(&ids, b.id) { return bad; }; ids = ids.insert(b.id);
-        keys = push(keys, String::fromInt(b.id));
+        if !first && b.id <= prev { sorted = false; };
+        prev = b.id; first = false;
     };
-    blocks = [];
-    for i in keyOrder(&keys, true) {
-        if i >= 0 && i < size(fun.blocks) { blocks = push(blocks, clone(get(&fun.blocks, i))); };
+    if !sorted {
+        keys = [];
+        for b in &fun.blocks { keys = push(keys, String::fromInt(b.id)); };
+        blocks = [];
+        for i in keyOrder(&keys, true) {
+            if i >= 0 && i < size(fun.blocks) { blocks = push(blocks, clone(get(&fun.blocks, i))); };
+        };
+        fun = FullFunction { blocks: blocks, ..fun };
     };
-    fun = FullFunction { blocks: blocks, ..fun };
     return Parsed<FullFunction> { value: fun, pos: at + 1, ok: true };
 };
 fn uniqueNumericRecords(rows: &List<FullRecord>) -> Bool ~ {
@@ -240,15 +248,55 @@ fn functionRows(out: List<List<Token>>, fun: &FullFunction) -> List<List<Token>>
     for b in &fun.blocks { for row in &b.lines { out = push(out, clone(row)); }; };
     return out;
 };
+struct PayloadCheck { ok: Bool, seen: HashSet<Int> };
+fn checkPayloadRow(program: &FullProgram, roots: &List<Int>, row: &List<Token>, seen: HashSet<Int>) -> PayloadCheck ~ {
+    for slot in payloadSlots(row) {
+        r = integerAt(row, slot);
+        if !r.ok || r.value < 0 || r.value >= size(roots) || HashSet::contains(&seen, r.value) { return PayloadCheck { ok: false, seen: seen }; };
+        if !payloadMatches(row, slot, &program.arena, get(roots, r.value)) { return PayloadCheck { ok: false, seen: seen }; };
+        seen = seen.insert(r.value);
+    };
+    return PayloadCheck { ok: true, seen: seen };
+};
+fn checkFunctionPayloads(program: &FullProgram, roots: &List<Int>, fun: &FullFunction, seen: HashSet<Int>) -> PayloadCheck ~ {
+    c = checkPayloadRow(program, roots, &fun.spec, seen);
+    if !c.ok { return c; };
+    seen = c.seen;
+    for r in &fun.loops {
+        c = checkPayloadRow(program, roots, &r.tokens, seen);
+        if !c.ok { return c; };
+        seen = c.seen;
+    };
+    for b in &fun.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") {
+                c = checkPayloadRow(program, roots, row, seen);
+                if !c.ok { return c; };
+                seen = c.seen;
+            };
+        };
+    };
+    return PayloadCheck { ok: true, seen: seen };
+};
 fn payloadsOk(program: &FullProgram, roots: &List<Int>) -> Bool ~ {
     seen = HashSet::new();
-    for row in fullRows(program) {
-        for slot in payloadSlots(&row) {
-            r = integerAt(&row, slot);
-            if !r.ok || r.value < 0 || r.value >= size(roots) || HashSet::contains(&seen, r.value) { return false; };
-            if !payloadMatches(&row, slot, &program.arena, get(roots, r.value)) { return false; };
-            seen = seen.insert(r.value);
-        };
+    for r in &program.invariants {
+        c = checkPayloadRow(program, roots, &r.tokens, seen);
+        if !c.ok { return false; };
+        seen = c.seen;
+    };
+    for fun in &program.functions {
+        c = checkFunctionPayloads(program, roots, fun, seen);
+        if !c.ok { return false; };
+        seen = c.seen;
+    };
+    c = checkFunctionPayloads(program, roots, &program.entry, seen);
+    if !c.ok { return false; };
+    seen = c.seen;
+    for row in &program.trailer {
+        c = checkPayloadRow(program, roots, row, seen);
+        if !c.ok { return false; };
+        seen = c.seen;
     };
     return seen.size() = size(roots);
 };
@@ -284,20 +332,24 @@ fn packLoopInvariants(nodes: List<AstNode>) -> List<AstNode> ~ {
 };
 
 fn parseFull(lines: &List<List<Token>>, linkTransport: Bool) -> Parsed<FullProgram> ~ {
+    return parseFullFrom(lines, 0, linkTransport);
+};
+fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> Parsed<FullProgram> ~ {
     bad = badFull();
-    if size(lines) = 0 { return bad; };
-    header = clone(get(lines, 0));
-    if size(header) != 2 || !wordIs(&header, 0, "tersus-mir") || !wordIs(&header, 1, "3") { return bad; };
+    if start < 0 || start >= size(lines) { return bad; };
+    header = get(lines, start);
+    if size(header) != 2 || !wordIs(header, 0, "tersus-mir") || !wordIs(header, 1, "3") { return bad; };
     program = noFull();
-    at = 1;
+    at = start + 1;
     shared = [];
     phase = 0;
     owners = 0 - 1;
     declaring = true;
     while declaring [{ affirm at >= 1; }] ~ {
         if at >= size(lines) { return bad; };
-        row = recordAt(lines, at);
-        if wordIs(&row, 0, "function") || wordIs(&row, 0, "main") { declaring = false; } else {
+        raw = get(lines, at);
+        if wordIs(raw, 0, "function") || wordIs(raw, 0, "main") { declaring = false; } else {
+            row = recordAt(lines, at);
             kind = recordPhase(&row);
             if kind < phase || kind < 0 { return bad; };
             phase = kind;
@@ -336,10 +388,10 @@ fn parseFull(lines: &List<List<Token>>, linkTransport: Bool) -> Parsed<FullProgr
         };
     };
     readingFunctions = true;
-    while readingFunctions ~ {
-        row = recordAt(lines, at);
-        if !wordIs(&row, 0, "function") { readingFunctions = false; } else {
+    while readingFunctions [{ affirm at >= 0; }] ~ {
+        if at >= size(lines) || !wordIs(get(lines, at), 0, "function") { readingFunctions = false; } else {
             fun = functionAt(lines, at, &shared, linkTransport); if !fun.ok { return bad; };
+            if fun.pos < 0 { return bad; };
             program = FullProgram { functions: push(program.functions, fun.value), ..program }; at = fun.pos;
         };
     };
