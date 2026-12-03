@@ -1,8 +1,15 @@
 import data::codec::codec { Type };
-import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, TypeDecl, Variant, Field, isStorageBox };
+import mir::reader::reader { declIndex, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, TypeDecl, Variant, Field, isStorageBox };
 import mir::support::support { variantsOf, declName };
-import mir::ownership::common { Key, FieldName, Loan, LoanEntry, LocalKinds, whole, fieldKey, stringLess, keyLess, keySetAdd, keySetUnion, intSetHas, intSetAdd, intSetInsert, roles, operandLocal, successors, localTypeIn, hasDrop, needsDrop, concatStatements, loanLookup, sortBlocks, noOwnershipLocals, singleton, pair, dissolvedLocal, soleTypeArgument };
-import mir::ownership::analysis { loanEntries, loanStatement, blockSpan, localKinds };
+import mir::ownership::common {
+    Key, FieldName, Loan, LoanEntry, LoanSlot, LocalKinds, OwnIndex, LocalInfo,
+    boolAt, intAtDef, makeBools, makeInts, localSpan, buildLocalInfo, needsDropFast,
+    whole, fieldKey, stringLess, keyLess, keySetAdd, keySetUnion, keySetUnionVal,
+    intSetHas, intSetAdd, intSetInsert, roles, operandLocal, successors,
+    localTypeIn, hasDrop, needsDrop, concatStatements, loanLookup, loanFindPos,
+    sortBlocks, noOwnershipLocals, singleton, pair, dissolvedLocal, soleTypeArgument
+};
+import mir::ownership::analysis { loanEntriesFast, loanStatement, blockSpan };
 
 enum OwnState { Empty, Owned, MaybeOwned };
 impl Clone for OwnState { };
@@ -31,7 +38,7 @@ impl Clone for DropAct { };
 struct LocalShape { local: Int, shape: DropShape };
 impl Clone for LocalShape { };
 // What drop elaboration reads for each owned local, found once per function
-struct DropCx { names: List<FieldName>, shapes: List<LocalShape> };
+struct DropCx { shapes: List<LocalShape>, shapePos: List<Int> };
 impl Clone for DropCx { };
 struct DropFlag { key: Key, local: Int };
 impl Clone for DropFlag { };
@@ -41,31 +48,44 @@ struct Built { acc: DropBuild, block: Int };
 impl Clone for Built { };
 struct BuiltActs { acc: DropBuild, acts: List<DropAct> };
 impl Clone for BuiltActs { };
+struct FlagDiscovery { keys: List<Key>, hasOverwrites: Bool };
 
 fn joinOwn(a: &OwnState, b: &OwnState) -> OwnState {
     if a = b { return clone(a); };
     return OwnState::MaybeOwned;
 };
+fn ownPartFindPos(parts: &List<OwnPart>, key: &Key) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(parts); }] ~ {
+    lo = 0; hi = size(parts);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(parts); }] ~ {
+        mid = (lo + hi) / 2;
+        if keyLess(&get(parts, mid).key, key) { lo = mid + 1; } else { hi = mid; };
+    };
+    if lo < size(parts) && get(parts, lo).key = key { return lo; };
+    return 0 - 1;
+};
 fn ownPartHas(parts: &List<OwnPart>, key: &Key) -> Bool ~ {
-    for part in parts { if part.key = key { return true; }; };
-    return false;
+    return ownPartFindPos(parts, key) >= 0;
 };
 fn ownPartState(parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
-    for part in parts { if part.key = key { return clone(part.state); }; };
+    pos = ownPartFindPos(parts, key);
+    if pos >= 0 { return clone(get(parts, pos).state); };
     return OwnState::Empty;
 };
 // (by value, as loanPut: a part that is replaced in place, added after the last, or not kept and not there, copies nothing)
 fn ownPartPut(parts: List<OwnPart>, key: Key, state: OwnState) -> List<OwnPart> ~ {
     keep = state != OwnState::Empty || key.kind = 2;
-    i = 0;
-    while i < size(parts) && keyLess(get(parts, i).key, key) ~ { i = i + 1; };
-    present = i < size(parts) && get(parts, i).key = key;
-    if present && keep && i < size(parts) { return set(parts, i, OwnPart { key: key, state: state }); };
+    lo = 0; hi = size(parts);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(parts); }] ~ {
+        mid = (lo + hi) / 2;
+        if keyLess(get(&parts, mid).key, &key) { lo = mid + 1; } else { hi = mid; };
+    };
+    present = lo < size(parts) && get(&parts, lo).key = key;
+    if present && keep && lo < size(parts) { return set(parts, lo, OwnPart { key: key, state: state }); };
     if !present && !keep { return parts; };
-    if !present && i >= size(parts) { return push(parts, OwnPart { key: key, state: state }); };
+    if !present && lo >= size(parts) { return push(parts, OwnPart { key: key, state: state }); };
     out = []; added = false;
-    for part in parts {
-        if !added && !keyLess(part.key, key) {
+    for part in &parts {
+        if !added && !keyLess(&part.key, &key) {
             if keep { out = push(out, OwnPart { key: clone(key), state: clone(state) }); };
             added = true;
         };
@@ -74,39 +94,69 @@ fn ownPartPut(parts: List<OwnPart>, key: Key, state: OwnState) -> List<OwnPart> 
     if !added && keep { out = push(out, OwnPart { key: key, state: state }); };
     return out;
 };
-fn ownJoinLook(parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
-    if key.kind = 2 && !ownPartHas(parts, key) { return ownPartState(parts, whole(key.local)); };
-    return ownPartState(parts, key);
-};
-// The parts are sorted by key, so the keys of both are merged and each joined state is put after the last
+// Both are sorted by key (kind 0 whole always precedes kind 2 fields of the same local), so one linear merge joins them
 fn joinOwnStates(a: &List<OwnPart>, b: &List<OwnPart>) -> List<OwnPart> ~ {
-    keysA = []; for part in a { keysA = push(keysA, clone(part.key)); };
-    keysB = []; for part in b { keysB = push(keysB, clone(part.key)); };
     out = [];
-    for key in keySetUnion(keysA, keysB) {
-        state = joinOwn(ownJoinLook(a, key), ownJoinLook(b, key));
-        if state != OwnState::Empty || key.kind = 2 { out = push(out, OwnPart { key: clone(key), state: state }); };
+    i = 0; j = 0;
+    wholeALocal = 0 - 1; wholeAState = OwnState::Empty;
+    wholeBLocal = 0 - 1; wholeBState = OwnState::Empty;
+    while i + j < size(a) + size(b) [{ affirm i >= 0; affirm j >= 0; affirm i <= size(a); affirm j <= size(b); }] ~ {
+        if j >= size(b) {
+            pa = get(a, i);
+            if pa.key.kind = 0 { wholeALocal = pa.key.local; wholeAState = clone(pa.state); };
+            sb = OwnState::Empty;
+            if pa.key.kind = 2 && wholeBLocal = pa.key.local { sb = clone(wholeBState); };
+            state = joinOwn(&pa.state, &sb);
+            if state != OwnState::Empty || pa.key.kind = 2 { out = push(out, OwnPart { key: clone(pa.key), state: state }); };
+            i = i + 1;
+        } else if i < size(a) && keyLess(&get(a, i).key, &get(b, j).key) {
+            pa = get(a, i);
+            if pa.key.kind = 0 { wholeALocal = pa.key.local; wholeAState = clone(pa.state); };
+            sb = OwnState::Empty;
+            if pa.key.kind = 2 && wholeBLocal = pa.key.local { sb = clone(wholeBState); };
+            state = joinOwn(&pa.state, &sb);
+            if state != OwnState::Empty || pa.key.kind = 2 { out = push(out, OwnPart { key: clone(pa.key), state: state }); };
+            i = i + 1;
+        } else if i < size(a) && get(a, i).key = get(b, j).key {
+            pa = get(a, i); pb = get(b, j);
+            if pa.key.kind = 0 {
+                wholeALocal = pa.key.local; wholeAState = clone(pa.state);
+                wholeBLocal = pb.key.local; wholeBState = clone(pb.state);
+            };
+            state = joinOwn(&pa.state, &pb.state);
+            if state != OwnState::Empty || pa.key.kind = 2 { out = push(out, OwnPart { key: clone(pa.key), state: state }); };
+            i = i + 1; j = j + 1;
+        } else {
+            pb = get(b, j);
+            if pb.key.kind = 0 { wholeBLocal = pb.key.local; wholeBState = clone(pb.state); };
+            sa = OwnState::Empty;
+            if pb.key.kind = 2 && wholeALocal = pb.key.local { sa = clone(wholeAState); };
+            state = joinOwn(&sa, &pb.state);
+            if state != OwnState::Empty || pb.key.kind = 2 { out = push(out, OwnPart { key: clone(pb.key), state: state }); };
+            j = j + 1;
+        };
     };
     return out;
 };
-fn ownStateOf(tracked: &List<Int>, parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
-    if intSetHas(tracked, key.local) { return ownPartState(parts, key); };
+fn ownStateOf(isTracked: &List<Bool>, parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
+    if boolAt(isTracked, key.local) { return ownPartState(parts, key); };
     return OwnState::Empty;
 };
-fn ownFieldStateOf(tracked: &List<Int>, parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
-    if ownPartHas(parts, key) { return ownPartState(parts, key); };
-    return ownStateOf(tracked, parts, whole(key.local));
+fn ownFieldStateOf(isTracked: &List<Bool>, parts: &List<OwnPart>, key: &Key) -> OwnState ~ {
+    pos = ownPartFindPos(parts, key);
+    if pos >= 0 { return clone(get(parts, pos).state); };
+    return ownStateOf(isTracked, parts, whole(key.local));
 };
-fn ownSetState(tracked: &List<Int>, parts: List<OwnPart>, key: Key, state: OwnState) -> List<OwnPart> ~ {
-    if intSetHas(tracked, key.local) { return ownPartPut(parts, key, state); };
+fn ownSetState(isTracked: &List<Bool>, parts: List<OwnPart>, key: Key, state: OwnState) -> List<OwnPart> ~ {
+    if boolAt(isTracked, key.local) { return ownPartPut(parts, key, state); };
     return parts;
 };
 fn ownClearFields(parts: List<OwnPart>, local: Int) -> List<OwnPart> ~ {
     fields = false;
-    for part in parts { if part.key.local = local && part.key.kind != 0 { fields = true; }; };
+    for part in &parts { if part.key.local = local && part.key.kind != 0 { fields = true; }; };
     if !fields { return parts; };
     out = [];
-    for part in parts { if part.key.local != local || part.key.kind = 0 { out = push(out, clone(part)); }; };
+    for part in &parts { if part.key.local != local || part.key.kind = 0 { out = push(out, clone(part)); }; };
     return out;
 };
 fn dropStatementMoved(st: &Statement) -> List<Int> ~ {
@@ -126,7 +176,7 @@ fn dropCallOperands(term: &Terminator) -> List<Operand> ~ {
     if term is Terminator::Call {
         call = term as Terminator::Call;
         out = push(out, clone(call.callee));
-        for arg in call.args { out = push(out, clone(arg)); };
+        for arg in &call.args { out = push(out, clone(arg)); };
     };
     return out;
 };
@@ -134,12 +184,12 @@ fn dropTerminatorMoved(term: &Terminator) -> List<Int> ~ {
     os = dropCallOperands(term);
     if term is Terminator::Switch { os = push(os, clone((term as Terminator::Switch).cond)); };
     out = [];
-    for o in os { if o is Operand::Move { out = push(out, (o as Operand::Move).local); }; };
+    for o in &os { if o is Operand::Move { out = push(out, (o as Operand::Move).local); }; };
     return out;
 };
-fn ownConsume(tracked: &List<Int>, parts: List<OwnPart>, moved: &List<Int>) -> List<OwnPart> ~ {
+fn ownConsume(isTracked: &List<Bool>, parts: List<OwnPart>, moved: &List<Int>) -> List<OwnPart> ~ {
     out = parts;
-    for local in moved { out = ownSetState(tracked, ownClearFields(out, local), whole(local), OwnState::Empty); };
+    for local in moved { out = ownSetState(isTracked, ownClearFields(out, local), whole(local), OwnState::Empty); };
     return out;
 };
 // The local a statement leaves holding nothing, or -1: a drop, or a value taken apart
@@ -148,91 +198,103 @@ fn emptiedLocal(st: &Statement) -> Int ~ {
     return dissolvedLocal(st);
 };
 // What a statement moves out, before it gives its destination a value (what is left of the destination is dropped there)
-fn ownTransferUses(dc: &DropCx, tracked: &List<Int>, parts: List<OwnPart>, st: &Statement) -> List<OwnPart> ~ {
-    consumed = ownConsume(tracked, parts, dropStatementMoved(st));
+fn ownTransferUses(names: &List<FieldName>, isTracked: &List<Bool>, parts: List<OwnPart>, st: &Statement) -> List<OwnPart> ~ {
+    consumed = ownConsume(isTracked, parts, dropStatementMoved(st));
     if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::TakeField {
         take = (st as Statement::Assign).rv as Rvalue::TakeField;
-        return ownSetState(tracked, consumed, fieldKey(dc.names, take.local, take.name, take.field), OwnState::Empty);
+        return ownSetState(isTracked, consumed, fieldKey(names, take.local, &take.name, &take.field), OwnState::Empty);
     };
     return consumed;
 };
-fn ownTransferStatement(dc: &DropCx, tracked: &List<Int>, parts: List<OwnPart>, st: &Statement) -> List<OwnPart> ~ {
-    consumed = ownTransferUses(dc, tracked, parts, st);
+fn ownTransferStatement(names: &List<FieldName>, isTracked: &List<Bool>, parts: List<OwnPart>, st: &Statement) -> List<OwnPart> ~ {
+    consumed = ownTransferUses(names, isTracked, parts, st);
     if st is Statement::Assign {
         local = (st as Statement::Assign).local;
-        return ownSetState(tracked, ownClearFields(consumed, local), whole(local), OwnState::Owned);
+        return ownSetState(isTracked, ownClearFields(consumed, local), whole(local), OwnState::Owned);
     };
     emptied = emptiedLocal(st);
-    if emptied >= 0 { return ownSetState(tracked, ownClearFields(consumed, emptied), whole(emptied), OwnState::Empty); };
+    if emptied >= 0 { return ownSetState(isTracked, ownClearFields(consumed, emptied), whole(emptied), OwnState::Empty); };
     return consumed;
 };
-fn ownTransferTerminator(tracked: &List<Int>, parts: List<OwnPart>, term: &Terminator) -> List<OwnPart> ~ {
-    consumed = ownConsume(tracked, parts, dropTerminatorMoved(term));
+fn ownTransferTerminator(isTracked: &List<Bool>, parts: List<OwnPart>, term: &Terminator) -> List<OwnPart> ~ {
+    consumed = ownConsume(isTracked, parts, dropTerminatorMoved(term));
     if term is Terminator::Call {
         local = (term as Terminator::Call).dest;
-        return ownSetState(tracked, ownClearFields(consumed, local), whole(local), OwnState::Owned);
+        return ownSetState(isTracked, ownClearFields(consumed, local), whole(local), OwnState::Owned);
     };
     return consumed;
 };
-fn ownTransferBlock(dc: &DropCx, tracked: &List<Int>, parts: List<OwnPart>, block: &MirBlock) -> List<OwnPart> ~ {
+fn ownTransferBlock(names: &List<FieldName>, isTracked: &List<Bool>, parts: List<OwnPart>, block: &MirBlock) -> List<OwnPart> ~ {
     out = parts;
-    for st in block.stmts { out = ownTransferStatement(dc, tracked, out, st); };
-    return ownTransferTerminator(tracked, out, block.term);
-};
-fn ownEntryParts(entries: &List<OwnEntry>, block: Int) -> List<OwnPart> ~ {
-    for entry in entries { if entry.block = block { return clone(entry.parts); }; };
-    return [];
+    for st in &block.stmts { out = ownTransferStatement(names, isTracked, out, st); };
+    return ownTransferTerminator(isTracked, out, &block.term);
 };
 // As the loans: a slot per block number
 struct OwnSlot { present: Bool, parts: List<OwnPart> };
 impl Clone for OwnSlot { };
 impl Eq for OwnSlot { };
-fn ownBlockStates(dc: &DropCx, fn: &Function, tracked: &List<Int>, blocks: &List<MirBlock>) -> List<OwnEntry> ~ {
+
+fn emptyOwnSlots(span: Int) -> List<OwnSlot> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
+    out = [];
+    i = 0;
+    while i < span [{ affirm i >= 0; affirm i <= span; affirm size(out) = i; }] ~ {
+        out = push(out, OwnSlot { present: false, parts: [] });
+        i = i + 1;
+    };
+    return out;
+};
+
+fn ownBlockStatesFast(names: &List<FieldName>, fn: &Function, isTracked: &List<Bool>, blocks: &List<MirBlock>) -> List<OwnSlot> ~ {
     entry = [];
-    for local in fn.params { entry = ownSetState(tracked, entry, whole(local), OwnState::Owned); };
+    for local in &fn.params { entry = ownSetState(isTracked, entry, whole(local), OwnState::Owned); };
     span = blockSpan(blocks);
-    empty = []; for i in 0..span { empty = push(empty, OwnSlot { present: false, parts: [] }); };
-    known = clone(empty); if span > 0 { known = set(known, 0, OwnSlot { present: true, parts: entry }); };
-    stable = false;
-    while stable = false ~ {
-        reached = clone(empty);
-        for block in blocks {
-            if block.id >= 0 && block.id < size(known) && get(known, block.id).present {
-                here = get(known, block.id);
-                parts = ownTransferBlock(dc, tracked, clone(here.parts), block);
-                for dest in successors(block.term) {
-                    if dest >= 0 && dest < size(reached) {
-                        merged = clone(parts);
-                        old = get(reached, dest);
-                        if old.present { merged = joinOwnStates(parts, old.parts); };
-                        reached = set(reached, dest, OwnSlot { present: true, parts: merged });
+    blockPos = makeInts(span, 0 - 1);
+    for bi in 0..size(blocks) [{ affirm size(blockPos) = span; }] {
+        bid = get(blocks, bi).id;
+        if bid >= 0 && bid < span { blockPos = set(blockPos, bid, bi); };
+    };
+    known = emptyOwnSlots(span);
+    known = set(known, 0, OwnSlot { present: true, parts: entry });
+    inWork = makeBools(span, false);
+    inWork = set(inWork, 0, true);
+    work = push([], 0);
+    head = 0;
+    while head < size(work) [{ affirm head >= 0; affirm size(known) = span; affirm size(inWork) = span; affirm size(blockPos) = span; }] ~ {
+        bid = get(&work, head);
+        head = head + 1;
+        if bid >= 0 && bid < span {
+            inWork = set(inWork, bid, false);
+            bi = get(&blockPos, bid);
+            if bi >= 0 && bi < size(blocks) && get(&known, bid).present {
+                block = get(blocks, bi);
+                parts = ownTransferBlock(names, isTracked, clone(get(&known, bid).parts), block);
+                for dest in successors(&block.term) [{ affirm size(known) = span; affirm size(inWork) = span; }] {
+                    if dest >= 0 && dest < span {
+                        old = get(&known, dest);
+                        if !old.present {
+                            known = set(known, dest, OwnSlot { present: true, parts: clone(parts) });
+                            if !get(&inWork, dest) { inWork = set(inWork, dest, true); work = push(work, dest); };
+                        } else {
+                            merged = joinOwnStates(&old.parts, &parts);
+                            if merged != old.parts {
+                                known = set(known, dest, OwnSlot { present: true, parts: merged });
+                                if !get(&inWork, dest) { inWork = set(inWork, dest, true); work = push(work, dest); };
+                            };
+                        };
                     };
                 };
             };
         };
-        next = clone(known);
-        for i in 0..span {
-            if i < size(reached) && i < size(known) && i < size(next) && get(reached, i).present {
-                r = get(reached, i);
-                merged = clone(r.parts);
-                old = get(known, i);
-                if old.present { merged = joinOwnStates(old.parts, r.parts); };
-                next = set(next, i, OwnSlot { present: true, parts: merged });
-            };
-        };
-        stable = next = known;
-        known = next;
     };
-    out = [];
-    for i in 0..span { if i < size(known) { e = get(known, i); if e.present { out = push(out, OwnEntry { block: i, parts: clone(e.parts) }); }; }; };
-    return out;
+    return known;
 };
+
 fn dropNoTypeDecls() -> List<TypeDecl> { return []; };
 fn dropTypeDecls(types: &List<TypeDecl>) -> List<TypeDecl> ~ {
     out = dropNoTypeDecls();
     for decl in types {
         next = []; added = false;
-        for prior in out {
+        for prior in &out {
             if !added && stringLess(declName(decl), declName(prior)) { next = push(next, clone(decl)); added = true; };
             next = push(next, clone(prior));
         };
@@ -252,129 +314,157 @@ fn enumsWithVariant(types: &List<TypeDecl>, name: &String) -> List<TypeDecl> ~ {
     };
     return out;
 };
-fn dropShape(p: &Program, locals: &List<LocalDecl>, local: Int) -> DropShape ~ {
-    ty = localTypeIn(locals, local);
+fn dropShapeFast(ix: &OwnIndex, p: &Program, locals: &List<LocalDecl>, localPos: &List<Int>, local: Int) -> DropShape ~ {
+    lpos = intAtDef(localPos, local, 0 - 1);
+    if lpos < 0 || lpos >= size(locals) { return DropShape { variants: [], hasDrop: false, boxed: false }; };
+    ty = clone(get(locals, lpos).ty);
     boxed = false;
     if ty is Type::TNamed {
         base = (ty as Type::TNamed).base;
-        held = soleTypeArgument(ty);
-        if isStorageBox(p, &base) && held.ok && held.value is Type::TNamed && size(variantsOf(p.types, (held.value as Type::TNamed).name)) > 0 {
-            ty = held.value;
-            boxed = true;
+        held = soleTypeArgument(&ty);
+        if isStorageBox(p, base) && held.ok && held.value is Type::TNamed {
+            di = declIndex(p, (held.value as Type::TNamed).name);
+            if di >= 0 {
+                ty = held.value;
+                boxed = true;
+            };
         };
     };
-    variants = []; custom = false;
     if ty is Type::TNamed {
         name = (ty as Type::TNamed).name;
-        variants = variantsOf(p.types, name);
         custom = hasDrop(p, name);
+        if custom { return DropShape { variants: [], hasDrop: true, boxed: boxed }; };
+        di = declIndex(p, name);
+        if di < 0 { return DropShape { variants: [], hasDrop: false, boxed: boxed }; };
+        d = get(&p.types, di);
+        out = [];
+        if d is TypeDecl::DStruct {
+            s = d as TypeDecl::DStruct;
+            fields = [];
+            for f in &s.fields { if needsDropFast(p, ix, &f.ty) { fields = push(fields, clone(f)); }; };
+            out = push(out, DropVariant { name: clone(s.name), fields: fields, held: true });
+        } else {
+            e = d as TypeDecl::DEnum;
+            for v in &e.variants {
+                fields = [];
+                for f in &v.fields { if needsDropFast(p, ix, &f.ty) { fields = push(fields, clone(f)); }; };
+                out = push(out, DropVariant { name: clone(v.name), fields: fields, held: true });
+            };
+        };
+        return DropShape { variants: out, hasDrop: false, boxed: boxed };
     };
+    variants = []; custom = false;
     if ty is Type::TVariant {
         name = (ty as Type::TVariant).name;
         found = false;
-        for decl in dropTypeDecls(enumsWithVariant(p.types, name)) {
+        for decl in dropTypeDecls(enumsWithVariant(&p.types, name)) {
             if decl is TypeDecl::DEnum {
                 enumDecl = decl as TypeDecl::DEnum;
                 matches = false;
-                for v in enumDecl.variants { if v.name = name { matches = true; }; };
+                for v in &enumDecl.variants { if v.name = name { matches = true; }; };
                 if matches {
-                    if !found { custom = hasDrop(p, enumDecl.name); found = true; };
-                    for v in enumDecl.variants { variants = push(variants, clone(v)); };
+                    if !found { custom = hasDrop(p, &enumDecl.name); found = true; };
+                    for v in &enumDecl.variants { variants = push(variants, clone(v)); };
                 };
             };
         };
     };
+    if custom { return DropShape { variants: [], hasDrop: true, boxed: boxed }; };
     out = [];
-    for v in variants {
+    for v in &variants {
         fields = [];
-        for f in v.fields { if needsDrop(p, f.ty) { fields = push(fields, clone(f)); }; };
+        for f in &v.fields { if needsDropFast(p, ix, &f.ty) { fields = push(fields, clone(f)); }; };
         out = push(out, DropVariant { name: clone(v.name), fields: fields, held: true });
     };
-    return DropShape { variants: out, hasDrop: custom, boxed: boxed };
-};
-fn shapeOf(dc: &DropCx, local: Int) -> DropShape ~ {
-    for s in dc.shapes { if s.local = local { return clone(s.shape); }; };
-    return DropShape { variants: [], hasDrop: false, boxed: false };
+    return DropShape { variants: out, hasDrop: false, boxed: boxed };
 };
 // Whether the field still holds what it was given with the value: it was not taken out on any path
 fn fieldHeld(parts: &List<OwnPart>, key: &Key) -> Bool ~ {
-    return !ownPartHas(parts, key) || ownPartState(parts, key) = OwnState::Owned;
+    pos = ownPartFindPos(parts, key);
+    return pos < 0 || get(parts, pos).state = OwnState::Owned;
 };
-fn dropPlan(dc: &DropCx, p: &Program, locals: &List<LocalDecl>, tracked: &List<Int>, parts: &List<OwnPart>, local: Int) -> DropPlan ~ {
-    if ownStateOf(tracked, parts, whole(local)) = OwnState::Empty { return DropPlan::NoDrop; };
-    shape = shapeOf(dc, local);
+fn dropPlan(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, parts: &List<OwnPart>, local: Int) -> DropPlan ~ {
+    if ownStateOf(isTracked, parts, whole(local)) = OwnState::Empty { return DropPlan::NoDrop; };
+    spos = intAtDef(&dc.shapePos, local, 0 - 1);
+    if spos < 0 || spos >= size(dc.shapes) { return DropPlan::WholeDrop; };
+    shape = get(&dc.shapes, spos).shape;
+    if shape.hasDrop || size(shape.variants) = 0 { return DropPlan::WholeDrop; };
     allHeld = true;
-    for v in shape.variants {
-        for f in v.fields {
-            if !fieldHeld(parts, fieldKey(dc.names, local, v.name, f.name)) { allHeld = false; };
+    for v in &shape.variants {
+        for f in &v.fields {
+            if !fieldHeld(parts, fieldKey(names, local, &v.name, &f.name)) { allHeld = false; };
         };
     };
     // (no field of a value with a drop of its own is taken unless the value is then taken apart, see takesField)
-    if shape.hasDrop || size(shape.variants) = 0 || allHeld { return DropPlan::WholeDrop; };
+    if allHeld { return DropPlan::WholeDrop; };
     // A value without a drop of its own owns only what its fields own, so with some taken it is dropped as the fields that are left
     // (and a Box frees its room too)
     out = []; left = false;
-    for v in shape.variants {
+    for v in &shape.variants {
         fields = []; held = true;
-        for f in v.fields {
-            key = fieldKey(dc.names, local, v.name, f.name);
-            if ownFieldStateOf(tracked, parts, key) != OwnState::Empty { fields = push(fields, clone(f)); left = true; };
-            if !fieldHeld(parts, key) { held = false; };
+        for f in &v.fields {
+            key = fieldKey(names, local, &v.name, &f.name);
+            if ownFieldStateOf(isTracked, parts, &key) != OwnState::Empty { fields = push(fields, clone(f)); left = true; };
+            if !fieldHeld(parts, &key) { held = false; };
         };
         out = push(out, DropVariant { name: clone(v.name), fields: fields, held: held });
     };
     if !left && !shape.boxed { return DropPlan::NoDrop; };
     return DropPlan::FieldsDrop { variants: out };
 };
-fn dropAssignNeeded(tracked: &List<Int>, parts: &List<OwnPart>, st: &Statement) -> Bool ~ {
+fn dropAssignNeeded(isTracked: &List<Bool>, parts: &List<OwnPart>, st: &Statement) -> Bool ~ {
     if st is Statement::Assign {
         dest = (st as Statement::Assign).local;
-        return intSetHas(tracked, dest) && ownStateOf(tracked, parts, whole(dest)) != OwnState::Empty && !intSetHas(dropStatementMoved(st), dest);
+        return boolAt(isTracked, dest) && ownStateOf(isTracked, parts, whole(dest)) != OwnState::Empty && !intSetHas(dropStatementMoved(st), dest);
     };
     return false;
 };
-fn dropCallNeeded(tracked: &List<Int>, parts: &List<OwnPart>, term: &Terminator) -> Bool ~ {
+fn dropCallNeeded(isTracked: &List<Bool>, parts: &List<OwnPart>, term: &Terminator) -> Bool ~ {
     if term is Terminator::Call {
         dest = (term as Terminator::Call).dest;
-        return intSetHas(tracked, dest) && ownStateOf(tracked, parts, whole(dest)) != OwnState::Empty && !intSetHas(dropTerminatorMoved(term), dest);
+        return boolAt(isTracked, dest) && ownStateOf(isTracked, parts, whole(dest)) != OwnState::Empty && !intSetHas(dropTerminatorMoved(term), dest);
     };
     return false;
 };
-fn dropNeededKeys(dc: &DropCx, tracked: &List<Int>, parts: &List<OwnPart>, local: Int, plan: &DropPlan) -> List<Key> ~ {
+fn dropNeededKeys(names: &List<FieldName>, isTracked: &List<Bool>, parts: &List<OwnPart>, local: Int, plan: &DropPlan) -> List<Key> ~ {
     out = [];
     if plan is DropPlan::NoDrop { return out; };
-    if ownStateOf(tracked, parts, whole(local)) = OwnState::MaybeOwned { out = keySetAdd(out, whole(local)); };
+    if ownStateOf(isTracked, parts, whole(local)) = OwnState::MaybeOwned { out = keySetAdd(&out, whole(local)); };
     if plan is DropPlan::FieldsDrop {
         for v in (plan as DropPlan::FieldsDrop).variants {
-            for f in v.fields {
-                key = fieldKey(dc.names, local, v.name, f.name);
-                if ownFieldStateOf(tracked, parts, key) = OwnState::MaybeOwned { out = keySetAdd(out, key); };
+            for f in &v.fields {
+                key = fieldKey(names, local, &v.name, &f.name);
+                if ownFieldStateOf(isTracked, parts, &key) = OwnState::MaybeOwned { out = keySetAdd(&out, key); };
             };
         };
     };
     return out;
 };
-fn dropDiscoverFlags(dc: &DropCx, p: &Program, locals: &List<LocalDecl>, tracked: &List<Int>, blocks: &List<MirBlock>, entries: &List<OwnEntry>) -> List<Key> ~ {
+fn dropDiscoverFlagsFast(names: &List<FieldName>, dc: &DropCx, tracked: &List<Int>, isTracked: &List<Bool>, blocks: &List<MirBlock>, entries: &List<OwnSlot>) -> FlagDiscovery ~ {
     out = [];
+    hasOverwrites = false;
     for block in blocks {
-        parts = ownEntryParts(entries, block.id);
-        for st in block.stmts {
-            if st is Statement::Assign && dropAssignNeeded(tracked, parts, st) {
+        parts = [];
+        if block.id >= 0 && block.id < size(entries) && get(entries, block.id).present { parts = clone(get(entries, block.id).parts); };
+        for st in &block.stmts {
+            if st is Statement::Assign && dropAssignNeeded(isTracked, &parts, st) {
+                hasOverwrites = true;
                 local = (st as Statement::Assign).local;
-                left = ownTransferUses(dc, tracked, clone(parts), st);
-                out = keySetUnion(out, dropNeededKeys(dc, tracked, left, local, dropPlan(dc, p, locals, tracked, left, local)));
+                left = ownTransferUses(names, isTracked, clone(parts), st);
+                out = keySetUnionVal(out, dropNeededKeys(names, isTracked, &left, local, dropPlan(names, dc, isTracked, &left, local)));
             };
-            parts = ownTransferStatement(dc, tracked, parts, st);
+            parts = ownTransferStatement(names, isTracked, parts, st);
         };
         if block.term is Terminator::Return {
-            for local in tracked { out = keySetUnion(out, dropNeededKeys(dc, tracked, parts, local, dropPlan(dc, p, locals, tracked, parts, local))); };
+            for local in tracked { out = keySetUnionVal(out, dropNeededKeys(names, isTracked, &parts, local, dropPlan(names, dc, isTracked, &parts, local))); };
         };
-        if block.term is Terminator::Call && dropCallNeeded(tracked, parts, block.term) {
+        if block.term is Terminator::Call && dropCallNeeded(isTracked, &parts, &block.term) {
+            hasOverwrites = true;
             local = (block.term as Terminator::Call).dest;
-            out = keySetUnion(out, dropNeededKeys(dc, tracked, parts, local, dropPlan(dc, p, locals, tracked, parts, local)));
+            out = keySetUnionVal(out, dropNeededKeys(names, isTracked, &parts, local, dropPlan(names, dc, isTracked, &parts, local)));
         };
     };
-    return out;
+    return FlagDiscovery { keys: out, hasOverwrites: hasOverwrites };
 };
 fn dropFlagLocal(flags: &List<DropFlag>, key: &Key) -> Int ~ {
     for flag in flags { if flag.key = key { return flag.local; }; };
@@ -393,19 +483,20 @@ fn dropFlagClears(flags: &List<DropFlag>, moved: &List<Int>) -> List<Statement> 
     for local in moved { out = concatStatements(out, dropFlagsOf(flags, local, false)); };
     return out;
 };
-fn dropTakeClear(dc: &DropCx, flags: &List<DropFlag>, st: &Statement) -> List<Statement> ~ {
+fn dropTakeClear(names: &List<FieldName>, flags: &List<DropFlag>, st: &Statement) -> List<Statement> ~ {
     out = [];
     if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::TakeField {
         take = (st as Statement::Assign).rv as Rvalue::TakeField;
-        local = dropFlagLocal(flags, fieldKey(dc.names, take.local, take.name, take.field));
+        local = dropFlagLocal(flags, fieldKey(names, take.local, &take.name, &take.field));
         if local >= 0 { out = push(out, dropSetFlag(local, false)); };
     };
     return out;
 };
-fn dropWithStatementFlags(dc: &DropCx, flags: &List<DropFlag>, st: &Statement) -> List<Statement> ~ {
+fn dropWithStatementFlags(names: &List<FieldName>, flags: &List<DropFlag>, st: &Statement) -> List<Statement> ~ {
+    if size(flags) = 0 { return singleton(clone(st)); };
     out = singleton(clone(st));
     out = concatStatements(out, dropFlagClears(flags, dropStatementMoved(st)));
-    out = concatStatements(out, dropTakeClear(dc, flags, st));
+    out = concatStatements(out, dropTakeClear(names, flags, st));
     if st is Statement::Assign { out = concatStatements(out, dropFlagsOf(flags, (st as Statement::Assign).local, true)); };
     emptied = emptiedLocal(st);
     if emptied >= 0 { out = concatStatements(out, dropFlagsOf(flags, emptied, false)); };
@@ -423,16 +514,17 @@ fn dropWithBlock(acc: DropBuild) -> DropBuild ~ {
 fn dropAddBlock(acc: DropBuild, block: Int, stmts: List<Statement>, term: Terminator) -> Built ~ {
     return Built { acc: DropBuild { blocks: push(acc.blocks, MirBlock { id: block, stmts: stmts, term: term }), ..acc }, block: block };
 };
-fn dropLocalActs(dc: &DropCx, tracked: &List<Int>, parts: &List<OwnPart>, local: Int, plan: &DropPlan, acc: DropBuild) -> BuiltActs ~ {
+fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, parts: &List<OwnPart>, local: Int, plan: &DropPlan, acc: DropBuild) -> BuiltActs ~ {
     out = [];
     if plan is DropPlan::NoDrop { return BuiltActs { acc: acc, acts: out }; };
-    maybeWhole = ownStateOf(tracked, parts, whole(local)) = OwnState::MaybeOwned;
+    maybeWhole = ownStateOf(isTracked, parts, whole(local)) = OwnState::MaybeOwned;
     if plan is DropPlan::WholeDrop {
         return BuiltActs { acc: acc, acts: singleton(DropAct::Act { conditional: maybeWhole, key: whole(local), stmts: singleton(Statement::Drop { local: local }) }) };
     };
     if !(plan is DropPlan::FieldsDrop) { return BuiltActs { acc: acc, acts: out }; };
     shape = (plan as DropPlan::FieldsDrop).variants;
-    boxed = shapeOf(dc, local).boxed;
+    spos = intAtDef(&dc.shapePos, local, 0 - 1);
+    boxed = spos >= 0 && spos < size(dc.shapes) && get(&dc.shapes, spos).shape.boxed;
     // (the variant of a Box's value is read before anything frees the Box)
     tags = [];
     if boxed && size(shape) > 1 {
@@ -459,18 +551,18 @@ fn dropLocalActs(dc: &DropCx, tracked: &List<Int>, parts: &List<OwnPart>, local:
             facts = push(facts, DropAct::Act { conditional: false, key: whole(local), stmts: singleton(unboxed) });
         };
         if !boxed || !v.held {
-            for f in v.fields {
+            for f in &v.fields {
                 temp = acc.nextLocal;
                 acc = dropWithLocal(acc, clone(f.ty));
-                key = fieldKey(dc.names, local, v.name, f.name);
-                conditional = ownFieldStateOf(tracked, parts, key) = OwnState::MaybeOwned;
+                key = fieldKey(names, local, &v.name, &f.name);
+                conditional = ownFieldStateOf(isTracked, parts, &key) = OwnState::MaybeOwned;
                 stmts = pair(Statement::Assign { local: temp, rv: Rvalue::TakeField { local: source, name: clone(v.name), field: clone(f.name) } }, Statement::Drop { local: temp });
                 facts = push(facts, DropAct::Act { conditional: conditional, key: key, stmts: stmts });
             };
         };
         if size(facts) > 0 {
             if size(shape) = 1 { out = push(out, DropAct::SpliceAct { sub: facts }); }
-            else if index >= 0 && index < size(tags) { out = push(out, DropAct::TestAct { flag: get(tags, index), sub: facts }); }
+            else if index >= 0 && index < size(tags) { out = push(out, DropAct::TestAct { flag: get(&tags, index), sub: facts }); }
             else { out = push(out, DropAct::VariantAct { local: local, ctor: clone(v.name), sub: facts }); };
         };
         index = index + 1;
@@ -487,12 +579,12 @@ fn dropBuildActs(acts: &List<DropAct>, index: Int, cont: Int, flags: &List<DropF
     if act is DropAct::SpliceAct { return dropBuildActs((act as DropAct::SpliceAct).sub, 0, rest, flags, acc); };
     if act is DropAct::GroupAct {
         group = act as DropAct::GroupAct;
-        inner = dropBuildActs(group.sub, 0, rest, flags, acc);
+        inner = dropBuildActs(&group.sub, 0, rest, flags, acc);
         sub = inner.block;
         acc = inner.acc;
         test = acc.nextBlock;
         acc = dropWithBlock(acc);
-        return dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: dropFlagLocal(flags, group.key) }, yes: sub, no: rest });
+        return dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: dropFlagLocal(flags, &group.key) }, yes: sub, no: rest });
     };
     if act is DropAct::Act {
         simple = act as DropAct::Act;
@@ -503,11 +595,11 @@ fn dropBuildActs(acts: &List<DropAct>, index: Int, cont: Int, flags: &List<DropF
         if !simple.conditional { return Built { acc: acc, block: bid }; };
         test = acc.nextBlock;
         acc = dropWithBlock(acc);
-        return dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: dropFlagLocal(flags, simple.key) }, yes: bid, no: rest });
+        return dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: dropFlagLocal(flags, &simple.key) }, yes: bid, no: rest });
     };
     if act is DropAct::TestAct {
         tested = act as DropAct::TestAct;
-        inner = dropBuildActs(tested.sub, 0, rest, flags, acc);
+        inner = dropBuildActs(&tested.sub, 0, rest, flags, acc);
         sub = inner.block;
         acc = inner.acc;
         test = acc.nextBlock;
@@ -515,7 +607,7 @@ fn dropBuildActs(acts: &List<DropAct>, index: Int, cont: Int, flags: &List<DropF
         return dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: tested.flag }, yes: sub, no: rest });
     };
     variant = act as DropAct::VariantAct;
-    inner = dropBuildActs(variant.sub, 0, rest, flags, acc);
+    inner = dropBuildActs(&variant.sub, 0, rest, flags, acc);
     sub = inner.block;
     acc = inner.acc;
     temp = acc.nextLocal;
@@ -529,32 +621,32 @@ fn dropRootsContain(aliases: &List<Loan>, operand: &Operand, dest: Int) -> Bool 
     local = operandLocal(operand);
     if local < 0 { return false; };
     if local = dest { return true; };
-    origin = loanLookup(aliases, local);
-    for key in origin.refs { if key.local = dest { return true; }; };
-    for key in origin.view { if key.local = dest { return true; }; };
+    pos = loanFindPos(aliases, local);
+    if pos < 0 { return false; };
+    origin = get(aliases, pos);
+    for key in &origin.refs { if key.local = dest { return true; }; };
+    for key in &origin.view { if key.local = dest { return true; }; };
     return false;
 };
 fn dropStatementRouted(aliases: &List<Loan>, st: &Statement, dest: Int) -> Bool ~ {
     if st is Statement::Assign {
-        for r in roles((st as Statement::Assign).rv) { if dropRootsContain(aliases, r.operand, dest) { return true; }; };
+        for r in roles((st as Statement::Assign).rv) { if dropRootsContain(aliases, &r.operand, dest) { return true; }; };
     };
     return false;
 };
 fn dropCallRouted(aliases: &List<Loan>, term: &Terminator, dest: Int) -> Bool ~ {
-    for o in dropCallOperands(term) { if dropRootsContain(aliases, o, dest) { return true; }; };
+    for o in dropCallOperands(term) { if dropRootsContain(aliases, &o, dest) { return true; }; };
     return false;
 };
-fn dropForgetAlias(aliases: &List<Loan>, local: Int) -> List<Loan> ~ {
+fn dropForgetAlias(aliases: List<Loan>, local: Int) -> List<Loan> ~ {
+    if loanFindPos(&aliases, local) < 0 { return aliases; };
     out = [];
-    for alias in aliases { if alias.local != local { out = push(out, clone(alias)); }; };
+    for alias in &aliases { if alias.local != local { out = push(out, clone(alias)); }; };
     return out;
-};
-fn dropLoanEntry(entries: &List<LoanEntry>, block: Int) -> List<Loan> ~ {
-    for entry in entries { if entry.block = block { return clone(entry.loans); }; };
-    return [];
 };
 fn dropPlainCall(bid: Int, stmts: List<Statement>, term: &Terminator, flags: &List<DropFlag>, acc: DropBuild) -> Built ~ {
     if term is Terminator::Call {
+        if size(flags) = 0 { return dropAddBlock(acc, bid, stmts, clone(term)); };
         call = term as Terminator::Call;
         updates = concatStatements(dropFlagClears(flags, dropTerminatorMoved(term)), dropFlagsOf(flags, call.dest, true));
         if size(updates) = 0 { return dropAddBlock(acc, bid, stmts, clone(term)); };
@@ -565,32 +657,35 @@ fn dropPlainCall(bid: Int, stmts: List<Statement>, term: &Terminator, flags: &Li
     };
     return dropAddBlock(acc, bid, stmts, clone(term));
 };
-fn dropFinishTerm(dc: &DropCx, p: &Program, locals: &List<LocalDecl>, tracked: &List<Int>, flags: &List<DropFlag>, bid: Int, stmts: List<Statement>, parts: &List<OwnPart>, aliases: &List<Loan>, term: &Terminator, acc: DropBuild) -> Built ~ {
+fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>, localPos: &List<Int>, tracked: &List<Int>, isTracked: &List<Bool>, flags: &List<DropFlag>, bid: Int, stmts: List<Statement>, parts: &List<OwnPart>, aliases: &List<Loan>, term: &Terminator, acc: DropBuild) -> Built ~ {
     if term is Terminator::Return {
         acts = [];
         for local in tracked {
-            more = dropLocalActs(dc, tracked, parts, local, dropPlan(dc, p, locals, tracked, parts, local), acc);
+            more = dropLocalActs(names, dc, isTracked, parts, local, dropPlan(names, dc, isTracked, parts, local), acc);
             acc = more.acc;
-            for act in more.acts { acts = push(acts, clone(act)); };
+            for act in &more.acts { acts = push(acts, clone(act)); };
         };
         if size(acts) = 0 { return dropAddBlock(acc, bid, stmts, Terminator::Return); };
         finalBid = acc.nextBlock;
         acc = dropWithBlock(acc);
-        built = dropBuildActs(acts, 0, finalBid, flags, acc);
+        built = dropBuildActs(&acts, 0, finalBid, flags, acc);
         entry = built.block;
         added = dropAddBlock(built.acc, finalBid, [], Terminator::Return);
         return dropAddBlock(added.acc, bid, stmts, Terminator::Goto { block: entry });
     };
-    if term is Terminator::Call && dropCallNeeded(tracked, parts, term) {
+    if term is Terminator::Call && dropCallNeeded(isTracked, parts, term) {
         call = term as Terminator::Call;
-        plan = dropPlan(dc, p, locals, tracked, parts, call.dest);
+        plan = dropPlan(names, dc, isTracked, parts, call.dest);
         if dropCallRouted(aliases, term, call.dest) {
             temp = acc.nextLocal;
-            acc = dropWithLocal(acc, localTypeIn(locals, call.dest));
+            lpos = intAtDef(localPos, call.dest, 0 - 1);
+            dty = Type::TInt;
+            if lpos >= 0 && lpos < size(locals) { dty = clone(get(locals, lpos).ty); };
+            acc = dropWithLocal(acc, dty);
             assignBid = acc.nextBlock;
             acc = dropWithBlock(acc);
-            made = dropLocalActs(dc, tracked, parts, call.dest, plan, acc);
-            built = dropBuildActs(made.acts, 0, assignBid, flags, made.acc);
+            made = dropLocalActs(names, dc, isTracked, parts, call.dest, &plan, acc);
+            built = dropBuildActs(&made.acts, 0, assignBid, flags, made.acc);
             entry = built.block;
             acc = built.acc;
             flagsBid = acc.nextBlock;
@@ -603,8 +698,8 @@ fn dropFinishTerm(dc: &DropCx, p: &Program, locals: &List<LocalDecl>, tracked: &
         };
         callBid = acc.nextBlock;
         acc = dropWithBlock(acc);
-        made = dropLocalActs(dc, tracked, parts, call.dest, plan, acc);
-        built = dropBuildActs(made.acts, 0, callBid, flags, made.acc);
+        made = dropLocalActs(names, dc, isTracked, parts, call.dest, &plan, acc);
+        built = dropBuildActs(&made.acts, 0, callBid, flags, made.acc);
         entry = built.block;
         plain = dropPlainCall(callBid, [], term, flags, built.acc);
         return dropAddBlock(plain.acc, bid, stmts, Terminator::Goto { block: entry });
@@ -612,38 +707,43 @@ fn dropFinishTerm(dc: &DropCx, p: &Program, locals: &List<LocalDecl>, tracked: &
     if term is Terminator::Call { return dropPlainCall(bid, stmts, term, flags, acc); };
     return dropAddBlock(acc, bid, stmts, clone(term));
 };
-fn dropProcessBlock(dc: &DropCx, p: &Program, fn: &Function, kinds: &LocalKinds, locals: &List<LocalDecl>, tracked: &List<Int>, flags: &List<DropFlag>, entries: &List<OwnEntry>, loans: &List<LoanEntry>, block: &MirBlock, acc: DropBuild) -> DropBuild ~ {
+fn dropProcessBlock(names: &List<FieldName>, dc: &DropCx, fn: &Function, info: &LocalInfo, locals: &List<LocalDecl>, allLocals: &List<LocalDecl>, tracked: &List<Int>, isTracked: &List<Bool>, flags: &List<DropFlag>, entries: &List<OwnSlot>, loans: &List<LoanSlot>, hasOverwrites: Bool, block: &MirBlock, acc: DropBuild) -> DropBuild ~ {
     bid = block.id;
     stmts = [];
     if bid = 0 {
         for flag in flags {
-            first = singleton(dropSetFlag(flag.local, intSetHas(fn.params, flag.key.local)));
-            stmts = concatStatements(first, stmts);
+            first = singleton(dropSetFlag(flag.local, intSetHas(&fn.params, flag.key.local)));
+            stmts = concatStatements(first, &stmts);
         };
     };
-    parts = ownEntryParts(entries, bid);
-    aliases = dropLoanEntry(loans, bid);
-    for st in block.stmts {
-        if !(st is Statement::Assign) || !dropAssignNeeded(tracked, parts, st) {
-            stmts = concatStatements(stmts, dropWithStatementFlags(dc, flags, st));
-            parts = ownTransferStatement(dc, tracked, parts, st);
-            aliases = loanStatement(fn, kinds, aliases, st);
+    parts = [];
+    if bid >= 0 && bid < size(entries) && get(entries, bid).present { parts = clone(get(entries, bid).parts); };
+    aliases = [];
+    if hasOverwrites && bid >= 0 && bid < size(loans) && get(loans, bid).present { aliases = clone(get(loans, bid).loans); };
+    for st in &block.stmts {
+        if !(st is Statement::Assign) || !dropAssignNeeded(isTracked, &parts, st) {
+            stmts = concatStatements(stmts, dropWithStatementFlags(names, flags, st));
+            parts = ownTransferStatement(names, isTracked, parts, st);
+            if hasOverwrites { aliases = loanStatement(locals, info, names, aliases, st); };
         } else {
             assign = st as Statement::Assign;
             dest = assign.local;
             // (the statement can take a field out of its destination first, as `t = (t as T::Node).l` does)
-            left = ownTransferUses(dc, tracked, clone(parts), st);
-            plan = dropPlan(dc, p, locals, tracked, left, dest);
-            if dropStatementRouted(aliases, st, dest) {
+            left = ownTransferUses(names, isTracked, clone(parts), st);
+            plan = dropPlan(names, dc, isTracked, &left, dest);
+            if dropStatementRouted(&aliases, st, dest) {
                 temp = acc.nextLocal;
-                acc = dropWithLocal(acc, localTypeIn(locals, dest));
+                lpos = intAtDef(&info.pos, dest, 0 - 1);
+                dty = Type::TInt;
+                if lpos >= 0 && lpos < size(allLocals) { dty = clone(get(allLocals, lpos).ty); };
+                acc = dropWithLocal(acc, dty);
                 segA = singleton(Statement::Assign { local: temp, rv: clone(assign.rv) });
                 segA = concatStatements(segA, dropFlagClears(flags, dropStatementMoved(st)));
-                segA = concatStatements(segA, dropTakeClear(dc, flags, st));
+                segA = concatStatements(segA, dropTakeClear(names, flags, st));
                 contBid = acc.nextBlock;
                 acc = dropWithBlock(acc);
-                made = dropLocalActs(dc, tracked, left, dest, plan, acc);
-                built = dropBuildActs(made.acts, 0, contBid, flags, made.acc);
+                made = dropLocalActs(names, dc, isTracked, &left, dest, &plan, acc);
+                built = dropBuildActs(&made.acts, 0, contBid, flags, made.acc);
                 entry = built.block;
                 acc = built.acc;
                 segABid = acc.nextBlock;
@@ -654,24 +754,24 @@ fn dropProcessBlock(dc: &DropCx, p: &Program, fn: &Function, kinds: &LocalKinds,
                 bid = contBid;
                 stmts = singleton(Statement::Assign { local: dest, rv: Rvalue::Use { o: Operand::Move { local: temp } } });
                 stmts = concatStatements(stmts, dropFlagsOf(flags, dest, true));
-                parts = ownTransferStatement(dc, tracked, parts, st);
+                parts = ownTransferStatement(names, isTracked, parts, st);
             } else {
                 contBid = acc.nextBlock;
                 acc = dropWithBlock(acc);
-                made = dropLocalActs(dc, tracked, left, dest, plan, acc);
-                built = dropBuildActs(made.acts, 0, contBid, flags, made.acc);
+                made = dropLocalActs(names, dc, isTracked, &left, dest, &plan, acc);
+                built = dropBuildActs(&made.acts, 0, contBid, flags, made.acc);
                 entry = built.block;
                 added = dropAddBlock(built.acc, bid, stmts, Terminator::Goto { block: entry });
                 acc = added.acc;
                 bid = contBid;
-                stmts = dropWithStatementFlags(dc, flags, st);
-                cleared = ownSetState(tracked, ownClearFields(parts, dest), whole(dest), OwnState::Empty);
-                parts = ownTransferStatement(dc, tracked, cleared, st);
+                stmts = dropWithStatementFlags(names, flags, st);
+                cleared = ownSetState(isTracked, ownClearFields(parts, dest), whole(dest), OwnState::Empty);
+                parts = ownTransferStatement(names, isTracked, cleared, st);
             };
-            aliases = dropForgetAlias(aliases, dest);
+            if hasOverwrites { aliases = dropForgetAlias(aliases, dest); };
         };
     };
-    finished = dropFinishTerm(dc, p, locals, tracked, flags, bid, stmts, parts, aliases, block.term, acc);
+    finished = dropFinishTerm(names, dc, allLocals, &info.pos, tracked, isTracked, flags, bid, stmts, &parts, &aliases, &block.term, acc);
     return finished.acc;
 };
 fn dropSortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
@@ -681,7 +781,7 @@ fn dropSortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
     out = noOwnershipLocals();
     for decl in locals {
         next = []; added = false;
-        for prior in out {
+        for prior in &out {
             if !added && prior.id >= decl.id { next = push(next, clone(decl)); added = true; };
             if prior.id != decl.id { next = push(next, clone(prior)); };
         };
@@ -690,26 +790,51 @@ fn dropSortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
     };
     return out;
 };
-fn elaborateDrops(names: &List<FieldName>, p: &Program, fn: &Function, tracked: &List<Int>, locals: List<LocalDecl>, blocks: List<MirBlock>, nextLocal: Int, nextBlock: Int) -> Function ~ {
-    ordered = sortBlocks(blocks);
+fn elaborateDrops(ix: &OwnIndex, p: &Program, fn: &Function, tracked: &List<Int>, locals: List<LocalDecl>, blocks: List<MirBlock>, nextLocal: Int, nextBlock: Int) -> Function ~ {
+    ordered = sortBlocks(&blocks);
+    if size(tracked) = 0 {
+        return Function { locals: dropSortLocals(&locals), blocks: ordered, ..clone(fn) };
+    };
     owned = [];
     for local in tracked { owned = intSetInsert(owned, local); };
-    shapes = []; for local in owned { shapes = push(shapes, LocalShape { local: local, shape: dropShape(p, locals, local) }); };
-    dc = DropCx { names: clone(names), shapes: shapes };
-    entries = ownBlockStates(dc, fn, owned, ordered);
-    flagged = dropDiscoverFlags(dc, p, locals, owned, ordered, entries);
+    span = localSpan(&locals);
+    for local in &owned { if local >= span { span = local + 1; }; };
+    if span < 1 { span = 1; };
+    isTracked = makeBools(span, false);
+    for local in &owned [{ affirm size(isTracked) = span; }] {
+        if local >= 0 && local < span { isTracked = set(isTracked, local, true); };
+    };
+    localPos = makeInts(span, 0 - 1);
+    for i in 0..size(locals) [{ affirm size(localPos) = span; }] {
+        d = get(&locals, i);
+        if d.id >= 0 && d.id < span { localPos = set(localPos, d.id, i); };
+    };
+    shapes = [];
+    shapePos = makeInts(span, 0 - 1);
+    for local in &owned [{ affirm size(shapePos) = span; }] {
+        spos = size(shapes);
+        shapes = push(shapes, LocalShape { local: local, shape: dropShapeFast(ix, p, &locals, &localPos, local) });
+        if local >= 0 && local < span { shapePos = set(shapePos, local, spos); };
+    };
+    dc = DropCx { shapes: shapes, shapePos: shapePos };
+    entries = ownBlockStatesFast(&ix.names, fn, &isTracked, &ordered);
+    discovered = dropDiscoverFlagsFast(&ix.names, &dc, &owned, &isTracked, &ordered, &entries);
     flags = []; next = nextLocal; allLocals = clone(locals);
-    for key in flagged {
+    for key in &discovered.keys {
         flags = push(flags, DropFlag { key: clone(key), local: next });
         allLocals = push(allLocals, LocalDecl { id: next, named: false, name: "", ty: Type::TBool });
         next = next + 1;
     };
-    kinds = localKinds(p, names, locals);
-    input = Function { locals: clone(locals), blocks: clone(ordered), ..clone(fn) };
-    loans = loanEntries(p, kinds, input);
-    statementFn = Function { locals: clone(locals), ..clone(fn) };
+    info = LocalInfo { span: span, pos: localPos, isRef: [], isMutRef: [], needsDrop: [], isRefType: [], holdsOwnDrop: [], isBorrowed: [], isMutBorrowed: [] };
+    loans = [];
+    if discovered.hasOverwrites {
+        info = buildLocalInfo(p, ix, &locals, &fn.borrowed, &fn.mutBorrowed);
+        loans = loanEntriesFast(p, ix, &locals, &info, &fn.borrowed, &fn.mutBorrowed, &ordered);
+    };
     acc = DropBuild { blocks: [], nextBlock: nextBlock, nextLocal: next, decls: [] };
-    for block in ordered { acc = dropProcessBlock(dc, p, statementFn, kinds, allLocals, owned, flags, entries, loans, block, acc); };
-    for decl in acc.decls { allLocals = push(allLocals, clone(decl)); };
-    return Function { locals: dropSortLocals(allLocals), blocks: sortBlocks(acc.blocks), ..clone(fn) };
+    for block in &ordered {
+        acc = dropProcessBlock(&ix.names, &dc, fn, &info, &locals, &allLocals, &owned, &isTracked, &flags, &entries, &loans, discovered.hasOverwrites, block, acc);
+    };
+    for decl in &acc.decls { allLocals = push(allLocals, clone(decl)); };
+    return Function { locals: dropSortLocals(&allLocals), blocks: sortBlocks(&acc.blocks), ..clone(fn) };
 };

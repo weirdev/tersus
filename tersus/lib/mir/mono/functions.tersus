@@ -10,6 +10,9 @@ impl Eq for MonoKey { };
 struct MonoRedirect { function: FullFunction, needs: List<MonoKey> };
 impl Clone for MonoRedirect { };
 
+struct MonoCall { line: List<Token>, needs: List<MonoKey> };
+impl Clone for MonoCall { };
+
 fn monoFind(ts: &List<Token>, word: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(ts); }] ~ {
     for i in 0..size(ts) { if full::tokens::wordIs(ts, i, word) { return i; }; };
     return 0 - 1;
@@ -35,8 +38,8 @@ fn monoReturn(function: &FullFunction) -> List<Token> ~ {
     return [];
 };
 
-fn monoLocal(function: &FullFunction, id: &String) -> List<Token> [{ }] [{ }] ~ {
-    for d in function.locals {
+fn monoLocalIn(locals: &List<FullRecord>, id: &String) -> List<Token> [{ }] [{ }] ~ {
+    for d in locals {
         if full::tokens::textAt(d.tokens, 1) = id {
             start = 3;
             if full::tokens::wordIs(d.tokens, 2, "some") { start = 4; };
@@ -44,6 +47,10 @@ fn monoLocal(function: &FullFunction, id: &String) -> List<Token> [{ }] [{ }] ~ 
         };
     };
     return [];
+};
+
+fn monoLocal(function: &FullFunction, id: &String) -> List<Token> [{ }] [{ }] ~ {
+    return monoLocalIn(&function.locals, id);
 };
 
 fn monoFunctionIndex(fs: &List<FullFunction>, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(fs); }] ~ {
@@ -115,19 +122,23 @@ fn monoConstantType(ts: &List<Token>, p: Int) -> List<Token> ~ {
     return out;
 };
 
-fn monoArgumentType(function: &FullFunction, arg: &List<Token>) -> List<Token> ~ {
-    if full::tokens::wordIs(arg, 0, "copy") || full::tokens::wordIs(arg, 0, "move") { return monoLocal(function, full::tokens::textAt(arg, 1)); };
+fn monoArgumentTypeIn(locals: &List<FullRecord>, arg: &List<Token>) -> List<Token> ~ {
+    if full::tokens::wordIs(arg, 0, "copy") || full::tokens::wordIs(arg, 0, "move") { return monoLocalIn(locals, full::tokens::textAt(arg, 1)); };
     if full::tokens::wordIs(arg, 0, "const") { return monoConstantType(arg, 1); };
     return [];
 };
 
-fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+fn monoArgumentType(function: &FullFunction, arg: &List<Token>) -> List<Token> ~ {
+    return monoArgumentTypeIn(&function.locals, arg);
+};
+
+fn monoCallTypesIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
     bs = [];
     params = monoSection(target.header, "params");
     for i in 0..size(params) {
-        if i < size(args) { bs = monoMatch(bs, monoLocal(target, get(params, i)), monoArgumentType(caller, get(args, i))); };
+        if i < size(args) { bs = monoMatch(bs, monoLocal(target, get(params, i)), monoArgumentTypeIn(callerLocals, get(args, i))); };
     };
-    bs = monoMatch(bs, monoReturn(target), monoLocal(caller, dest));
+    bs = monoMatch(bs, monoReturn(target), monoLocalIn(callerLocals, dest));
     out = [];
     for name in monoSection(target.header, "typeparams") {
         ty = monoLookup(bs, name);
@@ -135,6 +146,10 @@ fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<
         out = push(out, ty);
     };
     return out;
+};
+
+fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+    return monoCallTypesIn(&caller.locals, target, args, dest);
 };
 
 fn monoInstanceName(key: &MonoKey) -> String ~ {
@@ -152,6 +167,68 @@ fn monoKeyCompare(a: &MonoKey, b: &MonoKey) -> Int ~ {
     return monoCompareNames(a.sizes, b.sizes, true);
 };
 
+fn monoCallTarget(line: &List<Token>, genericIdx: &HashMap<String, Int>) -> Int ~ {
+    if size(line) < 5 || !full::tokens::wordIs(line, 0, "call") || !full::tokens::wordIs(line, 1, "const") || !full::tokens::wordIs(line, 2, "fn") { return 0 - 1; };
+    return HashMap::lookup(genericIdx, &get(line, 3).text, 0 - 1);
+};
+
+fn blockHasGenericCall(b: &FullBlock, genericIdx: &HashMap<String, Int>) -> Bool ~ {
+    for line in &b.lines {
+        if monoCallTarget(line, genericIdx) >= 0 { return true; };
+    };
+    return false;
+};
+
+fn monoRedirectCallAt(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+    if size(line) < 5 { return MonoCall { line: clone(line), needs: [] }; };
+    count = full::tokens::numberAt(line, 4);
+    if count < 0 { return MonoCall { line: clone(line), needs: [] }; };
+    ns = size(monoSection(target.header, "sizeparams"));
+    kept = count - ns; if kept < 0 { kept = 0; };
+    args = []; sizes = []; at = 5;
+    for i in 0..count {
+        end = full::tokens::operandEnd(line, at);
+        if end < 0 { return MonoCall { line: clone(line), needs: [] }; };
+        if i < kept { args = push(args, full::tokens::sliceTokens(line, at, end)); }
+        else { if !full::tokens::wordIs(line, at, "const") || !full::tokens::wordIs(line, at + 1, "int") { return MonoCall { line: clone(line), needs: [] }; }; sizes = push(sizes, full::tokens::textAt(line, at + 2)); };
+        at = end;
+    };
+    name = full::tokens::textAt(line, 3);
+    key = MonoKey { name: name, types: monoCallTypesIn(callerLocals, target, args, full::tokens::textAt(line, at)), sizes: sizes };
+    out = push([], full::tokens::word("call")); out = push(out, full::tokens::word("const")); out = push(out, full::tokens::word("fn"));
+    out = push(out, full::tokens::name(monoInstanceName(key))); out = push(out, full::tokens::word(String::fromInt(kept)));
+    for arg in args { out = full::tokens::appendTokens(out, arg); };
+    out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
+    return MonoCall { line: out, needs: push([], key) };
+};
+
+fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
+    hasAny = false;
+    for b in &function.blocks { if blockHasGenericCall(b, genericIdx) { hasAny = true; }; };
+    if !hasAny { return MonoRedirect { function: function, needs: [] }; };
+    locals = function.locals;
+    blocks = function.blocks;
+    needs = [];
+    for bi in 0..size(blocks) {
+        if blockHasGenericCall(get(&blocks, bi), genericIdx) {
+            b = get(&blocks, bi);
+            lines = [];
+            for line in &b.lines {
+                idx = monoCallTarget(line, genericIdx);
+                if idx >= 0 && idx < size(genericsOnly) {
+                    result = monoRedirectCallAt(&locals, get(genericsOnly, idx), line);
+                    for key in result.needs { needs = push(needs, clone(key)); };
+                    lines = push(lines, result.line);
+                } else {
+                    lines = push(lines, clone(line));
+                };
+            };
+            blocks = set(blocks, bi, FullBlock { id: b.id, lines: lines });
+        };
+    };
+    return MonoRedirect { function: FullFunction { locals: locals, blocks: blocks, ..function }, needs: needs };
+};
+
 fn monoRedirect(function: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
     blocks = [];
     needs = [];
@@ -166,9 +243,6 @@ fn monoRedirect(function: FullFunction, originals: &List<FullFunction>) -> MonoR
     };
     return MonoRedirect { function: FullFunction { blocks: blocks, ..function }, needs: needs };
 };
-
-struct MonoCall { line: List<Token>, needs: List<MonoKey> };
-impl Clone for MonoCall { };
 
 fn monoRedirectCall(function: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [] };
@@ -226,21 +300,49 @@ fn monoInstantiateHeader(function: &FullFunction, key: &MonoKey, removed: &List<
     return out;
 };
 
-fn monoNamedTypes(ts: &List<Token>, given: &List<MonoBinding>) -> List<MonoBinding> [{ }] [{ affirm size(return) >= size(given); }] ~ {
-    out = clone(given);
-    for i in 0..size(ts) [{ affirm size(out) >= size(given); }] {
+struct MonoNamed { items: List<MonoBinding>, index: HashMap<String, Int> };
+
+fn monoNamedClone(m: &MonoNamed) -> MonoNamed ~ {
+    out = [];
+    idx = HashMap::new();
+    for j in 0..size(m.items) {
+        b = get(&m.items, j);
+        out = push(out, clone(b));
+        idx = HashMap::insert(idx, clone(b.name), j);
+    };
+    return MonoNamed { items: out, index: idx };
+};
+
+fn monoNamedEmpty() -> MonoNamed [{ }] [{ affirm size(return.items) = 0; }] ~ {
+    return MonoNamed { items: [], index: HashMap::new() };
+};
+
+fn monoNamedTypesInto(ts: &List<Token>, acc: MonoNamed) -> MonoNamed [{ }] [{ affirm size(return.items) >= size(acc.items); }] ~ {
+    startSize = size(acc.items);
+    for i in 0..size(ts) [{ affirm size(acc.items) >= startSize; }] {
         if full::tokens::wordIs(ts, i, "named") {
             end = full::tokens::typeEnd(ts, i);
             if end > i {
                 key = monoInstanceTypeName(ts, i);
                 value = MonoBinding { name: clone(key), tokens: full::tokens::sliceTokens(ts, i, end) };
-                present = false;
-                for j in 0..size(out) [{ affirm size(out) >= size(given); }] { if j >= 0 && j < size(out) { if get(out, j).name = key { out = set(out, j, clone(value)); present = true; }; }; };
-                if !present { out = push(out, value); };
+                pos = HashMap::lookup(&acc.index, &key, 0 - 1);
+                if pos >= 0 && pos < size(acc.items) {
+                    acc = MonoNamed { items: set(acc.items, pos, value), ..acc };
+                } else {
+                    next = size(acc.items);
+                    acc = MonoNamed { items: push(acc.items, value), index: HashMap::insert(acc.index, key, next) };
+                };
             };
         };
     };
-    return out;
+    return acc;
+};
+
+fn monoNamedTypes(ts: &List<Token>, given: &List<MonoBinding>) -> List<MonoBinding> [{ }] [{ affirm size(return) >= size(given); }] ~ {
+    out = clone(given);
+    idx = HashMap::new();
+    for j in 0..size(out) { idx = HashMap::insert(idx, clone(get(&out, j).name), j); };
+    return monoNamedTypesInto(ts, MonoNamed { items: out, index: idx }).items;
 };
 
 fn monoRenameLine(ts: &List<Token>, values: &List<MonoBinding>, renames: &List<MonoBinding>) -> List<Token> ~ {
@@ -276,8 +378,9 @@ fn monoInstantiate(function: FullFunction, key: &MonoKey) -> FullFunction ~ {
         if i < size(snames) { sizes = push(sizes, MonoBinding { name: clone(get(snames, i)), tokens: push(push([], full::tokens::word("c")), full::tokens::word(clone(s))) }); };
         if i < size(removed) { value = push(push(push([], full::tokens::word("const")), full::tokens::word("int")), full::tokens::word(clone(s))); values = push(values, MonoBinding { name: clone(get(removed, i)), tokens: value }); };
     };
-    named = monoNamedTypes(monoReturn(function), []);
-    for d in function.locals { named = monoNamedTypes(d.tokens, named); };
+    namedAcc = monoNamedTypesInto(monoReturn(function), monoNamedEmpty());
+    for d in function.locals { namedAcc = monoNamedTypesInto(d.tokens, namedAcc); };
+    named = namedAcc.items;
     renames = [];
     for b in named { renames = push(renames, MonoBinding { name: clone(b.name), tokens: push([], full::tokens::name(monoInstanceTypeName(monoSubstitute(b.tokens, sizes, types), 0))) }); };
     locals = [];

@@ -1,15 +1,15 @@
 import data::ast::ast { AstNode, AstTermination, AstOptTermination, AstStatement, AstStatements, AstValidations, AstValue, AstExpression };
-import data::codec::codec { Token, utf8Point };
+import data::codec::codec { Token, parseInt, utf8Point };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, rowIndex };
-import mir::full::environments { baseIndex, functionEntry, resolveEnv };
-import mir::full::records { envEntries, envTokens, keyOrder, nodeAt, replaceEnv, statementAt };
+import mir::full::environments { baseIndex, functionEntry };
+import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
 import mir::full::tokens { appendTokens, integerAt, intToken, intsEnd, name, namesEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstancesWith };
 import mir::instances::names { InstanceNameClasses, instanceNameAt };
 import mir::pack::body { movesClosureCaptures };
 import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
-import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, NamedCopy, boundCallParts, companionOf, concreteKey, instanceAt, nameOf, renderCopyType, sameKey, typeBigness };
+import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, boundCallParts, companionOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, nameOf, renderCopyType, typeBigness };
 import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, DispatchEdge, appendDispatch, copyFind, parseImplCheckName };
 import mir::copies::transform { transformFunction };
 import mir::copies::finish { finishCopies, isStubName, usedNames };
@@ -20,7 +20,7 @@ import mir::reachability::prune { ReachIndex, buildReachIndex, liveRootsWith, ty
 import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiate, monoRedirectCall, monoKeyCompare, monoReturn };
 
 struct CopySources { functions: HashMap<String, Int>, bounded: HashMap<String, Int>, order: List<String> };
-struct CopyBuild { done: HashMap<String, List<CopyKey>>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>, error: String };
+struct CopyBuild { done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>, error: String };
 struct RecordableOwner { owner: String, needs: List<CopyNeed> };
 struct CopyBody {
     fun: FullFunction, arena: List<AstNode>, types: List<CopyBinding>,
@@ -52,7 +52,16 @@ fn copyTypeParams(fun: &FullFunction) -> List<String> ~ {
     if wordIs(row, ret, "some") { after = typeEnd(row, after); };
     return copyNamesAt(row, namesEnd(row, after + 1) + 1);
 };
+fn recordsAreSortedNumeric(rows: &List<FullRecord>) -> Bool ~ {
+    if size(rows) <= 1 { return true; };
+    for i in 1..size(rows) {
+        a = get(rows, i - 1); b = get(rows, i);
+        if parseInt(&a.name).value > parseInt(&b.name).value { return false; };
+    };
+    return true;
+};
 fn sortedCopyRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
+    if recordsAreSortedNumeric(&rows) { return rows; };
     keys = []; for r in &rows { keys = push(keys, clone(r.name)); };
     out = [];
     for i in keyOrder(&keys, true) {
@@ -60,52 +69,107 @@ fn sortedCopyRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
     };
     return out;
 };
-fn materializeCopyEnv(row: &List<Token>, shared: &List<List<Token>>) -> List<Token> ~ {
-    if baseIndex(row) < 0 { return clone(row); };
-    return replaceEnv(row, resolveEnv(row, shared));
-};
-fn prepareCopyFunction(fun: FullFunction, shared: &List<List<Token>>) -> FullFunction ~ {
-    env = materializeCopyEnv(&fun.env, shared);
-    loops = [];
-    for l in &fun.loops { loops = push(loops, FullRecord { name: clone(l.name), tokens: materializeCopyEnv(&l.tokens, shared) }); };
-    blocks = []; keys = [];
-    for b in fun.blocks {
-        rows = [];
-        for row in b.lines { rows = push(rows, materializeCopyEnv(&row, shared)); };
-        keys = push(keys, String::fromInt(b.id)); blocks = push(blocks, FullBlock { id: b.id, lines: rows });
+fn blocksAreSorted(blocks: &List<FullBlock>) -> Bool ~ {
+    if size(blocks) <= 1 { return true; };
+    for i in 1..size(blocks) {
+        if get(blocks, i - 1).id > get(blocks, i).id { return false; };
     };
-    ordered = [];
-    for i in keyOrder(&keys, true) {
-        if i >= 0 && i < size(blocks) { ordered = push(ordered, clone(get(&blocks, i))); };
-    };
-    return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: ordered, ..fun };
+    return true;
 };
-fn rootCopyBases(program: &FullProgram) -> List<List<Token>> ~ {
+fn materializeCopyEnv(row: &List<Token>, shared: &List<List<EnvEntry>>) -> List<Token> ~ {
+    id = baseIndex(row);
+    if id < 0 { return clone(row); };
+    at = envStart(row);
+    own = envEntries(row, at);
+    if id < size(shared) { return replaceEnv(row, mergeEntries(&own, get(shared, id))); };
+    return replaceEnv(row, &own);
+};
+fn blockHasBase(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines { if baseIndex(row) >= 0 { return true; }; };
+    return false;
+};
+fn loopHasBase(l: &FullRecord) -> Bool ~ { return baseIndex(&l.tokens) >= 0; };
+fn materializeCopyLoop(l: &FullRecord, shared: &List<List<EnvEntry>>) -> FullRecord ~ {
+    return FullRecord { name: clone(l.name), tokens: materializeCopyEnv(&l.tokens, shared) };
+};
+fn materializeCopyBlock(b: &FullBlock, shared: &List<List<EnvEntry>>) -> FullBlock ~ {
+    rows = [];
+    for row in &b.lines {
+        if baseIndex(row) >= 0 { rows = push(rows, materializeCopyEnv(row, shared)); } else { rows = push(rows, clone(row)); };
+    };
+    return FullBlock { id: b.id, lines: rows };
+};
+fn prepareCopyFunction(fun: FullFunction, shared: &List<List<EnvEntry>>) -> FullFunction ~ {
+    env = fun.env;
+    if baseIndex(&env) >= 0 { env = materializeCopyEnv(&env, shared); };
+    loops = fun.loops;
+    for i in 0..size(loops) {
+        if loopHasBase(get(&loops, i)) {
+            updated = materializeCopyLoop(get(&loops, i), shared);
+            loops = set(loops, i, updated);
+        };
+    };
+    blocks = fun.blocks;
+    for i in 0..size(blocks) {
+        if blockHasBase(get(&blocks, i)) {
+            updated = materializeCopyBlock(get(&blocks, i), shared);
+            blocks = set(blocks, i, updated);
+        };
+    };
+    if !blocksAreSorted(&blocks) {
+        keys = []; for b in &blocks { keys = push(keys, String::fromInt(b.id)); };
+        ordered = [];
+        for i in keyOrder(&keys, true) {
+            if i >= 0 && i < size(blocks) { ordered = push(ordered, clone(get(&blocks, i))); };
+        };
+        blocks = ordered;
+    };
+    return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: blocks, ..fun };
+};
+fn rootCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>) -> List<List<EnvEntry>> ~ {
+    mainName = textAt(&program.entry.header, 1);
+    bases = [];
+    for entries in sharedEntries {
+        kept = [];
+        for e in entries {
+            // Finish restores surviving self-bindings and drops instance aliases; transformEnv drops bound calls.
+            if !functionEntry(e) || e.name != textAt(&e.value, 2) || e.name = mainName {
+                kept = push(kept, clone(e));
+            };
+        };
+        bases = push(bases, kept);
+    };
+    return bases;
+};
+fn boundedCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>, lifted: &HashSet<String>) -> List<List<EnvEntry>> ~ {
     mainName = textAt(&program.entry.header, 1);
     aliases = HashSet::new();
     for r in &program.instances { aliases = aliases.insert(clone(r.name)); };
     bases = [];
-    for row in &program.shared {
+    for entries in sharedEntries {
         kept = [];
-        for e in envEntries(row, 0) {
-            // Finish supplies surviving self-bindings for ordinary names again. Keep the entry and any binding that can be rewritten.
-            if !functionEntry(&e) || e.name != textAt(&e.value, 2) || e.name = mainName || HashSet::contains(&aliases, &e.name) || boundCallParts(&e.name).found {
+        for e in entries {
+            // Ordinary self-bindings are never rewritten by transformEnv/renameFunction/proofsNamed and are dropped by scrubEnv.
+            if !functionEntry(e) || e.name != textAt(&e.value, 2) || e.name = mainName || HashSet::contains(&aliases, &e.name) || boundCallParts(&e.name).found || isStubName(&e.name) || HashSet::contains(lifted, &e.name) {
                 kept = push(kept, clone(e));
             };
         };
-        bases = push(bases, envTokens(&kept));
+        bases = push(bases, kept);
     };
     return bases;
 };
 fn prepareCopies(program: FullProgram, lifted: &HashSet<String>) -> FullProgram ~ {
-    rootBases = rootCopyBases(&program);
+    sharedEntries = [];
+    for row in &program.shared { sharedEntries = push(sharedEntries, envEntries(row, 0)); };
+    rootBases = rootCopyBases(&program, &sharedEntries);
+    boundedBases = boundedCopyBases(&program, &sharedEntries, lifted);
     bounded = HashSet::new();
     for r in &program.bounded { bounded = bounded.insert(clone(r.name)); };
     functions = [];
     for f in &program.functions {
         n = textAt(&f.header, 1);
         if HashSet::contains(&bounded, &n) || HashSet::contains(lifted, &n) {
-            functions = push(functions, prepareCopyFunction(clone(f), &program.shared));
+            functions = push(functions, prepareCopyFunction(clone(f), &boundedBases));
         } else {
             functions = push(functions, prepareCopyFunction(clone(f), &rootBases));
         };
@@ -122,16 +186,16 @@ fn copySources(program: &FullProgram) -> CopySources ~ {
     for i in 0..size(program.bounded) { bounded = HashMap::insert(bounded, clone(get(&program.bounded, i).name), i); };
     return CopySources { functions: functions, bounded: bounded, order: sortedCopyNames(&names) };
 };
-fn originalCopyNames(program: &FullProgram) -> List<NamedCopy> ~ {
+fn originalCopyNames(program: &FullProgram, instMap: &HashMap<String, Int>) -> HashMap<String, String> ~ {
     names = [];
     for row in &program.instances { names = push(names, clone(row.name)); };
-    out = [];
+    out = HashMap::new();
     for i in keyOrder(&names, false) {
         if i >= 0 && i < size(names) {
-            alias = get(&names, i); instance = instanceAt(program, alias);
+            alias = get(&names, i); instance = instanceAtIndexed(program, instMap, alias);
             if instance.found {
                 key = concreteKey(&instance.value);
-                if key.found { out = push(out, NamedCopy { key: key.value, name: clone(alias) }); };
+                if key.found { out = HashMap::insert(out, copyKeyId(&key.value), clone(alias)); };
             };
         };
     };
@@ -312,7 +376,7 @@ fn liftedSuffix(generic: &String, lifted: &String) -> String ~ {
 fn failedCopyStep(program: &FullProgram, error: String) -> CopyStep ~ {
     return CopyStep { facts: [], made: CopyMade { generic: "", fun: clone(program.entry), lifted: [] }, needs: [], dispatch: [], arena: [], error: error };
 };
-fn copyOne(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopySources, named: &List<NamedCopy>, need: &CopyNeed, arena: List<AstNode>) -> CopyStep ~ {
+fn copyOne(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, need: &CopyNeed, arena: List<AstNode>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(classes, named, &key);
     gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
     if gi < 0 || gi >= size(program.functions) || bi < 0 || bi >= size(program.bounded) {
@@ -344,9 +408,12 @@ fn copyOne(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopyS
     sizeArgs = [];
     for i in 0..ns { sizeArgs = push(sizeArgs, CopyBinding { name: clone(get(&sizes, i)), tokens: push(push([], word("c")), word(clone(get(&key.sizes, i)))) }); };
     chain = push(clone((*need).chain), CopyAncestor { function: clone(*f), bigness: bigness });
-    cx = CopyCx { named: clone(*named), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
-    if size(body.spreads) = 0 { return transformCopyFamily(classes, program, program, sources, &cx, &key, &lifted, body.fun, body.arena); };
+    if size(body.spreads) = 0 {
+        cx = CopyCx { named: clone(*named), instances: clone(*instMap), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
+        return transformCopyFamily(classes, program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
+    };
     expanded = withPackInstances(program, body.spreads);
+    cx = CopyCx { named: clone(*named), instances: instanceIndexMap(&expanded), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
     return transformCopyFamily(classes, program, &expanded, sources, &cx, &key, &lifted, body.fun, body.arena);
 };
 struct LiftedCopies { funs: List<FullFunction>, originals: List<Int>, needs: List<CopyNeed>, dispatch: List<DispatchEdge>, arena: List<AstNode>, error: String };
@@ -475,12 +542,11 @@ fn recordableOwners(program: &FullProgram, sources: &CopySources) -> List<Record
     };
     return out;
 };
-fn copyAlreadyDone(done: &HashMap<String, List<CopyKey>>, key: &CopyKey) -> Bool ~ {
-    prior = HashMap::lookup(done, &key.function, []);
-    for k in &prior { if sameKey(k, key) { return true; }; };
-    return false;
+fn copyAlreadyDone(done: &HashSet<String>, key: &CopyKey) -> Bool ~ {
+    id = copyKeyId(key);
+    return HashSet::contains(done, &id);
 };
-fn hasUnbuiltRecordable(recordable: &List<RecordableOwner>, owners: &HashSet<String>, done: &HashMap<String, List<CopyKey>>) -> Bool ~ {
+fn hasUnbuiltRecordable(recordable: &List<RecordableOwner>, owners: &HashSet<String>, done: &HashSet<String>) -> Bool ~ {
     for ro in recordable {
         if !HashSet::contains(owners, &ro.owner) {
             for need in &ro.needs {
@@ -564,21 +630,20 @@ fn reachedFrameOwners(program: &FullProgram, idx: &ReachIndex, supplied: &List<M
     };
     return owners;
 };
-fn emptyCopyDone() -> HashMap<String, List<CopyKey>> ~ { return HashMap::new(); };
+fn emptyCopyDone() -> HashSet<String> ~ { return HashSet::new(); };
 fn initCopyBuild(program: &FullProgram, arena: List<AstNode>) -> CopyBuild ~ {
     facts = clone(program.ownership);
     factIdx = emptyFactIndex(); fi = 0;
     for r in &facts { if !HashMap::contains(&factIdx, &r.name) { factIdx = HashMap::insert(factIdx, clone(r.name), fi); }; fi = fi + 1; };
     return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, error: "" };
 };
-fn buildCopiesMore(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopySources, named: &List<NamedCopy>, queue: List<CopyNeed>, done: HashMap<String, List<CopyKey>>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>) -> CopyBuild ~ {
+fn buildCopiesMore(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>) -> CopyBuild ~ {
     i = 0;
     while i < size(queue) ~ {
         need = clone(get(&queue, i)); i = i + 1;
-        prior = HashMap::lookup(&done, &need.key.function, []); seen = false;
-        for k in &prior { if sameKey(k, &need.key) { seen = true; }; };
-        if !seen {
-            result = copyOne(classes, program, sources, named, &need, arena);
+        kid = copyKeyId(&need.key);
+        if !HashSet::contains(&done, &kid) {
+            result = copyOne(classes, program, sources, named, instMap, &need, arena);
             if result.error != "" { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], error: result.error }; };
             for row in &result.facts {
                 at = HashMap::lookup(&factIdx, &row.name, 0 - 1);
@@ -592,7 +657,7 @@ fn buildCopiesMore(classes: &InstanceNameClasses, program: &FullProgram, sources
                     facts = push(facts, clone(row));
                 };
             };
-            done = HashMap::insert(done, clone(need.key.function), push(prior, need.key));
+            done = HashSet::insert(done, kid);
             arena = result.arena; made = push(made, result.made); queue = appendCopyNeeds(queue, &result.needs);
             dispatch = appendDispatch(dispatch, &result.dispatch);
         };
@@ -682,14 +747,14 @@ fn makeCopiesWithPolicy(classes: &InstanceNameClasses, program: FullProgram, lib
         frames = split.frames;
         program = FullProgram { instances: split.instances, ..program };
     };
-    sources = copySources(&program); named = originalCopyNames(&program);
+    sources = copySources(&program); instMap = instanceIndexMap(&program); named = originalCopyNames(&program, &instMap);
     lifted = HashSet::new(); always = HashSet::new();
     for row in &program.bounded {
         for n in boundedLifted(row) { lifted = HashSet::insert(lifted, clone(n)); };
         if !isStubName(&row.name) && !HashSet::contains(library, &row.name) { always = HashSet::insert(always, clone(row.name)); };
     };
     program = prepareCopies(program, &lifted);
-    rootCx = CopyCx { named: clone(named), types: [], sizes: [], lifted: HashMap::new(), copy: "", chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
+    rootCx = CopyCx { named: clone(named), instances: clone(instMap), types: [], sizes: [], lifted: HashMap::new(), copy: "", chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
     roots = []; arena = clone(program.arena); needs = []; dispatch = [];
     for n in &sources.order {
         if !HashMap::contains(&sources.bounded, n) && !HashSet::contains(&lifted, n) {
@@ -713,7 +778,7 @@ fn makeCopiesWithPolicy(classes: &InstanceNameClasses, program: FullProgram, lib
     built = initCopyBuild(&program, entry.arena);
     pendingQueue = genericCopyNeeds(&program, &sources, &used, needs);
     while true ~ {
-        built = buildCopiesMore(classes, &program, &sources, &named, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena);
+        built = buildCopiesMore(classes, &program, &sources, &named, &instMap, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena);
         if built.error != "" { return CopiesResult { value: program, error: built.error }; };
         next = genericClosure(&program, &sources, copyUsedAfter(&program, library, &built.made, &sources, &always));
         if copySetEqual(&used, &next) {

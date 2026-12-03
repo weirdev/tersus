@@ -1,11 +1,19 @@
 import data::codec::codec { Type };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep };
-import mir::ownership::common { Context, Rewrite, Key, FieldName, fieldNames, blockIndex, Alias, Site, UseSite, RoleOperand, Count, getLocal, needsDrop, stepsType, forgetLocal, role, intSetHas, intSetAdd, intSetInsert, keySetHas, whole, fieldKey, operandLocal, roles, freshLocal, projectionSource, isProjection, concatStatements, blockIn, nextLocal, nextBlock, isDropFunction, singleton, noOwnershipLocals, localsOf, statementRoles, stmtDef, ownDrop, heldThrough, dissolvedLocal, holdsOwnDrop, dropHolders };
-import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitions, liveness, livesAt, loanStates, reaches };
+import mir::ownership::common {
+    Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
+    buildOwnIndex, buildLocalInfo, boolAt, intAtDef, makeBools, makeInts,
+    needsDropFast, holdsOwnDropFast, ownDropFast,
+    fieldNames, blockIndex, Alias, Site, UseSite, RoleOperand, Count,
+    getLocal, needsDrop, stepsType, forgetLocal, role, intSetHas, intSetAdd, intSetInsert,
+    keySetHas, whole, fieldKey, operandLocal, roles, freshLocal, projectionSource,
+    isProjection, concatStatements, blockIn, nextLocal, nextBlock, isDropFunction,
+    singleton, noOwnershipLocals, localsOf, statementRoles, stmtDef, ownDrop, heldThrough,
+    dissolvedLocal, holdsOwnDrop, dropHolders
+};
+import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, loanStates, reaches, blockSpan };
 import mir::ownership::drops { elaborateDrops };
 
-struct BorrowArg { lent: Bool, hasType: Bool, ty: Type };
-impl Clone for BorrowArg { };
 struct End { ok: Bool, index: Int };
 impl Clone for End { };
 struct PreparedOperands { before: List<Statement>, after: List<Statement>, operands: List<Operand> };
@@ -13,43 +21,51 @@ impl Clone for PreparedOperands { };
 struct PreparedTerm { before: List<Statement>, term: Terminator };
 impl Clone for PreparedTerm { };
 
-fn borrowedArguments(p: &Program, cx: &Context, callee: &Operand, count: Int) -> List<BorrowArg> ~ {
+fn keysHaveLocal(xs: &List<Key>, l: Int) -> Bool ~ {
+    lo = 0; hi = size(xs);
+    while lo < hi [{ affirm lo >= 0; affirm hi <= size(xs); }] ~ {
+        mid = (lo + hi) / 2;
+        if get(xs, mid).local < l { lo = mid + 1; } else { hi = mid; };
+    };
+    return lo < size(xs) && get(xs, lo).local = l;
+};
+
+fn borrowedArguments(p: &Program, ix: &OwnIndex, cx: &Context, callee: &Operand, count: Int) -> List<Bool> ~ {
     out = []; found = false;
     if callee is Operand::Const && (callee as Operand::Const).value is Constant::CFn {
         name = ((callee as Operand::Const).value as Constant::CFn).name;
-        for f in p.functions {
-            if f.name = name { for param in f.params { out = push(out, BorrowArg { lent: intSetHas(f.borrowed, param), hasType: true, ty: getLocal(f, param).ty }); }; found = true; };
+        fi = HashMap::lookup(&ix.fnIdx, name, 0 - 1);
+        if fi >= 0 && fi < size(p.functions) {
+            f = get(&p.functions, fi);
+            for param in &f.params { out = push(out, intSetHas(&f.borrowed, param)); };
+            found = true;
         };
     };
     l = operandLocal(callee);
     if !found && l >= 0 {
-        ty = getLocal(cx.function, l).ty;
-        if ty is Type::TRef {
-            owner = Box::unbox((ty as Type::TRef).inner);
-            if owner is Type::TBoxedClosure { ty = clone(Box::unbox((owner as Type::TBoxedClosure).signature)); };
-        } else if ty is Type::TMutRef {
-            owner = Box::unbox((ty as Type::TMutRef).inner);
-            if owner is Type::TBoxedClosure { ty = clone(Box::unbox((owner as Type::TBoxedClosure).signature)); };
-        };
-        signatureArgs = [];
-        if ty is Type::TFn {
-            signatureArgs = clone((ty as Type::TFn).args);
-            found = true;
-        } else if ty is Type::TFnContract {
-            signatureArgs = clone((ty as Type::TFnContract).args);
-            found = true;
-        };
-        for a in &signatureArgs {
-            lent = a is Type::TRef || a is Type::TMutRef;
-            target = clone(a);
-            if a is Type::TRef { target = clone(Box::unbox((a as Type::TRef).inner)); };
-            if a is Type::TMutRef { target = clone(Box::unbox((a as Type::TMutRef).inner)); };
-            out = push(out, BorrowArg { lent: lent, hasType: true, ty: target });
+        lpos = intAtDef(&cx.info.pos, l, 0 - 1);
+        if lpos >= 0 && lpos < size(cx.function.locals) {
+            ty = clone(get(&cx.function.locals, lpos).ty);
+            if ty is Type::TRef {
+                owner = Box::unbox((ty as Type::TRef).inner);
+                if owner is Type::TBoxedClosure { ty = clone(Box::unbox((owner as Type::TBoxedClosure).signature)); };
+            } else if ty is Type::TMutRef {
+                owner = Box::unbox((ty as Type::TMutRef).inner);
+                if owner is Type::TBoxedClosure { ty = clone(Box::unbox((owner as Type::TBoxedClosure).signature)); };
+            };
+            if ty is Type::TFn {
+                for a in (ty as Type::TFn).args { out = push(out, a is Type::TRef || a is Type::TMutRef); };
+                found = true;
+            } else if ty is Type::TFnContract {
+                for a in (ty as Type::TFnContract).args { out = push(out, a is Type::TRef || a is Type::TMutRef); };
+                found = true;
+            };
         };
     };
-    if !found && count > 0 { for i in 0..count { out = push(out, BorrowArg { lent: false, hasType: false, ty: Type::TInt }); }; };
+    if !found && count > 0 { for i in 0..count { out = push(out, false); }; };
     return out;
 };
+
 // Whether the statements from `from` on only read fields of the local until one takes it apart
 fn dissolvedAfter(stmts: &List<Statement>, from: Int, local: Int) -> Bool ~ {
     if from < 0 || from > size(stmts) { return false; };
@@ -60,134 +76,169 @@ fn dissolvedAfter(stmts: &List<Statement>, from: Int, local: Int) -> Bool ~ {
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ReadField { readsField = operandLocal(((st as Statement::Assign).rv as Rvalue::ReadField).o) = local; };
         if !readsField {
             if stmtDef(st) = local { return false; };
-            for ro in statementRoles(st) { if operandLocal(ro.operand) = local { return false; }; };
+            for ro in statementRoles(st) { if operandLocal(&ro.operand) = local { return false; }; };
         };
     };
     return false;
 };
+
 // (a field of a value with a drop of its own is taken only when the value is then taken apart: its drop is given the whole value)
 // (a part taken out of another value owns what it holds, so a field can be taken out of it in turn: `taken` are those found so far)
-fn takesField(p: &Program, cx: &Context, taken: &List<Int>, stmts: &List<Statement>, index: Int, after: &List<Key>) -> Bool ~ {
+fn takesField(p: &Program, ix: &OwnIndex, cx: &Context, isTaken: &List<Bool>, stmts: &List<Statement>, index: Int, after: &List<Key>) -> Bool ~ {
     if index < 0 || index >= size(stmts) { return false; };
     st = get(stmts, index);
     if !(st is Statement::Assign) { return false; };
     a = st as Statement::Assign;
     if !(a.rv is Rvalue::ReadField) || !((a.rv as Rvalue::ReadField).o is Operand::Copy) { return false; };
-    r = a.rv as Rvalue::ReadField; s = operandLocal(r.o);
-    if ownDrop(p, heldThrough(p, getLocal(cx.function, s).ty)) && !dissolvedAfter(stmts, index + 1, s) { return false; };
+    if !boolAt(&cx.info.needsDrop, a.local) { return false; };
+    r = a.rv as Rvalue::ReadField; s = operandLocal(&r.o);
+    if (boolAt(&cx.isProjected, s) && !boolAt(isTaken, s)) || boolAt(&cx.info.isBorrowed, s) { return false; };
+    spos = intAtDef(&cx.info.pos, s, 0 - 1);
+    hasOwnDrop = false;
+    if spos >= 0 && spos < size(cx.function.locals) {
+        hasOwnDrop = ownDropFast(p, ix, heldThrough(p, get(&cx.function.locals, spos).ty));
+    };
+    if hasOwnDrop && !dissolvedAfter(stmts, index + 1, s) { return false; };
+    if a.local != s {
+        return !keySetHas(after, whole(s)) && !keySetHas(after, fieldKey(&ix.names, s, &r.name, &r.field));
+    };
     afters = forgetLocal(after, a.local);
-    return needsDrop(p, getLocal(cx.function, a.local).ty)
-        && (!intSetHas(cx.projected, s) || intSetHas(taken, s)) && !intSetHas(cx.function.borrowed, s)
-        && !keySetHas(afters, whole(s)) && !keySetHas(afters, fieldKey(cx.names, s, r.name, r.field));
+    return !keySetHas(&afters, whole(s)) && !keySetHas(&afters, fieldKey(&ix.names, s, &r.name, &r.field));
 };
+
 fn aliasSource(sources: &List<Alias>, local: Int) -> Alias ~ {
     for s in sources { if s.local = local { return clone(s); }; };
     return Alias { local: local, block: 0 - 1, source: 0 - 1 };
 };
+
 fn stableChain(cx: &Context, sources: &List<Alias>, local: Int) -> Bool ~ {
-    if intSetHas(cx.function.borrowed, local) {
-        return !intSetHas(cx.function.mutBorrowed, local) && !(getLocal(cx.function, local).ty is Type::TMutRef) && countOf(cx.defs, local) = 1;
+    if boolAt(&cx.info.isBorrowed, local) {
+        return !boolAt(&cx.info.isMutBorrowed, local) && !boolAt(&cx.info.isMutRef, local) && intAtDef(&cx.defCounts, local, 0) = 1;
     };
     s = aliasSource(sources, local);
-    if s.source >= 0 { return countOf(cx.defs, local) = 1 && stableChain(cx, sources, s.source); };
+    if s.source >= 0 { return intAtDef(&cx.defCounts, local, 0) = 1 && stableChain(cx, sources, s.source); };
     return false;
 };
-fn markAlias(r: &mut Rewrite, local: Int) -> Int ~ { (*r).aliases = intSetAdd((*r).aliases, local); return 0; };
+
+fn markAlias(r: &mut Rewrite, local: Int) -> Int ~ { (*r).aliases = intSetAdd(&(*r).aliases, local); return 0; };
 fn markAliasOf(r: &mut Rewrite, local: Int, block: Int, source: Int) -> Int ~ {
     markAlias(&mut *r, local);
-    kept = []; for s in (*r).sources { if s.local != local { kept = push(kept, clone(s)); }; };
+    kept = []; for s in &(*r).sources { if s.local != local { kept = push(kept, clone(s)); }; };
     (*r).sources = push(kept, Alias { local: local, block: block, source: source });
     return 0;
 };
+
 fn terminatorUsers(cx: &Context, local: Int) -> List<Int> ~ {
     out = [];
-    for b in cx.function.blocks { if intSetHas(localsOf(termUses(b.term)), local) { out = push(out, b.id); }; };
+    for b in &cx.function.blocks {
+        if keysHaveLocal(termUses(&b.term), local) { out = push(out, b.id); };
+    };
     return out;
 };
-fn readOnlyEverywhere(p: &Program, cx: &Context, local: Int) -> Bool ~ {
-    if countOf(cx.defs, local) != 1 { return false; };
-    for u in cx.uses { if u.local = local && u.consume { return false; }; };
+
+fn readOnlyEverywhere(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> Bool ~ {
+    if intAtDef(&cx.defCounts, local, 0) != 1 { return false; };
+    for u in &cx.uses { if u.local = local && u.consume { return false; }; };
     for id in terminatorUsers(cx, local) {
-        b = blockIn(cx.function.blocks, id);
+        bi = intAtDef(&cx.blockPos, id, 0 - 1);
+        if bi < 0 || bi >= size(cx.function.blocks) { return false; };
+        b = get(&cx.function.blocks, bi);
         if !(b.term is Terminator::Call) { return false; };
         c = b.term as Terminator::Call;
-        if operandLocal(c.callee) = local || c.dest = local { return false; };
-        args = borrowedArguments(p, cx, c.callee, size(c.args));
+        if operandLocal(&c.callee) = local || c.dest = local { return false; };
+        args = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
         for i in 0..size(c.args) {
-            if operandLocal(get(c.args, i)) = local && (i >= size(args) || !get(args, i).lent) { return false; };
+            if operandLocal(get(&c.args, i)) = local && (i >= size(args) || !get(&args, i)) { return false; };
         };
     };
     return true;
 };
+
 fn lastUseIn(cx: &Context, index: Int, local: Int) -> Int ~ {
-    last = index; for u in cx.uses { if u.local = local && u.index > last { last = u.index; }; }; return last;
+    last = index; for u in &cx.uses { if u.local = local && u.index > last { last = u.index; }; }; return last;
 };
-fn peekEnd(p: &Program, cx: &Context, block: Int, index: Int, local: Int) -> End ~ {
+
+fn peekEnd(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: Int, local: Int) -> End ~ {
     users = terminatorUsers(cx, local);
     if size(users) = 0 { return End { ok: true, index: lastUseIn(cx, index, local) }; };
-    if size(users) = 1 && get(users, 0) = block {
-        b = blockIn(cx.function.blocks, block);
-        if b.term is Terminator::Call {
-            c = b.term as Terminator::Call;
-            onlyLent = true;
-            args = borrowedArguments(p, cx, c.callee, size(c.args));
-            for i in 0..size(c.args) { if operandLocal(get(c.args, i)) = local && (i >= size(args) || !get(args, i).lent) { onlyLent = false; }; };
-            if operandLocal(c.callee) != local && c.dest != local && onlyLent { return End { ok: true, index: size(b.stmts) - 1 }; };
+    if size(users) = 1 && get(&users, 0) = block {
+        bi = intAtDef(&cx.blockPos, block, 0 - 1);
+        if bi >= 0 && bi < size(cx.function.blocks) {
+            b = get(&cx.function.blocks, bi);
+            if b.term is Terminator::Call {
+                c = b.term as Terminator::Call;
+                onlyLent = true;
+                args = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
+                for i in 0..size(c.args) { if operandLocal(get(&c.args, i)) = local && (i >= size(args) || !get(&args, i)) { onlyLent = false; }; };
+                if operandLocal(&c.callee) != local && c.dest != local && onlyLent { return End { ok: true, index: size(b.stmts) - 1 }; };
+            };
         };
     };
     return End { ok: false, index: 0 };
 };
+
 fn callLeaves(cx: &Context, block: Int, temp: Int, source: Int) -> Bool ~ {
     if size(terminatorUsers(cx, temp)) = 0 { return true; };
-    b = blockIn(cx.function.blocks, block);
+    bi = intAtDef(&cx.blockPos, block, 0 - 1);
+    if bi < 0 || bi >= size(cx.function.blocks) { return false; };
+    b = get(&cx.function.blocks, bi);
     if b.term is Terminator::Call {
         c = b.term as Terminator::Call;
-        if c.dest = source || operandLocal(c.callee) = source { return false; };
-        for a in c.args { l = operandLocal(a); if l = source || (l >= 0 && reaches(cx.loans, block, size(b.stmts), l, source, true)) { return false; }; };
+        if c.dest = source || operandLocal(&c.callee) = source { return false; };
+        for a in &c.args { l = operandLocal(a); if l = source || (l >= 0 && reaches(&cx.loans, block, size(b.stmts), l, source, true)) { return false; }; };
         return true;
     };
     return false;
 };
-fn takesAt(cx: &Context, block: Int, index: Int) -> Bool ~ { for s in cx.takes { if s.block = block && s.index = index { return true; }; }; return false; };
+
+fn takesAt(cx: &Context, block: Int, index: Int) -> Bool ~ {
+    for s in &cx.takes { if s.block = block && s.index = index { return true; }; };
+    return false;
+};
+
 // A view of source stays a view only while nothing changes, moves or writes through to source or the places it comes from
 fn undisturbed(cx: &Context, block: Int, from: Int, to: Int, source: Int) -> Bool ~ {
-    bi = blockIndex(cx.function.blocks, block);
+    bi = intAtDef(&cx.blockPos, block, 0 - 1);
     if bi < 0 || bi >= size(cx.function.blocks) { return true; };
-    b = get(cx.function.blocks, bi);
+    b = get(&cx.function.blocks, bi);
     i = from;
     while i <= to ~ {
         if i >= 0 && i < size(b.stmts) {
-            st = get(b.stmts, i);
+            st = get(&b.stmts, i);
             if st is Statement::Assign {
                 a = st as Statement::Assign;
                 if takesAt(cx, block, i) && a.rv is Rvalue::ReadField && (a.rv as Rvalue::ReadField).o is Operand::Copy && operandLocal((a.rv as Rvalue::ReadField).o) = source { return false; };
-                if a.local = source || reaches(cx.loans, block, i, a.local, source, false) { return false; };
-                for ro in roles(a.rv) { if ro.consume && consumesFrom(cx, block, i, operandLocal(ro.operand), source) { return false; }; };
+                if a.local = source || reaches(&cx.loans, block, i, a.local, source, false) { return false; };
+                for ro in roles(&a.rv) { if ro.consume && consumesFrom(cx, block, i, operandLocal(&ro.operand), source) { return false; }; };
             };
             if st is Statement::AssignRef {
                 a = st as Statement::AssignRef;
-                if a.local = source || reaches(cx.loans, block, i, a.local, source, true) { return false; };
-                for ro in roles(a.rv) { if ro.consume && consumesFrom(cx, block, i, operandLocal(ro.operand), source) { return false; }; };
+                if a.local = source || reaches(&cx.loans, block, i, a.local, source, true) { return false; };
+                for ro in roles(&a.rv) { if ro.consume && consumesFrom(cx, block, i, operandLocal(&ro.operand), source) { return false; }; };
             };
         };
         i = i + 1;
     };
     return true;
 };
+
 fn consumesFrom(cx: &Context, block: Int, index: Int, local: Int, source: Int) -> Bool ~ {
-    return local = source || (local >= 0 && reaches(cx.loans, block, index, local, source, false));
+    return local = source || (local >= 0 && reaches(&cx.loans, block, index, local, source, false));
 };
+
 fn peekableIn(cx: &Context, block: Int, index: Int, temp: Int, source: Int, end: Int) -> Bool ~ {
-    if temp = source || countOf(cx.defs, temp) != 1 || intSetHas(cx.borrowRoots, temp) { return false; };
-    for u in cx.uses { if u.local = temp && (u.block != block || u.index <= index || u.consume) { return false; }; };
+    if temp = source || intAtDef(&cx.defCounts, temp, 0) != 1 || boolAt(&cx.isBorrowRoot, temp) { return false; };
+    for u in &cx.uses { if u.local = temp && (u.block != block || u.index <= index || u.consume) { return false; }; };
     return undisturbed(cx, block, index + 1, end, source) && callLeaves(cx, block, temp, source);
 };
+
 fn chainUndisturbed(cx: &Context, sources: &List<Alias>, block: Int, index: Int, dest: Int, end: Int, source: Int) -> Bool ~ {
-    if !intSetHas(cx.projected, source) { return true; };
+    if !boolAt(&cx.isProjected, source) { return true; };
     s = aliasSource(sources, source);
-    if s.source < 0 { return intSetHas(cx.taken, source); };
+    if s.source < 0 { return boolAt(&cx.isTaken, source); };
     return s.block = block && undisturbed(cx, block, index + 1, end, s.source) && callLeaves(cx, block, dest, s.source) && chainUndisturbed(cx, sources, block, index, dest, end, s.source);
 };
+
 fn withOperands(rv: &Rvalue, os: &List<Operand>) -> Rvalue ~ {
     n = size(os);
     if rv is Rvalue::Use && n = 1 { return Rvalue::Use { o: clone(get(os, 0)) }; };
@@ -206,26 +257,32 @@ fn withOperands(rv: &Rvalue, os: &List<Operand>) -> Rvalue ~ {
     if rv is Rvalue::Deref && n = 1 { return Rvalue::Deref { o: clone(get(os, 0)) }; };
     if rv is Rvalue::Borrow && n > 0 && get(os, 0) is Operand::Copy {
         b = rv as Rvalue::Borrow; steps = []; i = 1;
-        for s in b.steps { if s is RefStep::Index { if i < n { steps = push(steps, RefStep::Index { o: clone(get(os, i)) }); i = i + 1; }; } else { steps = push(steps, clone(s)); }; };
+        for s in &b.steps { if s is RefStep::Index { if i < n { steps = push(steps, RefStep::Index { o: clone(get(os, i)) }); i = i + 1; }; } else { steps = push(steps, clone(s)); }; };
         return Rvalue::Borrow { root: operandLocal(get(os, 0)), steps: steps, mutable: b.mutable };
     };
     return clone(rv);
 };
-fn rewriteOperands(p: &Program, cx: &Context, after: &List<Key>, operands: &List<RoleOperand>, r: &mut Rewrite) -> PreparedOperands ~ {
-    stillLive = localsOf(after); for l in cx.function.borrowed { stillLive = intSetInsert(stillLive, l); };
+
+fn rewriteOperands(cx: &Context, after: &List<Key>, operands: &List<RoleOperand>, r: &mut Rewrite) -> PreparedOperands ~ {
     readHere = []; counts = [];
     for ro in operands {
-        l = operandLocal(ro.operand);
-        if l >= 0 { if !ro.consume { readHere = intSetInsert(readHere, l); } else { if needsDrop(p, getLocal(cx.function, l).ty) { counts = countAdd(counts, l); }; }; };
+        l = operandLocal(&ro.operand);
+        if l >= 0 {
+            if !ro.consume { readHere = intSetInsert(readHere, l); }
+            else { if boolAt(&cx.info.needsDrop, l) { counts = countAdd(&counts, l); }; };
+        };
     };
     before = []; afters = []; os = [];
     for ro in operands {
-        o = clone(ro.operand); l = operandLocal(o);
-        if ro.consume && l >= 0 && needsDrop(p, getLocal(cx.function, l).ty) {
-            left = countOf(counts, l) - 1; next = [];
-            for c in counts { if c.local = l { next = push(next, Count { local: l, count: left }); } else { next = push(next, clone(c)); }; }; counts = next;
-            if left > 0 || intSetHas(stillLive, l) || intSetHas(readHere, l) {
-                temp = freshLocal(&mut *r, getLocal(cx.function, l).ty);
+        o = clone(ro.operand); l = operandLocal(&o);
+        if ro.consume && l >= 0 && boolAt(&cx.info.needsDrop, l) {
+            left = countOf(&counts, l) - 1; next = [];
+            for c in &counts { if c.local = l { next = push(next, Count { local: l, count: left }); } else { next = push(next, clone(c)); }; }; counts = next;
+            if left > 0 || boolAt(&cx.info.isBorrowed, l) || keysHaveLocal(after, l) || intSetHas(&readHere, l) {
+                lpos = intAtDef(&cx.info.pos, l, 0 - 1);
+                lty = Type::TInt;
+                if lpos >= 0 && lpos < size(cx.function.locals) { lty = clone(get(&cx.function.locals, lpos).ty); };
+                temp = freshLocal(&mut *r, lty);
                 before = push(before, Statement::Assign { local: temp, rv: Rvalue::Copy { o: Operand::Copy { local: l } } });
                 o = Operand::Move { local: temp };
             } else { o = Operand::Move { local: l }; };
@@ -234,13 +291,14 @@ fn rewriteOperands(p: &Program, cx: &Context, after: &List<Key>, operands: &List
     };
     return PreparedOperands { before: before, after: afters, operands: os };
 };
-fn rewriteAssign(p: &Program, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
+
+fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
     if !(st is Statement::Assign) { return singleton(clone(st)); };
-    a = st as Statement::Assign; d = a.local; rv = clone(a.rv);
+    a = st as Statement::Assign; d = a.local; rv = a.rv;
     afters = forgetLocal(after, d);
-    if isProjection(rv) && needsDrop(p, getLocal(cx.function, d).ty) {
+    if isProjection(rv) && boolAt(&cx.info.needsDrop, d) {
         if rv is Rvalue::ReadField && (rv as Rvalue::ReadField).o is Operand::Copy && takesAt(cx, block, index) {
-            f = rv as Rvalue::ReadField; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeField { local: operandLocal(f.o), name: clone(f.name), field: clone(f.field) } });
+            f = rv as Rvalue::ReadField; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeField { local: operandLocal(&f.o), name: clone(f.name), field: clone(f.field) } });
         };
         source = projectionSource(rv);
         sourceIsCopy = false;
@@ -248,29 +306,34 @@ fn rewriteAssign(p: &Program, cx: &Context, block: Int, index: Int, after: &List
         if rv is Rvalue::Deref { sourceIsCopy = (rv as Rvalue::Deref).o is Operand::Copy; };
         if rv is Rvalue::ListOp && size((rv as Rvalue::ListOp).args) > 0 { sourceIsCopy = get((rv as Rvalue::ListOp).args, 0) is Operand::Copy; };
         // (a value that holds one with a drop is never copied: MirMoves sees that what it is a part of does not change while it is looked at)
-        if sourceIsCopy && source >= 0 && holdsOwnDrop(p, cx.holders, getLocal(cx.function, d).ty) && readOnlyEverywhere(p, cx, d) {
+        if sourceIsCopy && source >= 0 && boolAt(&cx.info.holdsOwnDrop, d) && readOnlyEverywhere(p, ix, cx, d) {
             markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
         };
         if sourceIsCopy && source >= 0 {
-            end = peekEnd(p, cx, block, index, d);
-            if (end.ok && peekableIn(cx, block, index, d, source, end.index) && chainUndisturbed(cx, r.sources, block, index, d, end.index, source))
-                || (readOnlyEverywhere(p, cx, d) && stableChain(cx, r.sources, source)) {
+            end = peekEnd(p, ix, cx, block, index, d);
+            if (end.ok && peekableIn(cx, block, index, d, source, end.index) && chainUndisturbed(cx, &r.sources, block, index, d, end.index, source))
+                || (readOnlyEverywhere(p, ix, cx, d) && stableChain(cx, &r.sources, source)) {
                 markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
             };
         };
-        ops = rewriteOperands(p, cx, afters, roles(rv), &mut *r);
-        alias = freshLocal(&mut *r, getLocal(cx.function, d).ty); markAlias(&mut *r, alias);
-        body = push(push(ops.before, Statement::Peek { local: alias, rv: withOperands(rv, ops.operands) }), Statement::Assign { local: d, rv: Rvalue::Copy { o: Operand::Copy { local: alias } } });
-        return concatStatements(body, ops.after);
+        ops = rewriteOperands(cx, &afters, roles(rv), &mut *r);
+        dpos = intAtDef(&cx.info.pos, d, 0 - 1);
+        dty = Type::TInt;
+        if dpos >= 0 && dpos < size(cx.function.locals) { dty = clone(get(&cx.function.locals, dpos).ty); };
+        alias = freshLocal(&mut *r, dty); markAlias(&mut *r, alias);
+        body = push(push(ops.before, Statement::Peek { local: alias, rv: withOperands(rv, &ops.operands) }), Statement::Assign { local: d, rv: Rvalue::Copy { o: Operand::Copy { local: alias } } });
+        return concatStatements(body, &ops.after);
     };
-    ops = rewriteOperands(p, cx, afters, roles(rv), &mut *r);
-    updated = withOperands(rv, ops.operands);
-    declTy = getLocal(cx.function, d).ty;
-    if intSetHas(cx.function.mutBorrowed, d) && !(declTy is Type::TMutRef) && !(declTy is Type::TRef) && needsDrop(p, declTy) {
+    ops = rewriteOperands(cx, &afters, roles(rv), &mut *r);
+    updated = withOperands(rv, &ops.operands);
+    if boolAt(&cx.info.isMutBorrowed, d) && !boolAt(&cx.info.isRef, d) && boolAt(&cx.info.needsDrop, d) {
         // An update parameter is stored over in its caller's place, as a reference write is: what it held is freed first
         // (through a shallow copy that owns it), after the new value is made when that reads the parameter itself
+        dpos = intAtDef(&cx.info.pos, d, 0 - 1);
+        declTy = Type::TInt;
+        if dpos >= 0 && dpos < size(cx.function.locals) { declTy = clone(get(&cx.function.locals, dpos).ty); };
         body = clone(ops.before); value = clone(updated);
-        reads = false; for ro in roles(rv) { if operandLocal(ro.operand) = d { reads = true; }; };
+        reads = false; for ro in roles(rv) { if operandLocal(&ro.operand) = d { reads = true; }; };
         if reads {
             made = freshLocal(&mut *r, clone(declTy));
             body = push(body, Statement::Assign { local: made, rv: clone(updated) });
@@ -278,20 +341,24 @@ fn rewriteAssign(p: &Program, cx: &Context, block: Int, index: Int, after: &List
         };
         old = freshLocal(&mut *r, clone(declTy));
         body = push(push(body, Statement::Assign { local: old, rv: Rvalue::Use { o: Operand::Copy { local: d } } }), Statement::Drop { local: old });
-        return concatStatements(push(body, Statement::Assign { local: d, rv: value }), ops.after);
+        return concatStatements(push(body, Statement::Assign { local: d, rv: value }), &ops.after);
     };
-    if size(ops.before) = 1 && get(ops.before, 0) is Statement::Assign && updated is Rvalue::Use && (updated as Rvalue::Use).o is Operand::Move {
-        pre = get(ops.before, 0) as Statement::Assign;
-        if pre.rv is Rvalue::Copy && pre.local = operandLocal((updated as Rvalue::Use).o) { return concatStatements(singleton(Statement::Assign { local: d, rv: clone(pre.rv) }), ops.after); };
+    if size(ops.before) = 1 && get(&ops.before, 0) is Statement::Assign && updated is Rvalue::Use && (updated as Rvalue::Use).o is Operand::Move {
+        pre = get(&ops.before, 0) as Statement::Assign;
+        if pre.rv is Rvalue::Copy && pre.local = operandLocal((updated as Rvalue::Use).o) { return concatStatements(singleton(Statement::Assign { local: d, rv: clone(pre.rv) }), &ops.after); };
     };
-    return concatStatements(push(ops.before, Statement::Assign { local: d, rv: updated }), ops.after);
+    return concatStatements(push(ops.before, Statement::Assign { local: d, rv: updated }), &ops.after);
 };
+
 // Native code stores over the place, so what it owned is freed here, through a shallow copy that owns it
-fn releaseReferent(p: &Program, cx: &Context, root: Int, steps: &List<RefStep>, r: &mut Rewrite) -> List<Statement> ~ {
-    refType = getLocal(cx.function, root).ty;
+fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &List<RefStep>, r: &mut Rewrite) -> List<Statement> ~ {
+    if !boolAt(&cx.info.isMutRef, root) { return []; };
+    rpos = intAtDef(&cx.info.pos, root, 0 - 1);
+    if rpos < 0 || rpos >= size(cx.function.locals) { return []; };
+    refType = get(&cx.function.locals, rpos).ty;
     if !(refType is Type::TMutRef) { return []; };
     placeTy = stepsType(p, Box::unbox((refType as Type::TMutRef).inner), steps);
-    if !needsDrop(p, placeTy) { return []; };
+    if !needsDropFast(p, ix, &placeTy) { return []; };
     out = []; place = root;
     if size(steps) > 0 {
         place = freshLocal(&mut *r, Type::TMutRef { inner: Box::new(clone(placeTy)) });
@@ -301,72 +368,130 @@ fn releaseReferent(p: &Program, cx: &Context, root: Int, steps: &List<RefStep>, 
     out = push(out, Statement::Assign { local: old, rv: Rvalue::Deref { o: Operand::Copy { local: place } } });
     return push(out, Statement::Drop { local: old });
 };
-fn rewriteStatement(p: &Program, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
+
+fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
     if st is Statement::AssignRef {
         a = st as Statement::AssignRef;
-        ops = rewriteOperands(p, cx, after, roles(a.rv), &mut *r);
-        stmts = concatStatements(ops.before, releaseReferent(p, cx, a.local, a.steps, &mut *r));
-        return concatStatements(push(stmts, Statement::AssignRef { local: a.local, steps: clone(a.steps), rv: withOperands(a.rv, ops.operands) }), ops.after);
+        ops = rewriteOperands(cx, after, roles(&a.rv), &mut *r);
+        stmts = concatStatements(ops.before, releaseReferent(p, ix, cx, a.local, &a.steps, &mut *r));
+        return concatStatements(push(stmts, Statement::AssignRef { local: a.local, steps: clone(a.steps), rv: withOperands(&a.rv, &ops.operands) }), &ops.after);
     };
     if st is Statement::Assign {
-        a = st as Statement::Assign; decl = getLocal(cx.function, a.local);
-        listSource = 0 - 1;
-        if a.rv is Rvalue::Use { listSource = operandLocal((a.rv as Rvalue::Use).o); };
-        if a.rv is Rvalue::ReadField { listSource = operandLocal((a.rv as Rvalue::ReadField).o); };
-        if decl.named && size(decl.name.bytes) >= 6 && decl.name.slice(0, 6) = "$list " && listSource >= 0
-            && needsDrop(p, decl.ty) && stableChain(cx, r.sources, listSource) {
-            markAliasOf(&mut *r, a.local, block, listSource); return singleton(Statement::Peek { local: a.local, rv: clone(a.rv) });
+        a = st as Statement::Assign;
+        if boolAt(&cx.info.needsDrop, a.local) {
+            dpos = intAtDef(&cx.info.pos, a.local, 0 - 1);
+            if dpos >= 0 && dpos < size(cx.function.locals) {
+                decl = get(&cx.function.locals, dpos);
+                if decl.named && size(decl.name.bytes) >= 6 && decl.name.slice(0, 6) = "$list " {
+                    listSource = 0 - 1;
+                    if a.rv is Rvalue::Use { listSource = operandLocal((a.rv as Rvalue::Use).o); };
+                    if a.rv is Rvalue::ReadField { listSource = operandLocal((a.rv as Rvalue::ReadField).o); };
+                    if listSource >= 0 && stableChain(cx, &r.sources, listSource) {
+                        markAliasOf(&mut *r, a.local, block, listSource);
+                        return singleton(Statement::Peek { local: a.local, rv: clone(a.rv) });
+                    };
+                };
+            };
         };
-        return rewriteAssign(p, cx, block, index, after, st, &mut *r);
+        return rewriteAssign(p, ix, cx, block, index, after, st, &mut *r);
     };
     return singleton(clone(st));
 };
-fn rewriteTerminator(p: &Program, cx: &Context, out: &List<Key>, term: &Terminator, r: &mut Rewrite) -> PreparedTerm ~ {
+
+fn rewriteTerminator(p: &Program, ix: &OwnIndex, cx: &Context, out: &List<Key>, term: &Terminator, r: &mut Rewrite) -> PreparedTerm ~ {
     if term is Terminator::Call {
         c = term as Terminator::Call;
-        lent = borrowedArguments(p, cx, c.callee, size(c.args));
+        lent = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
         args = [];
-        for i in 0..size(c.args) { if i < size(lent) { args = push(args, role(clone(get(c.args, i)), !get(lent, i).lent)); }; };
-        ops = rewriteOperands(p, cx, forgetLocal(out, c.dest), args, &mut *r);
+        for i in 0..size(c.args) { if i < size(lent) { args = push(args, role(clone(get(&c.args, i)), !get(&lent, i))); }; };
+        ops = rewriteOperands(cx, forgetLocal(out, c.dest), &args, &mut *r);
         return PreparedTerm { before: ops.before, term: Terminator::Call { callee: clone(c.callee), args: ops.operands, dest: c.dest, next: c.next } };
     };
     return PreparedTerm { before: [], term: clone(term) };
 };
-// A local that a reference is made to: a view of it would outlive its own uses through the reference
-fn borrowRootsOf(f: &Function) -> List<Int> ~ {
-    out = [];
-    for b in f.blocks { for st in b.stmts {
-        if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Borrow { out = intSetInsert(out, ((st as Statement::Assign).rv as Rvalue::Borrow).root); };
-    }; };
-    return out;
-};
-fn contextOf(p: &Program, names: &List<FieldName>, holders: &List<String>, f: &Function) -> Context ~ {
-    loans = loanStates(p, names, f);
-    projected = []; uses = []; afters = liveness(f, names, loans);
-    for b in f.blocks { for i in 0..size(b.stmts) {
-        st = get(b.stmts, i);
-        if st is Statement::Assign {
-            a = st as Statement::Assign;
-            if isProjection(a.rv) && needsDrop(p, getLocal(f, a.local).ty) { projected = intSetInsert(projected, a.local); };
+
+fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
+    info = buildLocalInfo(p, ix, &f.locals, &f.borrowed, &f.mutBorrowed);
+    span = info.span;
+    if span < 1 { span = 1; };
+    loans = loanStates(p, ix, &f, &info);
+    bspan = blockSpan(&f.blocks);
+    blockPos = makeInts(bspan, 0 - 1);
+    for bi in 0..size(f.blocks) [{ affirm size(blockPos) = bspan; }] {
+        bid = get(&f.blocks, bi).id;
+        if bid >= 0 && bid < bspan { blockPos = set(blockPos, bid, bi); };
+    };
+    projected = []; isProjected = makeBools(span, false);
+    borrowRoots = []; isBorrowRoot = makeBools(span, false);
+    uses = [];
+    afters = liveness(&f, &ix.names, &loans);
+    for b in &f.blocks {
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) {
+                    projected = intSetInsert(projected, a.local);
+                    if a.local >= 0 && a.local < size(isProjected) { isProjected = set(isProjected, a.local, true); };
+                };
+                if a.rv is Rvalue::Borrow {
+                    br = (a.rv as Rvalue::Borrow).root;
+                    borrowRoots = intSetInsert(borrowRoots, br);
+                    if br >= 0 && br < size(isBorrowRoot) { isBorrowRoot = set(isBorrowRoot, br, true); };
+                };
+            };
+            for ro in statementRoles(st) {
+                l = operandLocal(&ro.operand);
+                if l >= 0 { uses = push(uses, UseSite { local: l, block: b.id, index: i, consume: ro.consume }); };
+            };
         };
-        for ro in statementRoles(st) { l = operandLocal(ro.operand); if l >= 0 { uses = push(uses, UseSite { local: l, block: b.id, index: i, consume: ro.consume }); }; };
-    }; };
-    cx = Context { function: clone(f), names: clone(names), projected: projected, defs: definitions(f, true), uses: uses, afters: afters, takes: [], taken: [], loans: loans, borrowRoots: borrowRootsOf(f), holders: clone(holders) };
+    };
+    defCounts = definitionsFast(&f, span, true);
+    cx = Context {
+        function: f,
+        info: info,
+        blockPos: blockPos,
+        projected: projected,
+        isProjected: isProjected,
+        defCounts: defCounts,
+        uses: uses,
+        afters: afters,
+        takes: [],
+        taken: [],
+        isTaken: makeBools(span, false),
+        loans: loans,
+        borrowRoots: borrowRoots,
+        isBorrowRoot: isBorrowRoot,
+    };
     takes = [];
     taken = [];
-    for b in f.blocks { after = livesAt(cx.afters, b.id).afters; for i in 0..size(b.stmts) { if i < size(after) && takesField(p, cx, taken, b.stmts, i, get(after, i)) {
-        takes = push(takes, Site { block: b.id, index: i });
-        d = stmtDef(get(b.stmts, i));
-        if countOf(cx.defs, d) = 1 { taken = intSetInsert(taken, d); };
-    }; }; };
-    return Context { takes: takes, taken: taken, ..cx };
+    isTaken = makeBools(span, false);
+    for bi in 0..size(cx.function.blocks) [{ affirm size(isTaken) = span; }] {
+        b = get(&cx.function.blocks, bi);
+        if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id {
+            after = get(&cx.afters, bi).afters;
+            for i in 0..size(b.stmts) [{ affirm size(isTaken) = span; }] {
+                if i < size(after) && takesField(p, ix, &cx, &isTaken, &b.stmts, i, get(after, i)) {
+                    takes = push(takes, Site { block: b.id, index: i });
+                    d = stmtDef(get(&b.stmts, i));
+                    if intAtDef(&cx.defCounts, d, 0) = 1 {
+                        taken = intSetInsert(taken, d);
+                        if d >= 0 && d < span { isTaken = set(isTaken, d, true); };
+                    };
+                };
+            };
+        };
+    };
+    return Context { takes: takes, taken: taken, isTaken: isTaken, ..cx };
 };
+
 fn sortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
     sorted = true;
     if size(locals) > 0 { for i in 1..size(locals) { if get(locals, i - 1).id >= get(locals, i).id { sorted = false; }; }; };
     if sorted { return clone(locals); };
-    out = noOwnershipLocals(); for d in locals { next = []; added = false; for x in out { if !added && x.id >= d.id { next = push(next, clone(d)); added = true; }; if x.id != d.id { next = push(next, clone(x)); }; }; if !added { next = push(next, clone(d)); }; out = next; }; return out;
+    out = noOwnershipLocals(); for d in locals { next = []; added = false; for x in &out { if !added && x.id >= d.id { next = push(next, clone(d)); added = true; }; if x.id != d.id { next = push(next, clone(x)); }; }; if !added { next = push(next, clone(d)); }; out = next; }; return out;
 };
+
 struct OwnedFunction { function: Function, errors: List<String> };
 impl Clone for OwnedFunction { };
 // The owned program, or what makes it unsafe: a part of a value with a drop that is looked at while what it is part of changes, or a
@@ -374,27 +499,30 @@ impl Clone for OwnedFunction { };
 // at the types native code is made of, so a case it misses is refused here rather than freed twice.
 struct OwnedProgram { program: Program, errors: List<String> };
 impl Clone for OwnedProgram { };
+
 fn localText(f: &Function, l: Int) -> String ~ {
     d = getLocal(f, l);
     if d.named && size(d.name.bytes) > 0 { return clone(d.name); };
     return "_".concat(String::fromInt(l));
 };
+
 // What a view looks at, and the field it reads (or "" for an element or what a reference is to): the source of its peek, the source of
 // that one if it is a peek too, and through a reference what it borrows (`&o`, a copy of a reference, or the arguments of a call whose
 // result is a reference, which can be from any of them), so that a change of the value a reference is to is a change under the view
 struct ViewOwner { local: Int, field: String };
 impl Clone for ViewOwner { };
+
 fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner> ~ {
     out = [];
     seen = singleton(view);
     todo = singleton(view);
     while size(todo) > 0 ~ {
-        l = get(todo, size(todo) - 1);
+        l = get(&todo, size(todo) - 1);
         todo = pop(todo);
         found = [];
         for a in sources { if a.local = l && a.source >= 0 { found = push(found, a.source); }; };
-        for b in f.blocks {
-            for st in b.stmts {
+        for b in &f.blocks {
+            for st in &b.stmts {
                 if st is Statement::Assign && (st as Statement::Assign).local = l {
                     rv = (st as Statement::Assign).rv;
                     if rv is Rvalue::Borrow { found = push(found, (rv as Rvalue::Borrow).root); };
@@ -409,11 +537,11 @@ fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner>
                 for o in (b.term as Terminator::Call).args { r = operandLocal(o); if r >= 0 { found = push(found, r); }; };
             };
         };
-        for src in found {
-            if !intSetHas(seen, src) {
-                seen = intSetAdd(seen, src);
+        for src in &found {
+            if !intSetHas(&seen, src) {
+                seen = intSetAdd(&seen, src);
                 field = "";
-                for b in f.blocks { for st in b.stmts {
+                for b in &f.blocks { for st in &b.stmts {
                     if st is Statement::Assign && (st as Statement::Assign).local = l && (st as Statement::Assign).rv is Rvalue::ReadField {
                         field = clone(((st as Statement::Assign).rv as Rvalue::ReadField).field);
                     };
@@ -428,22 +556,21 @@ fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner>
     };
     return out;
 };
+
 fn ownerIn(owners: &List<ViewOwner>, l: Int) -> Bool ~ {
     for o in owners { if o.local = l { return true; }; };
     return false;
 };
-fn keysName(keys: &List<Key>, l: Int) -> Bool ~ {
-    for k in keys { if k.local = l { return true; }; };
-    return false;
-};
 fn usesLocal(st: &Statement, l: Int) -> Bool ~ {
-    for ro in statementRoles(st) { if operandLocal(ro.operand) = l { return true; }; };
+    for ro in statementRoles(st) { if operandLocal(&ro.operand) = l { return true; }; };
     return false;
 };
+
 // How a statement changes one of the owners, and which (`owner` -1 when it changes none)
 struct Disturbed { how: String, owner: Int };
 impl Clone for Disturbed { };
 fn untouched() -> Disturbed { return Disturbed { how: "", owner: 0 - 1 }; };
+
 fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &List<ViewOwner>) -> Disturbed ~ {
     d = stmtDef(st);
     if d >= 0 && ownerIn(owners, d) { return Disturbed { how: "is given another value", owner: d }; };
@@ -453,103 +580,140 @@ fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &Li
         if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable && ownerIn(owners, (rv as Rvalue::Borrow).root) { return Disturbed { how: "is lent for updating", owner: (rv as Rvalue::Borrow).root }; };
         if rv is Rvalue::ReadField && takesAt(cx, block, index) {
             read = rv as Rvalue::ReadField;
-            for o in owners { if o.local = operandLocal(read.o) && o.field = read.field { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
+            for o in owners { if o.local = operandLocal(&read.o) && o.field = read.field { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
         };
-        for ro in roles(rv) { if ro.consume && ownerIn(owners, operandLocal(ro.operand)) { return Disturbed { how: "is moved", owner: operandLocal(ro.operand) }; }; };
+        for ro in roles(rv) { if ro.consume && ownerIn(owners, operandLocal(&ro.operand)) { return Disturbed { how: "is moved", owner: operandLocal(&ro.operand) }; }; };
     };
     return untouched();
 };
-fn callDisturbance(p: &Program, cx: &Context, term: &Terminator, owners: &List<ViewOwner>) -> Disturbed ~ {
+
+fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, term: &Terminator, owners: &List<ViewOwner>) -> Disturbed ~ {
     if !(term is Terminator::Call) { return untouched(); };
     call = term as Terminator::Call;
     if ownerIn(owners, call.dest) { return Disturbed { how: "is given another value", owner: call.dest }; };
-    args = borrowedArguments(p, cx, call.callee, size(call.args));
+    args = borrowedArguments(p, ix, cx, &call.callee, size(call.args));
     for i in 0..size(call.args) {
-        l = operandLocal(get(call.args, i));
-        if ownerIn(owners, l) && (i >= size(args) || !get(args, i).lent) { return Disturbed { how: "is moved", owner: l }; };
+        l = operandLocal(get(&call.args, i));
+        if ownerIn(owners, l) && (i >= size(args) || !get(&args, i)) { return Disturbed { how: "is moved", owner: l }; };
     };
     return untouched();
 };
-fn viewErrors(p: &Program, cx: &Context, sources: &List<Alias>) -> List<String> ~ {
+
+fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -> List<String> ~ {
     out = [];
-    f = cx.function;
+    if size(sources) = 0 { return out; };
     for a in sources {
-        if a.source >= 0 && holdsOwnDrop(p, cx.holders, getLocal(f, a.local).ty) {
-            owners = viewOwners(f, sources, a.local);
+        if a.source >= 0 && boolAt(&cx.info.holdsOwnDrop, a.local) {
+            owners = viewOwners(&cx.function, sources, a.local);
             hit = untouched(); at = 0 - 1;
-            for b in f.blocks {
-                lives = livesAt(cx.afters, b.id);
-                for i in 0..size(b.stmts) {
-                    if hit.owner < 0 && i < size(lives.afters) {
-                        st = get(b.stmts, i);
-                        if keysName(get(lives.afters, i), a.local) || usesLocal(st, a.local) {
-                            found = disturbance(cx, b.id, i, st, owners);
+            for bi in 0..size(cx.function.blocks) {
+                b = get(&cx.function.blocks, bi);
+                if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id {
+                    lives = get(&cx.afters, bi);
+                    for i in 0..size(b.stmts) {
+                        if hit.owner < 0 && i < size(lives.afters) {
+                            st = get(&b.stmts, i);
+                            if keysHaveLocal(get(&lives.afters, i), a.local) || usesLocal(st, a.local) {
+                                found = disturbance(cx, b.id, i, st, &owners);
+                                if found.owner >= 0 { hit = found; at = b.id; };
+                            };
+                        };
+                    };
+                    if hit.owner < 0 && b.term is Terminator::Call {
+                        call = b.term as Terminator::Call;
+                        passed = operandLocal(&call.callee) = a.local || reaches(&cx.loans, b.id, size(b.stmts), operandLocal(&call.callee), a.local, false);
+                        for o in &call.args { if operandLocal(o) = a.local { passed = true; }; };
+                        if keysHaveLocal(&lives.out, a.local) || passed {
+                            found = callDisturbance(p, ix, cx, &b.term, &owners);
                             if found.owner >= 0 { hit = found; at = b.id; };
                         };
                     };
                 };
-                if hit.owner < 0 && b.term is Terminator::Call {
-                    call = b.term as Terminator::Call;
-                    passed = operandLocal(call.callee) = a.local || reaches(cx.loans, b.id, size(b.stmts), operandLocal(call.callee), a.local, false);
-                    for o in call.args { if operandLocal(o) = a.local { passed = true; }; };
-                    if keysName(lives.out, a.local) || passed {
-                        found = callDisturbance(p, cx, b.term, owners);
-                        if found.owner >= 0 { hit = found; at = b.id; };
-                    };
-                };
             };
             if hit.owner >= 0 {
-                owner = localText(f, hit.owner);
-                view = localText(f, a.local);
-                out = push(out, "in ".concat(f.name).concat(", block ").concat(String::fromInt(at)).concat(": ").concat(owner).concat(" ").concat(hit.how).concat(" while ").concat(view).concat(" still looks at a part of it that holds a value with a drop and cannot be copied: use ").concat(view).concat(" before that, or take the value apart"));
+                owner = localText(&cx.function, hit.owner);
+                view = localText(&cx.function, a.local);
+                out = push(out, "in ".concat(&cx.function.name).concat(", block ").concat(String::fromInt(at)).concat(": ").concat(&owner).concat(" ").concat(&hit.how).concat(" while ").concat(&view).concat(" still looks at a part of it that holds a value with a drop and cannot be copied: use ").concat(&view).concat(" before that, or take the value apart"));
             };
         };
     };
     return out;
 };
-fn copyErrors(p: &Program, holders: &List<String>, f: &Function) -> List<String> ~ {
+
+fn copyErrors(p: &Program, ix: &OwnIndex, f: &Function) -> List<String> ~ {
     out = [];
-    for b in f.blocks { for st in b.stmts {
+    for b in &f.blocks { for st in &b.stmts {
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Copy {
             d = (st as Statement::Assign).local;
-            if holdsOwnDrop(p, holders, getLocal(f, d).ty) {
-                out = push(out, "in ".concat(f.name).concat(", block ").concat(String::fromInt(b.id)).concat(": ").concat(localText(f, d)).concat(" would be a copy of a value with a drop that has no Clone of its own, which frees it twice"));
+            if holdsOwnDropFast(p, ix, getLocal(f, d).ty) {
+                out = push(out, "in ".concat(&f.name).concat(", block ").concat(String::fromInt(b.id)).concat(": ").concat(localText(f, d)).concat(" would be a copy of a value with a drop that has no Clone of its own, which frees it twice"));
             };
         };
     }; };
     return out;
 };
-fn ownFunction(p: &Program, names: &List<FieldName>, holders: &List<String>, original: &Function) -> OwnedFunction ~ {
-    f = fuseCasts(original); cx = contextOf(p, names, holders, f);
-    r = Rewrite { next: nextLocal(f.locals), locals: [], aliases: [], sources: [] };
+
+fn ownFunction(p: &Program, ix: &OwnIndex, original: &Function) -> OwnedFunction ~ {
+    f = fuseCasts(original);
+    cx = contextOf(p, ix, f);
+    r = Rewrite { next: nextLocal(&cx.function.locals), locals: [], aliases: [], sources: [] };
     blocks = [];
-    for b in f.blocks {
-        lives = livesAt(cx.afters, b.id); stmts = [];
-        for i in 0..size(b.stmts) { if i < size(lives.afters) { stmts = concatStatements(stmts, rewriteStatement(p, cx, b.id, i, get(lives.afters, i), get(b.stmts, i), &mut r)); }; };
-        term = rewriteTerminator(p, cx, lives.out, b.term, &mut r);
-        blocks = push(blocks, MirBlock { id: b.id, stmts: concatStatements(stmts, term.before), term: term.term });
+    for bi in 0..size(cx.function.blocks) {
+        b = get(&cx.function.blocks, bi);
+        if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id {
+            lives = get(&cx.afters, bi);
+            stmts = [];
+            for i in 0..size(b.stmts) {
+                if i < size(lives.afters) {
+                    stmts = concatStatements(stmts, rewriteStatement(p, ix, &cx, b.id, i, get(&lives.afters, i), get(&b.stmts, i), &mut r));
+                };
+            };
+            term = rewriteTerminator(p, ix, &cx, &lives.out, &b.term, &mut r);
+            blocks = push(blocks, MirBlock { id: b.id, stmts: concatStatements(stmts, &term.before), term: term.term });
+        } else {
+            lives = livesAt(&cx.afters, b.id);
+            stmts = [];
+            for i in 0..size(b.stmts) {
+                if i < size(lives.afters) {
+                    stmts = concatStatements(stmts, rewriteStatement(p, ix, &cx, b.id, i, get(&lives.afters, i), get(&b.stmts, i), &mut r));
+                };
+            };
+            term = rewriteTerminator(p, ix, &cx, &lives.out, &b.term, &mut r);
+            blocks = push(blocks, MirBlock { id: b.id, stmts: concatStatements(stmts, &term.before), term: term.term });
+        };
     };
-    locals = clone(f.locals); for d in r.locals { locals = push(locals, clone(d)); }; locals = sortLocals(locals);
+    locals = clone(cx.function.locals);
+    for d in &r.locals { locals = push(locals, clone(d)); };
+    locals = sortLocals(&locals);
     owned = [];
-    for d in locals {
-        dropped = isDropFunction(p, &f.name) && size(f.params) > 0 && get(f.params, 0) = d.id;
-        if needsDrop(p, d.ty) && d.id != 0 && !intSetHas(r.aliases, d.id) && !intSetHas(f.borrowed, d.id) && !dropped { owned = intSetInsert(owned, d.id); };
+    isDropFn = isDropFunction(p, &cx.function.name);
+    firstParam = 0 - 1;
+    if isDropFn && size(cx.function.params) > 0 { firstParam = get(&cx.function.params, 0); };
+    for d in &locals {
+        dropped = isDropFn && firstParam = d.id;
+        nd = false;
+        if d.id >= 0 && d.id < cx.info.span { nd = boolAt(&cx.info.needsDrop, d.id); }
+        else { nd = needsDropFast(p, ix, &d.ty); };
+        if nd && d.id != 0 && !intSetHas(&r.aliases, d.id) && !boolAt(&cx.info.isBorrowed, d.id) && !dropped {
+            owned = intSetInsert(owned, d.id);
+        };
     };
-    made = elaborateDrops(names, p, f, owned, locals, clone(blocks), r.next, nextBlock(blocks));
-    errors = viewErrors(p, cx, r.sources);
-    for e in copyErrors(p, holders, made) { errors = push(errors, clone(e)); };
+    nb = nextBlock(&blocks);
+    made = elaborateDrops(ix, p, &cx.function, &owned, locals, blocks, r.next, nb);
+    errors = viewErrors(p, ix, &cx, &r.sources);
+    for e in copyErrors(p, ix, &made) { errors = push(errors, clone(e)); };
     return OwnedFunction { function: made, errors: errors };
 };
+
 fn insertOwnership(p: &Program) -> OwnedProgram ~ {
-    names = fieldNames(p);
-    holders = dropHolders(p);
+    ix = buildOwnIndex(p);
     functions = []; errors = [];
-    for f in p.functions {
-        o = ownFunction(p, names, holders, f);
+    for f in &p.functions {
+        o = ownFunction(p, &ix, f);
         for e in o.errors { errors = push(errors, clone(e)); };
         functions = push(functions, o.function);
     };
-    entry = ownFunction(p, names, holders, p.entry);
+    entry = ownFunction(p, &ix, &p.entry);
     for e in entry.errors { errors = push(errors, clone(e)); };
     return OwnedProgram { program: Program { functions: functions, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: errors };
 };

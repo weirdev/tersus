@@ -1,27 +1,41 @@
 import data::codec::codec { Token };
-import mir::full::full { FullRecord, FullFunction, FullProgram, fullAt, printFull, clearFunctionMetadata };
+import mir::full::full { FullRecord, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind };
-import mir::mono::functions { MonoKey, MonoRedirect, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirect, monoInstantiate, monoInstanceName, monoNamedTypes, monoKeyCompare };
-import mir::mono::types { monoProgramNamed, monoFiltered };
+import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiate, monoInstanceName, monoNamedTypes, monoKeyCompare };
+import mir::mono::types { monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoFilterTypes };
 
 struct MonoInstance { key: MonoKey, function: FullFunction };
 impl Clone for MonoInstance { };
 
-fn monoBuilt(done: &List<MonoInstance>, key: &MonoKey) -> Bool [{ }] [{ }] ~ {
-    for instance in done { if instance.key = key { return true; }; };
+struct MonoDone { items: List<MonoInstance>, byName: HashMap<String, List<Int>> };
+
+fn emptyMonoDone() -> MonoDone ~ {
+    return MonoDone { items: [], byName: HashMap::new() };
+};
+
+fn monoDoneHas(done: &MonoDone, key: &MonoKey) -> Bool ~ {
+    idxs = HashMap::lookup(&done.byName, &key.name, []);
+    for k in &idxs {
+        if k >= 0 && k < size(done.items) && get(&done.items, k).key = key { return true; };
+    };
     return false;
 };
 
-fn monoBuild(originals: &List<FullFunction>, pending: List<MonoKey>, done: List<MonoInstance>) -> List<MonoInstance> ~ {
+fn monoBuild(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, pending: List<MonoKey>, done: MonoDone) -> MonoDone ~ {
     i = 0;
     while i < size(pending) [{ affirm i >= 0; affirm i <= size(pending); }] ~ {
-        key = get(pending, i);
-        if !monoBuilt(done, key) {
-            idx = monoFunctionIndex(originals, key.name);
-            if idx >= 0 {
-                redirect = monoRedirect(monoInstantiate(clone(get(originals, idx)), key), originals);
-                done = push(done, MonoInstance { key: clone(key), function: redirect.function });
+        key = clone(get(&pending, i));
+        if !monoDoneHas(&done, &key) {
+            idx = HashMap::lookup(fnIdx, &key.name, 0 - 1);
+            if idx >= 0 && idx < size(originals) {
+                redirect = monoRedirectWith(monoInstantiate(clone(get(originals, idx)), &key), genericsOnly, genericIdx);
+                pos = size(done.items);
+                cur = HashMap::lookup(&done.byName, &key.name, []);
+                done = MonoDone {
+                    items: push(done.items, MonoInstance { key: clone(key), function: redirect.function }),
+                    byName: HashMap::insert(done.byName, clone(key.name), push(cur, pos))
+                };
                 for need in redirect.needs { pending = push(pending, clone(need)); };
             };
         };
@@ -30,15 +44,15 @@ fn monoBuild(originals: &List<FullFunction>, pending: List<MonoKey>, done: List<
     return done;
 };
 
-fn monoDropKey(originals: &List<FullFunction>, originalNamed: &List<MonoBinding>, name: &String) -> List<MonoKey> ~ {
+fn monoDropKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, origNamedMap: &HashMap<String, List<Token>>, name: &String) -> List<MonoKey> ~ {
     baseEnd = name.find(toByte(60), 0);
     template = "<".concat(name.slice(0, baseEnd)).concat(" as Drop>::drop");
-    idx = monoFunctionIndex(originals, template);
-    if idx < 0 { return []; };
+    idx = HashMap::lookup(fnIdx, &template, 0 - 1);
+    if idx < 0 || idx >= size(originals) { return []; };
     target = get(originals, idx);
     params = monoSection(target.header, "params");
     if size(params) = 0 { return []; };
-    actual = monoLookup(originalNamed, name);
+    actual = HashMap::lookup(origNamedMap, name, []);
     if size(actual) = 0 { actual = push(push(push([], full::tokens::word("named")), full::tokens::name(clone(name))), full::tokens::word("0")); };
     bs = monoMatch([], monoLocal(target, get(params, 0)), actual);
     types = [];
@@ -72,7 +86,7 @@ fn monoWithInstances(program: FullProgram, plain: &List<FullFunction>, done: &Li
     return FullProgram { functions: fs, ..program };
 };
 
-fn monoFinalFunctions(plain: &List<FullFunction>, done: &List<MonoInstance>, rename: Bool) -> List<FullFunction> ~ {
+fn monoFinalFunctions(plain: List<FullFunction>, done: &List<MonoInstance>, rename: Bool) -> List<FullFunction> ~ {
     winners = HashMap::new();
     renamed = [];
     for i in 0..size(done) {
@@ -87,20 +101,23 @@ fn monoFinalFunctions(plain: &List<FullFunction>, done: &List<MonoInstance>, ren
         if replace { winners = winners.insert(clone(name), i); };
         renamed = push(renamed, function);
     };
-    functions = clone(plain);
+    functions = plain;
     for i in 0..size(renamed) {
-        name = full::tokens::textAt(get(renamed, i).header, 1);
-        if HashMap::lookup(&winners, name, 0 - 1) = i { functions = push(functions, clone(get(renamed, i))); };
+        name = full::tokens::textAt(get(&renamed, i).header, 1);
+        if HashMap::lookup(&winners, name, 0 - 1) = i { functions = push(functions, clone(get(&renamed, i))); };
     };
-    last = HashMap::new();
+    last = emptyIntMap();
+    hasDup = false;
     for i in 0..size(functions) {
-        name = full::tokens::textAt(get(functions, i).header, 1);
+        name = full::tokens::textAt(get(&functions, i).header, 1);
+        if HashMap::contains(&last, &name) { hasDup = true; };
         last = last.insert(name, i);
     };
+    if !hasDup { return functions; };
     kept = [];
     for i in 0..size(functions) {
-        name = full::tokens::textAt(get(functions, i).header, 1);
-        if HashMap::lookup(&last, name, 0 - 1) = i { kept = push(kept, clone(get(functions, i))); };
+        name = full::tokens::textAt(get(&functions, i).header, 1);
+        if HashMap::lookup(&last, name, 0 - 1) = i { kept = push(kept, clone(get(&functions, i))); };
     };
     return kept;
 };
@@ -196,28 +213,54 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
     program = clearFunctionMetadata(program);
     originalNamed = monoProgramNamed(program, true);
     origNamedMap = monoBindingMap(&originalNamed);
-    main = monoRedirect(clone(program.entry), program.functions);
+    checked = program.checked;
+    genericsOnly = [];
+    genericIdx = emptyIntMap();
+    for f in &program.functions {
+        if monoGeneric(f) {
+            n = full::tokens::textAt(&f.header, 1);
+            if !HashMap::contains(&genericIdx, &n) {
+                pos = size(genericsOnly);
+                genericsOnly = push(genericsOnly, clone(f));
+                genericIdx = HashMap::insert(genericIdx, n, pos);
+            };
+        };
+    };
+    allOriginals = [];
+    allFnIdx = emptyIntMap();
+    if !checked {
+        allOriginals = clone(program.functions);
+        for i in 0..size(allOriginals) {
+            n = full::tokens::textAt(get(&allOriginals, i).header, 1);
+            if !HashMap::contains(&allFnIdx, &n) { allFnIdx = HashMap::insert(allFnIdx, n, i); };
+        };
+    };
+    main = monoRedirectWith(clone(program.entry), &genericsOnly, &genericIdx);
     plain = []; pending = main.needs;
     for f in &program.functions {
         if !monoGeneric(f) {
-            redirected = monoRedirect(clone(f), program.functions);
+            redirected = monoRedirectWith(clone(f), &genericsOnly, &genericIdx);
             plain = push(plain, redirected.function);
             for need in redirected.needs { pending = push(pending, clone(need)); };
         };
     };
-    done = monoBuild(program.functions, pending, []);
-    originals = clone(program.functions);
-    fnIdx = emptyIntMap();
-    for i in 0..size(originals) {
-        n = full::tokens::textAt(get(&originals, i).header, 1);
-        if !HashMap::contains(&fnIdx, &n) { fnIdx = HashMap::insert(fnIdx, n, i); };
+    done = emptyMonoDone();
+    if checked {
+        done = monoBuild(&genericsOnly, &genericIdx, &genericsOnly, &genericIdx, pending, done);
+    } else {
+        done = monoBuild(&allOriginals, &allFnIdx, &genericsOnly, &genericIdx, pending, done);
     };
-    checked = program.checked; ownership = clone(program.ownership);
+    ownership = clone(program.ownership);
     ownershipIdx = emptyIntMap();
     for i in 0..size(ownership) {
         n = clone(get(&ownership, i).name);
         if !HashMap::contains(&ownershipIdx, &n) { ownershipIdx = HashMap::insert(ownershipIdx, n, i); };
     };
+    erasedGenerics = monoEraseGenerics(&program.generics);
+    genericMap = monoBuildGenericMap(&erasedGenerics);
+    erasedTypes = monoEraseDecls(&program.types);
+    baseLocalsAcc = monoNamedAddFnLocals(&main.function, monoNamedEmpty());
+    for f in &plain { baseLocalsAcc = monoNamedAddFnLocals(f, baseLocalsAcc); };
     rewritten = FullProgram { entry: main.function, functions: [], ..program };
     // MirMono discovers implicit drops in at most four rounds; preserve that boundary.
     // (with checked facts, the drop, clone and deref of a declared instance are the copies of the functions its facts name, and
@@ -225,12 +268,20 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
     owners = []; roleDone = HashSet::new(); roleTags = push(push(push([], "0"), "1"), "2");
     round = 0;
     while round < 4 [{ affirm round >= 0; affirm round <= 4; }] ~ {
-        p = monoFiltered(monoWithInstances(clone(rewritten), plain, done), originalNamed);
+        acc = monoNamedClone(&baseLocalsAcc);
+        for inst in &done.items { acc = monoNamedAddFnLocals(&inst.function, acc); };
+        acc = monoNamedAddFnReturn(&rewritten.entry, acc);
+        for f in &plain { acc = monoNamedAddFnReturn(f, acc); };
+        for inst in &done.items { acc = monoNamedAddFnReturn(&inst.function, acc); };
+        preTypesAcc = monoNamedClone(&acc);
+        acc = monoNamedAddTypes(&rewritten.types, acc);
+        completedTypes = monoCompleteFromNamed(acc, &erasedGenerics, &genericMap, &erasedTypes);
+        filteredTypes = monoFilterTypes(&completedTypes, &origNamedMap);
         keys = [];
         if checked {
-            held = monoProgramNamed(p, true);
-            heldMap = monoBindingMap(&held);
-            for d in p.types {
+            heldAcc = monoNamedAddGenerics(&erasedGenerics, monoNamedAddTypes(&filteredTypes, preTypesAcc));
+            heldMap = monoBindingMap(&heldAcc.items);
+            for d in &filteredTypes {
                 at = HashMap::lookup(&ownershipIdx, &d.name, 0 - 1);
                 if at >= 0 && at < size(ownership) {
                     row = clone(get(&ownership, at));
@@ -238,26 +289,42 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
                         rt = get(&roleTags, role);
                         tag = clone(d.name).concat("\n").concat(&rt);
                         if !HashSet::contains(&roleDone, &tag) {
-                            for key in monoRoleKey(originals, &fnIdx, &row, role, &heldMap, &origNamedMap) {
+                            for key in monoRoleKey(&genericsOnly, &genericIdx, &row, role, &heldMap, &origNamedMap) {
                                 roleDone = roleDone.insert(clone(tag));
                                 owners = push(owners, MonoRole { owner: clone(d.name), role: role, key: clone(key) });
-                                if !monoBuilt(done, key) { keys = push(keys, clone(key)); };
+                                if !monoDoneHas(&done, &key) { keys = push(keys, clone(key)); };
                             };
                         };
                     };
                 };
             };
         } else {
-            for d in p.types {
-                for key in monoDropKey(originals, originalNamed, d.name) { if !monoBuilt(done, key) { keys = push(keys, clone(key)); }; };
+            for d in &filteredTypes {
+                for key in monoDropKey(&allOriginals, &allFnIdx, &origNamedMap, &d.name) {
+                    if !monoDoneHas(&done, &key) { keys = push(keys, clone(key)); };
+                };
             };
         };
         if size(keys) = 0 { round = 4; }
-        else { done = monoBuild(originals, keys, done); round = round + 1; };
+        else {
+            if checked {
+                done = monoBuild(&genericsOnly, &genericIdx, &genericsOnly, &genericIdx, keys, done);
+            } else {
+                done = monoBuild(&allOriginals, &allFnIdx, &genericsOnly, &genericIdx, keys, done);
+            };
+            round = round + 1;
+        };
     };
     rewritten = FullProgram { ownership: monoRetarget(&ownership, &owners), ..rewritten };
-    out = FullProgram { functions: monoFinalFunctions(plain, done, !checked), ..rewritten };
-    return monoFiltered(out, originalNamed);
+    finalFns = monoFinalFunctions(plain, &done.items, !checked);
+    finalAcc = monoNamedAddFnLocals(&rewritten.entry, monoNamedEmpty());
+    for f in &finalFns { finalAcc = monoNamedAddFnLocals(f, finalAcc); };
+    finalAcc = monoNamedAddFnReturn(&rewritten.entry, finalAcc);
+    for f in &finalFns { finalAcc = monoNamedAddFnReturn(f, finalAcc); };
+    finalAcc = monoNamedAddTypes(&rewritten.types, finalAcc);
+    finalCompleted = monoCompleteFromNamed(finalAcc, &erasedGenerics, &genericMap, &erasedTypes);
+    finalTypes = monoFilterTypes(&finalCompleted, &origNamedMap);
+    return FullProgram { functions: finalFns, types: finalTypes, generics: erasedGenerics, ..rewritten };
 };
 
 fn isMonoRequest(lines: &List<List<Token>>) -> Bool [{ }] [{ }] ~ {
@@ -267,10 +334,8 @@ fn isMonoRequest(lines: &List<List<Token>>) -> Bool [{ }] [{ }] ~ {
 };
 
 fn runMono(lines: &List<List<Token>>) -> Bool ~ {
-    if size(lines) < 1 { return false; };
-    input = [];
-    for i in 1..size(lines) { input = push(input, clone(get(lines, i))); };
-    parsed = fullAt(input);
+    if size(lines) < 2 { "the input is not full MIR version 3\n".printError(); return false; };
+    parsed = fullAtFrom(lines, 1);
     if !parsed.ok { "the input is not full MIR version 3\n".printError(); return false; };
     printFull(monomorphize(parsed.value));
     return true;
