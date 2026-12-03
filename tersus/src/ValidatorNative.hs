@@ -10,15 +10,14 @@
 -- MirHousekeeping builds the checker and the eraser (by the emitter in the
 -- cache) and kept in the cache under a name made of everything it is made
 -- of. It is built without being validated: it is the bootstrap, and it is
--- used only once it has validated its own source and the native storage
--- library it is built with. The
+-- used only once it has validated its own source, native storage and
+-- freestanding runtime support. The
 -- interpreted validator (SelfHostedMir.validateMirSubset) remains for
 -- that test; nothing else runs it.
-module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
+module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, encodeSelfCheck, readSelfCheck, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
 import Data.List (isSuffixOf, sortOn)
-import Data.Char (isSpace)
 import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -41,6 +40,7 @@ import MirPass (programData, runValidationEncodePassBytesWith, runValidationNote
     validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputBytes, raiseStack)
+import RuntimeSource (lowerRuntimeRaw)
 import SelfHostedMir (needsValidationMono, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
@@ -455,18 +455,62 @@ cachedBootstrapSourceEmitter = do
 -- The compiled validator in the cache. It is built from its source without
 -- being validated (no validator is there yet: uncheckedValidator), and then
 -- it validates what it is made of: the native storage library its lists and
--- Boxes are built with, and its own source; only a validator that has done
--- so is used.
+-- Boxes are built with, the freestanding runtime, and its own source.
 type CertificateSide = (ValidationNotes, [(String, String)])
-type PreparedCertificate = (String, String, FilePath, FilePath, CertificateSide, CertificateSide)
+type PreparedCertificate = (String, String, FilePath, FilePath, CertificateSide, CertificateSide, CertificateSide)
+type CertificateView = (M.Program, String)
+type CertificateViews = (CertificateView, CertificateView, CertificateView)
+type ProofTexts = [(String, String)]
+type CertificateData = (String, FilePath, Maybe CertificateViews, ProofTexts, ProofTexts, ProofTexts)
 
 {-# NOINLINE certificateCache #-}
-certificateCache :: MVar (Map.Map (FilePath, String) PreparedCertificate)
+certificateCache :: MVar (Map.Map (FilePath, String) CertificateData)
 certificateCache = unsafePerformIO (newMVar Map.empty)
 
-certificateKey :: String -> [String] -> [String] -> String
-certificateKey unchecked library own = fingerprint [show
-    (unchecked, map ("1\n" ++) library, map ("1\n" ++) own)]
+certificateKey :: String -> [String] -> [String] -> [String] -> String
+certificateKey unchecked library own support = fingerprint [show
+    (unchecked, map ("1\n" ++) library, map ("1\n" ++) own, map ("1\n" ++) support)]
+
+-- The prepared self-check receipt: the three sides' wire proofs in a length-framed transport
+-- (reading gigabytes of proofs back through `reads` dominated cold certificate preparation).
+selfCheckVersion :: String
+selfCheckVersion = "v3"
+
+encodeSelfCheck :: ProofTexts -> ProofTexts -> ProofTexts -> String
+encodeSelfCheck a b c = "checks-" ++ selfCheckVersion ++ "\n" ++ encodeList a ++ encodeList b ++ encodeList c
+  where
+    encodeList items =
+        show (length items) ++ "\n"
+            ++ concatMap (\(n, p) -> show (length n) ++ " " ++ show (length p) ++ "\n" ++ n ++ p ++ "\n") items
+
+readSelfCheck :: String -> Maybe (ProofTexts, ProofTexts, ProofTexts)
+readSelfCheck text = case break (== '\n') text of
+    (header, '\n' : r0) | header == "checks-" ++ selfCheckVersion -> do
+        (a, r1) <- decodeSide r0
+        (b, r2) <- decodeSide r1
+        (c, r3) <- decodeSide r2
+        if null r3 then Just (a, b, c) else Nothing
+    _ -> Nothing
+  where
+    decodeSide rest = case break (== '\n') rest of
+        (cnt, '\n' : after) | [(n, "")] <- reads cnt :: [(Int, String)], n >= 0 -> decodeList n after
+        _ -> Nothing
+    decodeList 0 rest = Just ([], rest)
+    decodeList k rest = case break (== '\n') rest of
+        (hdr, '\n' : after) -> case words hdr of
+            [ns, ps] | [(nl, "")] <- reads ns :: [(Int, String)], [(pl, "")] <- reads ps :: [(Int, String)], nl >= 0, pl >= 0 ->
+                let (name, r1) = splitAt nl after
+                    (payload, r2) = splitAt pl r1
+                 in if length name == nl && length payload == pl
+                        then case r2 of
+                            '\n' : r3 -> fmap (\(more, rem') -> ((name, payload) : more, rem')) (decodeList (k - 1) r3)
+                            _ -> Nothing
+                        else Nothing
+            _ -> Nothing
+        _ -> Nothing
+
+selfCheckFlags :: EmitterProducer -> [String]
+selfCheckFlags (pinned, producer, _) = ["producer=" ++ show (pinned, producer)]
 
 prepareCertificateFor :: (Bool, String, FilePath) -> IO (Result PreparedCertificate String)
 prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory producer $ do
@@ -477,89 +521,74 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
             executable <- cachedUncheckedValidatorFrom producer unchecked input
             case executable of
                 Error e -> pure (Error e)
-                Ok exe -> modifyMVar certificateCache $ \made -> case Map.lookup (directory, unchecked) made of
-                    Just ready@(_, _, _, previousExe, _, _) | previousExe == exe -> pure (made, Ok ready)
-                    _ -> do
-                        savedEmitter <- newMVar Nothing
-                        let emitter = modifyMVar savedEmitter $ \saved -> case saved of
-                                Just path -> pure (saved, Ok path)
-                                Nothing -> do
-                                    built <- emitterForIdentity producer
-                                    pure (case built of Ok path -> Just path; Error _ -> Nothing, built)
-                            buildSide physical raw = case prepareViewData physical raw of
-                                Error e -> pure (Error e)
-                                Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
-                                    encodeViewWith producer emitter physical view mirText
-                        views <- newIORef Nothing
-                        stored <- cachedPreparedInput "validator-selfcheck" ["v2"] validChecks $ case nativeStorage of
-                            Error e -> pure (Error ("the native storage library: " ++ e))
-                            Ok (_, library) -> do
-                                builtSides <- parallelBuilds
-                                    [ mapResult Left <$> buildSide True library
-                                    , mapResult Right <$> buildSide False own
+                Ok exe -> do
+                    savedEmitter <- newMVar Nothing
+                    let emitter = modifyMVar savedEmitter $ \saved -> case saved of
+                            Just path -> pure (saved, Ok path)
+                            Nothing -> do
+                                built <- emitterForIdentity producer
+                                pure (case built of Ok path -> Just path; Error _ -> Nothing, built)
+                        buildSide physical raw = case prepareViewData physical raw of
+                            Error e -> pure (Error e)
+                            Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
+                                encodeViewWith producer emitter physical view mirText
+                        libraryRaw = mapResult snd nativeStorage
+                        supportRaw = lowerRuntimeRaw
+                        describe (key, _, fresh, libraryTexts, ownTexts, supportTexts) =
+                            let notesFor physical raw expectedTexts pick = case fresh of
+                                    Just triple ->
+                                        let (view, mirText) = pick triple
+                                         in NativeNotes (nativeNoteFor producer emitter physical view mirText)
+                                    Nothing -> NativeNotes $ \name block step -> case raw of
+                                        Error _ -> pure Nothing
+                                        Ok program -> do
+                                            rebuilt <- buildSide physical program
+                                            case rebuilt of
+                                                Ok ((view, mirText), actualTexts) | actualTexts == expectedTexts ->
+                                                    nativeNoteFor producer emitter physical view mirText name block step
+                                                _ -> pure Nothing
+                             in (key, unchecked, directory, exe,
+                                 (notesFor True libraryRaw libraryTexts (\(p, _, _) -> p), libraryTexts),
+                                 (notesFor False (Ok own) ownTexts (\(_, p, _) -> p), ownTexts),
+                                 (notesFor False supportRaw supportTexts (\(_, _, p) -> p), supportTexts))
+                    modifyMVar certificateCache $ \made -> case Map.lookup (directory, unchecked) made of
+                        Just ready@(_, previousExe, _, _, _, _) | previousExe == exe -> pure (made, Ok (describe ready))
+                        _ -> do
+                            views <- newIORef Nothing
+                            stored <- cachedPreparedInput "validator-selfcheck" (selfCheckVersion : selfCheckFlags producer) validChecks $ do
+                                let sides = [("the native storage library", True, libraryRaw),
+                                             ("its own source", False, Ok own),
+                                             ("the freestanding runtime support", False, supportRaw)]
+                                built <- parallelBuilds
+                                    [ named label <$> case raw of
+                                        Error e -> pure (Error e)
+                                        Ok program -> buildSide physical program
+                                    | (label, physical, raw) <- sides
                                     ]
-                                case builtSides of
-                                    [Ok (Left (libraryView, a)), Ok (Right (ownView, b))] -> do
-                                        atomicModifyIORef' views (const (Just (libraryView, ownView), ()))
-                                        pure (Ok (encodeChecks a b))
-                                    [Error e, _] -> pure (Error ("the native storage library: " ++ e))
-                                    [_, Error e] -> pure (Error ("its own source: " ++ e))
-                                    _ -> pure (Error "incomplete self-check preparation")
-                        case stored of
-                            Error e -> pure (made, Error e)
-                            Ok text -> case readChecks text of
-                                Nothing -> pure (made, Error "invalid prepared self-check transport")
-                                Just (libraryTexts, ownTexts) -> do
-                                    fresh <- readIORef views
-                                    let library = case nativeStorage of Ok (_, value) -> value; Error e -> error e
-                                        notesFor physical raw expectedTexts pick = case fresh of
-                                            Just pair ->
-                                                let (view, mirText) = pick pair
-                                                 in NativeNotes (nativeNoteFor producer emitter physical view mirText)
-                                            Nothing -> NativeNotes $ \name block step -> do
-                                                rebuilt <- buildSide physical raw
-                                                case rebuilt of
-                                                    Ok ((view, mirText), actualTexts) | actualTexts == expectedTexts ->
-                                                        nativeNoteFor producer emitter physical view mirText name block step
-                                                    _ -> pure Nothing
-                                        key = certificateKey unchecked (map snd libraryTexts) (map snd ownTexts)
-                                        ready = (key, unchecked, directory, exe,
-                                            (notesFor True library libraryTexts fst, libraryTexts),
-                                            (notesFor False own ownTexts snd, ownTexts))
-                                    _ <- evaluate (length key)
-                                    pure (Map.insert (directory, unchecked) ready made, Ok ready)
+                                case built of
+                                    [Ok (libraryView, a), Ok (ownView, b), Ok (supportView, c)] -> do
+                                        atomicModifyIORef' views (const (Just (libraryView, ownView, supportView), ()))
+                                        pure (Ok (encodeSelfCheck a b c))
+                                    _ -> pure $ case [e | Error e <- built] of
+                                        e : _ -> Error e
+                                        [] -> Error "incomplete prepared self-check"
+                            case stored of
+                                Error e -> pure (made, Error e)
+                                Ok text -> case readSelfCheck text of
+                                    Nothing -> pure (made, Error "invalid prepared self-check transport")
+                                    Just (libraryTexts, ownTexts, supportTexts) -> do
+                                        fresh <- readIORef views
+                                        let key = certificateKey unchecked (map snd libraryTexts) (map snd ownTexts) (map snd supportTexts)
+                                            ready = (key, exe, fresh, libraryTexts, ownTexts, supportTexts)
+                                        _ <- evaluate (length key)
+                                        pure (Map.insert (directory, unchecked) ready made, Ok (describe ready))
   where
-    encodeList items =
-        show (length items) ++ "\n"
-            ++ concatMap (\(n, p) -> show (length n) ++ " " ++ show (length p) ++ "\n" ++ n ++ p ++ "\n") items
-    encodeChecks a b = "checks-v2\n" ++ encodeList a ++ encodeList b
-    decodeList 0 rest = Just ([], rest)
-    decodeList k rest = case break (== '\n') rest of
-        (hdr, '\n' : after) -> case words hdr of
-            [ns, ps] | [(nl, "")] <- reads ns, [(pl, "")] <- reads ps, nl >= 0, pl >= 0 ->
-                let (name, r1) = splitAt nl after
-                    (payload, r2) = splitAt pl r1
-                 in if length name == nl && length payload == pl
-                        then case r2 of
-                            '\n' : r3 -> fmap (\(more, rem') -> ((name, payload) : more, rem')) (decodeList (k - 1) r3)
-                            _ -> Nothing
-                        else Nothing
-            _ -> Nothing
-        _ -> Nothing
-    decodeSide rest = case break (== '\n') rest of
-        (cnt, '\n' : after) | [(n, "")] <- reads cnt, n >= 0 -> decodeList n after
-        _ -> Nothing
-    readChecks text = case break (== '\n') text of
-        ("checks-v2", '\n' : r0) -> do
-            (a, r1) <- decodeSide r0
-            (b, r2) <- decodeSide r1
-            if null r2 then Just (a, b) else Nothing
-        _ -> case reads text of
-            [(inputs, rest)] | all isSpace rest -> Just inputs
-            _ -> Nothing
-    validChecks text = case readChecks text :: Maybe ([(String, String)], [(String, String)]) of
-        Just _ -> True
-        Nothing -> False
+    named label result = case result of
+        Error e -> Error (label ++ ": " ++ e)
+        Ok proof -> Ok proof
+    validChecks text = case readSelfCheck text of
+        Just (_, _, _ : _) -> True
+        _ -> False
 
 -- Warm seeds, cold tool inputs, emitter, checked validator, and parser in parallel across cores.
 warmNativeTools :: IO (Result () String)
@@ -586,8 +615,8 @@ validatorKey = do
 
 validatorKeyFor :: (Bool, String, FilePath) -> IO (Result String String)
 validatorKeyFor producer = cachedEmitterContentKeyFor producer "validator-checked" ["-O2"]
-    [("validator", []), ("validator-selfcheck", [])] $
-        fmap (mapResult (\(key, _, _, _, _, _) -> key)) (prepareCertificateFor producer)
+    [("validator", []), ("validator-selfcheck", selfCheckFlags producer)] $
+        fmap (mapResult (\(key, _, _, _, _, _, _) -> key)) (prepareCertificateFor producer)
 
 validatorExecutable :: IO (Result FilePath String)
 validatorExecutable = do
@@ -613,26 +642,28 @@ buildCheckedValidatorFor producer = guardEmitterDirectory producer $ do
     prepared <- prepareCertificateFor producer
     case prepared of
         Error e -> pure (Error e)
-        Ok (key, unchecked, directory, exe, (library, libraryTexts), (own, ownTexts)) ->
+        Ok (key, unchecked, directory, exe, library@(_, libraryTexts), own@(_, ownTexts), support@(_, supportTexts)) ->
             cachedProgram "validator" key "the validator written in Tersus, checked" $ \output -> do
                 current <- cacheDirectory
-                if current /= Ok directory || certificateKey unchecked (map snd libraryTexts) (map snd ownTexts) /= key
+                if current /= Ok directory || certificateKey unchecked (map snd libraryTexts) (map snd ownTexts) (map snd supportTexts) /= key
                     then pure (Error "validator certificate producer changed before validation")
                     else do
-                        storage <- validateTexts (uncachedVerdicts (pure (Ok exe))) library libraryTexts
-                        checked <- case storage of
-                            Error e -> pure (Error ("the native storage library: " ++ e))
-                            Ok () -> do
-                                result <- validateTexts (uncachedVerdicts (pure (Ok exe))) own ownTexts
-                                pure $ case result of
-                                    Error e -> Error ("its own source: " ++ e)
-                                    Ok () -> Ok ()
+                        checked <- checkSides exe [("the native storage library", library),
+                                                   ("its own source", own),
+                                                   ("the freestanding runtime support", support)]
                         case checked of
                             Error e -> pure (Error ("the validator written in Tersus does not validate " ++ e))
                             Ok () -> do
                                 still <- cacheDirectory
                                 if still /= Ok directory then pure (Error "validator cache directory changed before publication")
                                     else copyFileCloexec exe output >> pure (Ok ())
+  where
+    checkSides _ [] = pure (Ok ())
+    checkSides exe ((label, (notes, texts)) : sides) = do
+        result <- validateTexts (uncachedVerdicts (pure (Ok exe))) notes texts
+        case result of
+            Error e -> pure (Error (label ++ ": " ++ e))
+            Ok () -> checkSides exe sides
 
 -- The verdicts are kept on disk too, so that each function is validated once
 -- for a build of the validator however many processes ask: a file per

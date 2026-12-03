@@ -13,8 +13,7 @@ module Freestanding
 import Data.List (isInfixOf, isPrefixOf)
 
 import Bootstrap (cachedEmitter)
-import Compile (lowerSourceNoPrelude)
-import MirHousekeeping (emitFusedWith)
+import MirHousekeeping (emitFusedWith, verifyProgram)
 import Native
     ( NativeTarget (..)
     , auditFreestandingBinary
@@ -25,49 +24,9 @@ import Native
     , runFreestanding
     )
 import Pipeline (prepareForNative)
+import RuntimeSource (lowerRuntimeRaw)
 import Utils (Result (..), bindResult)
-
--- Driver referencing every runtime entry point in std::sys::runtime so MIR pruning retains the
--- complete pure-Tersus runtime core without List, Box, or String.
-runtimeDriverSource :: String
-runtimeDriverSource =
-    unlines
-        [ "import std::sys::io { rtInitArgs };"
-        , "import std::sys::runtime {"
-        , "    rtEntryStart, rtSetCheckedMode, rtEntryFinishNoExit, rtEntryFinish, rtSymOverflow,"
-        , "    rtSymWriteByte, rtSymWriteError, rtSymReadByte,"
-        , "    rtSymArgCount, rtSymArgByte,"
-        , "    rtSymPathByte, rtSymFileLoad, rtSymFileByte, rtSymStoreByte, rtSymFileStore,"
-        , "    rtSymBoxNew, rtSymBoxFree,"
-        , "    rtSymAddrAlloc, rtSymAddrResize, rtSymAddrFree,"
-        , "    rtSymMemCopy, rtSymMemSet"
-        , "};"
-        , "x = 0;"
-        , "if x = 1 { d = rtEntryStart(0, 0); };"
-        , "if x = 2 { d = rtSetCheckedMode(0); };"
-        , "if x = 3 { d = rtEntryFinishNoExit(); };"
-        , "if x = 4 { d = rtEntryFinish(0); };"
-        , "if x = 5 { d = rtInitArgs(0, 0); };"
-        , "if x = 6 { d = rtSymOverflow(); };"
-        , "if x = 7 { d = rtSymWriteByte(0); };"
-        , "if x = 8 { d = rtSymWriteError(0); };"
-        , "if x = 9 { d = rtSymReadByte(); };"
-        , "if x = 10 { d = rtSymArgCount(); };"
-        , "if x = 11 { d = rtSymArgByte(0, 0); };"
-        , "if x = 12 { d = rtSymPathByte(0); };"
-        , "if x = 13 { d = rtSymFileLoad(); };"
-        , "if x = 14 { d = rtSymFileByte(0); };"
-        , "if x = 15 { d = rtSymStoreByte(0); };"
-        , "if x = 16 { d = rtSymFileStore(); };"
-        , "if x = 17 { d = rtSymBoxNew(1); };"
-        , "if x = 18 { d = rtSymBoxFree(0); };"
-        , "if x = 19 { d = rtSymAddrAlloc(1, 1); };"
-        , "if x = 20 { d = rtSymAddrResize(0, 1, 1); };"
-        , "if x = 21 { d = rtSymAddrFree(0); };"
-        , "if x = 22 { d = rtSymMemCopy(0, 0, 0); };"
-        , "if x = 23 { d = rtSymMemSet(0, 0, 0); };"
-        , "return 0;"
-        ]
+import ValidatorNative (validateCompiledUncached)
 
 -- Emit the unified pure-Tersus runtime core LLVM IR (shared by fast, checked, and extern-FFI
 -- entry shims). Used by runtime-seed and testFreestanding to verify byte-for-byte fixpoint.
@@ -75,13 +34,19 @@ freestandingRuntimeIr :: IO (Result String String)
 freestandingRuntimeIr = freestandingRuntimeIrWith cachedEmitter
 
 freestandingRuntimeIrWith :: IO (Result FilePath String) -> IO (Result String String)
-freestandingRuntimeIrWith getEmitter = case lowerSourceNoPrelude True True runtimeDriverSource `bindResult` prepareForNative of
-    Error e -> pure (Error ("Freestanding runtime lowering failed: " ++ e))
+freestandingRuntimeIrWith getEmitter = case checkedRuntime of
+    Error e -> pure (Error e)
     Ok lowered -> do
         emitted <- emitFusedWith getEmitter lowered
         pure $ case emitted of
             Error e -> Error ("Freestanding runtime emission failed: " ++ e)
             Ok ir -> Ok (assembleRuntimeCoreIr ir)
+  where
+    checkedRuntime = case lowerRuntimeRaw of
+        Error e -> Error ("Freestanding runtime lowering failed: " ++ e)
+        Ok program -> case verifyProgram program `bindResult` \() -> validateCompiledUncached program of
+            Error e -> Error ("Freestanding runtime validation failed: " ++ e)
+            Ok () -> prepareForNative program
 
 assembleRuntimeCoreIr :: String -> String
 assembleRuntimeCoreIr emittedIr =
