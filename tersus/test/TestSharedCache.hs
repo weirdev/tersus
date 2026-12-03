@@ -27,9 +27,11 @@ import qualified TestMirReader
 import TestNative (runExecutableBytes)
 import qualified Seed
 import qualified TersusParser
-import ElaboratorTool (runElaboratorRaw, runElaboratorReading, sourceElaboratorExecutable)
+import ElaboratorTool (bootstrapLoader, runElaboratorRaw, runElaboratorReading, sourceElaboratorExecutable)
+import LibPackage (libPackage)
 import qualified Modules
 import qualified Compile
+import RuntimeSource (lowerRuntimeRaw)
 import qualified Pipeline
 import qualified Bootstrap
 import GHC.Clock (getMonotonicTime)
@@ -371,6 +373,7 @@ testSharedCache =
            , TestCase "a cancelled elaborator call stops its pipe readers and stays cancelled" cancelledPipeReaders
            , TestCase "captured process input closes on errors and preserves broken-pipe behavior" capturedInputErrors ]
         ++ singleSourceCases
+        ++ [TestCase "changed core, driver, runtime support and wire certificates cannot publish a checked validator" validatorCertificateRejections]
         ++ map requireParser
         [ TestCase "truncated named List declaration is refused natively" (rawNamedTruncation "List" "")
         , TestCase "truncated named Box element is refused natively" (rawNamedTruncation "Box" " type")
@@ -412,7 +415,6 @@ testSharedCache =
         , TestCase "content-key locators retain verified dependencies across cache homes" contentLocatorIntegrity
         , TestCase "prepared input aliases reuse verified bytes and repair corrupt or partial files" preparedAliasIntegrity
         , TestCase "proof-only changes invalidate checked certificates and verdict namespaces" proofCertificateNamespace
-        , TestCase "changed core, driver and wire certificates cannot publish a checked validator" validatorCertificateRejections
         , testCase "signal targets reject self, process groups and malformed PID markers" $
             firstFailure
                 [ testAssertTrue (all (not . validSignalTarget 20 10) [-1, 0, 1, 10, 20])
@@ -1231,8 +1233,8 @@ proofCertificateNamespace = do
         (Ok good, Ok bad) -> case (owned good, owned bad, ValidatorNative.prepareTexts False good, ValidatorNative.prepareTexts False bad) of
             (Ok a, Ok b, Ok proofA, Ok proofB) -> withCacheHome $ \home -> do
                 let native input = MirHousekeeping.ownedContentKey "producer" input ["-O2"]
-                    checkedA = ValidatorNative.certificateKey (native a) [] (map snd proofA)
-                    checkedB = ValidatorNative.certificateKey (native b) [] (map snd proofB)
+                    checkedA = ValidatorNative.certificateKey (native a) [] (map snd proofA) []
+                    checkedB = ValidatorNative.certificateKey (native b) [] (map snd proofB) []
                     query = "proof-namespace-probe"
                     verdict key = home </> "tersus" </> ("verdicts-" ++ key) </> fingerprint [query]
                     oldVerdict = verdict checkedA
@@ -1265,29 +1267,37 @@ validatorCertificateRejections :: IO TestResult
 validatorCertificateRejections = do
     prepared <- MirHousekeeping.prepareValidator
     executable <- MirHousekeeping.cachedUncheckedValidator
-    let falseSource = Compile.lowerSource True "fn falseCertificate() -> Int [{ }] [{ affirm 0 = 1; }] { return 0; }; return 0;"
-    case (prepared, executable, MirHousekeeping.nativeStorage, falseSource) of
-        (Ok (unchecked, raw, _), Ok exe, Ok (_, library), Ok falseProgram) ->
-            case (ValidatorNative.prepareTexts True library, Map.lookup "falseCertificate" (progFunctions falseProgram)) of
-                (Ok libraryChecks, Just falseFunction) -> do
+    let falseSource = Compile.lowerSourceUsing bootstrapLoader libPackage True True "fn falseCertificate() -> Int [{ }] [{ affirm 0 = 1; }] { return 0; }; return 0;"
+    case (prepared, executable, MirHousekeeping.nativeStorage, lowerRuntimeRaw, falseSource) of
+        (Ok (unchecked, raw, _), Ok exe, Ok (_, library), Ok runtime, Ok falseProgram) ->
+            case (ValidatorNative.prepareTexts True library, ValidatorNative.prepareTexts False runtime, Map.lookup "falseCertificate" (progFunctions falseProgram)) of
+                (Ok libraryChecks, Ok supportChecks, Just falseFunction) -> do
                     let libraryPayloads = map snd libraryChecks
-                        failed name = raw{progFunctions = Map.adjust (\fn -> fn{fnSpec = (fnSpec fn){specEnsures = specEnsures (fnSpec falseFunction)}}) name (progFunctions raw)}
+                        supportPayloads = map snd supportChecks
+                        failed program name = program{progFunctions = Map.adjust (\fn -> fn{fnSpec = (fnSpec fn){specEnsures = specEnsures (fnSpec falseFunction)}}) name (progFunctions program)}
                         malformed = "0\ni 0\nl 0\n"
+                    supportRejection <- case ValidatorNative.prepareTexts False (failed runtime "std$sys$alloc$systemTryAlloc") of
+                        Error e -> pure (Just e)
+                        Ok checks -> case lookup "std$sys$alloc$systemTryAlloc" checks of
+                            Nothing -> pure (Just "missing certificate function std$sys$alloc$systemTryAlloc")
+                            Just wire -> do
+                                wire' <- Exception.evaluate (force wire)
+                                rejectRuntimeSupportPublication unchecked "std$sys$alloc$systemTryAlloc" wire'
                     baseAndWire <- case ValidatorNative.prepareTexts False raw of
                         Error e -> pure (Error e)
                         Ok ownChecks -> do
-                            baseKey <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (map snd ownChecks)))
-                            wireKey <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (malformed : map snd (drop 1 ownChecks))))
+                            baseKey <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (map snd ownChecks) supportPayloads))
+                            wireKey <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (malformed : map snd (drop 1 ownChecks)) supportPayloads))
                             pure (Ok (baseKey, wireKey))
                     case baseAndWire of
                         Error e -> pure (Just e)
                         Ok (baseKey, wireKey) -> do
-                            let prepareVariant name = case ValidatorNative.prepareTexts False (failed name) of
+                            let prepareVariant name = case ValidatorNative.prepareTexts False (failed raw name) of
                                     Error e -> pure (Error e)
                                     Ok checks -> case lookup name checks of
                                         Nothing -> pure (Error ("missing certificate function " ++ name))
                                         Just wire -> do
-                                            key <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (map snd checks)))
+                                            key <- Exception.evaluate (force (ValidatorNative.certificateKey unchecked libraryPayloads (map snd checks) supportPayloads))
                                             wire' <- Exception.evaluate (force wire)
                                             pure (Ok (name, wire', key, "1"))
                                 variantActions =
@@ -1310,13 +1320,62 @@ validatorCertificateRejections = do
                                                     _ -> pure (Error ("certificate control failed: " ++ show exit ++ take 200 out ++ take 200 errors))
                                             published <- doesFileExist (home </> "tersus" </> ("validator-" ++ key))
                                             pure $ firstFailure [testAssertTrue (key /= baseKey), testAssertEq result (Error rejected), testAssertEq published False]
-                                pure (firstFailure results)
-                (Error e, _) -> pure (Just e)
-                (_, Nothing) -> pure (Just "missing false certificate control")
-        (Error e, _, _, _) -> pure (Just e)
-        (_, Error e, _, _) -> pure (Just e)
-        (_, _, Error e, _) -> pure (Just e)
-        (_, _, _, Error e) -> pure (Just e)
+                                pure (firstFailure (supportRejection : results))
+                (Error e, _, _) -> pure (Just e)
+                (_, Error e, _) -> pure (Just e)
+                (_, _, Nothing) -> pure (Just "missing false certificate control")
+        (Error e, _, _, _, _) -> pure (Just e)
+        (_, Error e, _, _, _) -> pure (Just e)
+        (_, _, Error e, _, _) -> pure (Just e)
+        (_, _, _, Error e, _) -> pure (Just e)
+        (_, _, _, _, Error e) -> pure (Just e)
+
+rejectRuntimeSupportPublication :: String -> String -> String -> IO TestResult
+rejectRuntimeSupportPublication unchecked name falseWire = do
+    pristine <- ValidatorNative.validatorKey
+    source <- cacheDirectory
+    case (pristine, source) of
+        (Ok baseKey, Ok from) -> withCacheHome $ \home -> do
+            let cache = home </> "tersus"
+                keyFor storage own support = ValidatorNative.certificateKey unchecked (map snd storage) (map snd own) (map snd support)
+                readReceipt = ValidatorNative.readSelfCheck
+            copyCompiledTools from cache
+            names <- listDirectory cache
+            receipts <- forM (filter (isPrefixOf "prepared-") names) $ \alias -> do
+                stored <- readMarker (cache </> alias)
+                pure $ case stored of
+                    Right text | (_, '\n' : payload) <- break (== '\n') text,
+                        Just (storage, own, support) <- readReceipt payload,
+                        keyFor storage own support == baseKey -> Just (alias, storage, own, support)
+                    _ -> Nothing
+            let matching = [(alias, storage, own, support) | Just (alias, storage, own, support) <- receipts,
+                    Just goodWire <- [lookup name support], goodWire /= falseWire]
+            case matching of
+                (_, storage, own, support) : _ -> do
+                    let change = map (\(fn, wire) -> (fn, if fn == name then falseWire else wire))
+                        mutatedKey = keyFor storage own (change support)
+                        publishedPath = cache </> ("validator-" ++ mutatedKey)
+                        refusal = "the validator written in Tersus does not validate the freestanding runtime support: Could not prove:"
+                    -- Different source snapshots can retain receipts for the same certificate key.
+                    mapM_ (\(alias, a, b, c) -> do
+                        let payload = ValidatorNative.encodeSelfCheck a b (change c)
+                        writeFile (cache </> alias) (fingerprint [drop (length "prepared-") alias, payload] ++ "\n" ++ payload)) matching
+                    result <- timeout (120 * 1000000) $ do
+                        selected <- ValidatorNative.validatorKey
+                        checked <- ValidatorNative.cachedBootstrapEmitter
+                        pure (selected, checked)
+                    published <- doesFileExist publishedPath
+                    pure $ firstFailure
+                        [ testAssertTrue (mutatedKey /= baseKey)
+                        , testAssertEq published False
+                        , case result of
+                            Just (Ok selected, Error e) | selected == mutatedKey && refusal `isPrefixOf` e && name `isInfixOf` e -> Nothing
+                            Just (selected, checked) -> Just ("expected refusal of runtime proof for " ++ mutatedKey ++ ": " ++ show (selected, checked))
+                            Nothing -> Just "timed out checking the mutated runtime support certificate"
+                        ]
+                _ -> pure (Just "missing exact prepared certificate with the runtime support proof")
+        (Error e, _) -> pure (Just e)
+        (_, Error e) -> pure (Just e)
 
 nativeProcessCancellation :: IO TestResult
 nativeProcessCancellation = processCancellation True
@@ -1534,7 +1593,7 @@ seedBytesReverified = do
 
 validatorFlagNamespace :: IO TestResult
 validatorFlagNamespace = withCacheHome $ \home -> do
-    let hashes = [ValidatorNative.certificateKey (MirHousekeeping.ownedContentKey "emitter-producer" "owned-input" flags) ["library-check"] ["source-check"]
+    let hashes = [ValidatorNative.certificateKey (MirHousekeeping.ownedContentKey "emitter-producer" "owned-input" flags) ["library-check"] ["source-check"] ["runtime-support-check"]
             | flags <- [["-O0"], ["-O2"], []]]
         text = "validator-build-flag-probe"
         file hash = home </> "tersus" </> ("verdicts-" ++ hash) </> fingerprint [text]
