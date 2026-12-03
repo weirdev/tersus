@@ -114,6 +114,8 @@ struct St {
     localNames: HashMap<String, Int>,
     rewrittenNodes: List<NodeRewrite>,
     trialRound: Bool,
+    trialTypes: List<String>,
+    trialCtors: List<String>,
     templateFacts: List<String>,
     ordinaryFrames: List<String>,
     ownTypes: HashSet<String>,
@@ -237,6 +239,8 @@ fn copyState(st: &St) -> St ~ {
         localNames: clone(st.localNames),
         rewrittenNodes: clone(st.rewrittenNodes),
         trialRound: st.trialRound,
+        trialTypes: clone(st.trialTypes),
+        trialCtors: clone(st.trialCtors),
         templateFacts: clone(st.templateFacts),
         ordinaryFrames: clone(st.ordinaryFrames),
         ownTypes: clone(st.ownTypes),
@@ -483,9 +487,20 @@ fn namedTy(st: St, base: String, args: List<Int>) -> St ~ {
 
 fn protocolName(st: &St, role: &String) -> String ~ {
     if !st.wireVersion { return clone(role); };
-    providers = st.wireProtocols.lookup(role, []);
-    if size(providers) = 1 { return clone(get(providers, 0)); };
+    if HashMap::contains(&st.wireProtocols, role) {
+        providers = HashMap::lookupRef(&st.wireProtocols, role);
+        if size(providers) = 1 { return clone(get(providers, 0)); };
+    };
     return "";
+};
+
+fn isProtocolName(st: &St, role: &String, name: &String) -> Bool ~ {
+    if !st.wireVersion { return name = role; };
+    if HashMap::contains(&st.wireProtocols, role) {
+        providers = HashMap::lookupRef(&st.wireProtocols, role);
+        if size(providers) = 1 { return name = get(providers, 0); };
+    };
+    return false;
 };
 
 fn protocolIs(st: &St, role: &String, provider: &String) -> Bool ~ {
@@ -567,15 +582,19 @@ fn isSize(st: &St, t: Int) -> Bool ~ {
 
 // What an unknown or an unknown size has come to, followed to the end
 fn resolve(st: &St, t: Int) -> Int ~ {
+    if st.subst.count = 0 && st.sizeSubst.count = 0 { return t; };
     r = t;
     going = true;
     while going [{ }] ~ {
-        k = kindOf(st, r);
-        if k = 15 && HashMap::contains(&st.subst, numberOf(st, r)) {
-            r = HashMap::lookup(&st.subst, numberOf(st, r), r);
+        if r < 0 || r >= size(st.tys) { return r; };
+        k = get(st.tys, r).kind;
+        if k = 15 && st.subst.count > 0 {
+            next = HashMap::lookup(&st.subst, get(st.tys, r).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
         } else {
-            if k = 23 && HashMap::contains(&st.sizeSubst, numberOf(st, r)) {
-                r = HashMap::lookup(&st.sizeSubst, numberOf(st, r), r);
+            if k = 23 && st.sizeSubst.count > 0 {
+                next = HashMap::lookup(&st.sizeSubst, get(st.tys, r).n, 0 - 1);
+                if next >= 0 { r = next; } else { going = false; };
             } else {
                 going = false;
             };
@@ -587,6 +606,7 @@ fn resolve(st: &St, t: Int) -> Int ~ {
 // Whether zonk would give another type than t (most types it is given are already resolved, and finding that out
 // needs no new state)
 fn zonkChanges(st: &St, t: Int) -> Bool ~ {
+    if st.subst.count = 0 && st.sizeSubst.count = 0 { return false; };
     if resolve(st, t) != t { return true; };
     if t < 0 || t >= size(st.tys) { return false; };
     i = 0;
@@ -616,13 +636,20 @@ fn zonk(st: St, t: Int) -> St ~ {
 
 // Whether two types are the same, as Haskell's == on zonked types says
 fn sameTy(st: &St, a: Int, b: Int) -> Bool ~ {
-    x = tyAt(st, resolve(st, a));
-    y = tyAt(st, resolve(st, b));
-    if x.kind != y.kind || x.name != y.name || x.n != y.n || x.flag != y.flag || size(x.args) != size(y.args) { return false; };
-    if x.sizes != y.sizes || x.types != y.types { return false; };
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    if ra = rb { return true; };
+    if ra < 0 || ra >= size(st.tys) || rb < 0 || rb >= size(st.tys) {
+        x = tyAt(st, ra);
+        y = tyAt(st, rb);
+        return x.kind = y.kind && x.name = y.name && x.n = y.n && x.flag = y.flag && size(x.args) = size(y.args) && x.sizes = y.sizes && x.types = y.types;
+    };
+    if get(st.tys, ra).kind != get(st.tys, rb).kind || get(st.tys, ra).n != get(st.tys, rb).n || get(st.tys, ra).flag != get(st.tys, rb).flag || size(get(st.tys, ra).args) != size(get(st.tys, rb).args) || get(st.tys, ra).name != get(st.tys, rb).name { return false; };
+    if get(st.tys, ra).sizes != get(st.tys, rb).sizes || get(st.tys, ra).types != get(st.tys, rb).types { return false; };
+    n = size(get(st.tys, ra).args);
     i = 0;
-    while i < size(x.args) [{ affirm i >= 0; affirm size(x.args) = size(y.args); }] ~ {
-        if !sameTy(st, get(x.args, i), get(y.args, i)) { return false; };
+    while i < n [{ affirm i >= 0; affirm n = size(get(st.tys, ra).args); affirm n = size(get(st.tys, rb).args); }] ~ {
+        if !sameTy(st, get(&get(st.tys, ra).args, i), get(&get(st.tys, rb).args, i)) { return false; };
         i = i + 1;
     };
     return true;
@@ -630,9 +657,11 @@ fn sameTy(st: &St, a: Int, b: Int) -> Bool ~ {
 
 fn occurs(st: &St, v: Int, t: Int) -> Bool ~ {
     r = resolve(st, t);
-    x = tyAt(st, r);
-    if x.kind = 15 { return x.n = v; };
-    for a in x.args {
+    if r < 0 || r >= size(st.tys) { return false; };
+    if get(st.tys, r).kind = 15 { return get(st.tys, r).n = v; };
+    n = size(get(st.tys, r).args);
+    for i in 0..n {
+        a = get(&get(st.tys, r).args, i);
         if kindOf(st, a) < 20 && occurs(st, v, a) { return true; };
     };
     return false;
