@@ -370,6 +370,7 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/encode/contracts.tersus"
                 , "lib/mir/encode/notes.tersus"
                 , "lib/mir/encode/program.tersus"
+                , "lib/mir/encode/request.tersus"
                 , "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
                 , "lib/mir/mir_verify/mir_verify.tersus"
                 , "lib/mir/mir_erase/mir_erase.tersus"
