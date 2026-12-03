@@ -14,7 +14,7 @@
 -- freestanding runtime support. The
 -- interpreted validator (SelfHostedMir.validateMirSubset) remains for
 -- that test; nothing else runs it.
-module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, encodeSelfCheck, readSelfCheck, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
+module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUsing, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapEmitterUsing, prepareCheckedBootstrap, cachedBootstrapSourceEmitter, cachedBootstrapSourceEmitterUsing, validatorKey, certificateKey, encodeSelfCheck, readSelfCheck, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
 import Data.List (isSuffixOf, sortOn)
@@ -33,14 +33,16 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified Mir as M
 import CacheLock (copyFileCloexec, openLockHandle, openTempFileCloexec)
 import Hash (fingerprint, fingerprintBytes)
-import MirHousekeeping (cachedEmitter, cachedParser, cachedSourceEmitter, cachedUncheckedValidatorFrom,
-    emitterIdentity, emitterForIdentity, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorFor, nativeStorage, prepareBootstrap,
-    prepareColdToolInputs, cachedPreparedInput)
+import MirHousekeeping (BootstrapInputs, bootstrapInputs, bootstrapInputsFor, cachedEmitter, cachedEmitterUsing,
+    cachedParser, cachedSourceEmitterUsing, cachedUncheckedValidatorFromUsing, emitterIdentity, emitterIdentityUsing,
+    emitterForIdentityUsing, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorForUsing,
+    nativeStorageUsing, prepareBootstrapUsing, prepareBootstrapSelecting, prepareColdToolInputs, cachedPreparedInput,
+    bootstrapPackageLoader, bootstrapLibraries)
 import MirPass (programData, runValidationEncodePassBytesWith, runValidationNotePassWith, validationEncodeRequest,
     validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputBytes, raiseStack)
-import RuntimeSource (lowerRuntimeRaw)
+import RuntimeSource (lowerRuntimeRawWith)
 import SelfHostedMir (needsValidationMono, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
@@ -57,26 +59,30 @@ import Utils (Result (..), mapResult)
 -- is kept for the rest of the process under that data, and a function
 -- met again (a library's, in the next program) is not checked again.
 validateCompiled :: M.Program -> Result () String
-validateCompiled = validateWith False True
+validateCompiled = validateCompiledUsing bootstrapInputs
+
+validateCompiledUsing :: BootstrapInputs -> M.Program -> Result () String
+validateCompiledUsing inputs = validateWith inputs False True
 
 -- The same, with every function checked, for the tests of the cache
 validateCompiledUncached :: M.Program -> Result () String
-validateCompiledUncached = validateWith False False
+validateCompiledUncached = validateWith bootstrapInputs False False
 
 -- The native storage library (lib/std/lists/lists.tersus and lib/std/box/box.tersus, linked),
 -- with a List and a Box as the structs they are (physical validation encoding)
 validateLibrary :: M.Program -> Result () String
-validateLibrary = validateWith True True
+validateLibrary = validateWith bootstrapInputs True True
 
-validateWith :: Bool -> Bool -> M.Program -> Result () String
-validateWith physical caching program = unsafePerformIO $ do
-    encoded <- encodeNativeBytes physical program
+{-# NOINLINE validateWith #-}
+validateWith :: BootstrapInputs -> Bool -> Bool -> M.Program -> Result () String
+validateWith inputs physical caching program = unsafePerformIO $ do
+    encoded <- encodeNativeBytesUsing inputs physical program
     case encoded of
         Error e -> pure (Error e)
         Ok (producer, view, mirText, entries) ->
             validateTextBytes
-                (verdictsBytes (Just producer) caching)
-                (NativeNotes (nativeNoteFor producer (emitterForIdentity producer) physical view mirText))
+                (verdictsBytes inputs (Just producer) caching)
+                (NativeNotes (nativeNoteFor producer (emitterForIdentityUsing inputs producer) physical view mirText))
                 entries
 
 type EmitterProducer = (Bool, String, FilePath)
@@ -106,14 +112,17 @@ encodeViewBytesWith producer emitter physical view mirText = do
         Ok (Right entries) -> Ok entries
 
 encodeNativeBytes :: Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, BS.ByteString)]) String)
-encodeNativeBytes physical raw = case prepareViewData physical raw of
+encodeNativeBytes = encodeNativeBytesUsing bootstrapInputs
+
+encodeNativeBytesUsing :: BootstrapInputs -> Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, BS.ByteString)]) String)
+encodeNativeBytesUsing inputs physical raw = case prepareViewData physical raw of
     Error e -> pure (Error e)
     Ok (view, mirText) -> do
-        selected <- emitterIdentity
+        selected <- emitterIdentityUsing inputs
         case selected of
             Error e -> pure (Error e)
             Ok producer -> mapResult (\entries -> (producer, view, mirText, entries)) <$>
-                encodeViewBytesWith producer (emitterForIdentity producer) physical view mirText
+                encodeViewBytesWith producer (emitterForIdentityUsing inputs producer) physical view mirText
 
 encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, String)] String)
 encodeViewWith producer emitter physical view mirText =
@@ -208,7 +217,7 @@ validationRefusals raw = do
     failure producer view mirText name (Ok verdict@(status, block, step))
         | status == 0 = pure Nothing
         | status == 1 = do
-            note <- nativeNoteFor producer (emitterForIdentity producer) False view mirText name block step
+            note <- nativeNoteFor producer (emitterForIdentityUsing bootstrapInputs producer) False view mirText name block step
             pure (Just (refusalMessage note name verdict))
         | otherwise = pure (Just (refusalMessage Nothing name verdict))
 
@@ -242,17 +251,17 @@ validationCacheHits = readIORef cacheHitCount
 -- the validator checks the functions in order and stops at the first it
 -- refuses, so a function after it has none (Nothing), and is never
 -- reached when the verdicts are read in order
-verdictsBytes :: Maybe EmitterProducer -> Bool -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
-verdictsBytes producer False = uncachedVerdictsBytes (maybe validatorExecutable validatorExecutableFor producer)
-verdictsBytes producer True = \entries -> do
-    selected <- maybe emitterIdentity (pure . Ok) producer
+verdictsBytes :: BootstrapInputs -> Maybe EmitterProducer -> Bool -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
+verdictsBytes inputs producer False = uncachedVerdictsBytes (maybe (validatorExecutableUsing inputs) (validatorExecutableForUsing inputs) producer)
+verdictsBytes inputs producer True = \entries -> do
+    selected <- maybe (emitterIdentityUsing inputs) (pure . Ok) producer
     case selected of
         Error e -> pure (Error e)
         Ok identity -> do
-            namespace <- validatorKeyFor identity
+            namespace <- validatorKeyForUsing inputs identity
             case namespace of
                 Error e -> pure (Error e)
-                Ok key -> withValidatorOperation identity key (\exe -> cachedVerdictsBytes key exe entries)
+                Ok key -> withValidatorOperationUsing inputs identity key (\exe -> cachedVerdictsBytes key exe entries)
 
 uncachedVerdictsBytes :: IO (Result FilePath String) -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
 uncachedVerdictsBytes exe entries = do
@@ -267,17 +276,20 @@ uncachedVerdicts exe = uncachedVerdictsBytes exe . map BS.pack
 
 -- Keep misses on one certified namespace; source drift must refuse, not mix producers.
 withValidatorOperation :: (Bool, String, FilePath) -> String -> (IO (Result FilePath String) -> IO (Result a String)) -> IO (Result a String)
-withValidatorOperation producer key use = guardEmitterDirectory producer $ do
+withValidatorOperation = withValidatorOperationUsing bootstrapInputs
+
+withValidatorOperationUsing :: BootstrapInputs -> EmitterProducer -> String -> (IO (Result FilePath String) -> IO (Result a String)) -> IO (Result a String)
+withValidatorOperationUsing inputs producer key use = guardEmitterDirectory producer $ do
     saved <- newMVar Nothing
     let current = do
             let (pinned, _, _) = producer
             same <- if pinned then emitterSourcesMatch else pure True
-            selected <- if same then emitterIdentity else pure (Error "validator source changed during validation")
+            selected <- if same then emitterIdentityUsing inputs else pure (Error "validator source changed during validation")
             case selected of
                 Error e -> pure (Error e)
                 Ok actual | actual /= producer -> pure (Error "validator producer changed during validation")
                 Ok _ -> do
-                    namespace <- validatorKeyFor producer
+                    namespace <- validatorKeyForUsing inputs producer
                     pure $ case namespace of
                         Ok actual | actual == key -> Ok ()
                         Error e -> Error e
@@ -292,7 +304,7 @@ withValidatorOperation producer key use = guardEmitterDirectory producer $ do
                     fresh <- current
                     case fresh of
                         Error e -> pure (Error e)
-                        Ok () -> validatorExecutableFor producer
+                        Ok () -> validatorExecutableForUsing inputs producer
             let keep = case result of Ok exe -> Just exe; Error _ -> Nothing
             pure (keep, result)
     result <- use acquire
@@ -431,21 +443,39 @@ runValidatorBytes validator entries = do
 
 -- Overlap full validator self-validation with the other post-E1 tool builds.
 cachedBootstrapEmitter :: IO (Result FilePath String)
-cachedBootstrapEmitter = do
-    prepared <- prepareBootstrap
+cachedBootstrapEmitter = cachedBootstrapEmitterUsing bootstrapInputs
+
+cachedBootstrapEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
+cachedBootstrapEmitterUsing inputs = do
+    prepared <- prepareBootstrapUsing inputs
     case prepared of
         Error e -> pure (Error e)
-        Ok () -> do
-            results <- parallelBuilds [cachedEmitter, validatorExecutable]
-            pure $ case results of
-                [Ok emitter, Ok _] -> Ok emitter
-                [Error e, _] -> Error e
-                [_, Error e] -> Error e
-                _ -> Error "incomplete checked bootstrap"
+        Ok () -> checkedBootstrap inputs
+
+prepareCheckedBootstrap :: IO (Result FilePath String) -> IO (Result BootstrapInputs String)
+prepareCheckedBootstrap frontend = do
+    selected <- prepareBootstrapSelecting frontend
+    case selected of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            let inputs = bootstrapInputsFor executable
+            mapResult (const inputs) <$> checkedBootstrap inputs
+
+checkedBootstrap :: BootstrapInputs -> IO (Result FilePath String)
+checkedBootstrap inputs = do
+    results <- parallelBuilds [cachedEmitterUsing inputs, validatorExecutableUsing inputs]
+    pure $ case results of
+        [Ok emitter, Ok _] -> Ok emitter
+        [Error e, _] -> Error e
+        [_, Error e] -> Error e
+        _ -> Error "incomplete checked bootstrap"
 
 cachedBootstrapSourceEmitter :: IO (Result FilePath String)
-cachedBootstrapSourceEmitter = do
-    results <- parallelBuilds [cachedSourceEmitter, validatorExecutable]
+cachedBootstrapSourceEmitter = cachedBootstrapSourceEmitterUsing bootstrapInputs
+
+cachedBootstrapSourceEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
+cachedBootstrapSourceEmitterUsing inputs = do
+    results <- parallelBuilds [cachedSourceEmitterUsing inputs, validatorExecutableUsing inputs]
     pure $ case results of
         [Ok emitter, Ok _] -> Ok emitter
         [Error e, _] -> Error e
@@ -512,13 +542,13 @@ readSelfCheck text = case break (== '\n') text of
 selfCheckFlags :: EmitterProducer -> [String]
 selfCheckFlags (pinned, producer, _) = ["producer=" ++ show (pinned, producer)]
 
-prepareCertificateFor :: (Bool, String, FilePath) -> IO (Result PreparedCertificate String)
-prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory producer $ do
-    prepared <- prepareValidatorFor producer
+prepareCertificateFor :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result PreparedCertificate String)
+prepareCertificateFor inputs producer@(_, _, directory) = guardEmitterDirectory producer $ do
+    prepared <- prepareValidatorForUsing inputs producer
     case prepared of
         Error e -> pure (Error e)
         Ok (unchecked, own, input) -> do
-            executable <- cachedUncheckedValidatorFrom producer unchecked input
+            executable <- cachedUncheckedValidatorFromUsing inputs producer unchecked input
             case executable of
                 Error e -> pure (Error e)
                 Ok exe -> do
@@ -526,14 +556,14 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
                     let emitter = modifyMVar savedEmitter $ \saved -> case saved of
                             Just path -> pure (saved, Ok path)
                             Nothing -> do
-                                built <- emitterForIdentity producer
+                                built <- emitterForIdentityUsing inputs producer
                                 pure (case built of Ok path -> Just path; Error _ -> Nothing, built)
                         buildSide physical raw = case prepareViewData physical raw of
                             Error e -> pure (Error e)
                             Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
                                 encodeViewWith producer emitter physical view mirText
-                        libraryRaw = mapResult snd nativeStorage
-                        supportRaw = lowerRuntimeRaw
+                        libraryRaw = mapResult snd (nativeStorageUsing inputs)
+                        supportRaw = lowerRuntimeRawWith (bootstrapPackageLoader inputs) (bootstrapLibraries inputs)
                         describe (key, _, fresh, libraryTexts, ownTexts, supportTexts) =
                             let notesFor physical raw expectedTexts pick = case fresh of
                                     Just triple ->
@@ -614,20 +644,29 @@ validatorKey = do
         Ok producer -> validatorKeyFor producer
 
 validatorKeyFor :: (Bool, String, FilePath) -> IO (Result String String)
-validatorKeyFor producer = cachedEmitterContentKeyFor producer "validator-checked" ["-O2"]
+validatorKeyFor = validatorKeyForUsing bootstrapInputs
+
+validatorKeyForUsing :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result String String)
+validatorKeyForUsing inputs producer = cachedEmitterContentKeyFor producer "validator-checked" ["-O2"]
     [("validator", []), ("validator-selfcheck", selfCheckFlags producer)] $
-        fmap (mapResult (\(key, _, _, _, _, _, _) -> key)) (prepareCertificateFor producer)
+        fmap (mapResult (\(key, _, _, _, _, _, _) -> key)) (prepareCertificateFor inputs producer)
 
 validatorExecutable :: IO (Result FilePath String)
-validatorExecutable = do
-    selected <- emitterIdentity
+validatorExecutable = validatorExecutableUsing bootstrapInputs
+
+validatorExecutableUsing :: BootstrapInputs -> IO (Result FilePath String)
+validatorExecutableUsing inputs = do
+    selected <- emitterIdentityUsing inputs
     case selected of
         Error e -> pure (Error e)
-        Ok producer -> validatorExecutableFor producer
+        Ok producer -> validatorExecutableForUsing inputs producer
 
 validatorExecutableFor :: (Bool, String, FilePath) -> IO (Result FilePath String)
-validatorExecutableFor producer = guardEmitterDirectory producer $ do
-    key <- validatorKeyFor producer
+validatorExecutableFor = validatorExecutableForUsing bootstrapInputs
+
+validatorExecutableForUsing :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result FilePath String)
+validatorExecutableForUsing inputs producer = guardEmitterDirectory producer $ do
+    key <- validatorKeyForUsing inputs producer
     case key of
         Error e -> pure (Error e)
         Ok identity -> do
@@ -635,11 +674,11 @@ validatorExecutableFor producer = guardEmitterDirectory producer $ do
             case existing of
                 Error e -> pure (Error e)
                 Ok (Just exe) -> pure (Ok exe)
-                Ok Nothing -> buildCheckedValidatorFor producer
+                Ok Nothing -> buildCheckedValidatorFor inputs producer
 
-buildCheckedValidatorFor :: (Bool, String, FilePath) -> IO (Result FilePath String)
-buildCheckedValidatorFor producer = guardEmitterDirectory producer $ do
-    prepared <- prepareCertificateFor producer
+buildCheckedValidatorFor :: BootstrapInputs -> (Bool, String, FilePath) -> IO (Result FilePath String)
+buildCheckedValidatorFor inputs producer = guardEmitterDirectory producer $ do
+    prepared <- prepareCertificateFor inputs producer
     case prepared of
         Error e -> pure (Error e)
         Ok (key, unchecked, directory, exe, library@(_, libraryTexts), own@(_, ownTexts), support@(_, supportTexts)) ->

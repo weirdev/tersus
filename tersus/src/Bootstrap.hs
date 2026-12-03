@@ -10,6 +10,7 @@ module Bootstrap
     , cachedSourceEmitter
     , tersusLlvm
     , llvmOfOwned
+    , llvmOfOwnedWith
     , emitWith
     ) where
 
@@ -82,11 +83,13 @@ tersusLlvm source = case compileSource source `bindResult` prepareForNative of
     Error e -> pure (Error e)
     Ok lowered -> emitFusedWith cachedEmitter lowered
 
--- The LLVM IR of a program that who owns each value has been made explicit in (the owned MIR of Pipeline), by the emitter in
--- Tersus: what `tersusLlvm` does with what `ownedSource` gives, for a caller that has the program already.
+-- The LLVM IR of an already-owned MIR program.
 llvmOfOwned :: M.Program -> IO (Result String String)
-llvmOfOwned owned = do
-    exe <- cachedEmitter
+llvmOfOwned = llvmOfOwnedWith cachedEmitter
+
+llvmOfOwnedWith :: IO (Result FilePath String) -> M.Program -> IO (Result String String)
+llvmOfOwnedWith getEmitter owned = do
+    exe <- getEmitter
     case exe of
         Error e -> pure (Error e)
         Ok path -> do

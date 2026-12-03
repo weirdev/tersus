@@ -20,13 +20,17 @@ module Pipeline
     , compileModulesBootstrap
     , compileModulesBootstrapWith
     , compileModulesToProgram
+    , checkSourceInput
+    , compileSourceInputWith
     , compileModulesToOwned
     , erasedModuleProgram
     , ownedModuleProgram
+    , ownedModuleProgramUsing
     , assumptionsOfPackage
     , ownedSource
     , ownedOfProgram
     , prepareForNative
+    , prepareForNativeUsing
     , nativeProgram
     , validateStatements
     , runStatements
@@ -35,11 +39,12 @@ module Pipeline
     , assumptionsOfStatements
     ) where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import qualified Data.Map as Map
 import qualified Data.Set as Set
 import qualified Mir as M
 import Compile (lowerSourceUsing, lowerStatements)
-import ElaboratorTool (Loader, sourceLoader)
+import ElaboratorTool (Loader, sourceLoader, usesFrontendSeed)
 import LibPackage (compileLibPackageWith, libPackage)
 import PackageCompile (CompiledModule (..), CompiledPackage (..), assumptionsOfPackage, compileModules, compileModulesLinked, compileModulesUsing, lowerCompiledPackage)
 import Link (pruneProgram)
@@ -47,10 +52,12 @@ import qualified Modules as Mod
 import MirHousekeeping (eraseGhosts, insertOwnership, verifyProgram)
 import qualified MirHousekeeping as Housekeeping
 import MirEval (MirValue, runProgram)
-import ValidatorNative (validateCompiled)
+import ValidatorNative (validateCompiled, validateCompiledUsing, prepareCheckedBootstrap)
+import qualified ParserSeed
+import Seed (cachedParserSeedWith, frontendSeedOverride, selectExplicitFrontendSeed, selectParserSeedForSnapshotWith)
+import System.Environment (lookupEnv)
 import MirCopies (withoutGeneric)
 import System.IO.Unsafe (unsafePerformIO)
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import ParsedFile (fileBody)
 import Pretty (renderVarProof, renderExpression)
 import Syntax (Expression (..), FunctBody (..), Statement (..), ValidationStatement (..), Value (..))
@@ -155,7 +162,10 @@ loadFromSource = Mod.loadFromSourceWith sourceLoader
 -- A lowered program that the checker written in Tersus (MirHousekeeping) accepts; a refusal is the
 -- lowering's, as it was when the lowering checked its own work
 checkedLowered :: M.Program -> Result M.Program String
-checkedLowered program = case verifyProgram program of
+checkedLowered = checkedLoweredUsing Housekeeping.bootstrapInputs
+
+checkedLoweredUsing :: Housekeeping.BootstrapInputs -> M.Program -> Result M.Program String
+checkedLoweredUsing inputs program = case Housekeeping.verifyProgramUsing inputs program of
     Ok () -> Ok program
     Error e -> Error ("Lowering failed: Lowering produced a malformed program: " ++ e)
 
@@ -164,12 +174,15 @@ ownedSource :: String -> Result M.Program String
 ownedSource source = compileSource source `bindResult` ownedOfProgram
 
 prepareForNative :: M.Program -> Result M.Program String
-prepareForNative program =
+prepareForNative = prepareForNativeUsing Housekeeping.bootstrapInputs
+
+prepareForNativeUsing :: Housekeeping.BootstrapInputs -> M.Program -> Result M.Program String
+prepareForNativeUsing inputs program =
     -- (a reference to an unsized value is a pointer and a size together, which the emitter does not
     -- carry yet, so it is refused here rather than miscompiled)
     if any unsizedRef (M.progMain program : Map.elems (M.progFunctions program))
         then Error "a reference to an unsized value (&Array<T>) is not in native code yet: run it with eval, or check it"
-        else nativeProgram program
+        else nativeProgramUsing inputs program
   where
     unsizedRef fn = any (\d -> hasUnsizedRef (M.localType d)) (Map.elems (M.fnLocals fn)) || maybe False hasUnsizedRef (M.fnReturns fn)
     hasUnsizedRef ty = case ty of
@@ -188,23 +201,27 @@ ownedOfProgram program =
 -- Each Uninit<T> is already a T in it: the erasure makes it one (it is laid out as one: an empty one is the words of a T cleared, which own nothing)
 {-# NOINLINE nativeProgram #-}
 nativeProgram :: M.Program -> Result M.Program String
-nativeProgram program = unsafePerformIO (Housekeeping.nativeProgramWith listLibrary program)
+nativeProgram = nativeProgramUsing Housekeeping.bootstrapInputs
+
+{-# NOINLINE nativeProgramUsing #-}
+nativeProgramUsing :: Housekeeping.BootstrapInputs -> M.Program -> Result M.Program String
+nativeProgramUsing inputs program = unsafePerformIO (Housekeeping.nativeProgramWithUsing inputs (listLibraryUsing inputs) program)
 
 {-# NOINLINE checkedStorageBox #-}
 checkedStorageBox :: MVar (Maybe [(Mod.ModuleId, M.Program)])
 checkedStorageBox = unsafePerformIO (newMVar Nothing)
 
-listLibrary :: IO (Result [(Mod.ModuleId, M.Program)] String)
-listLibrary = do
-    ready <- Housekeeping.prepareBootstrap
+listLibraryUsing :: Housekeeping.BootstrapInputs -> IO (Result [(Mod.ModuleId, M.Program)] String)
+listLibraryUsing inputs = do
+    ready <- Housekeeping.prepareBootstrapUsing inputs
     case ready of
         Error e -> pure (Error e)
         Ok () -> modifyMVar checkedStorageBox $ \saved -> case saved of
             Just units -> pure (saved, Ok units)
             Nothing -> do
-                result <- case Housekeeping.nativeStorage `bindResult` \(_, program) -> checkedLowered program of
+                result <- case Housekeeping.nativeStorageUsing inputs `bindResult` \(_, program) -> checkedLoweredUsing inputs program of
                     Error e -> pure (Error e)
-                    Ok _ -> Housekeeping.listLibrary
+                    Ok _ -> Housekeeping.listLibraryUsing inputs
                 let keep = case result of Ok units -> Just units; Error _ -> Nothing
                 pure (keep, result)
 
@@ -234,9 +251,11 @@ runLowered program =
 -- A package's modules lowered, linked and validated (by the validator
 -- written in Tersus, as a single-file program is)
 compileModulesValidated :: Mod.Snapshot -> Result M.Program String
-compileModulesValidated pkg =
-    compileModulesLinked pkg `bindResult` \linked ->
-        stage "Validation failed: " (validateCompiled (oneMarkerEach linked)) `bindResult` \_ -> Ok (withoutGeneric linked)
+compileModulesValidated pkg = validateLinked validateCompiled (compileModulesLinked pkg)
+
+validateLinked :: (M.Program -> Result () String) -> Result M.Program String -> Result M.Program String
+validateLinked validate linked = linked `bindResult` \program ->
+    stage "Validation failed: " (validate (oneMarkerEach program)) `bindResult` \_ -> Ok (withoutGeneric program)
 
 -- Linking makes one function of a definition several modules make alike (a
 -- library each module is given, an identical extern), and each module's
@@ -271,28 +290,70 @@ compileModulesBootstrapWith loader pkg =
     compileModulesUsing loader (compileLibPackageWith loader) pkg `bindResult` lowerCompiledPackage `bindResult` eraseGhosts `bindResult` pruneProgram
 
 compileModulesToProgram :: Mod.Snapshot -> Result M.Program String
-compileModulesToProgram pkg = compileModulesValidated pkg `bindResult` erasedModuleProgram
+compileModulesToProgram pkg = linkedToProgram validateCompiled eraseGhosts (compileModulesLinked pkg)
+
+linkedToProgram :: (M.Program -> Result () String) -> (M.Program -> Result M.Program String)
+    -> Result M.Program String -> Result M.Program String
+linkedToProgram validate erase linked = validateLinked validate linked `bindResult` eraseModuleUsing erase
 
 erasedModuleProgram :: M.Program -> Result M.Program String
-erasedModuleProgram program = eraseGhosts program `bindResult` pruneProgram
+erasedModuleProgram = eraseModuleUsing eraseGhosts
+
+eraseModuleUsing :: (M.Program -> Result M.Program String) -> M.Program -> Result M.Program String
+eraseModuleUsing erase program = erase program `bindResult` pruneProgram
+
+checkSourceInput :: Mod.LoadOptions -> FilePath -> Maybe String -> IO (Result () String)
+checkSourceInput = compileSourceInputWith (\_ _ -> pure (Ok ()))
+
+compileSourceInputWith :: (Housekeeping.BootstrapInputs -> M.Program -> IO (Result a String))
+    -> Mod.LoadOptions -> FilePath -> Maybe String -> IO (Result a String)
+compileSourceInputWith finish options file source = do
+    override <- lookupEnv frontendSeedOverride
+    case override of
+        Just path | usesFrontendSeed -> do
+            selected <- newMVar Nothing
+            let frontend = modifyMVar selected $ \previous -> case previous of
+                    Just result -> pure (previous, result)
+                    Nothing -> do
+                        result <- selectExplicitFrontendSeed path
+                        pure (Just result, result)
+                parser = ParserSeed.newImportPrefixParserWith (selectParserSeedForSnapshotWith frontend)
+            snapshot <- Mod.captureSnapshotWithParser parser options file source
+            case snapshot of
+                Left e -> pure (Error e)
+                Right pkg -> do
+                    reader <- cachedParserSeedWith frontend
+                    case reader of
+                        Error e -> pure (Error (ParserSeed.failure e))
+                        Ok _ -> do
+                            ready <- prepareCheckedBootstrap frontend
+                            case ready of
+                                Error e -> pure (Error e)
+                                Ok inputs -> do
+                                    let linked = compileModulesUsing (Housekeeping.bootstrapPackageLoader inputs)
+                                            (Housekeeping.bootstrapLibraries inputs) pkg `bindResult` lowerCompiledPackage
+                                    finishProgram inputs (linkedToProgram (validateCompiledUsing inputs)
+                                            (Housekeeping.eraseGhostsUsing inputs) linked)
+        _ -> do
+            snapshot <- Mod.captureSnapshot options file source
+            case snapshot of
+                Left e -> pure (Error e)
+                Right pkg -> finishProgram Housekeeping.bootstrapInputs (compileModulesToProgram pkg)
+  where
+    finishProgram inputs result = case result of
+        Error e -> pure (Error e)
+        Ok program -> finish inputs program
 
 compileModulesToOwned :: Mod.Snapshot -> Result M.Program String
 compileModulesToOwned pkg = compileModulesToProgram pkg `bindResult` ownedModuleProgram
 
 ownedModuleProgram :: M.Program -> Result M.Program String
-ownedModuleProgram program =
-    if any unsizedRef (M.progMain program : Map.elems (M.progFunctions program))
-        then Error "a reference to an unsized value (&Array<T>) is not in native code yet: run it with eval, or check it"
-        else nativeProgram program `bindResult` insertOwnership `bindResult` \owned ->
-            stage "Ownership failed: " (verifyProgram owned) `bindResult` \_ -> pruneProgram owned
-  where
-    unsizedRef fn = any (\d -> hasUnsizedRef (M.localType d)) (Map.elems (M.fnLocals fn)) || maybe False hasUnsizedRef (M.fnReturns fn)
-    hasUnsizedRef ty = case ty of
-        TRef inner -> isUnsized inner
-        TMutRef inner -> isUnsized inner
-        _ -> False
-    isUnsized (TArrayOf _ SizeAny) = True
-    isUnsized _ = False
+ownedModuleProgram = ownedModuleProgramUsing Housekeeping.bootstrapInputs
+
+ownedModuleProgramUsing :: Housekeeping.BootstrapInputs -> M.Program -> Result M.Program String
+ownedModuleProgramUsing inputs program =
+    prepareForNativeUsing inputs program `bindResult` Housekeeping.insertOwnershipUsing inputs `bindResult` \owned ->
+        stage "Ownership failed: " (Housekeeping.verifyProgramUsing inputs owned) `bindResult` \_ -> pruneProgram owned
 
 
 stage :: String -> Result a String -> Result a String

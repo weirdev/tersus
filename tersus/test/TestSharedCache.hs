@@ -1,6 +1,6 @@
 -- Scoped retry actions must not share a forced unsafePerformIO pipeline failure.
 {-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
-module TestSharedCache (testSharedCache, testSharedCacheCodec, testSharedCacheProbe, testVerdictLocks, testPhase1Cache) where
+module TestSharedCache (testSharedCache, testSharedCacheCodec, testSharedCacheProbe, testStorageErasureRetry, testVerdictLocks, testPhase1Cache) where
 
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Char8 as BC
@@ -11,7 +11,7 @@ import Control.DeepSeq (force)
 import qualified Control.Exception as Exception
 import Control.Concurrent (MVar, ThreadId, forkFinally, forkIOWithUnmask, forkIO, killThread, myThreadId, newEmptyMVar, newMVar, putMVar, takeMVar, threadDelay, tryPutMVar, yield)
 import Control.Concurrent.MVar (modifyMVar, readMVar, tryReadMVar)
-import Control.Exception (IOException, MaskingState (..), SomeException, bracket, bracketOnError, displayException, finally, getMaskingState, mask, mask_, throwIO, try)
+import Control.Exception (IOException, MaskingState (..), SomeException, bracket, bracket_, bracketOnError, displayException, finally, getMaskingState, mask, mask_, throwIO, try)
 import Control.Monad (forever, when, forM)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
@@ -411,7 +411,6 @@ testSharedCache =
         , TestCase "independent native builds overlap and restore capabilities" parallelOverlap
         , TestCase "nested and overlapping build regions leave the capability count unchanged" parallelCapabilityOverlap
         , TestCase "failed parallel builds cancel siblings and restore capabilities" parallelFailure
-        , TestCase "first storage demand retries after parser seed repair" storageRetry
         , TestCase "content-key locators retain verified dependencies across cache homes" contentLocatorIntegrity
         , TestCase "prepared input aliases reuse verified bytes and repair corrupt or partial files" preparedAliasIntegrity
         , TestCase "proof-only changes invalidate checked certificates and verdict namespaces" proofCertificateNamespace
@@ -1836,29 +1835,69 @@ sharedProbe = do
         (_, Just _) -> parserRetryProbe
         _ -> regularSharedProbe
 
+testStorageErasureRetry :: Test
+testStorageErasureRetry = TestList "testStorageErasureRetry"
+    [TestCase "storage erasure refuses invalid seeds or an E0 pass refusal and retries" storageRetry]
+
 storageRetry :: IO TestResult
 storageRetry = withNativeHome $ \home -> do
-    primeBootstrapTools home
-    bracket (spawnProbe home [("TERSUS_STORAGE_RETRY_PROBE", "1")])
-        (\child -> stopOwnedProcess False child >> waitForProcess child >> pure ()) $ \child -> do
-            code <- waitChild 300 child
-            pure (testAssertEq code (Just ExitSuccess))
+    seeds <- sequence [Seed.cachedParserSeed, Seed.cachedSeed, Seed.cachedFrontendSeed]
+    case [e | Error e <- seeds] of
+        e : _ -> pure (Just e)
+        [] -> do
+            let dir = home </> "tersus"
+            createDirectoryIfMissing True dir
+            mapM_ (\path -> copyCacheFile path (dir </> takeFileName path)) [path | Ok path <- seeds]
+            self <- getExecutablePath
+            environment <- probeEnv home (home </> "marker") [("TERSUS_STORAGE_RETRY_PROBE", "1")]
+            let command = (proc self ["testSharedCacheProbe", "--child", "+RTS", "-N1", "-RTS"]){env = Just environment}
+            result <- timeout (300 * 1000000) (readProcessOutput command "")
+            pure $ case result of
+                Just (ExitSuccess, _, _) -> Nothing
+                Just (code, out, err) -> Just ("storage retry probe exited " ++ show code ++ ":\n" ++ out ++ err)
+                Nothing -> Just "storage retry probe timed out"
 
 storageRetryProbe :: IO TestResult
 storageRetryProbe = do
     Just home <- lookupEnv "XDG_CACHE_HOME"
-    let broken = home </> "broken-parser.ll"
-    writeFile broken "not the pinned parser seed\n"
-    removeFile (home </> "tersus" </> ("parser-seed-" ++ parserSeedHash))
-    previous <- lookupEnv "TERSUS_PARSER_SEED_FILE"
-    let restore = maybe (unsetEnv "TERSUS_PARSER_SEED_FILE") (setEnv "TERSUS_PARSER_SEED_FILE") previous
-    failed <- bracket (setEnv "TERSUS_PARSER_SEED_FILE" broken) (\_ -> restore)
-        (\_ -> MirHousekeeping.listLibrary)
+    let broken = home </> "broken-seed.ll"
+        parser = home </> "tersus" </> ("parser-seed-" ++ parserSeedHash)
+        emitter = home </> "tersus" </> ("seed-" ++ Seed.seedHash)
+        withBroken variable exe action = bracket_ (renameFile exe (exe ++ ".good")) (renameFile (exe ++ ".good") exe) $ do
+            previous <- lookupEnv variable
+            bracket_ (setEnv variable broken) (maybe (unsetEnv variable) (setEnv variable) previous) action
+    writeFile broken "not the pinned seed\n"
+    parserFailed <- withBroken "TERSUS_PARSER_SEED_FILE" parser MirHousekeeping.listLibrary
+    passFailed <- bracket_ (renameFile emitter (emitter ++ ".good")) (renameFile (emitter ++ ".good") emitter) $ do
+        writeFile emitter (unlines
+            [ "#!/bin/sh"
+            , "IFS= read -r pass"
+            , "test \"$pass\" = 'pass erase' || exit 2"
+            , "printf '1\\n'"
+            , "printf 'storage erasure refusal fixture\\n' >&2"
+            ])
+        setFileMode emitter 0o700
+        MirHousekeeping.listLibrary
     repaired <- MirHousekeeping.listLibrary
+    warmFailed <- withBroken "TERSUS_SEED_FILE" emitter MirHousekeeping.listLibrary
+    warmRepaired <- MirHousekeeping.listLibrary
     pure $ firstFailure
-        [ testAssertTrue (case failed of Error _ -> True; _ -> False)
-        , testAssertTrue (case repaired of Ok units -> not (null units); _ -> False)
+        [ refusedWith "does not match bootstrap/parser.sha256" parserFailed
+        , case passFailed of
+            Error e -> testAssertEq e "Validation failed: storage erasure refusal fixture"
+            Ok _ -> Just "storage erasure fell back after E0 refused"
+        , case (repaired, warmRepaired) of
+            (Ok [_, _], Ok [_, _]) -> Nothing
+            (Error e, _) -> Just ("storage erasure did not retry: " ++ e)
+            (_, Error e) -> Just ("storage erasure did not recover on a warm hit: " ++ e)
+            _ -> Just "storage erasure did not return the two providers"
+        , refusedWith "does not match bootstrap/emitter.sha256" warmFailed
         ]
+  where
+    refusedWith marker (Error e)
+        | marker `isInfixOf` e = Nothing
+        | otherwise = Just ("expected a refusal containing " ++ show marker ++ ", got " ++ e)
+    refusedWith marker (Ok _) = Just ("expected a refusal containing " ++ show marker ++ ", got providers")
 
 regularSharedProbe :: IO TestResult
 regularSharedProbe = do

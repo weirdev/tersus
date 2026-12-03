@@ -1,4 +1,4 @@
-module TestParser (testParser, libraryDecls, packageFileDecls, pairedWith) where
+module TestParser (testParser, testParserOracle, libraryDecls, packageFileDecls, pairedWith) where
 
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM)
@@ -9,12 +9,14 @@ import System.Exit (ExitCode (..))
 
 import qualified AstData as A
 import qualified Mir as M
+import MirEval (MirValue (MInt), runProgramStreams)
 import qualified Data.Map as Map
 import qualified Compile
 import qualified TersusParser
-import MirHousekeeping (cachedEmitter, validationEntry)
-import Native (availableProcessors)
-import ParsedFile (Decls (..), ParsedFile, emptyDecls, fileBody, locating)
+import MirHousekeeping (cachedEmitter, toolProgram, validationEntry)
+import Native (availableProcessors, runWithInputFull)
+import ParsedFile (Decls (..), Import (..), ParsedFile (..), emptyDecls, locating)
+import Seed (cachedParserSeed)
 import qualified FileParserProtocol as File
 import PreludeSource (elaboratePackageFiles, toolPackageFiles, validationPackageFiles)
 import qualified Modules
@@ -320,11 +322,74 @@ preparedEmitterHelper = do
                         ]
         Right _ -> pure (Just "emitter helper fixture did not load as a package")
 
-interpretedSmoke :: IO TestResult
-interpretedSmoke = do
-    let sources = ["return 1 + 2;", "struct Point { x: Int }; p = Point { x: 2 }; return p.x;", "for i in 0..3 { i = 4; }; return 0;"]
-    results <- forM sources $ \source -> compareWith seedPlainData (TersusParser.runParserToolInterpreted False . pure) source
-    pure (firstFailure results)
+parserWireOracle :: M.Program -> String -> Either String (ExitCode, String, String)
+parserWireOracle program input = case runProgramStreams input program of
+    Error e -> Left ("parser oracle evaluation failed: " ++ e)
+    Ok (out, err, Nothing) -> Right (ExitSuccess, out, err)
+    Ok (out, err, Just (MInt 1)) -> Right (ExitSuccess, out ++ "1\n", err)
+    Ok (_, _, value) -> Left ("unexpected parser oracle return value: " ++ show value)
+
+testParserOracle :: Test
+testParserOracle = TestList "testParserOracle"
+    [ TestCase "current native parser matches the MIR oracle on exact wire replies" $ do
+        seed <- cachedParserSeed
+        case seed of
+            Error e -> pure (Just e)
+            Ok _ -> case toolProgram "lib/parser/parser.tersus" of
+                Error e -> pure (Just e)
+                Ok program -> do
+                    native <- TersusParser.parserExecutable
+                    case native of
+                        Error e -> pure (Just e)
+                        Ok exe -> firstFailure <$> sequence
+                            [ streamSuccess exe program "return 1 + 2;"
+                            , streamSuccess exe program "struct Point { x: Int }; p = Point { x: 2 }; return p.x;"
+                            , compareWire exe program "stream syntax" (TersusParser.parserToolInput False [loopAssignment])
+                                (refusalContaining knownSubstring)
+                            , fileReply exe program declarations source $ \out -> case File.readParsedFile out of
+                                Error e -> Just e
+                                Ok (parsed, final) -> firstFailure
+                                    [ testAssertEq (fileImports parsed) [Import ["other", "types"] Nothing (Just ["Point"]) 1 1]
+                                    , testAssertTrue (Mark 2 1 `elem` fileBody parsed)
+                                    , testAssertEq (Map.lookup "Local" (declCtors final)) (Just ["point"])
+                                    , testAssertEq (Map.lookup "Point" (declCtors final)) (Just ["x"])
+                                    ]
+                            , case File.writeFileRequest emptyDecls loopAssignment of
+                                Error e -> pure (Just e)
+                                Ok request -> compareWire exe program "file syntax" request (refusalContaining knownSubstring)
+                            , case File.writeFileRequest emptyDecls "x" of
+                                Error e -> pure (Just e)
+                                Ok request -> compareWire exe program "short file source" (init request)
+                                    (exactRefusal "tersus parser: short source\n")
+                            ]
+    ]
+  where
+    loopAssignment = "for i in 0..3 { i = 4; }; return 0;"
+    declarations = (locating emptyDecls)
+        { declCtors = Map.singleton "Point" ["x"]
+        , declTypes = Map.singleton "Point" ["Point"]
+        , declFieldTypes = Map.singleton "Point" [("x", TInt)]
+        }
+    source = "import other::types { Point }; // café\nstruct Local { point: Point }; p = Point { x: 2 }; return p.x;"
+    streamSuccess exe program text = compareWire exe program text (TersusParser.parserToolInput False [text]) $ \reply ->
+        case seedPlainData text of
+            Left e -> Just e
+            Right ast -> exactSuccess (sameData "P0 AST" ast) reply
+    fileReply exe program decls text check = case File.writeFileRequest decls text of
+        Error e -> pure (Just e)
+        Ok request -> compareWire exe program "seeded file" request (exactSuccess check)
+    exactSuccess check (ExitSuccess, out, "") = check out
+    exactSuccess _ reply = Just ("expected a successful wire reply, got " ++ show reply)
+    exactRefusal err reply = testAssertEq reply (ExitSuccess, "1\n", err)
+    refusalContaining reason reply@(ExitSuccess, "1\n", err)
+        | reason `isInfixOf` err = Nothing
+        | otherwise = Just ("unexpected syntax refusal: " ++ show reply)
+    refusalContaining _ reply = Just ("expected a syntax refusal, got " ++ show reply)
+    compareWire exe program label request check = do
+        native <- runWithInputFull exe request
+        pure $ fmap ((label ++ ": ") ++) $ case parserWireOracle program request of
+            Left e -> Just e
+            Right expected -> testAssertEq native expected <> check native
 
 snippets :: [(String, String)]
 snippets =
@@ -614,7 +679,6 @@ testParser = TestList "testParser"
     , TestCase "imports are not linked yet" importsVerdict
     , TestCase "generated Eq and Clone retain ordered fields, variants and recursive prefixes" accumulatingImplParity
     , TestCase "generated snippet parity" snippetParity
-    , TestCase "three interpreted smoke programs" interpretedSmoke
     , TestCase "emitter helper corpus uses its program entry and proves requested source observation" preparedEmitterHelper
     , TestList "whole corpus parity"
         [TestCase (show batch ++ "/4") (corpusParity batch) | batch <- [1 .. 4]]

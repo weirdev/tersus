@@ -4,7 +4,6 @@ module TersusParser
     , parserExecutable
     , parseFileInterpreted
     , runParserTool
-    , runParserToolInterpreted
     , parserToolInput
     , parserResponse
     , emitParserIr
@@ -69,8 +68,8 @@ parseFileInterpreted declarations source = case File.writeFileRequest declaratio
                 Error e -> Left (failure ("invalid file reply: " ++ e))
                 Ok parsed -> Right parsed
 
--- The parsed-AST stream protocol remains useful for exact stdout tests and the tiny
--- interpreted smoke set; the file protocol transports imports and declaration seeds.
+-- The parsed-AST stream protocol is useful for exact stdout tests; the file
+-- protocol transports imports and declaration seeds.
 parserToolInput :: Bool -> [String] -> String
 parserToolInput locating segments =
     "tersus-parse 1\n" ++ (if locating then "1" else "0") ++ " " ++ show (length segments) ++ "\n" ++ concatMap segment segments
@@ -78,14 +77,8 @@ parserToolInput locating segments =
     segment text = let bytes = encodeUtf8 text in show (length bytes) ++ "\n" ++ bytes
 
 runParserTool :: Bool -> [String] -> IO (Either String String)
-runParserTool = streamWithTool parserTool
-
-runParserToolInterpreted :: Bool -> [String] -> IO (Either String String)
-runParserToolInterpreted = streamWithTool interpretedToolOnce
-
-streamWithTool :: IO Tool -> Bool -> [String] -> IO (Either String String)
-streamWithTool makeTool locating segments = do
-    tool <- makeTool
+runParserTool locating segments = do
+    tool <- parserTool
     answer <- runTool tool (parserToolInput locating segments)
     pure $ answer >>= \text -> parserResponse ExitSuccess text ""
 
