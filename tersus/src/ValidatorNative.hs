@@ -22,9 +22,7 @@ import Data.Char (isSpace)
 import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as BS
-import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import System.Directory (createDirectoryIfMissing, doesFileExist, renameFile)
 import System.Exit (ExitCode (..))
@@ -35,15 +33,15 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import qualified Mir as M
 import CacheLock (copyFileCloexec, openLockHandle, openTempFileCloexec)
-import Hash (fingerprint)
+import Hash (fingerprint, fingerprintBytes)
 import MirEval (MirValue (..))
 import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValidatorFrom,
     emitterIdentity, emitterForIdentity, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorFor, nativeStorage, prepareBootstrap,
     cachedPreparedInput)
-import MirPass (programData, runValidationEncodePassWith, runValidationNotePassWith, validationEncodeRequest,
+import MirPass (programData, runValidationEncodePassBytesWith, runValidationNotePassWith, validationEncodeRequest,
     validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
-import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputFull, raiseStack)
+import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputBytes, raiseStack)
 import SelfHostedMir (encode, encodeLibrary, encodePrepared, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
@@ -73,15 +71,15 @@ validateLibrary = validateWith True True
 
 validateWith :: Bool -> Bool -> M.Program -> Result () String
 validateWith physical caching program = unsafePerformIO $ do
-    encoded <- encodeNative physical program
+    encoded <- encodeNativeBytes physical program
     case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view, mirText, texts) ->
-            validateTexts
-                (verdicts (Just producer) caching)
+        Ok (producer, view, mirText, entries) ->
+            validateTextBytes
+                (verdictsBytes (Just producer) caching)
                 (NativeNotes (nativeNoteFor producer (emitterForIdentity producer) physical view mirText))
                 physical
-                texts
+                entries
 
 type EmitterProducer = (Bool, String, FilePath)
 
@@ -100,24 +98,29 @@ prepareViewData physical raw = case validationView physical raw of
     Left what -> Error (unmodeledFeature what)
     Right view -> mapResult ((,) view) (programData view)
 
-encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, String)] String)
-encodeViewWith producer emitter physical view mirText = do
+encodeViewBytesWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, BS.ByteString)] String)
+encodeViewBytesWith producer emitter physical view mirText = do
     encoded <- guardEmitterDirectory producer $
-        runValidationEncodePassWith emitter (encodeRequest physical view mirText)
+        runValidationEncodePassBytesWith emitter (encodeRequest physical view mirText)
     pure $ case encoded of
         Error e -> Error e
         Ok (Left refusal) -> Error (unmodeledFeature refusal)
-        Ok (Right texts) -> Ok texts
+        Ok (Right entries) -> Ok entries
 
-encodeNative :: Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, String)]) String)
-encodeNative physical raw = case prepareViewData physical raw of
+encodeNativeBytes :: Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, BS.ByteString)]) String)
+encodeNativeBytes physical raw = case prepareViewData physical raw of
     Error e -> pure (Error e)
     Ok (view, mirText) -> do
         selected <- emitterIdentity
         case selected of
             Error e -> pure (Error e)
-            Ok producer -> mapResult (\texts -> (producer, view, mirText, texts)) <$>
-                encodeViewWith producer (emitterForIdentity producer) physical view mirText
+            Ok producer -> mapResult (\entries -> (producer, view, mirText, entries)) <$>
+                encodeViewBytesWith producer (emitterForIdentity producer) physical view mirText
+
+encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, String)] String)
+encodeViewWith producer emitter physical view mirText =
+    mapResult (map (\(name, bytes) -> (name, BS.unpack bytes))) <$>
+        encodeViewBytesWith producer emitter physical view mirText
 
 nativeNoteFor :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> String -> Int -> Int -> IO (Maybe String)
 nativeNoteFor producer emitter physical view mirText name block step = do
@@ -155,15 +158,15 @@ data ValidationNotes
     | ReceiptNotes (IO (Result M.Program String))
     | NativeNotes (String -> Int -> Int -> IO (Maybe String))
 
-validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, String)] -> IO (Result () String)
-validateTexts check notes physical texts = do
-    checked <- check (map snd texts)
+validateEntries :: ([a] -> IO (Result [Maybe (Int, Int, Int)] String)) -> (a -> String) -> ValidationNotes -> Bool -> [(String, a)] -> IO (Result () String)
+validateEntries check toText notes physical entries = do
+    checked <- check (map snd entries)
     case checked of
         Error e -> pure (Error e)
         Ok results -> case [(index, verdict) | (index, Just verdict@(status, _, _)) <- zip [0 ..] results, status /= 0] of
             [] -> pure (Ok ())
             (index, verdict@(status, block, step)) : _ -> do
-                let name = fst (texts !! index)
+                let name = fst (entries !! index)
                 note <- if status == 1 then lookupNote name block step else pure Nothing
                 pure (Error (refusalMessage note name verdict))
   where
@@ -173,8 +176,16 @@ validateTexts check notes physical texts = do
         ReceiptNotes prepare -> do
             reconstructed <- prepare
             pure $ case reconstructed of
-                Ok view | prepareEncodedTexts (encodePrepared physical view) == Ok texts -> obligationNotePrepared physical view name block step
+                Ok view
+                    | prepareEncodedTexts (encodePrepared physical view) == Ok [(entryName, toText payload) | (entryName, payload) <- entries] ->
+                        obligationNotePrepared physical view name block step
                 _ -> Nothing
+
+validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, String)] -> IO (Result () String)
+validateTexts check = validateEntries check id
+
+validateTextBytes :: ([BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, BS.ByteString)] -> IO (Result () String)
+validateTextBytes check = validateEntries check BS.unpack
 
 refusalMessage :: Maybe String -> String -> (Int, Int, Int) -> String
 refusalMessage note name (status, block, step) = case status of
@@ -197,23 +208,23 @@ refusalMessage note name (status, block, step) = case status of
 -- check it, in the program's order.
 validationRefusals :: M.Program -> IO (Result [String] String)
 validationRefusals raw = do
-    encoded <- encodeNative False raw
+    encoded <- encodeNativeBytes False raw
     case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view, mirText, texts) -> stream producer view mirText texts
+        Ok (producer, view, mirText, entries) -> stream producer view mirText entries
   where
-    stream producer view mirText texts = guardEmitterDirectory producer $ do
+    stream producer view mirText entries = guardEmitterDirectory producer $ do
         namespace <- validatorKeyFor producer
         built <- validatorExecutableFor producer
         case (namespace, built) of
             (Error e, _) -> pure (Error e)
             (_, Error e) -> pure (Error e)
             (Ok key, Ok exe) -> do
-                _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe `seq` forcedTexts texts)
-                checked <- inParallelBy (length . snd) (\(_, text) -> storedOrChecked key (pure (Ok exe)) text) texts
-                messages <- mapM (\((name, _), outcome) -> failure producer view mirText name outcome) (zip texts checked)
+                _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe `seq` forcedEntries entries)
+                checked <- inParallelBy (BS.length . snd) (\(_, bytes) -> storedOrCheckedBytes key (pure (Ok exe)) bytes) entries
+                messages <- mapM (\((name, _), outcome) -> failure producer view mirText name outcome) (zip entries checked)
                 pure (Ok [message | Just message <- messages])
-    forcedTexts items = foldr (\(name, text) rest -> fullyEvaluated name `seq` fullyEvaluated text `seq` rest) () items
+    forcedEntries items = foldr (\(name, bytes) rest -> fullyEvaluated name `seq` bytes `seq` rest) () items
     failure _ _ _ name (Error e) = pure (Just ("the compiled validator could not check " ++ name ++ ": " ++ e))
     failure producer view mirText name (Ok verdict@(status, block, step))
         | status == 0 = pure Nothing
@@ -238,7 +249,7 @@ inBatches size work items = go items []
 -- The verdicts already known, by the text of a function's data, and how
 -- many times one has been used
 {-# NOINLINE verdictCache #-}
-verdictCache :: IORef (Map.Map String (Map.Map String (Int, Int, Int)))
+verdictCache :: IORef (Map.Map String (Map.Map BS.ByteString (Int, Int, Int)))
 verdictCache = unsafePerformIO (newIORef Map.empty)
 
 {-# NOINLINE cacheHitCount #-}
@@ -252,9 +263,9 @@ validationCacheHits = readIORef cacheHitCount
 -- the validator checks the functions in order and stops at the first it
 -- refuses, so a function after it has none (Nothing), and is never
 -- reached when the verdicts are read in order
-verdicts :: Maybe EmitterProducer -> Bool -> [String] -> IO (Result [Maybe (Int, Int, Int)] String)
-verdicts producer False = uncachedVerdicts (maybe validatorExecutable validatorExecutableFor producer)
-verdicts producer True = \texts -> do
+verdictsBytes :: Maybe EmitterProducer -> Bool -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
+verdictsBytes producer False = uncachedVerdictsBytes (maybe validatorExecutable validatorExecutableFor producer)
+verdictsBytes producer True = \entries -> do
     selected <- maybe emitterIdentity (pure . Ok) producer
     case selected of
         Error e -> pure (Error e)
@@ -262,14 +273,18 @@ verdicts producer True = \texts -> do
             namespace <- validatorKeyFor identity
             case namespace of
                 Error e -> pure (Error e)
-                Ok key -> withValidatorOperation identity key (\exe -> cachedVerdicts key exe texts)
+                Ok key -> withValidatorOperation identity key (\exe -> cachedVerdictsBytes key exe entries)
 
-uncachedVerdicts :: IO (Result FilePath String) -> [String] -> IO (Result [Maybe (Int, Int, Int)] String)
-uncachedVerdicts exe texts = do
-    checked <- inParallel (checkOne exe) texts
+uncachedVerdictsBytes :: IO (Result FilePath String) -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
+uncachedVerdictsBytes exe entries = do
+    _ <- evaluate (foldr seq () entries)
+    checked <- inParallelBy BS.length (checkOneBytes exe) entries
     pure $ case [e | Error e <- checked] of
         e : _ -> Error e
         [] -> Ok [Just verdict | Ok verdict <- checked]
+
+uncachedVerdicts :: IO (Result FilePath String) -> [String] -> IO (Result [Maybe (Int, Int, Int)] String)
+uncachedVerdicts exe = uncachedVerdictsBytes exe . map BS.pack
 
 -- Keep misses on one certified namespace; source drift must refuse, not mix producers.
 withValidatorOperation :: (Bool, String, FilePath) -> String -> (IO (Result FilePath String) -> IO (Result a String)) -> IO (Result a String)
@@ -308,60 +323,59 @@ withValidatorOperation producer key use = guardEmitterDirectory producer $ do
             fresh <- current
             pure $ case fresh of Error e -> Error e; Ok () -> Ok answer
 
-cachedVerdicts :: String -> IO (Result FilePath String) -> [String] -> IO (Result [Maybe (Int, Int, Int)] String)
-cachedVerdicts namespace exe texts = do
+cachedVerdictsBytes :: String -> IO (Result FilePath String) -> [BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)
+cachedVerdictsBytes namespace exe entries = do
     allKnown <- readIORef verdictCache
     let inMemory = Map.findWithDefault Map.empty namespace allKnown
-        textByIndex = Map.fromList (zip [0 :: Int ..] texts)
-        unknownTexts = Map.fromList [(text, ()) | text <- texts, Map.notMember text inMemory]
-    onDisk <- fmap (Map.fromList . concat) (mapM (\text -> maybe [] (\v -> [(text, v)]) <$> diskVerdict namespace text) (Map.keys unknownTexts))
+        bytesByIndex = Map.fromList (zip [0 :: Int ..] entries)
+        unknownBytes = Map.fromList [(bytes, ()) | bytes <- entries, Map.notMember bytes inMemory]
+    onDisk <- fmap (Map.fromList . concat) (mapM (\bytes -> maybe [] (\v -> [(BS.copy bytes, v)]) <$> diskVerdictBytes namespace bytes) (Map.keys unknownBytes))
     _ <- atomicModifyIORef' verdictCache (\cache -> (Map.insertWith Map.union namespace onDisk cache, ()))
     let known = Map.union inMemory onDisk
-        missing = [(index, text) | (index, text) <- zip [0 :: Int ..] texts, Map.notMember text known]
-        hits = length texts - length missing
+        missing = [(index, bytes) | (index, bytes) <- zip [0 :: Int ..] entries, Map.notMember bytes known]
+        hits = length entries - length missing
     _ <- atomicModifyIORef' cacheHitCount (\n -> (n + hits, ()))
-    checked <- if null missing then pure (Ok Map.empty) else oneAtATime namespace exe (map snd missing) Map.empty
+    checked <- if null missing then pure (Ok Map.empty) else oneAtATimeBytes namespace exe (map snd missing) Map.empty
     case checked of
         Error e -> pure (Error e)
         Ok found -> do
             let fresh = Map.fromList [(index, verdict) | (position, (index, _)) <- zip [0 ..] missing, Just verdict <- [Map.lookup position found]]
-                freshByText = Map.foldlWithKey' (\byText index verdict -> Map.insertWith (\_new existing -> existing) (textByIndex Map.! index) verdict byText) Map.empty fresh
-            _ <- atomicModifyIORef' verdictCache (\cache -> (Map.insertWith Map.union namespace freshByText cache, ()))
-            mapM_ (\(text, verdict) -> storeVerdict namespace text verdict) (Map.toList freshByText)
-            pure (Ok [if Map.member text known then Map.lookup text known else Map.lookup index fresh | (index, text) <- zip [0 ..] texts])
+                freshByBytes = Map.foldlWithKey' (\byBytes index verdict -> Map.insertWith (\_new existing -> existing) (BS.copy (bytesByIndex Map.! index)) verdict byBytes) Map.empty fresh
+            _ <- atomicModifyIORef' verdictCache (\cache -> (Map.insertWith Map.union namespace freshByBytes cache, ()))
+            mapM_ (\(bytes, verdict) -> storeVerdictBytes namespace bytes verdict) (Map.toList freshByBytes)
+            pure (Ok [if Map.member bytes known then Map.lookup bytes known else Map.lookup index fresh | (index, bytes) <- zip [0 ..] entries])
 
 -- The functions not known yet, checked one at a time in order, as far as
 -- the first refused, each under a lock of its own: a process that asks for
 -- a function another process is checking waits for that verdict instead of
 -- checking it too (the groups of the tests start together, and share most
 -- of the libraries' functions)
-oneAtATime :: String -> IO (Result FilePath String) -> [String] -> Map.Map Int (Int, Int, Int) -> IO (Result (Map.Map Int (Int, Int, Int)) String)
-oneAtATime _ _ [] found = pure (Ok found)
-oneAtATime namespace exe (text : rest) found = do
-    verdict <- storedOrChecked namespace exe text
+oneAtATimeBytes :: String -> IO (Result FilePath String) -> [BS.ByteString] -> Map.Map Int (Int, Int, Int) -> IO (Result (Map.Map Int (Int, Int, Int)) String)
+oneAtATimeBytes _ _ [] found = pure (Ok found)
+oneAtATimeBytes namespace exe (bytes : rest) found = do
+    verdict <- storedOrCheckedBytes namespace exe bytes
     case verdict of
         Error e -> pure (Error e)
         Ok v@(status, _, _) ->
             let found' = Map.insert (Map.size found) v found
-             in if status /= 0 then pure (Ok found') else oneAtATime namespace exe rest found'
+             in if status /= 0 then pure (Ok found') else oneAtATimeBytes namespace exe rest found'
 
-storedOrChecked :: String -> IO (Result FilePath String) -> String -> IO (Result (Int, Int, Int) String)
-storedOrChecked namespace exe text = do
-    file <- verdictFile namespace text
-    let textBytes = verdictBytes text
+storedOrCheckedBytes :: String -> IO (Result FilePath String) -> BS.ByteString -> IO (Result (Int, Int, Int) String)
+storedOrCheckedBytes namespace exe bytes = do
+    file <- verdictFileBytes namespace bytes
     -- Verdict files are published atomically via renameFile, so a cache hit needs no lock.
-    fast <- diskVerdictAt file textBytes
+    fast <- diskVerdictAt file bytes
     case fast of
         Just v -> pure (Ok v)
         Nothing -> withVerdictLockAt file $ do
-            stored <- diskVerdictAt file textBytes
+            stored <- diskVerdictAt file bytes
             case stored of
                 Just v -> pure (Ok v)
                 Nothing -> do
-                    checked <- checkOne exe text
+                    checked <- checkOneBytes exe bytes
                     case checked of
                         Error e -> pure (Error e)
-                        Ok v -> storeVerdictAt file textBytes v >> pure (Ok v)
+                        Ok v -> storeVerdictAt file bytes v >> pure (Ok v)
 
 withVerdictLock :: String -> String -> IO a -> IO a
 withVerdictLock namespace text action = verdictFile namespace text >>= (`withVerdictLockAt` action)
@@ -409,25 +423,26 @@ inParallelBy size check items = do
 fullyEvaluated :: String -> ()
 fullyEvaluated = foldr seq ()
 
-checkOne :: IO (Result FilePath String) -> String -> IO (Result (Int, Int, Int) String)
-checkOne exe text = do
-    checked <- runValidator exe [text]
+checkOneBytes :: IO (Result FilePath String) -> BS.ByteString -> IO (Result (Int, Int, Int) String)
+checkOneBytes exe bytes = do
+    checked <- runValidatorBytes exe [bytes]
     pure $ case checked of
         Error e -> Error e
         Ok answers -> maybe (Error "the compiled validator gave no verdict") Ok (Map.lookup 0 answers)
 
-runValidator :: IO (Result FilePath String) -> [String] -> IO (Result (Map.Map Int (Int, Int, Int)) String)
-runValidator validator texts = do
+runValidatorBytes :: IO (Result FilePath String) -> [BS.ByteString] -> IO (Result (Map.Map Int (Int, Int, Int)) String)
+runValidatorBytes validator entries = do
     exe <- validator
     case exe of
         Error e -> pure (Error e)
         Ok path -> do
             -- (the checker recurses over the facts it holds, deeper than a default
             -- stack of 8 MB for a large function, so the limit is raised first)
-            (code, out, err) <- runCommandWithInputFull "/bin/sh" ["-c", raiseStack, path] (show (length texts) ++ "\n" ++ concat texts)
+            let payload = BS.concat (BS.pack (show (length entries) ++ "\n") : entries)
+            (code, out, err) <- runCommandWithInputBytes "/bin/sh" ["-c", raiseStack, path] payload
             pure $ case (code, map readInt (words (takeWhile (/= '\n') out))) of
-                (ExitSuccess, [Just 0, _, _, _]) -> Ok (Map.fromList [(i, (0, -1, -1)) | i <- [0 .. length texts - 1]])
-                (ExitSuccess, [Just status, Just block, Just step, Just index]) | index >= 0 && index < length texts ->
+                (ExitSuccess, [Just 0, _, _, _]) -> Ok (Map.fromList [(i, (0, -1, -1)) | i <- [0 .. length entries - 1]])
+                (ExitSuccess, [Just status, Just block, Just step, Just index]) | index >= 0 && index < length entries ->
                     Ok (Map.fromList ([(i, (0, -1, -1)) | i <- [0 .. index - 1]] ++ [(index, (status, block, step))]))
                 _ -> Error ("the compiled validator did not answer (exit " ++ show code ++ ", output: " ++ take 200 out ++ ", error: " ++ take 200 err ++ ")")
   where
@@ -634,12 +649,15 @@ verdictFile namespace text = do
         Ok dir -> Just (dir </> ("verdicts-" ++ namespace) </> fingerprint [text])
         Error _ -> Nothing
 
--- Compare the full request; Char8.pack would discard the high bits of characters.
-verdictBytes :: String -> BS.ByteString
-verdictBytes = BL.toStrict . Builder.toLazyByteString . Builder.stringUtf8
+verdictFileBytes :: String -> BS.ByteString -> IO (Maybe FilePath)
+verdictFileBytes namespace bytes = do
+    cache <- cacheDirectory
+    pure $ case cache of
+        Ok dir -> Just (dir </> ("verdicts-" ++ namespace) </> fingerprintBytes [bytes])
+        Error _ -> Nothing
 
-diskVerdict :: String -> String -> IO (Maybe (Int, Int, Int))
-diskVerdict namespace text = verdictFile namespace text >>= (`diskVerdictAt` verdictBytes text)
+diskVerdictBytes :: String -> BS.ByteString -> IO (Maybe (Int, Int, Int))
+diskVerdictBytes namespace bytes = verdictFileBytes namespace bytes >>= (`diskVerdictAt` bytes)
 
 diskVerdictAt :: Maybe FilePath -> BS.ByteString -> IO (Maybe (Int, Int, Int))
 diskVerdictAt Nothing _ = pure Nothing
@@ -659,8 +677,8 @@ diskVerdictAt (Just path) expected = do
                     _ -> Nothing
                 Left _ -> Nothing
 
-storeVerdict :: String -> String -> (Int, Int, Int) -> IO ()
-storeVerdict namespace text verdict = verdictFile namespace text >>= (\f -> storeVerdictAt f (verdictBytes text) verdict)
+storeVerdictBytes :: String -> BS.ByteString -> (Int, Int, Int) -> IO ()
+storeVerdictBytes namespace bytes verdict = verdictFileBytes namespace bytes >>= (\f -> storeVerdictAt f bytes verdict)
 
 storeVerdictAt :: Maybe FilePath -> BS.ByteString -> (Int, Int, Int) -> IO ()
 storeVerdictAt Nothing _ _ = pure ()

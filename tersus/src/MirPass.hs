@@ -9,8 +9,10 @@ module MirPass
     , validationNoteRequest
     , validationMonoNoteRequest
     , runValidationEncodePassWith
+    , runValidationEncodePassBytesWith
     , runValidationNotePassWith
     , parseValidationEncodeResponse
+    , parseValidationEncodeResponseBytes
     , parseValidationNoteResponse
     , runMonoOwnershipPassWith
     , runPruneExpandPassWith
@@ -366,19 +368,23 @@ validationMonoNoteRequest physical targetName blockId stepIndex input =
      in "pass validation-mono-note" ++ physicalSuffix physical ++ " " ++ quotedName ++ " " ++ show blockId ++ " " ++ show stepIndex
             ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [quotedName, input]
 
-runValidationEncodePassWith :: IO (Result FilePath String) -> String -> IO (Result (Either String [(String, String)]) String)
-runValidationEncodePassWith tool input = do
+runValidationEncodePassBytesWith :: IO (Result FilePath String) -> String -> IO (Result (Either String [(String, B.ByteString)]) String)
+runValidationEncodePassBytesWith tool input = do
     made <- tool
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runToolString executable input
+            (code, out, errors) <- runToolBytes executable input
             pure $ case code of
                 ExitFailure n -> Error ("the validation encoder exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
-                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                    | refusedLine out -> Error (trimEnd (decodeUtf8 errors))
                     | not (null (trim errors)) -> Error ("the validation encoder reported: " ++ trimEnd (decodeUtf8 errors))
-                    | otherwise -> parseValidationEncodeResponse out
+                    | otherwise -> parseValidationEncodeResponseBytes out
+
+runValidationEncodePassWith :: IO (Result FilePath String) -> String -> IO (Result (Either String [(String, String)]) String)
+runValidationEncodePassWith tool input =
+    mapResult (fmap (map (\(name, payload) -> (name, Bytes.unpack payload)))) <$> runValidationEncodePassBytesWith tool input
 
 runValidationNotePassWith :: IO (Result FilePath String) -> String -> IO (Result (Maybe String) String)
 runValidationNotePassWith tool input = do
@@ -395,14 +401,19 @@ runValidationNotePassWith tool input = do
                     | otherwise -> parseValidationNoteResponse out
 
 parseValidationEncodeResponse :: String -> Result (Either String [(String, String)]) String
-parseValidationEncodeResponse out = case break (== '\n') out of
-    (line, "\n") | "ERR " `isPrefixOf` line ->
-        stage "the validation encoder wrote an unreadable error: "
-            (DataCodec.tokenize line `bindResult` DataCodec.parseLine (DataCodec.expect "ERR" *> DataCodec.name))
-            `bindResult` (Ok . Left)
-    (firstLine, '\n' : rest) -> case parseOkHeader firstLine of
-        Error e -> Error ("the validation encoder wrote an unreadable response: " ++ e)
-        Ok count -> mapResult Right (parseEncodedEntries count rest)
+parseValidationEncodeResponse out =
+    mapResult (fmap (map (\(name, payload) -> (name, Bytes.unpack payload)))) (parseValidationEncodeResponseBytes (Bytes.pack out))
+
+parseValidationEncodeResponseBytes :: B.ByteString -> Result (Either String [(String, B.ByteString)]) String
+parseValidationEncodeResponseBytes out = case Bytes.break (== '\n') out of
+    (line, rest)
+        | rest == Bytes.singleton '\n' && Bytes.isPrefixOf (Bytes.pack "ERR ") line ->
+            stage "the validation encoder wrote an unreadable error: "
+                (DataCodec.tokenize (Bytes.unpack line) `bindResult` DataCodec.parseLine (DataCodec.expect "ERR" *> DataCodec.name))
+                `bindResult` (Ok . Left)
+        | Just ('\n', afterFirst) <- Bytes.uncons rest -> case parseOkHeader (Bytes.unpack line) of
+            Error e -> Error ("the validation encoder wrote an unreadable response: " ++ e)
+            Ok count -> mapResult Right (parseEncodedEntriesBytes count afterFirst)
     _ -> Error "the validation encoder wrote an unreadable response"
 
 parseOkHeader :: String -> Result Int String
@@ -411,31 +422,29 @@ parseOkHeader line =
         `bindResult` DataCodec.parseLine (DataCodec.expect "OK" *> DataCodec.int)
         `bindResult` \count -> if count >= 0 then Ok count else Error "negative entry count"
 
-parseEncodedEntries :: Int -> String -> Result [(String, String)] String
-parseEncodedEntries total = go total []
+parseEncodedEntriesBytes :: Int -> B.ByteString -> Result [(String, B.ByteString)] String
+parseEncodedEntriesBytes total = go total []
   where
-    go 0 acc "" = Ok (reverse acc)
-    go 0 _ _ = Error "the validation encoder wrote trailing output"
-    go remaining acc text = case break (== '\n') text of
-        (header, '\n' : afterHeader) ->
-            stage "the validation encoder wrote an unreadable entry header: "
-                (DataCodec.tokenize header `bindResult` DataCodec.parseLine ((,) <$> (DataCodec.expect "ENTRY" *> DataCodec.name) <*> DataCodec.int))
-                `bindResult` \(entryName, byteLen) ->
-                    if byteLen < 0
-                        then Error "the validation encoder wrote a negative entry length"
-                        else case splitExact byteLen afterHeader of
-                            Just (payload, '\n' : more) ->
-                                let remaining' = remaining - 1
-                                 in remaining' `seq` go remaining' ((entryName, payload) : acc) more
-                            _ -> Error "the validation encoder wrote a truncated entry"
+    go 0 acc bs
+        | B.null bs = Ok (reverse acc)
+        | otherwise = Error "the validation encoder wrote trailing output"
+    go remaining acc bs = case Bytes.break (== '\n') bs of
+        (header, rest)
+            | Just ('\n', afterHeader) <- Bytes.uncons rest ->
+                stage "the validation encoder wrote an unreadable entry header: "
+                    (DataCodec.tokenize (Bytes.unpack header) `bindResult` DataCodec.parseLine ((,) <$> (DataCodec.expect "ENTRY" *> DataCodec.name) <*> DataCodec.int))
+                    `bindResult` \(entryName, byteLen) ->
+                        if byteLen < 0
+                            then Error "the validation encoder wrote a negative entry length"
+                            else if B.length afterHeader <= byteLen
+                                then Error "the validation encoder wrote a truncated entry"
+                                else case B.splitAt byteLen afterHeader of
+                                    (payload, afterPayload) -> case Bytes.uncons afterPayload of
+                                        Just ('\n', more) ->
+                                            let remaining' = remaining - 1
+                                             in remaining' `seq` go remaining' ((entryName, payload) : acc) more
+                                        _ -> Error "the validation encoder wrote a truncated entry"
         _ -> Error "the validation encoder wrote a truncated entry header"
-
-splitExact :: Int -> String -> Maybe (String, String)
-splitExact n xs = go n xs []
-  where
-    go 0 rest acc = Just (reverse acc, rest)
-    go _ [] _ = Nothing
-    go k (c : cs) acc = let k' = k - 1 in k' `seq` go k' cs (c : acc)
 
 parseValidationNoteResponse :: String -> Result (Maybe String) String
 parseValidationNoteResponse "NONE\n" = Ok Nothing
