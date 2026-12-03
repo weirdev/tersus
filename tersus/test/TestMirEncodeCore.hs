@@ -1960,7 +1960,7 @@ builtinRewriteParity = withProbe $ \exe -> do
 userRewriteBlockFixture :: Result (String, M.Program) String
 userRewriteBlockFixture = compileSource (unlines
     [ "proof shiftBounds(x, y)"
-    , "    [{ define sum = x + y; affirm sum > 0; }]"
+    , "    [{ define sum = x + y; affirm sum > 0; affirm y >= 0; }]"
     , "    [{ define next = sum + 1; affirm next > x; }] {"
     , "    define sum = x + y;"
     , "    affirm sum > 0;"
