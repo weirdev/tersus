@@ -102,15 +102,20 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `pass prune-expand`, `pass mono-ownership`, `pass mono-ownership-emit`, and
     `pass ownership-emit`. `mir/mono/` specializes native generic functions over
     the complete `mir/full/` MIR3 codec; the emitter dispatches `pass mono`.
-    The native seed contains this dispatcher. Compiled validation encodes and
-    serializes validator inputs through `mir/encode/` via
+    The native seed contains this dispatcher. Validation encodes and
+    serializes validator inputs solely through `mir/encode/` via
     `pass validation-encode` and `pass validation-mono-encode` (which runs
     `mir/validationmono/` in process when generic functions are present,
     keeping contracts and ghosts), and fetches refusal obligation notes on
     demand via `pass validation-note` and `pass validation-mono-note`.
-    `pass validation-mono`, `MirMono.monomorphizeForValidation`, and
-    `SelfHostedMir.hs` remain only for reference/parity tests pending
-    retirement.
+    `SelfHostedMir.hs`'s Haskell encoder is retired: it now holds only the
+    MIR view helpers (`validationView`, `sourceContainerView`,
+    `needsValidationMono`, `retainValidationTemplates`), the wire
+    deserializer (`deserializeWireFunction`), and the interpreted validator
+    entry points (`validateMirSubset`, `validateByTersus`) backed by the
+    native encoder. `pass validation-mono` and
+    `MirMono.monomorphizeForValidation` remain only for standalone
+    validation-mono parity tests.
     `mir/link/` uses the same complete MIR3 codec for `pass link`; the Haskell
     `Link` wrapper uses the pinned emitter seed to avoid cycling through stage 1.
     `TestLink` checks canonical MIR3 fingerprints and exact Link refusals.

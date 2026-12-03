@@ -14,7 +14,7 @@
 -- library it is built with. The
 -- interpreted validator (SelfHostedMir.validateMirSubset) remains for
 -- that test; nothing else runs it.
-module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareEncodedTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack) where
+module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
 import Data.List (isSuffixOf, sortOn)
@@ -34,7 +34,6 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified Mir as M
 import CacheLock (copyFileCloexec, openLockHandle, openTempFileCloexec)
 import Hash (fingerprint, fingerprintBytes)
-import MirEval (MirValue (..))
 import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValidatorFrom,
     emitterIdentity, emitterForIdentity, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorFor, nativeStorage, prepareBootstrap,
     cachedPreparedInput)
@@ -42,7 +41,7 @@ import MirPass (programData, runValidationEncodePassBytesWith, runValidationNote
     validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputBytes, raiseStack)
-import SelfHostedMir (encode, encodeLibrary, encodePrepared, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
+import SelfHostedMir (needsValidationMono, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
 
@@ -78,7 +77,6 @@ validateWith physical caching program = unsafePerformIO $ do
             validateTextBytes
                 (verdictsBytes (Just producer) caching)
                 (NativeNotes (nativeNoteFor producer (emitterForIdentity producer) physical view mirText))
-                physical
                 entries
 
 type EmitterProducer = (Bool, String, FilePath)
@@ -139,27 +137,19 @@ prepareValidationWith run physical raw = case validationView physical raw of
             Error e -> pure (Error e)
             Ok input -> fmap (mapResult (\(producer, mono) -> (Just producer, retainValidationTemplates view mono))) (run (validationMonoRequest input))
 
--- The same, run by the validator the first argument gives
+-- Encoded validator wire texts for a program, produced by the native emitter pass
 prepareTexts :: Bool -> M.Program -> Result [(String, String)] String
-prepareTexts physical program = prepareEncodedTexts ((if physical then encodeLibrary else encode) program)
-
-prepareEncodedTexts :: Either String [(String, (MirValue, MirValue, Integer))] -> Result [(String, String)] String
-prepareEncodedTexts encoded = case encoded of
-    Left what -> Error (unmodeledFeature what)
-    Right functions -> case mapM (\(name, f) -> fmap (\text -> (name, text)) (serializeFunction f)) functions of
-        Left e -> Error e
-        Right texts -> Ok texts
+prepareTexts physical program = unsafePerformIO $
+    mapResult (\(_, _, _, entries) -> [(name, BS.unpack bytes) | (name, bytes) <- entries]) <$>
+        encodeNativeBytes physical program
 
 unmodeledFeature :: String -> String
 unmodeledFeature what = "the program uses a feature the Tersus validator does not model yet: " ++ what
 
-data ValidationNotes
-    = PreparedNotes M.Program
-    | ReceiptNotes (IO (Result M.Program String))
-    | NativeNotes (String -> Int -> Int -> IO (Maybe String))
+newtype ValidationNotes = NativeNotes (String -> Int -> Int -> IO (Maybe String))
 
-validateEntries :: ([a] -> IO (Result [Maybe (Int, Int, Int)] String)) -> (a -> String) -> ValidationNotes -> Bool -> [(String, a)] -> IO (Result () String)
-validateEntries check toText notes physical entries = do
+validateEntries :: ([a] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> [(String, a)] -> IO (Result () String)
+validateEntries check (NativeNotes lookupNote) entries = do
     checked <- check (map snd entries)
     case checked of
         Error e -> pure (Error e)
@@ -169,23 +159,12 @@ validateEntries check toText notes physical entries = do
                 let name = fst (entries !! index)
                 note <- if status == 1 then lookupNote name block step else pure Nothing
                 pure (Error (refusalMessage note name verdict))
-  where
-    lookupNote name block step = case notes of
-        NativeNotes lookupFn -> lookupFn name block step
-        PreparedNotes view -> pure (obligationNotePrepared physical view name block step)
-        ReceiptNotes prepare -> do
-            reconstructed <- prepare
-            pure $ case reconstructed of
-                Ok view
-                    | prepareEncodedTexts (encodePrepared physical view) == Ok [(entryName, toText payload) | (entryName, payload) <- entries] ->
-                        obligationNotePrepared physical view name block step
-                _ -> Nothing
 
-validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, String)] -> IO (Result () String)
-validateTexts check = validateEntries check id
+validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> [(String, String)] -> IO (Result () String)
+validateTexts = validateEntries
 
-validateTextBytes :: ([BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, BS.ByteString)] -> IO (Result () String)
-validateTextBytes check = validateEntries check BS.unpack
+validateTextBytes :: ([BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> [(String, BS.ByteString)] -> IO (Result () String)
+validateTextBytes = validateEntries
 
 refusalMessage :: Maybe String -> String -> (Int, Int, Int) -> String
 refusalMessage note name (status, block, step) = case status of
@@ -450,30 +429,6 @@ runValidatorBytes validator entries = do
         [(n, "")] -> Just n
         _ -> Nothing
 
--- The text the driver reads of one function: its entry block, its entry
--- state and its blocks; the driver reads a count of them first (see
--- lib/validation/driver.tersus)
-serializeFunction :: (MirValue, MirValue, Integer) -> Either String String
-serializeFunction (blocks, initial, entry) = do
-    stateText <- serializeValue initial
-    blocksText <- serializeValue blocks
-    pure (shows entry . showChar '\n' . stateText . blocksText $ "")
-
--- Keep the output as a difference list until the root so nested values don't recopy their children's text.
-serializeValue :: MirValue -> Either String ShowS
-serializeValue value = case value of
-    MInt n -> Right (showString "i " . shows n . showChar ' ')
-    MBool b -> Right (showString (if b then "b 1 " else "b 0 "))
-    MList values -> do
-        parts <- mapM serializeValue values
-        Right (showString "l " . shows (length values) . showChar ' ' . foldr (.) id parts)
-    MData name fields -> do
-        parts <- mapM (serializeValue . snd) fields
-        Right (showString "d n " . shows (length name) . showChar ' ' . showString name . showChar ' ' . shows (length fields) . showChar ' ' . foldr (.) id parts)
-    MFn name -> Left ("a function value (" ++ name ++ ") in the data for the validator")
-    MEmpty -> Left "an empty value in the data for the validator"
-    MRef _ _ -> Left "a reference value in the data for the validator"
-
 -- Overlap full validator self-validation with the other post-E1 tool builds.
 cachedBootstrapEmitter :: IO (Result FilePath String)
 cachedBootstrapEmitter = do
@@ -622,11 +577,11 @@ buildCheckedValidatorFor producer = guardEmitterDirectory producer $ do
                 if current /= Ok directory || certificateKey unchecked (map snd libraryTexts) (map snd ownTexts) /= key
                     then pure (Error "validator certificate producer changed before validation")
                     else do
-                        storage <- validateTexts (uncachedVerdicts (pure (Ok exe))) library True libraryTexts
+                        storage <- validateTexts (uncachedVerdicts (pure (Ok exe))) library libraryTexts
                         checked <- case storage of
                             Error e -> pure (Error ("the native storage library: " ++ e))
                             Ok () -> do
-                                result <- validateTexts (uncachedVerdicts (pure (Ok exe))) own False ownTexts
+                                result <- validateTexts (uncachedVerdicts (pure (Ok exe))) own ownTexts
                                 pure $ case result of
                                     Error e -> Error ("its own source: " ++ e)
                                     Ok () -> Ok ()

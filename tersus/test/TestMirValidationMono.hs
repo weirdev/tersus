@@ -1,6 +1,7 @@
 module TestMirValidationMono (testMirValidationMono) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
+import qualified Data.ByteString.Char8 as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf)
 import Data.Maybe (listToMaybe)
@@ -14,22 +15,22 @@ import LibPackage (libPackage)
 import qualified Mir as M
 import MirData (readCheckedLowered, writeOwnedProgram)
 import MirEval (MirValue (..))
-import MirHousekeeping (ownedWith, ownedContentKey)
+import MirHousekeeping (emitterForIdentity, emitterIdentity, guardEmitterDirectory, ownedWith, ownedContentKey)
 import MirMono (monomorphizeForValidation)
-import MirPass (programData, runPassWith, validationMonoRequest)
+import MirPass (programData, runPassWith, runValidationEncodePassWith, runValidationNotePassWith, validationEncodeRequest, validationMonoRequest, validationNoteRequest)
 import qualified Native
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)
 import PackageData (Snapshot (..), resolverFromFiles)
 import PreludeSource (toolPackageFiles)
 import Seed (cachedSeed, compilerSnapshotHash)
-import SelfHostedMir (encodePrepared, obligationNotePrepared)
+import SelfHostedMir (deserializeWireFunction)
 import qualified Syntax as S
 import TestHarness
 import TestMirCopiesParity (compareProgram, empty, function, int, template, witnessSource)
 import TestMirMono (monoFixtures)
 import Types (Arg (..), FnClause (..), FnClauseToken (..), FnContract (..), OwnershipFacts (..), Size (..), Type (..), instanceName)
 import Utils
-import ValidatorNative (ValidationNotes (..), prepareEncodedTexts, prepareTexts, prepareValidationWith, validateTexts)
+import ValidatorNative (ValidationNotes (..), prepareTexts, prepareValidationWith, validateTexts)
 
 {-# NOINLINE probeCache #-}
 probeCache :: MVar (Maybe (Result FilePath String))
@@ -98,6 +99,35 @@ orElse failure _ = failure
 lowerFixture :: String -> Result M.Program String
 lowerFixture = lowerSourceUsing bootstrapLoader libPackage False True
 
+encodePreparedNative :: Bool -> M.Program -> IO (Result [(String, String)] String)
+encodePreparedNative physical view = case programData view of
+    Error e -> pure (Error e)
+    Ok mirText -> do
+        selected <- emitterIdentity
+        case selected of
+            Error e -> pure (Error e)
+            Ok producer -> do
+                encoded <- guardEmitterDirectory producer $
+                    runValidationEncodePassWith (emitterForIdentity producer) (validationEncodeRequest physical mirText)
+                pure $ case encoded of
+                    Error e -> Error e
+                    Ok (Left refusal) -> Error ("the program uses a feature the Tersus validator does not model yet: " ++ refusal)
+                    Ok (Right entries) -> Ok entries
+
+obligationNoteNative :: Bool -> M.Program -> String -> Int -> Int -> IO (Maybe String)
+obligationNoteNative physical view fnName blk stp = case programData view of
+    Error _ -> pure Nothing
+    Ok mirText -> do
+        selected <- emitterIdentity
+        case selected of
+            Error _ -> pure Nothing
+            Ok producer -> do
+                res <- guardEmitterDirectory producer $
+                    runValidationNotePassWith (emitterForIdentity producer) (validationNoteRequest physical fnName blk stp mirText)
+                pure $ case res of
+                    Ok note -> note
+                    Error _ -> Nothing
+
 proofParity :: IO TestResult
 proofParity = case lowerFixture source of
     Error e -> pure (Just e)
@@ -130,23 +160,26 @@ proofParity = case lowerFixture source of
                 mapResult ((,) ()) <$> runPassWith probe "the validation monomorphization pass" request
         result <- prepareValidationWith pass physical raw
         count <- readIORef requestsMade
-        pure $ testAssertEq count 1 `orElse` case result of
-            Error e -> Just e
-            Ok (Just (), actual) -> compareProofs physical raw actual
-            Ok (Nothing, _) -> Just "the generic fixture did not select the pass"
+        case testAssertEq count 1 of
+            Just err -> pure (Just err)
+            Nothing -> case result of
+                Error e -> pure (Just e)
+                Ok (Just (), actual) -> compareProofs physical raw actual
+                Ok (Nothing, _) -> pure (Just "the generic fixture did not select the pass")
     compareProofs physical raw actual =
-        let texts = prepareEncodedTexts . encodePrepared physical
-            expected = prepareTexts physical raw
+        let expected = prepareTexts physical raw
         in case expected of
-            Error e -> Just ("fixture must reach validator serialization: " ++ e)
+            Error e -> pure (Just ("fixture must reach validator serialization: " ++ e))
             Ok requests -> case lookup "count<2>" requests of
-                Nothing -> Just "fixture has no prepared count<2> request"
-                Just request ->
+                Nothing -> pure (Just "fixture has no prepared count<2> request")
+                Just request -> do
                     let withoutProofs f = f{M.fnSpec = M.emptySpec, M.fnBlocks = Map.map stripGhosts (M.fnBlocks f)}
                         stripGhosts b = b{M.blockStatements = [s | s <- M.blockStatements b, case s of M.Ghost{} -> False; _ -> True]}
                         stripped = actual{M.progFunctions = Map.adjust withoutProofs "count<2>" (M.progFunctions actual)}
-                    in testAssertTrue (texts actual == expected)
-                        `orElse` testAssertTrue (case texts stripped of Ok rs -> lookup "count<2>" rs /= Just request; Error _ -> True)
+                    actualTexts <- encodePreparedNative physical actual
+                    strippedTexts <- encodePreparedNative physical stripped
+                    pure $ testAssertTrue (actualTexts == expected)
+                        `orElse` testAssertTrue (case strippedTexts of Ok rs -> lookup "count<2>" rs /= Just request; Error _ -> True)
 
 boxedOrdering :: IO TestResult
 boxedOrdering = compareMono raw $ \actual -> foldr orElse Nothing
@@ -207,11 +240,13 @@ boxedClosureParity = case lowerFixture source of
             testAssertTrue (any ("keep<" `isPrefixOf`) (Map.keys (M.progFunctions actual)))
         let pass request = mapResult ((,) ()) <$> runPassWith probe "the validation monomorphization pass" request
         prepared <- prepareValidationWith pass False live
-        let rPrepared = case prepared of
-                Error e -> Just e
-                Ok (Just (), view) -> testAssertEq (M.progCaptureStorage view) (M.progCaptureStorage live)
-                    `orElse` testAssertEq (prepareEncodedTexts (encodePrepared False view)) (prepareTexts False live)
-                Ok (Nothing, _) -> Just "the live boxed fixture did not select the pass"
+        rPrepared <- case prepared of
+            Error e -> pure (Just e)
+            Ok (Just (), view) -> do
+                viewTexts <- encodePreparedNative False view
+                pure $ testAssertEq (M.progCaptureStorage view) (M.progCaptureStorage live)
+                    `orElse` testAssertEq viewTexts (prepareTexts False live)
+            Ok (Nothing, _) -> pure (Just "the live boxed fixture did not select the pass")
         r2 <- compareMono rawBoxed $ \actual ->
             testAssertTrue (any ("wrap<@boxed:" `isPrefixOf`) (Map.keys (M.progFunctions actual)))
                 `orElse` testAssertTrue (Map.member "matchContract<Bool>" (M.progFunctions actual))
@@ -332,30 +367,73 @@ checkedRolesParity = empty
 receiptRefusal :: IO TestResult
 receiptRefusal = case lowerFixture "affirm 1 = 2; return 0;" of
     Error e -> pure (Just e)
-    Ok view -> case prepareEncodedTexts (encodePrepared False view) of
-        Error e -> pure (Just e)
-        Ok rows | Just (name, text) <- listToMaybe [(n, t) | (n, t) <- rows, n == "main"] -> case listToMaybe [(b, s, note) | b <- [-1..4], s <- [0..32], Just note <- [obligationNotePrepared False view name b s]] of
-            Nothing -> pure (Just "receipt fixture did not produce an obligation note")
-            Just (b, s, note) -> do
-                let failed rs = pure (Ok [Just (if n == name then (1, b, s) else (0, -1, -1)) | (n, _) <- rs])
-                    apply reconstructed rs = validateTexts (const (failed rs)) (ReceiptNotes (pure reconstructed)) False rs
-                    altered = [(n, if n == name then t ++ " " else t) | (n, t) <- rows]
-                    generic = Error ("Could not prove: an obligation could not be proved by the Tersus validator (in " ++ name ++ ", block " ++ show b ++ ", step " ++ show s ++ ")")
-                    noted = Error ("Could not prove: " ++ note ++ " (in " ++ name ++ ")")
-                unavailable <- apply (Error "failed to reconstruct a view") rows
-                mismatched <- apply (Ok view) altered
-                matched <- apply (Ok view) rows
-                passed <- validateTexts (const (pure (Ok (replicate (length rows) (Just (0, -1, -1)))))) (ReceiptNotes (error "successful receipt forced note reconstruction")) False rows
-                pure (testAssertEq unavailable generic `orElse` testAssertEq mismatched generic `orElse` testAssertEq matched noted `orElse` testAssertEq passed (Ok ()))
-        Ok _ -> pure (Just "receipt fixture did not produce a main request")
+    Ok view -> do
+        encoded <- encodePreparedNative False view
+        case encoded of
+            Error e -> pure (Just e)
+            Ok rows | Just (name, _) <- listToMaybe [(n, t) | (n, t) <- rows, n == "main"] -> do
+                probed <- mapM (\(b, s) -> fmap (\mn -> (b, s, mn)) (obligationNoteNative False view name b s)) [(b, s) | b <- [-1..4], s <- [0..32]]
+                case listToMaybe [(b, s, note) | (b, s, Just note) <- probed] of
+                    Nothing -> pure (Just "receipt fixture did not produce an obligation note")
+                    Just (b, s, note) -> do
+                        let failed rs = pure (Ok [Just (if n == name then (1, b, s) else (0, -1, -1)) | (n, _) <- rs])
+                            checkedNotes expectedRows fnName blk stp = do
+                                rebuilt <- encodePreparedNative False view
+                                case rebuilt of
+                                    Ok actualRows | actualRows == expectedRows -> obligationNoteNative False view fnName blk stp
+                                    _ -> pure Nothing
+                            altered = [(n, if n == name then t ++ " " else t) | (n, t) <- rows]
+                            generic = Error ("Could not prove: an obligation could not be proved by the Tersus validator (in " ++ name ++ ", block " ++ show b ++ ", step " ++ show s ++ ")")
+                            noted = Error ("Could not prove: " ++ note ++ " (in " ++ name ++ ")")
+                        unavailable <- validateTexts (const (failed rows)) (NativeNotes (\_ _ _ -> pure Nothing)) rows
+                        mismatched <- validateTexts (const (failed altered)) (NativeNotes (checkedNotes altered)) altered
+                        matched <- validateTexts (const (failed rows)) (NativeNotes (checkedNotes rows)) rows
+                        passed <- validateTexts (const (pure (Ok (replicate (length rows) (Just (0, -1, -1)))))) (NativeNotes (\_ _ _ -> error "successful receipt forced note reconstruction")) rows
+                        pure (testAssertEq unavailable generic `orElse` testAssertEq mismatched generic `orElse` testAssertEq matched noted `orElse` testAssertEq passed (Ok ()))
+            Ok _ -> pure (Just "receipt fixture did not produce a main request")
 
 testMirValidationMono :: Test
 testMirValidationMono = TestList "testMirValidationMono"
-    [ testCase "nested proof requests preserve their exact wire text" $
-        let state = MData "Example::State" [("count", MInt (-7)), ("items", MList [MBool False, MList []])]
-            blocks = MList [MData "Example::Block" [("flag", MBool True)]]
-         in testAssertEq (prepareEncodedTexts (Right [("example", (blocks, state, -1))]))
-                (Ok [("example", "-1\nd n 14 Example::State 2 i -7 l 2 b 0 l 0 l 1 d n 14 Example::Block 1 b 1 ")])
+    [ testCase "nested wire payloads deserialize back into validator MirValues" $
+        let wire = BS.pack $
+                "-1\n"
+                ++ "d n 14 ExecutionState 4 "
+                ++ "d n 16 ValidatorContext 10 l 0 l 0 l 1 d n 12 ConstantTerm 3 i 0 i 0 i -7 l 0 l 0 l 0 l 0 l 0 l 0 l 0 "
+                ++ "d n 7 HashMap 2 l 1 l 0 i 0 "
+                ++ "l 0 i 0 "
+                ++ "l 1 d n 14 ExecutionBlock 3 i -1 l 1 d n 28 ExecutionStep::AssumeVariant 4 d n 14 ValueRef::Term 1 i 0 i 1 i 2 b 0 d n 18 ExecutionEnd::Done 0 "
+            expectedState = MData "ExecutionState"
+                [ ("context", MData "ValidatorContext"
+                    [ ("equalities", MList [])
+                    , ("applications", MList [])
+                    , ("constants", MList [MData "ConstantTerm" [("id", MInt 0), ("kind", MInt 0), ("value", MInt (-7))]])
+                    , ("orders", MList [])
+                    , ("different", MList [])
+                    , ("variants", MList [])
+                    , ("fieldFunctions", MList [])
+                    , ("constructorFunctions", MList [])
+                    , ("constructorFields", MList [])
+                    , ("differences", MList [])
+                    ])
+                , ("locals", MData "HashMap" [("buckets", MList [MList []]), ("count", MInt 0)])
+                , ("templates", MList [])
+                , ("floor", MInt 0)
+                ]
+            expectedBlocks = MList
+                [ MData "ExecutionBlock"
+                    [ ("id", MInt (-1))
+                    , ("steps", MList
+                        [ MData "ExecutionStep::AssumeVariant"
+                            [ ("object", MData "ValueRef::Term" [("term", MInt 0)])
+                            , ("family", MInt 1)
+                            , ("constructor", MInt 2)
+                            , ("matches", MBool False)
+                            ]
+                        ])
+                    , ("end", MData "ExecutionEnd::Done" [])
+                    ]
+                ]
+         in testAssertEq (deserializeWireFunction wire) (Right (expectedBlocks, expectedState, -1))
     , TestList "direct Haskell validation mono parity" [TestCase label (compareMono p (const Nothing)) | (label, p) <- monoFixtures]
     , TestCase "fnc structural collisions; wide and undersupplied sizes; frozen payloads and rewritten environments" $
         compareMono callbackAndShortSizes $ \p -> testAssertEq (Map.size (M.progFunctions p)) 3

@@ -42,16 +42,17 @@ metadata preservation on compiler inputs.
   `LlvmEmit.hs` is deleted. Bootstrap uses the release asset pinned by
   `bootstrap/emitter.sha256`.
 - **Validation and proof encoding:** the `lib/validation/` package is the only
-  production validator, and `lib/mir/encode/` (dispatched from
-  `lib/mir/emit/emit.tersus` via `pass validation-encode` /
-  `pass validation-mono-encode`, with on-demand refusal notes via
-  `pass validation-note` / `pass validation-mono-note`) encodes and serializes
-  its inputs in production. `ValidatorNative` prepares the logical or physical
-  MIR3 view, invokes the native emitter passes over pooled workers, and builds
-  and runs the compiled validator; an unmodelled program is refused, not sent to
-  a Haskell fallback. The old proof engine, validator and `SelfHostedProof` are
-  deleted; `SelfHostedMir.hs` remains only for legacy/interpreted parity tests
-  pending retirement.
+  validator, and `lib/mir/encode/` (dispatched from `lib/mir/emit/emit.tersus`
+  via `pass validation-encode` / `pass validation-mono-encode`, with on-demand
+  refusal notes via `pass validation-note` / `pass validation-mono-note`) is
+  the sole validation encoder. `ValidatorNative` prepares the logical or
+  physical MIR3 view, invokes the native emitter passes over pooled workers,
+  and builds and runs the compiled validator; an unmodelled program is refused,
+  not sent to a Haskell fallback. The old proof engine, validator,
+  `SelfHostedProof`, and the ~4,100-line Haskell MIR encoder in
+  `SelfHostedMir.hs` are deleted; `SelfHostedMir.hs` retains only the shared
+  MIR view helpers, `deserializeWireFunction`, and the interpreted validator
+  bridge (`validateMirSubset` / `validateByTersus`) backed by `lib/mir/encode/`.
 - **Builtin contracts:** `lib/stdlib.tersus` supplies them through
   `StdLibDefs`. `StdLib.hs` still contains 207 lines of primitive signatures
   and metadata; this is not an 839-line pending contract rewrite.
@@ -224,13 +225,14 @@ removed before completing erased declarations.
 `TestMirMono` checks canonical raw output, raw and actual pre-native-stage
 corpus inputs, metadata, refusals and mutation controls. The current
 `testHostValidation:emitter` group validates its functions.
-Compiled validation runs `lib/mir/validationmono/` and `lib/mir/encode/`
-together via `pass validation-mono-encode` / `pass validation-mono-note` (or
+Validation runs `lib/mir/validationmono/` and `lib/mir/encode/` together via
+`pass validation-mono-encode` / `pass validation-mono-note` (or
 `pass validation-encode` / `pass validation-note` when no generic functions
-exist) on the same producer as the compiled validator. The pure
-`monomorphizeForValidation` and `SelfHostedMir` remain independent for
-reference validation and comparison, including logical and physical proof input
-bytes. `MirCopies` still runs before specialization at link time.
+exist) on the same producer as the compiled validator. The former Haskell
+encoder in `SelfHostedMir.hs` is retired; `SelfHostedMir.hs` now deserializes
+native encoder output for interpreted validation tests, while
+`MirMono.monomorphizeForValidation` remains for standalone validation-mono
+parity checks. `MirCopies` still runs before specialization at link time.
 
 ### 2. Elaboration and the package frontend
 
@@ -689,11 +691,12 @@ that does not depend on its collection proof frames. Storage-unit selection,
 linking, and the production call to `MirLists.lowerLists` are unchanged.
 The MIR lowering (above) still keeps the check of moves in Haskell.
 
-Production proof encoding and on-demand refusal notes now run in Tersus
+Proof encoding and on-demand refusal notes now run solely in Tersus
 (`lib/mir/encode/`, dispatched from `lib/mir/emit/emit.tersus` via
 `pass validation-encode`, `pass validation-mono-encode`, `pass validation-note`,
-and `pass validation-mono-note`); `SelfHostedMir.hs` remains only for
-legacy/interpreted parity tests pending retirement. Retire
+and `pass validation-mono-note`); the former Haskell encoder in
+`SelfHostedMir.hs` is deleted, leaving only the thin view/deserializer bridge
+for `ValidatorNative` and interpreted validator tests. Retire
 `MirEval` rather than port it: it is the reference executor and cold-bootstrap
 runner until native replacements can build themselves without it.
 
