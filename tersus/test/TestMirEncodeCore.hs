@@ -31,7 +31,7 @@ import MirPass
     , validationMonoNoteRequest
     , validationNoteRequest
     )
-import Native (buildExecutable, cachedProgram, runWithInputFull, runtimeIdentity)
+import Native (buildExecutableFast, cachedProgram, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
 import Pretty (renderExpression, renderType, renderVarProof)
 import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, obligationNotePrepared, retainValidationTemplates, trackedBorrowsForTest, validationLivenessForTest, validationView, worldReadersForTest)
@@ -145,7 +145,7 @@ buildProbe = do
                 seed <- cachedSeed
                 owned <- case seed of Error e -> pure (Error e); Ok emitter -> ownedToolWith emitter entry
                 ir <- case owned of Error e -> pure (Error e); Ok program -> llvmOfOwned program
-                case ir of Error e -> pure (Error e); Ok text -> buildExecutable output text
+                case ir of Error e -> pure (Error e); Ok text -> buildExecutableFast [] output text
   where
     entry = "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
 

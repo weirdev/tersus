@@ -64,7 +64,7 @@ buildProbe = do
                                 llvm <- Native.runWithInput emitter mirText
                                 case llvm of
                                     Error e -> pure (Error e)
-                                    Ok ir -> Native.buildExecutable output ir
+                                    Ok ir -> Native.buildExecutableFast [] output ir
                 (Error e, _) -> pure (Error e)
                 (_, Error e) -> pure (Error e)
   where

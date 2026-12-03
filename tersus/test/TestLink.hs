@@ -80,7 +80,7 @@ nativeLinkTool = modifyMVar nativeToolBox $ \cached -> case cached of
                             key = Housekeeping.ownedContentKey seedHash input []
                         Native.cachedProgram "link-test" key "the Link test tool" $ \output -> do
                             ir <- Native.runWithInput emitter input
-                            case ir of Error e -> pure (Error e); Ok llvm -> Native.buildExecutable output llvm
+                            case ir of Error e -> pure (Error e); Ok llvm -> Native.buildExecutableFast [] output llvm
         pure (Just result, result)
 
 {-# NOINLINE actualEmitterBox #-}
@@ -108,7 +108,7 @@ actualEraserTool = modifyMVar actualEraserBox $ \cached -> case cached of
                             key = Housekeeping.ownedContentKey seedHash input []
                         Native.cachedProgram "mir-erase-test" key "the actual ghost eraser" $ \output -> do
                             ir <- Native.runWithInput emitter input
-                            case ir of Error e -> pure (Error e); Ok text -> Native.buildExecutable output text
+                            case ir of Error e -> pure (Error e); Ok text -> Native.buildExecutableFast [] output text
         pure (Just result, result)
 
 actualEmitterTool :: IO (Result FilePath String)
