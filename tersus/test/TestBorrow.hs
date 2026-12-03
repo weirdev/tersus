@@ -11,7 +11,7 @@ import qualified Mir as M
 import MirMoves (checkMoves, finishLowered)
 import Syntax
 import TestHarness
-import TestParserFragments (parseStatementBlock)
+import TestParserFragments (parseStatementBlockFromSeed)
 import Types (Arg (..), Storage (..), Type (..), instanceName)
 import PreludeSource (stdName)
 import TestStorage (pattern TBox, pattern TList, stdProtocols, stdStorage)
@@ -552,7 +552,7 @@ testBorrow =
 
 -- (every type has its declaration once a program is lowered, so this one is taken out of the lowered program)
 undeclaredHolder :: TestResult
-undeclaredHolder = case parseStatementBlock source of
+undeclaredHolder = case parseStatementBlockFromSeed source of
     Left err -> Just ("Parse error: " ++ err)
     Right stmts -> case elaborateStatements stmts of
         Error e -> Just e
@@ -583,7 +583,7 @@ rootedWriteCases = TestList "writes rooted at the reference written through"
     decls = Map.fromList [(l n, M.LocalDecl ty (Just name)) | (n, ty, name) <- [(1, TInt, "x"), (3, TMutRef TInt, "q"), (4, TMutRef TInt, "p"), (6, TInt, "v")]]
     check ss = checkMoves Set.empty Set.empty Set.empty (M.Program Map.empty Map.empty (M.Function "writes" [] Nothing decls (Map.fromList [(M.BlockId 0, M.BasicBlock ss M.Unreachable)]) [] [] [] [] [] M.emptySpec) Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing)
     requireError msg es = if any (isInfixOf msg) es then Nothing else Just ("Expected " ++ show msg ++ "; got " ++ show es)
-    rootOfWrite source name = case parseStatementBlock source of
+    rootOfWrite source name = case parseStatementBlockFromSeed source of
         Left err -> Just ("Parse error: " ++ err)
         Right stmts -> case elaborateStatements stmts of
             Error e -> Just e

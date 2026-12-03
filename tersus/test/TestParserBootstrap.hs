@@ -28,7 +28,7 @@ import MirEval (runProgram, MirValue (..))
 import Modules (LoadResult (..), resolverFromFiles)
 import qualified Modules
 import qualified PackageCompile
-import MirHousekeeping (listLibrary)
+import MirHousekeeping (listLibrary, prepareBootstrap)
 import qualified MirHousekeeping as Housekeeping
 import MirLists (lowerLists)
 import MirHousekeeping (expandRefWrites, insertOwnership)
@@ -63,7 +63,7 @@ withDirectory use = bracket make removeDirectoryRecursive use
 
 data BootstrapFixture = BootstrapFixture
     { fixtureDirectory :: FilePath
-    , phasePairResults :: Maybe (MVar (Maybe (TestResult, TestResult)))
+    , phasePairResults :: Maybe (MVar (Maybe (TestResult, TestResult, TestResult)))
     , ordinarySource :: Maybe (MVar (Maybe FilePath))
     }
 
@@ -130,7 +130,7 @@ worker mode home overrides = timed ("worker " ++ mode) $ do
     inherited <- getEnvironment
     let changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
         environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed, key /= "TERSUS_PARSER"]
-        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N1", "-RTS"])
+        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N2", "-qg", "-A64m", "-n4m", "-RTS"])
             {env = Just environment, create_group = True, std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
     withSpawnedProcess command $ \(input, output, errors, process) -> mask $ \restore -> (do
         pid <- getPid process >>= maybe (fail "bootstrap worker has no process group") pure
@@ -239,7 +239,7 @@ copyBootstrapTools source target = do
             modified <- getModificationTime (source </> name)
             setModificationTime (target </> name) modified)
         [name | name <- names, any (`isPrefixOf` name)
-            ["parser-seed-", "tersus-parser-", "seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "prepared-", "content-key-"]]
+            ["parser-seed-", "tersus-parser-", "seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 wrongSeed :: String -> FilePath -> IO [(String, String)]
 wrongSeed variable home = do
@@ -295,9 +295,9 @@ withSetting name value action = bracket (lookupEnv name) restore $ \_ -> do
     restore (Just text) = setEnv name text
 
 retryStages :: IO TestResult
-retryStages = sharedPhase fst retryStagesRecipe
+retryStages = sharedPhase (\(_, y, _) -> y) retryStagesRecipe
 
-sharedPhase :: ((TestResult, TestResult) -> TestResult) -> IO TestResult -> IO TestResult
+sharedPhase :: ((TestResult, TestResult, TestResult) -> TestResult) -> IO TestResult -> IO TestResult
 sharedPhase select serial = do
     role <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     fixture <- readMVar fixtureHome
@@ -308,11 +308,13 @@ sharedPhase select serial = do
                 Nothing -> do
                     prepared <- primingSource
                     answer <- try $ case prepared of
-                        Left e -> pure (Just e, Just e)
-                        Right _ -> collectPhases retryStagesRecipe parserFixpointRecipe
+                        Left e -> pure (Just e, Just e, Just e)
+                        Right _ -> do
+                            ((emitterResult, repairResult), fixpointResult) <- paired (collectPhases emitterRetryStagesRecipe retryStagesRecipe) parserFixpointRecipe (\first second -> (,) <$> first <*> second)
+                            pure (emitterResult, repairResult, fixpointResult)
                     let results = case answer of
                             Right values -> values
-                            Left ex -> let cancelled = Just ("repair/fixpoint pair interrupted: " ++ displayException (ex :: SomeException)) in (cancelled, cancelled)
+                            Left ex -> let cancelled = Just ("repair/fixpoint pair interrupted: " ++ displayException (ex :: SomeException)) in (cancelled, cancelled, cancelled)
                     pure (Just results, answer))
             either throwIO (pure . select) outcome
         _ -> serial
@@ -400,7 +402,10 @@ evictEmitterSeed = do
         Error _ -> pure ()
 
 emitterRetryStages :: IO TestResult
-emitterRetryStages = inPrimedWorker "emitter-repair" ["parser-seed-", "seed-"] $ withDirectory $ \home -> do
+emitterRetryStages = sharedPhase (\(x, _, _) -> x) emitterRetryStagesRecipe
+
+emitterRetryStagesRecipe :: IO TestResult
+emitterRetryStagesRecipe = inPrimedWorker "emitter-repair" ["parser-seed-", "seed-"] $ withDirectory $ \home -> do
     let bin = home </> "bin"
         refused label result = case result of
             Error _ -> Nothing
@@ -470,6 +475,7 @@ coldStages = do
         Ok home -> do
             before <- listDirectory home
             waitForColdPeer home
+            _ <- timed "seeds" prepareBootstrap
             seed <- timed "P0" cachedParserSeed
             case ParserSeed.parseImportPrefix userMain of
                 Right [Import ["bootstrapprobe", "math"] Nothing (Just ["twice"]) 1 1] -> pure ()
@@ -623,7 +629,7 @@ concurrentCold = do
             pure concurrent
 
 parserFixpoint :: IO TestResult
-parserFixpoint = sharedPhase snd parserFixpointRecipe
+parserFixpoint = sharedPhase (\(_, _, z) -> z) parserFixpointRecipe
 
 parserFixpointRecipe :: IO TestResult
 parserFixpointRecipe = inPrimedWorker "fixpoint" [] $ do
@@ -787,7 +793,7 @@ parserBootstrapGroups = case testParserBootstrap of
     TestList name tests ->
         [ TestList (name ++ ":" ++ show batch ++ "/2")
             [TestList name [test | (index, test) <- zip [0 :: Int ..] tests,
-                (index `elem` [1, 2, 4]) == (batch == 2)]]
+                (index `elem` [1, 2, 3, 5]) == (batch == 2)]]
         | batch <- [1 .. 2 :: Int]]
     _ -> error "parser bootstrap must retain its original test list"
 
@@ -801,13 +807,13 @@ testParserBootstrap = TestList "testParserBootstrap"
             , bootstrapCase "fresh processes reuse every bootstrap cache entry without writes" cacheReuse
             , bootstrapCase "concurrent empty-cache processes converge" concurrentCold
             ]
-        , bootstrapCase "default whole Pipeline refuses failed native bootstrap" (failureCase "emitter-corrupt" "bootstrap/emitter.sha256")
         , bootstrapCase "corrupt parser seed is an explicit tool failure" (failureCase "parser-corrupt" "bootstrap/parser.sha256")
         , bootstrapCase "missing parser override is an explicit tool failure" (failureCase "parser-missing" "verify the parser bootstrap seed")
         , bootstrapCase "interpreted parser still requires verified native P0" (failureCase "interpreted-corrupt" "bootstrap/parser.sha256")
         , bootstrapCase "no clang is an explicit P0 tool failure" (failureCase "clang-missing" "Could not run clang")
         , bootstrapCase "retired haskell backend is refused" (failureCase "haskell-refused" "expected native or interpreted")
         ]
+    , bootstrapCase "default whole Pipeline refuses failed native bootstrap" (failureCase "emitter-corrupt" "bootstrap/emitter.sha256")
     , bootstrapCase "public emitter bootstrap failures repair before tool and library CAF initialization" emitterRetryStages
     , bootstrapCase "same-process transient failures repair without stale library or executable caches" retryStages
     , bootstrapCase "bootstrap fingerprints cover the complete compiler library manifest" bootstrapLibraryHash

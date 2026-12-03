@@ -4,7 +4,7 @@ import Control.Exception (evaluate)
 import Control.Monad (foldM, forM)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import System.Directory (doesDirectoryExist, listDirectory)
-import System.FilePath ((</>), takeFileName)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.Exit (ExitCode (..))
 
 import qualified AstData as A
@@ -138,14 +138,29 @@ corpusParity batch = do
                                 else comparePreparedPackage processors resolver entry
                             else pure ([], Nothing)
                         pure [(path, report) | path <- members]
-                    let prepared = Map.fromList (concat reports)
+                    let prepared0 = Map.fromList (concat reports)
+                        workers = max 1 (min 4 processors)
+                        unpreparedDirs = Map.fromListWith (\_ old -> old)
+                            [ (takeDirectory path, path)
+                            | (path, _) <- sources
+                            , Modules.InPackage _ _ <- [Modules.discoverEntry resolver path]
+                            , takeFileName path /= "package.tersus"
+                            , Map.notMember path prepared0
+                            ]
+                    extraReports <- boundedConcurrently workers
+                        [ (,) dir <$> comparePreparedPackage 1 resolver entryPath
+                        | (dir, entryPath) <- Map.toList unpreparedDirs
+                        ]
+                    let extraByDir = Map.fromList extraReports
                     mapM_ (putStrLn . ("Native corpus file: " ++) . fst) sources
-                    results <- boundedConcurrently processors $ flip map sources $ \(path, source) -> do
+                    results <- boundedConcurrently workers $ flip map sources $ \(path, source) -> do
                         result <- case Modules.discoverEntry resolver path of
                             Modules.InPackage _ _ | takeFileName path /= "package.tersus" ->
-                                case Map.lookup path prepared of
+                                case Map.lookup path prepared0 of
                                     Just report -> pure (observedSource source report)
-                                    Nothing -> observedSource source <$> comparePreparedPackage 1 resolver path
+                                    Nothing -> case Map.lookup (takeDirectory path) extraByDir of
+                                        Just report -> pure (observedSource source report)
+                                        Nothing -> observedSource source <$> comparePreparedPackage 1 resolver path
                             _ -> do
                                 ast <- compareSource tersusData source
                                 wire <- pairedFile source
@@ -187,40 +202,63 @@ comparePreparedPackage workers resolver path = case Modules.loadFromEntry resolv
 
 compareLoadedPackage :: Int -> Modules.LoadedPackage -> IO ([String], TestResult)
 compareLoadedPackage workers pkg = do
-    prepared <- packageFileDecls ParserSeed.parseFileNative pkg
+    prepared <- walkPackageFiles ParserSeed.parseFileNative queue ([], []) pkg
     case prepared of
         Left e -> pure ([], Just e)
-        Right files -> do
-            results <- boundedConcurrently workers [pairedWith True [ParserSeed.parseFileNative, TersusParser.parseFileNative] decls source | (source, decls) <- files]
-            pure (map fst files, firstFailure (testAssertTrue (not (null files)) : results))
+        Right state -> do
+            (reversed, _) <- flush state
+            let files = reverse reversed
+            pure (map fst files, firstFailure (testAssertTrue (not (null files)) : map snd files))
+  where
+    -- Keep only a few P0 replies live while comparing the exact AST and wire output.
+    limit = max 1 (min 4 workers)
+    queue (done, pending) source decls reply = do
+        let batch = (source, decls, reply) : pending
+        if length batch >= limit then flush (done, batch) else pure (done, batch)
+    flush (done, pending) = do
+        checked <- boundedConcurrently limit
+            [ do answer <- TersusParser.parseFileNative decls source
+                 let result = sameParserFile (Right reply) answer
+                 _ <- evaluate (forceTestResult result)
+                 pure (source, result)
+            | (source, decls, reply) <- pending
+            ]
+        pure (checked ++ done, [])
+
+packageFileDecls :: (Decls -> String -> IO (Either String (ParsedFile, Decls))) -> Modules.LoadedPackage -> IO (Either String [(String, Decls)])
+packageFileDecls parser pkg = fmap reverse <$> walkPackageFiles parser remember [] pkg
+  where
+    remember done source decls _ = pure ((source, decls) : done)
 
 -- Each file of the package with declarations P0 reads it with: the compiler libraries', then those of the modules
--- before its own, then those of its module's files read before it, round after round as the loader reads them
-packageFileDecls :: (Decls -> String -> IO (Either String (ParsedFile, Decls))) -> Modules.LoadedPackage -> IO (Either String [(String, Decls)])
-packageFileDecls parser pkg = case libraryDecls of
+-- before its own, then those of its module's files read before it, round after round as the loader reads them.
+walkPackageFiles :: (Decls -> String -> IO (Either String (ParsedFile, Decls))) -> (a -> String -> Decls -> (ParsedFile, Decls) -> IO a) -> a -> Modules.LoadedPackage -> IO (Either String a)
+walkPackageFiles parser observe initial pkg = case libraryDecls of
     Left e -> pure (Left e)
-    Right libraries -> go (locating libraries) (Modules.packageModules pkg) []
+    Right libraries -> go (locating libraries) (Modules.packageModules pkg) initial
   where
-    go _ [] done = pure (Right (reverse done))
+    go _ [] done = pure (Right done)
     go declared (modu : rest) done = do
         let sources = map Modules.loadedFileSource (Modules.loadedModuleFiles modu)
-        settled <- rounds declared sources []
+        settled <- rounds declared sources done
         case settled of
             Left e -> pure (Left (Modules.renderModuleId (Modules.loadedModuleId modu) ++ ": " ++ e))
-            Right (final, read') -> go final rest (read' ++ done)
-    rounds declared [] read' = pure (Right (declared, read'))
-    rounds declared pending read' = do
-        (declared', refused, read'') <- foldM readOne (declared, [], read') pending
+            Right (final, done') -> go final rest done'
+    rounds declared [] done = pure (Right (declared, done))
+    rounds declared pending done = do
+        (declared', refused, done') <- foldM readOne (declared, [], done) pending
         case reverse refused of
-            [] -> pure (Right (declared', read''))
+            [] -> pure (Right (declared', done'))
             (_, e) : _ | any (ParserSeed.toolFailure . snd) refused -> pure (Left e)
             (_, e) : _ | length refused == length pending -> pure (Left ("P0 refuses a corpus file: " ++ e))
-            remaining -> rounds declared' (map fst remaining) read''
-    readOne (declared, refused, read') source = do
+            remaining -> rounds declared' (map fst remaining) done'
+    readOne (declared, refused, done) source = do
         answer <- parser declared source
-        pure $ case answer of
-            Right (_, final) -> (final, refused, (source, declared) : read')
-            Left e -> (declared, (source, e) : refused, read')
+        case answer of
+            Right reply@(_, final) -> do
+                done' <- observe done source declared reply
+                pure (final, refused, done')
+            Left e -> pure (declared, (source, e) : refused, done)
 
 pairedFile :: String -> IO TestResult
 pairedFile source = case libraryDecls of
@@ -231,15 +269,18 @@ pairedFile source = case libraryDecls of
 pairedWith :: Bool -> [Decls -> String -> IO (Either String (ParsedFile, Decls))] -> Decls -> String -> IO TestResult
 pairedWith reading parsers decls source = do
     answers <- mapM (\parse -> parse decls source) parsers
-    let result = firstFailure ([Just ("the first parser refuses a corpus file: " ++ e) | reading, Left e : _ <- [answers]] ++ [same a b | (a, b) <- zip answers (drop 1 answers)])
+    let result = firstFailure ([Just ("the first parser refuses a corpus file: " ++ e) | reading, Left e : _ <- [answers]] ++ zipWith sameParserFile answers (drop 1 answers))
     -- Release both ASTs and declaration replies before admitting another pair.
     _ <- evaluate (forceTestResult result)
     pure result
-  where
-    same (Right (a, da)) (Right (b, db)) = testAssertEq a b <> testAssertEq (File.writeParsedFile a da) (File.writeParsedFile b db)
-    same (Left a) (Left b) | not (ParserSeed.toolFailure a || ParserSeed.toolFailure b) = Nothing
-    same (Left e) _ = Just ("first parser: " ++ e)
-    same _ (Left e) = Just ("second parser: " ++ e)
+
+sameParserFile :: Either String (ParsedFile, Decls) -> Either String (ParsedFile, Decls) -> TestResult
+sameParserFile (Right (a, da)) (Right (b, db))
+    | a == b && da == db = Nothing
+    | otherwise = testAssertEq a b <> testAssertEq (File.writeParsedFile a da) (File.writeParsedFile b db)
+sameParserFile (Left a) (Left b) | not (ParserSeed.toolFailure a || ParserSeed.toolFailure b) = Nothing
+sameParserFile (Left e) _ = Just ("first parser: " ++ e)
+sameParserFile _ (Left e) = Just ("second parser: " ++ e)
 
 preparedEmitterHelper :: IO TestResult
 preparedEmitterHelper = do
@@ -264,7 +305,7 @@ preparedEmitterHelper = do
                 Left e -> pure (Just e)
                 Right units -> do
                     let batches = [concat (batchItems 4 batch units) | batch <- [1..4]]
-                    report <- compareLoadedPackage 1 pkg
+                    report <- compareLoadedPackage 3 pkg
                     pure $ firstFailure
                         [ testAssertEq (sort providers) (sort [emitterCorpusEntry, helper, mono, full])
                         , testAssertEq (map (map fst) units) [[emitterCorpusEntry, helper, mono, full], [unused]]

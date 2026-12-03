@@ -1,5 +1,7 @@
 module Main (main) where
 
+import Control.Concurrent (forkFinally, newEmptyMVar, putMVar, readMVar)
+import Control.Exception (evaluate, throwIO)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..))
 import System.Process (readProcessWithExitCode)
@@ -9,7 +11,8 @@ import EmitterProvenance (ordinaryBuildProfile, emitterBuildDescription, emitter
 import Seed (emitterSeedFile)
 import PreludeSource (emitterSourceFiles)
 import MirData (writeOwnedProgram)
-import MirHousekeeping (emitterConstruction, emitterEntry, emitterOwnedProgram, ownedToolWith)
+import MirHousekeeping (emitterConstruction, emitterEntry, emitterIdentity, emitterOwnedProgram, ownedToolWith, prepareBootstrap)
+import qualified ValidatorNative
 import Mir (Program)
 import Utils
 
@@ -27,9 +30,24 @@ main = do
             case before of
                 Ok (Just identity) | current -> putStrLn (seedSha256 ++ " " ++ identity)
                 _ -> fail "the candidate needs an ordinary configured build and unchanged source"
+        ["warm-seeds"] -> do
+            ready <- prepareBootstrap
+            case ready of Error e -> fail e; Ok () -> pure ()
         ["source-executable"] -> do
             source <- cachedSourceEmitter
             case source of Error e -> fail e; Ok path -> putStrLn path
+        ["check-validator-operation"] -> do
+            producer <- emitterIdentity
+            namespace <- ValidatorNative.validatorKey
+            case (producer, namespace) of
+                (Error e, _) -> fail e
+                (_, Error e) -> fail e
+                (Ok selected@(pinned, _, _), Ok key) -> do
+                    putStrLn ("[VALIDATOR_OPERATION_MODE] " ++ if pinned then "PIN" else "SOURCE")
+                    checked <- ValidatorNative.withValidatorOperation selected key (\get -> get >> pure (Ok ()))
+                    case checked of
+                        Error e -> fail e
+                        Ok () -> pure ()
         ["advance", output] -> do
             one <- cachedSourceEmitter
             case one of
@@ -73,13 +91,12 @@ regenerate = do
         (Error e, _) -> pure (Error ("stage 0: " ++ e))
         (_, Error e) -> pure (Error ("stage 1: " ++ e))
         (Ok stageZero, Ok stageOne) -> do
-            owned0 <- ownedToolWith stageZero emitterEntry
-            case (owned0, emitterOwnedProgram) of
+            (owned0, owned1) <- inTwo (ownedToolWith stageZero emitterEntry) (evaluate emitterOwnedProgram)
+            case (owned0, owned1) of
                 (Ok a, Ok b)
                     | a /= b -> pure (Error "stage 0 and source stage 1 own the emitter differently")
                     | otherwise -> do
-                        ir0 <- emitOwned stageZero a
-                        ir1 <- emitOwned stageOne b
+                        (ir0, ir1) <- inTwo (emitOwned stageZero a) (emitOwned stageOne b)
                         pure $ case (ir0, ir1) of
                             (Error e, _) -> Error ("stage 0 emitting the emitter: " ++ e)
                             (_, Error e) -> Error ("source stage 1 emitting the emitter: " ++ e)
@@ -87,6 +104,14 @@ regenerate = do
                                         | otherwise -> Ok y
                 (Error e, _) -> pure (Error ("stage 0 owning the emitter: " ++ e))
                 (_, Error e) -> pure (Error ("source stage 1 owning the emitter: " ++ e))
+
+inTwo :: IO a -> IO b -> IO (a, b)
+inTwo first second = do
+    slot <- newEmptyMVar
+    _ <- forkFinally second (putMVar slot)
+    a <- first
+    b <- readMVar slot >>= either throwIO pure
+    pure (a, b)
 
 -- (the owned emitter is given with its checked ownership facts, as Bootstrap.stageOne gives it: without them it has no drop
 -- for an instance of a checked type)

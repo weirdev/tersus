@@ -2720,7 +2720,7 @@ primeBootstrapTools home = do
                         exists <- doesFileExist output
                         when (not exists) (copyCacheFile (source </> name) output))
                         [name | name <- names, '.' `notElem` name || ("frontend-" `isPrefixOf` name && ".ll" `isSuffixOf` name),
-                            any (`isPrefixOf` name) ["seed-", "parser-seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "tersus-parser-", "validator-", "prepared-", "content-key-"]]
+                            any (`isPrefixOf` name) ["seed-", "parser-seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "tersus-parser-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 packageProcesses :: IO TestResult
 packageProcesses = do

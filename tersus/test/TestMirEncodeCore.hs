@@ -9,14 +9,17 @@ import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
 import AstData (readParsed)
+import Bootstrap (cachedSeed, compilerSnapshotHash, llvmOfOwned)
 import DataCodec (quote)
+import EmitterProvenance (emitterSourcesMatch)
 import FieldPaths (fieldPaths)
 import qualified Mir as M
 import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
+import MirHousekeeping (ownedToolWith)
 import MirMoves (liveness)
 import MirPass (programData)
-import Native (runWithInputFull)
+import Native (buildExecutable, cachedProgram, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
 import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest, worldReadersForTest)
 import StdLib (builtinFunct)
@@ -83,11 +86,25 @@ withProbe :: (FilePath -> IO TestResult) -> IO TestResult
 withProbe run = do
     available <- clangAvailable
     if not available then pure Nothing else do
-        built <- memoizedTestExecutable probeExecutable
-            (programExecutable "lib/mir/mir_encode_probe/mir_encode_probe.tersus" "mir-encode-probe")
+        built <- memoizedTestExecutable probeExecutable buildProbe
         case built of
             Error e -> pure (Just ("mir-encode-probe: " ++ e))
             Ok exe -> run exe
+
+buildProbe :: IO (Result FilePath String)
+buildProbe = do
+    same <- emitterSourcesMatch
+    if not same then programExecutable entry "mir-encode-probe" else do
+        key <- nativeCacheKey ["bootstrap-owned", entry, compilerSnapshotHash, runtimeIdentity]
+        case key of
+            Error e -> pure (Error e)
+            Ok complete -> cachedProgram "test-mir-encode-probe" complete "the test mir-encode-probe" $ \output -> do
+                seed <- cachedSeed
+                owned <- case seed of Error e -> pure (Error e); Ok emitter -> ownedToolWith emitter entry
+                ir <- case owned of Error e -> pure (Error e); Ok program -> llvmOfOwned program
+                case ir of Error e -> pure (Error e); Ok text -> buildExecutable output text
+  where
+    entry = "lib/mir/mir_encode_probe/mir_encode_probe.tersus"
 
 orElse :: TestResult -> TestResult -> TestResult
 orElse Nothing other = other
