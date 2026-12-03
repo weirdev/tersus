@@ -41,11 +41,17 @@ metadata preservation on compiler inputs.
 - **LLVM emission:** `lib/mir/emit/` is the production emitter.
   `LlvmEmit.hs` is deleted. Bootstrap uses the release asset pinned by
   `bootstrap/emitter.sha256`.
-- **Validation:** the `lib/validation/` package is the only production validator.
-  `SelfHostedMir` encodes its input and `ValidatorNative` builds and runs it;
-  an unmodelled program is refused, not sent to a Haskell fallback.
-  The old proof engine, validator and `SelfHostedProof` are deleted. The
-  bridge remains: replacing a validator is not the same as deleting its host.
+- **Validation and proof encoding:** the `lib/validation/` package is the only
+  production validator, and `lib/mir/encode/` (dispatched from
+  `lib/mir/emit/emit.tersus` via `pass validation-encode` /
+  `pass validation-mono-encode`, with on-demand refusal notes via
+  `pass validation-note` / `pass validation-mono-note`) encodes and serializes
+  its inputs in production. `ValidatorNative` prepares the logical or physical
+  MIR3 view, invokes the native emitter passes over pooled workers, and builds
+  and runs the compiled validator; an unmodelled program is refused, not sent to
+  a Haskell fallback. The old proof engine, validator and `SelfHostedProof` are
+  deleted; `SelfHostedMir.hs` remains only for legacy/interpreted parity tests
+  pending retirement.
 - **Builtin contracts:** `lib/stdlib.tersus` supplies them through
   `StdLibDefs`. `StdLib.hs` still contains 207 lines of primitive signatures
   and metadata; this is not an 839-line pending contract rewrite.
@@ -218,11 +224,13 @@ removed before completing erased declarations.
 `TestMirMono` checks canonical raw output, raw and actual pre-native-stage
 corpus inputs, metadata, refusals and mutation controls. The current
 `testHostValidation:emitter` group validates its functions.
-Compiled validation specializes through `lib/mir/validationmono/` on the same
-producer as the compiled validator. The pure `monomorphizeForValidation`
-remains independent for reference validation and comparison, including
-logical and physical proof input bytes. `MirCopies` still runs before
-specialization at link time.
+Compiled validation runs `lib/mir/validationmono/` and `lib/mir/encode/`
+together via `pass validation-mono-encode` / `pass validation-mono-note` (or
+`pass validation-encode` / `pass validation-note` when no generic functions
+exist) on the same producer as the compiled validator. The pure
+`monomorphizeForValidation` and `SelfHostedMir` remain independent for
+reference validation and comparison, including logical and physical proof input
+bytes. `MirCopies` still runs before specialization at link time.
 
 ### 2. Elaboration and the package frontend
 
@@ -682,11 +690,11 @@ Leave `MirLists` and `MirMoves` replacements until that design settles; the MIR
 lowering (above) keeps the check of moves in Haskell and does not touch them.
 Check fresh master before implementing each.
 
-`SelfHostedMir` is large but still tracks active validator changes. The standalone
-MIR3 encoder probe compares conservative tracked-borrow pruning, alias escapes,
-and held-reference write effects with Haskell; the production encoder is
-unchanged. Preserve `SelfHostedMir` until a Tersus frontend can supply the
-validator's complete input. Retire
+Production proof encoding and on-demand refusal notes now run in Tersus
+(`lib/mir/encode/`, dispatched from `lib/mir/emit/emit.tersus` via
+`pass validation-encode`, `pass validation-mono-encode`, `pass validation-note`,
+and `pass validation-mono-note`); `SelfHostedMir.hs` remains only for
+legacy/interpreted parity tests pending retirement. Retire
 `MirEval` rather than port it: it is the reference executor and cold-bootstrap
 runner until native replacements can build themselves without it.
 
