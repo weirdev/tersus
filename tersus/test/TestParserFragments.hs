@@ -2,6 +2,7 @@ module TestParserFragments
     ( parseExpression
     , parseStatement
     , parseStatementBlock
+    , parseStatementBlockFromSeed
     , parseStatementBlockWith
     , parseFile
     , parseFileWith
@@ -23,13 +24,20 @@ parseFile :: String -> Either String ParsedFile
 parseFile source = fst <$> parseFileWith emptyDecls source
 
 parseStatementBlockWith :: Decls -> String -> Either String ([Statement], Decls)
-parseStatementBlockWith declared source = do
-    (parsed, final) <- parseFileWith declared source
+parseStatementBlockWith = parseStatementBlockUsing parseFileWith
+
+parseStatementBlockUsing :: (Decls -> String -> Either String (ParsedFile, Decls)) -> Decls -> String -> Either String ([Statement], Decls)
+parseStatementBlockUsing parse declared source = do
+    (parsed, final) <- parse declared source
     if null (fileImports parsed) then Right (fileBody parsed, final)
     else Left "imports are not allowed in a statement fragment"
 
 parseStatementBlock :: String -> Either String [Statement]
 parseStatementBlock source = fst <$> parseStatementBlockWith emptyDecls source
+
+-- Lowering fixtures need an AST, not the production parser's native tools.
+parseStatementBlockFromSeed :: String -> Either String [Statement]
+parseStatementBlockFromSeed source = fst <$> parseStatementBlockUsing ParserSeed.parseFileWith emptyDecls source
 
 parseFragment :: String -> String -> Either String [Statement]
 parseFragment kind source = unsafePerformIO $ case File.writeFileRequest emptyDecls source of

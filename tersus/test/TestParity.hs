@@ -67,26 +67,23 @@ testParity :: Test
 testParity = TestList "testParity" parityGroups
 
 -- (the validator's cases and the MIR reader's build none of the same programs, so neither group repeats the other's setup;
--- the validation corpus is split across two groups so neither dominates an ordinary CI runner)
+-- the validation corpus is split across four groups so no single parity batch dominates an ordinary CI runner)
 parityGroups :: [Test]
 parityGroups =
-    [ TestList "testParity:validation:1/2"
-        [ sourceContainerCapabilities
-        , validatorBuilt
-        , TestParallel "validation" [TestCase (parityName c) (validationCase c) | (i, c) <- zip [0 :: Int ..] parityCases, even i]
-        , TestCase "validation summary" validationSummary
-        ]
-    , TestList "testParity:validation:2/2"
-        [ validatorBuilt
-        , TestParallel "validation" [TestCase (parityName c) (validationCase c) | (i, c) <- zip [0 :: Int ..] parityCases, odd i]
-        , TestCase "validation summary" validationSummary
-        ]
-    , TestList "testParity:mirReader"
+    [ TestList ("testParity:validation:" ++ show batch ++ "/4")
+        ([sourceContainerCapabilities | batch == 1]
+            ++ [ validatorBuilt
+               , TestParallel "validation" [TestCase (parityName c) (validationCase c) | (i, c) <- zip [0 :: Int ..] parityCases, i `mod` 4 == batch - 1]
+               , TestCase "validation summary" validationSummary
+               ])
+    | batch <- [1 .. 4 :: Int]
+    ]
+    ++ [ TestList "testParity:mirReader"
         [ validatorBuilt
         , TestParallel "mirReader" [TestCase (parityName c) (readerCase c) | c <- readerCases]
         , TestCase "mirReader summary" readerSummary
         ]
-    ]
+       ]
   where
     -- (the cases are timed, and the first validation of a process may build
     -- the compiled validator, which is not what they time)

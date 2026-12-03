@@ -82,7 +82,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified TestProgramBinary as ProgramBinary
 import TestProgramBuildIdentity (concreteBuildIdentity, approvedBuildIdentity)
 import qualified Control.Exception as Exception
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, SomeException, bracket, bracket_, bracketOnError, displayException, finally, mask, onException, throwIO, try)
@@ -96,7 +96,7 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, makeAbsolute, 
 import System.Environment (getExecutablePath, getProgName, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory, takeFileName)
-import System.IO (SeekMode (AbsoluteSeek), hClose)
+import System.IO (SeekMode (AbsoluteSeek), hClose, hPutStrLn, stderr)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.IO (FileLock, LockRequest (WriteLock), closeFd, waitToSetLock)
 import System.Posix.Process (getProcessID)
@@ -213,9 +213,10 @@ caseSlots = unsafePerformIO (getNumCapabilities >>= newQSem . max 1)
 runTest :: [String] -> Test -> IO TestSummary
 runTest prefixes (TestCase name resultIO) = bracket_ (waitQSem caseSlots) (signalQSem caseSlots) $ do
     started <- getMonotonicTime
-    resultOrCrash <- try (resultIO >>= \result -> Exception.evaluate (forceTestResult result) >> pure result) :: IO (Either SomeException TestResult)
+    let label = unwords (prefixes ++ [name])
+    resultOrCrash <- try (withSlowCaseDiagnostic label $ resultIO >>= \result -> Exception.evaluate (forceTestResult result) >> pure result) :: IO (Either SomeException TestResult)
     finished <- getMonotonicTime
-    let fullName = unwords (prefixes ++ [name]) ++ " (" ++ show (fromIntegral (round ((finished - started) * 10) :: Int) / 10 :: Double) ++ "s)"
+    let fullName = label ++ " (" ++ show (fromIntegral (round ((finished - started) * 10) :: Int) / 10 :: Double) ++ "s)"
     case resultOrCrash of
         Right Nothing -> do
             putStrLn $ "[PASS] " ++ fullName
@@ -242,6 +243,14 @@ runTest prefixes (TestParallel name tests) = do
     summaries <- forM vars (\var -> takeMVar var >>= either (\e -> throwIO (e :: SomeException)) pure)
     putStrLn ""
     pure (foldr combineSummaries (testSummary 0 0) summaries)
+
+-- Report only cases slow enough to matter; fast cases retain the ordinary output.
+withSlowCaseDiagnostic :: String -> IO a -> IO a
+withSlowCaseDiagnostic label action = do
+    enabled <- lookupEnv "TERSUS_TEST_LIVE_DIAGNOSTICS"
+    if enabled == Just "1"
+        then bracket (forkIO (threadDelay 30000000 >> hPutStrLn stderr ("[SLOW_CASE] " ++ label ++ " (still running after 30s)"))) killThread (const action)
+        else action
 
 -- The actions, at most the given number at once (each of them waits on processes it spawns, so a capability is not what
 -- bounds them), with their results in the order of the list; the first exception is raised again once all are done

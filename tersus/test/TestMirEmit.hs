@@ -12,13 +12,13 @@ import System.IO.Unsafe (unsafePerformIO)
 import Bootstrap (compilerSnapshotHash, emitWith, llvmOfOwned)
 import Native (runtimeIdentity)
 import qualified Modules
-import Native (buildExecutable, cachedProgram)
+import Native (buildExecutableFast, cachedProgram)
 import qualified TersusParser
 
 import Cli (World (..), noWorld, runProgramIn)
 import Compile (lowerSource)
 import EmitterProvenance (emitterSourcesMatch)
-import MirHousekeeping (cachedEmitter, insertOwnership, monomorphizeWith, ownershipTool)
+import MirHousekeeping (cachedEmitter, emitterEntry, insertOwnership, monomorphizeWith, ownershipTool, prepareEmitterInput)
 import qualified MirEval as Eval
 import Types (OwnershipFacts (..), Type (..))
 import TestStorage (pattern TList, pattern TBox)
@@ -356,9 +356,12 @@ nativeCheck name source = withEmitter $ \exe -> do
 
 outlineDispatch :: IO TestResult
 outlineDispatch = withEmitter $ \exe -> do
-    snapshot <- Modules.captureFilesystemInput Modules.defaultLoadOptions path Nothing
+    snapshot <- Modules.captureFilesystemInput Modules.defaultLoadOptions emitterEntry Nothing
+    same <- emitterSourcesMatch
     loaded <- case snapshot of
         Left err -> pure (Error err)
+        -- The compiler has already prepared the embedded emitter for this executable.
+        Right _ | same -> (`bindResult` (readProgram . snd)) <$> prepareEmitterInput
         Right captured -> cachedFilesystemSnapshot "owned" captured
     input <- mirDataOf "fn double(n: Int) -> Int { return n + n; }; return double(3);"
     backend <- lookupEnv "TERSUS_PARSER"
@@ -381,12 +384,12 @@ outlineDispatch = withEmitter $ \exe -> do
                                 (fnBlocks fn)
                             }
                         instrumented = program{progFunctions = Map.insert "outline" marked (progFunctions program)}
-                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity]
+                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity, "-O0"]
                         build output = do
                             ir <- llvmOfOwned instrumented
                             case ir of
                                 Error e -> pure (Error e)
-                                Ok outlineProbeIr -> buildExecutable output outlineProbeIr
+                                Ok outlineProbeIr -> buildExecutableFast [] output outlineProbeIr
                     key <- nativeCacheKey inputs
                     built <- case key of
                         Error err -> pure (Error err)
@@ -397,7 +400,6 @@ outlineDispatch = withEmitter $ \exe -> do
                             failures <- mapM (checkMode exe markedExe text) [[], ["ir"], ["outline"], ["bodies"]]
                             pure (firstFailure failures)
   where
-    path = "lib/mir/emit/emit.tersus"
     checkMode exe markedExe text args = do
         original@(code, output, errors) <- runExecutableBytes exe args text
         observed <- runExecutableBytes markedExe args text
