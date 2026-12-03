@@ -4,6 +4,14 @@ module MirPass
     , runPassWith
     , runPassWithWorker
     , validationMonoRequest
+    , validationEncodeRequest
+    , validationMonoEncodeRequest
+    , validationNoteRequest
+    , validationMonoNoteRequest
+    , runValidationEncodePassWith
+    , runValidationNotePassWith
+    , parseValidationEncodeResponse
+    , parseValidationNoteResponse
     , runMonoOwnershipPassWith
     , runPruneExpandPassWith
     , runFusedEmitPassWith
@@ -16,6 +24,7 @@ import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar
 import Control.Exception (IOException, SomeException, bracketOnError, mask, mask_, onException, try)
 import Data.Char (isSpace)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as Bytes
 import qualified Data.Map.Strict as Map
@@ -29,6 +38,7 @@ import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc)
 import System.Timeout (timeout)
 
+import qualified DataCodec
 import Mir (Lowered (..), Program (..))
 import MirCopiesNameProfile (nameProfilePrefix)
 import MirData (readCheckedLoweredBytes, readProgramBytes, writeCheckedLowered)
@@ -332,6 +342,109 @@ programData program = writeCheckedLowered (Lowered program Set.empty Set.empty S
 
 validationMonoRequest :: String -> String
 validationMonoRequest input = "pass validation-mono\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
+
+physicalSuffix :: Bool -> String
+physicalSuffix True = " physical"
+physicalSuffix False = ""
+
+validationEncodeRequest :: Bool -> String -> String
+validationEncodeRequest physical input =
+    "pass validation-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input
+
+validationMonoEncodeRequest :: Bool -> String -> String
+validationMonoEncodeRequest physical input =
+    "pass validation-mono-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
+
+validationNoteRequest :: Bool -> String -> Int -> Int -> String -> String
+validationNoteRequest physical targetName blockId stepIndex input =
+    "pass validation-note" ++ physicalSuffix physical ++ " " ++ DataCodec.quote targetName ++ " " ++ show blockId ++ " " ++ show stepIndex
+        ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input
+
+validationMonoNoteRequest :: Bool -> String -> Int -> Int -> String -> String
+validationMonoNoteRequest physical targetName blockId stepIndex input =
+    let quotedName = DataCodec.quote targetName
+     in "pass validation-mono-note" ++ physicalSuffix physical ++ " " ++ quotedName ++ " " ++ show blockId ++ " " ++ show stepIndex
+            ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [quotedName, input]
+
+runValidationEncodePassWith :: IO (Result FilePath String) -> String -> IO (Result (Either String [(String, String)]) String)
+runValidationEncodePassWith tool input = do
+    made <- tool
+    case made of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            (code, out, errors) <- runToolString executable input
+            pure $ case code of
+                ExitFailure n -> Error ("the validation encoder exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+                ExitSuccess
+                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                    | not (null (trim errors)) -> Error ("the validation encoder reported: " ++ trimEnd (decodeUtf8 errors))
+                    | otherwise -> parseValidationEncodeResponse out
+
+runValidationNotePassWith :: IO (Result FilePath String) -> String -> IO (Result (Maybe String) String)
+runValidationNotePassWith tool input = do
+    made <- tool
+    case made of
+        Error e -> pure (Error e)
+        Ok executable -> do
+            (code, out, errors) <- runToolString executable input
+            pure $ case code of
+                ExitFailure n -> Error ("the validation note pass exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
+                ExitSuccess
+                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
+                    | not (null (trim errors)) -> Error ("the validation note pass reported: " ++ trimEnd (decodeUtf8 errors))
+                    | otherwise -> parseValidationNoteResponse out
+
+parseValidationEncodeResponse :: String -> Result (Either String [(String, String)]) String
+parseValidationEncodeResponse out = case break (== '\n') out of
+    (line, "\n") | "ERR " `isPrefixOf` line ->
+        stage "the validation encoder wrote an unreadable error: "
+            (DataCodec.tokenize line `bindResult` DataCodec.parseLine (DataCodec.expect "ERR" *> DataCodec.name))
+            `bindResult` (Ok . Left)
+    (firstLine, '\n' : rest) -> case parseOkHeader firstLine of
+        Error e -> Error ("the validation encoder wrote an unreadable response: " ++ e)
+        Ok count -> mapResult Right (parseEncodedEntries count rest)
+    _ -> Error "the validation encoder wrote an unreadable response"
+
+parseOkHeader :: String -> Result Int String
+parseOkHeader line =
+    DataCodec.tokenize line
+        `bindResult` DataCodec.parseLine (DataCodec.expect "OK" *> DataCodec.int)
+        `bindResult` \count -> if count >= 0 then Ok count else Error "negative entry count"
+
+parseEncodedEntries :: Int -> String -> Result [(String, String)] String
+parseEncodedEntries total = go total []
+  where
+    go 0 acc "" = Ok (reverse acc)
+    go 0 _ _ = Error "the validation encoder wrote trailing output"
+    go remaining acc text = case break (== '\n') text of
+        (header, '\n' : afterHeader) ->
+            stage "the validation encoder wrote an unreadable entry header: "
+                (DataCodec.tokenize header `bindResult` DataCodec.parseLine ((,) <$> (DataCodec.expect "ENTRY" *> DataCodec.name) <*> DataCodec.int))
+                `bindResult` \(entryName, byteLen) ->
+                    if byteLen < 0
+                        then Error "the validation encoder wrote a negative entry length"
+                        else case splitExact byteLen afterHeader of
+                            Just (payload, '\n' : more) ->
+                                let remaining' = remaining - 1
+                                 in remaining' `seq` go remaining' ((entryName, payload) : acc) more
+                            _ -> Error "the validation encoder wrote a truncated entry"
+        _ -> Error "the validation encoder wrote a truncated entry header"
+
+splitExact :: Int -> String -> Maybe (String, String)
+splitExact n xs = go n xs []
+  where
+    go 0 rest acc = Just (reverse acc, rest)
+    go _ [] _ = Nothing
+    go k (c : cs) acc = let k' = k - 1 in k' `seq` go k' cs (c : acc)
+
+parseValidationNoteResponse :: String -> Result (Maybe String) String
+parseValidationNoteResponse "NONE\n" = Ok Nothing
+parseValidationNoteResponse out = case break (== '\n') out of
+    (line, "\n") | "NOTE " `isPrefixOf` line ->
+        stage "the validation note pass wrote an unreadable note: "
+            (DataCodec.tokenize line `bindResult` DataCodec.parseLine (DataCodec.expect "NOTE" *> DataCodec.name))
+            `bindResult` (Ok . Just)
+    _ -> Error "the validation note pass wrote an unreadable response"
 
 runPassWith :: IO (Result FilePath String) -> String -> String -> IO (Result Program String)
 runPassWith tool label input = do

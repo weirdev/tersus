@@ -17,13 +17,24 @@ import FieldPaths (fieldPaths)
 import qualified Mir as M
 import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
-import MirHousekeeping (ownedToolWith)
+import MirHousekeeping (emitterForIdentity, emitterIdentity, ownedToolWith)
+import MirMono (monomorphizeForValidation)
 import MirMoves (liveness)
-import MirPass (programData)
+import MirPass
+    ( parseValidationEncodeResponse
+    , parseValidationNoteResponse
+    , programData
+    , runValidationEncodePassWith
+    , runValidationNotePassWith
+    , validationEncodeRequest
+    , validationMonoEncodeRequest
+    , validationMonoNoteRequest
+    , validationNoteRequest
+    )
 import Native (buildExecutable, cachedProgram, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
 import Pretty (renderExpression, renderType, renderVarProof)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, obligationNotePrepared, trackedBorrowsForTest, validationLivenessForTest, worldReadersForTest)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, obligationNotePrepared, retainValidationTemplates, trackedBorrowsForTest, validationLivenessForTest, validationView, worldReadersForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -106,6 +117,8 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "program-level encoder matches encodePrepared across structs, enums, loops, refs, calls, witnesses, rules, and main" encodeProgramMultiParity
     , TestCase "program-level encoder matches encodePrepared refusal order and exact messages" encodeProgramRefusalParity
     , TestCase "obligation-note probe matches obligationNotePrepared across assertions, casts, first renote, loop invariants, and measures" obligationNoteParity
+    , TestCase "validation encode and note request builders and response parsers handle OK, ERR, NOTE, NONE, escapes, and malformed replies" validationPassProtocolParity
+    , TestCase "emitter validation-encode and validation-note passes match Haskell across non-mono, mono, refusals, notes, and worker framing" emitterValidationPassParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -3420,3 +3433,200 @@ obligationNoteParity = withProbe $ \exe -> case compileSource noteSrc of
         , "xs = [1, 2];"
         , "return checkAll(Choice::Num { n: 3 }, &xs, 2);"
         ]
+
+validationPassProtocolParity :: IO TestResult
+validationPassProtocolParity = pure $
+    testAssertEq (validationEncodeRequest False sample) ("pass validation-encode\nprogram 2\n" ++ sample)
+        `orElse` testAssertEq (validationEncodeRequest True sample) ("pass validation-encode physical\nprogram 2\n" ++ sample)
+        `orElse` testAssertTrue (("pass validation-mono-encode\nprogram 2\n" ++ sample) `isPrefixOf` validationMonoEncodeRequest False sample)
+        `orElse` testAssertTrue (("pass validation-mono-encode physical\nprogram 2\n" ++ sample) `isPrefixOf` validationMonoEncodeRequest True sample)
+        `orElse` testAssertEq (validationNoteRequest False "fn \"a\"\30\n" 3 (-1) sample)
+            ("pass validation-note \"fn \\x22a\\x22\\x1E\\x0A\" 3 -1\nprogram 2\n" ++ sample)
+        `orElse` testAssertEq (validationNoteRequest True "main" 0 2 sample)
+            ("pass validation-note physical \"main\" 0 2\nprogram 2\n" ++ sample)
+        `orElse` testAssertTrue (("pass validation-mono-note \"f<2>\" 1 0\nprogram 2\n" ++ sample) `isPrefixOf` validationMonoNoteRequest False "f<2>" 1 0 sample)
+        `orElse` testAssertTrue (("pass validation-mono-note physical \"f<2>\" 1 0\nprogram 2\n" ++ sample) `isPrefixOf` validationMonoNoteRequest True "f<2>" 1 0 sample)
+        `orElse` testAssertEq (parseValidationEncodeResponse "OK 0\n") (Ok (Right []))
+        `orElse` testAssertEq
+            (parseValidationEncodeResponse "OK 2\nENTRY \"f\" 3\nabc\nENTRY \"g\\x1E\\x0A\\xC3\\xA9\" 5\n0\ni 1\n")
+            (Ok (Right [("f", "abc"), ("g\30\n\233", "0\ni 1")]))
+        `orElse` testAssertEq
+            (parseValidationEncodeResponse "ERR \"a main function with parameters\"\n")
+            (Ok (Left "a main function with parameters"))
+        `orElse` testAssertEq
+            (parseValidationEncodeResponse "ERR \"bad\\x1E\\x0A\\x22quote\\x22\\xC3\\xA9\"\n")
+            (Ok (Left "bad\30\n\"quote\"\233"))
+        `orElse` assertErr (parseValidationEncodeResponse "OK -1\n")
+        `orElse` assertErr (parseValidationEncodeResponse "OK 0\ntrailing\n")
+        `orElse` assertErr (parseValidationEncodeResponse "OK 1\nENTRY \"f\" -1\n\n")
+        `orElse` assertErr (parseValidationEncodeResponse "OK 1\nENTRY \"f\" 5\nabc\n")
+        `orElse` assertErr (parseValidationEncodeResponse "ERR unquoted\n")
+        `orElse` assertErr (parseValidationEncodeResponse "ERR \"a\"\nextra\n")
+        `orElse` testAssertEq (parseValidationNoteResponse "NONE\n") (Ok Nothing)
+        `orElse` testAssertEq (parseValidationNoteResponse "NOTE \"x > 0\"\n") (Ok (Just "x > 0"))
+        `orElse` testAssertEq
+            (parseValidationNoteResponse "NOTE \"bad\\x1E\\x0A\\x22note\\x22\\xC3\\xA9\"\n")
+            (Ok (Just "bad\30\n\"note\"\233"))
+        `orElse` assertErr (parseValidationNoteResponse "NOTE unquoted\n")
+        `orElse` assertErr (parseValidationNoteResponse "NOTE \"x > 0\"\nextra\n")
+        `orElse` assertErr (parseValidationNoteResponse "BAD\n")
+  where
+    sample = "tersus-mir 3\ndata 0\n"
+    assertErr (Error _) = Nothing
+    assertErr (Ok v) = Just ("expected parse failure, got Ok " ++ show v)
+
+emitterValidationPassParity :: IO TestResult
+emitterValidationPassParity = do
+    available <- clangAvailable
+    if not available then pure Nothing else do
+        selected <- emitterIdentity
+        case selected of
+            Error e -> pure (Just ("emitterIdentity: " ++ e))
+            Ok producer -> do
+                let emitter = emitterForIdentity producer
+                r1 <- checkEncodeNonMono emitter False nonMonoSrc
+                r2 <- checkEncodePhysical emitter
+                r3 <- checkEncodeMono emitter False monoSrc
+                r4 <- checkEncodeMono emitter True monoSrc
+                r5 <- checkRefusalControlBytes emitter
+                r6 <- checkNoteNonMono emitter
+                r7 <- checkNoteMono emitter
+                pure (foldr orElse Nothing [r1, r2, r3, r4, r5, r6, r7])
+  where
+    l = M.Local
+    bb = M.BlockId
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    nonMonoSrc = unlines
+        [ "struct Pos { v: Int } invariant [{ affirm v >= 0; }];"
+        , "fn addOne(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x + 1; }] { return x + 1; };"
+        , "p = Pos { v: 2 };"
+        , "return addOne(p.v);"
+        ]
+    monoSrc = unlines
+        [ "fn count<n>(a: Array<Int, n>) -> Int [{ }] [{ affirm return = n; }] { affirm size(a) = n; return n; };"
+        , "return count(#[1, 2]);"
+        ]
+    noteSrc = unlines
+        [ "fn checkPos(x: Int) -> Int [{ affirm x > 0; }] { affirm x > 0; return x; };"
+        , "return checkPos(1);"
+        ]
+    monoNoteSrc = unlines
+        [ "fn countPos<n>(a: Array<Int, n>, x: Int) -> Int [{ affirm x > 0; }] [{ affirm return >= n; }] {"
+        , "    affirm size(a) = n;"
+        , "    affirm x > 0;"
+        , "    return n + x;"
+        , "};"
+        , "return countPos(#[1, 2], 3);"
+        ]
+    checkEncodeNonMono emitter physical src = case compileSource src of
+        Error e -> pure (Just e)
+        Ok prog -> case scalarFixture id prog of
+            Error e -> pure (Just e)
+            Ok (mirText, decoded) -> case prepareEncodedTexts (encodePrepared physical decoded) of
+                Error e -> pure (Just e)
+                Ok expected -> do
+                    actual <- runValidationEncodePassWith emitter (validationEncodeRequest physical mirText)
+                    pure (testAssertEq actual (Ok (Right expected)))
+    checkEncodePhysical emitter = case scalarFixture id physProg of
+        Error e -> pure (Just e)
+        Ok (mirText, decoded) -> case prepareEncodedTexts (encodePrepared True decoded) of
+            Error e -> pure (Just e)
+            Ok expected -> do
+                actual <- runValidationEncodePassWith emitter (validationEncodeRequest True mirText)
+                pure (testAssertEq actual (Ok (Right expected)))
+      where
+        physFn = M.Function "idGeneric" [l 1, l 2] (Just TInt)
+            (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl (TParam "T") (Just "x")), (l 2, M.LocalDecl TInt (Just "n"))])
+            (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (M.Copy (l 2)))] M.Return))
+            [] ["T"] [] [] [] M.emptySpec
+        physMain = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+            (Map.singleton (bb 0) (M.BasicBlock
+                [ M.Ghost Map.empty (M.GhostFunction "idGeneric" "idGeneric" False)
+                , set 0 (M.Use (int 7))
+                ] M.Return))
+            [] [] [] [] [] M.emptySpec
+        physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    checkEncodeMono emitter physical src = case lowerSource False src of
+        Error e -> pure (Just e)
+        Ok raw -> case validationView physical raw of
+            Left e -> pure (Just ("validationView failed: " ++ e))
+            Right view -> case scalarFixture id view of
+                Error e -> pure (Just e)
+                Ok (mirText, decoded) ->
+                    let prepared = retainValidationTemplates decoded (monomorphizeForValidation decoded)
+                     in case prepareEncodedTexts (encodePrepared physical prepared) of
+                            Error e -> pure (Just e)
+                            Ok expected -> do
+                                actual <- runValidationEncodePassWith emitter (validationMonoEncodeRequest physical mirText)
+                                pure $ testAssertTrue ("count<2>" `elem` map fst expected)
+                                    `orElse` testAssertEq actual (Ok (Right expected))
+    checkRefusalControlBytes emitter = case scalarFixture id badProg of
+        Error e -> pure (Just e)
+        Ok (mirText, decoded) -> case encodePrepared False decoded of
+            Right _ -> pure (Just "expected Haskell refusal on Move in badName fixture")
+            Left expectedErr -> do
+                actual <- runValidationEncodePassWith emitter (validationEncodeRequest False mirText)
+                pure $ testAssertEq expectedErr ("an operation in " ++ badName)
+                    `orElse` testAssertEq actual (Ok (Left expectedErr))
+      where
+        badName = "bad\30\nfn"
+        badFn = M.Function badName [l 1] (Just TInt)
+            (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl TInt (Just "x"))])
+            (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (M.Move (l 1)))] M.Return))
+            [] [] [] [] [] M.emptySpec
+        badMain = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+            (Map.singleton (bb 0) (M.BasicBlock
+                [ M.Ghost Map.empty (M.GhostFunction badName badName False)
+                , set 0 (M.Use (int 0))
+                ] M.Return))
+            [] [] [] [] [] M.emptySpec
+        badProg = M.Program Map.empty (Map.singleton badName badFn) badMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    probesOf entries =
+        [ (fnName, bid, stp)
+        | (fnName, (MList blks, _, _)) <- entries
+        , MData _ bfields <- blks
+        , Just (MInt bidI) <- [lookup "id" bfields]
+        , let bid = fromIntegral bidI
+              stepCount = case lookup "steps" bfields of Just (MList ss) -> length ss; _ -> 0
+        , stp <- [0 .. stepCount]
+        ]
+    checkNoteNonMono emitter = case compileSource noteSrc of
+        Error e -> pure (Just e)
+        Ok prog -> case scalarFixture id prog of
+            Error e -> pure (Just e)
+            Ok (mirText, decoded) -> case encodePrepared False decoded of
+                Left e -> pure (Just e)
+                Right entries ->
+                    let found = [(q, t) | q@(fnName, bid, stp) <- probesOf entries, Just t <- [obligationNotePrepared False decoded fnName bid stp]]
+                     in case found of
+                            [] -> pure (Just "noteSrc produced no obligation notes")
+                            ((fnName, bid, stp), expectedText) : _ -> do
+                                hit <- runValidationNotePassWith emitter (validationNoteRequest False fnName bid stp mirText)
+                                miss <- runValidationNotePassWith emitter (validationNoteRequest False "main" 999 0 mirText)
+                                pure $ testAssertEq hit (Ok (Just expectedText))
+                                    `orElse` testAssertEq miss (Ok Nothing)
+    checkNoteMono emitter = case lowerSource False monoNoteSrc of
+        Error e -> pure (Just e)
+        Ok raw -> case validationView False raw of
+            Left e -> pure (Just ("validationView failed: " ++ e))
+            Right view -> case scalarFixture id view of
+                Error e -> pure (Just e)
+                Ok (mirText, decoded) ->
+                    let prepared = retainValidationTemplates decoded (monomorphizeForValidation decoded)
+                     in case encodePrepared False prepared of
+                            Left e -> pure (Just e)
+                            Right entries ->
+                                let found =
+                                        [ (q, t)
+                                        | q@(fnName, bid, stp) <- probesOf entries
+                                        , fnName == "countPos<2>"
+                                        , Just t <- [obligationNotePrepared False prepared fnName bid stp]
+                                        ]
+                                 in case found of
+                                        [] -> pure (Just "monoNoteSrc produced no obligation notes for countPos<2>")
+                                        ((fnName, bid, stp), expectedText) : _ -> do
+                                            hit <- runValidationNotePassWith emitter (validationMonoNoteRequest False fnName bid stp mirText)
+                                            miss <- runValidationNotePassWith emitter (validationMonoNoteRequest False "countPos<2>" 999 0 mirText)
+                                            pure $ testAssertEq hit (Ok (Just expectedText))
+                                                `orElse` testAssertEq miss (Ok Nothing)
