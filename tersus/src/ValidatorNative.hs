@@ -1,9 +1,12 @@
 -- The validator written in Tersus (lib/validation/), compiled to
 -- native code and run as a program: this is how every program is
--- validated. The bridge (SelfHostedMir.encode) makes the data the
--- validator checks; this module writes it in the text the validator's
--- driver (lib/validation/driver.tersus) reads, runs the compiled
--- validator on it, and reads its verdict back. The validator is built as
+-- validated. The native encoder in the emitter (lib/mir/encode/, via
+-- pass validation-encode / pass validation-mono-encode) serializes each
+-- function into the text the validator's driver
+-- (lib/validation/driver.tersus) reads; this module runs the compiled
+-- validator on it, reads its verdict back, and looks up obligation notes
+-- on demand (pass validation-note / pass validation-mono-note) when a
+-- check is refused. The validator is built as
 -- MirHousekeeping builds the checker and the eraser (by the emitter in the
 -- cache) and kept in the cache under a name made of everything it is made
 -- of. It is built without being validated: it is the bootstrap, and it is
@@ -14,11 +17,10 @@
 module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareEncodedTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
-import Data.List (foldl', isSuffixOf, sortOn)
+import Data.List (isSuffixOf, sortOn)
 import Data.Char (isSpace)
 import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
-import Control.Monad (when)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8 as BS
@@ -38,10 +40,11 @@ import MirEval (MirValue (..))
 import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValidatorFrom,
     emitterIdentity, emitterForIdentity, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorFor, nativeStorage, prepareBootstrap,
     cachedPreparedInput)
-import MirPass (programData, runPassWith, validationMonoRequest)
+import MirPass (programData, runValidationEncodePassWith, runValidationNotePassWith, validationEncodeRequest,
+    validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputFull, raiseStack)
-import SelfHostedMir (encode, encodeLibrary, encodePrepared, encodePreparedTasks, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
+import SelfHostedMir (encode, encodeLibrary, encodePrepared, needsValidationMono, obligationNotePrepared, retainValidationTemplates, validationView)
 import Syntax (parseImplCheckName)
 import Utils (Result (..), mapResult)
 
@@ -64,20 +67,65 @@ validateCompiledUncached :: M.Program -> Result () String
 validateCompiledUncached = validateWith False False
 
 -- The native storage library (lib/std/lists/lists.tersus and lib/std/box/box.tersus, linked),
--- with a List and a Box as the structs they are (SelfHostedMir.encodeLibrary)
+-- with a List and a Box as the structs they are (physical validation encoding)
 validateLibrary :: M.Program -> Result () String
 validateLibrary = validateWith True True
 
 validateWith :: Bool -> Bool -> M.Program -> Result () String
 validateWith physical caching program = unsafePerformIO $ do
-    prepared <- prepareValidationWith (nativeValidationPass Nothing) physical program
-    case prepared of
+    encoded <- encodeNative physical program
+    case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view) -> case prepareEncodedTexts (encodePrepared physical view) of
-            Error e -> pure (Error e)
-            Ok texts -> validateTexts (verdicts producer caching) (PreparedNotes view) physical texts
+        Ok (producer, view, mirText, texts) ->
+            validateTexts
+                (verdicts (Just producer) caching)
+                (NativeNotes (nativeNoteFor producer (emitterForIdentity producer) physical view mirText))
+                physical
+                texts
 
 type EmitterProducer = (Bool, String, FilePath)
+
+encodeRequest :: Bool -> M.Program -> String -> String
+encodeRequest physical view input
+    | needsValidationMono view = validationMonoEncodeRequest physical input
+    | otherwise = validationEncodeRequest physical input
+
+noteRequest :: Bool -> M.Program -> String -> Int -> Int -> String -> String
+noteRequest physical view name block step input
+    | needsValidationMono view = validationMonoNoteRequest physical name block step input
+    | otherwise = validationNoteRequest physical name block step input
+
+prepareViewData :: Bool -> M.Program -> Result (M.Program, String) String
+prepareViewData physical raw = case validationView physical raw of
+    Left what -> Error (unmodeledFeature what)
+    Right view -> mapResult ((,) view) (programData view)
+
+encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, String)] String)
+encodeViewWith producer emitter physical view mirText = do
+    encoded <- guardEmitterDirectory producer $
+        runValidationEncodePassWith emitter (encodeRequest physical view mirText)
+    pure $ case encoded of
+        Error e -> Error e
+        Ok (Left refusal) -> Error (unmodeledFeature refusal)
+        Ok (Right texts) -> Ok texts
+
+encodeNative :: Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, String)]) String)
+encodeNative physical raw = case prepareViewData physical raw of
+    Error e -> pure (Error e)
+    Ok (view, mirText) -> do
+        selected <- emitterIdentity
+        case selected of
+            Error e -> pure (Error e)
+            Ok producer -> mapResult (\texts -> (producer, view, mirText, texts)) <$>
+                encodeViewWith producer (emitterForIdentity producer) physical view mirText
+
+nativeNoteFor :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> String -> Int -> Int -> IO (Maybe String)
+nativeNoteFor producer emitter physical view mirText name block step = do
+    result <- guardEmitterDirectory producer $
+        runValidationNotePassWith emitter (noteRequest physical view name block step mirText)
+    pure $ case result of
+        Ok note -> note
+        Error _ -> Nothing
 
 prepareValidationWith :: (String -> IO (Result (a, M.Program) String)) -> Bool -> M.Program -> IO (Result (Maybe a, M.Program) String)
 prepareValidationWith run physical raw = case validationView physical raw of
@@ -87,17 +135,6 @@ prepareValidationWith run physical raw = case validationView physical raw of
         | otherwise -> case programData view of
             Error e -> pure (Error e)
             Ok input -> fmap (mapResult (\(producer, mono) -> (Just producer, retainValidationTemplates view mono))) (run (validationMonoRequest input))
-
-nativeValidationPass :: Maybe EmitterProducer -> String -> IO (Result (EmitterProducer, M.Program) String)
-nativeValidationPass given request = do
-    selected <- maybe emitterIdentity (pure . Ok) given
-    case selected of
-        Error e -> pure (Error e)
-        Ok producer -> validationPassFor producer (emitterForIdentity producer) request
-
-validationPassFor :: EmitterProducer -> IO (Result FilePath String) -> String -> IO (Result (EmitterProducer, M.Program) String)
-validationPassFor producer emitter request = guardEmitterDirectory producer $
-    fmap (mapResult ((,) producer)) (runPassWith emitter "the validation monomorphization pass" request)
 
 -- The same, run by the validator the first argument gives
 prepareTexts :: Bool -> M.Program -> Result [(String, String)] String
@@ -113,7 +150,10 @@ prepareEncodedTexts encoded = case encoded of
 unmodeledFeature :: String -> String
 unmodeledFeature what = "the program uses a feature the Tersus validator does not model yet: " ++ what
 
-data ValidationNotes = PreparedNotes M.Program | ReceiptNotes (IO (Result M.Program String))
+data ValidationNotes
+    = PreparedNotes M.Program
+    | ReceiptNotes (IO (Result M.Program String))
+    | NativeNotes (String -> Int -> Int -> IO (Maybe String))
 
 validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> Bool -> [(String, String)] -> IO (Result () String)
 validateTexts check notes physical texts = do
@@ -122,24 +162,25 @@ validateTexts check notes physical texts = do
         Error e -> pure (Error e)
         Ok results -> case [(index, verdict) | (index, Just verdict@(status, _, _)) <- zip [0 ..] results, status /= 0] of
             [] -> pure (Ok ())
-            (index, verdict@(status, _, _)) : _ -> do
+            (index, verdict@(status, block, step)) : _ -> do
                 let name = fst (texts !! index)
-                view <- if status == 1 then noteView else pure Nothing
-                pure (Error (refusalMessage physical view name verdict))
+                note <- if status == 1 then lookupNote name block step else pure Nothing
+                pure (Error (refusalMessage note name verdict))
   where
-    noteView = case notes of
-        PreparedNotes view -> pure (Just view)
+    lookupNote name block step = case notes of
+        NativeNotes lookupFn -> lookupFn name block step
+        PreparedNotes view -> pure (obligationNotePrepared physical view name block step)
         ReceiptNotes prepare -> do
             reconstructed <- prepare
             pure $ case reconstructed of
-                Ok view | prepareEncodedTexts (encodePrepared physical view) == Ok texts -> Just view
+                Ok view | prepareEncodedTexts (encodePrepared physical view) == Ok texts -> obligationNotePrepared physical view name block step
                 _ -> Nothing
 
-refusalMessage :: Bool -> Maybe M.Program -> String -> (Int, Int, Int) -> String
-refusalMessage physical program name (status, block, step) = case status of
-    1 -> case (program >>= \view -> obligationNotePrepared physical view name block step, parseImplCheckName name) of
-        (Just note, Just (trait, owner, function)) -> "impl " ++ trait ++ " for " ++ owner ++ ": " ++ function ++ " does not meet what " ++ trait ++ " declares: could not prove " ++ note
-        (Just note, Nothing) -> "Could not prove: " ++ note ++ " (in " ++ shown ++ ")"
+refusalMessage :: Maybe String -> String -> (Int, Int, Int) -> String
+refusalMessage note name (status, block, step) = case status of
+    1 -> case (note, parseImplCheckName name) of
+        (Just text, Just (trait, owner, function)) -> "impl " ++ trait ++ " for " ++ owner ++ ": " ++ function ++ " does not meet what " ++ trait ++ " declares: could not prove " ++ text
+        (Just text, Nothing) -> "Could not prove: " ++ text ++ " (in " ++ shown ++ ")"
         _ -> "Could not prove: an obligation could not be proved by the Tersus validator (in " ++ shown ++ ", block " ++ show block ++ ", step " ++ show step ++ ")"
     2 -> unmodeledMessage ("an operation in " ++ name ++ ", block " ++ show block)
     3 -> unmodeledMessage ("the control flow of " ++ name)
@@ -154,44 +195,32 @@ refusalMessage physical program name (status, block, step) = case status of
 -- Every function of a program checked, not only those before the first refused (as validateCompiled checks them),
 -- with the verdicts validateCompiled keeps on disk: what each function refused, or that the validator could not
 -- check it, in the program's order.
---
--- Each worker serializes and releases its function's proof text; keeping every text exhausted the Host runner.
 validationRefusals :: M.Program -> IO (Result [String] String)
 validationRefusals raw = do
-    prepared <- prepareValidationWith (nativeValidationPass Nothing) False raw
-    case prepared of
+    encoded <- encodeNative False raw
+    case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view) -> case encodePreparedTasks False view of
-            Left what -> pure (Error (unmodeledFeature what))
-            Right tasks -> stream producer view tasks
+        Ok (producer, view, mirText, texts) -> stream producer view mirText texts
   where
-    stream producer view tasks = do
-        sized <- evaluate (forcedSpine tasks)
-        selected <- maybe emitterIdentity (pure . Ok) producer
-        case selected of
-            Error e -> pure (Error e)
-            Ok identity -> guardEmitterDirectory identity $ do
-                namespace <- validatorKeyFor identity
-                built <- validatorExecutableFor identity
-                case (namespace, built) of
-                    (Error e, _) -> pure (Error e)
-                    (_, Error e) -> pure (Error e)
-                    (Ok key, Ok exe) -> do
-                        _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe)
-                        let check (_, _, encoded) = case encoded of
-                                Left what -> pure (Left (unmodeledFeature what))
-                                Right function -> case serializeFunction function of
-                                    Left e -> pure (Left e)
-                                    Right text -> Right <$> storedOrChecked key (pure (Ok exe)) text
-                        checked <- inParallelBy (\(_, blocks, _) -> blocks) check sized
-                        pure $ case [e | Left e <- checked] of
-                            e : _ -> Error e
-                            [] -> Ok [message | ((name, _, _), Right outcome) <- zip sized checked, Just message <- [failure view name outcome]]
-    forcedSpine items = foldr (\(name, blocks, _) rest -> fullyEvaluated name `seq` blocks `seq` rest) () items `seq` items
-    failure _ name (Error e) = Just ("the compiled validator could not check " ++ name ++ ": " ++ e)
-    failure view name (Ok verdict@(status, _, _))
-        | status /= 0 = Just (refusalMessage False (Just view) name verdict)
-        | otherwise = Nothing
+    stream producer view mirText texts = guardEmitterDirectory producer $ do
+        namespace <- validatorKeyFor producer
+        built <- validatorExecutableFor producer
+        case (namespace, built) of
+            (Error e, _) -> pure (Error e)
+            (_, Error e) -> pure (Error e)
+            (Ok key, Ok exe) -> do
+                _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe `seq` forcedTexts texts)
+                checked <- inParallelBy (length . snd) (\(_, text) -> storedOrChecked key (pure (Ok exe)) text) texts
+                messages <- mapM (\((name, _), outcome) -> failure producer view mirText name outcome) (zip texts checked)
+                pure (Ok [message | Just message <- messages])
+    forcedTexts items = foldr (\(name, text) rest -> fullyEvaluated name `seq` fullyEvaluated text `seq` rest) () items
+    failure _ _ _ name (Error e) = pure (Just ("the compiled validator could not check " ++ name ++ ": " ++ e))
+    failure producer view mirText name (Ok verdict@(status, block, step))
+        | status == 0 = pure Nothing
+        | status == 1 = do
+            note <- nativeNoteFor producer (emitterForIdentity producer) False view mirText name block step
+            pure (Just (refusalMessage note name verdict))
+        | otherwise = pure (Just (refusalMessage Nothing name verdict))
 
 inBatches :: Int -> ([a] -> IO (Result [String] String)) -> [a] -> IO (Result [String] String)
 inBatches size work items = go items []
@@ -430,19 +459,6 @@ serializeValue value = case value of
     MEmpty -> Left "an empty value in the data for the validator"
     MRef _ _ -> Left "a reference value in the data for the validator"
 
--- How large the text of a function is, roughly, for the order the functions are checked in; it evaluates everything
--- serializeFunction reads
-functionSize :: (MirValue, MirValue, Integer) -> Int
-functionSize (blocks, initial, entry) = entry `seq` valueSize blocks + valueSize initial
-
-valueSize :: MirValue -> Int
-valueSize value = case value of
-    MInt n -> n `seq` 1
-    MBool b -> b `seq` 1
-    MList values -> foldl' (\total v -> total + valueSize v) 1 values
-    MData name fields -> fullyEvaluated name `seq` foldl' (\total (_, v) -> total + valueSize v) (length name) fields
-    _ -> 1
-
 -- Overlap full validator self-validation with the other post-E1 tool builds.
 cachedBootstrapEmitter :: IO (Result FilePath String)
 cachedBootstrapEmitter = do
@@ -500,13 +516,10 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
                                 Nothing -> do
                                     built <- emitterForIdentity producer
                                     pure (case built of Ok path -> Just path; Error _ -> Nothing, built)
-                            pass = validationPassFor producer emitter
-                            prepare physical raw = mapResult snd <$> prepareValidationWith pass physical raw
-                            buildSide physical raw = do
-                                view <- prepare physical raw
-                                pure $ case view of
-                                    Error e -> Error e
-                                    Ok p -> mapResult ((,) p) (prepareEncodedTexts (encodePrepared physical p))
+                            buildSide physical raw = case prepareViewData physical raw of
+                                Error e -> pure (Error e)
+                                Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
+                                    encodeViewWith producer emitter physical view mirText
                         views <- newIORef Nothing
                         stored <- cachedPreparedInput "validator-selfcheck" [] validChecks $ case nativeStorage of
                             Error e -> pure (Error ("the native storage library: " ++ e))
@@ -528,12 +541,20 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
                                 Just (libraryTexts, ownTexts) -> do
                                     fresh <- readIORef views
                                     let library = case nativeStorage of Ok (_, value) -> value; Error e -> error e
-                                        notesFor physical raw pick = case fresh of
-                                            Just pair -> PreparedNotes (pick pair)
-                                            Nothing -> ReceiptNotes (prepare physical raw)
+                                        notesFor physical raw expectedTexts pick = case fresh of
+                                            Just pair ->
+                                                let (view, mirText) = pick pair
+                                                 in NativeNotes (nativeNoteFor producer emitter physical view mirText)
+                                            Nothing -> NativeNotes $ \name block step -> do
+                                                rebuilt <- buildSide physical raw
+                                                case rebuilt of
+                                                    Ok ((view, mirText), actualTexts) | actualTexts == expectedTexts ->
+                                                        nativeNoteFor producer emitter physical view mirText name block step
+                                                    _ -> pure Nothing
                                         key = certificateKey unchecked (map snd libraryTexts) (map snd ownTexts)
                                         ready = (key, unchecked, directory, exe,
-                                            (notesFor True library fst, libraryTexts), (notesFor False own snd, ownTexts))
+                                            (notesFor True library libraryTexts fst, libraryTexts),
+                                            (notesFor False own ownTexts snd, ownTexts))
                                     _ <- evaluate (length key)
                                     pure (Map.insert (directory, unchecked) ready made, Ok ready)
   where
