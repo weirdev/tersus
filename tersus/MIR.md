@@ -310,16 +310,18 @@ matching seed runs this pass during cold builds; linking and pruning use
 the native `Link` transport. `TestMirMono` compares canonical raw bytes on raw and
 pre-native-stage inputs, and the current host-validator group proves the pass.
 
-Compiled validation runs proof encoding and serialization in the emitter via
+Validation runs proof encoding and serialization solely in the emitter via
 `pass validation-encode` (when no generic functions are present) or
 `pass validation-mono-encode` (which runs `lib/mir/validationmono/` in
 process, retaining permission fields, contracts, ghosts, and the original
 generic templates before encoding in `lib/mir/encode/`). Obligation notes for
 refused checks are computed on demand via `pass validation-note` and
-`pass validation-mono-note`. `pass validation-mono`, `MirMono`, and
-`SelfHostedMir` remain as pure references for parity tests pending
-retirement; `TestMirValidationMono` and `TestMirEncodeCore` compare their
-outputs and exact validator inputs.
+`pass validation-mono-note`. The former Haskell encoder in `SelfHostedMir.hs`
+is retired; `SelfHostedMir.hs` retains only the shared MIR view helpers,
+`deserializeWireFunction`, and the interpreted validator test entry points
+backed by the native encoder. `pass validation-mono` and `MirMono` remain for
+standalone validation-mono parity tests (`TestMirValidationMono`), while
+`TestMirEncodeCore` exercises the native encoder and probes directly.
 
 ## Moves
 
@@ -645,12 +647,12 @@ stack run tersus-exe -- check lib/mir/emit/emit.tersus              # prints OK
 
 ## Validation
 
-The validator is written in Tersus (`lib/validation/`, one root module with explicit sibling-file imports and `driver.tersus` as its only entry, compiled to native code by `ValidatorNative`). In production, the native encoder in `lib/mir/encode/` (dispatched from `lib/mir/emit/emit.tersus` via `pass validation-encode` / `pass validation-mono-encode`, with on-demand refusal notes via `pass validation-note` / `pass validation-mono-note`) translates and serializes MIR3 directly into the validator's wire format: each function is a list of `ExecutionBlock`s whose steps run over numbered terms, and `validateExecution` sweeps them, each block once, with states that hold the term each local holds and the facts known. Values never change, so an assignment gives the local a new term and a fact stays true for the rest of the path. `SelfHostedMir.hs` remains only for legacy/interpreted parity tests pending retirement.
+The validator is written in Tersus (`lib/validation/`, one root module with explicit sibling-file imports and `driver.tersus` as its only entry, compiled to native code by `ValidatorNative`). `lib/mir/encode/` (dispatched from `lib/mir/emit/emit.tersus` via `pass validation-encode` / `pass validation-mono-encode`, with on-demand refusal notes via `pass validation-note` / `pass validation-mono-note`) is the sole validation encoder: it translates and serializes MIR3 directly into the validator's wire format, where each function is a list of `ExecutionBlock`s whose steps run over numbered terms, and `validateExecution` sweeps them, each block once, with states that hold the term each local holds and the facts known. Values never change, so an assignment gives the local a new term and a fact stays true for the rest of the path. The former Haskell encoder in `SelfHostedMir.hs` is retired; `SelfHostedMir.hs` retains only the MIR view helpers, the wire deserializer, and the interpreted validator bridge (`validateMirSubset` / `validateByTersus`) backed by `lib/mir/encode/`.
 
-`testMirEncodeCore` verifies end-to-end wire and obligation-note parity against `SelfHostedMir` (both single-shot and pooled worker paths), as well as the standalone analysis probes (`local-liveness`, `validation-liveness`, `held-params`, `list-length`, `local-reference-leaves`, `candidate-statements`, `candidate-round`, `candidate-result`, `invariant-parents`, and `world-readers`).
+`testMirEncodeCore` verifies the native encoder (`mir_encode_probe.tersus`, emitter `validation-encode` / `validation-mono-encode` / `validation-note` / `validation-mono-note` passes, wire deserialization, refusal ordering, obligation notes, compiled/interpreted agreement, and the standalone analysis probes).
 
 - **Reuse.** A verdict on a function is kept for the rest of the process under the serialized data the encoder makes of it (its blocks, its contracts and the contracts of what it calls, the invariants of the types it makes and the rules it uses), so a verdict is reused only where it would be the same; `testValidationCache` checks hits and cached/uncached parity. See [README.md, Interpreter flow](README.md#interpreter-flow).
-- **Container proofs.** Validation keeps the logical List/Box model: list facts come from operation contracts, and a Box has the value of its payload (the view leaves the library's physical `List` and Box structs out of what it reads, `SelfHostedMir.sourceContainerView`). The native library itself, `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus`, is validated with its physical layouts instead (`physical` mode on `pass validation-encode` / `pass validation-mono-encode`, matching `SelfHostedMir.encodeLibrary`): a List and a Box are the structs they are, with their invariants, an operation of the logical list or Box is refused there, and its generic functions are checked as written, for any type. Native code of the validator is made with the library, so the validator is built first without validation and then validates the library before it is used (`ValidatorNative.validatorExecutable`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
+- **Container proofs.** Validation keeps the logical List/Box model: list facts come from operation contracts, and a Box has the value of its payload (the view leaves the library's physical `List` and Box structs out of what it reads, `SelfHostedMir.sourceContainerView`). The native library itself, `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus`, is validated with its physical layouts instead (`physical` mode on `pass validation-encode` / `pass validation-mono-encode`): a List and a Box are the structs they are, with their invariants, an operation of the logical list or Box is refused there, and its generic functions are checked as written, for any type. Native code of the validator is made with the library, so the validator is built first without validation and then validates the library before it is used (`ValidatorNative.validatorExecutable`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
 - **Checks.** A check asks about the facts near its goal, not the whole state: its slice, walked from the goal's terms within a budget, with the write chain behind a list or block it reads (LANGUAGE.md, What a check sees). Code after an assumption that its nearby facts contradict is not checked.
 - **Statements.** An operation records what it establishes and checks what it needs (the contracts of the builtins, `StdLib`), as an application of the builtin to the terms of its operands. `Use` of a local gives the destination the same term. A `Call` terminator checks the callee's input contract and assumes its output contract (only the contract: the callee's body is neither run nor read for facts). `Ghost` statements read their names through their `Env`.
 - **Edges.** A `SwitchBool` adds the truth of its condition to each edge's state, and the relation the condition compares (`a < b`; negated on the false edge). A constant condition has one edge.
