@@ -48,7 +48,7 @@ import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, withMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (Exception (..), IOException, SomeException, bracket, bracketOnError, bracket_, evaluate, finally, mask, mask_, onException, throwIO, try)
-import Control.Monad (forM, forM_, when)
+import Control.Monad (forM, forM_, replicateM_, when)
 import Data.Char (isHexDigit)
 import Data.List (foldl', isInfixOf, isPrefixOf, isSuffixOf, sortOn)
 import Data.Maybe (isJust)
@@ -276,9 +276,11 @@ buildWith target forceFreestanding opt flags output ir = case requireFreestandin
                     Error e -> pure (Error e)
                     Ok shimObj -> do
                         procs <- availableProcessors
-                        case (opt == "-O2", hasLld, procs > 1, not (null (drop 200000 ir))) of
-                            (True, True, True, True) | Just chunks <- splitModuleIr (max 4 procs) ir ->
+                        case (opt == "-O2", opt == "-O0", hasLld, procs > 1, not (null (drop 200000 ir))) of
+                            (True, _, True, True, True) | Just chunks <- splitModuleIr (max 4 procs) ir ->
                                 buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks
+                            (_, True, True, True, True) | Just chunks <- splitModuleIr (max 4 procs) ir ->
+                                buildSplitPlain procs hosted "-O0" extraFlags coreObj shimObj output chunks
                             _ -> buildSingle hosted opt extraFlags coreObj shimObj output ir
 
 buildSingle :: Bool -> String -> [String] -> FilePath -> FilePath -> FilePath -> String -> IO (Result () String)
@@ -339,8 +341,42 @@ buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks = do
                                 ++ objects
                                 ++ [coreObj, shimObj]
                     (code, out, err) <- bracket_ (waitQSem lldLinkSlot) (signalQSem lldLinkSlot) $
-                        bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $
+                        bracket_ (replicateM_ (max 1 procs) (waitQSem clangCompileSlots)) (replicateM_ (max 1 procs) (signalQSem clangCompileSlots)) $
                             runCommandWithInputFull "clang" linkFlags ""
+                    return $ case code of
+                        ExitSuccess -> Ok ()
+                        ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err))
+
+-- Parallel unoptimized split compile + direct lld link (no ThinLTO pass) for fast test-probe builds.
+buildSplitPlain :: Int -> Bool -> String -> [String] -> FilePath -> FilePath -> FilePath -> [String] -> IO (Result () String)
+buildSplitPlain procs hosted opt extraFlags coreObj shimObj output chunks = do
+    tmp <- getTemporaryDirectory
+    bracket
+        (forM chunks $ \chunk -> do
+            ll <- writeTemporary tmp "tersus_fast_part.ll" chunk
+            return (ll, ll ++ ".o"))
+        (\pairs -> forM_ pairs $ \(ll, obj) -> removeIfPresent ll >> removeIfPresent obj)
+        (\pairs -> do
+            let compileOne (ll, obj) = bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $ do
+                    let compileFlags = [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"] ++ extraFlags ++ ["-c", ll, "-o", obj]
+                    (code, out, err) <- runCommandWithInputFull "clang" compileFlags ""
+                    return $ case code of
+                        ExitSuccess -> Ok obj
+                        ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err)
+            outcomes <- runConcurrently (max 1 procs) (map compileOne pairs)
+            case [e | Error e <- outcomes] of
+                e : _ -> return (Error e)
+                [] -> do
+                    let objects = [obj | Ok obj <- outcomes]
+                        linkFlags =
+                            ["-fuse-ld=lld", "-Wno-override-module"]
+                                ++ extraFlags
+                                ++ (if hosted then [] else ["-nostdlib", "-static"])
+                                ++ ["-o", output]
+                                ++ objects
+                                ++ [coreObj, shimObj]
+                    (code, out, err) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $
+                        runCommandWithInputFull "clang" linkFlags ""
                     return $ case code of
                         ExitSuccess -> Ok ()
                         ExitFailure _ -> Error ("clang failed:\n" ++ out ++ err))

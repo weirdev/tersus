@@ -4,9 +4,10 @@ module TestTersus (main, allGroups) where
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newMVar)
 import Control.Exception (SomeException, displayException, evaluate, mask, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.List (foldl', isPrefixOf)
 import GHC.Clock (getMonotonicTime)
+import qualified MirHousekeeping
 import Native (availableProcessors, readProcessOutput, withSpawnedProcess)
 import System.Environment (getArgs, getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure)
@@ -312,6 +313,10 @@ runInParallel jobs names = do
         -- (sequential GC: the parallel collector's threads only spin beside the other groups' processes)
         rtsOptions = ["-N" ++ show share, "-qg"] ++ nurseryOptions ++ ["-s" | statistics == Just "1"]
     putStrLn ("Running " ++ show (length names) ++ " test groups in " ++ show jobs ++ " processes")
+    -- Warm the three pinned bootstrap seeds once in the parent before spawning multi-group workers so
+    -- parallel child processes do not oversubscribe ThinLTO lld links on a cold cache.
+    when (jobs > 1 && length names >= 4 && not (any (`elem` ["testBootstrap", "testParserBootstrap:1/2", "testFrontendBootstrap"]) names)) $
+        void (try (void MirHousekeeping.prepareBootstrap) :: IO (Either SomeException ()))
     slots <- forM names $ \name -> do
         done <- newEmptyMVar
         pure (name, done)
