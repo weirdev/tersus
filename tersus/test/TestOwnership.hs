@@ -630,15 +630,23 @@ listOp op os =
             list <- readOperand l
             n <- fromIntegral <$> intOperand i
             v <- readOperand x
-            (a, obj) <- object list
-            inPlace a
-            let vs = children obj
-            if n < 0 || n >= length vs
-                then failM "Set index out of range"
-                else do
-                    freeTree (vs !! n)
-                    setObject a (OList (take n vs ++ [v] ++ drop (n + 1) vs))
-                    return list
+            case list of
+                VA vs ->
+                    if n < 0 || n >= length vs
+                        then failM "Set index out of range"
+                        else do
+                            freeTree (vs !! n)
+                            return (VA (take n vs ++ [v] ++ drop (n + 1) vs))
+                _ -> do
+                    (a, obj) <- object list
+                    inPlace a
+                    let vs = children obj
+                    if n < 0 || n >= length vs
+                        then failM "Set index out of range"
+                        else do
+                            freeTree (vs !! n)
+                            setObject a (OList (take n vs ++ [v] ++ drop (n + 1) vs))
+                            return list
         -- (the operations on memory, whose permissions are erased: what is in the slots is owned by the memory, and freeing it with a
         -- value left is a leak, which the check at the end finds)
         (AddrNull, []) -> pure (VI 0)
@@ -846,6 +854,15 @@ writePlaceAt depth root steps v = do
                 setObject a (OList (take k vs ++ [sub'] ++ drop (k + 1) vs))
                 return container
             _ -> failM "a reference writes an element outside its list"
+    replaceAt (RefIndexPath i : rest) container@(VS _ fs) | Just (VI addr) <- lookup "addr" fs = do
+        let (a, base) = addr `divMod` (2 ^ (32 :: Integer))
+        c <- cell (fromInteger a)
+        case cellObject c of
+            OMem slots size | base + i >= 0 && base + i < size, Just elemVal <- Map.lookup (base + i) slots -> do
+                sub' <- replaceAt rest elemVal
+                setObject (fromInteger a) (OMem (Map.insert (base + i) sub' slots) size)
+                return container
+            _ -> failM "a reference writes an element outside its list"
     replaceAt _ _ = failM "a reference writes a place of a shape the model does not have"
 
 -- Runs a function from its entry; what it returns is what _0 holds, moved out
@@ -1051,6 +1068,9 @@ planTests =
         , ("a payload left in a match is dropped on its own, under a test of the variant", "enum E { A { x: List<Int>, y: List<Int> }, B { z: List<Int> } }; fn f(e: E) -> Int { return match e { E::A { x: x } => size(x), E::B { z: z } => size(z) * 10 }; }; return f(E::A { x: [1], y: [2, 3] }) + f(E::B { z: [4] });", "f", ["as E::A).y;", "drop _3;"], [1, 0])
         , ("a Box with a field of its value taken out frees its room and the field left", "enum T { Leaf, Node { l: Box<T>, v: Int, r: Box<T> } }; fn left(t: Box<T>) -> Int shrinks t { return match t { T::Leaf => 0, T::Node { l: l, v: v } => v + left(l) }; }; return left(Box::new(T::Node { l: Box::new(T::Leaf), v: 1, r: Box::new(T::Leaf) }));", "left", ["move _3 as T::Node;", "as T::Node).r;", "drop _3;"], [1, 1, 1])
         , ("a tuple taken apart is not dropped", "fn two() -> (List<Int>, List<Int>) { return ([1], [2, 3]); }; (a, b) = two(); return size(a) * 10 + size(b);", "main", ["drop _1;", "drop _2;", "drop _3;"], [0, 1, 1])
+        , ("a field write on a mutBorrowed parameter does not clone owning siblings", "struct S { a: Int, xs: List<Int> }; fn bump(s: &mut S) -> Int { (*s).a = (*s).a + 1; return (*s).a; }; s = S { a: 4, xs: [1, 2, 3] }; n = bump(&mut s); return n + size(s.xs);", "bump", ["clone", "copy", "drop"], [0, 0, 0])
+        , ("overwriting an owning field on a mutBorrowed parameter drops only that field without cloning siblings", "struct S { xs: List<Int>, ys: List<Int> }; fn swapXs(s: &mut S, v: List<Int>) -> Int { (*s).xs = v; return size((*s).xs) + size((*s).ys); }; s = S { xs: [1, 2], ys: [3, 4, 5] }; return swapXs(&mut s, [9]);", "swapXs", ["clone", "drop"], [0, 1])
+        , ("any over List<String> borrows elements with zero clones", "xs = [\"alpha\", \"beta\"]; needle = \"beta\"; if any(xs, fn(s: &String) => (*s) = needle) { return 1; }; return 0;", "any[", ["clone"], [0])
         ]
         ++ [ ("the String " ++ helper ++ " takes apart is not dropped after", "s = \"ab\".concat(\"cd\"); s = s.push(toByte(101)); s = set(s, 0, toByte(65)); t = \"x = {}, ok = {}\\n\".format(1, true); return size(s) + size(t);", helper, ["drop _"], [0])
            | helper <- ["<String>::concat", "<String as Growable>::push", "<String as Sequence>::set", "<String>::formatPart", "<Int as Format>::writeTo", "<Bool as Format>::writeTo", "<String>::formatInto[Int, Bool]"] ]

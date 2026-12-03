@@ -130,7 +130,7 @@ libCatalog pkg = [Library name (Map.findWithDefault [] name (libImports pkg)) if
 coreStorageHelpers :: Set.Set String
 coreStorageHelpers =
     Set.fromList
-        (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled", "boxNew", "boxUnbox"])
+        (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled", "boxNew", "boxUnbox"])
 
 stripCoreStorageHelpers :: M.Program -> M.Program
 stripCoreStorageHelpers program =

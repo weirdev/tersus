@@ -65,6 +65,8 @@ testStrings =
                 , testCase "a prefix that is longer" (runs "return \"he\".startsWith(\"hello\");" false)
                 , testCase "the empty prefix" (runs "return \"he\".startsWith(\"\");" true)
                 , testCase "a header and its value" (runs "line = \"id=\".concat(String::fromInt(42)); i = line.find(toByte(61), 0); if i < size(line) && line.startsWith(\"id\") { return line.slice(i + 1, size(line)); }; return \"\";" (bytes [52, 50]))
+                , testCase "endsWith, contains, findStr, cmp, bytes helpers" (runs "s = \"hello world\"; r = 0; if s.endsWith(\"world\") && !s.endsWith(\"hello\") { r = r + 1; }; if s.contains(\"lo wo\") && !s.contains(\"xyz\") { r = r + 10; }; r = r + s.findStr(\"world\", 0) * 100; if \"abc\".cmp(\"abd\") = 0 - 1 && \"abd\".cmp(\"abc\") = 1 && \"abc\".cmp(\"abc\") = 0 { r = r + 1000; }; nbs = size(s.asBytes()); t = String::fromBytes(s.intoBytes()); if nbs = 11 && size(t) = 11 { r = r + 10000; }; return r;" "11611")
+                , testCase "borrowed Str slice" (runs "s = \"hello world\"; v = s.sub(6, 11); w = v.sub(0, 3); r = 0; if v.sameString(\"world\") && w.sameString(\"wor\") && v.startsWith(\"wo\") && v.endsWith(\"ld\") { r = r + 1; }; if Hash::hash(v) = Hash::hash(\"world\") { r = r + 10; }; f = \"[{}]\".format(w); if f = \"[wor]\" { r = r + 100; }; return r;" "111")
                 ]
             , TestList
                 "literals"

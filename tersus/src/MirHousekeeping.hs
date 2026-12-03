@@ -1124,7 +1124,7 @@ nativeStorageUsing inputs = bootstrapLibraries inputs `bindResult` \pkg -> case 
     Just core ->
         let storage = progStorage core
             dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction core owner]]
-            helperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listFilled", "boxNew", "boxUnbox"])
+            helperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled", "boxNew", "boxUnbox"])
             keepFns = dropNames <> helperNames
             storageTypeNames = Set.fromList [T.storageList storage, T.storageBox storage]
             templateTypeNames = Set.fromList [T.storageList storage ++ "<'T>", T.storageBox storage ++ "<'T>"]
