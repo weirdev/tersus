@@ -1,4 +1,7 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE UnboxedTuples #-}
 {-# LANGUAGE ViewPatterns #-}
 
 module MirEval
@@ -17,64 +20,276 @@ module MirEval
     , fromMirValue
     ) where
 
+import Control.Monad.ST (runST)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR, xor)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Char (chr)
 import Data.Foldable (toList)
 import Data.Int (Int64)
+import Data.IntMap.Strict (IntMap)
+import qualified Data.IntMap.Strict as IntMap
+import Data.IntSet (IntSet)
+import qualified Data.IntSet as IntSet
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (elemIndex, intercalate)
-import Data.Word (Word64)
-import Data.Sequence (Seq, ViewL (..), ViewR (..), (|>))
-import qualified Data.Sequence as Seq
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Map.Lazy as LazyMap
+import Data.Sequence (Seq, ViewL (..), ViewR (..), (|>))
+import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
+import Data.STRef (STRef, modifySTRef', newSTRef, readSTRef, writeSTRef)
+import Data.Word (Word64)
+import GHC.Exts
+    ( Int (..)
+    , SmallArray#
+    , SmallMutableArray#
+    , addIntC#
+    , indexSmallArray#
+    , isTrue#
+    , newSmallArray#
+    , readSmallArray#
+    , reallyUnsafePtrEquality#
+    , sizeofSmallArray#
+    , subIntC#
+    , thawSmallArray#
+    , timesInt2#
+    , unsafeFreezeSmallArray#
+    , writeSmallArray#
+    )
+import GHC.ST (ST (..))
+import System.IO.Unsafe (unsafePerformIO)
+import System.Mem.StableName (StableName, makeStableName)
 
 import Mir
-import Types (Name, Rel (..), Type (..), Variable, boxContent, instanceName, listElement)
+import Types (Name, Rel (..), Variable)
 import Syntax (Value (..))
 import Utils
+
+-- Small immutable array wrapper backed directly by GHC's SmallArray# primop
+data SmallArr a = SmallArr (SmallArray# a)
+
+smallArrLen :: SmallArr a -> Int
+smallArrLen (SmallArr arr#) = I# (sizeofSmallArray# arr#)
+{-# INLINE smallArrLen #-}
+
+smallArrIndex :: SmallArr a -> Int -> a
+smallArrIndex (SmallArr arr#) (I# i#) = case indexSmallArray# arr# i# of
+    (# x #) -> x
+{-# INLINE smallArrIndex #-}
+
+smallArrFromList :: Int -> [a] -> SmallArr a
+smallArrFromList !n xs = runST $ do
+    marr <- newSmallMutArr n (error "smallArrFromList: uninitialized")
+    fill 0 xs marr
+    unsafeFreezeSmallMutArr marr
+  where
+    fill !_ [] _ = pure ()
+    fill !i (y : ys) marr = writeSmallMutArr marr i y >> fill (i + 1) ys marr
+
+smallArrToList :: SmallArr a -> [a]
+smallArrToList arr = go 0 (smallArrLen arr)
+  where
+    go !i !n
+        | i >= n = []
+        | otherwise = smallArrIndex arr i : go (i + 1) n
+
+smallArrEq :: Eq a => SmallArr a -> SmallArr a -> Bool
+smallArrEq a b =
+    let !n = smallArrLen a
+     in n == smallArrLen b && go 0 n
+  where
+    go !i !n
+        | i >= n = True
+        | smallArrIndex a i == smallArrIndex b i = go (i + 1) n
+        | otherwise = False
+
+smallArrUpdate :: SmallArr a -> Int -> a -> SmallArr a
+smallArrUpdate (SmallArr arr#) !idx !val = runST $ ST $ \s0 ->
+    let !n# = sizeofSmallArray# arr#
+     in case thawSmallArray# arr# 0# n# s0 of
+            (# s1, marr# #) -> case idx of
+                I# i# -> case writeSmallArray# marr# i# val s1 of
+                    s2 -> case unsafeFreezeSmallArray# marr# s2 of
+                        (# s3, arr'# #) -> (# s3, SmallArr arr'# #)
+
+smallArrMapST :: (a -> ST s b) -> SmallArr a -> ST s (SmallArr b)
+smallArrMapST f arr = do
+    let !n = smallArrLen arr
+    marr <- newSmallMutArr n (error "smallArrMapST: uninitialized")
+    let go !i
+            | i >= n = unsafeFreezeSmallMutArr marr
+            | otherwise = do
+                !y <- f (smallArrIndex arr i)
+                writeSmallMutArr marr i y
+                go (i + 1)
+    go 0
+
+smallArrAny :: (a -> Bool) -> SmallArr a -> Bool
+smallArrAny p arr = go 0 (smallArrLen arr)
+  where
+    go !i !n
+        | i >= n = False
+        | p (smallArrIndex arr i) = True
+        | otherwise = go (i + 1) n
+
+data SmallMutArr s a = SmallMutArr (SmallMutableArray# s a)
+
+newSmallMutArr :: Int -> a -> ST s (SmallMutArr s a)
+newSmallMutArr (I# n#) x = ST $ \s0 -> case newSmallArray# n# x s0 of
+    (# s1, marr# #) -> (# s1, SmallMutArr marr# #)
+{-# INLINE newSmallMutArr #-}
+
+readSmallMutArr :: SmallMutArr s a -> Int -> ST s a
+readSmallMutArr (SmallMutArr marr#) (I# i#) = ST $ \s0 -> readSmallArray# marr# i# s0
+{-# INLINE readSmallMutArr #-}
+
+writeSmallMutArr :: SmallMutArr s a -> Int -> a -> ST s ()
+writeSmallMutArr (SmallMutArr marr#) (I# i#) x = ST $ \s0 -> case writeSmallArray# marr# i# x s0 of
+    s1 -> (# s1, () #)
+{-# INLINE writeSmallMutArr #-}
+
+unsafeFreezeSmallMutArr :: SmallMutArr s a -> ST s (SmallArr a)
+unsafeFreezeSmallMutArr (SmallMutArr marr#) = ST $ \s0 -> case unsafeFreezeSmallArray# marr# s0 of
+    (# s1, arr# #) -> (# s1, SmallArr arr# #)
+{-# INLINE unsafeFreezeSmallMutArr #-}
+
+fastStrEq :: String -> String -> Bool
+fastStrEq a b = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+{-# INLINE fastStrEq #-}
+
+lookupFast :: Variable -> [(Variable, MirValue)] -> Maybe MirValue
+lookupFast _ [] = Nothing
+lookupFast k ((f, v) : rest)
+    | fastStrEq k f = Just v
+    | otherwise = lookupFast k rest
+{-# INLINE lookupFast #-}
+
+data RecordSchema = RecordSchema
+    { rsName       :: !Name
+    , rsFieldNames :: ![Variable]
+    , rsFields     :: !(SmallArr Variable)
+    , rsSize       :: {-# UNPACK #-} !Int
+    }
+
+sameSchema :: RecordSchema -> RecordSchema -> Bool
+sameSchema a b = isTrue# (reallyUnsafePtrEquality# a b)
+{-# INLINE sameSchema #-}
+
+schemaFieldIndex :: RecordSchema -> Variable -> Maybe Int
+schemaFieldIndex sc field = go 0 (rsSize sc)
+  where
+    arr = rsFields sc
+    go !i !n
+        | i >= n = Nothing
+        | fastStrEq field (smallArrIndex arr i) = Just i
+        | otherwise = go (i + 1) n
+{-# INLINE schemaFieldIndex #-}
 
 -- Runs the MIR: a function is its locals and the block it is in. The statements of the block run, then the
 -- terminator says where to go next. The operations that need a contract the validator proved (a divisor that is not 0,
 -- an index in range) still check it and report an error, so that a mistake of the validator is a failure here instead
 -- of a wrong answer, as it is in the evaluator of the AST.
 data MirValue
-    = MInt Integer
-    | MBool Bool
-    | MSequence (Seq MirValue)
-    | MData Name [(Variable, MirValue)]
-    | MFn Name
-    | MClosure Name MirValue
+    = MInt64 {-# UNPACK #-} !Int64
+    | MBigInt !Integer
+    | MBool !Bool
+    | MSequence !Bool !(Seq MirValue)
+    | MRecord !Bool !RecordSchema !(SmallArr MirValue)
+    | MRecordList !Bool !Name ![(Variable, MirValue)]
+    | MFn !Name
+    | MClosure !Name !MirValue
     | -- What an empty Uninit<T> holds: nothing, which no operation can read
       MEmpty
     | -- A reference to a place in the frame that runs it: the local it starts from, and the fields and indexes from
       -- there (REFERENCES.md). Reading it gives the place's current value; a call through an update reference
       -- writes the callee's final value back into the place.
-      MRef Local [EvalStep]
-    deriving (Eq)
+      MRef !Local ![EvalStep]
+    | -- Internal sentinel for uninitialized frame slots; never exposed outside MirEval
+      MUndef
+
+minInt64Integer, maxInt64Integer :: Integer
+minInt64Integer = toInteger (minBound :: Int64)
+maxInt64Integer = toInteger (maxBound :: Int64)
+
+pattern MInt :: Integer -> MirValue
+pattern MInt n <- (mirToInt -> Just n)
+  where
+    MInt n
+        | n >= minInt64Integer && n <= maxInt64Integer = MInt64 (fromInteger n)
+        | otherwise = MBigInt n
+
+mirToInt :: MirValue -> Maybe Integer
+mirToInt (MInt64 n) = Just (toInteger n)
+mirToInt (MBigInt n) = Just n
+mirToInt _ = Nothing
+{-# INLINE mirToInt #-}
 
 pattern MList :: [MirValue] -> MirValue
-pattern MList values <- MSequence (toList -> values)
+pattern MList values <- MSequence _ (toList -> values)
   where
-    MList values = MSequence (Seq.fromList values)
+    MList values = MSequence (any hasRef values) (Seq.fromList values)
+
+pattern MData :: Name -> [(Variable, MirValue)] -> MirValue
+pattern MData name fields <- (mirToData -> Just (name, fields))
+  where
+    MData name fields = MRecordList (any (hasRef . snd) fields) name fields
+
+mirToData :: MirValue -> Maybe (Name, [(Variable, MirValue)])
+mirToData (MRecord _ sc vals) = Just (rsName sc, zip (rsFieldNames sc) (smallArrToList vals))
+mirToData (MRecordList _ name fields) = Just (name, fields)
+mirToData _ = Nothing
+{-# INLINE mirToData #-}
 
 {-# COMPLETE MInt, MBool, MList, MData, MFn, MClosure, MEmpty, MRef #-}
 
+hasRef :: MirValue -> Bool
+hasRef (MRef _ _) = True
+hasRef (MSequence r _) = r
+hasRef (MRecord r _ _) = r
+hasRef (MRecordList r _ _) = r
+hasRef _ = False
+{-# INLINE hasRef #-}
+
+instance Eq MirValue where
+    MInt64 a == MInt64 b = a == b
+    MBigInt a == MBigInt b = a == b
+    MInt64 a == MBigInt b = toInteger a == b
+    MBigInt a == MInt64 b = a == toInteger b
+    MBool a == MBool b = a == b
+    MSequence _ a == MSequence _ b = a == b
+    MRecord _ sc1 v1 == MRecord _ sc2 v2
+        | sameSchema sc1 sc2 = smallArrEq v1 v2
+        | otherwise = rsName sc1 == rsName sc2 && zip (rsFieldNames sc1) (smallArrToList v1) == zip (rsFieldNames sc2) (smallArrToList v2)
+    MRecord _ sc1 v1 == MRecordList _ n2 f2 = rsName sc1 == n2 && zip (rsFieldNames sc1) (smallArrToList v1) == f2
+    MRecordList _ n1 f1 == MRecord _ sc2 v2 = n1 == rsName sc2 && f1 == zip (rsFieldNames sc2) (smallArrToList v2)
+    MRecordList _ n1 f1 == MRecordList _ n2 f2 = n1 == n2 && f1 == f2
+    MFn a == MFn b = a == b
+    MClosure n1 c1 == MClosure n2 c2 = n1 == n2 && c1 == c2
+    MEmpty == MEmpty = True
+    MRef l1 s1 == MRef l2 s2 = l1 == l2 && s1 == s2
+    MUndef == MUndef = True
+    _ == _ = False
+
 instance Show MirValue where
     showsPrec p value = case value of
-        MInt n -> constructor "MInt" [showsPrec 11 n]
+        MInt64 n -> constructor "MInt" [showsPrec 11 (toInteger n)]
+        MBigInt n -> constructor "MInt" [showsPrec 11 n]
         MBool b -> constructor "MBool" [showsPrec 11 b]
-        MSequence values -> constructor "MList" [showsPrec 11 (toList values)]
-        MData name fields -> constructor "MData" [showsPrec 11 name, showsPrec 11 fields]
+        MSequence _ values -> constructor "MList" [showsPrec 11 (toList values)]
+        MRecord _ sc vals -> constructor "MData" [showsPrec 11 (rsName sc), showsPrec 11 (zip (rsFieldNames sc) (smallArrToList vals))]
+        MRecordList _ name fields -> constructor "MData" [showsPrec 11 name, showsPrec 11 fields]
         MFn name -> constructor "MFn" [showsPrec 11 name]
         MClosure name _ -> constructor "MClosure" [showsPrec 11 name]
         MEmpty -> showString "MEmpty"
         MRef local steps -> constructor "MRef" [showsPrec 11 local, showsPrec 11 steps]
+        MUndef -> showString "MUndef"
       where
         constructor name args = showParen (p > 10) (showString name . foldr (.) id [showChar ' ' . arg | arg <- args])
 
 -- A step from the root of a borrowed place to the place itself, with its index a value
-data EvalStep = EvalField Variable | EvalIndex Integer
+data EvalStep = EvalField !Variable | EvalIndex !Integer
     deriving (Eq, Show)
 
 -- The value of _0 when the program returns, and Nothing when it ends without
@@ -117,42 +332,363 @@ data Outcome = Outcome
     , outValue :: Maybe MirValue
     }
 
-runProgramEnv :: RunEnv -> Program -> Result Outcome String
-runProgramEnv env program =
-    mapResult
-        (\(value, (out, err), s) -> Outcome out err [(spelling, Map.findWithDefault "" key (sFiles s)) | (key, spelling) <- sOrder s] value)
-        (runE (fmap fst (runFunction program (progMain program) [] Map.empty)) env (startState program (envInput env)))
+-- =========================================================================
+-- Program pre-compilation & StableName caching
+-- =========================================================================
 
--- What a program has written to the standard output and to the standard error
-type Written = (String, String)
+data COp
+    = CLocal {-# UNPACK #-} !Int
+    | CConst !MirValue
 
-none :: Written
-none = ("", "")
+data CRefStep
+    = CRefField !Variable
+    | CRefIndex !COp
 
--- What changes while a program runs: the input that is left, the path being built and the file that was loaded last and the file being built
--- (the bytes of each), and the files written so far
-data S = S
-    { sInput :: String
-    , sPath :: String
-    , sLoaded :: String
-    , sStore :: String
-    , sFiles :: Map FilePath String -- by the path with its dots taken out (see samePath)
-    , sOrder :: [(FilePath, FilePath)] -- the files written, by that path and the way the program first spelled it
-    , sHeap :: Map Integer Allocation -- the memory that Addr::alloc gave, by the number of each allocation
-    , sNextAllocation :: Integer
-    , sRefAllocations :: Set.Set Integer -- the allocations a slot of which may hold a reference: a call rebases them as it does its arguments
-    , sReferences :: Bool -- whether the program can make a reference at all: when it cannot, a call passes and returns values as they are
+data CRvalue
+    = CUse !COp
+    | CBorrow {-# UNPACK #-} !Int ![CRefStep]
+    | CDeref !COp
+    | CBinaryOp !BinOp !COp !COp
+    | CListLen !COp
+    | CListFirst !COp
+    | CListLast !COp
+    | CListGet !COp !COp
+    | CListPush !COp !COp
+    | CListPop !COp
+    | CListSet !COp !COp !COp
+    | CListOp !ListOp ![COp]
+    | CMakeList ![COp]
+    | CPackClosure !COp !Name
+    | CMakeData !RecordSchema ![COp]
+    | CReadField !COp !Name !Name !Variable !(Maybe (RecordSchema, Int)) !Bool
+    | CIsVariant !COp !Name
+
+data CStmt
+    = CAssign {-# UNPACK #-} !Int !CRvalue
+    | CAssignRef {-# UNPACK #-} !Int ![CRefStep] !CRvalue
+    | CPathByte {-# UNPACK #-} !Int !COp
+    | CFileLoad {-# UNPACK #-} !Int
+    | CFileByte {-# UNPACK #-} !Int !COp
+    | CStoreByte {-# UNPACK #-} !Int !COp
+    | CFileStore {-# UNPACK #-} !Int
+    | CArgCount {-# UNPACK #-} !Int
+    | CArgByte {-# UNPACK #-} !Int !COp !COp
+    | CReadByte {-# UNPACK #-} !Int
+    | CWriteByte {-# UNPACK #-} !Int !COp
+    | CWriteError {-# UNPACK #-} !Int !COp
+    | CMemOp {-# UNPACK #-} !Int !ListOp ![COp]
+
+data CTerm
+    = CGoto {-# UNPACK #-} !Int
+    | CSwitchBool !COp {-# UNPACK #-} !Int {-# UNPACK #-} !Int
+    | CDirectCall !CompiledFn ![COp] ![Bool] !Bool ![(Int, Int)] {-# UNPACK #-} !Int {-# UNPACK #-} !Int
+    | CIndirectCall !COp ![COp] {-# UNPACK #-} !Int {-# UNPACK #-} !Int
+    | CExternCall !Name ![COp]
+    | CUnknownCall !Name ![COp]
+    | CReturn
+    | CUnreachable
+
+data CompiledBlock = CompiledBlock
+    { cbStmts :: ![CStmt]
+    , cbTerm  :: !CTerm
     }
 
--- The memory of an allocation: its slots, each holding a value or nothing (POINTERS.md). An address is a number: allocation k starts at
--- k * 2^32 and a slot is one more than the slot before it, so that `Addr::offset` is a sum, `Addr::toInt` is the number (which is not the
--- one native code has) and the null address, 0, is in no allocation. A read of an empty slot, a write over a filled one, a use of memory
--- that was freed or never allocated, and a free of memory that still holds a value are errors: a proved program does none of them, so
--- this is a check of what a program assumes (Block::assume).
-data Allocation = Allocation {allocSize :: Integer, allocSlots :: Map Integer MirValue}
+data CompiledFn = CompiledFn
+    { cfParamCount  :: {-# UNPACK #-} !Int
+    , cfParams      :: ![Int]
+    , cfParamIndex  :: !(IntMap Int)
+    , cfParamLent   :: ![Bool]
+    , cfMutParams   :: ![(Int, Int)]
+    , cfMutBorrowed :: !IntSet
+    , cfFrameSize   :: {-# UNPACK #-} !Int
+    , cfBlockArr    :: !(SmallArr (Maybe CompiledBlock))
+    , cfBlockArrLen :: {-# UNPACK #-} !Int
+    , cfBlockExtra  :: !(IntMap CompiledBlock)
+    }
 
-startState :: Program -> String -> S
-startState program input = S{sInput = input, sPath = "", sLoaded = "", sStore = "", sFiles = Map.empty, sOrder = [], sHeap = Map.empty, sNextAllocation = 1, sRefAllocations = Set.empty, sReferences = makesReferences program}
+data CompiledProgram = CompiledProgram
+    { cpMain      :: !CompiledFn
+    , cpFunctions :: !(Map Name CompiledFn)
+    , cpHasRefs   :: !Bool
+    }
+
+{-# NOINLINE compiledProgramCache #-}
+compiledProgramCache :: IORef [(StableName Program, CompiledProgram)]
+compiledProgramCache = unsafePerformIO (newIORef [])
+
+getCompiledProgram :: Program -> CompiledProgram
+getCompiledProgram !program = unsafePerformIO $ do
+    sn <- makeStableName program
+    entries <- readIORef compiledProgramCache
+    case lookup sn entries of
+        Just cp -> pure cp
+        Nothing -> do
+            let cp = compileProgram program
+            atomicModifyIORef' compiledProgramCache $ \cur ->
+                case lookup sn cur of
+                    Just existing -> (cur, existing)
+                    Nothing -> ((sn, cp) : take 3 cur, cp)
+
+-- Build intern table and record schemas in one pass over the program, then compile functions
+-- with knot-tying for direct calls.
+compileProgram :: Program -> CompiledProgram
+compileProgram program = CompiledProgram{cpMain = mainFn, cpFunctions = fnMap, cpHasRefs = hasRefs}
+  where
+    allFns = progMain program : Map.elems (progFunctions program)
+    hasRefs = makesReferences program
+
+    -- Collect canonical strings & MakeData schemas
+    (internMap, schemaMap) = foldl collectFn (Map.empty, Map.empty) allFns
+
+    intern :: String -> String
+    intern s = Map.findWithDefault s s internMap
+
+    internAdd :: Map String String -> String -> (Map String String, String)
+    internAdd m s = case Map.lookup s m of
+        Just canonical -> (m, canonical)
+        Nothing -> (Map.insert s s m, s)
+
+    collectFn acc fn = foldl collectBlock acc (Map.elems (fnBlocks fn))
+    collectBlock acc (BasicBlock stmts _) = foldl collectStmt acc stmts
+    collectStmt acc stmt = case stmt of
+        Assign _ rv -> collectRv acc rv
+        Peek _ rv -> collectRv acc rv
+        AssignRef _ steps rv -> foldl collectStep (collectRv acc rv) steps
+        _ -> acc
+    collectStep (im, sm) (RefField _ f) = let (im', _) = internAdd im f in (im', sm)
+    collectStep acc _ = acc
+    collectRv (im, sm) rv = case rv of
+        MakeData name fields ->
+            let pName = plain name
+                (im1, pName') = internAdd im pName
+                (im2, fNames) = foldr (\f (m, fs) -> let (m', f') = internAdd m f in (m', f' : fs)) (im1, []) (map fst fields)
+                key = (pName', fNames)
+             in case Map.lookup key sm of
+                    Just _ -> (im2, sm)
+                    Nothing ->
+                        let n = length fNames
+                            sc = RecordSchema pName' fNames (smallArrFromList n fNames) n
+                         in (im2, Map.insert key sc sm)
+        ReadField _ name field ->
+            let (im1, _) = internAdd im (plain name)
+                (im2, _) = internAdd im1 field
+             in (im2, sm)
+        TakeField _ name field ->
+            let (im1, _) = internAdd im (plain name)
+                (im2, _) = internAdd im1 field
+             in (im2, sm)
+        IsVariant _ name ->
+            let (im1, _) = internAdd im (plain name)
+             in (im1, sm)
+        Borrow _ steps _ -> foldl collectStep (im, sm) steps
+        _ -> (im, sm)
+
+    schemasByName :: Map Name [RecordSchema]
+    schemasByName = Map.foldl' (\acc sc -> Map.insertWith (++) (rsName sc) [sc] acc) Map.empty schemaMap
+
+    -- Tie the knot lazily so direct calls hold CompiledFn directly
+    lazyFnMap :: LazyMap.Map Name CompiledFn
+    lazyFnMap = LazyMap.map compileFn (progFunctions program)
+
+    fnMap :: Map Name CompiledFn
+    fnMap = lazyFnMap
+
+    mainFn :: CompiledFn
+    mainFn = compileFn (progMain program)
+
+    compileFn :: Function -> CompiledFn
+    compileFn fn =
+        let params = [l | Local l <- fnParams fn]
+            paramCount = length params
+            paramIndex = IntMap.fromList (zip params [0 ..])
+            lentSet = IntSet.fromList [l | Local l <- fnBorrowed fn ++ fnMutBorrowed fn]
+            paramLent = [IntSet.member p lentSet | p <- params]
+            mutSpec = specMutParams (fnSpec fn)
+            mutParams =
+                [ (i, p)
+                | (i, param@(Local p)) <- zip [0 ..] (fnParams fn)
+                , Just (LocalDecl _ (Just n)) <- [Map.lookup param (fnLocals fn)]
+                , n `elem` mutSpec
+                ]
+            mutBorrowedSet = IntSet.fromList [l | Local l <- fnMutBorrowed fn]
+            maxLoc = maxLocalOf fn
+            frameSize = min 4096 (max 1 (maxLoc + 1))
+            blocks = [(b, compileBlock blk) | (BlockId b, blk) <- Map.toList (fnBlocks fn)]
+            maxBlk = foldl (\m (b, _) -> if b >= 0 && b < 4096 then max m b else m) (-1) blocks
+            arrLen = maxBlk + 1
+            blockArr = runST $ do
+                marr <- newSmallMutArr arrLen Nothing
+                mapM_ (\(b, cb) -> if b >= 0 && b < arrLen then writeSmallMutArr marr b (Just cb) else pure ()) blocks
+                unsafeFreezeSmallMutArr marr
+            blockExtra = IntMap.fromList [(b, cb) | (b, cb) <- blocks, b < 0 || b >= arrLen]
+         in CompiledFn
+                { cfParamCount = paramCount
+                , cfParams = params
+                , cfParamIndex = paramIndex
+                , cfParamLent = paramLent
+                , cfMutParams = mutParams
+                , cfMutBorrowed = mutBorrowedSet
+                , cfFrameSize = frameSize
+                , cfBlockArr = blockArr
+                , cfBlockArrLen = arrLen
+                , cfBlockExtra = blockExtra
+                }
+
+    maxLocalOf :: Function -> Int
+    maxLocalOf fn =
+        let m0 = foldl (\m (Local l) -> if l < 4096 then max m l else m) 0 (fnParams fn ++ Map.keys (fnLocals fn))
+         in foldl maxBlock m0 (Map.elems (fnBlocks fn))
+      where
+        addL m (Local l) = if l >= 0 && l < 4096 then max m l else m
+        addOp m (Copy l) = addL m l
+        addOp m (Move l) = addL m l
+        addOp m (Const _) = m
+        maxBlock m (BasicBlock stmts term) = maxTerm (foldl maxStmt m stmts) term
+        maxStmt m (Assign d rv) = maxRv (addL m d) rv
+        maxStmt m (Peek d rv) = maxRv (addL m d) rv
+        maxStmt m (AssignRef r steps rv) = maxRv (foldl maxStep (addL m r) steps) rv
+        maxStmt m _ = m
+        maxStep m (RefIndex o) = addOp m o
+        maxStep m _ = m
+        maxRv m rv = case rv of
+            Use o -> addOp m o
+            Borrow r steps _ -> foldl maxStep (addL m r) steps
+            Deref o -> addOp m o
+            BinaryOp _ a b -> addOp (addOp m a) b
+            ListOp _ os -> foldl addOp m os
+            MakeList os -> foldl addOp m os
+            MakeBox o -> addOp m o
+            PackClosure o _ -> addOp m o
+            Unbox o -> addOp m o
+            Unsize o -> addOp m o
+            MakeData _ fs -> foldl (\acc (_, o) -> addOp acc o) m fs
+            ReadField o _ _ -> addOp m o
+            AsVariant o _ -> addOp m o
+            CopyOf o -> addOp m o
+            TakeField l _ _ -> addL m l
+            IsVariant o _ -> addOp m o
+        maxTerm m term = case term of
+            SwitchBool o _ _ -> addOp m o
+            Call c os d _ -> addL (foldl addOp (addOp m c) os) d
+            _ -> m
+
+    compileOp :: Operand -> COp
+    compileOp (Copy (Local l)) = CLocal l
+    compileOp (Move (Local l)) = CLocal l
+    compileOp (Const c) = CConst (constantValue c)
+
+    compileStep :: RefStep -> CRefStep
+    compileStep (RefField _ f) = CRefField (intern f)
+    compileStep (RefIndex o) = CRefIndex (compileOp o)
+
+    compileBlock :: BasicBlock -> CompiledBlock
+    compileBlock (BasicBlock stmts term) = CompiledBlock (compileStmts stmts) (compileTerm term)
+
+    compileStmts :: [Statement] -> [CStmt]
+    compileStmts [] = []
+    compileStmts (Ghost{} : rest) = compileStmts rest
+    compileStmts (Drop{} : rest) = compileStmts rest
+    compileStmts (Peek dest rv : rest) = compileAssign dest rv : compileStmts rest
+    compileStmts (Assign dest rv : rest) = compileAssign dest rv : compileStmts rest
+    compileStmts (AssignRef (Local r) steps rv : rest) =
+        CAssignRef r (map compileStep steps) (compileRvalue rv) : compileStmts rest
+
+    compileAssign :: Local -> Rvalue -> CStmt
+    compileAssign (Local d) rv = case rv of
+        ListOp PathByte [b] -> CPathByte d (compileOp b)
+        ListOp FileLoad [] -> CFileLoad d
+        ListOp FileByte [i] -> CFileByte d (compileOp i)
+        ListOp StoreByte [b] -> CStoreByte d (compileOp b)
+        ListOp FileStore [] -> CFileStore d
+        ListOp ArgCount [] -> CArgCount d
+        ListOp ArgByte [i, j] -> CArgByte d (compileOp i) (compileOp j)
+        ListOp ReadByte [] -> CReadByte d
+        ListOp WriteByte [o] -> CWriteByte d (compileOp o)
+        ListOp WriteError [o] -> CWriteError d (compileOp o)
+        ListOp op os | isMemoryOp op -> CMemOp d op (map compileOp os)
+        _ -> CAssign d (compileRvalue rv)
+
+    compileRvalue :: Rvalue -> CRvalue
+    compileRvalue rv = case rv of
+        Use o -> CUse (compileOp o)
+        Borrow (Local r) steps _ -> CBorrow r (map compileStep steps)
+        Deref o -> CDeref (compileOp o)
+        BinaryOp op a b -> CBinaryOp op (compileOp a) (compileOp b)
+        ListOp Length [o] -> CListLen (compileOp o)
+        ListOp First [o] -> CListFirst (compileOp o)
+        ListOp Last [o] -> CListLast (compileOp o)
+        ListOp Get [l, i] -> CListGet (compileOp l) (compileOp i)
+        ListOp Push [l, x] -> CListPush (compileOp l) (compileOp x)
+        ListOp Pop [l] -> CListPop (compileOp l)
+        ListOp Set [l, i, x] -> CListSet (compileOp l) (compileOp i) (compileOp x)
+        ListOp op os -> CListOp op (map compileOp os)
+        MakeList os -> CMakeList (map compileOp os)
+        MakeBox o -> CUse (compileOp o)
+        PackClosure o thunk -> CPackClosure (compileOp o) thunk
+        Unbox o -> CUse (compileOp o)
+        Unsize o -> CUse (compileOp o)
+        MakeData name fields ->
+            let pName = intern (plain name)
+                fNames = map (intern . fst) fields
+                sc = Map.findWithDefault (RecordSchema pName fNames (smallArrFromList (length fNames) fNames) (length fNames)) (pName, fNames) schemaMap
+             in CMakeData sc (map (compileOp . snd) fields)
+        ReadField o name field -> compileReadField (compileOp o) name field
+        TakeField l name field -> compileReadField (CLocal (unLocal l)) name field
+        AsVariant o _ -> CUse (compileOp o)
+        CopyOf o -> CUse (compileOp o)
+        IsVariant o name -> CIsVariant (compileOp o) (intern (plain name))
+
+    compileReadField :: COp -> Name -> Variable -> CRvalue
+    compileReadField op name field =
+        let pName = intern (plain name)
+            fName = intern field
+            hint = case Map.lookup pName schemasByName of
+                Just [sc] -> fmap (\idx -> (sc, idx)) (elemIndex fName (rsFieldNames sc))
+                _ -> Nothing
+            isLenOrCap = fName == "len" || fName == "cap"
+         in CReadField op name pName fName hint isLenOrCap
+
+    compileTerm :: Terminator -> CTerm
+    compileTerm term = case term of
+        Goto (BlockId next) -> CGoto next
+        SwitchBool test (BlockId yes) (BlockId no) -> CSwitchBool (compileOp test) yes no
+        Return -> CReturn
+        Unreachable -> CUnreachable
+        Call callee args (Local dest) (BlockId next) ->
+            let cArgs = map compileOp args
+             in case callee of
+                    Const (CFn name)
+                        | take 7 name == "extern " -> CExternCall (drop 7 name) cArgs
+                        | Just cf <- LazyMap.lookup name lazyFnMap ->
+                            let lentFlags = take (length cArgs) (cfParamLent cf ++ repeat True)
+                                anyLent = or lentFlags
+                                mutWB =
+                                    if length cArgs == cfParamCount cf
+                                        then
+                                            [ (argL, paramL)
+                                            | (i, paramL) <- cfMutParams cf
+                                            , CLocal argL <- [cArgs !! i]
+                                            ]
+                                        else []
+                             in CDirectCall cf cArgs lentFlags anyLent mutWB dest next
+                        | otherwise -> CUnknownCall name cArgs
+                    _ -> CIndirectCall (compileOp callee) cArgs dest next
+
+unLocal :: Local -> Int
+unLocal (Local n) = n
+{-# INLINE unLocal #-}
+
+isMemoryOp :: ListOp -> Bool
+isMemoryOp op = case op of
+    AddrAlloc -> True
+    AddrGet -> True
+    AddrTake -> True
+    AddrWrite -> True
+    AddrDropValue -> True
+    AddrDropRange -> True
+    AddrResize -> True
+    AddrFree -> True
+    _ -> False
 
 -- A reference value (MRef) comes only from a Borrow, and an update parameter is only given one, so a program with neither has no
 -- reference to resolve, rebase or write back at a call
@@ -162,146 +698,334 @@ makesReferences program = any function (progMain program : Map.elems (progFuncti
     function fn = not (null (specMutParams (fnSpec fn))) || any borrows (Map.elems (fnBlocks fn))
     borrows (BasicBlock stmts _) = or [True | Assign _ Borrow{} <- stmts]
 
-allocationSpan :: Integer
-allocationSpan = 2 ^ (32 :: Integer)
+-- =========================================================================
+-- Mutable state and frame inside ST
+-- =========================================================================
 
--- The allocation an address is in and the slot it is, if it is the address of a slot of an allocation that is there
-slotAt :: S -> Integer -> Result (Integer, Allocation, Integer) String
-slotAt s address =
-    let (k, slot) = address `divMod` allocationSpan
-     in case Map.lookup k (sHeap s) of
-            Just a | slot < allocSize a -> Ok (k, a, slot)
-            Just _ -> Error "An address past the end of its allocation was used"
-            Nothing -> Error "An address of memory that is not allocated (it was freed, or never allocated) was used"
+-- What changes while a program runs: the input that is left, the path being built and the file that was loaded last and the file being built
+-- (the bytes of each), the files written so far, heap allocations, and accumulated stdout/stderr in reverse.
+data S = S
+    { sInput          :: !String
+    , sPathRev        :: ![Char]
+    , sPathLen        :: {-# UNPACK #-} !Int
+    , sLoaded         :: !ByteString
+    , sStoreRev       :: ![Char]
+    , sStoreLen       :: {-# UNPACK #-} !Int
+    , sFiles          :: !(Map FilePath String)
+    , sOrderRev       :: ![(FilePath, FilePath)]
+    , sOrderSet       :: !(Set.Set FilePath)
+    , sHeap           :: !(IntMap Allocation)
+    , sNextAllocation :: {-# UNPACK #-} !Int
+    , sRefAllocations :: !IntSet
+    , sStdoutRev      :: ![Char]
+    , sStderrRev      :: ![Char]
+    }
 
-heapE :: (S -> Result (a, S) String) -> E a
-heapE f = E (\_ s -> mapResult (\(a, s') -> (a, none, s')) (f s))
+data Allocation = Allocation
+    { allocSize  :: {-# UNPACK #-} !Int
+    , allocSlots :: !(IntMap MirValue)
+    }
 
--- n new slots, all empty: the address of the first
-allocate :: Integer -> E Integer
-allocate n
-    | n < 0 = failE "Addr::alloc needs a number of slots that is not negative"
-    | n >= allocationSpan = failE "Addr::alloc was asked for more memory than there is"
-    | otherwise = heapE (\s -> let k = sNextAllocation s in Ok (k * allocationSpan, s{sHeap = Map.insert k (Allocation n Map.empty) (sHeap s), sNextAllocation = k + 1}))
+data RunCtx s = RunCtx
+    { rcProgram  :: !CompiledProgram
+    , rcHasRefs  :: !Bool
+    , rcArgs     :: !(SmallArr ByteString)
+    , rcArgCount :: {-# UNPACK #-} !Int
+    , rcEnvFile  :: FilePath -> Maybe String
+    , rcState    :: !(STRef s S)
+    }
 
--- The value in a slot, which stays there, or which is taken out of it
-readSlot :: Bool -> Integer -> E MirValue
-readSlot taking address = heapE $ \s ->
-    slotAt s address `bindResult` \(k, a, slot) -> case Map.lookup slot (allocSlots a) of
-        Nothing -> Error "A slot that holds no value was read"
-        Just v -> Ok (v, if taking then s{sHeap = Map.insert k a{allocSlots = Map.delete slot (allocSlots a)} (sHeap s)} else s)
+data Frame s = Frame
+    { frArray :: !(SmallMutArr s MirValue)
+    , frSize  :: {-# UNPACK #-} !Int
+    , frExtra :: !(IntMap MirValue)
+    }
 
-writeSlot :: Integer -> MirValue -> E ()
-writeSlot address v = heapE $ \s ->
-    slotAt s address `bindResult` \(k, a, slot) ->
-        if Map.member slot (allocSlots a)
-            then Error "A value was written over a slot that holds one"
-            else Ok ((), s{sHeap = Map.insert k a{allocSlots = Map.insert slot v (allocSlots a)} (sHeap s), sRefAllocations = if null (refRoots v) then sRefAllocations s else Set.insert k (sRefAllocations s)})
+startState :: String -> S
+startState input =
+    S
+        { sInput = input
+        , sPathRev = []
+        , sPathLen = 0
+        , sLoaded = BS.empty
+        , sStoreRev = []
+        , sStoreLen = 0
+        , sFiles = Map.empty
+        , sOrderRev = []
+        , sOrderSet = Set.empty
+        , sHeap = IntMap.empty
+        , sNextAllocation = 1
+        , sRefAllocations = IntSet.empty
+        , sStdoutRev = []
+        , sStderrRev = []
+        }
 
--- The allocation that starts at the address
-wholeAt :: S -> Integer -> Result (Integer, Allocation) String
-wholeAt s address =
-    let (k, slot) = address `divMod` allocationSpan
-     in case Map.lookup k (sHeap s) of
-            Just a | slot == 0 -> Ok (k, a)
-            Just _ -> Error "Memory was freed or resized from an address that is not the start of its allocation"
-            Nothing -> Error "Memory that is not allocated (it was freed already, or never allocated) was freed or resized"
+stringToBytes :: String -> ByteString
+stringToBytes s = BS.pack [fromIntegral (fromEnum c .&. 0xFF) | c <- s]
 
-release :: Integer -> E ()
-release address = heapE $ \s ->
-    wholeAt s address `bindResult` \(k, a) ->
-        if Map.null (allocSlots a)
-            then Ok ((), s{sHeap = Map.delete k (sHeap s), sRefAllocations = Set.delete k (sRefAllocations s)})
-            else Error "Memory that still holds a value was freed, which would lose it"
+makeRunCtx :: CompiledProgram -> RunEnv -> ST s (RunCtx s)
+makeRunCtx cp env = do
+    stRef <- newSTRef (startState (envInput env))
+    let argsList = map stringToBytes (envArgs env)
+        argCount = length argsList
+    pure
+        RunCtx
+            { rcProgram = cp
+            , rcHasRefs = cpHasRefs cp
+            , rcArgs = smallArrFromList argCount argsList
+            , rcArgCount = argCount
+            , rcEnvFile = envFile env
+            , rcState = stRef
+            }
 
--- The slots moved to a new allocation of n: those from n have to be empty
-reallocate :: Integer -> Integer -> E Integer
-reallocate address n = do
-    moved <- heapE (\s -> wholeAt s address `bindResult` \(k, a) ->
-        if any (>= n) (Map.keys (allocSlots a))
-            then Error "Memory was resized to fewer slots than hold values"
-            else Ok (allocSlots a, s{sHeap = Map.delete k (sHeap s)}))
-    q <- allocate n
-    heapE (\s ->
-        let k = q `div` allocationSpan
-            old = address `div` allocationSpan
-            refs = if Set.member old (sRefAllocations s) then Set.insert k (Set.delete old (sRefAllocations s)) else sRefAllocations s
-         in Ok (q, s{sHeap = Map.adjust (\a -> a{allocSlots = moved}) k (sHeap s), sRefAllocations = refs}))
-
--- The values of the slots of the allocations that may hold a reference
-heapReferences :: E [MirValue]
-heapReferences = E (\_ s -> Ok ([v | k <- Set.toList (sRefAllocations s), Just a <- [Map.lookup k (sHeap s)], v <- Map.elems (allocSlots a)], none, s))
-
--- Each slot of those allocations given what f makes of its value
-rewriteHeapReferences :: (MirValue -> Result MirValue String) -> E ()
-rewriteHeapReferences f = heapE (\s -> mapResult (\heap -> ((), s{sHeap = heap})) (foldl step (Ok (sHeap s)) (Set.toList (sRefAllocations s))))
-  where
-    step acc k = acc `bindResult` \heap -> case Map.lookup k heap of
-        Nothing -> Ok heap
-        Just a -> mapResult (\slots -> Map.insert k a{allocSlots = Map.fromDistinctAscList slots} heap) (mapResults (\(i, v) -> mapResult ((,) i) (f v)) (Map.toAscList (allocSlots a)))
-
--- The evaluator is a function of what the program is run in and of its state, and the failure of a result, with the bytes written so far
-newtype E a = E {runE :: RunEnv -> S -> Result (a, Written, S) String}
+runProgramEnv :: RunEnv -> Program -> Result Outcome String
+runProgramEnv env program =
+    let cp = getCompiledProgram program
+     in runST $ do
+            ctx <- makeRunCtx cp env
+            res <- runCompiledFn ctx (cpMain cp) [] IntMap.empty
+            case res of
+                Error e -> pure (Error e)
+                Ok (val, _) -> do
+                    s <- readSTRef (rcState ctx)
+                    let files = [(spelling, Map.findWithDefault "" key (sFiles s)) | (key, spelling) <- reverse (sOrderRev s)]
+                    pure (Ok (Outcome (reverse (sStdoutRev s)) (reverse (sStderrRev s)) files val))
 
 -- Execute a named MIR function in an empty host environment. The caller is
 -- responsible for the types, invariants and contracts of the arguments.
 runNamedFunction :: Program -> Name -> [MirValue] -> Result (Maybe MirValue) String
-runNamedFunction program name args = case Map.lookup name (progFunctions program) of
-    Nothing -> Error ("Function does not exist: " ++ name)
-    Just fn -> mapResult (\((value, _), _, _) -> value) (runE (runFunction program fn args Map.empty) RunEnv{envArgs = [], envInput = "", envFile = const Nothing} (startState program ""))
+runNamedFunction program name args =
+    let cp = getCompiledProgram program
+     in case Map.lookup name (cpFunctions cp) of
+            Nothing -> Error ("Function does not exist: " ++ name)
+            Just fn -> runST $ do
+                ctx <- makeRunCtx cp RunEnv{envArgs = [], envInput = "", envFile = const Nothing}
+                res <- runCompiledFn ctx fn args IntMap.empty
+                pure (mapResult fst res)
 
-instance Functor E where
-    fmap f (E r) = E (\env s -> mapResult (\(a, output, s') -> (f a, output, s')) (r env s))
+-- =========================================================================
+-- Frame operations
+-- =========================================================================
 
-instance Applicative E where
-    pure a = E (\_ s -> Ok (a, none, s))
-    E f <*> E g = E (\env s -> f env s `bindResult` \(h, o1, s') -> g env s' `bindResult` \(a, o2, s'') -> let o = together o1 o2 in o `seq` Ok (h a, o, s''))
+newFrame :: Int -> IntMap MirValue -> ST s (Frame s)
+newFrame !sz !extra = do
+    arr <- newSmallMutArr sz MUndef
+    pure (Frame arr sz extra)
+{-# INLINE newFrame #-}
 
-instance Monad E where
-    E g >>= f = E (\env s -> g env s `bindResult` \(a, o1, s') -> runE (f a) env s' `bindResult` \(b, o2, s'') -> let o = together o1 o2 in o `seq` Ok (b, o, s''))
+lookupFrame :: Frame s -> Int -> ST s (Maybe MirValue)
+lookupFrame fr !l
+    | l >= 0 && l < frSize fr = do
+        v <- readSmallMutArr (frArray fr) l
+        case v of
+            MUndef -> pure Nothing
+            _ -> pure (Just v)
+    | otherwise = pure (IntMap.lookup l (frExtra fr))
+{-# INLINE lookupFrame #-}
 
--- (forced at every bind: left lazy, it is a thunk per step the program takes, which nothing reads until the program
--- ends, so the heap grows with the length of the run)
-together :: Written -> Written -> Written
-together ("", "") o = o
-together o ("", "") = o
-together (out1, err1) (out2, err2) = (out1 ++ out2, err1 ++ err2)
+readLocal :: Frame s -> Int -> ST s (Result MirValue String)
+readLocal fr !l
+    | l >= 0 && l < frSize fr = do
+        v <- readSmallMutArr (frArray fr) l
+        case v of
+            MUndef -> pure (Error ("Undefined variable: " ++ show (Local l)))
+            _ -> pure (Ok v)
+    | otherwise = case IntMap.lookup l (frExtra fr) of
+        Nothing -> pure (Error ("Undefined variable: " ++ show (Local l)))
+        Just v -> pure (Ok v)
+{-# INLINE readLocal #-}
 
-failE :: String -> E a
-failE e = E (\_ _ -> Error e)
+writeLocal :: Frame s -> Int -> MirValue -> ST s (Frame s)
+writeLocal fr !l !v
+    | l >= 0 && l < frSize fr = do
+        writeSmallMutArr (frArray fr) l v
+        pure fr
+    | otherwise = pure fr{frExtra = IntMap.insert l v (frExtra fr)}
+{-# INLINE writeLocal #-}
 
-liftE :: Result a String -> E a
-liftE r = E (\_ s -> mapResult (\a -> (a, none, s)) r)
+evalOp :: Frame s -> COp -> ST s (Result MirValue String)
+evalOp fr (CLocal l) = readLocal fr l
+evalOp _ (CConst v) = pure (Ok v)
+{-# INLINE evalOp #-}
 
-write :: Char -> E ()
-write c = E (\_ s -> Ok ((), ([c], ""), s))
+evalOps :: Frame s -> [COp] -> ST s (Result [MirValue] String)
+evalOps _ [] = pure (Ok [])
+evalOps fr (o : os) = do
+    rv <- evalOp fr o
+    case rv of
+        Error e -> pure (Error e)
+        Ok v -> do
+            rvs <- evalOps fr os
+            case rvs of
+                Error e -> pure (Error e)
+                Ok vs -> pure (Ok (v : vs))
 
-writeError :: Char -> E ()
-writeError c = E (\_ s -> Ok ((), ("", [c]), s))
+-- =========================================================================
+-- Heap operations
+-- =========================================================================
 
--- The next byte of the input, or -1 at its end
-readInput :: E Integer
-readInput = E (\_ s -> case sInput s of
-    [] -> Ok (-1, none, s)
-    c : rest -> Ok (toInteger (fromEnum c `mod` 256), none, s{sInput = rest}))
+allocationSpan :: Integer
+allocationSpan = 4294967296
 
--- The arguments of the program
-arguments :: E [String]
-arguments = E (\env s -> Ok (envArgs env, none, s))
+allocationSpanInt :: Int
+allocationSpanInt = 4294967296
 
--- A byte more in the path of the file to be loaded or stored (as long as a path is, in the runtime); the length of the path
-pathByte :: Integer -> E Integer
-pathByte b = E (\_ s ->
-    let path = if length (sPath s) < 4095 then sPath s ++ [toEnum (fromInteger (b `mod` 256))] else sPath s
-     in Ok (toInteger (length path), none, s{sPath = path}))
+splitAddress :: MirValue -> Maybe (Int, Int)
+splitAddress (MInt64 addr) =
+    let !k = fromIntegral (addr `shiftR` 32) :: Int
+        !slot = fromIntegral (addr .&. 0xFFFFFFFF) :: Int
+     in Just (k, slot)
+splitAddress (MBigInt addr) =
+    let (k, slot) = addr `divMod` allocationSpan
+     in if k >= toInteger (minBound :: Int) && k <= toInteger (maxBound :: Int)
+            then Just (fromInteger k, fromInteger slot)
+            else Nothing
+splitAddress _ = Nothing
+{-# INLINE splitAddress #-}
 
--- The path that has been built, up to a byte that is 0 as in the runtime
-builtPath :: S -> FilePath
-builtPath = takeWhile (/= '\0') . sPath
+slotAt :: S -> MirValue -> Result (Int, Allocation, Int) String
+slotAt s addr = case splitAddress addr of
+    Just (k, slot) -> case IntMap.lookup k (sHeap s) of
+        Just a | slot < allocSize a -> Ok (k, a, slot)
+        Just _ -> Error "An address past the end of its allocation was used"
+        Nothing -> Error "An address of memory that is not allocated (it was freed, or never allocated) was used"
+    Nothing -> Error "An address of memory that is not allocated (it was freed, or never allocated) was used"
 
--- A path with what does not name another file taken out, so that two spellings of one file are one key: `x`, `./x` and `d/../x` (and `a//b`, `a/b/`),
--- the way the system reads them (but for a link, which it follows, and a name in a file system that does not tell capitals apart, which the interpreter
--- does not know of)
+wholeAt :: S -> MirValue -> Result (Int, Allocation) String
+wholeAt s addr = case splitAddress addr of
+    Just (k, slot) -> case IntMap.lookup k (sHeap s) of
+        Just a | slot == 0 -> Ok (k, a)
+        Just _ -> Error "Memory was freed or resized from an address that is not the start of its allocation"
+        Nothing -> Error "Memory that is not allocated (it was freed already, or never allocated) was freed or resized"
+    Nothing -> Error "Memory that is not allocated (it was freed already, or never allocated) was freed or resized"
+
+allocate :: RunCtx s -> MirValue -> ST s (Result MirValue String)
+allocate ctx (MInt64 n)
+    | n < 0 = pure (Error "Addr::alloc needs a number of slots that is not negative")
+    | n >= 4294967296 = pure (Error "Addr::alloc was asked for more memory than there is")
+    | otherwise = do
+        s <- readSTRef (rcState ctx)
+        let !k = sNextAllocation s
+            !nInt = fromIntegral n :: Int
+            !heap' = IntMap.insert k (Allocation nInt IntMap.empty) (sHeap s)
+        writeSTRef (rcState ctx) s{sHeap = heap', sNextAllocation = k + 1}
+        if k < 2147483648
+            then pure (Ok (MInt64 (fromIntegral (k * allocationSpanInt))))
+            else pure (Ok (MInt (toInteger k * allocationSpan)))
+allocate _ (MBigInt n)
+    | n < 0 = pure (Error "Addr::alloc needs a number of slots that is not negative")
+    | otherwise = pure (Error "Addr::alloc was asked for more memory than there is")
+allocate _ _ = pure (Error "AddrAlloc is given an address, numbers and a value, without the permission (which is erased before the program runs)")
+
+addAddr :: MirValue -> MirValue -> MirValue
+addAddr (MInt64 p) (MInt64 i) =
+    let !s = toInteger p + toInteger i
+     in if s >= minInt64Integer && s <= maxInt64Integer then MInt64 (p + i) else MBigInt s
+addAddr (MInt p) (MInt i) = MInt (p + i)
+addAddr _ _ = MInt64 0
+{-# INLINE addAddr #-}
+
+readSlot :: RunCtx s -> Bool -> MirValue -> ST s (Result MirValue String)
+readSlot ctx taking addr = do
+    s <- readSTRef (rcState ctx)
+    case slotAt s addr of
+        Error e -> pure (Error e)
+        Ok (k, a, slot) -> case IntMap.lookup slot (allocSlots a) of
+            Nothing -> pure (Error "A slot that holds no value was read")
+            Just v -> do
+                if taking
+                    then
+                        let !a' = a{allocSlots = IntMap.delete slot (allocSlots a)}
+                         in writeSTRef (rcState ctx) s{sHeap = IntMap.insert k a' (sHeap s)}
+                    else pure ()
+                pure (Ok v)
+
+writeSlot :: RunCtx s -> MirValue -> MirValue -> ST s (Result () String)
+writeSlot ctx addr !v = do
+    s <- readSTRef (rcState ctx)
+    case slotAt s addr of
+        Error e -> pure (Error e)
+        Ok (k, a, slot) ->
+            if IntMap.member slot (allocSlots a)
+                then pure (Error "A value was written over a slot that holds one")
+                else do
+                    let !a' = a{allocSlots = IntMap.insert slot v (allocSlots a)}
+                        !refs' = if hasRef v then IntSet.insert k (sRefAllocations s) else sRefAllocations s
+                    writeSTRef (rcState ctx) s{sHeap = IntMap.insert k a' (sHeap s), sRefAllocations = refs'}
+                    pure (Ok ())
+
+release :: RunCtx s -> MirValue -> ST s (Result () String)
+release ctx addr = do
+    s <- readSTRef (rcState ctx)
+    case wholeAt s addr of
+        Error e -> pure (Error e)
+        Ok (k, a) ->
+            if IntMap.null (allocSlots a)
+                then do
+                    writeSTRef (rcState ctx) s{sHeap = IntMap.delete k (sHeap s), sRefAllocations = IntSet.delete k (sRefAllocations s)}
+                    pure (Ok ())
+                else pure (Error "Memory that still holds a value was freed, which would lose it")
+
+reallocate :: RunCtx s -> MirValue -> MirValue -> ST s (Result MirValue String)
+reallocate ctx addr nVal = case nVal of
+    MInt n
+        | n < 0 -> pure (Error "Addr::resize needs a number of slots that is not negative")
+        | otherwise -> do
+            s0 <- readSTRef (rcState ctx)
+            case wholeAt s0 addr of
+                Error e -> pure (Error e)
+                Ok (oldK, a) ->
+                    if any (\slot -> toInteger slot >= n) (IntMap.keys (allocSlots a))
+                        then pure (Error "Memory was resized to fewer slots than hold values")
+                        else do
+                            let moved = allocSlots a
+                            writeSTRef (rcState ctx) s0{sHeap = IntMap.delete oldK (sHeap s0)}
+                            resQ <- allocate ctx nVal
+                            case resQ of
+                                Error e -> pure (Error e)
+                                Ok q -> do
+                                    s1 <- readSTRef (rcState ctx)
+                                    let newK = case splitAddress q of
+                                            Just (k', _) -> k'
+                                            Nothing -> 0
+                                        refs =
+                                            if IntSet.member oldK (sRefAllocations s1)
+                                                then IntSet.insert newK (IntSet.delete oldK (sRefAllocations s1))
+                                                else sRefAllocations s1
+                                    writeSTRef (rcState ctx) s1{sHeap = IntMap.adjust (\al -> al{allocSlots = moved}) newK (sHeap s1), sRefAllocations = refs}
+                                    pure (Ok q)
+    _ -> pure (Error "AddrResize is given an address, numbers and a value, without the permission (which is erased before the program runs)")
+
+runMemoryOp :: RunCtx s -> ListOp -> [MirValue] -> ST s (Result MirValue String)
+runMemoryOp ctx op args = case (op, args) of
+    (AddrAlloc, [n]) -> allocate ctx n
+    (AddrGet, [p@MInt{}, i@MInt{}]) -> readSlot ctx False (addAddr p i)
+    (AddrTake, [p@MInt{}, i@MInt{}]) -> readSlot ctx True (addAddr p i)
+    (AddrWrite, [p@MInt{}, i@MInt{}, x]) -> do
+        r <- writeSlot ctx (addAddr p i) x
+        pure (mapResult (const (MInt64 0)) r)
+    (AddrDropValue, [p@MInt{}, i@MInt{}]) -> do
+        r <- readSlot ctx True (addAddr p i)
+        pure (mapResult (const (MInt64 0)) r)
+    (AddrDropRange, [p@MInt{}, MInt i, MInt n]) -> dropLoop i (i + n)
+      where
+        dropLoop !j !end
+            | j >= end = pure (Ok (MInt64 0))
+            | otherwise = do
+                r <- readSlot ctx True (addAddr p (MInt j))
+                case r of
+                    Error e -> pure (Error e)
+                    Ok _ -> dropLoop (j + 1) end
+    (AddrResize, [p@MInt{}, n@MInt{}]) -> reallocate ctx p n
+    (AddrFree, [p@MInt{}]) -> do
+        r <- release ctx p
+        pure (mapResult (const (MInt64 0)) r)
+    _ -> pure (Error (show op ++ " is given an address, numbers and a value, without the permission (which is erased before the program runs)"))
+
+-- =========================================================================
+-- I/O & File operations
+-- =========================================================================
+
 samePath :: FilePath -> FilePath
 samePath path = (if absolute then "/" else "") ++ intercalate "/" (reverse kept)
   where
@@ -319,444 +1043,947 @@ samePath path = (if absolute then "/" else "") ++ intercalate "/" (reverse kept)
         (segment, []) -> [segment]
         (segment, _ : rest) -> segment : segments rest
 
--- Loads the file at the path that has been built, and clears the path: its size, or -1 when there is no such file
-fileLoad :: E Integer
-fileLoad = E (\env s ->
-    let path = builtPath s
-        contents = if null path then Nothing else maybe (envFile env path) Just (Map.lookup (samePath path) (sFiles s))
-     in case contents of
-            Just c -> Ok (toInteger (length c), none, s{sPath = "", sLoaded = c})
-            Nothing -> Ok (-1, none, s{sPath = "", sLoaded = ""}))
+builtPath :: S -> FilePath
+builtPath s = takeWhile (/= '\0') (reverse (sPathRev s))
 
--- The byte i of the file that was loaded, or -1
-fileByteAt :: Integer -> E Integer
-fileByteAt i = E (\_ s ->
-    let c = sLoaded s
-     in Ok (if i >= 0 && i < toInteger (length c) then toInteger (fromEnum (c !! fromInteger i) `mod` 256) else -1, none, s))
-
--- A byte more in the file to be stored; its length
-storeByte :: Integer -> E Integer
-storeByte b = E (\_ s -> let store = sStore s ++ [toEnum (fromInteger (b `mod` 256))] in Ok (toInteger (length store), none, s{sStore = store}))
-
--- Stores the bytes that have been given in the file at the path that has been built, which holds only them after: 0, or -1 when there is no path
-fileStore :: E Integer
-fileStore = E (\_ s ->
-    let path = builtPath s
-     in if null path
-            then Ok (-1, none, s{sPath = "", sStore = ""})
-            else
-                Ok
-                    ( 0
-                    , none
-                    , s{ sPath = ""
-                       , sStore = ""
-                       , sFiles = Map.insert (samePath path) (sStore s) (sFiles s)
-                       , sOrder = if samePath path `elem` map fst (sOrder s) then sOrder s else sOrder s ++ [(samePath path, path)]
-                       }
-                    ))
-
-runFunction :: Program -> Function -> [MirValue] -> Frame -> E (Maybe MirValue, Frame)
-runFunction program fn args extra
-    | length args /= length (fnParams fn) =
-        failE ("Function expected " ++ show (length (fnParams fn)) ++ " arguments, got " ++ show (length args))
-    | otherwise = runBlock program fn (BlockId 0) (Map.union extra (Map.fromList (zip (fnParams fn) args)))
-
-type Frame = Map Local MirValue
-
-runBlock :: Program -> Function -> BlockId -> Frame -> E (Maybe MirValue, Frame)
-runBlock program fn block frame =
-    case Map.lookup block (fnBlocks fn) of
-        Nothing -> failE ("Jump to a block that does not exist: " ++ show block)
-        Just (BasicBlock stmts term) -> do
-            frame' <- runStatements frame stmts
-            case term of
-                Goto next -> runBlock program fn next frame'
-                SwitchBool test yes no -> do
-                    v <- liftE (operandValue frame' test)
-                    case v of
-                        MBool True -> runBlock program fn yes frame'
-                        MBool False -> runBlock program fn no frame'
-                        _ -> failE "Condition must be a boolean"
-                Call callee args dest next -> do
-                    calleeValue <- liftE (operandValue frame' callee)
-                    case calleeValue of
-                        MRef root steps -> do
-                            value <- liftE (resolveRef frame' calleeValue)
-                            case value of
-                                MClosure name capture -> do
-                                    fn' <- maybe (failE "Unknown boxed closure thunk") pure (Map.lookup name (progFunctions program))
-                                    receiver <- case fnParams fn' of
-                                        p : _ -> pure p
-                                        [] -> failE "A boxed closure thunk has no receiver"
-                                    arguments <- mapM (\op -> liftE (operandValue frame' op `bindResult` resolveRef frame')) args
-                                    (result, returned) <- callFunction program (MFn name) (capture : arguments) Map.empty
-                                    frame'' <- if receiver `elem` fnMutBorrowed fn'
-                                        then do
-                                            final <- maybe (failE "A boxed closure thunk lost its receiver") pure (Map.lookup receiver returned)
-                                            liftE (writePlace frame' root steps (MClosure name final))
-                                        else pure frame'
-                                    runBlock program fn next (Map.insert dest result frame'')
-                                _ -> ordinaryCall frame' callee args dest next
-                        MClosure{} -> failE "A boxed closure call must borrow its receiver"
-                        _ -> ordinaryCall frame' callee args dest next
-                Return -> return (Map.lookup (Local 0) frame', frame')
-                Unreachable -> failE "Function did not return a value"
-  where
-    ordinaryCall frame' callee args dest next = do
-        references <- E (\_ s -> Ok (sReferences s, none, s))
-        f <- liftE (operandValue frame' callee)
-        argValues <- liftE (mapResults (operandValue frame') args)
-        if not references
+ioPathByte :: RunCtx s -> MirValue -> ST s (Result MirValue String)
+ioPathByte ctx v = case v of
+    MInt64 b -> do
+        s <- readSTRef (rcState ctx)
+        if sPathLen s < 4095
             then do
-                (result, _) <- callFunction program f argValues Map.empty
-                runBlock program fn next (Map.insert dest result frame')
-            else do
-                -- (a lent parameter is a local of its referent's type, so it is given the value its argument
-                -- is to; any other parameter, one of a type parameter given a reference included, is given
-                -- the reference)
-                let lent = case f of
-                        MFn name | Just fn' <- Map.lookup name (progFunctions program) -> map (`elem` (fnBorrowed fn' ++ fnMutBorrowed fn')) (fnParams fn') ++ repeat True
-                        _ -> repeat True
-                resolved <- liftE (mapResults (\(isLent, v) -> if isLent then resolveRef frame' v else Ok v) (zip lent argValues))
-                heapValues <- heapReferences
-                let normArgs = map (normaliseRefs frame') resolved
-                    synthRoots = refRootClosure frame' (normArgs ++ map (normaliseRefs frame') heapValues)
-                    synthMap = Map.fromList (zip synthRoots [Local (1000000 + i) | i <- [0 ..]])
-                    calleeArgs = map (rewriteRefRoots synthMap) normArgs
-                    synthFrame = Map.fromList [(synth, rewriteRefRoots synthMap (normaliseRefs frame' v)) | (root, synth) <- Map.toList synthMap, Just v <- [Map.lookup root frame']]
-                rewriteHeapReferences (Ok . rewriteRefRoots synthMap . normaliseRefs frame')
-                (result, calleeFrame) <- callFunction program f calleeArgs synthFrame
-                -- (a result that is a reference, or holds them in its fields, is to a place of an argument:
-                -- the same place in this frame. References to the callee's own places cannot be returned,
-                -- which the checker has already refused.)
-                -- (every value that goes back to the caller, the result, an update parameter's final value,
-                -- a given place's final value and a slot of memory, can hold references the callee made to its
-                -- own parameters or to the places it was given: each is rebased onto the caller's places,
-                -- against the frame before the call, before anything is written)
-                let invSynth = Map.fromList [(s, r) | (r, s) <- Map.toList synthMap]
-                    outgoing v = case f of
-                        MFn name | Just callee <- Map.lookup name (progFunctions program) -> mapResult (rewriteRefRoots invSynth) (rebaseRefs program callee calleeFrame args frame' v)
-                        _ -> Ok (rewriteRefRoots invSynth v)
-                result2 <- liftE (outgoing result)
-                finalParams <- liftE $ case f of
-                    MFn name | Just callee <- Map.lookup name (progFunctions program) -> mapResults (\p -> outgoing (Map.findWithDefault MEmpty p calleeFrame)) (fnParams callee)
-                    _ -> Ok []
-                synthValues <- liftE (mapResults (\(root, synth) -> mapResult (\v -> (root, v)) (traverseMaybe outgoing (Map.lookup synth calleeFrame))) (Map.toList synthMap))
-                rewriteHeapReferences outgoing
-                -- (a given place is written before the update parameters: an argument can hold a reference into
-                -- the root of a place lent for updating, at a disjoint path, and the copy of that root the callee
-                -- was given still has the part lent for updating as it was before the call)
-                frame'' <- liftE (foldl (\acc (root, mv) -> acc `bindResult` \fr -> case mv of Just v -> writePlace fr root [] v; Nothing -> Ok fr) (Ok frame') synthValues)
-                frame3 <- liftE (writeBack program frame'' f args finalParams)
-                runBlock program fn next (Map.insert dest result2 frame3)
+                let !c = chr (fromIntegral (b .&. 0xFF))
+                    !len' = sPathLen s + 1
+                writeSTRef (rcState ctx) s{sPathRev = c : sPathRev s, sPathLen = len'}
+                pure (Ok (MInt64 (fromIntegral len')))
+            else pure (Ok (MInt64 (fromIntegral (sPathLen s))))
+    MBigInt b -> do
+        s <- readSTRef (rcState ctx)
+        if sPathLen s < 4095
+            then do
+                let !c = chr (fromInteger (b `mod` 256))
+                    !len' = sPathLen s + 1
+                writeSTRef (rcState ctx) s{sPathRev = c : sPathRev s, sPathLen = len'}
+                pure (Ok (MInt64 (fromIntegral len')))
+            else pure (Ok (MInt64 (fromIntegral (sPathLen s))))
+    _ -> pure (Error "An Int was expected")
 
-callHasReferences :: Program -> Function -> Bool
-callHasReferences program fn = any parameter (fnParams fn) || maybe False (holds Set.empty) (fnReturns fn)
+ioFileLoad :: RunCtx s -> ST s MirValue
+ioFileLoad ctx = do
+    s <- readSTRef (rcState ctx)
+    let path = builtPath s
+        contents = if null path then Nothing else maybe (rcEnvFile ctx path) Just (Map.lookup (samePath path) (sFiles s))
+    case contents of
+        Just c -> do
+            let !bs = stringToBytes c
+            writeSTRef (rcState ctx) s{sPathRev = [], sPathLen = 0, sLoaded = bs}
+            pure (MInt64 (fromIntegral (BS.length bs)))
+        Nothing -> do
+            writeSTRef (rcState ctx) s{sPathRev = [], sPathLen = 0, sLoaded = BS.empty}
+            pure (MInt64 (-1))
+
+ioFileByte :: RunCtx s -> MirValue -> ST s (Result MirValue String)
+ioFileByte ctx v = case v of
+    MInt64 i -> do
+        s <- readSTRef (rcState ctx)
+        let bs = sLoaded s
+        if i >= 0 && i < fromIntegral (BS.length bs)
+            then pure (Ok (MInt64 (fromIntegral (BS.index bs (fromIntegral i)))))
+            else pure (Ok (MInt64 (-1)))
+    MBigInt _ -> pure (Ok (MInt64 (-1)))
+    _ -> pure (Error "An Int was expected")
+
+ioStoreByte :: RunCtx s -> MirValue -> ST s (Result MirValue String)
+ioStoreByte ctx v = case v of
+    MInt64 b -> do
+        s <- readSTRef (rcState ctx)
+        let !c = chr (fromIntegral (b .&. 0xFF))
+            !len' = sStoreLen s + 1
+        writeSTRef (rcState ctx) s{sStoreRev = c : sStoreRev s, sStoreLen = len'}
+        pure (Ok (MInt64 (fromIntegral len')))
+    MBigInt b -> do
+        s <- readSTRef (rcState ctx)
+        let !c = chr (fromInteger (b `mod` 256))
+            !len' = sStoreLen s + 1
+        writeSTRef (rcState ctx) s{sStoreRev = c : sStoreRev s, sStoreLen = len'}
+        pure (Ok (MInt64 (fromIntegral len')))
+    _ -> pure (Error "An Int was expected")
+
+ioFileStore :: RunCtx s -> ST s MirValue
+ioFileStore ctx = do
+    s <- readSTRef (rcState ctx)
+    let path = builtPath s
+    if null path
+        then do
+            writeSTRef (rcState ctx) s{sPathRev = [], sPathLen = 0, sStoreRev = [], sStoreLen = 0}
+            pure (MInt64 (-1))
+        else do
+            let !key = samePath path
+                !content = reverse (sStoreRev s)
+                !orderRev' = if Set.member key (sOrderSet s) then sOrderRev s else (key, path) : sOrderRev s
+                !orderSet' = Set.insert key (sOrderSet s)
+            writeSTRef
+                (rcState ctx)
+                s
+                    { sPathRev = []
+                    , sPathLen = 0
+                    , sStoreRev = []
+                    , sStoreLen = 0
+                    , sFiles = Map.insert key content (sFiles s)
+                    , sOrderRev = orderRev'
+                    , sOrderSet = orderSet'
+                    }
+            pure (MInt64 0)
+
+ioReadByte :: RunCtx s -> ST s MirValue
+ioReadByte ctx = do
+    s <- readSTRef (rcState ctx)
+    case sInput s of
+        [] -> pure (MInt64 (-1))
+        c : rest -> do
+            writeSTRef (rcState ctx) s{sInput = rest}
+            pure (MInt64 (fromIntegral (fromEnum c .&. 0xFF)))
+
+ioWriteByte :: RunCtx s -> MirValue -> ST s (Result () String)
+ioWriteByte ctx v = case v of
+    MInt64 b -> do
+        let !c = chr (fromIntegral (b .&. 0xFF))
+        modifySTRef' (rcState ctx) (\s -> s{sStdoutRev = c : sStdoutRev s})
+        pure (Ok ())
+    MBigInt b -> do
+        let !c = chr (fromInteger (b `mod` 256))
+        modifySTRef' (rcState ctx) (\s -> s{sStdoutRev = c : sStdoutRev s})
+        pure (Ok ())
+    _ -> pure (Error "writeByte takes an Int")
+
+ioWriteError :: RunCtx s -> MirValue -> ST s (Result () String)
+ioWriteError ctx v = case v of
+    MInt64 b -> do
+        let !c = chr (fromIntegral (b .&. 0xFF))
+        modifySTRef' (rcState ctx) (\s -> s{sStderrRev = c : sStderrRev s})
+        pure (Ok ())
+    MBigInt b -> do
+        let !c = chr (fromInteger (b `mod` 256))
+        modifySTRef' (rcState ctx) (\s -> s{sStderrRev = c : sStderrRev s})
+        pure (Ok ())
+    _ -> pure (Error "writeError takes an Int")
+
+-- =========================================================================
+-- Execution engine
+-- =========================================================================
+
+runCompiledFn :: RunCtx s -> CompiledFn -> [MirValue] -> IntMap MirValue -> ST s (Result (Maybe MirValue, Frame s) String)
+runCompiledFn ctx fn args extra
+    | length args /= cfParamCount fn =
+        pure (Error ("Function expected " ++ show (cfParamCount fn) ++ " arguments, got " ++ show (length args)))
+    | otherwise = do
+        fr0 <- newFrame (cfFrameSize fn) extra
+        fr1 <- writeParams fr0 (cfParams fn) args
+        runBlock ctx fn 0 fr1
   where
-    parameter local = case Map.lookup local (fnLocals fn) of
-        Nothing -> True
-        Just decl -> holds Set.empty (contents (localType decl))
-    contents (TRef ty) = ty
-    contents (TMutRef ty) = ty
-    contents ty = ty
-    holds seen ty = case ty of
-        TRef _ -> True
-        TMutRef _ -> True
-        _ | Just inner <- listElement (progStorage program) ty -> holds seen inner
-        TArrayOf inner _ -> holds seen inner
-        _ | Just inner <- boxContent (progStorage program) ty -> holds seen inner
-        TUninit inner -> holds seen inner
-        TParam _ -> True
-        TVar _ -> True
-        TNamed base args
-            | Set.member ty seen -> False
-            | otherwise -> case Map.lookup (instanceName base args) (progTypes program) of
-                Nothing -> True
-                Just decl -> any (holds (Set.insert ty seen) . snd) (fields decl)
-        TVariant name -> maybe True (\owner -> holds seen (TNamed owner [])) (ownerOf program name)
-        _ -> False
-    fields (StructDecl fs) = fs
-    fields (EnumDecl variants) = concatMap snd variants
+    writeParams !fr [] _ = pure fr
+    writeParams !fr _ [] = pure fr
+    writeParams !fr (p : ps) (v : vs) = do
+        fr' <- writeLocal fr p v
+        writeParams fr' ps vs
 
--- What a reference stands for here: the value at the place it is to
-resolveRef :: Frame -> MirValue -> Result MirValue String
-resolveRef frame (MRef l steps) = readPlace frame l steps
-resolveRef _ v = Ok v
+lookupBlock :: CompiledFn -> Int -> Maybe CompiledBlock
+lookupBlock fn !b
+    | b >= 0 && b < cfBlockArrLen fn = smallArrIndex (cfBlockArr fn) b
+    | otherwise = IntMap.lookup b (cfBlockExtra fn)
+{-# INLINE lookupBlock #-}
 
-readPlace :: Frame -> Local -> [EvalStep] -> Result MirValue String
-readPlace frame l steps = case Map.lookup l frame of
-    Nothing -> Error ("Undefined variable: " ++ show l)
-    Just base -> readSteps base steps
+runBlock :: RunCtx s -> CompiledFn -> Int -> Frame s -> ST s (Result (Maybe MirValue, Frame s) String)
+runBlock ctx fn !blkId !frame =
+    case lookupBlock fn blkId of
+        Nothing -> pure (Error ("Jump to a block that does not exist: " ++ show (BlockId blkId)))
+        Just (CompiledBlock stmts term) -> runStmts frame stmts term
   where
-    readSteps (MRef l' steps') rest = readPlace frame l' (steps' ++ rest)
-    readSteps v [] = Ok v
-    readSteps (MData _ fields) (EvalField field : rest) = maybe (Error ("A reference is to a field that is not there: " ++ field)) (\v -> readSteps v rest) (lookup field fields)
-    readSteps (MSequence xs) (EvalIndex i : rest)
+    runStmts !fr [] !term = runTerm fr term
+    runStmts !fr (stmt : rest) !term = case stmt of
+        CAssign d rv -> do
+            r <- evalRvalue fr rv
+            case r of
+                Error e -> pure (Error e)
+                Ok !v -> do
+                    fr' <- writeLocal fr d v
+                    runStmts fr' rest term
+        CAssignRef root steps rv -> do
+            r <- evalRvalue fr rv
+            case r of
+                Error e -> pure (Error e)
+                Ok !v -> do
+                    rSteps <- evalRefSteps fr steps
+                    case rSteps of
+                        Error e -> pure (Error e)
+                        Ok evalSteps -> do
+                            rFr <- writePlace fr root evalSteps v
+                            case rFr of
+                                Error e -> pure (Error e)
+                                Ok fr' -> runStmts fr' rest term
+        CPathByte d o -> do
+            r <- evalOp fr o
+            case r of
+                Error e -> pure (Error e)
+                Ok v -> do
+                    rn <- ioPathByte ctx v
+                    case rn of
+                        Error e -> pure (Error e)
+                        Ok n -> writeLocal fr d n >>= \fr' -> runStmts fr' rest term
+        CFileLoad d -> do
+            n <- ioFileLoad ctx
+            fr' <- writeLocal fr d n
+            runStmts fr' rest term
+        CFileByte d o -> do
+            r <- evalOp fr o
+            case r of
+                Error e -> pure (Error e)
+                Ok v -> do
+                    rn <- ioFileByte ctx v
+                    case rn of
+                        Error e -> pure (Error e)
+                        Ok n -> writeLocal fr d n >>= \fr' -> runStmts fr' rest term
+        CStoreByte d o -> do
+            r <- evalOp fr o
+            case r of
+                Error e -> pure (Error e)
+                Ok v -> do
+                    rn <- ioStoreByte ctx v
+                    case rn of
+                        Error e -> pure (Error e)
+                        Ok n -> writeLocal fr d n >>= \fr' -> runStmts fr' rest term
+        CFileStore d -> do
+            n <- ioFileStore ctx
+            fr' <- writeLocal fr d n
+            runStmts fr' rest term
+        CArgCount d -> do
+            fr' <- writeLocal fr d (MInt64 (fromIntegral (rcArgCount ctx)))
+            runStmts fr' rest term
+        CArgByte d io jo -> do
+            ri <- evalOp fr io
+            case ri of
+                Error e -> pure (Error e)
+                Ok iv -> do
+                    rj <- evalOp fr jo
+                    case rj of
+                        Error e -> pure (Error e)
+                        Ok jv -> do
+                            let !byte = case (iv, jv) of
+                                    (MInt64 a, MInt64 b)
+                                        | a >= 0 && a < fromIntegral (rcArgCount ctx) ->
+                                            let bs = smallArrIndex (rcArgs ctx) (fromIntegral a)
+                                             in if b >= 0 && b < fromIntegral (BS.length bs)
+                                                    then MInt64 (fromIntegral (BS.index bs (fromIntegral b)))
+                                                    else MInt64 (-1)
+                                    _ -> MInt64 (-1)
+                            fr' <- writeLocal fr d byte
+                            runStmts fr' rest term
+        CReadByte d -> do
+            b <- ioReadByte ctx
+            fr' <- writeLocal fr d b
+            runStmts fr' rest term
+        CWriteByte d o -> do
+            rv <- evalOp fr o
+            case rv of
+                Error e -> pure (Error e)
+                Ok v -> do
+                    rw <- ioWriteByte ctx v
+                    case rw of
+                        Error e -> pure (Error e)
+                        Ok () -> writeLocal fr d v >>= \fr' -> runStmts fr' rest term
+        CWriteError d o -> do
+            rv <- evalOp fr o
+            case rv of
+                Error e -> pure (Error e)
+                Ok v -> do
+                    rw <- ioWriteError ctx v
+                    case rw of
+                        Error e -> pure (Error e)
+                        Ok () -> writeLocal fr d v >>= \fr' -> runStmts fr' rest term
+        CMemOp d op os -> do
+            rArgs <- evalOps fr os
+            case rArgs of
+                Error e -> pure (Error e)
+                Ok vs -> do
+                    rVal <- runMemoryOp ctx op vs
+                    case rVal of
+                        Error e -> pure (Error e)
+                        Ok v -> writeLocal fr d v >>= \fr' -> runStmts fr' rest term
+
+    runTerm !fr term = case term of
+        CGoto next -> runBlock ctx fn next fr
+        CSwitchBool test yes no -> do
+            rv <- evalOp fr test
+            case rv of
+                Error e -> pure (Error e)
+                Ok (MBool True) -> runBlock ctx fn yes fr
+                Ok (MBool False) -> runBlock ctx fn no fr
+                Ok _ -> pure (Error "Condition must be a boolean")
+        CReturn -> do
+            mret <- lookupFrame fr 0
+            pure (Ok (mret, fr))
+        CUnreachable -> pure (Error "Function did not return a value")
+        CExternCall extName args -> do
+            rArgs <- evalOps fr args
+            case rArgs of
+                Error e -> pure (Error e)
+                Ok _ -> pure (Error ("The extern function " ++ extName ++ " is a function of C, which only native code can call"))
+        CUnknownCall fnName args -> do
+            rArgs <- evalOps fr args
+            case rArgs of
+                Error e -> pure (Error e)
+                Ok _ -> pure (Error ("Call of a function that does not exist: " ++ fnName))
+        CDirectCall callee args lentFlags anyLent mutWB dest next -> do
+            rArgs <- evalOps fr args
+            case rArgs of
+                Error e -> pure (Error e)
+                Ok argValues ->
+                    if not (rcHasRefs ctx)
+                        then do
+                            rc <- callCompiled ctx callee argValues IntMap.empty
+                            case rc of
+                                Error e -> pure (Error e)
+                                Ok (result, _) -> do
+                                    fr' <- writeLocal fr dest result
+                                    runBlock ctx fn next fr'
+                        else do
+                            rRes <- if anyLent then resolveLentArgs fr lentFlags argValues else pure (Ok argValues)
+                            case rRes of
+                                Error e -> pure (Error e)
+                                Ok resolved -> do
+                                    s0 <- readSTRef (rcState ctx)
+                                    let !hasArgRefs = any hasRef resolved
+                                        !hasHeapRefs0 = not (IntSet.null (sRefAllocations s0))
+                                    if not hasArgRefs && not hasHeapRefs0
+                                        then do
+                                            rc <- callCompiled ctx callee resolved IntMap.empty
+                                            case rc of
+                                                Error e -> pure (Error e)
+                                                Ok (result, calleeFrame) -> do
+                                                    s1 <- readSTRef (rcState ctx)
+                                                    let !hasHeapRefs1 = not (IntSet.null (sRefAllocations s1))
+                                                    if not (hasRef result) && null mutWB && not hasHeapRefs1
+                                                        then do
+                                                            fr' <- writeLocal fr dest result
+                                                            runBlock ctx fn next fr'
+                                                        else finishDirectCall fr callee args mutWB dest next result calleeFrame IntMap.empty
+                                        else slowDirectCall fr callee args mutWB dest next resolved
+        CIndirectCall calleeOp args dest next -> do
+            rCallee <- evalOp fr calleeOp
+            case rCallee of
+                Error e -> pure (Error e)
+                Ok calleeVal -> case calleeVal of
+                    MRef (Local root) steps -> do
+                        rResolved <- resolveRef fr calleeVal
+                        case rResolved of
+                            Error e -> pure (Error e)
+                            Ok (MClosure name capture) -> do
+                                case Map.lookup name (cpFunctions (rcProgram ctx)) of
+                                    Nothing -> pure (Error "Unknown boxed closure thunk")
+                                    Just fn' -> case cfParams fn' of
+                                        [] -> pure (Error "A boxed closure thunk has no receiver")
+                                        receiver : _ -> do
+                                            rArgs <- evalAndResolveAll fr args
+                                            case rArgs of
+                                                Error e -> pure (Error e)
+                                                Ok argVals -> do
+                                                    rc <- callCompiled ctx fn' (capture : argVals) IntMap.empty
+                                                    case rc of
+                                                        Error e -> pure (Error e)
+                                                        Ok (result, returned) -> do
+                                                            rFr <-
+                                                                if IntSet.member receiver (cfMutBorrowed fn')
+                                                                    then do
+                                                                        mFinal <- lookupFrame returned receiver
+                                                                        case mFinal of
+                                                                            Nothing -> pure (Error "A boxed closure thunk lost its receiver")
+                                                                            Just final -> writePlace fr root steps (MClosure name final)
+                                                                    else pure (Ok fr)
+                                                            case rFr of
+                                                                Error e -> pure (Error e)
+                                                                Ok fr' -> do
+                                                                    fr'' <- writeLocal fr' dest result
+                                                                    runBlock ctx fn next fr''
+                            Ok _ -> indirectOrdinaryCall fr calleeVal args dest next
+                    MClosure{} -> pure (Error "A boxed closure call must borrow its receiver")
+                    _ -> indirectOrdinaryCall fr calleeVal args dest next
+
+    finishDirectCall !fr callee args mutWB !dest !next !result calleeFrame invSynth = do
+        !result2 <- outgoingVal callee calleeFrame args fr invSynth result
+        !mutVals <- mapM (\(argL, paramL) -> do
+            mv <- lookupFrame calleeFrame paramL
+            v' <- outgoingVal callee calleeFrame args fr invSynth (maybe MEmpty id mv)
+            pure (argL, v')) mutWB
+        rewriteHeapRefs ctx (outgoingVal callee calleeFrame args fr invSynth)
+        rFr <- writeBackPairs fr mutVals
+        case rFr of
+            Error e -> pure (Error e)
+            Ok fr' -> do
+                fr'' <- writeLocal fr' dest result2
+                runBlock ctx fn next fr''
+
+    slowDirectCall !fr callee args mutWB !dest !next resolved = do
+        heapVals <- heapRefValues ctx
+        normArgs <- mapM (normaliseRefs fr) resolved
+        normHeap <- mapM (normaliseRefs fr) heapVals
+        synthRoots <- refRootClosure fr (normArgs ++ normHeap)
+        let synthPairs = zip synthRoots [1000000 ..]
+            synthMap = IntMap.fromList synthPairs
+            invSynth = IntMap.fromList [(s, r) | (r, s) <- synthPairs]
+            calleeArgs = map (rewriteRefRoots synthMap) normArgs
+        synthFrame <- buildSynthFrame fr synthMap synthPairs
+        rewriteHeapRefs ctx (\v -> rewriteRefRoots synthMap <$> normaliseRefs fr v)
+        rc <- callCompiled ctx callee calleeArgs synthFrame
+        case rc of
+            Error e -> pure (Error e)
+            Ok (result, calleeFrame) -> do
+                let out = outgoingVal callee calleeFrame args fr invSynth
+                !result2 <- out result
+                !mutVals <- mapM (\(argL, paramL) -> do
+                    mv <- lookupFrame calleeFrame paramL
+                    v' <- out (maybe MEmpty id mv)
+                    pure (argL, v')) mutWB
+                !synthVals <- mapM (\(root, synth) -> do
+                    mv <- lookupFrame calleeFrame synth
+                    case mv of
+                        Nothing -> pure (root, Nothing)
+                        Just v -> do
+                            v' <- out v
+                            pure (root, Just v')) synthPairs
+                rewriteHeapRefs ctx out
+                rFr1 <- writeSynthPairs fr synthVals
+                case rFr1 of
+                    Error e -> pure (Error e)
+                    Ok fr1 -> do
+                        rFr2 <- writeBackPairs fr1 mutVals
+                        case rFr2 of
+                            Error e -> pure (Error e)
+                            Ok fr2 -> do
+                                fr3 <- writeLocal fr2 dest result2
+                                runBlock ctx fn next fr3
+
+    indirectOrdinaryCall !fr calleeVal args !dest !next = do
+        rArgs <- evalOps fr args
+        case rArgs of
+            Error e -> pure (Error e)
+            Ok argValues -> case calleeVal of
+                MFn name
+                    | take 7 name == "extern " ->
+                        pure (Error ("The extern function " ++ drop 7 name ++ " is a function of C, which only native code can call"))
+                    | Just callee <- Map.lookup name (cpFunctions (rcProgram ctx)) ->
+                        let lentFlags = take (length argValues) (cfParamLent callee ++ repeat True)
+                            mutWB =
+                                if length args == cfParamCount callee
+                                    then [(argL, paramL) | (i, paramL) <- cfMutParams callee, CLocal argL <- [args !! i]]
+                                    else []
+                         in if not (rcHasRefs ctx)
+                                then do
+                                    rc <- callCompiled ctx callee argValues IntMap.empty
+                                    case rc of
+                                        Error e -> pure (Error e)
+                                        Ok (result, _) -> writeLocal fr dest result >>= \fr' -> runBlock ctx fn next fr'
+                                else do
+                                    rRes <- resolveLentArgs fr lentFlags argValues
+                                    case rRes of
+                                        Error e -> pure (Error e)
+                                        Ok resolved -> do
+                                            s0 <- readSTRef (rcState ctx)
+                                            if not (any hasRef resolved) && IntSet.null (sRefAllocations s0)
+                                                then do
+                                                    rc <- callCompiled ctx callee resolved IntMap.empty
+                                                    case rc of
+                                                        Error e -> pure (Error e)
+                                                        Ok (result, calleeFrame) -> do
+                                                            s1 <- readSTRef (rcState ctx)
+                                                            if not (hasRef result) && null mutWB && IntSet.null (sRefAllocations s1)
+                                                                then writeLocal fr dest result >>= \fr' -> runBlock ctx fn next fr'
+                                                                else finishDirectCall fr callee args mutWB dest next result calleeFrame IntMap.empty
+                                                else slowDirectCall fr callee args mutWB dest next resolved
+                    | otherwise -> pure (Error ("Call of a function that does not exist: " ++ name))
+                _ -> pure (Error "Object being called must be a function")
+
+callCompiled :: RunCtx s -> CompiledFn -> [MirValue] -> IntMap MirValue -> ST s (Result (MirValue, Frame s) String)
+callCompiled ctx callee args extra = do
+    r <- runCompiledFn ctx callee args extra
+    case r of
+        Error e -> pure (Error e)
+        Ok (Nothing, _) -> pure (Error "Function did not return a value")
+        Ok (Just v, fr) -> pure (Ok (v, fr))
+{-# INLINE callCompiled #-}
+
+resolveLentArgs :: Frame s -> [Bool] -> [MirValue] -> ST s (Result [MirValue] String)
+resolveLentArgs _ _ [] = pure (Ok [])
+resolveLentArgs _ [] vs = pure (Ok vs)
+resolveLentArgs fr (isLent : ls) (v : vs) = do
+    rv <- if isLent then resolveRef fr v else pure (Ok v)
+    case rv of
+        Error e -> pure (Error e)
+        Ok v' -> do
+            rvs <- resolveLentArgs fr ls vs
+            case rvs of
+                Error e -> pure (Error e)
+                Ok vs' -> pure (Ok (v' : vs'))
+
+evalAndResolveAll :: Frame s -> [COp] -> ST s (Result [MirValue] String)
+evalAndResolveAll _ [] = pure (Ok [])
+evalAndResolveAll fr (o : os) = do
+    rv <- evalOp fr o
+    case rv of
+        Error e -> pure (Error e)
+        Ok v -> do
+            rv' <- resolveRef fr v
+            case rv' of
+                Error e -> pure (Error e)
+                Ok v' -> do
+                    rvs <- evalAndResolveAll fr os
+                    case rvs of
+                        Error e -> pure (Error e)
+                        Ok vs -> pure (Ok (v' : vs))
+
+-- =========================================================================
+-- Reference helpers
+-- =========================================================================
+
+resolveRef :: Frame s -> MirValue -> ST s (Result MirValue String)
+resolveRef fr (MRef (Local l) steps) = readPlace fr l steps
+resolveRef _ v = pure (Ok v)
+{-# INLINE resolveRef #-}
+
+readPlace :: Frame s -> Int -> [EvalStep] -> ST s (Result MirValue String)
+readPlace fr !l steps = do
+    rb <- readLocal fr l
+    case rb of
+        Error e -> pure (Error e)
+        Ok base -> readSteps base steps
+  where
+    readSteps (MRef (Local l') steps') rest = readPlace fr l' (steps' ++ rest)
+    readSteps v [] = pure (Ok v)
+    readSteps (MRecord _ sc vals) (EvalField field : rest) = case schemaFieldIndex sc field of
+        Nothing -> pure (Error ("A reference is to a field that is not there: " ++ field))
+        Just idx -> readSteps (smallArrIndex vals idx) rest
+    readSteps (MRecordList _ _ fields) (EvalField field : rest) = case lookupFast field fields of
+        Nothing -> pure (Error ("A reference is to a field that is not there: " ++ field))
+        Just v -> readSteps v rest
+    readSteps (MSequence _ xs) (EvalIndex i : rest)
         | i >= 0 && i < toInteger (Seq.length xs) = readSteps (Seq.index xs (fromInteger i)) rest
-        | otherwise = Error "A reference is to an index that is not there"
-    readSteps _ _ = Error "A reference is to a place that is not there"
+        | otherwise = pure (Error "A reference is to an index that is not there")
+    readSteps _ _ = pure (Error "A reference is to a place that is not there")
 
-writePlace :: Frame -> Local -> [EvalStep] -> MirValue -> Result Frame String
-writePlace frame l steps value = case Map.lookup l frame of
-    Nothing -> Error ("Undefined variable: " ++ show l)
-    Just (MRef l' steps') -> writePlace frame l' (steps' ++ steps) value
-    Just base -> mapResult (\new -> Map.insert l new frame) (setSteps base steps value)
+writePlace :: Frame s -> Int -> [EvalStep] -> MirValue -> ST s (Result (Frame s) String)
+writePlace fr !l steps !value = do
+    rb <- readLocal fr l
+    case rb of
+        Error e -> pure (Error e)
+        Ok (MRef (Local l') steps') -> writePlace fr l' (steps' ++ steps) value
+        Ok base -> case setSteps base steps value of
+            Error e -> pure (Error e)
+            Ok !newVal -> Ok <$> writeLocal fr l newVal
   where
     setSteps _ [] new = Ok new
-    setSteps (MData name fields) (EvalField field : rest) new = case lookup field fields of
+    setSteps (MRecord oldHasRef sc vals) (EvalField field : rest) new = case schemaFieldIndex sc field of
         Nothing -> Error ("A reference is to a field that is not there: " ++ field)
-        Just old -> mapResult (\changed -> MData name [(f, if f == field then changed else v) | (f, v) <- fields]) (setSteps old rest new)
-    setSteps (MSequence xs) (EvalIndex i : rest) new
-        | i >= 0 && i < toInteger (Seq.length xs) = mapResult (\changed -> MSequence (Seq.update (fromInteger i) changed xs)) (setSteps (Seq.index xs (fromInteger i)) rest new)
+        Just idx -> case setSteps (smallArrIndex vals idx) rest new of
+            Error e -> Error e
+            Ok !changed ->
+                let !vals' = smallArrUpdate vals idx changed
+                    !r' = if oldHasRef then smallArrAny hasRef vals' else hasRef changed
+                 in Ok (MRecord r' sc vals')
+    setSteps (MRecordList oldHasRef name fields) (EvalField field : rest) new = case lookupFast field fields of
+        Nothing -> Error ("A reference is to a field that is not there: " ++ field)
+        Just old -> case setSteps old rest new of
+            Error e -> Error e
+            Ok !changed ->
+                let fields' = [(f, if fastStrEq f field then changed else v) | (f, v) <- fields]
+                    !r' = if oldHasRef then any (hasRef . snd) fields' else hasRef changed
+                 in Ok (MRecordList r' name fields')
+    setSteps (MSequence oldHasRef xs) (EvalIndex i : rest) new
+        | i >= 0 && i < toInteger (Seq.length xs) =
+            let !idx = fromInteger i
+             in case setSteps (Seq.index xs idx) rest new of
+                    Error e -> Error e
+                    Ok !changed ->
+                        let !xs' = Seq.update idx changed xs
+                            !r' = oldHasRef || hasRef changed
+                         in Ok (MSequence r' xs')
         | otherwise = Error "A reference is to an index that is not there"
     setSteps _ _ _ = Error "A reference is to a place that is not there"
 
--- A value that comes back from a call, with each reference in it made to name its place in the caller's
--- frame: a reference in the callee was to a local there, which was itself a reference or a parameter, and a
--- parameter's place is the place its argument is to here
-rebaseRefs :: Program -> Function -> Frame -> [Operand] -> Frame -> MirValue -> Result MirValue String
-rebaseRefs program callee calleeFrame args callerFrame value = case value of
-    MRef l steps -> placeOf l steps
-    MData name fields -> mapResult (MData name) (mapEach field fields)
+normaliseRefs :: Frame s -> MirValue -> ST s MirValue
+normaliseRefs fr value
+    | not (hasRef value) = pure value
+    | otherwise = case value of
+        MRef (Local l) steps -> do
+            mv <- lookupFrame fr l
+            case mv of
+                Just (MRef l2 steps2) -> normaliseRefs fr (MRef l2 (steps2 ++ steps))
+                _ -> pure value
+        MRecord _ sc vals -> do
+            vals' <- smallArrMapST (normaliseRefs fr) vals
+            pure (MRecord (smallArrAny hasRef vals') sc vals')
+        MRecordList _ name fields -> do
+            fields' <- mapM (\(f, v) -> (\v' -> (f, v')) <$> normaliseRefs fr v) fields
+            pure (MRecordList (any (hasRef . snd) fields') name fields')
+        MSequence _ values -> do
+            values' <- traverse (normaliseRefs fr) values
+            pure (MSequence (any hasRef values') values')
+        _ -> pure value
+
+refRoots :: MirValue -> [Int]
+refRoots value
+    | not (hasRef value) = []
+    | otherwise = case value of
+        MRef (Local l) _ -> [l]
+        MRecord _ _ vals -> concatMap refRoots (smallArrToList vals)
+        MRecordList _ _ fields -> concatMap (refRoots . snd) fields
+        MSequence _ values -> foldMap refRoots values
+        _ -> []
+
+refRootClosure :: Frame s -> [MirValue] -> ST s [Int]
+refRootClosure fr args = go IntSet.empty [] (concatMap refRoots args)
+  where
+    go !_ seenRev [] = pure (reverse seenRev)
+    go !seenSet seenRev (r : rest)
+        | IntSet.member r seenSet = go seenSet seenRev rest
+        | otherwise = do
+            mv <- lookupFrame fr r
+            more <- case mv of
+                Nothing -> pure []
+                Just v -> refRoots <$> normaliseRefs fr v
+            go (IntSet.insert r seenSet) (r : seenRev) (rest ++ more)
+
+rewriteRefRoots :: IntMap Int -> MirValue -> MirValue
+rewriteRefRoots m value
+    | IntMap.null m || not (hasRef value) = value
+    | otherwise = case value of
+        MRef (Local l) steps -> MRef (Local (IntMap.findWithDefault l l m)) steps
+        MRecord r sc vals -> MRecord r sc (runST (smallArrMapST (pure . rewriteRefRoots m) vals))
+        MRecordList r name fields -> MRecordList r name [(f, rewriteRefRoots m v) | (f, v) <- fields]
+        MSequence r values -> MSequence r (fmap (rewriteRefRoots m) values)
+        _ -> value
+
+rebaseRefs :: CompiledFn -> Frame s -> [COp] -> Frame s -> MirValue -> ST s MirValue
+rebaseRefs callee calleeFrame args callerFrame value
+    | not (hasRef value) = pure value
+    | otherwise = case value of
+        MRef (Local l) steps -> placeOf l steps
+        MRecord _ sc vals -> do
+            vals' <- smallArrMapST (rebaseRefs callee calleeFrame args callerFrame) vals
+            pure (MRecord (smallArrAny hasRef vals') sc vals')
+        MRecordList _ name fields -> do
+            fields' <- mapM (\(f, v) -> (\v' -> (f, v')) <$> rebaseRefs callee calleeFrame args callerFrame v) fields
+            pure (MRecordList (any (hasRef . snd) fields') name fields')
+        MSequence _ values -> do
+            values' <- traverse (rebaseRefs callee calleeFrame args callerFrame) values
+            pure (MSequence (any hasRef values') values')
+        _ -> pure value
+  where
+    placeOf !l steps = do
+        mv <- lookupFrame calleeFrame l
+        case mv of
+            Just (MRef (Local l2) steps2) -> placeOf l2 (steps2 ++ steps)
+            _ -> case IntMap.lookup l (cfParamIndex callee) of
+                Just i | i < length args -> case args !! i of
+                    CLocal cl -> do
+                        cmv <- lookupFrame callerFrame cl
+                        case cmv of
+                            Just (MRef rl rs) -> pure (MRef rl (rs ++ steps))
+                            _ -> pure (MRef (Local cl) steps)
+                    CConst _ -> pure value
+                _ -> pure value
+
+outgoingVal :: CompiledFn -> Frame s -> [COp] -> Frame s -> IntMap Int -> MirValue -> ST s MirValue
+outgoingVal callee calleeFrame args callerFrame invSynth v
+    | not (hasRef v) = pure v
+    | otherwise = rewriteRefRoots invSynth <$> rebaseRefs callee calleeFrame args callerFrame v
+{-# INLINE outgoingVal #-}
+
+buildSynthFrame :: Frame s -> IntMap Int -> [(Int, Int)] -> ST s (IntMap MirValue)
+buildSynthFrame fr synthMap = foldM_ IntMap.empty
+  where
+    foldM_ !acc [] = pure acc
+    foldM_ !acc ((root, synth) : rest) = do
+        mv <- lookupFrame fr root
+        case mv of
+            Nothing -> foldM_ acc rest
+            Just v -> do
+                v' <- normaliseRefs fr v
+                foldM_ (IntMap.insert synth (rewriteRefRoots synthMap v') acc) rest
+
+heapRefValues :: RunCtx s -> ST s [MirValue]
+heapRefValues ctx = do
+    s <- readSTRef (rcState ctx)
+    if IntSet.null (sRefAllocations s)
+        then pure []
+        else pure [v | k <- IntSet.toList (sRefAllocations s), Just a <- [IntMap.lookup k (sHeap s)], v <- IntMap.elems (allocSlots a)]
+
+rewriteHeapRefs :: RunCtx s -> (MirValue -> ST s MirValue) -> ST s ()
+rewriteHeapRefs ctx f = do
+    s <- readSTRef (rcState ctx)
+    if IntSet.null (sRefAllocations s)
+        then pure ()
+        else do
+            heap' <- foldlStep (sHeap s) (IntSet.toList (sRefAllocations s))
+            writeSTRef (rcState ctx) s{sHeap = heap'}
+  where
+    foldlStep !heap [] = pure heap
+    foldlStep !heap (k : ks) = case IntMap.lookup k heap of
+        Nothing -> foldlStep heap ks
+        Just a -> do
+            slots' <- mapAsc (IntMap.toAscList (allocSlots a))
+            foldlStep (IntMap.insert k a{allocSlots = IntMap.fromDistinctAscList slots'} heap) ks
+    mapAsc [] = pure []
+    mapAsc ((i, v) : rest) = do
+        !v' <- f v
+        rest' <- mapAsc rest
+        pure ((i, v') : rest')
+
+writeSynthPairs :: Frame s -> [(Int, Maybe MirValue)] -> ST s (Result (Frame s) String)
+writeSynthPairs !fr [] = pure (Ok fr)
+writeSynthPairs !fr ((_, Nothing) : rest) = writeSynthPairs fr rest
+writeSynthPairs !fr ((root, Just v) : rest) = do
+    r <- writePlace fr root [] v
+    case r of
+        Error e -> pure (Error e)
+        Ok fr' -> writeSynthPairs fr' rest
+
+writeBackPairs :: Frame s -> [(Int, MirValue)] -> ST s (Result (Frame s) String)
+writeBackPairs !fr [] = pure (Ok fr)
+writeBackPairs !fr ((argL, v) : rest) = do
+    mv <- lookupFrame fr argL
+    r <- case mv of
+        Just (MRef (Local root) steps) -> writePlace fr root steps v
+        _ -> writePlace fr argL [] v
+    case r of
+        Error e -> pure (Error e)
+        Ok fr' -> writeBackPairs fr' rest
+
+-- =========================================================================
+-- Rvalue, Binary, ListOp evaluation
+-- =========================================================================
+
+evalRefSteps :: Frame s -> [CRefStep] -> ST s (Result [EvalStep] String)
+evalRefSteps _ [] = pure (Ok [])
+evalRefSteps fr (s : ss) = do
+    rs <- case s of
+        CRefField f -> pure (Ok (EvalField f))
+        CRefIndex o -> do
+            rv <- evalOp fr o
+            case rv of
+                Error e -> pure (Error e)
+                Ok (MInt i) -> pure (Ok (EvalIndex i))
+                Ok _ -> pure (Error "The index of a borrowed place is not an Int")
+    case rs of
+        Error e -> pure (Error e)
+        Ok step -> do
+            rss <- evalRefSteps fr ss
+            case rss of
+                Error e -> pure (Error e)
+                Ok steps -> pure (Ok (step : steps))
+
+evalRvalue :: Frame s -> CRvalue -> ST s (Result MirValue String)
+evalRvalue fr rv = case rv of
+    CUse o -> evalOp fr o
+    CBorrow root steps -> do
+        rs <- evalRefSteps fr steps
+        pure (mapResult (MRef (Local root)) rs)
+    CDeref o -> do
+        r <- evalOp fr o
+        case r of
+            Error e -> pure (Error e)
+            Ok v -> resolveRef fr v
+    CBinaryOp op a b -> do
+        ra <- evalOp fr a
+        case ra of
+            Error e -> pure (Error e)
+            Ok x -> do
+                rb <- evalOp fr b
+                case rb of
+                    Error e -> pure (Error e)
+                    Ok y -> pure (binary op x y)
+    CListLen o -> do
+        r <- evalOp fr o
+        case r of
+            Error e -> pure (Error e)
+            Ok v0 -> do
+                rv1 <- resolveRef fr v0
+                pure $ case rv1 of
+                    Error e -> Error e
+                    Ok (MSequence _ l) -> Ok (MInt64 (fromIntegral (Seq.length l)))
+                    Ok _ -> Error (show Length ++ " is not defined for these values")
+    CListFirst o -> do
+        r <- evalOp fr o
+        case r of
+            Error e -> pure (Error e)
+            Ok v0 -> do
+                rv1 <- resolveRef fr v0
+                pure $ case rv1 of
+                    Error e -> Error e
+                    Ok (MSequence _ l) -> case Seq.viewl l of
+                        EmptyL -> Error "First requires a non-empty list"
+                        x :< _ -> Ok x
+                    Ok _ -> Error (show First ++ " is not defined for these values")
+    CListLast o -> do
+        r <- evalOp fr o
+        case r of
+            Error e -> pure (Error e)
+            Ok v0 -> do
+                rv1 <- resolveRef fr v0
+                pure $ case rv1 of
+                    Error e -> Error e
+                    Ok (MSequence _ l) -> case Seq.viewr l of
+                        EmptyR -> Error "Last requires a non-empty list"
+                        _ :> x -> Ok x
+                    Ok _ -> Error (show Last ++ " is not defined for these values")
+    CListGet lo io -> do
+        rl <- evalOp fr lo
+        case rl of
+            Error e -> pure (Error e)
+            Ok l0 -> do
+                rl1 <- resolveRef fr l0
+                case rl1 of
+                    Error e -> pure (Error e)
+                    Ok l1 -> do
+                        ri <- evalOp fr io
+                        case ri of
+                            Error e -> pure (Error e)
+                            Ok i0 -> do
+                                ri1 <- resolveRef fr i0
+                                pure $ case (l1, ri1) of
+                                    (_, Error e) -> Error e
+                                    (MSequence _ l, Ok (MInt64 i))
+                                        | i < 0 || i >= fromIntegral (Seq.length l) -> Error "Get index out of range"
+                                        | otherwise -> Ok (Seq.index l (fromIntegral i))
+                                    (MSequence _ _, Ok (MBigInt _)) -> Error "Get index out of range"
+                                    _ -> Error (show Get ++ " is not defined for these values")
+    CListPush lo xo -> do
+        rl <- evalOp fr lo
+        case rl of
+            Error e -> pure (Error e)
+            Ok l0 -> do
+                rl1 <- resolveRef fr l0
+                case rl1 of
+                    Error e -> pure (Error e)
+                    Ok l1 -> do
+                        rx <- evalOp fr xo
+                        pure $ case (l1, rx) of
+                            (_, Error e) -> Error e
+                            (MSequence hr l, Ok x) ->
+                                let !hr' = hr || hasRef x
+                                 in Ok (MSequence hr' (l |> x))
+                            _ -> Error (show Push ++ " is not defined for these values")
+    CListPop lo -> do
+        rl <- evalOp fr lo
+        case rl of
+            Error e -> pure (Error e)
+            Ok l0 -> do
+                rl1 <- resolveRef fr l0
+                pure $ case rl1 of
+                    Error e -> Error e
+                    Ok (MSequence hr l) -> case Seq.viewr l of
+                        EmptyR -> Error "Pop requires a non-empty list"
+                        rest :> _ ->
+                            let !hr' = hr && any hasRef rest
+                             in Ok (MSequence hr' rest)
+                    Ok _ -> Error (show Pop ++ " is not defined for these values")
+    CListSet lo io xo -> do
+        rl <- evalOp fr lo
+        case rl of
+            Error e -> pure (Error e)
+            Ok l0 -> do
+                rl1 <- resolveRef fr l0
+                case rl1 of
+                    Error e -> pure (Error e)
+                    Ok l1 -> do
+                        ri <- evalOp fr io
+                        case ri of
+                            Error e -> pure (Error e)
+                            Ok i0 -> do
+                                ri1 <- resolveRef fr i0
+                                case ri1 of
+                                    Error e -> pure (Error e)
+                                    Ok i1 -> do
+                                        rx <- evalOp fr xo
+                                        pure $ case (l1, i1, rx) of
+                                            (_, _, Error e) -> Error e
+                                            (MSequence hr l, MInt64 i, Ok x)
+                                                | i < 0 || i >= fromIntegral (Seq.length l) -> Error "Set index out of range"
+                                                | otherwise ->
+                                                    let !hr' = hr || hasRef x
+                                                     in Ok (MSequence hr' (Seq.update (fromIntegral i) x l))
+                                            (MSequence _ _, MBigInt _, Ok _) -> Error "Set index out of range"
+                                            _ -> Error (show Set ++ " is not defined for these values")
+    CListOp op os -> do
+        rArgs <- evalListOperands fr op 0 os
+        pure (rArgs `bindResult` listOp op)
+    CMakeList os -> do
+        rVals <- evalOps fr os
+        pure $ case rVals of
+            Error e -> Error e
+            Ok vs -> Ok (MSequence (any hasRef vs) (Seq.fromList vs))
+    CPackClosure o thunk -> do
+        r <- evalOp fr o
+        pure (mapResult (MClosure thunk) r)
+    CMakeData sc os -> do
+        let !n = rsSize sc
+        marr <- newSmallMutArr n MUndef
+        fillRecord marr 0 False os
       where
-        field (f, v) = mapResult (\v' -> (f, v')) (rebaseRefs program callee calleeFrame args callerFrame v)
-    MSequence values -> mapResult MSequence (mapSequence (rebaseRefs program callee calleeFrame args callerFrame) values)
-    _ -> Ok value
-  where
-    mapEach _ [] = Ok []
-    mapEach g (x : xs) = g x `bindResult` \y -> mapResult (y :) (mapEach g xs)
-    placeOf l steps = case Map.lookup l calleeFrame of
-        Just (MRef l2 steps2) -> placeOf l2 (steps2 ++ steps)
-        _ -> case elemIndex l (fnParams callee) of
-            Just i | i < length args -> case args !! i of
-                Copy cl -> Ok (case Map.lookup cl callerFrame of
-                    Just (MRef rl rs) -> MRef rl (rs ++ steps)
-                    _ -> MRef cl steps)
-                Move cl -> Ok (case Map.lookup cl callerFrame of
-                    Just (MRef rl rs) -> MRef rl (rs ++ steps)
-                    _ -> MRef cl steps)
-                _ -> Ok value
-            _ -> Ok value
-
--- After a call, the final value of each update parameter is written back into the place its argument was to
-writeBack :: Program -> Frame -> MirValue -> [Operand] -> [MirValue] -> Result Frame String
-writeBack program frame (MFn name) args finalParams = case Map.lookup name (progFunctions program) of
-    Nothing -> Ok frame
-    Just fn ->
-        let muts = [i | (i, param) <- zip [0 ..] (fnParams fn), Just (LocalDecl _ (Just n)) <- [Map.lookup param (fnLocals fn)], n `elem` specMutParams (fnSpec fn)]
-            write (f, i) = case (args !! i, finalParams !! i) of
-                (Copy l, v) -> placeOf f l v
-                (Move l, v) -> placeOf f l v
-                _ -> Ok f
-            placeOf f l v = case Map.lookup l f of
-                Just (MRef root steps) -> writePlace f root steps v
-                _ -> writePlace f l [] v
-         in foldl (\acc i -> acc `bindResult` \f -> write (f, i)) (Ok frame) muts
-writeBack _ frame _ _ _ = Ok frame
-
-callFunction :: Program -> MirValue -> [MirValue] -> Frame -> E (MirValue, Frame)
-callFunction _ (MFn name) _ _
-    | take 7 name == "extern " = failE ("The extern function " ++ drop 7 name ++ " is a function of C, which only native code can call")
-callFunction program (MFn name) args extra =
-    case Map.lookup name (progFunctions program) of
-        Nothing -> failE ("Call of a function that does not exist: " ++ name)
-        Just fn -> do
-            (result, frame) <- runFunction program fn args extra
-            value <- maybe (failE "Function did not return a value") return result
-            return (value, frame)
-callFunction _ _ _ _ = failE "Object being called must be a function"
-
-normaliseRefs :: Frame -> MirValue -> MirValue
-normaliseRefs frame value = case value of
-    MRef l steps -> case Map.lookup l frame of
-        Just (MRef l2 steps2) -> normaliseRefs frame (MRef l2 (steps2 ++ steps))
-        _ -> MRef l steps
-    MData name fields -> MData name [(f, normaliseRefs frame v) | (f, v) <- fields]
-    MSequence values -> MSequence (fmap (normaliseRefs frame) values)
-    _ -> value
-
-refRoots :: MirValue -> [Local]
-refRoots value = case value of
-    MRef l _ -> [l]
-    MData _ fields -> concatMap (refRoots . snd) fields
-    MSequence values -> foldMap refRoots values
-    _ -> []
-
-refRootClosure :: Frame -> [MirValue] -> [Local]
-refRootClosure frame args = go [] (concatMap refRoots args)
-  where
-    go seen [] = seen
-    go seen (r : rest)
-        | r `elem` seen = go seen rest
-        | otherwise = go (seen ++ [r]) (rest ++ maybe [] (refRoots . normaliseRefs frame) (Map.lookup r frame))
-
-traverseMaybe :: (a -> Result b e) -> Maybe a -> Result (Maybe b) e
-traverseMaybe _ Nothing = Ok Nothing
-traverseMaybe g (Just x) = mapResult Just (g x)
-
-rewriteRefRoots :: Map Local Local -> MirValue -> MirValue
-rewriteRefRoots m value | Map.null m = value
-rewriteRefRoots m value = case value of
-    MRef l steps -> MRef (Map.findWithDefault l l m) steps
-    MData name fields -> MData name [(f, rewriteRefRoots m v) | (f, v) <- fields]
-    MSequence values -> MSequence (fmap (rewriteRefRoots m) values)
-    _ -> value
-
-mapSequence :: (a -> Result b e) -> Seq a -> Result (Seq b) e
-mapSequence f = foldr (\x rest -> f x `bindResult` \y -> mapResult (y Seq.<|) rest) (Ok Seq.empty)
-
-mapResults :: (a -> Result b String) -> [a] -> Result [b] String
-mapResults = flatResultMap
-
-runStatements :: Frame -> [Statement] -> E Frame
-runStatements frame [] = return frame
-runStatements frame (Ghost{} : rest) = runStatements frame rest
-runStatements frame (Drop{} : rest) = runStatements frame rest
-runStatements frame (Peek dest rv : rest) = runStatements frame (Assign dest rv : rest)
-runStatements frame (Assign dest (ListOp PathByte [b]) : rest) = intArgument frame b >>= \x -> pathByte x >>= \n -> runStatements (Map.insert dest (MInt n) frame) rest
-runStatements frame (Assign dest (ListOp FileLoad []) : rest) = fileLoad >>= \n -> runStatements (Map.insert dest (MInt n) frame) rest
-runStatements frame (Assign dest (ListOp FileByte [i]) : rest) = intArgument frame i >>= \x -> fileByteAt x >>= \n -> runStatements (Map.insert dest (MInt n) frame) rest
-runStatements frame (Assign dest (ListOp StoreByte [b]) : rest) = intArgument frame b >>= \x -> storeByte x >>= \n -> runStatements (Map.insert dest (MInt n) frame) rest
-runStatements frame (Assign dest (ListOp FileStore []) : rest) = fileStore >>= \n -> runStatements (Map.insert dest (MInt n) frame) rest
-runStatements frame (Assign dest (ListOp ArgCount []) : rest) = do
-    args <- arguments
-    runStatements (Map.insert dest (MInt (toInteger (length args))) frame) rest
-runStatements frame (Assign dest (ListOp ArgByte [i, j]) : rest) = do
-    args <- arguments
-    iv <- liftE (operandValue frame i)
-    jv <- liftE (operandValue frame j)
-    let byte = case (iv, jv) of
-            (MInt a, MInt b)
-                | a >= 0 && a < toInteger (length args) && b >= 0 && b < toInteger (length (args !! fromInteger a)) -> toInteger (fromEnum (args !! fromInteger a !! fromInteger b) `mod` 256)
-            _ -> -1
-    runStatements (Map.insert dest (MInt byte) frame) rest
-runStatements frame (Assign dest (ListOp ReadByte []) : rest) = do
-    b <- readInput
-    runStatements (Map.insert dest (MInt b) frame) rest
-runStatements frame (Assign dest (ListOp WriteByte [o]) : rest) = do
-    v <- liftE (operandValue frame o)
-    case v of
-        MInt b -> write (chr (fromIntegral (b `mod` 256))) >> runStatements (Map.insert dest v frame) rest
-        _ -> failE "writeByte takes an Int"
-runStatements frame (Assign dest (ListOp WriteError [o]) : rest) = do
-    v <- liftE (operandValue frame o)
-    case v of
-        MInt b -> writeError (chr (fromIntegral (b `mod` 256))) >> runStatements (Map.insert dest v frame) rest
-        _ -> failE "writeError takes an Int"
-runStatements frame (Assign dest (ListOp op os) : rest) | Just run <- memoryOp op = do
-    args <- mapM (intOrValue frame) os
-    v <- run args
-    runStatements (Map.insert dest v frame) rest
-runStatements frame (AssignRef root steps rv : rest) = do
-    v <- liftE (evalRvalue frame rv)
-    evalSteps <- liftE (mapResults (evalRefStep frame) steps)
-    frame' <- liftE (writePlace frame root evalSteps v)
-    runStatements frame' rest
-runStatements frame (Assign dest rv : rest) = do
-    v <- liftE (evalRvalue frame rv)
-    runStatements (Map.insert dest v frame) rest
-
-intOrValue :: Frame -> Operand -> E MirValue
-intOrValue frame o = liftE (operandValue frame o)
-
--- The operations on memory, which change the heap (the permissions they were given are erased by the ghost erasure)
-memoryOp :: ListOp -> Maybe ([MirValue] -> E MirValue)
-memoryOp op = case op of
-    AddrAlloc -> Just (\args -> case args of
-        [MInt n] -> MInt <$> allocate n
-        _ -> bad)
-    AddrGet -> Just (\args -> case args of
-        [MInt p, MInt i] -> readSlot False (p + i)
-        _ -> bad)
-    AddrTake -> Just (\args -> case args of
-        [MInt p, MInt i] -> readSlot True (p + i)
-        _ -> bad)
-    AddrWrite -> Just (\args -> case args of
-        [MInt p, MInt i, x] -> writeSlot (p + i) x >> return (MInt 0)
-        _ -> bad)
-    AddrDropValue -> Just (\args -> case args of
-        [MInt p, MInt i] -> readSlot True (p + i) >> return (MInt 0)
-        _ -> bad)
-    AddrDropRange -> Just (\args -> case args of
-        [MInt p, MInt i, MInt n] -> mapM_ (\j -> readSlot True (p + j)) [i .. i + n - 1] >> return (MInt 0)
-        _ -> bad)
-    AddrResize -> Just (\args -> case args of
-        [MInt p, MInt n]
-            | n < 0 -> failE "Addr::resize needs a number of slots that is not negative"
-            | otherwise -> MInt <$> reallocate p n
-        _ -> bad)
-    AddrFree -> Just (\args -> case args of
-        [MInt p] -> release p >> return (MInt 0)
-        _ -> bad)
-    _ -> Nothing
-  where
-    bad = failE (show op ++ " is given an address, numbers and a value, without the permission (which is erased before the program runs)")
-
-evalRefStep :: Frame -> RefStep -> Result EvalStep String
-evalRefStep _ (RefField _ field) = Ok (EvalField field)
-evalRefStep frame (RefIndex o) = operandValue frame o `bindResult` \v -> case v of
-    MInt i -> Ok (EvalIndex i)
-    _ -> Error "The index of a borrowed place is not an Int"
-
--- The Int that an operand is
-intArgument :: Frame -> Operand -> E Integer
-intArgument frame o = do
-    v <- liftE (operandValue frame o)
-    case v of
-        MInt n -> return n
-        _ -> failE "An Int was expected"
-
-operandValue :: Frame -> Operand -> Result MirValue String
-operandValue frame (Copy l) = maybe (Error ("Undefined variable: " ++ show l)) Ok (Map.lookup l frame)
--- (a value is a value here: who owns it only matters to native code, so owned MIR gives the same results)
-operandValue frame (Move l) = operandValue frame (Copy l)
-operandValue _ (Const c) = Ok (constantValue c)
-
-constantValue :: Constant -> MirValue
-constantValue (CInt i) = MInt i
-constantValue (CBool b) = MBool b
-constantValue (CList cs) = MList (map constantValue cs)
-constantValue (CArray cs) = MList (map constantValue cs)
-constantValue (CData name fields) = MData (plain name) [(f, constantValue c) | (f, c) <- fields]
-constantValue (CFn name) = MFn name
-
-evalRvalue :: Frame -> Rvalue -> Result MirValue String
-evalRvalue frame rv =
-    case rv of
-        Use o -> operandValue frame o
-        Borrow root steps _ -> MRef root <$$> mapResults evalStep steps
-        Deref o -> operandValue frame o `bindResult` resolveRef frame
-        BinaryOp op a b -> operandValue frame a `bindResult` \x -> operandValue frame b `bindResult` \y -> binary op x y
-        ListOp op os -> mapResults listOperand (zip [0 ..] os) `bindResult` listOp op
-          where
-            listOperand (i, o) = operandValue frame o `bindResult` \v -> if keepsOperand op i then Ok v else resolveRef frame v
-        MakeList os -> MList <$$> mapResults (operandValue frame) os
-        MakeBox o -> operandValue frame o
-        PackClosure o thunk -> MClosure thunk <$$> operandValue frame o
-        Unbox o -> operandValue frame o
-        Unsize o -> operandValue frame o
-        MakeData name fields -> MData (plain name) <$$> mapResults (\(f, o) -> (,) f <$$> operandValue frame o) fields
-        ReadField o name field ->
-            operandValue frame o `bindResult` \v -> case v of
-                MData actual fields
-                    | actual /= plain name -> Error ("Expected a " ++ name ++ " but got a " ++ actual)
-                    | otherwise -> maybe (Error ("Variant " ++ name ++ " has no field " ++ field)) Ok (lookup field fields)
-                -- (a list is a struct of the prelude in the checker, and a value of one here: its length is the
-                -- number of elements, and its capacity is not a thing the interpreter keeps, so it is the length)
-                MList elements
-                    | field == "len" || field == "cap" -> Ok (MInt (toInteger (length elements)))
+        fillRecord marr !i !hr [] = do
+            arr <- unsafeFreezeSmallMutArr marr
+            pure (Ok (MRecord hr sc arr))
+        fillRecord marr !i !hr (o : rest) = do
+            r <- evalOp fr o
+            case r of
+                Error e -> pure (Error e)
+                Ok !v -> do
+                    writeSmallMutArr marr i v
+                    fillRecord marr (i + 1) (hr || hasRef v) rest
+    CReadField o origName plainName field hint isLenOrCap -> do
+        r <- evalOp fr o
+        pure $ case r of
+            Error e -> Error e
+            Ok v -> case v of
+                MRecord _ sc vals ->
+                    case hint of
+                        Just (expectedSc, idx)
+                            | sameSchema sc expectedSc -> Ok (smallArrIndex vals idx)
+                        _
+                            | not (fastStrEq (rsName sc) plainName) ->
+                                Error ("Expected a " ++ origName ++ " but got a " ++ rsName sc)
+                            | otherwise -> case schemaFieldIndex sc field of
+                                Just idx -> Ok (smallArrIndex vals idx)
+                                Nothing -> Error ("Variant " ++ origName ++ " has no field " ++ field)
+                MRecordList _ actual fields
+                    | not (fastStrEq actual plainName) ->
+                        Error ("Expected a " ++ origName ++ " but got a " ++ actual)
+                    | otherwise ->
+                        maybe (Error ("Variant " ++ origName ++ " has no field " ++ field)) Ok (lookupFast field fields)
+                MSequence _ elems
+                    | isLenOrCap -> Ok (MInt64 (fromIntegral (Seq.length elems)))
                 _ -> Error "A field can only be read from a struct"
-        -- (a wrong cast is undefined behaviour, as in the evaluator of the AST: reading a field that is not there is the error)
-        AsVariant o _ -> operandValue frame o
-        CopyOf o -> operandValue frame o
-        TakeField l name field -> evalRvalue frame (ReadField (Copy l) name field)
-        IsVariant o name ->
-            operandValue frame o `bindResult` \v -> case v of
-                MData actual _ -> Ok (MBool (actual == plain name))
-                _ -> Error "Is only tests the variant of an enum value"
-  where
-    f <$$> r = mapResult f r
-    evalStep = evalRefStep frame
+    CIsVariant o plainName -> do
+        r <- evalOp fr o
+        pure $ case r of
+            Error e -> Error e
+            Ok (MRecord _ sc _) -> Ok (MBool (fastStrEq (rsName sc) plainName))
+            Ok (MRecordList _ actual _) -> Ok (MBool (fastStrEq actual plainName))
+            Ok _ -> Error "Is only tests the variant of an enum value"
+
+evalListOperands :: Frame s -> ListOp -> Int -> [COp] -> ST s (Result [MirValue] String)
+evalListOperands _ _ _ [] = pure (Ok [])
+evalListOperands fr op !i (o : os) = do
+    rv <- evalOp fr o
+    case rv of
+        Error e -> pure (Error e)
+        Ok v -> do
+            rv' <- if keepsOperand op i then pure (Ok v) else resolveRef fr v
+            case rv' of
+                Error e -> pure (Error e)
+                Ok v' -> do
+                    rvs <- evalListOperands fr op (i + 1) os
+                    case rvs of
+                        Error e -> pure (Error e)
+                        Ok vs -> pure (Ok (v' : vs))
 
 -- The operands an operation keeps or gives back as they are, an element it stores and what an Uninit holds (which is the
 -- Uninit here): a reference there is the value itself, as in MakeList and MakeBox, and not the place it is to
@@ -771,7 +1998,67 @@ keepsOperand op i = case op of
     UninitTake -> True
     _ -> False
 
+intIs64 :: Bool
+intIs64 = (maxBound :: Int) == 9223372036854775807
+{-# INLINE intIs64 #-}
+
+addInt64Checked :: Int64 -> Int64 -> Result MirValue String
+addInt64Checked !a !b
+    | intIs64 =
+        case fromIntegral a :: Int of
+            I# a# -> case fromIntegral b :: Int of
+                I# b# -> case addIntC# a# b# of
+                    (# r#, c# #)
+                        | I# c# == 0 -> Ok (MInt64 (fromIntegral (I# r#)))
+                        | otherwise -> Error "Integer overflow"
+    | otherwise = checked (toInteger a + toInteger b)
+{-# INLINE addInt64Checked #-}
+
+subInt64Checked :: Int64 -> Int64 -> Result MirValue String
+subInt64Checked !a !b
+    | intIs64 =
+        case fromIntegral a :: Int of
+            I# a# -> case fromIntegral b :: Int of
+                I# b# -> case subIntC# a# b# of
+                    (# r#, c# #)
+                        | I# c# == 0 -> Ok (MInt64 (fromIntegral (I# r#)))
+                        | otherwise -> Error "Integer overflow"
+    | otherwise = checked (toInteger a - toInteger b)
+{-# INLINE subInt64Checked #-}
+
+mulInt64Checked :: Int64 -> Int64 -> Result MirValue String
+mulInt64Checked !a !b
+    | intIs64 =
+        case fromIntegral a :: Int of
+            I# a# -> case fromIntegral b :: Int of
+                I# b# -> case timesInt2# a# b# of
+                    (# ov#, _, lo# #)
+                        | I# ov# == 0 -> Ok (MInt64 (fromIntegral (I# lo#)))
+                        | otherwise -> Error "Integer overflow"
+    | otherwise = checked (toInteger a * toInteger b)
+{-# INLINE mulInt64Checked #-}
+
 binary :: BinOp -> MirValue -> MirValue -> Result MirValue String
+binary Add (MInt64 a) (MInt64 b) = addInt64Checked a b
+binary Sub (MInt64 a) (MInt64 b) = subInt64Checked a b
+binary Mul (MInt64 a) (MInt64 b) = mulInt64Checked a b
+binary Div (MInt64 _) (MInt64 0) = Error "Division by zero"
+binary Div (MInt64 a) (MInt64 b)
+    | a == minBound && b == (-1) = Error "Integer overflow"
+    | otherwise = Ok (MInt64 (a `div` b))
+binary Mod (MInt64 _) (MInt64 0) = Error "Modulo by zero"
+binary Mod (MInt64 a) (MInt64 b)
+    | a == minBound && b == (-1) = Ok (MInt64 0)
+    | otherwise = Ok (MInt64 (a `mod` b))
+binary (Compare Eq) (MInt64 a) (MInt64 b) = Ok (MBool (a == b))
+binary (Compare Eq) (MBool a) (MBool b) = Ok (MBool (a == b))
+binary (Compare NotEq) (MInt64 a) (MInt64 b) = Ok (MBool (a /= b))
+binary (Compare NotEq) (MBool a) (MBool b) = Ok (MBool (a /= b))
+binary (Compare Lt) (MInt64 a) (MInt64 b) = Ok (MBool (a < b))
+binary (Compare Gt) (MInt64 a) (MInt64 b) = Ok (MBool (a > b))
+binary (Compare LtEq) (MInt64 a) (MInt64 b) = Ok (MBool (a <= b))
+binary (Compare GtEq) (MInt64 a) (MInt64 b) = Ok (MBool (a >= b))
+-- MBigInt fallbacks
 binary Add (MInt a) (MInt b) = checked (a + b)
 binary Sub (MInt a) (MInt b) = checked (a - b)
 binary Mul (MInt a) (MInt b) = checked (a * b)
@@ -779,13 +2066,14 @@ binary Div (MInt _) (MInt 0) = Error "Division by zero"
 binary Div (MInt a) (MInt b) = checked (a `div` b)
 binary Mod (MInt _) (MInt 0) = Error "Modulo by zero"
 binary Mod (MInt a) (MInt b) = Ok (MInt (a `mod` b))
-binary (Compare Eq) a b | comparable a b = Ok (MBool (a == b))
-binary (Compare NotEq) a b | comparable a b = Ok (MBool (a /= b))
+binary (Compare Eq) (MInt a) (MInt b) = Ok (MBool (a == b))
+binary (Compare NotEq) (MInt a) (MInt b) = Ok (MBool (a /= b))
 binary (Compare Lt) (MInt a) (MInt b) = Ok (MBool (a < b))
 binary (Compare Gt) (MInt a) (MInt b) = Ok (MBool (a > b))
 binary (Compare LtEq) (MInt a) (MInt b) = Ok (MBool (a <= b))
 binary (Compare GtEq) (MInt a) (MInt b) = Ok (MBool (a >= b))
 binary op _ _ = Error (show op ++ " is not defined for these values")
+{-# INLINE binary #-}
 
 -- Int is 64 bits: addition, subtraction, multiplication and division that leave the range stop the program
 checked :: Integer -> Result MirValue String
@@ -793,47 +2081,58 @@ checked n
     | inIntRange n = Ok (MInt n)
     | otherwise = Error "Integer overflow"
 
--- Only words are compared: any other value is compared by its Eq, which the checker calls in its place (lib/std/eq/eq.tersus)
-comparable :: MirValue -> MirValue -> Bool
-comparable (MInt _) (MInt _) = True
-comparable (MBool _) (MBool _) = True
-comparable _ _ = False
-
 listOp :: ListOp -> [MirValue] -> Result MirValue String
-listOp Length [MSequence l] = Ok (MInt (fromIntegral (Seq.length l)))
-listOp First [MSequence l] = case Seq.viewl l of
+listOp Length [MSequence _ l] = Ok (MInt64 (fromIntegral (Seq.length l)))
+listOp First [MSequence _ l] = case Seq.viewl l of
     EmptyL -> Error "First requires a non-empty list"
     x :< _ -> Ok x
-listOp Last [MSequence l] = case Seq.viewr l of
+listOp Last [MSequence _ l] = case Seq.viewr l of
     EmptyR -> Error "Last requires a non-empty list"
     _ :> x -> Ok x
-listOp Get [MSequence l, MInt i]
+listOp Get [MSequence _ l, MInt64 i]
     | i < 0 || i >= fromIntegral (Seq.length l) = Error "Get index out of range"
     | otherwise = Ok (Seq.index l (fromIntegral i))
-listOp Push [MSequence l, x] = Ok (MSequence (l |> x))
-listOp Pop [MSequence l] = case Seq.viewr l of
+listOp Get [MSequence _ _, MBigInt _] = Error "Get index out of range"
+listOp Push [MSequence hr l, x] = let !hr' = hr || hasRef x in Ok (MSequence hr' (l |> x))
+listOp Pop [MSequence hr l] = case Seq.viewr l of
     EmptyR -> Error "Pop requires a non-empty list"
-    rest :> _ -> Ok (MSequence rest)
+    rest :> _ -> let !hr' = hr && any hasRef rest in Ok (MSequence hr' rest)
 listOp NewBoxed args = listOp NewArray args
 listOp WriteByte _ = Error "writeByte is run by the statement that calls it"
 listOp WriteError _ = Error "writeError is run by the statement that calls it"
-listOp ToByte [MInt x]
-    | x >= 0 && x < 256 = Ok (MInt x)
+listOp ToByte [v@(MInt64 x)]
+    | x >= 0 && x < 256 = Ok v
     | otherwise = Error "toByte needs an Int from 0 to 255"
-listOp FromByte [MInt b] = Ok (MInt b)
-listOp (Narrow signed bits) [MInt x]
-    | x >= low && x < high = Ok (MInt x)
-    | otherwise = Error ("The Int is not in the range of the fixed-width integer it is made")
+listOp ToByte [MBigInt _] = Error "toByte needs an Int from 0 to 255"
+listOp FromByte [v@(MInt64 _)] = Ok v
+listOp FromByte [v@(MBigInt _)] = Ok v
+listOp (Narrow signed bits) [v@(MInt64 x)]
+    | toInteger x >= low && toInteger x < high = Ok v
+    | otherwise = Error "The Int is not in the range of the fixed-width integer it is made"
   where
     (low, high) = if signed then (negate (2 ^ (bits - 1)), 2 ^ (bits - 1)) else (0, 2 ^ bits)
-listOp BitAnd [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) .&. (fromInteger b :: Int64))))
-listOp BitOr [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) .|. (fromInteger b :: Int64))))
-listOp BitXor [MInt a, MInt b] = Ok (MInt (toInteger ((fromInteger a :: Int64) `xor` (fromInteger b :: Int64))))
-listOp Shl [MInt a, MInt n]
-    | n >= 0 && n < 64 = Ok (MInt (toInteger ((fromInteger a :: Int64) `shiftL` fromInteger n)))
+listOp (Narrow signed bits) [v@(MBigInt x)]
+    | x >= low && x < high = Ok v
+    | otherwise = Error "The Int is not in the range of the fixed-width integer it is made"
+  where
+    (low, high) = if signed then (negate (2 ^ (bits - 1)), 2 ^ (bits - 1)) else (0, 2 ^ bits)
+listOp BitAnd [MInt64 a, MInt64 b] = Ok (MInt64 (a .&. b))
+listOp BitAnd [MInt a, MInt b] = Ok (MInt64 ((fromInteger a :: Int64) .&. (fromInteger b :: Int64)))
+listOp BitOr [MInt64 a, MInt64 b] = Ok (MInt64 (a .|. b))
+listOp BitOr [MInt a, MInt b] = Ok (MInt64 ((fromInteger a :: Int64) .|. (fromInteger b :: Int64)))
+listOp BitXor [MInt64 a, MInt64 b] = Ok (MInt64 (a `xor` b))
+listOp BitXor [MInt a, MInt b] = Ok (MInt64 ((fromInteger a :: Int64) `xor` (fromInteger b :: Int64)))
+listOp Shl [MInt64 a, MInt64 n]
+    | n >= 0 && n < 64 = Ok (MInt64 (a `shiftL` fromIntegral n))
     | otherwise = Error "intrinsic::shl shift count must be from 0 to 63"
+listOp Shl [MInt a, MInt n]
+    | n >= 0 && n < 64 = Ok (MInt64 ((fromInteger a :: Int64) `shiftL` fromInteger n))
+    | otherwise = Error "intrinsic::shl shift count must be from 0 to 63"
+listOp Lshr [MInt64 a, MInt64 n]
+    | n >= 0 && n < 64 = Ok (MInt64 (fromIntegral ((fromIntegral a :: Word64) `shiftR` fromIntegral n) :: Int64))
+    | otherwise = Error "intrinsic::lshr shift count must be from 0 to 63"
 listOp Lshr [MInt a, MInt n]
-    | n >= 0 && n < 64 = Ok (MInt (toInteger (fromIntegral ((fromInteger a :: Word64) `shiftR` fromInteger n) :: Int64)))
+    | n >= 0 && n < 64 = Ok (MInt64 (fromIntegral ((fromInteger a :: Word64) `shiftR` fromInteger n) :: Int64))
     | otherwise = Error "intrinsic::lshr shift count must be from 0 to 63"
 listOp op _ | op `elem` [Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6] =
     Error "kernel syscall intrinsics require native Linux x86-64 execution"
@@ -844,29 +2143,42 @@ listOp ReadByte _ = Error "readByte is run by the statement that calls it"
 listOp ArgCount _ = Error "argCount is run by the statement that calls it"
 listOp ArgByte _ = Error "argByte is run by the statement that calls it"
 listOp op _ | op `elem` [PathByte, FileLoad, FileByte, StoreByte, FileStore] = Error "a file operation is run by the statement that calls it"
-listOp NewEmptyBoxed [] = Ok (MSequence Seq.empty)
-listOp FromList [MSequence l] = Ok (MSequence l)
-listOp NewArray [MInt n, x]
+listOp NewEmptyBoxed [] = Ok (MSequence False Seq.empty)
+listOp FromList [v@(MSequence _ _)] = Ok v
+listOp NewArray [MInt64 n, x]
     | n < 0 = Error "array needs a size that is not negative"
-    | otherwise = Ok (MSequence (Seq.replicate (max 0 (fromIntegral n)) x))
-listOp Set [MSequence l, MInt i, x]
+    | otherwise = Ok (MSequence (n > 0 && hasRef x) (Seq.replicate (fromIntegral n) x))
+listOp NewArray [MBigInt n, x]
+    | n < 0 = Error "array needs a size that is not negative"
+    | otherwise = Ok (MSequence (n > 0 && hasRef x) (Seq.replicate (fromInteger n) x))
+listOp Set [MSequence hr l, MInt64 i, x]
     | i < 0 || i >= fromIntegral (Seq.length l) = Error "Set index out of range"
-    | otherwise = Ok (MSequence (Seq.update (fromIntegral i) x l))
+    | otherwise = let !hr' = hr || hasRef x in Ok (MSequence hr' (Seq.update (fromIntegral i) x l))
+listOp Set [MSequence _ _, MBigInt _, _] = Error "Set index out of range"
 listOp UninitEmpty [] = Ok MEmpty
 listOp UninitNew [x] = Ok x
 listOp UninitGet [MEmpty] = Error "An Uninit that holds nothing was read"
 listOp UninitGet [x] = Ok x
 listOp UninitTake [MEmpty] = Error "An Uninit that holds nothing was taken"
 listOp UninitTake [x] = Ok x
-listOp UninitDiscard [MEmpty] = Ok (MInt 0)
+listOp UninitDiscard [MEmpty] = Ok (MInt64 0)
 listOp UninitDiscard [_] = Error "An Uninit that holds a value was discarded, which would lose it"
 -- (an address is a number: see Allocation)
-listOp AddrNull [] = Ok (MInt 0)
+listOp AddrNull [] = Ok (MInt64 0)
+listOp AddrOffset [MInt64 p, MInt64 i] = addInt64Checked p i
 listOp AddrOffset [MInt p, MInt i] = checked (p + i)
 listOp AddrCast [p] = Ok p
 listOp AddrToInt [p] = Ok p
 listOp AddrFromInt [n] = Ok n
 listOp op _ = Error (show op ++ " is not defined for these values")
+
+constantValue :: Constant -> MirValue
+constantValue (CInt i) = MInt i
+constantValue (CBool b) = MBool b
+constantValue (CList cs) = MSequence False (Seq.fromList (map constantValue cs))
+constantValue (CArray cs) = MSequence False (Seq.fromList (map constantValue cs))
+constantValue (CData name fields) = MRecordList False (plain name) [(f, constantValue c) | (f, c) <- fields]
+constantValue (CFn name) = MFn name
 
 -- A struct with sizes is one struct to a program that runs: the sizes are in the name of each copy that native code makes, and
 -- not in a value (`Packet<n>` and `Packet<3>` are both a Packet)
@@ -883,6 +2195,7 @@ renderMirValue (MData name fields) = name ++ " { " ++ intercalate ", " [f ++ ": 
 renderMirValue MFn{} = "<function>"
 renderMirValue MClosure{} = "<boxed closure>"
 renderMirValue MEmpty = "<empty>"
+renderMirValue (MRef _ _) = "<reference>"
 
 -- The value of the AST that a value of the MIR is, and the other way: a function of the program is VFnRef, and no function
 -- written in the AST is a value of the MIR
@@ -894,11 +2207,12 @@ fromMirValue (MData name fields) = VData name [(f, fromMirValue v) | (f, v) <- f
 fromMirValue (MFn name) = VFnRef name
 fromMirValue MClosure{} = VData "<boxed closure>" []
 fromMirValue MEmpty = VData "<empty>" []
+fromMirValue (MRef _ _) = VData "<reference>" []
 
 toMirValue :: Value -> Maybe MirValue
 toMirValue (VInt i) = Just (MInt i)
 toMirValue (VBool b) = Just (MBool b)
-toMirValue (VList vs) = MList <$> mapM toMirValue vs
-toMirValue (VData name fields) = MData name <$> mapM (\(f, v) -> (,) f <$> toMirValue v) fields
+toMirValue (VList vs) = MSequence False . Seq.fromList <$> mapM toMirValue vs
+toMirValue (VData name fields) = MRecordList False name <$> mapM (\(f, v) -> (,) f <$> toMirValue v) fields
 toMirValue (VFnRef name) = Just (MFn name)
 toMirValue VFunct{} = Nothing
