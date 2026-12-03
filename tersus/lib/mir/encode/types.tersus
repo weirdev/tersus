@@ -1,11 +1,13 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
+import data::ast::ast { AstNode };
 import data::codec::codec { Token };
 import mir::full::full { FullProgram, FullRecord };
+import mir::full::records { EnvEntry, entryAt, envEntries };
 import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
-import mir::instances::names { InstanceNameClasses, instanceNameAt };
+import mir::instances::names { InstanceNameClasses, InstanceNameRange, instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
-import mir::encode::wire { StorageInfo, FnInfo };
+import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, noStorage, protocolStorageOf, sourceSuffix };
 
 // Type-level helpers, FieldPaths.hs port (fieldPaths / mayBe), and reference-holder
 // predicates matching SelfHostedMir.hs.
@@ -27,7 +29,152 @@ impl Clone for TypeDeclInfo { };
 struct TypeTable {
     decls: HashMap<String, TypeDeclInfo>,
     order: List<String>,
-    classes: InstanceNameClasses
+    classes: InstanceNameClasses,
+    cacheStorage: StorageInfo,
+    declHoldsMutRef: HashMap<String, Bool>,
+    declHoldsRef: HashMap<String, Bool>,
+    declHoldsRefStored: HashMap<String, Bool>,
+    declContainsRefs: HashMap<String, Bool>
+};
+
+fn emptyTypeTable() -> TypeTable ~ {
+    return TypeTable {
+        decls: HashMap::new(),
+        order: [],
+        classes: InstanceNameClasses { ranges: [], pinned: true },
+        cacheStorage: noStorage(),
+        declHoldsMutRef: HashMap::new(),
+        declHoldsRef: HashMap::new(),
+        declHoldsRefStored: HashMap::new(),
+        declContainsRefs: HashMap::new()
+    };
+};
+
+struct SuffixFnEntry { name: String, target: String };
+impl Clone for SuffixFnEntry { };
+
+struct SharedEnvData {
+    entries: List<EnvEntry>,
+    map: HashMap<String, List<Token>>,
+    fnMap: HashMap<String, List<Token>>,
+    suffixFns: HashMap<String, List<SuffixFnEntry>>,
+    hasCopy: Bool,
+    hasNonConst: Bool,
+    hasDispatch: Bool
+};
+
+fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
+    entries = envEntries(table, 0);
+    let map: HashMap<String, List<Token>> = HashMap::new();
+    let fnMap: HashMap<String, List<Token>> = HashMap::new();
+    let suffixFns: HashMap<String, List<SuffixFnEntry>> = HashMap::new();
+    hasCopy = false;
+    hasNonConst = false;
+    hasDispatch = false;
+    for e in &entries {
+        if !map.contains(&e.name) {
+            map = map.insert(clone(e.name), clone(e.value));
+            if isFnConstTokens(&e.value) {
+                fnMap = fnMap.insert(clone(e.name), clone(e.value));
+                suf = sourceSuffix(&e.name);
+                prev = suffixFns.lookup(&suf, []);
+                suffixFns = suffixFns.insert(suf, push(prev, SuffixFnEntry { name: clone(e.name), target: textAt(&e.value, 2) }));
+            };
+            if wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move") {
+                hasCopy = true;
+            };
+            if !wordIs(&e.value, 0, "const") {
+                hasNonConst = true;
+            };
+            if e.name = "$dispatch" || e.name.startsWith("$dispatch ") {
+                hasDispatch = true;
+            };
+        };
+    };
+    return SharedEnvData {
+        entries: entries,
+        map: map,
+        fnMap: fnMap,
+        suffixFns: suffixFns,
+        hasCopy: hasCopy,
+        hasNonConst: hasNonConst,
+        hasDispatch: hasDispatch
+    };
+};
+
+fn buildSharedEnvData(shared: &List<List<Token>>) -> List<SharedEnvData> ~ {
+    out = [];
+    for table in shared {
+        out = push(out, buildOneSharedEnv(table));
+    };
+    return out;
+};
+
+fn sharedEnvHas(sd: &SharedEnvData, onlyFnShared: Bool, name: &String) -> Bool ~ {
+    if onlyFnShared { return sd.fnMap.contains(name); };
+    return sd.map.contains(name);
+};
+
+fn splitEnvHas(sharedData: &List<SharedEnvData>, env: &SplitEnv, name: &String) -> Bool ~ {
+    if entryAt(&env.own, name) >= 0 { return true; };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+        return sharedEnvHas(&get(sharedData, env.sharedIdx), env.onlyFnShared, name);
+    };
+    return false;
+};
+
+fn sharedEnvLookup(sd: &SharedEnvData, onlyFnShared: Bool, name: &String) -> EnvLookup ~ {
+    if onlyFnShared {
+        if sd.fnMap.contains(name) {
+            return EnvLookup { found: true, value: sd.fnMap.lookup(name, []) };
+        };
+    } else {
+        if sd.map.contains(name) {
+            return EnvLookup { found: true, value: sd.map.lookup(name, []) };
+        };
+    };
+    return EnvLookup { found: false, value: [] };
+};
+
+fn splitEnvLookup(sharedData: &List<SharedEnvData>, env: &SplitEnv, name: &String) -> EnvLookup ~ {
+    at = entryAt(&env.own, name);
+    if at >= 0 && at < size(&env.own) {
+        return EnvLookup { found: true, value: clone(get(&env.own, at).value) };
+    };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+        return sharedEnvLookup(&get(sharedData, env.sharedIdx), env.onlyFnShared, name);
+    };
+    return EnvLookup { found: false, value: [] };
+};
+
+struct ProgramEnv {
+    baseArena: List<AstNode>,
+    functions: FnTable,
+    functionNames: List<String>,
+    callGraph: HashMap<String, List<String>>,
+    rules: HashMap<String, ProofRule>,
+    sharedData: List<SharedEnvData>,
+    readers: HashSet<String>,
+    inputReaders: HashSet<String>,
+    storage: StorageInfo,
+    table: TypeTable,
+    invariants: HashMap<String, List<Int>>
+};
+
+fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -> ProgramEnv ~ {
+    return ProgramEnv {
+        baseArena: baseArena,
+        functions: emptyFnTable(),
+        functionNames: [],
+        callGraph: HashMap::new(),
+        rules: rules,
+        sharedData: [],
+        readers: HashSet::new(),
+        inputReaders: HashSet::new(),
+        storage: noStorage(),
+        table: emptyTypeTable(),
+        invariants: HashMap::new()
+    };
 };
 
 struct ParsedFields { fields: List<FieldSpec>, next: Int };
@@ -76,7 +223,18 @@ fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
             order = push(order, clone(tname));
         };
     };
-    return TypeTable { decls: decls, order: order, classes: InstanceNameClasses { ranges: [], pinned: true } };
+    storage = protocolStorageOf(program);
+    baseTable = TypeTable {
+        decls: decls,
+        order: order,
+        classes: InstanceNameClasses { ranges: [], pinned: true },
+        cacheStorage: clone(storage),
+        declHoldsMutRef: HashMap::new(),
+        declHoldsRef: HashMap::new(),
+        declHoldsRefStored: HashMap::new(),
+        declContainsRefs: HashMap::new()
+    };
+    return populateTypeCaches(&storage, baseTable);
 };
 
 fn baseNameOf(n: &String) -> String ~ {
@@ -152,39 +310,47 @@ fn isFnValueType(ty: &List<Token>) -> Bool ~ {
 struct FieldsResult { found: Bool, owner: String, fields: List<FieldSpec> };
 impl Clone for FieldsResult { };
 
+struct VariantFieldMatch { matches: Int, fields: List<FieldSpec> };
+
+fn matchVariantFieldsInDecl(key: &String, vname: &String, d: &TypeDeclInfo, acc: VariantFieldMatch) -> VariantFieldMatch ~ {
+    if d.isStruct { return acc; };
+    matches = acc.matches;
+    foundFields = acc.fields;
+    for v in &d.enumVariants {
+        if vname = v.name || vname = clone(key).concat("::").concat(&v.name) {
+            matches = matches + 1;
+            foundFields = clone(v.fields);
+        };
+    };
+    return VariantFieldMatch { matches: matches, fields: foundFields };
+};
+
 fn fieldsOf(table: &TypeTable, ty: &List<Token>) -> FieldsResult ~ {
     if wordIs(ty, 0, "named") {
         inst = instanceNameAt(&table.classes, ty, 0);
         base = textAt(ty, 1);
         if table.decls.contains(&inst) {
-            d = table.decls.lookup(&inst, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if d.isStruct { return FieldsResult { found: true, owner: inst, fields: d.structFields }; };
+            d = table.decls.lookupRef(&inst);
+            if (*d).isStruct { return FieldsResult { found: true, owner: inst, fields: clone((*d).structFields) }; };
         } else if table.decls.contains(&base) {
-            d = table.decls.lookup(&base, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if d.isStruct { return FieldsResult { found: true, owner: inst, fields: d.structFields }; };
+            d = table.decls.lookupRef(&base);
+            if (*d).isStruct { return FieldsResult { found: true, owner: inst, fields: clone((*d).structFields) }; };
         };
         return FieldsResult { found: false, owner: "", fields: [] };
     };
     if wordIs(ty, 0, "variant") {
         vname = textAt(ty, 1);
         if table.decls.contains(&vname) {
-            d = table.decls.lookup(&vname, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if d.isStruct { return FieldsResult { found: true, owner: vname, fields: d.structFields }; };
+            d = table.decls.lookupRef(&vname);
+            if (*d).isStruct { return FieldsResult { found: true, owner: vname, fields: clone((*d).structFields) }; };
         };
-        matches = 0;
-        foundFields = [];
+        acc = VariantFieldMatch { matches: 0, fields: [] };
         for key in &table.order {
-            d = table.decls.lookup(key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if !d.isStruct {
-                for v in &d.enumVariants {
-                    if vname = v.name || vname = clone(key).concat("::").concat(&v.name) {
-                        matches = matches + 1;
-                        foundFields = clone(v.fields);
-                    };
-                };
+            if table.decls.contains(key) {
+                acc = matchVariantFieldsInDecl(key, &vname, table.decls.lookupRef(key), acc);
             };
         };
-        if matches = 1 { return FieldsResult { found: true, owner: vname, fields: foundFields }; };
+        if acc.matches = 1 { return FieldsResult { found: true, owner: vname, fields: acc.fields }; };
     };
     return FieldsResult { found: false, owner: "", fields: [] };
 };
@@ -196,15 +362,20 @@ fn fieldTypeLookup(fields: &List<FieldSpec>, name: &String) -> OptType ~ {
     return noType();
 };
 
+fn appendEnumsOfVariant(out: List<String>, key: &String, v: &String, d: &TypeDeclInfo) -> List<String> ~ {
+    if d.isStruct { return out; };
+    for vr in &d.enumVariants {
+        if vr.name = v { out = push(out, clone(key)); };
+    };
+    return out;
+};
+
 // Direct port of FieldPaths.mayBe
 fn enumsOfVariant(table: &TypeTable, v: &String) -> List<String> ~ {
     out = [];
     for key in &table.order {
-        d = table.decls.lookup(key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-        if !d.isStruct {
-            for vr in &d.enumVariants {
-                if vr.name = v { out = push(out, clone(key)); };
-            };
+        if table.decls.contains(key) {
+            out = appendEnumsOfVariant(out, key, v, table.decls.lookupRef(key));
         };
     };
     return out;
@@ -306,6 +477,44 @@ fn fieldPathsSealed(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     return FieldPathsResult { ok: false, paths: [] };
 };
 
+fn fieldPathsNamedDecl(
+    storage: &StorageInfo,
+    throughRefs: Bool,
+    table: &TypeTable,
+    target: &List<Token>,
+    nextSeen: &HashSet<String>,
+    inst: &String,
+    decl: &TypeDeclInfo
+) -> FieldPathsResult ~ {
+    if decl.isStruct {
+        out = [];
+        for f in &decl.structFields {
+            sub = fieldPathsGo(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
+            if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+            prefixed = prependStep(FieldStep { owner: clone(inst), field: clone(f.name) }, &sub.paths);
+            for p in &prefixed { out = push(out, clone(p)); };
+        };
+        return FieldPathsResult { ok: true, paths: out };
+    };
+    for v in &decl.enumVariants {
+        for f in &v.fields {
+            sub = fieldPathsSealed(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
+            if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+        };
+    };
+    return FieldPathsResult { ok: true, paths: [] };
+};
+
+fn matchVariantFieldsBare(vname: &String, d: &TypeDeclInfo, acc: VariantFieldMatch) -> VariantFieldMatch ~ {
+    if d.isStruct { return acc; };
+    matches = acc.matches;
+    vfields = acc.fields;
+    for v in &d.enumVariants {
+        if v.name = vname { matches = matches + 1; vfields = clone(v.fields); };
+    };
+    return VariantFieldMatch { matches: matches, fields: vfields };
+};
+
 fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, target: &List<Token>, seen: HashSet<String>, ty: &List<Token>) -> FieldPathsResult ~ {
     tag = textAt(ty, 0);
     if scalarType(ty) || tag = "fn" { return FieldPathsResult { ok: true, paths: [] }; };
@@ -328,41 +537,19 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     if tag = "named" {
         inst = instanceNameAt(&table.classes, ty, 0);
         if !table.decls.contains(&inst) { return FieldPathsResult { ok: false, paths: [] }; };
-        decl = table.decls.lookup(&inst, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
         nextSeen = seen.insert(k);
-        if decl.isStruct {
-            out = [];
-            for f in &decl.structFields {
-                sub = fieldPathsGo(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
-                if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
-                prefixed = prependStep(FieldStep { owner: clone(inst), field: clone(f.name) }, &sub.paths);
-                for p in &prefixed { out = push(out, clone(p)); };
-            };
-            return FieldPathsResult { ok: true, paths: out };
-        } else {
-            for v in &decl.enumVariants {
-                for f in &v.fields {
-                    sub = fieldPathsSealed(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
-                    if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
-                };
-            };
-            return FieldPathsResult { ok: true, paths: [] };
-        };
+        return fieldPathsNamedDecl(storage, throughRefs, table, target, &nextSeen, &inst, table.decls.lookupRef(&inst));
     };
     if tag = "variant" {
         vname = textAt(ty, 1);
-        matches = 0;
-        vfields = [];
+        acc = VariantFieldMatch { matches: 0, fields: [] };
         for key in &table.order {
-            d = table.decls.lookup(key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if !d.isStruct {
-                for v in &d.enumVariants {
-                    if v.name = vname { matches = matches + 1; vfields = clone(v.fields); };
-                };
+            if table.decls.contains(key) {
+                acc = matchVariantFieldsBare(&vname, table.decls.lookupRef(key), acc);
             };
         };
-        if matches != 1 { return FieldPathsResult { ok: false, paths: [] }; };
-        for f in &vfields {
+        if acc.matches != 1 { return FieldPathsResult { ok: false, paths: [] }; };
+        for f in &acc.fields {
             sub = fieldPathsSealed(storage, throughRefs, table, target, clone(seen), &f.ty);
             if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
         };
@@ -375,10 +562,61 @@ fn fieldPaths(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, targe
     return fieldPathsGo(storage, throughRefs, table, target, HashSet::new(), ty);
 };
 
+fn pushDeclFields(work: List<List<Token>>, d: &TypeDeclInfo) -> List<List<Token>> ~ {
+    if d.isStruct {
+        for f in &d.structFields { work = push(work, clone(f.ty)); };
+    } else {
+        for v in &d.enumVariants {
+            for f in &v.fields { work = push(work, clone(f.ty)); };
+        };
+    };
+    return work;
+};
+
+fn pushDeclFieldsByKey(work: List<List<Token>>, decls: &HashMap<String, TypeDeclInfo>, key: &String) -> List<List<Token>> ~ {
+    if decls.contains(key) {
+        return pushDeclFields(work, decls.lookupRef(key));
+    };
+    return work;
+};
+
+fn holdsCacheHit(inSlots: Bool, sharedFlag: Bool, table: &TypeTable, key: &String) -> Int ~ {
+    if inSlots && !sharedFlag {
+        if table.declHoldsMutRef.contains(key) {
+            if table.declHoldsMutRef.lookup(key, true) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    if !inSlots && sharedFlag {
+        if table.declHoldsRef.contains(key) {
+            if table.declHoldsRef.lookup(key, true) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    if inSlots && sharedFlag {
+        if table.declHoldsRefStored.contains(key) {
+            if table.declHoldsRefStored.lookup(key, true) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    return 0 - 1;
+};
+
 // Direct port of SelfHostedMir.holdsWhere / holdsMutRef / holdsRef / holdsRefStored
-fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
-    work = [clone(startTy)];
+fn holdsWhereWork(
+    storage: &StorageInfo,
+    inSlots: Bool,
+    sharedFlag: Bool,
+    table: &TypeTable,
+    useCache: Bool,
+    initSeen: HashSet<String>,
+    initWork: List<List<Token>>
+) -> Bool ~ {
+    seen = initSeen;
+    work = initWork;
     while size(&work) > 0 ~ {
         t = clone(get(&work, size(&work) - 1));
         work = pop(work);
@@ -402,30 +640,33 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
                 work = push(work, elem);
                 inst = instanceNameAt(&table.classes, &t, 0);
                 base = textAt(&t, 1);
-                key = clone(inst);
-                hasDecl = table.decls.contains(&inst);
-                if !hasDecl && table.decls.contains(&base) { key = clone(base); hasDecl = true; };
-                if hasDecl && !HashSet::contains(&seen, &key) {
-                    seen = seen.insert(clone(key));
-                    d = table.decls.lookup(&key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-                    if d.isStruct {
-                        for f in &d.structFields { work = push(work, clone(f.ty)); };
-                    } else {
-                        for v in &d.enumVariants { for f in &v.fields { work = push(work, clone(f.ty)); }; };
+                if table.decls.contains(&inst) {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &inst); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && !HashSet::contains(&seen, &inst) {
+                        seen = seen.insert(clone(inst));
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                    };
+                } else if table.decls.contains(&base) {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &base); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && !HashSet::contains(&seen, &base) {
+                        seen = seen.insert(clone(base));
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
                     };
                 };
             } else {
                 inst = instanceNameAt(&table.classes, &t, 0);
                 base = textAt(&t, 1);
                 if table.decls.contains(&inst) {
-                    if !HashSet::contains(&seen, &inst) {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &inst); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && !HashSet::contains(&seen, &inst) {
                         seen = seen.insert(clone(inst));
-                        d = table.decls.lookup(&inst, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-                        if d.isStruct {
-                            for f in &d.structFields { work = push(work, clone(f.ty)); };
-                        } else {
-                            for v in &d.enumVariants { for f in &v.fields { work = push(work, clone(f.ty)); }; };
-                        };
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
                     };
                 } else if table.decls.contains(&base) {
                     // Push type arguments first, then decl fields.
@@ -435,14 +676,12 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
                         if wordIs(&t, p, "type") { work = push(work, sliceTokens(&t, p + 1, typeEnd(&t, p + 1))); };
                         p = argEnd(&t, p);
                     }; };
-                    if !HashSet::contains(&seen, &base) {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &base); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && !HashSet::contains(&seen, &base) {
                         seen = seen.insert(clone(base));
-                        d = table.decls.lookup(&base, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-                        if d.isStruct {
-                            for f in &d.structFields { work = push(work, clone(f.ty)); };
-                        } else {
-                            for v in &d.enumVariants { for f in &v.fields { work = push(work, clone(f.ty)); }; };
-                        };
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
                     };
                 } else {
                     return true;
@@ -451,18 +690,31 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
         } else if tag = "variant" {
             fam = variantFamily(textAt(&t, 1));
             if !table.decls.contains(&fam) { return true; };
-            if !HashSet::contains(&seen, &fam) {
+            hit = 0 - 1;
+            if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &fam); };
+            if hit = 1 { return true; };
+            if hit < 0 && !HashSet::contains(&seen, &fam) {
                 seen = seen.insert(clone(fam));
-                d = table.decls.lookup(&fam, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-                if d.isStruct {
-                    for f in &d.structFields { work = push(work, clone(f.ty)); };
-                } else {
-                    for v in &d.enumVariants { for f in &v.fields { work = push(work, clone(f.ty)); }; };
-                };
+                work = pushDeclFieldsByKey(work, &table.decls, &fam);
             };
         };
     };
     return false;
+};
+
+fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    if scalarType(startTy) || wordIs(startTy, 0, "fn") || wordIs(startTy, 0, "fnc") { return false; };
+    if wordIs(startTy, 0, "mutref") { return true; };
+    if sharedFlag && wordIs(startTy, 0, "ref") { return true; };
+    useCache = storage.listName = table.cacheStorage.listName && storage.boxName = table.cacheStorage.boxName;
+    if useCache && wordIs(startTy, 0, "named") && numberAt(startTy, 2) = 0 {
+        base = textAt(startTy, 1);
+        if table.decls.contains(&base) {
+            hit = holdsCacheHit(inSlots, sharedFlag, table, &base);
+            if hit >= 0 { return hit = 1; };
+        };
+    };
+    return holdsWhereWork(storage, inSlots, sharedFlag, table, useCache, HashSet::new(), [clone(startTy)]);
 };
 
 fn holdsMutRef(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
@@ -475,50 +727,145 @@ fn holdsRefStored(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) ->
     return holdsWhere(storage, true, true, table, ty);
 };
 
-// Direct port of SelfHostedMir.typeContainsReferences
-fn typeContainsReferencesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String>, ty: &List<Token>) -> Bool ~ {
-    if referenceType(ty) { return true; };
-    le = listElement(storage, ty);
-    if le.found { return typeContainsReferencesGo(storage, table, seen, &le.ty) || holdsRefStored(storage, table, ty); };
-    be = boxContent(storage, ty);
-    if be.found { return typeContainsReferencesGo(storage, table, seen, &be.ty) || holdsRefStored(storage, table, ty); };
-    tag = textAt(ty, 0);
-    if tag = "uninit" { return typeContainsReferencesGo(storage, table, seen, sliceTokens(ty, 1, size(ty))); };
-    if tag = "array" { return typeContainsReferencesGo(storage, table, seen, sliceTokens(ty, 1, typeEnd(ty, 1))); };
-    fr = fieldsOf(table, ty);
-    if fr.found {
-        if listHasString(&seen, &fr.owner) { return false; };
-        nextSeen = push(seen, clone(fr.owner));
-        for f in &fr.fields {
-            if typeContainsReferencesGo(storage, table, clone(nextSeen), &f.ty) { return true; };
-        };
-        return false;
-    };
-    if tag = "named" {
-        inst = instanceNameAt(&table.classes, ty, 0);
-        base = textAt(ty, 1);
-        key = clone(inst);
-        hasD = table.decls.contains(&inst);
-        if !hasD && table.decls.contains(&base) { key = clone(base); hasD = true; };
-        if hasD {
-            d = table.decls.lookup(&key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if !d.isStruct {
-                if listHasString(&seen, &base) { return false; };
-                nextSeen = push(seen, clone(base));
-                for v in &d.enumVariants {
-                    for f in &v.fields {
-                        if typeContainsReferencesGo(storage, table, clone(nextSeen), &f.ty) { return true; };
+// Direct port of SelfHostedMir.typeContainsReferences (iterative worklist + O(1) decl cache)
+fn typeContainsRefsWork(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    useCache: Bool,
+    initSeen: HashSet<String>,
+    initWork: List<List<Token>>
+) -> Bool ~ {
+    seen = initSeen;
+    work = initWork;
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        if referenceType(&t) { return true; };
+        le = listElement(storage, &t);
+        if le.found {
+            if holdsRefStored(storage, table, &t) { return true; };
+            work = push(work, le.ty);
+        } else {
+            be = boxContent(storage, &t);
+            if be.found {
+                if holdsRefStored(storage, table, &t) { return true; };
+                work = push(work, be.ty);
+            } else {
+                tag = textAt(&t, 0);
+                if tag = "uninit" {
+                    work = push(work, sliceTokens(&t, 1, size(&t)));
+                } else if tag = "array" {
+                    work = push(work, sliceTokens(&t, 1, typeEnd(&t, 1)));
+                } else if tag = "named" {
+                    inst = instanceNameAt(&table.classes, &t, 0);
+                    base = textAt(&t, 1);
+                    if table.decls.contains(&inst) {
+                        if useCache && table.declContainsRefs.contains(&inst) {
+                            if table.declContainsRefs.lookup(&inst, true) { return true; };
+                        } else if table.decls.contains(&inst) {
+                            d = table.decls.lookupRef(&inst);
+                            seenKey = clone(inst);
+                            if !(*d).isStruct { seenKey = clone(base); };
+                            if !HashSet::contains(&seen, &seenKey) {
+                                seen = seen.insert(seenKey);
+                                work = pushDeclFields(work, d);
+                            };
+                        };
+                    } else if table.decls.contains(&base) {
+                        if useCache && table.declContainsRefs.contains(&base) {
+                            if table.declContainsRefs.lookup(&base, true) { return true; };
+                        } else if table.decls.contains(&base) {
+                            d = table.decls.lookupRef(&base);
+                            seenKey = clone(inst);
+                            if !(*d).isStruct { seenKey = clone(base); };
+                            if !HashSet::contains(&seen, &seenKey) {
+                                seen = seen.insert(seenKey);
+                                work = pushDeclFields(work, d);
+                            };
+                        };
+                    } else {
+                        return true;
                     };
+                } else if tag = "variant" {
+                    fr = fieldsOf(table, &t);
+                    if !fr.found { return true; };
+                    frOwner = fr.owner;
+                    frFields = fr.fields;
+                    if !HashSet::contains(&seen, &frOwner) {
+                        seen = seen.insert(frOwner);
+                        for f in &frFields { work = push(work, clone(f.ty)); };
+                    };
+                } else if scalarType(&t) || tag = "fn" || tag = "fnc" {
+                    // reference-free leaf
+                } else {
+                    return true;
                 };
-                return false;
             };
         };
-        return true;
     };
-    if scalarType(ty) || tag = "fn" || tag = "fnc" { return false; };
-    return true;
+    return false;
 };
 
 fn typeContainsReferences(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
-    return typeContainsReferencesGo(storage, table, [], ty);
+    if referenceType(ty) { return true; };
+    if scalarType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") { return false; };
+    useCache = storage.listName = table.cacheStorage.listName && storage.boxName = table.cacheStorage.boxName;
+    if useCache && wordIs(ty, 0, "named") && numberAt(ty, 2) = 0 {
+        base = textAt(ty, 1);
+        if table.decls.contains(&base) && table.declContainsRefs.contains(&base) {
+            return table.declContainsRefs.lookup(&base, true);
+        };
+    };
+    return typeContainsRefsWork(storage, table, useCache, HashSet::new(), [clone(ty)]);
+};
+
+fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable ~ {
+    let mutRefCache: HashMap<String, Bool> = HashMap::new();
+    let refCache: HashMap<String, Bool> = HashMap::new();
+    let refStoredCache: HashMap<String, Bool> = HashMap::new();
+    for key in &baseTable.order {
+        if baseTable.decls.contains(key) {
+            d = baseTable.decls.lookupRef(key);
+            fields = pushDeclFields([], d);
+            let s0: HashSet<String> = HashSet::new();
+            s0 = s0.insert(clone(key));
+            vMut = holdsWhereWork(storage, true, false, &baseTable, false, clone(s0), clone(fields));
+            vRef = holdsWhereWork(storage, false, true, &baseTable, false, clone(s0), clone(fields));
+            vStored = holdsWhereWork(storage, true, true, &baseTable, false, s0, fields);
+            mutRefCache = mutRefCache.insert(clone(key), vMut);
+            refCache = refCache.insert(clone(key), vRef);
+            refStoredCache = refStoredCache.insert(clone(key), vStored);
+        };
+    };
+    midTable = TypeTable {
+        decls: baseTable.decls,
+        order: baseTable.order,
+        classes: baseTable.classes,
+        cacheStorage: baseTable.cacheStorage,
+        declHoldsMutRef: mutRefCache,
+        declHoldsRef: refCache,
+        declHoldsRefStored: refStoredCache,
+        declContainsRefs: HashMap::new()
+    };
+    let containsCache: HashMap<String, Bool> = HashMap::new();
+    for key in &midTable.order {
+        if midTable.decls.contains(key) {
+            d = midTable.decls.lookupRef(key);
+            fields = pushDeclFields([], d);
+            let s0: HashSet<String> = HashSet::new();
+            s0 = s0.insert(clone(key));
+            vContains = typeContainsRefsWork(storage, &midTable, false, s0, fields);
+            containsCache = containsCache.insert(clone(key), vContains);
+        };
+    };
+    return TypeTable {
+        decls: midTable.decls,
+        order: midTable.order,
+        classes: midTable.classes,
+        cacheStorage: midTable.cacheStorage,
+        declHoldsMutRef: midTable.declHoldsMutRef,
+        declHoldsRef: midTable.declHoldsRef,
+        declHoldsRefStored: midTable.declHoldsRefStored,
+        declContainsRefs: containsCache
+    };
 };

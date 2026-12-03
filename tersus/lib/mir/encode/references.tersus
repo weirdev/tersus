@@ -1,0 +1,1764 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode };
+import data::codec::codec { Token };
+import mir::full::tokens { integerAt, intToken, name, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::instances::names { instanceNameAt };
+import mir::ownership::common { intAt, sortedOrder };
+import mir::encode::analysis {
+    AliasEffects, CandidateMember, CandidatePassResult, OptInt, PlaceVal, RefStepVal,
+    candidateMemberLookup, concatRefPaths, heldParams, heldStale,
+    intListHas, localReferenceLeaves, operandLocalTok, parseCallTerm,
+    parseRefSteps, pushUniqueInt, resolveRef, staleAfter, writeReach, writeTarget
+};
+import mir::encode::checks { localTypeOf };
+import mir::encode::composites {
+    TypedSteps, bindEnvEntry, typeFacts, typeSteps, validOperand
+};
+import mir::encode::contracts {
+    RuleState, appendSteps, contractSteps, definitionEnvSplit
+};
+import mir::encode::proofs { refOperandTokens };
+import mir::encode::sequence { applyStep, getSteps, setSteps };
+import mir::encode::types {
+    FieldSpec, ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent,
+    fieldsOf, holdsRef, listElement, listHasString, pushDeclFields, scalarType, typeKey, unref, variantFamily
+};
+import mir::encode::wire {
+    BuildState, CtorFieldId, FnInfo, FnTable, LocalInfo, SplitEnv, StepsResult, StorageInfo, WireVal,
+    bindSplitLocal, fnTableIndex, fresh, localRef, namedFunction, operandAt, ownSplitEnv, prependCtorFields,
+    step, wInt
+};
+
+struct RefContext {
+    alias: AliasEffects,
+    modelled: Bool,
+    candidates: CandidatePassResult,
+    parentsOfLocals: HashMap<Int, HashSet<Int>>
+};
+
+struct ReassignedParam { name: String, local: Int };
+impl Clone for ReassignedParam { };
+
+struct ViewBinding { refLocal: Int, top: Int, steps: List<RefStepVal> };
+impl Clone for ViewBinding { };
+
+struct PlaceResult { ok: Bool, steps: List<WireVal>, value: WireVal, state: BuildState };
+
+struct TypedPlaceResult { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, value: WireVal, state: BuildState };
+
+struct TypedStepsAcc { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState };
+
+struct AltWritesResult { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, checked: List<Int>, state: BuildState };
+
+struct HeldArgAcc { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, checked: List<Int>, state: BuildState };
+
+struct PostLocalEntry { name: String, postLocal: Int, snapLocal: Int };
+impl Clone for PostLocalEntry { };
+
+struct PostOutput { name: String, refVal: WireVal };
+
+struct HeldLocalEntry { name: String, holderLocal: Int, path: List<RefStepVal>, value: WireVal };
+
+struct HeldOutput { name: String, path: List<RefStepVal>, value: WireVal, holderPost: WireVal };
+
+struct CallProofResult {
+    ok: Bool,
+    extra: List<AstNode>,
+    steps: List<WireVal>,
+    posts: List<PostOutput>,
+    heldPosts: List<HeldOutput>,
+    state: BuildState,
+    dest: Int,
+    target: Int,
+    isDirect: Bool,
+    calleeName: String,
+    args: List<List<Token>>
+};
+
+fn badCallProof(extra: List<AstNode>, state: BuildState) -> CallProofResult ~ {
+    return CallProofResult {
+        ok: false, extra: extra, steps: [], posts: [], heldPosts: [], state: state,
+        dest: 0, target: 0, isDirect: false, calleeName: "", args: []
+    };
+};
+
+fn badPlace(state: BuildState) -> PlaceResult ~ {
+    return PlaceResult { ok: false, steps: [], value: wInt(0), state: state };
+};
+
+fn badTypedPlace(extra: List<AstNode>, state: BuildState) -> TypedPlaceResult ~ {
+    return TypedPlaceResult { ok: false, extra: extra, steps: [], value: wInt(0), state: state };
+};
+
+fn badTypedSteps(extra: List<AstNode>, state: BuildState) -> TypedStepsAcc ~ {
+    return TypedStepsAcc { ok: false, extra: extra, steps: [], state: state };
+};
+
+fn badAltWrites(extra: List<AstNode>, state: BuildState) -> AltWritesResult ~ {
+    return AltWritesResult { ok: false, extra: extra, steps: [], checked: [], state: state };
+};
+
+fn badHeldArg(extra: List<AstNode>, state: BuildState) -> HeldArgAcc ~ {
+    return HeldArgAcc { ok: false, extra: extra, steps: [], checked: [], state: state };
+};
+
+fn emptyTypeDeclRef() -> TypeDeclInfo ~ {
+    return TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
+};
+
+fn sortedIntSet(set: &HashSet<Int>) -> List<Int> ~ {
+    keys = set.elements();
+    out = [];
+    for i in sortedOrder(&keys) { out = push(out, intAt(&keys, i)); };
+    return out;
+};
+
+fn isIndexStep(st: &RefStepVal) -> Bool ~ {
+    match st {
+        RefStepVal::RefIndex { op: u } => { return true; },
+        RefStepVal::RefField { owner: uo, field: uf } => { return false; },
+    };
+};
+
+fn hasIndexStep(steps: &List<RefStepVal>) -> Bool ~ {
+    for st in steps { if isIndexStep(st) { return true; }; };
+    return false;
+};
+
+fn hasNullPath(paths: &List<List<RefStepVal>>) -> Bool ~ {
+    for p in paths { if size(p) = 0 { return true; }; };
+    return false;
+};
+
+fn sliceRefSteps(steps: &List<RefStepVal>, start: Int) -> List<RefStepVal> ~ {
+    out = [];
+    n = size(steps);
+    if start < 0 || start >= n { return out; };
+    for i in start..n { out = push(out, clone(get(steps, i))); };
+    return out;
+};
+
+// Matches SelfHostedMir.placeRefOf and SelfHostedMir.readPlace.
+fn placeRefOf(checked: Bool, rootRef: WireVal, steps: &List<RefStepVal>, b0: BuildState) -> PlaceResult ~ {
+    curRef = rootRef;
+    curState = b0;
+    out = [];
+    for st in steps {
+        match st {
+            RefStepVal::RefField { owner: uo, field: field } => {
+                key = "field:".concat(field);
+                fnRes = namedFunction(&key, curState);
+                alloc = fresh(fnRes.state);
+                local = 0 - alloc.id - 1;
+                out = push(out, applyStep(local, fnRes.id, [curRef]));
+                curRef = localRef(local);
+                curState = alloc.state;
+            },
+            RefStepVal::RefIndex { op: op } => {
+                idxRes = operandAt(op, 0, size(op), curState);
+                if !idxRes.ok { return badPlace(idxRes.state); };
+                alloc = fresh(idxRes.state);
+                local = 0 - alloc.id - 1;
+                if checked {
+                    got = getSteps(local, curRef, idxRes.refVal, alloc.state);
+                    if !got.ok { return badPlace(got.state); };
+                    out = appendSteps(out, &got.steps);
+                    curState = got.state;
+                } else {
+                    out = push(out, applyStep(local, -14, [curRef, idxRes.refVal]));
+                    curState = alloc.state;
+                };
+                curRef = localRef(local);
+            },
+        };
+    };
+    return PlaceResult { ok: true, steps: out, value: curRef, state: curState };
+};
+
+fn dropLeadingColons(s: &String) -> String ~ {
+    n = size(s.bytes);
+    i = 0;
+    scanning = true;
+    while i < n && scanning [{ affirm i >= 0; affirm i <= n; }] ~ {
+        if get(s.bytes, i) = toByte(58) { scanning = false; }
+        else { i = i + 1; };
+    };
+    colons = true;
+    while i < n && colons [{ affirm i >= 0; affirm i <= n; }] ~ {
+        if get(s.bytes, i) != toByte(58) { colons = false; }
+        else { i = i + 1; };
+    };
+    return s.slice(i, n);
+};
+
+struct FieldNamesResult { found: Bool, names: List<String> };
+
+fn fieldNamesFromSpecs(specs: &List<FieldSpec>) -> List<String> ~ {
+    out = [];
+    for f in specs { out = push(out, clone(f.name)); };
+    return out;
+};
+
+fn updateCtorFieldNames(table: &TypeTable, ctor: &String) -> FieldNamesResult ~ {
+    none = FieldNamesResult { found: false, names: [] };
+    if table.decls.contains(ctor) {
+        decl = table.decls.lookup(ctor, emptyTypeDeclRef());
+        if decl.isStruct {
+            return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&decl.structFields) };
+        };
+        shortName = dropLeadingColons(ctor);
+        for v in &decl.enumVariants {
+            if v.name = ctor || shortName = v.name {
+                return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&v.fields) };
+            };
+        };
+        return none;
+    };
+    for ename in &table.order {
+        decl = table.decls.lookup(ename, emptyTypeDeclRef());
+        if !decl.isStruct {
+            for v in &decl.enumVariants {
+                full = clone(ename).concat("::").concat(&v.name);
+                if full = ctor {
+                    return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&v.fields) };
+                };
+            };
+        };
+    };
+    vtoks = [word("variant"), name(clone(ctor))];
+    fo = fieldsOf(table, &vtoks);
+    if fo.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&fo.fields) };
+    };
+    return none;
+};
+
+fn replaceCtorFieldNames(table: &TypeTable, ctor: &String) -> FieldNamesResult ~ {
+    ntoks = [word("named"), name(clone(ctor)), intToken(0)];
+    fo = fieldsOf(table, &ntoks);
+    if fo.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&fo.fields) };
+    };
+    vtoks = [word("variant"), name(clone(ctor))];
+    fv = fieldsOf(table, &vtoks);
+    if fv.found {
+        return FieldNamesResult { found: true, names: fieldNamesFromSpecs(&fv.fields) };
+    };
+    return FieldNamesResult { found: false, names: [] };
+};
+
+fn localOnlyRefTokens(refVal: &WireVal) -> List<Token> ~ {
+    if !(refVal is WireVal::WData) { return []; };
+    data = refVal as WireVal::WData;
+    if data.name != "ValueRef::Local" || size(&data.fields) != 1 { return []; };
+    f0 = get(&data.fields, 0);
+    if !(f0 is WireVal::WInt) { return []; };
+    return [word("copy"), intToken((f0 as WireVal::WInt).n)];
+};
+
+struct FieldRefsAcc { ok: Bool, steps: List<WireVal>, refs: List<WireVal>, state: BuildState };
+
+fn stepReplaceFieldArg(ctor: &String, field: &String, f: &String, rootRef: &WireVal, changed: &WireVal, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+    if !acc.ok { return acc; };
+    if f = field {
+        return FieldRefsAcc { ok: true, steps: acc.steps, refs: push(acc.refs, clone(changed)), state: acc.state };
+    };
+    fstep = [RefStepVal::RefField { owner: clone(ctor), field: clone(f) }];
+    fr = placeRefOf(false, clone(rootRef), &fstep, acc.state);
+    if !fr.ok { return FieldRefsAcc { ok: false, steps: [], refs: [], state: fr.state }; };
+    return FieldRefsAcc { ok: true, steps: appendSteps(acc.steps, &fr.steps), refs: push(acc.refs, fr.value), state: fr.state };
+};
+
+struct CtorRegAcc { addedCfs: List<CtorFieldId>, state: BuildState };
+
+fn stepRegisterCtorField(ctorId: Int, fname: &String, idx: Int, acc: CtorRegAcc) -> CtorRegAcc ~ {
+    fkey = "field:".concat(fname);
+    fRes = namedFunction(&fkey, acc.state);
+    return CtorRegAcc { addedCfs: push(acc.addedCfs, CtorFieldId { ctor: ctorId, field: fRes.id, index: idx }), state: fRes.state };
+};
+
+fn stepReplaceProject(ctor: &String, fname: &String, newRef: &WireVal, origRef: &WireVal, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    pstep = [RefStepVal::RefField { owner: clone(ctor), field: clone(fname) }];
+    pr = placeRefOf(false, clone(newRef), &pstep, acc.state);
+    if !pr.ok { return StepsResult { ok: false, steps: [], state: pr.state }; };
+    steps = appendSteps(acc.steps, &pr.steps);
+    steps = push(steps, step("Assume", [wInt(0), pr.value, clone(origRef)]));
+    return StepsResult { ok: true, steps: steps, state: pr.state };
+};
+
+fn maybeReplaceInvariants(
+    assumeMode: Bool,
+    penv: &ProgramEnv,
+    clauses: &List<Int>,
+    fnames: &List<String>,
+    refs: &List<WireVal>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedStepsAcc ~ {
+    if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    env = [];
+    for idx in 0..size(fnames) {
+        if idx < size(refs) {
+            tok = refOperandTokens(&state, get(refs, idx));
+            if !tok.found { return badTypedSteps(extra, state); };
+            env = bindEnvEntry(env, clone(get(fnames, idx)), tok.tokens);
+        };
+    };
+    rs = contractSteps(penv, assumeMode, clauses, RuleState { ok: true, extra: extra, steps: [], state: state, env: ownSplitEnv(env), nextLocal: 0 });
+    if !rs.ok { return badTypedSteps(rs.extra, rs.state); };
+    return TypedStepsAcc { ok: true, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+
+fn stepUpdateFieldArg(field: &String, f: &String, rootRef: &WireVal, changed: &WireVal, acc: FieldRefsAcc) -> FieldRefsAcc ~ {
+    if f = field {
+        return FieldRefsAcc { ok: true, steps: acc.steps, refs: push(acc.refs, clone(changed)), state: acc.state };
+    };
+    fkey = "field:".concat(f);
+    fnRes = namedFunction(&fkey, acc.state);
+    alloc = fresh(fnRes.state);
+    local = 0 - alloc.id - 1;
+    return FieldRefsAcc {
+        ok: true,
+        steps: push(acc.steps, applyStep(local, fnRes.id, [clone(rootRef)])),
+        refs: push(acc.refs, localRef(local)),
+        state: alloc.state
+    };
+};
+
+fn stepUpdateProject(fname: &String, newRef: &WireVal, argRef: &WireVal, acc: StepsResult) -> StepsResult ~ {
+    fkey = "field:".concat(fname);
+    fnRes = namedFunction(&fkey, acc.state);
+    pAlloc = fresh(fnRes.state);
+    pLocal = 0 - pAlloc.id - 1;
+    steps = push(acc.steps, applyStep(pLocal, fnRes.id, [clone(newRef)]));
+    steps = push(steps, step("Assume", [wInt(0), localRef(pLocal), clone(argRef)]));
+    return StepsResult { ok: true, steps: steps, state: pAlloc.state };
+};
+
+fn maybeUpdateInvariants(
+    penv: &ProgramEnv,
+    clauses: &List<Int>,
+    fnames: &List<String>,
+    argRefs: &List<WireVal>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedStepsAcc ~ {
+    if size(clauses) = 0 { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    env = [];
+    for idx in 0..size(fnames) {
+        if idx < size(argRefs) {
+            toks = localOnlyRefTokens(get(argRefs, idx));
+            if size(&toks) = 0 { return badTypedSteps(extra, state); };
+            env = bindEnvEntry(env, clone(get(fnames, idx)), toks);
+        };
+    };
+    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: extra, steps: [], state: state, env: ownSplitEnv(env), nextLocal: 0 });
+    if !rs.ok { return badTypedSteps(rs.extra, rs.state); };
+    return TypedStepsAcc { ok: true, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+
+// Matches SelfHostedMir.replacePlace.
+fn replacePlace(
+    assumeMode: Bool,
+    penv: &ProgramEnv,
+    rootRef: WireVal,
+    path: &List<RefStepVal>,
+    valueRef: WireVal,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    if size(path) = 0 {
+        return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
+    };
+    head = get(path, 0);
+    rest = sliceRefSteps(path, 1);
+    match head {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = replacePlace(assumeMode, penv, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            fnames = replaceCtorFieldNames(&penv.table, ctor);
+            if !fnames.found { return badTypedPlace(r2.extra, r2.state); };
+            fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+            for f in &fnames.names {
+                fa = stepReplaceFieldArg(ctor, field, f, &rootRef, &r2.value, fa);
+            };
+            if !fa.ok { return badTypedPlace(r2.extra, fa.state); };
+            ctorKey = "ctor:".concat(ctor);
+            ctorRes = namedFunction(&ctorKey, fa.state);
+            alloc = fresh(ctorRes.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            create = applyStep(local, ctorRes.id, clone(fa.refs));
+            reg = CtorRegAcc { addedCfs: [], state: alloc.state };
+            for idx in 0..size(&fnames.names) {
+                reg = stepRegisterCtorField(ctorRes.id, get(&fnames.names, idx), idx, reg);
+            };
+            nextCfs = prependCtorFields(&reg.addedCfs, &reg.state.ctorFields);
+            b7 = BuildState { ctorFields: nextCfs, ..reg.state };
+            proj = StepsResult { ok: true, steps: [], state: b7 };
+            for idx in 0..size(&fnames.names) {
+                if idx < size(&fa.refs) {
+                    proj = stepReplaceProject(ctor, get(&fnames.names, idx), &newRef, get(&fa.refs, idx), proj);
+                };
+            };
+            if !proj.ok { return badTypedPlace(r2.extra, proj.state); };
+            base = baseNameOf(ctor);
+            clauses = penv.invariants.lookup(&base, []);
+            invRes = maybeReplaceInvariants(assumeMode, penv, &clauses, &fnames.names, &fa.refs, r2.extra, proj.state);
+            if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &fa.steps);
+            allSteps = push(allSteps, create);
+            allSteps = appendSteps(allSteps, &proj.steps);
+            allSteps = appendSteps(allSteps, &invRes.steps);
+            return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: invRes.state };
+        },
+        RefStepVal::RefIndex { op: op } => {
+            idxRes = operandAt(op, 0, size(op), b0);
+            if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, idxRes.state);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = replacePlace(assumeMode, penv, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            alloc = fresh(r2.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
+            if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &s3.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: s3.state };
+        },
+    };
+};
+
+// Matches SelfHostedMir.updateRefOf.
+fn updateRefOf(
+    penv: &ProgramEnv,
+    rootRef: WireVal,
+    steps: &List<RefStepVal>,
+    valueRef: WireVal,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    if size(steps) = 0 {
+        return TypedPlaceResult { ok: true, extra: extra, steps: [], value: valueRef, state: b0 };
+    };
+    head = get(steps, 0);
+    rest = sliceRefSteps(steps, 1);
+    match head {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = updateRefOf(penv, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            fnames = updateCtorFieldNames(&penv.table, ctor);
+            if !fnames.found { return badTypedPlace(r2.extra, r2.state); };
+            fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+            for f in &fnames.names {
+                fa = stepUpdateFieldArg(field, f, &rootRef, &r2.value, fa);
+            };
+            ctorKey = "ctor:".concat(ctor);
+            ctorRes = namedFunction(&ctorKey, fa.state);
+            alloc = fresh(ctorRes.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            create = applyStep(local, ctorRes.id, clone(fa.refs));
+            proj = StepsResult { ok: true, steps: [], state: alloc.state };
+            for idx in 0..size(&fnames.names) {
+                if idx < size(&fa.refs) {
+                    proj = stepUpdateProject(get(&fnames.names, idx), &newRef, get(&fa.refs, idx), proj);
+                };
+            };
+            base = baseNameOf(ctor);
+            clauses = penv.invariants.lookup(&base, []);
+            invRes = maybeUpdateInvariants(penv, &clauses, &fnames.names, &fa.refs, r2.extra, proj.state);
+            if !invRes.ok { return badTypedPlace(invRes.extra, invRes.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &fa.steps);
+            allSteps = push(allSteps, create);
+            allSteps = appendSteps(allSteps, &proj.steps);
+            allSteps = appendSteps(allSteps, &invRes.steps);
+            return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: invRes.state };
+        },
+        RefStepVal::RefIndex { op: op } => {
+            idxRes = operandAt(op, 0, size(op), b0);
+            if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, idxRes.state);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = updateRefOf(penv, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            alloc = fresh(r2.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            s3 = setSteps(local, rootRef, idxRes.refVal, r2.value, alloc.state);
+            if !s3.ok { return badTypedPlace(r2.extra, s3.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &s3.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: s3.state };
+        },
+    };
+};
+
+// Matches SelfHostedMir.viewsThrough (sorted by ascending ref local ID).
+fn viewsThrough(alias: &AliasEffects, root: Int) -> List<ViewBinding> ~ {
+    rawKeys = [];
+    for e in alias.borrows.places.entries() { rawKeys = push(rawKeys, e.key); };
+    sorted = [];
+    for i in sortedOrder(&rawKeys) { sorted = push(sorted, intAt(&rawKeys, i)); };
+    out = [];
+    for refLocal in &sorted {
+        if refLocal != root {
+            let seen: HashSet<Int> = HashSet::new();
+            cur = refLocal;
+            foundRoot = false;
+            active = true;
+            while active ~ {
+                if seen.contains(&cur) || !alias.borrows.places.contains(&cur) {
+                    active = false;
+                } else {
+                    seen = seen.insert(cur);
+                    parent = alias.borrows.places.lookup(&cur, PlaceVal { root: cur, steps: [] }).root;
+                    if parent = root { foundRoot = true; active = false; }
+                    else { cur = parent; };
+                };
+            };
+            if foundRoot {
+                resolved = resolveRef(&alias.borrows.places, refLocal);
+                out = push(out, ViewBinding { refLocal: refLocal, top: resolved.root, steps: resolved.steps });
+            };
+        };
+    };
+    return out;
+};
+
+fn bindView(view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    pr = placeRefOf(false, localRef(view.top), &view.steps, acc.state);
+    if !pr.ok { return StepsResult { ok: false, steps: acc.steps, state: pr.state }; };
+    steps = appendSteps(acc.steps, &pr.steps);
+    steps = push(steps, step("Assign", [wInt(view.refLocal), pr.value]));
+    return StepsResult { ok: true, steps: steps, state: pr.state };
+};
+
+fn maybeBindView(hasDefined: Bool, defined: &HashSet<Int>, view: &ViewBinding, acc: StepsResult) -> StepsResult ~ {
+    if !acc.ok { return acc; };
+    if hasDefined && !defined.contains(&view.refLocal) { return acc; };
+    return bindView(view, acc);
+};
+
+fn rebindThrough(alias: &AliasEffects, hasDefined: Bool, defined: &HashSet<Int>, root: Int, b0: BuildState) -> StepsResult ~ {
+    views = viewsThrough(alias, root);
+    acc = StepsResult { ok: true, steps: [], state: b0 };
+    for v in &views {
+        acc = maybeBindView(hasDefined, defined, v, acc);
+    };
+    return acc;
+};
+
+struct CompleteTargetsResult { ok: Bool, points: List<PlaceVal> };
+
+fn completeTargets(ctx: &RefContext, refLocal: Int) -> CompleteTargetsResult ~ {
+    none = CompleteTargetsResult { ok: false, points: [] };
+    if !ctx.candidates.ok { return none; };
+    pts = ctx.candidates.places.targets.lookup(&refLocal, []);
+    if size(&pts) = 0 { return none; };
+    out = [];
+    for p in &pts {
+        if !p.known { return none; };
+        out = push(out, PlaceVal { root: p.root, steps: clone(p.path) });
+    };
+    return CompleteTargetsResult { ok: true, points: out };
+};
+
+fn describedHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<CandidateMember> ~ {
+    if !ctx.candidates.ok { return []; };
+    out = [];
+    for row in &ctx.candidates.places.members {
+        if !intListHas(roots, row.owner) && (!hasDefined || defined.contains(&row.owner)) {
+            hits = false;
+            for p in &row.points { if intListHas(roots, p.root) { hits = true; }; };
+            if hits { out = push(out, clone(row)); };
+        };
+    };
+    return out;
+};
+
+fn closeLive(ctx: &RefContext, live: &HashSet<Int>) -> HashSet<Int> ~ {
+    cur = clone(live);
+    if !ctx.candidates.ok {
+        for r in live.elements() {
+            top = resolveRef(&ctx.alias.borrows.places, r).root;
+            cur = cur.insert(top);
+        };
+        return cur;
+    };
+    changed = true;
+    while changed ~ {
+        before = cur.size();
+        next = clone(cur);
+        for entry in ctx.candidates.places.targets.entries() {
+            if cur.contains(&entry.key) {
+                for p in &entry.value { next = next.insert(p.root); };
+            };
+        };
+        for row in &ctx.candidates.places.members {
+            if cur.contains(&row.owner) {
+                for p in &row.points { next = next.insert(p.root); };
+            };
+        };
+        for r in cur.elements() {
+            top = resolveRef(&ctx.alias.borrows.places, r).root;
+            next = next.insert(top);
+        };
+        cur = next;
+        changed = cur.size() != before;
+    };
+    return cur;
+};
+
+fn observed(ctx: &RefContext, b: &BuildState, local: Int) -> Bool ~ {
+    if !b.hasLive { return true; };
+    closed = closeLive(ctx, &b.live);
+    return closed.contains(&local);
+};
+
+fn requiring(ctx: &RefContext, local: Int, b: BuildState) -> BuildState ~ {
+    if !b.hasLive { return b; };
+    owners = [];
+    if ctx.candidates.ok {
+        pts = ctx.candidates.places.targets.lookup(&local, []);
+        for p in &pts { owners = push(owners, p.root); };
+    };
+    baseRoots = [local];
+    for o in &owners { baseRoots = push(baseRoots, o); };
+    let emptyDef: HashSet<Int> = HashSet::new();
+    holderRows = describedHolders(ctx, false, &emptyDef, &baseRoots);
+    allSeeds = clone(baseRoots);
+    for row in &holderRows { allSeeds = push(allSeeds, row.owner); };
+    nextLive = b.live;
+    for s in &allSeeds {
+        nextLive = nextLive.insert(s);
+        if ctx.parentsOfLocals.contains(&s) {
+            ps = ctx.parentsOfLocals.lookup(&s, HashSet::new());
+            for p in ps.elements() { nextLive = nextLive.insert(p); };
+        };
+    };
+    return BuildState { live: nextLive, ..b };
+};
+
+fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        ty = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        if size(&ty) = 0 { return false; };
+        if scalarType(&ty) {
+            // invariant-free
+        } else if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "uninit") {
+            work = push(work, sliceTokens(&ty, 1, size(&ty)));
+        } else if wordIs(&ty, 0, "fn") {
+            // invariant-free
+        } else if wordIs(&ty, 0, "array") {
+            end = typeEnd(&ty, 1);
+            if end <= 1 { return false; };
+            work = push(work, sliceTokens(&ty, 1, end));
+        } else {
+            k = typeKey(&ty);
+            if !seen.contains(&k) {
+                hasInv = false;
+                if wordIs(&ty, 0, "named") {
+                    base = textAt(&ty, 1);
+                    bname = baseNameOf(&base);
+                    c1 = penv.invariants.lookup(&base, []);
+                    c2 = penv.invariants.lookup(&bname, []);
+                    if size(&c1) > 0 || size(&c2) > 0 {
+                        hasInv = true;
+                    };
+                };
+                if hasInv { return false; };
+                le = listElement(&penv.storage, &ty);
+                be = boxContent(&penv.storage, &ty);
+                if le.found {
+                    seen = seen.insert(k);
+                    work = push(work, le.ty);
+                } else if be.found {
+                    seen = seen.insert(k);
+                    work = push(work, be.ty);
+                } else if wordIs(&ty, 0, "named") {
+                    inst = instanceNameAt(&penv.table.classes, &ty, 0);
+                    base = textAt(&ty, 1);
+                    if penv.table.decls.contains(&inst) {
+                        seen = seen.insert(k);
+                        work = pushDeclFields(work, penv.table.decls.lookupRef(&inst));
+                    } else if penv.table.decls.contains(&base) {
+                        seen = seen.insert(k);
+                        work = pushDeclFields(work, penv.table.decls.lookupRef(&base));
+                    } else {
+                        return false;
+                    };
+                } else if wordIs(&ty, 0, "variant") {
+                    vname = textAt(&ty, 1);
+                    fam = variantFamily(&vname);
+                    bfam = baseNameOf(&fam);
+                    f1 = penv.invariants.lookup(&fam, []);
+                    f2 = penv.invariants.lookup(&bfam, []);
+                    if size(&f1) > 0 || size(&f2) > 0 {
+                        return false;
+                    };
+                    fo = fieldsOf(&penv.table, &ty);
+                    if !fo.found { return false; };
+                    seen = seen.insert(k);
+                    for f in &fo.fields { work = push(work, clone(f.ty)); };
+                } else {
+                    return false;
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn mayHoldInto(ctx: &RefContext, roots: &List<Int>, local: Int) -> Bool ~ {
+    if !ctx.candidates.ok { return true; };
+    described = ctx.candidates.places.targets.contains(&local);
+    points = ctx.candidates.places.targets.lookup(&local, []);
+    for row in &ctx.candidates.places.members {
+        if row.owner = local {
+            described = true;
+            for p in &row.points { points = push(points, clone(p)); };
+        };
+    };
+    if !described { return true; };
+    for p in &points { if intListHas(roots, p.root) { return true; }; };
+    return false;
+};
+
+fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>, local: Int) -> Bool ~ {
+    if !(hasDefined && defined.contains(&local)) { return true; };
+    lt = localTypeOf(fnInfo, local);
+    ty = [word("int")];
+    if lt.found { ty = lt.ty; };
+    if invariantFree(penv, &ty) { return true; };
+    return !intListHas(roots, local) && !mayHoldInto(ctx, roots, local);
+};
+
+fn keepsShape(alias: &AliasEffects, local: Int) -> Bool ~ {
+    if alias.refRoots.contains(&local) { return false; };
+    paths = alias.escapedPaths.lookup(&local, []);
+    return !hasNullPath(&paths);
+};
+
+fn equalUnder(fnId: Int, oldVal: WireVal, newVal: WireVal, b0: BuildState) -> StepsResult ~ {
+    a1 = fresh(b0);
+    a2 = fresh(a1.state);
+    was = 0 - a1.id - 1;
+    now = 0 - a2.id - 1;
+    steps = [
+        applyStep(was, fnId, [oldVal]),
+        applyStep(now, fnId, [newVal]),
+        step("Assume", [wInt(0), localRef(was), localRef(now)])
+    ];
+    return StepsResult { ok: true, steps: steps, state: a2.state };
+};
+
+fn keptAlong(penv: &ProgramEnv, ty: &List<Token>, paths: &List<List<RefStepVal>>, oldVal: WireVal, newVal: WireVal, b0: BuildState) -> StepsResult ~ {
+    if hasNullPath(paths) { return StepsResult { ok: true, steps: [], state: b0 }; };
+    if wordIs(ty, 0, "array") || listElement(&penv.storage, ty).found {
+        return equalUnder(-13, oldVal, newVal, b0);
+    };
+    if wordIs(ty, 0, "named") {
+        tname = textAt(ty, 1);
+        if penv.table.decls.contains(&tname) {
+            decl = penv.table.decls.lookup(&tname, emptyTypeDeclRef());
+            if decl.isStruct {
+                steps = [];
+                cur = b0;
+                for f in &decl.structFields {
+                    if !holdsRef(&penv.storage, &penv.table, &f.ty) {
+                        fkey = "field:".concat(&f.name);
+                        fnRes = namedFunction(&fkey, cur);
+                        below = [];
+                        for p in paths {
+                            if size(p) > 0 {
+                                head = get(p, 0);
+                                if head is RefStepVal::RefField && (head as RefStepVal::RefField).field = f.name {
+                                    below = push(below, sliceRefSteps(p, 1));
+                                };
+                            };
+                        };
+                        if size(&below) = 0 {
+                            eq = equalUnder(fnRes.id, clone(oldVal), clone(newVal), fnRes.state);
+                            if !eq.ok { return eq; };
+                            steps = appendSteps(steps, &eq.steps);
+                            cur = eq.state;
+                        } else {
+                            a1 = fresh(fnRes.state);
+                            a2 = fresh(a1.state);
+                            was = 0 - a1.id - 1;
+                            now = 0 - a2.id - 1;
+                            inner = keptAlong(penv, &f.ty, &below, localRef(was), localRef(now), a2.state);
+                            if !inner.ok { return inner; };
+                            if size(&inner.steps) > 0 {
+                                steps = push(steps, applyStep(was, fnRes.id, [clone(oldVal)]));
+                                steps = push(steps, applyStep(now, fnRes.id, [clone(newVal)]));
+                                steps = appendSteps(steps, &inner.steps);
+                            };
+                            cur = inner.state;
+                        };
+                    };
+                };
+                return StepsResult { ok: true, steps: steps, state: cur };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: [], state: b0 };
+};
+
+fn shapeKept(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, oldVal: WireVal, b0: BuildState) -> StepsResult ~ {
+    lt = localTypeOf(fnInfo, local);
+    ty = [word("int")];
+    if lt.found { ty = lt.ty; };
+    paths = ctx.alias.escapedPaths.lookup(&local, []);
+    return keptAlong(penv, &ty, &paths, oldVal, localRef(local), b0);
+};
+
+// Matches SelfHostedMir.havocOne.
+fn maybeShapeKept(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, oldRef: WireVal, state: BuildState) -> StepsResult ~ {
+    if !keepsShape(&ctx.alias, local) { return StepsResult { ok: true, steps: [], state: state }; };
+    return shapeKept(penv, ctx, fnInfo, local, oldRef, state);
+};
+
+fn maybeObsTypeSteps(
+    obs: Bool,
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    local: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedStepsAcc ~ {
+    if !obs { return TypedStepsAcc { ok: true, extra: extra, steps: [], state: state }; };
+    tf = typeSteps(penv, fnInfo, local, TypedSteps { ok: true, extra: extra, steps: [], state: state });
+    return TypedStepsAcc { ok: tf.ok, extra: tf.extra, steps: tf.steps, state: tf.state };
+};
+
+fn havocOne(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    local: Int,
+    acc: TypedStepsAcc
+) -> TypedStepsAcc ~ {
+    if !acc.ok { return acc; };
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accState = acc.state;
+    obs = observed(ctx, &accState, local);
+    alloc = fresh(accState);
+    oldLocal = 0 - alloc.id - 1;
+    save = step("Assign", [wInt(oldLocal), localRef(local)]);
+    sk = maybeShapeKept(penv, ctx, fnInfo, local, localRef(oldLocal), alloc.state);
+    if !sk.ok { return badTypedSteps(accExtra, sk.state); };
+    skSteps = sk.steps;
+    skState = sk.state;
+    tf = maybeObsTypeSteps(obs, penv, fnInfo, local, accExtra, skState);
+    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    tfExtra = tf.extra;
+    tfSteps = tf.steps;
+    tfState = tf.state;
+    reb = rebindThrough(&ctx.alias, hasDefined, defined, local, tfState);
+    if !reb.ok { return badTypedSteps(tfExtra, reb.state); };
+    steps = push(push(accSteps, save), step("Havoc", [wInt(local)]));
+    steps = appendSteps(steps, &skSteps);
+    steps = appendSteps(steps, &tfSteps);
+    steps = appendSteps(steps, &reb.steps);
+    return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: reb.state };
+};
+
+fn havocIfDefined(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    local: Int,
+    acc: TypedStepsAcc
+) -> TypedStepsAcc ~ {
+    if !acc.ok || !defined.contains(&local) { return acc; };
+    return havocOne(penv, ctx, fnInfo, hasDefined, defined, local, acc);
+};
+
+fn havocAll(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    locals: &List<Int>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    acc = TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
+    if !hasDefined { return acc; };
+    for l in locals {
+        acc = havocIfDefined(penv, ctx, fnInfo, hasDefined, defined, l, acc);
+    };
+    return acc;
+};
+
+fn freshOf(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    refTy: &List<Token>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedPlaceResult ~ {
+    innerTy = unref(refTy);
+    if !invariantFree(penv, &innerTy) { return badTypedPlace(extra, b0); };
+    alloc = fresh(b0);
+    local = 0 - alloc.id - 1;
+    val = localRef(local);
+    tf = typeFacts(penv, fnInfo, local, &innerTy, TypedSteps { ok: true, extra: extra, steps: [], state: alloc.state });
+    if !tf.ok { return badTypedPlace(tf.extra, tf.state); };
+    steps = appendSteps([step("Havoc", [wInt(local)])], &tf.steps);
+    return TypedPlaceResult { ok: true, extra: tf.extra, steps: steps, value: val, state: tf.state };
+};
+
+fn readHolderPointee(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    entry: &CandidateMember,
+    root: Int,
+    newRoot: WireVal,
+    refTy: &List<Token>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> TypedPlaceResult ~ {
+    if size(&entry.points) = 1 {
+        p0 = get(&entry.points, 0);
+        if p0.known && p0.root = root {
+            pr = placeRefOf(true, newRoot, &p0.path, state);
+            return TypedPlaceResult { ok: pr.ok, extra: extra, steps: pr.steps, value: pr.value, state: pr.state };
+        };
+    };
+    return freshOf(penv, fnInfo, refTy, extra, state);
+};
+
+// Matches SelfHostedMir.holderUpdates.
+fn holderUpdates(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    checked: &List<Int>,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    seen: &List<Int>,
+    root: Int,
+    newRoot: WireVal,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    roots = [root];
+    rawEntries = describedHolders(ctx, hasDefined, defined, &roots);
+    entries = [];
+    for row in &rawEntries {
+        h = row.owner;
+        if !intListHas(checked, h) && !intListHas(seen, h) && observed(ctx, &b0, h) {
+            entries = push(entries, clone(row));
+        };
+    };
+    steps = [];
+    curExtra = extra;
+    curState = b0;
+    for entry in &entries {
+        holder = entry.owner;
+        leaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holder);
+        if !leaves.ok || size(&leaves.leaves) != 1 { return badTypedSteps(curExtra, curState); };
+        refTy = clone(get(&leaves.leaves, 0).ty);
+        rd = readHolderPointee(penv, fnInfo, entry, root, clone(newRoot), &refTy, curExtra, curState);
+        if !rd.ok { return badTypedSteps(rd.extra, rd.state); };
+        upd = updateRefOf(penv, localRef(holder), &entry.path, rd.value, rd.extra, rd.state);
+        if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
+        nextSeen = push(clone(seen), holder);
+        deeper = holderUpdates(penv, ctx, fnInfo, checked, hasDefined, defined, &nextSeen, holder, clone(upd.value), upd.extra, upd.state);
+        if !deeper.ok { return deeper; };
+        views = rebindThrough(&ctx.alias, hasDefined, defined, holder, deeper.state);
+        if !views.ok { return badTypedSteps(deeper.extra, views.state); };
+        steps = appendSteps(steps, &rd.steps);
+        steps = appendSteps(steps, &upd.steps);
+        steps = push(steps, step("Assign", [wInt(holder), upd.value]));
+        steps = appendSteps(steps, &deeper.steps);
+        steps = appendSteps(steps, &views.steps);
+        curExtra = deeper.extra;
+        curState = views.state;
+    };
+    return TypedStepsAcc { ok: true, extra: curExtra, steps: steps, state: curState };
+};
+
+fn assignsLocalStep(s: &WireVal) -> Bool ~ {
+    if !(s is WireVal::WData) { return false; };
+    data = s as WireVal::WData;
+    if data.name != "ExecutionStep::Assign" || size(&data.fields) < 1 { return false; };
+    f0 = get(&data.fields, 0);
+    if !(f0 is WireVal::WInt) { return false; };
+    return (f0 as WireVal::WInt).n >= 0;
+};
+
+fn transitiveHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<Int> ~ {
+    seen = [];
+    work = clone(roots);
+    idx = 0;
+    while idx < size(&work) [{ affirm idx >= 0; }] ~ {
+        r = get(&work, idx);
+        idx = idx + 1;
+        one = [r];
+        rows = describedHolders(ctx, hasDefined, defined, &one);
+        for row in &rows {
+            h = row.owner;
+            if !intListHas(&seen, h) && !intListHas(roots, h) {
+                seen = push(seen, h);
+                work = push(work, h);
+            };
+        };
+    };
+    return seen;
+};
+
+// Matches SelfHostedMir.alternativeWrites.
+fn alternativeWrites(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    indexed: Bool,
+    points: &List<PlaceVal>,
+    place: &List<RefStepVal>,
+    valueRef: WireVal,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> AltWritesResult ~ {
+    if !indexed {
+        for p in points {
+            combined = concatRefPaths(&p.steps, place);
+            if hasIndexStep(&combined) { return badAltWrites(extra, b0); };
+        };
+    };
+    b0HasDef = b0.hasDefined;
+    b0Def = clone(b0.defined);
+    checks = [];
+    curExtra = extra;
+    curState = b0;
+    for p in points {
+        fullPath = concatRefPaths(&p.steps, place);
+        upd = updateRefOf(penv, localRef(p.root), &fullPath, clone(valueRef), curExtra, curState);
+        if !upd.ok { return badAltWrites(upd.extra, upd.state); };
+        seenOwner = [p.root];
+        curHasDef = upd.state.hasDefined;
+        curDef = clone(upd.state.defined);
+        let emptyChecked: List<Int> = [];
+        hc = holderUpdates(penv, ctx, fnInfo, &emptyChecked, curHasDef, &curDef, &seenOwner, p.root, upd.value, upd.extra, upd.state);
+        if !hc.ok { return badAltWrites(hc.extra, hc.state); };
+        checks = appendSteps(checks, &upd.steps);
+        for s in &hc.steps {
+            if !assignsLocalStep(s) { checks = push(checks, clone(s)); };
+        };
+        curExtra = hc.extra;
+        curState = hc.state;
+    };
+    owners = [];
+    for p in points { owners = pushUniqueInt(owners, p.root); };
+    trans = transitiveHolders(ctx, b0HasDef, &b0Def, &owners);
+    checked = clone(owners);
+    for t in &trans { checked = push(checked, t); };
+    return AltWritesResult { ok: true, extra: curExtra, steps: checks, checked: checked, state: curState };
+};
+
+// Matches SelfHostedMir.afterChangeChecked.
+fn stepOwnerHolderUpdate(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    checked: &List<Int>,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    owner: Int,
+    acc: TypedStepsAcc
+) -> TypedStepsAcc ~ {
+    if !acc.ok { return acc; };
+    seen = [owner];
+    hu = holderUpdates(penv, ctx, fnInfo, checked, hasDefined, defined, &seen, owner, localRef(owner), acc.extra, acc.state);
+    if !hu.ok { return hu; };
+    return TypedStepsAcc { ok: true, extra: hu.extra, steps: appendSteps(acc.steps, &hu.steps), state: hu.state };
+};
+
+fn afterChangeChecked(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    checked: &List<Int>,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    placed: Bool,
+    root: Int,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    stale = staleAfter(&ctx.alias, placed, root);
+    reach = [root];
+    if !placed {
+        ct = completeTargets(ctx, root);
+        if ct.ok {
+            for p in &ct.points { reach = pushUniqueInt(reach, p.root); };
+        } else {
+            for e in sortedIntSet(&ctx.alias.escaped) { reach = pushUniqueInt(reach, e); };
+        };
+    };
+    affected = clone(reach);
+    for l in &reach {
+        if ctx.parentsOfLocals.contains(&l) {
+            ps = ctx.parentsOfLocals.lookup(&l, HashSet::new());
+            for p in ps.elements() { affected = pushUniqueInt(affected, p); };
+        };
+    };
+    rebuilt = [];
+    for row in describedHolders(ctx, hasDefined, defined, &reach) {
+        if !intListHas(checked, row.owner) && !intListHas(&affected, row.owner) {
+            rebuilt = push(rebuilt, row.owner);
+        };
+    };
+    for l in &stale {
+        ok = intListHas(checked, l) || intListHas(&rebuilt, l) || !observed(ctx, &b0, l)
+            || checkedWhenStale(penv, ctx, fnInfo, hasDefined, defined, &affected, l);
+        if !ok { return badTypedSteps(extra, b0); };
+    };
+    reb = rebindThrough(&ctx.alias, hasDefined, defined, root, b0);
+    if !reb.ok { return badTypedSteps(extra, reb.state); };
+    hav = havocAll(penv, ctx, fnInfo, hasDefined, defined, &stale, extra, reb.state);
+    if !hav.ok { return hav; };
+    heldAcc = TypedStepsAcc { ok: true, extra: hav.extra, steps: [], state: hav.state };
+    for owner in &reach {
+        heldAcc = stepOwnerHolderUpdate(penv, ctx, fnInfo, checked, hasDefined, defined, owner, heldAcc);
+    };
+    if !heldAcc.ok { return heldAcc; };
+    steps = appendSteps(reb.steps, &hav.steps);
+    steps = appendSteps(steps, &heldAcc.steps);
+    return TypedStepsAcc { ok: true, extra: heldAcc.extra, steps: steps, state: heldAcc.state };
+};
+
+fn afterChange(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    placed: Bool,
+    root: Int,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    let emptyChecked: List<Int> = [];
+    return afterChangeChecked(penv, ctx, fnInfo, &emptyChecked, hasDefined, defined, placed, root, extra, b0);
+};
+
+// Matches SelfHostedMir.refreshViews (sorted by ascending ref local ID).
+fn refreshViews(
+    ctx: &RefContext,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    owner: Int,
+    b0: BuildState
+) -> StepsResult ~ {
+    if !ctx.candidates.ok || !hasDefined { return StepsResult { ok: true, steps: [], state: b0 }; };
+    rawKeys = [];
+    for e in ctx.candidates.places.targets.entries() { rawKeys = push(rawKeys, e.key); };
+    sorted = [];
+    for i in sortedOrder(&rawKeys) { sorted = push(sorted, intAt(&rawKeys, i)); };
+    steps = [];
+    cur = b0;
+    for refLocal in &sorted {
+        if refLocal != owner && !ctx.alias.borrows.places.contains(&refLocal) && defined.contains(&refLocal) {
+            pts = ctx.candidates.places.targets.lookup(&refLocal, []);
+            if size(&pts) = 1 {
+                p0 = get(&pts, 0);
+                if p0.known && p0.root = owner {
+                    pr = placeRefOf(false, localRef(owner), &p0.path, cur);
+                    if !pr.ok { return StepsResult { ok: false, steps: [], state: pr.state }; };
+                    desc = rebindThrough(&ctx.alias, hasDefined, defined, refLocal, pr.state);
+                    if !desc.ok { return StepsResult { ok: false, steps: [], state: desc.state }; };
+                    steps = appendSteps(steps, &pr.steps);
+                    steps = push(steps, step("Assign", [wInt(refLocal), pr.value]));
+                    steps = appendSteps(steps, &desc.steps);
+                    cur = desc.state;
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: cur };
+};
+
+fn forgetElements(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    root: Int,
+    path: &List<RefStepVal>,
+    owner: Int,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    if hasIndexStep(path) && !ctx.alias.borrows.places.contains(&root) {
+        return havocOne(penv, ctx, fnInfo, hasDefined, defined, owner, TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 });
+    };
+    return TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
+};
+
+// Matches SelfHostedMir.writeVia.
+fn writeVia(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    root: Int,
+    place: &List<RefStepVal>,
+    valueRef: WireVal,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    ct = completeTargets(ctx, root);
+    if ct.ok && size(&ct.points) = 1 {
+        p0 = get(&ct.points, 0);
+        fullPath = concatRefPaths(&p0.steps, place);
+        if !(hasIndexStep(&fullPath) && !ctx.alias.borrows.places.contains(&root)) {
+            owner = p0.root;
+            upd = updateRefOf(penv, localRef(owner), &fullPath, valueRef, extra, b0);
+            if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
+            tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+            if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+            after = afterChange(penv, ctx, fnInfo, hasDefined, defined, true, owner, tf.extra, tf.state);
+            if !after.ok { return after; };
+            refreshed = refreshViews(ctx, hasDefined, defined, owner, after.state);
+            if !refreshed.ok { return badTypedSteps(after.extra, refreshed.state); };
+            steps = push(upd.steps, step("Assign", [wInt(owner), upd.value]));
+            steps = appendSteps(steps, &tf.steps);
+            steps = appendSteps(steps, &after.steps);
+            steps = appendSteps(steps, &refreshed.steps);
+            return TypedStepsAcc { ok: true, extra: after.extra, steps: steps, state: refreshed.state };
+        };
+    };
+    wt = writeTarget(&ctx.alias, root);
+    top = wt.place.root;
+    above = wt.place.steps;
+    placed = wt.placed;
+    altSteps = [];
+    checkedLocals = [];
+    ex3 = extra;
+    b3 = b0;
+    if ct.ok {
+        if size(&ct.points) >= 2 {
+            alt = alternativeWrites(penv, ctx, fnInfo, false, &ct.points, place, clone(valueRef), ex3, b3);
+            if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
+            altSteps = alt.steps;
+            checkedLocals = alt.checked;
+            ex3 = alt.extra;
+            b3 = alt.state;
+        } else if size(&ct.points) = 1 {
+            alt = alternativeWrites(penv, ctx, fnInfo, true, &ct.points, place, clone(valueRef), ex3, b3);
+            if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
+            altSteps = alt.steps;
+            checkedLocals = alt.checked;
+            ex3 = alt.extra;
+            b3 = alt.state;
+        };
+    };
+    fullPath = concatRefPaths(&above, place);
+    upd = updateRefOf(penv, localRef(top), &fullPath, valueRef, ex3, b3);
+    if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
+    tf = typeSteps(penv, fnInfo, top, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    after = afterChangeChecked(penv, ctx, fnInfo, &checkedLocals, hasDefined, defined, placed, top, tf.extra, tf.state);
+    if !after.ok { return after; };
+    rf = maybeObsTypeSteps(root != top, penv, fnInfo, root, after.extra, after.state);
+    if !rf.ok { return badTypedSteps(rf.extra, rf.state); };
+    steps = appendSteps(altSteps, &upd.steps);
+    steps = push(steps, step("Assign", [wInt(top), upd.value]));
+    steps = appendSteps(steps, &tf.steps);
+    steps = appendSteps(steps, &after.steps);
+    steps = appendSteps(steps, &rf.steps);
+    return TypedStepsAcc { ok: true, extra: rf.extra, steps: steps, state: rf.state };
+};
+
+// Matches SelfHostedMir.resultPlace.
+fn resultPlace(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, dest: Int, b0: BuildState) -> StepsResult ~ {
+    if ctx.alias.borrows.places.contains(&dest) || !hasDefined {
+        return StepsResult { ok: true, steps: [], state: b0 };
+    };
+    ct = completeTargets(ctx, dest);
+    if ct.ok && size(&ct.points) = 1 {
+        p0 = get(&ct.points, 0);
+        if defined.contains(&p0.root) {
+            pr = placeRefOf(true, localRef(p0.root), &p0.steps, b0);
+            if !pr.ok { return StepsResult { ok: false, steps: [], state: pr.state }; };
+            desc = rebindThrough(&ctx.alias, hasDefined, defined, dest, pr.state);
+            if !desc.ok { return StepsResult { ok: false, steps: [], state: desc.state }; };
+            steps = push(pr.steps, step("Assign", [wInt(dest), pr.value]));
+            steps = appendSteps(steps, &desc.steps);
+            return StepsResult { ok: true, steps: steps, state: desc.state };
+        };
+    };
+    return StepsResult { ok: true, steps: [], state: b0 };
+};
+
+// Matches SelfHostedMir.reassignedParamsWith.
+fn reassignedParamsWith(
+    alias: &AliasEffects,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    functions: &FnTable,
+    fnInfo: &FnInfo
+) -> List<ReassignedParam> ~ {
+    let changed: HashSet<Int> = HashSet::new();
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            if n > 1 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1);
+                        if d.ok {
+                            changed = changed.insert(d.value);
+                            for s in staleAfter(alias, true, d.value) { changed = changed.insert(s); };
+                        };
+                    } else if wordIs(row, 0, "peek") {
+                        d = integerAt(row, 1);
+                        if d.ok { changed = changed.insert(d.value); };
+                    } else if wordIs(row, 0, "assignref") {
+                        r = integerAt(row, 1);
+                        if r.ok {
+                            for w in writeReach(alias, r.value) { changed = changed.insert(w); };
+                        };
+                    };
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall {
+                changed = changed.insert(call.dest);
+                for s in staleAfter(alias, true, call.dest) { changed = changed.insert(s); };
+            };
+        };
+    };
+    for entry in alias.callChanges.entries() {
+        for c in &entry.value { changed = changed.insert(c); };
+    };
+    heldIds = [];
+    hr = heldParams(storage, table, functions, fnInfo);
+    if hr.ok {
+        for h in &hr.params { heldIds = push(heldIds, h.localId); };
+    };
+    out = [];
+    for p in &fnInfo.params {
+        if fnInfo.locals.contains(&p) {
+            d = fnInfo.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName && !listHasString(&fnInfo.specMutParams, &d.name) && changed.contains(&p) && !intListHas(&heldIds, p) {
+                out = push(out, ReassignedParam { name: d.name, local: p });
+            };
+        };
+    };
+    return out;
+};
+
+fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam>) -> List<WireVal> ~ {
+    out = [];
+    for p in &fnInfo.params {
+        if fnInfo.locals.contains(&p) {
+            d = fnInfo.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName && listHasString(&fnInfo.specMutParams, &d.name) {
+                out = push(out, step("Assign", [wInt(0 - (1000000 + p)), localRef(p)]));
+            };
+        };
+    };
+    for r in reassigned {
+        out = push(out, step("Assign", [wInt(0 - (2000000 + r.local)), localRef(r.local)]));
+    };
+    return out;
+};
+
+fn returnContractEnv(penv: &ProgramEnv, fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, state: &BuildState) -> SplitEnv ~ {
+    env = clone(fnInfo.env);
+    for r in reassigned {
+        env = bindSplitLocal(env, clone(r.name), 0 - (2000000 + r.local));
+    };
+    for p in &fnInfo.params {
+        if fnInfo.locals.contains(&p) {
+            d = fnInfo.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName && listHasString(&fnInfo.specMutParams, &d.name) {
+                env = bindSplitLocal(env, "$old ".concat(&d.name), 0 - (1000000 + p));
+            };
+        };
+    };
+    env = bindSplitLocal(env, "return", 0);
+    return definitionEnvSplit(penv, env, state);
+};
+
+// Encode `assign dest borrow/borrowmut root n steps...`
+fn encodeBorrowStatement(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    row: &List<Token>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    root = integerAt(row, 3);
+    if !root.ok { return badTypedSteps(extra, b0); };
+    parsed = parseRefSteps(row, 4);
+    if !parsed.ok || parsed.next != size(row) { return badTypedSteps(extra, b0); };
+    pr = placeRefOf(true, localRef(root.value), &parsed.steps, b0);
+    if !pr.ok { return badTypedSteps(extra, pr.state); };
+    tf = typeSteps(penv, fnInfo, dest, TypedSteps { ok: true, extra: extra, steps: [], state: pr.state });
+    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    steps = push(pr.steps, step("Assign", [wInt(dest), pr.value]));
+    steps = appendSteps(steps, &tf.steps);
+    return TypedStepsAcc { ok: true, extra: tf.extra, steps: steps, state: tf.state };
+};
+
+// Encode `assignref root n steps... use operand`
+fn encodeAssignRefStatement(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    if !ctx.modelled { return badTypedSteps(extra, b0); };
+    root = integerAt(row, 1);
+    if !root.ok { return badTypedSteps(extra, b0); };
+    parsed = parseRefSteps(row, 2);
+    if !parsed.ok { return badTypedSteps(extra, b0); };
+    rvPos = parsed.next;
+    if !wordIs(row, rvPos, "use") { return badTypedSteps(extra, b0); };
+    valEnd = operandEnd(row, rvPos + 1);
+    if valEnd != size(row) || !validOperand(row, rvPos + 1, valEnd) { return badTypedSteps(extra, b0); };
+    valRes = operandAt(row, rvPos + 1, valEnd, b0);
+    if !valRes.ok { return badTypedSteps(extra, valRes.state); };
+    alloc = fresh(valRes.state);
+    tempLocal = 0 - alloc.id - 1;
+    tempRef = localRef(tempLocal);
+    save = step("Assign", [wInt(tempLocal), valRes.refVal]);
+    chk = placeRefOf(true, localRef(root.value), &parsed.steps, alloc.state);
+    if !chk.ok { return badTypedSteps(extra, chk.state); };
+    hasDef = chk.state.hasDefined;
+    defSet = clone(chk.state.defined);
+    reqState = requiring(ctx, root.value, chk.state);
+    wr = writeVia(penv, ctx, fnInfo, hasDef, &defSet, root.value, &parsed.steps, tempRef, extra, reqState);
+    if !wr.ok { return wr; };
+    steps = appendSteps([save], &chk.steps);
+    steps = appendSteps(steps, &wr.steps);
+    return TypedStepsAcc { ok: true, extra: wr.extra, steps: steps, state: wr.state };
+};
+
+fn paramNameLocalsOf(callee: &FnInfo) -> List<ReassignedParam> ~ {
+    out = [];
+    for p in &callee.params {
+        if callee.locals.contains(&p) {
+            d = callee.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName { out = push(out, ReassignedParam { name: d.name, local: p }); };
+        };
+    };
+    return out;
+};
+
+fn lookupParamIndex(params: &List<Int>, target: Int) -> Int ~ {
+    for i in 0..size(params) { if get(params, i) = target { return i; }; };
+    return 0 - 1;
+};
+
+fn lookupNamedParamLocal(pairs: &List<ReassignedParam>, target: &String) -> OptInt ~ {
+    for p in pairs { if p.name = target { return OptInt { found: true, value: p.local }; }; };
+    return OptInt { found: false, value: 0 };
+};
+
+// Matches SelfHostedMir.versionArg.
+fn applyVersionArgs(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    posts: &List<PostOutput>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> TypedStepsAcc ~ {
+    steps = [];
+    curExtra = extra;
+    curState = b0;
+    n = size(&callee.params);
+    if size(args) < n { n = size(args); };
+    if n > 0 {
+        for i in 0..n {
+            param = get(&callee.params, i);
+            if callee.locals.contains(&param) {
+                d = callee.locals.lookup(&param, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+                if d.hasName {
+                    foundPost = false;
+                    postRef = wInt(0);
+                    for po in posts {
+                        if !foundPost && po.name = d.name {
+                            foundPost = true;
+                            postRef = clone(po.refVal);
+                        };
+                    };
+                    if foundPost {
+                        loc = operandLocalTok(get(args, i));
+                        if !loc.found { return badTypedSteps(curExtra, curState); };
+                        reqState = requiring(ctx, loc.value, curState);
+                        let emptyPath: List<RefStepVal> = [];
+                        wr = writeVia(penv, ctx, fnInfo, hasDefined, defined, loc.value, &emptyPath, postRef, curExtra, reqState);
+                        if !wr.ok { return wr; };
+                        steps = appendSteps(steps, &wr.steps);
+                        curExtra = wr.extra;
+                        curState = wr.state;
+                    };
+                };
+            };
+        };
+    };
+    return TypedStepsAcc { ok: true, extra: curExtra, steps: steps, state: curState };
+};
+
+fn stepOwnerAfterChange(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    checked: &List<Int>,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    owner: Int,
+    acc: TypedStepsAcc
+) -> TypedStepsAcc ~ {
+    if !acc.ok { return acc; };
+    af = afterChangeChecked(penv, ctx, fnInfo, checked, hasDefined, defined, true, owner, acc.extra, acc.state);
+    if !af.ok { return af; };
+    return TypedStepsAcc { ok: true, extra: af.extra, steps: appendSteps(acc.steps, &af.steps), state: af.state };
+};
+
+fn applyOneHeldArg(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    holder: Int,
+    points: &List<PlaceVal>,
+    hp: &HeldOutput,
+    acc: HeldArgAcc
+) -> HeldArgAcc ~ {
+    bIn = requiring(ctx, holder, acc.state);
+    if size(points) = 1 {
+        p0 = get(points, 0);
+        owner = p0.root;
+        upd = updateRefOf(penv, localRef(owner), &p0.steps, clone(hp.value), acc.extra, bIn);
+        if !upd.ok { return badHeldArg(upd.extra, upd.state); };
+        tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+        if !tf.ok { return badHeldArg(tf.extra, tf.state); };
+        fg = forgetElements(penv, ctx, fnInfo, hasDefined, defined, holder, &p0.steps, owner, tf.extra, tf.state);
+        if !fg.ok { return badHeldArg(fg.extra, fg.state); };
+        after = afterChange(penv, ctx, fnInfo, hasDefined, defined, true, owner, fg.extra, fg.state);
+        if !after.ok { return badHeldArg(after.extra, after.state); };
+        refreshed = refreshViews(ctx, hasDefined, defined, owner, after.state);
+        if !refreshed.ok { return badHeldArg(after.extra, refreshed.state); };
+        steps = appendSteps(acc.steps, &upd.steps);
+        steps = push(steps, step("Assign", [wInt(owner), upd.value]));
+        steps = appendSteps(steps, &tf.steps);
+        steps = appendSteps(steps, &fg.steps);
+        steps = appendSteps(steps, &after.steps);
+        steps = appendSteps(steps, &refreshed.steps);
+        steps = push(steps, step("Assign", [wInt(holder), clone(hp.holderPost)]));
+        checked = push(push(acc.checked, owner), holder);
+        return HeldArgAcc { ok: true, extra: after.extra, steps: steps, checked: checked, state: refreshed.state };
+    };
+    let emptyPlace: List<RefStepVal> = [];
+    alt = alternativeWrites(penv, ctx, fnInfo, false, points, &emptyPlace, clone(hp.value), acc.extra, bIn);
+    if !alt.ok { return badHeldArg(alt.extra, alt.state); };
+    uniqOwners = [];
+    for p in points { uniqOwners = pushUniqueInt(uniqOwners, p.root); };
+    hav = havocAll(penv, ctx, fnInfo, hasDefined, defined, &uniqOwners, alt.extra, alt.state);
+    if !hav.ok { return badHeldArg(hav.extra, hav.state); };
+    afterAcc = TypedStepsAcc { ok: true, extra: hav.extra, steps: [], state: hav.state };
+    for owner in &uniqOwners {
+        afterAcc = stepOwnerAfterChange(penv, ctx, fnInfo, &alt.checked, hasDefined, defined, owner, afterAcc);
+    };
+    if !afterAcc.ok { return badHeldArg(afterAcc.extra, afterAcc.state); };
+    steps = appendSteps(acc.steps, &alt.steps);
+    steps = appendSteps(steps, &hav.steps);
+    steps = appendSteps(steps, &afterAcc.steps);
+    steps = push(steps, step("Assign", [wInt(holder), clone(hp.holderPost)]));
+    checked = acc.checked;
+    for o in &alt.checked { checked = push(checked, o); };
+    checked = push(checked, holder);
+    return HeldArgAcc { ok: true, extra: afterAcc.extra, steps: steps, checked: checked, state: afterAcc.state };
+};
+
+// Matches SelfHostedMir.heldArg.
+fn applyHeldArgs(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    heldPosts: &List<HeldOutput>,
+    extra: List<AstNode>,
+    b0: BuildState
+) -> HeldArgAcc ~ {
+    acc = HeldArgAcc { ok: true, extra: extra, steps: [], checked: [], state: b0 };
+    pNameLocals = paramNameLocalsOf(callee);
+    for hp in heldPosts {
+        pLoc = lookupNamedParamLocal(&pNameLocals, &hp.name);
+        if !pLoc.found { return badHeldArg(acc.extra, acc.state); };
+        pIdx = lookupParamIndex(&callee.params, pLoc.value);
+        if pIdx < 0 || pIdx >= size(args) { return badHeldArg(acc.extra, acc.state); };
+        hLoc = operandLocalTok(get(args, pIdx));
+        if !hLoc.found || !ctx.candidates.ok { return badHeldArg(acc.extra, acc.state); };
+        holder = hLoc.value;
+        rawPts = candidateMemberLookup(&ctx.candidates.places.members, holder, &hp.path);
+        points = [];
+        for rp in &rawPts {
+            if !rp.known { return badHeldArg(acc.extra, acc.state); };
+            points = push(points, PlaceVal { root: rp.root, steps: clone(rp.path) });
+        };
+        if size(&points) = 0 { return badHeldArg(acc.extra, acc.state); };
+        acc = applyOneHeldArg(penv, ctx, fnInfo, hasDefined, defined, holder, &points, hp, acc);
+        if !acc.ok { return acc; };
+    };
+    return acc;
+};
+
+// Complete non-loop Call terminator effects after callProof (mutParams, heldParams, callStale, typeSteps, afterChange, resultPlace).
+fn finishCallEffects(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    row: &List<Token>,
+    called: CallProofResult
+) -> TypedStepsAcc ~ {
+    callOk = called.ok;
+    callExtra = called.extra;
+    callState = called.state;
+    callSteps = called.steps;
+    callPosts = called.posts;
+    callHeld = called.heldPosts;
+    callDest = called.dest;
+    callIsDirect = called.isDirect;
+    callCallee = called.calleeName;
+    callArgs = called.args;
+    if !callOk || !ctx.modelled { return badTypedSteps(callExtra, callState); };
+    curExtra = callExtra;
+    curState = callState;
+    postSteps = [];
+    heldSteps = [];
+    checked = [];
+    if callIsDirect && (size(&callPosts) > 0 || size(&callHeld) > 0) {
+        fi = fnTableIndex(&penv.functions, &callCallee);
+        if fi >= 0 && fi < size(&penv.functions.items) {
+            mutRes = applyVersionArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), &callArgs, &callPosts, curExtra, curState);
+            if !mutRes.ok { return mutRes; };
+            postSteps = mutRes.steps;
+            heldRes = applyHeldArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), &callArgs, &callHeld, mutRes.extra, mutRes.state);
+            if !heldRes.ok { return badTypedSteps(heldRes.extra, heldRes.state); };
+            heldSteps = heldRes.steps;
+            checked = heldRes.checked;
+            curExtra = heldRes.extra;
+            curState = heldRes.state;
+        };
+    };
+    if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.unplaced.size() = 0
+        && size(&ctx.alias.borrows.keys) = 0 && size(&ctx.candidates.places.members) = 0 && ctx.candidates.places.targets.size() = 0 {
+        tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: curExtra, steps: [], state: curState });
+        if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+        tfExtra = tf.extra;
+        tfSteps = tf.steps;
+        tfState = tf.state;
+        steps = appendSteps(callSteps, &postSteps);
+        steps = appendSteps(steps, &heldSteps);
+        steps = appendSteps(steps, &tfSteps);
+        return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: tfState };
+    };
+    parsedCall = parseCallTerm(row);
+    rawStale = heldStale(&penv.functions, &ctx.alias, &parsedCall);
+    stale = [];
+    for l in &rawStale {
+        if l != callDest { stale = push(stale, l); };
+    };
+    staleRoots = sortedIntSet(&ctx.alias.escaped);
+    for w in &checked { staleRoots = push(staleRoots, w); };
+    for l in &stale {
+        if !intListHas(&checked, l) && !checkedWhenStale(penv, ctx, caller, hasDefined, defined, &staleRoots, l) {
+            return badTypedSteps(curExtra, curState);
+        };
+    };
+    unwrittenStale = [];
+    for l in &stale {
+        if !intListHas(&checked, l) { unwrittenStale = push(unwrittenStale, l); };
+    };
+    havRes = havocAll(penv, ctx, caller, hasDefined, defined, &unwrittenStale, curExtra, curState);
+    if !havRes.ok { return havRes; };
+    havSteps = havRes.steps;
+    tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: havRes.extra, steps: [], state: havRes.state });
+    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    tfSteps = tf.steps;
+    destRes = afterChange(penv, ctx, caller, hasDefined, defined, true, callDest, tf.extra, tf.state);
+    if !destRes.ok { return destRes; };
+    destExtra = destRes.extra;
+    destSteps = destRes.steps;
+    fromRes = resultPlace(ctx, hasDefined, defined, callDest, destRes.state);
+    if !fromRes.ok { return badTypedSteps(destExtra, fromRes.state); };
+    fromSteps = fromRes.steps;
+    fromState = fromRes.state;
+    steps = appendSteps(callSteps, &postSteps);
+    steps = appendSteps(steps, &heldSteps);
+    steps = appendSteps(steps, &havSteps);
+    steps = appendSteps(steps, &tfSteps);
+    steps = appendSteps(steps, &destSteps);
+    steps = appendSteps(steps, &fromSteps);
+    return TypedStepsAcc { ok: true, extra: destExtra, steps: steps, state: fromState };
+};
+
+// Loop rebound views: deduplicated by refLocal and ordered by ascending refLocal (matches Map.elems (Map.fromList ...)).
+fn loopReboundViews(alias: &AliasEffects, loopDefined: &HashSet<Int>, assigned: &List<Int>) -> List<ViewBinding> ~ {
+    let byRef: HashMap<Int, ViewBinding> = HashMap::new();
+    for local in assigned {
+        for v in viewsThrough(alias, local) {
+            if loopDefined.contains(&v.refLocal) {
+                byRef = byRef.insert(v.refLocal, clone(v));
+            };
+        };
+    };
+    rawKeys = [];
+    for e in byRef.entries() { rawKeys = push(rawKeys, e.key); };
+    out = [];
+    for i in sortedOrder(&rawKeys) {
+        k = intAt(&rawKeys, i);
+        out = push(out, byRef.lookup(&k, ViewBinding { refLocal: 0, top: 0, steps: [] }));
+    };
+    return out;
+};

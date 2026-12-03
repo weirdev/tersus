@@ -1,0 +1,634 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode };
+import data::codec::codec { Token, quoteName };
+import mir::copies::keys { parseImplCheckName };
+import mir::full::full { FullProgram };
+import mir::full::records { EnvEntry, beforeText, envEnd };
+import mir::full::tokens { argEnd, intToken, namesEnd, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::encode::analysis { worldReadersByMap };
+import mir::encode::calls { conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, sameConversion };
+import mir::encode::checks { FnConversion, buildCallGraph, fnConversions, indirectCycleWithMain };
+import mir::encode::composites { buildInvariantsMap };
+import mir::encode::contracts { RuleState, collectRules, contractClauses, genericClauses };
+import mir::encode::loops { mayDivergeFn };
+import mir::encode::notes { NoteResult, noteFromBlocks };
+import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, buildSharedEnvData, buildTypeTable, ruleProgramEnv, splitEnvHas };
+import mir::encode::wire {
+    BuildState, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, WireVal, contextOf, emptyBuild,
+    buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isStubName, ownSplitEnv,
+    parseFnInfo, protocolStorageOf, serializeFunction, wData, wInt, wList
+};
+
+// Program-level MIR3 encoder matching SelfHostedMir.encodeMono / encodePrepared and obligationNotePrepared.
+
+struct EncodedEntry {
+    name: String,
+    text: String
+};
+impl Clone for EncodedEntry { };
+
+struct ProgramEncoding {
+    ok: Bool,
+    error: String,
+    entries: List<EncodedEntry>
+};
+
+struct CoreEntry {
+    name: String,
+    text: String,
+    blocks: WireVal
+};
+
+struct CoreProgramEncoding {
+    ok: Bool,
+    error: String,
+    entries: List<CoreEntry>
+};
+
+fn coreError(msg: String) -> CoreProgramEncoding ~ {
+    return CoreProgramEncoding { ok: false, error: msg, entries: [] };
+};
+
+fn sortStringList(items: &List<String>) -> List<String> ~ {
+    out = [];
+    for item in items {
+        next = [];
+        inserted = false;
+        for cur in &out {
+            if !inserted && beforeText(item, cur) {
+                next = push(next, clone(item));
+                inserted = true;
+            };
+            next = push(next, clone(cur));
+        };
+        if !inserted { next = push(next, clone(item)); };
+        out = next;
+    };
+    return out;
+};
+
+fn validAnnotation(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    tag0 = textAt(startTy, 0);
+    if tag0 = "int" || tag0 = "bool" || tag0 = "byte" || tag0 = "i8" || tag0 = "i16" || tag0 = "i32" || tag0 = "u16" || tag0 = "u32" || tag0 = "string" || tag0 = "unit" {
+        return true;
+    };
+    if tag0 = "named" && numberAt(startTy, 2) = 0 {
+        return true;
+    };
+    let emptyBase: List<AstNode> = [];
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        tag = textAt(&t, 0);
+        if tag = "fnc" {
+            info = fnValueType(&t);
+            if !info.found { return false; };
+            spec = fnContractSpec(&emptyBase, storage, &info.args, &info.result, &info.paramNames, &info.requires, &info.ensures, []);
+            if !spec.ok { return false; };
+            work = push(work, info.result);
+            for a in &info.args { work = push(work, clone(a)); };
+        } else if tag = "fn" {
+            info = fnValueType(&t);
+            if !info.found { return false; };
+            work = push(work, info.result);
+            for a in &info.args { work = push(work, clone(a)); };
+        } else if tag = "closure" || tag = "closuremut" {
+            sig = sliceTokens(&t, 1, size(&t));
+            vs = fnValueSignature(&emptyBase, storage, table, &sig, []);
+            if !vs.ok { return false; };
+            work = push(work, sig);
+        } else if tag = "named" {
+            n = numberAt(&t, 2);
+            if n < 0 { return false; };
+            p = 3;
+            if n > 0 {
+                for i in 0..n {
+                    if wordIs(&t, p, "type") {
+                        te = typeEnd(&t, p + 1);
+                        if te <= p + 1 { return false; };
+                        work = push(work, sliceTokens(&t, p + 1, te));
+                    };
+                    p = argEnd(&t, p);
+                    if p < 0 { return false; };
+                };
+            };
+        } else if tag = "array" {
+            ee = typeEnd(&t, 1);
+            if ee <= 1 { return false; };
+            work = push(work, sliceTokens(&t, 1, ee));
+        } else if tag = "forall" {
+            at = namesEnd(&t, 1);
+            at = namesEnd(&t, at);
+            if at < 0 || at >= size(&t) { return false; };
+            work = push(work, sliceTokens(&t, at, size(&t)));
+        } else if tag = "ref" || tag = "mutref" || tag = "block" || tag = "addr" || tag = "uninit" || tag = "list" || tag = "box" {
+            work = push(work, sliceTokens(&t, 1, size(&t)));
+        };
+    };
+    return true;
+};
+
+fn validLocalAnnotation(storage: &StorageInfo, table: &TypeTable, loc: &LocalInfo) -> Bool ~ {
+    return validAnnotation(storage, table, &loc.ty);
+};
+
+fn validFunctionAnnotations(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
+    for lid in &fnInfo.localIds {
+        if fnInfo.locals.contains(lid) {
+            if !validLocalAnnotation(storage, table, fnInfo.locals.lookupRef(lid)) { return false; };
+        };
+    };
+    if fnInfo.hasReturn && !validAnnotation(storage, table, &fnInfo.retType) { return false; };
+    return true;
+};
+
+fn validDeclAnnotations(storage: &StorageInfo, table: &TypeTable, decl: &TypeDeclInfo) -> Bool ~ {
+    if decl.isStruct {
+        for f in &decl.structFields {
+            if !validAnnotation(storage, table, &f.ty) { return false; };
+        };
+        return true;
+    };
+    for v in &decl.enumVariants {
+        for f in &v.fields {
+            if !validAnnotation(storage, table, &f.ty) { return false; };
+        };
+    };
+    return true;
+};
+
+// Exact keys of StdLibDefs.stdLibValCtx (BuiltinRegistry.stdBindings).
+fn isStdLibBuiltinName(name: &String) -> Bool ~ {
+    if name = "size" || name = "first" || name = "last" || name = "get" || name = "push" || name = "pop" || name = "set" {
+        return true;
+    };
+    if name = "+" || name = "-" || name = "*" || name = "/" || name = "%" || name = "array" {
+        return true;
+    };
+    if name = "writeByte" || name = "writeError" || name = "readByte" || name = "argCount" || name = "argByte" {
+        return true;
+    };
+    if name = "pathByte" || name = "fileLoad" || name = "fileByte" || name = "storeByte" || name = "fileStore" {
+        return true;
+    };
+    return name = "=" || name = "!=" || name = "<" || name = ">" || name = "<=" || name = ">=";
+};
+
+fn balancedAngleSuffix(name: &String, start: Int) -> Bool ~ {
+    n = size(name.bytes);
+    if start < 0 || start > n { return false; };
+    depth = 0;
+    for i in start..n {
+        b = get(name.bytes, i);
+        if b = toByte(60) {
+            depth = depth + 1;
+        } else if b = toByte(62) {
+            if depth <= 0 { return false; };
+            depth = depth - 1;
+        };
+    };
+    return depth = 0;
+};
+
+fn isInstanceName(name: &String) -> Bool ~ {
+    n = size(name.bytes);
+    for i in 0..n {
+        if get(name.bytes, i) = toByte(60) {
+            if balancedAngleSuffix(name, i) { return true; };
+        };
+    };
+    return false;
+};
+
+fn isValidatedFunction(sharedData: &List<SharedEnvData>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+    if isStubName(&fnInfo.name) { return false; };
+    if splitEnvHas(sharedData, &fnInfo.env, "$covered") { return false; };
+    return physical || size(&fnInfo.typeParams) = 0 || parseImplCheckName(&fnInfo.name).found || splitEnvHas(sharedData, &fnInfo.env, "$generic");
+};
+
+struct RuleBindAcc { env: List<EnvEntry>, bindings: List<WireVal>, state: BuildState };
+
+fn addRuleParam(param: &String, index: Int, acc: RuleBindAcc) -> RuleBindAcc ~ {
+    allocated = fresh(acc.state);
+    return RuleBindAcc {
+        env: push(acc.env, EnvEntry { name: clone(param), value: [word("copy"), intToken(index)] }),
+        bindings: push(acc.bindings, wData("LocalBinding", [wInt(index), wInt(allocated.id)])),
+        state: allocated.state
+    };
+};
+
+fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding ~ {
+    if !found.hasBody { return FunctionWireEncoding { ok: false, extra: extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    base = emptyBuild();
+    racc = RuleBindAcc { env: [], bindings: [], state: BuildState { keepNotes: keepNotes, ..base } };
+    for i in 0..size(&found.params) {
+        racc = addRuleParam(get(&found.params, i), i, racc);
+    };
+    initial = RuleState { ok: true, extra: extra, steps: [], state: racc.state, env: ownSplitEnv(racc.env), nextLocal: size(&found.params) };
+    inputs = genericClauses(penv, true, &found.ins, initial);
+    if !inputs.ok { return FunctionWireEncoding { ok: false, extra: inputs.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    body = genericClauses(penv, false, &found.body, inputs);
+    if !body.ok { return FunctionWireEncoding { ok: false, extra: body.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    outputs = genericClauses(penv, false, &found.outs, body);
+    if !outputs.ok { return FunctionWireEncoding { ok: false, extra: outputs.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    start = wData("ExecutionState", [contextOf(&outputs.state), wList(racc.bindings), wList([]), wInt(0)]);
+    blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
+    return FunctionWireEncoding { ok: true, extra: outputs.extra, entry: 0, initial: start, blocks: blocks };
+};
+
+struct WitnessAcc { ok: Bool, error: String, extra: List<AstNode>, witnesses: List<FnInfo> };
+
+fn addConversionWitness(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    allFns: &FnTable,
+    index: Int,
+    conv: &FnConversion,
+    acc: WitnessAcc
+) -> WitnessAcc ~ {
+    if !acc.ok { return acc; };
+    if conv.isBoxed {
+        fi = fnTableIndex(allFns, &conv.name);
+        if fi >= 0 && fi < size(&allFns.items) && mayDivergeFn(base, &acc.extra, &get(allFns.items, fi)) {
+            return WitnessAcc {
+                ok: false,
+                error: "a boxed closure cannot use a potentially diverging callable",
+                extra: acc.extra,
+                witnesses: []
+            };
+        };
+    };
+    w = conversionWitness(base, storage, table, allFns, index, conv, acc.extra);
+    if !w.ok {
+        return WitnessAcc {
+            ok: false,
+            error: "an unsupported function conversion: ".concat(quoteName(&conv.name)),
+            extra: w.extra,
+            witnesses: []
+        };
+    };
+    return WitnessAcc { ok: true, error: "", extra: w.extra, witnesses: push(acc.witnesses, w.fnInfo) };
+};
+
+fn makeCoreEntry(name: String, keepNotes: Bool, entry: Int, initial: &WireVal, blocks: WireVal) -> CoreEntry ~ {
+    if keepNotes {
+        return CoreEntry { name: name, text: "", blocks: blocks };
+    };
+    return CoreEntry { name: name, text: serializeFunction(entry, initial, &blocks), blocks: wInt(0) };
+};
+
+struct EncodeEntriesAcc { ok: Bool, error: String, entries: List<CoreEntry> };
+
+fn encodeOneFunction(
+    prog: &FullProgram,
+    penv: &ProgramEnv,
+    physical: Bool,
+    keepNotes: Bool,
+    fnInfo: &FnInfo,
+    acc: EncodeEntriesAcc
+) -> EncodeEntriesAcc ~ {
+    if !acc.ok { return acc; };
+    enc = encodeFunctionWire(prog, penv, [], physical, keepNotes, fnInfo);
+    if !enc.ok {
+        return EncodeEntriesAcc { ok: false, error: "an operation in ".concat(&fnInfo.name), entries: acc.entries };
+    };
+    encEntry = enc.entry;
+    encInit = enc.initial;
+    encBlocks = enc.blocks;
+    entry = makeCoreEntry(clone(fnInfo.name), keepNotes, encEntry, &encInit, encBlocks);
+    return EncodeEntriesAcc { ok: true, error: "", entries: push(acc.entries, entry) };
+};
+
+fn maybeEncodeFunction(
+    prog: &FullProgram,
+    penv: &ProgramEnv,
+    physical: Bool,
+    keepNotes: Bool,
+    fnInfo: &FnInfo,
+    acc: EncodeEntriesAcc
+) -> EncodeEntriesAcc ~ {
+    if !acc.ok { return acc; };
+    if fnInfo.name.startsWith("extern ") || fnInfo.name.startsWith("builtin::") || !isValidatedFunction(&penv.sharedData, physical, fnInfo) {
+        return acc;
+    };
+    return encodeOneFunction(prog, penv, physical, keepNotes, fnInfo, acc);
+};
+
+fn encodeOneRule(
+    ruleEnv: &ProgramEnv,
+    rname: &String,
+    keepNotes: Bool,
+    acc: EncodeEntriesAcc
+) -> EncodeEntriesAcc ~ {
+    if !acc.ok { return acc; };
+    rule = ruleEnv.rules.lookup(rname, emptyProofRule());
+    renc = encodeRuleWire(ruleEnv, [], &rule, keepNotes);
+    rencOk = renc.ok;
+    rencEntry = renc.entry;
+    rencInit = renc.initial;
+    rencBlocks = renc.blocks;
+    if rencOk {
+        entry = makeCoreEntry("rule ".concat(rname), keepNotes, rencEntry, &rencInit, rencBlocks);
+        return EncodeEntriesAcc { ok: true, error: "", entries: push(acc.entries, entry) };
+    };
+    return EncodeEntriesAcc { ok: true, error: "", entries: acc.entries };
+};
+
+struct GhostDefsAcc { targets: List<String>, sources: List<String>, redefinable: List<String> };
+
+fn collectGhostDefLine(row: &List<Token>, acc: GhostDefsAcc) -> GhostDefsAcc ~ {
+    if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
+        at = envEnd(row, 2);
+        if at >= 0 && at + 1 < size(row) {
+            tname = textAt(row, at);
+            sname = textAt(row, at + 1);
+            hashPos = tname.find(toByte(35), 0);
+            rname = tname.slice(0, hashPos);
+            return GhostDefsAcc {
+                targets: push(acc.targets, tname),
+                sources: push(acc.sources, sname),
+                redefinable: push(acc.redefinable, rname)
+            };
+        };
+    };
+    return acc;
+};
+
+fn collectGhostDefsOf(fnInfo: &FnInfo, acc: GhostDefsAcc) -> GhostDefsAcc ~ {
+    out = acc;
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                out = collectGhostDefLine(&get(blk.lines, si), out);
+            };
+        };
+    };
+    return out;
+};
+
+fn isMissingDirectCalleeTerm(allFns: &FnTable, term: &List<Token>) -> Bool ~ {
+    if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
+        cname = textAt(term, 3);
+        if !fnTableContains(allFns, &cname) { return true; };
+    };
+    return false;
+};
+
+fn hasMissingDirectCallee(allFns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            if isMissingDirectCalleeTerm(allFns, &get(blk.lines, n - 1)) { return true; };
+        };
+    };
+    return false;
+};
+
+fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding ~ {
+    storage = protocolStorageOf(prog);
+    table = buildTypeTable(prog);
+    invs = buildInvariantsMap(prog);
+    if !invs.ok { return coreError("an axiom or proof rule"); };
+
+    mainInfo = parseFnInfo(&prog.entry);
+    allFns = buildFnTable(&prog.functions);
+    rawFnNames = [];
+    for fi in &allFns.items {
+        rawFnNames = push(rawFnNames, clone(fi.name));
+    };
+    sortedFnNames = sortStringList(&rawFnNames);
+
+    rawTypeNames = [];
+    for tr in &prog.types { rawTypeNames = push(rawTypeNames, clone(tr.name)); };
+    sortedTypeNames = sortStringList(&rawTypeNames);
+
+    // 3. validAnnotation (unsupportedType is unconditionally false for all current MIR types)
+    if !validFunctionAnnotations(&storage, &table, &mainInfo) {
+        return coreError("an invalid function type contract in ".concat(&mainInfo.name));
+    };
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            if !validFunctionAnnotations(&storage, &table, &get(allFns.items, fi)) {
+                return coreError("an invalid function type contract in ".concat(name));
+            };
+        };
+    };
+    for tname in &sortedTypeNames {
+        if table.decls.contains(tname) {
+            td = table.decls.lookupRef(tname);
+            if !validDeclAnnotations(&storage, &table, td) {
+                return coreError("an invalid function type contract in ".concat(&(*td).name));
+            };
+        };
+    };
+
+    // 4. main with parameters
+    if size(&mainInfo.params) != 0 {
+        return coreError("a main function with parameters");
+    };
+
+    // 5. main with requires/ensures
+    let emptyExtra: List<AstNode> = [];
+    mainReq = contractClauses(&prog.arena, &emptyExtra, mainInfo.requiresNode);
+    mainEns = contractClauses(&prog.arena, &emptyExtra, mainInfo.ensuresNode);
+    if !mainReq.ok || !mainEns.ok || size(&mainReq.items) != 0 || size(&mainEns.items) != 0 {
+        return coreError("a contract on the program itself");
+    };
+
+    // Extract GhostFunction definitions across main + sortedFnNames
+    ghostDefs = collectGhostDefsOf(&mainInfo, GhostDefsAcc { targets: [], sources: [], redefinable: [] });
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            ghostDefs = collectGhostDefsOf(&get(allFns.items, fi), ghostDefs);
+        };
+    };
+
+    // 6. duplicate redefinable names
+    let seenRedef: HashSet<String> = HashSet::new();
+    for r in &ghostDefs.redefinable {
+        if HashSet::contains(&seenRedef, r) {
+            return coreError("two functions with one name");
+        };
+        seenRedef = seenRedef.insert(clone(r));
+    };
+
+    // 7. function named like a builtin
+    for s in &ghostDefs.sources {
+        if isStdLibBuiltinName(s) {
+            return coreError("a function named like a builtin");
+        };
+    };
+
+    // 8. duplicate targets
+    let targetSet: HashSet<String> = HashSet::new();
+    for t in &ghostDefs.targets {
+        if HashSet::contains(&targetSet, t) {
+            return coreError("two definitions of one function");
+        };
+        targetSet = targetSet.insert(clone(t));
+    };
+
+    // 9. function with no definition
+    for name in &sortedFnNames {
+        if !name.startsWith("builtin::") && !HashSet::contains(&targetSet, name) && !isInstanceName(name) {
+            return coreError("a function with no definition");
+        };
+    };
+
+    // 10. call to missing function (in progFunctions)
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            if hasMissingDirectCallee(&allFns, &get(allFns.items, fi)) {
+                return coreError("a definition of a function that is not there");
+            };
+        };
+    };
+
+    // 11. collectRules
+    registry = collectRules(prog);
+    if !registry.ok {
+        return coreError("an axiom or proof rule");
+    };
+
+    // 12. fnConversions, indirectCycle, BoxedConversion MayDiverge, conversionWitness
+    rawConvs = [];
+    mc = fnConversions(&mainInfo);
+    if !mc.ok { return coreError(mc.error); };
+    for c in &mc.conversions { rawConvs = push(rawConvs, clone(c)); };
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            fc = fnConversions(&get(allFns.items, fi));
+            if !fc.ok { return coreError(fc.error); };
+            for c in &fc.conversions { rawConvs = push(rawConvs, clone(c)); };
+        };
+    };
+    let uniqueConvs: List<FnConversion> = [];
+    for c in &rawConvs {
+        seen = false;
+        for u in &uniqueConvs { if sameConversion(u, c) { seen = true; }; };
+        if !seen { uniqueConvs = push(uniqueConvs, clone(c)); };
+    };
+    let conversions: List<FnConversion> = [];
+    for c in &uniqueConvs {
+        inserted = false;
+        next = [];
+        for s in &conversions {
+            if !inserted && conversionBefore(c, s) {
+                next = push(next, clone(c));
+                inserted = true;
+            };
+            next = push(next, clone(s));
+        };
+        if !inserted { next = push(next, clone(c)); };
+        conversions = next;
+    };
+
+    allNamesRaw = clone(sortedFnNames);
+    if !fnTableContains(&allFns, &mainInfo.name) {
+        allNamesRaw = push(allNamesRaw, clone(mainInfo.name));
+    };
+    sortedAllNames = sortStringList(&allNamesRaw);
+    cyc = indirectCycleWithMain(&allFns, true, &mainInfo, &sortedAllNames, &conversions);
+    if size(cyc.bytes) > 0 {
+        return coreError("potential recursion through a function value in ".concat(&cyc));
+    };
+
+    wAcc = WitnessAcc { ok: true, error: "", extra: registry.extra, witnesses: [] };
+    for i in 0..size(&conversions) {
+        wAcc = addConversionWitness(&prog.arena, &storage, &table, &allFns, i + 1, get(&conversions, i), wAcc);
+    };
+    if !wAcc.ok { return coreError(wAcc.error); };
+    witnessExtra = wAcc.extra;
+    witnesses = wAcc.witnesses;
+
+    // 13. Encode validated functions, conversion witnesses, main, and proof rules
+    sharedData = buildSharedEnvData(&prog.shared);
+    worldReaders = worldReadersByMap(&sharedData, &allFns, &sortedFnNames, true);
+    inputReaders = worldReadersByMap(&sharedData, &allFns, &sortedFnNames, false);
+    callGraph = buildCallGraph(&allFns, &sortedFnNames);
+
+    baseArena = clone(prog.arena);
+    for node in &witnessExtra { baseArena = push(baseArena, clone(node)); };
+
+    penv = ProgramEnv {
+        baseArena: baseArena,
+        functions: allFns,
+        functionNames: sortedFnNames,
+        callGraph: callGraph,
+        rules: registry.rules,
+        sharedData: sharedData,
+        readers: worldReaders,
+        inputReaders: inputReaders,
+        storage: storage,
+        table: table,
+        invariants: invs.clauses
+    };
+
+    acc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+    for name in &penv.functionNames {
+        fi = fnTableIndex(&penv.functions, name);
+        if fi >= 0 && fi < size(&penv.functions.items) {
+            acc = maybeEncodeFunction(prog, &penv, physical, keepNotes, &get(penv.functions.items, fi), acc);
+        };
+    };
+    if !acc.ok { return coreError(acc.error); };
+
+    for wfn in &witnesses {
+        acc = encodeOneFunction(prog, &penv, physical, keepNotes, wfn, acc);
+    };
+    if !acc.ok { return coreError(acc.error); };
+
+    mainEnc = encodeFunctionWire(prog, &penv, [], physical, keepNotes, &mainInfo);
+    if !mainEnc.ok { return coreError("an operation in ".concat(&mainInfo.name)); };
+    mainEntryId = mainEnc.entry;
+    mainInit = mainEnc.initial;
+    mainBlocks = mainEnc.blocks;
+    mainEntry = makeCoreEntry(clone(mainInfo.name), keepNotes, mainEntryId, &mainInit, mainBlocks);
+
+    ruleEnv = ruleProgramEnv(penv.baseArena, penv.rules);
+    rawRuleNames = [];
+    for row in ruleEnv.rules.entries() {
+        if row.value.hasBody { rawRuleNames = push(rawRuleNames, clone(row.key)); };
+    };
+    sortedRuleNames = sortStringList(&rawRuleNames);
+    ruleAcc = EncodeEntriesAcc { ok: true, error: "", entries: acc.entries };
+    for rname in &sortedRuleNames {
+        ruleAcc = encodeOneRule(&ruleEnv, rname, keepNotes, ruleAcc);
+    };
+
+    entries = push(ruleAcc.entries, mainEntry);
+    return CoreProgramEncoding { ok: true, error: "", entries: entries };
+};
+
+fn encodeProgram(prog: &FullProgram, physical: Bool) -> ProgramEncoding ~ {
+    res = encodeProgramCore(prog, physical, false);
+    if !res.ok {
+        return ProgramEncoding { ok: false, error: res.error, entries: [] };
+    };
+    out = [];
+    for e in &res.entries {
+        out = push(out, EncodedEntry { name: clone(e.name), text: clone(e.text) });
+    };
+    return ProgramEncoding { ok: true, error: "", entries: out };
+};
+
+fn obligationNoteProgram(prog: &FullProgram, physical: Bool, targetName: &String, blockId: Int, stepIndex: Int) -> NoteResult ~ {
+    none = NoteResult { found: false, text: "" };
+    res = encodeProgramCore(prog, physical, true);
+    if !res.ok { return none; };
+    for e in &res.entries {
+        if e.name = targetName {
+            return noteFromBlocks(&e.blocks, blockId, stepIndex);
+        };
+    };
+    return none;
+};

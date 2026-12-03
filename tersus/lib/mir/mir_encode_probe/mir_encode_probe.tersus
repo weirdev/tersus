@@ -1,22 +1,30 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::codec::codec { Token, tokenize, quoteName };
+import data::codec::codec { Token, tokenize, quoteName, typeAt };
 import mir::reader::reader { readLines };
 import mir::full::full { FullBlock, FullFunction, FullProgram, fullAt, fnIndex };
 import mir::full::tokens { textAt, wordIs, sliceTokens, typeEnd, integerAt, word, intToken, tokenLine };
-import mir::full::records { EnvEntry };
+import mir::full::records { EnvEntry, envEnd, listItems, nodeAt, statementAt };
 import data::arena::arena { reorderArena };
-import data::ast::ast { AstNames, AstNode, AstStatement, AstStatements, AstValidations, printAst };
+import data::ast::ast { AstNames, AstNode, AstStatement, AstStatements, AstValidation, AstValidations, printAst };
+import data::reader::reader { nameValue, transportNames };
 import mir::pack::proofs { PackPayload, addName, addPayload };
-import mir::encode::contracts { RuleState, collectRules, emptyProofRule, genericClauses };
+import mir::encode::calls { collectProgramConversions, conversionWitness };
+import mir::encode::contracts { RuleState, collectRules, genericClauses };
 import mir::encode::specs { builtinSpecFor };
-import mir::encode::scalarblocks { encodeScalarFunction };
+import mir::encode::scalarblocks { encodeScalarFnInfo, encodeScalarFunction };
+import mir::encode::notes {
+    NoteResult, NotedFunction, renderVarProof, renderExpression, renderType,
+    withNote, notedProof, renote, withoutNotes, noteFrom
+};
+import mir::encode::program { encodeProgram, obligationNoteProgram };
 import mir::encode::wire {
-    WireVal, wInt, wBool, wList, wData, serializeWire, emptyBuild,
-    literalAt, contextOf, FnInfo, StorageInfo, parseFnInfo, storageOf, protocolStorageOf, validatorSymbol,
+    WireVal, wInt, wBool, wList, wData, checkStep, localRef, serializeWire, emptyBuild, emptyProofRule,
+    literalAt, contextOf, FnInfo, FnTable, LocalInfo, StorageInfo, buildFnTable, fnTableIndex, insertFnTable,
+    ownSplitEnv, parseFnInfo, storageOf, protocolStorageOf, validatorSymbol,
     fresh, serializeFunction
 };
-import mir::encode::types { TypeTable, buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, typeContainsReferences };
+import mir::encode::types { TypeTable, buildTypeTable, fieldPaths, mayBe, holdsRef, holdsMutRef, holdsRefStored, ruleProgramEnv, typeContainsReferences };
 import mir::encode::analysis {
     predecessorEdges, loopRegions, borrowsAgreed, definitelyAssigned, heldParams, trackedBorrows,
     PlaceVal, RefStepVal, LocalBlockLiveness, localLiveness, validationLiveness, literalListLength,
@@ -42,10 +50,11 @@ fn encodeRuleProbe(prog: &FullProgram, rule: &String) -> Bool ~ {
         bindings = push(bindings, wData("LocalBinding", [wInt(i), wInt(allocated.id)]));
         state = allocated.state;
     };
-    initial = RuleState { ok: true, arena: registry.arena, steps: [], state: state, env: env, nextLocal: size(&found.params) };
-    inputs = genericClauses(&registry.rules, true, &found.ins, initial);
-    body = genericClauses(&registry.rules, false, &found.body, inputs);
-    outputs = genericClauses(&registry.rules, false, &found.outs, body);
+    initial = RuleState { ok: true, extra: registry.extra, steps: [], state: state, env: ownSplitEnv(env), nextLocal: size(&found.params) };
+    ruleEnv = ruleProgramEnv(clone(prog.arena), registry.rules);
+    inputs = genericClauses(&ruleEnv, true, &found.ins, initial);
+    body = genericClauses(&ruleEnv, false, &found.body, inputs);
+    outputs = genericClauses(&ruleEnv, false, &found.outs, body);
     if !outputs.ok { return false; };
     start = wData("ExecutionState", [contextOf(&outputs.state), wList(bindings), wList([]), wInt(0)]);
     blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
@@ -74,9 +83,10 @@ fn contractValidations(arena: List<AstNode>, clauses: &List<Int>) -> PackPayload
 };
 
 fn printContractProbe(key: &String) -> Bool ~ {
-    spec = builtinSpecFor([], key);
+    let emptyBase: List<AstNode> = [];
+    spec = builtinSpecFor(&emptyBase, [], key);
     if !spec.found { return false; };
-    name = addName(spec.arena, clone(key));
+    name = addName(spec.extra, clone(key));
     params = contractNames(name.arena, &spec.params);
     ins = contractValidations(params.arena, &spec.ins);
     outs = contractValidations(ins.arena, &spec.outs);
@@ -96,17 +106,44 @@ fn encodeScalarProbe(prog: &FullProgram, name: &String) -> Int ~ {
         return 1;
     };
     if name = textAt(&prog.entry.header, 1) {
-        encoded = encodeScalarFunction(registry.arena, &registry.rules, &prog.functions, &prog.entry);
+        encoded = encodeScalarFunction(prog, registry.extra, registry.rules, &prog.entry);
         if encoded.ok { encoded.text.print(); return 0; };
         "an operation in ".concat(name).concat("\n").printError();
         return 1;
     };
     idx = fnIndex(&prog.functions, name);
     if idx >= 0 && idx < size(&prog.functions) {
-        encoded = encodeScalarFunction(registry.arena, &registry.rules, &prog.functions, get(&prog.functions, idx));
+        encoded = encodeScalarFunction(prog, registry.extra, registry.rules, get(&prog.functions, idx));
         if encoded.ok { encoded.text.print(); return 0; };
         "an operation in ".concat(name).concat("\n").printError();
         return 1;
+    };
+    if name.startsWith("function conversion ") {
+        convs = collectProgramConversions(prog);
+        if !convs.ok {
+            convs.error.concat("\n").printError();
+            return 1;
+        };
+        matchIdx = 0 - 1;
+        for i in 0..size(&convs.conversions) {
+            conv = get(&convs.conversions, i);
+            expectedName = "function conversion ".concat(&conv.name).concat(" #").concat(String::fromInt(i + 1));
+            if expectedName = name { matchIdx = i; };
+        };
+        if matchIdx >= 0 && matchIdx < size(&convs.conversions) {
+            allFns = probeFunctions(prog);
+            storage = protocolStorageOf(prog);
+            table = buildTypeTable(prog);
+            w = conversionWitness(&prog.arena, &storage, &table, &allFns, matchIdx + 1, get(&convs.conversions, matchIdx), registry.extra);
+            if !w.ok {
+                "an unsupported function conversion\n".printError();
+                return 1;
+            };
+            encoded = encodeScalarFnInfo(prog, w.extra, registry.rules, &w.fnInfo);
+            if encoded.ok { encoded.text.print(); return 0; };
+            "an operation in ".concat(name).concat("\n").printError();
+            return 1;
+        };
     };
     "unknown MIR function\n".printError();
     return 1;
@@ -179,24 +216,12 @@ fn printAliasEffects(alias: &AliasEffects, info: &FnInfo) -> Int ~ {
     return 0;
 };
 
-fn probeFunctions(prog: &FullProgram) -> HashMap<String, FnInfo> ~ {
-    let allFns: HashMap<String, FnInfo> = HashMap::new();
-    for f in &prog.functions {
-        info = parseFnInfo(f);
-        allFns = allFns.insert(clone(info.name), info);
-    };
-    return allFns;
+fn probeFunctions(prog: &FullProgram) -> FnTable ~ {
+    return buildFnTable(&prog.functions);
 };
 
-fn heldParamsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
-    allFns = probeFunctions(prog);
-    entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
-        "unknown MIR function\n".printError();
-        return 1;
-    };
-    info = allFns.lookup(name, entry);
-    result = heldParams(storage, table, &allFns, &info);
+fn heldParamsProbeFor(storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo) -> Int ~ {
+    result = heldParams(storage, table, allFns, info);
     if !result.ok { "NONE\n".print(); return 0; };
     "OK\n".print();
     for param in &result.params {
@@ -206,18 +231,39 @@ fn heldParamsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, tab
     return 0;
 };
 
-fn candidateInputsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+fn heldParamsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
     allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return heldParamsProbeFor(storage, table, &allFns, &get(allFns.items, fi));
+    };
     entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
+    if name != &entry.name {
         "unknown MIR function\n".printError();
         return 1;
     };
-    info = allFns.lookup(name, entry);
-    if !candidateInputsSupported(storage, table, &allFns, &info) { "NONE\n".print(); return 0; };
-    unstable = unstableIndexLocals(&info);
+    return heldParamsProbeFor(storage, table, &allFns, &entry);
+};
+
+fn candidateInputsProbeFor(storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo) -> Int ~ {
+    if !candidateInputsSupported(storage, table, allFns, info) { "NONE\n".print(); return 0; };
+    unstable = unstableIndexLocals(info);
     aliasSetRow("OK", &unstable);
     return 0;
+};
+
+fn candidateInputsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+    allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return candidateInputsProbeFor(storage, table, &allFns, &get(allFns.items, fi));
+    };
+    entry = parseFnInfo(&prog.entry);
+    if name != &entry.name {
+        "unknown MIR function\n".printError();
+        return 1;
+    };
+    return candidateInputsProbeFor(storage, table, &allFns, &entry);
 };
 
 fn candidatePointsLine(points: &List<CandidatePoint>) -> String ~ {
@@ -265,41 +311,41 @@ fn printCandidateResult(places: &CandidatePlacesState) -> Int ~ {
     return 0;
 };
 
-fn candidatePassProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable, mode: &String) -> Int ~ {
-    allFns = probeFunctions(prog);
-    entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
-        "unknown MIR function\n".printError();
-        return 1;
-    };
-    info = allFns.lookup(name, entry);
+fn candidatePassProbeFor(storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo, mode: &String) -> Int ~ {
     if mode = "candidate-result" {
-        result = candidatePlaces(storage, table, &allFns, &info);
-        agreed = borrowsAgreed(storage, table, &allFns, &info);
+        result = candidatePlaces(storage, table, allFns, info);
+        agreed = borrowsAgreed(storage, table, allFns, info);
         if candidateModelled(&agreed.conflicted, &result) { "MODELLED 1\n".print(); }
         else { "MODELLED 0\n".print(); };
         if !result.ok { "NONE\n".print(); return 0; };
         return printCandidateResult(&result.places);
     };
     if mode = "candidate-round" {
-        round = candidateRound(storage, table, &allFns, &info);
+        round = candidateRound(storage, table, allFns, info);
         if !round.ok { "NONE\n".print(); return 0; };
         return printCandidateStatementSweep(&round.places);
     };
-    sweep = candidateStatementSweep(storage, table, &allFns, &info);
+    sweep = candidateStatementSweep(storage, table, allFns, info);
     if !sweep.ok { "NONE\n".print(); return 0; };
     return printCandidateStatementSweep(&sweep.places);
 };
 
-fn invariantParentsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+fn candidatePassProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable, mode: &String) -> Int ~ {
     allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return candidatePassProbeFor(storage, table, &allFns, &get(allFns.items, fi), mode);
+    };
     entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
+    if name != &entry.name {
         "unknown MIR function\n".printError();
         return 1;
     };
-    info = allFns.lookup(name, entry);
-    parents = invariantParents(prog, storage, table, &allFns, &info);
+    return candidatePassProbeFor(storage, table, &allFns, &entry, mode);
+};
+
+fn invariantParentsProbeFor(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo) -> Int ~ {
+    parents = invariantParents(prog, storage, table, allFns, info);
     ids = [];
     for row in parents.entries() { ids = push(ids, row.key); };
     for i in sortedOrder(&ids) {
@@ -309,6 +355,20 @@ fn invariantParentsProbe(prog: &FullProgram, name: &String, storage: &StorageInf
         aliasSetRow("parent ".concat(String::fromInt(dest)), &set);
     };
     return 0;
+};
+
+fn invariantParentsProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+    allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return invariantParentsProbeFor(prog, storage, table, &allFns, &get(allFns.items, fi));
+    };
+    entry = parseFnInfo(&prog.entry);
+    if name != &entry.name {
+        "unknown MIR function\n".printError();
+        return 1;
+    };
+    return invariantParentsProbeFor(prog, storage, table, &allFns, &entry);
 };
 
 fn worldReadersProbe(prog: &FullProgram) -> Int ~ {
@@ -325,24 +385,31 @@ fn worldReadersProbe(prog: &FullProgram) -> Int ~ {
     return 0;
 };
 
-fn borrowAnalysisProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable, effects: Bool) -> Int ~ {
-    allFns = probeFunctions(prog);
-    entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
-        "unknown MIR function\n".printError();
-        return 1;
-    };
-    info = allFns.lookup(name, entry);
+fn borrowAnalysisProbeFor(storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo, effects: Bool) -> Int ~ {
     if effects {
-        alias = aliasingOf(storage, table, &allFns, &info);
-        return printAliasEffects(&alias, &info);
+        alias = aliasingOf(storage, table, allFns, info);
+        return printAliasEffects(&alias, info);
     };
-    tracked = trackedBorrows(storage, table, &allFns, &info);
+    tracked = trackedBorrows(storage, table, allFns, info);
     for dest in &tracked.keys {
         place = tracked.places.lookup(dest, PlaceVal { root: 0, steps: [] });
         printTrackedPlace(dest, &place);
     };
     return 0;
+};
+
+fn borrowAnalysisProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable, effects: Bool) -> Int ~ {
+    allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return borrowAnalysisProbeFor(storage, table, &allFns, &get(allFns.items, fi), effects);
+    };
+    entry = parseFnInfo(&prog.entry);
+    if name != &entry.name {
+        "unknown MIR function\n".printError();
+        return 1;
+    };
+    return borrowAnalysisProbeFor(storage, table, &allFns, &entry, effects);
 };
 
 fn printLiveSet(prefix: String, index: Int, locals: &HashSet<Int>) -> Int ~ {
@@ -369,20 +436,43 @@ fn printLocalLiveness(f: &FullFunction) -> Int ~ {
     return printLiveness(&result, &f.blocks);
 };
 
-fn validationLivenessProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
-    allFns = probeFunctions(prog);
-    entry = parseFnInfo(&prog.entry);
-    if name != &entry.name && !allFns.contains(name) {
-        "unknown MIR function\n".printError();
-        return 1;
-    };
-    info = allFns.lookup(name, entry);
-    result = validationLiveness(prog, storage, table, &allFns, &info);
+fn validationLivenessProbeFor(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, info: &FnInfo) -> Int ~ {
+    result = validationLiveness(prog, storage, table, allFns, info);
     if !result.ok {
         "unmodeled validation liveness observation\n".printError();
         return 1;
     };
     return printLiveness(&result.blocks, &info.blocks);
+};
+
+fn validationLivenessProbe(prog: &FullProgram, name: &String, storage: &StorageInfo, table: &TypeTable) -> Int ~ {
+    allFns = probeFunctions(prog);
+    fi = fnTableIndex(&allFns, name);
+    if fi >= 0 && fi < size(&allFns.items) {
+        return validationLivenessProbeFor(prog, storage, table, &allFns, &get(allFns.items, fi));
+    };
+    entry = parseFnInfo(&prog.entry);
+    if name != &entry.name {
+        "unknown MIR function\n".printError();
+        return 1;
+    };
+    return validationLivenessProbeFor(prog, storage, table, &allFns, &entry);
+};
+
+fn printSummaryFn(storage: &StorageInfo, table: &TypeTable, allFns: &FnTable, name: &String, info: &FnInfo) -> Int ~ {
+    preds = predecessorEdges(info);
+    regs = loopRegions(info);
+    ba = borrowsAgreed(storage, table, allFns, info);
+    da = definitelyAssigned(&ba.known, info);
+    return "FN ".concat(name)
+        .concat(" sym=").concat(validatorSymbol(name))
+        .concat(" blocks=").concat(String::fromInt(size(&info.blocks)))
+        .concat(" loops=").concat(String::fromInt(size(&info.loops)))
+        .concat(" borrows=").concat(String::fromInt(size(&ba.knownKeys)))
+        .concat(" conf=").concat(String::fromInt(ba.conflicted.size()))
+        .concat(" pred0=").concat(String::fromInt(preds.lookup(0, 0)))
+        .concat(" da0=").concat(String::fromInt(da.lookup(0, HashSet::new()).size()))
+        .concat("\n").print();
 };
 
 fn localLivenessProbe(prog: &FullProgram, name: &String) -> Int ~ {
@@ -424,6 +514,272 @@ fn localListAnalysisProbe(prog: &FullProgram, header: &List<Token>, storage: &St
     return 1;
 };
 
+fn printProofValidation(arena: &List<AstNode>, prefix: &String, valId: Int) -> Int ~ {
+    node = nodeAt(arena, valId);
+    if !(node is AstNode::Validation) { return 0; };
+    v = (node as AstNode::Validation).value;
+    if v is AstValidation::ProofAssert {
+        p = (v as AstValidation::ProofAssert).p;
+        clone(prefix).concat(" affirm ").concat(renderVarProof(arena, p)).concat("\n").print();
+        return 1;
+    };
+    if v is AstValidation::Assume {
+        p = (v as AstValidation::Assume).p;
+        clone(prefix).concat(" assume ").concat(renderVarProof(arena, p)).concat("\n").print();
+        return 1;
+    };
+    return 0;
+};
+
+fn printValidationBlockProofs(arena: &List<AstNode>, prefix: &String, blockNodeId: Int) -> Int ~ {
+    stmt = statementAt(arena, blockNodeId);
+    if !(stmt is AstStatement::Block) { return 0; };
+    stmts = listItems(arena, (stmt as AstStatement::Block).xs);
+    for i in 0..size(&stmts) {
+        s = statementAt(arena, get(&stmts, i));
+        if s is AstStatement::ValidationStatement {
+            printProofValidation(arena, prefix, (s as AstStatement::ValidationStatement).v);
+        };
+    };
+    return 0;
+};
+
+fn printValidationListProofs(arena: &List<AstNode>, prefix: &String, listId: Int) -> Int ~ {
+    at = listId;
+    while at >= 0 && at < size(arena) ~ {
+        node = nodeAt(arena, at);
+        if !(node is AstNode::Validations) { return 0; };
+        vals = (node as AstNode::Validations).value;
+        if vals is AstValidations::End { return 0; };
+        cell = vals as AstValidations::Cons;
+        printProofValidation(arena, prefix, cell.head);
+        at = cell.tail;
+    };
+    return 0;
+};
+
+fn printFunctionProofs(arena: &List<AstNode>, f: &FullFunction) -> Int ~ {
+    info = parseFnInfo(f);
+    fnPrefix = "fn ".concat(&info.name);
+    reqPrefix = clone(fnPrefix).concat(" requires");
+    ensPrefix = clone(fnPrefix).concat(" ensures");
+    printValidationBlockProofs(arena, &reqPrefix, info.requiresNode);
+    printValidationBlockProofs(arena, &ensPrefix, info.ensuresNode);
+    loopHeaders = [];
+    for l in &info.loops { loopHeaders = push(loopHeaders, l.header); };
+    for idx in sortedOrder(&loopHeaders) {
+        if idx >= 0 && idx < size(&info.loops) {
+            l = get(&info.loops, idx);
+            loopPrefix = clone(fnPrefix).concat(" loop ").concat(String::fromInt(l.header));
+            printValidationBlockProofs(arena, &loopPrefix, l.invariantNode);
+        };
+    };
+    blockIds = [];
+    for b in &info.blocks { blockIds = push(blockIds, b.id); };
+    for idx in sortedOrder(&blockIds) {
+        if idx >= 0 && idx < size(&info.blocks) {
+            b = get(&info.blocks, idx);
+            blockPrefix = clone(fnPrefix).concat(" block ").concat(String::fromInt(b.id));
+            for row in &b.lines {
+                if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                    at = envEnd(row, 2);
+                    payload = integerAt(row, at);
+                    if payload.ok {
+                        s = statementAt(arena, payload.value);
+                        if s is AstStatement::ValidationStatement {
+                            printProofValidation(arena, &blockPrefix, (s as AstStatement::ValidationStatement).v);
+                        };
+                    };
+                } else if wordIs(row, 0, "ghost") && wordIs(row, 1, "proof") && size(row) > 2 {
+                    payload = integerAt(row, size(row) - 1);
+                    if payload.ok {
+                        decl = statementAt(arena, payload.value);
+                        if decl is AstStatement::ProofDef {
+                            p = decl as AstStatement::ProofDef;
+                            rname = nameValue(arena, p.n);
+                            inPrefix = "rule ".concat(&rname).concat(" in");
+                            bodyPrefix = "rule ".concat(&rname).concat(" body");
+                            outPrefix = "rule ".concat(&rname).concat(" out");
+                            printValidationListProofs(arena, &inPrefix, p.ins);
+                            printValidationListProofs(arena, &bodyPrefix, p.body);
+                            printValidationListProofs(arena, &outPrefix, p.outs);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn renderProofsProbe(prog: &FullProgram) -> Int ~ {
+    for f in &prog.functions { printFunctionProofs(&prog.arena, f); };
+    printFunctionProofs(&prog.arena, &prog.entry);
+    return 0;
+};
+
+fn printDefineExprs(arena: &List<AstNode>, prefix: &String, valId: Int) -> Int ~ {
+    node = nodeAt(arena, valId);
+    if !(node is AstNode::Validation) { return 0; };
+    v = (node as AstNode::Validation).value;
+    if v is AstValidation::AssignProofVar {
+        d = v as AstValidation::AssignProofVar;
+        clone(prefix).concat(" ").concat(nameValue(arena, d.n)).concat(" = ").concat(renderExpression(arena, d.e)).concat("\n").print();
+        return 1;
+    };
+    return 0;
+};
+
+fn printFunctionTypesAndExprs(arena: &List<AstNode>, f: &FullFunction) -> Int ~ {
+    info = parseFnInfo(f);
+    for idx in sortedOrder(&info.localIds) {
+        lid = intAt(&info.localIds, idx);
+        loc = info.locals.lookup(&lid, LocalInfo { id: lid, hasName: false, name: "", ty: [] });
+        if size(&loc.ty) > 0 {
+            ty = typeAt(&loc.ty, 0);
+            if ty.ok {
+                "type ".concat(&info.name).concat(" ").concat(String::fromInt(lid)).concat(" ").concat(renderType(&ty.value)).concat("\n").print();
+            };
+        };
+    };
+    blockIds = [];
+    for b in &info.blocks { blockIds = push(blockIds, b.id); };
+    for idx in sortedOrder(&blockIds) {
+        if idx >= 0 && idx < size(&info.blocks) {
+            b = get(&info.blocks, idx);
+            exprPrefix = "expr ".concat(&info.name).concat(" block ").concat(String::fromInt(b.id));
+            for row in &b.lines {
+                if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                    at = envEnd(row, 2);
+                    payload = integerAt(row, at);
+                    if payload.ok {
+                        s = statementAt(arena, payload.value);
+                        if s is AstStatement::ValidationStatement {
+                            printDefineExprs(arena, &exprPrefix, (s as AstStatement::ValidationStatement).v);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn firstEntryProofId(prog: &FullProgram) -> Int ~ {
+    info = parseFnInfo(&prog.entry);
+    blockIds = [];
+    for b in &info.blocks { blockIds = push(blockIds, b.id); };
+    for idx in sortedOrder(&blockIds) {
+        if idx >= 0 && idx < size(&info.blocks) {
+            b = get(&info.blocks, idx);
+            for row in &b.lines {
+                if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                    at = envEnd(row, 2);
+                    payload = integerAt(row, at);
+                    if payload.ok {
+                        s = statementAt(&prog.arena, payload.value);
+                        if s is AstStatement::ValidationStatement {
+                            vNode = nodeAt(&prog.arena, (s as AstStatement::ValidationStatement).v);
+                            if vNode is AstNode::Validation {
+                                v = (vNode as AstNode::Validation).value;
+                                if v is AstValidation::ProofAssert {
+                                    return (v as AstValidation::ProofAssert).p;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0 - 1;
+};
+
+fn printNoteLookup(fns: &List<NotedFunction>, label: &String, fnName: &String, blockId: Int, stepIdx: Int) -> Int ~ {
+    r = noteFrom(fns, fnName, blockId, stepIdx);
+    if r.found {
+        "note ".concat(label).concat(" FOUND ").concat(&r.text).concat("\n").print();
+    } else {
+        "note ".concat(label).concat(" NONE\n").print();
+    };
+    return 0;
+};
+
+fn notesTestProbe(prog: &FullProgram) -> Int ~ {
+    for f in &prog.functions { printFunctionTypesAndExprs(&prog.arena, f); };
+    printFunctionTypesAndExprs(&prog.arena, &prog.entry);
+    proofId = firstEntryProofId(prog);
+    s0 = withNote("first note", checkStep(0, localRef(1), localRef(2)));
+    s1 = renote("renamed note", withNote("stale 1", withNote("stale 2", checkStep(1, localRef(1), localRef(2)))));
+    s2 = renote("ignored on unnoted", checkStep(2, localRef(1), localRef(2)));
+    s3 = withNote("fallback", checkStep(3, localRef(1), localRef(2)));
+    if proofId >= 0 {
+        s3 = notedProof(&prog.arena, proofId, checkStep(3, localRef(1), localRef(2)));
+    };
+    sInt = renote("still ignored", withNote("ignored on int", wInt(42)));
+    b0 = wData("ExecutionBlock", [wInt(0), wList([s0, s1, s2, s3]), wData("ExecutionEnd::Done", [])]);
+    loopChk0 = withNote("i <= n", checkStep(3, localRef(1), localRef(2)));
+    loopChk1 = checkStep(2, localRef(1), localRef(2));
+    loopEnd = wData("ExecutionEnd::Loop", [wInt(2), wInt(1), wList([wInt(1)]), wList([loopChk0, loopChk1])]);
+    loopStep2 = withNote("post-check step", checkStep(0, localRef(1), localRef(2)));
+    b1 = wData("ExecutionBlock", [wInt(1), wList([checkStep(0, localRef(0), localRef(0)), checkStep(0, localRef(0), localRef(0)), loopStep2, checkStep(0, localRef(0), localRef(0))]), loopEnd]);
+    blocks = wList([b0, b1]);
+    fns = [NotedFunction { name: "f", blocks: clone(blocks) }];
+    printNoteLookup(&fns, "b0s0", "f", 0, 0);
+    printNoteLookup(&fns, "b0s1", "f", 0, 1);
+    printNoteLookup(&fns, "b0s2", "f", 0, 2);
+    printNoteLookup(&fns, "b0s3", "f", 0, 3);
+    printNoteLookup(&fns, "b0s4", "f", 0, 4);
+    printNoteLookup(&fns, "b0neg", "f", 0, 0 - 1);
+    printNoteLookup(&fns, "b1inv", "f", 1, 0);
+    printNoteLookup(&fns, "b1meas", "f", 1, 1);
+    printNoteLookup(&fns, "b1fall", "f", 1, 2);
+    printNoteLookup(&fns, "b1unnoted", "f", 1, 3);
+    printNoteLookup(&fns, "noblock", "f", 9, 0);
+    printNoteLookup(&fns, "nofn", "missing", 0, 0);
+    stripped = withoutNotes(&blocks);
+    nonData = withoutNotes(&sInt);
+    "stripped ".concat(serializeWire(&stripped)).concat("\n").print();
+    "nonData ".concat(serializeWire(&nonData)).concat("\n").print();
+    return 0;
+};
+
+fn encodeProgramProbe(prog: &FullProgram, physical: Bool) -> Int ~ {
+    res = encodeProgram(prog, physical);
+    if !res.ok {
+        "ERR: ".concat(&res.error).concat("\n").print();
+        return 0;
+    };
+    "OK ".concat(String::fromInt(size(&res.entries))).concat("\n").print();
+    for entry in &res.entries {
+        "ENTRY ".concat(quoteName(&entry.name)).concat(" ").concat(String::fromInt(size(entry.text.bytes))).concat("\n").print();
+        entry.text.print();
+        "\n".print();
+    };
+    return 0;
+};
+
+fn obligationNoteProbe(prog: &FullProgram, header: &List<Token>, physical: Bool) -> Int ~ {
+    if size(header) < 4 {
+        "missing obligation-note arguments\n".printError();
+        return 1;
+    };
+    targetName = textAt(header, 1);
+    blk = integerAt(header, 2);
+    stp = integerAt(header, 3);
+    if !blk.ok || !stp.ok {
+        "invalid obligation-note block or step\n".printError();
+        return 1;
+    };
+    res = obligationNoteProgram(prog, physical, &targetName, blk.value, stp.value);
+    if res.found {
+        "FOUND ".concat(&res.text).concat("\n").print();
+    } else {
+        "NONE\n".print();
+    };
+    return 0;
+};
+
 fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     if size(lines) < 2 {
         "missing encode probe request\n".printError();
@@ -460,6 +816,24 @@ fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     prog = parsed.value;
     if cmd = "world-readers" {
         return worldReadersProbe(&prog);
+    };
+    if cmd = "render-proofs" {
+        return renderProofsProbe(&prog);
+    };
+    if cmd = "notes-test" {
+        return notesTestProbe(&prog);
+    };
+    if cmd = "encode-program" {
+        return encodeProgramProbe(&prog, false);
+    };
+    if cmd = "encode-program-physical" {
+        return encodeProgramProbe(&prog, true);
+    };
+    if cmd = "obligation-note" {
+        return obligationNoteProbe(&prog, &header, false);
+    };
+    if cmd = "obligation-note-physical" {
+        return obligationNoteProbe(&prog, &header, true);
     };
     if cmd = "local-liveness" {
         return localLivenessProbe(&prog, textAt(&header, 1));
@@ -520,23 +894,21 @@ fn runProbe(lines: &List<List<Token>>) -> Int ~ {
     };
 
     if cmd = "summary" {
-        let allFns: HashMap<String, FnInfo> = HashMap::new();
+        allFns = buildFnTable(&prog.functions);
         fnNames = [];
         allConvs = [];
-        for f in &prog.functions {
-            info = parseFnInfo(f);
-            allFns = allFns.insert(clone(info.name), clone(info));
+        for info in &allFns.items {
             fnNames = push(fnNames, clone(info.name));
-            cr = fnConversions(&info);
+            cr = fnConversions(info);
             if !cr.ok { cr.error.concat("\n").printError(); return 1; };
             for c in &cr.conversions { allConvs = push(allConvs, clone(c)); };
         };
         mainInfo = parseFnInfo(&prog.entry);
-        allFns = allFns.insert(clone(mainInfo.name), clone(mainInfo));
         fnNames = push(fnNames, clone(mainInfo.name));
         mcr = fnConversions(&mainInfo);
         if !mcr.ok { mcr.error.concat("\n").printError(); return 1; };
         for c in &mcr.conversions { allConvs = push(allConvs, clone(c)); };
+        allFns = insertFnTable(allFns, clone(mainInfo.name), mainInfo);
 
         cyc = indirectCycle(&allFns, &fnNames, &allConvs);
         if size(cyc.bytes) > 0 {
@@ -546,20 +918,10 @@ fn runProbe(lines: &List<List<Token>>) -> Int ~ {
 
         "CONVS ".concat(String::fromInt(size(&allConvs))).concat("\n").print();
         for name in &fnNames {
-            info = allFns.lookup(name, clone(mainInfo));
-            preds = predecessorEdges(&info);
-            regs = loopRegions(&info);
-            ba = borrowsAgreed(&storage, &table, &allFns, &info);
-            da = definitelyAssigned(&ba.known, &info);
-            "FN ".concat(name)
-                .concat(" sym=").concat(validatorSymbol(name))
-                .concat(" blocks=").concat(String::fromInt(size(&info.blocks)))
-                .concat(" loops=").concat(String::fromInt(size(&info.loops)))
-                .concat(" borrows=").concat(String::fromInt(size(&ba.knownKeys)))
-                .concat(" conf=").concat(String::fromInt(ba.conflicted.size()))
-                .concat(" pred0=").concat(String::fromInt(preds.lookup(0, 0)))
-                .concat(" da0=").concat(String::fromInt(da.lookup(0, HashSet::new()).size()))
-                .concat("\n").print();
+            fi = fnTableIndex(&allFns, name);
+            if fi >= 0 && fi < size(&allFns.items) {
+                printSummaryFn(&storage, &table, &allFns, name, &get(allFns.items, fi));
+            };
         };
         return 0;
     };

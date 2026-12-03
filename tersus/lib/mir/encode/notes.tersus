@@ -1,0 +1,1065 @@
+import data::codec::codec { Token, Size, Type, FnContract, isWord, sizeAt, typeAt, renderSizeForName, renderTypeForName };
+import data::ast::ast { AstNode, AstValue, AstValues, AstValueField, AstValueFields, AstBody, AstExpression, AstProof, AstBuiltin, AstNames };
+import mir::full::tokens { decimalText };
+import mir::encode::wire { WireVal, wInt, wBool, wList, wData, splitNameValue, splitNodeAt, splitTermItems };
+
+struct InfixOp { found: Bool, op: String, level: Int };
+impl Clone for InfixOp { };
+
+struct NoteResult { found: Bool, text: String };
+impl Clone for NoteResult { };
+
+struct NotedFunction { name: String, blocks: WireVal };
+
+struct ProofBuiltinLookup { found: Bool, value: AstBuiltin };
+impl Clone for ProofBuiltinLookup { };
+
+fn joinWith(parts: &List<String>, sep: &String) -> String ~ {
+    out = "";
+    for i in 0..size(parts) {
+        if i > 0 { out = out.concat(sep); };
+        out = out.concat(get(parts, i));
+    };
+    return out;
+};
+
+fn wordName(signed: Bool, bits: Int) -> String ~ {
+    if signed { return "I".concat(String::fromInt(bits)); };
+    return "U".concat(String::fromInt(bits));
+};
+
+fn boxedClosureName(mutable: Bool) -> String ~ {
+    if mutable { return "ClosureMut"; };
+    return "Closure";
+};
+
+// Matches Syntax.sourceVariable
+fn sourceVariable(name: &String) -> String ~ {
+    cur = clone(name);
+    active = true;
+    while active ~ {
+        if cur.startsWith("$local ") && size(cur.bytes) >= 7 {
+            n = size(cur.bytes);
+            sp = cur.find(toByte(32), 7);
+            if sp + 1 <= n {
+                cur = cur.slice(sp + 1, n);
+            } else {
+                cur = "";
+            };
+        } else {
+            active = false;
+        };
+    };
+    return cur;
+};
+
+fn loopName(loop: &String) -> String ~ {
+    if loop.startsWith("$index ") && size(loop.bytes) >= 7 {
+        return "the for loop at ".concat(loop.slice(7, size(loop.bytes)));
+    };
+    return "for ".concat(loop);
+};
+
+// Matches Pretty.renderVarProof's sourceName
+fn sourceName(name: &String) -> String ~ {
+    n = size(name.bytes);
+    if name.startsWith("$hi ") && n >= 4 {
+        loop = name.slice(4, n);
+        return "(end of ".concat(loopName(&loop)).concat(")");
+    };
+    if name.startsWith("$lo ") && n >= 4 {
+        loop = name.slice(4, n);
+        return "(start of ".concat(loopName(&loop)).concat(")");
+    };
+    if name.startsWith("$list ") && n >= 6 {
+        return "(the list of the for loop at ".concat(name.slice(6, n)).concat(")");
+    };
+    if name.startsWith("$index ") && n >= 7 {
+        return "(the index of the for loop at ".concat(name.slice(7, n)).concat(")");
+    };
+    return sourceVariable(name);
+};
+
+fn relName(r: Int) -> String ~ {
+    if r = 0 { return "="; };
+    if r = 1 { return "!="; };
+    if r = 2 { return "<"; };
+    if r = 3 { return ">"; };
+    if r = 4 { return "<="; };
+    if r = 5 { return ">="; };
+    return "";
+};
+
+fn infixOp(b: &AstBuiltin) -> InfixOp ~ {
+    match b {
+        AstBuiltin::Rel { r: r } => { return InfixOp { found: true, op: relName(r), level: 0 }; },
+        AstBuiltin::Primitive { name: name } => {
+            if name = "Plus" { return InfixOp { found: true, op: "+", level: 1 }; };
+            if name = "Minus" { return InfixOp { found: true, op: "-", level: 1 }; };
+            if name = "Times" { return InfixOp { found: true, op: "*", level: 2 }; };
+            if name = "Div" { return InfixOp { found: true, op: "/", level: 2 }; };
+            if name = "Mod" { return InfixOp { found: true, op: "%", level: 2 }; };
+            return InfixOp { found: false, op: "", level: 0 };
+        },
+        AstBuiltin::Ctor { n: n, args: args, fs: fs } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::FieldBuiltin { owner: owner, n: n } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::Is { n: n } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::Project { n: n, f: f } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::Cast { n: n } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::ToWord { signed: signed, bits: bits } => { return InfixOp { found: false, op: "", level: 0 }; },
+        AstBuiltin::FromWord { signed: signed, bits: bits } => { return InfixOp { found: false, op: "", level: 0 }; },
+    };
+};
+
+fn primitiveBuiltinName(name: &String) -> String ~ {
+    if name = "Size" { return "size"; };
+    if name = "First" { return "first"; };
+    if name = "Last" { return "last"; };
+    if name = "Get" { return "get"; };
+    if name = "Push" { return "push"; };
+    if name = "Pop" { return "pop"; };
+    if name = "Set" { return "set"; };
+    if name = "NewArray" { return "array"; };
+    if name = "ArrayFrom" { return "array"; };
+    if name = "ArrayFromList" { return "Array::fromList"; };
+    if name = "NewBoxedArray" { return "Array::boxed"; };
+    if name = "NewEmptyArray" { return "Array::empty"; };
+    if name = "Unsize" { return "unsize"; };
+    if name = "WriteByte" { return "writeByte"; };
+    if name = "WriteError" { return "writeError"; };
+    if name = "ReadByte" { return "readByte"; };
+    if name = "ArgCount" { return "argCount"; };
+    if name = "ArgByte" { return "argByte"; };
+    if name = "PathByte" { return "pathByte"; };
+    if name = "FileLoad" { return "fileLoad"; };
+    if name = "FileByte" { return "fileByte"; };
+    if name = "StoreByte" { return "storeByte"; };
+    if name = "FileStore" { return "fileStore"; };
+    if name = "BytesFrom" { return "bytes"; };
+    if name = "NewBox" { return "Box::new"; };
+    if name = "UnBox" { return "Box::unbox"; };
+    if name = "CloneOf" { return "clone"; };
+    if name = "BorrowOf" { return "&"; };
+    if name = "BorrowMutOf" { return "&mut "; };
+    if name = "DerefOf" { return "*"; };
+    if name = "OldOf" { return "old"; };
+    if name = "Plus" { return "+"; };
+    if name = "Minus" { return "-"; };
+    if name = "Times" { return "*"; };
+    if name = "Div" { return "/"; };
+    if name = "Mod" { return "%"; };
+    if name = "And" { return "&&"; };
+    if name = "Or" { return "||"; };
+    if name = "Not" { return "!"; };
+    if name = "Within" { return "within"; };
+    if name = "AddrNull" { return "Addr::null"; };
+    if name = "AddrOffset" { return "Addr::offset"; };
+    if name = "AddrCast" { return "Addr::cast"; };
+    if name = "AddrToInt" { return "Addr::toInt"; };
+    if name = "AddrFromInt" { return "Addr::fromInt"; };
+    if name = "AddrAlloc" { return "Addr::alloc"; };
+    if name = "AllocPair" { return "Addr::alloc"; };
+    if name = "AddrGet" { return "Addr::get"; };
+    if name = "AddrWrite" { return "Addr::write"; };
+    if name = "AddrTake" { return "Addr::take"; };
+    if name = "TakePair" { return "Addr::take"; };
+    if name = "AddrDropValue" { return "Addr::dropValue"; };
+    if name = "AddrDropRange" { return "Addr::dropRange"; };
+    if name = "AddrResize" { return "Addr::resize"; };
+    if name = "ResizePair" { return "Addr::resize"; };
+    if name = "AddrFree" { return "Addr::free"; };
+    if name = "SplitPair" { return "Block::split"; };
+    if name = "BlockNew" { return "Block::new"; };
+    if name = "BlockTaken" { return "Block::taken"; };
+    if name = "BlockResized" { return "Block::resized"; };
+    if name = "BlockSplitLo" { return "Block::lower"; };
+    if name = "BlockSplitHi" { return "Block::upper"; };
+    if name = "BlockJoin" { return "Block::join"; };
+    if name = "BlockAssume" { return "Block::assume"; };
+    if name = "BlockAssumeShared" { return "Block::assumeShared"; };
+    if name = "BlockCast" { return "Block::cast"; };
+    if name = "BlockBase" { return "base"; };
+    if name = "BlockCap" { return "cap"; };
+    if name = "BlockFilled" { return "filledOf"; };
+    if name = "BlockContents" { return "contentsOf"; };
+    if name = "BlockOrigin" { return "origin"; };
+    if name = "BlockStart" { return "start"; };
+    if name = "BlockExtent" { return "extent"; };
+    if name = "BlockCount" { return "count"; };
+    if name = "UninitEmpty" { return "Uninit::empty"; };
+    if name = "UninitNew" { return "Uninit::new"; };
+    if name = "UninitGet" { return "Uninit::get"; };
+    if name = "UninitTake" { return "Uninit::take"; };
+    if name = "UninitDiscard" { return "Uninit::discard"; };
+    if name = "UninitFilled" { return "filled"; };
+    if name = "UninitAt" { return "at"; };
+    if name = "Replace" { return "replace"; };
+    if name = "BitAnd" { return "intrinsic::bitAnd"; };
+    if name = "BitOr" { return "intrinsic::bitOr"; };
+    if name = "BitXor" { return "intrinsic::bitXor"; };
+    if name = "Shl" { return "intrinsic::shl"; };
+    if name = "Lshr" { return "intrinsic::lshr"; };
+    if name = "Syscall0" { return "intrinsic::syscall0"; };
+    if name = "Syscall1" { return "intrinsic::syscall1"; };
+    if name = "Syscall2" { return "intrinsic::syscall2"; };
+    if name = "Syscall3" { return "intrinsic::syscall3"; };
+    if name = "Syscall4" { return "intrinsic::syscall4"; };
+    if name = "Syscall5" { return "intrinsic::syscall5"; };
+    if name = "Syscall6" { return "intrinsic::syscall6"; };
+    if name = "RuntimeState" { return "intrinsic::runtimeState"; };
+    if name = "RawLoadInt" { return "intrinsic::rawLoadInt"; };
+    if name = "RawStoreInt" { return "intrinsic::rawStoreInt"; };
+    if name = "RawLoadByte" { return "intrinsic::rawLoadByte"; };
+    if name = "RawStoreByte" { return "intrinsic::rawStoreByte"; };
+    return clone(name);
+};
+
+fn builtinName(base: &List<AstNode>, extra: &List<AstNode>, b: &AstBuiltin) -> String ~ {
+    match b {
+        AstBuiltin::Ctor { n: n, args: args, fs: fs } => { return splitNameValue(base, extra, n); },
+        AstBuiltin::FieldBuiltin { owner: owner, n: n } => { return ".".concat(splitNameValue(base, extra, n)); },
+        AstBuiltin::Project { n: n, f: f } => { return ".".concat(splitNameValue(base, extra, f)); },
+        AstBuiltin::Cast { n: n } => { return "as ".concat(splitNameValue(base, extra, n)); },
+        AstBuiltin::Is { n: n } => { return "is ".concat(splitNameValue(base, extra, n)); },
+        AstBuiltin::ToWord { signed: signed, bits: bits } => { return "intrinsic::narrow".concat(wordName(signed, bits)); },
+        AstBuiltin::FromWord { signed: signed, bits: bits } => { return "intrinsic::widen".concat(wordName(signed, bits)); },
+        AstBuiltin::Rel { r: r } => { return relName(r); },
+        AstBuiltin::Primitive { name: name } => { return primitiveBuiltinName(name); },
+    };
+};
+
+fn astNames(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> List<String> ~ {
+    out = [];
+    id = root;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if !(node is AstNode::Names) { return out; };
+        xs = (node as AstNode::Names).value;
+        if xs is AstNames::End { return out; };
+        c = xs as AstNames::Cons;
+        out = push(out, splitNameValue(base, extra, c.head));
+        id = c.tail;
+    };
+    return out;
+};
+
+fn astValues(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> List<Int> ~ {
+    out = [];
+    id = root;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if !(node is AstNode::Values) { return out; };
+        xs = (node as AstNode::Values).value;
+        if xs is AstValues::End { return out; };
+        c = xs as AstValues::Cons;
+        out = push(out, c.head);
+        id = c.tail;
+    };
+    return out;
+};
+
+fn astValueFields(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> List<AstValueField> ~ {
+    out = [];
+    id = root;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if !(node is AstNode::ValueFields) { return out; };
+        xs = (node as AstNode::ValueFields).value;
+        if xs is AstValueFields::End { return out; };
+        c = xs as AstValueFields::Cons;
+        fNode = splitNodeAt(base, extra, c.head);
+        if fNode is AstNode::ValueField {
+            out = push(out, (fNode as AstNode::ValueField).value);
+        };
+        id = c.tail;
+    };
+    return out;
+};
+
+fn renderSize(s: &Size) -> String ~ {
+    match s {
+        Size::SConst { n: n } => { return String::fromInt(n); },
+        Size::SAny => { return "?"; },
+        Size::SParam { name: name } => { return clone(name); },
+        Size::SVar { n: n } => { return "_".concat(String::fromInt(n)); },
+    };
+};
+
+fn argTokensHaveBoxedClosure(argc: Int, argTokens: &List<Token>) -> Bool ~ {
+    if argc <= 0 { return false; };
+    p = 0;
+    for i in 0..argc {
+        if p < 0 || p >= size(argTokens) { return false; };
+        if isWord(argTokens, p, "size") {
+            if p + 1 >= size(argTokens) { return false; };
+            sz = sizeAt(argTokens, p + 1);
+            if !sz.ok { return false; };
+            p = sz.pos;
+        } else {
+            if !isWord(argTokens, p, "type") || p + 1 >= size(argTokens) { return false; };
+            a = typeAt(argTokens, p + 1);
+            if !a.ok { return false; };
+            if containsBoxedClosure(&a.value) { return true; };
+            p = a.pos;
+        };
+    };
+    return false;
+};
+
+fn containsBoxedClosure(t: &Type) -> Bool ~ {
+    match t {
+        Type::TBoxedClosure { mutable: mutable, signature: signature, key: key } => { return true; },
+        Type::TFn { args: args, ret: ret } => {
+            if containsBoxedClosure(Box::unbox(ret)) { return true; };
+            for i in 0..size(args) {
+                if containsBoxedClosure(get(args, i)) { return true; };
+            };
+            return false;
+        },
+        Type::TFnContract { args: args, ret: ret, contract: contract } => {
+            if containsBoxedClosure(Box::unbox(ret)) { return true; };
+            for i in 0..size(args) {
+                if containsBoxedClosure(get(args, i)) { return true; };
+            };
+            return false;
+        },
+        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => {
+            return argTokensHaveBoxedClosure(argc, argTokens);
+        },
+        Type::TList { elem: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TBox { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TArray { elem: e, size: s } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TForall { sizes: sizes, types: types, body: body } => { return containsBoxedClosure(Box::unbox(body)); },
+        Type::TRef { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TMutRef { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TAddr { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TBlock { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TUninit { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
+        Type::TInt => { return false; },
+        Type::TByte => { return false; },
+        Type::TBool => { return false; },
+        Type::TWord { signed: signed, bits: bits } => { return false; },
+        Type::TVariant { name: name } => { return false; },
+        Type::TParam { name: name } => { return false; },
+        Type::TVar { n: n } => { return false; },
+    };
+};
+
+fn renderNamedWithBoxedClosure(base: &String, argc: Int, argTokens: &List<Token>) -> String ~ {
+    parts = [];
+    p = 0;
+    fuel = size(argTokens) + 16;
+    if argc > 0 {
+        for i in 0..argc {
+            if p >= 0 && p < size(argTokens) {
+                if isWord(argTokens, p, "size") && p + 1 < size(argTokens) {
+                    sz = sizeAt(argTokens, p + 1);
+                    if sz.ok {
+                        parts = push(parts, renderSizeForName(&sz.value));
+                        p = sz.pos;
+                    };
+                } else if isWord(argTokens, p, "type") && p + 1 < size(argTokens) {
+                    a = typeAt(argTokens, p + 1);
+                    if a.ok {
+                        if containsBoxedClosure(&a.value) {
+                            parts = push(parts, renderType(&a.value));
+                        } else {
+                            parts = push(parts, renderTypeForName(&a.value, fuel));
+                        };
+                        p = a.pos;
+                    };
+                };
+            };
+        };
+    };
+    return clone(base).concat("<").concat(joinWith(&parts, ", ")).concat(">");
+};
+
+fn renderType(t: &Type) -> String ~ {
+    match t {
+        Type::TInt => { return "Int"; },
+        Type::TByte => { return "Byte"; },
+        Type::TBool => { return "Bool"; },
+        Type::TWord { signed: signed, bits: bits } => { return wordName(signed, bits); },
+        Type::TList { elem: e } => { return "List<".concat(renderType(Box::unbox(e))).concat(">"); },
+        Type::TBox { inner: e } => { return "Box<".concat(renderType(Box::unbox(e))).concat(">"); },
+        Type::TAddr { inner: e } => { return "Addr<".concat(renderType(Box::unbox(e))).concat(">"); },
+        Type::TBlock { inner: e } => { return "Block<".concat(renderType(Box::unbox(e))).concat(">"); },
+        Type::TUninit { inner: e } => { return "Uninit<".concat(renderType(Box::unbox(e))).concat(">"); },
+        Type::TArray { elem: e, size: s } => {
+            return "Array<".concat(renderType(Box::unbox(e))).concat(", ").concat(renderSize(s)).concat(">");
+        },
+        Type::TRef { inner: e } => { return "&".concat(renderType(Box::unbox(e))); },
+        Type::TMutRef { inner: e } => { return "&mut ".concat(renderType(Box::unbox(e))); },
+        Type::TParam { name: name } => { return clone(name); },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            parts = [];
+            for i in 0..size(types) { parts = push(parts, clone(get(types, i))); };
+            for i in 0..size(sizes) { parts = push(parts, clone(get(sizes, i))); };
+            return "<".concat(joinWith(&parts, ", ")).concat(">").concat(renderType(Box::unbox(body)));
+        },
+        Type::TFn { args: args, ret: ret } => {
+            parts = [];
+            for i in 0..size(args) { parts = push(parts, renderType(get(args, i))); };
+            return "fn(".concat(joinWith(&parts, ", ")).concat(") -> ").concat(renderType(Box::unbox(ret)));
+        },
+        Type::TBoxedClosure { mutable: mutable, signature: signature, key: key } => {
+            return boxedClosureName(mutable).concat("<").concat(renderType(Box::unbox(signature))).concat(">");
+        },
+        Type::TFnContract { args: args, ret: ret, contract: contract } => {
+            c = Box::unbox(contract);
+            parts = [];
+            for i in 0..size(args) {
+                argText = renderType(get(args, i));
+                if i < size(c.names) && size(get(c.names, i).bytes) > 0 {
+                    argText = clone(get(c.names, i)).concat(": ").concat(&argText);
+                };
+                parts = push(parts, argText);
+            };
+            return "fn(".concat(joinWith(&parts, ", ")).concat(") -> ").concat(renderType(Box::unbox(ret)));
+        },
+        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => {
+            if (base = "List" || base = "Box") && argc = 1 && size(argTokens) > 1 && isWord(argTokens, 0, "type") {
+                elem = typeAt(argTokens, 1);
+                if elem.ok && elem.pos = size(argTokens) {
+                    return clone(base).concat("<").concat(renderType(&elem.value)).concat(">");
+                };
+            };
+            if argc > 0 && argTokensHaveBoxedClosure(argc, argTokens) {
+                return renderNamedWithBoxedClosure(base, argc, argTokens);
+            };
+            return clone(name);
+        },
+        Type::TVariant { name: name } => { return clone(name); },
+        Type::TVar { n: n } => { return "?"; },
+    };
+};
+
+fn renderTypeNode(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    node = splitNodeAt(base, extra, id);
+    if node is AstNode::Type {
+        ty = (node as AstNode::Type).value;
+        return renderType(&ty);
+    };
+    return "";
+};
+
+fn renderValue(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    node = splitNodeAt(base, extra, id);
+    if !(node is AstNode::Value) { return ""; };
+    v = (node as AstNode::Value).value;
+    match v {
+        AstValue::VInt { n: n } => {
+            raw = splitNameValue(base, extra, n);
+            return decimalText(&raw);
+        },
+        AstValue::VBool { b: b } => {
+            if b { return "true"; };
+            return "false";
+        },
+        AstValue::VData { n: n, xs: xs } => {
+            name = splitNameValue(base, extra, n);
+            fields = astValueFields(base, extra, xs);
+            if size(&fields) = 0 { return name; };
+            parts = [];
+            for i in 0..size(&fields) {
+                f = get(&fields, i);
+                parts = push(parts, splitNameValue(base, extra, f.n).concat(": ").concat(renderValue(base, extra, f.v)));
+            };
+            return name.concat(" { ").concat(joinWith(&parts, ", ")).concat(" }");
+        },
+        AstValue::VList { xs: xs } => {
+            items = astValues(base, extra, xs);
+            parts = [];
+            for i in 0..size(&items) {
+                parts = push(parts, renderValue(base, extra, get(&items, i)));
+            };
+            return "[".concat(joinWith(&parts, ", ")).concat("]");
+        },
+        AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } => {
+            args = astNames(base, extra, ps);
+            return "fn(".concat(joinWith(&args, ", ")).concat(")");
+        },
+        AstValue::VFnRef { n: n } => {
+            return splitNameValue(base, extra, n);
+        },
+    };
+};
+
+fn unwrapAscription(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int ~ {
+    cur = id;
+    total = size(base) + size(extra);
+    while cur >= 0 && cur < total ~ {
+        node = splitNodeAt(base, extra, cur);
+        if node is AstNode::Expression {
+            e = (node as AstNode::Expression).value;
+            if e is AstExpression::Ascribed {
+                cur = (e as AstExpression::Ascribed).e;
+            } else {
+                return cur;
+            };
+        } else {
+            return cur;
+        };
+    };
+    return cur;
+};
+
+fn valueBuiltinAt(base: &List<AstNode>, extra: &List<AstNode>, valueId: Int) -> ProofBuiltinLookup ~ {
+    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { name: "" } };
+    node = splitNodeAt(base, extra, valueId);
+    if !(node is AstNode::Value) { return bad; };
+    v = (node as AstNode::Value).value;
+    if !(v is AstValue::VFunct) { return bad; };
+    body = splitNodeAt(base, extra, (v as AstValue::VFunct).body);
+    if !(body is AstNode::Body) { return bad; };
+    b = (body as AstNode::Body).value;
+    if !(b is AstBody::BuiltinFunct) { return bad; };
+    symbol = splitNodeAt(base, extra, (b as AstBody::BuiltinFunct).b);
+    if !(symbol is AstNode::Builtin) { return bad; };
+    return ProofBuiltinLookup { found: true, value: (symbol as AstNode::Builtin).value };
+};
+
+fn proofBuiltinAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> ProofBuiltinLookup ~ {
+    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { name: "" } };
+    cur = unwrapAscription(base, extra, id);
+    node = splitNodeAt(base, extra, cur);
+    if node is AstNode::Proof {
+        p = (node as AstNode::Proof).value;
+        if p is AstProof::CTerm { return valueBuiltinAt(base, extra, (p as AstProof::CTerm).v); };
+        return bad;
+    };
+    if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if e is AstExpression::Val { return valueBuiltinAt(base, extra, (e as AstExpression::Val).v); };
+        return bad;
+    };
+    return bad;
+};
+
+fn isBinaryOr(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    cur = unwrapAscription(base, extra, id);
+    node = splitNodeAt(base, extra, cur);
+    f = 0 - 1;
+    xs = 0 - 1;
+    if node is AstNode::Proof {
+        p = (node as AstNode::Proof).value;
+        if !(p is AstProof::FApp) { return false; };
+        app = p as AstProof::FApp;
+        f = app.f;
+        xs = app.xs;
+    } else if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if !(e is AstExpression::F) { return false; };
+        app = e as AstExpression::F;
+        f = app.f;
+        xs = app.xs;
+    } else {
+        return false;
+    };
+    args = splitTermItems(base, extra, xs);
+    if size(&args) != 2 { return false; };
+    bi = proofBuiltinAt(base, extra, f);
+    return bi.found && bi.value is AstBuiltin::Primitive && (bi.value as AstBuiltin::Primitive).name = "Or";
+};
+
+fn renderAndOperand(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    text = renderProofAt(base, extra, id, 0);
+    if isBinaryOr(base, extra, id) { return "(".concat(text).concat(")"); };
+    return text;
+};
+
+struct BlockSlotLookup { found: Bool, arg: Int };
+
+fn unaryPrimitiveArg(base: &List<AstNode>, extra: &List<AstNode>, id: Int, expected: &String) -> BlockSlotLookup ~ {
+    bad = BlockSlotLookup { found: false, arg: 0 - 1 };
+    cur = unwrapAscription(base, extra, id);
+    node = splitNodeAt(base, extra, cur);
+    f = 0 - 1;
+    xs = 0 - 1;
+    if node is AstNode::Proof {
+        p = (node as AstNode::Proof).value;
+        if !(p is AstProof::FApp) { return bad; };
+        app = p as AstProof::FApp;
+        f = app.f;
+        xs = app.xs;
+    } else if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if !(e is AstExpression::F) { return bad; };
+        app = e as AstExpression::F;
+        f = app.f;
+        xs = app.xs;
+    } else {
+        return bad;
+    };
+    args = splitTermItems(base, extra, xs);
+    if size(&args) != 1 { return bad; };
+    bi = proofBuiltinAt(base, extra, f);
+    if bi.found && bi.value is AstBuiltin::Primitive && (bi.value as AstBuiltin::Primitive).name = expected {
+        return BlockSlotLookup { found: true, arg: get(&args, 0) };
+    };
+    return bad;
+};
+
+fn rangeGuardBound(base: &List<AstNode>, extra: &List<AstNode>, guardId: Int, varName: &String, relCode: Int) -> BlockSlotLookup ~ {
+    bad = BlockSlotLookup { found: false, arg: 0 - 1 };
+    node = splitNodeAt(base, extra, guardId);
+    if !(node is AstNode::Proof) { return bad; };
+    p = (node as AstNode::Proof).value;
+    if !(p is AstProof::FApp) { return bad; };
+    app = p as AstProof::FApp;
+    bi = proofBuiltinAt(base, extra, app.f);
+    if !bi.found || !(bi.value is AstBuiltin::Rel) || (bi.value as AstBuiltin::Rel).r != relCode { return bad; };
+    args = splitTermItems(base, extra, app.xs);
+    if size(&args) != 2 { return bad; };
+    lhsNode = splitNodeAt(base, extra, get(&args, 0));
+    if !(lhsNode is AstNode::Proof) { return bad; };
+    lhs = (lhsNode as AstNode::Proof).value;
+    if !(lhs is AstProof::BVar) { return bad; };
+    if splitNameValue(base, extra, (lhs as AstProof::BVar).n) != varName { return bad; };
+    return BlockSlotLookup { found: true, arg: get(&args, 1) };
+};
+
+fn guardText(base: &List<AstNode>, extra: &List<AstNode>, v: &String, guards: &List<Int>) -> String ~ {
+    if size(guards) = 0 { return ""; };
+    if size(guards) = 2 {
+        lo = rangeGuardBound(base, extra, get(guards, 0), v, 5);
+        hi = rangeGuardBound(base, extra, get(guards, 1), v, 2);
+        if lo.found && hi.found {
+            return " in ".concat(renderProofAt(base, extra, lo.arg, 2)).concat("..").concat(renderProofAt(base, extra, hi.arg, 2));
+        };
+    };
+    parts = [];
+    for i in 0..size(guards) {
+        parts = push(parts, renderProofAt(base, extra, get(guards, i), 0));
+    };
+    return " where ".concat(joinWith(&parts, ", "));
+};
+
+fn renderHead(base: &List<AstNode>, extra: &List<AstNode>, f: Int) -> String ~ {
+    bi = proofBuiltinAt(base, extra, f);
+    if bi.found { return builtinName(base, extra, &bi.value); };
+    cur = unwrapAscription(base, extra, f);
+    node = splitNodeAt(base, extra, cur);
+    vId = 0 - 1;
+    if node is AstNode::Proof {
+        p = (node as AstNode::Proof).value;
+        if p is AstProof::CTerm { vId = (p as AstProof::CTerm).v; };
+    } else if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if e is AstExpression::Val { vId = (e as AstExpression::Val).v; };
+    };
+    if vId >= 0 {
+        vNode = splitNodeAt(base, extra, vId);
+        if vNode is AstNode::Value {
+            v = (vNode as AstNode::Value).value;
+            if v is AstValue::VFunct {
+                args = astNames(base, extra, (v as AstValue::VFunct).ps);
+                return "fn(".concat(joinWith(&args, ", ")).concat(")");
+            };
+        };
+    };
+    return renderProofAt(base, extra, f, 3);
+};
+
+fn renderBuiltinSpecial(base: &List<AstNode>, extra: &List<AstNode>, b: &AstBuiltin, args: &List<Int>, prec: Int) -> NoteResult ~ {
+    none = NoteResult { found: false, text: "" };
+    infix = infixOp(b);
+    if infix.found && size(args) = 2 {
+        leftPrec = infix.level;
+        if leftPrec < 1 { leftPrec = 1; };
+        rightPrec = infix.level + 1;
+        if infix.level = 0 { rightPrec = 1; };
+        text = renderProofAt(base, extra, get(args, 0), leftPrec).concat(" ").concat(&infix.op).concat(" ").concat(renderProofAt(base, extra, get(args, 1), rightPrec));
+        if prec > infix.level { text = "(".concat(text).concat(")"); };
+        return NoteResult { found: true, text: text };
+    };
+    match b {
+        AstBuiltin::Primitive { name: pname } => {
+            if pname = "And" && size(args) = 2 {
+                text = renderAndOperand(base, extra, get(args, 0)).concat(" && ").concat(renderAndOperand(base, extra, get(args, 1)));
+                if prec > 0 { text = "(".concat(text).concat(")"); };
+                return NoteResult { found: true, text: text };
+            };
+            if pname = "Or" && size(args) = 2 {
+                text = renderProofAt(base, extra, get(args, 0), 0).concat(" || ").concat(renderProofAt(base, extra, get(args, 1), 0));
+                if prec > 0 { text = "(".concat(text).concat(")"); };
+                return NoteResult { found: true, text: text };
+            };
+            if pname = "Not" && size(args) = 1 {
+                return NoteResult { found: true, text: "!".concat(renderProofAt(base, extra, get(args, 0), 3)) };
+            };
+            if pname = "BytesFrom" && size(args) = 1 {
+                return NoteResult { found: true, text: renderProofAt(base, extra, get(args, 0), 0) };
+            };
+            if pname = "Get" && size(args) = 2 {
+                filled = unaryPrimitiveArg(base, extra, get(args, 0), "BlockFilled");
+                if filled.found {
+                    return NoteResult { found: true, text: "filled(".concat(renderProofAt(base, extra, filled.arg, 0)).concat(", ").concat(renderProofAt(base, extra, get(args, 1), 0)).concat(")") };
+                };
+                contents = unaryPrimitiveArg(base, extra, get(args, 0), "BlockContents");
+                if contents.found {
+                    return NoteResult { found: true, text: "at(".concat(renderProofAt(base, extra, contents.arg, 0)).concat(", ").concat(renderProofAt(base, extra, get(args, 1), 0)).concat(")") };
+                };
+            };
+            return none;
+        },
+        AstBuiltin::FieldBuiltin { owner: owner, n: n } => {
+            if size(args) = 1 {
+                return NoteResult { found: true, text: renderProofAt(base, extra, get(args, 0), 3).concat(".").concat(splitNameValue(base, extra, n)) };
+            };
+            return none;
+        },
+        AstBuiltin::Project { n: n, f: f } => {
+            if size(args) = 1 {
+                return NoteResult { found: true, text: renderProofAt(base, extra, get(args, 0), 3).concat(".").concat(splitNameValue(base, extra, f)) };
+            };
+            return none;
+        },
+        AstBuiltin::Cast { n: n } => {
+            if size(args) = 1 {
+                return NoteResult { found: true, text: "(".concat(renderProofAt(base, extra, get(args, 0), 1)).concat(" as ").concat(splitNameValue(base, extra, n)).concat(")") };
+            };
+            return none;
+        },
+        AstBuiltin::Is { n: n } => {
+            if size(args) = 1 {
+                text = renderProofAt(base, extra, get(args, 0), 1).concat(" is ").concat(splitNameValue(base, extra, n));
+                if prec > 0 { text = "(".concat(text).concat(")"); };
+                return NoteResult { found: true, text: text };
+            };
+            return none;
+        },
+        AstBuiltin::Ctor { n: n, args: ctorArgs, fs: fs } => {
+            ctorName = splitNameValue(base, extra, n);
+            if size(args) = 0 { return NoteResult { found: true, text: ctorName }; };
+            fields = astNames(base, extra, fs);
+            if size(&fields) = size(args) {
+                parts = [];
+                for i in 0..size(args) {
+                    parts = push(parts, clone(get(&fields, i)).concat(": ").concat(renderProofAt(base, extra, get(args, i), 0)));
+                };
+                return NoteResult { found: true, text: ctorName.concat(" { ").concat(joinWith(&parts, ", ")).concat(" }") };
+            };
+            return none;
+        },
+        AstBuiltin::Rel { r: r } => { return none; },
+        AstBuiltin::ToWord { signed: signed, bits: bits } => { return none; },
+        AstBuiltin::FromWord { signed: signed, bits: bits } => { return none; },
+    };
+};
+
+fn renderApp(base: &List<AstNode>, extra: &List<AstNode>, f: Int, xs: Int, prec: Int) -> String ~ {
+    args = splitTermItems(base, extra, xs);
+    bi = proofBuiltinAt(base, extra, f);
+    if bi.found {
+        special = renderBuiltinSpecial(base, extra, &bi.value, &args, prec);
+        if special.found { return special.text; };
+    };
+    head = renderHead(base, extra, f);
+    parts = [];
+    for i in 0..size(&args) {
+        parts = push(parts, renderProofAt(base, extra, get(&args, i), 0));
+    };
+    return head.concat("(").concat(joinWith(&parts, ", ")).concat(")");
+};
+
+fn renderProofAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, prec: Int) -> String ~ {
+    cur = unwrapAscription(base, extra, id);
+    node = splitNodeAt(base, extra, cur);
+    if node is AstNode::Proof {
+        match (node as AstNode::Proof).value {
+            AstProof::ATerm { n: n } => {
+                raw = splitNameValue(base, extra, n);
+                return sourceName(&raw);
+            },
+            AstProof::BVar { n: n } => { return splitNameValue(base, extra, n); },
+            AstProof::CTerm { v: v } => { return renderValue(base, extra, v); },
+            AstProof::FApp { f: f, xs: xs } => { return renderApp(base, extra, f, xs, prec); },
+            AstProof::Forall { n: n, gs: gs, b: b } => {
+                v = splitNameValue(base, extra, n);
+                guards = splitTermItems(base, extra, gs);
+                text = "forall ".concat(&v).concat(guardText(base, extra, &v, &guards)).concat(": ").concat(renderProofAt(base, extra, b, 0));
+                if prec > 0 { return "(".concat(text).concat(")"); };
+                return text;
+            },
+        };
+    };
+    if node is AstNode::Expression {
+        match (node as AstNode::Expression).value {
+            AstExpression::Var { n: n } => {
+                raw = splitNameValue(base, extra, n);
+                return sourceName(&raw);
+            },
+            AstExpression::Val { v: v } => { return renderValue(base, extra, v); },
+            AstExpression::F { f: f, xs: xs } => { return renderApp(base, extra, f, xs, prec); },
+            AstExpression::IfExpr { c: c, a: a, b: b } => { return ""; },
+            AstExpression::BlockExpr { xs: xs, e: e } => { return ""; },
+            AstExpression::Ascribed { e: e, ty: ty } => { return renderProofAt(base, extra, e, prec); },
+        };
+    };
+    return "";
+};
+
+fn renderVarProofSplit(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    return renderProofAt(base, extra, id, 0);
+};
+
+fn renderVarProof(arena: &List<AstNode>, id: Int) -> String ~ {
+    let emptyExtra: List<AstNode> = [];
+    return renderProofAt(arena, &emptyExtra, id, 0);
+};
+
+fn isProofExpr(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    node = splitNodeAt(base, extra, id);
+    if !(node is AstNode::Expression) { return false; };
+    match (node as AstNode::Expression).value {
+        AstExpression::Val { v: v } => { return true; },
+        AstExpression::Var { n: n } => { return true; },
+        AstExpression::Ascribed { e: e, ty: ty } => { return isProofExpr(base, extra, e); },
+        AstExpression::F { f: f, xs: xs } => {
+            if !isProofExpr(base, extra, f) { return false; };
+            args = splitTermItems(base, extra, xs);
+            for i in 0..size(&args) {
+                if !isProofExpr(base, extra, get(&args, i)) { return false; };
+            };
+            return true;
+        },
+        AstExpression::IfExpr { c: c, a: a, b: b } => { return false; },
+        AstExpression::BlockExpr { xs: xs, e: e } => { return false; },
+    };
+};
+
+fn renderExprHead(base: &List<AstNode>, extra: &List<AstNode>, f: Int) -> String ~ {
+    node = splitNodeAt(base, extra, f);
+    if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if e is AstExpression::Val {
+            bi = valueBuiltinAt(base, extra, (e as AstExpression::Val).v);
+            if bi.found { return builtinName(base, extra, &bi.value); };
+        };
+    };
+    return renderExpressionSplit(base, extra, f);
+};
+
+fn renderExpressionSplit(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    if isProofExpr(base, extra, id) { return renderProofAt(base, extra, id, 0); };
+    node = splitNodeAt(base, extra, id);
+    if !(node is AstNode::Expression) { return ""; };
+    match (node as AstNode::Expression).value {
+        AstExpression::IfExpr { c: c, a: a, b: b } => {
+            return "if ".concat(renderExpressionSplit(base, extra, c)).concat(" { ").concat(renderExpressionSplit(base, extra, a)).concat(" } else { ").concat(renderExpressionSplit(base, extra, b)).concat(" }");
+        },
+        AstExpression::BlockExpr { xs: xs, e: e } => {
+            return "{ ...; ".concat(renderExpressionSplit(base, extra, e)).concat(" }");
+        },
+        AstExpression::Ascribed { e: e, ty: ty } => {
+            return "(".concat(renderExpressionSplit(base, extra, e)).concat(": ").concat(renderTypeNode(base, extra, ty)).concat(")");
+        },
+        AstExpression::F { f: f, xs: xs } => {
+            head = renderExprHead(base, extra, f);
+            args = splitTermItems(base, extra, xs);
+            parts = [];
+            for i in 0..size(&args) {
+                parts = push(parts, renderExpressionSplit(base, extra, get(&args, i)));
+            };
+            return head.concat("(").concat(joinWith(&parts, ", ")).concat(")");
+        },
+        AstExpression::Val { v: v } => { return renderValue(base, extra, v); },
+        AstExpression::Var { n: n } => {
+            raw = splitNameValue(base, extra, n);
+            return sourceVariable(&raw);
+        },
+    };
+};
+
+fn renderExpression(arena: &List<AstNode>, id: Int) -> String ~ {
+    let emptyExtra: List<AstNode> = [];
+    return renderExpressionSplit(arena, &emptyExtra, id);
+};
+
+// Obligation notes on wire values (matching SelfHostedMir.withNote, notedProof, renote, withoutNotes, noteFrom).
+// Notes are attached as a trailing sentinel WData("$note", [WData(text, [])]) field and stripped by withoutNotes.
+
+fn noteEntry(text: String) -> WireVal ~ {
+    return wData("$note", [wData(text, [])]);
+};
+
+fn isNoteEntry(value: &WireVal) -> Bool ~ {
+    match value {
+        WireVal::WInt { n: n } => { return false; },
+        WireVal::WBool { v: v } => { return false; },
+        WireVal::WList { items: items } => { return false; },
+        WireVal::WData { name: name, fields: fields } => {
+            if name != "$note" || size(fields) != 1 { return false; };
+            inner = get(fields, 0);
+            return inner is WireVal::WData;
+        },
+    };
+};
+
+fn noteEntryText(value: &WireVal) -> NoteResult ~ {
+    empty = NoteResult { found: false, text: "" };
+    match value {
+        WireVal::WInt { n: n } => { return empty; },
+        WireVal::WBool { v: v } => { return empty; },
+        WireVal::WList { items: items } => { return empty; },
+        WireVal::WData { name: name, fields: fields } => {
+            if name != "$note" || size(fields) != 1 { return empty; };
+            inner = get(fields, 0);
+            if inner is WireVal::WData {
+                innerData = inner as WireVal::WData;
+                return NoteResult { found: true, text: clone(innerData.name) };
+            };
+            return empty;
+        },
+    };
+};
+
+fn lookupNoteField(fields: &List<WireVal>) -> NoteResult ~ {
+    for i in 0..size(fields) {
+        entry = noteEntryText(get(fields, i));
+        if entry.found { return entry; };
+    };
+    return NoteResult { found: false, text: "" };
+};
+
+fn withNote(text: String, value: WireVal) -> WireVal ~ {
+    if value is WireVal::WData {
+        d = value as WireVal::WData;
+        return wData(d.name, push(d.fields, noteEntry(text)));
+    };
+    return value;
+};
+
+fn notedProofSplit(base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+    return withNote(renderVarProofSplit(base, extra, proofId), value);
+};
+
+fn notedProof(arena: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+    return withNote(renderVarProof(arena, proofId), value);
+};
+
+fn renote(text: String, value: WireVal) -> WireVal ~ {
+    if value is WireVal::WData {
+        d = value as WireVal::WData;
+        existing = lookupNoteField(&d.fields);
+        if existing.found {
+            kept = [];
+            for i in 0..size(&d.fields) {
+                f = get(&d.fields, i);
+                if !isNoteEntry(f) { kept = push(kept, clone(f)); };
+            };
+            return wData(d.name, push(kept, noteEntry(text)));
+        };
+        return wData(d.name, d.fields);
+    };
+    return value;
+};
+
+fn maybeWithNote(keepNotes: Bool, text: String, value: WireVal) -> WireVal ~ {
+    if !keepNotes { return value; };
+    return withNote(text, value);
+};
+
+fn maybeNotedProof(keepNotes: Bool, base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+    if !keepNotes { return value; };
+    return notedProofSplit(base, extra, proofId, value);
+};
+
+fn maybeRenoteSteps(keepNotes: Bool, text: String, steps: List<WireVal>) -> List<WireVal> ~ {
+    if !keepNotes { return steps; };
+    out = [];
+    for i in 0..size(&steps) {
+        out = push(out, renote(clone(text), clone(get(&steps, i))));
+    };
+    return out;
+};
+
+fn withoutNotes(value: &WireVal) -> WireVal ~ {
+    match value {
+        WireVal::WInt { n: n } => { return wInt(n); },
+        WireVal::WBool { v: v } => { return wBool(v); },
+        WireVal::WList { items: items } => {
+            out = [];
+            for i in 0..size(items) { out = push(out, withoutNotes(get(items, i))); };
+            return wList(out);
+        },
+        WireVal::WData { name: name, fields: fields } => {
+            out = [];
+            for i in 0..size(fields) {
+                f = get(fields, i);
+                if !isNoteEntry(f) { out = push(out, withoutNotes(f)); };
+            };
+            return wData(clone(name), out);
+        },
+    };
+};
+
+fn noteOfWireStep(stepVal: &WireVal) -> NoteResult ~ {
+    if stepVal is WireVal::WData {
+        data = stepVal as WireVal::WData;
+        return lookupNoteField(&data.fields);
+    };
+    return NoteResult { found: false, text: "" };
+};
+
+fn noteFromBlocks(blocks: &WireVal, blockId: Int, stepIndex: Int) -> NoteResult ~ {
+    none = NoteResult { found: false, text: "" };
+    if !(blocks is WireVal::WList) { return none; };
+    blockList = blocks as WireVal::WList;
+    for i in 0..size(&blockList.items) {
+        block = get(&blockList.items, i);
+        if block is WireVal::WData {
+            blockData = block as WireVal::WData;
+            if size(&blockData.fields) >= 3 {
+                idField = get(&blockData.fields, 0);
+                if idField is WireVal::WInt && (idField as WireVal::WInt).n = blockId {
+                    stepsVal = get(&blockData.fields, 1);
+                    if !(stepsVal is WireVal::WList) { return none; };
+                    stepsList = stepsVal as WireVal::WList;
+                    endVal = get(&blockData.fields, 2);
+                    if endVal is WireVal::WData {
+                        endData = endVal as WireVal::WData;
+                        if endData.name = "ExecutionEnd::Loop" && size(&endData.fields) > 3 {
+                            checksVal = get(&endData.fields, 3);
+                            if checksVal is WireVal::WList {
+                                checksList = checksVal as WireVal::WList;
+                                if stepIndex >= 0 && stepIndex < size(&checksList.items) {
+                                    chkNote = noteOfWireStep(get(&checksList.items, stepIndex));
+                                    if chkNote.found {
+                                        return NoteResult {
+                                            found: true,
+                                            text: "the invariant ".concat(&chkNote.text).concat(" of the loop at block ").concat(String::fromInt(blockId))
+                                        };
+                                    };
+                                    return NoteResult {
+                                        found: true,
+                                        text: "that the measure of the loop at block ".concat(String::fromInt(blockId)).concat(" (its shrinks) is not negative and smaller after each iteration")
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if stepIndex >= 0 && stepIndex < size(&stepsList.items) {
+                        return noteOfWireStep(get(&stepsList.items, stepIndex));
+                    };
+                    return none;
+                };
+            };
+        };
+    };
+    return none;
+};
+
+fn noteFrom(functions: &List<NotedFunction>, name: &String, blockId: Int, stepIndex: Int) -> NoteResult ~ {
+    for entry in functions {
+        if entry.name = name {
+            return noteFromBlocks(&entry.blocks, blockId, stepIndex);
+        };
+    };
+    return NoteResult { found: false, text: "" };
+};

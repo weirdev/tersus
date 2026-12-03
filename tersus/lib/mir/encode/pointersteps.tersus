@@ -1,11 +1,14 @@
-import std::map::map { HashMap };
+import data::ast::ast { AstNode };
 import data::codec::codec { Token };
-import mir::full::records { EnvEntry };
 import mir::full::tokens { operandEnd, word, wordIs };
-import mir::encode::contracts { ProofRule, RuleState, appendSteps, bindRuleLocal, contractSteps };
+import mir::encode::contracts { RuleState, appendSteps, contractSteps };
 import mir::encode::sequence { applyStep };
 import mir::encode::specs { BuiltinSpec, builtinSpecFor };
-import mir::encode::wire { BuildState, StepsResult, WireVal, arraySizeSteps, assumeStep, fresh, literalInt, localRef, namedFunction, operandAt, step, termRef, wInt };
+import mir::encode::types { ProgramEnv };
+import mir::encode::wire {
+    ArenaStepsResult, BuildState, SplitEnv, StepsResult, WireVal, arraySizeSteps, assumeStep,
+    bindSplitLocal, emptySplitEnv, fresh, literalInt, localRef, namedFunction, operandAt, step, termRef, wInt
+};
 
 fn pointerOperationSymbol(op: &String) -> String ~ {
     if op = "addrNull" { return "ghostop:addrnull"; };
@@ -46,7 +49,11 @@ fn refusedPointerStep(state: BuildState) -> StepsResult ~ {
     return StepsResult { ok: false, state: state, steps: [] };
 };
 
-struct Snapshots { ok: Bool, env: List<EnvEntry>, locals: List<Int>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState, at: Int };
+fn refusedPointerArenaStep(extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
+    return ArenaStepsResult { ok: false, extra: extra, state: state, steps: [] };
+};
+
+struct Snapshots { ok: Bool, env: SplitEnv, locals: List<Int>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState, at: Int };
 
 fn snapshotOperandRow(row: &List<Token>, param: &String, acc: Snapshots) -> Snapshots ~ {
     end = operandEnd(row, acc.at);
@@ -56,7 +63,7 @@ fn snapshotOperandRow(row: &List<Token>, param: &String, acc: Snapshots) -> Snap
     saved = fresh(arg.state);
     local = -1 - saved.id;
     assign = step("Assign", [wInt(local), arg.refVal]);
-    env = bindRuleLocal(acc.env, clone(param), local);
+    env = bindSplitLocal(acc.env, clone(param), local);
     return Snapshots {
         ok: true,
         env: env,
@@ -122,43 +129,42 @@ fn frameSteps(op: &String, dest: Int, snappedLocals: &List<Int>, state: BuildSta
     return StepsResult { ok: true, steps: [], state: state };
 };
 
-fn pointerStatement(op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, state: BuildState) -> StepsResult ~ {
+fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
     symbol = pointerOperationSymbol(op);
-    if symbol = "" || dest < 0 { return refusedPointerStep(state); };
-    spec = builtinSpecFor([], op);
-    if !spec.found || size(&spec.params) != argc { return refusedPointerStep(state); };
-    snapped = Snapshots { ok: true, env: [], locals: [], refs: [], steps: [], state: state, at: argStart };
+    if symbol = "" || dest < 0 { return refusedPointerArenaStep(extra, state); };
+    spec = builtinSpecFor(&penv.baseArena, extra, op);
+    if !spec.found || size(&spec.params) != argc { return refusedPointerArenaStep(spec.extra, state); };
+    snapped = Snapshots { ok: true, env: emptySplitEnv(), locals: [], refs: [], steps: [], state: state, at: argStart };
     for param in &spec.params {
         snapped = snapshotOperandRow(row, param, snapped);
-        if !snapped.ok { return refusedPointerStep(snapped.state); };
+        if !snapped.ok { return refusedPointerArenaStep(spec.extra, snapped.state); };
     };
-    if snapped.at != size(row) { return refusedPointerStep(snapped.state); };
-    env = bindRuleLocal(snapped.env, "return", dest);
+    if snapped.at != size(row) { return refusedPointerArenaStep(spec.extra, snapped.state); };
+    env = bindSplitLocal(snapped.env, "return", dest);
     callee = namedFunction(&symbol, snapped.state);
     if hasAllocTag(op) {
         tag = fresh(callee.state);
         key = literalInt(tag.id, tag.state);
-        if !key.ok { return refusedPointerStep(key.state); };
-        return finishPointerStatement(op, spec, dest, callee.id, push(snapped.refs, termRef(key.id)), &snapped.locals, env, snapped.steps, key.state);
+        if !key.ok { return refusedPointerArenaStep(spec.extra, key.state); };
+        return finishPointerStatement(penv, op, spec, dest, callee.id, push(snapped.refs, termRef(key.id)), &snapped.locals, env, snapped.steps, key.state);
     };
-    return finishPointerStatement(op, spec, dest, callee.id, snapped.refs, &snapped.locals, env, snapped.steps, callee.state);
+    return finishPointerStatement(penv, op, spec, dest, callee.id, snapped.refs, &snapped.locals, env, snapped.steps, callee.state);
 };
 
-fn finishPointerStatement(op: &String, spec: BuiltinSpec, dest: Int, symbol: Int, args: List<WireVal>, snappedLocals: &List<Int>, env: List<EnvEntry>, steps0: List<WireVal>, state0: BuildState) -> StepsResult ~ {
-    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
-    initial = RuleState { ok: true, arena: spec.arena, steps: steps0, state: state0, env: env, nextLocal: 0 };
-    required = contractSteps(&emptyRules, false, &spec.ins, initial);
-    if !required.ok { return refusedPointerStep(required.state); };
+fn finishPointerStatement(penv: &ProgramEnv, op: &String, spec: BuiltinSpec, dest: Int, symbol: Int, args: List<WireVal>, snappedLocals: &List<Int>, env: SplitEnv, steps0: List<WireVal>, state0: BuildState) -> ArenaStepsResult ~ {
+    initial = RuleState { ok: true, extra: spec.extra, steps: steps0, state: state0, env: env, nextLocal: 0 };
+    required = contractSteps(penv, false, &spec.ins, initial);
+    if !required.ok { return refusedPointerArenaStep(required.extra, required.state); };
     steps = push(required.steps, applyStep(dest, symbol, args));
     keep = required.state.keepForalls;
-    promised = contractSteps(&emptyRules, true, &spec.outs, RuleState {
+    promised = contractSteps(penv, true, &spec.outs, RuleState {
         steps: steps,
         state: BuildState { keepForalls: false, ..required.state },
         ..required
     });
-    if !promised.ok { return refusedPointerStep(promised.state); };
+    if !promised.ok { return refusedPointerArenaStep(promised.extra, promised.state); };
     restored = BuildState { keepForalls: keep, ..promised.state };
     framed = frameSteps(op, dest, snappedLocals, restored);
-    if !framed.ok { return refusedPointerStep(framed.state); };
-    return StepsResult { ok: true, steps: appendSteps(promised.steps, &framed.steps), state: framed.state };
+    if !framed.ok { return refusedPointerArenaStep(promised.extra, framed.state); };
+    return ArenaStepsResult { ok: true, extra: promised.extra, steps: appendSteps(promised.steps, &framed.steps), state: framed.state };
 };

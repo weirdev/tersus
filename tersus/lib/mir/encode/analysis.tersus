@@ -2,18 +2,21 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, utf8Point, parseInt };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
-import data::reader::reader { nameValue };
 import mir::full::full { FullBlock, FullProgram };
-import mir::full::environments { resolveEnv };
-import mir::full::records { EnvEntry, entryAt, envEntries, listItems, mergeEntries, nodeAt, statementAt };
-import mir::pack::proofs { PackTerm, ghostValidationAt, validationAt, termView, termItems, withoutAscription };
+import mir::full::records { EnvEntry, entryAt };
+import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind, parseImplCheckName };
 import mir::ownership::common { sortedOrder, intAt, stringLess };
-import mir::encode::wire { StorageInfo, FnInfo, LocalInfo, LoopInfo, constKeyAt, parseFnInfo };
+import mir::encode::wire {
+    StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, constKeyAt, fnTableContains, fnTableIndex,
+    isFnConstTokens, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitNodeAt, splitStatementAt,
+    splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription
+};
 import mir::encode::types {
-    TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType, noType,
+    SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep, OptType, noType,
+    buildSharedEnvData, splitEnvLookup,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
     fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
     typeContainsReferences, listHasString
@@ -334,48 +337,219 @@ fn scanLocalLiveness(block: &LocalLiveBlock, out: HashSet<Int>) -> LocalLiveScan
     return LocalLiveScan { liveIn: live, result: LocalBlockLiveness { afters: afters, liveOut: out } };
 };
 
-// Validation observations can extend the statement transfers before solving.
-fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
-    let predecessors: HashMap<Int, List<Int>> = HashMap::new();
-    let queued: HashSet<Int> = HashSet::new();
-    ids = [];
-    for i in 0..size(blocks) {
-        block = get(blocks, i);
-        ids = push(ids, block.id);
-        queued = queued.insert(i);
-        for succ in &block.successors {
-            ps = predecessors.lookup(succ, emptyIntList());
-            predecessors = predecessors.insert(succ, push(ps, i));
+struct DenseLocals { ids: List<Int>, index: HashMap<Int, Int> };
+struct BlockGenKill { gen: List<Bool>, kill: List<Bool> };
+
+fn makeBoolList(n: Int, val: Bool) -> List<Bool> ~ {
+    out = [];
+    if n > 0 {
+        for i in 0..n { out = push(out, val); };
+    };
+    return out;
+};
+
+fn setBoolAt(bits: List<Bool>, idx: Int, val: Bool) -> List<Bool> ~ {
+    if idx >= 0 && idx < size(&bits) { return set(bits, idx, val); };
+    return bits;
+};
+
+fn addDenseLocal(id: Int, acc: DenseLocals) -> DenseLocals ~ {
+    accIds = acc.ids;
+    accIndex = acc.index;
+    if accIndex.contains(&id) { return DenseLocals { ids: accIds, index: accIndex }; };
+    idx = size(&accIds);
+    return DenseLocals { ids: push(accIds, id), index: accIndex.insert(id, idx) };
+};
+
+fn applyDenseGen(bits: List<Bool>, gen: &List<Int>) -> List<Bool> ~ {
+    for li in gen {
+        if li >= 0 && li < size(&bits) { bits = set(bits, li, true); };
+    };
+    return bits;
+};
+
+fn intersectBoolLists(acc: List<Bool>, other: &List<Bool>, limit: Int) -> List<Bool> ~ {
+    n = size(&acc);
+    if n = 0 { return acc; };
+    for k in 0..n {
+        if k < size(&acc) {
+            keep = get(&acc, k) && k < limit && k < size(other) && get(other, k);
+            if get(&acc, k) != keep { acc = set(acc, k, keep); };
         };
     };
-    pending = sortedOrder(&ids);
-    let entries: HashMap<Int, HashSet<Int>> = HashMap::new();
-    let results: HashMap<Int, LocalBlockLiveness> = HashMap::new();
-    while size(&pending) > 0 ~ {
-        i = intAt(&pending, size(&pending) - 1);
-        pending = pop(pending);
-        queued = queued.remove(&i);
-        if i >= 0 && i < size(blocks) {
-            block = get(blocks, i);
-            let out: HashSet<Int> = HashSet::new();
-            for succ in &block.successors {
-                succIn = entries.lookup(succ, HashSet::new());
-                for local in succIn.elements() { out = out.insert(local); };
+    return acc;
+};
+
+fn boolListsDiffer(a: &List<Bool>, b: &List<Bool>) -> Bool ~ {
+    na = size(a);
+    if na != size(b) { return true; };
+    for k in 0..na {
+        if get(a, k) != get(b, k) { return true; };
+    };
+    return false;
+};
+
+fn boolListToSet(bits: &List<Bool>, allIds: &List<Int>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    n = size(bits);
+    m = size(allIds);
+    for li in 0..n {
+        if li < m && get(bits, li) {
+            out = out.insert(get(allIds, li));
+        };
+    };
+    return out;
+};
+
+fn applyLiveTransferGenKill(transfer: &LocalLiveTransfer, localIdx: &HashMap<Int, Int>, gk: BlockGenKill) -> BlockGenKill ~ {
+    gen = gk.gen;
+    kill = gk.kill;
+    if transfer.def.found && localIdx.contains(&transfer.def.value) {
+        di = localIdx.lookup(&transfer.def.value, 0 - 1);
+        gen = setBoolAt(gen, di, false);
+        kill = setBoolAt(kill, di, true);
+    };
+    for u in &transfer.uses {
+        if localIdx.contains(&u) {
+            ui = localIdx.lookup(&u, 0 - 1);
+            gen = setBoolAt(gen, ui, true);
+        };
+    };
+    return BlockGenKill { gen: gen, kill: kill };
+};
+
+fn blockGenKill(block: &LocalLiveBlock, localIdx: &HashMap<Int, Int>, lCount: Int) -> BlockGenKill ~ {
+    gk = BlockGenKill { gen: makeBoolList(lCount, false), kill: makeBoolList(lCount, false) };
+    gk = applyLiveTransferGenKill(&block.terminator, localIdx, gk);
+    i = size(&block.statements);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(block.statements); }] ~ {
+        i = i - 1;
+        gk = applyLiveTransferGenKill(get(&block.statements, i), localIdx, gk);
+    };
+    return gk;
+};
+
+fn computeLiveOutBits(nLocals: Int, succs: &List<Int>, liveIns: &List<List<Bool>>) -> List<Bool> ~ {
+    out = makeBoolList(nLocals, false);
+    nBlocks = size(liveIns);
+    n = size(&out);
+    for si in succs {
+        if si >= 0 && si < nBlocks {
+            sIn = get(liveIns, si);
+            for k in 0..n {
+                if k < size(&out) && k < size(sIn) && !get(&out, k) && get(sIn, k) {
+                    out = set(out, k, true);
+                };
             };
-            scan = scanLocalLiveness(block, out);
-            results = results.insert(block.id, scan.result);
-            old = entries.lookup(&block.id, HashSet::new());
-            // Entry sets only grow from bottom, so equal cardinality means equal sets.
-            if scan.liveIn.size() != old.size() {
-                entries = entries.insert(block.id, scan.liveIn);
-                for pred in predecessors.lookup(&block.id, emptyIntList()) {
-                    if !queued.contains(pred) {
-                        queued = queued.insert(pred);
-                        pending = push(pending, pred);
+        };
+    };
+    return out;
+};
+
+fn nextLiveInBits(nLocals: Int, succs: &List<Int>, gen: &List<Bool>, kill: &List<Bool>, liveIns: &List<List<Bool>>) -> List<Bool> ~ {
+    if size(succs) = 0 { return clone(gen); };
+    out = computeLiveOutBits(nLocals, succs, liveIns);
+    n = size(gen);
+    res = [];
+    for k in 0..n {
+        v = get(gen, k) || (k < size(&out) && get(&out, k) && (k >= size(kill) || !get(kill, k)));
+        res = push(res, v);
+    };
+    return res;
+};
+
+// Validation observations can extend the statement transfers before solving.
+fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
+    bCount = size(blocks);
+    if bCount = 0 { return HashMap::new(); };
+    let blockIdx: HashMap<Int, Int> = HashMap::new();
+    ids = [];
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        ids = push(ids, blk.id);
+        blockIdx = blockIdx.insert(blk.id, i);
+    };
+    locals = DenseLocals { ids: [], index: HashMap::new() };
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        for st in &blk.statements {
+            if st.def.found { locals = addDenseLocal(st.def.value, locals); };
+            for u in &st.uses { locals = addDenseLocal(u, locals); };
+        };
+        if blk.terminator.def.found { locals = addDenseLocal(blk.terminator.def.value, locals); };
+        for u in &blk.terminator.uses { locals = addDenseLocal(u, locals); };
+    };
+    allIds = locals.ids;
+    localIdx = locals.index;
+    lCount = size(&allIds);
+
+    denseSuccs = [];
+    densePreds = [];
+    for i in 0..bCount { densePreds = push(densePreds, emptyIntList()); };
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        sList = [];
+        for succ in &blk.successors {
+            if blockIdx.contains(&succ) {
+                si = blockIdx.lookup(&succ, 0 - 1);
+                if si >= 0 && si < bCount {
+                    sList = push(sList, si);
+                    if si < size(&densePreds) {
+                        ps = clone(get(&densePreds, si));
+                        densePreds = set(densePreds, si, push(ps, i));
                     };
                 };
             };
         };
+        denseSuccs = push(denseSuccs, sList);
+    };
+
+    emptyBits = makeBoolList(lCount, false);
+    blockGen = [];
+    blockKill = [];
+    liveIns = [];
+    for i in 0..bCount {
+        gk = blockGenKill(get(blocks, i), &localIdx, lCount);
+        blockGen = push(blockGen, gk.gen);
+        blockKill = push(blockKill, gk.kill);
+        liveIns = push(liveIns, clone(emptyBits));
+    };
+
+    inQueue = makeBoolList(bCount, true);
+    pending = sortedOrder(&ids);
+    while size(&pending) > 0 ~ {
+        i = intAt(&pending, size(&pending) - 1);
+        pending = pop(pending);
+        inQueue = setBoolAt(inQueue, i, false);
+        if i >= 0 && i < bCount && i < size(&denseSuccs) && i < size(&blockGen) && i < size(&blockKill) && i < size(&liveIns) {
+            newIn = nextLiveInBits(lCount, get(&denseSuccs, i), get(&blockGen, i), get(&blockKill, i), &liveIns);
+            if boolListsDiffer(&newIn, get(&liveIns, i)) {
+                liveIns = set(liveIns, i, newIn);
+                if i < size(&densePreds) {
+                    for pred in get(&densePreds, i) {
+                        if pred >= 0 && pred < size(&inQueue) && !get(&inQueue, pred) {
+                            inQueue = set(inQueue, pred, true);
+                            pending = push(pending, pred);
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    let results: HashMap<Int, LocalBlockLiveness> = HashMap::new();
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        let outSet: HashSet<Int> = HashSet::new();
+        if i < size(&denseSuccs) {
+            succs = get(&denseSuccs, i);
+            if size(succs) > 0 {
+                outBits = computeLiveOutBits(lCount, succs, &liveIns);
+                outSet = boolListToSet(&outBits, &allIds);
+            };
+        };
+        scan = scanLocalLiveness(blk, outSet);
+        results = results.insert(blk.id, scan.result);
     };
     return results;
 };
@@ -395,27 +569,27 @@ fn useValidationOperand(op: &List<Token>, uses: ValidationUses) -> ValidationUse
     return ValidationUses { observed: true, locals: addLocalUse(uses.locals, operandLocalTok(op)), ..uses };
 };
 
-fn validationTermUses(arena: &List<AstNode>, env: &List<EnvEntry>, bound: &List<String>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+fn validationTermUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, bound: &List<String>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
     if !uses.ok { return uses; };
-    term = termView(arena, withoutAscription(arena, id));
+    term = splitTermView(base, extra, splitWithoutAscription(base, extra, id));
     match term {
         PackTerm::Atom { n: n } => {
-            key = nameValue(arena, n);
+            key = splitNameValue(base, extra, n);
             for binder in bound { if binder = key { return uses; }; };
-            at = entryAt(env, &key);
-            if at >= 0 && at < size(env) { return useValidationOperand(&get(env, at).value, uses); };
+            lu = splitEnvLookup(sharedData, env, &key);
+            if lu.found { return useValidationOperand(&lu.value, uses); };
             return uses;
         },
         PackTerm::Call { f: f, xs: xs } => {
-            out = validationTermUses(arena, env, bound, f, uses);
-            for arg in termItems(arena, xs) { out = validationTermUses(arena, env, bound, arg, out); };
+            out = validationTermUses(base, extra, sharedData, env, bound, f, uses);
+            for arg in splitTermItems(base, extra, xs) { out = validationTermUses(base, extra, sharedData, env, bound, arg, out); };
             return out;
         },
         PackTerm::Quantifier { n: n, gs: gs, b: b } => {
-            scope = push(clone(bound), nameValue(arena, n));
+            scope = push(clone(bound), splitNameValue(base, extra, n));
             out = uses;
-            for guard in termItems(arena, gs) { out = validationTermUses(arena, env, &scope, guard, out); };
-            return validationTermUses(arena, env, &scope, b, out);
+            for guard in splitTermItems(base, extra, gs) { out = validationTermUses(base, extra, sharedData, env, &scope, guard, out); };
+            return validationTermUses(base, extra, sharedData, env, &scope, b, out);
         },
         PackTerm::Bound { n: n } => { return uses; },
         PackTerm::Constant { v: v } => { return uses; },
@@ -424,29 +598,46 @@ fn validationTermUses(arena: &List<AstNode>, env: &List<EnvEntry>, bound: &List<
     };
 };
 
-fn validationUses(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
-    node = nodeAt(arena, validationAt(arena, id));
+fn addSharedValidationUses(sd: &SharedEnvData, own: &List<EnvEntry>, out: ValidationUses) -> ValidationUses ~ {
+    if size(&sd.entries) > 0 {
+        out = ValidationUses { observed: true, ..out };
+    };
+    if sd.hasCopy {
+        for entry in &sd.entries {
+            if entryAt(own, &entry.name) < 0 {
+                out = useValidationOperand(&entry.value, out);
+            };
+        };
+    };
+    return out;
+};
+
+fn validationUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+    node = splitNodeAt(base, extra, splitValidationAt(base, extra, id));
     if !(node is AstNode::Validation) { return ValidationUses { ok: false, ..uses }; };
     v = (node as AstNode::Validation).value;
     let bound: List<String> = [];
     match v {
-        AstValidation::ProofAssert { p: p } => { return validationTermUses(arena, env, &bound, p, uses); },
-        AstValidation::Assume { p: p } => { return validationTermUses(arena, env, &bound, p, uses); },
-        AstValidation::AssignProofVar { n: n, e: e } => { return validationTermUses(arena, env, &bound, e, uses); },
+        AstValidation::ProofAssert { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
+        AstValidation::Assume { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
+        AstValidation::AssignProofVar { n: n, e: e } => { return validationTermUses(base, extra, sharedData, env, &bound, e, uses); },
         AstValidation::Rewrite { r: r } => {
             out = uses;
-            for entry in env { out = useValidationOperand(&entry.value, out); };
+            for entry in &env.own { out = useValidationOperand(&entry.value, out); };
+            if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+                out = addSharedValidationUses(&get(sharedData, env.sharedIdx), &env.own, out);
+            };
             return out;
         },
     };
 };
 
-fn validationClauseUses(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, uses: ValidationUses) -> ValidationUses ~ {
-    payload = statementAt(arena, id);
+fn validationClauseUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, id: Int, uses: ValidationUses) -> ValidationUses ~ {
+    payload = splitStatementAt(base, extra, id);
     if !(payload is AstStatement::Block) { return ValidationUses { ok: false, ..uses }; };
     out = uses;
-    for clause in listItems(arena, (payload as AstStatement::Block).xs) {
-        out = validationUses(arena, env, clause, out);
+    for clause in splitListItems(base, extra, (payload as AstStatement::Block).xs) {
+        out = validationUses(base, extra, sharedData, env, clause, out);
     };
     return out;
 };
@@ -457,18 +648,44 @@ fn validationPeek(locals: List<Int>) -> LocalLiveTransfer ~ {
 
 struct ValidationLivenessResult { ok: Bool, blocks: HashMap<Int, LocalBlockLiveness> };
 
-fn resolveLoopEnv(row: &List<Token>, shared: &List<List<Token>>) -> List<EnvEntry> ~ {
-    own = envEntries(row, 0);
-    id = integerAt(row, 0);
-    if id.ok && id.value >= 0 && id.value < size(shared) {
-        return mergeEntries(&own, envEntries(get(shared, id.value), 0));
+fn validationLivenessWithFlag(
+    base: &List<AstNode>,
+    extra: &List<AstNode>,
+    sharedData: &List<SharedEnvData>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo,
+    needMap: Bool
+) -> ValidationLivenessResult ~ {
+    if !needMap {
+        for block in &fnInfo.blocks {
+            n = size(&block.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    row = get(&block.lines, i);
+                    id = ghostValidationAt(row);
+                    if id >= 0 {
+                        env = splitEnvOf(row);
+                        uses = validationUses(base, extra, sharedData, &env, id, noValidationUses());
+                        if !uses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
+                    };
+                };
+                endUses = noValidationUses();
+                for loop in &fnInfo.loops {
+                    if loop.header = block.id {
+                        endUses = validationClauseUses(base, extra, sharedData, &loop.env, loop.invariantNode, endUses);
+                    };
+                };
+                term = get(&block.lines, n - 1);
+                if wordIs(term, 0, "return") {
+                    endUses = validationClauseUses(base, extra, sharedData, &fnInfo.env, fnInfo.ensuresNode, endUses);
+                };
+                if !endUses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
+            };
+        };
+        return ValidationLivenessResult { ok: true, blocks: HashMap::new() };
     };
-    return own;
-};
-
-fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> ValidationLivenessResult ~ {
-    arena = &prog.arena;
-    shared = &prog.shared;
     held = heldParams(storage, table, fns, fnInfo);
     blocks = [];
     for block in &fnInfo.blocks {
@@ -479,8 +696,8 @@ fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTab
                 row = get(&block.lines, i);
                 id = ghostValidationAt(row);
                 if id >= 0 {
-                    env = resolveEnv(row, shared);
-                    uses = validationUses(arena, &env, id, noValidationUses());
+                    env = splitEnvOf(row);
+                    uses = validationUses(base, extra, sharedData, &env, id, noValidationUses());
                     if !uses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
                     stmts = push(stmts, validationPeek(uses.locals));
                 } else { stmts = push(stmts, localStmtTransfer(row)); };
@@ -490,8 +707,7 @@ fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTab
         endUses = noValidationUses();
         for loop in &fnInfo.loops {
             if loop.header = block.id {
-                env = resolveLoopEnv(&loop.envTokens, shared);
-                endUses = validationClauseUses(arena, &env, loop.invariantNode, endUses);
+                endUses = validationClauseUses(base, extra, sharedData, &loop.env, loop.invariantNode, endUses);
             };
         };
         if wordIs(&term, 0, "return") {
@@ -500,8 +716,7 @@ fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTab
                     endUses = ValidationUses { observed: true, locals: push(endUses.locals, param.localId), ..endUses };
                 };
             };
-            env = resolveEnv(&fnInfo.envTokens, shared);
-            endUses = validationClauseUses(arena, &env, fnInfo.ensuresNode, endUses);
+            endUses = validationClauseUses(base, extra, sharedData, &fnInfo.env, fnInfo.ensuresNode, endUses);
             if fnInfo.hasReturn { endUses = ValidationUses { observed: true, locals: push(endUses.locals, 0), ..endUses }; };
         };
         if !endUses.ok { return ValidationLivenessResult { ok: false, blocks: HashMap::new() }; };
@@ -510,6 +725,24 @@ fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTab
         blocks = push(blocks, localLiveBlock(block.id, term, stmts));
     };
     return ValidationLivenessResult { ok: true, blocks: solveLocalLiveness(&blocks) };
+};
+
+fn validationLivenessWith(
+    base: &List<AstNode>,
+    extra: &List<AstNode>,
+    sharedData: &List<SharedEnvData>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo
+) -> ValidationLivenessResult ~ {
+    return validationLivenessWithFlag(base, extra, sharedData, storage, table, fns, fnInfo, true);
+};
+
+fn validationLiveness(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> ValidationLivenessResult ~ {
+    sharedData = buildSharedEnvData(&prog.shared);
+    let emptyExtra: List<AstNode> = [];
+    return validationLivenessWith(&prog.arena, &emptyExtra, &sharedData, storage, table, fns, fnInfo);
 };
 
 // Matches SelfHostedMir.predecessorEdges
@@ -635,22 +868,76 @@ struct BorrowsAgreedResult {
 };
 impl Clone for BorrowsAgreedResult { };
 
-fn identityCallSource(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, call: &ParsedCall) -> OptInt ~ {
+fn identityCallSourceFor(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo, call: &ParsedCall) -> OptInt ~ {
     absent = OptInt { found: false, value: 0 };
-    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return absent; };
-    callee = fns.lookup(&call.calleeName, clone(fnInfo));
     if size(&callee.specFrom) != 1 { return absent; };
-    pnames = paramNamesOf(&callee);
+    pnames = paramNamesOf(callee);
     idx = indexOfName(&pnames, get(&callee.specFrom, 0));
     if idx < 0 || idx >= size(&call.args) { return absent; };
-    if !identityResult(storage, table, &callee, idx) { return absent; };
+    if !identityResult(storage, table, callee, idx) { return absent; };
     arg = get(&call.args, idx);
     if !wordIs(arg, 0, "copy") { return absent; };
     return operandLocalTok(arg);
 };
 
+fn identityCallSource(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, call: &ParsedCall) -> OptInt ~ {
+    absent = OptInt { found: false, value: 0 };
+    if !call.isCall || !call.isDirectFn { return absent; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return absent; };
+    return identityCallSourceFor(storage, table, &get(fns.items, fi), call);
+};
+
+fn fnHasBorrowStmt(fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assign") && (wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut")) {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn fnHasBorrowOrAssignRef(fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assignref") { return true; };
+                if wordIs(line, 0, "assign") && (wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut")) {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn localInfoIsTracked(storage: &StorageInfo, table: &TypeTable, d: &LocalInfo) -> Bool ~ {
+    if referenceType(&d.ty) { return true; };
+    return typeContainsReferences(storage, table, &d.ty);
+};
+
+fn fnHasTrackedLocal(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
+    for lid in &fnInfo.localIds {
+        if fnInfo.locals.contains(lid) && localInfoIsTracked(storage, table, fnInfo.locals.lookupRef(lid)) {
+            return true;
+        };
+    };
+    return false;
+};
+
 // Matches SelfHostedMir.borrowsAgreed
-fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
+fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> BorrowsAgreedResult ~ {
+    if !fnHasBorrowStmt(fnInfo) {
+        return BorrowsAgreedResult { known: HashMap::new(), knownKeys: [], conflicted: HashSet::new() };
+    };
     seeds = [];
     edges = [];
     for blk in &fnInfo.blocks {
@@ -758,7 +1045,7 @@ fn addBorrowSource(sources: HashMap<Int, List<BorrowSource>>, dest: Int, src: Bo
     return sources.insert(dest, push(previous, src));
 };
 
-fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
+fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
     let sources: HashMap<Int, List<BorrowSource>> = HashMap::new();
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -820,13 +1107,27 @@ fn pruneTrackedBorrows(sources: &HashMap<Int, List<BorrowSource>>, params: &List
     return tracked;
 };
 
-fn trackedBorrows(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> TrackedBorrows ~ {
-    agreed = borrowsAgreed(storage, table, fns, fnInfo);
+fn trackedBorrowsFromAgreed(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo,
+    known: HashMap<Int, PlaceVal>,
+    knownKeys: &List<Int>
+) -> TrackedBorrows ~ {
+    if size(knownKeys) = 0 {
+        return TrackedBorrows { places: known, keys: [] };
+    };
     sources = borrowSources(storage, table, fns, fnInfo);
     keys = [];
-    order = sortedOrder(&agreed.knownKeys);
-    for i in &order { keys = push(keys, intAt(&agreed.knownKeys, i)); };
-    return pruneTrackedBorrows(&sources, &fnInfo.params, TrackedBorrows { places: agreed.known, keys: keys });
+    order = sortedOrder(knownKeys);
+    for i in &order { keys = push(keys, intAt(knownKeys, i)); };
+    return pruneTrackedBorrows(&sources, &fnInfo.params, TrackedBorrows { places: known, keys: keys });
+};
+
+fn trackedBorrows(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> TrackedBorrows ~ {
+    agreed = borrowsAgreed(storage, table, fns, fnInfo);
+    return trackedBorrowsFromAgreed(storage, table, fns, fnInfo, agreed.known, &agreed.knownKeys);
 };
 
 // Matches SelfHostedMir.resolveRef
@@ -926,12 +1227,12 @@ fn writeReach(alias: &AliasEffects, root: Int) -> List<Int> ~ {
     return out;
 };
 
-fn skipsHeldEffects(fns: &HashMap<String, FnInfo>, call: &ParsedCall) -> Bool ~ {
-    return call.isDirectFn && (call.calleeName.startsWith("builtin::") || !fns.contains(&call.calleeName));
+fn skipsHeldEffects(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
+    return call.isDirectFn && (call.calleeName.startsWith("builtin::") || !fnTableContains(fns, &call.calleeName));
 };
 
-fn heldStale(fns: &HashMap<String, FnInfo>, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
-    if skipsHeldEffects(fns, call) { return []; };
+fn heldStale(fns: &FnTable, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+    if alias.holders.size() = 0 || skipsHeldEffects(fns, call) { return []; };
     for arg in &call.args {
         l = operandLocalTok(arg);
         if l.found && HashSet::contains(&alias.holders, &l.value) {
@@ -941,56 +1242,107 @@ fn heldStale(fns: &HashMap<String, FnInfo>, alias: &AliasEffects, call: &ParsedC
     return [];
 };
 
-fn callChangesOf(fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+fn directCallChangesFor(callee: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
+    out = [];
+    if size(&callee.specMutParams) = 0 { return out; };
+    names = paramNamesOf(callee);
+    for i in 0..size(&names) {
+        if i < size(&call.args) && listHasString(&callee.specMutParams, get(&names, i)) {
+            l = operandLocalTok(get(&call.args, i));
+            if l.found {
+                for reached in writeReach(alias, l.value) { out = pushUniqueInt(out, reached); };
+            };
+        };
+    };
+    return out;
+};
+
+fn callChangesOf(fns: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
     out = [];
     if call.isDirectFn && !skipsHeldEffects(fns, call) {
-        callee = fns.lookup(&call.calleeName, clone(fnInfo));
-        names = paramNamesOf(&callee);
-        for i in 0..size(&names) {
-            if i < size(&call.args) && listHasString(&callee.specMutParams, get(&names, i)) {
-                l = operandLocalTok(get(&call.args, i));
-                if l.found {
-                    for reached in writeReach(alias, l.value) { out = pushUniqueInt(out, reached); };
-                };
-            };
+        fi = fnTableIndex(fns, &call.calleeName);
+        if fi >= 0 && fi < size(&fns.items) {
+            out = directCallChangesFor(&get(fns.items, fi), alias, call);
         };
     };
     for l in heldStale(fns, alias, call) { out = pushUniqueInt(out, l); };
     return out;
 };
 
-fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> AliasEffects ~ {
-    borrows = trackedBorrows(storage, table, fns, fnInfo);
-    let unplaced: HashSet<Int> = HashSet::new();
-    let refRoots: HashSet<Int> = HashSet::new();
-    let holders: HashSet<Int> = HashSet::new();
-    for l in &fnInfo.localIds {
-        d = fnInfo.locals.lookup(l, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
-        if !borrows.places.contains(l) {
-            if holdsRef(storage, table, &d.ty) { unplaced = unplaced.insert(l); };
-            if isMutRef(&d.ty) && !intListHas(&fnInfo.mutBorrowed, l) { refRoots = refRoots.insert(l); };
-        };
-        referent = unref(&d.ty);
-        if holdsMutRef(storage, table, &referent) { holders = holders.insert(l); };
+struct AliasLocalSets { unplaced: HashSet<Int>, refRoots: HashSet<Int>, holders: HashSet<Int> };
+
+fn classifyAliasLocal(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    borrows: &HashMap<Int, PlaceVal>,
+    mutBorrowed: &List<Int>,
+    l: Int,
+    d: &LocalInfo,
+    acc: AliasLocalSets
+) -> AliasLocalSets ~ {
+    unplaced = acc.unplaced;
+    refRoots = acc.refRoots;
+    holders = acc.holders;
+    if !borrows.contains(&l) {
+        if holdsRef(storage, table, &d.ty) { unplaced = unplaced.insert(l); };
+        if isMutRef(&d.ty) && !intListHas(mutBorrowed, l) { refRoots = refRoots.insert(l); };
     };
-    ids = [];
-    for block in &fnInfo.blocks { ids = push(ids, block.id); };
+    referent = unref(&d.ty);
+    if holdsMutRef(storage, table, &referent) { holders = holders.insert(l); };
+    return AliasLocalSets { unplaced: unplaced, refRoots: refRoots, holders: holders };
+};
+
+struct AliasWithConflicted { alias: AliasEffects, conflicted: HashSet<Int> };
+
+fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> AliasWithConflicted ~ {
+    hasBorrow = fnHasBorrowStmt(fnInfo);
+    agreed = BorrowsAgreedResult { known: HashMap::new(), knownKeys: [], conflicted: HashSet::new() };
+    if hasBorrow { agreed = borrowsAgreed(storage, table, fns, fnInfo); };
+    agreedKnown = agreed.known;
+    agreedKeys = agreed.knownKeys;
+    conflicted = agreed.conflicted;
+    borrows = trackedBorrowsFromAgreed(storage, table, fns, fnInfo, agreedKnown, &agreedKeys);
+    sets = AliasLocalSets { unplaced: HashSet::new(), refRoots: HashSet::new(), holders: HashSet::new() };
+    for l in &fnInfo.localIds {
+        if fnInfo.locals.contains(l) {
+            sets = classifyAliasLocal(storage, table, &borrows.places, &fnInfo.mutBorrowed, l, fnInfo.locals.lookupRef(l), sets);
+        };
+    };
+    needLeaks = size(&borrows.keys) > 0 || size(&fnInfo.mutBorrowed) > 0 || hasBorrow;
     leaks = [];
     calls = [];
-    for i in sortedOrder(&ids) {
-        if i >= 0 && i < size(&fnInfo.blocks) {
-            block = get(&fnInfo.blocks, i);
+    if needLeaks {
+        ids = [];
+        for block in &fnInfo.blocks { ids = push(ids, block.id); };
+        for i in sortedOrder(&ids) {
+            if i >= 0 && i < size(&fnInfo.blocks) {
+                block = get(&fnInfo.blocks, i);
+                n = size(&block.lines);
+                if n > 0 {
+                    for s in 0..n - 1 {
+                        leaks = statementLeaks(leaks, get(&block.lines, s), &borrows, fnInfo, storage, table);
+                    };
+                    term = get(&block.lines, n - 1);
+                    if wordIs(term, 0, "call") {
+                        call = parseCallTerm(term);
+                        if call.isCall { calls = push(calls, AliasCall { block: block.id, call: call }); };
+                    };
+                };
+            };
+        };
+        for row in &calls { leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo); };
+    } else {
+        for block in &fnInfo.blocks {
             n = size(&block.lines);
             if n > 0 {
-                for s in 0..n - 1 {
-                    leaks = statementLeaks(leaks, get(&block.lines, s), &borrows, fnInfo, storage, table);
+                term = get(&block.lines, n - 1);
+                if wordIs(term, 0, "call") {
+                    call = parseCallTerm(term);
+                    if call.isCall { calls = push(calls, AliasCall { block: block.id, call: call }); };
                 };
-                call = parseCallTerm(get(&block.lines, n - 1));
-                if call.isCall { calls = push(calls, AliasCall { block: block.id, call: call }); };
             };
         };
     };
-    for row in &calls { leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo); };
     let escaped: HashSet<Int> = HashSet::new();
     let escapedPaths: HashMap<Int, List<List<RefStepVal>>> = HashMap::new();
     // Map.fromListWith (++) puts each later path first, without removing duplicates.
@@ -1002,92 +1354,191 @@ fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, Fn
         escapedPaths = escapedPaths.insert(top.root, push(paths, path));
         escaped = escaped.insert(top.root);
     };
-    alias = AliasEffects { borrows: borrows, escaped: escaped, escapedPaths: escapedPaths, unplaced: unplaced, refRoots: refRoots, holders: holders, callChanges: HashMap::new() };
+    alias = AliasEffects { borrows: borrows, escaped: escaped, escapedPaths: escapedPaths, unplaced: sets.unplaced, refRoots: sets.refRoots, holders: sets.holders, callChanges: HashMap::new() };
     let callChanges: HashMap<Int, List<Int>> = HashMap::new();
     for row in &calls {
         callChanges = callChanges.insert(row.block, callChangesOf(fns, fnInfo, &alias, &row.call));
     };
-    return AliasEffects { callChanges: callChanges, ..alias };
+    return AliasWithConflicted { alias: AliasEffects { callChanges: callChanges, ..alias }, conflicted: conflicted };
+};
+
+fn aliasingOf(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> AliasEffects ~ {
+    return aliasingOfWithConflicted(storage, table, fns, fnInfo).alias;
 };
 
 // Matches SelfHostedMir.definitelyAssigned
 fn definitelyAssigned(borrows: &HashMap<Int, PlaceVal>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
-    let everything: HashSet<Int> = HashSet::new();
-    for lid in &fnInfo.localIds { everything = everything.insert(lid); };
-    let paramSet: HashSet<Int> = HashSet::new();
-    for p in &fnInfo.params { paramSet = paramSet.insert(p); };
-    let ins: HashMap<Int, HashSet<Int>> = HashMap::new();
-    let predMap: HashMap<Int, List<Int>> = HashMap::new();
-    for blk in &fnInfo.blocks {
-        if blk.id = 0 { ins = ins.insert(0, clone(paramSet)); }
-        else { ins = ins.insert(blk.id, clone(everything)); };
-        term = blockTermLine(blk);
-        succs = termSuccessors(&term);
-        for t in &succs {
-            ps = predMap.lookup(t, emptyIntList());
-            predMap = predMap.insert(t, push(ps, blk.id));
-        };
+    bCount = size(&fnInfo.blocks);
+    if bCount = 0 { return HashMap::new(); };
+    let blockIdx: HashMap<Int, Int> = HashMap::new();
+    for bi in 0..bCount {
+        blockIdx = blockIdx.insert(get(&fnInfo.blocks, bi).id, bi);
     };
-    limit = size(&fnInfo.blocks) + 2;
-    iter = 0;
-    changed = true;
-    while changed && iter < limit ~ {
-        let outs: HashMap<Int, HashSet<Int>> = HashMap::new();
-        for blk in &fnInfo.blocks {
-            cur = clone(ins.lookup(&blk.id, HashSet::new()));
-            n = size(&blk.lines);
-            if n > 0 {
-                for si in 0..n - 1 {
-                    line = get(&blk.lines, si);
-                    if wordIs(line, 0, "assign") {
-                        cur = cur.insert(integerAt(line, 1).value);
-                    } else if wordIs(line, 0, "assignref") {
-                        r = integerAt(line, 1).value;
-                        cur = cur.insert(resolveRef(borrows, r).root);
+
+    locals = DenseLocals { ids: [], index: HashMap::new() };
+    for lid in &fnInfo.localIds {
+        locals = addDenseLocal(lid, locals);
+    };
+    numLocalIds = size(&locals.ids);
+    for p in &fnInfo.params {
+        locals = addDenseLocal(p, locals);
+    };
+
+    rawGens = [];
+    for bi in 0..bCount {
+        blk = get(&fnInfo.blocks, bi);
+        g = [];
+        n = size(&blk.lines);
+        if n > 0 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assign") {
+                    v = integerAt(line, 1).value;
+                    locals = addDenseLocal(v, locals);
+                    g = push(g, v);
+                } else if wordIs(line, 0, "assignref") {
+                    r = integerAt(line, 1).value;
+                    v = resolveRef(borrows, r).root;
+                    locals = addDenseLocal(v, locals);
+                    g = push(g, v);
+                };
+            };
+            call = parseCallTerm(get(&blk.lines, n - 1));
+            if call.isCall {
+                locals = addDenseLocal(call.dest, locals);
+                g = push(g, call.dest);
+            };
+        };
+        rawGens = push(rawGens, g);
+    };
+
+    allIds = locals.ids;
+    localIdx = locals.index;
+    lCount = size(&allIds);
+
+    gens = [];
+    for bi in 0..bCount {
+        dg = [];
+        if bi < size(&rawGens) {
+            for v in get(&rawGens, bi) {
+                if localIdx.contains(&v) {
+                    li = localIdx.lookup(&v, 0 - 1);
+                    if li >= 0 && li < lCount { dg = push(dg, li); };
+                };
+            };
+        };
+        gens = push(gens, dg);
+    };
+
+    succs = [];
+    preds = [];
+    for bi in 0..bCount { preds = push(preds, emptyIntList()); };
+    for bi in 0..bCount {
+        blk = get(&fnInfo.blocks, bi);
+        term = blockTermLine(blk);
+        ts = termSuccessors(&term);
+        sList = [];
+        for t in &ts {
+            if blockIdx.contains(&t) {
+                ti = blockIdx.lookup(&t, 0 - 1);
+                if ti >= 0 && ti < bCount {
+                    sList = push(sList, ti);
+                    if ti < size(&preds) {
+                        ps = clone(get(&preds, ti));
+                        preds = set(preds, ti, push(ps, bi));
                     };
                 };
-                call = parseCallTerm(get(&blk.lines, n - 1));
-                if call.isCall { cur = cur.insert(call.dest); };
             };
-            outs = outs.insert(blk.id, cur);
         };
-        let nextIns: HashMap<Int, HashSet<Int>> = HashMap::new();
-        diff = false;
-        for blk in &fnInfo.blocks {
-            old = ins.lookup(&blk.id, HashSet::new());
-            if blk.id = 0 {
-                nextIns = nextIns.insert(0, old);
-            } else if predMap.contains(&blk.id) {
-                ps = predMap.lookup(&blk.id, emptyIntList());
-                if size(&ps) = 0 { nextIns = nextIns.insert(blk.id, old); } else {
-                inter = clone(outs.lookup(get(&ps, 0), HashSet::new()));
-                for pi in 1..size(&ps) {
-                    other = outs.lookup(get(&ps, pi), HashSet::new());
-                    let kept: HashSet<Int> = HashSet::new();
-                    for lid in &fnInfo.localIds {
-                        if HashSet::contains(&inter, lid) && HashSet::contains(&other, lid) {
-                            kept = kept.insert(lid);
+        succs = push(succs, sList);
+    };
+
+    allTrue = makeBoolList(lCount, false);
+    if numLocalIds > 0 {
+        for li in 0..numLocalIds {
+            allTrue = setBoolAt(allTrue, li, true);
+        };
+    };
+    paramBits = makeBoolList(lCount, false);
+    for p in &fnInfo.params {
+        if localIdx.contains(&p) {
+            paramBits = setBoolAt(paramBits, localIdx.lookup(&p, 0 - 1), true);
+        };
+    };
+
+    ins = [];
+    outs = [];
+    isEntry = makeBoolList(bCount, false);
+    for bi in 0..bCount {
+        blk = get(&fnInfo.blocks, bi);
+        inBits = clone(allTrue);
+        if blk.id = 0 {
+            inBits = clone(paramBits);
+            isEntry = setBoolAt(isEntry, bi, true);
+        };
+        outBits = clone(inBits);
+        if bi < size(&gens) { outBits = applyDenseGen(outBits, get(&gens, bi)); };
+        ins = push(ins, inBits);
+        outs = push(outs, outBits);
+    };
+
+    inQueue = makeBoolList(bCount, false);
+    queue = [];
+    for r in 0..bCount {
+        bi = bCount - 1 - r;
+        if bi >= 0 && bi < size(&isEntry) && !get(&isEntry, bi) && bi < size(&preds) && size(get(&preds, bi)) > 0 {
+            inQueue = setBoolAt(inQueue, bi, true);
+            queue = push(queue, bi);
+        };
+    };
+
+    while size(&queue) > 0 ~ {
+        bi = intAt(&queue, size(&queue) - 1);
+        queue = pop(queue);
+        inQueue = setBoolAt(inQueue, bi, false);
+        if bi >= 0 && bi < bCount && bi < size(&preds) && bi < size(&ins) && bi < size(&outs) && bi < size(&gens) {
+            ps = get(&preds, bi);
+            if size(ps) > 0 {
+                p0 = get(ps, 0);
+                if p0 >= 0 && p0 < size(&outs) {
+                    newIn = clone(get(&outs, p0));
+                    if size(ps) > 1 {
+                        for pi in 1..size(ps) {
+                            pj = get(ps, pi);
+                            if pj >= 0 && pj < size(&outs) {
+                                newIn = intersectBoolLists(newIn, get(&outs, pj), numLocalIds);
+                            };
                         };
                     };
-                    inter = kept;
-                };
-                if inter.size() != old.size() { diff = true; }
-                else {
-                    for lid in &fnInfo.localIds {
-                        if HashSet::contains(&inter, lid) != HashSet::contains(&old, lid) { diff = true; };
+                    if boolListsDiffer(&newIn, get(&ins, bi)) {
+                        newOut = applyDenseGen(clone(newIn), get(&gens, bi));
+                        outChanged = boolListsDiffer(&newOut, get(&outs, bi));
+                        ins = set(ins, bi, newIn);
+                        if outChanged {
+                            outs = set(outs, bi, newOut);
+                            if bi < size(&succs) {
+                                for ti in get(&succs, bi) {
+                                    if ti >= 0 && ti < size(&isEntry) && !get(&isEntry, ti) && ti < size(&inQueue) && !get(&inQueue, ti) {
+                                        inQueue = set(inQueue, ti, true);
+                                        queue = push(queue, ti);
+                                    };
+                                };
+                            };
+                        };
                     };
                 };
-                nextIns = nextIns.insert(blk.id, inter);
-                };
-            } else {
-                nextIns = nextIns.insert(blk.id, old);
             };
         };
-        ins = nextIns;
-        changed = diff;
-        iter = iter + 1;
     };
-    return ins;
+
+    let result: HashMap<Int, HashSet<Int>> = HashMap::new();
+    for bi in 0..bCount {
+        blk = get(&fnInfo.blocks, bi);
+        if bi < size(&ins) {
+            result = result.insert(blk.id, boolListToSet(get(&ins, bi), &allIds));
+        };
+    };
+    return result;
 };
 
 // Reference-leaf analysis matching SelfHostedMir.referenceLeaves
@@ -1105,6 +1556,24 @@ fn prependLeafStep(st: RefStepVal, leaves: &List<RefLeaf>) -> List<RefLeaf> ~ {
         out = push(out, RefLeaf { path: p, ty: clone(lf.ty) });
     };
     return out;
+};
+
+fn enumReferenceLeaves(storage: &StorageInfo, table: &TypeTable, seen: List<String>, depth: Int, base: &String, d: &TypeDeclInfo) -> RefLeavesResult ~ {
+    if d.isStruct { return RefLeavesResult { ok: false, leaves: [] }; };
+    if depth >= 16 || listHasString(&seen, base) { return RefLeavesResult { ok: false, leaves: [] }; };
+    nextSeen = push(seen, clone(base));
+    out = [];
+    for v in &d.enumVariants {
+        vctor = clone(v.name);
+        if copyFind(&vctor, "::", 0) < 0 { vctor = clone(base).concat("::").concat(&v.name); };
+        for f in &v.fields {
+            sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
+            if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
+            prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(vctor), field: clone(f.name) }, &sub.leaves);
+            for lf in &prefixed { out = push(out, clone(lf)); };
+        };
+    };
+    return RefLeavesResult { ok: true, leaves: out };
 };
 
 fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String>, depth: Int, ty: &List<Token>) -> RefLeavesResult ~ {
@@ -1140,23 +1609,7 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
         key = clone(inst);
         if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
         if table.decls.contains(&key) {
-            d = table.decls.lookup(&key, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
-            if !d.isStruct {
-                if depth >= 16 || listHasString(&seen, &base) { return RefLeavesResult { ok: false, leaves: [] }; };
-                nextSeen = push(seen, clone(base));
-                out = [];
-                for v in &d.enumVariants {
-                    vctor = clone(v.name);
-                    if copyFind(&vctor, "::", 0) < 0 { vctor = clone(base).concat("::").concat(&v.name); };
-                    for f in &v.fields {
-                        sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
-                        if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
-                        prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(vctor), field: clone(f.name) }, &sub.leaves);
-                        for lf in &prefixed { out = push(out, clone(lf)); };
-                    };
-                };
-                return RefLeavesResult { ok: true, leaves: out };
-            };
+            return enumReferenceLeaves(storage, table, seen, depth, &base, table.decls.lookupRef(&key));
         };
     };
     return RefLeavesResult { ok: false, leaves: [] };
@@ -1332,13 +1785,15 @@ fn calleeWritesHeldSlots(storage: &StorageInfo, table: &TypeTable, callee: &FnIn
     return false;
 };
 
-fn heldCallWritesSlots(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, call: &ParsedCall) -> Bool ~ {
+fn heldCallWritesSlots(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, call: &ParsedCall) -> Bool ~ {
     if !call.isCall { return false; };
-    if !call.isDirectFn || !fns.contains(&call.calleeName) { return true; };
-    return calleeWritesHeldSlots(storage, table, fns.lookupRef(&call.calleeName));
+    if !call.isDirectFn { return true; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return true; };
+    return calleeWritesHeldSlots(storage, table, &get(fns.items, fi));
 };
 
-fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HeldParamsResult ~ {
+fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HeldParamsResult ~ {
     params = [];
     for param in &fnInfo.params {
         if !fnInfo.locals.contains(param) { return HeldParamsResult { ok: false, params: [] }; };
@@ -1446,7 +1901,30 @@ fn candidateUpdatesDescribed(storage: &StorageInfo, table: &TypeTable, callee: &
     return true;
 };
 
-fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, call: &ParsedCall) -> Bool ~ {
+fn candidateFromLocalsCovered(callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
+    if size(&callee.fromLocals) = 0 { return false; };
+    for param in &callee.fromLocals {
+        if !candidateFromArgument(callee, args, param) { return false; };
+    };
+    return true;
+};
+
+fn candidateCoveredCallee(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fnInfo: &FnInfo,
+    tracked: Bool,
+    dest: Int,
+    callee: &FnInfo,
+    args: &List<List<Token>>
+) -> Bool ~ {
+    if tracked {
+        if !localReferenceLeaves(storage, table, fnInfo, dest).ok || !candidateFromLocalsCovered(callee, args) { return false; };
+    };
+    return candidateUpdatesDescribed(storage, table, callee, args);
+};
+
+fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, call: &ParsedCall) -> Bool ~ {
     if !call.isCall { return true; };
     dest = call.dest;
     tracked = false;
@@ -1454,7 +1932,9 @@ fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<Stri
         decl = fnInfo.locals.lookupRef(&dest);
         tracked = referenceType(&(*decl).ty) || typeContainsReferences(storage, table, unref(&(*decl).ty));
     };
-    if !call.isDirectFn || !fns.contains(&call.calleeName) {
+    fi = 0 - 1;
+    if call.isDirectFn { fi = fnTableIndex(fns, &call.calleeName); };
+    if fi < 0 || fi >= size(&fns.items) {
         if tracked { return false; };
         for arg in &call.args {
             local = operandLocalTok(arg);
@@ -1462,17 +1942,10 @@ fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<Stri
         };
         return true;
     };
-    callee = fns.lookupRef(&call.calleeName);
-    if tracked {
-        if !localReferenceLeaves(storage, table, fnInfo, dest).ok || size(&(*callee).fromLocals) = 0 { return false; };
-        for param in &(*callee).fromLocals {
-            if !candidateFromArgument(callee, &call.args, param) { return false; };
-        };
-    };
-    return candidateUpdatesDescribed(storage, table, callee, &call.args);
+    return candidateCoveredCallee(storage, table, fnInfo, tracked, dest, &get(fns.items, fi), &call.args);
 };
 
-fn candidateInputsSupported(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> Bool ~ {
+fn candidateInputsSupported(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
@@ -1813,7 +2286,7 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
     return places;
 };
 
-fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+fn candidateStatementSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     if !candidateInputsSupported(storage, table, fns, fnInfo) {
         return CandidatePassResult { ok: false, places: emptyCandidatePlaces() };
     };
@@ -2026,18 +2499,20 @@ fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     return places;
 };
 
-fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall) -> CandidatePlacesState ~ {
-    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return state; };
-    return candidateApplyCall(storage, table, fnInfo, state, fns.lookupRef(&call.calleeName), call);
+fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall) -> CandidatePlacesState ~ {
+    if !call.isCall || !call.isDirectFn { return state; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return state; };
+    return candidateApplyCall(storage, table, fnInfo, state, &get(fns.items, fi), call);
 };
 
-fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     sweep = candidateStatementSweep(storage, table, fns, fnInfo);
     if !sweep.ok { return sweep; };
     return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, fnInfo, sweep.places) };
 };
 
-fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, state: CandidatePlacesState) -> CandidatePlacesState ~ {
+fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState) -> CandidatePlacesState ~ {
     places = state;
     for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
@@ -2265,13 +2740,15 @@ fn candidatePreservesCallee(fnInfo: &FnInfo, places: &CandidatePlacesState, held
     return true;
 };
 
-fn candidatePreservesCall(fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>, call: &ParsedCall) -> Bool ~ {
+fn candidatePreservesCall(fns: &FnTable, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>, call: &ParsedCall) -> Bool ~ {
     if !call.isCall { return true; };
-    if !call.isDirectFn || !fns.contains(&call.calleeName) { return size(held) = 0; };
-    return candidatePreservesCallee(fnInfo, places, held, fns.lookupRef(&call.calleeName), &call.args);
+    if !call.isDirectFn { return size(held) = 0; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return size(held) = 0; };
+    return candidatePreservesCallee(fnInfo, places, held, &get(fns.items, fi), &call.args);
 };
 
-fn candidateFinalCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>) -> Bool ~ {
+fn candidateFinalCovered(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, places: &CandidatePlacesState, held: &List<HeldParam>) -> Bool ~ {
     for row in &places.members { if size(&row.points) = 0 { return false; }; };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -2295,7 +2772,45 @@ fn candidateFinalCovered(storage: &StorageInfo, table: &TypeTable, fns: &HashMap
 
 fn candidateRefusal() -> CandidatePassResult ~ { return CandidatePassResult { ok: false, places: emptyCandidatePlaces() }; };
 
-fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+fn localInfoUnrefContainsRefs(storage: &StorageInfo, table: &TypeTable, d: &LocalInfo) -> Bool ~ {
+    inner = unref(&d.ty);
+    return typeContainsReferences(storage, table, &inner);
+};
+
+fn calleeHasMutBorrowedRefs(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo) -> Bool ~ {
+    if size(&callee.mutBorrowed) = 0 { return false; };
+    for param in &callee.mutBorrowed {
+        if callee.locals.contains(param) {
+            if localInfoUnrefContainsRefs(storage, table, callee.locals.lookupRef(param)) { return true; };
+        };
+    };
+    return false;
+};
+
+fn fnCallsMutBorrowedRefs(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
+                cname = textAt(term, 3);
+                fi = fnTableIndex(fns, &cname);
+                if fi >= 0 && fi < size(&fns.items) && calleeHasMutBorrowedRefs(storage, table, &get(fns.items, fi)) {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
+    if !fnHasTrackedLocal(storage, table, fnInfo) && !fnHasBorrowOrAssignRef(fnInfo) && !fnCallsMutBorrowedRefs(storage, table, fns, fnInfo) {
+        for param in &fnInfo.params {
+            if !fnInfo.locals.contains(param) { return candidateRefusal(); };
+        };
+        return CandidatePassResult { ok: true, places: emptyCandidatePlaces() };
+    };
     if !candidateInputsSupported(storage, table, fns, fnInfo) { return candidateRefusal(); };
     held = heldParams(storage, table, fns, fnInfo);
     seed = candidateSeed(storage, table, fnInfo, &held);
@@ -2360,12 +2875,13 @@ fn tupleParts(ty: &List<Token>) -> ParsedTupleParts ~ {
 
 fn nonEmptyInvariants(prog: &FullProgram) -> HashSet<String> ~ {
     let out: HashSet<String> = HashSet::new();
+    let emptyExtra: List<AstNode> = [];
     for rec in &prog.invariants {
         id = integerAt(&rec.tokens, 2);
         if id.ok {
-            stmt = statementAt(&prog.arena, id.value);
+            stmt = splitStatementAt(&prog.arena, &emptyExtra, id.value);
             if stmt is AstStatement::Block {
-                clauses = listItems(&prog.arena, (stmt as AstStatement::Block).xs);
+                clauses = splitListItems(&prog.arena, &emptyExtra, (stmt as AstStatement::Block).xs);
                 if size(&clauses) > 0 { out = out.insert(clone(rec.name)); };
             };
         };
@@ -2489,9 +3005,11 @@ fn invariantTransferCallee(storage: &StorageInfo, table: &TypeTable, fnInfo: &Fn
     return invariantPut(storage, table, fnInfo, parents, call.dest, sources);
 };
 
-fn invariantTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, call: &ParsedCall) -> HashMap<Int, HashSet<Int>> ~ {
-    if !call.isCall || !call.isDirectFn || !fns.contains(&call.calleeName) { return parents; };
-    return invariantTransferCallee(storage, table, fnInfo, parents, fns.lookupRef(&call.calleeName), call);
+fn invariantTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, parents: HashMap<Int, HashSet<Int>>, call: &ParsedCall) -> HashMap<Int, HashSet<Int>> ~ {
+    if !call.isCall || !call.isDirectFn { return parents; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return parents; };
+    return invariantTransferCallee(storage, table, fnInfo, parents, &get(fns.items, fi), call);
 };
 
 fn sameIntSet(a: &HashSet<Int>, b: &HashSet<Int>) -> Bool ~ {
@@ -2511,7 +3029,8 @@ fn sameParentMap(a: &HashMap<Int, HashSet<Int>>, b: &HashMap<Int, HashSet<Int>>)
     return true;
 };
 
-fn invariantParents(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &HashMap<String, FnInfo>, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
+fn invariantParents(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
+    if !fnHasTrackedLocal(storage, table, fnInfo) { return HashMap::new(); };
     nonEmptyInvs = nonEmptyInvariants(prog);
     order = candidateBlockOrder(fnInfo);
     let parents: HashMap<Int, HashSet<Int>> = HashMap::new();
@@ -2647,14 +3166,35 @@ fn functionsNamed(fnInfo: &FnInfo) -> List<String> ~ {
 
 struct DispatchEnvInfo { hasComplete: Bool, targets: List<String> };
 
-fn dispatchEnvOf(prog: &FullProgram, fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
-    env = resolveEnv(&fnInfo.envTokens, &prog.shared);
+struct DispatchEnvAcc { hasComplete: Bool, seen: HashSet<String>, targets: List<String> };
+
+fn addSharedDispatchEnv(sd: &SharedEnvData, own: &List<EnvEntry>, acc: DispatchEnvAcc) -> DispatchEnvAcc ~ {
+    if !sd.hasDispatch { return acc; };
+    hasComplete = acc.hasComplete;
+    seen = acc.seen;
+    targets = acc.targets;
+    for entry in &sd.entries {
+        if entryAt(own, &entry.name) < 0 {
+            if entry.name = "$dispatch" { hasComplete = true; };
+            if entry.name.startsWith("$dispatch ") && isFnConstTokens(&entry.value) {
+                target = textAt(&entry.value, 2);
+                if !HashSet::contains(&seen, &target) {
+                    seen = seen.insert(clone(target));
+                    targets = push(targets, target);
+                };
+            };
+        };
+    };
+    return DispatchEnvAcc { hasComplete: hasComplete, seen: seen, targets: targets };
+};
+
+fn dispatchEnvOf(sharedData: &List<SharedEnvData>, fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
     hasComplete = false;
     let seen: HashSet<String> = HashSet::new();
     targets = [];
-    for entry in &env {
+    for entry in &fnInfo.env.own {
         if entry.name = "$dispatch" { hasComplete = true; };
-        if entry.name.startsWith("$dispatch ") && size(&entry.value) = 3 && wordIs(&entry.value, 0, "const") && wordIs(&entry.value, 1, "fn") {
+        if entry.name.startsWith("$dispatch ") && isFnConstTokens(&entry.value) {
             target = textAt(&entry.value, 2);
             if !HashSet::contains(&seen, &target) {
                 seen = seen.insert(clone(target));
@@ -2662,7 +3202,11 @@ fn dispatchEnvOf(prog: &FullProgram, fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
             };
         };
     };
-    return DispatchEnvInfo { hasComplete: hasComplete, targets: targets };
+    acc = DispatchEnvAcc { hasComplete: hasComplete, seen: seen, targets: targets };
+    if fnInfo.env.sharedIdx >= 0 && fnInfo.env.sharedIdx < size(sharedData) {
+        acc = addSharedDispatchEnv(&get(sharedData, fnInfo.env.sharedIdx), &fnInfo.env.own, acc);
+    };
+    return DispatchEnvInfo { hasComplete: acc.hasComplete, targets: acc.targets };
 };
 
 fn unknownDispatch(fnName: &String, dispatch: &DispatchEnvInfo, fnNames: &HashSet<String>) -> Bool ~ {
@@ -2677,47 +3221,47 @@ fn unknownDispatch(fnName: &String, dispatch: &DispatchEnvInfo, fnNames: &HashSe
 };
 
 struct WorldReaderNode { name: String, deps: List<String> };
+struct WorldReadersAcc { known: HashSet<String>, nodes: List<WorldReaderNode> };
 
-fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
-    let fnNames: HashSet<String> = HashSet::new();
-    infos = [];
-    for f in &prog.functions {
-        info = parseFnInfo(f);
-        fnNames = fnNames.insert(clone(info.name));
-        infos = push(infos, info);
-    };
-    let known: HashSet<String> = HashSet::new();
-    nodes = [];
-    for info in &infos {
-        dispatch = dispatchEnvOf(prog, info);
-        direct = unknownDispatch(&info.name, &dispatch, &fnNames);
-        if !direct {
-            for blk in &info.blocks {
-                n = size(&blk.lines);
-                if n > 0 {
-                    term = get(&blk.lines, n - 1);
-                    call = parseCallTerm(term);
-                    if call.isCall && !call.isDirectFn { direct = true; };
-                    if !direct {
-                        for i in 0..n - 1 {
-                            if readsStatement(includeAlloc, get(&blk.lines, i)) { direct = true; };
-                        };
+fn addWorldReaderInfo(
+    sharedData: &List<SharedEnvData>,
+    fnNames: &HashSet<String>,
+    includeAlloc: Bool,
+    info: &FnInfo,
+    acc: WorldReadersAcc
+) -> WorldReadersAcc ~ {
+    dispatch = dispatchEnvOf(sharedData, info);
+    direct = unknownDispatch(&info.name, &dispatch, fnNames);
+    if !direct {
+        for blk in &info.blocks {
+            n = size(&blk.lines);
+            if n > 0 {
+                term = get(&blk.lines, n - 1);
+                if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                    direct = true;
+                };
+                if !direct {
+                    for i in 0..n - 1 {
+                        if readsStatement(includeAlloc, get(&blk.lines, i)) { direct = true; };
                     };
                 };
             };
         };
-        if direct {
-            known = known.insert(clone(info.name));
-        } else {
-            deps = functionsNamed(info);
-            for target in &dispatch.targets { deps = push(deps, clone(target)); };
-            nodes = push(nodes, WorldReaderNode { name: clone(info.name), deps: deps });
-        };
     };
+    if direct {
+        return WorldReadersAcc { known: acc.known.insert(clone(info.name)), nodes: acc.nodes };
+    };
+    deps = functionsNamed(info);
+    for target in &dispatch.targets { deps = push(deps, clone(target)); };
+    return WorldReadersAcc { known: acc.known, nodes: push(acc.nodes, WorldReaderNode { name: clone(info.name), deps: deps }) };
+};
+
+fn closeWorldReaders(initKnown: HashSet<String>, nodes: &List<WorldReaderNode>) -> HashSet<String> ~ {
+    known = initKnown;
     changed = true;
     while changed ~ {
         changed = false;
-        for node in &nodes {
+        for node in nodes {
             if !HashSet::contains(&known, &node.name) {
                 reached = false;
                 for dep in &node.deps {
@@ -2731,6 +3275,42 @@ fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
         };
     };
     return known;
+};
+
+fn worldReadersByInfos(sharedData: &List<SharedEnvData>, infos: &List<FnInfo>, includeAlloc: Bool) -> HashSet<String> ~ {
+    let fnNames: HashSet<String> = HashSet::new();
+    for info in infos {
+        fnNames = fnNames.insert(clone(info.name));
+    };
+    acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
+    for info in infos {
+        acc = addWorldReaderInfo(sharedData, &fnNames, includeAlloc, info, acc);
+    };
+    return closeWorldReaders(acc.known, &acc.nodes);
+};
+
+fn worldReadersByMap(sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, includeAlloc: Bool) -> HashSet<String> ~ {
+    let fnNames: HashSet<String> = HashSet::new();
+    for name in names {
+        if fnTableContains(fns, name) { fnNames = fnNames.insert(clone(name)); };
+    };
+    acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
+    for name in names {
+        fi = fnTableIndex(fns, name);
+        if fi >= 0 && fi < size(&fns.items) {
+            acc = addWorldReaderInfo(sharedData, &fnNames, includeAlloc, &get(fns.items, fi), acc);
+        };
+    };
+    return closeWorldReaders(acc.known, &acc.nodes);
+};
+
+fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
+    infos = [];
+    for f in &prog.functions {
+        infos = push(infos, parseFnInfo(f));
+    };
+    sharedData = buildSharedEnvData(&prog.shared);
+    return worldReadersByInfos(&sharedData, &infos, includeAlloc);
 };
 
 fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {

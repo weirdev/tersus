@@ -1,18 +1,49 @@
 import std::map::map { HashMap };
-import data::ast::ast { AstNode, AstStatement, AstStatements, AstValidation };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode, AstValidation };
 import data::codec::codec { Token };
-import data::reader::reader { nameValue };
-import mir::full::full { FullBlock, FullFunction };
-import mir::full::records { EnvEntry, entryAt, envEntries, nodeAt, statementAt };
-import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, textAt, wordIs, word };
-import mir::pack::proofs { ghostValidationAt, validationAt, withoutAscription };
-import mir::encode::pointersteps { pointerStatement };
-import mir::encode::checks { localTypeOf };
-import mir::encode::contracts { ProofRule, RuleState, appendSteps, bindRuleLocal, calleeEnsuresContract, definitionEnv, functionContract, functionRequiresContract, rewriteSteps };
-import mir::encode::proofs { proofCheck, proofOperand };
-import mir::encode::sequence { applyStep };
+import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::tokens { integerAt, intToken, operandEnd, sliceTokens, textAt, word, wordIs };
+import mir::pack::proofs { ghostValidationAt };
+import mir::encode::analysis {
+    LocalBlockLiveness, aliasingOfWithConflicted, candidateModelled, candidatePlaces,
+    definitelyAssigned, heldStale, invariantParents, loopRegions,
+    parseCallTerm, parseRefSteps, predecessorEdges, resolveRef, validationLivenessWithFlag, worldReadersByMap
+};
+import mir::encode::calls {
+    TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
+};
+import mir::encode::checks { buildCallGraph, localTypeOf };
+import mir::encode::composites {
+    TypedSteps, WordRange, buildInvariantsMap, encodeCompositeAssignment, enumSwitchBranch,
+    sizeParameterSteps, typeSteps, validOperand, validSizeParams
+};
+import mir::encode::contracts {
+    RuleState, appendSteps, definitionEnvSplit, exprToProof,
+    functionContract, functionRequiresContract, rewriteSteps, ruleAssertion
+};
 import mir::encode::literalfacts { placeBlockLiterals };
-import mir::encode::wire { BuildState, FnInfo, RefResult, StepsResult, WireVal, assumeStep, checkStep, contextWithApps, emptyBuild, fresh, literalInt, localRef, namedFunction, operandAt, parseFnInfo, serializeFunction, step, termRef, validatorSymbol, wData, wInt, wList };
+import mir::encode::loops {
+    CondEntry, LoopEncoding, VariantTestInfo, blockIndexById, compareRel, encodeLoop,
+    noVariantTestInfo, variantTestIn
+};
+import mir::encode::notes { maybeNotedProof };
+import mir::encode::pointersteps { pointerStatement };
+import mir::encode::proofs { proofCheck, proofOperand };
+import mir::encode::references {
+    ReassignedParam, RefContext, afterChange, encodeAssignRefStatement,
+    encodeBorrowStatement, entryOldAndReassignedSteps,
+    finishCallEffects, reassignedParamsWith, returnContractEnv
+};
+import mir::encode::sequence { applyStep };
+import mir::encode::types { ProgramEnv, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, splitEnvHas };
+import mir::encode::variants { variantFamily };
+import mir::encode::wire {
+    ArenaStepsResult, BuildState, FnInfo, FnTable, LoopInfo, ProofRule, RefResult, SplitEnv, StepsResult, StorageInfo, WireVal,
+    assumeStep, buildFnTable, checkStep, contextWithApps, emptyBuild, fresh, isCopyName, literalInt,
+    localRef, namedFunction, operandAt, parseFnInfo, protocolStorageOf,
+    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitValidationAt, step, termRef, wData, wInt, wList
+};
 
 fn blockWire(id: Int, steps: List<WireVal>, ending: WireVal) -> WireVal ~ {
     return wData("ExecutionBlock", [wInt(id), wList(steps), ending]);
@@ -20,27 +51,6 @@ fn blockWire(id: Int, steps: List<WireVal>, ending: WireVal) -> WireVal ~ {
 
 fn blockJump(target: Int) -> WireVal ~ {
     return wData("ExecutionEnd::Jump", [wInt(target)]);
-};
-
-fn scalarOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
-    if start < 0 || end > size(tokens) { return false; };
-    if end - start = 2 && wordIs(tokens, start, "copy") { return integerAt(tokens, start + 1).ok; };
-    if end - start != 3 || !wordIs(tokens, start, "const") { return false; };
-    if wordIs(tokens, start + 1, "int") { return integerAt(tokens, start + 2).ok; };
-    return wordIs(tokens, start + 1, "bool") && (wordIs(tokens, start + 2, "true") || wordIs(tokens, start + 2, "false"));
-};
-
-struct WordRange { isWord: Bool, low: Int, high: Int };
-
-fn wordTypeRange(ty: &List<Token>) -> WordRange ~ {
-    if size(ty) != 1 { return WordRange { isWord: false, low: 0, high: 0 }; };
-    if wordIs(ty, 0, "byte") { return WordRange { isWord: true, low: 0, high: 256 }; };
-    if wordIs(ty, 0, "i8") { return WordRange { isWord: true, low: 0 - 128, high: 128 }; };
-    if wordIs(ty, 0, "i16") { return WordRange { isWord: true, low: 0 - 32768, high: 32768 }; };
-    if wordIs(ty, 0, "i32") { return WordRange { isWord: true, low: 0 - 2147483648, high: 2147483648 }; };
-    if wordIs(ty, 0, "u16") { return WordRange { isWord: true, low: 0, high: 65536 }; };
-    if wordIs(ty, 0, "u32") { return WordRange { isWord: true, low: 0, high: 4294967296 }; };
-    return WordRange { isWord: false, low: 0, high: 0 };
 };
 
 fn narrowOpRange(op: &String) -> WordRange ~ {
@@ -51,23 +61,6 @@ fn narrowOpRange(op: &String) -> WordRange ~ {
     if op = "narrowU16" { return WordRange { isWord: true, low: 0, high: 65536 }; };
     if op = "narrowU32" { return WordRange { isWord: true, low: 0, high: 4294967296 }; };
     return WordRange { isWord: false, low: 0, high: 0 };
-};
-
-fn wordRangeTypeSteps(fnInfo: &FnInfo, local: Int, acc: StepsResult) -> StepsResult ~ {
-    opaqueKey = "$opaque ".concat(String::fromInt(local));
-    env = envEntries(&fnInfo.envTokens, 1);
-    if entryAt(&env, &opaqueKey) >= 0 { return acc; };
-    localType = localTypeOf(fnInfo, local);
-    if !localType.found { return StepsResult { ok: false, ..acc }; };
-    range = wordTypeRange(&localType.ty);
-    if !range.isWord { return acc; };
-    low = literalInt(range.low, acc.state);
-    if !low.ok { return StepsResult { ok: false, state: low.state, ..acc }; };
-    high = literalInt(range.high, low.state);
-    if !high.ok { return StepsResult { ok: false, state: high.state, ..acc }; };
-    steps = push(acc.steps, assumeStep(3, termRef(low.id), localRef(local)));
-    steps = push(steps, assumeStep(2, localRef(local), termRef(high.id)));
-    return StepsResult { ok: true, steps: steps, state: high.state };
 };
 
 fn binarySymbol(op: &String) -> Int ~ {
@@ -85,35 +78,43 @@ fn binarySymbol(op: &String) -> Int ~ {
     return 0;
 };
 
-fn binaryAssignment(dest: Int, row: &List<Token>, acc: StepsResult) -> StepsResult ~ {
+struct BinaryResult { ok: Bool, steps: List<WireVal>, state: BuildState, isCompare: Bool, rel: Int, leftLocal: Int, rightLocal: Int };
+
+fn badBinary(steps: List<WireVal>, state: BuildState) -> BinaryResult ~ {
+    return BinaryResult { ok: false, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+};
+
+fn binaryAssignment(dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
     op = textAt(row, 3);
     symbol = binarySymbol(&op);
     middle = operandEnd(row, 4);
     end = operandEnd(row, middle);
-    if symbol = 0 || end != size(row) || !scalarOperand(row, 4, middle) || !scalarOperand(row, middle, end) {
-        return StepsResult { ok: false, ..acc };
+    if symbol = 0 || end != size(row) || !validOperand(row, 4, middle) || !validOperand(row, middle, end) {
+        return badBinary(acc.steps, acc.state);
     };
     lhs = operandAt(row, 4, middle, acc.state);
-    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+    if !lhs.ok { return badBinary(acc.steps, lhs.state); };
     rhs = operandAt(row, middle, end, lhs.state);
-    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+    if !rhs.ok { return badBinary(acc.steps, rhs.state); };
     if symbol <= -6 {
         left = fresh(rhs.state);
         right = fresh(left.state);
-        steps = push(acc.steps, step("Assign", [wInt(-1 - left.id), clone(lhs.refVal)]));
-        steps = push(steps, step("Assign", [wInt(-1 - right.id), clone(rhs.refVal)]));
+        leftLocal = -1 - left.id;
+        rightLocal = -1 - right.id;
+        steps = push(acc.steps, step("Assign", [wInt(leftLocal), clone(lhs.refVal)]));
+        steps = push(steps, step("Assign", [wInt(rightLocal), clone(rhs.refVal)]));
         steps = push(steps, applyStep(dest, symbol, [lhs.refVal, rhs.refVal]));
-        return StepsResult { ok: true, steps: steps, state: right.state };
+        return BinaryResult { ok: true, steps: steps, state: right.state, isCompare: true, rel: compareRel(&op), leftLocal: leftLocal, rightLocal: rightLocal };
     };
     if symbol = -4 || symbol = -5 {
         zero = literalInt(0, rhs.state);
-        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        if !zero.ok { return badBinary(acc.steps, zero.state); };
         steps = push(acc.steps, checkStep(1, clone(rhs.refVal), termRef(zero.id)));
         steps = push(steps, applyStep(dest, symbol, [lhs.refVal, rhs.refVal]));
-        return StepsResult { ok: true, steps: steps, state: zero.state };
+        return BinaryResult { ok: true, steps: steps, state: zero.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
     steps = push(acc.steps, applyStep(dest, symbol, [lhs.refVal, rhs.refVal]));
-    return StepsResult { ok: true, steps: steps, state: rhs.state };
+    return BinaryResult { ok: true, steps: steps, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
 
 struct ConstInt { ok: Bool, value: Int };
@@ -130,14 +131,13 @@ struct ListOpArgs { ok: Bool, state: BuildState, at: Int };
 
 fn evalOneListOpArg(row: &List<Token>, acc: ListOpArgs) -> ListOpArgs ~ {
     end = operandEnd(row, acc.at);
-    if end <= acc.at || !scalarOperand(row, acc.at, end) { return ListOpArgs { ok: false, ..acc }; };
+    if end <= acc.at || !validOperand(row, acc.at, end) { return ListOpArgs { ok: false, ..acc }; };
     arg = operandAt(row, acc.at, end, acc.state);
     if !arg.ok { return ListOpArgs { ok: false, state: arg.state, ..acc }; };
     return ListOpArgs { ok: true, state: arg.state, at: end };
 };
 
 fn evalListOpArgs(row: &List<Token>, start: Int, argc: Int, state: BuildState) -> ListOpArgs ~ {
-    if argc < 0 { return ListOpArgs { ok: false, state: state, at: start }; };
     acc = ListOpArgs { ok: true, state: state, at: start };
     if argc > 0 {
         for i in 0..argc {
@@ -157,7 +157,7 @@ fn scalarBitwiseOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: St
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
-    if end != size(row) || !scalarOperand(row, 5, middle) || !scalarOperand(row, middle, end) {
+    if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
         return StepsResult { ok: false, ..acc };
     };
     called = namedFunction(op, acc.state);
@@ -195,7 +195,7 @@ fn scalarShiftOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: Step
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
-    if end != size(row) || !scalarOperand(row, 5, middle) || !scalarOperand(row, middle, end) {
+    if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
         return StepsResult { ok: false, ..acc };
     };
     called = namedFunction(op, acc.state);
@@ -219,81 +219,85 @@ fn scalarShiftOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: Step
     return StepsResult { ok: true, steps: steps, state: limit.state };
 };
 
-fn scalarListOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ {
+    return ArenaStepsResult { ok: res.ok, extra: extra, steps: res.steps, state: res.state };
+};
+
+fn scalarListOp(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argc: Int, extra: List<AstNode>, acc: StepsResult) -> ArenaStepsResult ~ {
     if op = "bitAnd" || op = "bitOr" || op = "bitXor" {
-        return scalarBitwiseOp(op, dest, row, argc, acc);
+        return withArenaSteps(extra, scalarBitwiseOp(op, dest, row, argc, acc));
     };
     if op = "shl" || op = "lshr" {
-        return scalarShiftOp(op, dest, row, argc, acc);
+        return withArenaSteps(extra, scalarShiftOp(op, dest, row, argc, acc));
     };
     if op = "rawLoadByte" {
-        if argc != 1 || operandEnd(row, 5) != size(row) || !scalarOperand(row, 5, size(row)) {
-            return StepsResult { ok: false, ..acc };
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
         };
         addr = operandAt(row, 5, size(row), acc.state);
-        if !addr.ok { return StepsResult { ok: false, state: addr.state, ..acc }; };
+        if !addr.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: addr.state }; };
         zero = literalInt(0, addr.state);
-        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         limit = literalInt(256, zero.state);
-        if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
+        if !limit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: limit.state }; };
         steps = push(acc.steps, step("Havoc", [wInt(dest)]));
         steps = push(steps, assumeStep(3, termRef(zero.id), localRef(dest)));
         steps = push(steps, assumeStep(2, localRef(dest), termRef(limit.id)));
-        return StepsResult { ok: true, steps: steps, state: limit.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: limit.state };
     };
     if isHavocSystemOp(op) {
         args = evalListOpArgs(row, 5, argc, acc.state);
-        if !args.ok { return StepsResult { ok: false, state: args.state, ..acc }; };
-        return StepsResult { ok: true, steps: push(acc.steps, step("Havoc", [wInt(dest)])), state: args.state };
+        if !args.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: args.state }; };
+        return ArenaStepsResult { ok: true, extra: extra, steps: push(acc.steps, step("Havoc", [wInt(dest)])), state: args.state };
     };
     if op = "readByte" {
-        if argc != 0 || size(row) != 5 { return StepsResult { ok: false, ..acc }; };
+        if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
         called = namedFunction("readByte", acc.state);
         minusOne = literalInt(0 - 1, called.state);
-        if !minusOne.ok { return StepsResult { ok: false, state: minusOne.state, ..acc }; };
+        if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         limit = literalInt(256, minusOne.state);
-        if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
+        if !limit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: limit.state }; };
         steps = push(acc.steps, step("Havoc", [wInt(dest)]));
         steps = push(steps, assumeStep(3, termRef(minusOne.id), localRef(dest)));
         steps = push(steps, assumeStep(2, localRef(dest), termRef(limit.id)));
-        return StepsResult { ok: true, steps: steps, state: limit.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: limit.state };
     };
     if op = "writeByte" || op = "writeError" {
-        if argc != 1 || operandEnd(row, 5) != size(row) || !scalarOperand(row, 5, size(row)) {
-            return StepsResult { ok: false, ..acc };
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
         };
         val = operandAt(row, 5, size(row), acc.state);
-        if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
+        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
         steps = push(acc.steps, step("Assign", [wInt(dest), clone(val.refVal)]));
         steps = push(steps, assumeStep(3, clone(val.refVal), localRef(dest)));
         steps = push(steps, assumeStep(3, localRef(dest), val.refVal));
-        return StepsResult { ok: true, steps: steps, state: val.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: val.state };
     };
     if op = "argCount" || op = "fileLoad" {
-        if argc != 0 || size(row) != 5 { return StepsResult { ok: false, ..acc }; };
+        if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
         called = namedFunction(op, acc.state);
         minusOne = literalInt(0 - 1, called.state);
-        if !minusOne.ok { return StepsResult { ok: false, state: minusOne.state, ..acc }; };
+        if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
-        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         boundId = minusOne.id;
         if op = "argCount" { boundId = zero.id; };
         steps = push(acc.steps, step("Havoc", [wInt(dest)]));
         steps = push(steps, assumeStep(3, termRef(boundId), localRef(dest)));
-        return StepsResult { ok: true, steps: steps, state: zero.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
     };
     if op = "argByte" || op = "pathByte" || op = "fileByte" || op = "storeByte" {
         called = namedFunction(op, acc.state);
         args = evalListOpArgs(row, 5, argc, called.state);
-        if !args.ok { return StepsResult { ok: false, state: args.state, ..acc }; };
+        if !args.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: args.state }; };
         lowVal = 0;
         if op = "argByte" || op = "fileByte" { lowVal = 0 - 1; };
         low = literalInt(lowVal, args.state);
-        if !low.ok { return StepsResult { ok: false, state: low.state, ..acc }; };
+        if !low.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: low.state }; };
         high = literalInt(256, low.state);
-        if !high.ok { return StepsResult { ok: false, state: high.state, ..acc }; };
+        if !high.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: high.state }; };
         zero = literalInt(0, high.state);
-        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         steps = push(acc.steps, step("Havoc", [wInt(dest)]));
         if op = "argByte" || op = "fileByte" {
             steps = push(steps, assumeStep(3, termRef(low.id), localRef(dest)));
@@ -301,218 +305,159 @@ fn scalarListOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: Steps
         } else {
             steps = push(steps, assumeStep(3, termRef(zero.id), localRef(dest)));
         };
-        return StepsResult { ok: true, steps: steps, state: zero.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
     };
     if op = "fileStore" {
-        if argc != 0 || size(row) != 5 { return StepsResult { ok: false, ..acc }; };
+        if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
         called = namedFunction("fileStore", acc.state);
         minusOne = literalInt(0 - 1, called.state);
-        if !minusOne.ok { return StepsResult { ok: false, state: minusOne.state, ..acc }; };
+        if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
-        if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         steps = push(acc.steps, step("Havoc", [wInt(dest)]));
         steps = push(steps, assumeStep(3, termRef(minusOne.id), localRef(dest)));
         steps = push(steps, assumeStep(3, localRef(dest), termRef(zero.id)));
-        return StepsResult { ok: true, steps: steps, state: zero.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
     };
     if op = "fromByte" {
-        if argc != 1 || operandEnd(row, 5) != size(row) || !scalarOperand(row, 5, size(row)) {
-            return StepsResult { ok: false, ..acc };
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
         };
         val = operandAt(row, 5, size(row), acc.state);
-        if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
-        return StepsResult { ok: true, steps: push(acc.steps, step("Assign", [wInt(dest), val.refVal])), state: val.state };
+        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
+        return ArenaStepsResult { ok: true, extra: extra, steps: push(acc.steps, step("Assign", [wInt(dest), val.refVal])), state: val.state };
     };
     nr = narrowOpRange(op);
     if nr.isWord {
-        if argc != 1 || operandEnd(row, 5) != size(row) || !scalarOperand(row, 5, size(row)) {
-            return StepsResult { ok: false, ..acc };
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
         };
         val = operandAt(row, 5, size(row), acc.state);
-        if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
+        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
         low = literalInt(nr.low, val.state);
-        if !low.ok { return StepsResult { ok: false, state: low.state, ..acc }; };
+        if !low.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: low.state }; };
         high = literalInt(nr.high, low.state);
-        if !high.ok { return StepsResult { ok: false, state: high.state, ..acc }; };
+        if !high.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: high.state }; };
         steps = push(acc.steps, checkStep(3, termRef(low.id), clone(val.refVal)));
         steps = push(steps, checkStep(2, clone(val.refVal), termRef(high.id)));
         steps = push(steps, step("Assign", [wInt(dest), val.refVal]));
-        return StepsResult { ok: true, steps: steps, state: high.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: high.state };
     };
-    result = pointerStatement(op, dest, row, 5, argc, acc.state);
-    return StepsResult { ok: result.ok, steps: appendSteps(acc.steps, &result.steps), state: result.state };
+    result = pointerStatement(penv, op, dest, row, 5, argc, extra, acc.state);
+    return ArenaStepsResult { ok: result.ok, extra: result.extra, steps: appendSteps(acc.steps, &result.steps), state: result.state };
 };
 
-fn scalarAssignment(fnInfo: &FnInfo, row: &List<Token>, acc: StepsResult) -> StepsResult ~ {
-    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "function") || wordIs(row, 1, "proof") || wordIs(row, 1, "axiom")) { return acc; };
-    if !wordIs(row, 0, "assign") { return StepsResult { ok: false, ..acc }; };
+struct BlockSteps { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState, conditions: HashMap<Int, CondEntry> };
+struct BlockEncoding { ok: Bool, extra: List<AstNode>, value: WireVal, state: BuildState };
+struct ScalarBlocksAcc { ok: Bool, extra: List<AstNode>, blocks: List<WireVal>, state: BuildState };
+
+struct ScalarContext {
+    refs: RefContext,
+    regions: HashMap<Int, HashSet<Int>>,
+    defAssigned: HashMap<Int, HashSet<Int>>,
+    preds: HashMap<Int, Int>,
+    liveness: HashMap<Int, LocalBlockLiveness>,
+    reassigned: List<ReassignedParam>,
+    trackDefined: Bool,
+    trackLive: Bool
+};
+
+struct BuildCtxResult { ok: Bool, ctx: ScalarContext };
+
+fn finishTypedBlockSteps(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    requireModelled: Bool,
+    modelled: Bool,
+    extra: List<AstNode>,
+    res: StepsResult,
+    conditions: HashMap<Int, CondEntry>
+) -> BlockSteps ~ {
+    if !res.ok { return BlockSteps { ok: false, extra: extra, steps: res.steps, state: res.state, conditions: conditions }; };
+    typed = typeSteps(penv, fnInfo, dest, TypedSteps { ok: true, extra: extra, steps: res.steps, state: res.state });
+    ok = typed.ok && (!requireModelled || modelled);
+    return BlockSteps { ok: ok, extra: typed.extra, steps: typed.steps, state: typed.state, conditions: conditions };
+};
+
+fn scalarAssignment(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockSteps ~ {
+    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "function") || wordIs(row, 1, "proof") || wordIs(row, 1, "axiom") || wordIs(row, 1, "position") || wordIs(row, 1, "dissolve")) {
+        return acc;
+    };
+    if wordIs(row, 0, "assignref") {
+        ar = encodeAssignRefStatement(penv, &ctx.refs, fnInfo, row, acc.extra, acc.state);
+        return BlockSteps { ok: ar.ok, extra: ar.extra, steps: appendSteps(acc.steps, &ar.steps), state: ar.state, conditions: acc.conditions };
+    };
+    if !wordIs(row, 0, "assign") { return BlockSteps { ok: false, ..acc }; };
     dest = integerAt(row, 1);
-    if !dest.ok || !fnInfo.locals.contains(&dest.value) { return StepsResult { ok: false, ..acc }; };
-    for p in &fnInfo.params { if p = dest.value { return StepsResult { ok: false, ..acc }; }; };
+    if !dest.ok || !fnInfo.locals.contains(&dest.value) { return BlockSteps { ok: false, ..acc }; };
+    if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
+        br = encodeBorrowStatement(penv, fnInfo, dest.value, row, acc.extra, acc.state);
+        return BlockSteps { ok: br.ok, extra: br.extra, steps: appendSteps(acc.steps, &br.steps), state: br.state, conditions: acc.conditions.remove(&dest.value) };
+    };
+    comp = encodeCompositeAssignment(penv, fnInfo, dest.value, row, TypedSteps { ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state });
+    if comp.handled {
+        exempt = wordIs(row, 2, "makedata") || (wordIs(row, 2, "listop") && (textAt(row, 3) = "fromList" || textAt(row, 3) = "newArray"));
+        ok = comp.ok && (exempt || ctx.refs.modelled);
+        return BlockSteps { ok: ok, extra: comp.extra, steps: comp.steps, state: comp.state, conditions: acc.conditions.remove(&dest.value) };
+    };
     if wordIs(row, 2, "listop") {
         op = textAt(row, 3);
         count = integerAt(row, 4);
-        if !count.ok || count.value < 0 { return StepsResult { ok: false, ..acc }; };
-        result = scalarListOp(&op, dest.value, row, count.value, acc);
-        if !result.ok { return result; };
-        return wordRangeTypeSteps(fnInfo, dest.value, result);
+        if !count.ok || count.value < 0 { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: comp.state, conditions: acc.conditions }; };
+        result = scalarListOp(penv, &op, dest.value, row, count.value, comp.extra, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
+        return finishTypedBlockSteps(penv, fnInfo, dest.value, true, ctx.refs.modelled, result.extra, StepsResult { ok: result.ok, steps: result.steps, state: result.state }, acc.conditions.remove(&dest.value));
     };
     if wordIs(row, 2, "binary") {
-        result = binaryAssignment(dest.value, row, acc);
-        if !result.ok { return result; };
-        return wordRangeTypeSteps(fnInfo, dest.value, result);
+        bin = binaryAssignment(dest.value, row, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
+        if !bin.ok { return BlockSteps { ok: false, extra: comp.extra, steps: bin.steps, state: bin.state, conditions: acc.conditions }; };
+        nextConds = acc.conditions.remove(&dest.value);
+        if bin.isCompare {
+            nextConds = nextConds.insert(dest.value, CondEntry { relation: bin.rel, leftLocal: bin.leftLocal, rightLocal: bin.rightLocal });
+        };
+        return finishTypedBlockSteps(penv, fnInfo, dest.value, !bin.isCompare, ctx.refs.modelled, comp.extra, StepsResult { ok: true, steps: bin.steps, state: bin.state }, nextConds);
     };
-    if !wordIs(row, 2, "use") || !scalarOperand(row, 3, size(row)) { return StepsResult { ok: false, ..acc }; };
-    source = operandAt(row, 3, size(row), acc.state);
-    if !source.ok { return StepsResult { ok: false, state: source.state, ..acc }; };
+    if !wordIs(row, 2, "use") || !validOperand(row, 3, size(row)) {
+        return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: comp.state, conditions: acc.conditions };
+    };
+    source = operandAt(row, 3, size(row), comp.state);
+    if !source.ok { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: source.state, conditions: acc.conditions }; };
     assign = step("Assign", [wInt(dest.value), source.refVal]);
-    result = StepsResult { ok: true, steps: push(acc.steps, assign), state: source.state };
-    return wordRangeTypeSteps(fnInfo, dest.value, result);
+    result = StepsResult { ok: true, steps: push(comp.steps, assign), state: source.state };
+    return finishTypedBlockSteps(penv, fnInfo, dest.value, true, ctx.refs.modelled, comp.extra, result, acc.conditions.remove(&dest.value));
 };
 
-struct BlockSteps { ok: Bool, arena: List<AstNode>, steps: List<WireVal>, state: BuildState };
-struct BlockEncoding { ok: Bool, arena: List<AstNode>, value: WireVal, state: BuildState };
-struct ScalarBlocksAcc { ok: Bool, arena: List<AstNode>, blocks: List<WireVal>, state: BuildState };
-
-fn rejectedBlock(arena: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
-    return BlockEncoding { ok: false, arena: arena, value: wInt(0), state: state };
+fn rejectedBlock(extra: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
+    return BlockEncoding { ok: false, extra: extra, value: wInt(0), state: state };
 };
 
-fn leafScalarRow(row: &List<Token>) -> Bool ~ {
-    if wordIs(row, 0, "ghost") || wordIs(row, 0, "return") || wordIs(row, 0, "goto") { return true; };
-    if wordIs(row, 0, "switch") { return scalarOperand(row, 1, operandEnd(row, 1)); };
-    if !wordIs(row, 0, "assign") { return false; };
-    if wordIs(row, 2, "use") { return scalarOperand(row, 3, size(row)); };
-    if wordIs(row, 2, "binary") {
-        right = operandEnd(row, 4);
-        return scalarOperand(row, 4, right) && scalarOperand(row, right, size(row));
-    };
-    return false;
-};
-
-fn leafScalarCallee(arena: &List<AstNode>, callee: &FnInfo) -> Bool ~ {
-    if callee.isMain || !callee.hasReturn || !supportedScalarFunction(arena, callee) { return false; };
-    if size(&callee.blocks) = 0 { return false; };
-    for block in &callee.blocks {
-        for row in &block.lines { if !leafScalarRow(row) { return false; }; };
-    };
-    return true;
-};
-
-fn scalarCallEnv(callee: &FnInfo, saved: &List<Int>) -> List<EnvEntry> ~ {
-    entries = envEntries(&callee.envTokens, 1);
-    env = [];
-    for e in &entries {
-        if wordIs(&e.value, 0, "const") { env = push(env, clone(e)); };
-        if wordIs(&e.value, 0, "copy") {
-            local = integerAt(&e.value, 1);
-            if local.ok {
-                n = size(saved);
-                for i in 0..size(&callee.params) {
-                    if i < n && get(&callee.params, i) = local.value {
-                        env = bindRuleLocal(env, clone(e.name), get(saved, i));
-                    };
-                };
-            };
-        };
-    };
-    return env;
-};
-
-struct CallSnapshots { ok: Bool, at: Int, state: BuildState, steps: List<WireVal>, locals: List<Int>, refs: List<WireVal> };
-
-fn snapshotCallArg(row: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
-    end = operandEnd(row, snap.at);
-    if !scalarOperand(row, snap.at, end) { return CallSnapshots { ok: false, ..snap }; };
-    arg = operandAt(row, snap.at, end, snap.state);
-    if !arg.ok { return CallSnapshots { ok: false, state: arg.state, ..snap }; };
-    next = fresh(arg.state);
-    local = -1 - next.id;
-    return CallSnapshots {
-        ok: true, at: end, state: next.state,
-        steps: push(snap.steps, step("Assign", [wInt(local), arg.refVal])),
-        locals: push(snap.locals, local), refs: push(snap.refs, localRef(local))
-    };
-};
-
-fn encodeLeafCall(rules: &HashMap<String, ProofRule>, caller: &FnInfo, callee: &FnInfo, id: Int, dest: Int, row: &List<Token>, acc: BlockSteps) -> BlockEncoding ~ {
-    count = integerAt(row, 4);
-    if !count.ok || count.value != size(&callee.params) { return rejectedBlock(acc.arena, acc.state); };
-    snap = CallSnapshots { ok: true, at: 5, state: acc.state, steps: acc.steps, locals: [], refs: [] };
-    for i in 0..count.value {
-        if snap.ok { snap = snapshotCallArg(row, snap); };
-    };
-    if !snap.ok { return rejectedBlock(acc.arena, snap.state); };
-    target = integerAt(row, snap.at + 1);
-    if snap.at + 2 != size(row) || !target.ok || target.value < 0 { return rejectedBlock(acc.arena, snap.state); };
-    env = scalarCallEnv(callee, &snap.locals);
-    required = functionContract(rules, callee.requiresNode, false, RuleState { ok: true, arena: acc.arena, state: snap.state, steps: snap.steps, env: env, nextLocal: 0 });
-    if !required.ok { return rejectedBlock(required.arena, required.state); };
-    output = bindRuleLocal(required.env, "return", dest);
-    promised = calleeEnsuresContract(rules, callee.requiresNode, callee.ensuresNode, RuleState { ok: true, arena: required.arena, state: required.state, steps: [], env: output, nextLocal: 0 });
-    if !promised.ok { return rejectedBlock(promised.arena, promised.state); };
-    symbol = "call:".concat(&callee.name);
-    named = namedFunction(&symbol, promised.state);
-    steps = push(required.steps, applyStep(dest, named.id, snap.refs));
-    steps = appendSteps(steps, &promised.steps);
-    typed = wordRangeTypeSteps(caller, dest, StepsResult { ok: true, steps: steps, state: named.state });
-    if !typed.ok { return rejectedBlock(promised.arena, typed.state); };
-    return BlockEncoding { ok: true, arena: promised.arena, value: blockWire(id, typed.steps, blockJump(target.value)), state: typed.state };
-};
-
-fn scalarCall(rules: &HashMap<String, ProofRule>, functions: &List<FullFunction>, caller: &FnInfo, id: Int, row: &List<Token>, acc: BlockSteps) -> BlockEncoding ~ {
-    if !wordIs(row, 1, "const") || !wordIs(row, 2, "fn") || !quotedAt(row, 3) { return rejectedBlock(acc.arena, acc.state); };
-    calleeName = textAt(row, 3);
-    if calleeName = caller.name || calleeName.startsWith("builtin::") || validatorSymbol(&calleeName) != calleeName { return rejectedBlock(acc.arena, acc.state); };
-    if size(row) < 7 { return rejectedBlock(acc.arena, acc.state); };
-    dest = integerAt(row, size(row) - 2);
-    if !dest.ok || !caller.locals.contains(&dest.value) { return rejectedBlock(acc.arena, acc.state); };
-    for p in &caller.params { if p = dest.value { return rejectedBlock(acc.arena, acc.state); }; };
-    foundIdx = -1;
-    for i in 0..size(functions) {
-        if foundIdx < 0 && textAt(&get(functions, i).header, 1) = calleeName { foundIdx = i; };
-    };
-    if foundIdx >= 0 && foundIdx < size(functions) {
-        info = parseFnInfo(get(functions, foundIdx));
-        if !leafScalarCallee(&acc.arena, &info) { return rejectedBlock(acc.arena, acc.state); };
-        return encodeLeafCall(rules, caller, &info, id, dest.value, row, acc);
-    };
-    return rejectedBlock(acc.arena, acc.state);
-};
-
-fn finishScalarBlock(rules: &HashMap<String, ProofRule>, functions: &List<FullFunction>, fnInfo: &FnInfo, id: Int, row: &List<Token>, acc: BlockSteps) -> BlockEncoding ~ {
-    if wordIs(row, 0, "call") { return scalarCall(rules, functions, fnInfo, id, row, acc); };
-    if size(row) = 1 && wordIs(row, 0, "return") {
-        steps = acc.steps;
-        if fnInfo.hasReturn && (fnInfo.name != "main" || size(&fnInfo.params) != 0) {
-            steps = push(steps, step("RequireDefined", [localRef(0)]));
-        };
-        env = definitionEnv(bindRuleLocal(envEntries(&fnInfo.envTokens, 1), "return", 0), &acc.state);
-        initial = RuleState { ok: true, arena: acc.arena, steps: steps, state: acc.state, env: env, nextLocal: 0 };
-        checked = functionContract(rules, fnInfo.ensuresNode, false, initial);
-        if !checked.ok { return rejectedBlock(checked.arena, checked.state); };
-        return BlockEncoding { ok: true, arena: checked.arena, value: blockWire(id, checked.steps, wData("ExecutionEnd::Done", [])), state: checked.state };
-    };
-    if size(row) = 2 && wordIs(row, 0, "goto") {
-        target = integerAt(row, 1);
-        if !target.ok { return rejectedBlock(acc.arena, acc.state); };
-        return BlockEncoding { ok: true, arena: acc.arena, value: blockWire(id, acc.steps, blockJump(target.value)), state: acc.state };
-    };
-    if !wordIs(row, 0, "switch") { return rejectedBlock(acc.arena, acc.state); };
-    end = operandEnd(row, 1);
-    if end + 2 != size(row) || !scalarOperand(row, 1, end) { return rejectedBlock(acc.arena, acc.state); };
-    yes = integerAt(row, end);
-    no = integerAt(row, end + 1);
-    if !yes.ok || !no.ok { return rejectedBlock(acc.arena, acc.state); };
-    if wordIs(row, 1, "const") {
-        if !wordIs(row, 2, "bool") { return rejectedBlock(acc.arena, acc.state); };
-        target = no.value;
-        if wordIs(row, 3, "true") { target = yes.value; };
-        return BlockEncoding { ok: true, arena: acc.arena, value: blockWire(id, acc.steps, blockJump(target)), state: acc.state };
-    };
-    ref = operandAt(row, 1, end, acc.state);
-    if !ref.ok { return rejectedBlock(acc.arena, ref.state); };
-    return scalarBranch(acc.arena, id, yes.value, no.value, ref, acc.steps);
+fn scalarCall(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
+    id: Int,
+    row: &List<Token>,
+    endDefined: &HashSet<Int>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accState = acc.state;
+    called = callProof(penv, caller, termInfo, row, accExtra, accState);
+    target = called.target;
+    fx = finishCallEffects(penv, &ctx.refs, caller, ctx.trackDefined, endDefined, row, called);
+    if !fx.ok { return rejectedBlock(fx.extra, fx.state); };
+    fxExtra = fx.extra;
+    fxSteps = fx.steps;
+    fxState = fx.state;
+    return BlockEncoding { ok: true, extra: fxExtra, value: blockWire(id, appendSteps(accSteps, &fxSteps), blockJump(target)), state: fxState };
 };
 
 fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
@@ -521,145 +466,783 @@ fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
     return operandAt([word("const"), word("bool"), word(text)], 0, 3, state);
 };
 
-fn scalarBranch(arena: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<WireVal>) -> BlockEncoding ~ {
+fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<WireVal>) -> BlockEncoding ~ {
     yesRef = boolOperand(true, condition.state);
-    if !yesRef.ok { return rejectedBlock(arena, yesRef.state); };
+    if !yesRef.ok { return rejectedBlock(extra, yesRef.state); };
     noRef = boolOperand(false, yesRef.state);
-    if !noRef.ok { return rejectedBlock(arena, noRef.state); };
+    if !noRef.ok { return rejectedBlock(extra, noRef.state); };
     requirement = step("RequireDefined", [clone(condition.refVal)]);
     ending = wData("ExecutionEnd::BooleanBranch", [wInt(yes), wInt(no), condition.refVal, yesRef.refVal, noRef.refVal]);
-    return BlockEncoding { ok: true, arena: arena, value: blockWire(id, push(steps, requirement), ending), state: noRef.state };
+    return BlockEncoding { ok: true, extra: extra, value: blockWire(id, push(steps, requirement), ending), state: noRef.state };
 };
 
-fn blockDefinition(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, expr: Int, acc: StepsResult) -> StepsResult ~ {
-    term = proofOperand(arena, env, withoutAscription(arena, expr), acc.state);
-    if !term.ok { return StepsResult { ok: false, steps: [], state: term.state }; };
+fn loopIndexAt(info: &FnInfo, blockId: Int) -> Int ~ {
+    for i in 0..size(&info.loops) {
+        if get(&info.loops, i).header = blockId { return i; };
+    };
+    return 0 - 1;
+};
+
+fn finishLoopEncoding(blockId: Int, accSteps: List<WireVal>, loopRes: LoopEncoding) -> BlockEncoding ~ {
+    if !loopRes.ok { return rejectedBlock(loopRes.extra, loopRes.state); };
+    loopExtra = loopRes.extra;
+    loopExtraSteps = loopRes.extraSteps;
+    loopEnding = loopRes.ending;
+    loopState = loopRes.state;
+    return BlockEncoding { ok: true, extra: loopExtra, value: blockWire(blockId, appendSteps(accSteps, &loopExtraSteps), loopEnding), state: loopState };
+};
+
+fn finishLoopCall(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    spec: &LoopInfo,
+    row: &List<Token>,
+    endDefined: &HashSet<Int>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accState = acc.state;
+    called = callProof(penv, fnInfo, termInfo, row, accExtra, accState);
+    parsedCall = parseCallTerm(row);
+    stale = heldStale(&penv.functions, &ctx.refs.alias, &parsedCall);
+    if !called.ok || size(&called.posts) != 0 || size(&called.heldPosts) != 0 || size(&stale) != 0 {
+        return rejectedBlock(called.extra, called.state);
+    };
+    calledExtra = called.extra;
+    calledSteps = called.steps;
+    calledState = called.state;
+    callDest = called.dest;
+    nextIdx = blockIndexById(fnInfo, called.target);
+    if nextIdx < 0 || nextIdx >= size(&fnInfo.blocks) { return rejectedBlock(calledExtra, calledState); };
+    nextBlk = get(&fnInfo.blocks, nextIdx);
+    yes = 0 - 1;
+    no = 0 - 1;
+    rel = 0 - 1;
+    aToks = [];
+    cToks = [];
+    if size(&nextBlk.lines) = 2 {
+        l0 = get(&nextBlk.lines, 0);
+        l1 = get(&nextBlk.lines, 1);
+        condDest = integerAt(l0, 1);
+        op = textAt(l0, 3);
+        cmpRel = compareRel(&op);
+        aEnd = operandEnd(l0, 4);
+        cEnd = operandEnd(l0, aEnd);
+        condLocal = integerAt(l1, 2);
+        y0 = integerAt(l1, 3);
+        n0 = integerAt(l1, 4);
+        matched = wordIs(l0, 0, "assign") && condDest.ok && wordIs(l0, 2, "binary") && cmpRel >= 0
+            && validOperand(l0, 4, aEnd) && validOperand(l0, aEnd, cEnd) && cEnd = size(l0)
+            && size(l1) = 5 && wordIs(l1, 0, "switch") && wordIs(l1, 1, "copy")
+            && condLocal.ok && y0.ok && n0.ok && condDest.value = condLocal.value;
+        if !matched { return rejectedBlock(calledExtra, calledState); };
+        yes = y0.value;
+        no = n0.value;
+        rel = cmpRel;
+        aToks = sliceTokens(l0, 4, aEnd);
+        cToks = sliceTokens(l0, aEnd, cEnd);
+    } else if size(&nextBlk.lines) = 1 {
+        l0 = get(&nextBlk.lines, 0);
+        condLocal = integerAt(l0, 2);
+        y0 = integerAt(l0, 3);
+        n0 = integerAt(l0, 4);
+        matched = size(l0) = 5 && wordIs(l0, 0, "switch") && wordIs(l0, 1, "copy")
+            && condLocal.ok && y0.ok && n0.ok && condLocal.value = callDest;
+        if !matched { return rejectedBlock(calledExtra, calledState); };
+        if y0.value = spec.body {
+            yes = y0.value;
+            no = n0.value;
+            rel = 0;
+            aToks = [word("copy"), intToken(callDest)];
+            cToks = [word("const"), word("bool"), word("true")];
+        } else if n0.value = spec.body {
+            yes = n0.value;
+            no = y0.value;
+            rel = 0;
+            aToks = [word("copy"), intToken(callDest)];
+            cToks = [word("const"), word("bool"), word("false")];
+        } else {
+            return rejectedBlock(calledExtra, calledState);
+        };
+    } else {
+        return rejectedBlock(calledExtra, calledState);
+    };
+    left = operandAt(&aToks, 0, size(&aToks), calledState);
+    if !left.ok { return rejectedBlock(calledExtra, left.state); };
+    right = operandAt(&cToks, 0, size(&cToks), left.state);
+    if !right.ok { return rejectedBlock(calledExtra, right.state); };
+    baseSteps = appendSteps(accSteps, &calledSteps);
+    typed = typeSteps(penv, fnInfo, callDest, TypedSteps { ok: true, extra: calledExtra, steps: baseSteps, state: right.state });
+    if !typed.ok { return rejectedBlock(typed.extra, typed.state); };
+    typedSteps = typed.steps;
+    destAfter = afterChange(penv, &ctx.refs, fnInfo, ctx.trackDefined, endDefined, true, callDest, typed.extra, typed.state);
+    if !destAfter.ok { return rejectedBlock(destAfter.extra, destAfter.state); };
+    daSteps = destAfter.steps;
+    loopRes = encodeLoop(
+        penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+        fnInfo, block.id, spec, yes, no, 0, rel, left.refVal, right.refVal, noVariantTestInfo(),
+        destAfter.extra, destAfter.state
+    );
+    return finishLoopEncoding(block.id, appendSteps(typedSteps, &daSteps), loopRes);
+};
+
+fn finishLoopBlock(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    spec: &LoopInfo,
+    row: &List<Token>,
+    endDefined: &HashSet<Int>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
+    if wordIs(row, 0, "call") {
+        return finishLoopCall(penv, ctx, fnInfo, termInfo, block, spec, row, endDefined, acc);
+    };
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accState = acc.state;
+    accConds = acc.conditions;
+    if !wordIs(row, 0, "switch") { return rejectedBlock(accExtra, accState); };
+    end = operandEnd(row, 1);
+    if end + 2 != size(row) || !validOperand(row, 1, end) { return rejectedBlock(accExtra, accState); };
+    yes = integerAt(row, end);
+    no = integerAt(row, end + 1);
+    if !yes.ok || !no.ok { return rejectedBlock(accExtra, accState); };
+    if wordIs(row, 1, "copy") {
+        local = integerAt(row, 2);
+        if !local.ok { return rejectedBlock(accExtra, accState); };
+        if accConds.contains(&local.value) {
+            cond = accConds.lookup(&local.value, CondEntry { relation: 0, leftLocal: 0, rightLocal: 0 });
+            loopRes = encodeLoop(
+                penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+                fnInfo, block.id, spec, yes.value, no.value, local.value,
+                cond.relation, localRef(cond.leftLocal), localRef(cond.rightLocal), noVariantTestInfo(),
+                accExtra, accState
+            );
+            return finishLoopEncoding(block.id, accSteps, loopRes);
+        };
+        vtest = variantTestIn(block, local.value);
+        if vtest.found {
+            obj = operandAt(&vtest.object, 0, size(&vtest.object), accState);
+            if !obj.ok { return rejectedBlock(accExtra, obj.state); };
+            famKey = "enum:".concat(variantFamily(&vtest.variant));
+            fam = namedFunction(&famKey, obj.state);
+            varKey = "variant:".concat(&vtest.variant);
+            varFn = namedFunction(&varKey, fam.state);
+            trueRef = boolOperand(true, varFn.state);
+            if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
+            vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: fam.id, constructorId: varFn.id };
+            loopRes = encodeLoop(
+                penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+                fnInfo, block.id, spec, yes.value, no.value, local.value,
+                0, localRef(local.value), trueRef.refVal, vinfo,
+                accExtra, trueRef.state
+            );
+            return finishLoopEncoding(block.id, accSteps, loopRes);
+        };
+        trueRef = boolOperand(true, accState);
+        if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
+        loopRes = encodeLoop(
+            penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+            fnInfo, block.id, spec, yes.value, no.value, local.value,
+            0, localRef(local.value), trueRef.refVal, noVariantTestInfo(),
+            accExtra, trueRef.state
+        );
+        return finishLoopEncoding(block.id, accSteps, loopRes);
+    };
+    if wordIs(row, 1, "const") && wordIs(row, 2, "bool") {
+        val = wordIs(row, 3, "true");
+        boolRef = boolOperand(val, accState);
+        if !boolRef.ok { return rejectedBlock(accExtra, boolRef.state); };
+        trueRef = boolOperand(true, boolRef.state);
+        if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
+        loopRes = encodeLoop(
+            penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+            fnInfo, block.id, spec, yes.value, no.value, 0,
+            0, boolRef.refVal, trueRef.refVal, noVariantTestInfo(),
+            accExtra, trueRef.state
+        );
+        return finishLoopEncoding(block.id, accSteps, loopRes);
+    };
+    return rejectedBlock(accExtra, accState);
+};
+
+fn finishScalarBlock(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    row: &List<Token>,
+    endDefined: &HashSet<Int>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
+    loopIdx = loopIndexAt(fnInfo, block.id);
+    if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
+        return finishLoopBlock(penv, ctx, fnInfo, termInfo, block, get(&fnInfo.loops, loopIdx), row, endDefined, acc);
+    };
+    id = block.id;
+    if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, row, endDefined, acc); };
+    if size(row) = 1 && wordIs(row, 0, "return") {
+        accExtra = acc.extra;
+        accSteps = acc.steps;
+        accState = acc.state;
+        if fnInfo.hasReturn && (fnInfo.name != "main" || size(&fnInfo.params) != 0) {
+            accSteps = push(accSteps, step("RequireDefined", [localRef(0)]));
+        };
+        env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &accState);
+        initial = RuleState { ok: true, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 };
+        checked = functionContract(penv, fnInfo.ensuresNode, false, initial);
+        if !checked.ok { return rejectedBlock(checked.extra, checked.state); };
+        return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, checked.steps, wData("ExecutionEnd::Done", [])), state: checked.state };
+    };
+    if size(row) = 2 && wordIs(row, 0, "goto") {
+        target = integerAt(row, 1);
+        if !target.ok { return rejectedBlock(acc.extra, acc.state); };
+        return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, acc.steps, blockJump(target.value)), state: acc.state };
+    };
+    if !wordIs(row, 0, "switch") { return rejectedBlock(acc.extra, acc.state); };
+    end = operandEnd(row, 1);
+    if end + 2 != size(row) || !validOperand(row, 1, end) { return rejectedBlock(acc.extra, acc.state); };
+    yes = integerAt(row, end);
+    no = integerAt(row, end + 1);
+    if !yes.ok || !no.ok { return rejectedBlock(acc.extra, acc.state); };
+    if wordIs(row, 1, "const") {
+        if !wordIs(row, 2, "bool") { return rejectedBlock(acc.extra, acc.state); };
+        target = no.value;
+        if wordIs(row, 3, "true") { target = yes.value; };
+        return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, acc.steps, blockJump(target)), state: acc.state };
+    };
+    if !wordIs(row, 1, "copy") { return rejectedBlock(acc.extra, acc.state); };
+    condLocal = integerAt(row, 2);
+    if !condLocal.ok { return rejectedBlock(acc.extra, acc.state); };
+    es = enumSwitchBranch(&penv.table, fnInfo, &ctx.preds, block, condLocal.value, yes.value, no.value, acc.steps, acc.state);
+    if es.matched {
+        if !es.ok { return rejectedBlock(acc.extra, es.state); };
+        return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, es.steps, es.ending), state: es.state };
+    };
+    ref = RefResult { refVal: localRef(condLocal.value), state: es.state, ok: true };
+    return scalarBranch(acc.extra, id, yes.value, no.value, ref, es.steps);
+};
+
+fn blockDefinition(penv: &ProgramEnv, env: &SplitEnv, name: Int, proofId: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accState = acc.state;
+    defName = splitNameValue(&penv.baseArena, &accExtra, name);
+    term = proofOperand(penv, accExtra, env, proofId, accState);
+    if !term.ok { return ArenaStepsResult { ok: false, extra: term.extra, steps: [], state: term.state }; };
+    termExtra = term.extra;
+    termSteps = term.steps;
+    termValue = term.value;
     saved = fresh(term.state);
     local = -1 - saved.id;
-    assign = step("Assign", [wInt(local), term.value]);
+    assign = step("Assign", [wInt(local), termValue]);
     state = saved.state;
-    next = BuildState { exports: state.exports.insert(nameValue(arena, name), [word("copy"), intToken(local)]), ..state };
-    return StepsResult { ok: true, steps: push(appendSteps(acc.steps, &term.steps), assign), state: next };
+    next = BuildState { exports: state.exports.insert(defName, [word("copy"), intToken(local)]), ..state };
+    return ArenaStepsResult { ok: true, extra: termExtra, steps: push(appendSteps(accSteps, &termSteps), assign), state: next };
 };
 
-fn scalarStatement(rules: &HashMap<String, ProofRule>, fnInfo: &FnInfo, row: &List<Token>, acc: BlockSteps) -> BlockSteps ~ {
+fn scalarStatement(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockSteps ~ {
     if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
         payload = ghostValidationAt(row);
-        node = nodeAt(&acc.arena, validationAt(&acc.arena, payload));
-        if !(node is AstNode::Validation) { return BlockSteps { ok: false, ..acc }; };
+        accOk = acc.ok;
+        accExtra = acc.extra;
+        accSteps = acc.steps;
+        accState = acc.state;
+        accConds = acc.conditions;
+        node = splitNodeAt(&penv.baseArena, &accExtra, splitValidationAt(&penv.baseArena, &accExtra, payload));
+        if !(node is AstNode::Validation) { return BlockSteps { ok: false, extra: accExtra, steps: accSteps, state: accState, conditions: accConds }; };
         clause = (node as AstNode::Validation).value;
-        env = definitionEnv(envEntries(row, 2), &acc.state);
+        env = definitionEnvSplit(penv, splitEnvOf(row), &accState);
         if clause is AstValidation::Rewrite {
-            rewritten = rewriteSteps(rules, (clause as AstValidation::Rewrite).r, RuleState { ok: acc.ok, arena: acc.arena, steps: acc.steps, state: acc.state, env: env, nextLocal: 0 });
-            return BlockSteps { ok: rewritten.ok, arena: rewritten.arena, steps: rewritten.steps, state: rewritten.state };
+            rewritten = rewriteSteps(penv, (clause as AstValidation::Rewrite).r, RuleState { ok: accOk, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 });
+            return BlockSteps { ok: rewritten.ok, extra: rewritten.extra, steps: rewritten.steps, state: rewritten.state, conditions: accConds };
+        };
+        if clause is AstValidation::Assume {
+            assumed = ruleAssertion(penv, true, (clause as AstValidation::Assume).p, RuleState { ok: accOk, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 });
+            return BlockSteps { ok: assumed.ok, extra: assumed.extra, steps: assumed.steps, state: assumed.state, conditions: accConds };
         };
         if clause is AstValidation::AssignProofVar {
             binding = clause as AstValidation::AssignProofVar;
-            res = blockDefinition(&acc.arena, &env, binding.n, binding.e, StepsResult { ok: acc.ok, steps: acc.steps, state: acc.state });
-            return BlockSteps { ok: res.ok, arena: acc.arena, steps: res.steps, state: res.state };
+            converted = exprToProof(&penv.baseArena, accExtra, binding.e);
+            if !converted.ok { return BlockSteps { ok: false, extra: converted.extra, steps: accSteps, state: accState, conditions: accConds }; };
+            res = blockDefinition(penv, &env, binding.n, converted.id, ArenaStepsResult { ok: accOk, extra: converted.extra, steps: accSteps, state: accState });
+            if !res.ok { return BlockSteps { ok: false, extra: res.extra, steps: res.steps, state: res.state, conditions: accConds }; };
+            resExtra = res.extra;
+            resSteps = res.steps;
+            resState = res.state;
+            rawIdxs = proofIndexes(penv, &resExtra, &env, converted.id);
+            idxs = dedupOperands(&rawIdxs);
+            inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: true, extra: resExtra, steps: resSteps, state: resState });
+            return BlockSteps { ok: inst.ok, extra: inst.extra, steps: inst.steps, state: inst.state, conditions: accConds };
         };
-        if !(clause is AstValidation::ProofAssert) { return BlockSteps { ok: false, ..acc }; };
-        checked = proofCheck(&acc.arena, &env, (clause as AstValidation::ProofAssert).p, acc.state);
-        if !checked.ok { return BlockSteps { ok: false, arena: acc.arena, steps: acc.steps, state: checked.state }; };
-        steps = push(appendSteps(acc.steps, &checked.steps), checked.value);
-        return BlockSteps { ok: true, arena: acc.arena, steps: steps, state: checked.state };
+        if !(clause is AstValidation::ProofAssert) { return BlockSteps { ok: false, extra: accExtra, steps: accSteps, state: accState, conditions: accConds }; };
+        proofId = (clause as AstValidation::ProofAssert).p;
+        rawIdxs = proofIndexes(penv, &accExtra, &env, proofId);
+        idxs = dedupOperands(&rawIdxs);
+        inst = applyIndexInstances(penv, &idxs, ArenaStepsResult { ok: accOk, extra: accExtra, steps: accSteps, state: accState });
+        if !inst.ok { return BlockSteps { ok: false, extra: inst.extra, steps: inst.steps, state: inst.state, conditions: accConds }; };
+        instSteps = inst.steps;
+        checked = proofCheck(penv, inst.extra, &env, proofId, inst.state);
+        if !checked.ok { return BlockSteps { ok: false, extra: checked.extra, steps: instSteps, state: checked.state, conditions: accConds }; };
+        chkExtra = checked.extra;
+        chkSteps = checked.steps;
+        chkValue = checked.value;
+        chkState = checked.state;
+        noted = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, proofId, chkValue);
+        steps = push(appendSteps(instSteps, &chkSteps), noted);
+        return BlockSteps { ok: true, extra: chkExtra, steps: steps, state: chkState, conditions: accConds };
     };
-    res = scalarAssignment(fnInfo, row, StepsResult { ok: acc.ok, steps: acc.steps, state: acc.state });
-    return BlockSteps { ok: res.ok, arena: acc.arena, steps: res.steps, state: res.state };
+    return scalarAssignment(penv, ctx, fnInfo, row, acc);
 };
 
-fn scalarBlock(rules: &HashMap<String, ProofRule>, functions: &List<FullFunction>, fnInfo: &FnInfo, block: &FullBlock, arena: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
+fn afterBlockStatement(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockSteps ~ {
+    if !acc.ok { return acc; };
+    if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+        d = integerAt(row, 1);
+        if !d.ok { return BlockSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state, conditions: acc.conditions }; };
+        if !ctx.trackDefined { return acc; };
+        accExtra = acc.extra;
+        accSteps = acc.steps;
+        accConds = acc.conditions;
+        st0 = acc.state;
+        hasDef = st0.hasDefined;
+        defSet = clone(st0.defined);
+        af = afterChange(penv, &ctx.refs, fnInfo, hasDef, &defSet, true, d.value, accExtra, st0);
+        if !af.ok { return BlockSteps { ok: false, extra: af.extra, steps: accSteps, state: af.state, conditions: accConds }; };
+        afExtra = af.extra;
+        afSteps = af.steps;
+        st = af.state;
+        if st.hasDefined {
+            nextDef = st.defined.insert(d.value);
+            st = BuildState { defined: nextDef, ..st };
+        };
+        return BlockSteps { ok: true, extra: afExtra, steps: appendSteps(accSteps, &afSteps), state: st, conditions: accConds };
+    };
+    if wordIs(row, 0, "assignref") {
+        r = integerAt(row, 1);
+        if !r.ok { return BlockSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state, conditions: acc.conditions }; };
+        if !ctx.trackDefined { return acc; };
+        top = resolveRef(&ctx.refs.alias.borrows.places, r.value).root;
+        accOk = acc.ok;
+        accExtra = acc.extra;
+        accSteps = acc.steps;
+        accConds = acc.conditions;
+        st = acc.state;
+        if st.hasDefined {
+            nextDef = st.defined.insert(top);
+            st = BuildState { defined: nextDef, ..st };
+        };
+        return BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: st, conditions: accConds };
+    };
+    return acc;
+};
+
+fn runBlockStatementNoLive(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockSteps ~ {
+    if !acc.ok { return acc; };
+    stepped = scalarStatement(penv, ctx, fnInfo, row, acc);
+    return afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+};
+
+fn runBlockStatement(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    blkLive: &LocalBlockLiveness,
+    index: Int,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockSteps ~ {
+    if !acc.ok { return acc; };
+    accOk = acc.ok;
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accConds = acc.conditions;
+    st0 = acc.state;
+    liveNow = HashSet::new();
+    if index >= 0 && index < size(&blkLive.afters) {
+        liveNow = clone(get(&blkLive.afters, index));
+    } else {
+        liveNow = clone(blkLive.liveOut);
+    };
+    nextSt = BuildState { hasLive: true, live: liveNow, ..st0 };
+    withLive = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: nextSt, conditions: accConds };
+    stepped = scalarStatement(penv, ctx, fnInfo, row, withLive);
+    return afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+};
+
+fn finishScalarBlockAcc(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    termRow: &List<Token>,
+    hasLiveOut: Bool,
+    liveOut: &HashSet<Int>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
+    if !acc.ok { return rejectedBlock(acc.extra, acc.state); };
+    if !ctx.trackDefined && !hasLiveOut {
+        let emptyDef: HashSet<Int> = HashSet::new();
+        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, termRow, &emptyDef, acc);
+    };
+    accOk = acc.ok;
+    accExtra = acc.extra;
+    accSteps = acc.steps;
+    accConds = acc.conditions;
+    stEnd = acc.state;
+    endDefined = stEnd.defined;
+    if hasLiveOut {
+        endState = BuildState { hasDefined: false, defined: HashSet::new(), hasLive: true, live: clone(liveOut), ..stEnd };
+        finalAcc = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: endState, conditions: accConds };
+        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, termRow, &endDefined, finalAcc);
+    };
+    endState = BuildState { hasDefined: false, defined: HashSet::new(), ..stEnd };
+    finalAcc = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: endState, conditions: accConds };
+    return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, termRow, &endDefined, finalAcc);
+};
+
+fn scalarBlockWithLive(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    blkLive: &LocalBlockLiveness,
+    acc0: BlockSteps
+) -> BlockEncoding ~ {
     n = size(&block.lines);
-    if n = 0 || block.id < 0 { return rejectedBlock(arena, state); };
-    acc = BlockSteps { ok: true, arena: arena, steps: [], state: state };
-    for i in 0..n - 1 {
-        if acc.ok { acc = scalarStatement(rules, fnInfo, get(&block.lines, i), acc); };
+    if n = 0 { return rejectedBlock(acc0.extra, acc0.state); };
+    acc = acc0;
+    if n > 1 {
+        for i in 0..n - 1 {
+            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, i, get(&block.lines, i), acc);
+        };
     };
-    if !acc.ok { return rejectedBlock(acc.arena, acc.state); };
-    return finishScalarBlock(rules, functions, fnInfo, block.id, get(&block.lines, n - 1), acc);
+    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, get(&block.lines, n - 1), true, &blkLive.liveOut, acc);
 };
 
-fn appendScalarBlock(rules: &HashMap<String, ProofRule>, functions: &List<FullFunction>, fnInfo: &FnInfo, block: &FullBlock, acc: ScalarBlocksAcc) -> ScalarBlocksAcc ~ {
-    encoded = scalarBlock(rules, functions, fnInfo, block, acc.arena, acc.state);
-    return ScalarBlocksAcc { ok: encoded.ok, arena: encoded.arena, blocks: push(acc.blocks, encoded.value), state: encoded.state };
-};
-
-fn emptyContractAt(arena: &List<AstNode>, id: Int) -> Bool ~ {
-    payload = statementAt(arena, id);
-    if !(payload is AstStatement::Block) { return false; };
-    body = nodeAt(arena, (payload as AstStatement::Block).xs);
-    return body is AstNode::Statements && (body as AstNode::Statements).value is AstStatements::End;
-};
-
-fn scalarTypeTokensAt(ty: &List<Token>, at: Int) -> Bool ~ {
-    if at < 0 || at >= size(ty) { return false; };
-    if at = size(ty) - 1 {
-        return wordIs(ty, at, "int") || wordIs(ty, at, "bool") || wordIs(ty, at, "byte") || wordIs(ty, at, "i8") || wordIs(ty, at, "i16") || wordIs(ty, at, "i32") || wordIs(ty, at, "u16") || wordIs(ty, at, "u32");
+fn scalarBlock(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    extra: List<AstNode>,
+    state: BuildState
+) -> BlockEncoding ~ {
+    n = size(&block.lines);
+    if n = 0 || block.id < 0 { return rejectedBlock(extra, state); };
+    let emptyConds: HashMap<Int, CondEntry> = HashMap::new();
+    initState = state;
+    if ctx.trackDefined {
+        initDef = ctx.defAssigned.lookup(&block.id, HashSet::new());
+        initState = BuildState { hasDefined: true, defined: initDef, ..initState };
     };
-    if wordIs(ty, at, "addr") || wordIs(ty, at, "block") || wordIs(ty, at, "uninit") {
-        return scalarTypeTokensAt(ty, at + 1);
+    acc = BlockSteps { ok: true, extra: extra, steps: [], state: initState, conditions: emptyConds };
+    if ctx.trackLive {
+        if ctx.liveness.contains(&block.id) {
+            return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, ctx.liveness.lookupRef(&block.id), acc);
+        };
+        emptyLive = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
+        return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, &emptyLive, acc);
+    };
+    if n > 1 {
+        for i in 0..n - 1 {
+            acc = runBlockStatementNoLive(penv, ctx, fnInfo, get(&block.lines, i), acc);
+        };
+    };
+    let noLiveOut: HashSet<Int> = HashSet::new();
+    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, get(&block.lines, n - 1), false, &noLiveOut, acc);
+};
+
+fn appendScalarBlock(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    termInfo: &TermInfo,
+    block: &FullBlock,
+    acc: ScalarBlocksAcc
+) -> ScalarBlocksAcc ~ {
+    if !acc.ok { return acc; };
+    encoded = scalarBlock(penv, ctx, fnInfo, termInfo, block, acc.extra, acc.state);
+    return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: push(acc.blocks, encoded.value), state: encoded.state };
+};
+
+fn isContainerConstant(row: &List<Token>, pos: Int) -> Bool ~ {
+    return wordIs(row, pos, "const") && (wordIs(row, pos + 1, "list") || wordIs(row, pos + 1, "array"));
+};
+
+fn throughContainer(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, opPos: Int, owner: &String) -> Bool ~ {
+    if !wordIs(row, opPos, "copy") && !wordIs(row, opPos, "move") { return false; };
+    loc = integerAt(row, opPos + 1);
+    if !loc.ok { return false; };
+    lt = localTypeOf(info, loc.value);
+    if !lt.found || !wordIs(&lt.ty, 0, "named") { return false; };
+    base = textAt(&lt.ty, 1);
+    if base = storage.listName || base = storage.boxName {
+        return baseNameOf(owner) != base;
     };
     return false;
 };
 
-fn scalarTypeTokens(ty: &List<Token>) -> Bool ~ {
-    return scalarTypeTokensAt(ty, 0);
+fn logicalRvalue(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, rvStart: Int) -> Bool ~ {
+    if wordIs(row, rvStart, "listop") {
+        op = textAt(row, rvStart + 1);
+        if op = "length" || op = "first" || op = "last" || op = "get" || op = "push" || op = "pop" || op = "set" || op = "newArray" || op = "newBoxed" || op = "newEmptyBoxed" || op = "fromList" {
+            return true;
+        };
+        argc = integerAt(row, rvStart + 2);
+        if !argc.ok || argc.value <= 0 { return false; };
+        p = rvStart + 3;
+        for i in 0..argc.value {
+            if isContainerConstant(row, p) { return true; };
+            nextP = operandEnd(row, p);
+            if nextP <= p { return false; };
+            p = nextP;
+        };
+        return false;
+    };
+    if wordIs(row, rvStart, "makelist") || wordIs(row, rvStart, "makebox") || wordIs(row, rvStart, "unbox") || wordIs(row, rvStart, "unsize") {
+        return true;
+    };
+    if wordIs(row, rvStart, "use") {
+        return isContainerConstant(row, rvStart + 1);
+    };
+    if wordIs(row, rvStart, "readfield") || wordIs(row, rvStart, "isvariant") || wordIs(row, rvStart, "asvariant") {
+        oe = operandEnd(row, rvStart + 1);
+        if oe <= rvStart + 1 || oe >= size(row) { return false; };
+        owner = textAt(row, oe);
+        return throughContainer(storage, info, row, rvStart + 1, &owner);
+    };
+    return false;
 };
 
-fn supportedScalarFunction(arena: &List<AstNode>, info: &FnInfo) -> Bool ~ {
-    if size(&info.loops) != 0 || size(&info.sizeParams) != 0 || size(&info.typeParams) != 0 || info.hasTerm { return false; };
-    if size(&info.borrowed) != 0 || size(&info.mutBorrowed) != 0 || size(&info.fromLocals) != 0 { return false; };
-    if size(&info.specWrites) != 0 || size(&info.specMutParams) != 0 || size(&info.specFrom) != 0 { return false; };
-    if info.name = "main" && (!emptyContractAt(arena, info.requiresNode) || !emptyContractAt(arena, info.ensuresNode)) { return false; };
-    if info.hasReturn && !scalarTypeTokens(&info.retType) { return false; };
+fn hasLogicalContainerUse(storage: &StorageInfo, info: &FnInfo) -> Bool ~ {
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for i in 0..n - 1 {
+                row = get(&blk.lines, i);
+                if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+                    if logicalRvalue(storage, info, row, 2) { return true; };
+                } else if wordIs(row, 0, "assignref") {
+                    pr = parseRefSteps(row, 2);
+                    if logicalRvalue(storage, info, row, pr.next) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn validEncodedFunction(storage: &StorageInfo, physical: Bool, info: &FnInfo) -> Bool ~ {
     for id in &info.localIds {
         if id < 0 { return false; };
-        localType = localTypeOf(info, id);
-        if !localType.found || !scalarTypeTokens(&localType.ty) { return false; };
     };
     seen = [];
     for param in &info.params {
-        if param <= 0 || !info.locals.contains(&param) { return false; };
+        if param = 0 { return false; };
         for previous in &seen { if param = previous { return false; }; };
         seen = push(seen, param);
     };
+    if !validSizeParams(info) { return false; };
+    for b in &info.blocks { if b.id = -1 { return false; }; };
+    if physical && hasLogicalContainerUse(storage, info) { return false; };
     return true;
 };
 
+struct ParamBindAcc { bindings: List<WireVal>, state: BuildState };
+
+fn addParamBinding(param: Int, acc: ParamBindAcc) -> ParamBindAcc ~ {
+    alloc = fresh(acc.state);
+    return ParamBindAcc {
+        bindings: push(acc.bindings, wData("Entry", [wInt(param), wInt(alloc.id)])),
+        state: alloc.state
+    };
+};
+
+fn buildScalarContextFrom(
+    prog: &FullProgram,
+    penv: &ProgramEnv,
+    extra: &List<AstNode>,
+    info: &FnInfo
+) -> BuildCtxResult ~ {
+    preds = predecessorEdges(info);
+    awc = aliasingOfWithConflicted(&penv.storage, &penv.table, &penv.functions, info);
+    alias = awc.alias;
+    candidates = candidatePlaces(&penv.storage, &penv.table, &penv.functions, info);
+    modelled = candidateModelled(&awc.conflicted, &candidates);
+    parentsOfLocals = invariantParents(prog, &penv.storage, &penv.table, &penv.functions, info);
+    trackLive = alias.unplaced.size() > 0 || alias.escaped.size() > 0 || size(&candidates.places.members) > 0;
+    live = validationLivenessWithFlag(&penv.baseArena, extra, &penv.sharedData, &penv.storage, &penv.table, &penv.functions, info, trackLive);
+    let regions: HashMap<Int, HashSet<Int>> = HashMap::new();
+    if size(&info.loops) > 0 { regions = loopRegions(info); };
+    trackDefined = size(&info.loops) > 0
+        || size(&alias.borrows.keys) > 0
+        || alias.escaped.size() > 0
+        || alias.unplaced.size() > 0
+        || candidates.places.targets.size() > 0
+        || size(&candidates.places.members) > 0;
+    let defAssigned: HashMap<Int, HashSet<Int>> = HashMap::new();
+    if trackDefined { defAssigned = definitelyAssigned(&alias.borrows.places, info); };
+    reassigned = reassignedParamsWith(&alias, &penv.storage, &penv.table, &penv.functions, info);
+    refs = RefContext {
+        alias: alias,
+        modelled: modelled,
+        candidates: candidates,
+        parentsOfLocals: parentsOfLocals
+    };
+    return BuildCtxResult {
+        ok: live.ok,
+        ctx: ScalarContext {
+            refs: refs,
+            regions: regions,
+            defAssigned: defAssigned,
+            preds: preds,
+            liveness: live.blocks,
+            reassigned: reassigned,
+            trackDefined: trackDefined,
+            trackLive: trackLive
+        }
+    };
+};
+
+struct FunctionWireEncoding { ok: Bool, extra: List<AstNode>, entry: Int, initial: WireVal, blocks: WireVal };
 struct ScalarEncoding { ok: Bool, text: String };
 
-fn encodeScalarFunction(arena: List<AstNode>, rules: &HashMap<String, ProofRule>, functions: &List<FullFunction>, fnValue: &FullFunction) -> ScalarEncoding ~ {
-    bad = ScalarEncoding { ok: false, text: "" };
-    info = parseFnInfo(fnValue);
-    if !supportedScalarFunction(&arena, &info) { return bad; };
-    state = emptyBuild();
-    bindings = [];
-    for param in &info.params {
-        alloc = fresh(state);
-        bindings = push(bindings, wData("Entry", [wInt(param), wInt(alloc.id)]));
-        state = alloc.state;
+fn badFunctionWire(extra: List<AstNode>) -> FunctionWireEncoding ~ {
+    return FunctionWireEncoding { ok: false, extra: extra, entry: -1, initial: wInt(0), blocks: wInt(0) };
+};
+
+fn encodeFunctionWire(
+    prog: &FullProgram,
+    penv: &ProgramEnv,
+    extra: List<AstNode>,
+    physical: Bool,
+    keepNotes: Bool,
+    info: &FnInfo
+) -> FunctionWireEncoding ~ {
+    if !validEncodedFunction(&penv.storage, physical, info) { return badFunctionWire(extra); };
+    builtCtx = buildScalarContextFrom(prog, penv, &extra, info);
+    if !builtCtx.ok { return badFunctionWire(extra); };
+    ctx = builtCtx.ctx;
+    baseState = emptyBuild();
+    initState = BuildState {
+        physical: physical,
+        isCopy: isCopyName(&info.name),
+        isGeneric: splitEnvHas(&penv.sharedData, &info.env, "$generic"),
+        keepNotes: keepNotes,
+        ..baseState
     };
-    locals = wData("HashMap", [wList([wList(bindings)]), wInt(size(&info.params))]);
-    paramFacts = StepsResult { ok: true, steps: [], state: state };
+    pbind = ParamBindAcc { bindings: [], state: initState };
     for param in &info.params {
-        paramFacts = wordRangeTypeSteps(&info, param, paramFacts);
-        if !paramFacts.ok { return bad; };
+        pbind = addParamBinding(param, pbind);
     };
-    initialContract = RuleState { ok: true, arena: arena, steps: paramFacts.steps, state: paramFacts.state, env: envEntries(&info.envTokens, 1), nextLocal: 0 };
-    required = functionRequiresContract(rules, info.requiresNode, initialContract);
-    if !required.ok { return bad; };
-    acc = ScalarBlocksAcc { ok: true, arena: required.arena, blocks: [blockWire(-1, required.steps, blockJump(0))], state: required.state };
+    locals = wData("HashMap", [wList([wList(pbind.bindings)]), wInt(size(&info.params))]);
+    paramFacts = TypedSteps { ok: true, extra: extra, steps: [], state: pbind.state };
+    for param in &info.params {
+        paramFacts = typeSteps(penv, info, param, paramFacts);
+    };
+    if !paramFacts.ok { return badFunctionWire(paramFacts.extra); };
+    pfExtra = paramFacts.extra;
+    pfSteps = paramFacts.steps;
+    pfState = paramFacts.state;
+    withSizes = sizeParameterSteps(true, info, &info.params, StepsResult { ok: true, steps: pfSteps, state: pfState });
+    if !withSizes.ok { return badFunctionWire(pfExtra); };
+    initialContract = RuleState { ok: true, extra: pfExtra, steps: withSizes.steps, state: withSizes.state, env: clone(info.env), nextLocal: 0 };
+    required = functionRequiresContract(penv, info.requiresNode, initialContract);
+    if !required.ok { return badFunctionWire(required.extra); };
+    reqExtra = required.extra;
+    reqSteps = required.steps;
+    reqState = required.state;
+    variant = entryVariantSteps(penv, info, &info.env, reqExtra, reqState);
+    if !variant.ok { return badFunctionWire(variant.extra); };
+    varExtra = variant.extra;
+    varSteps = variant.steps;
+    varTermInfo = variant.termInfo;
+    varState = variant.state;
+    oldAndEntry = entryOldAndReassignedSteps(info, &ctx.reassigned);
+    entrySteps = appendSteps(appendSteps(reqSteps, &varSteps), &oldAndEntry);
+    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: varState };
     for block in &info.blocks {
-        acc = appendScalarBlock(rules, functions, &info, block, acc);
-        if !acc.ok { return bad; };
+        acc = appendScalarBlock(penv, &ctx, info, &varTermInfo, block, acc);
     };
+    if !acc.ok { return badFunctionWire(acc.extra); };
+    accExtra = acc.extra;
     blocks = acc.blocks;
-    if size(&acc.state.literalApps) != 0 {
-        placed = placeBlockLiterals(&blocks, &acc.state.literalApps);
-        if !placed.ok { return bad; };
+    accState = acc.state;
+    if size(&accState.literalApps) != 0 {
+        placed = placeBlockLiterals(&blocks, &accState.literalApps);
+        if !placed.ok { return badFunctionWire(accExtra); };
         blocks = placed.blocks;
     };
-    initial = wData("ExecutionState", [contextWithApps(&acc.state, []), locals, wList([]), wInt(0)]);
-    wire = wList(blocks);
-    return ScalarEncoding { ok: true, text: serializeFunction(-1, &initial, &wire) };
+    initial = wData("ExecutionState", [contextWithApps(&accState, []), locals, wList([]), wInt(0)]);
+    return FunctionWireEncoding { ok: true, extra: accExtra, entry: -1, initial: initial, blocks: wList(blocks) };
+};
+
+fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<String, ProofRule>, info: &FnInfo) -> ScalarEncoding ~ {
+    bad = ScalarEncoding { ok: false, text: "" };
+    invs = buildInvariantsMap(prog);
+    if !invs.ok { return bad; };
+    storage = protocolStorageOf(prog);
+    table = buildTypeTable(prog);
+    allFns = buildFnTable(&prog.functions);
+    fnNames = [];
+    for fi in &allFns.items {
+        fnNames = push(fnNames, clone(fi.name));
+    };
+    sharedData = buildSharedEnvData(&prog.shared);
+    worldReaders = worldReadersByMap(&sharedData, &allFns, &fnNames, true);
+    inputReaders = worldReadersByMap(&sharedData, &allFns, &fnNames, false);
+    callGraph = buildCallGraph(&allFns, &fnNames);
+    baseArena = clone(prog.arena);
+    for node in &extra { baseArena = push(baseArena, clone(node)); };
+    penv = ProgramEnv {
+        baseArena: baseArena,
+        functions: allFns,
+        functionNames: fnNames,
+        callGraph: callGraph,
+        rules: rules,
+        sharedData: sharedData,
+        readers: worldReaders,
+        inputReaders: inputReaders,
+        storage: storage,
+        table: table,
+        invariants: invs.clauses
+    };
+    res = encodeFunctionWire(prog, &penv, [], false, false, info);
+    if !res.ok { return bad; };
+    return ScalarEncoding { ok: true, text: serializeFunction(res.entry, &res.initial, &res.blocks) };
+};
+
+fn encodeScalarFunction(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<String, ProofRule>, fnValue: &FullFunction) -> ScalarEncoding ~ {
+    info = parseFnInfo(fnValue);
+    return encodeScalarFnInfo(prog, extra, rules, &info);
 };

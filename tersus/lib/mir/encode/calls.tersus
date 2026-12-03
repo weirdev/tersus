@@ -1,0 +1,1737 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTermination, AstValidation, AstValue };
+import data::codec::codec { Token, parseInt };
+import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::records { EnvEntry, beforeText, entryAt };
+import mir::full::tokens {
+    appendTokens, argEnd, integerAt, intToken, name, normalizeType, numberAt, operandEnd,
+    quotedAt, sliceTokens, textAt, typeEnd, word, wordIs
+};
+import mir::copies::keys { copyFind, sameTokens };
+import mir::instances::names { instanceNameAt };
+import mir::pack::proofs { PackTerm };
+import mir::encode::analysis {
+    HeldParam, heldParams, identityResult, intListHas
+};
+import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
+import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
+import mir::encode::contracts {
+    RuleState, appendSteps, appendTermSteps, bindRuleLocal, calleeEnsuresContract, contractClauses,
+    contractSteps, defineContractClauses, definitionEnvSplit, functionContract
+};
+import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
+import mir::encode::notes { maybeWithNote };
+import mir::encode::proofbuilders { mkAssert, mkAtom, mkBool, mkInt, mkPrimApp, mkRel };
+import mir::encode::proofs { ProofResult, proofOperand, proofValue, refOperandTokens };
+import mir::encode::references {
+    CallProofResult, HeldLocalEntry, HeldOutput, PostLocalEntry, PostOutput, RefContext,
+    badCallProof, lookupNamedParamLocal, lookupParamIndex, paramNameLocalsOf, replacePlace
+};
+import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSteps, setSteps };
+import mir::encode::sequencefacts { addFreeNames, lambdaNameKey, proofBuiltin };
+import mir::encode::types {
+    BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, holdsRefStored,
+    listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
+};
+import mir::encode::wire {
+    ArenaStepsResult, BuildState, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, WireVal,
+    assumeStep, bindSplitEnv, bindSplitLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isFnConstTokens, isStubName,
+    literalInt, localRef, namedFunction, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, sourceSuffix,
+    splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wInt
+};
+
+// ---- Lambda instantiation (SelfHostedMir.hs:618-670, 775-791) ----
+
+fn lambdaName(base: &List<AstNode>, extra: &List<AstNode>, index: &String, id: Int) -> String ~ {
+    return lambdaNameKey(base, extra, index, id);
+};
+
+fn lambdaFree(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<String> ~ {
+    return addFreeNames(penv, extra, env, id, []);
+};
+
+struct LambdaFreeAcc { ok: Bool, refs: List<WireVal>, state: BuildState };
+
+fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: LambdaFreeAcc) -> LambdaFreeAcc ~ {
+    if !acc.ok { return acc; };
+    accRefs = acc.refs;
+    accState = acc.state;
+    lu = splitEnvLookup(&penv.sharedData, env, varName);
+    if !lu.found { return LambdaFreeAcc { ok: false, refs: accRefs, state: accState }; };
+    val = proofValue(&lu.value, accState);
+    if !val.ok { return LambdaFreeAcc { ok: false, refs: accRefs, state: val.state }; };
+    return LambdaFreeAcc { ok: true, refs: push(accRefs, val.value), state: val.state };
+};
+
+fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> ProofResult ~ {
+    key = lambdaName(&penv.baseArena, &extra, index, id);
+    lamFn = namedFunction(&key, state);
+    freeNames = lambdaFree(penv, &extra, env, id);
+    argAcc = LambdaFreeAcc { ok: true, refs: [], state: lamFn.state };
+    for varName in &freeNames {
+        argAcc = addLambdaFreeArg(penv, env, varName, argAcc);
+    };
+    if !argAcc.ok { return ProofResult { ok: false, extra: extra, steps: [], value: wInt(0), state: argAcc.state }; };
+    alloc = fresh(argAcc.state);
+    local = -1 - alloc.id;
+    apply = applyStep(local, lamFn.id, argAcc.refs);
+    return ProofResult { ok: true, extra: extra, steps: [apply], value: localRef(local), state: alloc.state };
+};
+
+fn instantiateLambda(penv: &ProgramEnv, extra: List<AstNode>, info: &LambdaInfo, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
+    sM = lambdaOf(penv, extra, &info.env, &info.param, info.bodyNode, state);
+    if !sM.ok { return ArenaStepsResult { ok: false, extra: sM.extra, steps: [], state: sM.state }; };
+    envWithK = bindSplitEnv(clone(info.env), clone(info.param), clone(kToks));
+    sT = proofOperand(penv, sM.extra, &envWithK, info.bodyNode, sM.state);
+    if !sT.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: sT.state }; };
+    refK = operandAt(kToks, 0, size(kToks), sT.state);
+    if !refK.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: refK.state }; };
+    alloc = fresh(refK.state);
+    local = -1 - alloc.id;
+    element = applyStep(local, -14, [sM.value, refK.refVal]);
+    assumed = assumeStep(0, localRef(local), sT.value);
+    steps = push(push(appendTermSteps(sM.steps, &sT.steps), element), assumed);
+    return ArenaStepsResult { ok: true, extra: sT.extra, steps: steps, state: alloc.state };
+};
+
+fn instantiateOneLambda(penv: &ProgramEnv, info: &LambdaInfo, kToks: &List<Token>, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    inst = instantiateLambda(penv, acc.extra, info, kToks, clone(acc.state));
+    if !inst.ok { return ArenaStepsResult { ok: acc.ok, extra: inst.extra, steps: acc.steps, state: acc.state }; };
+    return ArenaStepsResult { ok: true, extra: inst.extra, steps: appendSteps(acc.steps, &inst.steps), state: inst.state };
+};
+
+fn lambdaInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
+    if size(&state.lambdas) = 0 { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
+    lambdas = clone(state.lambdas);
+    n = size(&lambdas);
+    acc = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    // Haskell prepends onto buildLambdas and folds head-to-tail (newest first).
+    for i in 0..n {
+        acc = instantiateOneLambda(penv, get(&lambdas, n - 1 - i), kToks, acc);
+    };
+    return acc;
+};
+
+fn indexInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
+    return lambdaInstances(penv, extra, kToks, state);
+};
+
+fn tailAfterColon(s: &String) -> String ~ {
+    n = size(s.bytes);
+    i = n - 1;
+    while i >= 0 [{ affirm i >= 0 - 1; }] ~ {
+        if i < n && get(s.bytes, i) = toByte(58) {
+            return s.slice(i + 1, n);
+        };
+        i = i - 1;
+    };
+    return clone(s);
+};
+
+fn proofIndexOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, out: List<List<Token>>) -> List<List<Token>> ~ {
+    t = splitTermView(&penv.baseArena, extra, id);
+    if t is PackTerm::Constant {
+        vNode = splitNodeAt(&penv.baseArena, extra, (t as PackTerm::Constant).v);
+        if vNode is AstNode::Value {
+            v = (vNode as AstNode::Value).value;
+            if v is AstValue::VInt {
+                text = splitNameValue(&penv.baseArena, extra, (v as AstValue::VInt).n);
+                return push(out, [word("const"), word("int"), word(text)]);
+            };
+        };
+        return out;
+    };
+    if t is PackTerm::Atom {
+        key = splitNameValue(&penv.baseArena, extra, (t as PackTerm::Atom).n);
+        lu = splitEnvLookup(&penv.sharedData, env, &key);
+        if lu.found {
+            return push(out, lu.value);
+        };
+    };
+    return out;
+};
+
+fn proofIndexesInto(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, out: List<List<Token>>) -> List<List<Token>> ~ {
+    t = splitTermView(&penv.baseArena, extra, id);
+    if !(t is PackTerm::Call) { return out; };
+    call = t as PackTerm::Call;
+    args = splitTermItems(&penv.baseArena, extra, call.xs);
+    sym = proofBuiltin(&penv.baseArena, extra, call.f);
+    if sym.found && sym.value is AstBuiltin::Primitive {
+        pname = (sym.value as AstBuiltin::Primitive).name;
+        if pname = "Get" && size(&args) = 2 {
+            out = proofIndexOf(penv, extra, env, get(&args, 1), out);
+            out = proofIndexesInto(penv, extra, env, get(&args, 0), out);
+            return proofIndexesInto(penv, extra, env, get(&args, 1), out);
+        };
+        if pname = "First" && size(&args) = 1 {
+            out = push(out, [word("const"), word("int"), intToken(0)]);
+            return proofIndexesInto(penv, extra, env, get(&args, 0), out);
+        };
+    };
+    if !sym.found && size(&args) = 2 {
+        head = splitTermView(&penv.baseArena, extra, call.f);
+        if head is PackTerm::Atom {
+            fname = splitNameValue(&penv.baseArena, extra, (head as PackTerm::Atom).n);
+            if tailAfterColon(&fname) = "get" {
+                out = proofIndexOf(penv, extra, env, get(&args, 1), out);
+                out = proofIndexesInto(penv, extra, env, get(&args, 0), out);
+                return proofIndexesInto(penv, extra, env, get(&args, 1), out);
+            };
+        };
+    };
+    out = proofIndexesInto(penv, extra, env, call.f, out);
+    for argId in &args {
+        out = proofIndexesInto(penv, extra, env, argId, out);
+    };
+    return out;
+};
+
+fn proofIndexes(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<List<Token>> ~ {
+    return proofIndexesInto(penv, extra, env, id, []);
+};
+
+fn dedupOperands(ops: &List<List<Token>>) -> List<List<Token>> ~ {
+    out = [];
+    for op in ops {
+        found = false;
+        for prev in &out {
+            if sameTokens(prev, op) { found = true; };
+        };
+        if !found { out = push(out, clone(op)); };
+    };
+    return out;
+};
+
+fn applyOneIndexInstance(penv: &ProgramEnv, k: &List<Token>, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    inst = indexInstances(penv, acc.extra, k, acc.state);
+    return ArenaStepsResult { ok: acc.ok && inst.ok, extra: inst.extra, steps: appendSteps(acc.steps, &inst.steps), state: inst.state };
+};
+
+fn applyIndexInstances(penv: &ProgramEnv, ops: &List<List<Token>>, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    for k in ops {
+        acc = applyOneIndexInstance(penv, k, acc);
+    };
+    return acc;
+};
+
+// ---- User function calls inside proof terms (SelfHostedMir.hs:240-274, 818-845) ----
+
+struct OptString { found: Bool, value: String };
+
+fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> OptString ~ {
+    if state.isGeneric || copyFind(named, "<", 0) >= 0 {
+        return OptString { found: true, value: clone(named) };
+    };
+    matches = 0;
+    single = "";
+    for k in &penv.functionNames {
+        if copyFind(k, "<", 0) >= 0 && baseNameOf(k) = named {
+            matches = matches + 1;
+            single = clone(k);
+        };
+    };
+    if matches = 1 { return OptString { found: true, value: single }; };
+    if matches = 0 { return OptString { found: true, value: clone(named) }; };
+    if fnTableContains(&penv.functions, named) { return OptString { found: true, value: clone(named) }; };
+    return OptString { found: false, value: "" };
+};
+
+struct SuffixMatchAcc { matches: Int, target: String };
+
+fn scanSuffixBucket(own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+    matches = acc.matches;
+    foundTarget = acc.target;
+    for item in bucket {
+        if entryAt(own, &item.name) < 0 && !isStubName(&item.target) {
+            matches = matches + 1;
+            foundTarget = clone(item.target);
+        };
+    };
+    return SuffixMatchAcc { matches: matches, target: foundTarget };
+};
+
+fn scanSharedSuffixBucket(sd: &SharedEnvData, own: &List<EnvEntry>, name: &String, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+    if sd.suffixFns.contains(name) {
+        return scanSuffixBucket(own, sd.suffixFns.lookupRef(name), acc);
+    };
+    return acc;
+};
+
+fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> OptString ~ {
+    matches = 0;
+    foundTarget = "";
+    nOwn = size(&env.own);
+    for i in 0..nOwn {
+        e = get(&env.own, i);
+        if !ownSeenBefore(&env.own, i, &e.name) {
+            if isFnConstTokens(&e.value) {
+                target = textAt(&e.value, 2);
+                if sourceSuffix(&e.name) = name && !isStubName(&target) {
+                    matches = matches + 1;
+                    foundTarget = target;
+                };
+            };
+        };
+    };
+    acc = SuffixMatchAcc { matches: matches, target: foundTarget };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
+        acc = scanSharedSuffixBucket(&get(penv.sharedData, env.sharedIdx), &env.own, name, acc);
+    };
+    if acc.matches = 1 { return OptString { found: true, value: acc.target }; };
+    return OptString { found: false, value: "" };
+};
+
+fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
+    return BuildState { inlineDepth: depth, ..state };
+};
+
+fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<WireVal>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+    if fnInfo.hasTerm {
+        term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
+        if term.found && term.value is AstTermination::MayDiverge {
+            return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
+        };
+    };
+    if state.inlineDepth > 0 {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    argOps = [];
+    for r in refs {
+        tok = refOperandTokens(&state, r);
+        if !tok.found { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
+        argOps = push(argOps, tok.tokens);
+    };
+    paramCount = size(&fnInfo.params) - size(&fnInfo.sizeParams);
+    if paramCount != size(refs) || paramCount < 0 {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    let bindings: HashMap<Int, List<Token>> = HashMap::new();
+    for i in 0..paramCount {
+        if i < size(&argOps) {
+            bindings = bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
+        };
+    };
+    env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
+    savedDepth = state.inlineDepth;
+    deeper = withInlineDepthState(state, savedDepth + 1);
+    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: [], state: deeper, env: env, nextLocal: 0 });
+    if !required.ok {
+        return ArenaStepsResult { ok: false, extra: required.extra, steps: [], state: withInlineDepthState(required.state, savedDepth) };
+    };
+    promised = calleeEnsuresContract(penv, fnInfo.requiresNode, fnInfo.ensuresNode, RuleState { ok: true, extra: required.extra, steps: required.steps, state: required.state, env: required.env, nextLocal: 0 });
+    if !promised.ok {
+        return ArenaStepsResult { ok: false, extra: promised.extra, steps: [], state: withInlineDepthState(promised.state, savedDepth) };
+    };
+    pExtra = promised.extra;
+    pSteps = promised.steps;
+    pState = promised.state;
+    implName = validatorSymbol(callee);
+    if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
+        implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, savedDepth));
+        if !implFacts.ok {
+            return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: [], state: withInlineDepthState(implFacts.state, savedDepth) };
+        };
+        return ArenaStepsResult { ok: true, extra: implFacts.extra, steps: appendSteps(pSteps, &implFacts.steps), state: withInlineDepthState(implFacts.state, savedDepth) };
+    };
+    return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
+};
+
+fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<WireVal>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fi), refs, resultLocal, state);
+};
+
+// ---- Builtin & indirect calls (SelfHostedMir.hs:1073-1181, 1810-1844) ----
+
+fn stripBuiltin(name: &String) -> String ~ {
+    if !name.startsWith("builtin::") || size(name.bytes) < 9 { return clone(name); };
+    rest = name.slice(9, size(name.bytes));
+    hash = copyFind(&rest, "#", 0);
+    if hash >= 0 && hash <= size(rest.bytes) {
+        return rest.slice(0, hash);
+    };
+    return rest;
+};
+
+fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildState) -> StepsResult ~ {
+    if name = "size" {
+        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        val = operandAt(a0, 0, size(a0), state);
+        if !val.ok { return StepsResult { ok: false, steps: [], state: val.state }; };
+        return StepsResult { ok: true, steps: [applyStep(dest, -13, [val.refVal])], state: val.state };
+    };
+    if name = "get" {
+        if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        idxRef = operandAt(a1, 0, size(a1), listRef.state);
+        if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
+        return getSteps(dest, listRef.refVal, idxRef.refVal, idxRef.state);
+    };
+    if name = "push" {
+        if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        valRef = operandAt(a1, 0, size(a1), listRef.state);
+        if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
+        return pushSteps(dest, listRef.refVal, valRef.refVal, valRef.state);
+    };
+    if name = "set" {
+        if size(args) != 3 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        a2 = get(args, 2);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        idxRef = operandAt(a1, 0, size(a1), listRef.state);
+        if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
+        valRef = operandAt(a2, 0, size(a2), idxRef.state);
+        if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
+        return setSteps(dest, listRef.refVal, idxRef.refVal, valRef.refVal, valRef.state);
+    };
+    if name = "pop" {
+        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        return popSteps(dest, listRef.refVal, listRef.state);
+    };
+    if name = "last" {
+        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        return lastSteps(dest, listRef.refVal, listRef.state);
+    };
+    if name = "first" {
+        if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
+        a0 = get(args, 0);
+        listRef = operandAt(a0, 0, size(a0), state);
+        if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
+        return firstSteps(dest, listRef.refVal, listRef.state);
+    };
+    return StepsResult { ok: false, steps: [], state: state };
+};
+
+struct FnClauseTok { isWord: Bool, text: String };
+impl Clone for FnClauseTok { };
+
+struct ParsedClauses { ok: Bool, clauses: List<List<FnClauseTok>>, next: Int };
+
+fn parseFnClauses(ty: &List<Token>, start: Int) -> ParsedClauses ~ {
+    bad = ParsedClauses { ok: false, clauses: [], next: start };
+    n = numberAt(ty, start);
+    if n < 0 { return bad; };
+    p = start + 1;
+    out = [];
+    if n > 0 {
+        for i in 0..n {
+            tc = numberAt(ty, p);
+            if tc <= 0 { return bad; };
+            p = p + 1;
+            toks = [];
+            for j in 0..tc {
+                if wordIs(ty, p, "w") && p + 1 < size(ty) && !quotedAt(ty, p + 1) {
+                    toks = push(toks, FnClauseTok { isWord: true, text: textAt(ty, p + 1) });
+                    p = p + 2;
+                } else if wordIs(ty, p, "q") && quotedAt(ty, p + 1) {
+                    toks = push(toks, FnClauseTok { isWord: false, text: textAt(ty, p + 1) });
+                    p = p + 2;
+                } else {
+                    return bad;
+                };
+            };
+            out = push(out, toks);
+        };
+    };
+    return ParsedClauses { ok: true, clauses: out, next: p };
+};
+
+struct FnValueTypeInfo {
+    found: Bool,
+    args: List<List<Token>>,
+    result: List<Token>,
+    paramNames: List<String>,
+    requires: List<List<FnClauseTok>>,
+    ensures: List<List<FnClauseTok>>
+};
+
+fn noFnValueType() -> FnValueTypeInfo ~ {
+    return FnValueTypeInfo { found: false, args: [], result: [], paramNames: [], requires: [], ensures: [] };
+};
+
+fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
+    isPlain = wordIs(ty, 0, "fn");
+    isContract = wordIs(ty, 0, "fnc");
+    if !isPlain && !isContract { return noFnValueType(); };
+    arity = numberAt(ty, 1);
+    if arity < 0 { return noFnValueType(); };
+    p = 2;
+    args = [];
+    if arity > 0 {
+        for i in 0..arity {
+            e = typeEnd(ty, p);
+            if e <= p { return noFnValueType(); };
+            args = push(args, sliceTokens(ty, p, e));
+            p = e;
+        };
+    };
+    re = typeEnd(ty, p);
+    if re <= p { return noFnValueType(); };
+    retTy = sliceTokens(ty, p, re);
+    p = re;
+    if isPlain {
+        if p != size(ty) { return noFnValueType(); };
+        names = [];
+        if arity > 0 { for i in 0..arity { names = push(names, ""); }; };
+        return FnValueTypeInfo { found: true, args: args, result: retTy, paramNames: names, requires: [], ensures: [] };
+    };
+    nameCount = numberAt(ty, p);
+    if nameCount != arity { return noFnValueType(); };
+    p = p + 1;
+    names = [];
+    if nameCount > 0 {
+        for i in 0..nameCount {
+            if !quotedAt(ty, p) { return noFnValueType(); };
+            names = push(names, textAt(ty, p));
+            p = p + 1;
+        };
+    };
+    reqs = parseFnClauses(ty, p);
+    if !reqs.ok { return noFnValueType(); };
+    enss = parseFnClauses(ty, reqs.next);
+    if !enss.ok || enss.next != size(ty) { return noFnValueType(); };
+    return FnValueTypeInfo {
+        found: true, args: args, result: retTy, paramNames: names,
+        requires: reqs.clauses, ensures: enss.clauses
+    };
+};
+
+// Matches SelfHostedMir.boxedLoan (TRef (TBoxedClosure False sig) | TMutRef (TBoxedClosure m sig)).
+fn boxedLoanRef(ty: &List<Token>) -> BoxedLoanInfo ~ {
+    if wordIs(ty, 0, "ref") && wordIs(ty, 1, "closure") {
+        return BoxedLoanInfo { found: true, mutable: false, signature: sliceTokens(ty, 2, size(ty)) };
+    };
+    if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
+        return BoxedLoanInfo { found: true, mutable: false, signature: sliceTokens(ty, 2, size(ty)) };
+    };
+    if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
+        return BoxedLoanInfo { found: true, mutable: true, signature: sliceTokens(ty, 2, size(ty)) };
+    };
+    return BoxedLoanInfo { found: false, mutable: false, signature: [] };
+};
+
+fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        tag = textAt(&t, 0);
+        if tag = "param" { return true; };
+        if tag = "addr" || tag = "block" || tag = "uninit" || tag = "ref" || tag = "mutref" || tag = "closure" || tag = "closuremut" || tag = "list" || tag = "box" {
+            work = push(work, sliceTokens(&t, 1, size(&t)));
+        } else if tag = "array" {
+            ee = typeEnd(&t, 1);
+            if ee > 1 && ee < size(&t) {
+                if wordIs(&t, ee, "p") { return true; };
+                work = push(work, sliceTokens(&t, 1, ee));
+            };
+        } else if tag = "fn" || tag = "fnc" {
+            info = fnValueType(&t);
+            if info.found {
+                for a in &info.args { work = push(work, clone(a)); };
+                work = push(work, info.result);
+            };
+        } else if tag = "named" {
+            n = numberAt(&t, 2);
+            p = 3;
+            if n > 0 {
+                for i in 0..n {
+                    if wordIs(&t, p, "size") && wordIs(&t, p + 1, "p") { return true; };
+                    if wordIs(&t, p, "type") {
+                        te = typeEnd(&t, p + 1);
+                        if te > p + 1 { work = push(work, sliceTokens(&t, p + 1, te)); };
+                    };
+                    p = argEnd(&t, p);
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn permissionFree(storage: &StorageInfo, table: &TypeTable, initial: &List<List<Token>>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [];
+    for t in initial { work = push(work, clone(t)); };
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        tag = textAt(&t, 0);
+        if tag = "block" { return false; };
+        if tag = "uninit" || tag = "list" || tag = "box" {
+            work = push(work, sliceTokens(&t, 1, size(&t)));
+        } else if tag = "array" {
+            ee = typeEnd(&t, 1);
+            if ee > 1 { work = push(work, sliceTokens(&t, 1, ee)); };
+        } else if tag = "named" || tag = "variant" {
+            inst = "";
+            base = "";
+            if tag = "named" {
+                inst = instanceNameAt(&table.classes, &t, 0);
+                base = textAt(&t, 1);
+                n = numberAt(&t, 2);
+                p = 3;
+                if n > 0 {
+                    for i in 0..n {
+                        if wordIs(&t, p, "type") {
+                            te = typeEnd(&t, p + 1);
+                            if te > p + 1 { work = push(work, sliceTokens(&t, p + 1, te)); };
+                        };
+                        p = argEnd(&t, p);
+                    };
+                };
+            } else {
+                inst = textAt(&t, 1);
+                base = variantFamily(&inst);
+            };
+            if !HashSet::contains(&seen, &inst) {
+                if table.decls.contains(&inst) {
+                    seen = seen.insert(clone(inst));
+                    work = pushDeclFields(work, table.decls.lookupRef(&inst));
+                } else if table.decls.contains(&base) {
+                    seen = seen.insert(inst);
+                    work = pushDeclFields(work, table.decls.lookupRef(&base));
+                } else {
+                    if size(base.bytes) > 0 && (base = storage.listName || base = storage.boxName) {
+                        seen = seen.insert(inst);
+                    } else {
+                        return false;
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn isSizedContractType(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
+    if wordIs(ty, 0, "array") { return true; };
+    if listElement(storage, ty).found { return true; };
+    bc = boxContent(storage, ty);
+    return bc.found && wordIs(&bc.ty, 0, "array");
+};
+
+fn relCodeByName(name: &String) -> Int ~ {
+    if name = "Eq" { return 0; };
+    if name = "NotEq" { return 1; };
+    if name = "Lt" { return 2; };
+    if name = "Gt" { return 3; };
+    if name = "LtEq" { return 4; };
+    if name = "GtEq" { return 5; };
+    return 0 - 1;
+};
+
+struct FnTermResult { ok: Bool, ty: List<Token>, id: Int, isRel: Bool, next: Int, extra: List<AstNode> };
+
+fn badFnTerm(extra: List<AstNode>, pos: Int) -> FnTermResult ~ {
+    return FnTermResult { ok: false, ty: [], id: 0 - 1, isRel: false, next: pos, extra: extra };
+};
+
+fn parseFnClauseTerm(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    env: &HashMap<String, List<Token>>,
+    toks: &List<FnClauseTok>,
+    pos: Int,
+    extra: List<AstNode>
+) -> FnTermResult ~ {
+    n = size(toks);
+    if pos < 0 || pos >= n { return badFnTerm(extra, pos); };
+    t0 = get(toks, pos);
+    if !t0.isWord { return badFnTerm(extra, pos); };
+    if t0.text = "name" && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if t1.isWord || !env.contains(&t1.text) { return badFnTerm(extra, pos); };
+        ty = env.lookup(&t1.text, []);
+        built = mkAtom(base, extra, clone(t1.text));
+        return FnTermResult { ok: true, ty: ty, id: built.id, isRel: false, next: pos + 2, extra: built.extra };
+    };
+    if t0.text = "int" && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if !t1.isWord { return badFnTerm(extra, pos); };
+        parsed = parseInt(&t1.text);
+        if !parsed.ok { return badFnTerm(extra, pos); };
+        built = mkInt(base, extra, parsed.value);
+        return FnTermResult { ok: true, ty: [word("int")], id: built.id, isRel: false, next: pos + 2, extra: built.extra };
+    };
+    if t0.text = "bool" && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if !t1.isWord { return badFnTerm(extra, pos); };
+        if t1.text != "true" && t1.text != "false" { return badFnTerm(extra, pos); };
+        built = mkBool(base, extra, t1.text = "true");
+        return FnTermResult { ok: true, ty: [word("bool")], id: built.id, isRel: false, next: pos + 2, extra: built.extra };
+    };
+    if t0.text = "app" && pos + 2 < n {
+        t1 = get(toks, pos + 1);
+        t2 = get(toks, pos + 2);
+        if !t1.isWord || !t2.isWord { return badFnTerm(extra, pos); };
+        if t1.text = "Size" && t2.text = "1" {
+            arg = parseFnClauseTerm(base, storage, env, toks, pos + 3, extra);
+            if !arg.ok || !isSizedContractType(storage, &arg.ty) { return badFnTerm(arg.extra, arg.next); };
+            sizeArgs = [arg.id];
+            built = mkPrimApp(base, arg.extra, "Size", &sizeArgs);
+            return FnTermResult { ok: true, ty: [word("int")], id: built.id, isRel: false, next: arg.next, extra: built.extra };
+        };
+        if t2.text = "2" {
+            lhs = parseFnClauseTerm(base, storage, env, toks, pos + 3, extra);
+            if !lhs.ok { return lhs; };
+            rhs = parseFnClauseTerm(base, storage, env, toks, lhs.next, lhs.extra);
+            if !rhs.ok { return rhs; };
+            if !sameTokens(&lhs.ty, &rhs.ty) { return badFnTerm(rhs.extra, rhs.next); };
+            isInt = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "int");
+            isBool = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "bool");
+            rel = relCodeByName(&t1.text);
+            if rel >= 0 {
+                if isInt || (isBool && (rel = 0 || rel = 1)) {
+                    built = mkRel(base, rhs.extra, rel, lhs.id, rhs.id);
+                    return FnTermResult { ok: true, ty: [word("bool")], id: built.id, isRel: true, next: rhs.next, extra: built.extra };
+                };
+                return badFnTerm(rhs.extra, rhs.next);
+            };
+            if isInt && (t1.text = "Plus" || t1.text = "Minus" || t1.text = "Times") {
+                binArgs = [lhs.id, rhs.id];
+                built = mkPrimApp(base, rhs.extra, clone(t1.text), &binArgs);
+                return FnTermResult { ok: true, ty: [word("int")], id: built.id, isRel: false, next: rhs.next, extra: built.extra };
+            };
+            return badFnTerm(rhs.extra, rhs.next);
+        };
+    };
+    return badFnTerm(extra, pos);
+};
+
+struct FnClausesSpec { ok: Bool, items: List<Int>, extra: List<AstNode> };
+
+fn parseOneFnClause(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    env: &HashMap<String, List<Token>>,
+    toks: &List<FnClauseTok>,
+    acc: FnClausesSpec
+) -> FnClausesSpec ~ {
+    if !acc.ok { return acc; };
+    res = parseFnClauseTerm(base, storage, env, toks, 0, acc.extra);
+    isBool = size(&res.ty) = 1 && wordIs(&res.ty, 0, "bool");
+    if !res.ok || !isBool || !res.isRel || res.next != size(toks) {
+        return FnClausesSpec { ok: false, items: [], extra: res.extra };
+    };
+    built = mkAssert(base, res.extra, res.id);
+    return FnClausesSpec { ok: true, items: push(acc.items, built.id), extra: built.extra };
+};
+
+fn parseFnClauseList(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    env: &HashMap<String, List<Token>>,
+    clauses: &List<List<FnClauseTok>>,
+    extra: List<AstNode>
+) -> FnClausesSpec ~ {
+    acc = FnClausesSpec { ok: true, items: [], extra: extra };
+    for toks in clauses {
+        acc = parseOneFnClause(base, storage, env, toks, acc);
+    };
+    return acc;
+};
+
+struct FnContractSpecResult { ok: Bool, requires: List<Int>, ensures: List<Int>, extra: List<AstNode> };
+
+fn fnContractSpec(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    args: &List<List<Token>>,
+    result: &List<Token>,
+    paramNames: &List<String>,
+    reqClauses: &List<List<FnClauseTok>>,
+    ensClauses: &List<List<FnClauseTok>>,
+    extra: List<AstNode>
+) -> FnContractSpecResult ~ {
+    if size(args) != size(paramNames) {
+        return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: extra };
+    };
+    let params: HashMap<String, List<Token>> = HashMap::new();
+    let seenNames: HashSet<String> = HashSet::new();
+    for i in 0..size(paramNames) {
+        pname = get(paramNames, i);
+        if size(pname.bytes) > 0 {
+            if pname = "return" || HashSet::contains(&seenNames, pname) {
+                return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: extra };
+            };
+            seenNames = seenNames.insert(clone(pname));
+            if i < size(args) {
+                params = params.insert(clone(pname), unref(get(args, i)));
+            };
+        };
+    };
+    reqs = parseFnClauseList(base, storage, &params, reqClauses, extra);
+    if !reqs.ok { return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: reqs.extra }; };
+    retParams = params.insert("return", clone(result));
+    enss = parseFnClauseList(base, storage, &retParams, ensClauses, reqs.extra);
+    if !enss.ok { return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: enss.extra }; };
+    return FnContractSpecResult { ok: true, requires: reqs.items, ensures: enss.items, extra: enss.extra };
+};
+
+struct FnValueSigResult {
+    ok: Bool,
+    args: List<List<Token>>,
+    result: List<Token>,
+    paramNames: List<String>,
+    requires: List<Int>,
+    ensures: List<Int>,
+    extra: List<AstNode>
+};
+
+fn badFnValueSig(extra: List<AstNode>) -> FnValueSigResult ~ {
+    return FnValueSigResult { ok: false, args: [], result: [], paramNames: [], requires: [], ensures: [], extra: extra };
+};
+
+fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, extra: List<AstNode>) -> FnValueSigResult ~ {
+    info = fnValueType(ty);
+    if !info.found { return badFnValueSig(extra); };
+    if holdsRefStored(storage, table, &info.result) || mentionsParameter(&info.result) {
+        return badFnValueSig(extra);
+    };
+    checkPerm = [clone(info.result)];
+    for a in &info.args {
+        if wordIs(a, 0, "mutref") || mentionsParameter(a) { return badFnValueSig(extra); };
+        ua = unref(a);
+        if holdsRefStored(storage, table, &ua) { return badFnValueSig(extra); };
+        checkPerm = push(checkPerm, ua);
+    };
+    if !permissionFree(storage, table, &checkPerm) { return badFnValueSig(extra); };
+    spec = fnContractSpec(base, storage, &info.args, &info.result, &info.paramNames, &info.requires, &info.ensures, extra);
+    if !spec.ok { return badFnValueSig(spec.extra); };
+    return FnValueSigResult {
+        ok: true,
+        args: info.args,
+        result: info.result,
+        paramNames: info.paramNames,
+        requires: spec.requires,
+        ensures: spec.ensures,
+        extra: spec.extra
+    };
+};
+
+struct CallSnapshots { ok: Bool, state: BuildState, steps: List<WireVal>, locals: List<Int>, refs: List<WireVal> };
+
+fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
+    if !snap.ok { return snap; };
+    snapState = snap.state;
+    snapSteps = snap.steps;
+    snapLocals = snap.locals;
+    snapRefs = snap.refs;
+    if !validOperand(arg, 0, size(arg)) {
+        return CallSnapshots { ok: false, state: snapState, steps: snapSteps, locals: snapLocals, refs: snapRefs };
+    };
+    val = operandAt(arg, 0, size(arg), snapState);
+    if !val.ok {
+        return CallSnapshots { ok: false, state: val.state, steps: snapSteps, locals: snapLocals, refs: snapRefs };
+    };
+    alloc = fresh(val.state);
+    local = -1 - alloc.id;
+    return CallSnapshots {
+        ok: true,
+        state: alloc.state,
+        steps: push(snapSteps, step("Assign", [wInt(local), val.refVal])),
+        locals: push(snapLocals, local),
+        refs: push(snapRefs, localRef(local))
+    };
+};
+
+fn indirectCall(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    calleeLocal: Int,
+    args: &List<List<Token>>,
+    dest: Int,
+    target: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> CallProofResult ~ {
+    lt = localTypeOf(caller, calleeLocal);
+    if !lt.found { return badCallProof(extra, state); };
+    bl = boxedLoanRef(&lt.ty);
+    sigTy = lt.ty;
+    if bl.found { sigTy = bl.signature; };
+    sig = fnValueSignature(&penv.baseArena, &penv.storage, &penv.table, &sigTy, extra);
+    sigOk = sig.ok;
+    sigExtra = sig.extra;
+    sigArgs = sig.args;
+    sigParamNames = sig.paramNames;
+    sigRequires = sig.requires;
+    sigEnsures = sig.ensures;
+    if !sigOk || size(args) != size(&sigArgs) { return badCallProof(sigExtra, state); };
+    snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
+    for arg in args {
+        snap = snapshotOperand(arg, snap);
+    };
+    if !snap.ok { return badCallProof(sigExtra, snap.state); };
+    snapState = snap.state;
+    snapSteps = snap.steps;
+    snapLocals = snap.locals;
+    env = emptySplitEnv();
+    for i in 0..size(&sigParamNames) {
+        if i < size(&snapLocals) {
+            pname = get(&sigParamNames, i);
+            if size(pname.bytes) > 0 {
+                env = bindSplitLocal(env, clone(pname), get(&snapLocals, i));
+            };
+        };
+    };
+    resultEnv = bindSplitLocal(clone(env), "return", dest);
+    checks = contractSteps(penv, false, &sigRequires, RuleState { ok: true, extra: sigExtra, steps: [], state: snapState, env: env, nextLocal: 0 });
+    if !checks.ok { return badCallProof(checks.extra, checks.state); };
+    chkExtra = checks.extra;
+    chkSteps = checks.steps;
+    chkState = checks.state;
+    posts = contractSteps(penv, true, &sigEnsures, RuleState { ok: true, extra: chkExtra, steps: [], state: chkState, env: resultEnv, nextLocal: 0 });
+    if !posts.ok { return badCallProof(posts.extra, posts.state); };
+    postExtra = posts.extra;
+    postSteps = posts.steps;
+    postState = posts.state;
+    steps = [step("RequireDefined", [localRef(calleeLocal)])];
+    steps = appendSteps(steps, &snapSteps);
+    steps = appendSteps(steps, &chkSteps);
+    steps = push(steps, step("Havoc", [wInt(dest)]));
+    steps = appendSteps(steps, &postSteps);
+    return CallProofResult {
+        ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
+        state: postState, dest: dest, target: target, isDirect: false, calleeName: "", args: []
+    };
+};
+
+// ---- Conversion witnesses (SelfHostedMir.hs:3054-3101, 4401-4409) ----
+
+struct FunctionShapeResult { ok: Bool, args: List<List<Token>>, ret: List<Token> };
+
+fn functionShape(fnInfo: &FnInfo) -> FunctionShapeResult ~ {
+    if !fnInfo.hasReturn { return FunctionShapeResult { ok: false, args: [], ret: [] }; };
+    args = [];
+    for p in &fnInfo.params {
+        lt = localTypeOf(fnInfo, p);
+        if !lt.found { return FunctionShapeResult { ok: false, args: [], ret: [] }; };
+        if intListHas(&fnInfo.mutBorrowed, p) {
+            args = push(args, appendTokens([word("mutref")], &lt.ty));
+        } else if intListHas(&fnInfo.borrowed, p) {
+            args = push(args, appendTokens([word("ref")], &lt.ty));
+        } else {
+            args = push(args, lt.ty);
+        };
+    };
+    return FunctionShapeResult { ok: true, args: args, ret: clone(fnInfo.retType) };
+};
+
+fn sameNormalizedType(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    na = normalizeType(a);
+    nb = normalizeType(b);
+    return sameTokens(&na, &nb);
+};
+
+fn sameTypeList(a: &List<List<Token>>, b: &List<List<Token>>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameNormalizedType(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+
+fn sameStringList(a: &List<String>, b: &List<String>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn sameIntSetKeys(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    let sa: HashSet<Int> = HashSet::new();
+    for x in a { sa = sa.insert(x); };
+    let sb: HashSet<Int> = HashSet::new();
+    for x in b { sb = sb.insert(x); };
+    if sa.size() != sb.size() { return false; };
+    for x in a { if !HashSet::contains(&sb, &x) { return false; }; };
+    return true;
+};
+
+fn prependValidationStmt(base: &List<AstNode>, cid: Int, chain: SplitPayload) -> SplitPayload ~ {
+    vs = splitAddPayload(base, chain.extra, AstNode::Statement { value: AstStatement::ValidationStatement { v: cid } });
+    return splitAddPayload(base, vs.extra, AstNode::Statements { value: AstStatements::Cons { head: vs.id, tail: chain.id } });
+};
+
+fn wrapContractBlock(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<Int>) -> SplitPayload ~ {
+    chain = splitAddPayload(base, extra, AstNode::Statements { value: AstStatements::End });
+    n = size(clauses);
+    for i in 0..n {
+        chain = prependValidationStmt(base, get(clauses, n - 1 - i), chain);
+    };
+    return splitAddPayload(base, chain.extra, AstNode::Statement { value: AstStatement::Block { xs: chain.id } });
+};
+
+struct WitnessResult { ok: Bool, fnInfo: FnInfo, extra: List<AstNode> };
+
+fn badWitness(extra: List<AstNode>) -> WitnessResult ~ {
+    return WitnessResult { ok: false, fnInfo: emptyFnInfo(), extra: extra };
+};
+
+fn conversionWitnessFor(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    callee: &FnInfo,
+    index: Int,
+    conv: &FnConversion,
+    sig: FnValueSigResult
+) -> WitnessResult ~ {
+    if conv.name.startsWith("extern ") || isStubName(&conv.name) || mayDivergeFn(base, &sig.extra, callee) {
+        return badWitness(sig.extra);
+    };
+    if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 || size(&callee.fromLocals) != 0 {
+        return badWitness(sig.extra);
+    };
+    receiverNames = [];
+    receiverTypes = [];
+    if conv.isBoxed {
+        if holdsRefStored(storage, table, &conv.captureType) { return badWitness(sig.extra); };
+        if conv.mutable {
+            receiverTypes = [appendTokens([word("mutref")], &conv.captureType)];
+            if size(&callee.params) > 0 {
+                p0 = get(&callee.params, 0);
+                if callee.locals.contains(&p0) {
+                    d0 = callee.locals.lookup(&p0, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+                    if d0.hasName { receiverNames = [d0.name]; };
+                };
+            };
+        } else {
+            receiverTypes = [appendTokens([word("ref")], &conv.captureType)];
+        };
+    };
+    if !sameStringList(&callee.specMutParams, &receiverNames) || size(&callee.specWrites) != 0 || size(&callee.specFrom) != 0 {
+        return badWitness(sig.extra);
+    };
+    shape = functionShape(callee);
+    expectedArgs = receiverTypes;
+    for a in &sig.args { expectedArgs = push(expectedArgs, clone(a)); };
+    if !shape.ok || !sameTypeList(&shape.args, &expectedArgs) || !sameNormalizedType(&shape.ret, &sig.result) {
+        return badWitness(sig.extra);
+    };
+    arity = size(&sig.args);
+    selfLocal = arity + 1;
+    params = [];
+    if arity > 0 { for i in 0..arity { params = push(params, i + 1); }; };
+    receiverParams = [];
+    mutations = [];
+    specMut = [];
+    if conv.isBoxed {
+        receiverParams = [selfLocal];
+        if conv.mutable {
+            mutations = [selfLocal];
+            specMut = ["$capture"];
+        };
+    };
+    wEnvEntries = [];
+    for i in 0..arity {
+        if i < size(&sig.paramNames) && i < size(&params) {
+            pname = get(&sig.paramNames, i);
+            if size(pname.bytes) > 0 {
+                wEnvEntries = push(wEnvEntries, EnvEntry { name: clone(pname), value: [word("copy"), intToken(get(&params, i))] });
+            };
+        };
+    };
+    witnessEnv = ownSplitEnv(wEnvEntries);
+    reqBlk = wrapContractBlock(base, sig.extra, &sig.requires);
+    ensBlk = wrapContractBlock(base, reqBlk.extra, &sig.ensures);
+    localIds = [0];
+    let locs: HashMap<Int, LocalInfo> = HashMap::new();
+    locs = locs.insert(0, LocalInfo { id: 0, hasName: false, name: "", ty: clone(sig.result) });
+    borrowed = clone(receiverParams);
+    for i in 0..arity {
+        if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
+            pid = get(&params, i);
+            argTy = get(&sig.args, i);
+            pname = get(&sig.paramNames, i);
+            hasN = size(pname.bytes) > 0;
+            localIds = push(localIds, pid);
+            locs = locs.insert(pid, LocalInfo { id: pid, hasName: hasN, name: clone(pname), ty: unref(argTy) });
+            if wordIs(argTy, 0, "ref") { borrowed = push(borrowed, pid); };
+        };
+    };
+    if conv.isBoxed {
+        localIds = push(localIds, selfLocal);
+        locs = locs.insert(selfLocal, LocalInfo { id: selfLocal, hasName: true, name: "$capture", ty: clone(conv.captureType) });
+    };
+    wName = "function conversion ".concat(&conv.name).concat(" #").concat(String::fromInt(index));
+    if conv.name.startsWith("builtin::") {
+        if conv.isBoxed || !sameIntList(&callee.params, &params) || !sameIntSetKeys(&callee.localIds, &localIds) {
+            return badWitness(ensBlk.extra);
+        };
+        wInfo = FnInfo {
+            name: wName, isMain: false, params: params, hasReturn: true, retType: sig.result,
+            sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [],
+            requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
+            specWrites: [], specMutParams: specMut, specFrom: [], env: witnessEnv,
+            localIds: localIds, locals: locs, loops: [], blocks: clone(callee.blocks)
+        };
+        return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
+    };
+    allParams = clone(receiverParams);
+    for p in &params { allParams = push(allParams, p); };
+    callLine = [word("call"), word("const"), word("fn"), name(clone(conv.name)), intToken(size(&allParams))];
+    for p in &allParams {
+        callLine = push(push(callLine, word("copy")), intToken(p));
+    };
+    callLine = push(push(callLine, intToken(0)), intToken(1));
+    blocks = [
+        FullBlock { id: 0, lines: [callLine] },
+        FullBlock { id: 1, lines: [[word("return")]] }
+    ];
+    wInfo = FnInfo {
+        name: wName, isMain: false, params: allParams, hasReturn: true, retType: sig.result,
+        sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [],
+        requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
+        specWrites: [], specMutParams: specMut, specFrom: [], env: witnessEnv,
+        localIds: localIds, locals: locs, loops: [], blocks: blocks
+    };
+    return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
+};
+
+fn conversionWitness(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    functions: &FnTable,
+    index: Int,
+    conv: &FnConversion,
+    extra: List<AstNode>
+) -> WitnessResult ~ {
+    sig = fnValueSignature(base, storage, table, &conv.targetType, extra);
+    if !sig.ok { return badWitness(sig.extra); };
+    fi = fnTableIndex(functions, &conv.name);
+    if fi < 0 || fi >= size(&functions.items) { return badWitness(sig.extra); };
+    return conversionWitnessFor(base, storage, table, &get(functions.items, fi), index, conv, sig);
+};
+
+fn sameConversion(a: &FnConversion, b: &FnConversion) -> Bool ~ {
+    return a.isBoxed = b.isBoxed && a.name = b.name && a.mutable = b.mutable
+        && sameTokens(&a.captureType, &b.captureType) && sameTokens(&a.targetType, &b.targetType);
+};
+
+fn tokensBefore(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    na = size(a);
+    nb = size(b);
+    limit = na;
+    if nb < limit { limit = nb; };
+    for i in 0..limit {
+        ta = get(a, i);
+        tb = get(b, i);
+        if ta.quoted != tb.quoted { return !ta.quoted; };
+        if ta.text != tb.text { return beforeText(&ta.text, &tb.text); };
+    };
+    return na < nb;
+};
+
+fn conversionBefore(a: &FnConversion, b: &FnConversion) -> Bool ~ {
+    if a.isBoxed != b.isBoxed { return !a.isBoxed; };
+    if a.name != b.name { return beforeText(&a.name, &b.name); };
+    if a.mutable != b.mutable { return !a.mutable; };
+    if !sameTokens(&a.captureType, &b.captureType) { return tokensBefore(&a.captureType, &b.captureType); };
+    return tokensBefore(&a.targetType, &b.targetType);
+};
+
+struct ProgramConversions { ok: Bool, error: String, conversions: List<FnConversion> };
+
+fn collectProgramConversions(prog: &FullProgram) -> ProgramConversions ~ {
+    raw = [];
+    mainInfo = parseFnInfo(&prog.entry);
+    mc = fnConversions(&mainInfo);
+    if !mc.ok { return ProgramConversions { ok: false, error: mc.error, conversions: [] }; };
+    for c in &mc.conversions { raw = push(raw, clone(c)); };
+    for f in &prog.functions {
+        fi = parseFnInfo(f);
+        fc = fnConversions(&fi);
+        if !fc.ok { return ProgramConversions { ok: false, error: fc.error, conversions: [] }; };
+        for c in &fc.conversions { raw = push(raw, clone(c)); };
+    };
+    // Deduplicate and insertion-sort to match Set.toAscList . Set.fromList.
+    let unique: List<FnConversion> = [];
+    for c in &raw {
+        seen = false;
+        for u in &unique { if sameConversion(u, c) { seen = true; }; };
+        if !seen { unique = push(unique, clone(c)); };
+    };
+    let sorted: List<FnConversion> = [];
+    for c in &unique {
+        inserted = false;
+        next = [];
+        for s in &sorted {
+            if !inserted && conversionBefore(c, s) {
+                next = push(next, clone(c));
+                inserted = true;
+            };
+            next = push(next, clone(s));
+        };
+        if !inserted { next = push(next, clone(c)); };
+        sorted = next;
+    };
+    return ProgramConversions { ok: true, error: "", conversions: sorted };
+};
+
+// ---- Termination and unified directCall / callProof ----
+
+struct TermInfo { hasTerm: Bool, isParts: Bool, callerRef: WireVal };
+
+fn noTermInfo() -> TermInfo ~ {
+    return TermInfo { hasTerm: false, isParts: false, callerRef: wInt(0) };
+};
+
+struct EntryVariantResult { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, termInfo: TermInfo, state: BuildState };
+
+fn entryVariantSteps(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    specEnv: &SplitEnv,
+    extra: List<AstNode>,
+    state: BuildState
+) -> EntryVariantResult ~ {
+    if !fnInfo.hasTerm {
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+    };
+    term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
+    if !term.found {
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+    };
+    recursive = false;
+    cnames = callNamesOf(fnInfo);
+    for c in &cnames {
+        if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
+    };
+    if term.value is AstTermination::Counting {
+        expr = (term.value as AstTermination::Counting).e;
+        ev = exprOperand(penv, specEnv, expr, extra, state);
+        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
+        zero = literalInt(0, ev.state);
+        if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: zero.state }; };
+        steps = push(ev.steps, checkStep(3, termRef(zero.id), clone(ev.value)));
+        ti = noTermInfo();
+        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: ev.value }; };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, state: zero.state };
+    };
+    if term.value is AstTermination::Parts && recursive {
+        expr = (term.value as AstTermination::Parts).e;
+        ev = exprOperand(penv, specEnv, expr, extra, state);
+        if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
+        ti = TermInfo { hasTerm: true, isParts: true, callerRef: ev.value };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, state: ev.state };
+    };
+    return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
+};
+
+fn validDirectSizeArgs(caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
+    nCalleeSizes = size(&callee.sizeParams);
+    if nCalleeSizes = 0 { return true; };
+    if nCalleeSizes > size(args) { return false; };
+    nCallerParams = size(&caller.params);
+    nCallerSizes = size(&caller.sizeParams);
+    callerSizeParams = [];
+    if nCallerSizes > 0 && nCallerSizes <= nCallerParams {
+        for i in nCallerParams - nCallerSizes..nCallerParams {
+            callerSizeParams = push(callerSizeParams, get(&caller.params, i));
+        };
+    };
+    start = size(args) - nCalleeSizes;
+    for i in start..size(args) {
+        arg = get(args, i);
+        isConstInt = size(arg) = 3 && wordIs(arg, 0, "const") && wordIs(arg, 1, "int") && integerAt(arg, 2).ok;
+        isCallerSize = false;
+        if size(arg) = 2 && wordIs(arg, 0, "copy") {
+            loc = integerAt(arg, 1);
+            if loc.ok && intListHas(&callerSizeParams, loc.value) { isCallerSize = true; };
+        };
+        if !isConstInt && !isCallerSize { return false; };
+    };
+    return true;
+};
+
+fn remapOneCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry, out: List<EnvEntry>) -> List<EnvEntry> ~ {
+    if wordIs(&e.value, 0, "const") { return push(out, clone(e)); };
+    if wordIs(&e.value, 0, "copy") {
+        local = integerAt(&e.value, 1);
+        if local.ok {
+            n = size(saved);
+            for i in 0..size(&callee.params) {
+                if i < n && get(&callee.params, i) = local.value {
+                    out = bindRuleLocal(out, clone(e.name), get(saved, i));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn isKeptCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry) -> Bool ~ {
+    if wordIs(&e.value, 0, "const") { return true; };
+    if wordIs(&e.value, 0, "copy") {
+        local = integerAt(&e.value, 1);
+        if local.ok {
+            n = size(saved);
+            for i in 0..size(&callee.params) {
+                if i < n && get(&callee.params, i) = local.value { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, own: List<EnvEntry>) -> SplitEnv ~ {
+    if !sd.hasNonConst {
+        droppedShadows = false;
+        for e in &callee.env.own {
+            if !isKeptCalleeEntry(callee, saved, e) && sd.map.contains(&e.name) {
+                droppedShadows = true;
+            };
+        };
+        if !droppedShadows {
+            return SplitEnv { own: own, sharedIdx: callee.env.sharedIdx, onlyFnShared: callee.env.onlyFnShared };
+        };
+    };
+    for e in &sd.entries {
+        if entryAt(&callee.env.own, &e.name) < 0 {
+            own = remapOneCalleeEntry(callee, saved, e, own);
+        };
+    };
+    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> SplitEnv ~ {
+    own = [];
+    for e in &callee.env.own {
+        own = remapOneCalleeEntry(callee, saved, e, own);
+    };
+    if callee.env.sharedIdx >= 0 && callee.env.sharedIdx < size(&penv.sharedData) {
+        return remapCalleeSharedEnv(&get(penv.sharedData, callee.env.sharedIdx), callee, saved, own);
+    };
+    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+struct MutPostAcc { state: BuildState, steps: List<WireVal>, entries: List<PostLocalEntry> };
+
+fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc) -> MutPostAcc ~ {
+    if idx < 0 || idx >= size(&callee.params) { return acc; };
+    p = get(&callee.params, idx);
+    if !callee.locals.contains(&p) { return acc; };
+    d = callee.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    if !d.hasName || !listHasString(&callee.specMutParams, &d.name) { return acc; };
+    alloc = fresh(acc.state);
+    postLocal = 0 - alloc.id - 1;
+    snapLocal = p;
+    if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
+    return MutPostAcc {
+        state: alloc.state,
+        steps: push(acc.steps, step("Havoc", [wInt(postLocal)])),
+        entries: push(acc.entries, PostLocalEntry { name: d.name, postLocal: postLocal, snapLocal: snapLocal })
+    };
+};
+
+struct HeldPostAcc { ok: Bool, extra: List<AstNode>, state: BuildState, steps: List<WireVal>, entries: List<HeldLocalEntry> };
+
+fn addHeldPost(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    snapLocals: &List<Int>,
+    h: &HeldParam,
+    acc: HeldPostAcc
+) -> HeldPostAcc ~ {
+    if !acc.ok { return acc; };
+    accExtra = acc.extra;
+    accState = acc.state;
+    accSteps = acc.steps;
+    accEntries = acc.entries;
+    pIdx = lookupParamIndex(&callee.params, h.localId);
+    if pIdx < 0 || pIdx >= size(snapLocals) || !callee.locals.contains(&h.localId) {
+        return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
+    };
+    d = callee.locals.lookup(&h.localId, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    if !d.hasName {
+        return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
+    };
+    snapLocal = get(snapLocals, pIdx);
+    valAlloc = fresh(accState);
+    valLocal = 0 - valAlloc.id - 1;
+    valRef = localRef(valLocal);
+    innerTy = unref(&h.leaf.ty);
+    tf = typeFacts(penv, callee, valLocal, &innerTy, TypedSteps { ok: true, extra: accExtra, steps: [], state: valAlloc.state });
+    if !tf.ok { return HeldPostAcc { ok: false, extra: tf.extra, state: tf.state, steps: accSteps, entries: accEntries }; };
+    reb = replacePlace(true, penv, localRef(snapLocal), &h.leaf.path, clone(valRef), tf.extra, tf.state);
+    if !reb.ok { return HeldPostAcc { ok: false, extra: reb.extra, state: reb.state, steps: accSteps, entries: accEntries }; };
+    postAlloc = fresh(reb.state);
+    postLocal = 0 - postAlloc.id - 1;
+    steps = push(accSteps, step("Havoc", [wInt(valLocal)]));
+    steps = appendSteps(steps, &tf.steps);
+    steps = appendSteps(steps, &reb.steps);
+    steps = push(steps, step("Assign", [wInt(postLocal), reb.value]));
+    return HeldPostAcc {
+        ok: true,
+        extra: reb.extra,
+        state: postAlloc.state,
+        steps: steps,
+        entries: push(accEntries, HeldLocalEntry { name: d.name, holderLocal: postLocal, path: clone(h.leaf.path), value: valRef })
+    };
+};
+
+fn encodeCalleeOutputClauses(
+    penv: &ProgramEnv,
+    hasHeld: Bool,
+    requiresNode: Int,
+    ensuresNode: Int,
+    ensClauses: &List<Int>,
+    extra: List<AstNode>,
+    state: BuildState,
+    env: SplitEnv
+) -> RuleState ~ {
+    if !hasHeld {
+        return calleeEnsuresContract(penv, requiresNode, ensuresNode, RuleState { ok: true, extra: extra, state: state, steps: [], env: env, nextLocal: 0 });
+    };
+    return contractSteps(penv, true, ensClauses, RuleState { ok: true, extra: extra, state: state, steps: [], env: env, nextLocal: 0 });
+};
+
+struct HeldDefsStep { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState };
+
+fn maybeHeldRequiresDefs(
+    penv: &ProgramEnv,
+    hasHeld: Bool,
+    env: &SplitEnv,
+    clauses: &List<Int>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> HeldDefsStep ~ {
+    if !hasHeld { return HeldDefsStep { ok: true, extra: extra, steps: [], state: state }; };
+    defs = defineContractClauses(penv, false, env, clauses, extra, [], state);
+    return HeldDefsStep { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state };
+};
+
+struct ReaderTagStep { ok: Bool, argRefs: List<WireVal>, state: BuildState };
+
+fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<WireVal>, state: BuildState) -> ReaderTagStep ~ {
+    if !penv.readers.contains(calleeName) {
+        return ReaderTagStep { ok: true, argRefs: argRefs, state: state };
+    };
+    tag = fresh(state);
+    tagLit = literalInt(tag.id, tag.state);
+    if !tagLit.ok { return ReaderTagStep { ok: false, argRefs: argRefs, state: tagLit.state }; };
+    return ReaderTagStep { ok: true, argRefs: push(argRefs, termRef(tagLit.id)), state: tagLit.state };
+};
+
+fn directCallVariantSteps(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    env: &SplitEnv,
+    termInfo: &TermInfo,
+    recursiveCall: Bool,
+    extra: List<AstNode>,
+    state: BuildState
+) -> HeldDefsStep ~ {
+    calleeHasTerm = callee.hasTerm;
+    calleeTerm = terminationAt(&penv.baseArena, &extra, callee.termNode);
+    if termInfo.hasTerm && recursiveCall && calleeHasTerm && calleeTerm.found {
+        expr = 0 - 1;
+        if calleeTerm.value is AstTermination::Counting {
+            expr = (calleeTerm.value as AstTermination::Counting).e;
+        } else if calleeTerm.value is AstTermination::Parts {
+            expr = (calleeTerm.value as AstTermination::Parts).e;
+        } else {
+            return HeldDefsStep { ok: false, extra: extra, steps: [], state: state };
+        };
+        ev = exprOperand(penv, env, expr, extra, state);
+        if !ev.ok { return HeldDefsStep { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
+        measureNote = "the measure of ".concat(&callee.name).concat(" (its shrinks) is smaller at this call");
+        chk = checkStep(2, clone(ev.value), clone(termInfo.callerRef));
+        if termInfo.isParts {
+            chk = maybeWithNote(ev.state.keepNotes, measureNote, step("CheckWithin", [ev.value, clone(termInfo.callerRef)]));
+        } else {
+            chk = maybeWithNote(ev.state.keepNotes, measureNote, checkStep(2, ev.value, clone(termInfo.callerRef)));
+        };
+        return HeldDefsStep { ok: true, extra: ev.extra, steps: push(ev.steps, chk), state: ev.state };
+    };
+    if recursiveCall && (!calleeHasTerm || !calleeTerm.found) {
+        zero = literalInt(0, state);
+        if !zero.ok { return HeldDefsStep { ok: false, extra: extra, steps: [], state: zero.state }; };
+        shrinksNote = "a shrinks clause of ".concat(&callee.name).concat(", which calls itself (directly or through another function) and says nothing shrinks");
+        return HeldDefsStep { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, shrinksNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
+    };
+    if calleeHasTerm && calleeTerm.found && calleeTerm.value is AstTermination::MayDiverge && !mayDivergeFn(&penv.baseArena, &extra, caller) {
+        zero = literalInt(0, state);
+        if !zero.ok { return HeldDefsStep { ok: false, extra: extra, steps: [], state: zero.state }; };
+        divNote = "that ".concat(&callee.name).concat(" ends: it may diverge, and ").concat(&caller.name).concat(" may not");
+        return HeldDefsStep { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
+    };
+    return HeldDefsStep { ok: true, extra: extra, steps: [], state: state };
+};
+
+fn directCall(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    dest: Int,
+    target: Int,
+    termInfo: &TermInfo,
+    recursiveCall: Bool,
+    extra: List<AstNode>,
+    state: BuildState
+) -> CallProofResult ~ {
+    if size(args) != size(&callee.params) { return badCallProof(extra, state); };
+    if !validDirectSizeArgs(caller, callee, args) { return badCallProof(extra, state); };
+    if !callee.hasReturn { return badCallProof(extra, state); };
+
+    // Validate specFrom (SelfHostedMir.hs:1911-1918).
+    pNameLocals = paramNameLocalsOf(callee);
+    pNames = [];
+    for p in &pNameLocals { pNames = push(pNames, clone(p.name)); };
+    nFrom = size(&callee.specFrom);
+    if nFrom = 1 {
+        if !listHasString(&pNames, get(&callee.specFrom, 0)) { return badCallProof(extra, state); };
+    } else if nFrom > 1 {
+        if !wordIs(&callee.retType, 0, "ref") { return badCallProof(extra, state); };
+        for f in &callee.specFrom {
+            if !listHasString(&pNames, f) { return badCallProof(extra, state); };
+        };
+    };
+
+    held = heldParams(&penv.storage, &penv.table, &penv.functions, callee);
+    if !held.ok { return badCallProof(extra, state); };
+
+    // 1. Snapshot arguments.
+    snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
+    for arg in args {
+        snap = snapshotOperand(arg, snap);
+    };
+    if !snap.ok { return badCallProof(extra, snap.state); };
+    snapState = snap.state;
+    snapSteps = snap.steps;
+    snapLocals = snap.locals;
+    snapRefs = snap.refs;
+
+    // 2. addPost for mutParams.
+    mutAcc = MutPostAcc { state: snapState, steps: [], entries: [] };
+    for i in 0..size(&callee.params) {
+        mutAcc = addMutPost(callee, &snapLocals, i, mutAcc);
+    };
+    mutState = mutAcc.state;
+    postSteps = mutAcc.steps;
+    postEntries = mutAcc.entries;
+
+    // 3. heldPost for heldParams.
+    heldAcc = HeldPostAcc { ok: true, extra: extra, state: mutState, steps: [], entries: [] };
+    for h in &held.params {
+        heldAcc = addHeldPost(penv, callee, &snapLocals, h, heldAcc);
+    };
+    heldOk = heldAcc.ok;
+    heldExtra = heldAcc.extra;
+    heldState = heldAcc.state;
+    heldSteps = heldAcc.steps;
+    heldEntries = heldAcc.entries;
+    if !heldOk { return badCallProof(heldExtra, heldState); };
+
+    // 4. Size parameter checks & requires contract.
+    env = remapCalleeEnv(penv, callee, &snapLocals);
+    sized = sizeParameterSteps(false, callee, &snapLocals, StepsResult { ok: true, steps: [], state: heldState });
+    if !sized.ok { return badCallProof(heldExtra, sized.state); };
+    sizedSteps = sized.steps;
+    sizedState = sized.state;
+    reqClauses = contractClauses(&penv.baseArena, &heldExtra, callee.requiresNode);
+    if !reqClauses.ok { return badCallProof(heldExtra, sizedState); };
+    reqRes = contractSteps(penv, false, &reqClauses.items, RuleState { ok: true, extra: heldExtra, steps: [], state: sizedState, env: clone(env), nextLocal: 0 });
+    if !reqRes.ok { return badCallProof(reqRes.extra, reqRes.state); };
+    reqExtra = reqRes.extra;
+    reqSteps = reqRes.steps;
+    reqState = reqRes.state;
+
+    // 5. Requires definitions (when held is non-empty).
+    hasHeld = size(&held.params) > 0;
+    heldDefs = maybeHeldRequiresDefs(penv, hasHeld, &env, &reqClauses.items, reqExtra, reqState);
+    if !heldDefs.ok { return badCallProof(heldDefs.extra, heldDefs.state); };
+    defSteps = heldDefs.steps;
+    vExtra = heldDefs.extra;
+    vState = heldDefs.state;
+
+    // 6. Termination variant checks (SelfHostedMir.hs:1936-1947).
+    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, vExtra, vState);
+    if !varStep.ok { return badCallProof(varStep.extra, varStep.state); };
+    variantSteps = varStep.steps;
+    vExtra2 = varStep.extra;
+    vState2 = varStep.state;
+
+    // 7. Postconditions & exported definitions (SelfHostedMir.hs:1948-1958).
+    postEnv = env;
+    for pe in &postEntries {
+        postEnv = bindSplitLocal(postEnv, "$old ".concat(&pe.name), pe.snapLocal);
+        postEnv = bindSplitLocal(postEnv, clone(pe.name), pe.postLocal);
+    };
+    for he in &heldEntries {
+        postEnv = bindSplitLocal(postEnv, clone(he.name), he.holderLocal);
+    };
+    resultEnv = bindSplitLocal(postEnv, "return", dest);
+    if hasHeld {
+        resultEnv = definitionEnvSplit(penv, resultEnv, &vState2);
+    };
+
+    ensClauses = contractClauses(&penv.baseArena, &vExtra2, callee.ensuresNode);
+    if !ensClauses.ok { return badCallProof(vExtra2, vState2); };
+    ensRes = encodeCalleeOutputClauses(penv, hasHeld, callee.requiresNode, callee.ensuresNode, &ensClauses.items, vExtra2, vState2, clone(resultEnv));
+    if !ensRes.ok { return badCallProof(ensRes.extra, ensRes.state); };
+
+    exportClauses = [];
+    if !hasHeld {
+        for cid in &reqClauses.items { exportClauses = push(exportClauses, cid); };
+    };
+    for cid in &ensClauses.items { exportClauses = push(exportClauses, cid); };
+    exported = defineContractClauses(penv, false, &resultEnv, &exportClauses, ensRes.extra, ensRes.steps, ensRes.state);
+    if !exported.ok { return badCallProof(exported.extra, exported.state); };
+    expExtra = exported.extra;
+    expSteps = exported.steps;
+    expState = exported.state;
+
+    // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
+    symbol = "call:".concat(validatorSymbol(&callee.name));
+    named = namedFunction(&symbol, expState);
+    tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, named.state);
+    if !tagged.ok { return badCallProof(expExtra, tagged.state); };
+    argRefs = tagged.argRefs;
+    afterCall = tagged.state;
+    resultStep = applyStep(dest, named.id, argRefs);
+    if size(&callee.specFrom) = 1 {
+        fromName = get(&callee.specFrom, 0);
+        fromLoc = lookupNamedParamLocal(&pNameLocals, fromName);
+        if fromLoc.found {
+            pIdx = lookupParamIndex(&callee.params, fromLoc.value);
+            if pIdx >= 0 && identityResult(&penv.storage, &penv.table, callee, pIdx) {
+                matchedPost = false;
+                for pe in &postEntries {
+                    if !matchedPost && pe.name = fromName {
+                        resultStep = step("Assign", [wInt(dest), localRef(pe.postLocal)]);
+                        matchedPost = true;
+                    };
+                };
+                if !matchedPost {
+                    for ni in 0..size(&pNameLocals) {
+                        if !matchedPost && get(&pNameLocals, ni).name = fromName && ni < size(&snapLocals) {
+                            resultStep = step("Assign", [wInt(dest), localRef(get(&snapLocals, ni))]);
+                            matchedPost = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    allSteps = appendSteps(snapSteps, &postSteps);
+    allSteps = appendSteps(allSteps, &sizedSteps);
+    allSteps = appendSteps(allSteps, &reqSteps);
+    allSteps = appendSteps(allSteps, &defSteps);
+    allSteps = appendSteps(allSteps, &variantSteps);
+    allSteps = appendSteps(allSteps, &heldSteps);
+    allSteps = push(allSteps, resultStep);
+    allSteps = appendSteps(allSteps, &expSteps);
+
+    postsOut = [];
+    for pe in &postEntries {
+        postsOut = push(postsOut, PostOutput { name: clone(pe.name), refVal: localRef(pe.postLocal) });
+    };
+    heldOut = [];
+    for he in &heldEntries {
+        heldOut = push(heldOut, HeldOutput { name: clone(he.name), path: clone(he.path), value: clone(he.value), holderPost: localRef(he.holderLocal) });
+    };
+    return CallProofResult {
+        ok: true,
+        extra: expExtra,
+        steps: allSteps,
+        posts: postsOut,
+        heldPosts: heldOut,
+        state: afterCall,
+        dest: dest,
+        target: target,
+        isDirect: true,
+        calleeName: clone(callee.name),
+        args: clone(args)
+    };
+};
+
+fn callProof(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    termInfo: &TermInfo,
+    row: &List<Token>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> CallProofResult ~ {
+    if !wordIs(row, 0, "call") { return badCallProof(extra, state); };
+    ce = operandEnd(row, 1);
+    if ce <= 1 || ce >= size(row) || !validOperand(row, 1, ce) { return badCallProof(extra, state); };
+    argc = numberAt(row, ce);
+    if argc < 0 { return badCallProof(extra, state); };
+    args = [];
+    p = ce + 1;
+    if argc > 0 {
+        for i in 0..argc {
+            ae = operandEnd(row, p);
+            if ae <= p || !validOperand(row, p, ae) { return badCallProof(extra, state); };
+            args = push(args, sliceTokens(row, p, ae));
+            p = ae;
+        };
+    };
+    if p + 2 != size(row) { return badCallProof(extra, state); };
+    dest = integerAt(row, p);
+    target = integerAt(row, p + 1);
+    if !dest.ok || !target.ok || target.value < 0 || !caller.locals.contains(&dest.value) {
+        return badCallProof(extra, state);
+    };
+    if wordIs(row, 1, "const") && wordIs(row, 2, "fn") && quotedAt(row, 3) && ce = 4 {
+        cname = textAt(row, 3);
+        if !cname.startsWith("builtin::") {
+            fi = fnTableIndex(&penv.functions, &cname);
+            if fi >= 0 && fi < size(&penv.functions.items) {
+                rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
+                return directCall(penv, caller, &get(penv.functions.items, fi), &args, dest.value, target.value, termInfo, rec, extra, state);
+            };
+        };
+        stripped = stripBuiltin(&cname);
+        bi = builtinCall(&stripped, &args, dest.value, state);
+        return CallProofResult {
+            ok: bi.ok, extra: extra, steps: bi.steps, posts: [], heldPosts: [],
+            state: bi.state, dest: dest.value, target: target.value, isDirect: false, calleeName: "", args: []
+        };
+    };
+    if wordIs(row, 1, "copy") && ce = 3 {
+        calleeLoc = integerAt(row, 2);
+        if !calleeLoc.ok { return badCallProof(extra, state); };
+        return indirectCall(penv, caller, calleeLoc.value, &args, dest.value, target.value, extra, state);
+    };
+    return badCallProof(extra, state);
+};
