@@ -160,7 +160,7 @@ buildProbe mounted = do
                         ir <- Native.runWithInput emitter (writeProgram lowered)
                         case ir of
                             Error e -> pure (Error e)
-                            Ok llvm -> Native.buildExecutable output llvm
+                            Ok llvm -> Native.buildExecutableFast [] output llvm
 
 -- Inspect the merged program before printFull can canonicalize it, without changing runLink.
 mergeAuditRequest :: String -> Result String String
