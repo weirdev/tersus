@@ -39,6 +39,7 @@ module Native
     , runWithInputFull
     , runWithInputFullBytes
     , runCommandWithInputFull
+    , runCommandWithInputBytes
     , raiseStack
     ) where
 
@@ -669,15 +670,18 @@ runWithInputFull exe = runCommandWithInputFull exe []
 runCommandWithInputFull :: FilePath -> [String] -> String -> IO (ExitCode, String, String)
 runCommandWithInputFull exe args = runProcessWithInputFull exe (proc exe args)
 
+runCommandWithInputBytes :: FilePath -> [String] -> B.ByteString -> IO (ExitCode, String, String)
+runCommandWithInputBytes exe args input = runProcessWithOutput (`B.hPut` input) readBytes "" exe (proc exe args)
+
 -- Use the same file-backed transport without expanding bulk output into a String.
 runWithInputFullBytes :: FilePath -> String -> IO (ExitCode, B.ByteString, String)
-runWithInputFullBytes exe = runProcessWithOutput B.readFile B.empty exe (proc exe [])
+runWithInputFullBytes exe input = runProcessWithOutput (`hPutStr` input) B.readFile B.empty exe (proc exe [])
 
 runProcessWithInputFull :: String -> CreateProcess -> String -> IO (ExitCode, String, String)
-runProcessWithInputFull = runProcessWithOutput readBytes ""
+runProcessWithInputFull exe command input = runProcessWithOutput (`hPutStr` input) readBytes "" exe command
 
-runProcessWithOutput :: (FilePath -> IO a) -> a -> String -> CreateProcess -> String -> IO (ExitCode, a, String)
-runProcessWithOutput readOutput empty exe command input = do
+runProcessWithOutput :: (Handle -> IO ()) -> (FilePath -> IO a) -> a -> String -> CreateProcess -> IO (ExitCode, a, String)
+runProcessWithOutput writeInput readOutput empty exe command = do
     outcome <- tryIO run
     pure $ case outcome of
         Left e -> (ExitFailure 1, empty, "Could not run " ++ exe ++ ": " ++ show e)
@@ -689,7 +693,7 @@ runProcessWithOutput readOutput empty exe command input = do
         withTemporary "tersus-run-out.tmp" $ \(outPath, outHandle) ->
             withTemporary "tersus-run-err.tmp" $ \(errPath, errHandle) -> do
                 hSetEncoding inHandle char8
-                hPutStr inHandle input
+                writeInput inHandle
                 hClose inHandle
                 hSetEncoding outHandle char8
                 hSetEncoding errHandle char8
