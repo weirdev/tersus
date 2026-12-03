@@ -11,6 +11,7 @@ import Numeric (showHex)
 fingerprint :: [String] -> String
 fingerprint parts = replicate (16 - length digits) '0' ++ digits
   where
-    digits = showHex (foldl' step 14695981039346656037 (concatMap (++ "\0") parts)) ""
+    digits = showHex (foldl' stepPart 14695981039346656037 parts) ""
+    stepPart h part = step (foldl' step h part) '\0'
     step :: Word64 -> Char -> Word64
     step h c = (h `xor` fromIntegral (ord c)) * 1099511628211

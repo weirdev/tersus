@@ -4,6 +4,7 @@ module AstData
     , writeParsedLines
     , readParsed
     , readParsedLines
+    , readParsedBytes
     , writeMirPayloadLines
     , readMirPayloadBytes
     , writeOwnershipFactsLines
@@ -872,6 +873,11 @@ readParsed = readParsedLines . lines
 
 readParsedLines :: [String] -> Result [Statement] String
 readParsedLines ls = decode "parsed" ls `bindResult` \n -> case n of
+    NStatements ss -> Ok ss
+    _ -> Error "AstData: wrong root kind"
+
+readParsedBytes :: [B.ByteString] -> Result [Statement] String
+readParsedBytes ls = decodeBytes "parsed" ls `bindResult` \n -> case n of
     NStatements ss -> Ok ss
     _ -> Error "AstData: wrong root kind"
 
