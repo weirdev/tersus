@@ -6,49 +6,42 @@ import data::reader::reader { nameValue, transportNames };
 import mir::full::full { FullFunction, FullProgram };
 import mir::full::records { EnvEntry, entryAt, envEnd, nodeAt, statementAt };
 import mir::full::tokens { integerAt, intToken, word, wordIs };
-import mir::pack::proofs { PackTerm, addName, addPayload, termItems, termView };
+import mir::pack::proofs { PackTerm };
+import mir::encode::notes { maybeNotedProof };
 import mir::encode::proofbuilders { mkApp, mkAssert, mkAtom, mkInt, mkPrimApp, mkProofList, mkRel };
-import mir::encode::wire { BuildState, WireVal, assumeStep, checkStep, fresh, step, wBool, wInt };
+import mir::encode::types { ProgramEnv, SharedEnvData, SuffixFnEntry, splitEnvHas, splitEnvLookup };
+import mir::encode::wire {
+    BuildState, ProofRule, SplitEnv, WireVal, assumeStep, bindSplitLocal, checkStep, emptyProofRule,
+    fresh, isFnConstTokens, ownSeenBefore, sourceSuffix, splitAddName, splitAddPayload, splitNameValue,
+    splitNodeAt, splitStatementAt, splitTermItems, splitTermView, step, wBool, wInt
+};
 import mir::encode::proofs { proofCheck, proofOperand, proofValue };
 import mir::encode::quantifiers { assumedForall };
 
-struct ProofRule {
-    params: List<String>,
-    ins: List<Int>,
-    outs: List<Int>,
-    hasBody: Bool,
-    body: List<Int>
-};
-impl Clone for ProofRule { };
-
 struct RuleRegistry {
     ok: Bool,
-    arena: List<AstNode>,
+    extra: List<AstNode>,
     rules: HashMap<String, ProofRule>
 };
 
 struct RuleState {
     ok: Bool,
-    arena: List<AstNode>,
+    extra: List<AstNode>,
     steps: List<WireVal>,
     state: BuildState,
-    env: List<EnvEntry>,
+    env: SplitEnv,
     nextLocal: Int
 };
 
 struct AssumedSteps { ok: Bool, steps: List<WireVal> };
 struct ValidationsList { ok: Bool, items: List<Int> };
-struct SubstNode { ok: Bool, arena: List<AstNode>, id: Int };
-struct SubstList { ok: Bool, arena: List<AstNode>, items: List<Int>, changed: Bool };
-struct SubstMapResult { ok: Bool, arena: List<AstNode>, subst: HashMap<String, Int> };
-struct InstantiateResult { ok: Bool, arena: List<AstNode>, clauses: List<Int> };
+struct SubstNode { ok: Bool, extra: List<AstNode>, id: Int };
+struct SubstList { ok: Bool, extra: List<AstNode>, items: List<Int>, changed: Bool };
+struct SubstMapResult { ok: Bool, extra: List<AstNode>, subst: HashMap<String, Int> };
+struct InstantiateResult { ok: Bool, extra: List<AstNode>, clauses: List<Int> };
 struct RuleCollectAcc { ok: Bool, rules: HashMap<String, ProofRule>, seen: HashSet<String> };
 struct ContractAcc { ok: Bool, ruleState: RuleState, subst: HashMap<String, Int> };
-struct ContractDefsAcc { ok: Bool, arena: List<AstNode>, subst: HashMap<String, Int>, steps: List<WireVal>, state: BuildState };
-
-fn emptyProofRule() -> ProofRule ~ {
-    return ProofRule { params: [], ins: [], outs: [], hasBody: false, body: [] };
-};
+struct ContractDefsAcc { ok: Bool, extra: List<AstNode>, subst: HashMap<String, Int>, steps: List<WireVal>, state: BuildState };
 
 fn appendSteps(out: List<WireVal>, more: &List<WireVal>) -> List<WireVal> ~ {
     for s in more { out = push(out, clone(s)); };
@@ -62,9 +55,12 @@ fn bindRuleLocal(env: List<EnvEntry>, name: String, local: Int) -> List<EnvEntry
     return push(env, binding);
 };
 
-fn definitionEnv(env: List<EnvEntry>, state: &BuildState) -> List<EnvEntry> ~ {
+fn definitionEnvSplit(penv: &ProgramEnv, env: SplitEnv, state: &BuildState) -> SplitEnv ~ {
+    if state.exports.size() = 0 { return env; };
     for binding in state.exports.entries() {
-        env = push(env, EnvEntry { name: clone(binding.key), value: clone(binding.value) });
+        if !splitEnvHas(&penv.sharedData, &env, &binding.key) {
+            env = SplitEnv { own: push(env.own, EnvEntry { name: clone(binding.key), value: clone(binding.value) }), sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+        };
     };
     return env;
 };
@@ -84,18 +80,19 @@ fn validationItems(arena: &List<AstNode>, root: Int) -> ValidationsList ~ {
     return ValidationsList { ok: false, items: [] };
 };
 
-fn contractClauses(arena: &List<AstNode>, root: Int) -> ValidationsList ~ {
-    payload = statementAt(arena, root);
+fn contractClauses(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> ValidationsList ~ {
+    payload = splitStatementAt(base, extra, root);
     if !(payload is AstStatement::Block) { return ValidationsList { ok: false, items: [] }; };
     items = [];
     at = (payload as AstStatement::Block).xs;
-    while at >= 0 && at < size(arena) ~ {
-        node = nodeAt(arena, at);
+    total = size(base) + size(extra);
+    while at >= 0 && at < total ~ {
+        node = splitNodeAt(base, extra, at);
         if !(node is AstNode::Statements) { return ValidationsList { ok: false, items: [] }; };
         stmts = (node as AstNode::Statements).value;
         if stmts is AstStatements::End { return ValidationsList { ok: true, items: items }; };
         cell = stmts as AstStatements::Cons;
-        stmt = statementAt(arena, cell.head);
+        stmt = splitStatementAt(base, extra, cell.head);
         if !(stmt is AstStatement::ValidationStatement) { return ValidationsList { ok: false, items: [] }; };
         items = push(items, (stmt as AstStatement::ValidationStatement).v);
         at = cell.tail;
@@ -163,18 +160,18 @@ fn collectRulesInFunction(arena: &List<AstNode>, fnValue: &FullFunction, acc: Ru
     return acc;
 };
 
-fn addEqToLtPlus1(reg: RuleRegistry) -> RuleRegistry ~ {
+fn addEqToLtPlus1(base: &List<AstNode>, reg: RuleRegistry) -> RuleRegistry ~ {
     ltPlusName = "eqToLtPlus1";
     if reg.rules.contains(&ltPlusName) { return reg; };
-    x1 = mkAtom(reg.arena, "x");
-    one = mkInt(x1.arena, 1);
-    plus = mkPrimApp(one.arena, "Plus", [x1.id, one.id]);
-    defName = addName(plus.arena, "xPlusOne");
-    defClause = addPayload(defName.arena, AstNode::Validation { value: AstValidation::AssignProofVar { n: defName.id, e: plus.id } });
-    x2 = mkAtom(defClause.arena, "x");
-    xpo = mkAtom(x2.arena, "xPlusOne");
-    lt = mkRel(xpo.arena, 2, x2.id, xpo.id);
-    assertClause = mkAssert(lt.arena, lt.id);
+    x1 = mkAtom(base, reg.extra, "x");
+    one = mkInt(base, x1.extra, 1);
+    plus = mkPrimApp(base, one.extra, "Plus", [x1.id, one.id]);
+    defName = splitAddName(base, plus.extra, "xPlusOne");
+    defClause = splitAddPayload(base, defName.extra, AstNode::Validation { value: AstValidation::AssignProofVar { n: defName.id, e: plus.id } });
+    x2 = mkAtom(base, defClause.extra, "x");
+    xpo = mkAtom(base, x2.extra, "xPlusOne");
+    lt = mkRel(base, xpo.extra, 2, x2.id, xpo.id);
+    assertClause = mkAssert(base, lt.extra, lt.id);
     nextRules = reg.rules.insert(ltPlusName, ProofRule {
         params: ["x"],
         ins: [],
@@ -182,23 +179,23 @@ fn addEqToLtPlus1(reg: RuleRegistry) -> RuleRegistry ~ {
         hasBody: false,
         body: []
     });
-    return RuleRegistry { ok: true, arena: assertClause.arena, rules: nextRules };
+    return RuleRegistry { ok: true, extra: assertClause.extra, rules: nextRules };
 };
 
-fn addEqToGtZero(reg: RuleRegistry) -> RuleRegistry ~ {
+fn addEqToGtZero(base: &List<AstNode>, reg: RuleRegistry) -> RuleRegistry ~ {
     gtZeroName = "eqToGtZero";
     if reg.rules.contains(&gtZeroName) { return reg; };
-    x1 = mkAtom(reg.arena, "x");
-    gtz = addPayload(x1.arena, AstNode::Rule { value: AstRule::CheckGtZero { p: x1.id } });
-    in1 = addPayload(gtz.arena, AstNode::Validation { value: AstValidation::Rewrite { r: gtz.id } });
-    x2 = mkAtom(in1.arena, "x");
-    z1 = mkInt(x2.arena, 0);
-    gt1 = mkRel(z1.arena, 3, x2.id, z1.id);
-    in2 = mkAssert(gt1.arena, gt1.id);
-    x3 = mkAtom(in2.arena, "x");
-    z2 = mkInt(x3.arena, 0);
-    gt2 = mkRel(z2.arena, 3, x3.id, z2.id);
-    out1 = mkAssert(gt2.arena, gt2.id);
+    x1 = mkAtom(base, reg.extra, "x");
+    gtz = splitAddPayload(base, x1.extra, AstNode::Rule { value: AstRule::CheckGtZero { p: x1.id } });
+    in1 = splitAddPayload(base, gtz.extra, AstNode::Validation { value: AstValidation::Rewrite { r: gtz.id } });
+    x2 = mkAtom(base, in1.extra, "x");
+    z1 = mkInt(base, x2.extra, 0);
+    gt1 = mkRel(base, z1.extra, 3, x2.id, z1.id);
+    in2 = mkAssert(base, gt1.extra, gt1.id);
+    x3 = mkAtom(base, in2.extra, "x");
+    z2 = mkInt(base, x3.extra, 0);
+    gt2 = mkRel(base, z2.extra, 3, x3.id, z2.id);
+    out1 = mkAssert(base, gt2.extra, gt2.id);
     nextRules = reg.rules.insert(gtZeroName, ProofRule {
         params: ["x"],
         ins: [in1.id, in2.id],
@@ -206,13 +203,12 @@ fn addEqToGtZero(reg: RuleRegistry) -> RuleRegistry ~ {
         hasBody: false,
         body: []
     });
-    return RuleRegistry { ok: true, arena: out1.arena, rules: nextRules };
+    return RuleRegistry { ok: true, extra: out1.extra, rules: nextRules };
 };
 
-fn addStdRules(arena: List<AstNode>, rules: HashMap<String, ProofRule>) -> RuleRegistry ~ {
-    reg = RuleRegistry { ok: true, arena: arena, rules: rules };
-    reg = addEqToLtPlus1(reg);
-    return addEqToGtZero(reg);
+fn addStdRules(base: &List<AstNode>, extra: List<AstNode>, rules: HashMap<String, ProofRule>) -> RuleRegistry ~ {
+    step1 = addEqToLtPlus1(base, RuleRegistry { ok: true, extra: extra, rules: rules });
+    return addEqToGtZero(base, step1);
 };
 
 fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
@@ -220,247 +216,253 @@ fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
     let initSeen: HashSet<String> = HashSet::new();
     acc = RuleCollectAcc { ok: true, rules: initRules, seen: initSeen };
     acc = collectRulesInFunction(&prog.arena, &prog.entry, acc);
-    if !acc.ok { return RuleRegistry { ok: false, arena: [], rules: acc.rules }; };
+    if !acc.ok { return RuleRegistry { ok: false, extra: [], rules: acc.rules }; };
     for fnValue in &prog.functions {
         acc = collectRulesInFunction(&prog.arena, fnValue, acc);
-        if !acc.ok { return RuleRegistry { ok: false, arena: [], rules: acc.rules }; };
+        if !acc.ok { return RuleRegistry { ok: false, extra: [], rules: acc.rules }; };
     };
-    return addStdRules(clone(prog.arena), acc.rules);
+    return addStdRules(&prog.arena, [], acc.rules);
 };
 
-fn exprToProofItem(id: Int, acc: SubstList) -> SubstList ~ {
-    r = exprToProof(acc.arena, id);
-    return SubstList { ok: r.ok, arena: r.arena, items: push(acc.items, r.id), changed: true };
+fn exprToProofItem(base: &List<AstNode>, id: Int, acc: SubstList) -> SubstList ~ {
+    r = exprToProof(base, acc.extra, id);
+    return SubstList { ok: r.ok, extra: r.extra, items: push(acc.items, r.id), changed: true };
 };
 
-fn exprToProof(arena: List<AstNode>, id: Int) -> SubstNode ~ {
-    node = nodeAt(&arena, id);
-    if node is AstNode::Proof { return SubstNode { ok: true, arena: arena, id: id }; };
-    if !(node is AstNode::Expression) { return SubstNode { ok: false, arena: arena, id: -1 }; };
+fn exprToProof(base: &List<AstNode>, extra: List<AstNode>, id: Int) -> SubstNode ~ {
+    node = splitNodeAt(base, &extra, id);
+    if node is AstNode::Proof { return SubstNode { ok: true, extra: extra, id: id }; };
+    if !(node is AstNode::Expression) { return SubstNode { ok: false, extra: extra, id: -1 }; };
     expr = (node as AstNode::Expression).value;
     if expr is AstExpression::Val {
-        r = addPayload(arena, AstNode::Proof { value: AstProof::CTerm { v: (expr as AstExpression::Val).v } });
-        return SubstNode { ok: true, arena: r.arena, id: r.id };
+        r = splitAddPayload(base, extra, AstNode::Proof { value: AstProof::CTerm { v: (expr as AstExpression::Val).v } });
+        return SubstNode { ok: true, extra: r.extra, id: r.id };
     };
     if expr is AstExpression::Var {
-        r = addPayload(arena, AstNode::Proof { value: AstProof::ATerm { n: (expr as AstExpression::Var).n } });
-        return SubstNode { ok: true, arena: r.arena, id: r.id };
+        r = splitAddPayload(base, extra, AstNode::Proof { value: AstProof::ATerm { n: (expr as AstExpression::Var).n } });
+        return SubstNode { ok: true, extra: r.extra, id: r.id };
     };
     if expr is AstExpression::Ascribed {
-        return exprToProof(arena, (expr as AstExpression::Ascribed).e);
+        return exprToProof(base, extra, (expr as AstExpression::Ascribed).e);
     };
     if expr is AstExpression::F {
         call = expr as AstExpression::F;
-        fnRes = exprToProof(arena, call.f);
+        fnRes = exprToProof(base, extra, call.f);
         if !fnRes.ok { return fnRes; };
-        rawArgs = termItems(&fnRes.arena, call.xs);
-        acc = SubstList { ok: true, arena: fnRes.arena, items: [], changed: false };
+        rawArgs = splitTermItems(base, &fnRes.extra, call.xs);
+        acc = SubstList { ok: true, extra: fnRes.extra, items: [], changed: false };
         for argId in &rawArgs {
-            acc = exprToProofItem(argId, acc);
-            if !acc.ok { return SubstNode { ok: false, arena: acc.arena, id: -1 }; };
+            acc = exprToProofItem(base, argId, acc);
+            if !acc.ok { return SubstNode { ok: false, extra: acc.extra, id: -1 }; };
         };
-        built = mkApp(acc.arena, fnRes.id, &acc.items);
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        built = mkApp(base, acc.extra, fnRes.id, &acc.items);
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
-    return SubstNode { ok: false, arena: arena, id: -1 };
+    return SubstNode { ok: false, extra: extra, id: -1 };
 };
 
-fn proofHasForall(arena: &List<AstNode>, id: Int) -> Bool ~ {
-    t = termView(arena, id);
+fn proofHasForall(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
+    t = splitTermView(base, extra, id);
     if t is PackTerm::Quantifier { return true; };
     if t is PackTerm::Call {
         call = t as PackTerm::Call;
-        if proofHasForall(arena, call.f) { return true; };
-        for a in termItems(arena, call.xs) {
-            if proofHasForall(arena, a) { return true; };
+        if proofHasForall(base, extra, call.f) { return true; };
+        for a in splitTermItems(base, extra, call.xs) {
+            if proofHasForall(base, extra, a) { return true; };
         };
     };
     return false;
 };
 
-fn anyArgHasForall(arena: &List<AstNode>, args: &List<Int>) -> Bool ~ {
+fn anyArgHasForall(base: &List<AstNode>, extra: &List<AstNode>, args: &List<Int>) -> Bool ~ {
     for argId in args {
-        if proofHasForall(arena, argId) { return true; };
+        if proofHasForall(base, extra, argId) { return true; };
     };
     return false;
 };
 
-fn ruleHasForallArg(arena: &List<AstNode>, ruleId: Int) -> Bool ~ {
-    node = nodeAt(arena, ruleId);
+fn ruleHasForallArg(base: &List<AstNode>, extra: &List<AstNode>, ruleId: Int) -> Bool ~ {
+    node = splitNodeAt(base, extra, ruleId);
     if !(node is AstNode::Rule) { return false; };
     rule = (node as AstNode::Rule).value;
     if !(rule is AstRule::UserRewrite) { return false; };
-    args = termItems(arena, (rule as AstRule::UserRewrite).xs);
-    return anyArgHasForall(arena, &args);
+    args = splitTermItems(base, extra, (rule as AstRule::UserRewrite).xs);
+    return anyArgHasForall(base, extra, &args);
 };
 
-fn substProofItem(definitions: &HashMap<String, Int>, id: Int, acc: SubstList) -> SubstList ~ {
-    r = substituteProof(acc.arena, definitions, id);
-    return SubstList { ok: r.ok, arena: r.arena, items: push(acc.items, r.id), changed: acc.changed || r.id != id };
+fn substProofItem(base: &List<AstNode>, definitions: &HashMap<String, Int>, id: Int, acc: SubstList) -> SubstList ~ {
+    r = substituteProof(base, acc.extra, definitions, id);
+    return SubstList { ok: r.ok, extra: r.extra, items: push(acc.items, r.id), changed: acc.changed || r.id != id };
 };
 
-fn substituteProofList(arena: List<AstNode>, definitions: &HashMap<String, Int>, listId: Int) -> SubstNode ~ {
-    old = termItems(&arena, listId);
-    acc = SubstList { ok: true, arena: arena, items: [], changed: false };
+fn substituteProofList(base: &List<AstNode>, extra: List<AstNode>, definitions: &HashMap<String, Int>, listId: Int) -> SubstNode ~ {
+    old = splitTermItems(base, &extra, listId);
+    acc = SubstList { ok: true, extra: extra, items: [], changed: false };
     for item in &old {
-        acc = substProofItem(definitions, item, acc);
-        if !acc.ok { return SubstNode { ok: false, arena: acc.arena, id: -1 }; };
+        acc = substProofItem(base, definitions, item, acc);
+        if !acc.ok { return SubstNode { ok: false, extra: acc.extra, id: -1 }; };
     };
-    if !acc.changed { return SubstNode { ok: true, arena: acc.arena, id: listId }; };
-    built = mkProofList(acc.arena, &acc.items);
-    return SubstNode { ok: true, arena: built.arena, id: built.id };
+    if !acc.changed { return SubstNode { ok: true, extra: acc.extra, id: listId }; };
+    built = mkProofList(base, acc.extra, &acc.items);
+    return SubstNode { ok: true, extra: built.extra, id: built.id };
 };
 
-fn substituteForall(arena: List<AstNode>, definitions: &HashMap<String, Int>, id: Int, n: Int, gs: Int, b: Int) -> SubstNode ~ {
-    guards = substituteProofList(arena, definitions, gs);
+fn substituteForall(base: &List<AstNode>, extra: List<AstNode>, definitions: &HashMap<String, Int>, id: Int, n: Int, gs: Int, b: Int) -> SubstNode ~ {
+    guards = substituteProofList(base, extra, definitions, gs);
     if !guards.ok { return guards; };
-    body = substituteProof(guards.arena, definitions, b);
+    body = substituteProof(base, guards.extra, definitions, b);
     if !body.ok { return body; };
-    if guards.id = gs && body.id = b { return SubstNode { ok: true, arena: body.arena, id: id }; };
-    built = addPayload(body.arena, AstNode::Proof { value: AstProof::Forall { n: n, gs: guards.id, b: body.id } });
-    return SubstNode { ok: true, arena: built.arena, id: built.id };
+    if guards.id = gs && body.id = b { return SubstNode { ok: true, extra: body.extra, id: id }; };
+    built = splitAddPayload(base, body.extra, AstNode::Proof { value: AstProof::Forall { n: n, gs: guards.id, b: body.id } });
+    return SubstNode { ok: true, extra: built.extra, id: built.id };
 };
 
-fn substituteProof(arena: List<AstNode>, definitions: &HashMap<String, Int>, id: Int) -> SubstNode ~ {
-    if definitions.size() = 0 { return SubstNode { ok: true, arena: arena, id: id }; };
-    node = nodeAt(&arena, id);
-    if !(node is AstNode::Proof) { return SubstNode { ok: true, arena: arena, id: id }; };
+fn substituteProof(base: &List<AstNode>, extra: List<AstNode>, definitions: &HashMap<String, Int>, id: Int) -> SubstNode ~ {
+    if definitions.size() = 0 { return SubstNode { ok: true, extra: extra, id: id }; };
+    node = splitNodeAt(base, &extra, id);
+    if !(node is AstNode::Proof) { return SubstNode { ok: true, extra: extra, id: id }; };
     term = (node as AstNode::Proof).value;
     if term is AstProof::ATerm {
-        name = nameValue(&arena, (term as AstProof::ATerm).n);
+        name = splitNameValue(base, &extra, (term as AstProof::ATerm).n);
         if definitions.contains(&name) {
-            return SubstNode { ok: true, arena: arena, id: definitions.lookup(&name, id) };
+            return SubstNode { ok: true, extra: extra, id: definitions.lookup(&name, id) };
         };
-        return SubstNode { ok: true, arena: arena, id: id };
+        return SubstNode { ok: true, extra: extra, id: id };
     };
     if term is AstProof::FApp {
         call = term as AstProof::FApp;
-        fnRes = substituteProof(arena, definitions, call.f);
+        fnRes = substituteProof(base, extra, definitions, call.f);
         if !fnRes.ok { return fnRes; };
-        argsRes = substituteProofList(fnRes.arena, definitions, call.xs);
+        argsRes = substituteProofList(base, fnRes.extra, definitions, call.xs);
         if !argsRes.ok { return argsRes; };
-        if fnRes.id = call.f && argsRes.id = call.xs { return SubstNode { ok: true, arena: argsRes.arena, id: id }; };
-        built = addPayload(argsRes.arena, AstNode::Proof { value: AstProof::FApp { f: fnRes.id, xs: argsRes.id } });
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        if fnRes.id = call.f && argsRes.id = call.xs { return SubstNode { ok: true, extra: argsRes.extra, id: id }; };
+        built = splitAddPayload(base, argsRes.extra, AstNode::Proof { value: AstProof::FApp { f: fnRes.id, xs: argsRes.id } });
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
     if term is AstProof::Forall {
         q = term as AstProof::Forall;
-        index = nameValue(&arena, q.n);
+        index = splitNameValue(base, &extra, q.n);
         if definitions.contains(&index) {
             copy = clone(definitions);
             scoped = copy.remove(&index);
-            return substituteForall(arena, &scoped, id, q.n, q.gs, q.b);
+            return substituteForall(base, extra, &scoped, id, q.n, q.gs, q.b);
         };
-        return substituteForall(arena, definitions, id, q.n, q.gs, q.b);
+        return substituteForall(base, extra, definitions, id, q.n, q.gs, q.b);
     };
-    return SubstNode { ok: true, arena: arena, id: id };
+    return SubstNode { ok: true, extra: extra, id: id };
 };
 
-fn substituteRule(arena: List<AstNode>, subst: &HashMap<String, Int>, ruleId: Int) -> SubstNode ~ {
-    node = nodeAt(&arena, ruleId);
-    if !(node is AstNode::Rule) { return SubstNode { ok: false, arena: arena, id: -1 }; };
-    if subst.size() = 0 { return SubstNode { ok: true, arena: arena, id: ruleId }; };
+fn substituteRule(base: &List<AstNode>, extra: List<AstNode>, subst: &HashMap<String, Int>, ruleId: Int) -> SubstNode ~ {
+    node = splitNodeAt(base, &extra, ruleId);
+    if !(node is AstNode::Rule) { return SubstNode { ok: false, extra: extra, id: -1 }; };
+    if subst.size() = 0 { return SubstNode { ok: true, extra: extra, id: ruleId }; };
     rule = (node as AstNode::Rule).value;
     if rule is AstRule::UserRewrite {
         u = rule as AstRule::UserRewrite;
-        argsRes = substituteProofList(arena, subst, u.xs);
+        argsRes = substituteProofList(base, extra, subst, u.xs);
         if !argsRes.ok { return argsRes; };
-        if argsRes.id = u.xs { return SubstNode { ok: true, arena: argsRes.arena, id: ruleId }; };
-        built = addPayload(argsRes.arena, AstNode::Rule { value: AstRule::UserRewrite { n: u.n, xs: argsRes.id } });
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        if argsRes.id = u.xs { return SubstNode { ok: true, extra: argsRes.extra, id: ruleId }; };
+        built = splitAddPayload(base, argsRes.extra, AstNode::Rule { value: AstRule::UserRewrite { n: u.n, xs: argsRes.id } });
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
     if rule is AstRule::Refl {
         p = (rule as AstRule::Refl).p;
-        r = substituteProof(arena, subst, p);
-        if !r.ok || r.id = p { return SubstNode { ok: r.ok, arena: r.arena, id: ruleId }; };
-        built = addPayload(r.arena, AstNode::Rule { value: AstRule::Refl { p: r.id } });
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        r = substituteProof(base, extra, subst, p);
+        if !r.ok || r.id = p { return SubstNode { ok: r.ok, extra: r.extra, id: ruleId }; };
+        built = splitAddPayload(base, r.extra, AstNode::Rule { value: AstRule::Refl { p: r.id } });
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
     if rule is AstRule::CheckGtZero {
         p = (rule as AstRule::CheckGtZero).p;
-        r = substituteProof(arena, subst, p);
-        if !r.ok || r.id = p { return SubstNode { ok: r.ok, arena: r.arena, id: ruleId }; };
-        built = addPayload(r.arena, AstNode::Rule { value: AstRule::CheckGtZero { p: r.id } });
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        r = substituteProof(base, extra, subst, p);
+        if !r.ok || r.id = p { return SubstNode { ok: r.ok, extra: r.extra, id: ruleId }; };
+        built = splitAddPayload(base, r.extra, AstNode::Rule { value: AstRule::CheckGtZero { p: r.id } });
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
     if rule is AstRule::CheckRel {
         p = (rule as AstRule::CheckRel).p;
-        r = substituteProof(arena, subst, p);
-        if !r.ok || r.id = p { return SubstNode { ok: r.ok, arena: r.arena, id: ruleId }; };
-        built = addPayload(r.arena, AstNode::Rule { value: AstRule::CheckRel { p: r.id } });
-        return SubstNode { ok: true, arena: built.arena, id: built.id };
+        r = substituteProof(base, extra, subst, p);
+        if !r.ok || r.id = p { return SubstNode { ok: r.ok, extra: r.extra, id: ruleId }; };
+        built = splitAddPayload(base, r.extra, AstNode::Rule { value: AstRule::CheckRel { p: r.id } });
+        return SubstNode { ok: true, extra: built.extra, id: built.id };
     };
-    return SubstNode { ok: true, arena: arena, id: ruleId };
+    return SubstNode { ok: true, extra: extra, id: ruleId };
 };
 
-fn addSubstClause(clauseId: Int, acc: SubstMapResult) -> SubstMapResult ~ {
-    node = nodeAt(&acc.arena, clauseId);
-    if !(node is AstNode::Validation) { return SubstMapResult { ok: false, ..acc }; };
+fn addSubstClause(base: &List<AstNode>, clauseId: Int, acc: SubstMapResult) -> SubstMapResult ~ {
+    accOk = acc.ok;
+    accExtra = acc.extra;
+    accSubst = acc.subst;
+    node = splitNodeAt(base, &accExtra, clauseId);
+    if !(node is AstNode::Validation) { return SubstMapResult { ok: false, extra: accExtra, subst: accSubst }; };
     clause = (node as AstNode::Validation).value;
-    if !(clause is AstValidation::AssignProofVar) { return acc; };
+    if !(clause is AstValidation::AssignProofVar) { return SubstMapResult { ok: accOk, extra: accExtra, subst: accSubst }; };
     def = clause as AstValidation::AssignProofVar;
-    varName = nameValue(&acc.arena, def.n);
-    converted = exprToProof(acc.arena, def.e);
-    if !converted.ok { return SubstMapResult { ok: false, arena: converted.arena, subst: acc.subst }; };
-    sub = substituteProof(converted.arena, &acc.subst, converted.id);
-    if !sub.ok { return SubstMapResult { ok: false, arena: sub.arena, subst: acc.subst }; };
-    nextSubst = acc.subst.insert(varName, sub.id);
-    return SubstMapResult { ok: true, arena: sub.arena, subst: nextSubst };
+    varName = splitNameValue(base, &accExtra, def.n);
+    converted = exprToProof(base, accExtra, def.e);
+    if !converted.ok { return SubstMapResult { ok: false, extra: converted.extra, subst: accSubst }; };
+    sub = substituteProof(base, converted.extra, &accSubst, converted.id);
+    if !sub.ok { return SubstMapResult { ok: false, extra: sub.extra, subst: accSubst }; };
+    nextSubst = accSubst.insert(varName, sub.id);
+    return SubstMapResult { ok: true, extra: sub.extra, subst: nextSubst };
 };
 
-fn buildSubst(arena: List<AstNode>, bindings: HashMap<String, Int>, clauses: &List<Int>) -> SubstMapResult ~ {
-    acc = SubstMapResult { ok: true, arena: arena, subst: bindings };
+fn buildSubst(base: &List<AstNode>, extra: List<AstNode>, bindings: HashMap<String, Int>, clauses: &List<Int>) -> SubstMapResult ~ {
+    acc = SubstMapResult { ok: true, extra: extra, subst: bindings };
     for clauseId in clauses {
-        acc = addSubstClause(clauseId, acc);
+        acc = addSubstClause(base, clauseId, acc);
         if !acc.ok { return acc; };
     };
     return acc;
 };
 
-fn instantiateClause(subst: &HashMap<String, Int>, clauseId: Int, acc: InstantiateResult) -> InstantiateResult ~ {
-    node = nodeAt(&acc.arena, clauseId);
-    if !(node is AstNode::Validation) { return InstantiateResult { ok: false, ..acc }; };
+fn instantiateClause(base: &List<AstNode>, subst: &HashMap<String, Int>, clauseId: Int, acc: InstantiateResult) -> InstantiateResult ~ {
+    accOk = acc.ok;
+    accExtra = acc.extra;
+    accClauses = acc.clauses;
+    node = splitNodeAt(base, &accExtra, clauseId);
+    if !(node is AstNode::Validation) { return InstantiateResult { ok: false, extra: accExtra, clauses: accClauses }; };
     clause = (node as AstNode::Validation).value;
-    if clause is AstValidation::AssignProofVar { return acc; };
+    if clause is AstValidation::AssignProofVar { return InstantiateResult { ok: accOk, extra: accExtra, clauses: accClauses }; };
     if clause is AstValidation::ProofAssert {
-        sub = substituteProof(acc.arena, subst, (clause as AstValidation::ProofAssert).p);
-        if !sub.ok { return InstantiateResult { ok: false, arena: sub.arena, clauses: acc.clauses }; };
-        built = mkAssert(sub.arena, sub.id);
-        return InstantiateResult { ok: true, arena: built.arena, clauses: push(acc.clauses, built.id) };
+        sub = substituteProof(base, accExtra, subst, (clause as AstValidation::ProofAssert).p);
+        if !sub.ok { return InstantiateResult { ok: false, extra: sub.extra, clauses: accClauses }; };
+        built = mkAssert(base, sub.extra, sub.id);
+        return InstantiateResult { ok: true, extra: built.extra, clauses: push(accClauses, built.id) };
     };
     if clause is AstValidation::Assume {
-        sub = substituteProof(acc.arena, subst, (clause as AstValidation::Assume).p);
-        if !sub.ok { return InstantiateResult { ok: false, arena: sub.arena, clauses: acc.clauses }; };
-        built = mkAssert(sub.arena, sub.id);
-        return InstantiateResult { ok: true, arena: built.arena, clauses: push(acc.clauses, built.id) };
+        sub = substituteProof(base, accExtra, subst, (clause as AstValidation::Assume).p);
+        if !sub.ok { return InstantiateResult { ok: false, extra: sub.extra, clauses: accClauses }; };
+        built = mkAssert(base, sub.extra, sub.id);
+        return InstantiateResult { ok: true, extra: built.extra, clauses: push(accClauses, built.id) };
     };
     if clause is AstValidation::Rewrite {
-        ruleNode = nodeAt(&acc.arena, (clause as AstValidation::Rewrite).r);
-        if !(ruleNode is AstNode::Rule) { return InstantiateResult { ok: false, ..acc }; };
+        ruleNode = splitNodeAt(base, &accExtra, (clause as AstValidation::Rewrite).r);
+        if !(ruleNode is AstNode::Rule) { return InstantiateResult { ok: false, extra: accExtra, clauses: accClauses }; };
         rule = (ruleNode as AstNode::Rule).value;
         if rule is AstRule::CheckGtZero {
-            sub = substituteProof(acc.arena, subst, (rule as AstRule::CheckGtZero).p);
-            if !sub.ok { return InstantiateResult { ok: false, arena: sub.arena, clauses: acc.clauses }; };
-            zero = mkInt(sub.arena, 0);
-            gt = mkRel(zero.arena, 3, sub.id, zero.id);
-            built = mkAssert(gt.arena, gt.id);
-            return InstantiateResult { ok: true, arena: built.arena, clauses: push(acc.clauses, built.id) };
+            sub = substituteProof(base, accExtra, subst, (rule as AstRule::CheckGtZero).p);
+            if !sub.ok { return InstantiateResult { ok: false, extra: sub.extra, clauses: accClauses }; };
+            zero = mkInt(base, sub.extra, 0);
+            gt = mkRel(base, zero.extra, 3, sub.id, zero.id);
+            built = mkAssert(base, gt.extra, gt.id);
+            return InstantiateResult { ok: true, extra: built.extra, clauses: push(accClauses, built.id) };
         };
         if rule is AstRule::CheckRel {
-            sub = substituteProof(acc.arena, subst, (rule as AstRule::CheckRel).p);
-            if !sub.ok { return InstantiateResult { ok: false, arena: sub.arena, clauses: acc.clauses }; };
-            built = mkAssert(sub.arena, sub.id);
-            return InstantiateResult { ok: true, arena: built.arena, clauses: push(acc.clauses, built.id) };
+            sub = substituteProof(base, accExtra, subst, (rule as AstRule::CheckRel).p);
+            if !sub.ok { return InstantiateResult { ok: false, extra: sub.extra, clauses: accClauses }; };
+            built = mkAssert(base, sub.extra, sub.id);
+            return InstantiateResult { ok: true, extra: built.extra, clauses: push(accClauses, built.id) };
         };
-        return InstantiateResult { ok: false, ..acc };
+        return InstantiateResult { ok: false, extra: accExtra, clauses: accClauses };
     };
-    return InstantiateResult { ok: false, ..acc };
+    return InstantiateResult { ok: false, extra: accExtra, clauses: accClauses };
 };
 
-fn instantiate(arena: List<AstNode>, subst: &HashMap<String, Int>, clauses: &List<Int>) -> InstantiateResult ~ {
-    acc = InstantiateResult { ok: true, arena: arena, clauses: [] };
+fn instantiate(base: &List<AstNode>, extra: List<AstNode>, subst: &HashMap<String, Int>, clauses: &List<Int>) -> InstantiateResult ~ {
+    acc = InstantiateResult { ok: true, extra: extra, clauses: [] };
     for clauseId in clauses {
-        acc = instantiateClause(subst, clauseId, acc);
+        acc = instantiateClause(base, subst, clauseId, acc);
         if !acc.ok { return acc; };
     };
     return acc;
@@ -474,13 +476,76 @@ fn isKeptStep(name: &String) -> Bool ~ {
         || name = "ExecutionStep::AssumeForall";
 };
 
-fn assumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal, allowVariant: Bool) -> AssumedSteps ~ {
-    for part in prefix {
-        if !(part is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
-        data = part as WireVal::WData;
-        if isKeptStep(&data.name) { out = push(out, clone(part)); }
-        else if data.name != "ExecutionStep::Check" && data.name != "ExecutionStep::RequireVariant" {
-            return AssumedSteps { ok: false, steps: out };
+fn countSuffixBucket(own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>) -> Int ~ {
+    count = 0;
+    for item in bucket {
+        if entryAt(own, &item.name) < 0 {
+            count = count + 1;
+        };
+    };
+    return count;
+};
+
+fn countSharedSuffixBucket(sd: &SharedEnvData, own: &List<EnvEntry>, name: &String) -> Int ~ {
+    if sd.suffixFns.contains(name) {
+        return countSuffixBucket(own, sd.suffixFns.lookupRef(name));
+    };
+    return 0;
+};
+
+fn isCallName(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Bool ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, name);
+    if lu.found {
+        return isFnConstTokens(&lu.value);
+    };
+    matches = 0;
+    nOwn = size(&env.own);
+    for i in 0..nOwn {
+        e = get(&env.own, i);
+        if !ownSeenBefore(&env.own, i, &e.name) {
+            if isFnConstTokens(&e.value) && sourceSuffix(&e.name) = name {
+                matches = matches + 1;
+            };
+        };
+    };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
+        matches = matches + countSharedSuffixBucket(&get(penv.sharedData, env.sharedIdx), &env.own, name);
+    };
+    return matches = 1;
+};
+
+fn callsFunction(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> Bool ~ {
+    t = splitTermView(&penv.baseArena, extra, id);
+    if t is PackTerm::Call {
+        call = t as PackTerm::Call;
+        head = splitTermView(&penv.baseArena, extra, call.f);
+        if head is PackTerm::Atom {
+            name = splitNameValue(&penv.baseArena, extra, (head as PackTerm::Atom).n);
+            return isCallName(penv, env, &name);
+        };
+        if callsFunction(penv, extra, env, call.f) { return true; };
+        for a in splitTermItems(&penv.baseArena, extra, call.xs) {
+            if callsFunction(penv, extra, env, a) { return true; };
+        };
+        return false;
+    };
+    if t is PackTerm::Quantifier {
+        return callsFunction(penv, extra, env, (t as PackTerm::Quantifier).b);
+    };
+    return false;
+};
+
+fn assumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal, allowVariant: Bool, keepAllPrefix: Bool) -> AssumedSteps ~ {
+    if keepAllPrefix {
+        out = appendSteps(out, prefix);
+    } else {
+        for part in prefix {
+            if !(part is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
+            data = part as WireVal::WData;
+            if isKeptStep(&data.name) { out = push(out, clone(part)); }
+            else if data.name != "ExecutionStep::Check" && data.name != "ExecutionStep::RequireVariant" {
+                return AssumedSteps { ok: false, steps: out };
+            };
         };
     };
     if !(check is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
@@ -493,45 +558,69 @@ fn assumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal, all
     return AssumedSteps { ok: true, steps: push(out, step("Assume", clone(data.fields))) };
 };
 
-fn ruleAssertion(assumeMode: Bool, proofId: Int, input: RuleState) -> RuleState ~ {
+fn ruleAssertionNoted(penv: &ProgramEnv, assumeMode: Bool, proofId: Int, noteProofId: Int, input: RuleState) -> RuleState ~ {
+    inOk = input.ok;
+    inExtra = input.extra;
+    inSteps = input.steps;
+    inState = input.state;
+    inEnv = input.env;
+    inNextLocal = input.nextLocal;
     if assumeMode {
-        term = termView(&input.arena, proofId);
+        term = splitTermView(&penv.baseArena, &inExtra, proofId);
         if term is PackTerm::Quantifier {
             q = term as PackTerm::Quantifier;
-            encoded = assumedForall(&input.arena, &input.env, q.n, q.gs, q.b, input.state);
-            return RuleState { ok: encoded.ok, steps: appendSteps(input.steps, &encoded.steps), state: encoded.state, ..input };
+            encoded = assumedForall(penv, inExtra, &inEnv, q.n, q.gs, q.b, inState);
+            return RuleState { ok: encoded.ok, extra: encoded.extra, steps: appendSteps(inSteps, &encoded.steps), state: encoded.state, env: inEnv, nextLocal: inNextLocal };
         };
     };
-    result = proofCheck(&input.arena, &input.env, proofId, input.state);
-    if !result.ok { return RuleState { ok: false, state: result.state, ..input }; };
+    result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
+    if !result.ok { return RuleState { ok: false, extra: result.extra, steps: inSteps, state: result.state, env: inEnv, nextLocal: inNextLocal }; };
+    resExtra = result.extra;
+    resSteps = result.steps;
+    resVal = result.value;
+    resState = result.state;
     if assumeMode {
-        assumed = assumedSteps(input.steps, &result.steps, &result.value, true);
-        return RuleState { ok: assumed.ok, steps: assumed.steps, state: result.state, ..input };
+        keepAll = callsFunction(penv, &resExtra, &inEnv, proofId);
+        assumed = assumedSteps(inSteps, &resSteps, &resVal, true, keepAll);
+        return RuleState { ok: assumed.ok, extra: resExtra, steps: assumed.steps, state: resState, env: inEnv, nextLocal: inNextLocal };
     };
-    return RuleState { steps: push(appendSteps(input.steps, &result.steps), result.value), state: result.state, ..input };
+    checkedVal = maybeNotedProof(resState.keepNotes, &penv.baseArena, &resExtra, noteProofId, resVal);
+    return RuleState { ok: inOk, extra: resExtra, steps: push(appendSteps(inSteps, &resSteps), checkedVal), state: resState, env: inEnv, nextLocal: inNextLocal };
 };
 
-fn ruleDefinition(nameId: Int, exprId: Int, input: RuleState) -> RuleState ~ {
-    converted = exprToProof(input.arena, exprId);
-    if !converted.ok { return RuleState { ok: false, arena: converted.arena, ..input }; };
-    rhs = proofOperand(&converted.arena, &input.env, converted.id, input.state);
-    if !rhs.ok { return RuleState { ok: false, arena: converted.arena, state: rhs.state, ..input }; };
-    local = input.nextLocal;
-    steps = push(appendSteps(input.steps, &rhs.steps), step("Assign", [wInt(local), rhs.value]));
-    name = nameValue(&converted.arena, nameId);
+fn ruleAssertion(penv: &ProgramEnv, assumeMode: Bool, proofId: Int, input: RuleState) -> RuleState ~ {
+    return ruleAssertionNoted(penv, assumeMode, proofId, proofId, input);
+};
+
+fn ruleDefinition(penv: &ProgramEnv, nameId: Int, exprId: Int, input: RuleState) -> RuleState ~ {
+    inExtra = input.extra;
+    inSteps = input.steps;
+    inState = input.state;
+    inEnv = input.env;
+    inNextLocal = input.nextLocal;
+    converted = exprToProof(&penv.baseArena, inExtra, exprId);
+    if !converted.ok { return RuleState { ok: false, extra: converted.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal }; };
+    name = splitNameValue(&penv.baseArena, &converted.extra, nameId);
+    rhs = proofOperand(penv, converted.extra, &inEnv, converted.id, inState);
+    if !rhs.ok { return RuleState { ok: false, extra: rhs.extra, steps: inSteps, state: rhs.state, env: inEnv, nextLocal: inNextLocal }; };
+    local = inNextLocal;
+    steps = push(appendSteps(inSteps, &rhs.steps), step("Assign", [wInt(local), rhs.value]));
     return RuleState {
-        ok: true, arena: converted.arena, steps: steps, state: rhs.state, nextLocal: local + 1,
-        env: bindRuleLocal(input.env, name, local)
+        ok: true, extra: rhs.extra, steps: steps, state: rhs.state, nextLocal: local + 1,
+        env: bindSplitLocal(inEnv, name, local)
     };
 };
 
-fn applyUserRewrite(rules: &HashMap<String, ProofRule>, nameId: Int, argsId: Int, assumeInputs: Bool, input: RuleState) -> RuleState ~ {
-    name = nameValue(&input.arena, nameId);
-    if !rules.contains(&name) { return RuleState { ok: false, ..input }; };
-    rule = rules.lookup(&name, emptyProofRule());
-    args = termItems(&input.arena, argsId);
-    if size(&rule.params) != size(&args) || anyArgHasForall(&input.arena, &args) {
-        return RuleState { ok: false, ..input };
+fn applyUserRewriteRule(penv: &ProgramEnv, rule: &ProofRule, argsId: Int, assumeInputs: Bool, input: RuleState) -> RuleState ~ {
+    inOk = input.ok;
+    inExtra = input.extra;
+    inSteps = input.steps;
+    inState = input.state;
+    inEnv = input.env;
+    inNextLocal = input.nextLocal;
+    args = splitTermItems(&penv.baseArena, &inExtra, argsId);
+    if size(&rule.params) != size(&args) || anyArgHasForall(&penv.baseArena, &inExtra, &args) {
+        return RuleState { ok: false, extra: inExtra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal };
     };
     let bindings: HashMap<String, Int> = HashMap::new();
     for i in 0..size(&args) {
@@ -539,175 +628,255 @@ fn applyUserRewrite(rules: &HashMap<String, ProofRule>, nameId: Int, argsId: Int
             bindings = bindings.insert(clone(get(&rule.params, i)), get(&args, i));
         };
     };
-    substIn = buildSubst(input.arena, bindings, &rule.ins);
-    if !substIn.ok { return RuleState { ok: false, arena: substIn.arena, ..input }; };
-    inClauses = instantiate(substIn.arena, &substIn.subst, &rule.ins);
-    if !inClauses.ok { return RuleState { ok: false, arena: inClauses.arena, ..input }; };
-    afterIns = contractSteps(rules, assumeInputs, &inClauses.clauses, RuleState { arena: inClauses.arena, ..input });
+    substIn = buildSubst(&penv.baseArena, inExtra, bindings, &rule.ins);
+    if !substIn.ok {
+        return RuleState { ok: false, extra: substIn.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal };
+    };
+    inClauses = instantiate(&penv.baseArena, substIn.extra, &substIn.subst, &rule.ins);
+    if !inClauses.ok {
+        return RuleState { ok: false, extra: inClauses.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal };
+    };
+    afterIns = contractSteps(penv, assumeInputs, &inClauses.clauses, RuleState { ok: inOk, extra: inClauses.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal });
     if !afterIns.ok { return afterIns; };
-    substOut = buildSubst(afterIns.arena, substIn.subst, &rule.outs);
-    if !substOut.ok { return RuleState { ok: false, arena: substOut.arena, ..afterIns }; };
-    outClauses = instantiate(substOut.arena, &substOut.subst, &rule.outs);
-    if !outClauses.ok { return RuleState { ok: false, arena: outClauses.arena, ..afterIns }; };
-    return contractSteps(rules, true, &outClauses.clauses, RuleState { arena: outClauses.arena, ..afterIns });
+    aiOk = afterIns.ok;
+    aiExtra = afterIns.extra;
+    aiSteps = afterIns.steps;
+    aiState = afterIns.state;
+    aiEnv = afterIns.env;
+    aiNextLocal = afterIns.nextLocal;
+    substOut = buildSubst(&penv.baseArena, aiExtra, substIn.subst, &rule.outs);
+    if !substOut.ok {
+        return RuleState { ok: false, extra: substOut.extra, steps: aiSteps, state: aiState, env: aiEnv, nextLocal: aiNextLocal };
+    };
+    outClauses = instantiate(&penv.baseArena, substOut.extra, &substOut.subst, &rule.outs);
+    if !outClauses.ok {
+        return RuleState { ok: false, extra: outClauses.extra, steps: aiSteps, state: aiState, env: aiEnv, nextLocal: aiNextLocal };
+    };
+    return contractSteps(penv, true, &outClauses.clauses, RuleState { ok: aiOk, extra: outClauses.extra, steps: aiSteps, state: aiState, env: aiEnv, nextLocal: aiNextLocal });
 };
 
-fn assumeProof(proofId: Int, input: RuleState) -> RuleState ~ {
-    term = termView(&input.arena, proofId);
+fn applyUserRewrite(penv: &ProgramEnv, nameId: Int, argsId: Int, assumeInputs: Bool, input: RuleState) -> RuleState ~ {
+    name = splitNameValue(&penv.baseArena, &input.extra, nameId);
+    if !penv.rules.contains(&name) {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
+    return applyUserRewriteRule(penv, penv.rules.lookupRef(&name), argsId, assumeInputs, input);
+};
+
+fn assumeProof(penv: &ProgramEnv, proofId: Int, input: RuleState) -> RuleState ~ {
+    term = splitTermView(&penv.baseArena, &input.extra, proofId);
     if term is PackTerm::Quantifier { return input; };
-    result = proofCheck(&input.arena, &input.env, proofId, input.state);
-    if !result.ok { return RuleState { ok: false, state: result.state, ..input }; };
-    assumed = assumedSteps(input.steps, &result.steps, &result.value, false);
-    return RuleState { ok: assumed.ok, steps: assumed.steps, state: result.state, ..input };
+    inExtra = input.extra;
+    inSteps = input.steps;
+    inState = input.state;
+    inEnv = input.env;
+    inNextLocal = input.nextLocal;
+    result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
+    if !result.ok { return RuleState { ok: false, extra: result.extra, steps: inSteps, state: result.state, env: inEnv, nextLocal: inNextLocal }; };
+    assumed = assumedSteps(inSteps, &result.steps, &result.value, false, false);
+    return RuleState { ok: assumed.ok, extra: result.extra, steps: assumed.steps, state: result.state, env: inEnv, nextLocal: inNextLocal };
 };
 
-fn assumeRewrite(rules: &HashMap<String, ProofRule>, nameId: Int, argsId: Int, input: RuleState) -> RuleState ~ {
-    return applyUserRewrite(rules, nameId, argsId, true, input);
+fn assumeRewrite(penv: &ProgramEnv, nameId: Int, argsId: Int, input: RuleState) -> RuleState ~ {
+    return applyUserRewrite(penv, nameId, argsId, true, input);
 };
 
-fn assumeRule(rules: &HashMap<String, ProofRule>, ruleId: Int, input: RuleState) -> RuleState ~ {
-    node = nodeAt(&input.arena, ruleId);
-    if !(node is AstNode::Rule) { return RuleState { ok: false, ..input }; };
+fn assumeRule(penv: &ProgramEnv, ruleId: Int, input: RuleState) -> RuleState ~ {
+    node = splitNodeAt(&penv.baseArena, &input.extra, ruleId);
+    if !(node is AstNode::Rule) {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
     rule = (node as AstNode::Rule).value;
     if rule is AstRule::Eval || rule is AstRule::EvalAll { return input; };
     if rule is AstRule::CheckRel {
-        return assumeProof((rule as AstRule::CheckRel).p, input);
+        return assumeProof(penv, (rule as AstRule::CheckRel).p, input);
     };
     if rule is AstRule::CheckGtZero {
-        zero = mkInt(input.arena, 0);
-        gt = mkRel(zero.arena, 3, (rule as AstRule::CheckGtZero).p, zero.id);
-        return assumeProof(gt.id, RuleState { arena: gt.arena, ..input });
+        inOk = input.ok;
+        inExtra = input.extra;
+        inSteps = input.steps;
+        inState = input.state;
+        inEnv = input.env;
+        inNextLocal = input.nextLocal;
+        zero = mkInt(&penv.baseArena, inExtra, 0);
+        gt = mkRel(&penv.baseArena, zero.extra, 3, (rule as AstRule::CheckGtZero).p, zero.id);
+        return assumeProof(penv, gt.id, RuleState { ok: inOk, extra: gt.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal });
     };
     if rule is AstRule::Refl {
+        inOk = input.ok;
+        inExtra = input.extra;
+        inSteps = input.steps;
+        inState = input.state;
+        inEnv = input.env;
+        inNextLocal = input.nextLocal;
         p = (rule as AstRule::Refl).p;
-        eq = mkRel(input.arena, 0, p, p);
-        return assumeProof(eq.id, RuleState { arena: eq.arena, ..input });
+        eq = mkRel(&penv.baseArena, inExtra, 0, p, p);
+        return assumeProof(penv, eq.id, RuleState { ok: inOk, extra: eq.extra, steps: inSteps, state: inState, env: inEnv, nextLocal: inNextLocal });
     };
     if rule is AstRule::UserRewrite {
         u = rule as AstRule::UserRewrite;
-        return assumeRewrite(rules, u.n, u.xs, input);
+        return assumeRewrite(penv, u.n, u.xs, input);
     };
-    return RuleState { ok: false, ..input };
+    return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
 };
 
-fn rewriteSteps(rules: &HashMap<String, ProofRule>, ruleId: Int, input: RuleState) -> RuleState ~ {
-    node = nodeAt(&input.arena, ruleId);
-    if !(node is AstNode::Rule) { return RuleState { ok: false, ..input }; };
+fn rewriteSteps(penv: &ProgramEnv, ruleId: Int, input: RuleState) -> RuleState ~ {
+    node = splitNodeAt(&penv.baseArena, &input.extra, ruleId);
+    if !(node is AstNode::Rule) {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
     rule = (node as AstNode::Rule).value;
     if rule is AstRule::Eval || rule is AstRule::EvalAll { return input; };
     if rule is AstRule::CheckRel {
-        checked = proofCheck(&input.arena, &input.env, (rule as AstRule::CheckRel).p, input.state);
-        if !checked.ok { return RuleState { ok: false, state: checked.state, ..input }; };
-        return RuleState { ok: true, steps: push(appendSteps(input.steps, &checked.steps), checked.value), state: checked.state, ..input };
+        inExtra = input.extra;
+        inSteps = input.steps;
+        inState = input.state;
+        inEnv = input.env;
+        inNextLocal = input.nextLocal;
+        checked = proofCheck(penv, inExtra, &inEnv, (rule as AstRule::CheckRel).p, inState);
+        if !checked.ok { return RuleState { ok: false, extra: checked.extra, steps: inSteps, state: checked.state, env: inEnv, nextLocal: inNextLocal }; };
+        return RuleState { ok: true, extra: checked.extra, steps: push(appendSteps(inSteps, &checked.steps), checked.value), state: checked.state, env: inEnv, nextLocal: inNextLocal };
     };
     if rule is AstRule::CheckGtZero {
-        value = proofOperand(&input.arena, &input.env, (rule as AstRule::CheckGtZero).p, input.state);
-        if !value.ok { return RuleState { ok: false, state: value.state, ..input }; };
+        inExtra = input.extra;
+        inSteps = input.steps;
+        inState = input.state;
+        inEnv = input.env;
+        inNextLocal = input.nextLocal;
+        value = proofOperand(penv, inExtra, &inEnv, (rule as AstRule::CheckGtZero).p, inState);
+        if !value.ok { return RuleState { ok: false, extra: value.extra, steps: inSteps, state: value.state, env: inEnv, nextLocal: inNextLocal }; };
+        valExtra = value.extra;
+        valSteps = value.steps;
+        valRef = value.value;
         zero = proofValue([word("const"), word("int"), intToken(0)], value.state);
-        if !zero.ok { return RuleState { ok: false, state: zero.state, ..input }; };
-        steps = push(appendSteps(input.steps, &value.steps), checkStep(2, zero.value, value.value));
-        return RuleState { ok: true, steps: steps, state: zero.state, ..input };
+        if !zero.ok { return RuleState { ok: false, extra: valExtra, steps: inSteps, state: zero.state, env: inEnv, nextLocal: inNextLocal }; };
+        steps = push(appendSteps(inSteps, &valSteps), checkStep(2, zero.value, valRef));
+        return RuleState { ok: true, extra: valExtra, steps: steps, state: zero.state, env: inEnv, nextLocal: inNextLocal };
     };
     if rule is AstRule::Refl {
+        inExtra = input.extra;
+        inSteps = input.steps;
+        inState = input.state;
+        inEnv = input.env;
+        inNextLocal = input.nextLocal;
         p = (rule as AstRule::Refl).p;
-        lhs = proofOperand(&input.arena, &input.env, p, input.state);
-        if !lhs.ok { return RuleState { ok: false, state: lhs.state, ..input }; };
-        rhs = proofOperand(&input.arena, &input.env, p, lhs.state);
-        if !rhs.ok { return RuleState { ok: false, state: rhs.state, ..input }; };
-        steps = appendSteps(appendSteps(input.steps, &lhs.steps), &rhs.steps);
-        steps = push(steps, checkStep(0, clone(lhs.value), clone(rhs.value)));
-        steps = push(steps, assumeStep(0, lhs.value, rhs.value));
-        return RuleState { ok: true, steps: steps, state: rhs.state, ..input };
+        lhs = proofOperand(penv, inExtra, &inEnv, p, inState);
+        if !lhs.ok { return RuleState { ok: false, extra: lhs.extra, steps: inSteps, state: lhs.state, env: inEnv, nextLocal: inNextLocal }; };
+        lhsExtra = lhs.extra;
+        lhsSteps = lhs.steps;
+        lhsVal = lhs.value;
+        rhs = proofOperand(penv, lhsExtra, &inEnv, p, lhs.state);
+        if !rhs.ok { return RuleState { ok: false, extra: rhs.extra, steps: inSteps, state: rhs.state, env: inEnv, nextLocal: inNextLocal }; };
+        steps = appendSteps(appendSteps(inSteps, &lhsSteps), &rhs.steps);
+        steps = push(steps, checkStep(0, clone(lhsVal), clone(rhs.value)));
+        steps = push(steps, assumeStep(0, lhsVal, rhs.value));
+        return RuleState { ok: true, extra: rhs.extra, steps: steps, state: rhs.state, env: inEnv, nextLocal: inNextLocal };
     };
     if rule is AstRule::UserRewrite {
         u = rule as AstRule::UserRewrite;
-        return applyUserRewrite(rules, u.n, u.xs, false, input);
+        return applyUserRewrite(penv, u.n, u.xs, false, input);
     };
-    return RuleState { ok: false, ..input };
+    return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
 };
 
-fn contractStepClause(rules: &HashMap<String, ProofRule>, assumeMode: Bool, clauseId: Int, acc: ContractAcc) -> ContractAcc ~ {
+fn contractStepClause(penv: &ProgramEnv, assumeMode: Bool, clauseId: Int, acc: ContractAcc) -> ContractAcc ~ {
+    if !acc.ok { return acc; };
     rsIn = acc.ruleState;
     subst = acc.subst;
-    node = nodeAt(&rsIn.arena, clauseId);
+    rsOk = rsIn.ok;
+    rsExtra = rsIn.extra;
+    rsSteps = rsIn.steps;
+    rsState = rsIn.state;
+    rsEnv = rsIn.env;
+    rsNextLocal = rsIn.nextLocal;
+    node = splitNodeAt(&penv.baseArena, &rsExtra, clauseId);
     if !(node is AstNode::Validation) {
-        return ContractAcc { ok: false, ruleState: RuleState { ok: false, ..rsIn }, subst: subst };
+        return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: rsExtra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
     };
     clause = (node as AstNode::Validation).value;
     if clause is AstValidation::ProofAssert {
-        sub = substituteProof(rsIn.arena, &subst, (clause as AstValidation::ProofAssert).p);
-        if !sub.ok {
-            return ContractAcc { ok: false, ruleState: RuleState { ok: false, arena: sub.arena, ..rsIn }, subst: subst };
+        origProofId = (clause as AstValidation::ProofAssert).p;
+        if subst.size() = 0 {
+            rs = ruleAssertionNoted(penv, assumeMode, origProofId, origProofId, RuleState { ok: rsOk, extra: rsExtra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal });
+            return ContractAcc { ok: rs.ok, ruleState: rs, subst: subst };
         };
-        rs = ruleAssertion(assumeMode, sub.id, RuleState { arena: sub.arena, ..rsIn });
+        sub = substituteProof(&penv.baseArena, rsExtra, &subst, origProofId);
+        if !sub.ok {
+            return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: sub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
+        };
+        rs = ruleAssertionNoted(penv, assumeMode, sub.id, origProofId, RuleState { ok: rsOk, extra: sub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal });
         return ContractAcc { ok: rs.ok, ruleState: rs, subst: subst };
     };
     if clause is AstValidation::AssignProofVar {
         def = clause as AstValidation::AssignProofVar;
-        varName = nameValue(&rsIn.arena, def.n);
-        converted = exprToProof(rsIn.arena, def.e);
+        varName = splitNameValue(&penv.baseArena, &rsExtra, def.n);
+        converted = exprToProof(&penv.baseArena, rsExtra, def.e);
         if !converted.ok {
-            return ContractAcc { ok: false, ruleState: RuleState { ok: false, arena: converted.arena, ..rsIn }, subst: subst };
+            return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: converted.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
         };
-        sub = substituteProof(converted.arena, &subst, converted.id);
+        sub = substituteProof(&penv.baseArena, converted.extra, &subst, converted.id);
         if !sub.ok {
-            return ContractAcc { ok: false, ruleState: RuleState { ok: false, arena: sub.arena, ..rsIn }, subst: subst };
+            return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: sub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
         };
         nextSubst = subst.insert(varName, sub.id);
-        return ContractAcc { ok: true, ruleState: RuleState { arena: sub.arena, ..rsIn }, subst: nextSubst };
+        return ContractAcc { ok: true, ruleState: RuleState { ok: rsOk, extra: sub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: nextSubst };
     };
     if clause is AstValidation::Rewrite {
-        sub = substituteRule(rsIn.arena, &subst, (clause as AstValidation::Rewrite).r);
+        sub = substituteRule(&penv.baseArena, rsExtra, &subst, (clause as AstValidation::Rewrite).r);
         if !sub.ok {
-            return ContractAcc { ok: false, ruleState: RuleState { ok: false, arena: sub.arena, ..rsIn }, subst: subst };
+            return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: sub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
         };
-        rs0 = RuleState { arena: sub.arena, ..rsIn };
-        if ruleHasForallArg(&rs0.arena, sub.id) {
-            return ContractAcc { ok: false, ruleState: RuleState { ok: false, ..rs0 }, subst: subst };
+        subExtra = sub.extra;
+        if ruleHasForallArg(&penv.baseArena, &subExtra, sub.id) {
+            return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: subExtra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
         };
+        rs0 = RuleState { ok: rsOk, extra: subExtra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal };
         if assumeMode {
-            rs = assumeRule(rules, sub.id, rs0);
+            rs = assumeRule(penv, sub.id, rs0);
             return ContractAcc { ok: rs.ok, ruleState: rs, subst: subst };
         };
-        rs = rewriteSteps(rules, sub.id, rs0);
+        rs = rewriteSteps(penv, sub.id, rs0);
         return ContractAcc { ok: rs.ok, ruleState: rs, subst: subst };
     };
-    return ContractAcc { ok: false, ruleState: RuleState { ok: false, ..rsIn }, subst: subst };
+    return ContractAcc { ok: false, ruleState: RuleState { ok: false, extra: rsExtra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, subst: subst };
 };
 
-fn contractSteps(rules: &HashMap<String, ProofRule>, assumeMode: Bool, clauses: &List<Int>, input: RuleState) -> RuleState ~ {
+fn contractSteps(penv: &ProgramEnv, assumeMode: Bool, clauses: &List<Int>, input: RuleState) -> RuleState ~ {
     let emptySubst: HashMap<String, Int> = HashMap::new();
-    acc = ContractAcc { ok: input.ok, ruleState: input, subst: emptySubst };
+    inOk = input.ok;
+    acc = ContractAcc { ok: inOk, ruleState: input, subst: emptySubst };
     for clauseId in clauses {
-        if acc.ok { acc = contractStepClause(rules, assumeMode, clauseId, acc); };
+        acc = contractStepClause(penv, assumeMode, clauseId, acc);
     };
     return acc.ruleState;
 };
 
-fn genericClause(rules: &HashMap<String, ProofRule>, assumeMode: Bool, clauseId: Int, input: RuleState) -> RuleState ~ {
-    node = nodeAt(&input.arena, clauseId);
-    if !(node is AstNode::Validation) { return RuleState { ok: false, ..input }; };
+fn genericClause(penv: &ProgramEnv, assumeMode: Bool, clauseId: Int, input: RuleState) -> RuleState ~ {
+    if !input.ok { return input; };
+    node = splitNodeAt(&penv.baseArena, &input.extra, clauseId);
+    if !(node is AstNode::Validation) {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
     clause = (node as AstNode::Validation).value;
     if clause is AstValidation::ProofAssert {
-        return ruleAssertion(assumeMode, (clause as AstValidation::ProofAssert).p, input);
+        return ruleAssertion(penv, assumeMode, (clause as AstValidation::ProofAssert).p, input);
     };
     if clause is AstValidation::Assume {
-        return ruleAssertion(true, (clause as AstValidation::Assume).p, input);
+        return ruleAssertion(penv, true, (clause as AstValidation::Assume).p, input);
     };
     if clause is AstValidation::Rewrite {
-        return rewriteSteps(rules, (clause as AstValidation::Rewrite).r, input);
+        return rewriteSteps(penv, (clause as AstValidation::Rewrite).r, input);
     };
     if clause is AstValidation::AssignProofVar {
         def = clause as AstValidation::AssignProofVar;
-        return ruleDefinition(def.n, def.e, input);
+        return ruleDefinition(penv, def.n, def.e, input);
     };
-    return RuleState { ok: false, ..input };
+    return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
 };
 
-fn genericClauses(rules: &HashMap<String, ProofRule>, assumeMode: Bool, clauses: &List<Int>, input: RuleState) -> RuleState ~ {
+fn genericClauses(penv: &ProgramEnv, assumeMode: Bool, clauses: &List<Int>, input: RuleState) -> RuleState ~ {
     for clauseId in clauses {
-        if !input.ok { return input; };
-        input = genericClause(rules, assumeMode, clauseId, input);
+        input = genericClause(penv, assumeMode, clauseId, input);
     };
     return input;
 };
@@ -724,71 +893,93 @@ fn appendTermSteps(out: List<WireVal>, more: &List<WireVal>) -> List<WireVal> ~ 
     return out;
 };
 
-fn defineContractClause(env: &List<EnvEntry>, clauseId: Int, acc: ContractDefsAcc) -> ContractDefsAcc ~ {
-    node = nodeAt(&acc.arena, clauseId);
+fn defineContractClause(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, clauseId: Int, acc: ContractDefsAcc) -> ContractDefsAcc ~ {
+    if !acc.ok { return acc; };
+    node = splitNodeAt(&penv.baseArena, &acc.extra, clauseId);
     if !(node is AstNode::Validation) { return acc; };
     clause = (node as AstNode::Validation).value;
     if !(clause is AstValidation::AssignProofVar) { return acc; };
+    accExtra = acc.extra;
+    accSubst = acc.subst;
+    accSteps = acc.steps;
+    accState = acc.state;
     def = clause as AstValidation::AssignProofVar;
-    varName = nameValue(&acc.arena, def.n);
-    converted = exprToProof(acc.arena, def.e);
-    if !converted.ok { return ContractDefsAcc { ok: false, arena: converted.arena, ..acc }; };
-    sub = substituteProof(converted.arena, &acc.subst, converted.id);
-    if !sub.ok { return ContractDefsAcc { ok: false, arena: sub.arena, ..acc }; };
-    nextSubst = acc.subst.insert(clone(varName), sub.id);
-    mergedEnv = definitionEnv(clone(env), &acc.state);
-    res = proofOperand(&sub.arena, &mergedEnv, sub.id, clone(acc.state));
+    varName = splitNameValue(&penv.baseArena, &accExtra, def.n);
+    converted = exprToProof(&penv.baseArena, accExtra, def.e);
+    if !converted.ok { return ContractDefsAcc { ok: false, extra: converted.extra, subst: accSubst, steps: accSteps, state: accState }; };
+    sub = substituteProof(&penv.baseArena, converted.extra, &accSubst, converted.id);
+    if !sub.ok { return ContractDefsAcc { ok: false, extra: sub.extra, subst: accSubst, steps: accSteps, state: accState }; };
+    nextSubst = accSubst.insert(clone(varName), sub.id);
+    mergedEnv = definitionEnvSplit(penv, clone(env), &accState);
+    res = proofOperand(penv, sub.extra, &mergedEnv, sub.id, clone(accState));
     if !res.ok {
-        st = acc.state;
+        st = accState;
         pruned = st.exports.remove(&varName);
         return ContractDefsAcc {
-            ok: true, arena: sub.arena, subst: nextSubst, steps: acc.steps,
+            ok: true, extra: res.extra, subst: nextSubst, steps: accSteps,
             state: BuildState { exports: pruned, ..st }
         };
     };
+    resExtra = res.extra;
+    resSteps = res.steps;
+    resVal = res.value;
     saved = fresh(res.state);
     local = -1 - saved.id;
-    steps = push(appendTermSteps(acc.steps, &res.steps), step("Assign", [wInt(local), res.value]));
+    prefixSteps = accSteps;
+    if keepChecks { prefixSteps = appendSteps(prefixSteps, &resSteps); }
+    else { prefixSteps = appendTermSteps(prefixSteps, &resSteps); };
+    steps = push(prefixSteps, step("Assign", [wInt(local), resVal]));
     st = saved.state;
     nextExports = st.exports.insert(varName, [word("copy"), intToken(local)]);
     return ContractDefsAcc {
-        ok: true, arena: sub.arena, subst: nextSubst, steps: steps,
+        ok: true, extra: resExtra, subst: nextSubst, steps: steps,
         state: BuildState { exports: nextExports, ..st }
     };
 };
 
-fn functionContract(rules: &HashMap<String, ProofRule>, root: Int, assumeMode: Bool, input: RuleState) -> RuleState ~ {
-    clauses = contractClauses(&input.arena, root);
-    if !clauses.ok { return RuleState { ok: false, ..input }; };
-    return contractSteps(rules, assumeMode, &clauses.items, input);
+fn defineContractClauses(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, clauses: &List<Int>, extra: List<AstNode>, steps: List<WireVal>, state: BuildState) -> ContractDefsAcc ~ {
+    let emptySubst: HashMap<String, Int> = HashMap::new();
+    defs = ContractDefsAcc { ok: true, extra: extra, subst: emptySubst, steps: steps, state: state };
+    for clauseId in clauses {
+        defs = defineContractClause(penv, keepChecks, env, clauseId, defs);
+    };
+    return defs;
 };
 
-fn functionRequiresContract(rules: &HashMap<String, ProofRule>, root: Int, input: RuleState) -> RuleState ~ {
-    clauses = contractClauses(&input.arena, root);
-    if !clauses.ok { return RuleState { ok: false, ..input }; };
-    after = contractSteps(rules, true, &clauses.items, input);
+fn functionContract(penv: &ProgramEnv, root: Int, assumeMode: Bool, input: RuleState) -> RuleState ~ {
+    clauses = contractClauses(&penv.baseArena, &input.extra, root);
+    if !clauses.ok {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
+    return contractSteps(penv, assumeMode, &clauses.items, input);
+};
+
+fn functionRequiresContract(penv: &ProgramEnv, root: Int, input: RuleState) -> RuleState ~ {
+    clauses = contractClauses(&penv.baseArena, &input.extra, root);
+    if !clauses.ok {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
+    after = contractSteps(penv, true, &clauses.items, input);
     if !after.ok { return after; };
     env = after.env;
     nextLocal = after.nextLocal;
-    let emptySubst: HashMap<String, Int> = HashMap::new();
-    defs = ContractDefsAcc { ok: true, arena: after.arena, subst: emptySubst, steps: after.steps, state: after.state };
-    for clauseId in &clauses.items {
-        if defs.ok { defs = defineContractClause(&env, clauseId, defs); };
-    };
-    return RuleState { ok: defs.ok, arena: defs.arena, steps: defs.steps, state: defs.state, env: env, nextLocal: nextLocal };
+    defs = defineContractClauses(penv, false, &env, &clauses.items, after.extra, after.steps, after.state);
+    return RuleState { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state, env: env, nextLocal: nextLocal };
 };
 
-fn calleeEnsuresContract(rules: &HashMap<String, ProofRule>, requiresRoot: Int, ensuresRoot: Int, input: RuleState) -> RuleState ~ {
-    req = contractClauses(&input.arena, requiresRoot);
-    ens = contractClauses(&input.arena, ensuresRoot);
-    if !req.ok || !ens.ok { return RuleState { ok: false, ..input }; };
+fn calleeEnsuresContract(penv: &ProgramEnv, requiresRoot: Int, ensuresRoot: Int, input: RuleState) -> RuleState ~ {
+    req = contractClauses(&penv.baseArena, &input.extra, requiresRoot);
+    ens = contractClauses(&penv.baseArena, &input.extra, ensuresRoot);
+    if !req.ok || !ens.ok {
+        return RuleState { ok: false, extra: input.extra, steps: input.steps, state: input.state, env: input.env, nextLocal: input.nextLocal };
+    };
     combined = [];
     for clauseId in &req.items {
-        node = nodeAt(&input.arena, clauseId);
+        node = splitNodeAt(&penv.baseArena, &input.extra, clauseId);
         if node is AstNode::Validation && (node as AstNode::Validation).value is AstValidation::AssignProofVar {
             combined = push(combined, clauseId);
         };
     };
     for clauseId in &ens.items { combined = push(combined, clauseId); };
-    return contractSteps(rules, true, &combined, input);
+    return contractSteps(penv, true, &combined, input);
 };

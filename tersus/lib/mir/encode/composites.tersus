@@ -1,0 +1,1088 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstNode };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock, FullProgram };
+import mir::full::records { EnvEntry, entryAt };
+import mir::full::tokens { argEnd, integerAt, intToken, numberAt, operandEnd, quotedAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::instances::names { instanceNameAt };
+import mir::encode::calls { indexInstances };
+import mir::encode::checks { localTypeOf };
+import mir::encode::contracts { RuleState, appendSteps, bindRuleLocal, contractClauses, contractSteps };
+import mir::encode::notes { maybeWithNote };
+import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popSteps, pushSteps, setSteps };
+import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, listElement, listHasString, scalarType, splitEnvHas, typeKey };
+import mir::encode::variants { variantFamily, variantPredicate, variantRequirement };
+import mir::encode::wire {
+    BuildState, CtorFieldId, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, WireVal,
+    assumeStep, checkStep, fieldKey, fresh, literalInt, localRef, namedFunction, operandAt,
+    ownSplitEnv, prependCtorFields, step, termRef, wBool, wData, wInt, wList
+};
+
+struct InvariantsMap { ok: Bool, clauses: HashMap<String, List<Int>> };
+
+fn buildInvariantsMap(prog: &FullProgram) -> InvariantsMap ~ {
+    let out: HashMap<String, List<Int>> = HashMap::new();
+    let emptyExtra: List<AstNode> = [];
+    for rec in &prog.invariants {
+        id = integerAt(&rec.tokens, 2);
+        if !id.ok { return InvariantsMap { ok: false, clauses: out }; };
+        cls = contractClauses(&prog.arena, &emptyExtra, id.value);
+        if !cls.ok { return InvariantsMap { ok: false, clauses: out }; };
+        out = out.insert(clone(rec.name), cls.items);
+    };
+    return InvariantsMap { ok: true, clauses: out };
+};
+
+fn hasDoubleColon(s: &String) -> Bool ~ {
+    n = size(s.bytes);
+    i = 0;
+    while i + 1 < n [{ affirm i >= 0; }] ~ {
+        if get(s.bytes, i) = toByte(58) && get(s.bytes, i + 1) = toByte(58) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn firstColonIsDouble(s: &String) -> Bool ~ {
+    p = s.find(toByte(58), 0);
+    return p + 1 < size(s.bytes) && get(s.bytes, p + 1) = toByte(58);
+};
+
+fn validOperand(tokens: &List<Token>, start: Int, end: Int) -> Bool ~ {
+    if start < 0 || end <= start || end > size(tokens) { return false; };
+    if wordIs(tokens, start, "copy") {
+        return end - start = 2 && integerAt(tokens, start + 1).ok;
+    };
+    if wordIs(tokens, start, "const") {
+        return operandEnd(tokens, start) = end;
+    };
+    return false;
+};
+
+struct WordRange { isWord: Bool, low: Int, high: Int };
+
+fn wordTypeRange(ty: &List<Token>) -> WordRange ~ {
+    if size(ty) != 1 { return WordRange { isWord: false, low: 0, high: 0 }; };
+    if wordIs(ty, 0, "byte") { return WordRange { isWord: true, low: 0, high: 256 }; };
+    if wordIs(ty, 0, "i8") { return WordRange { isWord: true, low: 0 - 128, high: 128 }; };
+    if wordIs(ty, 0, "i16") { return WordRange { isWord: true, low: 0 - 32768, high: 32768 }; };
+    if wordIs(ty, 0, "i32") { return WordRange { isWord: true, low: 0 - 2147483648, high: 2147483648 }; };
+    if wordIs(ty, 0, "u16") { return WordRange { isWord: true, low: 0, high: 65536 }; };
+    if wordIs(ty, 0, "u32") { return WordRange { isWord: true, low: 0, high: 4294967296 }; };
+    return WordRange { isWord: false, low: 0, high: 0 };
+};
+
+fn proofPackElement(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
+    if wordIs(ty, 0, "array") && wordIs(ty, 1, "param") && quotedAt(ty, 2) && wordIs(ty, 3, "any") && size(ty) = 4 {
+        return size(storage.listName.bytes) = 0 && textAt(ty, 2).startsWith("..");
+    };
+    le = listElement(storage, ty);
+    if le.found && wordIs(&le.ty, 0, "param") && quotedAt(&le.ty, 1) && size(&le.ty) = 2 {
+        return textAt(&le.ty, 1).startsWith("..");
+    };
+    return false;
+};
+
+// kind: 0 = none/any, 1 = SizeConst, 2 = SizeParam
+struct ArraySizeInfo { kind: Int, constSize: Int, paramName: String };
+
+fn arraySizeInfo(ty: &List<Token>) -> ArraySizeInfo ~ {
+    none = ArraySizeInfo { kind: 0, constSize: 0, paramName: "" };
+    if !wordIs(ty, 0, "array") { return none; };
+    end = typeEnd(ty, 1);
+    if end < 0 || end >= size(ty) { return none; };
+    if wordIs(ty, end, "c") {
+        n = integerAt(ty, end + 1);
+        if n.ok { return ArraySizeInfo { kind: 1, constSize: n.value, paramName: "" }; };
+        return none;
+    };
+    if wordIs(ty, end, "p") && quotedAt(ty, end + 1) {
+        return ArraySizeInfo { kind: 2, constSize: 0, paramName: textAt(ty, end + 1) };
+    };
+    return none;
+};
+
+struct SizeParamLookup { found: Bool, local: Int };
+
+fn findSizeParamLocal(fnInfo: &FnInfo, name: &String) -> SizeParamLookup ~ {
+    nParams = size(&fnInfo.params);
+    nSizes = size(&fnInfo.sizeParams);
+    if nSizes <= 0 || nSizes > nParams { return SizeParamLookup { found: false, local: 0 }; };
+    start = nParams - nSizes;
+    for i in start..nParams {
+        p = get(&fnInfo.params, i);
+        if fnInfo.locals.contains(&p) {
+            d = fnInfo.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            if d.hasName && d.name = name { return SizeParamLookup { found: true, local: p }; };
+        };
+    };
+    return SizeParamLookup { found: false, local: 0 };
+};
+
+fn validSizeParams(fnInfo: &FnInfo) -> Bool ~ {
+    nSizes = size(&fnInfo.sizeParams);
+    nParams = size(&fnInfo.params);
+    if nSizes = 0 { return true; };
+    if nSizes > nParams { return false; };
+    seen = [];
+    for sp in &fnInfo.sizeParams {
+        for prev in &seen { if prev = sp { return false; }; };
+        seen = push(seen, clone(sp));
+        matches = 0;
+        for p in &fnInfo.params {
+            if fnInfo.locals.contains(p) {
+                d = fnInfo.locals.lookup(p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+                if d.hasName && d.name = sp { matches = matches + 1; };
+            };
+        };
+        if matches != 1 { return false; };
+    };
+    start = nParams - nSizes;
+    sizeLocals = [];
+    for i in 0..nSizes {
+        p = get(&fnInfo.params, start + i);
+        if !fnInfo.locals.contains(&p) { return false; };
+        d = fnInfo.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+        if !d.hasName || d.name != get(&fnInfo.sizeParams, i) { return false; };
+        sizeLocals = push(sizeLocals, p);
+    };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            for i in 0..n - 1 {
+                row = get(&blk.lines, i);
+                if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "drop") {
+                    d = integerAt(row, 1);
+                    if d.ok {
+                        for sp in &sizeLocals { if sp = d.value { return false; }; };
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") && size(term) >= 2 {
+                d = integerAt(term, size(term) - 2);
+                if d.ok {
+                    for sp in &sizeLocals { if sp = d.value { return false; }; };
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn sizeParameterSteps(assumeMode: Bool, fnInfo: &FnInfo, values: &List<Int>, acc: StepsResult) -> StepsResult ~ {
+    count = size(&fnInfo.sizeParams);
+    total = size(values);
+    if count > total { return StepsResult { ok: false, ..acc }; };
+    if count = 0 { return acc; };
+    zero = literalInt(0, acc.state);
+    if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
+    steps = acc.steps;
+    start = total - count;
+    for i in start..total {
+        l = get(values, i);
+        if assumeMode {
+            steps = push(steps, assumeStep(3, termRef(zero.id), localRef(l)));
+        } else {
+            steps = push(steps, checkStep(3, termRef(zero.id), localRef(l)));
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: zero.state };
+};
+
+struct TypedSteps { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState };
+
+fn sizedSteps(local: Int, expectedSize: Int, acc: TypedSteps) -> TypedSteps ~ {
+    expected = literalInt(expectedSize, acc.state);
+    if !expected.ok { return TypedSteps { ok: false, state: expected.state, ..acc }; };
+    alloc = fresh(expected.state);
+    sizeLocal = -1 - alloc.id;
+    steps = push(acc.steps, applyStep(sizeLocal, -13, [localRef(local)]));
+    steps = push(steps, assumeStep(0, localRef(sizeLocal), termRef(expected.id)));
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+};
+
+fn sizedByParamSteps(fnInfo: &FnInfo, local: Int, name: &String, acc: TypedSteps) -> TypedSteps ~ {
+    found = findSizeParamLocal(fnInfo, name);
+    if !found.found { return acc; };
+    alloc = fresh(acc.state);
+    sizeLocal = -1 - alloc.id;
+    steps = push(acc.steps, applyStep(sizeLocal, -13, [localRef(local)]));
+    steps = push(steps, assumeStep(0, localRef(sizeLocal), localRef(found.local)));
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+};
+
+struct StructProjAcc { steps: List<WireVal>, env: List<EnvEntry>, fieldIds: List<Int>, state: BuildState };
+
+fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructProjAcc ~ {
+    key = "field:".concat(field);
+    fnRes = namedFunction(&key, acc.state);
+    alloc = fresh(fnRes.state);
+    fieldLocal = -1 - alloc.id;
+    apply = applyStep(fieldLocal, fnRes.id, [localRef(local)]);
+    nextEnv = bindRuleLocal(acc.env, clone(field), fieldLocal);
+    return StructProjAcc {
+        steps: push(acc.steps, apply),
+        env: nextEnv,
+        fieldIds: push(acc.fieldIds, fnRes.id),
+        state: alloc.state
+    };
+};
+
+fn structTypeFacts(
+    penv: &ProgramEnv,
+    ty: &List<Token>,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !wordIs(ty, 0, "named") { return acc; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(&penv.table.classes, ty, 0);
+    clauses = penv.invariants.lookup(&base, []);
+    hasDecl = false;
+    decl = TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
+    if penv.table.decls.contains(&inst) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&inst, decl);
+    } else if penv.table.decls.contains(&base) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&base, decl);
+    };
+    if hasDecl && decl.isStruct {
+        proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
+        for f in &decl.structFields {
+            proj = projectStructField(local, &f.name, proj);
+        };
+        ctorKey = "ctor:".concat(&inst);
+        ctor = namedFunction(&ctorKey, proj.state);
+        alloc = fresh(ctor.state);
+        clocal = -1 - alloc.id;
+        argRefs = [];
+        for f in &decl.structFields {
+            idx = entryAt(&proj.env, &f.name);
+            if idx >= 0 && idx < size(&proj.env) {
+                loc = integerAt(&get(proj.env, idx).value, 1);
+                if loc.ok { argRefs = push(argRefs, localRef(loc.value)); };
+            };
+        };
+        steps = push(proj.steps, applyStep(clocal, ctor.id, argRefs));
+        steps = push(steps, assumeStep(0, localRef(local), localRef(clocal)));
+        added = [];
+        for i in 0..size(&proj.fieldIds) {
+            added = push(added, CtorFieldId { ctor: ctor.id, field: get(&proj.fieldIds, i), index: i });
+        };
+        st = alloc.state;
+        nextCtorFields = prependCtorFields(&added, &st.ctorFields);
+        b5 = BuildState { ctorFields: nextCtorFields, ..st };
+        if size(&clauses) = 0 {
+            return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: b5 };
+        };
+        rs = contractSteps(penv, true, &clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: b5, env: ownSplitEnv(proj.env), nextLocal: 0 });
+        return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+    };
+    if size(&clauses) = 0 { return acc; };
+    return TypedSteps { ok: false, ..acc };
+};
+
+fn typeFacts(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    local: Int,
+    ty: &List<Token>,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    wr = wordTypeRange(ty);
+    if wr.isWord {
+        low = literalInt(wr.low, acc.state);
+        if !low.ok { return TypedSteps { ok: false, state: low.state, ..acc }; };
+        high = literalInt(wr.high, low.state);
+        if !high.ok { return TypedSteps { ok: false, state: high.state, ..acc }; };
+        steps = push(acc.steps, assumeStep(3, termRef(low.id), localRef(local)));
+        steps = push(steps, assumeStep(2, localRef(local), termRef(high.id)));
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: high.state };
+    };
+    asize = arraySizeInfo(ty);
+    if asize.kind = 1 {
+        return sizedSteps(local, asize.constSize, acc);
+    };
+    if wordIs(ty, 0, "ref") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return typeFacts(penv, fnInfo, local, &inner, acc);
+    };
+    if acc.state.physical && wordIs(ty, 0, "named") {
+        base = textAt(ty, 1);
+        if base = penv.storage.listName || base = penv.storage.boxName {
+            return structTypeFacts(penv, ty, local, acc);
+        };
+    };
+    bc = boxContent(&penv.storage, ty);
+    if bc.found {
+        bsize = arraySizeInfo(&bc.ty);
+        if bsize.kind = 1 { return sizedSteps(local, bsize.constSize, acc); };
+        if bsize.kind = 2 { return sizedByParamSteps(fnInfo, local, &bsize.paramName, acc); };
+        return typeFacts(penv, fnInfo, local, &bc.ty, acc);
+    };
+    if asize.kind = 2 {
+        return sizedByParamSteps(fnInfo, local, &asize.paramName, acc);
+    };
+    if listElement(&penv.storage, ty).found || proofPackElement(&penv.storage, ty) {
+        alloc = fresh(acc.state);
+        sizeLocal = -1 - alloc.id;
+        steps = push(acc.steps, applyStep(sizeLocal, -13, [localRef(local)]));
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+    };
+    if wordIs(ty, 0, "named") {
+        return structTypeFacts(penv, ty, local, acc);
+    };
+    return acc;
+};
+
+fn typeSteps(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !acc.ok { return acc; };
+    opaqueKey = "$opaque ".concat(String::fromInt(local));
+    if splitEnvHas(&penv.sharedData, &fnInfo.env, &opaqueKey) { return acc; };
+    lt = localTypeOf(fnInfo, local);
+    if !lt.found { return TypedSteps { ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    return typeFacts(penv, fnInfo, local, &lt.ty, acc);
+};
+
+// Composite and sequence statements
+
+fn lastSteps(dest: Int, sequence: WireVal, state: BuildState) -> StepsResult ~ {
+    zero = literalInt(0, state);
+    if !zero.ok { return StepsResult { ok: false, steps: [], state: zero.state }; };
+    lastStep = maybeWithNote(zero.state.keepNotes, "size(list) > 0", step("Last", [wInt(dest), sequence, termRef(zero.id)]));
+    return StepsResult { ok: true, steps: [lastStep], state: zero.state };
+};
+
+struct MakeDataField { name: String, op: List<Token> };
+impl Clone for MakeDataField { };
+
+struct ParsedMakeData { ok: Bool, name: String, fields: List<MakeDataField> };
+
+fn parseMakeDataRow(row: &List<Token>) -> ParsedMakeData ~ {
+    bad = ParsedMakeData { ok: false, name: "", fields: [] };
+    if !quotedAt(row, 3) { return bad; };
+    cname = textAt(row, 3);
+    count = integerAt(row, 4);
+    if !count.ok || count.value < 0 { return bad; };
+    fields = [];
+    at = 5;
+    if count.value > 0 {
+        for i in 0..count.value {
+            if !quotedAt(row, at) { return bad; };
+            fname = textAt(row, at);
+            end = operandEnd(row, at + 1);
+            if end <= at + 1 || !validOperand(row, at + 1, end) { return bad; };
+            fields = push(fields, MakeDataField { name: fname, op: sliceTokens(row, at + 1, end) });
+            at = end;
+        };
+    };
+    if at != size(row) { return bad; };
+    return ParsedMakeData { ok: true, name: cname, fields: fields };
+};
+
+fn bindEnvEntry(env: List<EnvEntry>, name: String, op: List<Token>) -> List<EnvEntry> ~ {
+    at = entryAt(&env, &name);
+    entry = EnvEntry { name: name, value: op };
+    if at >= 0 && at < size(&env) { return set(env, at, entry); };
+    return push(env, entry);
+};
+
+struct MakeDataSnapAcc { ok: Bool, names: List<String>, refs: List<WireVal>, steps: List<WireVal>, state: BuildState };
+
+fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDataSnapAcc ~ {
+    if !acc.ok { return acc; };
+    accNames = acc.names;
+    accRefs = acc.refs;
+    accSteps = acc.steps;
+    accState = acc.state;
+    val = operandAt(&field.op, 0, size(&field.op), accState);
+    if !val.ok { return MakeDataSnapAcc { ok: false, names: accNames, refs: accRefs, steps: accSteps, state: val.state }; };
+    alloc = fresh(val.state);
+    local = -1 - alloc.id;
+    save = step("Assign", [wInt(local), val.refVal]);
+    return MakeDataSnapAcc {
+        ok: true,
+        names: push(accNames, clone(field.name)),
+        refs: push(accRefs, localRef(local)),
+        steps: push(accSteps, save),
+        state: alloc.state
+    };
+};
+
+struct MakeDataProjAcc { steps: List<WireVal>, ctorFields: List<CtorFieldId>, state: BuildState };
+
+fn projectMakeDataField(dest: Int, ctorId: Int, field: &String, origRef: WireVal, index: Int, acc: MakeDataProjAcc) -> MakeDataProjAcc ~ {
+    key = "field:".concat(field);
+    fnRes = namedFunction(&key, acc.state);
+    alloc = fresh(fnRes.state);
+    local = -1 - alloc.id;
+    readStep = applyStep(local, fnRes.id, [localRef(dest)]);
+    known = assumeStep(0, localRef(local), origRef);
+    steps = push(push(acc.steps, readStep), known);
+    cfs = push(acc.ctorFields, CtorFieldId { ctor: ctorId, field: fnRes.id, index: index });
+    return MakeDataProjAcc { steps: steps, ctorFields: cfs, state: alloc.state };
+};
+
+struct CompositeStmtResult { handled: Bool, ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState };
+
+fn finishTypedComposite(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    acc: TypedSteps
+) -> CompositeStmtResult ~ {
+    if !acc.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    typed = typeSteps(penv, fnInfo, dest, acc);
+    return CompositeStmtResult { handled: true, ok: typed.ok, extra: typed.extra, steps: typed.steps, state: typed.state };
+};
+
+fn encodeMakeDataInvariants(
+    penv: &ProgramEnv,
+    clauses: &List<Int>,
+    fields: &List<MakeDataField>,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if size(clauses) = 0 { return acc; };
+    fieldEnv = [];
+    for f in fields {
+        fieldEnv = bindEnvEntry(fieldEnv, clone(f.name), clone(f.op));
+    };
+    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state, env: ownSplitEnv(fieldEnv), nextLocal: 0 });
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+
+fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<WireVal>, state: BuildState) -> StepsResult ~ {
+    if !firstColonIsDouble(name) {
+        return StepsResult { ok: true, steps: steps, state: state };
+    };
+    famKey = "enum:".concat(variantFamily(name));
+    fam = namedFunction(&famKey, state);
+    varKey = "variant:".concat(name);
+    var = namedFunction(&varKey, fam.state);
+    nextSteps = push(steps, step("AssumeVariant", [localRef(dest), wInt(fam.id), wInt(var.id), wBool(true)]));
+    return StepsResult { ok: true, steps: nextSteps, state: var.state };
+};
+
+fn encodeMakeData(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    row: &List<Token>,
+    acc: TypedSteps
+) -> CompositeStmtResult ~ {
+    parsed = parseMakeDataRow(row);
+    if !parsed.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+    base = baseNameOf(&parsed.name);
+    clauses = penv.invariants.lookup(&base, []);
+    cur = encodeMakeDataInvariants(penv, &clauses, &parsed.fields, acc);
+    if !cur.ok { return CompositeStmtResult { handled: true, ok: false, extra: cur.extra, steps: cur.steps, state: cur.state }; };
+    curExtra = cur.extra;
+    curSteps = cur.steps;
+    curState = cur.state;
+    snaps = MakeDataSnapAcc { ok: true, names: [], refs: [], steps: [], state: curState };
+    for f in &parsed.fields {
+        snaps = snapshotMakeDataField(f, snaps);
+    };
+    if !snaps.ok { return CompositeStmtResult { handled: true, ok: false, extra: curExtra, steps: curSteps, state: snaps.state }; };
+    snapNames = snaps.names;
+    snapRefs = snaps.refs;
+    snapSteps = snaps.steps;
+    snapState = snaps.state;
+    ctorKey = "ctor:".concat(&parsed.name);
+    ctor = namedFunction(&ctorKey, snapState);
+    create = applyStep(dest, ctor.id, clone(snapRefs));
+    proj = MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state };
+    for i in 0..size(&snapNames) {
+        if i < size(&snapRefs) {
+            proj = projectMakeDataField(dest, ctor.id, get(&snapNames, i), clone(get(&snapRefs, i)), i, proj);
+        };
+    };
+    projSteps = proj.steps;
+    projCtorFields = proj.ctorFields;
+    st = proj.state;
+    nextCtorFields = prependCtorFields(&projCtorFields, &st.ctorFields);
+    b4 = BuildState { ctorFields: nextCtorFields, ..st };
+    steps = push(appendSteps(curSteps, &snapSteps), create);
+    varStep = maybeAssumeMakeDataVariant(&parsed.name, dest, steps, b4);
+    finalSteps = appendSteps(varStep.steps, &projSteps);
+    return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: curExtra, steps: finalSteps, state: varStep.state });
+};
+
+fn badComposite(extra: List<AstNode>, state: BuildState) -> CompositeStmtResult ~ {
+    return CompositeStmtResult { handled: true, ok: false, extra: extra, steps: [], state: state };
+};
+
+fn encodeSequenceListOp(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    op: &String,
+    dest: Int,
+    row: &List<Token>,
+    argc: Int,
+    acc: TypedSteps
+) -> CompositeStmtResult ~ {
+    if op = "length" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
+        src = operandAt(row, 5, size(row), acc.state);
+        if !src.ok { return badComposite(acc.extra, src.state); };
+        steps = push(acc.steps, applyStep(dest, -13, [src.refVal]));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
+    };
+    if op = "get" {
+        if argc != 2 { return badComposite(acc.extra, acc.state); };
+        mid = operandEnd(row, 5);
+        end = operandEnd(row, mid);
+        if end != size(row) || !validOperand(row, 5, mid) || !validOperand(row, mid, end) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, mid, acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        idxRef = operandAt(row, mid, end, listRef.state);
+        if !idxRef.ok { return badComposite(acc.extra, idxRef.state); };
+        res = getSteps(dest, listRef.refVal, idxRef.refVal, idxRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        idxToks = sliceTokens(row, mid, end);
+        inst = indexInstances(penv, acc.extra, &idxToks, res.state);
+        steps = appendSteps(appendSteps(acc.steps, &res.steps), &inst.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: inst.extra, steps: steps, state: inst.state });
+    };
+    if op = "push" {
+        if argc != 2 { return badComposite(acc.extra, acc.state); };
+        mid = operandEnd(row, 5);
+        end = operandEnd(row, mid);
+        if end != size(row) || !validOperand(row, 5, mid) || !validOperand(row, mid, end) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, mid, acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        valRef = operandAt(row, mid, end, listRef.state);
+        if !valRef.ok { return badComposite(acc.extra, valRef.state); };
+        res = pushSteps(dest, listRef.refVal, valRef.refVal, valRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        steps = appendSteps(acc.steps, &res.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
+    };
+    if op = "pop" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, size(row), acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        res = popSteps(dest, listRef.refVal, listRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        steps = appendSteps(acc.steps, &res.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
+    };
+    if op = "newArray" || op = "newBoxed" {
+        if argc != 2 { return badComposite(acc.extra, acc.state); };
+        mid = operandEnd(row, 5);
+        end = operandEnd(row, mid);
+        if end != size(row) || !validOperand(row, 5, mid) || !validOperand(row, mid, end) { return badComposite(acc.extra, acc.state); };
+        if op = "newArray" {
+            lt = localTypeOf(fnInfo, dest);
+            if !lt.found { return badComposite(acc.extra, acc.state); };
+            asize = arraySizeInfo(&lt.ty);
+            if asize.kind = 2 {
+                found = findSizeParamLocal(fnInfo, &asize.paramName);
+                if !found.found || mid - 5 != 2 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
+                lenLocal = integerAt(row, 6);
+                if !lenLocal.ok || lenLocal.value != found.local { return badComposite(acc.extra, acc.state); };
+            };
+        };
+        lenRef = operandAt(row, 5, mid, acc.state);
+        if !lenRef.ok { return badComposite(acc.extra, lenRef.state); };
+        valRef = operandAt(row, mid, end, lenRef.state);
+        if !valRef.ok { return badComposite(acc.extra, valRef.state); };
+        res = arraySteps(dest, lenRef.refVal, valRef.refVal, valRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        steps = appendSteps(acc.steps, &res.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
+    };
+    if op = "newEmptyBoxed" {
+        if argc != 0 || size(row) != 5 { return badComposite(acc.extra, acc.state); };
+        zero = literalInt(0, acc.state);
+        if !zero.ok { return badComposite(acc.extra, zero.state); };
+        alloc = fresh(zero.state);
+        sizeLocal = -1 - alloc.id;
+        steps = push(acc.steps, applyStep(dest, -15, []));
+        steps = push(steps, applyStep(sizeLocal, -13, [localRef(dest)]));
+        steps = push(steps, assumeStep(0, localRef(sizeLocal), termRef(zero.id)));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state });
+    };
+    if op = "set" {
+        if argc != 3 { return badComposite(acc.extra, acc.state); };
+        p1 = operandEnd(row, 5);
+        p2 = operandEnd(row, p1);
+        p3 = operandEnd(row, p2);
+        if p3 != size(row) || !validOperand(row, 5, p1) || !validOperand(row, p1, p2) || !validOperand(row, p2, p3) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, p1, acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        idxRef = operandAt(row, p1, p2, listRef.state);
+        if !idxRef.ok { return badComposite(acc.extra, idxRef.state); };
+        valRef = operandAt(row, p2, p3, idxRef.state);
+        if !valRef.ok { return badComposite(acc.extra, valRef.state); };
+        res = setSteps(dest, listRef.refVal, idxRef.refVal, valRef.refVal, valRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        steps = appendSteps(acc.steps, &res.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
+    };
+    if op = "first" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, size(row), acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        res = firstSteps(dest, listRef.refVal, listRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        zeroToks = [word("const"), word("int"), intToken(0)];
+        inst = indexInstances(penv, acc.extra, &zeroToks, res.state);
+        steps = appendSteps(appendSteps(acc.steps, &res.steps), &inst.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: inst.extra, steps: steps, state: inst.state });
+    };
+    if op = "last" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
+        listRef = operandAt(row, 5, size(row), acc.state);
+        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
+        listRefCopy = clone(listRef.refVal);
+        res = lastSteps(dest, listRef.refVal, listRef.state);
+        if !res.ok { return badComposite(acc.extra, res.state); };
+        // Haskell always interns literal 1 and allocates size/index temporaries before checking lambdaInstances.
+        one = literalInt(1, res.state);
+        if !one.ok { return badComposite(acc.extra, one.state); };
+        si = fresh(one.state);
+        sizeLocal = -1 - si.id;
+        li = fresh(si.state);
+        lastIndex = -1 - li.id;
+        lastToks = [word("copy"), intToken(lastIndex)];
+        inst = indexInstances(penv, acc.extra, &lastToks, li.state);
+        steps = appendSteps(acc.steps, &res.steps);
+        if size(&inst.steps) > 0 {
+            steps = push(steps, applyStep(sizeLocal, -13, [listRefCopy]));
+            steps = push(steps, applyStep(lastIndex, -2, [localRef(sizeLocal), termRef(one.id)]));
+            steps = appendSteps(steps, &inst.steps);
+        };
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: inst.extra, steps: steps, state: inst.state });
+    };
+    if op = "fromList" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
+        lt = localTypeOf(fnInfo, dest);
+        if !lt.found { return badComposite(acc.extra, acc.state); };
+        src = operandAt(row, 5, size(row), acc.state);
+        if !src.ok { return badComposite(acc.extra, src.state); };
+        steps = push(acc.steps, step("Assign", [wInt(dest), src.refVal]));
+        // Haskell allocates the size temporary unconditionally before inspecting the destination array size.
+        si = fresh(src.state);
+        sizeLocal = -1 - si.id;
+        asize = arraySizeInfo(&lt.ty);
+        if asize.kind = 1 {
+            expected = literalInt(asize.constSize, si.state);
+            if !expected.ok { return badComposite(acc.extra, expected.state); };
+            steps = push(steps, applyStep(sizeLocal, -13, [localRef(dest)]));
+            steps = push(steps, checkStep(0, localRef(sizeLocal), termRef(expected.id)));
+            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: expected.state });
+        };
+        if asize.kind = 2 {
+            found = findSizeParamLocal(fnInfo, &asize.paramName);
+            if !found.found { return badComposite(acc.extra, si.state); };
+            steps = push(steps, applyStep(sizeLocal, -13, [localRef(dest)]));
+            steps = push(steps, checkStep(0, localRef(sizeLocal), localRef(found.local)));
+            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: si.state });
+        };
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: si.state });
+    };
+    return CompositeStmtResult { handled: false, ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state };
+};
+
+fn encodeCompositeAssignment(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    row: &List<Token>,
+    acc: TypedSteps
+) -> CompositeStmtResult ~ {
+    if wordIs(row, 2, "makedata") {
+        return encodeMakeData(penv, fnInfo, dest, row, acc);
+    };
+    if wordIs(row, 2, "makebox") || wordIs(row, 2, "unbox") || wordIs(row, 2, "unsize") || wordIs(row, 2, "clone") || wordIs(row, 2, "deref") {
+        end = operandEnd(row, 3);
+        if end != size(row) || !validOperand(row, 3, end) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        src = operandAt(row, 3, end, acc.state);
+        if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        steps = push(acc.steps, step("Assign", [wInt(dest), src.refVal]));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
+    };
+    if wordIs(row, 2, "packclosure") {
+        if size(row) != 8 || !wordIs(row, 3, "move") || !wordIs(row, 5, "const") || !wordIs(row, 6, "fn") || !quotedAt(row, 7) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        cap = integerAt(row, 4);
+        if !cap.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
+        steps = push(acc.steps, step("RequireDefined", [localRef(cap.value)]));
+        steps = push(steps, step("Havoc", [wInt(dest)]));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: acc.state });
+    };
+    if wordIs(row, 2, "readfield") {
+        opEnd = operandEnd(row, 3);
+        if opEnd <= 3 || opEnd + 2 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) || !quotedAt(row, opEnd + 1) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        owner = textAt(row, opEnd);
+        field = textAt(row, opEnd + 1);
+        src = operandAt(row, 3, opEnd, acc.state);
+        if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        key = fieldKey(&penv.storage, &src.state, true, &owner, &field);
+        fnRes = namedFunction(&key, src.state);
+        steps = push(acc.steps, applyStep(dest, fnRes.id, [src.refVal]));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
+    };
+    if wordIs(row, 2, "isvariant") {
+        opEnd = operandEnd(row, 3);
+        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        vname = textAt(row, opEnd);
+        src = operandAt(row, 3, opEnd, acc.state);
+        if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        pred = variantPredicate(&vname, src.state);
+        steps = push(acc.steps, applyStep(dest, pred.id, [src.refVal]));
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: pred.state });
+    };
+    if wordIs(row, 2, "asvariant") {
+        opEnd = operandEnd(row, 3);
+        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || !quotedAt(row, opEnd) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        vname = textAt(row, opEnd);
+        src = operandAt(row, 3, opEnd, acc.state);
+        if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        steps = push(acc.steps, step("Assign", [wInt(dest), src.refVal]));
+        if !hasDoubleColon(&vname) {
+            return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
+        };
+        req = variantRequirement(&vname, localRef(dest), src.state);
+        reqStep = maybeWithNote(req.state.keepNotes, "value is ".concat(&vname), req.value);
+        steps = push(steps, reqStep);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: req.state });
+    };
+    if wordIs(row, 2, "listop") {
+        op = textAt(row, 3);
+        count = integerAt(row, 4);
+        if !count.ok || count.value < 0 {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        return encodeSequenceListOp(penv, fnInfo, &op, dest, row, count.value, acc);
+    };
+    return CompositeStmtResult { handled: false, ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state };
+};
+
+// Enum variant switches (SelfHostedMir.variantTestAt, testedBefore, constructedSteps, ExecutionEnd::Branch)
+
+struct VariantTest { found: Bool, object: Int, variantName: String, reassignedBefore: Bool };
+
+fn variantTestAt(lines: &List<List<Token>>, stmtCount: Int, local: Int) -> VariantTest ~ {
+    none = VariantTest { found: false, object: 0, variantName: "", reassignedBefore: false };
+    if stmtCount <= 0 || stmtCount > size(lines) { return none; };
+    lastAt = 0 - 1;
+    for k in 0..stmtCount {
+        row = get(lines, k);
+        if wordIs(row, 0, "assignref") { return none; };
+        if wordIs(row, 0, "assign") {
+            d = integerAt(row, 1);
+            if d.ok && d.value = local { lastAt = k; };
+        };
+    };
+    if lastAt < 0 || lastAt >= stmtCount { return none; };
+    row = get(lines, lastAt);
+    if size(row) != 6 || !wordIs(row, 2, "isvariant") || !wordIs(row, 3, "copy") || !quotedAt(row, 5) {
+        return none;
+    };
+    obj = integerAt(row, 4);
+    if !obj.ok { return none; };
+    assignedBefore = false;
+    for k in 0..stmtCount {
+        r = get(lines, k);
+        if wordIs(r, 0, "assign") {
+            d = integerAt(r, 1);
+            if d.ok && d.value = obj.value {
+                if k > lastAt { return none; };
+                if k < lastAt { assignedBefore = true; };
+            };
+        };
+    };
+    return VariantTest { found: true, object: obj.value, variantName: textAt(row, 5), reassignedBefore: assignedBefore };
+};
+
+fn testedBeforeGo(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here: Int, seen: HashSet<Int>) -> List<String> ~ {
+    if preds.lookup(&here, 0) != 1 || HashSet::contains(&seen, &here) { return []; };
+    nextSeen = seen.insert(here);
+    matchCount = 0;
+    matchBlock = 0;
+    matchVariant = "";
+    matchBefore = false;
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if size(term) = 5 && wordIs(term, 0, "switch") && wordIs(term, 1, "copy") {
+                cond = integerAt(term, 2);
+                no = integerAt(term, 4);
+                if cond.ok && no.ok && no.value = here {
+                    vt = variantTestAt(&blk.lines, n - 1, cond.value);
+                    if vt.found && vt.object = source {
+                        matchCount = matchCount + 1;
+                        matchBlock = blk.id;
+                        matchVariant = vt.variantName;
+                        matchBefore = vt.reassignedBefore;
+                    };
+                };
+            };
+        };
+    };
+    if matchCount = 1 {
+        if matchBefore { return [matchVariant]; };
+        out = [matchVariant];
+        rest = testedBeforeGo(fnInfo, preds, source, matchBlock, nextSeen);
+        for v in &rest { out = push(out, clone(v)); };
+        return out;
+    };
+    gotoCount = 0;
+    gotoBlock = 0;
+    for blk in &fnInfo.blocks {
+        if size(&blk.lines) = 1 {
+            term = get(&blk.lines, 0);
+            if size(term) = 2 && wordIs(term, 0, "goto") {
+                t = integerAt(term, 1);
+                if t.ok && t.value = here {
+                    gotoCount = gotoCount + 1;
+                    gotoBlock = blk.id;
+                };
+            };
+        };
+    };
+    if gotoCount = 1 && gotoBlock != here {
+        return testedBeforeGo(fnInfo, preds, source, gotoBlock, nextSeen);
+    };
+    return [];
+};
+
+fn testedBefore(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here: Int) -> List<String> ~ {
+    return testedBeforeGo(fnInfo, preds, source, here, HashSet::new());
+};
+
+struct ConstructedAcc { steps: List<WireVal>, refs: List<WireVal>, state: BuildState };
+
+fn readConstructedField(object: &WireVal, ctorId: Int, index: Int, field: &String, acc: ConstructedAcc) -> ConstructedAcc ~ {
+    key = "field:".concat(field);
+    fnRes = namedFunction(&key, acc.state);
+    alloc = fresh(fnRes.state);
+    local = -1 - alloc.id;
+    st = alloc.state;
+    entry = [CtorFieldId { ctor: ctorId, field: fnRes.id, index: index }];
+    nextCtorFields = prependCtorFields(&entry, &st.ctorFields);
+    b3 = BuildState { ctorFields: nextCtorFields, ..st };
+    readStep = applyStep(local, fnRes.id, [clone(object)]);
+    return ConstructedAcc {
+        steps: push(acc.steps, readStep),
+        refs: push(acc.refs, localRef(local)),
+        state: b3
+    };
+};
+
+fn constructedSteps(object: WireVal, ctor: &String, fields: &List<String>, state: BuildState) -> StepsResult ~ {
+    ctorKey = "ctor:".concat(ctor);
+    ctorRes = namedFunction(&ctorKey, state);
+    acc = ConstructedAcc { steps: [], refs: [], state: ctorRes.state };
+    for i in 0..size(fields) {
+        acc = readConstructedField(&object, ctorRes.id, i, get(fields, i), acc);
+    };
+    alloc = fresh(acc.state);
+    builtLocal = -1 - alloc.id;
+    steps = push(acc.steps, applyStep(builtLocal, ctorRes.id, acc.refs));
+    steps = push(steps, assumeStep(0, object, localRef(builtLocal)));
+    return StepsResult { ok: true, steps: steps, state: alloc.state };
+};
+
+struct VariantFields { name: String, fields: List<String> };
+impl Clone for VariantFields { };
+
+struct EnumSwitchResult { matched: Bool, ok: Bool, steps: List<WireVal>, ending: WireVal, state: BuildState };
+
+fn maybeLastVariant(
+    remaining: &List<VariantFields>,
+    object: WireVal,
+    famId: Int,
+    state: BuildState
+) -> StepsResult ~ {
+    if size(remaining) != 1 { return StepsResult { ok: true, steps: [], state: state }; };
+    last = get(remaining, 0);
+    lastKey = "variant:".concat(&last.name);
+    lastVar = namedFunction(&lastKey, state);
+    built = constructedSteps(clone(object), &last.name, &last.fields, lastVar.state);
+    extra = push([], step("AssumeVariant", [object, wInt(famId), wInt(lastVar.id), wBool(true)]));
+    extra = appendSteps(extra, &built.steps);
+    return StepsResult { ok: true, steps: extra, state: built.state };
+};
+
+fn enumSwitchBranch(
+    table: &TypeTable,
+    fnInfo: &FnInfo,
+    preds: &HashMap<Int, Int>,
+    block: &FullBlock,
+    local: Int,
+    yes: Int,
+    no: Int,
+    steps: List<WireVal>,
+    state: BuildState
+) -> EnumSwitchResult ~ {
+    stmtCount = size(&block.lines) - 1;
+    vt = variantTestAt(&block.lines, stmtCount, local);
+    if !vt.found {
+        return EnumSwitchResult { matched: false, ok: true, steps: steps, ending: wInt(0), state: state };
+    };
+    object = localRef(vt.object);
+    family = variantFamily(&vt.variantName);
+    famKey = "enum:".concat(&family);
+    fam = namedFunction(&famKey, state);
+    varKey = "variant:".concat(&vt.variantName);
+    var = namedFunction(&varKey, fam.state);
+    variants = [];
+    if table.decls.contains(&family) {
+        decl = table.decls.lookup(&family, TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] });
+        if !decl.isStruct {
+            for v in &decl.enumVariants {
+                fullName = clone(v.name);
+                if !hasDoubleColon(&fullName) { fullName = clone(family).concat("::").concat(&v.name); };
+                fnames = [];
+                for f in &v.fields { fnames = push(fnames, clone(f.name)); };
+                variants = push(variants, VariantFields { name: fullName, fields: fnames });
+            };
+        };
+    };
+    excluded = [clone(vt.variantName)];
+    if !vt.reassignedBefore {
+        prior = testedBefore(fnInfo, preds, vt.object, block.id);
+        for v in &prior { excluded = push(excluded, clone(v)); };
+    };
+    remaining = [];
+    yesFields = [];
+    for v in &variants {
+        if v.name = vt.variantName { yesFields = clone(v.fields); };
+        if !listHasString(&excluded, &v.name) { remaining = push(remaining, clone(v)); };
+    };
+    yesBuilt = constructedSteps(clone(object), &vt.variantName, &yesFields, var.state);
+    noStepsRes = maybeLastVariant(&remaining, clone(object), fam.id, yesBuilt.state);
+    yesSteps = appendSteps([step("AssumeVariant", [clone(object), wInt(fam.id), wInt(var.id), wBool(true)])], &yesBuilt.steps);
+    noSteps = appendSteps([step("AssumeVariant", [object, wInt(fam.id), wInt(var.id), wBool(false)])], &noStepsRes.steps);
+    ending = wData("ExecutionEnd::Branch", [wInt(yes), wInt(no), wList(yesSteps), wList(noSteps)]);
+    return EnumSwitchResult {
+        matched: true,
+        ok: true,
+        steps: push(steps, step("RequireDefined", [localRef(local)])),
+        ending: ending,
+        state: noStepsRes.state
+    };
+};
+
+// Supported value type check for execution-blocks (allows composites, containers, words, references; refuses typeParams).
+fn supportedValueType(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work = pop(work);
+        if size(&t) = 0 { return false; };
+        if scalarType(&t) {
+            if size(&t) != 1 { return false; };
+        } else {
+            tag = textAt(&t, 0);
+            if tag = "addr" || tag = "block" || tag = "uninit" || tag = "list" || tag = "box" || tag = "ref" || tag = "mutref" {
+                work = push(work, sliceTokens(&t, 1, size(&t)));
+            } else if tag = "array" {
+                end = typeEnd(&t, 1);
+                if end <= 1 || sizeEnd(&t, end) != size(&t) { return false; };
+                work = push(work, sliceTokens(&t, 1, end));
+            } else if tag = "closure" || tag = "closuremut" {
+                work = push(work, sliceTokens(&t, 1, size(&t)));
+            } else if tag = "fn" || tag = "fnc" {
+                if typeEnd(&t, 0) != size(&t) { return false; };
+                arity = numberAt(&t, 1);
+                if arity < 0 { return false; };
+                p = 2;
+                if arity > 0 {
+                    for i in 0..arity {
+                        e = typeEnd(&t, p);
+                        if e <= p { return false; };
+                        argTy = sliceTokens(&t, p, e);
+                        if wordIs(&argTy, 0, "ref") { argTy = sliceTokens(&argTy, 1, size(&argTy)); };
+                        work = push(work, argTy);
+                        p = e;
+                    };
+                };
+                re = typeEnd(&t, p);
+                if re <= p { return false; };
+                work = push(work, sliceTokens(&t, p, re));
+            } else if tag = "named" {
+                le = listElement(storage, &t);
+                be = boxContent(storage, &t);
+                if le.found {
+                    work = push(work, le.ty);
+                } else if be.found {
+                    work = push(work, be.ty);
+                } else {
+                    k = typeKey(&t);
+                    if !HashSet::contains(&seen, &k) {
+                        seen = seen.insert(k);
+                        n = numberAt(&t, 2);
+                        if n < 0 { return false; };
+                        p = 3;
+                        if n > 0 {
+                            for i in 0..n {
+                                if wordIs(&t, p, "type") {
+                                    te = typeEnd(&t, p + 1);
+                                    if te <= p + 1 { return false; };
+                                    work = push(work, sliceTokens(&t, p + 1, te));
+                                };
+                                p = argEnd(&t, p);
+                                if p < 0 { return false; };
+                            };
+                        };
+                        inst = instanceNameAt(&table.classes, &t, 0);
+                        base = textAt(&t, 1);
+                        hasDecl = false;
+                        decl = TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
+                        if table.decls.contains(&inst) {
+                            hasDecl = true;
+                            decl = table.decls.lookup(&inst, decl);
+                        } else if table.decls.contains(&base) {
+                            hasDecl = true;
+                            decl = table.decls.lookup(&base, decl);
+                        };
+                        if hasDecl {
+                            if decl.isStruct {
+                                for f in &decl.structFields { work = push(work, clone(f.ty)); };
+                            } else {
+                                for v in &decl.enumVariants {
+                                    for f in &v.fields { work = push(work, clone(f.ty)); };
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if tag = "variant" {
+                k = typeKey(&t);
+                if !HashSet::contains(&seen, &k) {
+                    seen = seen.insert(k);
+                    fr = fieldsOf(table, &t);
+                    if fr.found {
+                        for f in &fr.fields { work = push(work, clone(f.ty)); };
+                    };
+                };
+            } else {
+                return false;
+            };
+        };
+    };
+    return true;
+};

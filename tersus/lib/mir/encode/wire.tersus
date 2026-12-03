@@ -1,10 +1,13 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, parseInt, isWord, catStrings };
-import data::ast::ast { AstNode };
+import data::ast::ast { AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
+import mir::full::environments { baseIndex };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
-import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, operandEnd, rvalueEnd };
-import mir::copies::keys { parseImplCheckName };
+import mir::full::records { EnvEntry, entryAt, envEntries, envStart };
+import mir::full::tokens { appendTokens, intToken, textAt, quotedAt, word, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, operandEnd, rvalueEnd };
+import mir::pack::proofs { PackTerm };
+import mir::copies::keys { copyFind, parseImplCheckName };
 
 // Wire-format value matching ValidatorNative.serializeValue byte-for-byte.
 // Field names are omitted on the wire; only field order matters.
@@ -41,66 +44,82 @@ fn assumeStep(relation: Int, left: WireVal, right: WireVal) -> WireVal ~ {
     return step("Assume", [wInt(relation), left, right]);
 };
 
-fn serializeInto(out: List<String>, value: &WireVal) -> List<String> ~ {
+fn pushStr(out: List<Byte>, s: &String) -> List<Byte> ~ {
+    n = size(s.bytes);
+    for i in 0..n {
+        out = push(out, get(s.bytes, i));
+    };
+    return out;
+};
+
+fn pushInt(out: List<Byte>, n: Int) -> List<Byte> ~ {
+    q = n / 10;
+    r = n % 10;
+    if n < 0 {
+        out = push(out, toByte(45));
+        if r > 0 { q = q + 1; r = r - 10; };
+        q = 0 - q;
+        r = 0 - r;
+    };
+    if q > 0 {
+        p = 1;
+        while p <= q / 10 [{ affirm p >= 1; affirm q >= 0; }] ~ {
+            p = p * 10;
+        };
+        while p > 0 [{ affirm p >= 0; affirm q >= 0; }] ~ {
+            out = push(out, toByte(48 + (q / p) % 10));
+            p = p / 10;
+        };
+    };
+    return push(out, toByte(48 + r));
+};
+
+fn serializeBytesInto(out: List<Byte>, value: &WireVal) -> List<Byte> ~ {
     match value {
         WireVal::WInt { n: n } => {
-            out = push(out, "i ");
-            out = push(out, String::fromInt(n));
-            out = push(out, " ");
-            return out;
+            out = push(push(out, toByte(105)), toByte(32));
+            out = pushInt(out, n);
+            return push(out, toByte(32));
         },
         WireVal::WBool { v: v } => {
-            if v { return push(out, "b 1 "); };
-            return push(out, "b 0 ");
+            if v {
+                return push(push(push(push(out, toByte(98)), toByte(32)), toByte(49)), toByte(32));
+            };
+            return push(push(push(push(out, toByte(98)), toByte(32)), toByte(48)), toByte(32));
         },
         WireVal::WList { items: items } => {
-            out = push(out, "l ");
-            out = push(out, String::fromInt(size(items)));
-            out = push(out, " ");
-            for item in items { out = serializeInto(out, item); };
+            out = push(push(out, toByte(108)), toByte(32));
+            out = pushInt(out, size(items));
+            out = push(out, toByte(32));
+            for item in items { out = serializeBytesInto(out, item); };
             return out;
         },
         WireVal::WData { name: name, fields: fields } => {
-            out = push(out, "d n ");
-            out = push(out, String::fromInt(size(name.bytes)));
-            out = push(out, " ");
-            out = push(out, clone(name));
-            out = push(out, " ");
-            out = push(out, String::fromInt(size(fields)));
-            out = push(out, " ");
-            for field in fields { out = serializeInto(out, field); };
+            out = push(push(push(push(out, toByte(100)), toByte(32)), toByte(110)), toByte(32));
+            out = pushInt(out, size(name.bytes));
+            out = push(out, toByte(32));
+            out = pushStr(out, name);
+            out = push(out, toByte(32));
+            out = pushInt(out, size(fields));
+            out = push(out, toByte(32));
+            for field in fields { out = serializeBytesInto(out, field); };
             return out;
         },
     };
 };
 
-// Join a list of chunks in O(N log N) via pairwise concatenation so large functions serialize linearly.
-fn joinChunks(parts: List<String>) -> String ~ {
-    if size(&parts) = 0 { return ""; };
-    while size(&parts) > 1 ~ {
-        next = [];
-        n = size(&parts);
-        i = 0;
-        while i + 1 < n [{ affirm i >= 0; }] ~ {
-            next = push(next, clone(get(&parts, i)).concat(get(&parts, i + 1)));
-            i = i + 2;
-        };
-        if i >= 0 && i < n { next = push(next, clone(get(&parts, i))); };
-        parts = next;
-    };
-    if size(&parts) = 0 { return ""; };
-    return clone(get(&parts, 0));
-};
-
 fn serializeWire(value: &WireVal) -> String ~ {
-    return joinChunks(serializeInto([], value));
+    let empty: List<Byte> = [];
+    return String { bytes: serializeBytesInto(empty, value) };
 };
 
 fn serializeFunction(entry: Int, initial: &WireVal, blocks: &WireVal) -> String ~ {
-    chunks = [String::fromInt(entry), "\n"];
-    chunks = serializeInto(chunks, initial);
-    chunks = serializeInto(chunks, blocks);
-    return joinChunks(chunks);
+    let empty: List<Byte> = [];
+    out = pushInt(empty, entry);
+    out = push(out, toByte(10));
+    out = serializeBytesInto(out, initial);
+    out = serializeBytesInto(out, blocks);
+    return String { bytes: out };
 };
 
 // The function symbol the validator sees for a name: a check function `Tr for O::g`
@@ -113,13 +132,296 @@ fn validatorSymbol(name: &String) -> String ~ {
     return clone(name);
 };
 
+fn isCopyName(name: &String) -> Bool ~ {
+    return copyFind(name, "[", 0) >= 0 && !parseImplCheckName(name).found;
+};
+
+fn isStubName(name: &String) -> Bool ~ {
+    parsed = parseImplCheckName(name);
+    return parsed.found && parsed.value.owner = "$Self";
+};
+
+struct ProofRule {
+    params: List<String>,
+    ins: List<Int>,
+    outs: List<Int>,
+    hasBody: Bool,
+    body: List<Int>
+};
+impl Clone for ProofRule { };
+
+fn emptyProofRule() -> ProofRule ~ {
+    return ProofRule { params: [], ins: [], outs: [], hasBody: false, body: [] };
+};
+
 struct NamedId { name: String, id: Int };
 impl Clone for NamedId { };
 
 struct CtorFieldId { ctor: Int, field: Int, index: Int };
 impl Clone for CtorFieldId { };
 
-struct LambdaInfo { id: Int, param: String, bodyNode: Int, envTokens: List<Token> };
+struct SplitPayload { extra: List<AstNode>, id: Int };
+
+fn splitNodeAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> AstNode ~ {
+    bn = size(base);
+    if id >= 0 && id < bn { return clone(get(base, id)); };
+    ei = id - bn;
+    if ei >= 0 && ei < size(extra) { return clone(get(extra, ei)); };
+    return AstNode::Statements { value: AstStatements::End };
+};
+
+fn splitAddPayload(base: &List<AstNode>, extra: List<AstNode>, node: AstNode) -> SplitPayload ~ {
+    id = size(base) + size(&extra);
+    return SplitPayload { extra: push(extra, node), id: id };
+};
+
+fn splitAddName(base: &List<AstNode>, extra: List<AstNode>, text: String) -> SplitPayload ~ {
+    endRes = splitAddPayload(base, extra, AstNode::Name { value: AstName::End });
+    end = endRes.id;
+    extra = endRes.extra;
+    if text = "" { return SplitPayload { extra: extra, id: end }; };
+    length = size(text.bytes);
+    if length <= 512 {
+        return splitAddPayload(base, extra, AstNode::Name { value: AstName::Part { text: text, tail: end } });
+    };
+    parts = []; start = 0; chars = 0;
+    for i in 0..length [{ affirm 0 <= start; affirm start <= i; }] {
+        b = toInt(get(text.bytes, i));
+        if b < 128 || b >= 192 {
+            if chars = 512 {
+                parts = push(parts, text.slice(start, i));
+                start = i; chars = 0;
+            };
+            chars = chars + 1;
+        };
+    };
+    parts = push(parts, text.slice(start, length));
+    tail = end;
+    bn = size(base);
+    nParts = size(&parts);
+    if nParts > 0 {
+        for i in 0..nParts {
+            next = bn + size(&extra);
+            extra = push(extra, AstNode::Name { value: AstName::Part { text: clone(get(&parts, nParts - i - 1)), tail: tail } });
+            tail = next;
+        };
+    };
+    return SplitPayload { extra: extra, id: tail };
+};
+
+fn splitAddAtom(base: &List<AstNode>, extra: List<AstNode>, text: String, proof: Bool) -> SplitPayload ~ {
+    n = splitAddName(base, extra, text);
+    if proof { return splitAddPayload(base, n.extra, AstNode::Proof { value: AstProof::ATerm { n: n.id } }); };
+    return splitAddPayload(base, n.extra, AstNode::Expression { value: AstExpression::Var { n: n.id } });
+};
+
+fn splitAddNumber(base: &List<AstNode>, extra: List<AstNode>, text: String, proof: Bool) -> SplitPayload ~ {
+    n = splitAddName(base, extra, text);
+    v = splitAddPayload(base, n.extra, AstNode::Value { value: AstValue::VInt { n: n.id } });
+    if proof { return splitAddPayload(base, v.extra, AstNode::Proof { value: AstProof::CTerm { v: v.id } }); };
+    return splitAddPayload(base, v.extra, AstNode::Expression { value: AstExpression::Val { v: v.id } });
+};
+
+fn splitNameValue(base: &List<AstNode>, extra: &List<AstNode>, start: Int) -> String ~ {
+    out = "";
+    id = start;
+    total = size(base) + size(extra);
+    fuel = total;
+    while fuel > 0 [{ affirm fuel >= 0; }] ~ {
+        if id < 0 || id >= total { return out; };
+        node = splitNodeAt(base, extra, id);
+        if node is AstNode::Name {
+            v = (node as AstNode::Name).value;
+            match v {
+                AstName::End => { return out; },
+                AstName::Part { text: text, tail: tail } => { out = out.concat(&text); id = tail; },
+            };
+        } else { return out; };
+        fuel = fuel - 1;
+    };
+    return out;
+};
+
+fn splitTransportNames(base: &List<AstNode>, extra: &List<AstNode>, start: Int) -> List<String> ~ {
+    out = [];
+    id = start;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if !(node is AstNode::Names) { return []; };
+        value = (node as AstNode::Names).value;
+        if value is AstNames::End { return out; };
+        part = value as AstNames::Cons;
+        out = push(out, splitNameValue(base, extra, part.head));
+        if part.tail >= id { return []; };
+        id = part.tail;
+    };
+    return [];
+};
+
+fn splitStatementAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> AstStatement ~ {
+    node = splitNodeAt(base, extra, id);
+    if node is AstNode::Statement { return (node as AstNode::Statement).value; };
+    return AstStatement::Mark { line: 0, col: 0 };
+};
+
+fn splitValidationAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int ~ {
+    s = splitStatementAt(base, extra, id);
+    if s is AstStatement::ValidationStatement { return (s as AstStatement::ValidationStatement).v; };
+    return 0 - 1;
+};
+
+fn splitListItems(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> List<Int> ~ {
+    out = [];
+    id = root;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if !(node is AstNode::Statements) { return []; };
+        v = (node as AstNode::Statements).value;
+        if v is AstStatements::End { return out; };
+        item = v as AstStatements::Cons;
+        out = push(out, item.head);
+        id = item.tail;
+    };
+    return [];
+};
+
+fn splitTermView(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> PackTerm ~ {
+    node = splitNodeAt(base, extra, id);
+    if node is AstNode::Proof {
+        match (node as AstNode::Proof).value {
+            AstProof::ATerm { n: n } => { return PackTerm::Atom { n: n }; },
+            AstProof::BVar { n: n } => { return PackTerm::Bound { n: n }; },
+            AstProof::CTerm { v: v } => { return PackTerm::Constant { v: v }; },
+            AstProof::FApp { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
+            AstProof::Forall { n: n, gs: gs, b: b } => { return PackTerm::Quantifier { n: n, gs: gs, b: b }; },
+        };
+    };
+    if node is AstNode::Expression {
+        match (node as AstNode::Expression).value {
+            AstExpression::Var { n: n } => { return PackTerm::Atom { n: n }; },
+            AstExpression::Val { v: v } => { return PackTerm::Constant { v: v }; },
+            AstExpression::F { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
+            AstExpression::IfExpr { c: c, a: a, b: b } => { },
+            AstExpression::BlockExpr { xs: xs, e: e } => { },
+            AstExpression::Ascribed { e: e, ty: ty } => { },
+        };
+    };
+    return PackTerm::Other;
+};
+
+fn splitWithoutAscription(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int ~ {
+    node = splitNodeAt(base, extra, id);
+    if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if e is AstExpression::Ascribed {
+            return splitWithoutAscription(base, extra, (e as AstExpression::Ascribed).e);
+        };
+    };
+    return id;
+};
+
+fn splitTermItems(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> List<Int> ~ {
+    out = [];
+    id = root;
+    total = size(base) + size(extra);
+    while id >= 0 && id < total ~ {
+        node = splitNodeAt(base, extra, id);
+        if node is AstNode::Proofs {
+            xs = (node as AstNode::Proofs).value;
+            if xs is AstProofs::End { return out; };
+            c = xs as AstProofs::Cons;
+            out = push(out, c.head);
+            id = c.tail;
+        } else {
+            if !(node is AstNode::Expressions) { return out; };
+            xs = (node as AstNode::Expressions).value;
+            if xs is AstExpressions::End { return out; };
+            c = xs as AstExpressions::Cons;
+            out = push(out, c.head);
+            id = c.tail;
+        };
+    };
+    return out;
+};
+
+struct SplitEnv { own: List<EnvEntry>, sharedIdx: Int, onlyFnShared: Bool };
+impl Clone for SplitEnv { };
+
+struct EnvLookup { found: Bool, value: List<Token> };
+
+fn emptySplitEnv() -> SplitEnv ~ {
+    return SplitEnv { own: [], sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+fn ownSplitEnv(own: List<EnvEntry>) -> SplitEnv ~ {
+    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+fn splitEnvOf(row: &List<Token>) -> SplitEnv ~ {
+    at = envStart(row);
+    own = envEntries(row, at);
+    id = baseIndex(row);
+    return SplitEnv { own: own, sharedIdx: id, onlyFnShared: false };
+};
+
+fn splitLoopEnvAt(ts: &List<Token>, start: Int) -> SplitEnv ~ {
+    own = envEntries(ts, start);
+    id = integerAt(ts, start);
+    sharedIdx = 0 - 1;
+    if id.ok && id.value >= 0 { sharedIdx = id.value; };
+    return SplitEnv { own: own, sharedIdx: sharedIdx, onlyFnShared: false };
+};
+
+fn bindSplitEnv(env: SplitEnv, name: String, value: List<Token>) -> SplitEnv ~ {
+    own = env.own;
+    at = entryAt(&own, &name);
+    binding = EnvEntry { name: name, value: value };
+    if at >= 0 && at < size(&own) {
+        return SplitEnv { own: set(own, at, binding), sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+    };
+    return SplitEnv { own: push(own, binding), sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+};
+
+fn bindSplitLocal(env: SplitEnv, name: String, local: Int) -> SplitEnv ~ {
+    return bindSplitEnv(env, name, [word("copy"), intToken(local)]);
+};
+
+fn prependSplitEnv(env: &SplitEnv, name: String, value: List<Token>) -> SplitEnv ~ {
+    own = [EnvEntry { name: name, value: value }];
+    for e in &env.own { own = push(own, clone(e)); };
+    return SplitEnv { own: own, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+};
+
+fn isFnConstTokens(val: &List<Token>) -> Bool ~ {
+    return size(val) = 3 && wordIs(val, 0, "const") && wordIs(val, 1, "fn");
+};
+
+fn sourceSuffix(key: &String) -> String ~ {
+    n = size(key.bytes);
+    i = n - 1;
+    while i >= 0 [{ affirm i >= 0 - 1; }] ~ {
+        if i < n && get(key.bytes, i) = toByte(58) {
+            if i > 0 && get(key.bytes, i - 1) = toByte(58) {
+                return key.slice(i + 1, n);
+            };
+            return clone(key);
+        };
+        i = i - 1;
+    };
+    return clone(key);
+};
+
+fn ownSeenBefore(own: &List<EnvEntry>, idx: Int, name: &String) -> Bool ~ {
+    if idx <= 0 { return false; };
+    for j in 0..idx {
+        if j < size(own) && get(own, j).name = name { return true; };
+    };
+    return false;
+};
+
+struct LambdaInfo { id: Int, param: String, bodyNode: Int, env: SplitEnv };
 impl Clone for LambdaInfo { };
 
 struct StorageInfo { listName: String, boxName: String };
@@ -130,14 +432,13 @@ fn noStorage() -> StorageInfo ~ { return StorageInfo { listName: "", boxName: ""
 struct BuildState {
     nextTerm: Int,
     literalIds: HashMap<String, Int>,
+    literalTokens: HashMap<Int, List<Token>>,
     literalTerms: List<WireVal>,
     literalApps: List<WireVal>,
     namedFunctions: List<NamedId>,
     namedIndex: HashMap<String, Int>,
     ctorFields: List<CtorFieldId>,
     inlineDepth: Int,
-    readers: HashSet<String>,
-    inputReaders: HashSet<String>,
     exports: HashMap<String, List<Token>>,
     lambdas: List<LambdaInfo>,
     keepForalls: Bool,
@@ -148,22 +449,20 @@ struct BuildState {
     isGeneric: Bool,
     hasLive: Bool,
     live: HashSet<Int>,
-    storage: StorageInfo
+    keepNotes: Bool
 };
-impl Clone for BuildState { };
 
 fn emptyBuild() -> BuildState ~ {
     return BuildState {
         nextTerm: 0,
         literalIds: HashMap::new(),
+        literalTokens: HashMap::new(),
         literalTerms: [],
         literalApps: [],
         namedFunctions: [],
         namedIndex: HashMap::new(),
         ctorFields: [],
         inlineDepth: 0,
-        readers: HashSet::new(),
-        inputReaders: HashSet::new(),
         exports: HashMap::new(),
         lambdas: [],
         keepForalls: true,
@@ -174,12 +473,13 @@ fn emptyBuild() -> BuildState ~ {
         isGeneric: false,
         hasLive: false,
         live: HashSet::new(),
-        storage: noStorage()
+        keepNotes: false
     };
 };
 
 struct IdResult { id: Int, state: BuildState, ok: Bool };
 struct StepsResult { steps: List<WireVal>, state: BuildState, ok: Bool };
+struct ArenaStepsResult { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState };
 struct RefResult { refVal: WireVal, state: BuildState, ok: Bool };
 
 fn fresh(b: BuildState) -> IdResult ~ {
@@ -214,41 +514,81 @@ fn arraySizeSteps(arrayRef: WireVal, blockRef: WireVal, b0: BuildState) -> Steps
     return StepsResult { steps: [st1, st2, st3], state: s.state, ok: true };
 };
 
-fn fieldKey(b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> String ~ {
-    if hasOwner && size(b.storage.boxName.bytes) > 0 && owner = b.storage.boxName {
-        return "field:".concat(owner).concat(".").concat(field);
+fn ownerBaseName(owner: &String) -> String ~ {
+    p = owner.find(toByte(60), 0);
+    return owner.slice(0, p);
+};
+
+fn fieldKey(storage: &StorageInfo, b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> String ~ {
+    if !b.physical && hasOwner && (field = "addr" || field = "blk") {
+        base = ownerBaseName(owner);
+        if base = storage.boxName {
+            return "field:Box.".concat(field);
+        };
     };
     return "field:".concat(field);
+};
+
+fn hasCtorField(xs: &List<CtorFieldId>, target: &CtorFieldId) -> Bool ~ {
+    for x in xs {
+        if x.ctor = target.ctor && x.field = target.field && x.index = target.index {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn prependCtorFields(added: &List<CtorFieldId>, existing: &List<CtorFieldId>) -> List<CtorFieldId> ~ {
+    out = [];
+    for item in added {
+        if !hasCtorField(&out, item) { out = push(out, clone(item)); };
+    };
+    for item in existing {
+        if !hasCtorField(&out, item) { out = push(out, clone(item)); };
+    };
+    return out;
+};
+
+fn pushConstKeyToken(out: List<Byte>, t: &Token) -> List<Byte> ~ {
+    if t.quoted { out = push(out, toByte(81)); } else { out = push(out, toByte(87)); };
+    out = pushInt(out, size(t.text.bytes));
+    out = push(out, toByte(58));
+    out = pushStr(out, &t.text);
+    return push(out, toByte(59));
 };
 
 // Serialize a MIR3 constant token span starting at `pos` into a canonical map key
 // matching Haskell `Eq M.Constant`.
 fn constKeyAt(ts: &List<Token>, pos: Int, end: Int) -> String ~ {
-    chunks = [];
+    let out: List<Byte> = [];
     if pos < 0 || end < pos || end > size(ts) { return ""; };
     for i in pos..end {
-        t = get(ts, i);
-        if t.quoted { chunks = push(chunks, "Q"); } else { chunks = push(chunks, "W"); };
-        chunks = push(chunks, String::fromInt(size(t.text.bytes)));
-        chunks = push(chunks, ":");
-        chunks = push(chunks, clone(t.text));
-        chunks = push(chunks, ";");
+        out = pushConstKeyToken(out, &get(ts, i));
     };
-    return joinChunks(chunks);
+    return String { bytes: out };
 };
 
 fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
-    key = "W3:int;W".concat(String::fromInt(size(String::fromInt(n).bytes))).concat(":").concat(String::fromInt(n)).concat(";");
+    ns = String::fromInt(n);
+    let out: List<Byte> = [];
+    out = pushStr(out, "W3:int;W");
+    out = pushInt(out, size(ns.bytes));
+    out = push(out, toByte(58));
+    out = pushStr(out, &ns);
+    out = push(out, toByte(59));
+    key = String { bytes: out };
     if b.literalIds.contains(&key) {
         return IdResult { id: b.literalIds.lookup(&key, 0), state: b, ok: true };
     };
     i = b.nextTerm;
     entry = wData("ConstantTerm", [wInt(i), wInt(0), wInt(n)]);
+    toks = [word("const"), word("int"), intToken(n)];
     return IdResult {
         id: i,
         state: BuildState {
             nextTerm: i + 1,
             literalIds: b.literalIds.insert(key, i),
+            literalTokens: b.literalTokens.insert(i, toks),
             literalTerms: push(b.literalTerms, entry),
             ..b
         },
@@ -292,7 +632,9 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         sizeApp = wData("ApplicationTerm", [wInt(lenRes.id), wInt(-13), wList([wInt(i)])]);
         // Haskell stores newest-first via `listApp : sizeApp : literalApps`; we append reversed and reverse in contextOf.
         apps = push(push(cur.literalApps, sizeApp), listApp);
-        cur = BuildState { literalIds: cur.literalIds.insert(key, i), literalApps: apps, ..cur };
+        span = sliceTokens(ts, at, end);
+        toks = appendTokens([word("const")], &span);
+        cur = BuildState { literalIds: cur.literalIds.insert(key, i), literalTokens: cur.literalTokens.insert(i, toks), literalApps: apps, ..cur };
         for idx in 0..size(&ids) {
             idxRes = literalInt(idx, cur);
             if !idxRes.ok { return idxRes; };
@@ -306,9 +648,12 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         fRes = fresh(b);
         st = fRes.state;
         idsMap = st.literalIds.insert(key, fRes.id);
+        span = sliceTokens(ts, at, end);
+        toks = appendTokens([word("const")], &span);
+        toksMap = st.literalTokens.insert(fRes.id, toks);
         return IdResult {
             id: fRes.id,
-            state: BuildState { literalIds: idsMap, ..st },
+            state: BuildState { literalIds: idsMap, literalTokens: toksMap, ..st },
             ok: true
         };
     };
@@ -319,11 +664,13 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         st = fRes.state;
         entry = wData("ConstantTerm", [wInt(fRes.id), wInt(0), wInt(parsed.value)]);
         idsMap = st.literalIds.insert(key, fRes.id);
+        toksMap = st.literalTokens.insert(fRes.id, [word("const"), word("int"), intToken(parsed.value)]);
         termsList = push(st.literalTerms, entry);
         return IdResult {
             id: fRes.id,
             state: BuildState {
                 literalIds: idsMap,
+                literalTokens: toksMap,
                 literalTerms: termsList,
                 ..st
             },
@@ -332,16 +679,19 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     };
     if tag = "bool" {
         bv = 0;
-        if wordIs(ts, at + 1, "true") { bv = 1; } else if !wordIs(ts, at + 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
+        btext = "false";
+        if wordIs(ts, at + 1, "true") { bv = 1; btext = "true"; } else if !wordIs(ts, at + 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
         fRes = fresh(b);
         st = fRes.state;
         entry = wData("ConstantTerm", [wInt(fRes.id), wInt(1), wInt(bv)]);
         idsMap = st.literalIds.insert(key, fRes.id);
+        toksMap = st.literalTokens.insert(fRes.id, [word("const"), word("bool"), word(btext)]);
         termsList = push(st.literalTerms, entry);
         return IdResult {
             id: fRes.id,
             state: BuildState {
                 literalIds: idsMap,
+                literalTokens: toksMap,
                 literalTerms: termsList,
                 ..st
             },
@@ -414,9 +764,7 @@ fn contextWithApps(b: &BuildState, apps: List<WireVal>) -> WireVal ~ {
         if entry.name.startsWith("ctor:") { ctorFns = push(ctorFns, wInt(entry.id)); };
     };
     cFields = [];
-    m = size(&b.ctorFields);
-    for i in 0..m {
-        cf = get(&b.ctorFields, m - 1 - i);
+    for cf in &b.ctorFields {
         cFields = push(cFields, wData("ConstructorField", [wInt(cf.ctor), wInt(cf.field), wInt(cf.index)]));
     };
     return wData("ValidatorContext", [
@@ -437,7 +785,7 @@ fn contextWithApps(b: &BuildState, apps: List<WireVal>) -> WireVal ~ {
 struct LocalInfo { id: Int, hasName: Bool, name: String, ty: List<Token> };
 impl Clone for LocalInfo { };
 
-struct LoopInfo { header: Int, body: Int, invariantNode: Int, hasTerm: Bool, termNode: Int, envTokens: List<Token> };
+struct LoopInfo { header: Int, body: Int, invariantNode: Int, hasTerm: Bool, termNode: Int, env: SplitEnv };
 impl Clone for LoopInfo { };
 
 struct FnInfo {
@@ -458,13 +806,77 @@ struct FnInfo {
     specWrites: List<String>,
     specMutParams: List<String>,
     specFrom: List<String>,
-    envTokens: List<Token>,
+    env: SplitEnv,
     localIds: List<Int>,
     locals: HashMap<Int, LocalInfo>,
     loops: List<LoopInfo>,
     blocks: List<FullBlock>
 };
-impl Clone for FnInfo { };
+impl Clone for BuildState { };
+
+struct FnTable {
+    items: List<FnInfo>,
+    index: HashMap<String, Int>
+};
+
+fn emptyFnTable() -> FnTable ~ {
+    return FnTable { items: [], index: HashMap::new() };
+};
+
+fn putFnItem(items: List<FnInfo>, idx: Int, info: FnInfo) -> List<FnInfo> ~ {
+    if idx >= 0 && idx < size(&items) { return set(items, idx, info); };
+    return push(items, info);
+};
+
+fn buildFnTable(fns: &List<FullFunction>) -> FnTable ~ {
+    let items: List<FnInfo> = [];
+    let index: HashMap<String, Int> = HashMap::new();
+    for f in fns {
+        info = parseFnInfo(f);
+        fname = clone(info.name);
+        idx = index.lookup(&fname, 0 - 1);
+        n = size(&items);
+        if idx >= 0 && idx < n {
+            items = putFnItem(items, idx, info);
+        } else {
+            items = putFnItem(items, 0 - 1, info);
+            index = index.insert(fname, n);
+        };
+    };
+    return FnTable { items: items, index: index };
+};
+
+fn insertFnTable(ft: FnTable, name: String, info: FnInfo) -> FnTable ~ {
+    items = ft.items;
+    index = ft.index;
+    idx = index.lookup(&name, 0 - 1);
+    n = size(&items);
+    if idx >= 0 && idx < n {
+        return FnTable { items: putFnItem(items, idx, info), index: index };
+    };
+    return FnTable { items: putFnItem(items, 0 - 1, info), index: index.insert(name, n) };
+};
+
+fn fnTableContains(ft: &FnTable, name: &String) -> Bool ~ {
+    idx = ft.index.lookup(name, 0 - 1);
+    return idx >= 0 && idx < size(&ft.items);
+};
+
+fn fnTableIndex(ft: &FnTable, name: &String) -> Int ~ {
+    idx = ft.index.lookup(name, 0 - 1);
+    if idx >= 0 && idx < size(&ft.items) { return idx; };
+    return 0 - 1;
+};
+
+fn emptyFnInfo() -> FnInfo ~ {
+    return FnInfo {
+        name: "", isMain: false, params: [], hasReturn: false, retType: [],
+        sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], fromLocals: [],
+        requiresNode: 0 - 1, ensuresNode: 0 - 1, hasTerm: false, termNode: 0 - 1,
+        specWrites: [], specMutParams: [], specFrom: [], env: emptySplitEnv(),
+        localIds: [], locals: HashMap::new(), loops: [], blocks: []
+    };
+};
 
 struct ParsedIntList { values: List<Int>, next: Int, ok: Bool };
 
@@ -610,7 +1022,7 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
             invariantNode: inv,
             hasTerm: lHasTerm,
             termNode: lTerm,
-            envTokens: sliceTokens(ts, envStart, size(ts))
+            env: splitLoopEnvAt(ts, envStart)
         });
     };
 
@@ -632,7 +1044,7 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
         specWrites: writes,
         specMutParams: mutParams,
         specFrom: specFrom,
-        envTokens: clone(f.env),
+        env: splitEnvOf(&f.env),
         localIds: localIds,
         locals: locals,
         loops: loops,

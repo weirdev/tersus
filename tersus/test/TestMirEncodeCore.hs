@@ -10,6 +10,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import AstData (readParsed)
 import Bootstrap (cachedSeed, compilerSnapshotHash, llvmOfOwned)
+import Compile (lowerSource)
 import DataCodec (quote)
 import EmitterProvenance (emitterSourcesMatch)
 import FieldPaths (fieldPaths)
@@ -21,7 +22,8 @@ import MirMoves (liveness)
 import MirPass (programData)
 import Native (buildExecutable, cachedProgram, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
-import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, trackedBorrowsForTest, validationLivenessForTest, worldReadersForTest)
+import Pretty (renderExpression, renderType, renderVarProof)
+import SelfHostedMir (aliasEffectsForTest, candidateInputsForTest, candidateResultForTest, candidateRoundForTest, candidateStatementsForTest, encodePrepared, heldParamsForTest, invariantParentsForTest, literalListLength, localReferenceLeavesForTest, obligationNotePrepared, trackedBorrowsForTest, validationLivenessForTest, worldReadersForTest)
 import StdLib (builtinFunct)
 import qualified Syntax as S
 import TestHarness
@@ -83,7 +85,27 @@ testMirEncodeCore = TestList "testMirEncodeCore"
     , TestCase "user rewrites inside proof rules match Haskell across inputs and bodies" userRewriteRuleParity
     , TestCase "user rewrites refuse forall arguments and arity mismatches" userRewriteRefusalParity
     , TestCase "scalar calls snapshot arguments before checking and applying contracts" scalarCallParity
+    , TestCase "struct construction with invariants, field reads, and struct parameters match Haskell" structCompositeParity
+    , TestCase "enum construction, 2-variant and 3-variant cascading switches, and as casts match Haskell" enumSwitchParity
+    , TestCase "list, array, and box sequence operations match Haskell byte-for-byte" sequenceOpsParity
+    , TestCase "size-parameterized arrays, NewArray, FromList, and leaf calls match Haskell" sizeParamArrayParity
+    , TestCase "composite encoder refuses MakeList and mismatched NewArray size parameter" compositeRefusalParity
+    , TestCase "scalar counting loops match Haskell for mode 0, mode 1, and word ranges" loopCountingParity
+    , TestCase "general counting variants, invariant definitions, and compound loop conditions match Haskell" loopCompoundVariantParity
+    , TestCase "diverging loops and loop-header call conditions match Haskell" loopDivergeAndCallCondParity
+    , TestCase "loops with forall invariants emit sequence facts, templates, and scoped checks like Haskell" loopForallInvariantParity
     , TestCase "scalar encoder refuses a move or a dead unreachable block without output" scalarBlockRefusalParity
+    , TestCase "recursive calls, parameter reassignment, and exported contract definitions match Haskell" recursiveCallsReassignExportsParity
+    , TestCase "builtin and contract-carrying indirect calls and conversion witnesses match Haskell" indirectBuiltinWitnessParity
+    , TestCase "proof-term function calls and lambda forall instantiations match Haskell" proofCallsAndLambdaInstParity
+    , TestCase "proof rendering and obligation notes match Pretty.hs and SelfHostedMir byte-for-byte" prettyProofNotesParity
+    , TestCase "local borrows, reborrows, indexed and invariant struct writes match Haskell byte-for-byte" referenceLocalBorrowParity
+    , TestCase "mutable and held parameters with old() and caller updates match Haskell byte-for-byte" referenceMutParamParity
+    , TestCase "joined mutable references and alternativeWrites invariant checks match Haskell byte-for-byte" referenceJoinedParity
+    , TestCase "from-returning calls and loops with rebound views and heldOnly locals match Haskell byte-for-byte" referenceFromAndLoopParity
+    , TestCase "program-level encoder matches encodePrepared across structs, enums, loops, refs, calls, witnesses, rules, and main" encodeProgramMultiParity
+    , TestCase "program-level encoder matches encodePrepared refusal order and exact messages" encodeProgramRefusalParity
+    , TestCase "obligation-note probe matches obligationNotePrepared across assertions, casts, first renote, loop invariants, and measures" obligationNoteParity
     ]
 
 {-# NOINLINE probeExecutable #-}
@@ -1960,7 +1982,7 @@ builtinRewriteParity = withProbe $ \exe -> do
 userRewriteBlockFixture :: Result (String, M.Program) String
 userRewriteBlockFixture = compileSource (unlines
     [ "proof shiftBounds(x, y)"
-    , "    [{ define sum = x + y; affirm sum > 0; affirm y >= 0; }]"
+    , "    [{ affirm y >= 0; define sum = x + y; affirm sum > 0; }]"
     , "    [{ define next = sum + 1; affirm next > x; }] {"
     , "    define sum = x + y;"
     , "    affirm sum > 0;"
@@ -2106,6 +2128,731 @@ scalarCallParity = withProbe $ \exe -> case compileSource (unlines
     Error e -> pure (Just e)
     Ok p -> compareScalarProgram exe "main" id p
 
+structCompositeParity :: IO TestResult
+structCompositeParity = withProbe $ \exe ->
+    compareScalarProgram exe "stepPair" id structCompositeProgram
+
+structCompositeProgram :: M.Program
+structCompositeProgram = M.Program types fns mainFn Map.empty invariants Map.empty Map.empty Map.empty protocols Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    pairTy = TNamed "Pair" []
+    boxIntTy = TNamed "Box" [T.ArgType TInt]
+    closureTy = TBoxedClosure False (TFn [TInt] TInt)
+    protocols = Map.fromList [("List", "List"), ("Box", "Box")]
+    types = Map.fromList
+        [ ("Pair", M.StructDecl [("lo", TInt), ("hi", TInt)])
+        , ("Box", M.StructDecl [("addr", TInt), ("blk", TInt)])
+        ]
+    le x y = S.FApp (S.CTerm (builtinFunct (T.Rel T.LtEq))) [x, y]
+    invariants = Map.singleton "Pair" [S.ProofAssert (le (S.ATerm "lo") (S.ATerm "hi"))]
+    idPairLocals = Map.fromList [(l 0, M.LocalDecl pairTy Nothing), (l 1, M.LocalDecl pairTy (Just "q"))]
+    idPairFn = M.Function "idPair" [l 1] (Just pairTy) idPairLocals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock [set 0 (M.Use (c 1))] M.Return))
+        [] [] [] [] [] M.emptySpec
+    thunkLocals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl TInt (Just "cap"))
+        , (l 2, M.LocalDecl TInt (Just "x"))
+        ]
+    thunkFn = M.Function "thunk" [l 1, l 2] (Just TInt) thunkLocals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock [set 0 (M.Use (c 2))] M.Return))
+        [] [] [l 1] [] [] M.emptySpec
+    stepLocals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl pairTy (Just "p"))
+        , (l 2, M.LocalDecl boxIntTy (Just "bx"))
+        , (l 3, M.LocalDecl TInt Nothing)
+        , (l 4, M.LocalDecl TInt Nothing)
+        , (l 5, M.LocalDecl pairTy Nothing)
+        , (l 6, M.LocalDecl pairTy Nothing)
+        , (l 7, M.LocalDecl TInt Nothing)
+        , (l 8, M.LocalDecl TInt Nothing)
+        , (l 9, M.LocalDecl boxIntTy Nothing)
+        , (l 10, M.LocalDecl TInt Nothing)
+        , (l 11, M.LocalDecl pairTy Nothing)
+        , (l 12, M.LocalDecl TInt Nothing)
+        , (l 13, M.LocalDecl closureTy Nothing)
+        , (l 14, M.LocalDecl pairTy Nothing)
+        ]
+    stepBlocks = Map.fromList
+        [ (M.BlockId 0, M.BasicBlock
+            [ set 3 (M.ReadField (c 1) "Pair" "lo")
+            , set 4 (M.ReadField (c 1) "Pair" "hi")
+            , set 5 (M.MakeData "Pair" [("lo", c 3), ("hi", c 4)])
+            , set 6 (M.AsVariant (c 5) "Pair")
+            , set 7 (M.ReadField (c 2) "Box<Int>" "addr")
+            , set 8 (M.ReadField (c 2) "Box<Int>" "blk")
+            , set 9 (M.MakeBox (c 3))
+            , set 10 (M.Unbox (c 9))
+            , set 11 (M.CopyOf (c 6))
+            , set 12 (M.Unsize (c 10))
+            , set 13 (M.PackClosure (M.Move (l 12)) "thunk")
+            ] (M.Call (M.Const (M.CFn "idPair")) [c 11] (l 14) (M.BlockId 1)))
+        , (M.BlockId 1, M.BasicBlock
+            [ set 0 (M.ReadField (c 14) "Pair" "hi") ] M.Return)
+        ]
+    stepFn = M.Function "stepPair" [l 1, l 2] (Just TInt) stepLocals stepBlocks [] [] [] [] [] M.emptySpec
+    fns = Map.fromList [("idPair", idPairFn), ("thunk", thunkFn), ("stepPair", stepFn)]
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "idPair" "idPair" False)
+            , M.Ghost Map.empty (M.GhostFunction "thunk" "thunk" False)
+            , M.Ghost Map.empty (M.GhostFunction "stepPair" "stepPair" False)
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+
+enumSwitchParity :: IO TestResult
+enumSwitchParity = withProbe $ \exe -> do
+    r1 <- compareScalarProgram exe "classify2" id enumSwitchProgram
+    case r1 of
+        Just _ -> pure r1
+        Nothing -> compareScalarProgram exe "classify3" id enumSwitchProgram
+
+enumSwitchProgram :: M.Program
+enumSwitchProgram = M.Program types fns mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    optTy = TNamed "Opt" []
+    triTy = TNamed "Tri" []
+    types = Map.fromList
+        [ ("Opt", M.EnumDecl [("None", []), ("Some", [("val", TInt)])])
+        , ("Tri", M.EnumDecl [("A", [("x", TInt)]), ("B", [("y", TInt), ("z", TInt)]), ("C", [("w", TInt)])])
+        ]
+    c2Locals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl optTy (Just "o"))
+        , (l 2, M.LocalDecl optTy Nothing)
+        , (l 3, M.LocalDecl TBool Nothing)
+        , (l 4, M.LocalDecl (TVariant "Opt::Some") Nothing)
+        ]
+    c2Blocks = Map.fromList
+        [ (M.BlockId 0, M.BasicBlock
+            [ set 2 (M.MakeData "Opt::Some" [("val", int 42)])
+            , set 3 (M.IsVariant (c 1) "Opt::Some")
+            ] (M.SwitchBool (c 3) (M.BlockId 1) (M.BlockId 2)))
+        , (M.BlockId 1, M.BasicBlock
+            [ set 4 (M.AsVariant (c 1) "Opt::Some")
+            , set 0 (M.ReadField (c 4) "Opt::Some" "val")
+            ] M.Return)
+        , (M.BlockId 2, M.BasicBlock
+            [ set 0 (M.Use (int 0)) ] M.Return)
+        ]
+    c2Fn = M.Function "classify2" [l 1] (Just TInt) c2Locals c2Blocks [] [] [] [] [] M.emptySpec
+    c3Locals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl triTy (Just "t"))
+        , (l 2, M.LocalDecl TBool Nothing)
+        , (l 3, M.LocalDecl (TVariant "Tri::A") Nothing)
+        , (l 4, M.LocalDecl TBool Nothing)
+        , (l 5, M.LocalDecl (TVariant "Tri::B") Nothing)
+        , (l 6, M.LocalDecl TInt Nothing)
+        , (l 7, M.LocalDecl TInt Nothing)
+        , (l 8, M.LocalDecl (TVariant "Tri::C") Nothing)
+        ]
+    c3Blocks = Map.fromList
+        [ (M.BlockId 0, M.BasicBlock
+            [ set 2 (M.IsVariant (c 1) "Tri::A") ] (M.SwitchBool (c 2) (M.BlockId 1) (M.BlockId 2)))
+        , (M.BlockId 1, M.BasicBlock
+            [ set 3 (M.AsVariant (c 1) "Tri::A")
+            , set 0 (M.ReadField (c 3) "Tri::A" "x")
+            ] M.Return)
+        , (M.BlockId 2, M.BasicBlock [] (M.Goto (M.BlockId 3)))
+        , (M.BlockId 3, M.BasicBlock
+            [ set 4 (M.IsVariant (c 1) "Tri::B") ] (M.SwitchBool (c 4) (M.BlockId 4) (M.BlockId 5)))
+        , (M.BlockId 4, M.BasicBlock
+            [ set 5 (M.AsVariant (c 1) "Tri::B")
+            , set 6 (M.ReadField (c 5) "Tri::B" "y")
+            , set 7 (M.ReadField (c 5) "Tri::B" "z")
+            , set 0 (M.BinaryOp M.Add (c 6) (c 7))
+            ] M.Return)
+        , (M.BlockId 5, M.BasicBlock
+            [ set 8 (M.AsVariant (c 1) "Tri::C")
+            , set 0 (M.ReadField (c 8) "Tri::C" "w")
+            ] M.Return)
+        ]
+    c3Fn = M.Function "classify3" [l 1] (Just TInt) c3Locals c3Blocks [] [] [] [] [] M.emptySpec
+    fns = Map.fromList [("classify2", c2Fn), ("classify3", c3Fn)]
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "classify2" "classify2" False)
+            , M.Ghost Map.empty (M.GhostFunction "classify3" "classify3" False)
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+
+sequenceOpsParity :: IO TestResult
+sequenceOpsParity = withProbe $ \exe ->
+    compareScalarProgram exe "seqOps" id sequenceOpsProgram
+
+sequenceOpsProgram :: M.Program
+sequenceOpsProgram = M.Program Map.empty (Map.singleton "seqOps" seqFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty protocols Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    protocols = Map.fromList [("List", "List"), ("Box", "Box")]
+    listInt = TNamed "List" [T.ArgType TInt]
+    arr3 = TArrayOf TInt (T.SizeConst 3)
+    arr2 = TArrayOf TInt (T.SizeConst 2)
+    arrAny = TArrayOf TInt T.SizeAny
+    boxArr3 = TNamed "Box" [T.ArgType arr3]
+    boxArrAny = TNamed "Box" [T.ArgType arrAny]
+    locals = Map.fromList [(l i, M.LocalDecl ty n) | (i, ty, n) <-
+        [ (0, TInt, Nothing)
+        , (1, listInt, Just "xs")
+        , (2, boxArr3, Just "ba")
+        , (3, listInt, Nothing)
+        , (4, listInt, Nothing)
+        , (5, listInt, Nothing)
+        , (6, TInt, Nothing)
+        , (7, TInt, Nothing)
+        , (8, TInt, Nothing)
+        , (9, TInt, Nothing)
+        , (10, arr2, Nothing)
+        , (11, arrAny, Nothing)
+        , (12, arr3, Nothing)
+        , (13, boxArrAny, Nothing)
+        , (14, boxArrAny, Nothing)
+        , (15, boxArr3, Nothing)
+        , (16, arr3, Nothing)
+        , (17, arrAny, Nothing)
+        ]]
+    stmts =
+        [ set 3 (M.Use (M.Const (M.CList [M.CInt 10, M.CInt 20])))
+        , set 4 (M.ListOp M.Push [c 3, int 30])
+        , set 5 (M.ListOp M.Pop [c 4])
+        , set 6 (M.ListOp M.Length [c 5])
+        , set 7 (M.ListOp M.Get [c 5, int 0])
+        , set 5 (M.ListOp M.Set [c 5, int 1, int 99])
+        , set 8 (M.ListOp M.First [c 5])
+        , set 9 (M.ListOp M.Last [c 5])
+        , set 10 (M.ListOp M.FromList [c 5])
+        , set 11 (M.ListOp M.FromList [c 1])
+        , set 12 (M.ListOp M.NewArray [int 3, int 7])
+        , set 13 (M.ListOp M.NewBoxed [int 4, int 0])
+        , set 14 (M.ListOp M.NewEmptyBoxed [])
+        , set 15 (M.MakeBox (c 12))
+        , set 16 (M.Unbox (c 15))
+        , set 17 (M.Unsize (c 16))
+        , set 0 (M.BinaryOp M.Add (c 8) (c 9))
+        ]
+    seqFn = M.Function "seqOps" [l 1, l 2] (Just TInt) locals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "seqOps" "seqOps" False)
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+
+sizeParamArrayParity :: IO TestResult
+sizeParamArrayParity = withProbe $ \exe -> do
+    r1 <- compareScalarProgram exe "makeSized" id sizeParamArrayProgram
+    case r1 of
+        Just _ -> pure r1
+        Nothing -> compareScalarProgram exe "callSized" id sizeParamArrayProgram
+
+sizeParamArrayProgram :: M.Program
+sizeParamArrayProgram = M.Program Map.empty fns mainFn Map.empty Map.empty Map.empty Map.empty Map.empty protocols Nothing
+  where
+    l = M.Local
+    c = M.Copy . l
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    protocols = Map.fromList [("List", "List"), ("Box", "Box")]
+    listInt = TNamed "List" [T.ArgType TInt]
+    arrN = TArrayOf TInt (T.SizeParam "n")
+    boxArrN = TNamed "Box" [T.ArgType arrN]
+    makeLocals = Map.fromList
+        [ (l 0, M.LocalDecl arrN Nothing)
+        , (l 1, M.LocalDecl listInt (Just "xs"))
+        , (l 2, M.LocalDecl boxArrN (Just "ba"))
+        , (l 3, M.LocalDecl TInt (Just "n"))
+        , (l 4, M.LocalDecl arrN Nothing)
+        ]
+    makeFn = M.Function "makeSized" [l 1, l 2, l 3] (Just arrN) makeLocals
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ set 4 (M.ListOp M.NewArray [c 3, int 7])
+            , set 0 (M.ListOp M.FromList [c 1])
+            ] M.Return))
+        ["n"] [] [] [] [] M.emptySpec
+    callLocals = Map.fromList
+        [ (l 0, M.LocalDecl TInt Nothing)
+        , (l 1, M.LocalDecl listInt (Just "xs"))
+        , (l 2, M.LocalDecl boxArrN (Just "ba"))
+        , (l 3, M.LocalDecl TInt (Just "n"))
+        , (l 4, M.LocalDecl arrN Nothing)
+        ]
+    callBlocks = Map.fromList
+        [ (M.BlockId 0, M.BasicBlock [] (M.Call (M.Const (M.CFn "makeSized")) [c 1, c 2, c 3] (l 4) (M.BlockId 1)))
+        , (M.BlockId 1, M.BasicBlock [set 0 (M.ListOp M.Length [c 4])] M.Return)
+        ]
+    callFn = M.Function "callSized" [l 1, l 2, l 3] (Just TInt) callLocals callBlocks ["n"] [] [] [] [] M.emptySpec
+    fns = Map.fromList [("makeSized", makeFn), ("callSized", callFn)]
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (M.BlockId 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "makeSized" "makeSized" False)
+            , M.Ghost Map.empty (M.GhostFunction "callSized" "callSized" False)
+            , set 0 (M.Use (int 0))
+            ] M.Return)) [] [] [] [] [] M.emptySpec
+
+compositeRefusalParity :: IO TestResult
+compositeRefusalParity = withProbe $ \exe -> do
+    r1 <- checkRefusal exe "main" makeListProg
+    case r1 of
+        Just _ -> pure r1
+        Nothing -> checkRefusal exe "badSize" badSizeProg
+  where
+    l = M.Local
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    protocols = Map.fromList [("List", "List"), ("Box", "Box")]
+    listInt = TNamed "List" [T.ArgType TInt]
+    arrN = TArrayOf TInt (T.SizeParam "n")
+    makeListProg = M.Program Map.empty Map.empty
+        (M.Function "main" [] (Just TInt)
+            (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl listInt Nothing)])
+            (Map.singleton (M.BlockId 0) (M.BasicBlock [set 1 (M.MakeList [int 1, int 2]), set 0 (M.Use (int 0))] M.Return))
+            [] [] [] [] [] M.emptySpec)
+        Map.empty Map.empty Map.empty Map.empty Map.empty protocols Nothing
+    badSizeFn = M.Function "badSize" [l 1] (Just arrN)
+        (Map.fromList [(l 0, M.LocalDecl arrN Nothing), (l 1, M.LocalDecl TInt (Just "n"))])
+        (Map.singleton (M.BlockId 0) (M.BasicBlock [set 0 (M.ListOp M.NewArray [int 3, int 0])] M.Return))
+        ["n"] [] [] [] [] M.emptySpec
+    badSizeProg = M.Program Map.empty (Map.singleton "badSize" badSizeFn)
+        (M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+            (Map.singleton (M.BlockId 0) (M.BasicBlock
+                [ M.Ghost Map.empty (M.GhostFunction "badSize" "badSize" False)
+                , set 0 (M.Use (int 0))
+                ] M.Return))
+            [] [] [] [] [] M.emptySpec)
+        Map.empty Map.empty Map.empty Map.empty Map.empty protocols Nothing
+    checkRefusal exe fnName prog = case scalarFixture id prog of
+        Error e -> pure (Just e)
+        Ok (input, decoded) -> case encodePrepared False decoded of
+            Left err | err == "an operation in " ++ fnName -> do
+                actual <- runWithInputFull exe ("execution-blocks " ++ fnName ++ "\n" ++ input)
+                pure (testAssertEq actual (ExitSuccess, "1\n", err ++ "\n"))
+            Left e -> pure (Just ("Different Haskell refusal for " ++ fnName ++ ": " ++ e))
+            Right _ -> pure (Just ("Haskell did not refuse " ++ fnName))
+
+compareScalarFunctions :: FilePath -> [(String, [String])] -> String -> IO TestResult
+compareScalarFunctions exe = compareScalarFunctionsWith exe compileSource
+
+compareScalarFunctionsWith :: FilePath -> (String -> Result M.Program String) -> [(String, [String])] -> String -> IO TestResult
+compareScalarFunctionsWith exe compiler targets src = case compiler src `bindResult` scalarFixture id of
+    Error e -> pure (Just e)
+    Ok (input, decoded) -> case prepareEncodedTexts (encodePrepared False decoded) of
+        Error e -> pure (Just e)
+        Ok functions -> foldr orElse Nothing <$> mapM (checkOne input functions) targets
+  where
+    checkOne input functions (name, required) = case lookup name functions of
+        Nothing -> pure (Just ("Haskell did not encode function " ++ name))
+        Just expected -> case filter (not . (`isInfixOf` expected)) required of
+            [] -> do
+                let argName = if ' ' `elem` name then quote name else name
+                actual <- runWithInputFull exe ("execution-blocks " ++ argName ++ "\n" ++ input)
+                pure (fmap ((name ++ ": ") ++) (testAssertEq actual (ExitSuccess, expected, "")))
+            missing -> pure (Just (name ++ ": Haskell omitted expected markers " ++ show missing))
+
+loopCountingParity :: IO TestResult
+loopCountingParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("countUp", ["ExecutionEnd::Loop"])
+    , ("countDown", ["ExecutionEnd::Loop"])
+    , ("byteLoop", ["ExecutionEnd::Loop", "ExecutionStep::Assume"])
+    ] $ unlines
+    [ "fn countUp(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = n; }] {"
+    , "    i = 0;"
+    , "    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return i;"
+    , "};"
+    , "fn countDown(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] {"
+    , "    i = n;"
+    , "    while i > 0 [{ affirm i >= 0; }] shrinks i {"
+    , "        i = i - 1;"
+    , "    };"
+    , "    return i;"
+    , "};"
+    , "fn byteLoop(n: Int) -> Int [{ affirm n >= 0; affirm n < 100; }] [{ affirm return >= 0; }] {"
+    , "    i = 0;"
+    , "    b = toByte(0);"
+    , "    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {"
+    , "        b = toByte(i);"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return toInt(b);"
+    , "};"
+    , "return countUp(3) + countDown(2) + byteLoop(4);"
+    ]
+
+loopCompoundVariantParity :: IO TestResult
+loopCompoundVariantParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("genVariantDefine", ["ExecutionEnd::Loop", "ExecutionStep::ApplyFresh"])
+    , ("compoundOrAnd", ["ExecutionEnd::Loop", "LoopTest"])
+    ] $ unlines
+    [ "fn genVariantDefine(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return >= 0; }] {"
+    , "    i = 0;"
+    , "    while i < n [{ define rem = n - i; affirm i >= 0; affirm rem >= 0; }] shrinks (n - i) + 1 {"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return i;"
+    , "};"
+    , "fn compoundOrAnd(n: Int, m: Int) -> Int [{ affirm n >= 3; affirm m >= 0; }] [{ affirm return >= 0; }] {"
+    , "    i = 0;"
+    , "    while i < 3 || i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {"
+    , "        i = i + 1;"
+    , "    };"
+    , "    a = 0;"
+    , "    b = 0;"
+    , "    while a < n && b < m [{ affirm a >= 0; affirm b >= 0; affirm a <= n; affirm b <= m; }] shrinks n - a {"
+    , "        a = a + 1;"
+    , "        b = b + 1;"
+    , "    };"
+    , "    return a;"
+    , "};"
+    , "return genVariantDefine(3) + compoundOrAnd(5, 2);"
+    ]
+
+loopDivergeAndCallCondParity :: IO TestResult
+loopDivergeAndCallCondParity = withProbe $ \exe -> do
+    r1 <- compareScalarFunctions exe
+        [ ("spin", ["ExecutionEnd::Loop"])
+        , ("callCond", ["ExecutionEnd::Loop", "ExecutionStep::ApplyFresh"])
+        , ("callBoolCond", ["ExecutionEnd::Loop", "ExecutionStep::ApplyFresh"])
+        ] $ unlines
+        [ "fn id(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };"
+        , "fn keepGoing(x: Int) -> Bool [{ }] [{ affirm (x > 0) = return; }] { return x > 0; };"
+        , "fn spin(n: Int) -> Int [{ affirm n >= 0; }] [{ }] ~ {"
+        , "    i = n;"
+        , "    while true [{ affirm i >= 0; }] ~ {"
+        , "        if i <= 0 { return i; };"
+        , "        i = i - 1;"
+        , "    };"
+        , "    return i;"
+        , "};"
+        , "fn callCond(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] {"
+        , "    i = n;"
+        , "    while id(i) > 0 [{ affirm i >= 0; }] shrinks i {"
+        , "        i = i - 1;"
+        , "    };"
+        , "    return i;"
+        , "};"
+        , "fn callBoolCond(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return >= 0; }] {"
+        , "    i = n;"
+        , "    while keepGoing(i) [{ affirm i >= 0; }] shrinks i {"
+        , "        i = i - 1;"
+        , "    };"
+        , "    return i;"
+        , "};"
+        , "return callCond(2) + callBoolCond(2);"
+        ]
+    r2 <- compareScalarFunctionsWith exe (lowerSource False)
+        [ ("guardedDiverge", ["ExecutionEnd::Loop", "ExecutionStep::Check"])
+        ] $ unlines
+        [ "fn guardedDiverge(n: Int) -> Int {"
+        , "    while true [{ }] ~ {"
+        , "        return n;"
+        , "    };"
+        , "    return n;"
+        , "};"
+        , "return 0;"
+        ]
+    pure (r1 `orElse` r2)
+
+loopForallInvariantParity :: IO TestResult
+loopForallInvariantParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("forallLoop", ["ExecutionEnd::Loop", "ExecutionStep::AssumeForall", "ExecutionStep::Scoped", "ExecutionStep::Literal"])
+    ] $ unlines
+    [ "fn forallLoop(n: Int) -> Int [{ affirm n >= 0; affirm n <= 3; }] [{ affirm return = n; }] {"
+    , "    i = 0;"
+    , "    while i < n [{ affirm i >= 0; affirm i <= n; affirm forall j in 0..i: get([0, 0, 0], j) = 0; affirm forall j in 0..i: j >= 0; }] shrinks n - i {"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return i;"
+    , "};"
+    , "return forallLoop(2);"
+    ]
+
+recursiveCallsReassignExportsParity :: IO TestResult
+recursiveCallsReassignExportsParity = withProbe $ \exe -> do
+    r1 <- compareScalarFunctionsWith exe validatedSource
+        [ ("down", ["ExecutionStep::Check", "ExecutionStep::ApplyFresh"])
+        , ("evenRec", ["ExecutionStep::Check", "ExecutionStep::ApplyFresh"])
+        , ("oddRec", ["ExecutionStep::Check", "ExecutionStep::ApplyFresh"])
+        , ("bumpParam", ["ExecutionStep::Assign", "ExecutionStep::Check"])
+        , ("sizedStep", ["ExecutionStep::Assign", "ExecutionStep::Assume"])
+        , ("useExported", ["ExecutionStep::ApplyFresh", "ExecutionStep::Assign", "ExecutionStep::Check"])
+        ] $ unlines
+        [ "fn down(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 0; }] shrinks n {"
+        , "    if n = 0 { return 0; };"
+        , "    return down(n - 1);"
+        , "};"
+        , "fn evenRec(n: Int) -> Bool [{ affirm n >= 0; }] [{ }] shrinks n {"
+        , "    if n = 0 { return true; };"
+        , "    return oddRec(n - 1);"
+        , "};"
+        , "fn oddRec(n: Int) -> Bool [{ affirm n >= 0; }] [{ }] shrinks n {"
+        , "    if n = 0 { return false; };"
+        , "    return evenRec(n - 1);"
+        , "};"
+        , "fn bumpParam(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x + 2; }] {"
+        , "    x = x + 1;"
+        , "    return x + 1;"
+        , "};"
+        , "fn sizedStep(xs: List<Int>) -> Int [{ define n = size(xs); affirm n > 0; }] [{ define out = return; affirm out = n; }] {"
+        , "    return size(xs);"
+        , "};"
+        , "fn useExported(xs: List<Int>) -> Int [{ affirm size(xs) > 0; }] [{ affirm return > 0; }] {"
+        , "    r = sizedStep(xs);"
+        , "    affirm n > 0;"
+        , "    affirm out = n;"
+        , "    return r;"
+        , "};"
+        , "return down(2) + bumpParam(1) + useExported([1, 2]);"
+        ]
+    r2 <- compareScalarFunctionsWith exe (lowerSource False)
+        [ ("callDiverge", ["ExecutionStep::Check", "ExecutionStep::ApplyFresh"])
+        ] $ unlines
+        [ "fn spin(n: Int) -> Int ~ { return n; };"
+        , "fn callDiverge(n: Int) -> Int { return spin(n); };"
+        , "return 0;"
+        ]
+    pure (r1 `orElse` r2)
+
+indirectBuiltinWitnessParity :: IO TestResult
+indirectBuiltinWitnessParity = withProbe $ \exe -> do
+    r1 <- compareScalarFunctionsWith exe validatedSource
+        [ ("callContractFn", ["ExecutionStep::RequireDefined", "ExecutionStep::Havoc", "ExecutionStep::Check", "ExecutionStep::Assume"])
+        , ("function conversion inc #1", ["ExecutionStep::ApplyFresh", "ExecutionStep::Check"])
+        ] $ unlines
+        [ "fn inc(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x + 1; }] { return x + 1; };"
+        , "fn callContractFn(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return > x; }] {"
+        , "    let f: fn(a: Int) -> Int [{ affirm a >= 0; }] [{ affirm return > a; }] = inc;"
+        , "    return f(x);"
+        , "};"
+        , "return callContractFn(3);"
+        ]
+    r2 <- compareScalarProgram exe "callBuiltins" id builtinCallsProg
+    r3 <- compareScalarProgram exe "function conversion builtin::size#0 #1" id builtinCallsProg
+    pure (r1 `orElse` r2 `orElse` r3)
+  where
+    l = M.Local
+    bb = M.BlockId
+    cp = M.Copy . l
+    ci = M.Const . M.CInt
+    cf = M.Const . M.CFn
+    protocols = Map.fromList [("List", "List"), ("Box", "Box")]
+    listInt = TNamed "List" [T.ArgType TInt]
+    sizeContract = T.FnContract ["xs"] []
+        [ T.FnClause [T.FnWord "app", T.FnWord "Eq", T.FnWord "2", T.FnWord "name", T.FnName "return", T.FnWord "app", T.FnWord "Size", T.FnWord "1", T.FnWord "name", T.FnName "xs"] ]
+    sizeFnTy = TFnContract [TRef listInt] TInt sizeContract
+    sizeStub = ("builtin::size#0", M.Function "builtin::size#0" [l 1] (Just TInt)
+        (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl listInt Nothing)])
+        (Map.singleton (bb 0) (M.BasicBlock [M.Assign (l 0) (M.ListOp M.Length [cp 1])] M.Return))
+        [] [] [l 1] [] [] M.emptySpec)
+    dummyStub n = (n, M.Function n [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock [M.Assign (l 0) (M.Use (ci 0))] M.Return)) [] [] [] [] [] M.emptySpec)
+    builtinFn = M.Function "callBuiltins" [l 1] (Just TInt)
+        (Map.fromList
+            [ (l 0, M.LocalDecl TInt Nothing)
+            , (l 1, M.LocalDecl listInt (Just "xs"))
+            , (l 2, M.LocalDecl listInt Nothing)
+            , (l 3, M.LocalDecl listInt Nothing)
+            , (l 4, M.LocalDecl listInt Nothing)
+            , (l 5, M.LocalDecl TInt Nothing)
+            , (l 6, M.LocalDecl TInt Nothing)
+            , (l 7, M.LocalDecl TInt Nothing)
+            , (l 8, M.LocalDecl TInt Nothing)
+            , (l 9, M.LocalDecl sizeFnTy (Just "h"))
+            ])
+        (Map.fromList
+            [ (bb 0, M.BasicBlock [M.Assign (l 9) (M.Use (cf "builtin::size#0"))] (M.Call (cf "builtin::push#0") [cp 1, ci 10] (l 2) (bb 1)))
+            , (bb 1, M.BasicBlock [] (M.Call (cf "builtin::set#0") [cp 2, ci 0, ci 20] (l 3) (bb 2)))
+            , (bb 2, M.BasicBlock [] (M.Call (cf "builtin::get#0") [cp 3, ci 0] (l 5) (bb 3)))
+            , (bb 3, M.BasicBlock [] (M.Call (cf "builtin::first#0") [cp 3] (l 6) (bb 4)))
+            , (bb 4, M.BasicBlock [] (M.Call (cf "builtin::last#0") [cp 3] (l 7) (bb 5)))
+            , (bb 5, M.BasicBlock [] (M.Call (cf "builtin::pop#0") [cp 3] (l 4) (bb 6)))
+            , (bb 6, M.BasicBlock [] (M.Call (cf "builtin::size#0") [cp 4] (l 8) (bb 7)))
+            , (bb 7, M.BasicBlock [] (M.Call (cp 9) [cp 4] (l 0) (bb 8)))
+            , (bb 8, M.BasicBlock [] M.Return)
+            ])
+        [] [] [] [] [] M.emptySpec
+    builtinFns = Map.fromList (sizeStub : ("callBuiltins", builtinFn) : map dummyStub ["builtin::push#0", "builtin::set#0", "builtin::get#0", "builtin::first#0", "builtin::last#0", "builtin::pop#0"])
+    builtinMain = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "callBuiltins" "callBuiltins" False)
+            , M.Assign (l 0) (M.Use (ci 0))
+            ] M.Return))
+        [] [] [] [] [] M.emptySpec
+    builtinCallsProg = M.Program Map.empty builtinFns builtinMain Map.empty Map.empty Map.empty Map.empty Map.empty protocols Nothing
+
+proofCallsAndLambdaInstParity :: IO TestResult
+proofCallsAndLambdaInstParity = withProbe $ \exe -> compareScalarFunctionsWith exe validatedSource
+    [ ("useProofCall", ["ExecutionStep::ApplyFresh", "ExecutionStep::Assume", "ExecutionStep::Check"])
+    , ("useLambdaForall", ["ExecutionStep::ApplyFresh", "ExecutionStep::Assume", "ExecutionStep::Scoped", "ExecutionStep::Last"])
+    ] $ unlines
+    [ "fn dbl(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x + x; }] { return x + x; };"
+    , "fn useProofCall(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = dbl(x); }] {"
+    , "    y = x + x;"
+    , "    affirm dbl(x) = x + x;"
+    , "    affirm y = dbl(x);"
+    , "    return y;"
+    , "};"
+    , "fn useLambdaForall(a: List<Int>, b: List<Int>, k: Int) -> Int"
+    , "    [{ affirm size(a) > 0; affirm size(b) = size(a); affirm k >= 0; affirm k < size(a); affirm forall i in 0..size(a): get(b, i) = get(a, i) + 1; }]"
+    , "    [{ affirm return = get(a, k) + 1; }] {"
+    , "    f0 = first(b);"
+    , "    fl = last(b);"
+    , "    v = get(b, k);"
+    , "    define w = get(b, k);"
+    , "    affirm w = get(a, k) + 1;"
+    , "    affirm forall j in 0..size(a): get(b, j) = get(a, j) + 1;"
+    , "    return v;"
+    , "};"
+    , "return useProofCall(3);"
+    ]
+
+referenceLocalBorrowParity :: IO TestResult
+referenceLocalBorrowParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("localRefOps", ["ExecutionStep::Assign", "ExecutionStep::ApplyFresh", "ExecutionStep::Check"])
+    , ("indexedBorrowWrite", ["ExecutionStep::Set", "ExecutionStep::Check"])
+    ] $ unlines
+    [ "struct Range { lo: Int, hi: Int } invariant [{ affirm lo <= hi; }];"
+    , "fn localRefOps(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return >= 1; }] {"
+    , "    x = n;"
+    , "    s = &x;"
+    , "    y = *s;"
+    , "    r = &mut x;"
+    , "    r2 = &mut *r;"
+    , "    *r2 = y + 1;"
+    , "    *r = *r + 1;"
+    , "    p = Range { lo: 0, hi: 10 };"
+    , "    q = &mut p;"
+    , "    fl = &mut (*q).lo;"
+    , "    *fl = 4;"
+    , "    return x + p.lo;"
+    , "};"
+    , "fn indexedBorrowWrite() -> Int [{ }] [{ affirm return = 9; }] {"
+    , "    xs = [1, 2, 3];"
+    , "    r = &mut get(xs, 1);"
+    , "    *r = 9;"
+    , "    return get(xs, 1);"
+    , "};"
+    , "return localRefOps(2) + indexedBorrowWrite();"
+    ]
+
+referenceMutParamParity :: IO TestResult
+referenceMutParamParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("bump", ["ExecutionStep::Assign", "ExecutionStep::Check"])
+    , ("bumpCaller", ["ExecutionStep::Havoc", "ExecutionStep::ApplyFresh"])
+    , ("bumpHeld", ["ExecutionStep::Assign"])
+    , ("heldCaller", ["ExecutionStep::Havoc", "ExecutionStep::ApplyFresh"])
+    ] $ unlines
+    [ "struct Range { lo: Int, hi: Int } invariant [{ affirm lo <= hi; }];"
+    , "struct Hold { r: &mut Int };"
+    , "fn bump(n: &mut Int) -> Int writes(n) [{ affirm *n >= 0; }] [{ affirm *n = old(*n) + 1; affirm return = *n; }] {"
+    , "    *n = *n + 1;"
+    , "    return *n;"
+    , "};"
+    , "fn bumpCaller(k: Int) -> Int [{ affirm k >= 0; affirm k < 5; }] [{ affirm return = k + 2; }] {"
+    , "    x = k;"
+    , "    a = bump(&mut x);"
+    , "    p = Range { lo: k, hi: 10 };"
+    , "    b = bump(&mut p.lo);"
+    , "    affirm x = k + 1;"
+    , "    affirm p.lo = k + 1;"
+    , "    return a + 1;"
+    , "};"
+    , "fn bumpHeld(h: Hold) -> Int [{ }] [{ affirm *h.r = 9; affirm return = 9; }] {"
+    , "    *h.r = 9;"
+    , "    return *h.r;"
+    , "};"
+    , "fn heldCaller() -> Int [{ }] [{ affirm return = 9; }] {"
+    , "    x = 1;"
+    , "    h = Hold { r: &mut x };"
+    , "    y = bumpHeld(h);"
+    , "    affirm x = 9;"
+    , "    return x;"
+    , "};"
+    , "return bumpCaller(2) + heldCaller();"
+    ]
+
+referenceJoinedParity :: IO TestResult
+referenceJoinedParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("joinedLocal", ["ExecutionStep::Havoc", "ExecutionStep::Assign"])
+    , ("joinedInvariant", ["ExecutionStep::Check", "ExecutionStep::Havoc"])
+    ] $ unlines
+    [ "struct Pos { n: Int } invariant [{ affirm n >= 0; }];"
+    , "fn joinedLocal(flag: Bool) -> Int [{ }] [{ }] {"
+    , "    a = 1;"
+    , "    b = 2;"
+    , "    r = &mut a;"
+    , "    if flag { r = &mut a; } else { r = &mut b; };"
+    , "    *r = 5;"
+    , "    return a + b;"
+    , "};"
+    , "fn joinedInvariant(flag: Bool) -> Int [{ }] [{ affirm return >= 0; }] {"
+    , "    p = Pos { n: 1 };"
+    , "    q = Pos { n: 2 };"
+    , "    r = &mut p.n;"
+    , "    if flag { r = &mut p.n; } else { r = &mut q.n; };"
+    , "    *r = 5;"
+    , "    return p.n + q.n;"
+    , "};"
+    , "return joinedLocal(true) + joinedInvariant(false);"
+    ]
+
+referenceFromAndLoopParity :: IO TestResult
+referenceFromAndLoopParity = withProbe $ \exe -> compareScalarFunctions exe
+    [ ("idMutRef", ["ExecutionStep::Assign"])
+    , ("loRef", ["ExecutionStep::ApplyFresh"])
+    , ("fromCaller", ["ExecutionStep::Assign", "ExecutionStep::ApplyFresh"])
+    , ("loopRebound", ["ExecutionEnd::Loop", "ExecutionStep::Assign"])
+    , ("loopHeldOnly", ["ExecutionEnd::Loop", "ExecutionStep::Havoc"])
+    ] $ unlines
+    [ "struct Pair { a: Int, b: Int };"
+    , "struct Hold { r: &mut Int };"
+    , "fn idMutRef(n: &mut Int) -> &mut Int from n [{ }] [{ }] { return n; };"
+    , "fn loRef(p: &Pair) -> &Int from p [{ }] [{ affirm *return = p.a; }] { return &p.a; };"
+    , "fn fromCaller() -> Int [{ }] [{ affirm return = 12; }] {"
+    , "    x = 1;"
+    , "    r = idMutRef(&mut x);"
+    , "    *r = 7;"
+    , "    p = Pair { a: 5, b: 2 };"
+    , "    q = loRef(&p);"
+    , "    return x + *q;"
+    , "};"
+    , "fn loopRebound() -> Int [{ }] [{ affirm return >= 0; }] {"
+    , "    p = Pair { a: 0, b: 7 };"
+    , "    q = &mut p;"
+    , "    i = 0;"
+    , "    while i < 3 [{ affirm i >= 0; affirm i <= 3; affirm p.a >= 0; affirm p.b = 7; }] shrinks 3 - i {"
+    , "        (*q).a = (*q).a + 1;"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return p.a + p.b;"
+    , "};"
+    , "fn loopHeldOnly() -> Int [{ }] [{ affirm return = 7; }] {"
+    , "    p = Pair { a: 0, b: 7 };"
+    , "    h = Hold { r: &mut p.a };"
+    , "    i = 0;"
+    , "    while i < 3 [{ affirm i >= 0; affirm i <= 3; affirm p.b = 7; }] shrinks 3 - i {"
+    , "        *h.r = i + 1;"
+    , "        i = i + 1;"
+    , "    };"
+    , "    return p.b;"
+    , "};"
+    , "return fromCaller() + loopRebound() + loopHeldOnly();"
+    ]
+
 scalarBlockRefusalParity :: IO TestResult
 scalarBlockRefusalParity = withProbe $ \exe -> case compileSource "return 0;" of
     Error e -> pure (Just e)
@@ -2146,7 +2893,8 @@ compareScalarProgram exe name modifyWire p = case scalarFixture modifyWire p of
         Ok functions -> case lookup name functions of
             Nothing -> pure (Just ("Haskell did not encode function " ++ name))
             Just expected -> do
-                actual <- runWithInputFull exe ("execution-blocks " ++ name ++ "\n" ++ input)
+                let argName = if ' ' `elem` name then quote name else name
+                actual <- runWithInputFull exe ("execution-blocks " ++ argName ++ "\n" ++ input)
                 pure (testAssertEq actual (ExitSuccess, expected, ""))
 
 compareProofRule :: FilePath -> String -> String -> IO TestResult
@@ -2169,3 +2917,506 @@ compareProofRuleProgram exe rule required program =
             Nothing -> pure (Just ("Haskell did not encode rule " ++ rule))
         (Error e, _) -> pure (Just e)
         (_, Error e) -> pure (Just e)
+
+prettyProofNotesParity :: IO TestResult
+prettyProofNotesParity = withProbe $ \exe -> case prettyProofNotesFixture of
+    Error e -> pure (Just e)
+    Ok (input, expectedProofs, expectedNotes) -> do
+        r1 <- runWithInputFull exe ("render-proofs\n" ++ input)
+        r2 <- runWithInputFull exe ("notes-test\n" ++ input)
+        pure $ testAssertEq r1 (ExitSuccess, expectedProofs, "")
+            `orElse` testAssertEq r2 (ExitSuccess, expectedNotes, "")
+
+prettyProofNotesFixture :: Result (String, String, String) String
+prettyProofNotesFixture = scalarFixture id program `bindResult` \(input, decoded) ->
+    prepareEncodedTexts (Right [("f", (unnotedBlocks, MInt 0, 0))]) `bindResult` \encoded ->
+        case encoded of
+            [(_, serialized)] ->
+                let expectedProofs = unlines (renderProgramProofs decoded)
+                    firstProofText = case firstEntryAssert decoded of
+                        Just p -> renderVarProof p
+                        Nothing -> "fallback"
+                    expectedNotes = unlines
+                        ( renderProgramTypesAndExprs decoded
+                            ++ [ "note b0s0 FOUND first note"
+                               , "note b0s1 FOUND renamed note"
+                               , "note b0s2 NONE"
+                               , "note b0s3 FOUND " ++ firstProofText
+                               , "note b0s4 NONE"
+                               , "note b0neg NONE"
+                               , "note b1inv FOUND the invariant i <= n of the loop at block 1"
+                               , "note b1meas FOUND that the measure of the loop at block 1 (its shrinks) is not negative and smaller after each iteration"
+                               , "note b1fall FOUND post-check step"
+                               , "note b1unnoted NONE"
+                               , "note noblock NONE"
+                               , "note nofn NONE"
+                               , "stripped " ++ drop 6 serialized
+                               , "nonData i 42 "
+                               ]
+                        )
+                 in Ok (input, expectedProofs, expectedNotes)
+            other -> Error ("unexpected serialized wire blocks: " ++ show other)
+  where
+    l = M.Local
+    bb = M.BlockId
+    at = S.ATerm
+    bv = S.BVar
+    ct = S.CTerm
+    bi b = ct (builtinFunct b)
+    app b xs = S.FApp (bi b) xs
+    bin b x y = app b [x, y]
+    un b x = app b [x]
+    rel r x y = bin (T.Rel r) x y
+    pInt n = ct (S.VInt n)
+    pBool b = ct (S.VBool b)
+    eBi b = S.Val (builtinFunct b)
+    eApp b xs = S.F (eBi b) xs
+    nativeFnVal = S.VFunct ["u", "v"] [] [] (S.NativeFunct (T.Signature [TInt, TInt] TInt [] [] [] []) Nothing []) []
+
+    -- Arithmetic precedence, associativity, unary minus, relations, logical connectives, and !
+    precedenceProofs =
+        [ rel T.Eq (bin T.Plus (bin T.Plus (at "a") (at "b")) (at "c")) (bin T.Plus (at "a") (bin T.Plus (at "b") (at "c")))
+        , rel T.NotEq (bin T.Minus (bin T.Minus (at "a") (at "b")) (at "c")) (bin T.Minus (at "a") (bin T.Minus (at "b") (at "c")))
+        , rel T.Lt (bin T.Times (bin T.Times (at "a") (at "b")) (at "c")) (bin T.Times (at "a") (bin T.Times (at "b") (at "c")))
+        , rel T.LtEq (bin T.Div (bin T.Div (at "a") (at "b")) (at "c")) (bin T.Div (at "a") (bin T.Div (at "b") (at "c")))
+        , rel T.Gt (bin T.Mod (bin T.Mod (at "a") (at "b")) (at "c")) (bin T.Mod (at "a") (bin T.Mod (at "b") (at "c")))
+        , rel T.GtEq (bin T.Times (bin T.Plus (at "a") (at "b")) (bin T.Minus (at "c") (at "d"))) (bin T.Plus (at "a") (bin T.Times (at "b") (at "c")))
+        , rel T.Eq (bin T.Minus (pInt 0) (bin T.Minus (at "a") (at "b"))) (bin T.Minus (pInt 0) (at "a"))
+        , rel T.Eq (rel T.Eq (at "a") (at "b")) (rel T.NotEq (at "c") (at "d"))
+        , bin T.And (bin T.Or (at "p") (at "q")) (bin T.Or (at "r") (at "s"))
+        , bin T.Or (bin T.And (at "p") (at "q")) (at "r")
+        , rel T.Eq (bin T.And (at "p") (at "q")) (bin T.Or (at "r") (at "s"))
+        , un T.Not (un T.Not (at "flag"))
+        , un T.Not (bin T.Plus (at "a") (at "b"))
+        , un T.Not (bin T.And (at "p") (at "q"))
+        , un T.Not (un (T.Field Nothing "ok") (at "rec"))
+        , un T.Not (un (T.Is "Choice::Empty") (at "c"))
+        , un T.Not (S.Forall "k" [] (rel T.Eq (bv "k") (bv "k")))
+        ]
+
+    -- Quantifiers, sequence ops, variants, casts, fields, ctors, calls, constants, sourceName/sourceVariable
+    termProofs =
+        [ S.Forall "j"
+            [rel T.GtEq (bv "j") (bin T.Plus (at "a") (pInt 1)), rel T.Lt (bv "j") (bin T.Times (at "b") (pInt 2))]
+            (rel T.Eq (bin T.Get (at "xs") (bv "j")) (pInt 0))
+        , S.Forall "i" [rel T.GtEq (bv "i") (pInt 0)] (rel T.Lt (bv "i") (un T.Size (at "xs")))
+        , S.Forall "k" [] (rel T.GtEq (bv "k") (bv "k"))
+        , rel T.Eq
+            (S.Forall "i" [rel T.GtEq (bv "i") (pInt 0), rel T.Lt (bv "i") (at "n")] (rel T.GtEq (bv "i") (pInt 0)))
+            (pBool True)
+        , rel T.Eq (un T.First (bin T.Push (un T.Pop (at "xs")) (un T.Last (at "xs"))))
+            (bin T.Get (app T.Set [at "xs", pInt 0, bin T.NewArray (pInt 3) (pInt 7)]) (pInt 0))
+        , rel T.Eq (un T.ArrayFrom (ct (S.VList [S.VInt 1, S.VInt 2]))) (un T.BytesFrom (ct (S.VList [S.VInt 65, S.VInt 66])))
+        , un (T.Is "Choice::Wrap") (bin T.Plus (at "a") (at "b"))
+        , rel T.Eq (un (T.Is "Choice::Empty") (at "c")) (pBool False)
+        , rel T.Eq (un (T.Project "Choice::Wrap" "val") (un (T.Cast "Choice::Wrap") (at "c"))) (un (T.Field (Just "Pair") "left") (bin T.Plus (at "x") (at "y")))
+        , rel T.Eq (app (T.Ctor "Choice::Empty" [] []) []) (app (T.Ctor "Pair" [] ["left", "right"]) [pInt 1, pInt 2])
+        , rel T.Eq (app (T.Ctor "Pair" [] ["left", "right"]) [pInt 1]) (S.FApp (ct (S.VFnRef "helper")) [at "a", at "b"])
+        , rel T.Eq (S.FApp (ct nativeFnVal) [pInt 1, pInt 2]) (ct nativeFnVal)
+        , rel T.Eq (ct (S.VData "Unit" [])) (ct (S.VData "Pt" [("x", S.VInt (-9223372036854775808)), ("y", S.VInt 999999999999999999999999)]))
+        , rel T.Eq (ct (S.VList [])) (ct (S.VList [S.VInt 0, S.VBool True, S.VBool False]))
+        , rel T.Eq (at "$hi i") (at "$lo i")
+        , rel T.Eq (at "$hi $index line 4") (at "$lo $index line 4")
+        , rel T.Eq (at "$list line 7") (at "$index line 7")
+        , rel T.Eq (at "$local 12 x") (at "$local 1 $local 2 nested")
+        , rel T.Eq (at "$local nospace") (bv "$local 9 rawBinder")
+        ]
+
+    -- Word conversions, pointer/block/uninit builtins, bitwise/shift/system/IO/memory builtins
+    builtinProofs =
+        [ rel T.Eq (bin T.Get (un T.BlockFilled (at "blk")) (at "i")) (pBool True)
+        , rel T.Eq (bin T.Get (un T.BlockContents (at "blk")) (at "i")) (pInt 9)
+        , rel T.Eq (un T.BlockFilled (at "blk")) (un T.BlockContents (at "blk"))
+        , rel T.Eq (un (T.ToWord False 8) (at "x")) (un (T.FromWord False 8) (at "b"))
+        , rel T.Eq (un (T.ToWord True 8) (un (T.ToWord True 16) (un (T.ToWord True 32) (at "x"))))
+            (un (T.FromWord True 8) (un (T.FromWord False 16) (un (T.FromWord False 32) (at "y"))))
+        , rel T.Eq (bin T.BitAnd (bin T.BitOr (at "a") (at "b")) (bin T.BitXor (bin T.Shl (at "a") (pInt 2)) (bin T.Lshr (at "b") (pInt 1)))) (pInt 0)
+        , rel T.Eq (app T.AddrNull []) (bin T.AddrOffset (un T.AddrFromInt (un T.AddrToInt (un T.AddrCast (at "p")))) (pInt 1))
+        , rel T.Eq (un T.AddrAlloc (pInt 4)) (un T.AllocPair (pInt 4))
+        , rel T.Eq (bin T.AddrGet (at "p") (at "b")) (app T.AddrWrite [at "p", at "b", pInt 1])
+        , rel T.Eq (bin T.AddrTake (at "p") (at "b")) (bin T.TakePair (at "p") (at "b"))
+        , rel T.Eq (bin T.AddrDropValue (at "p") (at "b")) (app T.AddrDropRange [at "p", at "b", pInt 0, pInt 1])
+        , rel T.Eq (app T.AddrResize [at "p", at "b", pInt 8]) (app T.ResizePair [at "p", at "b", pInt 8])
+        , rel T.Eq (bin T.AddrFree (at "p") (at "b")) (bin T.SplitPair (at "b") (pInt 2))
+        , rel T.Eq (un T.BlockNew (pInt 4)) (bin T.BlockTaken (at "b") (pInt 0))
+        , rel T.Eq (bin T.BlockResized (at "b") (pInt 8)) (bin T.BlockJoin (bin T.BlockSplitLo (at "b") (pInt 2)) (bin T.BlockSplitHi (at "b") (pInt 2)))
+        , rel T.Eq (bin T.BlockAssume (at "p") (pInt 4)) (bin T.BlockAssumeShared (at "p") (pInt 4))
+        , rel T.Eq (un T.BlockCast (at "b")) (un T.BlockBase (at "b"))
+        , rel T.Eq (un T.BlockCap (at "b")) (un T.BlockOrigin (at "b"))
+        , rel T.Eq (un T.BlockStart (at "b")) (bin T.Plus (un T.BlockExtent (at "b")) (un T.BlockCount (at "b")))
+        , rel T.Eq (app T.UninitEmpty []) (un T.UninitNew (pInt 5))
+        , rel T.Eq (un T.UninitGet (at "u")) (un T.UninitTake (at "u"))
+        , rel T.Eq (un T.UninitDiscard (at "u")) (bin T.Plus (un T.UninitFilled (at "u")) (un T.UninitAt (at "u")))
+        , rel T.Eq (app T.Replace [at "xs", pInt 0, pInt 1]) (bin T.Within (at "a") (at "b"))
+        , rel T.Eq (un T.ArrayFromList (at "xs")) (bin T.NewBoxedArray (pInt 2) (pInt 0))
+        , rel T.Eq (app T.NewEmptyArray []) (un T.Unsize (un T.NewBox (un T.UnBox (at "bx"))))
+        , rel T.Eq (un T.CloneOf (at "x")) (un T.OldOf (un T.DerefOf (un T.BorrowOf (un T.BorrowMutOf (at "x")))))
+        , rel T.Eq (un T.WriteByte (at "b")) (bin T.Plus (un T.WriteError (at "b")) (app T.ReadByte []))
+        , rel T.Eq (app T.ArgCount []) (bin T.ArgByte (pInt 0) (pInt 0))
+        , rel T.Eq (un T.PathByte (at "b")) (bin T.Plus (app T.FileLoad []) (un T.FileByte (pInt 0)))
+        , rel T.Eq (un T.StoreByte (at "b")) (app T.FileStore [])
+        , rel T.Eq (app T.Syscall0 [pInt 1]) (app T.Syscall1 [pInt 1, pInt 2])
+        , rel T.Eq (app T.Syscall2 [pInt 1, pInt 2, pInt 3]) (app T.Syscall3 [pInt 1, pInt 2, pInt 3, pInt 4])
+        , rel T.Eq (app T.Syscall4 [pInt 1, pInt 2, pInt 3, pInt 4, pInt 5]) (app T.Syscall5 [pInt 1, pInt 2, pInt 3, pInt 4, pInt 5, pInt 6])
+        , rel T.Eq (app T.Syscall6 [pInt 1, pInt 2, pInt 3, pInt 4, pInt 5, pInt 6, pInt 7]) (app T.RuntimeState [])
+        , rel T.Eq (un T.RawLoadInt (at "p")) (bin T.RawStoreInt (at "p") (pInt 1))
+        , rel T.Eq (un T.RawLoadByte (at "p")) (bin T.RawStoreByte (at "p") (at "b"))
+        ]
+
+    -- Expressions covering proofExpression, Ascribed over proof, IfExpr, BlockExpr, Ascribed over non-proof, F with builtin/non-builtin head
+    defineExprs =
+        [ ("d_proof", eApp T.Plus [S.Var "a", eApp T.Times [S.Var "b", S.Var "c"]])
+        , ("d_asc_proof", S.Ascribed (S.Var "$local 3 x") TInt)
+        , ("d_if", S.IfExpr (S.Var "flag") (S.Val (S.VInt 1)) (S.Val (S.VInt 2)))
+        , ("d_block", S.BlockExpr [] (S.Var "a"))
+        , ("d_asc_if", S.Ascribed (S.IfExpr (S.Var "flag") (S.Val (S.VInt 1)) (S.Val (S.VInt 2))) (T.SyntaxList (TParam "T")))
+        , ("d_f_bi", eApp T.Plus [S.IfExpr (S.Var "flag") (S.Val (S.VInt 1)) (S.Val (S.VInt 2)), S.Val (S.VInt 3)])
+        , ("d_f_fn", S.F (S.Var "helper") [S.IfExpr (S.Var "flag") (S.Val (S.VInt 1)) (S.Val (S.VInt 2))])
+        ]
+
+    -- Local types covering every Type and Size constructor in Pretty.renderType / renderSize
+    sampleTypes =
+        [ TInt, TByte, TBool
+        , TWord True 8, TWord True 16, TWord True 32, TWord False 16, TWord False 32
+        , T.SyntaxList (TParam "T")
+        , T.SyntaxBox (TVar 0)
+        , TAddr TInt, TBlock TByte, TUninit TBool
+        , TArrayOf TInt (T.SizeConst 4), TArrayOf TInt T.SizeAny, TArrayOf TInt (T.SizeParam "n"), TArrayOf TInt (T.SizeVar 3)
+        , TRef TInt, TMutRef TInt
+        , TParam "T"
+        , TForall ["n"] ["T", "U"] (TFn [TParam "T"] (TParam "U"))
+        , TFn [TInt, TBool] TByte
+        , TFnContract [TInt, TBool] TInt (T.FnContract ["x", ""] [] [])
+        , TBoxedClosure False (TFn [TInt] TInt)
+        , TBoxedClosure True (TFn [TInt] TInt)
+        , TNamed "Wrap" [T.ArgType (TParam "T"), T.ArgSize (T.SizeConst 2)]
+        , TNamed "Holder" [T.ArgType (TBoxedClosure False (TFn [TInt] TInt)), T.ArgType (TParam "T"), T.ArgSize (T.SizeParam "k")]
+        , TNamed "lower" []
+        , TVariant "Choice::Wrap"
+        , TVar 5
+        ]
+
+    helperSpec = M.emptySpec
+        { M.specRequires = [S.ProofAssert (head precedenceProofs), S.Assume (rel T.Gt (at "x") (pInt 0))]
+        , M.specEnsures = [S.ProofAssert (rel T.GtEq (at "return") (at "$local 4 x"))]
+        , M.specLoops = Map.singleton (bb 1) (M.LoopSpec [S.ProofAssert (head termProofs), S.Assume (rel T.LtEq (at "$lo i") (at "$hi i"))] Nothing Map.empty (bb 1))
+        }
+    helperFn = M.Function "helper" [l 1] (Just TInt)
+        (Map.fromList [(l i, M.LocalDecl ty Nothing) | (i, ty) <- zip [0..] sampleTypes])
+        (Map.fromList
+            [ (bb 0, M.BasicBlock ([M.Ghost Map.empty (M.GhostValidation (S.ProofAssert p)) | p <- precedenceProofs] ++ [M.Ghost Map.empty (M.GhostValidation (S.AssignProofVar n e)) | (n, e) <- defineExprs]) (M.Goto (bb 1)))
+            , (bb 1, M.BasicBlock [setInt 0 0] M.Return)
+            ])
+        [] [] [] [] [] helperSpec
+
+    ruleStmt = M.Ghost Map.empty (M.GhostProof "prettyRule" ["a", "b"]
+        [S.ProofAssert (rel T.GtEq (at "a") (pInt 0))]
+        [S.ProofAssert (rel T.GtEq (bin T.Plus (at "a") (at "b")) (pInt 0))]
+        [S.Assume (rel T.GtEq (at "b") (pInt 0)), S.ProofAssert (bin T.And (bin T.Or (at "p") (at "q")) (at "r"))])
+
+    mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock
+            ([M.Ghost Map.empty (M.GhostValidation (S.ProofAssert p)) | p <- termProofs ++ builtinProofs]
+                ++ [M.Ghost Map.empty (M.GhostValidation (S.Assume (rel T.NotEq (at "$local 7 y") (pInt 0)))), ruleStmt, setInt 0 0])
+            M.Return))
+        [] [] [] [] [] M.emptySpec
+
+    program = M.Program Map.empty (Map.singleton "helper" helperFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+
+    renderVal prefix v = case v of
+        S.ProofAssert p -> [prefix ++ " affirm " ++ renderVarProof p]
+        S.Assume p -> [prefix ++ " assume " ++ renderVarProof p]
+        _ -> []
+    renderFnProofs fn =
+        let name = M.fnName fn
+            sp = M.fnSpec fn
+         in concatMap (renderVal ("fn " ++ name ++ " requires")) (M.specRequires sp)
+            ++ concatMap (renderVal ("fn " ++ name ++ " ensures")) (M.specEnsures sp)
+            ++ concat [concatMap (renderVal ("fn " ++ name ++ " loop " ++ show hid)) (M.loopInvariant ls) | (M.BlockId hid, ls) <- Map.toAscList (M.specLoops sp)]
+            ++ concat [renderBlockProofs name bid stmts | (M.BlockId bid, M.BasicBlock stmts _) <- Map.toAscList (M.fnBlocks fn)]
+    renderBlockProofs name bid = concatMap $ \s -> case s of
+        M.Ghost _ (M.GhostValidation v) -> renderVal ("fn " ++ name ++ " block " ++ show bid) v
+        M.Ghost _ (M.GhostProof rname _ ins outs body) ->
+            concatMap (renderVal ("rule " ++ rname ++ " in")) ins
+                ++ concatMap (renderVal ("rule " ++ rname ++ " body")) body
+                ++ concatMap (renderVal ("rule " ++ rname ++ " out")) outs
+        _ -> []
+    renderProgramProofs p = concatMap renderFnProofs (Map.elems (M.progFunctions p) ++ [M.progMain p])
+
+    firstEntryAssert p = case [pr | (_, M.BasicBlock stmts _) <- Map.toAscList (M.fnBlocks (M.progMain p)), M.Ghost _ (M.GhostValidation (S.ProofAssert pr)) <- stmts] of
+        (pr : _) -> Just pr
+        [] -> Nothing
+
+    renderFnTypesAndExprs fn =
+        let name = M.fnName fn
+         in ["type " ++ name ++ " " ++ show lid ++ " " ++ renderType (M.localType decl) | (M.Local lid, decl) <- Map.toAscList (M.fnLocals fn)]
+            ++ ["expr " ++ name ++ " block " ++ show bid ++ " " ++ vname ++ " = " ++ renderExpression expr
+                | (M.BlockId bid, M.BasicBlock stmts _) <- Map.toAscList (M.fnBlocks fn)
+                , M.Ghost _ (M.GhostValidation (S.AssignProofVar vname expr)) <- stmts]
+    renderProgramTypesAndExprs p = concatMap renderFnTypesAndExprs (Map.elems (M.progFunctions p) ++ [M.progMain p])
+
+    mCheck r a b = MData "ExecutionStep::Check"
+        [ ("relation", MInt r)
+        , ("left", MData "ValueRef::Local" [("local", MInt a)])
+        , ("right", MData "ValueRef::Local" [("local", MInt b)])
+        ]
+    unnotedBlocks = MList
+        [ MData "ExecutionBlock"
+            [ ("id", MInt 0)
+            , ("steps", MList [mCheck 0 1 2, mCheck 1 1 2, mCheck 2 1 2, mCheck 3 1 2])
+            , ("end", MData "ExecutionEnd::Done" [])
+            ]
+        , MData "ExecutionBlock"
+            [ ("id", MInt 1)
+            , ("steps", MList [mCheck 0 0 0, mCheck 0 0 0, mCheck 0 1 2, mCheck 0 0 0])
+            , ("end", MData "ExecutionEnd::Loop"
+                [ ("exit", MInt 2)
+                , ("body", MInt 1)
+                , ("region", MList [MInt 1])
+                , ("checks", MList [mCheck 3 1 2, mCheck 2 1 2])
+                ])
+            ]
+        ]
+
+formatProgramEncoding :: Either String [(String, (MirValue, MirValue, Integer))] -> Result String String
+formatProgramEncoding encoded = case encoded of
+    Left msg -> Ok ("ERR: " ++ msg ++ "\n")
+    Right entries -> case prepareEncodedTexts (Right entries) of
+        Error e -> Error e
+        Ok texts -> Ok ("OK " ++ show (length texts) ++ "\n"
+            ++ concat ["ENTRY " ++ quote n ++ " " ++ show (length t) ++ "\n" ++ t ++ "\n" | (n, t) <- texts])
+
+compareProgramEncoding :: FilePath -> Bool -> M.Program -> IO TestResult
+compareProgramEncoding exe physical prog = case scalarFixture id prog of
+    Error e -> pure (Just e)
+    Ok (input, decoded) -> case formatProgramEncoding (encodePrepared physical decoded) of
+        Error e -> pure (Just e)
+        Ok expected -> do
+            let cmd = if physical then "encode-program-physical" else "encode-program"
+            actual <- runWithInputFull exe (cmd ++ "\n" ++ input)
+            pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+compareObligationNote :: FilePath -> Bool -> String -> M.Program -> String -> Int -> Int -> IO TestResult
+compareObligationNote exe physical input decoded fnName blk stp = do
+    let expected = case obligationNotePrepared physical decoded fnName blk stp of
+            Just text -> "FOUND " ++ text ++ "\n"
+            Nothing -> "NONE\n"
+        cmd = if physical then "obligation-note-physical" else "obligation-note"
+    actual <- runWithInputFull exe (cmd ++ " " ++ quote fnName ++ " " ++ show blk ++ " " ++ show stp ++ "\n" ++ input)
+    pure (testAssertEq actual (ExitSuccess, expected, ""))
+
+encodeProgramMultiParity :: IO TestResult
+encodeProgramMultiParity = withProbe $ \exe -> do
+    r1 <- case compileSource multiSrc of
+        Error e -> pure (Just e)
+        Ok prog -> case scalarFixture id prog of
+            Error e -> pure (Just e)
+            Ok (_, decoded) -> case encodePrepared False decoded of
+                Left err -> pure (Just ("Haskell encodePrepared failed on multiSrc: " ++ err))
+                Right entries ->
+                    let names = map fst entries
+                        required = ["addOne", "applyFn", "bump", "sumTo", "unwrapChoice", "function conversion addOne #1", "rule incGt", "main"]
+                        missing = filter (`notElem` names) required
+                    in if not (null missing)
+                        then pure (Just ("multiSrc missing expected entries: " ++ show missing ++ " in " ++ show names))
+                        else compareProgramEncoding exe False prog
+    r2 <- case scalarFixture id physProg of
+        Error e -> pure (Just e)
+        Ok (_, decoded) -> case encodePrepared True decoded of
+            Left err -> pure (Just ("Haskell encodePrepared True failed on physProg: " ++ err))
+            Right entries ->
+                let names = map fst entries
+                in if names /= ["idGeneric", "main"]
+                    then pure (Just ("physProg unexpected entries: " ++ show names))
+                    else compareProgramEncoding exe True physProg
+    pure (r1 `orElse` r2)
+  where
+    l = M.Local
+    bb = M.BlockId
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    physFn = M.Function "idGeneric" [l 1, l 2] (Just TInt)
+        (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl (TParam "T") (Just "x")), (l 2, M.LocalDecl TInt (Just "n"))])
+        (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (M.Copy (l 2)))] M.Return))
+        [] ["T"] [] [] [] M.emptySpec
+    physMain = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock
+            [ M.Ghost Map.empty (M.GhostFunction "idGeneric" "idGeneric" False)
+            , set 0 (M.Use (int 7))
+            ] M.Return))
+        [] [] [] [] [] M.emptySpec
+    physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    multiSrc = unlines
+        [ "struct Pos { v: Int } invariant [{ affirm v >= 0; }];"
+        , "enum Choice { Num { n: Int }, Empty };"
+        , "proof incGt(a) [{ affirm a >= 0; }] [{ affirm a + 1 > 0; }] { affirm a + 1 > 0; };"
+        , "fn addOne(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = x + 1; }] { return x + 1; };"
+        , "fn bump(x: &mut Int) -> Int [{ affirm *x >= 0; }] [{ affirm *x = old(*x) + 1; }] { *x = *x + 1; return *x; };"
+        , "fn applyFn(f: fn(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= x; }], v: Int) -> Int [{ affirm v >= 0; }] [{ affirm return >= v; }] { return f(v); };"
+        , "fn sumTo(n: Int) -> Int [{ affirm n >= 0; }] {"
+        , "    s = 0; i = 0;"
+        , "    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { s = s + i; i = i + 1; };"
+        , "    return s;"
+        , "};"
+        , "fn unwrapChoice(c: Choice) -> Int {"
+        , "    if c is Choice::Num { return (c as Choice::Num).n; };"
+        , "    return 0;"
+        , "};"
+        , "p = Pos { v: 2 };"
+        , "x = p.v;"
+        , "bump(&mut x);"
+        , "a = applyFn(addOne, x);"
+        , "b = sumTo(a);"
+        , "c = unwrapChoice(Choice::Num { n: b });"
+        , "return c;"
+        ]
+
+encodeProgramRefusalParity :: IO TestResult
+encodeProgramRefusalParity = withProbe $ \exe -> do
+    results <- mapM (checkCase exe) cases
+    pure (foldr orElse Nothing results)
+  where
+    l = M.Local
+    bb = M.BlockId
+    int = M.Const . M.CInt
+    set d = M.Assign (l d)
+    okMain stmts = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock (stmts ++ [set 0 (M.Use (int 0))]) M.Return))
+        [] [] [] [] [] M.emptySpec
+    mkProg fns mainFn = M.Program Map.empty (Map.fromList fns) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    leafFn name = M.Function name [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (int 1))] M.Return))
+        [] [] [] [] [] M.emptySpec
+    mainWithParams = mkProg [] (M.Function "main" [l 1] (Just TInt)
+        (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl TInt (Just "x"))])
+        (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (int 0))] M.Return))
+        [] [] [] [] [] M.emptySpec)
+    mainWithContract = mkProg [] (M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (int 0))] M.Return))
+        [] [] [] [] [] (M.emptySpec { M.specRequires = [S.ProofAssert (S.FApp (S.CTerm (builtinFunct (T.Rel T.Eq))) [S.CTerm (S.VInt 0), S.CTerm (S.VInt 0)])] }))
+    dupNameProg = mkProg [("f#1", leafFn "f#1"), ("f#2", leafFn "f#2")]
+        (okMain [M.Ghost Map.empty (M.GhostFunction "f#1" "f" False), M.Ghost Map.empty (M.GhostFunction "f#2" "f" False)])
+    builtinNameProg = mkProg [("size", leafFn "size")]
+        (okMain [M.Ghost Map.empty (M.GhostFunction "size" "size" False)])
+    missingDefProg = mkProg [("orphan", leafFn "orphan")] (okMain [])
+    missingCalleeFn = M.Function "caller" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
+        (Map.fromList
+            [ (bb 0, M.BasicBlock [] (M.Call (M.Const (M.CFn "nope")) [] (l 0) (bb 1)))
+            , (bb 1, M.BasicBlock [] M.Return)
+            ])
+        [] [] [] [] [] M.emptySpec
+    missingCalleeProg = mkProg [("caller", missingCalleeFn)]
+        (okMain [M.Ghost Map.empty (M.GhostFunction "caller" "caller" False)])
+    divThunkFn = M.Function "divThunk" [l 1, l 2] (Just TInt)
+        (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl TInt (Just "cap")), (l 2, M.LocalDecl TInt (Just "x"))])
+        (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (M.Copy (l 2)))] M.Return))
+        [] [] [l 1] [] [] (M.emptySpec { M.specTermination = Just S.MayDiverge })
+    boxedDivProg = mkProg [("divThunk", divThunkFn)]
+        (M.Function "main" [] (Just TInt)
+            (Map.fromList
+                [ (l 0, M.LocalDecl TInt Nothing)
+                , (l 1, M.LocalDecl TInt Nothing)
+                , (l 2, M.LocalDecl (TBoxedClosure False (TFn [TInt] TInt)) Nothing)
+                ])
+            (Map.singleton (bb 0) (M.BasicBlock
+                [ M.Ghost Map.empty (M.GhostFunction "divThunk" "divThunk" False)
+                , set 1 (M.Use (int 0))
+                , set 2 (M.PackClosure (M.Move (l 1)) "divThunk")
+                , set 0 (M.Use (int 0))
+                ] M.Return))
+            [] [] [] [] [] M.emptySpec)
+    physLogicalProg = M.Program Map.empty Map.empty
+        (M.Function "main" [] (Just TInt)
+            (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl (TNamed "List" [T.ArgType TInt]) Nothing)])
+            (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.ListOp M.Length [M.Copy (l 1)])] M.Return))
+            [] [] [] [] [] M.emptySpec)
+        Map.empty Map.empty Map.empty Map.empty Map.empty (Map.fromList [("List", "List"), ("Box", "Box")]) Nothing
+    cycleSrc = unlines
+        [ "fn f(g: fn(Int) -> Int, x: Int) -> Int { return g(x); };"
+        , "fn h(x: Int) -> Int { return f(h, x); };"
+        , "return h(1);"
+        ]
+    cases =
+        [ ("mainWithParams", False, Right mainWithParams, "a main function with parameters")
+        , ("mainWithContract", False, Right mainWithContract, "a contract on the program itself")
+        , ("dupName", False, Right dupNameProg, "two functions with one name")
+        , ("builtinName", False, Right builtinNameProg, "a function named like a builtin")
+        , ("missingDef", False, Right missingDefProg, "a function with no definition")
+        , ("missingCallee", False, Right missingCalleeProg, "a definition of a function that is not there")
+        , ("boxedDiverging", False, Right boxedDivProg, "a boxed closure cannot use a potentially diverging callable")
+        , ("physLogical", True, Right physLogicalProg, "an operation in main")
+        , ("indirectCycle", False, Left cycleSrc, "potential recursion through a function value in ")
+        ]
+    checkCase exe (label, physical, srcOrProg, expectedSub) = do
+        let progRes = case srcOrProg of
+                Right p -> Ok p
+                Left src -> lowerSource False src
+        case progRes of
+            Error e -> pure (Just (label ++ ": compile failed: " ++ e))
+            Ok prog -> case scalarFixture id prog of
+                Error e -> pure (Just (label ++ ": fixture failed: " ++ e))
+                Ok (_, decoded) -> case encodePrepared physical decoded of
+                    Right _ -> pure (Just (label ++ ": Haskell unexpectedly succeeded"))
+                    Left msg | not (expectedSub `isInfixOf` msg) ->
+                        pure (Just (label ++ ": unexpected Haskell refusal: " ++ msg))
+                    Left _ -> compareProgramEncoding exe physical prog
+
+obligationNoteParity :: IO TestResult
+obligationNoteParity = withProbe $ \exe -> case compileSource noteSrc of
+    Error e -> pure (Just e)
+    Ok prog -> case scalarFixture id prog of
+        Error e -> pure (Just e)
+        Ok (input, decoded) -> case encodePrepared False decoded of
+            Left err -> pure (Just ("Haskell encodePrepared failed on noteSrc: " ++ err))
+            Right entries ->
+                let probes =
+                        [ (fnName, bid, stp)
+                        | (fnName, (MList blks, _, _)) <- entries
+                        , MData _ bfields <- blks
+                        , Just (MInt bidI) <- [lookup "id" bfields]
+                        , let bid = fromIntegral bidI
+                              stepCount = case lookup "steps" bfields of Just (MList ss) -> length ss; _ -> 0
+                              checkCount = case lookup "end" bfields of
+                                  Just (MData "ExecutionEnd::Loop" lfs) -> case lookup "checks" lfs of Just (MList cs) -> length cs; _ -> 0
+                                  _ -> 0
+                              limit = max stepCount checkCount
+                        , stp <- [0 .. limit]
+                        ]
+                    notes = [(q, obligationNotePrepared False decoded fnName bid stp) | q@(fnName, bid, stp) <- probes]
+                    foundTexts = [t | (_, Just t) <- notes]
+                    requiredSubs =
+                        [ "x > 0"
+                        , "value is Choice::Num"
+                        , "size(list) > 0"
+                        , "index >= 0"
+                        , "index < size(list)"
+                        , "the invariant i >= 0 of the loop at block "
+                        , "that the measure of the loop at block "
+                        ]
+                    missingSubs = filter (\sub -> not (any (sub `isInfixOf`) foundTexts)) requiredSubs
+                    extraNoneProbes = [("main", 999, 0), ("noSuchFn", 0, 0), ("main", 0, -1)]
+                in if not (null missingSubs)
+                    then pure (Just ("obligationNoteParity missing expected note kinds: " ++ show missingSubs ++ " in " ++ show foundTexts))
+                    else do
+                        let selected =
+                                [ (fnName, bid, stp)
+                                | ((fnName, bid, stp), Just _) <- notes
+                                ] ++ take 4 [q | (q, Nothing) <- notes] ++ extraNoneProbes
+                        results <- mapM (\(fnName, bid, stp) -> compareObligationNote exe False input decoded fnName bid stp) selected
+                        pure (foldr orElse Nothing results)
+  where
+    noteSrc = unlines
+        [ "enum Choice { Num { n: Int }, Empty };"
+        , "fn checkAll(c: Choice, xs: &List<Int>, n: Int) -> Int [{ affirm size(xs) > 0; affirm n >= 0; }] {"
+        , "    x = 5;"
+        , "    affirm x > 0;"
+        , "    h = first(xs);"
+        , "    g = get(xs, 0);"
+        , "    s = 0; i = 0;"
+        , "    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { s = s + i; i = i + 1; };"
+        , "    if c is Choice::Num { return (c as Choice::Num).n + h + g + s; };"
+        , "    return h + g + s;"
+        , "};"
+        , "xs = [1, 2];"
+        , "return checkAll(Choice::Num { n: 3 }, &xs, 2);"
+        ]

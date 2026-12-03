@@ -1,19 +1,21 @@
 import data::ast::ast { AstNode };
-import data::reader::reader { nameValue };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { word, intToken };
-import mir::pack::proofs { termItems };
 import mir::encode::proofs { forallFactSteps, proofCheck, proofValue };
 import mir::encode::sequencefacts { addFreeNames, binaryProof, indexedRead };
-import mir::encode::wire { BuildState, StepsResult, WireVal, fresh, wInt, wList, wData, step };
+import mir::encode::types { ProgramEnv, SharedEnvData, splitEnvLookup };
+import mir::encode::wire {
+    ArenaStepsResult, BuildState, SplitEnv, WireVal, fresh, isFnConstTokens,
+    splitNameValue, splitTermItems, step, wData, wInt, wList
+};
 import mir::encode::templatenodes { TemplateStep, templateStart, addTemplateStep, templateRelation };
 
 struct Capture { ok: Bool, state: BuildState, env: List<EnvEntry>, steps: List<WireVal> };
 
-fn copyFreeName(env: &List<EnvEntry>, name: &String, acc: Capture) -> Capture ~ {
-    at = entryAt(env, name);
-    if at < 0 || at >= size(env) { return Capture { ok: false, ..acc }; };
-    value = proofValue(&get(env, at).value, acc.state);
+fn copyFreeName(penv: &ProgramEnv, env: &SplitEnv, name: &String, acc: Capture) -> Capture ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, name);
+    if !lu.found { return Capture { ok: false, ..acc }; };
+    value = proofValue(&lu.value, acc.state);
     if !value.ok { return Capture { ok: false, state: value.state, ..acc }; };
     allocated = fresh(value.state);
     local = -1 - allocated.id;
@@ -22,79 +24,109 @@ fn copyFreeName(env: &List<EnvEntry>, name: &String, acc: Capture) -> Capture ~ 
     return Capture { ok: true, env: push(acc.env, binding), steps: push(acc.steps, copied), state: allocated.state };
 };
 
-struct Relations { ok: Bool, state: BuildState, steps: List<WireVal>, checks: List<WireVal> };
+struct Relations { ok: Bool, extra: List<AstNode>, state: BuildState, steps: List<WireVal>, checks: List<WireVal> };
 
-fn addRelation(arena: &List<AstNode>, env: &List<EnvEntry>, id: Int, acc: Relations) -> Relations ~ {
-    result = proofCheck(arena, env, id, acc.state);
-    if !result.ok { return Relations { ok: false, state: result.state, ..acc }; };
+fn addRelation(penv: &ProgramEnv, env: &SplitEnv, id: Int, acc: Relations) -> Relations ~ {
+    result = proofCheck(penv, acc.extra, env, id, acc.state);
+    if !result.ok { return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks }; };
     if !(result.value is WireVal::WData) || (result.value as WireVal::WData).name != "ExecutionStep::Check" {
-        return Relations { ok: false, state: result.state, ..acc };
+        return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks };
     };
     steps = acc.steps;
     for s in &result.steps { steps = push(steps, clone(s)); };
-    return Relations { ok: true, state: result.state, steps: steps, checks: push(acc.checks, result.value) };
+    return Relations { ok: true, extra: result.extra, state: result.state, steps: steps, checks: push(acc.checks, result.value) };
 };
 
-fn supportedTemplateBody(arena: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
-    rel = binaryProof(arena, id);
+fn supportedTemplateBody(base: &List<AstNode>, extra: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
+    rel = binaryProof(base, extra, id);
     if rel.relation < 0 || rel.relation > 5 || size(&rel.args) != 2 { return false; };
     if rel.relation >= 2 { return true; };
-    left = indexedRead(arena, get(&rel.args, 0), index);
+    left = indexedRead(base, extra, get(&rel.args, 0), index);
     if left.sequence >= 0 { return false; };
     if rel.relation = 1 { return true; };
-    right = indexedRead(arena, get(&rel.args, 1), index);
+    right = indexedRead(base, extra, get(&rel.args, 1), index);
     return right.sequence < 0;
 };
 
-fn assumedForall(arena: &List<AstNode>, env: &List<EnvEntry>, name: Int, guards: Int, body: Int, state: BuildState) -> StepsResult ~ {
-    guardIds = termItems(arena, guards);
-    index = nameValue(arena, name);
-    emitted = forallFactSteps(arena, env, &index, &guardIds, body, state);
+fn assumedForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ArenaStepsResult ~ {
+    guardIds = splitTermItems(&penv.baseArena, &extra, guards);
+    index = splitNameValue(&penv.baseArena, &extra, name);
+    emitted = forallFactSteps(penv, extra, env, &index, &guardIds, body, state);
     if emitted.matched {
-        if !emitted.ok { return StepsResult { ok: false, steps: [], state: emitted.state }; };
-        kept = registerForallTemplate(arena, env, &index, &guardIds, body, emitted.state);
+        if !emitted.ok { return ArenaStepsResult { ok: false, extra: emitted.extra, steps: [], state: emitted.state }; };
+        kept = registerForallTemplate(penv, emitted.extra, env, &index, &guardIds, body, emitted.state);
         if !kept.ok { return kept; };
         steps = emitted.steps;
         for s in &kept.steps { steps = push(steps, clone(s)); };
-        return StepsResult { ok: true, steps: steps, state: kept.state };
+        return ArenaStepsResult { ok: true, extra: kept.extra, steps: steps, state: kept.state };
     };
-    if !supportedTemplateBody(arena, body, &index) { return StepsResult { ok: false, steps: [], state: emitted.state }; };
-    return registerForallTemplate(arena, env, &index, &guardIds, body, emitted.state);
+    return registerForallTemplate(penv, emitted.extra, env, &index, &guardIds, body, emitted.state);
 };
 
-fn registerForallTemplate(arena: &List<AstNode>, env: &List<EnvEntry>, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> StepsResult ~ {
-    if !state.keepForalls || state.inlineDepth > 0 { return StepsResult { ok: true, steps: [], state: state }; };
-    attempted = buildForallTemplate(arena, env, index, guardIds, body, clone(state));
-    if attempted.omitted { return StepsResult { ok: true, steps: [], state: state }; };
+fn registerForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> ArenaStepsResult ~ {
+    if !state.keepForalls || state.inlineDepth > 0 { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
+    attempted = buildForallTemplate(penv, extra, env, index, guardIds, body, clone(state));
+    if attempted.omitted { return ArenaStepsResult { ok: true, extra: attempted.result.extra, steps: [], state: state }; };
     return attempted.result;
 };
 
-struct TemplateAttempt { omitted: Bool, result: StepsResult };
+struct TemplateAttempt { omitted: Bool, result: ArenaStepsResult };
 
-fn unsupportedTemplate(state: BuildState) -> TemplateAttempt ~ {
-    return TemplateAttempt { omitted: false, result: StepsResult { ok: false, steps: [], state: state } };
+fn unsupportedTemplate(extra: List<AstNode>, state: BuildState) -> TemplateAttempt ~ {
+    return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: extra, steps: [], state: state } };
 };
 
-fn buildForallTemplate(arena: &List<AstNode>, env: &List<EnvEntry>, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
-    names = addFreeNames(arena, env, body, []);
-    for id in guardIds { names = addFreeNames(arena, env, id, names); };
+fn buildForallSharedEnv(sd: &SharedEnvData, env: &SplitEnv, own: List<EnvEntry>) -> SplitEnv ~ {
+    shadowedFn = false;
+    for entry in &env.own {
+        if !isFnConstTokens(&entry.value) && sd.fnMap.contains(&entry.name) && entryAt(&own, &entry.name) < 0 {
+            shadowedFn = true;
+        };
+    };
+    if !shadowedFn {
+        return SplitEnv { own: own, sharedIdx: env.sharedIdx, onlyFnShared: true };
+    };
+    for entry in &sd.entries {
+        if isFnConstTokens(&entry.value) && entryAt(&env.own, &entry.name) < 0 && entryAt(&own, &entry.name) < 0 {
+            own = push(own, clone(entry));
+        };
+    };
+    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+fn buildForallBoundEnv(penv: &ProgramEnv, env: &SplitEnv, index: &String, marker: Int, captured: &List<EnvEntry>) -> SplitEnv ~ {
+    own = [EnvEntry { name: clone(index), value: [word("copy"), intToken(marker)] }];
+    for entry in captured { own = push(own, clone(entry)); };
+    for entry in &env.own {
+        if isFnConstTokens(&entry.value) && entryAt(&own, &entry.name) < 0 {
+            own = push(own, clone(entry));
+        };
+    };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
+        return buildForallSharedEnv(&get(penv.sharedData, env.sharedIdx), env, own);
+    };
+    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+};
+
+fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
+    names = addFreeNames(penv, &extra, env, body, []);
+    for id in guardIds { names = addFreeNames(penv, &extra, env, id, names); };
     capture = Capture { ok: true, state: state, env: [], steps: [] };
     for key in &names {
-        capture = copyFreeName(env, key, capture);
-        if !capture.ok { return unsupportedTemplate(capture.state); };
+        capture = copyFreeName(penv, env, key, capture);
+        if !capture.ok { return unsupportedTemplate(extra, capture.state); };
     };
     allocated = fresh(capture.state);
     marker = -1 - allocated.id;
-    bound = [EnvEntry { name: clone(index), value: [word("copy"), intToken(marker)] }];
-    for entry in &capture.env { bound = push(bound, clone(entry)); };
-    checked = Relations { ok: true, state: allocated.state, steps: [], checks: [] };
+    bound = buildForallBoundEnv(penv, env, index, marker, &capture.env);
+    checked = Relations { ok: true, extra: extra, state: allocated.state, steps: [], checks: [] };
     for id in guardIds {
-        checked = addRelation(arena, &bound, id, checked);
-        if !checked.ok { return unsupportedTemplate(checked.state); };
+        checked = addRelation(penv, &bound, id, checked);
+        if !checked.ok { return unsupportedTemplate(checked.extra, checked.state); };
     };
-    result = addRelation(arena, &bound, body, checked);
-    if !result.ok { return unsupportedTemplate(result.state); };
-    return finishForall(marker, capture.steps, &result.checks, &result.steps, result.state);
+    result = addRelation(penv, &bound, body, checked);
+    if !result.ok { return unsupportedTemplate(result.extra, result.state); };
+    return finishForall(result.extra, marker, capture.steps, &result.checks, &result.steps, result.state);
 };
 
 struct TemplateGuards { current: TemplateStep, guards: List<WireVal> };
@@ -104,25 +136,25 @@ fn putGuard(acc: TemplateGuards, check: &WireVal) -> TemplateGuards ~ {
     return TemplateGuards { current: TemplateStep { ok: relation.ok, state: relation.state }, guards: push(acc.guards, relation.value) };
 };
 
-fn finishForall(marker: Int, copies: List<WireVal>, checks: &List<WireVal>, apps: &List<WireVal>, state: BuildState) -> TemplateAttempt ~ {
+fn finishForall(extra: List<AstNode>, marker: Int, copies: List<WireVal>, checks: &List<WireVal>, apps: &List<WireVal>, state: BuildState) -> TemplateAttempt ~ {
     nodes = TemplateStep { ok: true, state: templateStart(marker) };
     for s in apps {
         nodes = addTemplateStep(nodes.state, s);
         if !nodes.ok {
-            return TemplateAttempt { omitted: true, result: StepsResult { ok: true, steps: [], state: state } };
+            return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: extra, steps: [], state: state } };
         };
     };
     count = size(checks);
-    if count = 0 { return unsupportedTemplate(state); };
+    if count = 0 { return unsupportedTemplate(extra, state); };
     guards = TemplateGuards { current: nodes, guards: [] };
     for i in 0..count - 1 {
         guards = putGuard(guards, get(checks, i));
-        if !guards.current.ok { return unsupportedTemplate(state); };
+        if !guards.current.ok { return unsupportedTemplate(extra, state); };
     };
     body = templateRelation(guards.current.state, get(checks, count - 1));
-    if !body.ok { return unsupportedTemplate(state); };
+    if !body.ok { return unsupportedTemplate(extra, state); };
     allocated = fresh(state);
     template = wData("ForallTemplate", [wInt(allocated.id), wList(body.state.nodes), wList(guards.guards), body.value]);
-    result = StepsResult { ok: true, steps: push(copies, step("AssumeForall", [template])), state: allocated.state };
+    result = ArenaStepsResult { ok: true, extra: extra, steps: push(copies, step("AssumeForall", [template])), state: allocated.state };
     return TemplateAttempt { omitted: false, result: result };
 };

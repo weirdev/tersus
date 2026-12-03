@@ -1,0 +1,1030 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstStatement, AstTermination, AstValidation, AstValue };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock };
+import mir::full::records { EnvEntry, entryAt };
+import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, word, wordIs };
+import mir::ownership::common { intAt, sortedOrder };
+import mir::pack::proofs { PackTerm };
+import mir::encode::analysis { AliasEffects, HeldParam, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, writeReach };
+import mir::encode::checks { localTypeOf };
+import mir::encode::composites { TypedSteps, typeSteps };
+import mir::encode::contracts { RuleState, appendSteps, calleeEnsuresContract, contractClauses, definitionEnvSplit, exprToProof, functionContract, substituteProof };
+import mir::encode::notes { maybeNotedProof, maybeWithNote };
+import mir::encode::proofbuilders { mkAssert };
+import mir::encode::proofs { proofCheck, refOperandTokens };
+import mir::encode::quantifiers { assumedForall };
+import mir::encode::references { RefContext, TypedStepsAcc, bindView, havocOne, keepsShape, loopReboundViews };
+import mir::encode::sequence { applyStep };
+import mir::encode::sequencefacts { proofBuiltin };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvLookup };
+import mir::encode::variants { variantRequirement };
+import mir::encode::wire {
+    BuildState, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, WireVal,
+    bindSplitLocal, checkStep, emptySplitEnv, fieldKey, fnTableContains, fnTableIndex, fresh, isFnConstTokens,
+    literalInt, localRef, namedFunction, operandAt, splitNameValue, splitNodeAt,
+    splitStatementAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wData, wInt, wList
+};
+
+fn loopType(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    return typeSteps(penv, fnInfo, local, acc);
+};
+
+fn compareRel(op: &String) -> Int ~ {
+    if op = "eq" { return 0; };
+    if op = "noteq" { return 1; };
+    if op = "lt" { return 2; };
+    if op = "lteq" { return 3; };
+    if op = "gt" { return 4; };
+    if op = "gteq" { return 5; };
+    return 0 - 1;
+};
+
+struct NormalRel { relation: Int, left: WireVal, right: WireVal };
+
+fn normalRelation(rel: Int, a: WireVal, b: WireVal) -> NormalRel ~ {
+    if rel = 4 { return NormalRel { relation: 2, left: b, right: a }; };
+    if rel = 5 { return NormalRel { relation: 3, left: b, right: a }; };
+    return NormalRel { relation: rel, left: a, right: b };
+};
+
+struct OptTermination { found: Bool, value: AstTermination };
+
+fn terminationAt(base: &List<AstNode>, extra: &List<AstNode>, payloadId: Int) -> OptTermination ~ {
+    bad = OptTermination { found: false, value: AstTermination::MayDiverge };
+    if payloadId < 0 { return bad; };
+    stmt = splitStatementAt(base, extra, payloadId);
+    if !(stmt is AstStatement::While) { return bad; };
+    optNode = splitNodeAt(base, extra, (stmt as AstStatement::While).t);
+    if !(optNode is AstNode::OptTermination) { return bad; };
+    opt = (optNode as AstNode::OptTermination).value;
+    if !(opt is AstOptTermination::SomeTermination) { return bad; };
+    termNode = splitNodeAt(base, extra, (opt as AstOptTermination::SomeTermination).t);
+    if !(termNode is AstNode::Termination) { return bad; };
+    return OptTermination { found: true, value: (termNode as AstNode::Termination).value };
+};
+
+fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> Bool ~ {
+    if info.name = "main" { return true; };
+    if !info.hasTerm { return false; };
+    term = terminationAt(base, extra, info.termNode);
+    return term.found && term.value is AstTermination::MayDiverge;
+};
+
+struct CondEntry { relation: Int, leftLocal: Int, rightLocal: Int };
+impl Clone for CondEntry { };
+
+struct VariantTest { found: Bool, object: List<Token>, variant: String };
+
+fn variantTestIn(block: &FullBlock, local: Int) -> VariantTest ~ {
+    bad = VariantTest { found: false, object: [], variant: "" };
+    n = size(&block.lines);
+    if n <= 1 { return bad; };
+    lastIdx = 0 - 1;
+    for i in 0..n - 1 {
+        row = get(&block.lines, i);
+        if wordIs(row, 0, "assignref") { return bad; };
+        if wordIs(row, 0, "assign") {
+            d = integerAt(row, 1);
+            if d.ok && d.value = local { lastIdx = i; };
+        };
+    };
+    if lastIdx < 0 || lastIdx >= n - 1 { return bad; };
+    chosen = get(&block.lines, lastIdx);
+    if size(chosen) != 6 || !wordIs(chosen, 2, "isvariant") || !wordIs(chosen, 3, "copy") || !quotedAt(chosen, 5) {
+        return bad;
+    };
+    obj = integerAt(chosen, 4);
+    if !obj.ok { return bad; };
+    for i in lastIdx + 1..n - 1 {
+        row = get(&block.lines, i);
+        if wordIs(row, 0, "assign") {
+            d = integerAt(row, 1);
+            if d.ok && d.value = obj.value { return bad; };
+        };
+    };
+    return VariantTest { found: true, object: sliceTokens(chosen, 3, 5), variant: textAt(chosen, 5) };
+};
+
+struct VariantTestInfo { found: Bool, object: WireVal, familyId: Int, constructorId: Int };
+
+fn noVariantTestInfo() -> VariantTestInfo ~ {
+    return VariantTestInfo { found: false, object: wInt(0), familyId: 0 - 1, constructorId: 0 - 1 };
+};
+
+struct ExprResult { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, value: WireVal, state: BuildState };
+struct ExprArgs { ok: Bool, extra: List<AstNode>, steps: List<WireVal>, values: List<WireVal>, state: BuildState };
+
+fn unmodeledExpr(extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    return ExprResult { ok: false, extra: extra, steps: [], value: wInt(0), state: state };
+};
+
+fn withInlineDepth(state: BuildState, depth: Int) -> BuildState ~ {
+    return BuildState { inlineDepth: depth, ..state };
+};
+
+fn factsResult(ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState) -> RuleState ~ {
+    return RuleState { ok: ok, extra: extra, steps: steps, state: state, env: emptySplitEnv(), nextLocal: 0 };
+};
+
+fn remapEntryValue(val: &List<Token>, bindings: &HashMap<Int, List<Token>>) -> List<Token> ~ {
+    if wordIs(val, 0, "copy") || wordIs(val, 0, "move") {
+        loc = integerAt(val, 1);
+        if loc.ok && bindings.contains(&loc.value) {
+            return bindings.lookup(&loc.value, []);
+        };
+    };
+    return clone(val);
+};
+
+fn remapProofCallSharedEnv(sd: &SharedEnvData, baseEnv: &SplitEnv, bindings: &HashMap<Int, List<Token>>, resultLocal: Int, own: List<EnvEntry>) -> SplitEnv ~ {
+    if !sd.hasCopy {
+        return bindSplitLocal(SplitEnv { own: own, sharedIdx: baseEnv.sharedIdx, onlyFnShared: baseEnv.onlyFnShared }, "return", resultLocal);
+    };
+    for e in &sd.entries {
+        if entryAt(&baseEnv.own, &e.name) < 0 {
+            own = push(own, EnvEntry { name: clone(e.name), value: remapEntryValue(&e.value, bindings) });
+        };
+    };
+    return bindSplitLocal(SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false }, "return", resultLocal);
+};
+
+fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<Int, List<Token>>, resultLocal: Int) -> SplitEnv ~ {
+    own = [];
+    for e in &baseEnv.own {
+        own = push(own, EnvEntry { name: clone(e.name), value: remapEntryValue(&e.value, bindings) });
+    };
+    if baseEnv.sharedIdx >= 0 && baseEnv.sharedIdx < size(&penv.sharedData) {
+        return remapProofCallSharedEnv(&get(penv.sharedData, baseEnv.sharedIdx), baseEnv, bindings, resultLocal, own);
+    };
+    return bindSplitLocal(SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false }, "return", resultLocal);
+};
+
+fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<WireVal>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+    if fnInfo.hasTerm {
+        term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
+        if term.found && term.value is AstTermination::MayDiverge {
+            return factsResult(false, extra, [], state);
+        };
+    };
+    if state.inlineDepth > 0 { return factsResult(true, extra, [], state); };
+    argOps = [];
+    for r in refs {
+        tok = refOperandTokens(&state, r);
+        if !tok.found { return factsResult(true, extra, [], state); };
+        argOps = push(argOps, tok.tokens);
+    };
+    paramCount = size(&fnInfo.params) - size(&fnInfo.sizeParams);
+    if paramCount != size(refs) || paramCount < 0 { return factsResult(true, extra, [], state); };
+    let bindings: HashMap<Int, List<Token>> = HashMap::new();
+    for i in 0..paramCount {
+        if i < size(&argOps) {
+            bindings = bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
+        };
+    };
+    env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
+    savedDepth = state.inlineDepth;
+    deeper = withInlineDepth(state, savedDepth + 1);
+    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: [], state: deeper, env: env, nextLocal: 0 });
+    if !required.ok {
+        return factsResult(false, required.extra, required.steps, withInlineDepth(required.state, savedDepth));
+    };
+    promised = calleeEnsuresContract(penv, fnInfo.requiresNode, fnInfo.ensuresNode, RuleState { ok: true, extra: required.extra, steps: required.steps, state: required.state, env: required.env, nextLocal: 0 });
+    if !promised.ok {
+        return factsResult(false, promised.extra, promised.steps, withInlineDepth(promised.state, savedDepth));
+    };
+    pExtra = promised.extra;
+    pSteps = promised.steps;
+    pState = promised.state;
+    implName = validatorSymbol(callee);
+    if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
+        implFacts = exprProofCallFacts(penv, &implName, refs, resultLocal, pExtra, withInlineDepth(pState, savedDepth));
+        if !implFacts.ok { return implFacts; };
+        return factsResult(true, implFacts.extra, appendSteps(pSteps, &implFacts.steps), withInlineDepth(implFacts.state, savedDepth));
+    };
+    return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
+};
+
+fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<WireVal>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(true, extra, [], state); };
+    return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fi), refs, resultLocal, extra, state);
+};
+
+fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnId: Int, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    arg = exprOperand(penv, env, argId, extra, state);
+    if !arg.ok { return arg; };
+    alloc = fresh(arg.state);
+    local = -1 - alloc.id;
+    apply = applyStep(local, fnId, [arg.value]);
+    return ExprResult { ok: true, extra: arg.extra, steps: push(arg.steps, apply), value: localRef(local), state: alloc.state };
+};
+
+fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, field: &String, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    arg = exprOperand(penv, env, argId, extra, state);
+    if !arg.ok { return arg; };
+    key = fieldKey(&penv.storage, &arg.state, hasOwner, owner, field);
+    called = namedFunction(&key, arg.state);
+    alloc = fresh(called.state);
+    local = -1 - alloc.id;
+    apply = applyStep(local, called.id, [arg.value]);
+    return ExprResult { ok: true, extra: arg.extra, steps: push(arg.steps, apply), value: localRef(local), state: alloc.state };
+};
+
+fn evalExprArg(penv: &ProgramEnv, env: &SplitEnv, argId: Int, acc: ExprArgs) -> ExprArgs ~ {
+    if !acc.ok { return acc; };
+    r = exprOperand(penv, env, argId, acc.extra, acc.state);
+    if !r.ok { return ExprArgs { ok: false, extra: r.extra, steps: [], values: [], state: r.state }; };
+    return ExprArgs { ok: true, extra: r.extra, steps: appendSteps(acc.steps, &r.steps), values: push(acc.values, r.value), state: r.state };
+};
+
+fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    node = splitNodeAt(&penv.baseArena, &extra, id);
+    if !(node is AstNode::Expression) { return unmodeledExpr(extra, state); };
+    expr = (node as AstNode::Expression).value;
+    if expr is AstExpression::Var {
+        key = splitNameValue(&penv.baseArena, &extra, (expr as AstExpression::Var).n);
+        lu = splitEnvLookup(&penv.sharedData, env, &key);
+        if !lu.found { return unmodeledExpr(extra, state); };
+        v = operandAt(&lu.value, 0, size(&lu.value), state);
+        return ExprResult { ok: v.ok, extra: extra, steps: [], value: v.refVal, state: v.state };
+    };
+    if expr is AstExpression::Val {
+        vNode = splitNodeAt(&penv.baseArena, &extra, (expr as AstExpression::Val).v);
+        if !(vNode is AstNode::Value) { return unmodeledExpr(extra, state); };
+        v = (vNode as AstNode::Value).value;
+        if v is AstValue::VInt {
+            text = splitNameValue(&penv.baseArena, &extra, (v as AstValue::VInt).n);
+            opToks = [word("const"), word("int"), word(text)];
+            r = operandAt(&opToks, 0, 3, state);
+            return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+        };
+        if v is AstValue::VBool {
+            bText = "false";
+            if (v as AstValue::VBool).b { bText = "true"; };
+            opToks = [word("const"), word("bool"), word(bText)];
+            r = operandAt(&opToks, 0, 3, state);
+            return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+        };
+        return unmodeledExpr(extra, state);
+    };
+    if !(expr is AstExpression::F) { return unmodeledExpr(extra, state); };
+    call = expr as AstExpression::F;
+    args = splitTermItems(&penv.baseArena, &extra, call.xs);
+    fNode = splitNodeAt(&penv.baseArena, &extra, call.f);
+    if fNode is AstNode::Expression {
+        fExpr = (fNode as AstNode::Expression).value;
+        if fExpr is AstExpression::Var {
+            fname = splitNameValue(&penv.baseArena, &extra, (fExpr as AstExpression::Var).n);
+            if fname = "size" && size(&args) = 1 {
+                return exprApply1(penv, env, -13, get(&args, 0), extra, state);
+            };
+            lu = splitEnvLookup(&penv.sharedData, env, &fname);
+            if lu.found && isFnConstTokens(&lu.value) {
+                callee = textAt(&lu.value, 2);
+                if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
+                argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
+                for argId in &args {
+                    argAcc = evalExprArg(penv, env, argId, argAcc);
+                };
+                if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
+                argExtra = argAcc.extra;
+                argSteps = argAcc.steps;
+                argValues = argAcc.values;
+                argState = argAcc.state;
+                sym = "call:".concat(validatorSymbol(&callee));
+                named = namedFunction(&sym, argState);
+                alloc = fresh(named.state);
+                local = -1 - alloc.id;
+                apply = applyStep(local, named.id, clone(argValues));
+                facts = exprProofCallFacts(penv, &callee, &argValues, local, argExtra, alloc.state);
+                if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
+                steps = appendSteps(push(argSteps, apply), &facts.steps);
+                return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+            };
+            return unmodeledExpr(extra, state);
+        };
+    };
+    sym = proofBuiltin(&penv.baseArena, &extra, call.f);
+    if !sym.found { return unmodeledExpr(extra, state); };
+    if sym.value is AstBuiltin::Primitive {
+        pname = (sym.value as AstBuiltin::Primitive).name;
+        if pname = "Size" && size(&args) = 1 {
+            return exprApply1(penv, env, -13, get(&args, 0), extra, state);
+        };
+        if size(&args) = 2 {
+            op = 0;
+            if pname = "Plus" { op = -1; }
+            else if pname = "Minus" { op = -2; }
+            else if pname = "Times" { op = -3; };
+            if op = 0 { return unmodeledExpr(extra, state); };
+            left = exprOperand(penv, env, get(&args, 0), extra, state);
+            if !left.ok { return left; };
+            right = exprOperand(penv, env, get(&args, 1), left.extra, left.state);
+            if !right.ok { return right; };
+            alloc = fresh(right.state);
+            local = -1 - alloc.id;
+            steps = push(appendSteps(left.steps, &right.steps), applyStep(local, op, [left.value, right.value]));
+            return ExprResult { ok: true, extra: right.extra, steps: steps, value: localRef(local), state: alloc.state };
+        };
+        return unmodeledExpr(extra, state);
+    };
+    if sym.value is AstBuiltin::Cast && size(&args) = 1 {
+        arg = exprOperand(penv, env, get(&args, 0), extra, state);
+        if !arg.ok { return arg; };
+        vname = splitNameValue(&penv.baseArena, &arg.extra, (sym.value as AstBuiltin::Cast).n);
+        req = variantRequirement(&vname, clone(arg.value), arg.state);
+        reqStep = maybeWithNote(req.state.keepNotes, "value is ".concat(&vname), req.value);
+        return ExprResult { ok: true, extra: arg.extra, steps: push(arg.steps, reqStep), value: arg.value, state: req.state };
+    };
+    if sym.value is AstBuiltin::Project && size(&args) = 1 {
+        fld = splitNameValue(&penv.baseArena, &extra, (sym.value as AstBuiltin::Project).f);
+        emptyOwner = "";
+        return exprField(penv, env, false, &emptyOwner, &fld, get(&args, 0), extra, state);
+    };
+    if sym.value is AstBuiltin::FieldBuiltin && size(&args) = 1 {
+        fb = sym.value as AstBuiltin::FieldBuiltin;
+        fld = splitNameValue(&penv.baseArena, &extra, fb.n);
+        hasOwner = false;
+        ownerName = "";
+        ownerNode = splitNodeAt(&penv.baseArena, &extra, fb.owner);
+        if ownerNode is AstNode::OptName {
+            opt = (ownerNode as AstNode::OptName).value;
+            if opt is AstOptName::SomeName {
+                hasOwner = true;
+                ownerName = splitNameValue(&penv.baseArena, &extra, (opt as AstOptName::SomeName).n);
+            };
+        };
+        return exprField(penv, env, hasOwner, &ownerName, &fld, get(&args, 0), extra, state);
+    };
+    return unmodeledExpr(extra, state);
+};
+
+fn expressionVars(base: &List<AstNode>, extra: &List<AstNode>, id: Int, acc: List<String>) -> List<String> ~ {
+    node = splitNodeAt(base, extra, id);
+    if !(node is AstNode::Expression) { return acc; };
+    expr = (node as AstNode::Expression).value;
+    if expr is AstExpression::Var {
+        return push(acc, splitNameValue(base, extra, (expr as AstExpression::Var).n));
+    };
+    if expr is AstExpression::F {
+        call = expr as AstExpression::F;
+        fNode = splitNodeAt(base, extra, call.f);
+        isVarHead = fNode is AstNode::Expression && (fNode as AstNode::Expression).value is AstExpression::Var;
+        if !isVarHead { acc = expressionVars(base, extra, call.f, acc); };
+        for argId in splitTermItems(base, extra, call.xs) {
+            acc = expressionVars(base, extra, argId, acc);
+        };
+        return acc;
+    };
+    return acc;
+};
+
+fn upperStable(penv: &ProgramEnv, env: &SplitEnv, assigned: &List<Int>, name: &String) -> Bool ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, name);
+    if !lu.found { return false; };
+    if wordIs(&lu.value, 0, "copy") {
+        v = integerAt(&lu.value, 1);
+        return v.ok && !intListHas(assigned, v.value);
+    };
+    return wordIs(&lu.value, 0, "const");
+};
+
+fn allUpperStable(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, assigned: &List<Int>, exprId: Int) -> Bool ~ {
+    vars = expressionVars(&penv.baseArena, extra, exprId, []);
+    for v in &vars { if !upperStable(penv, env, assigned, v) { return false; }; };
+    return true;
+};
+
+struct OptVar { found: Bool, name: String };
+
+fn matchExprVar(base: &List<AstNode>, extra: &List<AstNode>, exprId: Int) -> OptVar ~ {
+    node = splitNodeAt(base, extra, exprId);
+    if node is AstNode::Expression {
+        expr = (node as AstNode::Expression).value;
+        if expr is AstExpression::Var {
+            return OptVar { found: true, name: splitNameValue(base, extra, (expr as AstExpression::Var).n) };
+        };
+    };
+    return OptVar { found: false, name: "" };
+};
+
+struct UpperMinusVar { matched: Bool, upperId: Int, varName: String };
+
+fn matchUpperMinusVar(base: &List<AstNode>, extra: &List<AstNode>, exprId: Int) -> UpperMinusVar ~ {
+    bad = UpperMinusVar { matched: false, upperId: 0 - 1, varName: "" };
+    node = splitNodeAt(base, extra, exprId);
+    if !(node is AstNode::Expression) { return bad; };
+    expr = (node as AstNode::Expression).value;
+    if !(expr is AstExpression::F) { return bad; };
+    call = expr as AstExpression::F;
+    sym = proofBuiltin(base, extra, call.f);
+    if !sym.found || !(sym.value is AstBuiltin::Primitive) { return bad; };
+    if (sym.value as AstBuiltin::Primitive).name != "Minus" { return bad; };
+    args = splitTermItems(base, extra, call.xs);
+    if size(&args) != 2 { return bad; };
+    v = matchExprVar(base, extra, get(&args, 1));
+    if !v.found { return bad; };
+    return UpperMinusVar { matched: true, upperId: get(&args, 0), varName: v.name };
+};
+
+fn blockIndexById(fnInfo: &FnInfo, id: Int) -> Int ~ {
+    for i in 0..size(&fnInfo.blocks) {
+        if get(&fnInfo.blocks, i).id = id { return i; };
+    };
+    return 0 - 1;
+};
+
+struct RawOrTest { relation: Int, leftToks: List<Token>, rightToks: List<Token> };
+impl Clone for RawOrTest { };
+
+struct OrChainResult { ok: Bool, exitBlock: Int, tests: List<RawOrTest> };
+
+fn orChainOf(fnInfo: &FnInfo, yes: Int, start: Int) -> OrChainResult ~ {
+    let seen: HashSet<Int> = HashSet::new();
+    tests = [];
+    cur = start;
+    active = true;
+    while active ~ {
+        if seen.contains(&cur) { return OrChainResult { ok: false, exitBlock: cur, tests: [] }; };
+        blkIdx = blockIndexById(fnInfo, cur);
+        if blkIdx < 0 || blkIdx >= size(&fnInfo.blocks) {
+            active = false;
+        } else {
+            blk = get(&fnInfo.blocks, blkIdx);
+            if size(&blk.lines) != 2 {
+                active = false;
+            } else {
+                l0 = get(&blk.lines, 0);
+                l1 = get(&blk.lines, 1);
+                cond = integerAt(l0, 1);
+                op = textAt(l0, 3);
+                rel = compareRel(&op);
+                aEnd = operandEnd(l0, 4);
+                cEnd = operandEnd(l0, aEnd);
+                cond2 = integerAt(l1, 2);
+                y2 = integerAt(l1, 3);
+                n2 = integerAt(l1, 4);
+                matched = wordIs(l0, 0, "assign") && cond.ok && wordIs(l0, 2, "binary") && rel >= 0
+                    && aEnd > 4 && cEnd = size(l0)
+                    && size(l1) = 5 && wordIs(l1, 0, "switch") && wordIs(l1, 1, "copy")
+                    && cond2.ok && y2.ok && n2.ok && cond.value = cond2.value && y2.value = yes;
+                if matched {
+                    seen = seen.insert(cur);
+                    tests = push(tests, RawOrTest { relation: rel, leftToks: sliceTokens(l0, 4, aEnd), rightToks: sliceTokens(l0, aEnd, cEnd) });
+                    cur = n2.value;
+                } else {
+                    active = false;
+                };
+            };
+        };
+    };
+    return OrChainResult { ok: true, exitBlock: cur, tests: tests };
+};
+
+fn testChainToBodyGo(fnInfo: &FnInfo, body: Int, exit: Int, seen: HashSet<Int>, b: Int) -> Bool ~ {
+    if b = body || b = exit { return true; };
+    if seen.contains(&b) { return false; };
+    blkIdx = blockIndexById(fnInfo, b);
+    if blkIdx < 0 || blkIdx >= size(&fnInfo.blocks) { return false; };
+    blk = get(&fnInfo.blocks, blkIdx);
+    n = size(&blk.lines);
+    if n = 0 { return false; };
+    term = get(&blk.lines, n - 1);
+    nextSeen = seen.insert(b);
+    if wordIs(term, 0, "switch") {
+        oe = operandEnd(term, 1);
+        y = integerAt(term, oe);
+        no = integerAt(term, oe + 1);
+        if oe <= 1 || oe + 2 != size(term) || !y.ok || !no.ok { return false; };
+        return testChainToBodyGo(fnInfo, body, exit, clone(nextSeen), y.value)
+            && testChainToBodyGo(fnInfo, body, exit, nextSeen, no.value);
+    };
+    if wordIs(term, 0, "call") {
+        call = parseCallTerm(term);
+        if !call.isCall { return false; };
+        return testChainToBodyGo(fnInfo, body, exit, nextSeen, call.nextBlock);
+    };
+    return false;
+};
+
+fn testChainToBody(fnInfo: &FnInfo, spec: &LoopInfo, exit: Int, start: Int) -> Bool ~ {
+    return testChainToBodyGo(fnInfo, spec.body, exit, HashSet::new(), start);
+};
+
+fn sortedInts(set: &HashSet<Int>) -> List<Int> ~ {
+    keys = set.elements();
+    out = [];
+    for i in sortedOrder(&keys) { out = push(out, intAt(&keys, i)); };
+    return out;
+};
+
+fn loopAssigned(fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>) -> List<Int> ~ {
+    assigned = [];
+    for member in regionSorted {
+        blkIdx = blockIndexById(fnInfo, member);
+        if blkIdx >= 0 && blkIdx < size(&fnInfo.blocks) {
+            blk = get(&fnInfo.blocks, blkIdx);
+            n = size(&blk.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1);
+                        if d.ok {
+                            assigned = pushUniqueInt(assigned, d.value);
+                            for s in staleAfter(alias, true, d.value) { assigned = pushUniqueInt(assigned, s); };
+                        };
+                    } else if wordIs(row, 0, "peek") {
+                        d = integerAt(row, 1);
+                        if d.ok { assigned = pushUniqueInt(assigned, d.value); };
+                    } else if wordIs(row, 0, "assignref") {
+                        r = integerAt(row, 1);
+                        if r.ok {
+                            for w in writeReach(alias, r.value) { assigned = pushUniqueInt(assigned, w); };
+                        };
+                    };
+                };
+                term = get(&blk.lines, n - 1);
+                if wordIs(term, 0, "call") {
+                    call = parseCallTerm(term);
+                    if call.isCall {
+                        assigned = pushUniqueInt(assigned, call.dest);
+                        for s in staleAfter(alias, true, call.dest) { assigned = pushUniqueInt(assigned, s); };
+                    };
+                };
+            };
+            callChanges = alias.callChanges.lookup(&member, []);
+            for c in &callChanges { assigned = pushUniqueInt(assigned, c); };
+        };
+    };
+    return assigned;
+};
+
+fn isHeldParam(held: &List<HeldParam>, param: Int) -> Bool ~ {
+    for h in held { if h.localId = param { return true; }; };
+    return false;
+};
+
+fn addCallDirectLocalsFor(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    functions: &FnTable,
+    alias: &AliasEffects,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    direct: HashSet<Int>
+) -> HashSet<Int> ~ {
+    hr = heldParams(storage, table, functions, callee);
+    out = direct;
+    for i in 0..size(args) {
+        argHeld = hr.ok && i < size(&callee.params) && isHeldParam(&hr.params, get(&callee.params, i));
+        if !argHeld {
+            loc = operandLocalTok(get(args, i));
+            if loc.found { out = out.insert(resolveRef(&alias.borrows.places, loc.value).root); };
+        };
+    };
+    return out;
+};
+
+fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, fnInfo: &FnInfo, alias: &AliasEffects, regionSorted: &List<Int>, loopDefined: &HashSet<Int>, assigned: &List<Int>) -> List<Int> ~ {
+    let direct: HashSet<Int> = HashSet::new();
+    for member in regionSorted {
+        blkIdx = blockIndexById(fnInfo, member);
+        if blkIdx >= 0 && blkIdx < size(&fnInfo.blocks) {
+            blk = get(&fnInfo.blocks, blkIdx);
+            n = size(&blk.lines);
+            if n > 0 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1);
+                        if d.ok { direct = direct.insert(d.value); };
+                    } else if wordIs(row, 0, "assignref") {
+                        r = integerAt(row, 1);
+                        if r.ok { direct = direct.insert(resolveRef(&alias.borrows.places, r.value).root); };
+                    };
+                };
+                term = get(&blk.lines, n - 1);
+                if wordIs(term, 0, "call") {
+                    call = parseCallTerm(term);
+                    if call.isCall {
+                        direct = direct.insert(call.dest);
+                        fi = 0 - 1;
+                        if call.isDirectFn { fi = fnTableIndex(functions, &call.calleeName); };
+                        if fi >= 0 && fi < size(&functions.items) {
+                            direct = addCallDirectLocalsFor(storage, table, functions, alias, &get(functions.items, fi), &call.args, direct);
+                        } else {
+                            for i in 0..size(&call.args) {
+                                loc = operandLocalTok(get(&call.args, i));
+                                if loc.found { direct = direct.insert(resolveRef(&alias.borrows.places, loc.value).root); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    out = [];
+    for l in assigned {
+        if keepsShape(alias, l) && !direct.contains(&l) && loopDefined.contains(&l) {
+            out = push(out, l);
+        };
+    };
+    return out;
+};
+
+struct ExpandAcc { ok: Bool, extra: List<AstNode>, subst: HashMap<String, Int>, clauses: List<Int> };
+struct ExpandedClauses { ok: Bool, extra: List<AstNode>, clauses: List<Int> };
+
+fn expandOneClause(base: &List<AstNode>, clauseId: Int, acc: ExpandAcc) -> ExpandAcc ~ {
+    if !acc.ok { return acc; };
+    accExtra = acc.extra;
+    accSubst = acc.subst;
+    accClauses = acc.clauses;
+    node = splitNodeAt(base, &accExtra, clauseId);
+    if !(node is AstNode::Validation) { return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses }; };
+    clause = (node as AstNode::Validation).value;
+    if clause is AstValidation::AssignProofVar {
+        def = clause as AstValidation::AssignProofVar;
+        varName = splitNameValue(base, &accExtra, def.n);
+        converted = exprToProof(base, accExtra, def.e);
+        if !converted.ok { return ExpandAcc { ok: false, extra: converted.extra, subst: accSubst, clauses: accClauses }; };
+        sub = substituteProof(base, converted.extra, &accSubst, converted.id);
+        if !sub.ok { return ExpandAcc { ok: false, extra: sub.extra, subst: accSubst, clauses: accClauses }; };
+        return ExpandAcc { ok: true, extra: sub.extra, subst: accSubst.insert(varName, sub.id), clauses: accClauses };
+    };
+    if clause is AstValidation::ProofAssert {
+        sub = substituteProof(base, accExtra, &accSubst, (clause as AstValidation::ProofAssert).p);
+        if !sub.ok { return ExpandAcc { ok: false, extra: sub.extra, subst: accSubst, clauses: accClauses }; };
+        built = mkAssert(base, sub.extra, sub.id);
+        return ExpandAcc { ok: true, extra: built.extra, subst: accSubst, clauses: push(accClauses, built.id) };
+    };
+    return ExpandAcc { ok: true, extra: accExtra, subst: accSubst, clauses: push(accClauses, clauseId) };
+};
+
+fn expandDefinitions(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<Int>) -> ExpandedClauses ~ {
+    let emptySubst: HashMap<String, Int> = HashMap::new();
+    acc = ExpandAcc { ok: true, extra: extra, subst: emptySubst, clauses: [] };
+    for cid in clauses {
+        acc = expandOneClause(base, cid, acc);
+    };
+    return ExpandedClauses { ok: acc.ok, extra: acc.extra, clauses: acc.clauses };
+};
+
+struct InvariantAcc { ok: Bool, extra: List<AstNode>, checks: List<WireVal>, assumptions: List<WireVal>, state: BuildState };
+
+fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: InvariantAcc) -> InvariantAcc ~ {
+    if !acc.ok { return acc; };
+    accExtra = acc.extra;
+    accChecks = acc.checks;
+    accAssumptions = acc.assumptions;
+    accState = acc.state;
+    node = splitNodeAt(&penv.baseArena, &accExtra, clauseId);
+    if !(node is AstNode::Validation) { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
+    clause = (node as AstNode::Validation).value;
+    if !(clause is AstValidation::ProofAssert) { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
+    p = (clause as AstValidation::ProofAssert).p;
+    tv = splitTermView(&penv.baseArena, &accExtra, p);
+    if tv is PackTerm::Quantifier {
+        q = tv as PackTerm::Quantifier;
+        assumed = assumedForall(penv, accExtra, env, q.n, q.gs, q.b, accState);
+        if !assumed.ok { return InvariantAcc { ok: false, extra: assumed.extra, checks: accChecks, assumptions: accAssumptions, state: assumed.state }; };
+        assExtra = assumed.extra;
+        assSteps = assumed.steps;
+        assState = assumed.state;
+        checked = proofCheck(penv, assExtra, env, p, assState);
+        if !checked.ok { return InvariantAcc { ok: false, extra: checked.extra, checks: accChecks, assumptions: accAssumptions, state: checked.state }; };
+        chkExtra = checked.extra;
+        chkSteps = checked.steps;
+        chkVal = checked.value;
+        chkState = checked.state;
+        notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
+        checks = push(appendSteps(accChecks, &chkSteps), notedCheck);
+        assumptions = appendSteps(accAssumptions, &assSteps);
+        return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
+    };
+    checked = proofCheck(penv, accExtra, env, p, accState);
+    if !checked.ok { return InvariantAcc { ok: false, extra: checked.extra, checks: accChecks, assumptions: accAssumptions, state: checked.state }; };
+    chkExtra = checked.extra;
+    chkSteps = checked.steps;
+    chkVal = checked.value;
+    chkState = checked.state;
+    if !(chkVal is WireVal::WData) || (chkVal as WireVal::WData).name != "ExecutionStep::Check" {
+        return InvariantAcc { ok: false, extra: chkExtra, checks: accChecks, assumptions: accAssumptions, state: chkState };
+    };
+    fields = clone((chkVal as WireVal::WData).fields);
+    assumption = step("Assume", fields);
+    notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
+    checks = push(appendSteps(accChecks, &chkSteps), notedCheck);
+    assumptions = push(appendSteps(accAssumptions, &chkSteps), assumption);
+    return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
+};
+
+struct OrTestsAcc { ok: Bool, values: List<WireVal>, state: BuildState };
+
+fn encodeOneOrTest(raw: &RawOrTest, acc: OrTestsAcc) -> OrTestsAcc ~ {
+    if !acc.ok { return acc; };
+    lref = operandAt(&raw.leftToks, 0, size(&raw.leftToks), acc.state);
+    if !lref.ok { return OrTestsAcc { ok: false, values: acc.values, state: lref.state }; };
+    rref = operandAt(&raw.rightToks, 0, size(&raw.rightToks), lref.state);
+    if !rref.ok { return OrTestsAcc { ok: false, values: acc.values, state: rref.state }; };
+    nr = normalRelation(raw.relation, lref.refVal, rref.refVal);
+    item = wData("LoopTest", [wInt(nr.relation), nr.left, nr.right]);
+    return OrTestsAcc { ok: true, values: push(acc.values, item), state: rref.state };
+};
+
+struct GenVariantResult { ok: Bool, hasGenVariant: Bool, steps: List<WireVal>, refVal: WireVal, extra: List<AstNode>, state: BuildState };
+
+fn evalLoopGenVariant(
+    penv: &ProgramEnv,
+    termVal: &AstTermination,
+    loopEnv: &SplitEnv,
+    assigned: &List<Int>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> GenVariantResult ~ {
+    if termVal is AstTermination::Counting {
+        exprId = (termVal as AstTermination::Counting).e;
+        v = matchExprVar(&penv.baseArena, &extra, exprId);
+        umv = matchUpperMinusVar(&penv.baseArena, &extra, exprId);
+        if !v.found && !(umv.matched && allUpperStable(penv, &extra, loopEnv, assigned, umv.upperId)) {
+            ev = exprOperand(penv, loopEnv, exprId, extra, state);
+            if !ev.ok {
+                return GenVariantResult { ok: false, hasGenVariant: false, steps: [], refVal: wInt(0), extra: ev.extra, state: ev.state };
+            };
+            return GenVariantResult { ok: true, hasGenVariant: true, steps: ev.steps, refVal: ev.value, extra: ev.extra, state: ev.state };
+        };
+    };
+    return GenVariantResult { ok: true, hasGenVariant: false, steps: [], refVal: wInt(0), extra: extra, state: state };
+};
+
+struct VariantRefResult { ok: Bool, steps: List<WireVal>, refVal: WireVal, state: BuildState };
+
+fn evalLoopVariantRef(
+    hasGenVariant: Bool,
+    genRef: WireVal,
+    genSteps: List<WireVal>,
+    variantToks: &List<Token>,
+    state: BuildState
+) -> VariantRefResult ~ {
+    if hasGenVariant {
+        return VariantRefResult { ok: true, steps: genSteps, refVal: genRef, state: state };
+    };
+    vr = operandAt(variantToks, 0, size(variantToks), state);
+    if !vr.ok { return VariantRefResult { ok: false, steps: [], refVal: wInt(0), state: vr.state }; };
+    return VariantRefResult { ok: true, steps: [], refVal: vr.refVal, state: vr.state };
+};
+
+fn evalLoopUpper(
+    penv: &ProgramEnv,
+    loopEnv: &SplitEnv,
+    hasUpperExpr: Bool,
+    upperExprId: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ExprResult ~ {
+    if hasUpperExpr {
+        return exprOperand(penv, loopEnv, upperExprId, extra, state);
+    };
+    uz = literalInt(0, state);
+    if !uz.ok { return ExprResult { ok: false, extra: extra, steps: [], value: wInt(0), state: uz.state }; };
+    return ExprResult { ok: true, extra: extra, steps: [], value: termRef(uz.id), state: uz.state };
+};
+
+struct LoopEncoding { ok: Bool, extra: List<AstNode>, extraSteps: List<WireVal>, ending: WireVal, state: BuildState };
+
+fn rejectedLoop(extra: List<AstNode>, state: BuildState) -> LoopEncoding ~ {
+    return LoopEncoding { ok: false, extra: extra, extraSteps: [], ending: wInt(0), state: state };
+};
+
+fn encodeLoop(
+    penv: &ProgramEnv,
+    refs: &RefContext,
+    regions: &HashMap<Int, HashSet<Int>>,
+    defAssigned: &HashMap<Int, HashSet<Int>>,
+    fnInfo: &FnInfo,
+    blockId: Int,
+    spec: &LoopInfo,
+    yes: Int,
+    no: Int,
+    dummyLocal: Int,
+    rel: Int,
+    leftRef: WireVal,
+    rightRef: WireVal,
+    variantInfo: VariantTestInfo,
+    extra: List<AstNode>,
+    withCondition: BuildState
+) -> LoopEncoding ~ {
+    orChain = orChainOf(fnInfo, yes, no);
+    if !orChain.ok { return rejectedLoop(extra, withCondition); };
+    exitBlock = orChain.exitBlock;
+    validShape = (testChainToBody(fnInfo, spec, no, yes) || size(&orChain.tests) > 0)
+        && yes != blockId && no != blockId && no != yes;
+    if !validShape { return rejectedLoop(extra, withCondition); };
+
+    defaultRegion = HashSet::new().insert(blockId);
+    regionSet = regions.lookup(&blockId, defaultRegion);
+    regionSorted = sortedInts(&regionSet);
+    assigned = loopAssigned(fnInfo, &refs.alias, &regionSorted);
+    loopDefined = defAssigned.lookup(&blockId, HashSet::new());
+    rebound = loopReboundViews(&refs.alias, &loopDefined, &assigned);
+    heldOnly = loopHeldOnly(&penv.storage, &penv.table, &penv.functions, fnInfo, &refs.alias, &regionSorted, &loopDefined, &assigned);
+    havocked = [];
+    for l in &assigned {
+        if !intListHas(&heldOnly, l) { havocked = push(havocked, l); };
+    };
+
+    if !spec.hasTerm { return rejectedLoop(extra, withCondition); };
+    term = terminationAt(&penv.baseArena, &extra, spec.termNode);
+    if !term.found { return rejectedLoop(extra, withCondition); };
+
+    gv = evalLoopGenVariant(penv, &term.value, &spec.env, &assigned, extra, withCondition);
+    if !gv.ok { return rejectedLoop(gv.extra, gv.state); };
+    hasGenVariant = gv.hasGenVariant;
+    genSteps = gv.steps;
+    genRef = gv.refVal;
+    ex1 = gv.extra;
+    st1 = gv.state;
+
+    mode = 0 - 1;
+    variantToks = [];
+    variantLocal = dummyLocal;
+    hasUpperExpr = false;
+    upperExprId = 0 - 1;
+    isMayDiverge = false;
+    if term.value is AstTermination::Counting {
+        exprId = (term.value as AstTermination::Counting).e;
+        v = matchExprVar(&penv.baseArena, &ex1, exprId);
+        if v.found {
+            lu = splitEnvLookup(&penv.sharedData, &spec.env, &v.name);
+            if !lu.found { return rejectedLoop(ex1, st1); };
+            loc = integerAt(&lu.value, 1);
+            if !wordIs(&lu.value, 0, "copy") || !loc.ok { return rejectedLoop(ex1, st1); };
+            mode = 0;
+            variantToks = lu.value;
+            variantLocal = loc.value;
+        } else {
+            umv = matchUpperMinusVar(&penv.baseArena, &ex1, exprId);
+            if umv.matched {
+                lu = splitEnvLookup(&penv.sharedData, &spec.env, &umv.varName);
+                if !lu.found { return rejectedLoop(ex1, st1); };
+                loc = integerAt(&lu.value, 1);
+                if !wordIs(&lu.value, 0, "copy") || !loc.ok { return rejectedLoop(ex1, st1); };
+                mode = 1;
+                variantToks = lu.value;
+                variantLocal = loc.value;
+                hasUpperExpr = true;
+                upperExprId = umv.upperId;
+            } else {
+                mode = 0;
+                variantToks = [word("const"), word("int"), intToken(0)];
+                variantLocal = dummyLocal;
+            };
+        };
+    } else if term.value is AstTermination::Parts {
+        exprId = (term.value as AstTermination::Parts).e;
+        v = matchExprVar(&penv.baseArena, &ex1, exprId);
+        if !v.found { return rejectedLoop(ex1, st1); };
+        lu = splitEnvLookup(&penv.sharedData, &spec.env, &v.name);
+        if !lu.found { return rejectedLoop(ex1, st1); };
+        loc = integerAt(&lu.value, 1);
+        if !wordIs(&lu.value, 0, "copy") || !loc.ok { return rejectedLoop(ex1, st1); };
+        mode = 3;
+        variantToks = lu.value;
+        variantLocal = loc.value;
+    } else if term.value is AstTermination::MayDiverge {
+        mode = 2;
+        variantToks = [word("const"), word("int"), intToken(0)];
+        variantLocal = dummyLocal;
+        isMayDiverge = true;
+    } else {
+        return rejectedLoop(ex1, st1);
+    };
+
+    decl = localTypeOf(fnInfo, variantLocal);
+    if !decl.found { return rejectedLoop(ex1, st1); };
+    isInt = size(&decl.ty) = 1 && wordIs(&decl.ty, 0, "int");
+    if !(mode >= 2 || isInt || hasGenVariant) { return rejectedLoop(ex1, st1); };
+    if !(hasGenVariant || !hasUpperExpr || allUpperStable(penv, &ex1, &spec.env, &assigned, upperExprId)) {
+        return rejectedLoop(ex1, st1);
+    };
+
+    vRes = evalLoopVariantRef(hasGenVariant, genRef, genSteps, &variantToks, st1);
+    if !vRes.ok { return rejectedLoop(ex1, vRes.state); };
+    variantRef = vRes.refVal;
+    variantSteps = vRes.steps;
+    b1 = vRes.state;
+
+    uRes = evalLoopUpper(penv, &spec.env, hasUpperExpr, upperExprId, ex1, b1);
+    if !uRes.ok { return rejectedLoop(uRes.extra, uRes.state); };
+    upperSteps = uRes.steps;
+    upperRef = uRes.value;
+    ex2 = uRes.extra;
+    b2 = uRes.state;
+
+    zr = literalInt(0, b2);
+    if !zr.ok { return rejectedLoop(ex2, zr.state); };
+    zeroRef = termRef(zr.id);
+    b3 = zr.state;
+
+    heldAcc = TypedStepsAcc { ok: true, extra: ex2, steps: [], state: b3 };
+    for l in &heldOnly {
+        heldAcc = havocOne(penv, refs, fnInfo, true, &loopDefined, l, heldAcc);
+    };
+    if !heldAcc.ok { return rejectedLoop(heldAcc.extra, heldAcc.state); };
+    heldExtra = heldAcc.extra;
+    heldSteps = heldAcc.steps;
+    heldState = heldAcc.state;
+
+    rebAcc = StepsResult { ok: true, steps: [], state: heldState };
+    for v in &rebound {
+        rebAcc = bindView(v, rebAcc);
+    };
+    if !rebAcc.ok { return rejectedLoop(heldExtra, rebAcc.state); };
+    rebSteps = rebAcc.steps;
+    rebState = rebAcc.state;
+    reboundSteps = appendSteps(heldSteps, &rebSteps);
+
+    typeAcc = TypedSteps { ok: true, extra: heldExtra, steps: [], state: rebState };
+    for loc in &assigned {
+        typeAcc = loopType(penv, fnInfo, loc, typeAcc);
+    };
+    if !typeAcc.ok { return rejectedLoop(typeAcc.extra, typeAcc.state); };
+    typeExtra = typeAcc.extra;
+    typeStepsOut = typeAcc.steps;
+    typeState = typeAcc.state;
+
+    rawClauses = contractClauses(&penv.baseArena, &typeExtra, spec.invariantNode);
+    if !rawClauses.ok { return rejectedLoop(typeExtra, typeState); };
+    expanded = expandDefinitions(&penv.baseArena, typeExtra, &rawClauses.items);
+    if !expanded.ok { return rejectedLoop(expanded.extra, typeState); };
+    expExtra = expanded.extra;
+    expClauses = expanded.clauses;
+
+    invEnv = definitionEnvSplit(penv, clone(spec.env), &typeState);
+    invAcc = InvariantAcc { ok: true, extra: expExtra, checks: clone(variantSteps), assumptions: appendSteps(reboundSteps, &typeStepsOut), state: typeState };
+    for cid in &expClauses {
+        invAcc = encodeInvariantClause(penv, &invEnv, cid, invAcc);
+    };
+    if !invAcc.ok { return rejectedLoop(invAcc.extra, invAcc.state); };
+    invExtra = invAcc.extra;
+    invChecks = invAcc.checks;
+    invAssumptions = invAcc.assumptions;
+    invState = invAcc.state;
+
+    orAcc = OrTestsAcc { ok: true, values: [], state: invState };
+    for rawTest in &orChain.tests {
+        orAcc = encodeOneOrTest(rawTest, orAcc);
+    };
+    if !orAcc.ok { return rejectedLoop(invExtra, orAcc.state); };
+
+    norm = normalRelation(rel, leftRef, rightRef);
+    extraSteps = appendSteps(variantSteps, &upperSteps);
+    if isMayDiverge && !mayDivergeFn(&penv.baseArena, &invExtra, fnInfo) {
+        extraSteps = push(extraSteps, checkStep(2, clone(zeroRef), clone(zeroRef)));
+    };
+
+    regionVals = [];
+    for r in &regionSorted { regionVals = push(regionVals, wInt(r)); };
+    havocVals = [];
+    for h in &havocked { havocVals = push(havocVals, wInt(h)); };
+
+    effectiveMode = mode;
+    if hasGenVariant { effectiveMode = 0; };
+    vObj = localRef(dummyLocal);
+    vFam = 0 - 1;
+    vCtor = 0 - 1;
+    if variantInfo.found {
+        vObj = variantInfo.object;
+        vFam = variantInfo.familyId;
+        vCtor = variantInfo.constructorId;
+    };
+
+    ending = wData("ExecutionEnd::Loop", [
+        wInt(exitBlock),
+        wInt(yes),
+        wList(regionVals),
+        wList(invChecks),
+        wList(invAssumptions),
+        wList(havocVals),
+        wInt(norm.relation),
+        norm.left,
+        norm.right,
+        variantRef,
+        wInt(effectiveMode),
+        upperRef,
+        zeroRef,
+        vObj,
+        wInt(vFam),
+        wInt(vCtor),
+        wList(orAcc.values)
+    ]);
+    return LoopEncoding { ok: true, extra: invExtra, extraSteps: extraSteps, ending: ending, state: orAcc.state };
+};
