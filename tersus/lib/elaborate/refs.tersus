@@ -5,7 +5,7 @@ import elaborate::calls { argsOfFn, builtinRecord, lookupVar, scopeLookup, typed
 import elaborate::core { holdsRef, isBoxTy, isListTy, unrefOf };
 import elaborate::out { emit };
 import elaborate::records { exprOf, isVar, listItems, nameText, varName };
-import elaborate::state { CtorInfo, Place, Refs, St, TE, Ty, fnTy, indexIn, instanceName, intText, joinWith, kindOf, nth, resolve, tyAt, typeError, wrapTy, zonk };
+import elaborate::state { CtorInfo, Place, Refs, St, TE, Ty, fnTy, indexIn, instanceName, intText, joinWith, kindOf, nth, resolve, tyAt, typeError, wrapTy, zonk, zonkChanges };
 
 fn refsOf(st: &St) -> Refs ~ {
     return Refs { aliasNames: clone(st.aliasNames), aliasPlaces: clone(st.aliasPlaces), originNames: clone(st.originNames), originRoots: clone(st.originRoots) };
@@ -655,6 +655,7 @@ fn putAlias(st: St, name: &String, place: Place) -> St ~ {
 };
 
 fn dropAlias(st: St, name: &String) -> St ~ {
+    if indexIn(&st.aliasNames, name) < 0 { return st; };
     names = [];
     places = [];
     i = 0;
@@ -693,6 +694,7 @@ fn putOrigins(st: St, name: &String, roots: List<String>) -> St ~ {
 };
 
 fn dropOrigins(st: St, name: &String) -> St ~ {
+    if indexIn(&st.originNames, name) < 0 { return st; };
     names = [];
     roots = [];
     i = 0;
@@ -852,47 +854,57 @@ fn reachableIn(originNames: &List<String>, originRoots: &List<List<String>>, ini
 };
 
 fn mutableReferenceStores(st: St, t: Int, seen: List<String>) -> St ~ {
-    st = zonk(st, t);
-    resolvedType = st.ty;
-    ty = tyAt(st, resolvedType);
-    if ty.kind = 11 {
-        if size(ty.args) < 1 { return typeError(st, "a reference, array, List or Box type has no element type"); };
-        return holdsRef(st, get(ty.args, 0));
+    resolvedType = t;
+    if zonkChanges(&st, t) {
+        st = zonk(st, t);
+        resolvedType = st.ty;
     };
-    if ty.kind = 10 || ty.kind = 6 || ty.kind = 9 || isListTy(st, resolvedType) || isBoxTy(st, resolvedType) {
-        if size(ty.args) < 1 { return typeError(st, "a reference, array, List or Box type has no element type"); };
-        return mutableReferenceStores(st, get(ty.args, 0), seen);
+    if resolvedType < 0 || resolvedType >= size(st.tys) { return St { ok: false, ..st }; };
+    k = get(st.tys, resolvedType).kind;
+    if k = 11 {
+        if size(get(st.tys, resolvedType).args) < 1 { return typeError(st, "a reference, array, List or Box type has no element type"); };
+        inner = get(&get(st.tys, resolvedType).args, 0);
+        return holdsRef(st, inner);
     };
-    if ty.kind = 4 || ty.kind = 5 {
-        name = clone(ty.name);
-        if ty.kind = 4 { name = instanceName(st, resolvedType); };
+    if k = 10 || k = 6 || k = 9 || isListTy(&st, resolvedType) || isBoxTy(&st, resolvedType) {
+        if size(get(st.tys, resolvedType).args) < 1 { return typeError(st, "a reference, array, List or Box type has no element type"); };
+        inner = get(&get(st.tys, resolvedType).args, 0);
+        return mutableReferenceStores(st, inner, seen);
+    };
+    if k = 4 || k = 5 {
+        name = "";
+        if k = 4 { name = instanceName(&st, resolvedType); } else { name = clone(get(st.tys, resolvedType).name); };
         if indexIn(&seen, &name) >= 0 { return St { ok: false, ..st }; };
-        // (a named instance's answer at the root does not depend on a path, as with refGo's refCache; storeCache is
-        // emptied wherever a layout or a binding is added and wherever a definition context changes)
-        if ty.kind = 4 && size(seen) = 0 {
+        if k = 4 {
             key = catStrings("4:", clone(name));
-            if HashMap::contains(&st.storeCache, &key) { return St { ok: HashMap::lookup(&st.storeCache, &key, false), ..st }; };
-            st = storesNamed(st, resolvedType, &ty, &name, seen);
-            if st.status = 0 { return St { storeCache: st.storeCache.insert(key, st.ok), ..st }; };
+            if HashMap::contains(&st.storeCache, &key) { return St { ok: *HashMap::lookupRef(&st.storeCache, &key), ..st }; };
+            atRoot = size(seen) = 0;
+            st = storesNamed(st, resolvedType, k, &name, seen);
+            if atRoot && st.status = 0 { return St { storeCache: st.storeCache.insert(key, st.ok), ..st }; };
             return st;
         };
-        return storesNamed(st, resolvedType, &ty, &name, seen);
+        return storesNamed(st, resolvedType, k, &name, seen);
     };
     return St { ok: false, ..st };
 };
 
-fn storesNamed(st: St, resolvedType: Int, ty: &Ty, name: &String, seen: List<String>) -> St ~ {
+fn storesNamed(st: St, resolvedType: Int, tyKind: Int, name: &String, seen: List<String>) -> St ~ {
     seen = push(seen, clone(name));
-    ctors = push([], clone(name));
-    if ty.kind = 4 {
+    ctors = [];
+    if tyKind = 4 {
         st = holdsRef(st, resolvedType);
-        ctors = HashMap::lookup(&st.types, name, []);
+        if st.status != 0 || !st.ok { return st; };
+        if HashMap::contains(&st.types, name) { ctors = (*HashMap::lookupRef(&st.types, name)).clone(); };
+    } else {
+        ctors = push([], clone(name));
     };
     for ctor in &ctors {
-        info = HashMap::lookup(&st.ctors, ctor, CtorInfo { owner: "", names: [], types: [] });
-        for field in &info.types {
-            st = mutableReferenceStores(st, field, clone(seen));
-            if st.status != 0 || st.ok { return st; };
+        if HashMap::contains(&st.ctors, ctor) {
+            fts = clone((*HashMap::lookupRef(&st.ctors, ctor)).types);
+            for field in &fts {
+                st = mutableReferenceStores(st, field, clone(seen));
+                if st.status != 0 || st.ok { return st; };
+            };
         };
     };
     return St { ok: false, ..st };

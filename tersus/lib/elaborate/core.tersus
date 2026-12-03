@@ -1,6 +1,6 @@
 import data::codec::codec { catStrings };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isSize, isTypeName, joinWith, kindOf, namedTy, nth, protocolName, rawInstanceName, render, resolve, tyAt, typeError, typesChanged, unify, withTy, zonk };
+import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, nth, protocolName, rawInstanceName, render, resolve, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // Types.tupleGeneric: TupleN for N from 2 to 16 is a struct with parameters T0..T(N-1) and fields 0..N-1
 fn tupleArity(base: &String) -> Int ~ {
@@ -112,7 +112,13 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " gives a size where "), catStrings(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")"));
     };
     fields = clone(st.te.types);
-    return St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), names: clone(g.names), types: fields }), storeCache: HashMap::new(), ..st };
+    tTypes = st.trialTypes;
+    tCtors = st.trialCtors;
+    if st.trialRound {
+        if !HashMap::contains(&st.types, &name) { tTypes = push(tTypes, clone(name)); };
+        if !HashMap::contains(&st.ctors, &name) { tCtors = push(tCtors, clone(name)); };
+    };
+    return St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), names: clone(g.names), types: fields }), storeCache: HashMap::new(), trialTypes: tTypes, trialCtors: tCtors, ..st };
 };
 
 fn argKnown(st: St, p: &String, a: Int, name: &String) -> St ~ {
@@ -475,13 +481,13 @@ fn hasFunction(st: &St, t: Int) -> Bool ~ {
 };
 
 fn isListTy(st: &St, t: Int) -> Bool ~ {
-    x = tyAt(st, t);
-    return x.kind = 4 && x.name = protocolName(st, "List") && size(x.args) = 1 && !isSize(st, nth(&x.args, 0));
+    if t < 0 || t >= size(st.tys) { return false; };
+    return get(st.tys, t).kind = 4 && size(get(st.tys, t).args) = 1 && isProtocolName(st, "List", &get(st.tys, t).name) && !isSize(st, get(&get(st.tys, t).args, 0));
 };
 
 fn isBoxTy(st: &St, t: Int) -> Bool ~ {
-    x = tyAt(st, t);
-    return x.kind = 4 && x.name = protocolName(st, "Box") && size(x.args) = 1 && !isSize(st, nth(&x.args, 0));
+    if t < 0 || t >= size(st.tys) { return false; };
+    return get(st.tys, t).kind = 4 && size(get(st.tys, t).args) = 1 && isProtocolName(st, "Box", &get(st.tys, t).name) && !isSize(st, get(&get(st.tys, t).args, 0));
 };
 
 fn checkType(st: St, t: Int) -> St ~ {
@@ -644,12 +650,15 @@ fn holdsRef(st: St, t: Int) -> St ~ {
     return St { seen: outer, ..st };
 };
 
-fn refNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
-    if size(x.args) > 0 && !HashMap::contains(&st.ctors, n) { st = ensureInstance(st, t); };
+fn refNamed(st: St, t: Int, hasArgs: Bool, n: &String) -> St ~ {
+    if hasArgs && !HashMap::contains(&st.ctors, n) { st = ensureInstance(st, t); };
     st = St { seen: push(st.seen, clone(n)), ..st };
-    for c in HashMap::lookup(&st.types, n, []) {
-        if HashMap::contains(&st.ctors, &c) {
-            for ft in HashMap::lookup(&st.ctors, &c, noCtor()).types {
+    ctors = [];
+    if HashMap::contains(&st.types, n) { ctors = (*HashMap::lookupRef(&st.types, n)).clone(); };
+    for c in &ctors {
+        if HashMap::contains(&st.ctors, c) {
+            fts = clone((*HashMap::lookupRef(&st.ctors, c)).types);
+            for ft in &fts {
                 st = refGo(st, ft);
                 if st.ok { return st; };
             };
@@ -660,29 +669,39 @@ fn refNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
 
 fn refGo(st: St, t0: Int) -> St ~ {
     if st.status != 0 { return St { ok: false, ..st }; };
-    st = zonk(st, t0);
-    t = st.ty;
-    x = tyAt(st, t);
-    if x.kind = 10 || x.kind = 11 { return St { ok: true, ..st }; };
-    if isListTy(st, t) || isBoxTy(st, t) || x.kind = 6 || x.kind = 9 { return refGo(st, nth(&x.args, 0)); };
-    if x.kind = 4 && x.name = "Self" { return St { ok: false, ..st }; };
-    if x.kind = 4 {
-        n = instanceName(st, t);
+    t = t0;
+    if zonkChanges(&st, t0) {
+        st = zonk(st, t0);
+        t = st.ty;
+    };
+    if t < 0 || t >= size(st.tys) { return St { ok: false, ..st }; };
+    k = get(st.tys, t).kind;
+    if k = 10 || k = 11 { return St { ok: true, ..st }; };
+    if isListTy(&st, t) || isBoxTy(&st, t) || k = 6 || k = 9 {
+        firstArg = nth(&get(st.tys, t).args, 0);
+        return refGo(st, firstArg);
+    };
+    if k = 4 {
+        if get(st.tys, t).name = "Self" { return St { ok: false, ..st }; };
+        n = instanceName(&st, t);
         if indexIn(&st.seen, &n) >= 0 { return St { ok: false, ..st }; };
-        root = size(st.seen) = 0;
-        if root && HashMap::contains(&st.refCache, &n) {
-            cached = HashMap::lookup(&st.refCache, &n, false);
+        if HashMap::contains(&st.refCache, &n) {
+            cached = *HashMap::lookupRef(&st.refCache, &n);
             return St { ok: cached, ..st };
         };
-        st = refNamed(st, t, &x, &n);
+        root = size(st.seen) = 0;
+        hasArgs = size(get(st.tys, t).args) > 0;
+        st = refNamed(st, t, hasArgs, &n);
         if root && st.status = 0 { return St { refCache: st.refCache.insert(n, st.ok), ..st }; };
         return st;
     };
-    if x.kind = 5 {
-        if indexIn(&st.seen, &x.name) >= 0 { return St { ok: false, ..st }; };
-        st = St { seen: push(st.seen, clone(x.name)), ..st };
-        if HashMap::contains(&st.ctors, &x.name) {
-            for ft in HashMap::lookup(&st.ctors, &x.name, noCtor()).types {
+    if k = 5 {
+        cname = clone(get(st.tys, t).name);
+        if indexIn(&st.seen, &cname) >= 0 { return St { ok: false, ..st }; };
+        st = St { seen: push(st.seen, clone(cname)), ..st };
+        if HashMap::contains(&st.ctors, &cname) {
+            fts = clone((*HashMap::lookupRef(&st.ctors, &cname)).types);
+            for ft in &fts {
                 st = refGo(st, ft);
                 if st.ok { return st; };
             };
