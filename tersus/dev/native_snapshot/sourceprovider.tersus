@@ -1,0 +1,95 @@
+import elaborate::capture { readSelectedSource };
+import elaborate::load { packageNoPrelude };
+import elaborate::packagegraph { capturePackageDirs, graphBasename, graphRoot };
+import elaborate::moduleslice { validModuleText };
+import elaborate::snapshot { Listing, Read, Snap, dirNameOf, emptySnap, hasFile, hasSuffix, joinPath, listDir, packageRootOf, pathBaseName, readFile };
+
+struct SourceProvider { wire: Bool, files: HashMap<String, String>, extra: Snap, readError: String };
+
+fn wireSourceProvider() -> SourceProvider ~ { return SourceProvider { wire: true, files: HashMap::new(), extra: emptySnap(), readError: "" }; };
+fn nativeSourceProvider() -> SourceProvider ~ { return SourceProvider { wire: false, files: HashMap::new(), extra: emptySnap(), readError: "" }; };
+
+fn sourceReadError(provider: &SourceProvider) -> String ~ { return clone(provider.readError); };
+
+fn providerRefused(provider: &mut SourceProvider, reason: String) -> Read ~ {
+    (*provider).readError = reason;
+    return Read { ok: false, text: "" };
+};
+
+fn readSource(provider: &mut SourceProvider, snap: &Snap, path: &String) -> Read ~ {
+    saved = readFile(snap, path);
+    if saved.ok || provider.wire { return saved; };
+    if provider.files.contains(path) { return Read { ok: true, text: provider.files.lookup(path, "") }; };
+    if provider.files.size() >= 128 { return providerRefused(provider, "package source limit exceeded"); };
+    dir = dirNameOf(path);
+    name = pathBaseName(path);
+    listing = sourceDirectory(provider, snap, &dir);
+    if !listing.ok || !graphBasename(&name) || !hasSuffix(&name, ".tersus") || joinPath(&dir, &name) != clone(path) {
+        return providerRefused(provider, "unsupported source demand");
+    };
+    source = readSelectedSource(&dir, &name);
+    if source.status != 0 { return providerRefused(provider, "package source read refused"); };
+    text = String { bytes: source.bytes };
+    if !validModuleText(&text) { return providerRefused(provider, "invalid package source UTF-8"); };
+    files = clone(provider.files).insert(clone(path), clone(text));
+    (*provider).files = files;
+    return Read { ok: true, text: text };
+};
+
+fn sourceReadCount(provider: &SourceProvider) -> Int ~ { return provider.files.size(); };
+
+fn sourceDirectory(provider: &SourceProvider, snap: &Snap, path: &String) -> Listing ~ {
+    listing = listDir(snap, path);
+    if listing.ok || provider.wire { return listing; };
+    return listDir(&provider.extra, path);
+};
+
+fn sourceHasMarker(provider: &SourceProvider, snap: &Snap, root: &String) -> Bool ~ {
+    path = joinPath(root, "package.tersus");
+    return hasFile(snap, &path) || (!provider.wire && hasFile(&provider.extra, &path));
+};
+
+fn sourceMarker(provider: &SourceProvider, snap: &Snap, root: &String) -> Read ~ {
+    path = joinPath(root, "package.tersus");
+    saved = readFile(snap, &path);
+    if saved.ok || provider.wire { return saved; };
+    return readFile(&provider.extra, &path);
+};
+
+fn captureRootMarker(provider: &mut SourceProvider, snap: &Snap, root: &String) -> String ~ {
+    if sourceHasMarker(provider, snap, root) { return ""; };
+    if !graphRoot(root) { return "unsupported package paths"; };
+    marker = readSelectedSource(root, "package.tersus");
+    if marker.status = 0 - 2 || marker.status = 0 - 20 { return ""; };
+    if marker.status != 0 { return "package marker read refused"; };
+    text = String { bytes: marker.bytes };
+    if !validModuleText(&text) { return "unsupported package marker"; };
+    files = clone(provider.extra.files).insert(joinPath(root, "package.tersus"), text);
+    (*provider).extra.files = files;
+    return "";
+};
+
+fn prepareSourceImport(provider: &mut SourceProvider, snap: &Snap, requested: &List<String>, inPackage: Bool, sibling: &String) -> String ~ {
+    if provider.wire { return ""; };
+    for root in requested {
+        why = captureRootMarker(provider, snap, root);
+        if size(why.bytes) != 0 { return why; };
+    };
+    if inPackage { return captureRootMarker(provider, snap, sibling); };
+    return "";
+};
+
+fn prepareSourceRoot(provider: &mut SourceProvider, snap: &Snap, pkg: &String, root: &String) -> String ~ {
+    if provider.wire || sourceDirectory(provider, snap, root).ok { return ""; };
+    requested = packageRootOf(snap, pkg);
+    if !requested.ok || requested.text != clone(root) { return "unsupported package imports"; };
+    config = packageNoPrelude(provider, snap, root);
+    if !config.ok || !config.noPrelude || size(config.bindings) != 0 { return "unsupported package marker"; };
+    budget = 65 - snap.dirs.size() - provider.extra.dirs.size();
+    captured = capturePackageDirs(root, budget);
+    if !captured.snap.ok { return captured.refusal; };
+    dirs = clone(provider.extra.dirs);
+    for row in captured.snap.dirs.entries() { dirs = dirs.insert(clone(row.key), clone(row.value)); };
+    (*provider).extra.dirs = dirs;
+    return "";
+};
