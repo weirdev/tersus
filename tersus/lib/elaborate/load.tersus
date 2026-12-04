@@ -3,8 +3,9 @@ import data::codec::codec { catStrings };
 import elaborate::decls { Decls, FileDecl, Variant, addImported, declarationNames, declsFromStatements, emptyDecls, fieldNamesOf, fileDeclarations, fieldsAt, fromParser, locating, nameEnt, stepEnum, stepStruct, stepTrait, textLess, toParser, variantsAt, withoutImported };
 import elaborate::records { listItems, nameText, namesText, nodeIn };
 import elaborate::rewrite { functValue, nameEnd, statementOf };
-import elaborate::snapshot { Snap, pathBaseName, canonicalRoot, dirNameOf, fileStem, hasFile, hasSuffix, joinPath, listDir, normalizePath, packageRootOf, readFile, rootsConfigured, showText, stemOf };
+import elaborate::snapshot { Snap, pathBaseName, canonicalRoot, dirNameOf, fileStem, hasFile, hasSuffix, joinPath, normalizePath, packageRootOf, readFile, rootsConfigured, showText, stemOf };
 import elaborate::state { indexIn, intText, joinWith };
+import elaborate::sourceprovider { SourceProvider, prepareSourceImport, prepareSourceRoot, readSource, sourceDirectory, sourceHasMarker, sourceMarker, sourceReadError, wireSourceProvider };
 import parser::syntax::syntax as ps;
 
 struct FE { name: String, stem: String, path: String };
@@ -28,6 +29,7 @@ impl Clone for PMod { };
 struct RImp { imp: ps::FileImport, level: Int, target: ModId, hasFile: Bool, file: String, hasSymbol: Bool, symbol: String, canonical: String };
 impl Clone for RImp { };
 struct LS {
+    provider: SourceProvider,
     ok: Bool, msg: String,
     layouts: HashMap<String, Layout>, parsed: HashMap<String, PMod>, parsing: List<String>,
     resolved: HashMap<String, List<RImp>>, order: List<ModId>, done: HashSet<String>, probes: List<String>,
@@ -77,6 +79,12 @@ fn idLess(a: &ModId, b: &ModId) -> Bool ~ {
 fn failed(ls: LS, msg: String) -> LS ~ {
     if !ls.ok { return ls; };
     return LS { ok: false, msg: msg, ..ls };
+};
+
+fn sourceFailure(ls: LS, fallback: String) -> LS ~ {
+    cause = sourceReadError(&ls.provider);
+    if size(cause.bytes) != 0 { return failed(ls, cause); };
+    return failed(ls, fallback);
 };
 
 fn cat(a: &String, b: &String) -> String ~ { return catStrings(a, b); };
@@ -196,18 +204,18 @@ fn stemsNamed(entries: &List<FE>, name: &String) -> List<FE> ~ {
     return filter(entries, fn(entry: FE) => entry.stem = name.clone());
 };
 
-fn buildLayout(snap: &Snap, root: &String, noPrelude: Bool) -> LayoutR ~ {
+fn buildLayout(provider: &SourceProvider, snap: &Snap, root: &String, noPrelude: Bool) -> LayoutR ~ {
     bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, bindings: [] };
-    listing = listDir(snap, root);
+    listing = sourceDirectory(provider, snap, root);
     if !listing.ok { return LayoutR { ok: false, msg: cat(cat("package directory ", root), " not found"), layout: bad }; };
-    config = packageNoPrelude(snap, root);
+    config = packageNoPrelude(provider, snap, root);
     if !config.ok { return LayoutR { ok: false, msg: config.msg, layout: bad }; };
     names = [];
     files = [];
     nested = [];
     for sub in &listing.subdirs {
         dir = joinPath(root, sub);
-        inner = listDir(snap, &dir);
+        inner = sourceDirectory(provider, snap, &dir);
         if inner.ok {
             entries = tersusFiles(&dir, &inner.files);
             if size(entries) > 0 && indexIn(&names, sub) < 0 {
@@ -236,17 +244,19 @@ fn buildLayout(snap: &Snap, root: &String, noPrelude: Bool) -> LayoutR ~ {
 };
 
 // The marker's configuration: blank, or `noPrelude = true;` / `noPrelude = false;`, with line comments
-fn packageNoPrelude(snap: &Snap, root: &String) -> Config ~ {
+fn packageNoPrelude(provider: &SourceProvider, snap: &Snap, root: &String) -> Config ~ {
     marker = joinPath(root, "package.tersus");
-    read = readFile(snap, &marker);
+    read = sourceMarker(provider, snap, root);
     if !read.ok { return Config { ok: false, msg: cat("package marker not found: ", &marker), noPrelude: false, bindings: [] }; };
     return markerConfig(&marker, &read.text);
 };
 
 // ---- the loader's state and helpers ----
 
-fn newLS() -> LS ~ {
-    return LS { ok: true, msg: "", layouts: HashMap::new(), parsed: HashMap::new(), parsing: [], resolved: HashMap::new(), order: [],
+fn newLS() -> LS ~ { return newLSWithSource(wireSourceProvider()); };
+
+fn newLSWithSource(provider: SourceProvider) -> LS ~ {
+    return LS { provider: provider, ok: true, msg: "", layouts: HashMap::new(), parsed: HashMap::new(), parsing: [], resolved: HashMap::new(), order: [],
         done: HashSet::new(), probes: [], programs: HashMap::new(), preludeSeeded: false, preludeSeed: emptyDecls() };
 };
 
@@ -418,8 +428,8 @@ fn parseModule(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, has: Bo
     };
     texts = [];
     for e in &entries {
-        read = readFile(snap, &e.path);
-        if !read.ok { return PMR { ls: failed(ls, cat(cat(cat("in module ", &key), ": file not found: "), &e.path)), pm: emptyMod(layout, &id) }; };
+        read = readSource(&mut ls.provider, snap, &e.path);
+        if !read.ok { return PMR { ls: sourceFailure(ls, cat(cat(cat("in module ", &key), ": file not found: "), &e.path)), pm: emptyMod(layout, &id) }; };
         ls = probed(ls, &e.path);
         texts = push(texts, read.text);
     };
@@ -433,8 +443,8 @@ fn parseModule(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, has: Bo
 };
 
 fn importSeedFor(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &ModId, entry: &FE) -> SeedR ~ {
-    read = readFile(snap, &entry.path);
-    if !read.ok { return SeedR { ls: failed(ls, cat("file not found: ", &entry.path)), decls: emptyDecls() }; };
+    read = readSource(&mut ls.provider, snap, &entry.path);
+    if !read.ok { return SeedR { ls: sourceFailure(ls, cat("file not found: ", &entry.path)), decls: emptyDecls() }; };
     prefix = ps::importPrefixText(ps::newSt(), read.text);
     if !prefix.ok { return SeedR { ls: failed(ls, cat(cat(cat("parse error in file ", &entry.path), ": "), showText(&prefix.message))), decls: emptyDecls() }; };
     d = emptyDecls();
@@ -746,17 +756,19 @@ fn ensureLayout(ls: LS, snap: &Snap, source: &Layout, pkg: &String) -> EnsureR ~
     bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, bindings: [] };
     requested = requestedRoots(snap, pkg);
     sibling = joinPath(dirNameOf(&source.root), pkg);
+    why = prepareSourceImport(&mut ls.provider, snap, &requested, source.isPackage, &sibling);
+    if size(why.bytes) != 0 { return EnsureR { ls: failed(ls, why), ok: false, msg: "", layout: bad }; };
     eligible = clone(requested);
     if source.isPackage {
         if source.name = clone(pkg) { eligible = push(eligible, clone(source.root)); };
-        if hasMarker(snap, &sibling) { eligible = push(eligible, clone(sibling)); };
+        if sourceHasMarker(&ls.provider, snap, &sibling) { eligible = push(eligible, clone(sibling)); };
     };
     candidates = [];
     for root in &eligible { candidates = push(candidates, canonicalRoot(snap, root)); };
     candidates = nubTexts(&candidates);
     shown = showText(pkg);
     for root in &requested {
-        if !hasMarker(snap, root) {
+        if !sourceHasMarker(&ls.provider, snap, root) {
             return EnsureR { ls: ls, ok: false, msg: cat(cat(cat(cat("package ", &shown), " not found: no package.tersus in requested root "), root), ""), layout: bad };
         };
     };
@@ -781,7 +793,9 @@ fn ensureLayout(ls: LS, snap: &Snap, source: &Layout, pkg: &String) -> EnsureR ~
         return EnsureR { ls: ls, ok: false, msg: cat(cat(cat("conflicting roots for package ", &shown), ": "), joinWith(&roots, ", ")), layout: bad };
     };
     if source.name = clone(pkg) { return EnsureR { ls: ls, ok: true, msg: "", layout: clone(source) }; };
-    built = buildLayout(snap, &root, false);
+    why = prepareSourceRoot(&mut ls.provider, snap, pkg, &root);
+    if size(why.bytes) != 0 { return EnsureR { ls: failed(ls, why), ok: false, msg: "", layout: bad }; };
+    built = buildLayout(&ls.provider, snap, &root, false);
     if !built.ok { return EnsureR { ls: ls, ok: false, msg: built.msg, layout: bad }; };
     layout = Layout { name: clone(pkg), ..built.layout };
     ls = LS { layouts: ls.layouts.insert(clone(pkg), clone(layout)), ..ls };
@@ -860,8 +874,8 @@ fn rootProbe(ls: LS, snap: &Snap, layout: &Layout, path: &List<String>) -> PMR ~
     if size(entries) = 0 { return PMR { ls: ls, pm: emptyMod(layout, &rootId) }; };
     files = [];
     for e in &entries {
-        read = readFile(snap, &e.path);
-        if !read.ok { return PMR { ls: failed(ls, cat("file not found: ", &e.path)), pm: emptyMod(layout, &rootId) }; };
+        read = readSource(&mut ls.provider, snap, &e.path);
+        if !read.ok { return PMR { ls: sourceFailure(ls, cat("file not found: ", &e.path)), pm: emptyMod(layout, &rootId) }; };
         ls = probed(ls, &e.path);
         names = ps::declarationNamesText(ps::newSt(), read.text);
         if !names.ok { return PMR { ls: failed(ls, names.message), pm: emptyMod(layout, &rootId) }; };
@@ -1100,7 +1114,7 @@ fn loadEntry(ls: LS, snap: &Snap) -> Loaded ~ {
     if snap.fromSource { return loadLayout(ls, snap, &entryPath, soloLayout(&entryPath, snap.noPrelude)); };
     root = findPackageRoot(snap, &entryPath);
     if root.ok {
-        built = buildLayout(snap, &root.text, snap.noPrelude);
+        built = buildLayout(&ls.provider, snap, &root.text, snap.noPrelude);
         if !built.ok { return notLoaded(ls, built.msg); };
         return loadLayout(ls, snap, &entryPath, &built.layout);
     };

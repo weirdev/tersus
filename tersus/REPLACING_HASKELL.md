@@ -249,6 +249,29 @@ exclusions. The host finishes the returned MIR and applies those exclusions to
 the cached library units; native Link merges the ordered units and the existing
 copy and validation passes remain in place.
 
+The loader's default `SourceProvider` reads the host's wire snapshot. The
+`native-snapshot-test` development executable substitutes a filesystem provider
+in a separately built overlay; it does not change production discovery or
+worker request framing. The overlay validates the complete linked tool before
+erasure and audits the freestanding executable before use.
+
+```sh
+stack run native-snapshot-test
+stack run native-snapshot-test -- --overlay-build /path/to/tersus-exe +RTS -N8 -c -RTS
+```
+
+The development provider reads source bodies on demand during one loader pass.
+It supports explicit normalized absolute physical roots, up to eight external
+`--package-root` mappings, 65 listed directories (including package roots), and
+128 demanded bodies on a trusted, stable filesystem. Package markers must set
+`noPrelude = true;` and declare no protocol bindings. Nested-directory metadata
+preserves the ordinary refusal of deeper imports; it does not create nested
+modules. The probe refuses nested markers, unresolved directory entries, and
+invalid source or path encodings instead of silently dropping inputs. It does
+not resolve package-root symlink aliases or publish production cache entries.
+The build check compares package replies, LLVM and audited execution with the
+ordinary host route; a false imported contract must produce no executable.
+
 #### Feasibility spike: findings
 
 `dev/frontend-spike/` holds the feasibility spike for this item. It is not
