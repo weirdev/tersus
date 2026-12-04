@@ -135,6 +135,7 @@ nativeSnapshotReuse = withToolsCacheHome $ \home -> do
                 let brokenSeed = home </> "invalid-parser-override.ll"
                 writeFile brokenSeed "not a pinned parser seed"
                 wrongProducer <- withCacheVariable "TERSUS_PARSER_SEED_FILE" brokenSeed request
+                wrongEmitter <- withCacheVariable "TERSUS_SEED_FILE" brokenSeed request
                 let noise = takeDirectory entry </> "noise" </> "noise.tersus"
                 createDirectoryIfMissing True (takeDirectory noise)
                 writeFile noise "unread invalid source"
@@ -150,7 +151,9 @@ nativeSnapshotReuse = withToolsCacheHome $ \home -> do
                     , testAssertEq actual (ExitSuccess, "2\n", "")
                     , testAssertErrorContains "Could not prove:" refused
                     , case (changed, marked) of (Ok a, Ok b) -> testAssertTrue (a /= b); other -> Just (show other)
-                    , testAssertErrorContains "Could not verify the native test build identity or seed overrides" wrongProducer
+                    , testAssertErrorContains "Parser tool failure:" wrongProducer
+                    , testAssertErrorContains "does not match bootstrap/parser.sha256" wrongProducer
+                    , testAssertErrorContains "Could not verify the native test build identity or seed overrides" wrongEmitter
                     , namedResult "native unrelated body key" (testAssertEq withNoise sameNoise)
                     ]
 

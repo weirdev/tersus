@@ -33,7 +33,7 @@ import MirHousekeeping (listLibrary, prepareBootstrap)
 import qualified MirHousekeeping as Housekeeping
 import MirLists (lowerLists)
 import MirHousekeeping (expandRefWrites, insertOwnership)
-import Native (buildExecutable, cacheDirectory, seedBytes, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
+import Native (buildExecutable, cacheDirectory, runtimeSeedFile, seedBytes, seedFile, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
 import Syntax (Expression (..), Statement (..), Value (..))
 import ParsedFile
 import qualified ParserSeed
@@ -283,7 +283,11 @@ failureCase mode expected = inFreshWorker mode setup $ do
                 case path of
                     Just executable -> createFileLink executable (bin </> name)
                     Nothing -> pure ()) ["sha256sum", "shasum", "curl"]
-            pure [("PATH", bin)]
+            parserPath <- seedFile "parser" parserSeedSha256 parserSeedHash "TERSUS_PARSER_SEED_FILE"
+            runtimePath <- runtimeSeedFile
+            pure $ ("PATH", bin)
+                : [("TERSUS_PARSER_SEED_FILE", path) | Ok path <- [parserPath]]
+                ++ [("TERSUS_RUNTIME_SEED_FILE", path) | Ok path <- [runtimePath]]
         _ -> fail ("unknown bootstrap control: " ++ mode)
 
 resultToEither :: Result a String -> Either String a
