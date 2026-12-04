@@ -1,16 +1,23 @@
 {-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
 module MirPass
     ( programData
+    , programDataBytes
     , runPassWith
     , runPassWithWorker
     , validationMonoRequest
     , validationEncodeRequest
+    , validationEncodeRequestBytes
     , validationMonoEncodeRequest
+    , validationMonoEncodeRequestBytes
     , validationNoteRequest
+    , validationNoteRequestBytes
     , validationMonoNoteRequest
+    , validationMonoNoteRequestBytes
     , runValidationEncodePassWith
     , runValidationEncodePassBytesWith
+    , runValidationEncodePassBytesBSWith
     , runValidationNotePassWith
+    , runValidationNotePassBSWith
     , parseValidationEncodeResponse
     , parseValidationEncodeResponseBytes
     , parseValidationNoteResponse
@@ -19,6 +26,7 @@ module MirPass
     , runFusedEmitPassWith
     , runPrunedFusedEmitPassWith
     , runToolBytes
+    , runToolBytesBS
     , runToolString
     , runToolWithWorker
     ) where
@@ -30,11 +38,13 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as Bytes
+import qualified Data.ByteString.Lazy.Char8 as BL
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
 import System.IO (Handle, IOMode (ReadMode), hClose, hFlush, hSetBinaryMode, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Mem (performMajorGC)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFileStatus, modificationTime, statusChangeTime)
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, fdToHandle, setFdOption)
 import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
@@ -43,7 +53,7 @@ import System.Timeout (timeout)
 
 import qualified DataCodec
 import Mir (Lowered (..), Program (..))
-import MirCopiesNameProfile (nameProfilePrefix)
+import MirCopiesNameProfile (nameProfilePrefix, nameProfilePrefixBytes)
 import MirData (readCheckedLoweredBytes, readProgramBytes, writeCheckedLowered)
 import Types (OwnershipFacts (..), tupleGeneric)
 import MirOwnershipData (restoreOwnership)
@@ -51,6 +61,7 @@ import Native
     ( runCommandWithInputFull
     , runWithInputFull
     , runWithInputFullBytes
+    , runWithInputBytesFullBytes
     , spawnShared
     , stopOwnedProcess
     , withPipeReader
@@ -250,18 +261,22 @@ workerRetainLimitBytes :: Int
 workerRetainLimitBytes = 4194304
 
 runToolBytes :: FilePath -> String -> IO (ExitCode, Bytes.ByteString, String)
-runToolBytes exe input = do
-    let body = Bytes.pack input
+runToolBytes exe input = runToolBytesBS exe (BL.toStrict (BL.pack input))
+
+runToolBytesBS :: FilePath -> B.ByteString -> IO (ExitCode, Bytes.ByteString, String)
+runToolBytesBS exe body = do
     if not (isFrameSafe body) || B.length body > workerRetainLimitBytes
-        then runWithInputFullBytes exe input
+        then do
+            if B.length body > workerRetainLimitBytes then performMajorGC else pure ()
+            runWithInputBytesFullBytes exe body
         else do
             mKey <- executableKey exe
             case mKey of
-                Nothing -> runWithInputFullBytes exe input
+                Nothing -> runWithInputBytesFullBytes exe body
                 Just key -> do
                     supported <- supportsWorker exe key
                     if not supported
-                        then runWithInputFullBytes exe input
+                        then runWithInputBytesFullBytes exe body
                         else do
                             res <- mask $ \restore -> do
                                 mw <- restore (checkoutWorker exe key)
@@ -280,7 +295,7 @@ runToolBytes exe input = do
                                                 pure Nothing
                             case res of
                                 Just done -> pure done
-                                Nothing -> runWithInputFullBytes exe input
+                                Nothing -> runWithInputBytesFullBytes exe body
 
 runToolString :: FilePath -> String -> IO (ExitCode, String, String)
 runToolString exe input = do
@@ -343,6 +358,16 @@ runToolWithWorker exe buildBody fallbackInput = do
 programData :: Program -> Result String String
 programData program = writeCheckedLowered (Lowered program Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty [])
 
+programDataBytes :: Program -> Result B.ByteString String
+programDataBytes program = case programData program of
+    Error e -> Error e
+    Ok text -> let bs = BL.toStrict (BL.pack text) in bs `seq` Ok bs
+
+lineCountBytes :: B.ByteString -> Int
+lineCountBytes bs
+    | B.null bs = 0
+    | otherwise = Bytes.count '\n' bs + if Bytes.last bs == '\n' then 0 else 1
+
 validationMonoRequest :: String -> String
 validationMonoRequest input = "pass validation-mono\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
 
@@ -354,14 +379,29 @@ validationEncodeRequest :: Bool -> String -> String
 validationEncodeRequest physical input =
     "pass validation-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input
 
+validationEncodeRequestBytes :: Bool -> B.ByteString -> B.ByteString
+validationEncodeRequestBytes physical input =
+    B.concat [Bytes.pack ("pass validation-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (lineCountBytes input) ++ "\n"), input]
+
 validationMonoEncodeRequest :: Bool -> String -> String
 validationMonoEncodeRequest physical input =
     "pass validation-mono-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
+
+validationMonoEncodeRequestBytes :: Bool -> B.ByteString -> B.ByteString
+validationMonoEncodeRequestBytes physical input =
+    B.concat [Bytes.pack ("pass validation-mono-encode" ++ physicalSuffix physical ++ "\nprogram " ++ show (lineCountBytes input) ++ "\n"), input, nameProfilePrefixBytes [input]]
 
 validationNoteRequest :: Bool -> String -> Int -> Int -> String -> String
 validationNoteRequest physical targetName blockId stepIndex input =
     "pass validation-note" ++ physicalSuffix physical ++ " " ++ DataCodec.quote targetName ++ " " ++ show blockId ++ " " ++ show stepIndex
         ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input
+
+validationNoteRequestBytes :: Bool -> String -> Int -> Int -> B.ByteString -> B.ByteString
+validationNoteRequestBytes physical targetName blockId stepIndex input =
+    B.concat
+        [ Bytes.pack ("pass validation-note" ++ physicalSuffix physical ++ " " ++ DataCodec.quote targetName ++ " " ++ show blockId ++ " " ++ show stepIndex ++ "\nprogram " ++ show (lineCountBytes input) ++ "\n")
+        , input
+        ]
 
 validationMonoNoteRequest :: Bool -> String -> Int -> Int -> String -> String
 validationMonoNoteRequest physical targetName blockId stepIndex input =
@@ -369,13 +409,26 @@ validationMonoNoteRequest physical targetName blockId stepIndex input =
      in "pass validation-mono-note" ++ physicalSuffix physical ++ " " ++ quotedName ++ " " ++ show blockId ++ " " ++ show stepIndex
             ++ "\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [quotedName, input]
 
+validationMonoNoteRequestBytes :: Bool -> String -> Int -> Int -> B.ByteString -> B.ByteString
+validationMonoNoteRequestBytes physical targetName blockId stepIndex input =
+    let quotedName = DataCodec.quote targetName
+        quotedBytes = Bytes.pack quotedName
+     in B.concat
+            [ Bytes.pack ("pass validation-mono-note" ++ physicalSuffix physical ++ " " ++ quotedName ++ " " ++ show blockId ++ " " ++ show stepIndex ++ "\nprogram " ++ show (lineCountBytes input) ++ "\n")
+            , input
+            , nameProfilePrefixBytes [quotedBytes, input]
+            ]
+
 runValidationEncodePassBytesWith :: IO (Result FilePath String) -> String -> IO (Result (Either String [(String, B.ByteString)]) String)
-runValidationEncodePassBytesWith tool input = do
+runValidationEncodePassBytesWith tool input = runValidationEncodePassBytesBSWith tool (BL.toStrict (BL.pack input))
+
+runValidationEncodePassBytesBSWith :: IO (Result FilePath String) -> B.ByteString -> IO (Result (Either String [(String, B.ByteString)]) String)
+runValidationEncodePassBytesBSWith tool input = do
     made <- tool
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runToolBytes executable input
+            (code, out, errors) <- runToolBytesBS executable input
             pure $ case code of
                 ExitFailure n -> Error ("the validation encoder exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
@@ -388,12 +441,16 @@ runValidationEncodePassWith tool input =
     mapResult (fmap (map (\(name, payload) -> (name, Bytes.unpack payload)))) <$> runValidationEncodePassBytesWith tool input
 
 runValidationNotePassWith :: IO (Result FilePath String) -> String -> IO (Result (Maybe String) String)
-runValidationNotePassWith tool input = do
+runValidationNotePassWith tool input = runValidationNotePassBSWith tool (BL.toStrict (BL.pack input))
+
+runValidationNotePassBSWith :: IO (Result FilePath String) -> B.ByteString -> IO (Result (Maybe String) String)
+runValidationNotePassBSWith tool input = do
     made <- tool
     case made of
         Error e -> pure (Error e)
         Ok executable -> do
-            (code, out, errors) <- runToolString executable input
+            (code, outBytes, errors) <- runToolBytesBS executable input
+            let out = Bytes.unpack outBytes
             pure $ case code of
                 ExitFailure n -> Error ("the validation note pass exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess

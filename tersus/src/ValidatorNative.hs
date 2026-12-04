@@ -38,8 +38,9 @@ import MirHousekeeping (BootstrapInputs, bootstrapInputs, bootstrapInputsFor, ca
     emitterForIdentityUsing, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorForUsing,
     nativeStorageUsing, prepareBootstrapUsing, prepareBootstrapSelecting, prepareColdToolInputs, cachedPreparedInput,
     bootstrapPackageLoader, bootstrapLibraries)
-import MirPass (programData, runValidationEncodePassBytesWith, runValidationNotePassWith, validationEncodeRequest,
-    validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
+import MirPass (programData, programDataBytes, runValidationEncodePassBytesBSWith, runValidationNotePassBSWith,
+    validationEncodeRequestBytes, validationMonoEncodeRequestBytes, validationMonoNoteRequestBytes,
+    validationMonoRequest, validationNoteRequestBytes)
 import EmitterProvenance (emitterSourcesMatch)
 import Native (cacheDirectory, cacheLock, cachedProgram, cachedProgramIfPresent, availableProcessors, parallelBuilds, runCommandWithInputBytes, raiseStack)
 import RuntimeSource (lowerRuntimeRawWith)
@@ -79,60 +80,62 @@ validateWith inputs physical caching program = unsafePerformIO $ do
     encoded <- encodeNativeBytesUsing inputs physical program
     case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view, mirText, entries) ->
+        Ok (producer, needsMono, mirBytes, entries) ->
             validateTextBytes
                 (verdictsBytes inputs (Just producer) caching)
-                (NativeNotes (nativeNoteFor producer (emitterForIdentityUsing inputs producer) physical view mirText))
+                (NativeNotes (nativeNoteFor producer (emitterForIdentityUsing inputs producer) physical needsMono mirBytes))
                 entries
 
 type EmitterProducer = (Bool, String, FilePath)
 
-encodeRequest :: Bool -> M.Program -> String -> String
-encodeRequest physical view input
-    | needsValidationMono view = validationMonoEncodeRequest physical input
-    | otherwise = validationEncodeRequest physical input
+encodeRequest :: Bool -> Bool -> BS.ByteString -> BS.ByteString
+encodeRequest physical needsMono input
+    | needsMono = validationMonoEncodeRequestBytes physical input
+    | otherwise = validationEncodeRequestBytes physical input
 
-noteRequest :: Bool -> M.Program -> String -> Int -> Int -> String -> String
-noteRequest physical view name block step input
-    | needsValidationMono view = validationMonoNoteRequest physical name block step input
-    | otherwise = validationNoteRequest physical name block step input
+noteRequest :: Bool -> Bool -> String -> Int -> Int -> BS.ByteString -> BS.ByteString
+noteRequest physical needsMono name block step input
+    | needsMono = validationMonoNoteRequestBytes physical name block step input
+    | otherwise = validationNoteRequestBytes physical name block step input
 
-prepareViewData :: Bool -> M.Program -> Result (M.Program, String) String
+prepareViewData :: Bool -> M.Program -> Result (Bool, BS.ByteString) String
 prepareViewData physical raw = case validationView physical raw of
     Left what -> Error (unmodeledFeature what)
-    Right view -> mapResult ((,) view) (programData view)
+    Right view ->
+        let needsMono = needsValidationMono view
+         in needsMono `seq` mapResult ((,) needsMono) (programDataBytes view)
 
-encodeViewBytesWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, BS.ByteString)] String)
-encodeViewBytesWith producer emitter physical view mirText = do
+encodeViewBytesWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> Bool -> BS.ByteString -> IO (Result [(String, BS.ByteString)] String)
+encodeViewBytesWith producer emitter physical needsMono mirBytes = do
     encoded <- guardEmitterDirectory producer $
-        runValidationEncodePassBytesWith emitter (encodeRequest physical view mirText)
+        runValidationEncodePassBytesBSWith emitter (encodeRequest physical needsMono mirBytes)
     pure $ case encoded of
         Error e -> Error e
         Ok (Left refusal) -> Error (unmodeledFeature refusal)
         Ok (Right entries) -> Ok entries
 
-encodeNativeBytes :: Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, BS.ByteString)]) String)
+encodeNativeBytes :: Bool -> M.Program -> IO (Result (EmitterProducer, Bool, BS.ByteString, [(String, BS.ByteString)]) String)
 encodeNativeBytes = encodeNativeBytesUsing bootstrapInputs
 
-encodeNativeBytesUsing :: BootstrapInputs -> Bool -> M.Program -> IO (Result (EmitterProducer, M.Program, String, [(String, BS.ByteString)]) String)
+encodeNativeBytesUsing :: BootstrapInputs -> Bool -> M.Program -> IO (Result (EmitterProducer, Bool, BS.ByteString, [(String, BS.ByteString)]) String)
 encodeNativeBytesUsing inputs physical raw = case prepareViewData physical raw of
     Error e -> pure (Error e)
-    Ok (view, mirText) -> do
+    Ok (needsMono, mirBytes) -> do
         selected <- emitterIdentityUsing inputs
         case selected of
             Error e -> pure (Error e)
-            Ok producer -> mapResult (\entries -> (producer, view, mirText, entries)) <$>
-                encodeViewBytesWith producer (emitterForIdentityUsing inputs producer) physical view mirText
+            Ok producer -> mapResult (\entries -> (producer, needsMono, mirBytes, entries)) <$>
+                encodeViewBytesWith producer (emitterForIdentityUsing inputs producer) physical needsMono mirBytes
 
-encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> IO (Result [(String, String)] String)
-encodeViewWith producer emitter physical view mirText =
+encodeViewWith :: EmitterProducer -> IO (Result FilePath String) -> Bool -> Bool -> BS.ByteString -> IO (Result [(String, String)] String)
+encodeViewWith producer emitter physical needsMono mirBytes =
     mapResult (map (\(name, bytes) -> (name, BS.unpack bytes))) <$>
-        encodeViewBytesWith producer emitter physical view mirText
+        encodeViewBytesWith producer emitter physical needsMono mirBytes
 
-nativeNoteFor :: EmitterProducer -> IO (Result FilePath String) -> Bool -> M.Program -> String -> String -> Int -> Int -> IO (Maybe String)
-nativeNoteFor producer emitter physical view mirText name block step = do
+nativeNoteFor :: EmitterProducer -> IO (Result FilePath String) -> Bool -> Bool -> BS.ByteString -> String -> Int -> Int -> IO (Maybe String)
+nativeNoteFor producer emitter physical needsMono mirBytes name block step = do
     result <- guardEmitterDirectory producer $
-        runValidationNotePassWith emitter (noteRequest physical view name block step mirText)
+        runValidationNotePassBSWith emitter (noteRequest physical needsMono name block step mirBytes)
     pure $ case result of
         Ok note -> note
         Error _ -> Nothing
@@ -199,9 +202,9 @@ validationRefusals raw = do
     encoded <- encodeNativeBytes False raw
     case encoded of
         Error e -> pure (Error e)
-        Ok (producer, view, mirText, entries) -> stream producer view mirText entries
+        Ok (producer, needsMono, mirBytes, entries) -> stream producer needsMono mirBytes entries
   where
-    stream producer view mirText entries = guardEmitterDirectory producer $ do
+    stream producer needsMono mirBytes entries = guardEmitterDirectory producer $ do
         namespace <- validatorKeyFor producer
         built <- validatorExecutableFor producer
         case (namespace, built) of
@@ -210,14 +213,14 @@ validationRefusals raw = do
             (Ok key, Ok exe) -> do
                 _ <- evaluate (fullyEvaluated key `seq` fullyEvaluated exe `seq` forcedEntries entries)
                 checked <- inParallelBy (BS.length . snd) (\(_, bytes) -> storedOrCheckedBytes key (pure (Ok exe)) bytes) entries
-                messages <- mapM (\((name, _), outcome) -> failure producer view mirText name outcome) (zip entries checked)
+                messages <- mapM (\((name, _), outcome) -> failure producer needsMono mirBytes name outcome) (zip entries checked)
                 pure (Ok [message | Just message <- messages])
     forcedEntries items = foldr (\(name, bytes) rest -> fullyEvaluated name `seq` bytes `seq` rest) () items
     failure _ _ _ name (Error e) = pure (Just ("the compiled validator could not check " ++ name ++ ": " ++ e))
-    failure producer view mirText name (Ok verdict@(status, block, step))
+    failure producer needsMono mirBytes name (Ok verdict@(status, block, step))
         | status == 0 = pure Nothing
         | status == 1 = do
-            note <- nativeNoteFor producer (emitterForIdentityUsing bootstrapInputs producer) False view mirText name block step
+            note <- nativeNoteFor producer (emitterForIdentityUsing bootstrapInputs producer) False needsMono mirBytes name block step
             pure (Just (refusalMessage note name verdict))
         | otherwise = pure (Just (refusalMessage Nothing name verdict))
 
@@ -488,10 +491,8 @@ cachedBootstrapSourceEmitterUsing inputs = do
 -- Boxes are built with, the freestanding runtime, and its own source.
 type CertificateSide = (ValidationNotes, [(String, String)])
 type PreparedCertificate = (String, String, FilePath, FilePath, CertificateSide, CertificateSide, CertificateSide)
-type CertificateView = (M.Program, String)
-type CertificateViews = (CertificateView, CertificateView, CertificateView)
 type ProofTexts = [(String, String)]
-type CertificateData = (String, FilePath, Maybe CertificateViews, ProofTexts, ProofTexts, ProofTexts)
+type CertificateData = (String, FilePath, ProofTexts, ProofTexts, ProofTexts)
 
 {-# NOINLINE certificateCache #-}
 certificateCache :: MVar (Map.Map (FilePath, String) CertificateData)
@@ -560,29 +561,29 @@ prepareCertificateFor inputs producer@(_, _, directory) = guardEmitterDirectory 
                                 pure (case built of Ok path -> Just path; Error _ -> Nothing, built)
                         buildSide physical raw = case prepareViewData physical raw of
                             Error e -> pure (Error e)
-                            Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
-                                encodeViewWith producer emitter physical view mirText
+                            Ok (needsMono, mirBytes) -> mapResult (\texts -> ((needsMono, mirBytes), texts)) <$>
+                                encodeViewWith producer emitter physical needsMono mirBytes
                         libraryRaw = mapResult snd (nativeStorageUsing inputs)
                         supportRaw = lowerRuntimeRawWith (bootstrapPackageLoader inputs) (bootstrapLibraries inputs)
-                        describe (key, _, fresh, libraryTexts, ownTexts, supportTexts) =
+                        describe fresh (key, _, libraryTexts, ownTexts, supportTexts) =
                             let notesFor physical raw expectedTexts pick = case fresh of
                                     Just triple ->
-                                        let (view, mirText) = pick triple
-                                         in NativeNotes (nativeNoteFor producer emitter physical view mirText)
+                                        let (needsMono, mirBytes) = pick triple
+                                         in NativeNotes (nativeNoteFor producer emitter physical needsMono mirBytes)
                                     Nothing -> NativeNotes $ \name block step -> case raw of
                                         Error _ -> pure Nothing
                                         Ok program -> do
                                             rebuilt <- buildSide physical program
                                             case rebuilt of
-                                                Ok ((view, mirText), actualTexts) | actualTexts == expectedTexts ->
-                                                    nativeNoteFor producer emitter physical view mirText name block step
+                                                Ok ((needsMono, mirBytes), actualTexts) | actualTexts == expectedTexts ->
+                                                    nativeNoteFor producer emitter physical needsMono mirBytes name block step
                                                 _ -> pure Nothing
                              in (key, unchecked, directory, exe,
                                  (notesFor True libraryRaw libraryTexts (\(p, _, _) -> p), libraryTexts),
                                  (notesFor False (Ok own) ownTexts (\(_, p, _) -> p), ownTexts),
                                  (notesFor False supportRaw supportTexts (\(_, _, p) -> p), supportTexts))
                     modifyMVar certificateCache $ \made -> case Map.lookup (directory, unchecked) made of
-                        Just ready@(_, previousExe, _, _, _, _) | previousExe == exe -> pure (made, Ok (describe ready))
+                        Just ready@(_, previousExe, _, _, _) | previousExe == exe -> pure (made, Ok (describe Nothing ready))
                         _ -> do
                             views <- newIORef Nothing
                             stored <- cachedPreparedInput "validator-selfcheck" (selfCheckVersion : selfCheckFlags producer) validChecks $ do
@@ -609,9 +610,9 @@ prepareCertificateFor inputs producer@(_, _, directory) = guardEmitterDirectory 
                                     Just (libraryTexts, ownTexts, supportTexts) -> do
                                         fresh <- readIORef views
                                         let key = certificateKey unchecked (map snd libraryTexts) (map snd ownTexts) (map snd supportTexts)
-                                            ready = (key, exe, fresh, libraryTexts, ownTexts, supportTexts)
+                                            ready = (key, exe, libraryTexts, ownTexts, supportTexts)
                                         _ <- evaluate (length key)
-                                        pure (Map.insert (directory, unchecked) ready made, Ok (describe ready))
+                                        pure (Map.insert (directory, unchecked) ready made, Ok (describe fresh ready))
   where
     named label result = case result of
         Error e -> Error (label ++ ": " ++ e)

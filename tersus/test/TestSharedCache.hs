@@ -1307,22 +1307,21 @@ validatorCertificateRejections = do
                                     , prepareVariant "driverPrintVerdict"
                                     , pure (Ok ("wire-context", malformed, wireKey, "2"))
                                     ]
-                            withCacheHome $ \home -> do
-                                results <- forM variantActions $ \makeVariant -> do
-                                    variant <- makeVariant
-                                    case variant of
-                                        Error e -> pure (Just e)
-                                        Ok (name, wire, key, status) -> do
-                                            let rejected = "rejected certificate " ++ name
-                                            result <- cachedProgram "validator" key "invalid validator certificate control" $ \output -> do
-                                                (exit, out, errors) <- runCommandWithInputFull "/bin/sh" ["-c", "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\"", exe] ("1\n" ++ wire)
-                                                case (exit, words (takeWhile (/= '\n') out)) of
-                                                    (ExitSuccess, first : _) | first == status -> pure (Error rejected)
-                                                    (ExitSuccess, "0" : _) -> writeFile output "incorrectly checked" >> pure (Ok ())
-                                                    _ -> pure (Error ("certificate control failed: " ++ show exit ++ take 200 out ++ take 200 errors))
-                                            published <- doesFileExist (home </> "tersus" </> ("validator-" ++ key))
-                                            pure $ firstFailure [testAssertTrue (key /= baseKey), testAssertEq result (Error rejected), testAssertEq published False]
-                                pure (firstFailure (supportRejection : results))
+                            results <- forM variantActions $ \makeVariant -> do
+                                variant <- makeVariant
+                                case variant of
+                                    Error e -> pure (Just e)
+                                    Ok (name, wire, key, status) -> withCacheHome $ \home -> do
+                                        let rejected = "rejected certificate " ++ name
+                                        result <- cachedProgram "validator" key "invalid validator certificate control" $ \output -> do
+                                            (exit, out, errors) <- runCommandWithInputFull "/bin/sh" ["-c", "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\"", exe] ("1\n" ++ wire)
+                                            case (exit, words (takeWhile (/= '\n') out)) of
+                                                (ExitSuccess, first : _) | first == status -> pure (Error rejected)
+                                                (ExitSuccess, "0" : _) -> writeFile output "incorrectly checked" >> pure (Ok ())
+                                                _ -> pure (Error ("certificate control failed: " ++ show exit ++ take 200 out ++ take 200 errors))
+                                        published <- doesFileExist (home </> "tersus" </> ("validator-" ++ key))
+                                        pure $ firstFailure [testAssertTrue (key /= baseKey), testAssertEq result (Error rejected), testAssertEq published False]
+                            pure (firstFailure (supportRejection : results))
                 (Error e, _, _) -> pure (Just e)
                 (_, Error e, _) -> pure (Just e)
                 (_, _, Nothing) -> pure (Just "missing false certificate control")
@@ -1341,27 +1340,28 @@ rejectRuntimeSupportPublication unchecked name falseWire = do
             let cache = home </> "tersus"
                 keyFor storage own support = ValidatorNative.certificateKey unchecked (map snd storage) (map snd own) (map snd support)
                 readReceipt = ValidatorNative.readSelfCheck
+                change = map (\(fn, wire) -> (fn, if fn == name then falseWire else wire))
+                -- Rewrite matching prepared receipts one at a time so large wire lists are released before validation.
+                mutateReceipt alias = do
+                    stored <- readMarker (cache </> alias)
+                    case stored of
+                        Right text | (_, '\n' : payload) <- break (== '\n') text,
+                            Just (storage, own, support) <- readReceipt payload,
+                            keyFor storage own support == baseKey,
+                            Just goodWire <- lookup name support, goodWire /= falseWire -> do
+                                let updatedSupport = change support
+                                    mutatedPayload = ValidatorNative.encodeSelfCheck storage own updatedSupport
+                                mutatedKey <- Exception.evaluate (force (keyFor storage own updatedSupport))
+                                writeFile (cache </> alias) (fingerprint [drop (length "prepared-") alias, mutatedPayload] ++ "\n" ++ mutatedPayload)
+                                pure (Just mutatedKey)
+                        _ -> pure Nothing
             copyCompiledTools from cache
             names <- listDirectory cache
-            receipts <- forM (filter (isPrefixOf "prepared-") names) $ \alias -> do
-                stored <- readMarker (cache </> alias)
-                pure $ case stored of
-                    Right text | (_, '\n' : payload) <- break (== '\n') text,
-                        Just (storage, own, support) <- readReceipt payload,
-                        keyFor storage own support == baseKey -> Just (alias, storage, own, support)
-                    _ -> Nothing
-            let matching = [(alias, storage, own, support) | Just (alias, storage, own, support) <- receipts,
-                    Just goodWire <- [lookup name support], goodWire /= falseWire]
-            case matching of
-                (_, storage, own, support) : _ -> do
-                    let change = map (\(fn, wire) -> (fn, if fn == name then falseWire else wire))
-                        mutatedKey = keyFor storage own (change support)
-                        publishedPath = cache </> ("validator-" ++ mutatedKey)
+            mutatedKeys <- forM (filter (isPrefixOf "prepared-") names) mutateReceipt
+            case [k | Just k <- mutatedKeys] of
+                mutatedKey : _ -> do
+                    let publishedPath = cache </> ("validator-" ++ mutatedKey)
                         refusal = "the validator written in Tersus does not validate the freestanding runtime support: Could not prove:"
-                    -- Different source snapshots can retain receipts for the same certificate key.
-                    mapM_ (\(alias, a, b, c) -> do
-                        let payload = ValidatorNative.encodeSelfCheck a b (change c)
-                        writeFile (cache </> alias) (fingerprint [drop (length "prepared-") alias, payload] ++ "\n" ++ payload)) matching
                     result <- timeout (120 * 1000000) $ do
                         selected <- ValidatorNative.validatorKey
                         checked <- ValidatorNative.cachedBootstrapEmitter
@@ -1375,7 +1375,7 @@ rejectRuntimeSupportPublication unchecked name falseWire = do
                             Just (selected, checked) -> Just ("expected refusal of runtime proof for " ++ mutatedKey ++ ": " ++ show (selected, checked))
                             Nothing -> Just "timed out checking the mutated runtime support certificate"
                         ]
-                _ -> pure (Just "missing exact prepared certificate with the runtime support proof")
+                [] -> pure (Just "missing exact prepared certificate with the runtime support proof")
         (Error e, _) -> pure (Just e)
         (_, Error e) -> pure (Just e)
 
@@ -2732,7 +2732,7 @@ copyCompiledTools from to = do
 
 compiledToolName :: String -> Bool
 compiledToolName name = any (`isPrefixOf` name)
-    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "parser-seed-", "frontend-", "tersus-parser-", "tersus_rt_", "prepared-", "content-key-"]
+    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "parser-seed-", "frontend-", "tersus-parser-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]
     && not (".lock" `isInfixOf` name)
 
 withCacheHome :: (FilePath -> IO a) -> IO a

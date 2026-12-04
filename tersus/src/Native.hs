@@ -42,6 +42,7 @@ module Native
     , runWithInput
     , runWithInputFull
     , runWithInputFullBytes
+    , runWithInputBytesFullBytes
     , runCommandWithInputFull
     , runCommandWithInputBytes
     , raiseStack
@@ -753,6 +754,9 @@ runCommandWithInputBytes exe args input = runProcessWithOutput (`B.hPut` input) 
 -- Use the same file-backed transport without expanding bulk output into a String.
 runWithInputFullBytes :: FilePath -> String -> IO (ExitCode, B.ByteString, String)
 runWithInputFullBytes exe input = runProcessWithOutput (`hPutStr` input) B.readFile B.empty exe (proc exe [])
+
+runWithInputBytesFullBytes :: FilePath -> B.ByteString -> IO (ExitCode, B.ByteString, String)
+runWithInputBytesFullBytes exe input = runProcessWithOutput (`B.hPut` input) B.readFile B.empty exe (proc exe [])
 
 runProcessWithInputFull :: String -> CreateProcess -> String -> IO (ExitCode, String, String)
 runProcessWithInputFull exe command input = runProcessWithOutput (`hPutStr` input) readBytes "" exe command
