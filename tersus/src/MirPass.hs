@@ -17,6 +17,7 @@ module MirPass
     , runMonoOwnershipPassWith
     , runPruneExpandPassWith
     , runFusedEmitPassWith
+    , runPrunedFusedEmitPassWith
     , runToolBytes
     , runToolString
     , runToolWithWorker
@@ -551,7 +552,13 @@ runPruneExpandPassWith tool input = do
                             | otherwise -> stage "the ownership tool wrote unreadable MIR: " (readProgramBytes expanded) `bindResult` restoreOwnership original
 
 runFusedEmitPassWith :: IO (Result FilePath String) -> String -> IO (Result String String)
-runFusedEmitPassWith tool input = do
+runFusedEmitPassWith = runFusedEmitWith False
+
+runPrunedFusedEmitPassWith :: IO (Result FilePath String) -> String -> IO (Result String String)
+runPrunedFusedEmitPassWith = runFusedEmitWith True
+
+runFusedEmitWith :: Bool -> IO (Result FilePath String) -> String -> IO (Result String String)
+runFusedEmitWith legacyDiagnostics tool input = do
     made <- tool
     case made of
         Error e -> pure (Error e)
@@ -560,11 +567,15 @@ runFusedEmitPassWith tool input = do
             pure $ case code of
                 ExitFailure n -> Error ("Native code failed: the emitter exited with " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errors))
                 ExitSuccess
-                    | trim out == "1" -> Error (trimEnd (decodeUtf8 errors))
-                    | trim out == "2" -> Error ("Ownership failed: " ++ trimEnd (decodeUtf8 errors))
+                    | trim out == "1" -> Error (trimEnd (ownershipDiagnostic errors))
+                    | trim out == "2" -> Error ("Ownership failed: " ++ trimEnd (if legacyDiagnostics then errors else decodeUtf8 errors))
                     | trim out == "3" -> Error ("Native code failed: " ++ trimEnd (decodeUtf8 errors))
                     | not (null (trim errors)) -> Error ("Native code failed: " ++ trimEnd (decodeUtf8 errors))
                     | otherwise -> Ok out
+  where
+    ownershipDiagnostic errors
+        | legacyDiagnostics && "the ownership tool refused ownership: " `isPrefixOf` errors = errors
+        | otherwise = decodeUtf8 errors
 
 monoReceipt :: [Bytes.ByteString] -> Maybe ([Bytes.ByteString], [Bytes.ByteString])
 monoReceipt rows = case break (Bytes.isPrefixOf (Bytes.pack "data ")) rows of

@@ -10,6 +10,7 @@ module MirHousekeeping
     , monomorphizeWith
     , monomorphizeOwnershipWith
     , emitFusedWith
+    , emitFusedPrunedWith
     , ownershipTool
     , Tool (..)
     , eraseGhosts
@@ -94,7 +95,7 @@ import LibPackage (LibPackage (..), libModuleId, libPackage, libPackageWith)
 import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
-import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith, runToolString)
+import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpandPassWith, runFusedEmitPassWith, runPrunedFusedEmitPassWith, runToolString)
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
 import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runtimeIdentity)
@@ -278,21 +279,29 @@ monomorphizeOwnershipWith getTool program
         Ok input -> runMonoOwnershipPassWith (monoNativeTool getTool) ("pass mono-ownership\n" ++ input)
 
 emitFusedWith :: IO (Result FilePath String) -> Program -> IO (Result String String)
-emitFusedWith getEmitter program = case verifyCaptureEffects program of
+emitFusedWith = emitFused False
+
+emitFusedPrunedWith :: IO (Result FilePath String) -> Program -> IO (Result String String)
+emitFusedPrunedWith = emitFused True
+
+emitFused :: Bool -> IO (Result FilePath String) -> Program -> IO (Result String String)
+emitFused prune getEmitter program = case verifyCaptureEffects program of
     Error e -> pure (Error ("Ownership failed: " ++ e))
     Ok hasPack -> case abiView program of
         Error e -> pure (Error ("Ownership failed: " ++ e))
         Ok lowered
-            | hasGenericFunctions lowered -> case programData lowered of
-                Error e -> pure (Error e)
-                Ok input -> runFusedEmitPassWith getEmitter ("pass mono-ownership-emit " ++ mode ++ "\n" ++ input)
-            | owner : _ <- uncoveredInstances lowered ->
+            | not generic, owner : _ <- uncoveredInstances lowered ->
                 pure (Error ("Type error: " ++ owner ++ " has no checked ownership facts, and its declaration's facts may not apply to it"))
+            | generic || prune -> case programData lowered of
+                Error e -> pure (Error e)
+                Ok input -> run getEmitter ("pass mono-ownership-emit " ++ mode ++ "\n" ++ input)
             | otherwise -> case writeOwnedProgramWithGhosts (ownershipInput lowered) of
                 Error e -> pure (Error e)
-                Ok input -> runFusedEmitPassWith getEmitter ("pass ownership-emit " ++ mode ++ "\n" ++ input)
+                Ok input -> run getEmitter ("pass ownership-emit " ++ mode ++ "\n" ++ input)
           where
-            mode = if hasPack then "verify-pack" else "verify"
+            generic = hasGenericFunctions lowered
+            mode = (if hasPack then "verify-pack" else "verify") ++ (if prune then "-pruned" else "")
+            run = if prune then runPrunedFusedEmitPassWith else runFusedEmitPassWith
 
 hasExpandableWrites :: Program -> Bool
 hasExpandableWrites program = any expandable (progMain program : Map.elems (progFunctions program))

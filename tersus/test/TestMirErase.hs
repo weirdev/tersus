@@ -1,14 +1,19 @@
-module TestMirErase (testMirErase) where
+module TestMirErase (testMirErase, checkSeedErasure) where
 
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
+import Data.Maybe (listToMaybe, catMaybes)
 import System.Exit (ExitCode (..))
 
 import Cli (World (..), noWorld, runProgramIn)
 import qualified Data.Map.Strict as Map
-import Mir (BasicBlock (..), Function (..), Program (..), Statement (..), Rvalue (..), LocalDecl (..), ListOp (..))
-import MirData (writeProgram, writeProgramWithGhosts)
-import MirHousekeeping (eraseGhosts, toolOwnedProgram, toolProgram)
-import Types (Type (..))
+import LibPackage (libModuleId)
+import Mir (BasicBlock (..), Function (..), Program (..), Statement (..), Rvalue (..), LocalDecl (..), ListOp (..), dropFunction, progStorage)
+import MirCopies (withoutGeneric)
+import MirData (readProgram, writeProgram, writeProgramWithGhosts)
+import MirHousekeeping (eraseGhosts, listLibrary, nativeStorage, toolOwnedProgram, toolProgram)
+import MirLists (ownerSourceId)
+import Native (runWithInputFull)
+import Types (Type (..), Storage (..))
 import Pipeline (validatedSource)
 import TestHarness
 import TestMirReader (sameText, withProgram)
@@ -40,6 +45,68 @@ testMirErase =
         , TestCase "local IDs, natively" localNative
         , TestCase "every example and program, natively" everyProgram
         ]
+
+checkSeedErasure :: FilePath -> FilePath -> IO TestResult
+checkSeedErasure zero one
+    | zero == one = pure (Just "expected an independently built source emitter")
+    | otherwise = do
+        fixtures <- mapM check localCases
+        storage <- storageParity zero one
+        pure (firstFailure (fixtures ++ [fmap ("storage erasure: " ++) storage]))
+  where
+    check (name, input, output, errors) = do
+        let expected = (ExitSuccess, if output == "1" then "1\n" else output, errors)
+        stageZero <- runSeedEraser zero input
+        stageOne <- runSeedEraser one input
+        pure $ firstFailure
+            [ fmap ((name ++ " (E0): ") ++) (testAssertEq stageZero expected)
+            , fmap ((name ++ " (E1): ") ++) (testAssertEq stageOne expected)
+            ]
+
+firstFailure :: [TestResult] -> TestResult
+firstFailure = listToMaybe . catMaybes
+
+runSeedEraser :: FilePath -> String -> IO (ExitCode, String, String)
+runSeedEraser exe input = runWithInputFull exe ("pass erase\n" ++ input)
+
+storageParity :: FilePath -> FilePath -> IO TestResult
+storageParity zero one = case nativeStorage of
+    Error e -> pure (Just e)
+    Ok (_, original) -> do
+        let input = writeProgramWithGhosts (withoutGeneric original)
+        (zeroCode, zeroOut, zeroErr) <- runSeedEraser zero input
+        (oneCode, oneOut, oneErr) <- runSeedEraser one input
+        providers <- listLibrary
+        pure $ case firstFailure
+            [ testAssertEq (zeroCode, zeroErr) (ExitSuccess, "")
+            , testAssertEq (oneCode, oneErr) (ExitSuccess, "")
+            , if zeroOut == oneOut then Nothing else Just "E0 and E1 produced different storage erasure bytes"
+            ] of
+                Just e -> Just e
+                Nothing -> case (readProgram oneOut, eraseGhosts original, providers) of
+                    (Error e, _, _) -> Just e
+                    (_, Error e, _) -> Just e
+                    (_, _, Error e) -> Just e
+                    (Ok wire, Ok normal, Ok [(coreId, core), (dropId, drops)]) ->
+                        let storage = progStorage original
+                            names = traverse (dropFunction original) [storageList storage, storageBox storage]
+                         in case names of
+                            Just [listDrop, boxDrop] | listDrop /= boxDrop -> firstFailure
+                                [ testAssertEq (coreId, dropId) (libModuleId "core", ownerSourceId)
+                                , testAssertEq (writeProgram core) (writeProgram wire)
+                                , testAssertEq core normal{progOwnership = Just Map.empty}
+                                , testAssertEq drops original
+                                    { progTypes = Map.empty
+                                    , progGenerics = Map.empty
+                                    , progInvariants = Map.empty
+                                    , progBounded = Map.empty
+                                    , progInstances = Map.empty
+                                    , progFunctions = Map.filterWithKey (\name _ -> name `elem` [listDrop, boxDrop]) (progFunctions original)
+                                    , progOwnership = Just Map.empty
+                                    }
+                                ]
+                            _ -> Just "expected separate List and Box drop definitions"
+                    (_, _, Ok units) -> Just ("expected the two storage providers, got " ++ show (map fst units))
 
 pointers :: String
 pointers = "(p, b) = Addr::alloc(2); b = Addr::write(p, 0, 5, b); x = Addr::get(p, 0, b); b = Addr::dropValue(p, 0, b); return x + Addr::free(p, b);"
