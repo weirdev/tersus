@@ -87,7 +87,7 @@ import TestParserBootstrap
 import TestParserUnicode
 import TestLibModules
 import TestStdGraph (testStdGraph)
-import TestFreestanding (testFreestanding)
+import TestFreestanding (testFreestanding, testSeedInput)
 
 main :: IO ()
 main = do
@@ -278,6 +278,7 @@ originalGroups =
     , testLibModules
     , testStdGraph
     , testFreestanding
+    , testSeedInput
     , testMirEmitRecords
     , testNativeStorageModules
     , testMirSupport

@@ -28,15 +28,15 @@ import Hash (fingerprint)
 import EmitterProvenance (emitterBuildInputs)
 import Native
     ( assetUrl
-    , buildExecutable
+    , buildSeedExecutable
     , cachedProgram
     , cachedProgramIfPresent
     , parallelBuilds
-    , readSeedText
     , runtimeIdentity
     , runtimeSeedFile
     , runtimeSeedHash
     , runtimeSeedUrl
+    , seedBytes
     , seedFile
     , verifySeedFile
     )
@@ -86,17 +86,10 @@ stageZero = buildSeed "emitter" seedSha256 seedHash "TERSUS_SEED_FILE"
 
 buildSeed :: String -> String -> String -> String -> FilePath -> IO (Result () String)
 buildSeed name digest hash override output = do
-    seed <- seedText name digest hash override
+    seed <- seedBytes name digest hash override
     case seed of
         Error e -> pure (Error e)
-        Ok text -> buildExecutable output text
-
-seedText :: String -> String -> String -> String -> IO (Result String String)
-seedText name digest hash variable = do
-    file <- seedFile name digest hash variable
-    case file of
-        Error e -> pure (Error e)
-        Ok path -> readSeedText name path
+        Ok bytes -> buildSeedExecutable output bytes
 
 cachedSeed :: IO (Result FilePath String)
 cachedSeed = cachedProgram "seed" seedHash "the seed of the emitter written in Tersus" stageZero
