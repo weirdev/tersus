@@ -1,0 +1,1406 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token, parseInt };
+import mir::full::full { FullProgram, FullFunction, FullRecord };
+import mir::full::records { beforeText, keyOrder };
+import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, sizeEnd };
+import mir::instances::names { InstanceNameClasses, instanceNameAt };
+import mir::instances::complete { tupleArity, instantiateFields };
+import mir::copies::keys { copyFind };
+import mir::encode::wire {
+    StorageInfo, FnInfo, FnTable, LocalInfo, buildFnTable, fnTableIndex, parseNameList, protocolStorageOf
+};
+import mir::encode::types {
+    TypeTable, TypeDeclInfo, FieldSpec, VariantSpec, OptType, noType,
+    buildTypeTable, parseFieldList, baseNameOf, referenceType, isMutRef,
+    listElement, boxContent, typeKey, listHasString
+};
+
+enum Step {
+    SField { owner: String, field: String },
+    SElem { hasIdx: Bool, idx: Int },
+    STag,
+    SSlot,
+    SDeref
+};
+impl Clone for Step { };
+
+struct Place { root: Int, steps: List<Step> };
+impl Clone for Place { };
+
+struct Pos { has: Bool, line: Int, col: Int };
+impl Clone for Pos { };
+
+fn noPos() -> Pos ~ { return Pos { has: false, line: 0, col: 0 }; };
+
+fn samePos(a: &Pos, b: &Pos) -> Bool ~ {
+    if a.has != b.has { return false; };
+    if !a.has { return true; };
+    return a.line = b.line && a.col = b.col;
+};
+
+fn stepRank(s: &Step) -> Int ~ {
+    match s {
+        Step::SField { owner: uo, field: uf } => { return 0; },
+        Step::SElem { hasIdx: uh, idx: ui } => { return 1; },
+        Step::STag => { return 2; },
+        Step::SSlot => { return 3; },
+        Step::SDeref => { return 4; },
+    };
+};
+
+fn sameStep(a: &Step, b: &Step) -> Bool ~ {
+    match a {
+        Step::SField { owner: oa, field: fa } => {
+            match b {
+                Step::SField { owner: ob, field: fb } => { return oa = ob && fa = fb; },
+                Step::SElem { hasIdx: uh, idx: ui } => { return false; },
+                Step::STag => { return false; },
+                Step::SSlot => { return false; },
+                Step::SDeref => { return false; },
+            };
+        },
+        Step::SElem { hasIdx: ha, idx: ia } => {
+            match b {
+                Step::SField { owner: uo, field: uf } => { return false; },
+                Step::SElem { hasIdx: hb, idx: ib } => {
+                    if ha != hb { return false; };
+                    if !ha { return true; };
+                    return ia = ib;
+                },
+                Step::STag => { return false; },
+                Step::SSlot => { return false; },
+                Step::SDeref => { return false; },
+            };
+        },
+        Step::STag => { return b is Step::STag; },
+        Step::SSlot => { return b is Step::SSlot; },
+        Step::SDeref => { return b is Step::SDeref; },
+    };
+};
+
+// Matches Haskell derived Ord Step: SField < SElem < STag < SSlot < SDeref, Nothing < Just.
+fn stepBefore(a: &Step, b: &Step) -> Bool ~ {
+    ra = stepRank(a);
+    rb = stepRank(b);
+    if ra != rb { return ra < rb; };
+    if a is Step::SField && b is Step::SField {
+        sa = a as Step::SField;
+        sb = b as Step::SField;
+        if sa.owner != sb.owner { return beforeText(&sa.owner, &sb.owner); };
+        return beforeText(&sa.field, &sb.field);
+    };
+    if a is Step::SElem && b is Step::SElem {
+        ea = a as Step::SElem;
+        eb = b as Step::SElem;
+        if !ea.hasIdx { return eb.hasIdx; };
+        if !eb.hasIdx { return false; };
+        return ea.idx < eb.idx;
+    };
+    return false;
+};
+
+fn sameSteps(a: &List<Step>, b: &List<Step>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameStep(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+
+fn samePlace(a: &Place, b: &Place) -> Bool ~ {
+    return a.root = b.root && sameSteps(&a.steps, &b.steps);
+};
+
+fn placeBefore(a: &Place, b: &Place) -> Bool ~ {
+    if a.root != b.root { return a.root < b.root; };
+    na = size(&a.steps);
+    nb = size(&b.steps);
+    limit = na;
+    if nb < limit { limit = nb; };
+    if limit > 0 {
+        for i in 0..limit {
+            sa = get(&a.steps, i);
+            sb = get(&b.steps, i);
+            if !sameStep(sa, sb) { return stepBefore(sa, sb); };
+        };
+    };
+    return na < nb;
+};
+
+fn stepKey(s: &Step) -> String ~ {
+    match s {
+        Step::SField { owner: o, field: f } => {
+            return "F".concat(String::fromInt(size(o.bytes))).concat(":").concat(o)
+                .concat(":").concat(String::fromInt(size(f.bytes))).concat(":").concat(f).concat(";");
+        },
+        Step::SElem { hasIdx: h, idx: i } => {
+            if h { return "E1:".concat(String::fromInt(i)).concat(";"); };
+            return "E0;";
+        },
+        Step::STag => { return "T;"; },
+        Step::SSlot => { return "S;"; },
+        Step::SDeref => { return "D;"; },
+    };
+};
+
+fn placeKey(p: &Place) -> String ~ {
+    out = String::fromInt(p.root).concat("|");
+    for s in &p.steps { out = out.concat(stepKey(s)); };
+    return out;
+};
+
+fn placeListHas(ps: &List<Place>, target: &Place) -> Bool ~ {
+    for p in ps { if samePlace(p, target) { return true; }; };
+    return false;
+};
+
+fn nubPlaces(ps: &List<Place>) -> List<Place> ~ {
+    out = [];
+    let seen: HashSet<String> = HashSet::new();
+    for p in ps {
+        k = placeKey(p);
+        if !HashSet::contains(&seen, &k) {
+            seen = seen.insert(k);
+            out = push(out, clone(p));
+        };
+    };
+    return out;
+};
+
+fn unionPlacesList(xs: &List<Place>, ys: &List<Place>) -> List<Place> ~ {
+    out = clone(xs);
+    let seen: HashSet<String> = HashSet::new();
+    for x in xs { seen = seen.insert(placeKey(x)); };
+    for y in ys {
+        k = placeKey(y);
+        if !HashSet::contains(&seen, &k) {
+            seen = seen.insert(k);
+            out = push(out, clone(y));
+        };
+    };
+    return out;
+};
+
+fn mergeSortedPlaces(left: &List<Place>, right: &List<Place>) -> List<Place> ~ {
+    out = [];
+    i = 0;
+    j = 0;
+    active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(left) && j >= size(right) { active = false; }
+        else if j >= size(right) {
+            if i < size(left) { out = push(out, clone(get(left, i))); i = i + 1; };
+        } else if i >= size(left) {
+            if j < size(right) { out = push(out, clone(get(right, j))); j = j + 1; };
+        } else {
+            a = get(left, i);
+            b = get(right, j);
+            if samePlace(a, b) {
+                out = push(out, clone(a));
+                i = i + 1;
+                j = j + 1;
+            } else if placeBefore(a, b) {
+                out = push(out, clone(a));
+                i = i + 1;
+            } else {
+                out = push(out, clone(b));
+                j = j + 1;
+            };
+        };
+    };
+    return out;
+};
+
+fn sortPlacesRange(ps: &List<Place>, lo: Int, hi: Int) -> List<Place> ~ {
+    if lo < 0 || hi <= lo || hi > size(ps) { return []; };
+    if hi - lo = 1 { return [clone(get(ps, lo))]; };
+    mid = lo + (hi - lo) / 2;
+    return mergeSortedPlaces(sortPlacesRange(ps, lo, mid), sortPlacesRange(ps, mid, hi));
+};
+
+// Sorts and deduplicates a list of places to match Haskell Set Place.
+fn sortPlaces(ps: &List<Place>) -> List<Place> ~ {
+    return sortPlacesRange(ps, 0, size(ps));
+};
+
+fn samePlaceList(a: &List<Place>, b: &List<Place>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !samePlace(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+
+fn samePlaceSet(a: &List<Place>, b: &List<Place>) -> Bool ~ {
+    return samePlaceList(sortPlaces(a), sortPlaces(b));
+};
+
+fn stepCompat(a: &Step, b: &Step) -> Bool ~ {
+    if a is Step::SElem && b is Step::SElem {
+        ea = a as Step::SElem;
+        eb = b as Step::SElem;
+        return !ea.hasIdx || !eb.hasIdx || ea.idx = eb.idx;
+    };
+    return sameStep(a, b);
+};
+
+fn stepPrefix(a: &List<Step>, b: &List<Step>) -> Bool ~ {
+    na = size(a);
+    nb = size(b);
+    if na > nb { return false; };
+    for i in 0..na {
+        if !stepCompat(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+
+fn overlaps(a: &Place, b: &Place) -> Bool ~ {
+    if a.root != b.root { return false; };
+    return stepPrefix(&a.steps, &b.steps) || stepPrefix(&b.steps, &a.steps);
+};
+
+fn exactStepPrefix(prefix: &List<Step>, path: &List<Step>) -> Bool ~ {
+    np = size(prefix);
+    if np > size(path) { return false; };
+    for i in 0..np {
+        if !sameStep(get(prefix, i), get(path, i)) { return false; };
+    };
+    return true;
+};
+
+fn containsPlace(a: &Place, b: &Place) -> Bool ~ {
+    return a.root = b.root && exactStepPrefix(&a.steps, &b.steps);
+};
+
+fn concatSteps(a: &List<Step>, b: &List<Step>) -> List<Step> ~ {
+    out = clone(a);
+    for s in b { out = push(out, clone(s)); };
+    return out;
+};
+
+fn takeSteps(steps: &List<Step>, n: Int) -> List<Step> ~ {
+    out = [];
+    limit = n;
+    if limit > size(steps) { limit = size(steps); };
+    if limit > 0 {
+        for i in 0..limit { out = push(out, clone(get(steps, i))); };
+    };
+    return out;
+};
+
+fn filterNoDeref(steps: &List<Step>) -> List<Step> ~ {
+    out = [];
+    for s in steps {
+        if !(s is Step::SDeref) { out = push(out, clone(s)); };
+    };
+    return out;
+};
+
+fn stepsHasDeref(steps: &List<Step>) -> Bool ~ {
+    for s in steps { if s is Step::SDeref { return true; }; };
+    return false;
+};
+
+fn stepsHasSlot(steps: &List<Step>) -> Bool ~ {
+    for s in steps { if s is Step::SSlot { return true; }; };
+    return false;
+};
+
+fn stepsHasElem(steps: &List<Step>) -> Bool ~ {
+    for s in steps { if s is Step::SElem { return true; }; };
+    return false;
+};
+
+fn pushUniqueStr(xs: List<String>, s: String) -> List<String> ~ {
+    if listHasString(&xs, &s) { return xs; };
+    return push(xs, s);
+};
+
+fn nubStrings(xs: &List<String>) -> List<String> ~ {
+    out = [];
+    let seen: HashSet<String> = HashSet::new();
+    for x in xs {
+        if !HashSet::contains(&seen, x) {
+            seen = seen.insert(clone(x));
+            out = push(out, clone(x));
+        };
+    };
+    return out;
+};
+
+fn unionInts(xs: &List<Int>, ys: &List<Int>) -> List<Int> ~ {
+    out = clone(xs);
+    let seen: HashSet<Int> = HashSet::new();
+    for x in xs { seen = seen.insert(x); };
+    for y in ys {
+        if !HashSet::contains(&seen, &y) {
+            seen = seen.insert(y);
+            out = push(out, y);
+        };
+    };
+    return out;
+};
+
+fn nubInts(xs: &List<Int>) -> List<Int> ~ {
+    out = [];
+    let seen: HashSet<Int> = HashSet::new();
+    for x in xs {
+        if !HashSet::contains(&seen, &x) {
+            seen = seen.insert(x);
+            out = push(out, x);
+        };
+    };
+    return out;
+};
+
+fn mergeSortedInts(left: &List<Int>, right: &List<Int>) -> List<Int> ~ {
+    out = [];
+    i = 0;
+    j = 0;
+    active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(left) && j >= size(right) { active = false; }
+        else if j >= size(right) {
+            if i < size(left) { out = push(out, get(left, i)); i = i + 1; };
+        } else if i >= size(left) {
+            if j < size(right) { out = push(out, get(right, j)); j = j + 1; };
+        } else {
+            a = get(left, i);
+            b = get(right, j);
+            if a = b { out = push(out, a); i = i + 1; j = j + 1; }
+            else if a < b { out = push(out, a); i = i + 1; }
+            else { out = push(out, b); j = j + 1; };
+        };
+    };
+    return out;
+};
+
+fn sortIntsRange(xs: &List<Int>, lo: Int, hi: Int) -> List<Int> ~ {
+    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
+    if hi - lo = 1 { return [get(xs, lo)]; };
+    mid = lo + (hi - lo) / 2;
+    return mergeSortedInts(sortIntsRange(xs, lo, mid), sortIntsRange(xs, mid, hi));
+};
+
+fn sortInts(xs: &List<Int>) -> List<Int> ~ {
+    return sortIntsRange(xs, 0, size(xs));
+};
+
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) { if get(a, i) != get(b, i) { return false; }; };
+    return true;
+};
+
+fn intListContains(xs: &List<Int>, v: Int) -> Bool ~ {
+    for x in xs { if x = v { return true; }; };
+    return false;
+};
+
+struct BoundedInfo {
+    name: String,
+    copyParams: List<String>,
+    lifted: List<String>
+};
+impl Clone for BoundedInfo { };
+
+struct OwnershipRow {
+    owner: String,
+    copyProv: String,
+    dropProv: String,
+    dropFn: String,
+    cloneProv: String,
+    cloneFn: String,
+    derefProv: String,
+    derefFn: String
+};
+impl Clone for OwnershipRow { };
+
+struct InstanceInfo {
+    name: String,
+    generic: String,
+    typeArgs: List<List<Token>>
+};
+impl Clone for InstanceInfo { };
+
+struct MoveProgram {
+    storage: StorageInfo,
+    table: TypeTable,
+    generics: List<FullRecord>,
+    fns: FnTable,
+    instances: HashMap<String, InstanceInfo>,
+    bounded: List<BoundedInfo>,
+    boundedNames: HashSet<String>,
+    checked: Bool,
+    ownership: List<OwnershipRow>,
+    dropOwnerByFn: HashMap<String, String>,
+    cloned: HashSet<String>
+};
+
+fn parseBoundedInfo(rec: &FullRecord) -> BoundedInfo ~ {
+    ts = &rec.tokens;
+    at = namesEnd(ts, 2);
+    cp = parseNameList(ts, at);
+    lf = parseNameList(ts, cp.next);
+    return BoundedInfo { name: clone(rec.name), copyParams: cp.values, lifted: lf.values };
+};
+
+fn parseInstanceInfo(rec: &FullRecord) -> InstanceInfo ~ {
+    ts = &rec.tokens;
+    gen = textAt(ts, 2);
+    n = numberAt(ts, 3);
+    p = 4;
+    targs = [];
+    if n > 0 {
+        for i in 0..n {
+            if wordIs(ts, p, "type") {
+                end = typeEnd(ts, p + 1);
+                targs = push(targs, sliceTokens(ts, p + 1, end));
+                p = end;
+            } else {
+                p = argEnd(ts, p);
+            };
+        };
+    };
+    return InstanceInfo { name: clone(rec.name), generic: gen, typeArgs: targs };
+};
+
+fn parseOwnershipRow(rec: &FullRecord) -> OwnershipRow ~ {
+    ts = &rec.tokens;
+    return OwnershipRow {
+        owner: textAt(ts, 1),
+        copyProv: textAt(ts, 2),
+        dropProv: textAt(ts, 3),
+        dropFn: textAt(ts, 4),
+        cloneProv: textAt(ts, 5),
+        cloneFn: textAt(ts, 6),
+        derefProv: textAt(ts, 7),
+        derefFn: textAt(ts, 8)
+    };
+};
+
+fn templateOf(callee: &String) -> String ~ {
+    p = copyFind(callee, "[", 0);
+    if p < 0 || p > size(callee.bytes) { return clone(callee); };
+    return callee.slice(0, p);
+};
+
+fn cloneCalleePresent(
+    fns: &FnTable,
+    instances: &HashMap<String, InstanceInfo>,
+    boundedNames: &HashSet<String>,
+    callee: &String
+) -> Bool ~ {
+    tmpl = templateOf(callee);
+    if fnTableIndex(fns, callee) >= 0 || fnTableIndex(fns, &tmpl) >= 0 { return true; };
+    if instances.contains(callee) { return true; };
+    return HashSet::contains(boundedNames, &tmpl);
+};
+
+fn buildCloneBases(
+    checked: Bool,
+    ownership: &List<OwnershipRow>,
+    fns: &FnTable,
+    instances: &HashMap<String, InstanceInfo>,
+    boundedNames: &HashSet<String>,
+    classes: &InstanceNameClasses
+) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    if checked {
+        for row in ownership {
+            if size(row.cloneFn.bytes) > 0 && cloneCalleePresent(fns, instances, boundedNames, &row.cloneFn) {
+                out = out.insert(clone(row.owner));
+            };
+        };
+        return out;
+    };
+    for info in &fns.items {
+        if copyFind(&info.name, " as Clone>::clone", 0) >= 0 && info.name.startsWith("<") && size(&info.params) > 0 && info.hasReturn && wordIs(&info.retType, 0, "named") {
+            out = out.insert(instanceNameAt(classes, &info.retType, 0));
+        };
+    };
+    return out;
+};
+
+fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
+    storage = protocolStorageOf(program);
+    table = buildTypeTable(program);
+    fns = buildFnTable(&program.functions);
+    let instances: HashMap<String, InstanceInfo> = HashMap::new();
+    for rec in &program.instances {
+        info = parseInstanceInfo(rec);
+        instances = instances.insert(clone(info.name), info);
+    };
+    bounded = [];
+    let boundedNames: HashSet<String> = HashSet::new();
+    for rec in &program.bounded {
+        b = parseBoundedInfo(rec);
+        boundedNames = boundedNames.insert(clone(b.name));
+        bounded = push(bounded, b);
+    };
+    ownership = [];
+    let dropOwnerByFn: HashMap<String, String> = HashMap::new();
+    // Program.ownership is kept in sorted owner order (matching Map.toList).
+    ownerKeys = [];
+    for rec in &program.ownership { ownerKeys = push(ownerKeys, clone(rec.name)); };
+    for idx in keyOrder(&ownerKeys, false) {
+        if idx >= 0 && idx < size(&program.ownership) {
+            row = parseOwnershipRow(get(&program.ownership, idx));
+            if size(row.dropFn.bytes) > 0 && !dropOwnerByFn.contains(&row.dropFn) {
+                dropOwnerByFn = dropOwnerByFn.insert(clone(row.dropFn), clone(row.owner));
+            };
+            ownership = push(ownership, row);
+        };
+    };
+    cloned = buildCloneBases(program.checked, &ownership, &fns, &instances, &boundedNames, &table.classes);
+    return MoveProgram {
+        storage: storage,
+        table: table,
+        generics: clone(program.generics),
+        fns: fns,
+        instances: instances,
+        bounded: bounded,
+        boundedNames: boundedNames,
+        checked: program.checked,
+        ownership: ownership,
+        dropOwnerByFn: dropOwnerByFn,
+        cloned: cloned
+    };
+};
+
+fn ownerOf(mp: &MoveProgram, v: &String) -> String ~ {
+    if mp.table.decls.contains(v) {
+        d = mp.table.decls.lookupRef(v);
+        if (*d).isStruct { return clone(v); };
+    };
+    // table.order is in ascending name order after completeInstances (sortRecords).
+    for key in &mp.table.order {
+        if mp.table.decls.contains(key) {
+            d = mp.table.decls.lookupRef(key);
+            if !(*d).isStruct {
+                loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+                    if &vr.name = v { return clone(key); };
+                };
+            };
+        };
+    };
+    return "";
+};
+
+fn parameterCopy(p: &String) -> String ~ {
+    return "$param ".concat(p);
+};
+
+fn paramRootName(p: &String) -> String ~ {
+    n = size(p.bytes);
+    for i in 0..n {
+        b = get(p.bytes, i);
+        if b = toByte(35) || b = toByte(64) { return p.slice(0, i); };
+    };
+    return clone(p);
+};
+
+fn ownsHeapGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if listElement(&mp.storage, ty).found { return true; };
+    if boxContent(&mp.storage, ty).found { return true; };
+    tag = textAt(ty, 0);
+    if tag = "array" {
+        return ownsHeapGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag = "uninit" {
+        return ownsHeapGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag = "named" {
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        if HashSet::contains(&seen, &inst) { return false; };
+        return ownsHeapDecl(mp, seen.insert(clone(inst)), &inst);
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return false; };
+        return ownsHeapDecl(mp, seen, &own);
+    };
+    return false;
+};
+
+fn ownsHeapDecl(mp: &MoveProgram, seen: HashSet<String>, name: &String) -> Bool ~ {
+    if !mp.table.decls.contains(name) { return false; };
+    d = mp.table.decls.lookupRef(name);
+    if (*d).isStruct {
+        loopListf = clone((*d).structFields); for f in &loopListf {
+            if ownsHeapGo(mp, clone(seen), &f.ty) { return true; };
+        };
+        return false;
+    };
+    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+        for f in &vr.fields {
+            if ownsHeapGo(mp, clone(seen), &f.ty) { return true; };
+        };
+    };
+    return false;
+};
+
+fn ownsHeap(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return ownsHeapGo(mp, HashSet::new(), ty);
+};
+
+
+fn isPrimitiveScalarTag(tag: &String) -> Bool ~ {
+    if tag = "int" { return true; };
+    if tag = "byte" { return true; };
+    if tag = "bool" { return true; };
+    if tag = "i8" { return true; };
+    if tag = "i16" { return true; };
+    if tag = "i32" { return true; };
+    if tag = "u16" { return true; };
+    if tag = "u32" { return true; };
+    return false;
+};
+
+fn isCopyTypeGo(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, ty: &List<Token>) -> Bool ~ {
+    if depth > 32 { return false; };
+    tag = textAt(ty, 0);
+    if isPrimitiveScalarTag(&tag) || tag = "fn" || tag = "fnc" || tag = "addr" || tag = "ref" {
+        return true;
+    };
+    if tag = "closure" || tag = "closuremut" { return false; };
+    if tag = "uninit" {
+        inner = sliceTokens(ty, 1, size(ty));
+        return !ownsHeap(mp, &inner) && isCopyTypeGo(copies, mp, depth + 1, &inner);
+    };
+    if tag = "array" {
+        return isCopyTypeGo(copies, mp, depth + 1, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag = "named" {
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        return isCopyDeclared(copies, mp, depth, &inst);
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return false; };
+        return isCopyDeclared(copies, mp, depth, &own);
+    };
+    if tag = "param" {
+        p = textAt(ty, 1);
+        root = paramRootName(&p);
+        return HashSet::contains(copies, parameterCopy(&root));
+    };
+    return false;
+};
+
+fn isCopyDeclared(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, name: &String) -> Bool ~ {
+    base = baseNameOf(name);
+    if !HashSet::contains(copies, &base) && tupleArity(&base) = 0 { return false; };
+    if !mp.table.decls.contains(name) { return true; };
+    d = mp.table.decls.lookupRef(name);
+    if (*d).isStruct {
+        loopListf = clone((*d).structFields); for f in &loopListf {
+            if !isCopyTypeGo(copies, mp, depth + 1, &f.ty) { return false; };
+        };
+        return true;
+    };
+    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+        for f in &vr.fields {
+            if !isCopyTypeGo(copies, mp, depth + 1, &f.ty) { return false; };
+        };
+    };
+    return true;
+};
+
+fn isCopyType(copies: &HashSet<String>, mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return isCopyTypeGo(copies, mp, 0, ty);
+};
+
+fn ownDrop(drops: &HashSet<String>, storage: &StorageInfo, base: &String) -> Bool ~ {
+    if !HashSet::contains(drops, base) { return false; };
+    return base != &storage.listName && base != &storage.boxName;
+};
+
+fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if !wordIs(ty, 0, "named") { return out; };
+    n = numberAt(ty, 2);
+    p = 3;
+    if n > 0 {
+        for i in 0..n {
+            if wordIs(ty, p, "type") {
+                end = typeEnd(ty, p + 1);
+                out = push(out, sliceTokens(ty, p + 1, end));
+                p = end;
+            } else {
+                p = argEnd(ty, p);
+            };
+        };
+    };
+    return out;
+};
+
+fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    tag = textAt(ty, 0);
+    if tag = "closure" || tag = "closuremut" { return true; };
+    if tag = "array" {
+        return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag = "uninit" || tag = "addr" {
+        return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag = "named" {
+        base = textAt(ty, 1);
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        targs = namedTypeArgs(ty);
+        if HashSet::contains(&mp.cloned, &inst) {
+            argHolds = false;
+            for at in &targs {
+                if holdsDropGo(mp, drops, clone(seen), at) { argHolds = true; };
+            };
+            if !argHolds { return false; };
+        };
+        if ownDrop(drops, &mp.storage, &base) { return true; };
+        if HashSet::contains(&seen, &inst) { return false; };
+        if mp.table.decls.contains(&inst) {
+            return holdsDropDecl(mp, drops, seen.insert(clone(inst)), &inst);
+        };
+        for at in &targs {
+            if holdsDropGo(mp, drops, clone(seen), at) { return true; };
+        };
+        return false;
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if base = own && HashSet::contains(&mp.cloned, &own) { return false; };
+        if ownDrop(drops, &mp.storage, &base) { return true; };
+        if mp.table.decls.contains(&own) && !HashSet::contains(&seen, &own) {
+            return holdsDropDecl(mp, drops, seen.insert(clone(own)), &own);
+        };
+        return false;
+    };
+    return false;
+};
+
+fn holdsDropDecl(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, name: &String) -> Bool ~ {
+    if !mp.table.decls.contains(name) { return false; };
+    d = mp.table.decls.lookupRef(name);
+    if (*d).isStruct {
+        loopListf = clone((*d).structFields); for f in &loopListf {
+            if holdsDropGo(mp, drops, clone(seen), &f.ty) { return true; };
+        };
+        return false;
+    };
+    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+        for f in &vr.fields {
+            if holdsDropGo(mp, drops, clone(seen), &f.ty) { return true; };
+        };
+    };
+    return false;
+};
+
+fn holdsDrop(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    return holdsDropGo(mp, drops, HashSet::new(), ty);
+};
+
+fn linearPartsGo(mp: &MoveProgram, linear: &HashSet<String>, drops: &HashSet<String>, depth: Int, ty: &List<Token>) -> List<List<Step>> ~ {
+    if depth > 8 { return []; };
+    if listElement(&mp.storage, ty).found { return []; };
+    if boxContent(&mp.storage, ty).found { return []; };
+    tag = textAt(ty, 0);
+    if tag = "block" { return [[]]; };
+    if tag = "uninit" {
+        inner = sliceTokens(ty, 1, size(ty));
+        if ownsHeap(mp, &inner) { return [[]]; };
+        return [];
+    };
+    if tag = "named" {
+        base = textAt(ty, 1);
+        if HashSet::contains(drops, &base) { return []; };
+        if HashSet::contains(linear, &base) { return [[]]; };
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        return linearPartsDecl(mp, linear, drops, depth, &inst);
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return []; };
+        base = baseNameOf(&own);
+        if HashSet::contains(drops, &base) { return []; };
+        if HashSet::contains(linear, &base) { return [[]]; };
+        return linearPartsDecl(mp, linear, drops, depth, &own);
+    };
+    return [];
+};
+
+fn linearPartsDecl(mp: &MoveProgram, linear: &HashSet<String>, drops: &HashSet<String>, depth: Int, name: &String) -> List<List<Step>> ~ {
+    if !mp.table.decls.contains(name) { return []; };
+    d = mp.table.decls.lookupRef(name);
+    if (*d).isStruct {
+        out = [];
+        loopListf = clone((*d).structFields); for f in &loopListf {
+            sub = linearPartsGo(mp, linear, drops, depth + 1, &f.ty);
+            for path in &sub {
+                row = [Step::SField { owner: clone(name), field: clone(f.name) }];
+                for st in path { row = push(row, clone(st)); };
+                out = push(out, row);
+            };
+        };
+        return out;
+    };
+    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+        for f in &vr.fields {
+            if size(linearPartsGo(mp, linear, drops, depth + 1, &f.ty)) > 0 { return [[]]; };
+        };
+    };
+    return [];
+};
+
+fn linearParts(mp: &MoveProgram, linear: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> List<List<Step>> ~ {
+    return linearPartsGo(mp, linear, drops, 0, ty);
+};
+
+// ReferenceReach: 0 = AnyReference, 1 = UpdateReference, 2 = SlotReference
+struct ReachItem { reach: Int, ty: List<Token> };
+impl Clone for ReachItem { };
+
+struct LoanDecl { found: Bool, fields: List<List<Token>> };
+
+fn declFieldTypes(d: &TypeDeclInfo) -> List<List<Token>> ~ {
+    out = [];
+    if d.isStruct {
+        for f in &d.structFields { out = push(out, clone(f.ty)); };
+    } else {
+        for vr in &d.enumVariants {
+            for f in &vr.fields { out = push(out, clone(f.ty)); };
+        };
+    };
+    return out;
+};
+
+fn loanDeclaration(mp: &MoveProgram, ty: &List<Token>, inst: &String) -> LoanDecl ~ {
+    if mp.table.decls.contains(inst) {
+        return LoanDecl { found: true, fields: declFieldTypes(mp.table.decls.lookupRef(inst)) };
+    };
+    made = instantiateFields(&mp.table.classes, &mp.generics, inst, ty);
+    if size(&made.tokens) > 0 && wordIs(&made.tokens, 0, "struct") {
+        pf = parseFieldList(&made.tokens, 2);
+        out = [];
+        for f in &pf.fields { out = push(out, clone(f.ty)); };
+        return LoanDecl { found: true, fields: out };
+    };
+    base = textAt(ty, 1);
+    if mp.table.decls.contains(&base) {
+        return LoanDecl { found: true, fields: declFieldTypes(mp.table.decls.lookupRef(&base)) };
+    };
+    return LoanDecl { found: false, fields: [] };
+};
+
+fn referenceReach(query: Int, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [ReachItem { reach: query, ty: clone(startTy) }];
+    while size(&work) > 0 ~ {
+        item = clone(last(&work));
+        work = pop(work);
+        r = item.reach;
+        t = &item.ty;
+        tag = textAt(t, 0);
+        if tag = "ref" {
+            if r = 0 { return true; };
+            work = push(work, ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag = "mutref" {
+            if r != 2 { return true; };
+            work = push(work, ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag = "var" {
+            return true;
+        } else if tag = "array" {
+            work = push(work, ReachItem { reach: r, ty: sliceTokens(t, 1, typeEnd(t, 1)) });
+        } else if tag = "uninit" {
+            work = push(work, ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag = "block" {
+            nextR = r;
+            if r = 2 { nextR = 0; };
+            work = push(work, ReachItem { reach: nextR, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag = "named" {
+            inst = instanceNameAt(&mp.table.classes, t, 0);
+            key = String::fromInt(r).concat(":").concat(&inst);
+            if !HashSet::contains(&seen, &key) {
+                seen = seen.insert(key);
+                ld = loanDeclaration(mp, t, &inst);
+                if ld.found {
+                    for ft in &ld.fields { work = push(work, ReachItem { reach: r, ty: clone(ft) }); };
+                } else {
+                    le = listElement(&mp.storage, t);
+                    if le.found {
+                        work = push(work, ReachItem { reach: r, ty: le.ty });
+                    } else {
+                        be = boxContent(&mp.storage, t);
+                        if be.found {
+                            work = push(work, ReachItem { reach: r, ty: be.ty });
+                        } else {
+                            return true;
+                        };
+                    };
+                };
+            };
+        } else if tag = "variant" {
+            v = textAt(t, 1);
+            own = ownerOf(mp, &v);
+            if size(own.bytes) = 0 { return true; };
+            key = String::fromInt(r).concat(":").concat(&own);
+            if !HashSet::contains(&seen, &key) {
+                seen = seen.insert(key);
+                if mp.table.decls.contains(&own) {
+                    fts = declFieldTypes(mp.table.decls.lookupRef(&own));
+                    for ft in &fts { work = push(work, ReachItem { reach: r, ty: clone(ft) }); };
+                } else {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn mayHoldReference(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(0, mp, ty);
+};
+
+fn mayHoldUpdate(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(1, mp, ty);
+};
+
+fn holdsPermissionReferences(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(2, mp, ty);
+};
+
+fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
+    tag = textAt(ty, 0);
+    if tag = "ref" || tag = "mutref" {
+        return referenceFields(mp, sliceTokens(ty, 1, size(ty)));
+    };
+    if listElement(&mp.storage, ty).found || boxContent(&mp.storage, ty).found || tag = "array" {
+        return [];
+    };
+    if tag = "named" {
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        if !mp.table.decls.contains(&inst) { return []; };
+        d = mp.table.decls.lookupRef(&inst);
+        if (*d).isStruct { return clone((*d).structFields); };
+        out = [];
+        loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+            for f in &vr.fields { out = push(out, clone(f)); };
+        };
+        return out;
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        out = [];
+        for key in &mp.table.order {
+            if mp.table.decls.contains(key) {
+                d = mp.table.decls.lookupRef(key);
+                if !(*d).isStruct {
+                    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+                        if &vr.name = &v {
+                            for f in &vr.fields { out = push(out, clone(f)); };
+                        };
+                    };
+                };
+            };
+        };
+        return out;
+    };
+    return [];
+};
+
+struct RefQuals { hasRead: Bool, hasMut: Bool };
+impl Clone for RefQuals { };
+
+fn refQualsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> RefQuals ~ {
+    tag = textAt(ty, 0);
+    if tag = "ref" { return RefQuals { hasRead: true, hasMut: false }; };
+    if tag = "mutref" { return RefQuals { hasRead: false, hasMut: true }; };
+    le = listElement(&mp.storage, ty);
+    if le.found { return refQualsGo(mp, seen, &le.ty); };
+    be = boxContent(&mp.storage, ty);
+    if be.found { return refQualsGo(mp, seen, &be.ty); };
+    if tag = "array" {
+        return refQualsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag = "uninit" {
+        return refQualsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag = "named" {
+        key = instanceNameAt(&mp.table.classes, ty, 0);
+        if HashSet::contains(&seen, &key) { return RefQuals { hasRead: false, hasMut: false }; };
+        nextSeen = seen.insert(key);
+        hr = false;
+        hm = false;
+        for f in referenceFields(mp, ty) {
+            q = refQualsGo(mp, clone(nextSeen), &f.ty);
+            if q.hasRead { hr = true; };
+            if q.hasMut { hm = true; };
+        };
+        return RefQuals { hasRead: hr, hasMut: hm };
+    };
+    if tag = "variant" {
+        key = textAt(ty, 1);
+        if HashSet::contains(&seen, &key) { return RefQuals { hasRead: false, hasMut: false }; };
+        nextSeen = seen.insert(key);
+        hr = false;
+        hm = false;
+        for f in referenceFields(mp, ty) {
+            q = refQualsGo(mp, clone(nextSeen), &f.ty);
+            if q.hasRead { hr = true; };
+            if q.hasMut { hm = true; };
+        };
+        return RefQuals { hasRead: hr, hasMut: hm };
+    };
+    return RefQuals { hasRead: false, hasMut: false };
+};
+
+fn referenceQualifiers(mp: &MoveProgram, ty: &List<Token>) -> RefQuals ~ {
+    return refQualsGo(mp, HashSet::new(), ty);
+};
+
+fn referenceContentsBy(mutableOnly: Bool, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(last(&work));
+        work = pop(work);
+        tag = textAt(&t, 0);
+        if tag = "ref" {
+            if !mutableOnly { return true; };
+            work = push(work, sliceTokens(&t, 1, size(&t)));
+        } else if tag = "mutref" {
+            return true;
+        } else {
+            le = listElement(&mp.storage, &t);
+            if le.found {
+                work = push(work, le.ty);
+            } else {
+                be = boxContent(&mp.storage, &t);
+                if be.found {
+                    work = push(work, be.ty);
+                } else if tag = "array" {
+                    work = push(work, sliceTokens(&t, 1, typeEnd(&t, 1)));
+                } else if tag = "uninit" {
+                    work = push(work, sliceTokens(&t, 1, size(&t)));
+                } else if tag = "block" {
+                    if !mutableOnly { work = push(work, sliceTokens(&t, 1, size(&t))); };
+                } else if tag = "named" {
+                    key = instanceNameAt(&mp.table.classes, &t, 0);
+                    if !HashSet::contains(&seen, &key) {
+                        seen = seen.insert(key);
+                        for f in referenceFields(mp, &t) { work = push(work, clone(f.ty)); };
+                    };
+                } else if tag = "variant" {
+                    key = textAt(&t, 1);
+                    if !HashSet::contains(&seen, &key) {
+                        seen = seen.insert(key);
+                        for f in referenceFields(mp, &t) { work = push(work, clone(f.ty)); };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn refFieldNamesUncached(mp: &MoveProgram, ty: &List<Token>) -> List<String> ~ {
+    if referenceType(ty) { return []; };
+    out = [];
+    for f in referenceFields(mp, ty) {
+        if referenceContentsBy(false, mp, &f.ty) { out = push(out, clone(f.name)); };
+    };
+    return out;
+};
+
+struct PointeeResult { ok: Bool, types: List<List<Token>> };
+
+fn nubTypes(ts: &List<List<Token>>) -> List<List<Token>> ~ {
+    out = [];
+    let seen: HashSet<String> = HashSet::new();
+    for t in ts {
+        k = typeKey(t);
+        if !HashSet::contains(&seen, &k) {
+            seen = seen.insert(k);
+            out = push(out, clone(t));
+        };
+    };
+    return out;
+};
+
+fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> PointeeResult ~ {
+    tag = textAt(ty, 0);
+    if tag = "ref" || tag = "mutref" {
+        return PointeeResult { ok: true, types: [sliceTokens(ty, 1, size(ty))] };
+    };
+    le = listElement(&mp.storage, ty);
+    if le.found { return pointeeTypesGo(mp, seen, &le.ty); };
+    be = boxContent(&mp.storage, ty);
+    if be.found { return pointeeTypesGo(mp, seen, &be.ty); };
+    if tag = "array" { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1))); };
+    if tag = "uninit" { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, size(ty))); };
+    if isPrimitiveScalarTag(&tag) || tag = "fn" || tag = "fnc" {
+        return PointeeResult { ok: true, types: [] };
+    };
+    if tag = "closure" || tag = "closuremut" {
+        return PointeeResult { ok: false, types: [] };
+    };
+    if tag = "named" {
+        name = instanceNameAt(&mp.table.classes, ty, 0);
+        if HashSet::contains(&seen, &name) { return PointeeResult { ok: true, types: [] }; };
+        if !mp.table.decls.contains(&name) { return PointeeResult { ok: false, types: [] }; };
+        d = mp.table.decls.lookupRef(&name);
+        nextSeen = seen.insert(name);
+        out = [];
+        if (*d).isStruct {
+            loopListf = clone((*d).structFields); for f in &loopListf {
+                sub = pointeeTypesGo(mp, clone(nextSeen), &f.ty);
+                if !sub.ok { return sub; };
+                for t in &sub.types { out = push(out, clone(t)); };
+            };
+        } else {
+            loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+                for f in &vr.fields {
+                    sub = pointeeTypesGo(mp, clone(nextSeen), &f.ty);
+                    if !sub.ok { return sub; };
+                    for t in &sub.types { out = push(out, clone(t)); };
+                };
+            };
+        };
+        return PointeeResult { ok: true, types: out };
+    };
+    if tag = "variant" {
+        v = textAt(ty, 1);
+        if HashSet::contains(&seen, &v) { return PointeeResult { ok: true, types: [] }; };
+        matches = 0;
+        foundFields = [];
+        for key in &mp.table.order {
+            if mp.table.decls.contains(key) {
+                d = mp.table.decls.lookupRef(key);
+                if !(*d).isStruct {
+                    loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+                        if &vr.name = &v {
+                            matches = matches + 1;
+                            foundFields = clone(vr.fields);
+                        };
+                    };
+                };
+            };
+        };
+        if matches != 1 { return PointeeResult { ok: false, types: [] }; };
+        nextSeen = seen.insert(v);
+        out = [];
+        for f in &foundFields {
+            sub = pointeeTypesGo(mp, clone(nextSeen), &f.ty);
+            if !sub.ok { return sub; };
+            for t in &sub.types { out = push(out, clone(t)); };
+        };
+        return PointeeResult { ok: true, types: out };
+    };
+    return PointeeResult { ok: false, types: [] };
+};
+
+fn pointeeTypes(mp: &MoveProgram, ty: &List<Token>) -> PointeeResult ~ {
+    r = pointeeTypesGo(mp, HashSet::new(), ty);
+    if !r.ok { return r; };
+    return PointeeResult { ok: true, types: nubTypes(&r.types) };
+};
+
+fn mutableReferenceReferentsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> List<List<Token>> ~ {
+    tag = textAt(ty, 0);
+    if tag = "mutref" {
+        inner = sliceTokens(ty, 1, size(ty));
+        if referenceContentsBy(false, mp, &inner) { return [inner]; };
+        return [];
+    };
+    if tag = "ref" {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    le = listElement(&mp.storage, ty);
+    if le.found { return mutableReferenceReferentsGo(mp, seen, &le.ty); };
+    be = boxContent(&mp.storage, ty);
+    if be.found { return mutableReferenceReferentsGo(mp, seen, &be.ty); };
+    if tag = "array" {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag = "uninit" {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag = "named" {
+        key = instanceNameAt(&mp.table.classes, ty, 0);
+        if HashSet::contains(&seen, &key) { return []; };
+        nextSeen = seen.insert(key);
+        out = [];
+        for f in referenceFields(mp, ty) {
+            for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &f.ty) { out = push(out, clone(r)); };
+        };
+        return out;
+    };
+    if tag = "variant" {
+        key = textAt(ty, 1);
+        if HashSet::contains(&seen, &key) { return []; };
+        nextSeen = seen.insert(key);
+        out = [];
+        for f in referenceFields(mp, ty) {
+            for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &f.ty) { out = push(out, clone(r)); };
+        };
+        return out;
+    };
+    return [];
+};
+
+fn mutableReferenceReferents(mp: &MoveProgram, ty: &List<Token>) -> List<List<Token>> ~ {
+    return mutableReferenceReferentsGo(mp, HashSet::new(), ty);
+};
+
+fn foreignSharedBlock(ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "block") || !wordIs(ty, 1, "ref") { return false; };
+    t = textAt(ty, 2);
+    return isPrimitiveScalarTag(&t);
+};
+
+fn implOwner(name: &String) -> String ~ {
+    n = size(name.bytes);
+    if n < 2 || get(name.bytes, 0) != toByte(60) { return ""; };
+    end = 1;
+    while end < n [{ affirm end >= 1; affirm end <= n; }] ~ {
+        b = get(name.bytes, end);
+        if b = toByte(60) || b = toByte(62) || b = toByte(32) { return name.slice(1, end); };
+        end = end + 1;
+    };
+    return name.slice(1, n);
+};
+
+struct MoveCache {
+    mayHoldRef: HashMap<String, Bool>,
+    linearParts: HashMap<String, List<List<Step>>>,
+    refContents: HashMap<String, Bool>,
+    refFieldNames: HashMap<String, List<String>>,
+    copy: HashMap<String, Bool>
+};
+
+fn buildMoveCache(
+    mp: &MoveProgram,
+    copies: &HashSet<String>,
+    linear: &HashSet<String>,
+    drops: &HashSet<String>,
+    checkedFns: &List<FnInfo>
+) -> MoveCache ~ {
+    let seen: HashSet<String> = HashSet::new();
+    let mhr: HashMap<String, Bool> = HashMap::new();
+    let lp: HashMap<String, List<List<Step>>> = HashMap::new();
+    let rc: HashMap<String, Bool> = HashMap::new();
+    let rfn: HashMap<String, List<String>> = HashMap::new();
+    let cp: HashMap<String, Bool> = HashMap::new();
+    for info in checkedFns {
+        for lid in &info.localIds {
+            if info.locals.contains(lid) {
+                d = info.locals.lookupRef(lid);
+                k = typeKey(&(*d).ty);
+                if !HashSet::contains(&seen, &k) {
+                    seen = seen.insert(clone(k));
+                    mhr = mhr.insert(clone(k), mayHoldReference(mp, &(*d).ty));
+                    lp = lp.insert(clone(k), linearParts(mp, linear, drops, &(*d).ty));
+                    rc = rc.insert(clone(k), referenceContentsBy(false, mp, &(*d).ty));
+                    rfn = rfn.insert(clone(k), refFieldNamesUncached(mp, &(*d).ty));
+                    cp = cp.insert(k, isCopyType(copies, mp, &(*d).ty));
+                };
+            };
+        };
+    };
+    return MoveCache {
+        mayHoldRef: mhr,
+        linearParts: lp,
+        refContents: rc,
+        refFieldNames: rfn,
+        copy: cp
+    };
+};
+
+fn cachedMayHoldRef(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
+    k = typeKey(ty);
+    if cache.mayHoldRef.contains(&k) { return cache.mayHoldRef.lookup(&k, false); };
+    return mayHoldReference(mp, ty);
+};
+
+fn cachedLinearParts(mp: &MoveProgram, cache: &MoveCache, linear: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> List<List<Step>> ~ {
+    k = typeKey(ty);
+    if cache.linearParts.contains(&k) { return cache.linearParts.lookup(&k, []); };
+    return linearParts(mp, linear, drops, ty);
+};
+
+fn cachedRefContents(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
+    k = typeKey(ty);
+    if cache.refContents.contains(&k) { return cache.refContents.lookup(&k, false); };
+    return referenceContentsBy(false, mp, ty);
+};
+
+fn cachedRefFieldNames(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> List<String> ~ {
+    k = typeKey(ty);
+    if cache.refFieldNames.contains(&k) { return cache.refFieldNames.lookup(&k, []); };
+    return refFieldNamesUncached(mp, ty);
+};
+
+fn foreignBlockType(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
+    tag = textAt(ty, 0);
+    if tag = "ref" || tag = "mutref" {
+        return foreignBlockType(mp, cache, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag = "block" {
+        return cachedMayHoldRef(mp, cache, sliceTokens(ty, 1, size(ty)));
+    };
+    return false;
+};
+
+fn lookupFieldInType(mp: &MoveProgram, ownerName: &String, fieldName: &String) -> OptType ~ {
+    if mp.table.decls.contains(ownerName) {
+        d = mp.table.decls.lookupRef(ownerName);
+        if (*d).isStruct {
+            loopListf = clone((*d).structFields); for f in &loopListf {
+                if &f.name = fieldName { return OptType { found: true, ty: clone(f.ty) }; };
+            };
+            return noType();
+        };
+    };
+    for key in &mp.table.order {
+        if mp.table.decls.contains(key) {
+            d = mp.table.decls.lookupRef(key);
+            if !(*d).isStruct {
+                loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
+                    if &vr.name = ownerName {
+                        for f in &vr.fields {
+                            if &f.name = fieldName { return OptType { found: true, ty: clone(f.ty) }; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return noType();
+};
+
+fn localTypeOf(fnInfo: &FnInfo, local: Int) -> List<Token> ~ {
+    if fnInfo.locals.contains(&local) {
+        return clone((*fnInfo.locals.lookupRef(&local)).ty);
+    };
+    return [Token { quoted: false, text: "int" }];
+};
+
+fn placeTypeOf(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place) -> OptType ~ {
+    cur = OptType { found: true, ty: localTypeOf(fnInfo, place.root) };
+    for s in &place.steps {
+        if !cur.found { return cur; };
+        if s is Step::SField {
+            sf = s as Step::SField;
+            cur = lookupFieldInType(mp, &sf.owner, &sf.field);
+        } else {
+            return noType();
+        };
+    };
+    return cur;
+};
