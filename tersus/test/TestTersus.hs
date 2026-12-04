@@ -9,6 +9,8 @@ import Data.List (foldl', isPrefixOf)
 import GHC.Clock (getMonotonicTime)
 import qualified MirHousekeeping
 import Native (availableProcessors, readProcessOutput, withSpawnedProcess)
+import Utils (Result (..))
+import qualified ValidatorNative
 import System.Environment (getArgs, getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.IO (BufferMode (LineBuffering), hClose, hGetContents, hPutStr, hSetBuffering, stderr, stdout)
@@ -93,6 +95,17 @@ import TestFreestanding (testFreestanding, testSeedInput)
 main :: IO ()
 main = do
     hSetBuffering stdout LineBuffering
+    warmMode <- lookupEnv "TERSUS_TEST_WARM_TOOLS"
+    if warmMode == Just "1"
+        then do
+            res <- ValidatorNative.warmNativeTools
+            case res of
+                Ok () -> pure ()
+                Error e -> hPutStr stderr ("Warm tool preparation failed: " ++ e ++ "\n") >> exitFailure
+        else runTestMain
+
+runTestMain :: IO ()
+runTestMain = do
     args <- getArgs
     case parseArguments args >>= select of
         Left message -> do
@@ -319,10 +332,12 @@ runInParallel jobs names = do
         -- (sequential GC: the parallel collector's threads only spin beside the other groups' processes)
         rtsOptions = ["-N" ++ show share, "-qg"] ++ nurseryOptions ++ ["-s" | statistics == Just "1"]
     putStrLn ("Running " ++ show (length names) ++ " test groups in " ++ show jobs ++ " processes")
-    -- Warm the three pinned bootstrap seeds once in the parent before spawning multi-group workers so
-    -- parallel child processes do not oversubscribe ThinLTO lld links on a cold cache.
-    when (jobs > 1 && length names >= 4 && not (any (`elem` ["testBootstrap", "testParserBootstrap:1/2", "testFrontendBootstrap"]) names)) $
-        void (try (void MirHousekeeping.prepareBootstrap) :: IO (Either SomeException ()))
+    -- Warm seeds, emitter, checked validator, and parser in one short-lived child process before spawning
+    -- multi-group workers so parallel cold preparations overlap across cores and free their heap first.
+    when (jobs > 1 && length names >= 4 && not (any (`elem` ["testBootstrap", "testParserBootstrap:1/2", "testFrontendBootstrap"]) names)) $ do
+        let warmEnv = ("TERSUS_TEST_WARM_TOOLS", "1") : [(key, value) | (key, value) <- environment, key /= "TERSUS_TEST_WARM_TOOLS"]
+            warmCmd = (proc self ["+RTS", "-N" ++ show (max 1 processors), "-qg", "-A128m", "-n4m", "-RTS"]){env = Just warmEnv}
+        void (try (readProcessOutput warmCmd "") :: IO (Either SomeException (ExitCode, String, String)))
     slots <- forM names $ \name -> do
         done <- newEmptyMVar
         pure (name, done)

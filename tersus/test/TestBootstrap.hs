@@ -1,7 +1,8 @@
 module TestBootstrap (testBootstrap) where
 
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (bracket)
+import Control.Exception (bracket, evaluate)
+import Control.Monad (void)
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf, isPrefixOf, sort)
 import System.Directory (createDirectory, getModificationTime, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, doesDirectoryExist, doesFileExist)
@@ -22,9 +23,9 @@ import qualified Data.Map.Strict as Map
 import Mir (Program (..), progStorage)
 import MirData (writeOwnedProgram)
 import Types (Arg (..), OwnershipFacts (..), Storage (..), Type (..), instanceName)
-import Pipeline (ownedSource)
+import Pipeline (ownedSource, validatedSource)
 import Hash (fingerprint)
-import MirHousekeeping (Tool (..), emitterConstruction, emitterEntry, emitterIdentityAgainst, emitterOwnedProgram, ownedToolWith, ownershipTool)
+import MirHousekeeping (Tool (..), emitterConstruction, emitterEntry, emitterIdentityAgainst, emitterOwnedProgram, ownedToolWith, ownershipTool, prepareColdToolInputs)
 import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, stdlibSource)
 import TestHarness
 import TestNative (clangAvailable)
@@ -136,15 +137,21 @@ bootstrap = do
             case built0 of
                 Error e -> pure (Just ("stage 0: " ++ e))
                 Ok zero -> do
-                    built1 <- cachedSourceEmitter
+                    built1Slot <- newEmptyMVar
+                    _ <- boundedConcurrently 2
+                        [ cachedSourceEmitter >>= putMVar built1Slot
+                        , void prepareColdToolInputs
+                        ]
+                    built1 <- takeMVar built1Slot
                     case built1 of
                         Error e -> pure (Just ("stage 1: " ++ e))
                         Ok one -> do
                             parserSlot <- newEmptyMVar
                             fixpointSlot <- newEmptyMVar
-                            _ <- boundedConcurrently 2
+                            _ <- boundedConcurrently 3
                                 [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
                                 , sameEmitter zero one >>= putMVar fixpointSlot
+                                , void (evaluate (validatedSource "return 0;"))
                                 ]
                             nativeParser <- takeMVar parserSlot
                             fixpoint <- takeMVar fixpointSlot

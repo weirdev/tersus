@@ -135,14 +135,20 @@ toolsAgree = do
         -- (the compiler libraries stage 1 elaborates, once for every tool)
         Ok (exe, _) -> do
             let libraries = compileLibPackageWith (nativeLoader exe)
-            firstFailure <$> boundedConcurrently 2 [evaluate (same exe libraries entry) | entry <- entries]
+            firstFailure <$> boundedConcurrently 2 [same exe libraries entry | entry <- entries]
   where
     entries = [emitterEntry, "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", "lib/parser/parser.tersus", "lib/ast_reader/ast_reader.tersus", validationEntry]
-    same exe libraries entry = case (toolProgramWith (nativeLoader exe) libraries entry, toolProgram entry) of
-        (Ok a, Ok b) | a == b -> Nothing
-        (Ok _, Ok _) -> Just (entry ++ ": elaborated by stage 1, it is another program")
-        (Error e, _) -> Just (entry ++ " elaborated by stage 1: " ++ e)
-        (_, Error e) -> Just (entry ++ ": " ++ e)
+    same exe libraries entry = do
+        pair <- boundedConcurrently 2
+            [ Left <$> evaluate (toolProgramWith (nativeLoader exe) libraries entry)
+            , Right <$> evaluate (toolProgram entry)
+            ]
+        pure $ case pair of
+            [Left (Ok a), Right (Ok b)] | a == b -> Nothing
+            [Left (Ok _), Right (Ok _)] -> Just (entry ++ ": elaborated by stage 1, it is another program")
+            [Left (Error e), _] -> Just (entry ++ " elaborated by stage 1: " ++ e)
+            [_, Right (Error e)] -> Just (entry ++ ": " ++ e)
+            _ -> Just (entry ++ ": incomplete comparison")
 
 kept :: IO TestResult
 kept = do
