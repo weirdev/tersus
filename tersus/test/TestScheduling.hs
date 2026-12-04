@@ -85,7 +85,7 @@ positiveInt text
 -- Groups that run only when they are named (with the groups registered for them), and never in a shard: too slow
 -- for every run of the suite
 optInGroups :: [String]
-optInGroups = ["testHostValidation", "testElaborateMutant", "testMirLists"]
+optInGroups = ["testHostValidation", "testElaborateMutant", "testMirLists", "testMirMovesProof"]
 
 isOptIn :: String -> Bool
 isOptIn name = takeWhile (/= ':') name `elem` optInGroups
@@ -286,6 +286,7 @@ measuredWeights =
     , ("testMirLowered:4/4", 51)
     , ("testMirMono", 474)
     , ("testMirMonoOwnership", 16)
+    , ("testMirMoves", 120)
     , ("testMirOwnership", 417)
     , ("testMirPacks", 7)
     , ("testMirReader", 380)
