@@ -1,14 +1,19 @@
 -- Phase 6: machine/kernel ABI intrinsics, std::sys zero-container modules, raw-page/fixed allocators,
 -- freestanding Linux x86-64 ELF linkage, target-matrix gating, and Checked raw-page memory checks.
-module TestFreestanding (testFreestanding) where
+module TestFreestanding (testFreestanding, testSeedInput) where
 
 import Control.Exception (bracket, finally)
-import Data.List (isInfixOf)
-import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as BC
+import Data.List (isInfixOf, sort)
+import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getTemporaryDirectory, makeAbsolute, removeDirectoryRecursive, removeFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath ((</>), searchPathSeparator)
 import System.IO (hClose)
+import System.Posix.Files (setFileMode)
+import qualified System.Posix.Files.ByteString as Posix
+import System.Posix.Temp (mkdtemp)
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 
 import Bootstrap (cachedEmitter, cachedSeed, tersusLlvm)
@@ -25,8 +30,8 @@ import Freestanding
     , requireFreestandingTarget
     )
 import MirHousekeeping (cachedParser, emitFusedWith)
-import Native (readSeedText, runCommandWithInputFull, runtimeSeedFile)
-import Pipeline (prepareForNative)
+import Native (runCommandWithInputFull, runtimeSeedBytes, runtimeSeedFile, seedBytes)
+import Pipeline (prepareForNative, validatedSourceNoPrelude)
 import Seed (cachedFrontendSeed, cachedParserSeed)
 import TestHarness
 import Utils (Result (..), bindResult)
@@ -55,8 +60,11 @@ onlyOnLinuxX86_64 body = case hostTarget of
     OtherTarget _ _ -> pure Nothing
 
 expectFreestanding :: Bool -> Bool -> String -> [String] -> String -> (ExitCode -> String -> String -> Maybe String) -> IO (Maybe String)
-expectFreestanding noPrelude checked src args stdinData check = onlyOnLinuxX86_64 $ do
-    irRes <- if noPrelude then compileNoPreludeLlvm src else tersusLlvm src
+expectFreestanding noPrelude = expectFreestandingIr (if noPrelude then compileNoPreludeLlvm else tersusLlvm)
+
+expectFreestandingIr :: (String -> IO (Result String String)) -> Bool -> String -> [String] -> String -> (ExitCode -> String -> String -> Maybe String) -> IO (Maybe String)
+expectFreestandingIr compileIr checked src args stdinData check = onlyOnLinuxX86_64 $ do
+    irRes <- compileIr src
     case irRes of
         Error e -> pure (Just ("IR emission failed: " ++ e))
         Ok ir -> withTempBinary $ \bin -> do
@@ -71,11 +79,257 @@ expectFreestanding noPrelude checked src args stdinData check = onlyOnLinuxX86_6
                             (code, out, err) <- runCommandWithInputFull bin args stdinData
                             pure (check code out err)
 
+testSeedInput :: Test
+testSeedInput = TestList "testSeedInput"
+    [ TestCase "seed reads preserve NUL, CRLF and high bytes" $ withSeedTestDirectory $ \dir -> do
+        let path = dir </> "bytes.ll"
+        B.writeFile path seedFixture
+        selected <- withSeedTestEnv "TERSUS_TEST_SEED_FILE" path $
+            seedBytes "fixture" seedFixtureDigest "fixture" "TERSUS_TEST_SEED_FILE"
+        pure (testAssertEq selected (Ok seedFixture))
+    , TestCase "transition fetch publishes only a checked seed and reuses its cache path" seedFixtureFetch
+    , TestCase "missing override and unavailable hash tools have distinct diagnostics" seedFixtureDiagnostics
+    ]
+
+seedFixtureDiagnostics :: IO (Maybe String)
+seedFixtureDiagnostics = withSeedTestDirectory $ \dir -> do
+    let path = dir </> "bytes.ll"
+        missing = dir </> "missing.ll"
+        variable = "TERSUS_TEST_SEED_FILE"
+        get override = withSeedTestEnv variable override (seedBytes "parser" seedFixtureDigest "fixture" variable)
+    B.writeFile path seedFixture
+    warm <- get path
+    (absent, unhashed) <- withSeedTestEnv "PATH" dir $ (,) <$> get missing <*> get path
+    pure $ case (warm, absent, unhashed) of
+        (Ok _, Error a, Error b)
+            | "verify the parser bootstrap seed" `isInfixOf` a && missing `isInfixOf` a
+            , not ("sha256sum" `isInfixOf` a)
+            , "Could not run sha256sum or shasum" `isInfixOf` b -> Nothing
+        other -> Just ("unexpected seed verification diagnostics: " ++ show other)
+
+seedFixture :: B.ByteString
+seedFixture = B.pack [0, 13, 10, 128, 255, 10, 65]
+
+seedFixtureDigest :: String
+seedFixtureDigest = "bed4b5ca3e2d619befa0d2d475e22a3ad4eb008f6be30700f2f9e90417c2af53"
+
+seedFixtureFetch :: IO (Maybe String)
+seedFixtureFetch = withSeedTestDirectory $ \dir -> do
+    oldPath <- maybe "" id <$> lookupEnv "PATH"
+    let shim = dir </> "curl"
+        fixture = dir </> "fixture"
+        cache = dir </> "cache"
+        cached = cache </> "tersus" </> "fixture-seed-fixture.ll"
+        get = seedBytes "fixture" seedFixtureDigest "fixture" "TERSUS_TEST_FETCH_SEED_FILE"
+    writeFile shim $ unlines
+        [ "#!/bin/sh"
+        , "set -eu"
+        , "[ \"$1\" = -fsSL ]"
+        , "[ \"$2\" = -o ]"
+        , "[ \"$4\" = https://github.com/weirdev/tersus/releases/download/bootstrap-bed4b5ca3e2d/fixture.ll ]"
+        , "cp \"${0%/*}/fixture\" \"$3\""
+        ]
+    setFileMode shim 0o700
+    withSeedTestEnv "XDG_CACHE_HOME" cache $
+        withSeedTestEnv "PATH" (dir ++ [searchPathSeparator] ++ oldPath) $ do
+            B.writeFile fixture B.empty
+            refused <- get
+            published <- doesFileExist cached
+            B.writeFile fixture seedFixture
+            fetched <- get
+            removeFile fixture
+            reused <- get
+            pure $ case refused of
+                Error e | "does not match bootstrap/fixture.sha256" `isInfixOf` e && not published ->
+                    testAssertEq (fetched, reused) (Ok seedFixture, Ok seedFixture)
+                other -> Just ("expected corrupt download to be refused without publication, got: " ++ show (other, published))
+
+withSeedTestDirectory :: (FilePath -> IO a) -> IO a
+withSeedTestDirectory use = do
+    tmp <- getTemporaryDirectory
+    bracket (mkdtemp (tmp </> "tersus-seed-test-")) removeDirectoryRecursive use
+
+withSeedTestEnv :: String -> String -> IO a -> IO a
+withSeedTestEnv name value action = bracket (lookupEnv name)
+    (maybe (unsetEnv name) (setEnv name)) (\_ -> setEnv name value >> action)
+
+reproducibleFreestandingBuild :: IO TestResult
+reproducibleFreestandingBuild = do
+    first <- build
+    second <- build
+    pure $ case (first, second) of
+        (Error e, _) -> Just e
+        (_, Error e) -> Just e
+        (Ok a, Ok b) | a == b -> Nothing
+        (Ok _, Ok _) -> Just "separate checked freestanding builds produced different ELF bytes"
+  where
+    build = withSeedTestDirectory $ \dir -> do
+        let tmp = dir </> "tmp"
+            executable = dir </> "program"
+            ir = "define i32 @main(i32 %argc, ptr %argv) { ret i32 0 }\n"
+        createDirectory tmp
+        withSeedTestEnv "TMPDIR" tmp $
+            withSeedTestEnv "XDG_CACHE_HOME" (dir </> "cache") $ do
+                result <- buildFreestanding True executable ir
+                case result of
+                    Error e -> pure (Error e)
+                    Ok () -> Ok <$> B.readFile executable
+
+runtimeSeedSnapshot :: IO (Maybe String)
+runtimeSeedSnapshot = do
+    pinned <- runtimeSeedFile
+    compiler <- findExecutable "clang"
+    case (pinned, compiler) of
+        (Error e, _) -> pure (Just e)
+        (_, Nothing) -> pure (Just "clang not found")
+        (Ok source, Just clangPath) -> withSeedTestDirectory $ \dir -> do
+            realClang <- makeAbsolute clangPath
+            oldPath <- maybe "" id <$> lookupEnv "PATH"
+            let seed = dir </> "runtime-override"
+                replacement = dir </> "replacement"
+                bytes = dir </> "pinned.ll"
+                shim = dir </> "clang"
+                binary = dir </> "program"
+                ir = "define i32 @main(i32 %argc, ptr %argv) { ret i32 0 }\n"
+            copyFile source bytes
+            copyFile bytes seed
+            writeFile replacement "not valid runtime IR\n"
+            writeFile shim $ unlines
+                [ "#!/bin/sh"
+                , "set -eu"
+                , "dir=${0%/*}"
+                , "if [ -f \"$dir/replacement\" ]; then"
+                , "    mv \"$dir/replacement\" \"$dir/runtime-override\""
+                , "    for input do :; done"
+                , "    [ \"${input##*/}\" = runtime.ll ]"
+                , "    cmp \"$dir/pinned.ll\" \"$input\" >&2"
+                , "fi"
+                , "exec \"$TERSUS_TEST_REAL_CLANG\" \"$@\""
+                ]
+            setFileMode shim 0o700
+            withSeedTestEnv "XDG_CACHE_HOME" (dir </> "cache") $
+                withSeedTestEnv "TERSUS_RUNTIME_SEED_FILE" seed $
+                withSeedTestEnv "TERSUS_TEST_REAL_CLANG" realClang $
+                withSeedTestEnv "PATH" (dir ++ [searchPathSeparator] ++ oldPath) $ do
+                    built <- buildFreestanding False binary ir
+                    case built of
+                        Error e -> pure (Just e)
+                        Ok () -> do
+                            changed <- BC.readFile seed
+                            refused <- buildFreestanding False binary ir
+                            pure $ case refused of
+                                Error e | changed == BC.pack "not valid runtime IR\n"
+                                        , "does not match bootstrap/runtime.sha256" `isInfixOf` e -> Nothing
+                                other -> Just ("expected replaced override to be refused with a warm runtime object, got: " ++ show other)
+
+directoryEnumeration :: IO (Maybe String)
+directoryEnumeration = onlyOnLinuxX86_64 $ do
+    tmp <- getTemporaryDirectory
+    bracket (mkdtemp (tmp </> "tersus-directory-")) removeDirectoryRecursive $ \fixture -> do
+        let regular = fixture </> "reg"
+            missing = fixture </> "missing"
+            removed = fixture </> "will-remove"
+            rawPath name = BC.pack (fixture </> name)
+            rawNames = [".hidden", "...", "line\nbreak\255", replicate 255 'x'] ++ map (("file-" ++) . show) [1 .. 60 :: Int]
+            otherNames = ["reg", "dir", "link-to-dir", "link-to-file", "dangling", "fifo"]
+        writeFile regular ""
+        createDirectory (fixture </> "dir")
+        createDirectory removed
+        Posix.createSymbolicLink (BC.pack "dir") (rawPath "link-to-dir")
+        Posix.createSymbolicLink (BC.pack "reg") (rawPath "link-to-file")
+        Posix.createSymbolicLink (BC.pack "missing") (rawPath "dangling")
+        Posix.createNamedPipe (rawPath "fifo") 0o600
+        mapM_ (Posix.createLink (BC.pack regular) . rawPath) rawNames
+        classified <- mapM (\name -> do
+            isDir <- doesDirectoryExist (fixture </> name)
+            isFile <- doesFileExist (fixture </> name)
+            pure ((if isDir then 'D' else if isFile then 'F' else 'X') : name)) otherNames
+        let expected = sort ("0\n" : classified ++ map ('F' :) rawNames)
+        expectFreestandingIr compileValidated True directoryProbe [fixture, missing, regular, removed] "" $ \code out err ->
+            if code == ExitSuccess && null err && sort (splitRecords out) == expected
+                then Nothing
+                else Just ("unexpected directory probe result: " ++ show (code, out, err))
+  where
+    compileValidated src = case validatedSourceNoPrelude True src `bindResult` prepareForNative of
+        Error e -> pure (Error e)
+        Ok lowered -> emitFusedWith cachedEmitter lowered
+    splitRecords text = case break (== '\0') text of
+        (lastRecord, []) -> [lastRecord]
+        (record, _ : rest) -> record : splitRecords rest
+
+directoryProbe :: String
+directoryProbe = unlines
+    [ "import std::word { toByte, toInt };"
+    , "import std::sys::linux { pageAlloc, pageFree, sysClose, sysWriteAll };"
+    , "import std::sys::io { slotArgv };"
+    , "import std::sys::mem { rtLoadWord, memEqual, memSet };"
+    , "import std::sys::directory { openDirectory, readDirectoryBatch, readDirectoryEntry, directoryBufferTooSmall, directoryStatBytes };"
+    , "fn probe(batch: Int, name: Int, stat: Int, argv: Int) -> Int [{ }] [{ }] ~ {"
+    , "    if openDirectory(intrinsic::rawLoadInt(argv + 16)) != 0 - 2 { return 1; };"
+    , "    if openDirectory(intrinsic::rawLoadInt(argv + 24)) != 0 - 20 { return 2; };"
+    , "    removedPath = intrinsic::rawLoadInt(argv + 32);"
+    , "    removedFd = openDirectory(removedPath);"
+    , "    if removedFd < 0 { return 14; };"
+    , "    if intrinsic::syscall3(263, 0 - 100, removedPath, 512) != 0 { return 15; };" -- unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+    , "    if intrinsic::syscall3(217, removedFd, batch, 512) != 0 - 2 { return 16; };"
+    , "    if readDirectoryBatch(removedFd, batch, 512) != 0 || sysClose(removedFd) != 0 { return 17; };"
+    , "    fd = openDirectory(intrinsic::rawLoadInt(argv + 8));"
+    , "    if fd < 0 || intrinsic::syscall2(72, fd, 1) != 1 { return 3; };" -- fcntl(F_GETFD) == FD_CLOEXEC
+    , "    small = directoryBufferTooSmall();"
+    , "    if readDirectoryBatch(fd, batch, 1) != small { return 4; };"
+    , "    batches = 0;"
+    , "    used = readDirectoryBatch(fd, batch, 512);"
+    , "    while used > 0 [{ }] ~ {"
+    , "        batches = batches + 1;"
+    , "        i = 0;"
+    , "        d = intrinsic::rawStoreByte(name + 1, toByte(99));"
+    , "        retry = readDirectoryEntry(fd, batch, used, &mut i, name + 1, 1, stat);"
+    , "        if retry.nameBytes != 0 && (retry.nameBytes != small || i != 0 || toInt(intrinsic::rawLoadByte(name + 1)) != 99) { return 5; };"
+    , "        entry = readDirectoryEntry(fd, batch, used, &mut i, name + 1, 256, stat);"
+    , "        while entry.nameBytes > 0 [{ }] ~ {"
+    , "            n = entry.nameBytes;"
+    , "            kind = if entry.isDirectory { 68 } else { if entry.exists { 70 } else { 88 } };"
+    , "            d = intrinsic::rawStoreByte(name, toByte(kind));"
+    , "            if sysWriteAll(1, name, n + 2) != 0 { return 6; };"
+    , "            entry = readDirectoryEntry(fd, batch, used, &mut i, name + 1, 256, stat);"
+    , "        };"
+    , "        if entry.nameBytes != 0 || i != used { return 7; };"
+    , "        used = readDirectoryBatch(fd, batch, 512);"
+    , "    };"
+    , "    if used != 0 || batches < 2 || readDirectoryBatch(fd, batch, 512) != 0 { return 8; };"
+    , "    d = intrinsic::rawStoreInt(batch + 16, 24);" -- d_reclen=24, d_type=DT_UNKNOWN, zeroed d_name
+    , "    d = intrinsic::rawStoreByte(batch + 19, toByte(100));"
+    , "    d = intrinsic::rawStoreByte(batch + 20, toByte(105));"
+    , "    d = intrinsic::rawStoreByte(batch + 21, toByte(114));"
+    , "    i = 0;"
+    , "    d = intrinsic::rawStoreInt(name + 1, 1234567);"
+    , "    short = readDirectoryEntry(fd, batch, 24, &mut i, name + 1, 3, stat);"
+    , "    if short.nameBytes != small || i != 0 || intrinsic::rawLoadInt(name + 1) != 1234567 { return 18; };"
+    , "    unknown = readDirectoryEntry(fd, batch, 24, &mut i, name + 1, 4, stat);"
+    , "    if unknown.nameBytes != 3 || !unknown.exists || !unknown.isDirectory || i != 24 || !memEqual(name + 1, batch + 19, 4) { return 9; };"
+    , "    i = 0;"
+    , "    d = memSet(batch + 19, toByte(120), 5);"
+    , "    malformed = readDirectoryEntry(fd, batch, 24, &mut i, name + 1, 256, stat);"
+    , "    if malformed.nameBytes != 0 - 5 || i != 0 { return 10; };"
+    , "    if sysClose(fd) != 0 || readDirectoryBatch(fd, batch, 512) != 0 - 9 { return 11; };"
+    , "    return 0;"
+    , "};"
+    , "page = pageAlloc(4096);"
+    , "if page = 0 { return 12; };"
+    , "ret = probe(page, page + 512, page + 4096 - directoryStatBytes(), rtLoadWord(slotArgv()));"
+    , "if pageFree(page, 4096) != 0 { return 13; };"
+    , "return ret;"
+    ]
+
 testFreestanding :: Test
 testFreestanding =
     TestList
         "testFreestanding"
-        [ TestList
+        [ TestCase "independent checked freestanding builds produce identical ELF bytes" $
+            onlyOnLinuxX86_64 reproducibleFreestandingBuild
+        , TestCase "cold runtime clang consumes checked bytes after extensionless override replacement" $
+            onlyOnLinuxX86_64 runtimeSeedSnapshot
+        , TestList
             "target matrix and CLI flags"
             [ testCase "linux-x86_64 is accepted and non-Linux targets fail closed" $
                 testAssertTrue
@@ -123,7 +377,8 @@ testFreestanding =
             ]
         , TestList
             "freestanding Linux x86-64 runtime, allocators and OS services"
-            [ TestCase "ordinary program with List, Box, String, HashMap, args, stdin, stdout runs under System and Checked with zero libc/CRT" $ do
+            [ TestCase "validated checked ELF enumerates raw names with stat parity, buffer retries, and unlinked-directory EOF" directoryEnumeration
+            , TestCase "ordinary program with List, Box, String, HashMap, args, stdin, stdout runs under System and Checked with zero libc/CRT" $ do
                 let src =
                         unlines
                             [ "xs = [10, 20, 30];"
@@ -397,20 +652,16 @@ testFreestanding =
                                                                 else pure (Just ("OS services probe failed: " ++ show (code, out, err))))
                     `finally` removeDirectoryRecursive dir
             , TestCase "runtime.ll seed fixpoint matches bootstrap/runtime.sha256" $ onlyOnLinuxX86_64 $ do
-                pinnedPathRes <- runtimeSeedFile
-                case pinnedPathRes of
-                    Error e -> pure (Just ("runtimeSeedFile failed: " ++ e))
-                    Ok pinnedPath -> do
-                        pinnedTextRes <- readSeedText "runtime" pinnedPath
-                        case pinnedTextRes of
-                            Error e -> pure (Just ("readSeedText failed: " ++ e))
-                            Ok pinnedText -> do
-                                emittedRes <- freestandingRuntimeIr
-                                pure $ case emittedRes of
-                                    Error e -> Just ("freestandingRuntimeIr failed: " ++ e)
-                                    Ok emittedText
-                                        | emittedText == pinnedText -> Nothing
-                                        | otherwise -> Just ("runtime.ll diverged from pinned bootstrap/runtime.sha256 (" ++ show (length emittedText) ++ " vs " ++ show (length pinnedText) ++ " bytes)")
+                pinned <- runtimeSeedBytes
+                case pinned of
+                    Error e -> pure (Just ("runtimeSeedBytes failed: " ++ e))
+                    Ok bytes -> do
+                        emitted <- freestandingRuntimeIr
+                        pure $ case emitted of
+                            Error e -> Just ("freestandingRuntimeIr failed: " ++ e)
+                            Ok ir
+                                | ir == BC.unpack bytes -> Nothing
+                                | otherwise -> Just ("runtime.ll diverged from pinned bootstrap/runtime.sha256 (" ++ show (length ir) ++ " vs " ++ show (B.length bytes) ++ " bytes)")
             , TestCase "active compiler seeds and validator binaries pass freestanding ELF audit" $ onlyOnLinuxX86_64 $ do
                 let checkTool label getExe = do
                         res <- getExe
