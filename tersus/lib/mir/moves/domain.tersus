@@ -1,0 +1,1715 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token };
+import mir::full::records { beforeText };
+import mir::full::tokens { textAt, wordIs, numberAt, sliceTokens, typeEnd };
+import mir::encode::wire { FnInfo, LocalInfo, fnTableIndex };
+import mir::encode::types {
+    FieldSpec, FieldStep, fieldPaths, referenceType, isMutRef, unref, typeKey, listHasString
+};
+import mir::encode::analysis { OptInt, operandLocalTok };
+import mir::moves::base {
+    Step, Place, Pos, noPos, samePos, samePlace, placeBefore, placeKey, placeListHas,
+    nubPlaces, unionPlacesList, sortPlaces, samePlaceList, samePlaceSet,
+    overlaps, containsPlace, concatSteps, filterNoDeref,
+    unionInts, nubInts, sortInts, sameIntList, intListContains,
+    MoveProgram, MoveCache,
+    isCopyType, holdsDrop, mayHoldReference, mayHoldUpdate,
+    referenceFields, referenceQualifiers, referenceContentsBy,
+    pointeeTypes, mutableReferenceReferents,
+    cachedMayHoldRef, cachedRefContents, cachedRefFieldNames,
+    localTypeOf, placeTypeOf
+};
+
+struct FnCx {
+    copies: HashSet<String>,
+    baseCopies: Bool,
+    linear: HashSet<String>,
+    drops: HashSet<String>,
+    lent: HashSet<Int>,
+    hasDropSelf: Bool,
+    dropSelf: Int,
+    defsCount: HashMap<Int, Int>
+};
+
+fn isCopyLocal(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, local: Int) -> Bool ~ {
+    ty = localTypeOf(fnInfo, local);
+    if cx.baseCopies {
+        k = typeKey(&ty);
+        if cache.copy.contains(&k) { return cache.copy.lookup(&k, false); };
+    };
+    return isCopyType(&cx.copies, mp, &ty);
+};
+
+fn isReferenceLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    ty = localTypeOf(fnInfo, local);
+    return referenceType(&ty);
+};
+
+fn isPackRoot(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    ty = localTypeOf(fnInfo, local);
+    if !wordIs(&ty, 0, "param") { return false; };
+    p = textAt(&ty, 1);
+    if !p.startsWith("..") { return false; };
+    for i in 0..size(p.bytes) {
+        b = get(p.bytes, i);
+        if b = toByte(35) || b = toByte(64) { return false; };
+    };
+    return true;
+};
+
+fn readLentParam(fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    return intListContains(&fnInfo.borrowed, local) && !intListContains(&fnInfo.mutBorrowed, local);
+};
+
+fn incomingRoot() -> Place ~ {
+    return Place { root: 0 - 1, steps: [] };
+};
+
+fn fieldLoanKey(local: Int, field: &String) -> String ~ {
+    return String::fromInt(local).concat("|").concat(field);
+};
+
+struct MovedEntry { place: Place, pos: Pos, hasVia: Bool, via: String };
+impl Clone for MovedEntry { };
+
+struct HeldEntry { place: Place, pos: Pos };
+impl Clone for HeldEntry { };
+
+struct Loan { place: Place, mutable: Bool, pos: Pos };
+impl Clone for Loan { };
+
+struct FieldLoanEntry { local: Int, field: String, places: List<Place> };
+impl Clone for FieldLoanEntry { };
+
+struct MoveState {
+    moved: HashMap<String, MovedEntry>,
+    views: HashMap<Int, List<Place>>,
+    may: HashMap<Int, List<Place>>,
+    held: HashMap<String, HeldEntry>,
+    loans: HashMap<Int, Loan>,
+    extraLoans: HashMap<Int, List<Place>>,
+    fieldLoans: HashMap<String, FieldLoanEntry>,
+    consts: HashMap<Int, Int>,
+    fnAlias: HashMap<Int, String>,
+    parents: HashMap<Int, List<Int>>,
+    through: HashMap<Int, List<Int>>,
+    reborrowedThrough: HashMap<Int, List<Int>>,
+    exact: HashMap<Int, Place>,
+    shared: HashSet<Int>
+};
+impl Clone for MoveState { };
+
+fn emptyMoveState() -> MoveState ~ {
+    return MoveState {
+        moved: HashMap::new(),
+        views: HashMap::new(),
+        may: HashMap::new(),
+        held: HashMap::new(),
+        loans: HashMap::new(),
+        extraLoans: HashMap::new(),
+        fieldLoans: HashMap::new(),
+        consts: HashMap::new(),
+        fnAlias: HashMap::new(),
+        parents: HashMap::new(),
+        through: HashMap::new(),
+        reborrowedThrough: HashMap::new(),
+        exact: HashMap::new(),
+        shared: HashSet::new()
+    };
+};
+
+fn sameMovedEntry(a: &MovedEntry, b: &MovedEntry) -> Bool ~ {
+    if !samePlace(&a.place, &b.place) || !samePos(&a.pos, &b.pos) || a.hasVia != b.hasVia { return false; };
+    if !a.hasVia { return true; };
+    return a.via = b.via;
+};
+
+fn sameLoan(a: &Loan, b: &Loan, checkPos: Bool) -> Bool ~ {
+    if !samePlace(&a.place, &b.place) || a.mutable != b.mutable { return false; };
+    if checkPos { return samePos(&a.pos, &b.pos); };
+    return true;
+};
+
+fn samePlaceListMap(a: &HashMap<Int, List<Place>>, b: &HashMap<Int, List<Place>>, asSet: Bool) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for e in a.entries() {
+        if !b.contains(&e.key) { return false; };
+        bv = b.lookupRef(&e.key);
+        if asSet {
+            if !samePlaceSet(&e.value, bv) { return false; };
+        } else {
+            if !samePlaceList(&e.value, bv) { return false; };
+        };
+    };
+    return true;
+};
+
+fn sameFieldLoansMap(a: &HashMap<String, FieldLoanEntry>, b: &HashMap<String, FieldLoanEntry>, asSet: Bool) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for e in a.entries() {
+        if !b.contains(&e.key) { return false; };
+        bv = b.lookupRef(&e.key);
+        if asSet {
+            if !samePlaceSet(&e.value.places, &(*bv).places) { return false; };
+        } else {
+            if !samePlaceList(&e.value.places, &(*bv).places) { return false; };
+        };
+    };
+    return true;
+};
+
+fn sameIntListMap(a: &HashMap<Int, List<Int>>, b: &HashMap<Int, List<Int>>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for e in a.entries() {
+        if !b.contains(&e.key) { return false; };
+        if !sameIntList(&e.value, b.lookupRef(&e.key)) { return false; };
+    };
+    return true;
+};
+
+fn sameIntSet(a: &HashSet<Int>, b: &HashSet<Int>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for k in a.elements() {
+        if !HashSet::contains(b, &k) { return false; };
+    };
+    return true;
+};
+
+fn sameExactMap(a: &HashMap<Int, Place>, b: &HashMap<Int, Place>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    for e in a.entries() {
+        if !b.contains(&e.key) { return false; };
+        if !samePlace(&e.value, b.lookupRef(&e.key)) { return false; };
+    };
+    return true;
+};
+
+fn sameShape(a: &MoveState, b: &MoveState) -> Bool ~ {
+    if a.moved.size() != b.moved.size() { return false; };
+    for e in a.moved.entries() { if !b.moved.contains(&e.key) { return false; }; };
+    if !samePlaceListMap(&a.views, &b.views, false) { return false; };
+    if !samePlaceListMap(&a.may, &b.may, false) { return false; };
+    if a.held.size() != b.held.size() { return false; };
+    for e in a.held.entries() { if !b.held.contains(&e.key) { return false; }; };
+    if a.loans.size() != b.loans.size() { return false; };
+    for e in a.loans.entries() {
+        if !b.loans.contains(&e.key) { return false; };
+        if !sameLoan(&e.value, b.loans.lookupRef(&e.key), false) { return false; };
+    };
+    if !samePlaceListMap(&a.extraLoans, &b.extraLoans, true) { return false; };
+    if !sameFieldLoansMap(&a.fieldLoans, &b.fieldLoans, true) { return false; };
+    if !sameIntListMap(&a.parents, &b.parents) { return false; };
+    if !sameIntListMap(&a.through, &b.through) { return false; };
+    if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
+    if !sameExactMap(&a.exact, &b.exact) { return false; };
+    return sameIntSet(&a.shared, &b.shared);
+};
+
+fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
+    if a.moved.size() != b.moved.size() { return false; };
+    for e in a.moved.entries() {
+        if !b.moved.contains(&e.key) { return false; };
+        if !sameMovedEntry(&e.value, b.moved.lookupRef(&e.key)) { return false; };
+    };
+    if !samePlaceListMap(&a.views, &b.views, false) { return false; };
+    if !samePlaceListMap(&a.may, &b.may, false) { return false; };
+    if a.held.size() != b.held.size() { return false; };
+    for e in a.held.entries() {
+        if !b.held.contains(&e.key) { return false; };
+        bv = b.held.lookupRef(&e.key);
+        if !samePos(&e.value.pos, &(*bv).pos) { return false; };
+    };
+    if a.loans.size() != b.loans.size() { return false; };
+    for e in a.loans.entries() {
+        if !b.loans.contains(&e.key) { return false; };
+        if !sameLoan(&e.value, b.loans.lookupRef(&e.key), true) { return false; };
+    };
+    if !samePlaceListMap(&a.extraLoans, &b.extraLoans, false) { return false; };
+    if !sameFieldLoansMap(&a.fieldLoans, &b.fieldLoans, false) { return false; };
+    if a.consts.size() != b.consts.size() { return false; };
+    for e in a.consts.entries() {
+        if !b.consts.contains(&e.key) { return false; };
+        if e.value != b.consts.lookup(&e.key, 0) { return false; };
+    };
+    if a.fnAlias.size() != b.fnAlias.size() { return false; };
+    for e in a.fnAlias.entries() {
+        if !b.fnAlias.contains(&e.key) { return false; };
+        if e.value != *b.fnAlias.lookupRef(&e.key) { return false; };
+    };
+    if !sameIntListMap(&a.parents, &b.parents) { return false; };
+    if !sameIntListMap(&a.through, &b.through) { return false; };
+    if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
+    if !sameExactMap(&a.exact, &b.exact) { return false; };
+    return sameIntSet(&a.shared, &b.shared);
+};
+
+fn concatPlaces(a: &List<Place>, b: &List<Place>) -> List<Place> ~ {
+    out = clone(a);
+    for p in b { out = push(out, clone(p)); };
+    return out;
+};
+
+fn concatInts(a: &List<Int>, b: &List<Int>) -> List<Int> ~ {
+    out = clone(a);
+    for x in b { out = push(out, x); };
+    return out;
+};
+
+fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
+    moved = clone(a.moved);
+    for e in b.moved.entries() {
+        if !moved.contains(&e.key) { moved = moved.insert(clone(e.key), clone(e.value)); };
+    };
+    let views: HashMap<Int, List<Place>> = HashMap::new();
+    for e in a.views.entries() {
+        if b.views.contains(&e.key) {
+            views = views.insert(e.key, sortPlaces(concatPlaces(&e.value, b.views.lookupRef(&e.key))));
+        };
+    };
+    may = clone(a.may);
+    for e in b.may.entries() {
+        if may.contains(&e.key) {
+            merged = sortPlaces(concatPlaces(may.lookupRef(&e.key), &e.value));
+            may = may.insert(e.key, merged);
+        } else {
+            may = may.insert(e.key, clone(e.value));
+        };
+    };
+    held = clone(a.held);
+    for e in b.held.entries() {
+        if !held.contains(&e.key) { held = held.insert(clone(e.key), clone(e.value)); };
+    };
+    loans = clone(a.loans);
+    for e in b.loans.entries() {
+        if !loans.contains(&e.key) { loans = loans.insert(e.key, clone(e.value)); };
+    };
+    extraLoans = clone(a.extraLoans);
+    for e in b.extraLoans.entries() {
+        if extraLoans.contains(&e.key) {
+            merged = unionPlacesList(extraLoans.lookupRef(&e.key), &e.value);
+            extraLoans = extraLoans.insert(e.key, merged);
+        } else {
+            extraLoans = extraLoans.insert(e.key, clone(e.value));
+        };
+    };
+    for e in a.loans.entries() {
+        if b.loans.contains(&e.key) {
+            other = (*b.loans.lookupRef(&e.key)).place;
+            if !samePlace(&e.value.place, &other) {
+                alt = [clone(other)];
+                if extraLoans.contains(&e.key) {
+                    merged = unionPlacesList(extraLoans.lookupRef(&e.key), &alt);
+                    extraLoans = extraLoans.insert(e.key, merged);
+                } else {
+                    extraLoans = extraLoans.insert(e.key, alt);
+                };
+            };
+        };
+    };
+    fieldLoans = clone(a.fieldLoans);
+    for e in b.fieldLoans.entries() {
+        if fieldLoans.contains(&e.key) {
+            cur = clone(*fieldLoans.lookupRef(&e.key));
+            merged = unionPlacesList(&cur.places, &e.value.places);
+            fieldLoans = fieldLoans.insert(clone(e.key), FieldLoanEntry { local: cur.local, field: cur.field, places: merged });
+        } else {
+            fieldLoans = fieldLoans.insert(clone(e.key), clone(e.value));
+        };
+    };
+    let consts: HashMap<Int, Int> = HashMap::new();
+    for e in a.consts.entries() {
+        if b.consts.contains(&e.key) && b.consts.lookup(&e.key, 0) = e.value {
+            consts = consts.insert(e.key, e.value);
+        };
+    };
+    let fnAlias: HashMap<Int, String> = HashMap::new();
+    for e in a.fnAlias.entries() {
+        if b.fnAlias.contains(&e.key) && *b.fnAlias.lookupRef(&e.key) = e.value {
+            fnAlias = fnAlias.insert(e.key, clone(e.value));
+        };
+    };
+    parents = clone(a.parents);
+    for e in b.parents.entries() {
+        if parents.contains(&e.key) {
+            merged = sortInts(concatInts(parents.lookupRef(&e.key), &e.value));
+            parents = parents.insert(e.key, merged);
+        } else {
+            parents = parents.insert(e.key, sortInts(&e.value));
+        };
+    };
+    through = clone(a.through);
+    for e in b.through.entries() {
+        if through.contains(&e.key) {
+            merged = sortInts(concatInts(through.lookupRef(&e.key), &e.value));
+            through = through.insert(e.key, merged);
+        } else {
+            through = through.insert(e.key, clone(e.value));
+        };
+    };
+    let reborrowedThrough: HashMap<Int, List<Int>> = HashMap::new();
+    for e in a.reborrowedThrough.entries() {
+        if b.reborrowedThrough.contains(&e.key) && sameIntList(&e.value, b.reborrowedThrough.lookupRef(&e.key)) {
+            reborrowedThrough = reborrowedThrough.insert(e.key, clone(e.value));
+        };
+    };
+    let exact: HashMap<Int, Place> = HashMap::new();
+    for e in a.exact.entries() {
+        if b.exact.contains(&e.key) && samePlace(&e.value, b.exact.lookupRef(&e.key)) {
+            exact = exact.insert(e.key, clone(e.value));
+        };
+    };
+    shared = clone(a.shared);
+    for k in b.shared.elements() { shared = shared.insert(k); };
+    return MoveState {
+        moved: moved,
+        views: views,
+        may: may,
+        held: held,
+        loans: loans,
+        extraLoans: extraLoans,
+        fieldLoans: fieldLoans,
+        consts: consts,
+        fnAlias: fnAlias,
+        parents: parents,
+        through: through,
+        reborrowedThrough: reborrowedThrough,
+        exact: exact,
+        shared: shared
+    };
+};
+
+// Deterministic sorted iteration helpers matching Haskell Map.toList.
+fn mergeSortedMoved(left: &List<MovedEntry>, right: &List<MovedEntry>) -> List<MovedEntry> ~ {
+    out = []; i = 0; j = 0; active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(left) && j >= size(right) { active = false; }
+        else if j >= size(right) { if i < size(left) { out = push(out, clone(get(left, i))); i = i + 1; }; }
+        else if i >= size(left) { if j < size(right) { out = push(out, clone(get(right, j))); j = j + 1; }; }
+        else if placeBefore(get(right, j).place, get(left, i).place) { out = push(out, clone(get(right, j))); j = j + 1; }
+        else { out = push(out, clone(get(left, i))); i = i + 1; };
+    };
+    return out;
+};
+
+fn sortMovedRange(xs: &List<MovedEntry>, lo: Int, hi: Int) -> List<MovedEntry> ~ {
+    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
+    if hi - lo = 1 { return [clone(get(xs, lo))]; };
+    mid = lo + (hi - lo) / 2;
+    return mergeSortedMoved(sortMovedRange(xs, lo, mid), sortMovedRange(xs, mid, hi));
+};
+
+fn sortedMovedEntries(st: &MoveState) -> List<MovedEntry> ~ {
+    raw = [];
+    for e in st.moved.entries() { raw = push(raw, clone(e.value)); };
+    return sortMovedRange(&raw, 0, size(&raw));
+};
+
+fn mergeSortedHeld(left: &List<HeldEntry>, right: &List<HeldEntry>) -> List<HeldEntry> ~ {
+    out = []; i = 0; j = 0; active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(left) && j >= size(right) { active = false; }
+        else if j >= size(right) { if i < size(left) { out = push(out, clone(get(left, i))); i = i + 1; }; }
+        else if i >= size(left) { if j < size(right) { out = push(out, clone(get(right, j))); j = j + 1; }; }
+        else if placeBefore(get(right, j).place, get(left, i).place) { out = push(out, clone(get(right, j))); j = j + 1; }
+        else { out = push(out, clone(get(left, i))); i = i + 1; };
+    };
+    return out;
+};
+
+fn sortHeldRange(xs: &List<HeldEntry>, lo: Int, hi: Int) -> List<HeldEntry> ~ {
+    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
+    if hi - lo = 1 { return [clone(get(xs, lo))]; };
+    mid = lo + (hi - lo) / 2;
+    return mergeSortedHeld(sortHeldRange(xs, lo, mid), sortHeldRange(xs, mid, hi));
+};
+
+fn sortedHeldEntries(st: &MoveState) -> List<HeldEntry> ~ {
+    raw = [];
+    for e in st.held.entries() { raw = push(raw, clone(e.value)); };
+    return sortHeldRange(&raw, 0, size(&raw));
+};
+
+fn fieldLoanBefore(a: &FieldLoanEntry, b: &FieldLoanEntry) -> Bool ~ {
+    if a.local != b.local { return a.local < b.local; };
+    return beforeText(&a.field, &b.field);
+};
+
+fn mergeSortedFieldLoans(left: &List<FieldLoanEntry>, right: &List<FieldLoanEntry>) -> List<FieldLoanEntry> ~ {
+    out = []; i = 0; j = 0; active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(left) && j >= size(right) { active = false; }
+        else if j >= size(right) { if i < size(left) { out = push(out, clone(get(left, i))); i = i + 1; }; }
+        else if i >= size(left) { if j < size(right) { out = push(out, clone(get(right, j))); j = j + 1; }; }
+        else if fieldLoanBefore(get(right, j), get(left, i)) { out = push(out, clone(get(right, j))); j = j + 1; }
+        else { out = push(out, clone(get(left, i))); i = i + 1; };
+    };
+    return out;
+};
+
+fn sortFieldLoansRange(xs: &List<FieldLoanEntry>, lo: Int, hi: Int) -> List<FieldLoanEntry> ~ {
+    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
+    if hi - lo = 1 { return [clone(get(xs, lo))]; };
+    mid = lo + (hi - lo) / 2;
+    return mergeSortedFieldLoans(sortFieldLoansRange(xs, lo, mid), sortFieldLoansRange(xs, mid, hi));
+};
+
+fn sortedFieldLoanEntries(st: &MoveState) -> List<FieldLoanEntry> ~ {
+    raw = [];
+    for e in st.fieldLoans.entries() { raw = push(raw, clone(e.value)); };
+    return sortFieldLoansRange(&raw, 0, size(&raw));
+};
+
+fn sortedLoanKeys(st: &MoveState) -> List<Int> ~ {
+    ks = [];
+    for e in st.loans.entries() { ks = push(ks, e.key); };
+    return sortInts(&ks);
+};
+
+fn sortedExtraLoanKeys(st: &MoveState) -> List<Int> ~ {
+    ks = [];
+    for e in st.extraLoans.entries() { ks = push(ks, e.key); };
+    return sortInts(&ks);
+};
+
+fn sortedViewKeys(st: &MoveState) -> List<Int> ~ {
+    ks = [];
+    for e in st.views.entries() { ks = push(ks, e.key); };
+    return sortInts(&ks);
+};
+
+fn fieldLoansLookup(st: &MoveState, local: Int, field: &String) -> List<Place> ~ {
+    k = fieldLoanKey(local, field);
+    if st.fieldLoans.contains(&k) { return clone((*st.fieldLoans.lookupRef(&k)).places); };
+    return [];
+};
+
+fn fieldLoansHas(st: &MoveState, local: Int, field: &String) -> Bool ~ {
+    k = fieldLoanKey(local, field);
+    return st.fieldLoans.contains(&k);
+};
+
+fn putFieldLoan(fl: HashMap<String, FieldLoanEntry>, local: Int, field: String, places: List<Place>) -> HashMap<String, FieldLoanEntry> ~ {
+    k = fieldLoanKey(local, &field);
+    return fl.insert(k, FieldLoanEntry { local: local, field: field, places: places });
+};
+
+fn removeFieldLoansFor(fl: &HashMap<String, FieldLoanEntry>, local: Int) -> HashMap<String, FieldLoanEntry> ~ {
+    let out: HashMap<String, FieldLoanEntry> = HashMap::new();
+    for e in fl.entries() {
+        if e.value.local != local { out = out.insert(clone(e.key), clone(e.value)); };
+    };
+    return out;
+};
+
+// Place resolution and loan traversal
+fn placesOf(st: &MoveState, local: Int) -> List<Place> ~ {
+    if st.views.contains(&local) {
+        ps = st.views.lookupRef(&local);
+        if size(ps) > 0 { return clone(*ps); };
+    };
+    return [Place { root: local, steps: [] }];
+};
+
+fn mayPlacesOf(st: &MoveState, local: Int) -> List<Place> ~ {
+    base = placesOf(st, local);
+    if st.may.contains(&local) {
+        return nubPlaces(concatPlaces(&base, st.may.lookupRef(&local)));
+    };
+    return nubPlaces(&base);
+};
+
+struct ResolvedPlace { place: Place, chain: List<Int> };
+impl Clone for ResolvedPlace { };
+
+fn resolvePlaceChain(fnInfo: &FnInfo, st: &MoveState, place: &Place) -> ResolvedPlace ~ {
+    n = 8;
+    chain = [];
+    cur = clone(place);
+    while n > 0 [{ affirm n >= 0; }] ~ {
+        if isReferenceLocal(fnInfo, cur.root) && st.loans.contains(&cur.root) {
+            target = clone((*st.loans.lookupRef(&cur.root)).place);
+            chain = concatInts([cur.root], &chain);
+            cur = Place { root: target.root, steps: concatSteps(&target.steps, &cur.steps) };
+            n = n - 1;
+        } else if st.views.contains(&cur.root) {
+            ps = st.views.lookupRef(&cur.root);
+            if size(ps) > 0 {
+                firstP = get(ps, 0);
+                cur = Place { root: firstP.root, steps: concatSteps(&firstP.steps, &cur.steps) };
+                n = n - 1;
+            } else {
+                return ResolvedPlace { place: cur, chain: chain };
+            };
+        } else {
+            return ResolvedPlace { place: cur, chain: chain };
+        };
+    };
+    return ResolvedPlace { place: cur, chain: chain };
+};
+
+fn resolvePlace(fnInfo: &FnInfo, st: &MoveState, place: &Place) -> Place ~ {
+    return resolvePlaceChain(fnInfo, st, place).place;
+};
+
+fn readPlace(fnInfo: &FnInfo, st: &MoveState, place: &Place) -> Place ~ {
+    rp = resolvePlace(fnInfo, st, place);
+    if isReferenceLocal(fnInfo, rp.root) { return rp; };
+    return Place { root: rp.root, steps: filterNoDeref(&rp.steps) };
+};
+
+fn ancestorsOrSelf(st: &MoveState, starts: &List<Int>) -> HashSet<Int> ~ {
+    let seen: HashSet<Int> = HashSet::new();
+    work = clone(starts);
+    while size(&work) > 0 ~ {
+        l = last(&work);
+        work = pop(work);
+        if !HashSet::contains(&seen, &l) {
+            seen = seen.insert(l);
+            if st.parents.contains(&l) {
+                loopListp = clone(*st.parents.lookupRef(&l)); for p in &loopListp { work = push(work, p); };
+            };
+        };
+    };
+    return seen;
+};
+
+fn descendsFrom(st: &MoveState, refLocal: Int, r: Int) -> Bool ~ {
+    if !st.parents.contains(&refLocal) { return false; };
+    anc = ancestorsOrSelf(st, st.parents.lookupRef(&refLocal));
+    return HashSet::contains(&anc, &r);
+};
+
+fn loansOfState(st: &MoveState, l: Int) -> List<Place> ~ {
+    out = [];
+    if st.loans.contains(&l) {
+        out = push(out, clone((*st.loans.lookupRef(&l)).place));
+    };
+    if st.extraLoans.contains(&l) {
+        loopListp = clone(*st.extraLoans.lookupRef(&l)); for p in &loopListp { out = push(out, clone(p)); };
+    };
+    return out;
+};
+
+fn carriedUpdates(st: &MoveState, holder: Int) -> List<Place> ~ {
+    if !st.extraLoans.contains(&holder) { return []; };
+    extras = st.extraLoans.lookupRef(&holder);
+    let seen: HashSet<Int> = HashSet::new().insert(holder);
+    work = [];
+    if st.parents.contains(&holder) {
+        ps = st.parents.lookupRef(&holder);
+        // Push in reverse so stack pops in left-to-right order matching Haskell go.
+        i = size(ps);
+        while i > 0 [{ affirm i >= 0; affirm i <= size(ps); }] ~ {
+            i = i - 1;
+            work = push(work, get(ps, i));
+        };
+    };
+    found = [];
+    while size(&work) > 0 ~ {
+        l = last(&work);
+        work = pop(work);
+        if !HashSet::contains(&seen, &l) {
+            seen = seen.insert(l);
+            if st.loans.contains(&l) {
+                loan = st.loans.lookupRef(&l);
+                if (*loan).mutable { found = push(found, clone((*loan).place)); };
+            } else if st.parents.contains(&l) {
+                ps = st.parents.lookupRef(&l);
+                i = size(ps);
+                while i > 0 [{ affirm i >= 0; affirm i <= size(ps); }] ~ {
+                    i = i - 1;
+                    work = push(work, get(ps, i));
+                };
+            };
+        };
+    };
+    out = [];
+    for p in &found {
+        if placeListHas(extras, p) { out = push(out, clone(p)); };
+    };
+    return out;
+};
+
+fn mutableHolderLoan(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, owner: Int, target: &Place) -> Bool ~ {
+    ty = localTypeOf(fnInfo, owner);
+    if referenceType(&ty) { return false; };
+    fields = referenceFields(mp, &ty);
+    hasUpdate = false;
+    hasRead = false;
+    for f in &fields {
+        ps = fieldLoansLookup(st, owner, &f.name);
+        if placeListHas(&ps, target) {
+            q = referenceQualifiers(mp, &f.ty);
+            if q.hasMut && !q.hasRead { hasUpdate = true; };
+            if q.hasRead { hasRead = true; };
+        };
+    };
+    return hasUpdate && !hasRead;
+};
+
+struct CarriedRow { place: Place, holder: Int, updating: Bool };
+impl Clone for CarriedRow { };
+
+fn heldPlacesFor(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, place: &Place) -> List<Place> ~ {
+    pt = placeTypeOf(mp, fnInfo, place);
+    if pt.found && !cachedMayHoldRef(mp, cache, &pt.ty) { return []; };
+    if size(&place.steps) > 0 {
+        s0 = get(&place.steps, 0);
+        if s0 is Step::SField {
+            sf = s0 as Step::SField;
+            if fieldLoansHas(st, place.root, &sf.field) {
+                return fieldLoansLookup(st, place.root, &sf.field);
+            };
+        };
+    };
+    return loansOfState(st, place.root);
+};
+
+fn carriedBy(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, start: &Place) -> List<CarriedRow> ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [];
+    for h in heldPlacesFor(mp, cache, fnInfo, st, start) {
+        u = mutableHolderLoan(mp, fnInfo, st, start.root, h);
+        queue = push(queue, CarriedRow { place: clone(h), holder: start.root, updating: u });
+    };
+    out = [];
+    head = 0;
+    while head < size(&queue) [{ affirm head >= 0; }] ~ {
+        row = clone(get(&queue, head));
+        head = head + 1;
+        uTag = "0";
+        if row.updating { uTag = "1"; };
+        key = placeKey(&row.place).concat("#").concat(String::fromInt(row.holder)).concat("#").concat(&uTag);
+        if !HashSet::contains(&seen, &key) {
+            seen = seen.insert(key);
+            out = push(out, clone(row));
+            for h in heldPlacesFor(mp, cache, fnInfo, st, &row.place) {
+                u = row.updating && mutableHolderLoan(mp, fnInfo, st, row.place.root, h);
+                queue = push(queue, CarriedRow { place: clone(h), holder: row.place.root, updating: u });
+            };
+        };
+    };
+    return out;
+};
+
+struct LoanRow { refLocal: Int, place: Place, mutable: Bool, hasVia: Bool, via: Int };
+impl Clone for LoanRow { };
+
+fn loanRows(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState) -> List<LoanRow> ~ {
+    direct = [];
+    for refL in sortedLoanKeys(st) {
+        if st.loans.contains(&refL) {
+            loan = st.loans.lookupRef(&refL);
+            direct = push(direct, LoanRow { refLocal: refL, place: clone((*loan).place), mutable: (*loan).mutable, hasVia: false, via: 0 });
+        };
+    };
+    for refL in sortedExtraLoanKeys(st) {
+        if st.extraLoans.contains(&refL) {
+            carried = carriedUpdates(st, refL);
+            hasOwn = st.loans.contains(&refL);
+            ownMut = false;
+            if hasOwn { ownMut = (*st.loans.lookupRef(&refL)).mutable; };
+            loopListp = clone(*st.extraLoans.lookupRef(&refL)); for p in &loopListp {
+                m = ownMut;
+                if !hasOwn { m = placeListHas(&carried, p); };
+                direct = push(direct, LoanRow { refLocal: refL, place: clone(p), mutable: m, hasVia: false, via: 0 });
+            };
+        };
+    };
+    out = [];
+    for d in &direct {
+        out = push(out, clone(d));
+        for c in carriedBy(mp, cache, fnInfo, st, &d.place) {
+            out = push(out, LoanRow { refLocal: d.refLocal, place: clone(c.place), mutable: d.mutable && c.updating, hasVia: true, via: c.holder });
+        };
+    };
+    return out;
+};
+
+fn loanPlacesOf(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, locals: &List<Int>) -> List<Place> ~ {
+    out = [];
+    for row in loanRows(mp, cache, fnInfo, st) {
+        if intListContains(locals, row.refLocal) { out = push(out, clone(row.place)); };
+    };
+    return out;
+};
+
+fn referenceBounds(st: &MoveState, start: &List<Place>) -> List<Place> ~ {
+    let seen: HashSet<String> = HashSet::new();
+    let seenPlaces: List<Place> = [];
+    // Collect fieldLoans per owner in sorted order matching Map.toList.
+    flSorted = sortedFieldLoanEntries(st);
+    work = [];
+    i = size(start);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(start); }] ~ {
+        i = i - 1;
+        work = push(work, clone(get(start, i)));
+    };
+    while size(&work) > 0 ~ {
+        p = clone(last(&work));
+        work = pop(work);
+        k = placeKey(&p);
+        if !HashSet::contains(&seen, &k) {
+            seen = seen.insert(k);
+            seenPlaces = push(seenPlaces, clone(p));
+            contents = [];
+            if st.extraLoans.contains(&p.root) {
+                loopListep = clone(*st.extraLoans.lookupRef(&p.root)); for ep in &loopListep { contents = push(contents, clone(ep)); };
+            };
+            for fe in &flSorted {
+                if fe.local = p.root {
+                    for fp in &fe.places { contents = push(contents, clone(fp)); };
+                };
+            };
+            j = size(&contents);
+            while j > 0 [{ affirm j >= 0; affirm j <= size(contents); }] ~ {
+                j = j - 1;
+                work = push(work, clone(get(&contents, j)));
+            };
+        };
+    };
+    // Haskell: nub (start ++ Set.toList seen)
+    return nubPlaces(concatPlaces(start, sortPlaces(&seenPlaces)));
+};
+
+// Indirect parameter types, callee info, lent/mut arguments
+struct OptTypeList { found: Bool, types: List<List<Token>> };
+
+fn fnSigArgs(ty: &List<Token>) -> OptTypeList ~ {
+    if !wordIs(ty, 0, "fn") && !wordIs(ty, 0, "fnc") {
+        return OptTypeList { found: false, types: [] };
+    };
+    n = numberAt(ty, 1);
+    if n < 0 { return OptTypeList { found: false, types: [] }; };
+    out = [];
+    p = 2;
+    if n > 0 {
+        for i in 0..n {
+            end = typeEnd(ty, p);
+            out = push(out, sliceTokens(ty, p, end));
+            p = end;
+        };
+    };
+    return OptTypeList { found: true, types: out };
+};
+
+fn indirectParameterTypes(fnInfo: &FnInfo, callee: &List<Token>) -> OptTypeList ~ {
+    ol = operandLocalTok(callee);
+    if !ol.found { return OptTypeList { found: false, types: [] }; };
+    ty = localTypeOf(fnInfo, ol.value);
+    if wordIs(&ty, 0, "ref") && wordIs(&ty, 1, "closure") {
+        return fnSigArgs(sliceTokens(&ty, 2, size(&ty)));
+    };
+    if wordIs(&ty, 0, "mutref") && (wordIs(&ty, 1, "closure") || wordIs(&ty, 1, "closuremut")) {
+        return fnSigArgs(sliceTokens(&ty, 2, size(&ty)));
+    };
+    return fnSigArgs(&ty);
+};
+
+fn lentArguments(mp: &MoveProgram, fnInfo: &FnInfo, callee: &List<Token>, count: Int) -> List<Bool> ~ {
+    if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
+        cname = textAt(callee, 2);
+        fi = fnTableIndex(&mp.fns, &cname);
+        if fi >= 0 && fi < size(&mp.fns.items) {
+            f = get(&mp.fns.items, fi);
+            out = [];
+            for p in &f.params { out = push(out, intListContains(&f.borrowed, p)); };
+            return out;
+        };
+    };
+    ind = indirectParameterTypes(fnInfo, callee);
+    if ind.found {
+        out = [];
+        for t in &ind.types { out = push(out, referenceType(t)); };
+        return out;
+    };
+    out = [];
+    if count > 0 { for i in 0..count { out = push(out, false); }; };
+    return out;
+};
+
+fn mutArguments(mp: &MoveProgram, fnInfo: &FnInfo, callee: &List<Token>, count: Int) -> List<Bool> ~ {
+    if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
+        cname = textAt(callee, 2);
+        fi = fnTableIndex(&mp.fns, &cname);
+        if fi >= 0 && fi < size(&mp.fns.items) {
+            f = get(&mp.fns.items, fi);
+            out = [];
+            for p in &f.params {
+                isM = false;
+                if f.locals.contains(&p) {
+                    d = f.locals.lookupRef(&p);
+                    if (*d).hasName && listHasString(&f.specMutParams, &(*d).name) { isM = true; };
+                };
+                out = push(out, isM);
+            };
+            return out;
+        };
+    };
+    ind = indirectParameterTypes(fnInfo, callee);
+    if ind.found {
+        out = [];
+        for t in &ind.types { out = push(out, isMutRef(t)); };
+        return out;
+    };
+    out = [];
+    if count > 0 { for i in 0..count { out = push(out, false); }; };
+    return out;
+};
+
+struct OptName { found: Bool, name: String };
+
+fn knownCallee(st: &MoveState, callee: &List<Token>) -> OptName ~ {
+    if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
+        return OptName { found: true, name: textAt(callee, 2) };
+    };
+    ol = operandLocalTok(callee);
+    if ol.found && st.fnAlias.contains(&ol.value) {
+        return OptName { found: true, name: clone(*st.fnAlias.lookupRef(&ol.value)) };
+    };
+    return OptName { found: false, name: "" };
+};
+
+fn resultFromArgs(mp: &MoveProgram, st: &MoveState, callee: &List<Token>, args: &List<List<Token>>) -> List<List<Token>> ~ {
+    kc = knownCallee(st, callee);
+    if !kc.found { return []; };
+    fi = fnTableIndex(&mp.fns, &kc.name);
+    if fi < 0 || fi >= size(&mp.fns.items) { return []; };
+    f = get(&mp.fns.items, fi);
+    out = [];
+    for i in 0..size(&f.params) {
+        p = get(&f.params, i);
+        if f.locals.contains(&p) {
+            d = f.locals.lookupRef(&p);
+            if (*d).hasName && listHasString(&f.specFrom, &(*d).name) && i < size(args) {
+                out = push(out, clone(get(args, i)));
+            };
+        };
+    };
+    return out;
+};
+
+struct SourceArg { op: List<Token>, borrowed: Bool };
+impl Clone for SourceArg { };
+
+fn resultSourcePlaces(st: &MoveState, sources: &List<SourceArg>) -> List<Place> ~ {
+    flSorted = sortedFieldLoanEntries(st);
+    raw = [];
+    for s in sources {
+        ol = operandLocalTok(&s.op);
+        if ol.found {
+            l = ol.value;
+            if st.loans.contains(&l) {
+                raw = push(raw, clone((*st.loans.lookupRef(&l)).place));
+            } else if s.borrowed {
+                for p in mayPlacesOf(st, l) { raw = push(raw, clone(p)); };
+            };
+            if st.extraLoans.contains(&l) {
+                loopListp = clone(*st.extraLoans.lookupRef(&l)); for p in &loopListp { raw = push(raw, clone(p)); };
+            };
+            for fe in &flSorted {
+                if fe.local = l {
+                    for p in &fe.places { raw = push(raw, clone(p)); };
+                };
+            };
+        };
+    };
+    return referenceBounds(st, &raw);
+};
+
+struct HeldMutationEntry {
+    arg: Int,
+    owners: List<Int>,
+    mutable: List<Place>,
+    readonly: List<Place>
+};
+impl Clone for HeldMutationEntry { };
+
+fn calleeParamTypes(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, callee: &List<Token>) -> List<List<Token>> ~ {
+    kc = knownCallee(st, callee);
+    if kc.found {
+        fi = fnTableIndex(&mp.fns, &kc.name);
+        if fi >= 0 && fi < size(&mp.fns.items) {
+            f = get(&mp.fns.items, fi);
+            out = [];
+            for p in &f.params {
+                if f.locals.contains(&p) { out = push(out, clone((*f.locals.lookupRef(&p)).ty)); };
+            };
+            return out;
+        };
+    };
+    ind = indirectParameterTypes(fnInfo, callee);
+    if ind.found { return ind.types; };
+    return [];
+};
+
+fn fieldTargetsOf(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, wanted: Bool, obj: &Place) -> List<Place> ~ {
+    if size(&obj.steps) > 0 {
+        s0 = get(&obj.steps, 0);
+        if s0 is Step::SField {
+            sf = s0 as Step::SField;
+            return fieldLoansLookup(st, obj.root, &sf.field);
+        };
+    };
+    ownerTy = localTypeOf(fnInfo, obj.root);
+    fields = referenceFields(mp, &ownerTy);
+    known = [];
+    for f in &fields {
+        if referenceContentsBy(true, mp, &f.ty) = wanted {
+            if fieldLoansHas(st, obj.root, &f.name) {
+                for p in fieldLoansLookup(st, obj.root, &f.name) { known = push(known, clone(p)); };
+            };
+        };
+    };
+    if size(&known) = 0 && size(&fields) = 0 {
+        inner = unref(&ownerTy);
+        q = referenceQualifiers(mp, &inner);
+        if wanted || q.hasRead {
+            if st.extraLoans.contains(&obj.root) { return clone(*st.extraLoans.lookupRef(&obj.root)); };
+        };
+    };
+    return known;
+};
+
+fn heldMutationPlaces(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, callee: &List<Token>, args: &List<List<Token>>) -> List<HeldMutationEntry> ~ {
+    ptypes = calleeParamTypes(mp, fnInfo, st, callee);
+    out = [];
+    n = size(args);
+    if size(&ptypes) < n { n = size(&ptypes); };
+    if n > 0 {
+        for i in 0..n {
+            ty = unref(get(&ptypes, i));
+            if referenceContentsBy(true, mp, &ty) {
+                ol = operandLocalTok(get(args, i));
+                if ol.found {
+                    l = ol.value;
+                    objs = [Place { root: l, steps: [] }];
+                    for p in placesOf(st, l) { objs = push(objs, clone(p)); };
+                    if st.loans.contains(&l) {
+                        objs = push(objs, clone((*st.loans.lookupRef(&l)).place));
+                        if st.extraLoans.contains(&l) {
+                            loopListp = clone(*st.extraLoans.lookupRef(&l)); for p in &loopListp { objs = push(objs, clone(p)); };
+                        };
+                    };
+                    objs = nubPlaces(&objs);
+                    owners = [];
+                    for o in &objs { if size(&o.steps) = 0 { owners = push(owners, o.root); }; };
+                    owners = nubInts(&owners);
+                    updPlaces = [];
+                    roPs = [];
+                    for o in &objs {
+                        for p in fieldTargetsOf(mp, fnInfo, st, true, o) { updPlaces = push(updPlaces, clone(p)); };
+                        for p in fieldTargetsOf(mp, fnInfo, st, false, o) { roPs = push(roPs, clone(p)); };
+                    };
+                    out = push(out, HeldMutationEntry {
+                        arg: l,
+                        owners: owners,
+                        mutable: nubPlaces(&updPlaces),
+                        readonly: nubPlaces(&roPs)
+                    });
+                };
+            };
+        };
+    };
+    return out;
+};
+
+struct ReceiverEntry { owner: Int, path: List<Step>, referent: List<Token> };
+impl Clone for ReceiverEntry { };
+
+fn sameReceiver(a: &ReceiverEntry, b: &ReceiverEntry) -> Bool ~ {
+    return a.owner = b.owner && samePlace(Place { root: a.owner, steps: clone(a.path) }, Place { root: b.owner, steps: clone(b.path) }) && typeKey(&a.referent) = typeKey(&b.referent);
+};
+
+fn nubReceivers(rs: &List<ReceiverEntry>) -> List<ReceiverEntry> ~ {
+    out = [];
+    for r in rs {
+        found = false;
+        for prev in &out { if sameReceiver(prev, r) { found = true; }; };
+        if !found { out = push(out, clone(r)); };
+    };
+    return out;
+};
+
+fn fieldStepsToSteps(fs: &List<FieldStep>) -> List<Step> ~ {
+    out = [];
+    for s in fs { out = push(out, Step::SField { owner: clone(s.owner), field: clone(s.field) }); };
+    return out;
+};
+
+fn narrowToPointees(mp: &MoveProgram, fnInfo: &FnInfo, pointees: &List<List<Token>>, place: &Place) -> List<Place> ~ {
+    if size(&place.steps) = 0 && fnInfo.locals.contains(&place.root) {
+        rootTy = localTypeOf(fnInfo, place.root);
+        allFound = [];
+        for pt in pointees {
+            fp = fieldPaths(&mp.storage, false, &mp.table, pt, &rootTy);
+            if !fp.ok { return [clone(place)]; };
+            for path in &fp.paths {
+                allFound = push(allFound, Place { root: place.root, steps: fieldStepsToSteps(path) });
+            };
+        };
+        return nubPlaces(&allFound);
+    };
+    return [clone(place)];
+};
+
+fn storeablePlaces(mp: &MoveProgram, fnInfo: &FnInfo, places: &List<Place>, fieldTy: &List<Token>) -> List<Place> ~ {
+    pts = pointeeTypes(mp, fieldTy);
+    if pts.ok && size(&pts.types) > 0 {
+        out = [];
+        for p in places {
+            for np in narrowToPointees(mp, fnInfo, &pts.types, p) { out = push(out, clone(np)); };
+        };
+        return nubPlaces(&out);
+    };
+    return clone(places);
+};
+
+struct RecField { name: String, hasTy: Bool, ty: List<Token> };
+impl Clone for RecField { };
+
+fn returnedArgumentLoans(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    initial: &MoveState,
+    callee: &List<Token>,
+    args: &List<List<Token>>,
+    borrowed: &List<Bool>,
+    mutable: &List<Bool>
+) -> MoveState ~ {
+    flSorted = sortedFieldLoanEntries(initial);
+    srcRaw = [];
+    nb = size(args);
+    if size(borrowed) < nb { nb = size(borrowed); };
+    if nb > 0 {
+        for i in 0..nb {
+            ol = operandLocalTok(get(args, i));
+            if ol.found {
+                l = ol.value;
+                if initial.extraLoans.contains(&l) {
+                    loopListp = clone(*initial.extraLoans.lookupRef(&l)); for p in &loopListp { srcRaw = push(srcRaw, clone(p)); };
+                };
+                for fe in &flSorted {
+                    if fe.local = l {
+                        for p in &fe.places { srcRaw = push(srcRaw, clone(p)); };
+                    };
+                };
+                if get(borrowed, i) {
+                    if initial.loans.contains(&l) {
+                        srcRaw = push(srcRaw, clone((*initial.loans.lookupRef(&l)).place));
+                        if initial.extraLoans.contains(&l) {
+                            loopListp = clone(*initial.extraLoans.lookupRef(&l)); for p in &loopListp { srcRaw = push(srcRaw, clone(p)); };
+                        };
+                    } else {
+                        for p in placesOf(initial, l) { srcRaw = push(srcRaw, clone(p)); };
+                    };
+                };
+            };
+        };
+    };
+    sources = referenceBounds(initial, &srcRaw);
+
+    receivers = [];
+    nm = size(args);
+    if size(mutable) < nm { nm = size(mutable); };
+    if nm > 0 {
+        for i in 0..nm {
+            if get(mutable, i) {
+                ol = operandLocalTok(get(args, i));
+                if ol.found {
+                    l = ol.value;
+                    inner = unref(localTypeOf(fnInfo, l));
+                    if cachedRefContents(mp, cache, &inner) {
+                        rts = [];
+                        if initial.loans.contains(&l) {
+                            rts = push(rts, clone((*initial.loans.lookupRef(&l)).place));
+                            if initial.extraLoans.contains(&l) {
+                                loopListp = clone(*initial.extraLoans.lookupRef(&l)); for p in &loopListp { rts = push(rts, clone(p)); };
+                            };
+                        } else {
+                            rts = placesOf(initial, l);
+                        };
+                        for rt in &rts {
+                            receivers = push(receivers, ReceiverEntry { owner: rt.root, path: clone(rt.steps), referent: clone(inner) });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    heldMuts = heldMutationPlaces(mp, fnInfo, initial, callee, args);
+    for hm in &heldMuts {
+        objs = nubInts(concatInts([hm.arg], &hm.owners));
+        for obj in &objs {
+            rfields = referenceFields(mp, localTypeOf(fnInfo, obj));
+            for rf in &rfields {
+                refs = mutableReferenceReferents(mp, &rf.ty);
+                fls = fieldLoansLookup(initial, obj, &rf.name);
+                for refTy in &refs {
+                    for p in &fls {
+                        receivers = push(receivers, ReceiverEntry { owner: p.root, path: clone(p.steps), referent: clone(refTy) });
+                    };
+                };
+            };
+        };
+    };
+    for hm in &heldMuts {
+        objs = nubInts(concatInts([hm.arg], &hm.owners));
+        for obj in &objs {
+            objTy = localTypeOf(fnInfo, obj);
+            if size(referenceFields(mp, &objTy)) = 0 {
+                refs = mutableReferenceReferents(mp, unref(&objTy));
+                els = [];
+                if initial.extraLoans.contains(&obj) { els = clone(*initial.extraLoans.lookupRef(&obj)); };
+                for refTy in &refs {
+                    for p in &els {
+                        receivers = push(receivers, ReceiverEntry { owner: p.root, path: clone(p.steps), referent: clone(refTy) });
+                    };
+                };
+            };
+        };
+    };
+    receivers = nubReceivers(&receivers);
+
+    st = clone(initial);
+    for rec in &receivers {
+        fields = [];
+        if size(&rec.path) > 0 {
+            s0 = get(&rec.path, 0);
+            if s0 is Step::SField {
+                sf = s0 as Step::SField;
+                fields = [RecField { name: clone(sf.field), hasTy: false, ty: [] }];
+            };
+        } else {
+            rfn = cachedRefFieldNames(mp, cache, &rec.referent);
+            for rf in referenceFields(mp, &rec.referent) {
+                if listHasString(&rfn, &rf.name) {
+                    fields = push(fields, RecField { name: clone(rf.name), hasTy: true, ty: clone(rf.ty) });
+                };
+            };
+        };
+        flMap = st.fieldLoans;
+        allReceived = [];
+        anyUntyped = false;
+        for f in &fields {
+            places = clone(sources);
+            if f.hasTy { places = storeablePlaces(mp, fnInfo, &sources, &f.ty); }
+            else { anyUntyped = true; };
+            for p in &places { allReceived = push(allReceived, clone(p)); };
+            k = fieldLoanKey(rec.owner, &f.name);
+            if flMap.contains(&k) {
+                old = clone((*flMap.lookupRef(&k)).places);
+                merged = nubPlaces(concatPlaces(&places, &old));
+                flMap = flMap.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: merged });
+            } else {
+                flMap = flMap.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
+            };
+        };
+        addExtras = clone(sources);
+        if size(&fields) > 0 && !anyUntyped { addExtras = nubPlaces(&allReceived); };
+        exMap = st.extraLoans;
+        if exMap.contains(&rec.owner) {
+            merged = nubPlaces(concatPlaces(&addExtras, exMap.lookupRef(&rec.owner)));
+            exMap = exMap.insert(rec.owner, merged);
+        } else {
+            exMap = exMap.insert(rec.owner, addExtras);
+        };
+        st = MoveState { fieldLoans: flMap, extraLoans: exMap, ..st };
+    };
+    return st;
+};
+
+fn genericCallee(mp: &MoveProgram, callName: &OptName) -> Bool ~ {
+    if !callName.found { return false; };
+    if mp.instances.contains(&callName.name) { return true; };
+    fi = fnTableIndex(&mp.fns, &callName.name);
+    if fi >= 0 && fi < size(&mp.fns.items) {
+        return size(get(&mp.fns.items, fi).typeParams) > 0;
+    };
+    return false;
+};
+
+fn storingCallee(mp: &MoveProgram, callName: &OptName) -> Bool ~ {
+    if !callName.found { return true; };
+    if mp.instances.contains(&callName.name) {
+        inst = mp.instances.lookupRef(&callName.name);
+        loopListt = clone((*inst).typeArgs); for t in &loopListt {
+            if mayHoldReference(mp, t) { return true; };
+        };
+        return false;
+    };
+    if genericCallee(mp, callName) { return true; };
+    if callName.name.startsWith("<$param ") { return true; };
+    return fnTableIndex(&mp.fns, &callName.name) < 0;
+};
+
+struct BoundaryHolder { holder: Int, from: List<Int>, places: List<Place> };
+impl Clone for BoundaryHolder { };
+
+struct DirectHolder { root: Int, hasVia: Bool, via: Int };
+impl Clone for DirectHolder { };
+
+fn sameDirectHolder(a: &DirectHolder, b: &DirectHolder) -> Bool ~ {
+    if a.root != b.root || a.hasVia != b.hasVia { return false; };
+    if !a.hasVia { return true; };
+    return a.via = b.via;
+};
+
+fn nubDirectHolders(ds: &List<DirectHolder>) -> List<DirectHolder> ~ {
+    out = [];
+    for d in ds {
+        found = false;
+        for prev in &out { if sameDirectHolder(prev, d) { found = true; }; };
+        if !found { out = push(out, clone(d)); };
+    };
+    return out;
+};
+
+struct BoundaryArgLocal { idx: Int, local: Int, isLent: Bool, isMut: Bool };
+impl Clone for BoundaryArgLocal { };
+
+fn ownPlacesOf(st: &MoveState, l: Int) -> List<Place> ~ {
+    if st.loans.contains(&l) {
+        out = [clone((*st.loans.lookupRef(&l)).place)];
+        if st.extraLoans.contains(&l) {
+            loopListp = clone(*st.extraLoans.lookupRef(&l)); for p in &loopListp { out = push(out, clone(p)); };
+        };
+        return out;
+    };
+    return mayPlacesOf(st, l);
+};
+
+fn boundaryHolders(
+    mp: &MoveProgram,
+    fnInfo: &FnInfo,
+    st: &MoveState,
+    callName: &OptName,
+    args: &List<List<Token>>,
+    lent: &List<Bool>,
+    updFlags: &List<Bool>
+) -> List<BoundaryHolder> ~ {
+    if !storingCallee(mp, callName) { return []; };
+    flSorted = sortedFieldLoanEntries(st);
+    argLocals = [];
+    for i in 0..size(args) {
+        ol = operandLocalTok(get(args, i));
+        if ol.found {
+            isL = false;
+            if i < size(lent) { isL = get(lent, i); };
+            isM = false;
+            if i < size(updFlags) { isM = get(updFlags, i); };
+            argLocals = push(argLocals, BoundaryArgLocal { idx: i, local: ol.value, isLent: isL, isMut: isM });
+        };
+    };
+    startPlaces = [];
+    sources = [];
+    for a in &argLocals {
+        stPs = [];
+        if a.isLent || isReferenceLocal(fnInfo, a.local) {
+            stPs = ownPlacesOf(st, a.local);
+        } else {
+            if st.extraLoans.contains(&a.local) {
+                loopListp = clone(*st.extraLoans.lookupRef(&a.local)); for p in &loopListp { stPs = push(stPs, clone(p)); };
+            };
+            for fe in &flSorted {
+                if fe.local = a.local {
+                    for p in &fe.places { stPs = push(stPs, clone(p)); };
+                };
+            };
+        };
+        if size(&stPs) > 0 {
+            sources = push(sources, a.local);
+            for p in &stPs { startPlaces = push(startPlaces, clone(p)); };
+        };
+    };
+    sources = nubInts(&sources);
+    stored = referenceBounds(st, &startPlaces);
+
+    calleeParamHas = [];
+    calleeParamTys = [];
+    if callName.found {
+        fi = fnTableIndex(&mp.fns, &callName.name);
+        if fi >= 0 && fi < size(&mp.fns.items) {
+            f = get(&mp.fns.items, fi);
+            for p in &f.params {
+                if f.locals.contains(&p) {
+                    calleeParamHas = push(calleeParamHas, true);
+                    calleeParamTys = push(calleeParamTys, clone((*f.locals.lookupRef(&p)).ty));
+                } else {
+                    calleeParamHas = push(calleeParamHas, false);
+                    calleeParamTys = push(calleeParamTys, []);
+                };
+            };
+        };
+    };
+
+    direct = [];
+    for a in &argLocals {
+        upd = a.isMut;
+        if !upd && isMutRef(localTypeOf(fnInfo, a.local)) {
+            if a.idx >= 0 && a.idx < size(&calleeParamHas) && a.idx < size(&calleeParamTys) && get(&calleeParamHas, a.idx) {
+                upd = isMutRef(get(&calleeParamTys, a.idx));
+            } else {
+                upd = true;
+            };
+        };
+        if upd {
+            for p in ownPlacesOf(st, a.local) {
+                if p.root = 0 - 1 || mayHoldReference(mp, localTypeOf(fnInfo, p.root)) {
+                    direct = push(direct, DirectHolder { root: p.root, hasVia: true, via: a.local });
+                };
+            };
+        };
+    };
+    direct = nubDirectHolders(&direct);
+
+    work = [];
+    for d in &direct {
+        if d.root != 0 - 1 && mayHoldUpdate(mp, localTypeOf(fnInfo, d.root)) {
+            for p in loansOfState(st, d.root) { work = push(work, p.root); };
+        };
+    };
+    for a in &argLocals {
+        if !a.isLent && !isReferenceLocal(fnInfo, a.local) && mayHoldUpdate(mp, localTypeOf(fnInfo, a.local)) {
+            for p in loansOfState(st, a.local) { work = push(work, p.root); };
+        };
+    };
+    // Match Haskell DFS order (go seen (r : rest)): process head-first using index.
+    let seenR: HashSet<Int> = HashSet::new();
+    reached = [];
+    rWork = [];
+    wi = size(&work);
+    while wi > 0 [{ affirm wi >= 0; affirm wi <= size(work); }] ~ {
+        wi = wi - 1;
+        rWork = push(rWork, get(&work, wi));
+    };
+    while size(&rWork) > 0 ~ {
+        r = last(&rWork);
+        rWork = pop(rWork);
+        if !HashSet::contains(&seenR, &r) {
+            seenR = seenR.insert(r);
+            if r = 0 - 1 || mayHoldReference(mp, localTypeOf(fnInfo, r)) {
+                reached = push(reached, r);
+                if r != 0 - 1 && mayHoldUpdate(mp, localTypeOf(fnInfo, r)) {
+                    nexts = loansOfState(st, r);
+                    ni = size(&nexts);
+                    while ni > 0 [{ affirm ni >= 0; affirm ni <= size(nexts); }] ~ {
+                        ni = ni - 1;
+                        rWork = push(rWork, get(&nexts, ni).root);
+                    };
+                };
+            };
+        };
+    };
+    reached = nubInts(&reached);
+
+    directRoots = [];
+    for d in &direct { directRoots = push(directRoots, d.root); };
+    combined = clone(direct);
+    for r in &reached {
+        if !intListContains(&directRoots, r) {
+            combined = push(combined, DirectHolder { root: r, hasVia: false, via: 0 });
+        };
+    };
+
+    out = [];
+    for c in &combined {
+        from = [];
+        for l in &sources {
+            if l != c.root && (!c.hasVia || l != c.via) { from = push(from, l); };
+        };
+        viaOwn = [];
+        if c.hasVia { viaOwn = ownPlacesOf(st, c.via); };
+        ps = [];
+        holderSelf = Place { root: c.root, steps: [] };
+        for place in &stored {
+            if !samePlace(place, &holderSelf) && (!c.hasVia || !placeListHas(&viaOwn, place)) {
+                ps = push(ps, clone(place));
+            };
+        };
+        out = push(out, BoundaryHolder { holder: c.root, from: from, places: ps });
+    };
+    return out;
+};
+
+fn callersPlace(fnInfo: &FnInfo, cx: &FnCx, st: &MoveState, place: &Place) -> Bool ~ {
+    r = place.root;
+    if r = 0 - 1 { return true; };
+    if intListContains(&fnInfo.params, r) && (isReferenceLocal(fnInfo, r) || HashSet::contains(&cx.lent, &r)) {
+        return true;
+    };
+    return isReferenceLocal(fnInfo, r) && !st.loans.contains(&r);
+};
+
+struct OptPlace { found: Bool, place: Place };
+
+fn exactCandidate(mp: &MoveProgram, fnInfo: &FnInfo, target: &List<Token>, bounds: &List<Place>) -> OptPlace ~ {
+    none = OptPlace { found: false, place: Place { root: 0, steps: [] } };
+    whole = [];
+    for b in bounds {
+        if size(&b.steps) = 0 { whole = push(whole, b.root); };
+    };
+    found = [];
+    for b in bounds {
+        if size(&b.steps) = 0 || !intListContains(&whole, b.root) {
+            if size(&b.steps) != 0 || !fnInfo.locals.contains(&b.root) { return none; };
+            fp = fieldPaths(&mp.storage, true, &mp.table, target, localTypeOf(fnInfo, b.root));
+            if !fp.ok { return none; };
+            for path in &fp.paths {
+                found = push(found, Place { root: b.root, steps: fieldStepsToSteps(path) });
+            };
+        };
+    };
+    uniq = nubPlaces(&found);
+    if size(&uniq) = 1 {
+        return OptPlace { found: true, place: clone(get(&uniq, 0)) };
+    };
+    return none;
+};
+
+// Diagnostics & descriptions
+struct OptStr { found: Bool, value: String };
+
+fn localNameOf(fnInfo: &FnInfo, l: Int) -> OptStr ~ {
+    if fnInfo.locals.contains(&l) {
+        d = fnInfo.locals.lookupRef(&l);
+        if (*d).hasName { return OptStr { found: true, value: clone((*d).name) }; };
+    };
+    return OptStr { found: false, value: "" };
+};
+
+fn localSource(fnInfo: &FnInfo, l: Int) -> OptStr ~ {
+    nm = localNameOf(fnInfo, l);
+    if nm.found && !nm.value.startsWith("$") { return nm; };
+    return OptStr { found: false, value: "" };
+};
+
+fn describeLocal(fnInfo: &FnInfo, l: Int) -> String ~ {
+    nm = localNameOf(fnInfo, l);
+    if nm.found {
+        if nm.value.startsWith("$list ") { return "the list of the for loop"; };
+        if !nm.value.startsWith("$") { return nm.value; };
+    };
+    return "the value in _".concat(String::fromInt(l));
+};
+
+fn describeStep(s: &Step) -> String ~ {
+    match s {
+        Step::SField { owner: uo, field: f } => { return ".".concat(f); },
+        Step::SElem { hasIdx: h, idx: i } => {
+            if h { return "[".concat(String::fromInt(i)).concat("]"); };
+            return "[..]";
+        },
+        Step::SSlot => { return "[slot]"; },
+        Step::STag => { return ""; },
+        Step::SDeref => { return " (through a reference)"; },
+    };
+};
+
+fn describePlace(fnInfo: &FnInfo, place: &Place) -> String ~ {
+    rootDesc = describeLocal(fnInfo, place.root);
+    if size(&place.steps) > 0 {
+        s0 = get(&place.steps, 0);
+        if s0 is Step::SField {
+            sf = s0 as Step::SField;
+            if sf.owner = "$pack" {
+                rest = [];
+                for i in 1..size(&place.steps) { rest = push(rest, clone(get(&place.steps, i))); };
+                tail = "";
+                for st in &rest { tail = tail.concat(describeStep(st)); };
+                return "get(".concat(&rootDesc).concat(", ").concat(&sf.field).concat(")").concat(&tail);
+            };
+        };
+        if s0 is Step::SElem {
+            ty = localTypeOf(fnInfo, place.root);
+            if wordIs(&ty, 0, "param") && textAt(&ty, 1).startsWith("..") {
+                tail = "";
+                for i in 1..size(&place.steps) { tail = tail.concat(describeStep(get(&place.steps, i))); };
+                return "get(".concat(&rootDesc).concat(", i)").concat(&tail);
+            };
+        };
+    };
+    out = rootDesc;
+    for s in &place.steps { out = out.concat(describeStep(s)); };
+    return out;
+};
+
+fn describeHeld(fnInfo: &FnInfo, place: &Place) -> String ~ {
+    if samePlace(place, incomingRoot()) { return "what a parameter's references are to"; };
+    return describePlace(fnInfo, place);
+};
+
+fn describeHolder(fnInfo: &FnInfo, holder: Int) -> String ~ {
+    if holder = 0 - 1 { return "a reference a parameter holds"; };
+    return describeLocal(fnInfo, holder);
+};
+
+fn describeStoreRoot(fnInfo: &FnInfo, st: &MoveState, root: Int) -> String ~ {
+    ps = placesOf(st, root);
+    if size(&ps) = 1 {
+        p0 = get(&ps, 0);
+        if !samePlace(p0, Place { root: root, steps: [] }) && !localSource(fnInfo, root).found {
+            return describePlace(fnInfo, p0);
+        };
+    };
+    return describeLocal(fnInfo, root);
+};
+
+fn formatPos(pos: &Pos) -> String ~ {
+    if !pos.has { return ""; };
+    return ", line ".concat(String::fromInt(pos.line)).concat(":").concat(String::fromInt(pos.col));
+};
+
+fn formatAtPos(pos: &Pos) -> String ~ {
+    if !pos.has { return ""; };
+    return " at line ".concat(String::fromInt(pos.line)).concat(":").concat(String::fromInt(pos.col));
+};
+
+fn formatGivenPos(pos: &Pos) -> String ~ {
+    if !pos.has { return ""; };
+    return " given at line ".concat(String::fromInt(pos.line)).concat(":").concat(String::fromInt(pos.col));
+};
+
+fn message(fnInfo: &FnInfo, pos: &Pos, text: &String) -> String ~ {
+    return "in ".concat(&fnInfo.name).concat(formatPos(pos)).concat(": ").concat(text);
+};
+
+fn sharedPathError(fnInfo: &FnInfo, pos: &Pos, l: Int, action: &String) -> String ~ {
+    return message(fnInfo, pos, describeLocal(fnInfo, l).concat(" may be reached through a shared reference or a parameter lent to be read (&T), so nothing can be changed through it: it cannot be ").concat(action));
+};
+
+fn unmodelledLoan(fnInfo: &FnInfo, pos: &Pos, d: Int) -> String ~ {
+    return message(fnInfo, pos, "the loans of ".concat(describeLocal(fnInfo, d)).concat(" are not modelled for this operation, and it can hold a reference"));
+};
+
+fn unusedText(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, q: &Place, given: &Pos) -> String ~ {
+    pt = placeTypeOf(mp, fnInfo, q);
+    isPerm = pt.found && wordIs(&pt.ty, 0, "block");
+    what = " is a value of a linear type";
+    how = "a value of a linear type is used exactly once, by giving it on or by a function of its impl that takes it apart";
+    if isPerm {
+        what = " is a permission";
+        how = "a permission is used exactly once, by the operation that frees or changes its memory (Addr::free, Addr::write, ...) or by giving it on";
+    };
+    viewSrc = OptStr { found: false, value: "" };
+    for l in sortedViewKeys(st) {
+        if !viewSrc.found && st.views.contains(&l) {
+            if placeListHas(st.views.lookupRef(&l), q) {
+                src = localSource(fnInfo, l);
+                if src.found { viewSrc = src; };
+            };
+        };
+    };
+    prefix = "";
+    if viewSrc.found && !localSource(fnInfo, q.root).found {
+        prefix = viewSrc.value.concat(&what);
+    } else if size(&q.steps) = 0 {
+        prefix = describePlace(fnInfo, q).concat(&what);
+    } else {
+        prefix = describePlace(fnInfo, q).concat(&what).concat(" (in ").concat(describeLocal(fnInfo, q.root)).concat(")");
+    };
+    return prefix.concat(formatGivenPos(given)).concat(" that is not used: ").concat(&how);
+};
+
+fn lostErrors(mp: &MoveProgram, fnInfo: &FnInfo, pos: &Pos, st: &MoveState, d: Int) -> List<String> ~ {
+    for h in sortedHeldEntries(st) {
+        if h.place.root = d {
+            txt = unusedText(mp, fnInfo, st, &h.place, &h.pos)
+                .concat(", and ").concat(describeLocal(fnInfo, d)).concat(" is given another value here");
+            return [message(fnInfo, pos, &txt)];
+        };
+    };
+    return [];
+};
+
+fn ownedPlace(fnInfo: &FnInfo, q: &Place) -> Place ~ {
+    if isReferenceLocal(fnInfo, q.root) { return clone(q); };
+    return Place { root: q.root, steps: filterNoDeref(&q.steps) };
+};
+
+fn ownerPlacesGo(fnInfo: &FnInfo, st: &MoveState, n: Int, seen: HashSet<Int>, q: &Place) -> List<Place> ~ {
+    if n <= 0 || HashSet::contains(&seen, &q.root) { return [clone(q)]; };
+    if isReferenceLocal(fnInfo, q.root) && st.loans.contains(&q.root) {
+        nextSeen = seen.insert(q.root);
+        cands = [clone((*st.loans.lookupRef(&q.root)).place)];
+        if st.extraLoans.contains(&q.root) {
+            loopListep = clone(*st.extraLoans.lookupRef(&q.root)); for ep in &loopListep { cands = push(cands, clone(ep)); };
+        };
+        if st.exact.contains(&q.root) {
+            cands = push(cands, clone(*st.exact.lookupRef(&q.root)));
+        };
+        cands = nubPlaces(&cands);
+        out = [clone(q)];
+        for c in &cands {
+            combined = Place { root: c.root, steps: concatSteps(&c.steps, &q.steps) };
+            for sub in ownerPlacesGo(fnInfo, st, n - 1, clone(nextSeen), &combined) {
+                out = push(out, clone(sub));
+            };
+        };
+        return out;
+    };
+    if st.views.contains(&q.root) {
+        vs = clone(*st.views.lookupRef(&q.root));
+        if size(&vs) > 0 {
+            nextSeen = seen.insert(q.root);
+            out = [clone(q)];
+            for v in &vs {
+                combined = Place { root: v.root, steps: concatSteps(&v.steps, &q.steps) };
+                for sub in ownerPlacesGo(fnInfo, st, n - 1, clone(nextSeen), &combined) {
+                    out = push(out, clone(sub));
+                };
+            };
+            return out;
+        };
+    };
+    return [clone(q)];
+};
+
+fn viewsDisturbed(
+    mp: &MoveProgram,
+    fnInfo: &FnInfo,
+    cx: &FnCx,
+    liveNow: &HashSet<Int>,
+    pos: &Pos,
+    st: &MoveState,
+    except: &List<Int>,
+    how: &String,
+    place: &Place
+) -> List<String> ~ {
+    out = [];
+    for v in sortedViewKeys(st) {
+        if !intListContains(except, v) && HashSet::contains(liveNow, &v) && holdsDrop(mp, &cx.drops, localTypeOf(fnInfo, v)) {
+            if st.views.contains(&v) {
+                loopListq = clone(*st.views.lookupRef(&v)); for q in &loopListq {
+                    directMatch = overlaps(place, q);
+                    ownerMatch = false;
+                    matchedPlace = clone(q);
+                    if !directMatch {
+                        ops = ownerPlacesGo(fnInfo, st, 8, HashSet::new(), q);
+                        for o in &ops {
+                            if !ownerMatch {
+                                op = ownedPlace(fnInfo, o);
+                                if overlaps(place, &op) {
+                                    ownerMatch = true;
+                                    matchedPlace = op;
+                                };
+                            };
+                        };
+                    };
+                    if directMatch || ownerMatch {
+                        vDesc = describeLocal(fnInfo, v);
+                        txt = describePlace(fnInfo, place).concat(" ").concat(how)
+                            .concat(" here while ").concat(&vDesc).concat(" still looks at ")
+                            .concat(describePlace(fnInfo, &matchedPlace))
+                            .concat(", which holds a value with a drop and cannot be copied: use ")
+                            .concat(&vDesc).concat(" before that, or take the value apart");
+                        out = push(out, message(fnInfo, pos, &txt));
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};

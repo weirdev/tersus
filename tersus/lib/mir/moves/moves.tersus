@@ -1,0 +1,211 @@
+import std::set::set { HashSet };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::records { keyOrder };
+import mir::full::tokens { textAt, wordIs };
+import mir::instances::complete { completeInstances, completeInstancesWith };
+import mir::instances::names { InstanceNameClasses, instanceNameAt, renderCopyType };
+import mir::encode::wire { FnInfo, parseFnInfo, parseNameList };
+import mir::encode::types { listHasString };
+import mir::moves::base {
+    MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
+    parameterCopy, mayHoldReference, localTypeOf
+};
+import mir::moves::engine { checkFunction };
+
+struct MoveCheckResult {
+    ok: Bool,
+    program: FullProgram,
+    error: String
+};
+
+fn trailerNameSet(trailer: &List<List<Token>>, idx: Int) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    if idx < 0 || idx >= size(trailer) { return out; };
+    row = get(trailer, idx);
+    names = parseNameList(row, 1);
+    if !names.ok { return out; };
+    for n in &names.values { out = out.insert(clone(n)); };
+    return out;
+};
+
+fn copiesInFunction(mp: &MoveProgram, baseCopies: &HashSet<String>, fnInfo: &FnInfo) -> HashSet<String> ~ {
+    out = clone(baseCopies);
+    for b in &mp.bounded {
+        sameFn = b.name = fnInfo.name;
+        isLifted = listHasString(&b.lifted, &fnInfo.name);
+        if sameFn || isLifted {
+            for p in &b.copyParams {
+                if sameFn || !listHasString(&fnInfo.typeParams, p) {
+                    out = out.insert(parameterCopy(p));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn checkMovesExcluding(
+    copies: &HashSet<String>,
+    linear: &HashSet<String>,
+    drops: &HashSet<String>,
+    excluded: &HashSet<String>,
+    program: &FullProgram
+) -> List<String> ~ {
+    mp = buildMoveProgram(program);
+    names = [];
+    for f in &program.functions { names = push(names, textAt(&f.header, 1)); };
+    fns = [];
+    for idx in keyOrder(&names, false) {
+        if idx >= 0 && idx < size(&program.functions) {
+            f = get(&program.functions, idx);
+            fname = textAt(&f.header, 1);
+            if !HashSet::contains(excluded, &fname) {
+                fns = push(fns, parseFnInfo(f));
+            };
+        };
+    };
+    fns = push(fns, parseFnInfo(&program.entry));
+    cache = buildMoveCache(&mp, copies, linear, drops, &fns);
+
+    allErrs = [];
+    for fnInfo in &fns {
+        cs = copiesInFunction(&mp, copies, fnInfo);
+        isBase = cs.size() = copies.size();
+        for e in checkFunction(&mp, &cache, &cs, isBase, linear, drops, fnInfo) {
+            allErrs = push(allErrs, clone(e));
+        };
+    };
+    return allErrs;
+};
+
+fn blockHasPosition(b: &FullBlock) -> Bool ~ {
+    for row in &b.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "position") { return true; };
+    };
+    return false;
+};
+
+fn stripFunctionPositions(fun: FullFunction) -> FullFunction ~ {
+    blocks = fun.blocks;
+    for i in 0..size(&blocks) {
+        if blockHasPosition(get(&blocks, i)) {
+            b = get(&blocks, i);
+            lines = [];
+            for row in &b.lines {
+                if !(wordIs(row, 0, "ghost") && wordIs(row, 1, "position")) {
+                    lines = push(lines, clone(row));
+                };
+            };
+            blocks = set(blocks, i, FullBlock { id: b.id, lines: lines });
+        };
+    };
+    return FullFunction { blocks: blocks, ..fun };
+};
+
+fn stripPositions(program: FullProgram) -> FullProgram ~ {
+    fns = [];
+    for f in &program.functions { fns = push(fns, stripFunctionPositions(clone(f))); };
+    return FullProgram { functions: fns, entry: stripFunctionPositions(program.entry), ..program };
+};
+
+fn formatMoveErrors(errs: &List<String>, cap: Bool) -> String ~ {
+    n = size(errs);
+    limit = n;
+    if cap && limit > 100 { limit = 100; };
+    out = "";
+    if limit > 0 {
+        for i in 0..limit {
+            if i > 0 { out = out.concat("\n"); };
+            out = out.concat("Move error: ").concat(get(errs, i));
+        };
+    };
+    if cap && n > 100 {
+        out = out.concat("\n... and ").concat(String::fromInt(n - 100)).concat(" more");
+    };
+    return out;
+};
+
+fn finishLoweredWith(classes: &InstanceNameClasses, program: FullProgram) -> MoveCheckResult ~ {
+    copies = trailerNameSet(&program.trailer, 0);
+    linearSet = trailerNameSet(&program.trailer, 1);
+    drops = trailerNameSet(&program.trailer, 2);
+    stubs = trailerNameSet(&program.trailer, 3);
+    completed = completeInstancesWith(program, classes);
+    errs = checkMovesExcluding(&copies, &linearSet, &drops, &stubs, &completed);
+    if size(&errs) > 0 {
+        return MoveCheckResult { ok: false, program: completed, error: formatMoveErrors(&errs, true) };
+    };
+    stripped = stripPositions(completed);
+    kept = [];
+    for f in &stripped.functions {
+        fname = textAt(&f.header, 1);
+        if !HashSet::contains(&stubs, &fname) { kept = push(kept, clone(f)); };
+    };
+    out = FullProgram { functions: kept, ..stripped };
+    return MoveCheckResult { ok: true, program: out, error: "" };
+};
+
+fn finishLowered(program: FullProgram) -> MoveCheckResult ~ {
+    return finishLoweredWith(InstanceNameClasses { ranges: [], pinned: true }, program);
+};
+
+fn describeSpawnParam(mp: &MoveProgram, ty: &List<Token>) -> String ~ {
+    if wordIs(ty, 0, "named") && textAt(ty, 1).startsWith("$closure$") {
+        inst = instanceNameAt(&mp.table.classes, ty, 0);
+        if mp.table.decls.contains(&inst) {
+            d = mp.table.decls.lookupRef(&inst);
+            if (*d).isStruct {
+                borrowed = [];
+                loopListf = clone((*d).structFields); for f in &loopListf {
+                    if mayHoldReference(mp, &f.ty) { borrowed = push(borrowed, clone(f.name)); };
+                };
+                if size(&borrowed) = 0 { return "a closure that can hold a reference"; };
+                joined = "";
+                for i in 0..size(&borrowed) {
+                    if i > 0 { joined = joined.concat(", "); };
+                    joined = joined.concat(get(&borrowed, i));
+                };
+                return "a closure that borrows ".concat(&joined);
+            };
+        };
+    };
+    return "a ".concat(renderCopyType(&mp.table.classes, ty, 0, true)).concat(", which can hold a reference");
+};
+
+fn checkSpawns(library: &HashSet<String>, program: FullProgram) -> MoveCheckResult ~ {
+    spawn = "<std$thread$thread$Thread>::spawn";
+    if !HashSet::contains(library, &spawn) {
+        return MoveCheckResult { ok: true, program: program, error: "" };
+    };
+    mp = buildMoveProgram(&program);
+    prefix = spawn.concat("[");
+    names = [];
+    for f in &program.functions { names = push(names, textAt(&f.header, 1)); };
+    errs = [];
+    for idx in keyOrder(&names, false) {
+        if idx >= 0 && idx < size(&program.functions) {
+            f = get(&program.functions, idx);
+            fname = textAt(&f.header, 1);
+            if fname.startsWith(&prefix) {
+                fnInfo = parseFnInfo(f);
+                if size(&fnInfo.params) = 1 {
+                    p = get(&fnInfo.params, 0);
+                    if fnInfo.locals.contains(&p) {
+                        ty = localTypeOf(&fnInfo, p);
+                        if mayHoldReference(&mp, &ty) {
+                            errs = push(errs, "Thread::spawn is given ".concat(describeSpawnParam(&mp, &ty)).concat(": a thread cannot hold a reference (capture by value with move fn)"));
+                        };
+                    };
+                };
+                if fnInfo.hasReturn && mayHoldReference(&mp, &fnInfo.retType) {
+                    errs = push(errs, "Thread::spawn gives a ".concat(renderCopyType(&mp.table.classes, &fnInfo.retType, 0, true)).concat(", which can hold a reference, and a thread's result cannot"));
+                };
+            };
+        };
+    };
+    if size(&errs) = 0 {
+        return MoveCheckResult { ok: true, program: program, error: "" };
+    };
+    return MoveCheckResult { ok: false, program: program, error: formatMoveErrors(&errs, false) };
+};
