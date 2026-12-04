@@ -83,6 +83,7 @@ libModules =
     , ("thread", "the thread library", threadSource)
     , ("sys/mem", "raw memory primitives", sysMemSource)
     , ("sys/linux", "Linux x86-64 kernel ABI", sysLinuxSource)
+    , ("sys/directory", "freestanding directory enumeration", sysDirectorySource)
     , ("sys/console", "buffered stdio and zero-allocation diagnostics", sysConsoleSource)
     , ("sys/alloc", "raw-page and fixed allocators", sysAllocSource)
     , ("sys/io", "entry, arguments, buffered I/O and diagnostics", sysIoSource)
@@ -160,6 +161,14 @@ sysLinuxSource =
     $( do
         addDependentFile "lib/std/sys/linux.tersus"
         contents <- runIO (readFile "lib/std/sys/linux.tersus")
+        lift contents
+     )
+
+sysDirectorySource :: String
+sysDirectorySource =
+    $( do
+        addDependentFile "lib/std/sys/directory.tersus"
+        contents <- runIO (readFile "lib/std/sys/directory.tersus")
         lift contents
      )
 
