@@ -2,6 +2,8 @@
 
 `testMirLists` builds the development-only `pass lower-lists` probe after structurally checking and validating its complete linked source. The probe consumes one post-erasure, post-prune/expand MIR3 program. It rewrites the declarations, signatures, and bodies, then writes a complete MIR3 program. It does not link library units or run ownership.
 
+The probe shares the emitter's record reader. Each input record may contain at most 1,000,000 bytes, excluding the newline; this is not a limit on the complete MIR3 program. An overlong record is refused. `pass mono` and `pass link` use the same limit on standard input (`readEmitterInput` → `readRecords`) and in the persistent worker (`readWorkerFrame` → `readRecords`).
+
 The transform uses the checked List and Box providers. It preserves the reference's block and temporary numbering, materializes constants at their point of use, and calls ordinary `std::core::storage` helpers. Constant nonempty Int, Bool, and Byte lists use the array `MakeBox` path. Length becomes a field read; element access remains a backend `listop get`. Comparisons, prints, and the storage semantics of boxed arrays stay with the same backend as before.
 
 The opt-in test compares canonical MIR3 before linking and after both implementations use the same trusted storage-unit selection and linker. It reports raw wire equality separately. Normal compilation still uses `MirLists.lowerLists`; no seed bump or production emitter dispatch is needed for this differential.
