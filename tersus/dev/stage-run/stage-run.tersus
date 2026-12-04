@@ -3,7 +3,7 @@ import std::string { String };
 import std::word { toByte, toInt };
 import std::sys::io { rtArgCount, rtArgByte, slotArgv, slotEnvp };
 import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, sysClose, sysExit, sysOpenAt, sysRead, sysSpawnWait, sysUnlink, sysWriteAll };
-import std::sys::mem { rtLoadWord };
+import std::sys::mem { memCopy, rtLoadWord };
 import std::sys::runtime { rtEntryFinish };
 import std::sys::sha256 { sha256BufferHex };
 
@@ -196,6 +196,19 @@ fn isNonemptyFile(path: Int, probeBuf: Int) -> Bool [{ }] [{ }] ~ {
     return got = 1 && closed = 0;
 };
 
+fn writeOnePrivate(path: Int, aBuf: Int, aLen: Int) -> Bool
+[{ affirm aLen >= 0; }] [{ }] ~ {
+    fd = createPrivate(path, 384);
+    if fd < 0 { return false; };
+    ok = sysWriteAll(fd, aBuf, aLen) = 0;
+    closed = sysClose(fd);
+    if !(ok && closed = 0) {
+        d = removePrivate(path);
+        return false;
+    };
+    return true;
+};
+
 fn writeTwoPrivate(path: Int, aBuf: Int, aLen: Int, bBuf: Int, bLen: Int) -> Bool
 [{ affirm aLen >= 0; affirm bLen >= 0; }] [{ }] ~ {
     fd = createPrivate(path, 384);
@@ -252,6 +265,98 @@ fn formatProofBatchHeader(dest: Int, lines: Int) -> Int
     if end <= p { return 0; };
     d = intrinsic::rawStoreByte(dest + end, toByte(10));
     return end + 1;
+};
+
+fn formatValidationEncodeHeader(dest: Int, lines: Int) -> Int
+[{ affirm lines > 0; }] [{ affirm return >= 0; }] ~ {
+    p = copyLiteral(dest, "pass validation-mono-encode\nprogram ");
+    if p > 48 { return 0; };
+    end = appendDecimal(dest, p, dest + 200, lines);
+    if end <= p { return 0; };
+    d = intrinsic::rawStoreByte(dest + end, toByte(10));
+    return end + 1;
+};
+
+struct DecParsed { ok: Bool, value: Int, next: Int };
+
+fn parseNonNegDec(buf: Int, pos: Int, limit: Int) -> DecParsed
+[{ affirm pos >= 0; affirm limit >= pos; }] [{ affirm return.next >= pos; affirm return.next <= limit; affirm return.value >= 0; }] ~ {
+    bad = DecParsed { ok: false, value: 0, next: pos };
+    i = pos;
+    val = 0;
+    digits = 0;
+    while i < limit [{ affirm i >= pos; affirm i <= limit; affirm val >= 0; affirm digits >= 0; }] shrinks limit - i {
+        b = toInt(intrinsic::rawLoadByte(buf + i));
+        if b < 48 || b > 57 {
+            if digits = 0 { return bad; };
+            return DecParsed { ok: true, value: val, next: i };
+        };
+        if val > 100000000 { return bad; };
+        val = val * 10 + (b - 48);
+        digits = digits + 1;
+        i = i + 1;
+    };
+    if digits = 0 { return bad; };
+    return DecParsed { ok: true, value: val, next: i };
+};
+
+fn skipQuotedName(buf: Int, pos: Int, limit: Int) -> Int
+[{ affirm pos >= 0; affirm limit >= pos; }] [{ affirm return >= 0 - 1; affirm return <= limit; }] ~ {
+    i = pos;
+    while i < limit [{ affirm i >= pos; affirm i <= limit; }] shrinks limit - i {
+        b = toInt(intrinsic::rawLoadByte(buf + i));
+        if b = 34 { return i + 1; };
+        if b = 0 || b = 10 { return 0 - 1; };
+        if b = 92 {
+            if i + 1 >= limit { return 0 - 1; };
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fn packValidationEncodeBatch(inBuf: Int, inLen: Int, outBuf: Int, outCap: Int, decTmp: Int) -> Int
+[{ affirm inLen >= 0; affirm outCap > 32; }] [{ affirm return >= 0 - 1; affirm return < outCap; }] ~ {
+    if inLen < 4 || !startsWithLiteral(inBuf, inLen, "OK ") { return 0 - 1; };
+    cnt = parseNonNegDec(inBuf, 3, inLen);
+    if !cnt.ok || cnt.value <= 0 || cnt.next >= inLen { return 0 - 1; };
+    if toInt(intrinsic::rawLoadByte(inBuf + cnt.next)) != 10 { return 0 - 1; };
+    outPos = appendDecimal(outBuf, 0, decTmp, cnt.value);
+    if outPos <= 0 || outPos + 1 >= outCap { return 0 - 1; };
+    dNl0 = intrinsic::rawStoreByte(outBuf + outPos, toByte(10));
+    outPos = outPos + 1;
+
+    pos = cnt.next + 1;
+    k = 0;
+    while k < cnt.value [{ affirm k >= 0; affirm k <= cnt.value; affirm pos >= 0; affirm pos <= inLen; affirm outPos >= 0; affirm outPos < outCap; }] shrinks cnt.value - k {
+        if pos + 7 >= inLen || !startsWithLiteral(inBuf + pos, inLen - pos, "ENTRY \"") { return 0 - 1; };
+        afterQuote = skipQuotedName(inBuf, pos + 7, inLen);
+        if afterQuote < 0 || afterQuote >= inLen { return 0 - 1; };
+        if toInt(intrinsic::rawLoadByte(inBuf + afterQuote)) != 32 { return 0 - 1; };
+        blen = parseNonNegDec(inBuf, afterQuote + 1, inLen);
+        if !blen.ok || blen.next >= inLen { return 0 - 1; };
+        if toInt(intrinsic::rawLoadByte(inBuf + blen.next)) != 10 { return 0 - 1; };
+        payStart = blen.next + 1;
+        if blen.value < 0 || blen.value >= inLen - payStart { return 0 - 1; };
+        if toInt(intrinsic::rawLoadByte(inBuf + payStart + blen.value)) != 10 { return 0 - 1; };
+        if blen.value + 2 >= outCap - outPos { return 0 - 1; };
+        if blen.value > 0 {
+            mc = memCopy(outBuf + outPos, inBuf + payStart, blen.value);
+        };
+        nextOut = outPos + blen.value;
+        if blen.value = 0 || toInt(intrinsic::rawLoadByte(inBuf + payStart + blen.value - 1)) != 10 {
+            dNl = intrinsic::rawStoreByte(outBuf + nextOut, toByte(10));
+            outPos = nextOut + 1;
+        } else {
+            outPos = nextOut;
+        };
+        pos = payStart + blen.value + 1;
+        k = k + 1;
+    };
+    if pos != inLen { return 0 - 1; };
+    return outPos;
 };
 
 fn formatUnitHeader(dest: Int, pkgArg: Int, modArg: Int, lines: Int) -> Int
@@ -374,7 +479,8 @@ fn initNames(names: Int) -> Bool [{ }] [{ }] ~ {
         && writeSlot(names, 15, "linked.mir3")
         && writeSlot(names, 16, "stage-verify.in")
         && writeSlot(names, 17, "stage-verify.out")
-        && writeSlot(names, 18, "stage-verify.err");
+        && writeSlot(names, 18, "stage-verify.err")
+        && writeSlot(names, 19, "stage-val.in");
 };
 
 fn writeUnitBody(fd: Int, buf: Int, len: Int, nlBuf: Int) -> Bool
@@ -531,7 +637,7 @@ fn runProofGate(work: Int, builtinsBuf: Int, mirBuf: Int, mirLen: Int, ioBuf: In
     return 0;
 };
 
-fn runPostProof(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) -> Int
+fn emitAndLink(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) -> Int
 [{ affirm mirLen > 0; affirm bufCap > 0; }] [{ }] ~ {
     statusAddr = work;
     argv = work + 64;
@@ -542,29 +648,8 @@ fn runPostProof(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) ->
     probeBuf = work + 9216;
     envp = rtLoadWord(slotEnvp());
 
-    erasePrefixLen = copyLiteral(strBuf, "erase-prepared\n");
-    if !writeTwoPrivate(slotPtr(names, 5), strBuf, erasePrefixLen, mirBuf, mirLen) { return 2; };
-
-    eraseStatus = runSimpleTool(toolPtr(work, 3), argv, envp, slotPtr(names, 5), slotPtr(names, 6), slotPtr(names, 7), statusAddr);
-    cErIn = removePrivate(slotPtr(names, 5));
-    if eraseStatus = 0 - 3 { return 2; };
-    eraseErrEmpty = isEmptyFile(slotPtr(names, 7), probeBuf);
-    eraseOutLen = readFileAll(slotPtr(names, 6), ioBuf, bufCap);
-    cErOut = removePrivate(slotPtr(names, 6));
-    cErErr = removePrivate(slotPtr(names, 7));
-    if !cErIn || !cErOut || !cErErr || eraseStatus != 0 || !eraseErrEmpty {
-        return if eraseStatus > 0 { eraseStatus } else { 2 };
-    };
-    if eraseOutLen < 3 { return 2; };
-    if toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 3)) != 10
-        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 2)) != 48
-        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 1)) != 10 {
-        return 2;
-    };
-    erasedLen = eraseOutLen - 2;
-
     emitPrefixLen = copyLiteral(strBuf, "pass mono-ownership-emit verify\n");
-    if !writeTwoPrivate(slotPtr(names, 8), strBuf, emitPrefixLen, ioBuf, erasedLen) { return 2; };
+    if !writeTwoPrivate(slotPtr(names, 8), strBuf, emitPrefixLen, mirBuf, mirLen) { return 2; };
 
     emitStatus = runSimpleTool(toolPtr(work, 4), argv, envp, slotPtr(names, 8), slotPtr(names, 10), slotPtr(names, 9), statusAddr);
     cEmIn = removePrivate(slotPtr(names, 8));
@@ -610,6 +695,94 @@ fn runPostProof(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) ->
     if !isNonemptyFile(slotPtr(names, 12), probeBuf) {
         r = removePrivate(slotPtr(names, 10));
         return 2;
+    };
+    return 0;
+};
+
+fn runPostProof(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm mirLen > 0; affirm bufCap > 0; }] [{ }] ~ {
+    statusAddr = work;
+    argv = work + 64;
+    names = work + 512;
+    strBuf = work + 8192;
+    probeBuf = work + 9216;
+    envp = rtLoadWord(slotEnvp());
+
+    erasePrefixLen = copyLiteral(strBuf, "erase-prepared\n");
+    if !writeTwoPrivate(slotPtr(names, 5), strBuf, erasePrefixLen, mirBuf, mirLen) { return 2; };
+
+    eraseStatus = runSimpleTool(toolPtr(work, 3), argv, envp, slotPtr(names, 5), slotPtr(names, 6), slotPtr(names, 7), statusAddr);
+    cErIn = removePrivate(slotPtr(names, 5));
+    if eraseStatus = 0 - 3 { return 2; };
+    eraseErrEmpty = isEmptyFile(slotPtr(names, 7), probeBuf);
+    eraseOutLen = readFileAll(slotPtr(names, 6), ioBuf, bufCap);
+    cErOut = removePrivate(slotPtr(names, 6));
+    cErErr = removePrivate(slotPtr(names, 7));
+    if !cErIn || !cErOut || !cErErr || eraseStatus != 0 || !eraseErrEmpty {
+        return if eraseStatus > 0 { eraseStatus } else { 2 };
+    };
+    if eraseOutLen < 3 { return 2; };
+    if toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 3)) != 10
+        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 2)) != 48
+        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 1)) != 10 {
+        return 2;
+    };
+    erasedLen = eraseOutLen - 2;
+    return emitAndLink(work, ioBuf, erasedLen, mirBuf, bufCap);
+};
+
+fn runValidationEncodeGate(work: Int, mirBuf: Int, mirLen: Int, encBuf: Int, batchBuf: Int, bufCap: Int) -> Int
+[{ affirm mirLen > 0; affirm bufCap > 32; }] [{ }] ~ {
+    statusAddr = work;
+    argv = work + 64;
+    names = work + 512;
+    hdrBuf = work + 1536;
+    decTmp = work + 1792;
+    probeBuf = work + 9216;
+    envp = rtLoadWord(slotEnvp());
+
+    lineCount = countLines(mirBuf, mirLen);
+    if lineCount <= 0 { return 2; };
+    hdrLen = formatValidationEncodeHeader(hdrBuf, lineCount);
+    if hdrLen <= 0 { return 2; };
+    if !writeTwoPrivate(slotPtr(names, 0), hdrBuf, hdrLen, mirBuf, mirLen) { return 2; };
+
+    encStatus = runSimpleTool(toolPtr(work, 1), argv, envp, slotPtr(names, 0), slotPtr(names, 1), slotPtr(names, 2), statusAddr);
+    cIn = removePrivate(slotPtr(names, 0));
+    if encStatus = 0 - 3 { return 2; };
+    encErrLen = readFileAll(slotPtr(names, 2), probeBuf, 1024);
+    encOutLen = readFileAll(slotPtr(names, 1), encBuf, bufCap);
+    cOut = removePrivate(slotPtr(names, 1));
+    cErr = removePrivate(slotPtr(names, 2));
+    if !cIn || !cOut || !cErr || encStatus != 0 || encErrLen != 0 || encOutLen <= 0 {
+        if encErrLen > 0 { d = sysWriteAll(2, probeBuf, encErrLen); };
+        return 6;
+    };
+
+    batchLen = packValidationEncodeBatch(encBuf, encOutLen, batchBuf, bufCap, decTmp);
+    if batchLen <= 0 {
+        errShow = if encOutLen < 1024 { encOutLen } else { 1024 };
+        d = sysWriteAll(2, encBuf, errShow);
+        return 6;
+    };
+
+    if !writeOnePrivate(slotPtr(names, 19), batchBuf, batchLen) { return 2; };
+    valStatus = runValidatorTool(toolPtr(work, 13), toolPtr(work, 2), argv, envp, slotPtr(names, 19), slotPtr(names, 3), slotPtr(names, 4), statusAddr);
+    cValIn = removePrivate(slotPtr(names, 19));
+    if valStatus = 0 - 3 { return 2; };
+    valErrEmpty = isEmptyFile(slotPtr(names, 4), probeBuf);
+    valOutLen = readFileAll(slotPtr(names, 3), encBuf, bufCap);
+    cValOut = removePrivate(slotPtr(names, 3));
+    cValErr = removePrivate(slotPtr(names, 4));
+    if !cValIn || !cValOut || !cValErr { return 2; };
+
+    if valStatus != 0 {
+        if valOutLen > 0 { d = sysWriteAll(2, encBuf, valOutLen); };
+        return if valStatus > 0 { valStatus } else { 3 };
+    };
+    if !valErrEmpty || valOutLen < 0 || !matchesLiteral(encBuf, valOutLen, "0 -1 -1 -1\n0\n") {
+        if valOutLen > 0 { d = sysWriteAll(2, encBuf, valOutLen); };
+        return 3;
     };
     return 0;
 };
@@ -682,10 +855,55 @@ fn runLinkPipeline(work: Int, base: Int, stackExec: Int, builtinsBuf: Int, mirBu
     return 0;
 };
 
+fn bindValidationEncodeTools(work: Int, base: Int, stackExec: Int) -> Int [{ affirm base >= 0; }] [{ }] {
+    d1 = storeTool(work, 1, cliArgPtr(base + 3));
+    d2 = storeTool(work, 2, cliArgPtr(base + 4));
+    d4 = storeTool(work, 4, cliArgPtr(base + 5));
+    d5 = storeTool(work, 5, cliArgPtr(base + 6));
+    d6 = storeTool(work, 6, cliArgPtr(base + 7));
+    d7 = storeTool(work, 7, cliArgPtr(base + 8));
+    d8 = storeTool(work, 8, cliArgPtr(base + 9));
+    d9 = storeTool(work, 9, cliArgPtr(base + 10));
+    d10 = storeTool(work, 10, cliArgPtr(base + 11));
+    d13 = storeTool(work, 13, stackExec);
+    return 0;
+};
+
+fn runValidationEncodePipeline(work: Int, base: Int, stackExec: Int, encBuf: Int, mirBuf: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm base >= 0; affirm bufCap > 32; }] [{ }] ~ {
+    if !initNames(work + 512) { return 2; };
+    d = bindValidationEncodeTools(work, base, stackExec);
+    mirLen = readFileAll(cliArgPtr(base + 1), mirBuf, bufCap);
+    if mirLen <= 0 { return 2; };
+    if toInt(intrinsic::rawLoadByte(mirBuf + mirLen - 1)) != 10 { return 2; };
+
+    proofStatus = runValidationEncodeGate(work, mirBuf, mirLen, encBuf, ioBuf, bufCap);
+    if proofStatus != 0 { return proofStatus; };
+
+    if !isDashArg(base + 2) {
+        mirLen = readFileAll(cliArgPtr(base + 2), mirBuf, bufCap);
+        if mirLen <= 0 { return 2; };
+        if toInt(intrinsic::rawLoadByte(mirBuf + mirLen - 1)) != 10 { return 2; };
+    };
+    return emitAndLink(work, mirBuf, mirLen, ioBuf, bufCap);
+};
+
 fn validPreparedArgs(base: Int) -> Bool [{ affirm base >= 0; }] [{ }] ~ {
     if rtArgCount() != base + 12 { return false; };
     return isAbsArg(base + 0) && isAbsArg(base + 1) && isAbsArg(base + 2) && isAbsArg(base + 3)
         && isAbsArg(base + 4) && isAbsArg(base + 5) && isAbsArg(base + 6)
+        && validDigest(base + 7) && isAbsArg(base + 8)
+        && validDigest(base + 9) && isAbsArg(base + 10)
+        && isAbsArg(base + 11);
+};
+
+fn validValidationEncodeArgs(base: Int) -> Bool [{ affirm base >= 0; }] [{ }] ~ {
+    if rtArgCount() != base + 12 { return false; };
+    return argIs(base + 0, "--validation-encode")
+        && isAbsArg(base + 1)
+        && (isDashArg(base + 2) || isAbsArg(base + 2))
+        && isAbsArg(base + 3) && isAbsArg(base + 4)
+        && isAbsArg(base + 5) && isAbsArg(base + 6)
         && validDigest(base + 7) && isAbsArg(base + 8)
         && validDigest(base + 9) && isAbsArg(base + 10)
         && isAbsArg(base + 11);
@@ -713,7 +931,8 @@ fn runStage() -> Int [{ }] [{ }] ~ {
         stackExec = cliArgPtr(1);
     };
     linkMode = validLinkArgs(base);
-    if !linkMode && !validPreparedArgs(base) { return 2; };
+    vencodeMode = validValidationEncodeArgs(base);
+    if !linkMode && !vencodeMode && !validPreparedArgs(base) { return 2; };
     work = pageAlloc(16384);
     if work = 0 { return 2; };
     bufCap = 16 * 1024 * 1024 + 1;
@@ -725,7 +944,11 @@ fn runStage() -> Int [{ }] [{ }] ~ {
         if linkMode {
             status = runLinkPipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
         } else {
-            status = runPreparedPipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
+            if vencodeMode {
+                status = runValidationEncodePipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
+            } else {
+                status = runPreparedPipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
+            };
         };
     };
     f0 = if ioBuf != 0 { pageFree(ioBuf, bufCap) } else { 0 };

@@ -43,23 +43,64 @@ Extends the pipeline upstream from two already-finished MIR3 units:
    prepared-MIR mode (`proof-batch` → certified `validator` → `erase-intake` →
    `E1` → `seed-verify --link-seed` → `seed.elf`).
 
-### 3. Optional `--stack-exec` validator wrapper
+### 3. Native validation-encode mode (`--validation-encode`, 12 arguments)
 
-Prefix either mode with `--stack-exec /abs/stack-exec` to invoke `validator`
+Replaces the narrow scalar `proof-batch` + `builtins.ast` + `erase-intake`
+path with `E0`'s full 24-module native MIR3 validation encoder
+(`pass validation-mono-encode`, present in pinned `emitter.sha256` from
+`587d879e` onward):
+
+1. Reads `validation.mir3` (`validationView False` checked MIR3 — no
+   `builtins.ast` required), prepends `pass validation-mono-encode\nprogram <lines>\n`,
+   and runs `E0` to specialize validation generics and encode every proof frame
+   (collections, `String`/`List`/`Box`, structs, enums, borrows, loops,
+   mutual recursion, user rewrites, pointer/bitwise ops).
+2. Strictly parses `OK <count>` and every `ENTRY "<name>" <bytes>\n<payload>\n`
+   record in Tersus (rejecting `ERR`, truncated frames, or trailing bytes with
+   exit `6`) and writes `<count>\n<payloads>` for the validator.
+3. Runs certified `validator` (optionally via `--stack-exec` so `prlimit64`
+   raises `RLIMIT_STACK` in the same PID with zero `/bin/sh`) and enforces the
+   strict proof gate (`exit 0`, empty stderr, exact stdout `0 -1 -1 -1\n0\n`;
+   exit `3` on proof refusal with zero backend/Clang launches and no `seed.elf`).
+4. Only after proof acceptance, passes either the same in-memory
+   `validation.mir3` (when `<backend.mir3>` is `-`, for non-collection programs)
+   or the post-`MirLists` `<backend.mir3>` (for collection/prelude-enabled
+   programs such as `examples/modules`) to `E1` (`pass mono-ownership-emit verify`)
+   to emit `program.ll`, hashes `program.ll` with `std::sys::sha256`, and runs
+   `seed-verify --link-seed` to link `seed.elf`.
+
+### 4. Optional `--stack-exec` validator wrapper
+
+Prefix any mode with `--stack-exec /abs/stack-exec` to invoke `validator`
 through the freestanding `dev/stack-exec` launcher, which raises `RLIMIT_STACK`
 via `prlimit64` and `execve`s `validator` in the same PID with no `/bin/sh`.
 Wrapper failures (such as exit `127` on a missing validator) fail closed before
-erasure and leave no `seed.elf`.
+emission/erasure and leave no `seed.elf`.
 
-## Scope & Remaining Host Responsibilities
+## Scope & Remaining Host Responsibilities on `587d879e`
 
-Per-module `finishLowered` (move/loan checking) and link-receipt spawn/capture
-provenance for richer (non-scalar or library-bearing) programs remain host
-responsibilities upstream of finished units; pre-built checked dev tools
-(`verify-intake`, `proof-batch`, certified `validator`, `erase-intake`),
-`builtins.ast`, and finished units remain host-prepared inputs. This driver
-proves the entire post-`finishLowered` native link-to-ELF pipeline runs in
-freestanding Tersus with zero Haskell or shell.
+Upstream of `E0` `pass validation-mono-encode`:
+- Filesystem snapshot capture and `F0` elaboration (`Modules`, `PackageCompile`)
+- Per-module `finishLowered` move/loan checking (`MirMoves`)
+- Link-receipt checked ownership/protocol and spawn/capture provenance checks (`Link`)
+- `oneMarkerEach` and `validationView False` (`sourceContainerView`,
+  `verifyCaptureEffects`, boxed-signature check in `SelfHostedMir`)
+
+Downstream of certified proof acceptance before `E0` `pass mono-ownership-emit verify`:
+- Non-collection programs can pass `-` and feed the same checked MIR3 directly
+  into `pass mono-ownership-emit verify`.
+- Collection/prelude-enabled programs (using `List`/`String`/`Box`) still
+  require `eraseGhosts` (`withoutGeneric`, `abiView`, `pass erase`,
+  `mergeErased` in `MirHousekeeping`) and `MirLists.lowerLists`
+  (`prepareForNative`) to lower logical collection ops into calls to validated
+  `std::core::storage` helpers until native `MirLists` lands inside the emitter.
+
+Pre-built checked tools, certified `validator`, and finished/prepared MIR3
+inputs remain host-prepared outside the measured native chain. This driver
+proves that `E0` (`pass validation-mono-encode`) → `stack-exec` + certified
+`validator` → strict proof gate → `E1` (`pass mono-ownership-emit verify`) →
+in-Tersus SHA-256 → `seed-verify --link-seed` → audited `seed.elf` runs in
+freestanding Tersus with zero GHC, Python, `/bin/sh`, `sha256sum`, or `curl`.
 
 ## Build
 
@@ -91,9 +132,18 @@ Finished-units link-to-ELF mode (`-` denotes root module `none`; `--stack-exec /
   "$rt_sha" /abs/runtime.ll "$shim_sha" /abs/tersus_entry.ll /usr/bin/clang
 ```
 
+Native validation-encode mode (`-` reuses in-memory `validation.mir3` for non-collection programs):
+```sh
+/private/stage-run [--stack-exec /abs/stack-exec] --validation-encode \
+  /abs/validation.mir3 <-|/abs/native.mir3> \
+  /abs/E0 /abs/validator /abs/E1 /abs/seed-verify \
+  "$rt_sha" /abs/runtime.ll "$shim_sha" /abs/tersus_entry.ll /usr/bin/clang
+```
+
 Exit codes: `0` on success (leaving `program.ll` and `seed.elf`, plus
 `linked.mir3` in `--link-units` mode), `4` on link refusal, `5` on structural
-`verify-mir3` refusal, `3` on proof-gate refusal, `125`/`126`/`127` on
+`verify-mir3` refusal, `6` on `validation-mono-encode` refusal or malformed
+frame response, `3` on proof-gate refusal, `125`/`126`/`127` on
 `stack-exec` launcher failure, `1` on digest mismatch / Clang link failure, `2`
 on invalid arguments, missing inputs, collisions, or I/O errors. Transient
 `stage-*` files are removed on all paths; preexisting incumbents are left
