@@ -28,6 +28,7 @@ import Hash (fingerprint)
 import MirHousekeeping (Tool (..), emitterConstruction, emitterEntry, emitterIdentityAgainst, emitterOwnedProgram, ownedToolWith, ownershipTool, prepareColdToolInputs)
 import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, stdlibSource)
 import TestHarness
+import TestMirErase (checkSeedErasure)
 import TestNative (clangAvailable)
 import Utils
 
@@ -156,10 +157,11 @@ bootstrap = do
                             nativeParser <- takeMVar parserSlot
                             fixpoint <- takeMVar fixpointSlot
                             kept <- cache zero one
+                            erasure <- checkSeedErasure zero one
                             pure $ case nativeParser of
                                 Left err -> Just ("native parser bootstrap smoke: " ++ err)
                                 Right _ -> case fixpoint of
-                                    [] -> firstFailure [selection, kept, testAssertTrue (zero /= one)]
+                                    [] -> firstFailure [selection, kept, erasure]
                                     found -> Just (unlines (take 5 found))
   where
     -- Stage 0 and stage 1 each expand and own the emitter's source and write its IR: the same owned MIR, the same IR, and that IR

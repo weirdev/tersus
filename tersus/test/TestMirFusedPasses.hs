@@ -8,14 +8,15 @@ import Bootstrap (cachedSourceEmitter, emitWith, llvmOfOwned, tersusLlvm)
 import Link (pruneProgram)
 import qualified Mir as M
 import MirData (readCheckedLowered, readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
-import MirHousekeeping (eraseGhosts, expandRefWrites, insertOwnership, verifyProgram)
+import MirHousekeeping (emitFusedPrunedWith, eraseGhosts, expandRefWrites, insertOwnership, verifyProgram)
 import MirOwnershipData (ownershipInput, restoreOwnership)
-import MirPass (programData)
+import MirPass (programData, runMonoOwnershipPassWith)
 import Native (runWithInputFull)
 import Pipeline (compileSource, nativeProgram, ownedOfProgram, ownedSource, validatedSource)
+import qualified Syntax as S
 import TestHarness
 import TestNative (clangAvailable)
-import Types (Size (..), Type (..))
+import Types (OwnershipFacts (..), Size (..), Type (..))
 import Utils
 
 testMirFusedPasses :: Test
@@ -25,6 +26,9 @@ testMirFusedPasses = TestList "testMirFusedPasses"
     , TestCase "pass prune-expand matches prune followed by expand and refuses malformed MIR3" pruneExpandParity
     , TestCase "pass mono-ownership-emit matches unfused mono, ownership, verify, and emit" monoOwnershipEmitParity
     , TestCase "pass ownership-emit matches unfused ownership, verify, emit, and exit-code separation" ownershipEmitParity
+    , TestCase "final prune removes functions kept only by pre-mono proof metadata" postOwnershipPruneParity
+    , TestCase "final prune keeps non-generic ghost and contract roots" postOwnershipRetainsMetadata
+    , TestCase "pruned CLI emission keeps host capture and ownership-fact checks" prunedHostChecks
     , TestCase "tersusLlvm fused backend matches unfused ownedSource + llvmOfOwned byte-for-byte" endToEndFusedParity
     ]
 
@@ -166,8 +170,9 @@ monoOwnershipEmitParity = withSourceEmitter $ \exe -> do
                 Error e -> pure (Just e)
                 Ok badMir3 -> do
                     res <- runWithInputFull exe ("pass mono-ownership-emit verify\n" ++ badMir3)
+                    pruned <- runWithInputFull exe ("pass mono-ownership-emit verify-pruned\n" ++ badMir3)
                     pure $ case res of
-                        (ExitSuccess, "2\n", err) | "is ill typed" `isInfixOf` err -> Nothing
+                        (ExitSuccess, "2\n", err) | "is ill typed" `isInfixOf` err -> testAssertEq pruned res
                         other -> Just ("expected status 2 verify refusal on mono-ownership-emit, got " ++ show other)
     pure (r1 `orElse` r2 `orElse` rVerifyFail)
   where
@@ -180,9 +185,15 @@ monoOwnershipEmitParity = withSourceEmitter $ \exe -> do
                     expectedIr <- emitWith exe mir2
                     let mode = if hasPack then "verify-pack" else "verify"
                     rFused <- runWithInputFull exe ("pass mono-ownership-emit " ++ mode ++ "\n" ++ mir3)
-                    pure $ case expectedIr of
-                        Error e -> Just ("unfused emit failed: " ++ e)
-                        Ok want -> testAssertEq rFused (ExitSuccess, want, "")
+                    pruned <- case pruneProgram owned `bindResult` writeOwnedProgram of
+                        Error e -> pure (Error e)
+                        Ok text -> emitWith exe text
+                    rPruned <- runWithInputFull exe ("pass mono-ownership-emit " ++ mode ++ "-pruned\n" ++ mir3)
+                    pure $ case (expectedIr, pruned) of
+                        (Error e, _) -> Just ("unfused emit failed: " ++ e)
+                        (_, Error e) -> Just ("unfused emit after final prune failed: " ++ e)
+                        (Ok want, Ok wantPruned) -> testAssertEq rFused (ExitSuccess, want, "")
+                            `orElse` testAssertEq rPruned (ExitSuccess, wantPruned, "")
             (Error e, _) -> pure (Just e)
             (_, Error e) -> pure (Just e)
 
@@ -231,6 +242,107 @@ ownershipEmitParity = withSourceEmitter $ \exe -> do
                     `orElse` rBoxCheck
             (Error e, _) -> pure (Just e)
             (_, Error e) -> pure (Just e)
+
+postOwnershipPruneParity :: IO TestResult
+postOwnershipPruneParity = withSourceEmitter $ \exe -> case fixture `bindResult` pruneProgram of
+    Error e -> pure (Just e)
+    Ok prepared -> case programData prepared of
+        Error e -> pure (Just e)
+        Ok input -> do
+            owned <- runMonoOwnershipPassWith (pure (Ok exe)) ("pass mono-ownership\n" ++ input)
+            case owned `bindResult` pruneProgram `bindResult` writeOwnedProgram of
+                Error e -> pure (Just e)
+                Ok pruned -> do
+                    old <- emitWith exe pruned
+                    plain <- emitWith exe ("pass mono-ownership-emit verify\n" ++ input)
+                    fused <- runWithInputFull exe ("pass mono-ownership-emit verify-pruned\n" ++ input)
+                    let entry = M.progMain prepared
+                        broken = prepared{M.progMain = entry{M.fnBlocks = Map.singleton (M.BlockId 0) (M.BasicBlock [] (M.Goto (M.BlockId 1)))}}
+                    refusal <- case programData broken of
+                        Error e -> pure (Just e)
+                        Ok wire -> do
+                            result <- runWithInputFull exe ("pass mono-ownership-emit verify-pruned\n" ++ wire)
+                            pure (testAssertEq result (ExitSuccess, "1\n", "the ownership tool refused ownership: the ownership input has a negative block id, no block 0, or a jump to a block that is not there\n"))
+                    let illTyped fn = fn{M.fnBlocks = Map.singleton (M.BlockId 0)
+                            (M.BasicBlock [M.Assign (M.Local 0) (M.Use (M.Const (M.CBool True)))] M.Return)}
+                        deadInvalid = prepared{M.progFunctions = Map.adjust illTyped "dead" (M.progFunctions prepared)}
+                    verifiedFirst <- case programData deadInvalid of
+                        Error e -> pure (Just e)
+                        Ok wire -> do
+                            result <- runWithInputFull exe ("pass mono-ownership-emit verify-pruned\n" ++ wire)
+                            pure $ case result of
+                                (ExitSuccess, "2\n", err) | "dead" `isInfixOf` err && "is ill typed" `isInfixOf` err -> Nothing
+                                _ -> Just ("expected verifier to reject dead before pruning it, got " ++ show result)
+                    pure $ case (old, plain) of
+                        (Ok want, Ok unpruned) ->
+                            testAssertEq (Map.keys (M.progFunctions prepared)) ["dead", "template"]
+                                `orElse` testAssertTrue (not (symbol `isInfixOf` want) && symbol `isInfixOf` unpruned)
+                                `orElse` testAssertEq fused (ExitSuccess, want, "")
+                                `orElse` refusal `orElse` verifiedFirst
+                        (Error e, _) -> Just e
+                        (_, Error e) -> Just e
+  where
+    symbol = "@\"fn.dead\""
+    fixture = proofFixture `bindResult` \p ->
+        let entry = M.progMain p
+            template = (M.progFunctions p Map.! "dead"){M.fnName = "template", M.fnTypeParams = ["T"]}
+            withProof b = b{M.blockStatements = proofGhost "template" : M.blockStatements b}
+         in Ok p{M.progMain = entry{M.fnBlocks = Map.map withProof (M.fnBlocks entry)}, M.progFunctions = Map.insert "template" template (M.progFunctions p)}
+
+proofFixture :: Result M.Program String
+proofFixture = readProgram (unlines ("tersus-mir 2" : body "function" "dead" 17 ++ body "main" "main" 42)) `bindResult` \p ->
+    let entry = M.progMain p
+        withProof b = b{M.blockStatements = proofGhost "dead" : M.blockStatements b}
+     in Ok p{M.progMain = entry{M.fnBlocks = Map.map withProof (M.fnBlocks entry)}}
+  where
+    body :: String -> String -> Int -> [String]
+    body kind n value =
+        [ kind ++ " " ++ show n ++ " params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"
+        , "local 0 none int", "block 0", "assign 0 use const int " ++ show value, "return", "end"
+        ]
+
+proofRef :: String -> S.ValidationStatement
+proofRef n = S.AssignProofVar "proof" (S.F (S.Val (S.VFnRef n)) [])
+
+proofGhost :: String -> M.Statement
+proofGhost = M.Ghost Map.empty . M.GhostValidation . proofRef
+
+postOwnershipRetainsMetadata :: IO TestResult
+postOwnershipRetainsMetadata = withSourceEmitter $ \exe -> case proofFixture of
+    Error e -> pure (Just e)
+    Ok p -> do
+        let entry = M.progMain p
+            spec = (M.fnSpec entry){M.specEnsures = [S.ProofAssert (S.FApp (S.CTerm (S.VFnRef "specified")) [])]}
+            specified = (M.progFunctions p Map.! "dead"){M.fnName = "specified"}
+            withSpec = p{M.progMain = entry{M.fnSpec = spec}, M.progFunctions = Map.insert "specified" specified (M.progFunctions p)}
+        case programData withSpec of
+            Error e -> pure (Just e)
+            Ok input -> do
+                owned <- runMonoOwnershipPassWith (pure (Ok exe)) ("pass mono-ownership\n" ++ input)
+                case owned `bindResult` pruneProgram `bindResult` writeOwnedProgram of
+                    Error e -> pure (Just e)
+                    Ok pruned -> do
+                        old <- emitWith exe pruned
+                        fused <- runWithInputFull exe ("pass mono-ownership-emit verify-pruned\n" ++ input)
+                        pure $ case old of
+                            Error e -> Just e
+                            Ok want -> testAssertTrue (all (`isInfixOf` want) ["@\"fn.dead\"", "@\"fn.specified\""])
+                                `orElse` testAssertEq fused (ExitSuccess, want, "")
+
+prunedHostChecks :: IO TestResult
+prunedHostChecks = case proofFixture of
+    Error e -> pure (Just e)
+    Ok p -> do
+        let entry = M.progMain p
+            pack = M.Assign (M.Local 0) (M.PackClosure (M.Copy (M.Local 0)) "dead")
+            badCapture = p{M.progMain = entry{M.fnBlocks = Map.singleton (M.BlockId 0) (M.BasicBlock [pack] M.Return)}}
+            uncovered = p{M.progTypes = Map.singleton "Wrapper<Int>" (M.StructDecl []),
+                M.progOwnership = Just (Map.singleton "Wrapper" (OwnershipFacts (Just "Copy") Nothing Nothing Nothing))}
+            noEmitter = fail "a host refusal must not request the emitter"
+        capture <- emitFusedPrunedWith noEmitter badCapture
+        facts <- emitFusedPrunedWith noEmitter uncovered
+        pure $ testAssertEq capture (Error "Ownership failed: In main: a boxed closure capture cannot contain references or permissions")
+            `orElse` testAssertEq facts (Error "Type error: Wrapper<Int> has no checked ownership facts, and its declaration's facts may not apply to it")
 
 splitReceipt :: String -> Maybe (String, String)
 splitReceipt out = case break (isPrefixOf "data ") (lines out) of

@@ -1,0 +1,179 @@
+import data::codec::codec { Token, Type, Size, wordOf };
+import mir::full::tokens { appendTokens, word, name, intToken };
+import mir::reader::reader { Constant, Operand, Rvalue, RefStep, Statement, Terminator, LocalDecl, binaryWords, listWords };
+
+fn ownedSize(out: List<Token>, s: &Size) -> List<Token> ~ {
+    match s {
+        Size::SConst { n: n } => { return push(push(out, word("c")), intToken(n)); },
+        Size::SAny => { return push(out, word("any")); },
+        Size::SParam { name: n } => { return push(push(out, word("p")), name(clone(n))); },
+        Size::SVar { n: n } => { return push(push(out, word("v")), intToken(n)); },
+    };
+};
+
+fn ownedNames(out: List<Token>, ns: &List<String>) -> List<Token> ~ {
+    row = push(out, intToken(size(ns)));
+    for n in ns { row = push(row, name(clone(n))); };
+    return row;
+};
+
+fn ownedClauses(out: List<Token>, cs: &List<List<Token>>) -> List<Token> ~ {
+    row = push(out, intToken(size(cs)));
+    for c in cs {
+        row = push(row, intToken(size(c)));
+        for t in c {
+            tag = "w"; if t.quoted { tag = "q"; };
+            row = push(push(row, word(tag)), clone(t));
+        };
+    };
+    return row;
+};
+
+fn ownedType(out: List<Token>, t: &Type) -> List<Token> ~ {
+    match t {
+        Type::TInt => { return push(out, word("int")); },
+        Type::TByte => { return push(out, word("byte")); },
+        Type::TBool => { return push(out, word("bool")); },
+        Type::TList { elem: e } => { return ownedType(push(out, word("list")), Box::unbox(e)); },
+        Type::TBox { inner: e } => { return ownedType(push(out, word("box")), Box::unbox(e)); },
+        Type::TArray { elem: e, size: s } => { return ownedSize(ownedType(push(out, word("array")), Box::unbox(e)), s); },
+        Type::TFn { args: args, ret: r } => {
+            row = push(push(out, word("fn")), intToken(size(args)));
+            for arg in args { row = ownedType(row, arg); };
+            return ownedType(row, Box::unbox(r));
+        },
+        Type::TFnContract { args: args, ret: r, contract: c } => {
+            row = push(push(out, word("fnc")), intToken(size(args)));
+            for arg in args { row = ownedType(row, arg); };
+            contract = Box::unbox(c);
+            return ownedClauses(ownedClauses(ownedNames(ownedType(row, Box::unbox(r)), &contract.names), &contract.requires), &contract.ensures);
+        },
+        Type::TBoxedClosure { mutable: mutable, signature: sig } => {
+            tag = "closure"; if mutable { tag = "closuremut"; };
+            return ownedType(push(out, word(tag)), Box::unbox(sig));
+        },
+        Type::TNamed { name: n, base: base, argc: argc, argTokens: args } => { return appendTokens(push(push(push(out, word("named")), name(clone(base))), intToken(argc)), args); },
+        Type::TVariant { name: n } => { return push(push(out, word("variant")), name(clone(n))); },
+        Type::TVar { n: n } => { return push(push(out, word("var")), intToken(n)); },
+        Type::TForall { sizes: sizes, types: types, body: b } => { return ownedType(ownedNames(ownedNames(push(out, word("forall")), sizes), types), Box::unbox(b)); },
+        Type::TParam { name: n } => { return push(push(out, word("param")), name(clone(n))); },
+        Type::TRef { inner: e } => { return ownedType(push(out, word("ref")), Box::unbox(e)); },
+        Type::TMutRef { inner: e } => { return ownedType(push(out, word("mutref")), Box::unbox(e)); },
+        Type::TAddr { inner: e } => { return ownedType(push(out, word("addr")), Box::unbox(e)); },
+        Type::TBlock { inner: e } => { return ownedType(push(out, word("block")), Box::unbox(e)); },
+        Type::TUninit { inner: e } => { return ownedType(push(out, word("uninit")), Box::unbox(e)); },
+        Type::TWord { signed: signed, bits: bits } => {
+            tag = "u32";
+            if signed && bits = 8 { tag = "i8"; };
+            if signed && bits = 16 { tag = "i16"; };
+            if signed && bits = 32 { tag = "i32"; };
+            if !signed && bits = 16 { tag = "u16"; };
+            return push(out, word(tag));
+        },
+    };
+};
+
+fn ownedLocal(d: &LocalDecl) -> List<Token> ~ {
+    row = push(push([], word("local")), intToken(d.id));
+    if d.named { row = push(push(row, word("some")), name(clone(d.name))); }
+    else { row = push(row, word("none")); };
+    return ownedType(row, &d.ty);
+};
+
+fn ownedConstant(out: List<Token>, c: &Constant) -> List<Token> ~ {
+    match c {
+        Constant::CInt { n: n } => { return push(push(out, word("int")), intToken(n)); },
+        Constant::CBool { b: b } => {
+            tag = "false"; if b { tag = "true"; };
+            return push(push(out, word("bool")), word(tag));
+        },
+        Constant::CList { items: items } => {
+            row = push(push(out, word("list")), intToken(size(items)));
+            for item in items { row = ownedConstant(row, item); }; return row;
+        },
+        Constant::CArray { items: items } => {
+            row = push(push(out, word("array")), intToken(size(items)));
+            for item in items { row = ownedConstant(row, item); }; return row;
+        },
+        Constant::CData { name: n, fields: fs, values: vs } => {
+            row = push(push(push(out, word("data")), name(clone(n))), intToken(size(fs)));
+            for i in 0..size(fs) { if i < size(vs) { row = ownedConstant(push(row, name(clone(get(fs, i)))), get(vs, i)); }; };
+            return row;
+        },
+        Constant::CFn { name: n } => { return push(push(out, word("fn")), name(clone(n))); },
+    };
+};
+
+fn ownedOperand(out: List<Token>, o: &Operand) -> List<Token> ~ {
+    match o {
+        Operand::Copy { local: l } => { return push(push(out, word("copy")), intToken(l)); },
+        Operand::Move { local: l } => { return push(push(out, word("move")), intToken(l)); },
+        Operand::Const { value: c } => { return ownedConstant(push(out, word("const")), c); },
+    };
+};
+
+fn ownedOperands(out: List<Token>, args: &List<Operand>) -> List<Token> ~ {
+    row = push(out, intToken(size(args)));
+    for o in args { row = ownedOperand(row, o); };
+    return row;
+};
+
+fn ownedSteps(out: List<Token>, steps: &List<RefStep>) -> List<Token> ~ {
+    row = push(out, intToken(size(steps)));
+    for s in steps {
+        match s {
+            RefStep::Field { ctor: c, field: f } => { row = push(push(push(row, word("field")), name(clone(c))), name(clone(f))); },
+            RefStep::Index { o: o } => { row = ownedOperand(push(row, word("index")), o); },
+        };
+    };
+    return row;
+};
+
+fn ownedRvalue(out: List<Token>, r: &Rvalue) -> List<Token> ~ {
+    match r {
+        Rvalue::Use { o: o } => { return ownedOperand(push(out, word("use")), o); },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => { return ownedOperand(ownedOperand(push(push(out, word("binary")), word(wordOf(binaryWords(), op))), a), b); },
+        Rvalue::ListOp { op: op, args: args } => { return ownedOperands(push(push(out, word("listop")), word(wordOf(listWords(), op))), args); },
+        Rvalue::MakeList { items: items } => { return ownedOperands(push(out, word("makelist")), items); },
+        Rvalue::MakeBox { o: o } => { return ownedOperand(push(out, word("makebox")), o); },
+        Rvalue::PackClosure { env: env, thunk: t } => { return push(push(push(ownedOperand(push(out, word("packclosure")), env), word("const")), word("fn")), name(clone(t))); },
+        Rvalue::Unbox { o: o } => { return ownedOperand(push(out, word("unbox")), o); },
+        Rvalue::Unsize { o: o } => { return ownedOperand(push(out, word("unsize")), o); },
+        Rvalue::MakeData { name: n, fields: fs, values: vs } => {
+            row = push(push(push(out, word("makedata")), name(clone(n))), intToken(size(fs)));
+            for i in 0..size(fs) { if i < size(vs) { row = ownedOperand(push(row, name(clone(get(fs, i)))), get(vs, i)); }; };
+            return row;
+        },
+        Rvalue::ReadField { o: o, name: n, field: f } => { return push(push(ownedOperand(push(out, word("readfield")), o), name(clone(n))), name(clone(f))); },
+        Rvalue::IsVariant { o: o, name: n } => { return push(ownedOperand(push(out, word("isvariant")), o), name(clone(n))); },
+        Rvalue::AsVariant { o: o, name: n } => { return push(ownedOperand(push(out, word("asvariant")), o), name(clone(n))); },
+        Rvalue::Copy { o: o } => { return ownedOperand(push(out, word("clone")), o); },
+        Rvalue::TakeField { local: l, name: n, field: f } => { return push(push(push(push(out, word("takefield")), intToken(l)), name(clone(n))), name(clone(f))); },
+        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => {
+            tag = "borrow"; if mutable { tag = "borrowmut"; };
+            return ownedSteps(push(push(out, word(tag)), intToken(root)), steps);
+        },
+        Rvalue::Deref { o: o } => { return ownedOperand(push(out, word("deref")), o); },
+    };
+};
+
+fn ownedStatement(s: &Statement) -> List<Token> ~ {
+    match s {
+        Statement::Assign { local: l, rv: r } => { return ownedRvalue(push(push([], word("assign")), intToken(l)), r); },
+        Statement::Peek { local: l, rv: r } => { return ownedRvalue(push(push([], word("peek")), intToken(l)), r); },
+        Statement::AssignRef { local: l, steps: steps, rv: r } => { return ownedRvalue(ownedSteps(push(push([], word("assignref")), intToken(l)), steps), r); },
+        Statement::Drop { local: l } => { return push(push([], word("drop")), intToken(l)); },
+        Statement::Dissolve { local: l } => { return push(push([], word("dissolve")), intToken(l)); },
+        Statement::Ghost { id: id } => { return push(push([], word("ghost")), intToken(id)); },
+    };
+};
+
+fn ownedTerminator(t: &Terminator) -> List<Token> ~ {
+    match t {
+        Terminator::Goto { block: b } => { return push(push([], word("goto")), intToken(b)); },
+        Terminator::Switch { cond: c, yes: yes, no: no } => { return push(push(ownedOperand(push([], word("switch")), c), intToken(yes)), intToken(no)); },
+        Terminator::Call { callee: f, args: args, dest: dest, next: b } => { return push(push(ownedOperands(ownedOperand(push([], word("call")), f), args), intToken(dest)), intToken(b)); },
+        Terminator::Return => { return push([], word("return")); },
+        Terminator::Unreachable => { return push([], word("unreachable")); },
+    };
+};

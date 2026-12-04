@@ -15,15 +15,20 @@ module TestPipeline
 
 import TestStorage (pattern TList, pattern TBox)
 import Control.Exception (IOException, bracket, evaluate, finally, try)
+import Control.Monad (forM_, when)
+import qualified Data.ByteString as B
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, nub, sort, subsequences)
 import GHC.Clock (getMonotonicTime)
 import GHC.IO.Encoding (char8, getLocaleEncoding, setLocaleEncoding)
-import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, findExecutable, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Directory (copyFileWithMetadata, createDirectory, createDirectoryIfMissing, doesFileExist, findExecutable, getModificationTime, getTemporaryDirectory, listDirectory, makeAbsolute, removeDirectoryRecursive, removeFile, setModificationTime)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
 import System.FilePath ((</>), takeDirectory)
 import System.Exit (ExitCode (..))
 import System.Process (CreateProcess (..), proc)
-import Native (readProcessOutput)
+import Native (cacheDirectory, readProcessOutput)
+import Seed (frontendSeedBytes)
+import System.Timeout (timeout)
+import Bootstrap (llvmOfOwned)
 import CacheLock (openTempFileCloexec)
 import System.IO
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, dup, dupTo, handleToFd, queryFdOption, stdInput)
@@ -389,30 +394,41 @@ testCliStdinStaysOpen = TestCase "reading the source from stdin leaves descripto
         pure (testAssertEq source "return 42;" <> either (\e -> Just ("reading stdin closed descriptor 0: " ++ show e)) (const Nothing) open))
         `finally` (dupTo saved stdInput >> closeFd saved >> removeFile path)
 
-cliExecutable :: IO (Maybe FilePath)
-cliExecutable = do
-    supplied <- lookupEnv "TERSUS_TEST_CLI"
+cliExecutable :: String -> String -> IO (Maybe FilePath)
+cliExecutable name variable = do
+    supplied <- lookupEnv variable
     self <- getExecutablePath
-    adjacent <- doesFileExist (takeDirectory self </> "tersus-exe")
+    let directory = takeDirectory self
     case supplied of
-        Just path -> pure (Just path)
-        Nothing | adjacent -> pure (Just (takeDirectory self </> "tersus-exe"))
+        Just path -> Just <$> makeAbsolute path
         Nothing -> do
-            stack <- findExecutable "stack"
-            case stack of
-                Nothing -> pure Nothing
-                Just command -> do
-                    (code, output, _) <- readProcessOutput (proc command ["path", "--local-install-root"]) ""
-                    let path = takeWhile (/= '\n') output </> "bin/tersus-exe"
-                    present <- doesFileExist path
-                    pure (if code == ExitSuccess && present then Just path else Nothing)
+            let candidates = [directory </> name, takeDirectory directory </> name </> name]
+            local <- firstExisting candidates
+            case local of
+                Just path -> pure (Just path)
+                Nothing -> do
+                    stack <- findExecutable "stack"
+                    case stack of
+                        Nothing -> pure Nothing
+                        Just command -> do
+                            (code, output, _) <- readProcessOutput (proc command ["path", "--local-install-root"]) ""
+                            if code == ExitSuccess
+                                then firstExisting [takeWhile (/= '\n') output </> "bin" </> name]
+                                else pure Nothing
+  where
+    firstExisting [] = pure Nothing
+    firstExisting (path : rest) = do
+        exists <- doesFileExist path
+        if exists then Just <$> makeAbsolute path else firstExisting rest
 
 testCliConfiguredSources :: Test
-testCliConfiguredSources = TestCase "real CLI isolates standalone/stdin roots and validates no-prelude IR" $ do
-    executable <- cliExecutable
-    case executable of
-        Nothing -> pure (Just "tersus-exe is required for CLI regression; build it or supply TERSUS_TEST_CLI")
-        Just cli -> bracket create removeDirectoryRecursive $ \root -> do
+testCliConfiguredSources = TestCase "production and staged CLI resolve package and stdin sources and match owned-MIR LLVM" $ do
+    production <- cliExecutable "tersus-exe" "TERSUS_TEST_CLI"
+    staged <- cliExecutable "tersus-fused-cli" "TERSUS_TEST_FUSED_CLI_EXE"
+    case (production, staged) of
+        (Nothing, _) -> pure (Just "tersus-exe is required for CLI regression; build it or supply TERSUS_TEST_CLI")
+        (_, Nothing) -> pure (Just "tersus-fused-cli is required for CLI parity; build it or supply TERSUS_TEST_FUSED_CLI_EXE")
+        (Just cli, Just fusedCli) -> bracket create removeDirectoryRecursive $ \root -> do
             let proj = root </> "proj"
                 vendor = root </> "vendor"
                 cwdRoot = root </> "X"
@@ -421,15 +437,28 @@ testCliConfiguredSources = TestCase "real CLI isolates standalone/stdin roots an
                 config = ["--package-root", "vendor=" ++ vendor, "--no-prelude"]
                 write path text = createDirectoryIfMissing True (takeDirectory path) >> writeFile path text
                 run args input = readProcessOutput (proc cli args){cwd = Just (if ("X=" ++ cwdRoot) `elem` args then cwdRoot else proj)} input
+                runIr fused args input = readProcessOutput (proc (if fused then fusedCli else cli) args) input
                 cases =
                     [ (config ++ ["eval", standalone], "", ExitSuccess, "42", "")
                     , (config ++ ["eval", "-"], source, ExitSuccess, "42", "")
                     , (config ++ ["check", "-"], "import foo::api; return 0;", ExitFailure 1, "", "not configured for standalone source")
                     , (config ++ ["check", "-"], "import main; return 0;", ExitFailure 1, "", "not configured for standalone source")
                     , (["--package-root", "X=" ++ cwdRoot, "--no-prelude", "eval", "-"], "import X::provider { answer }; return answer();", ExitSuccess, "42", "")
-                    , (["--no-prelude", "llvm", "-"], "affirm 1 = 2; return 42;", ExitFailure 1, "", "Could not prove:")
+                    , (["--no-prelude", "llvm", "-"], badProof, ExitFailure 1, "", "Validation failed:")
                     , (["--package-root", "vendor=a", "--package-root", "vendor=b", "check", "-"], "return 0;", ExitFailure 2, "", "Usage:")
                     ]
+                badProof = "fn unused() -> Int { affirm 1 = 2; return 0; }; return 42;"
+                checkLlvm opts args entry stdinSource expectedCode = do
+                    snapshot <- Modules.captureSnapshot opts entry stdinSource
+                    expected <- case either Error compileModulesToOwned snapshot of
+                        Error err -> pure (Error err)
+                        Ok owned -> llvmOfOwned owned
+                    outputs <- mapM (\fused -> runIr fused (args ++ ["llvm", entry]) (maybe "" id stdinSource)) [False, True]
+                    let check (code, out, err) = testAssertEq code expectedCode `orElse` case expected of
+                            Error diagnostic -> testAssertEq (code, out, err) (ExitFailure 1, "", diagnostic ++ "\n")
+                            Ok ir -> testAssertEq (code, err) (ExitSuccess, "")
+                                `orElse` if out == ir ++ "\n" then Nothing else Just (entry ++ ": CLI LLVM differs from the owned-MIR path")
+                    pure (foldr (orElse . check) Nothing outputs)
             write (vendor </> "package.tersus") "noPrelude = true;"
             write (vendor </> "api/api.tersus") "fn answer() -> Int { return 42; };"
             write (root </> "foo/package.tersus") "noPrelude = true;"
@@ -442,12 +471,51 @@ testCliConfiguredSources = TestCase "real CLI isolates standalone/stdin roots an
                 (code, output, errors) <- run args input
                 pure (fmap (++ ("\nCLI diagnostic: " ++ errors)) (testAssertEq code expectedCode <> testAssertEq (trim output) expectedOutput)
                     <> if expectedError `isInfixOf` errors then Nothing else Just ("wrong CLI diagnostic: " ++ errors))) cases
-            (irCode, ir, irErrors) <- run ["--no-prelude", "llvm", "-"] "return 42;"
+            packageEntry <- makeAbsolute "examples/modules/app/main.tersus"
+            packageIr <- checkLlvm Modules.defaultLoadOptions [] packageEntry Nothing ExitSuccess
+            stdinIr <- checkLlvm Modules.defaultLoadOptions{Modules.packageRoots = Map.singleton "vendor" vendor, Modules.noPrelude = True}
+                config "-" (Just source) ExitSuccess
+            invalidIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True}
+                ["--no-prelude"] "-" (Just badProof) (ExitFailure 1)
+            proofOnlyIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True} ["--no-prelude"] "-" (Just proofOnly) ExitSuccess
+            legacyRefusal@(refusalCode, refusalOut, refusalErr) <- runIr False ["llvm", "-"] unicodeOwnershipRefusal
+            fusedRefusal <- runIr True ["llvm", "-"] unicodeOwnershipRefusal
+            nativeResults <- mapM (\fused -> do
+                ran <- runIr fused ["run", packageEntry] ""
+                let binary = root </> (if fused then "built-fused" else "built-legacy")
+                built <- runIr fused ["build", packageEntry, "-o", binary] ""
+                builtResult <- if built == (ExitSuccess, "", "")
+                    then testAssertEq <$> runBinary binary <*> pure (ExitSuccess, "64\n", "")
+                    else pure (testAssertEq built (ExitSuccess, "", ""))
+                pure (testAssertEq ran (ExitSuccess, "64\n", "") <> builtResult)) [False, True]
+            authority <- testCliFrontendAuthority root config standalone (vendor </> "api/api.tersus") cli fusedCli
             pure (testAssertEq initial (ExitSuccess, "42\n", "")
                 <> foldr (<>) Nothing results
-                <> testAssertEq irCode ExitSuccess
-                <> testAssertTrue ("define" `isInfixOf` ir && null irErrors))
+                <> packageIr <> stdinIr <> invalidIr <> proofOnlyIr
+                <> testAssertEq (refusalCode, refusalOut) (ExitFailure 1, "")
+                <> testAssertTrue (("the ownership tool refused ownership: in " ++ encodeUtf8 "\233chec" ++ "[H]") `isPrefixOf` refusalErr)
+                <> testAssertEq fusedRefusal legacyRefusal
+                <> foldr (<>) Nothing nativeResults <> authority)
   where
+    proofOnly = unlines
+        [ "fn proofOnly() -> Int [{ }] [{ affirm return = 17; }] { return 17; };"
+        , "fn identity<T>(value: T) -> T { return value; };"
+        , "affirm proofOnly() = 17;"
+        , "return identity(42);"
+        ]
+    unicodeOwnershipRefusal = unlines
+        [ "struct H { addr: Addr<Int>, xs: List<Int>, ghost blk: Block<Int> } invariant [{ affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }];"
+        , "impl Drop for H { fn drop(self: Self) -> Int { return Addr::free(self.addr, self.blk); }; };"
+        , "impl H { fn new() -> Self { (a, b) = Addr::alloc(1); return Self { addr: a, xs: [1, 2], blk: b }; }; };"
+        , "struct W<T> { addr: Addr<Int>, x: T, ghost blk: Block<Int> } invariant [{ affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }];"
+        , "impl<T> Drop for W<T> { fn drop(self: Self) -> Int { return Addr::free(self.addr, self.blk); }; };"
+        , "impl<T> W<T> { fn new(x: T) -> Self { (a, b) = Addr::alloc(1); return Self { addr: a, x: x, blk: b }; }; };"
+        , "trait Sz { fn sz(self: &Self) -> Int; };"
+        , "impl Sz for H { fn sz(self: &Self) -> Int { return size(self.xs); }; };"
+        , "fn \233chec<T: Sz>(w: W<T>, w2: W<T>) -> Int { v = w.x; w = w2; return v.sz(); };"
+        , "return \233chec(W::new(H::new()), W::new(H::new()));"
+        ]
+    runBinary binary = readProcessOutput (proc binary []) ""
     trim = reverse . dropWhile (`elem` "\r\n") . reverse
     create = do
         tmp <- getTemporaryDirectory
@@ -456,6 +524,61 @@ testCliConfiguredSources = TestCase "real CLI isolates standalone/stdin roots an
         removeFile path
         createDirectory path
         pure path
+
+testCliFrontendAuthority :: FilePath -> [String] -> FilePath -> FilePath -> FilePath -> FilePath -> IO TestResult
+testCliFrontendAuthority root config entry dependency splitCli fusedCli = do
+    seed <- frontendSeedBytes
+    cache <- cacheDirectory
+    case (seed, cache) of
+        (Error e, _) -> pure (Just e)
+        (_, Error e) -> pure (Just e)
+        (Ok bytes, Ok toolsDir) -> do
+            let cacheHome = root </> "authority-cache"
+                tools = cacheHome </> "tersus"
+                tmp = root </> "authority-tmp"
+                override = root </> "frontend.ll"
+                envOverrides = [("XDG_CACHE_HOME", cacheHome), ("TMPDIR", tmp), ("TERSUS_FRONTEND_SEED_FILE", override)]
+            createDirectoryIfMissing True tools
+            createDirectory tmp
+            names <- listDirectory toolsDir
+            forM_ names $ \name -> do
+                let from = toolsDir </> name
+                regular <- doesFileExist from
+                when (regular && not (".lock" `isSuffixOf` name)) $ copyFileWithMetadata from (tools </> name)
+            inherited <- getEnvironment
+            let environment = envOverrides ++ filter ((`notElem` map fst envOverrides) . fst) inherited
+                invoke compiler args = do
+                    outcome <- timeout (180 * 1000000) $ readProcessOutput
+                        (proc compiler (config ++ args ++ ["+RTS", "-N2", "-RTS"])){env = Just environment} ""
+                    case outcome of
+                        Just result -> pure result
+                        Nothing -> fail ("frontend authority CLI timed out: " ++ unwords (compiler : args))
+                llvm compiler = invoke compiler ["llvm", entry]
+                refuse phase needle compiler = do
+                    let output = root </> (phase ++ "-refused.exe")
+                    (code, out, err) <- invoke compiler ["build", entry, "-o", output]
+                    published <- doesFileExist output
+                    pure $ if code == ExitFailure 1 && null out && needle `isInfixOf` err && not published
+                        then Nothing
+                        else Just (phase ++ " " ++ compiler ++ ": expected refusal without output; got "
+                            ++ show (code, take 200 out, err, published))
+            B.writeFile override bytes
+            initial <- llvm splitCli
+            case initial of
+                (ExitSuccess, ir, "") | not (null ir) -> do
+                    let compilers = [splitCli, fusedCli]
+                    modified <- getModificationTime override
+                    B.writeFile override (B.cons (B.head bytes + 1) (B.tail bytes))
+                    setModificationTime override modified
+                    corrupt <- mapM (refuse "corrupt" "does not match bootstrap/frontend.sha256") compilers
+                    removeFile override
+                    missing <- mapM (refuse "missing" "Could not verify the frontend bootstrap seed") compilers
+                    B.writeFile override bytes
+                    repaired <- mapM llvm compilers
+                    writeFile dependency "fn answer() -> Int [{ }] [{ affirm return = 43; }] { return 42; };"
+                    badProofs <- mapM (refuse "imported-proof" "Could not prove: return = 43") compilers
+                    pure (foldr orElse (testAssertEq repaired [initial, initial]) (corrupt ++ missing ++ badProofs))
+                (code, out, err) -> pure (Just ("could not prime split LLVM: " ++ show (code, take 200 out, err)))
 
 testCli :: Test
 testCli = TestList "testCli" [testCliReadsUtf8, testCliStdinStaysOpen, testCliConfiguredSources, testCliCases]

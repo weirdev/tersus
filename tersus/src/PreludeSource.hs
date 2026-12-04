@@ -349,6 +349,7 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/ownership/ownership.tersus"
                 , "lib/mir/ownership/mono.tersus"
                 , "lib/mir/ownership/fused.tersus"
+                , "lib/mir/ownership/reachrows.tersus"
                 , "lib/mir/ownership/common.tersus"
                 , "lib/mir/ownership/analysis.tersus"
                 , "lib/mir/ownership/rewrite.tersus"
