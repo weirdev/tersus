@@ -3,11 +3,13 @@ module TestTersus (main, allGroups) where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, modifyMVar_, newMVar)
-import Control.Exception (SomeException, displayException, evaluate, mask, try)
+import Control.Exception (SomeException, displayException, evaluate, finally, mask, try)
 import Control.Monad (forM, forM_, unless, void, when)
 import Data.List (foldl', isPrefixOf)
 import GHC.Clock (getMonotonicTime)
+import qualified ElaboratorTool
 import qualified MirHousekeeping
+import qualified MirPass
 import Native (availableProcessors, readProcessOutput, withSpawnedProcess)
 import Utils (Result (..))
 import qualified ValidatorNative
@@ -93,16 +95,18 @@ import TestStdGraph (testStdGraph)
 import TestFreestanding (testFreestanding, testSeedInput)
 
 main :: IO ()
-main = do
-    hSetBuffering stdout LineBuffering
-    warmMode <- lookupEnv "TERSUS_TEST_WARM_TOOLS"
-    if warmMode == Just "1"
-        then do
-            res <- ValidatorNative.warmNativeTools
-            case res of
-                Ok () -> pure ()
-                Error e -> hPutStr stderr ("Warm tool preparation failed: " ++ e ++ "\n") >> exitFailure
-        else runTestMain
+main =
+    ( do
+        hSetBuffering stdout LineBuffering
+        warmMode <- lookupEnv "TERSUS_TEST_WARM_TOOLS"
+        if warmMode == Just "1"
+            then do
+                res <- ValidatorNative.warmNativeTools
+                case res of
+                    Ok () -> pure ()
+                    Error e -> hPutStr stderr ("Warm tool preparation failed: " ++ e ++ "\n") >> exitFailure
+            else runTestMain
+    ) `finally` (ElaboratorTool.closeAllWorkers >> MirPass.closeAllWorkers)
 
 runTestMain :: IO ()
 runTestMain = do

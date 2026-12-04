@@ -20,11 +20,12 @@ module ElaboratorTool
     , bootstrapLoaderFor
     , usesFrontendSeed
     , sourceLoader
+    , closeAllWorkers
     ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
-import Control.Exception (IOException, bracket_, finally, mask, mask_, onException, try)
+import Control.Exception (IOException, SomeException, bracketOnError, bracket_, finally, mask, mask_, onException, try)
 import qualified Data.ByteString.Char8 as B
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (dropWhileEnd, isInfixOf)
@@ -35,15 +36,16 @@ import System.Exit (ExitCode (..))
 import System.IO (BufferMode (..), Handle, IOMode (ReadMode), hClose, hFlush, hPutStrLn, hSetBinaryMode, hSetBuffering, stderr, withBinaryFile)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFileStatus, modificationTime, statusChangeTime)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, fdToHandle, setFdOption)
 import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
-import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), cleanupProcess, proc, waitForProcess, withCreateProcess)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc, waitForProcess, withCreateProcess)
 import System.Timeout (timeout)
 
 import BuiltinTable (builtinTableText)
 import ElaborateRequest
 import {-# SOURCE #-} ElaboratorNative (frontendStage, productionTools)
 import Hash (fingerprint)
-import Native (availableProcessors, raiseStack, spawnShared, withPipeReader)
+import Native (availableProcessors, raiseStack, spawnShared, stopOwnedProcess, withPipeReader)
 import PreludeSource (elaboratePackageFiles, frontendSeedSources)
 import qualified ParserSeed
 import Seed (cachedFrontendSeed, cachedParserSeed, cachedParserSeedWith, selectFrontendSeed)
@@ -68,7 +70,7 @@ isNativeBinary :: FilePath -> IO Bool
 isNativeBinary exe = do
     hdr <- try (withBinaryFile exe ReadMode (`B.hGet` 4)) :: IO (Either IOException B.ByteString)
     pure $ case hdr of
-        Right bs -> bs == B.pack "\x7fELF"
+        Right bs -> bs == B.pack "\x7f\&ELF"
         Left _ -> False
 
 executableKey :: FilePath -> IO (Maybe ExeKey)
@@ -124,37 +126,70 @@ getExePool key = modifyMVar workerPools $ \pools -> case Map.lookup key pools of
         let pool = ExePool idle slots
         pure (Map.insert key pool pools, pool)
 
+newCloexecPipe :: IO (Handle, Handle)
+newCloexecPipe = mask_ $ do
+    (rFd, wFd) <- createPipe
+    setFdOption rFd CloseOnExec True `onException` (closeFd rFd >> closeFd wFd)
+    setFdOption wFd CloseOnExec True `onException` (closeFd rFd >> closeFd wFd)
+    rH <- fdToHandle rFd `onException` (closeFd rFd >> closeFd wFd)
+    wH <- fdToHandle wFd `onException` (hClose rH >> closeFd wFd)
+    hSetBinaryMode rH True
+    hSetBinaryMode wH True
+    pure (rH, wH)
+
+closeQuietly :: Handle -> IO ()
+closeQuietly h = do
+    _ <- try (hClose h) :: IO (Either IOException ())
+    pure ()
+
 closeWorker :: Worker -> IO ()
 closeWorker w = mask_ $ do
-    _ <- try (cleanupProcess (Just (wIn w), Just (wOut w), Just (wErr w), wProc w)) :: IO (Either IOException ())
+    closeQuietly (wIn w)
+    closeQuietly (wOut w)
+    closeQuietly (wErr w)
+    _ <- try (stopOwnedProcess False (wProc w)) :: IO (Either SomeException ())
     pure ()
+
+closeAllWorkers :: IO ()
+closeAllWorkers = mask_ $ do
+    pools <- modifyMVar workerPools $ \m -> pure (Map.empty, Map.elems m)
+    mapM_ (\pool -> modifyMVar (epIdle pool) (\ws -> pure ([], ws)) >>= mapM_ closeWorker) pools
 
 spawnWorker :: FilePath -> IO (Either String Worker)
 spawnWorker exe = do
-    created <- try (spawnShared (proc "/bin/sh" ["-c", raiseStack, exe, "worker"]){std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
-    case created of
-        Left e -> pure (Left (show e))
-        Right (Just hin, Just hout, Just herr, ph) -> do
-            mapM_ (`hSetBinaryMode` True) [hin, hout, herr]
-            hSetBuffering hin (BlockBuffering Nothing)
-            hSetBuffering hout (BlockBuffering Nothing)
-            seenRef <- newIORef Set.empty
-            let w = Worker hin hout herr ph seenRef
-            ok <- try (timeout 5000000 $ do
-                B.hPut hin (B.pack "tersus-worker-hello 1\n")
-                hFlush hin
-                line <- B.hGetLine hout
-                pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))
-            case ok of
-                Right (Just True) -> do
-                    recordStat (0, 1, 0, 0, 0)
-                    pure (Right w)
-                _ -> do
-                    closeWorker w
-                    pure (Left "worker mode not supported")
-        Right handles -> do
-            _ <- try (cleanupProcess handles) :: IO (Either IOException ())
-            pure (Left "no pipes to the elaborator worker")
+    outcome <- try $
+        bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hInR, hInW) ->
+            bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hOutR, hOutW) ->
+                bracketOnError newCloexecPipe (\(r, w) -> closeQuietly r >> closeQuietly w) $ \(hErrR, hErrW) -> do
+                    (_, _, _, ph) <-
+                        spawnShared
+                            (proc "/bin/sh" ["-c", raiseStack, exe, "worker"])
+                                { std_in = UseHandle hInR
+                                , std_out = UseHandle hOutW
+                                , std_err = UseHandle hErrW
+                                }
+                    closeQuietly hInR
+                    closeQuietly hOutW
+                    closeQuietly hErrW
+                    hSetBuffering hInW (BlockBuffering Nothing)
+                    hSetBuffering hOutR (BlockBuffering Nothing)
+                    seenRef <- newIORef Set.empty
+                    let w = Worker hInW hOutR hErrR ph seenRef
+                    ok <- try (timeout 5000000 $ do
+                        B.hPut hInW (B.pack "tersus-worker-hello 1\n")
+                        hFlush hInW
+                        line <- B.hGetLine hOutR
+                        pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))
+                    case ok of
+                        Right (Just True) -> do
+                            recordStat (0, 1, 0, 0, 0)
+                            pure (Right w)
+                        _ -> do
+                            closeWorker w
+                            pure (Left "worker mode not supported")
+    pure $ case outcome :: Either SomeException (Either String Worker) of
+        Right res -> res
+        Left e -> Left (show e)
 
 callWorker :: Worker -> B.ByteString -> IO (Either String [B.ByteString])
 callWorker w payload = do
