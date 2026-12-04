@@ -55,6 +55,7 @@ import TestMirOwnership
 import TestMirMono
 import TestMirMonoOwnership
 import TestMirValidationMono
+import TestMirMoves
 import TestMirFusedPasses
 import TestMirEncodeCore
 import TestMirLists (testMirLists)
@@ -234,6 +235,8 @@ originalGroups =
     , testMirMono
     , testMirMonoOwnership
     , testMirValidationMono
+    , testMirMoves
+    , testMirMovesProof
     , testMirFusedPasses
     , testMirEncodeCore
     , testOwnershipMetadata
@@ -337,7 +340,7 @@ runInParallel jobs names = do
                         putStrLn ("[START] " ++ name)
                         -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
-                        let host = "testHostValidation:" `isPrefixOf` name
+                        let host = "testHostValidation:" `isPrefixOf` name || name == "testMirMovesProof"
                             compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
