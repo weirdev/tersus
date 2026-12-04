@@ -19,7 +19,6 @@ import qualified Mir as M
 import MirData (readCheckedLowered)
 import MirEval (MirValue (..))
 import MirHousekeeping (emitterForIdentity, emitterIdentity, eraseGhosts, ownedToolWith, toolProgram, validationEntry)
-import MirMoves (liveness)
 import MirPass
     ( parseValidationEncodeResponse
     , parseValidationEncodeResponseBytes
@@ -400,11 +399,45 @@ localLivenessParity name = withProbe $ \exe -> case localLivenessFixture name of
         pure (testAssertEq actual (ExitSuccess, expected, ""))
 
 localLivenessFixture :: String -> Result (String, String) String
-localLivenessFixture name = scalarFixture id program `bindResult` \(input, decoded) ->
-    let targetFn = if name == "main" then M.progMain decoded else M.progFunctions decoded Map.! name
-        (afters, outs) = liveness targetFn
-    in Ok (input, formatLiveness (afters, outs))
+localLivenessFixture name = scalarFixture id program `bindResult` \(input, _) ->
+    case name of
+        "cfg" -> Ok (input, expectedCfg)
+        "main" -> Ok (input, expectedMain)
+        _ -> Error ("unknown liveness fixture: " ++ name)
   where
+    expectedCfg = unlines
+        [ "out 0 3 4 6 8"
+        , "after 0 3 4 6 8"
+        , "out 2 3 4 6 8"
+        , "after 0 3 4 6 8"
+        , "out 10 3 6 8 12"
+        , "after 0 3 6 8"
+        , "out 11 3 4 6 8"
+        , "after 0 3 6 8"
+        , "after 1 3 4 6 8"
+        , "out 15 4"
+        , "out 20"
+        , "after 0"
+        , "after 1"
+        , "out 40 3 6 8 12"
+        , "after 0 3 6 8 12"
+        , "out 50"
+        , "after 0 28"
+        , "after 1"
+        ]
+    expectedMain = unlines
+        [ "out 0"
+        , "after 0 2 3 7 9 10 11 19 22 25"
+        , "after 1 3 5 7 9 10 11 19 22 25"
+        , "after 2 3 9 19 22 25"
+        , "after 3 9 16 19 22 25"
+        , "after 4 17 19 22 25"
+        , "after 5 18 22 25"
+        , "after 6 20 25"
+        , "after 7 21"
+        , "after 8 21"
+        , "after 9"
+        ]
     l = M.Local
     bb = M.BlockId
     copy = M.Copy . l

@@ -14,7 +14,7 @@ import qualified Data.Set as Set
 
 import Mir
 import MirEval (MirValue (..), runProgram)
-import MirMoves (Role (..), operandLocal, roles)
+import MirMoves (operandLocal)
 import MirHousekeeping (expandRefWrites, insertOwnership, verifyProgram)
 import Compile (lowerSource)
 import Modules (LoadResult (..))
@@ -1395,8 +1395,7 @@ referenceModelTests =
 
 borrowedRootTests :: [Test]
 borrowedRootTests =
-    [ testCase "a borrow reads its owner and indexes" (testAssertTrue (roles (Borrow (Local 1) [RefIndex (Copy (Local 2))] False) == [(Copy (Local 1), Read), (Copy (Local 2), Read)]))
-    , testCase "a field stays in its owner through the reference's last use" $
+    [ testCase "a field stays in its owner through the reference's last use" $
         own [(Local 1, TNamed "Holder" []), (Local 2, TRef list), (Local 3, list), (Local 4, TInt), (Local 5, list)]
                 [ (BlockId 0, BasicBlock
                     [ Assign (Local 2) (Borrow (Local 1) [RefField "Holder" "xs"] False)
