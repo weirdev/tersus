@@ -57,6 +57,7 @@ import TestMirMonoOwnership
 import TestMirValidationMono
 import TestMirFusedPasses
 import TestMirEncodeCore
+import TestMirLists (testMirLists)
 import TestMirEval
 import TestMirReader
 import TestMirVerify
@@ -249,6 +250,7 @@ originalGroups =
     , testMirVerifyPrograms
     , testMirEmit
     , testMirEmitPrograms
+    , testMirLists
     , testBootstrap
     , testEmitterProvenance
     , testEq

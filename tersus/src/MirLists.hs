@@ -3,6 +3,10 @@
 module MirLists
     ( lowerLists
     , lowerListsWith
+    , ListLoweringPlan (..)
+    , planListLowering
+    , finishListLowering
+    , rewriteLists
     , hasLists
     , ownerSourceId
     ) where
@@ -125,9 +129,21 @@ lowerLists = lowerListsWith linkWithLibraries
 -- (the linker is given the compiler's library units, whose functions with bounds are validated where the program uses them, and
 -- the program's own)
 lowerListsWith :: ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
-lowerListsWith linker library program
-    | not (hasLists program) = Ok program
-    | otherwise = library `bindResult` \units -> mapResult completeErasedInstances (linker (selected units) [(ModuleId "native" Nothing, completeErasedInstances (lowered units))])
+lowerListsWith linker library program =
+    planListLowering library program `bindResult` \plan -> case plan of
+        Nothing -> Ok program
+        Just (ListLoweringPlan selected replaced) ->
+            finishListLowering linker selected (rewriteLists replaced program)
+
+data ListLoweringPlan = ListLoweringPlan
+    { listStorageUnits :: [(ModuleId, Program)]
+    , listReplacedOwners :: Set.Set Name
+    }
+
+planListLowering :: Result [(ModuleId, Program)] String -> Program -> Result (Maybe ListLoweringPlan) String
+planListLowering library program
+    | not (hasLists program) = Ok Nothing
+    | otherwise = mapResult (\units -> Just (ListLoweringPlan (selected units) (ownedNames units))) library
   where
     ownerId = libModuleId "core"
     sources units = Map.unions [progFunctions unit | (modu, unit) <- units, modu == ownerSourceId]
@@ -158,13 +174,21 @@ lowerListsWith linker library program
             }
         )
     selected units = [selectCore units pair | pair@(modu, _) <- units, modu == ownerId]
-    lowered units =
-        program
-            { progTypes = Map.fromList [(renameName renames n, renameDecl d) | (n, d) <- Map.toList (progTypes program), Set.notMember n boxedArrays]
-            , progFunctions = Map.map (lowerFunction renames program) (Map.withoutKeys (progFunctions program) (ownedNames units))
-            , progMain = lowerFunction renames program (progMain program)
-            , progGenerics = Map.map (\(params, fields) -> (params, [(f, listType st t) | (f, t) <- fields])) (progGenerics program)
-            }
+
+finishListLowering :: ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> [(ModuleId, Program)] -> Program -> Result Program String
+finishListLowering linker selected lowered =
+    mapResult completeErasedInstances (linker selected [(ModuleId "native" Nothing, completeErasedInstances lowered)])
+
+rewriteLists :: Set.Set Name -> Program -> Program
+rewriteLists replaced program =
+    program
+        { progTypes = Map.fromList [(renameName renames n, renameDecl d) | (n, d) <- Map.toList (progTypes program), Set.notMember n boxedArrays]
+        , progFunctions = Map.map (lowerFunction renames program) (Map.withoutKeys (progFunctions program) replaced)
+        , progMain = lowerFunction renames program (progMain program)
+        , progGenerics = Map.map (\(params, fields) -> (params, [(f, listType st t) | (f, t) <- fields])) (progGenerics program)
+        }
+  where
+    st = progStorage program
     -- (a Box of an array is held as a list of its elements, so no value is of the Box's own instance, whose size may be
     -- one no use decided)
     boxedArrays = Map.keysSet (Map.filter (\ty -> case boxContent st ty of Just TArrayOf{} -> True; _ -> False) (namedTypesByName program))
