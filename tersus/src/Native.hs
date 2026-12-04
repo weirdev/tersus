@@ -47,8 +47,9 @@ import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.Chan (newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, withMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
+import Control.Concurrent.QSemN (QSemN, newQSemN, signalQSemN, waitQSemN)
 import Control.Exception (Exception (..), IOException, SomeException, bracket, bracketOnError, bracket_, evaluate, finally, mask, mask_, onException, throwIO, try)
-import Control.Monad (forM, forM_, replicateM_, when)
+import Control.Monad (forM, forM_, when)
 import Data.Char (isHexDigit)
 import Data.List (foldl', isInfixOf, isPrefixOf, isSuffixOf, sortOn)
 import Data.Maybe (isJust)
@@ -247,9 +248,18 @@ runFreestanding checked ir args = do
                 Ok <$> waitOwnedProcess (proc exe args){create_group = not terminal, delegate_ctlc = terminal})
         `finally` removeIfExists exe
 
+{-# NOINLINE clangCompileSlotCapacity #-}
+clangCompileSlotCapacity :: Int
+clangCompileSlotCapacity = unsafePerformIO (max 1 <$> availableProcessors)
+
 {-# NOINLINE clangCompileSlots #-}
-clangCompileSlots :: QSem
-clangCompileSlots = unsafePerformIO (availableProcessors >>= newQSem . max 1)
+clangCompileSlots :: QSemN
+clangCompileSlots = unsafePerformIO (newQSemN clangCompileSlotCapacity)
+
+withCompileSlots :: Int -> IO a -> IO a
+withCompileSlots n =
+    let k = max 1 (min clangCompileSlotCapacity n)
+     in bracket_ (waitQSemN clangCompileSlots k) (signalQSemN clangCompileSlots k)
 
 -- Each ThinLTO link runs --thinlto-jobs=N across all cores, so serialize links to avoid oversubscription.
 {-# NOINLINE lldLinkSlot #-}
@@ -293,7 +303,7 @@ buildSingle hosted opt extraFlags coreObj shimObj output ir = do
                 [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"]
                     ++ extraFlags
                     ++ ["-c", "-o", progObj, irFile]
-        (c1, o1, e1) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots)
+        (c1, o1, e1) <- withCompileSlots 1
             (runCommandWithInputFull "clang" compileFlags "")
         case c1 of
             ExitFailure _ -> pure (Error ("clang failed:\n" ++ o1 ++ e1))
@@ -302,7 +312,7 @@ buildSingle hosted opt extraFlags coreObj shimObj output ir = do
                         if hosted
                             then ["-o", output, progObj, coreObj, shimObj]
                             else ["-nostdlib", "-static", "-o", output, progObj, coreObj, shimObj]
-                (c2, o2, e2) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots)
+                (c2, o2, e2) <- withCompileSlots 1
                     (runCommandWithInputFull "clang" linkFlags "")
                 pure $ case c2 of
                     ExitSuccess -> Ok ()
@@ -321,7 +331,7 @@ buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks = do
             return (ll, ll ++ ".o"))
         (\pairs -> forM_ pairs $ \(ll, obj) -> removeIfPresent ll >> removeIfPresent obj)
         (\pairs -> do
-            let compileOne (ll, obj) = bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $ do
+            let compileOne (ll, obj) = withCompileSlots 1 $ do
                     let compileFlags = [opt, "-flto=thin", "-ffreestanding", "-fno-builtin", "-Wno-override-module"] ++ extraFlags ++ ["-c", ll, "-o", obj]
                     (code, out, err) <- runCommandWithInputFull "clang" compileFlags ""
                     return $ case code of
@@ -341,7 +351,7 @@ buildSplitThinLto procs hosted opt extraFlags coreObj shimObj output chunks = do
                                 ++ objects
                                 ++ [coreObj, shimObj]
                     (code, out, err) <- bracket_ (waitQSem lldLinkSlot) (signalQSem lldLinkSlot) $
-                        bracket_ (replicateM_ (max 1 procs) (waitQSem clangCompileSlots)) (replicateM_ (max 1 procs) (signalQSem clangCompileSlots)) $
+                        withCompileSlots (max 1 procs) $
                             runCommandWithInputFull "clang" linkFlags ""
                     return $ case code of
                         ExitSuccess -> Ok ()
@@ -357,7 +367,7 @@ buildSplitPlain procs hosted opt extraFlags coreObj shimObj output chunks = do
             return (ll, ll ++ ".o"))
         (\pairs -> forM_ pairs $ \(ll, obj) -> removeIfPresent ll >> removeIfPresent obj)
         (\pairs -> do
-            let compileOne (ll, obj) = bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $ do
+            let compileOne (ll, obj) = withCompileSlots 1 $ do
                     let compileFlags = [opt, "-ffreestanding", "-fno-builtin", "-Wno-override-module"] ++ extraFlags ++ ["-c", ll, "-o", obj]
                     (code, out, err) <- runCommandWithInputFull "clang" compileFlags ""
                     return $ case code of
@@ -375,7 +385,7 @@ buildSplitPlain procs hosted opt extraFlags coreObj shimObj output chunks = do
                                 ++ ["-o", output]
                                 ++ objects
                                 ++ [coreObj, shimObj]
-                    (code, out, err) <- bracket_ (waitQSem clangCompileSlots) (signalQSem clangCompileSlots) $
+                    (code, out, err) <- withCompileSlots 1 $
                         runCommandWithInputFull "clang" linkFlags ""
                     return $ case code of
                         ExitSuccess -> Ok ()
