@@ -119,6 +119,11 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `mir/link/` uses the same complete MIR3 codec for `pass link`; the Haskell
     `Link` wrapper uses the pinned emitter seed to avoid cycling through stage 1.
     `TestLink` checks canonical MIR3 fingerprints and exact Link refusals.
+    `mir/moves/` (`pass moves`, `pass finish-lowered`, `pass check-spawns`)
+    and `mir/lists/` (`pass lower-lists`) are dispatched from the same pinned
+    emitter seed; the retired Haskell move checker in `MirMoves.hs` and list/Box
+    rewriter in `MirLists.hs` are deleted, leaving thin native-pass bridges
+    (plus `MirLists`'s `hasLists` check and storage-unit linking).
     The emitter's declaration-only `types.tersus`,
     `values.tersus`, `operations.tersus`, `functions.tersus` and
     `helpers.tersus` files are siblings of `emit.tersus` in one `mir::emit`
