@@ -1,7 +1,7 @@
 module TestMirLists (testMirLists) where
 
 import Control.Exception (bracket)
-import Data.List (findIndex, nub)
+import Data.List (findIndex, isPrefixOf, nub, tails)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Directory (getTemporaryDirectory, removeDirectoryRecursive)
@@ -13,7 +13,7 @@ import ElaboratorTool (bootstrapLoader)
 import Freestanding (auditFreestandingBinary, buildFreestanding)
 import LibPackage (compileLibPackageWith)
 import Link (linkWithLibraries)
-import Mir (Program (..), lowProgram)
+import Mir (BasicBlock (..), BlockId (..), Constant (..), Function (..), Local (..), Operand (..), Program (..), Rvalue (..), Statement (..), Terminator (..), lowProgram)
 import MirData (readCheckedLowered)
 import MirHousekeeping (Tool (..), emitFusedWith, eraseGhosts, listLibrary, prepareStorageInputWith, verifyProgram)
 import MirLists (ListLoweringPlan (..), finishListLowering, lowerLists, planListLowering, rewriteLists)
@@ -39,17 +39,43 @@ testMirLists = TestCase "testMirLists" $ do
         case built of
             Error e -> pure (Just e)
             Ok () -> do
+                let refused = (ExitSuccess, "1\n", "lower-lists: expected one complete MIR3 program\n")
                 bad <- runWithInputFull exe "pass lower-lists\ntersus-mir 3\n"
-                if bad /= (ExitSuccess, "1\n", "lower-lists: expected one complete MIR3 program\n")
+                boundary <- checkConstantFieldLabel exe refused
+                if bad /= refused
                     then pure (Just ("unexpected malformed MIR3 reply: " ++ show bad))
-                    else do
-                        units <- listLibrary
-                        results <- mapM (runCase exe units) corpus
-                        let ok = [raw | Right raw <- results]
-                            failures = [e | Left e <- results]
-                        putStrLn ("lower-lists parity: " ++ show (length ok) ++ "/" ++ show (length results)
-                            ++ " exact canonical MIR3 before and after linking; " ++ show (length (filter id ok)) ++ " exact raw pre-link replies")
-                        pure $ if null failures then Nothing else Just (unlines failures)
+                    else case boundary of
+                        Just e -> pure (Just e)
+                        Nothing -> do
+                            units <- listLibrary
+                            results <- mapM (runCase exe units) corpus
+                            let ok = [raw | Right raw <- results]
+                                failures = [e | Left e <- results]
+                            putStrLn ("lower-lists parity: " ++ show (length ok) ++ "/" ++ show (length results)
+                                ++ " exact canonical MIR3 before and after linking; " ++ show (length (filter id ok)) ++ " exact raw pre-link replies")
+                            pure $ if null failures then Nothing else Just (unlines failures)
+
+checkConstantFieldLabel :: FilePath -> (ExitCode, String, String) -> IO TestResult
+checkConstantFieldLabel exe refused = do
+    fixture <- validatedOnce "struct Packet { payload: List<Int> }; return Packet { payload: [1, 2] };"
+    let withConstant p =
+            let entry = progMain p
+                value = Const (CData "Packet" [("payload", CList [CInt 1, CInt 2])])
+                blocks = Map.singleton (BlockId 0) (BasicBlock [Assign (Local 0) (Use value)] Return)
+             in p{progMain = entry{fnBlocks = blocks}}
+        label = "\"payload\" list 2 int 1 int 2"
+    case fixture `bindResult` eraseGhosts `bindResult` (programData . withConstant) of
+        Error e -> pure (Just ("constant-field fixture: " ++ e))
+        Ok wire -> case findIndex (isPrefixOf label) (tails wire) of
+            Nothing -> pure (Just "constant-field fixture is missing the quoted field label")
+            Just at -> do
+                let request = "pass lower-lists\n"
+                    malformed = take at wire ++ "payload" ++ drop (at + length "\"payload\"") wire
+                (code, accepted, err) <- runWithInputFull exe (request ++ wire)
+                rejected <- runWithInputFull exe (request ++ malformed)
+                pure $ case readCheckedLowered accepted of
+                    Ok _ | code == ExitSuccess && null err -> testAssertEq rejected refused
+                    _ -> Just ("quoted constant-field fixture refused: " ++ show (code, err))
 
 corpus :: [(String, IO (Result Program String))]
 corpus =
