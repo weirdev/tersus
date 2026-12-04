@@ -188,7 +188,7 @@ elaboratorChecks = pure $ case Mod.loadFromEntry (Mod.resolverFromFiles files) e
     Right _ -> Just "the fixture is standalone"
   where
     entry = "lib/elaborate/elaborate.tersus"
-    marker = "mode = \"\";"
+    marker = "if runElaborator() != 0 { return 1; };"
     files = [(path, if path == entry then unlines (map imported (takeWhile (/= marker) (lines text))) ++ source else text) | (path, text) <- elaboratePackageFiles]
     imported l
         | "import data::codec::codec { " `isPrefixOf` l = "import data::codec::codec { typeAt, " ++ drop (length "import data::codec::codec { ") l
