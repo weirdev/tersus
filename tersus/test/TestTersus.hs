@@ -139,6 +139,9 @@ runTests args = case parseArguments args >>= select of
                     then runInParallel jobs names
                     else runInProcess overlap selected
             when (argumentChild arguments) $ do
+                -- Reap persistent workers before sampling getProcessTimes/RUSAGE_CHILDREN so their CPU and peak RSS are included.
+                ElaboratorTool.closeAllWorkers
+                MirPass.closeAllWorkers
                 -- (what the group's process and the processes it waited for used, which the parent's [TIME] does not
                 -- say on a runner shared with other groups; dev/ci_weights.py reads it)
                 times <- getProcessTimes

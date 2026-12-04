@@ -33,7 +33,7 @@ module MirPass
     ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (IOException, SomeException, bracketOnError, mask, mask_, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, fromException, mask, mask_, onException, throwIO, try)
 import Data.Char (isSpace)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
@@ -217,7 +217,9 @@ startWorker exe = do
                         else closeWorker worker >> pure Nothing
     case outcome :: Either SomeException (Maybe Worker) of
         Right res -> pure res
-        Left _ -> pure Nothing
+        Left e -> case fromException e :: Maybe SomeAsyncException of
+            Just _ -> throwIO e
+            Nothing -> pure Nothing
 
 checkoutWorker :: FilePath -> ExeKey -> IO (Maybe Worker)
 checkoutWorker exe key = do
