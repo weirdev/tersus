@@ -1,6 +1,6 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::codec::codec { Token, parseInt };
+import data::codec::codec { Token };
 import mir::full::full { FullBlock };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd };
 import mir::encode::wire { FnInfo, fnTableIndex };
@@ -11,7 +11,7 @@ import mir::encode::analysis {
     LocalBlockLiveness, localLiveness
 };
 import mir::moves::base {
-    Step, Place, Pos, noPos, samePlace, placeKey, placeListHas,
+    Step, Place, Pos, noPos, samePlace, decimalBefore, placeKey, placeListHas,
     nubPlaces, unionPlacesList, sortPlaces, overlaps, containsPlace, concatSteps, takeSteps,
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
@@ -56,12 +56,35 @@ fn isAllDigits(s: &String) -> Bool ~ {
     return true;
 };
 
-fn constIntOf(op: &List<Token>) -> OptInt ~ {
-    if wordIs(op, 0, "const") && wordIs(op, 1, "int") {
-        r = integerAt(op, 2);
-        if r.ok { return OptInt { found: true, value: r.value }; };
+fn canonicalInt(raw: &String) -> OptStr ~ {
+    n = size(raw.bytes);
+    if n = 0 { return OptStr { found: false, value: "" }; };
+    neg = false;
+    start = 0;
+    if toInt(get(raw.bytes, 0)) = 45 {
+        neg = true;
+        start = 1;
     };
-    return OptInt { found: false, value: 0 };
+    if start >= n { return OptStr { found: false, value: "" }; };
+    for i in start..n {
+        b = toInt(get(raw.bytes, i));
+        if b < 48 || b > 57 { return OptStr { found: false, value: "" }; };
+    };
+    firstNonZero = start;
+    while firstNonZero < n - 1 && toInt(get(raw.bytes, firstNonZero)) = 48 [{ affirm firstNonZero >= start; affirm firstNonZero < n; }] ~ {
+        firstNonZero = firstNonZero + 1;
+    };
+    if firstNonZero < 0 || firstNonZero >= n { return OptStr { found: false, value: "" }; };
+    digits = raw.slice(firstNonZero, n);
+    if digits = "0" || !neg { return OptStr { found: true, value: digits }; };
+    return OptStr { found: true, value: "-".concat(&digits) };
+};
+
+fn constIntOf(op: &List<Token>) -> OptStr ~ {
+    if wordIs(op, 0, "const") && wordIs(op, 1, "int") && size(op) >= 3 && !get(op, 2).quoted {
+        return canonicalInt(&get(op, 2).text);
+    };
+    return OptStr { found: false, value: "" };
 };
 
 fn refStepOf(rs: &RefStepVal) -> Step ~ {
@@ -74,7 +97,7 @@ fn refStepOf(rs: &RefStepVal) -> Step ~ {
     };
 };
 
-fn refStepConst(consts: &HashMap<Int, Int>, rs: &RefStepVal) -> Step ~ {
+fn refStepConst(consts: &HashMap<Int, String>, rs: &RefStepVal) -> Step ~ {
     match rs {
         RefStepVal::RefField { owner: o, field: f } => { return Step::SField { owner: clone(o), field: clone(f) }; },
         RefStepVal::RefIndex { op: op } => {
@@ -82,9 +105,9 @@ fn refStepConst(consts: &HashMap<Int, Int>, rs: &RefStepVal) -> Step ~ {
             if ci.found { return Step::SElem { hasIdx: true, idx: ci.value }; };
             ol = operandLocalTok(op);
             if ol.found && consts.contains(&ol.value) {
-                return Step::SElem { hasIdx: true, idx: consts.lookup(&ol.value, 0) };
+                return Step::SElem { hasIdx: true, idx: clone(*consts.lookupRef(&ol.value)) };
             };
-            return Step::SElem { hasIdx: false, idx: 0 };
+            return Step::SElem { hasIdx: false, idx: "" };
         },
     };
 };
@@ -95,7 +118,7 @@ fn mapRefSteps(steps: &List<RefStepVal>) -> List<Step> ~ {
     return out;
 };
 
-fn mapRefStepsConst(consts: &HashMap<Int, Int>, steps: &List<RefStepVal>) -> List<Step> ~ {
+fn mapRefStepsConst(consts: &HashMap<Int, String>, steps: &List<RefStepVal>) -> List<Step> ~ {
     out = [];
     for s in steps { out = push(out, refStepConst(consts, s)); };
     return out;
@@ -412,8 +435,8 @@ fn forwardedOutside(fnInfo: &FnInfo, args: &List<List<Token>>, l: Int, q: &Place
     if !(s0 is Step::SField) { return false; };
     sf = s0 as Step::SField;
     if sf.owner != "$pack" || !isAllDigits(&sf.field) { return false; };
-    kp = parseInt(&sf.field);
-    if !kp.ok { return false; };
+    kp = canonicalInt(&sf.field);
+    if !kp.found { return false; };
     k = kp.value;
     n = size(args);
     for i in 0..n {
@@ -421,10 +444,10 @@ fn forwardedOutside(fnInfo: &FnInfo, args: &List<List<Token>>, l: Int, q: &Place
         if ol.found && ol.value = l && i + 1 < n {
             lo = constIntOf(get(args, i + 1));
             if lo.found {
-                if k < lo.value { return true; };
+                if decimalBefore(&k, &lo.value) { return true; };
                 if i + 2 < n {
                     hi = constIntOf(get(args, i + 2));
-                    if hi.found && k >= hi.value { return true; };
+                    if hi.found && !decimalBefore(&k, &hi.value) { return true; };
                 };
             };
         };
@@ -968,7 +991,7 @@ fn sourceLocalOf(line: &List<Token>, rvPos: Int) -> OptInt ~ {
     return OptInt { found: false, value: 0 };
 };
 
-fn stepOfRvalue(consts: &HashMap<Int, Int>, line: &List<Token>, rvPos: Int) -> Step ~ {
+fn stepOfRvalue(consts: &HashMap<Int, String>, line: &List<Token>, rvPos: Int) -> Step ~ {
     tag = textAt(line, rvPos);
     if tag = "deref" { return Step::SDeref; };
     if tag = "readfield" {
@@ -985,7 +1008,7 @@ fn stepOfRvalue(consts: &HashMap<Int, Int>, line: &List<Token>, rvPos: Int) -> S
             };
         };
     };
-    return Step::SElem { hasIdx: false, idx: 0 };
+    return Step::SElem { hasIdx: false, idx: "" };
 };
 
 fn readOutSourceOf(line: &List<Token>, rvPos: Int) -> OptInt ~ {
@@ -1809,7 +1832,7 @@ fn assignStmt(
         if ci.found { constsOut = constsOut.insert(d, ci.value); }
         else {
             ol = operandLocalAt(line, rvPos + 1);
-            if ol.found && constsOut.contains(&ol.value) { constsOut = constsOut.insert(d, constsOut.lookup(&ol.value, 0)); }
+            if ol.found && constsOut.contains(&ol.value) { constsOut = constsOut.insert(d, clone(*constsOut.lookupRef(&ol.value))); }
             else { constsOut = constsOut.remove(&d); };
         };
     } else {

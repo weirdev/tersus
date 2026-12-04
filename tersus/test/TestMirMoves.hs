@@ -1,7 +1,9 @@
+{-# LANGUAGE PatternSynonyms #-}
+
 module TestMirMoves (testMirMoves, testMirMovesProof) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Data.List (intercalate, isSuffixOf, sort)
+import Data.List (intercalate, isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.Directory (listDirectory)
@@ -11,6 +13,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import DataCodec (quote)
 import ElaboratorTool (bootstrapLoader)
+import Interface (ModuleInterface (..))
 import LibPackage (LibPackage (..), libPackage)
 import qualified Mir as M
 import MirCopiesNameProfile (nameProfilePrefix)
@@ -20,13 +23,14 @@ import MirMoves (checkSpawns, finishLowered)
 import MirPass (programData)
 import qualified Modules
 import qualified Native
-import PackageCompile (CompiledModule (..), CompiledPackage (..), compileModulesUsing, lowerCompiledPackage)
+import PackageCompile (CompiledModule (..), CompiledPackage (..), assumptionsOfPackage, compileModulesUsing, lowerCompiledPackage)
 import PackageData (ModuleId (..), Snapshot (..), defaultLoadOptions, renderModuleId, resolverFromFiles)
 import Pipeline (oneMarkerEach)
 import PreludeSource (toolPackageFiles)
 import Seed (cachedSeed, compilerSnapshotHash)
 import TestHarness
 import TestMirCopiesParity (compareProgram)
+import TestStorage (pattern TList)
 import Types (Type (..))
 import Utils
 import ValidatorNative (validationRefusals)
@@ -333,6 +337,8 @@ checkSpawnsParity = runAll
     , compareCheckSpawns "ref return type refused" spawnLib (spawnFixture "ret_ref" Map.empty TInt (Just (TRef TInt)))
     , compareCheckSpawns "both param and return ref refused" spawnLib (spawnFixture "both_ref" closureRefDecl (TNamed "$closure$1" []) (Just (TMutRef TInt)))
     , compareCheckSpawns "clean spawn accepted" spawnLib (spawnFixture "clean" Map.empty TInt (Just TInt))
+    , checkReversedEnumOrder "reversed enum order Z(ref) before A(int) accepts like Map.toList" (TRef TInt) TInt
+    , checkReversedEnumOrder "reversed enum order Z(int) before A(ref) refuses like Map.toList" TInt (TRef TInt)
     ]
   where
     spawnName = "<std$thread$thread$Thread>::spawn"
@@ -353,6 +359,134 @@ checkSpawnsParity = runAll
                 (Map.singleton (M.BlockId 0) (M.BasicBlock [] M.Return))
                 [] [] [] [] [] M.emptySpec
          in M.Program types (Map.singleton copyName spawnFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    -- Reverse enum record order in raw MIR3 text so enum Z appears before enum A on the wire.
+    checkReversedEnumOrder label zFieldTy aFieldTy =
+        let types = Map.fromList
+                [ ("A", M.EnumDecl [("SharedV", [("v", aFieldTy)])])
+                , ("Z", M.EnumDecl [("SharedV", [("v", zFieldTy)])])
+                ]
+            prog = spawnFixture "rev" types (TVariant "SharedV") (Just TInt)
+         in case programData prog of
+                Error e -> pure (Just (label ++ ": programData failed: " ++ e))
+                Ok input ->
+                    let reversedInput = unlines (swapTypeOrder (lines input))
+                        expected = checkSpawns spawnLib prog
+                     in if reversedInput == input
+                            then pure (Just (label ++ ": test setup failed to reverse enum A/Z order in MIR3"))
+                            else do
+                                res <- runProbeRaw (checkSpawnsRequest spawnLib reversedInput)
+                                pure $ case (expected, res) of
+                                    (Ok expProg, Ok (ExitSuccess, out, "")) ->
+                                        compareProgram expProg{M.progCaptureStorage = Map.empty} out
+                                    (Error expErr, Ok (ExitSuccess, "1\n", err)) ->
+                                        let actualErr = stripTrailingNewline err
+                                         in if actualErr == expErr
+                                                then Nothing
+                                                else Just (label ++ ": diagnostic mismatch\nEXPECTED:\n" ++ expErr ++ "\nACTUAL:\n" ++ actualErr)
+                                    (Ok _, Ok (code, out, err)) ->
+                                        Just (label ++ ": expected Ok, native exited " ++ show code ++ " stderr=" ++ err ++ " out=" ++ take 160 out)
+                                    (Error expErr, Ok (code, out, err)) ->
+                                        Just (label ++ ": expected Error (" ++ take 120 expErr ++ "), native exited " ++ show code ++ " stderr=" ++ err ++ " out=" ++ take 160 out)
+                                    (_, Error e) -> Just (label ++ ": probe error: " ++ e)
+    swapTypeOrder [] = []
+    swapTypeOrder (l1 : l2 : rest)
+        | "enum \"A\" " `isPrefixOf` l1 && "enum \"Z\" " `isPrefixOf` l2 = l2 : l1 : rest
+    swapTypeOrder (x : xs) = x : swapTypeOrder xs
+
+malformedRequestsRefused :: IO TestResult
+malformedRequestsRefused = runAll
+    [ expectRefused "empty input" ""
+    , expectRefused "unknown command" "pass bogus\nprogram 0\n"
+    , expectRefused "extra token on moves" "pass moves extra\nprogram 0\n"
+    , expectRefused "extra token on finish-lowered" "pass finish-lowered extra\nprogram 0\n"
+    , expectRefused "extra token on check-spawns" "pass check-spawns extra\nprogram 0\n"
+    , expectRefused "single token header" "pass\nprogram 0\n"
+    , expectRefused "tokenization error" "pass moves\n\"unterminated\n"
+    , expectRefused "negative program line count" "pass moves\nprogram -1\n"
+    , expectRefused "extra token on program line" "pass moves\nprogram 0 extra\n"
+    , expectFinishLoweredAlias
+    ]
+  where
+    expectRefused label req = do
+        res <- runProbeRaw req
+        pure $ case res of
+            Ok (ExitSuccess, "1\n", err) | not (null (stripTrailingNewline err)) -> Nothing
+            Ok (code, out, err) ->
+                Just (label ++ ": expected (ExitSuccess, \"1\\n\", non-empty stderr), got (" ++ show code ++ ", " ++ show (take 120 out) ++ ", " ++ show err ++ ")")
+            Error e -> Just (label ++ ": probe error: " ++ e)
+    expectFinishLoweredAlias = case elaborateSourceLowered "return 1 + 2;" of
+        Error e -> pure (Just ("finish-lowered alias elaborate failed: " ++ e))
+        Ok lowered -> case (finishLowered lowered, writeCheckedLowered lowered) of
+            (Ok expProg, Ok input) -> do
+                let req = "pass finish-lowered\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
+                res <- runProbeRaw req
+                pure $ case res of
+                    Ok (ExitSuccess, out, "") -> compareProgram expProg{M.progCaptureStorage = Map.empty} out
+                    Ok (code, out, err) -> Just ("finish-lowered alias: native exited " ++ show code ++ " err=" ++ err ++ " out=" ++ take 160 out)
+                    Error e -> Just ("finish-lowered alias: probe error: " ++ e)
+            _ -> pure (Just "finish-lowered alias: fixture failed")
+
+largeIndexIdentityParity :: IO TestResult
+largeIndexIdentityParity = runAll
+    [ compareFinishLowered "two distinct >Int64 literal indices do not overlap" (mkLowered directDistinctStmts)
+    , compareFinishLowered "same >Int64 literal index conflicts with exact index in diagnostic" (mkLowered directSameStmts)
+    , compareFinishLowered "two distinct >Int64 const-local indices do not overlap" (mkLowered constDistinctStmts)
+    , compareFinishLowered "two distinct <Int64 negative literal indices do not overlap" (mkLowered negDistinctStmts)
+    ]
+  where
+    big1 = 100000000000000000000 :: Integer
+    big2 = 100000000000000000001 :: Integer
+    neg1 = -100000000000000000000 :: Integer
+    neg2 = -100000000000000000001 :: Integer
+    l = M.Local
+    cp = M.Copy . l
+    cint = M.Const . M.CInt
+    directDistinctStmts =
+        [ M.Assign (l 1) (M.MakeList [cint 1, cint 2])
+        , M.Assign (l 2) (M.Borrow (l 1) [M.RefIndex (cint big1)] True)
+        , M.Assign (l 3) (M.Borrow (l 1) [M.RefIndex (cint big2)] True)
+        , M.AssignRef (l 2) [] (M.Use (cint 10))
+        , M.AssignRef (l 3) [] (M.Use (cint 20))
+        , M.Assign (l 0) (M.Use (cint 0))
+        ]
+    directSameStmts =
+        [ M.Assign (l 1) (M.MakeList [cint 1, cint 2])
+        , M.Assign (l 2) (M.Borrow (l 1) [M.RefIndex (cint big1)] True)
+        , M.Assign (l 3) (M.Borrow (l 1) [M.RefIndex (cint big1)] True)
+        , M.AssignRef (l 2) [] (M.Use (cint 10))
+        , M.AssignRef (l 3) [] (M.Use (cint 20))
+        , M.Assign (l 0) (M.Use (cint 0))
+        ]
+    constDistinctStmts =
+        [ M.Assign (l 1) (M.MakeList [cint 1, cint 2])
+        , M.Assign (l 4) (M.Use (cint big1))
+        , M.Assign (l 5) (M.Use (cint big2))
+        , M.Assign (l 2) (M.Borrow (l 1) [M.RefIndex (cp 4)] True)
+        , M.Assign (l 3) (M.Borrow (l 1) [M.RefIndex (cp 5)] True)
+        , M.AssignRef (l 2) [] (M.Use (cint 10))
+        , M.AssignRef (l 3) [] (M.Use (cint 20))
+        , M.Assign (l 0) (M.Use (cint 0))
+        ]
+    negDistinctStmts =
+        [ M.Assign (l 1) (M.MakeList [cint 1, cint 2])
+        , M.Assign (l 2) (M.Borrow (l 1) [M.RefIndex (cint neg1)] True)
+        , M.Assign (l 3) (M.Borrow (l 1) [M.RefIndex (cint neg2)] True)
+        , M.AssignRef (l 2) [] (M.Use (cint 10))
+        , M.AssignRef (l 3) [] (M.Use (cint 20))
+        , M.Assign (l 0) (M.Use (cint 0))
+        ]
+    mkLowered stmts =
+        let locals = Map.fromList
+                [ (l 0, M.LocalDecl TInt Nothing)
+                , (l 1, M.LocalDecl (TList TInt) (Just "xs"))
+                , (l 2, M.LocalDecl (TMutRef TInt) (Just "p"))
+                , (l 3, M.LocalDecl (TMutRef TInt) (Just "q"))
+                , (l 4, M.LocalDecl TInt (Just "i1"))
+                , (l 5, M.LocalDecl TInt (Just "i2"))
+                ]
+            mainFn = M.Function "main" [] (Just TInt) locals (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
+            prog = M.Program Map.empty Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+         in M.Lowered prog Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty []
 
 wholeSourceProofClean :: IO TestResult
 wholeSourceProofClean = do
@@ -360,17 +494,32 @@ wholeSourceProofClean = do
     case compileModulesUsing bootstrapLoader libPackage snap of
         Error e -> pure (Just ("dev/mir-moves compile failed: " ++ e))
         Ok compiled ->
-            let assumes = concat [M.lowAssumes l | m <- compiledModules compiled, Ok l <- [compiledLowered m], isMovesMod (compiledModuleId m)]
-             in if not (null assumes)
-                    then pure (Just ("lib/mir/moves/ has " ++ show (length assumes) ++ " assumptions/axioms"))
-                    else case lowerCompiledPackage compiled of
-                        Error e -> pure (Just ("dev/mir-moves lower failed: " ++ e))
-                        Ok linked -> do
-                            refused <- validationRefusals (oneMarkerEach linked)
-                            pure $ case refused of
-                                Error e -> Just ("validationRefusals failed: " ++ e)
-                                Ok [] -> Nothing
-                                Ok fs -> Just ("lib/mir/moves/ proof refusals (" ++ show (length fs) ++ "):\n" ++ intercalate "\n" fs)
+            let movesAssumes = concat [M.lowAssumes l | m <- compiledModules compiled, Ok l <- [compiledLowered m], isMovesMod (compiledModuleId m)]
+                allAxioms = [(compiledModuleId m, ax) | m <- compiledModules compiled, ax <- ifAxioms (compiledInterface m)]
+                allExterns = [(compiledModuleId m, ex) | m <- compiledModules compiled, ex <- Set.toList (ifExterns (compiledInterface m))]
+             in case assumptionsOfPackage compiled of
+                    Error e -> pure (Just ("assumptionsOfPackage failed: " ++ e))
+                    Ok pkgAssumes
+                        | not (null movesAssumes) ->
+                            pure (Just ("lib/mir/moves/ has " ++ show (length movesAssumes) ++ " assumes"))
+                        | not (null allAxioms) ->
+                            pure (Just ("dev/mir-moves compiled package has " ++ show (length allAxioms) ++ " axioms"))
+                        | not (null allExterns) ->
+                            pure (Just ("dev/mir-moves compiled package has " ++ show (length allExterns) ++ " extern fns"))
+                        | not (null pkgAssumes) ->
+                            pure (Just ("dev/mir-moves compiled package has " ++ show (length pkgAssumes) ++ " trusted items:\n" ++ intercalate "\n" pkgAssumes))
+                        | otherwise -> case lowerCompiledPackage compiled of
+                            Error e -> pure (Just ("dev/mir-moves lower failed: " ++ e))
+                            Ok linked ->
+                                let linkedExterns = [name | name <- Map.keys (M.progFunctions linked), "extern " `isPrefixOf` name]
+                                 in if not (null linkedExterns)
+                                        then pure (Just ("linked dev/mir-moves program has extern fns: " ++ intercalate ", " linkedExterns))
+                                        else do
+                                            refused <- validationRefusals (oneMarkerEach linked)
+                                            pure $ case refused of
+                                                Error e -> Just ("validationRefusals failed: " ++ e)
+                                                Ok [] -> Nothing
+                                                Ok fs -> Just ("lib/mir/moves/ proof refusals (" ++ show (length fs) ++ "):\n" ++ intercalate "\n" fs)
   where
     isMovesMod (ModuleId "mir" (Just "moves")) = True
     isMovesMod (ModuleId "movesprobe" _) = True
@@ -383,10 +532,12 @@ testMirMoves = TestList "testMirMoves"
     , TestCase "refused programs exact diagnostic parity" refusedProgramsParity
     , TestCase "examples finishLowered parity" examplesParity
     , TestCase "compiler packages finishLowered parity" compilerPackagesParity
-    , TestCase "checkSpawns accepted and refused parity" checkSpawnsParity
+    , TestCase "checkSpawns accepted, refused, and reversed enum order parity" checkSpawnsParity
+    , TestCase "malformed command framing and finish-lowered alias" malformedRequestsRefused
+    , TestCase "exact >Int64 literal and const-local array index identity parity" largeIndexIdentityParity
     ]
 
 testMirMovesProof :: Test
 testMirMovesProof = TestList "testMirMovesProof"
-    [ TestCase "whole-source proof validation of lib/mir/moves (0 refusals, 0 assumptions)" wholeSourceProofClean
+    [ TestCase "whole-source proof validation of lib/mir/moves (0 refusals, 0 assumptions/axioms/externs)" wholeSourceProofClean
     ]
