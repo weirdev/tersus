@@ -15,6 +15,7 @@ module Native
     , runProcessWithInputFull
     , validSignalTarget
     , parallelBuilds
+    , runConcurrently
     , availableProcessors
     , buildExecutable
     , buildExecutableWith

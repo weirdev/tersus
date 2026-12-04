@@ -14,7 +14,7 @@
 -- library it is built with. The
 -- interpreted validator (SelfHostedMir.validateMirSubset) remains for
 -- that test; nothing else runs it.
-module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack) where
+module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapSourceEmitter, validatorKey, certificateKey, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
 import Data.List (isSuffixOf, sortOn)
@@ -34,9 +34,9 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified Mir as M
 import CacheLock (copyFileCloexec, openLockHandle, openTempFileCloexec)
 import Hash (fingerprint, fingerprintBytes)
-import MirHousekeeping (cachedEmitter, cachedSourceEmitter, cachedUncheckedValidatorFrom,
+import MirHousekeeping (cachedEmitter, cachedParser, cachedSourceEmitter, cachedUncheckedValidatorFrom,
     emitterIdentity, emitterForIdentity, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorFor, nativeStorage, prepareBootstrap,
-    cachedPreparedInput)
+    prepareColdToolInputs, cachedPreparedInput)
 import MirPass (programData, runValidationEncodePassBytesWith, runValidationNotePassWith, validationEncodeRequest,
     validationMonoEncodeRequest, validationMonoNoteRequest, validationMonoRequest, validationNoteRequest)
 import EmitterProvenance (emitterSourcesMatch)
@@ -491,19 +491,20 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
                                 Ok (view, mirText) -> mapResult (\texts -> ((view, mirText), texts)) <$>
                                     encodeViewWith producer emitter physical view mirText
                         views <- newIORef Nothing
-                        stored <- cachedPreparedInput "validator-selfcheck" [] validChecks $ case nativeStorage of
+                        stored <- cachedPreparedInput "validator-selfcheck" ["v2"] validChecks $ case nativeStorage of
                             Error e -> pure (Error ("the native storage library: " ++ e))
                             Ok (_, library) -> do
-                                storage <- buildSide True library
-                                case storage of
-                                    Error e -> pure (Error ("the native storage library: " ++ e))
-                                    Ok (libraryView, a) -> do
-                                        source <- buildSide False own
-                                        case source of
-                                            Error e -> pure (Error ("its own source: " ++ e))
-                                            Ok (ownView, b) -> do
-                                                atomicModifyIORef' views (const (Just (libraryView, ownView), ()))
-                                                pure (Ok (show (a, b)))
+                                builtSides <- parallelBuilds
+                                    [ mapResult Left <$> buildSide True library
+                                    , mapResult Right <$> buildSide False own
+                                    ]
+                                case builtSides of
+                                    [Ok (Left (libraryView, a)), Ok (Right (ownView, b))] -> do
+                                        atomicModifyIORef' views (const (Just (libraryView, ownView), ()))
+                                        pure (Ok (encodeChecks a b))
+                                    [Error e, _] -> pure (Error ("the native storage library: " ++ e))
+                                    [_, Error e] -> pure (Error ("its own source: " ++ e))
+                                    _ -> pure (Error "incomplete self-check preparation")
                         case stored of
                             Error e -> pure (made, Error e)
                             Ok text -> case readChecks text of
@@ -528,12 +529,53 @@ prepareCertificateFor producer@(_, _, directory) = guardEmitterDirectory produce
                                     _ <- evaluate (length key)
                                     pure (Map.insert (directory, unchecked) ready made, Ok ready)
   where
-    readChecks text = case reads text of
-        [(inputs, rest)] | all isSpace rest -> Just inputs
+    encodeList items =
+        show (length items) ++ "\n"
+            ++ concatMap (\(n, p) -> show (length n) ++ " " ++ show (length p) ++ "\n" ++ n ++ p ++ "\n") items
+    encodeChecks a b = "checks-v2\n" ++ encodeList a ++ encodeList b
+    decodeList 0 rest = Just ([], rest)
+    decodeList k rest = case break (== '\n') rest of
+        (hdr, '\n' : after) -> case words hdr of
+            [ns, ps] | [(nl, "")] <- reads ns, [(pl, "")] <- reads ps, nl >= 0, pl >= 0 ->
+                let (name, r1) = splitAt nl after
+                    (payload, r2) = splitAt pl r1
+                 in if length name == nl && length payload == pl
+                        then case r2 of
+                            '\n' : r3 -> fmap (\(more, rem') -> ((name, payload) : more, rem')) (decodeList (k - 1) r3)
+                            _ -> Nothing
+                        else Nothing
+            _ -> Nothing
         _ -> Nothing
+    decodeSide rest = case break (== '\n') rest of
+        (cnt, '\n' : after) | [(n, "")] <- reads cnt, n >= 0 -> decodeList n after
+        _ -> Nothing
+    readChecks text = case break (== '\n') text of
+        ("checks-v2", '\n' : r0) -> do
+            (a, r1) <- decodeSide r0
+            (b, r2) <- decodeSide r1
+            if null r2 then Just (a, b) else Nothing
+        _ -> case reads text of
+            [(inputs, rest)] | all isSpace rest -> Just inputs
+            _ -> Nothing
     validChecks text = case readChecks text :: Maybe ([(String, String)], [(String, String)]) of
         Just _ -> True
         Nothing -> False
+
+-- Warm seeds, cold tool inputs, emitter, checked validator, and parser in parallel across cores.
+warmNativeTools :: IO (Result () String)
+warmNativeTools = do
+    prepped <- prepareColdToolInputs
+    case prepped of
+        Error e -> pure (Error e)
+        Ok () -> do
+            built <- parallelBuilds
+                [ mapResult (const ()) <$> cachedEmitter
+                , mapResult (const ()) <$> validatorExecutable
+                , mapResult (const ()) <$> cachedParser
+                ]
+            pure $ case [e | Error e <- built] of
+                e : _ -> Error e
+                [] -> Ok ()
 
 validatorKey :: IO (Result String String)
 validatorKey = do

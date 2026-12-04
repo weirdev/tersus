@@ -11,10 +11,12 @@ module PackageCompile
     , packageFailure
     ) where
 
+import Control.Exception (evaluate)
 import Data.List (foldl', isPrefixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Mir as M
+import System.IO.Unsafe (unsafePerformIO)
 import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..), Response (..), acceptedOwnership)
 import ElaboratorTool (Loader, sourceLoader)
 import Interface (ModuleInterface (..))
@@ -24,6 +26,7 @@ import Lowering (lowerAccepted)
 import Mir (Lowered (..))
 import MirMoves (finishLowered)
 import qualified Modules as Mod
+import Native (availableProcessors, runConcurrently)
 import Pretty (renderExpression, renderVarProof)
 import Syntax (Statement (..))
 import Types (Arg (..), OwnershipTransport (..), Storage (..), Type (..))
@@ -344,8 +347,21 @@ lowerCompiledPackage compiled = packageLinkInputs compiled `bindResult` \units -
      in linkWithLibraries cached own
 
 packageLinkInputs :: CompiledPackage -> Result [(Mod.ModuleId, M.Program)] String
-packageLinkInputs compiled = flatResultMap lowerOne (compiledModules compiled)
+packageLinkInputs compiled = case compiledModules compiled of
+    [] -> Ok []
+    [one] -> mapResult (: []) (lowerOne one)
+    modules -> unsafePerformIO $ do
+        procs <- availableProcessors
+        results <- runConcurrently (max 1 procs) (map evalOne modules)
+        pure (sequenceResults results)
   where
+    evalOne modu = do
+        let res = lowerOne modu
+        _ <- evaluate (case res of Ok (_, p) -> Map.size (M.progFunctions p); Error e -> length e)
+        pure res
+    sequenceResults [] = Ok []
+    sequenceResults (Error e : _) = Error e
+    sequenceResults (Ok x : rest) = mapResult (x :) (sequenceResults rest)
     lowerOne modu = mapResult (\p -> (compiledModuleId modu, withCaptureStorage p)) (stage "Lowering failed: " (compiledLowered modu `bindResult` finishLowered))
     withCaptureStorage p =
         let st = M.progStorage p

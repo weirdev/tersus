@@ -50,6 +50,7 @@ module MirHousekeeping
     , cachedContentKey
     , cachedUncheckedValidator
     , prepareBootstrap
+    , prepareColdToolInputs
     ) where
 
 import MirCopies (withoutGeneric)
@@ -467,6 +468,36 @@ prepareBootstrap = do
         case zero of
             Error e -> pure (Error e)
             Ok _ -> pure (Ok ())
+
+-- On a cold cache where the emitter association does not match, overlap the three single-threaded
+-- frontend+seed preparations (emitter, validator, parser) across cores before building executables.
+prepareColdToolInputs :: IO (Result () String)
+prepareColdToolInputs = do
+    ready <- prepareBootstrap
+    case ready of
+        Error e -> pure (Error e)
+        Ok () -> do
+            construction <- emitterConstruction
+            sourceMatches <- if matchesConstruction construction emitterSeedConstruction
+                then emitterSourcesMatch else pure False
+            cache <- cacheDirectory
+            case cache of
+                Error e -> pure (Error e)
+                Ok dir -> do
+                    emitterPresent <- if sourceMatches then pure True else doesFileExist (preparedInputPath dir emitterEntry [])
+                    validatorPresent <- doesFileExist (preparedInputPath dir "validator" [])
+                    parserPresent <- doesFileExist (preparedInputPath dir "lib/parser/parser.tersus" [])
+                    let tasks =
+                            [mapResult (const ()) <$> prepareEmitterInput | not emitterPresent]
+                            ++ [mapResult (const ()) <$> prepareProgram "validator" (toolProgram validationEntry) | not validatorPresent]
+                            ++ [mapResult (const ()) <$> prepareProgram "lib/parser/parser.tersus" (toolProgram "lib/parser/parser.tersus") | not parserPresent]
+                    if null tasks
+                        then pure (Ok ())
+                        else do
+                            outcomes <- parallelBuilds tasks
+                            pure $ case [e | Error e <- outcomes] of
+                                e : _ -> Error e
+                                [] -> Ok ()
 
 nativeTools :: IO Tools
 nativeTools = do

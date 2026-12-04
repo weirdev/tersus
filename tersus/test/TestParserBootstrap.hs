@@ -114,14 +114,18 @@ primingSource = do
             Just source -> pure (saved, Right source)
             Nothing -> do
                 ready <- timed "ordinary tool-cache preparation (not the genuine cold pair)" $ do
-                    emitter <- Bootstrap.cachedSourceEmitter
-                    parser <- TersusParser.runParserTool False ["return 42;"]
-                    directory <- cacheDirectory
-                    pure $ case (emitter, parser, directory) of
-                        (Error e, _, _) -> Left e
-                        (_, Left e, _) -> Left e
-                        (_, _, Error e) -> Left e
-                        (Ok _, Right _, Ok source) -> Right source
+                    prepped <- Housekeeping.prepareColdToolInputs
+                    case prepped of
+                        Error e -> pure (Left e)
+                        Ok () -> do
+                            emitter <- Bootstrap.cachedSourceEmitter
+                            parser <- TersusParser.runParserTool False ["return 42;"]
+                            directory <- cacheDirectory
+                            pure $ case (emitter, parser, directory) of
+                                (Error e, _, _) -> Left e
+                                (_, Left e, _) -> Left e
+                                (_, _, Error e) -> Left e
+                                (Ok _, Right _, Ok source) -> Right source
                 pure (either (const Nothing) Just ready, ready)
 
 worker :: String -> FilePath -> [(String, String)] -> IO (ExitCode, String, String)
