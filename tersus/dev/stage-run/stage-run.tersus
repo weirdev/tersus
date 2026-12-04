@@ -1,0 +1,739 @@
+import std::core::types { List };
+import std::string { String };
+import std::word { toByte, toInt };
+import std::sys::io { rtArgCount, rtArgByte, slotArgv, slotEnvp };
+import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, sysClose, sysExit, sysOpenAt, sysRead, sysSpawnWait, sysUnlink, sysWriteAll };
+import std::sys::mem { rtLoadWord };
+import std::sys::runtime { rtEntryFinish };
+import std::sys::sha256 { sha256BufferHex };
+
+fn nrGetcwd() -> Int [{ }] [{ }] { return 79; };
+fn oCloexec() -> Int [{ }] [{ }] { return 524288; };
+
+fn cliArgPtr(index: Int) -> Int [{ affirm index >= 0; }] [{ }] {
+    return intrinsic::rawLoadInt(rtLoadWord(slotArgv()) + (index + 1) * 8);
+};
+
+fn isAbsArg(index: Int) -> Bool [{ affirm index >= 0; }] [{ }] ~ {
+    return rtArgByte(index, 0) = 47;
+};
+
+fn argIs(index: Int, expected: &String) -> Bool [{ affirm index >= 0; }] [{ }] ~ {
+    n = size(expected.bytes);
+    for i in 0..n {
+        if rtArgByte(index, i) != toInt(get(expected.bytes, i)) { return false; };
+    };
+    return rtArgByte(index, n) < 0;
+};
+
+fn isIdentByte(b: Int) -> Bool [{ }] [{ }] {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95;
+};
+
+fn validIdentArg(arg: Int) -> Bool [{ affirm arg >= 0; }] [{ }] ~ {
+    i = 0;
+    while i < 64 [{ affirm i >= 0; affirm i <= 64; }] shrinks 64 - i {
+        b = rtArgByte(arg, i);
+        if b < 0 { return i > 0; };
+        if !isIdentByte(b) { return false; };
+        i = i + 1;
+    };
+    return rtArgByte(arg, 64) < 0;
+};
+
+fn isDashArg(arg: Int) -> Bool [{ affirm arg >= 0; }] [{ }] ~ {
+    return rtArgByte(arg, 0) = 45 && rtArgByte(arg, 1) < 0;
+};
+
+fn validModArg(arg: Int) -> Bool [{ affirm arg >= 0; }] [{ }] ~ {
+    return isDashArg(arg) || validIdentArg(arg);
+};
+
+fn validDigest(arg: Int) -> Bool [{ affirm arg >= 0; }] [{ }] ~ {
+    for i in 0..64 {
+        b = rtArgByte(arg, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; };
+    };
+    return rtArgByte(arg, 64) < 0;
+};
+
+fn createPrivate(path: Int, mode: Int) -> Int [{ }] [{ }] ~ {
+    oExclusiveWrite = 1 + 64 + 128 + oCloexec();
+    return sysOpenAt(path, oExclusiveWrite, mode);
+};
+
+fn removePrivate(path: Int) -> Bool [{ }] [{ }] {
+    removed = sysUnlink(path);
+    return removed = 0 || removed = 0 - 2;
+};
+
+fn writeSlot(base: Int, slot: Int, value: &String) -> Bool
+[{ affirm slot >= 0; affirm slot < 24; }] [{ }] ~ {
+    n = size(value.bytes);
+    if n = 0 || n >= 32 { return false; };
+    dest = base + slot * 32;
+    for i in 0..n {
+        b = get(value.bytes, i);
+        if toInt(b) = 0 { return false; };
+        d = intrinsic::rawStoreByte(dest + i, b);
+    };
+    d = intrinsic::rawStoreByte(dest + n, toByte(0));
+    return true;
+};
+
+fn slotPtr(base: Int, slot: Int) -> Int [{ affirm slot >= 0; affirm slot < 24; }] [{ }] {
+    return base + slot * 32;
+};
+
+fn storeTool(work: Int, idx: Int, ptr: Int) -> Int [{ affirm idx >= 0; affirm idx < 16; }] [{ }] {
+    return intrinsic::rawStoreInt(work + 256 + idx * 8, ptr);
+};
+
+fn toolPtr(work: Int, idx: Int) -> Int [{ affirm idx >= 0; affirm idx < 16; }] [{ }] {
+    return intrinsic::rawLoadInt(work + 256 + idx * 8);
+};
+
+fn copyLiteral(dest: Int, text: &String) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+    n = size(text.bytes);
+    for i in 0..n {
+        d = intrinsic::rawStoreByte(dest + i, get(text.bytes, i));
+    };
+    return n;
+};
+
+fn appendLiteral(dest: Int, pos: Int, text: &String) -> Int
+[{ affirm pos >= 0; }] [{ affirm return >= pos; }] ~ {
+    n = copyLiteral(dest + pos, text);
+    return pos + n;
+};
+
+fn appendCliArg(dest: Int, pos: Int, arg: Int) -> Int
+[{ affirm pos >= 0; affirm arg >= 0; }] [{ affirm return >= 0 - 1; }] ~ {
+    i = 0;
+    while i < 64 [{ affirm i >= 0; affirm i <= 64; }] shrinks 64 - i {
+        b = rtArgByte(arg, i);
+        if b < 0 {
+            if i = 0 { return 0 - 1; };
+            return pos + i;
+        };
+        d = intrinsic::rawStoreByte(dest + pos + i, toByte(b));
+        i = i + 1;
+    };
+    if rtArgByte(arg, 64) >= 0 { return 0 - 1; };
+    return pos + 64;
+};
+
+fn appendDecimal(dest: Int, pos: Int, tmp: Int, value: Int) -> Int
+[{ affirm pos >= 0; affirm value > 0; }] [{ affirm return >= 0 - 1; }] ~ {
+    digits = 0;
+    v = value;
+    while v > 0 && digits < 20 [{ affirm v >= 0; affirm digits >= 0; affirm digits <= 20; }] shrinks 20 - digits {
+        rem = v % 10;
+        d = intrinsic::rawStoreByte(tmp + digits, toByte(48 + rem));
+        v = v / 10;
+        digits = digits + 1;
+    };
+    if v != 0 || digits = 0 { return 0 - 1; };
+    j = 0;
+    while j < digits [{ affirm j >= 0; affirm j <= digits; }] shrinks digits - j {
+        b = intrinsic::rawLoadByte(tmp + (digits - 1 - j));
+        d = intrinsic::rawStoreByte(dest + pos + j, b);
+        j = j + 1;
+    };
+    return pos + digits;
+};
+
+fn matchesLiteral(buf: Int, len: Int, expected: &String) -> Bool [{ affirm len >= 0; }] [{ }] ~ {
+    n = size(expected.bytes);
+    if len != n { return false; };
+    for i in 0..n {
+        if toInt(intrinsic::rawLoadByte(buf + i)) != toInt(get(expected.bytes, i)) { return false; };
+    };
+    return true;
+};
+
+fn startsWithLiteral(buf: Int, len: Int, prefix: &String) -> Bool [{ affirm len >= 0; }] [{ }] ~ {
+    n = size(prefix.bytes);
+    if len < n { return false; };
+    for i in 0..n {
+        if toInt(intrinsic::rawLoadByte(buf + i)) != toInt(get(prefix.bytes, i)) { return false; };
+    };
+    return true;
+};
+
+fn readFdAll(fd: Int, buf: Int, capacity: Int) -> Int
+[{ affirm capacity > 0; }] [{ affirm return >= 0 - 1; affirm return < capacity; }] ~ {
+    used = 0;
+    while used < capacity [{ affirm used >= 0; affirm used <= capacity; }] ~ {
+        left = capacity - used;
+        got = sysRead(fd, buf + used, left);
+        if got < 0 || got > left { return 0 - 1; };
+        if got = 0 { return used; };
+        used = used + got;
+    };
+    return 0 - 1;
+};
+
+fn readFileAll(path: Int, buf: Int, capacity: Int) -> Int
+[{ affirm capacity > 0; }] [{ affirm return >= 0 - 1; affirm return < capacity; }] ~ {
+    fd = sysOpenAt(path, oRdonly() + oCloexec(), 0);
+    if fd < 0 { return 0 - 1; };
+    len = readFdAll(fd, buf, capacity);
+    closed = sysClose(fd);
+    if len < 0 || closed != 0 { return 0 - 1; };
+    return len;
+};
+
+fn isEmptyFile(path: Int, probeBuf: Int) -> Bool [{ }] [{ }] ~ {
+    return readFileAll(path, probeBuf, 16) = 0;
+};
+
+fn isNonemptyFile(path: Int, probeBuf: Int) -> Bool [{ }] [{ }] ~ {
+    fd = sysOpenAt(path, oRdonly() + oCloexec(), 0);
+    if fd < 0 { return false; };
+    got = sysRead(fd, probeBuf, 1);
+    closed = sysClose(fd);
+    return got = 1 && closed = 0;
+};
+
+fn writeTwoPrivate(path: Int, aBuf: Int, aLen: Int, bBuf: Int, bLen: Int) -> Bool
+[{ affirm aLen >= 0; affirm bLen >= 0; }] [{ }] ~ {
+    fd = createPrivate(path, 384);
+    if fd < 0 { return false; };
+    ok = sysWriteAll(fd, aBuf, aLen) = 0 && sysWriteAll(fd, bBuf, bLen) = 0;
+    closed = sysClose(fd);
+    if !(ok && closed = 0) {
+        d = removePrivate(path);
+        return false;
+    };
+    return true;
+};
+
+fn writeThreePrivate(path: Int, aBuf: Int, aLen: Int, bBuf: Int, bLen: Int, cBuf: Int, cLen: Int) -> Bool
+[{ affirm aLen >= 0; affirm bLen >= 0; affirm cLen >= 0; }] [{ }] ~ {
+    fd = createPrivate(path, 384);
+    if fd < 0 { return false; };
+    ok = sysWriteAll(fd, aBuf, aLen) = 0
+        && sysWriteAll(fd, bBuf, bLen) = 0
+        && sysWriteAll(fd, cBuf, cLen) = 0;
+    closed = sysClose(fd);
+    if !(ok && closed = 0) {
+        d = removePrivate(path);
+        return false;
+    };
+    return true;
+};
+
+fn countLines(buf: Int, len: Int) -> Int [{ affirm len >= 0; }] [{ affirm return >= 0; }] {
+    lines = 0;
+    i = 0;
+    while i < len [{ affirm i >= 0; affirm i <= len; affirm lines >= 0; }] shrinks len - i {
+        if toInt(intrinsic::rawLoadByte(buf + i)) = 10 {
+            lines = lines + 1;
+        };
+        i = i + 1;
+    };
+    return lines;
+};
+
+fn countUnitLines(buf: Int, len: Int) -> Int [{ affirm len > 0; }] [{ affirm return > 0; }] {
+    n = countLines(buf, len);
+    if toInt(intrinsic::rawLoadByte(buf + len - 1)) != 10 {
+        return n + 1;
+    };
+    return if n > 0 { n } else { 1 };
+};
+
+fn formatProofBatchHeader(dest: Int, lines: Int) -> Int
+[{ affirm lines > 0; }] [{ affirm return >= 0; }] ~ {
+    p = copyLiteral(dest, "proof-batch ");
+    if p > 16 { return 0; };
+    end = appendDecimal(dest, p, dest + 200, lines);
+    if end <= p { return 0; };
+    d = intrinsic::rawStoreByte(dest + end, toByte(10));
+    return end + 1;
+};
+
+fn formatUnitHeader(dest: Int, pkgArg: Int, modArg: Int, lines: Int) -> Int
+[{ affirm pkgArg >= 0; affirm modArg >= 0; affirm lines > 0; }] [{ affirm return >= 0; }] ~ {
+    p = appendLiteral(dest, 0, "unit \"");
+    p = appendCliArg(dest, p, pkgArg);
+    if p < 0 || p > 80 { return 0; };
+    if isDashArg(modArg) {
+        p = appendLiteral(dest, p, "\" none ");
+    } else {
+        p = appendLiteral(dest, p, "\" some \"");
+        p = appendCliArg(dest, p, modArg);
+        if p < 0 || p > 160 { return 0; };
+        p = appendLiteral(dest, p, "\" ");
+    };
+    if p < 0 || p > 170 { return 0; };
+    end = appendDecimal(dest, p, dest + 200, lines);
+    if end <= p || end > 195 { return 0; };
+    d = intrinsic::rawStoreByte(dest + end, toByte(10));
+    return end + 1;
+};
+
+// Returns -3 if errPath/outPath could not be exclusively reserved (leaving incumbents untouched).
+fn spawnRedirected(exePath: Int, argv: Int, envp: Int, inPath: Int, outPath: Int, errPath: Int, statusAddr: Int) -> Int [{ }] [{ }] ~ {
+    errFd = createPrivate(errPath, 384);
+    if errFd < 0 { return 0 - 3; };
+    if sysClose(errFd) != 0 {
+        r = removePrivate(errPath);
+        return 0 - 3;
+    };
+    outFd = createPrivate(outPath, 384);
+    if outFd < 0 {
+        r = removePrivate(errPath);
+        return 0 - 3;
+    };
+    if sysClose(outFd) != 0 {
+        r0 = removePrivate(outPath);
+        r1 = removePrivate(errPath);
+        return 0 - 3;
+    };
+    pid = intrinsic::syscall0(nrFork());
+    if pid < 0 { return pid; };
+    if pid = 0 {
+        c0 = sysClose(0);
+        c1 = sysClose(1);
+        c2 = sysClose(2);
+        f0 = sysOpenAt(inPath, oRdonly(), 0);
+        if f0 != 0 { d0 = sysExit(126); return 126; };
+        f1 = sysOpenAt(outPath, 1, 0);
+        if f1 != 1 { d1 = sysExit(126); return 126; };
+        f2 = sysOpenAt(errPath, 1, 0);
+        if f2 != 2 { d2 = sysExit(126); return 126; };
+        e = intrinsic::syscall3(nrExecve(), exePath, argv, envp);
+        d3 = sysExit(127);
+        return 127;
+    };
+    d0 = intrinsic::rawStoreInt(statusAddr, 0);
+    waited = intrinsic::syscall4(nrWait4(), pid, statusAddr, 0, 0);
+    while waited = errIntr() [{ }] ~ {
+        waited = intrinsic::syscall4(nrWait4(), pid, statusAddr, 0, 0);
+    };
+    if waited < 0 { return waited; };
+    wstatus = intrinsic::bitAnd(intrinsic::rawLoadInt(statusAddr), 65535);
+    sig = intrinsic::bitAnd(wstatus, 127);
+    if sig != 0 { return 128 + sig; };
+    return intrinsic::bitAnd(intrinsic::lshr(wstatus, 8), 255);
+};
+
+fn runSimpleTool(exePath: Int, argv: Int, envp: Int, inPath: Int, outPath: Int, errPath: Int, statusAddr: Int) -> Int [{ }] [{ }] ~ {
+    d0 = intrinsic::rawStoreInt(argv, exePath);
+    d1 = intrinsic::rawStoreInt(argv + 8, 0);
+    return spawnRedirected(exePath, argv, envp, inPath, outPath, errPath, statusAddr);
+};
+
+fn runValidatorTool(stackExec: Int, validatorExe: Int, argv: Int, envp: Int, inPath: Int, outPath: Int, errPath: Int, statusAddr: Int) -> Int [{ }] [{ }] ~ {
+    if stackExec = 0 {
+        return runSimpleTool(validatorExe, argv, envp, inPath, outPath, errPath, statusAddr);
+    };
+    d0 = intrinsic::rawStoreInt(argv, stackExec);
+    d1 = intrinsic::rawStoreInt(argv + 8, validatorExe);
+    d2 = intrinsic::rawStoreInt(argv + 16, 0);
+    return spawnRedirected(stackExec, argv, envp, inPath, outPath, errPath, statusAddr);
+};
+
+fn buildAbsIrPath(outBuf: Int, fileName: &String) -> Bool [{ }] [{ }] ~ {
+    r = intrinsic::syscall2(nrGetcwd(), outBuf, 4000);
+    if r < 2 || r > 4000 { return false; };
+    if toInt(intrinsic::rawLoadByte(outBuf)) != 47 { return false; };
+    if toInt(intrinsic::rawLoadByte(outBuf + r - 1)) != 0 { return false; };
+    pos = r - 1;
+    if toInt(intrinsic::rawLoadByte(outBuf + pos - 1)) != 47 {
+        d = intrinsic::rawStoreByte(outBuf + pos, toByte(47));
+        pos = pos + 1;
+    };
+    n = size(fileName.bytes);
+    if n = 0 || pos + n >= 4096 { return false; };
+    for i in 0..n {
+        d = intrinsic::rawStoreByte(outBuf + pos + i, get(fileName.bytes, i));
+    };
+    d = intrinsic::rawStoreByte(outBuf + pos + n, toByte(0));
+    return true;
+};
+
+fn initNames(names: Int) -> Bool [{ }] [{ }] ~ {
+    return writeSlot(names, 0, "stage-pb.in")
+        && writeSlot(names, 1, "stage-pb.out")
+        && writeSlot(names, 2, "stage-pb.err")
+        && writeSlot(names, 3, "stage-val.out")
+        && writeSlot(names, 4, "stage-val.err")
+        && writeSlot(names, 5, "stage-erase.in")
+        && writeSlot(names, 6, "stage-erase.out")
+        && writeSlot(names, 7, "stage-erase.err")
+        && writeSlot(names, 8, "stage-emit.in")
+        && writeSlot(names, 9, "stage-emit.err")
+        && writeSlot(names, 10, "program.ll")
+        && writeSlot(names, 11, "--link-seed")
+        && writeSlot(names, 12, "seed.elf")
+        && writeSlot(names, 13, "stage-link.in")
+        && writeSlot(names, 14, "stage-link.err")
+        && writeSlot(names, 15, "linked.mir3")
+        && writeSlot(names, 16, "stage-verify.in")
+        && writeSlot(names, 17, "stage-verify.out")
+        && writeSlot(names, 18, "stage-verify.err");
+};
+
+fn writeUnitBody(fd: Int, buf: Int, len: Int, nlBuf: Int) -> Bool
+[{ affirm len > 0; }] [{ }] ~ {
+    if sysWriteAll(fd, buf, len) != 0 { return false; };
+    if toInt(intrinsic::rawLoadByte(buf + len - 1)) != 10 {
+        return sysWriteAll(fd, nlBuf, 1) = 0;
+    };
+    return true;
+};
+
+fn writeLinkRequest(path: Int, strBuf: Int, hdr1: Int, hdr1Len: Int, u1Buf: Int, u1Len: Int, hdr2: Int, hdr2Len: Int, u2Buf: Int, u2Len: Int) -> Bool
+[{ affirm hdr1Len > 0; affirm u1Len > 0; affirm hdr2Len > 0; affirm u2Len > 0; }] [{ }] ~ {
+    prefixLen = copyLiteral(strBuf, "pass link\nmerge-copies 2 0 record\n");
+    nlBuf = strBuf + 64;
+    dNl = intrinsic::rawStoreByte(nlBuf, toByte(10));
+    fd = createPrivate(path, 384);
+    if fd < 0 { return false; };
+    ok = sysWriteAll(fd, strBuf, prefixLen) = 0
+        && sysWriteAll(fd, hdr1, hdr1Len) = 0
+        && writeUnitBody(fd, u1Buf, u1Len, nlBuf)
+        && sysWriteAll(fd, hdr2, hdr2Len) = 0
+        && writeUnitBody(fd, u2Buf, u2Len, nlBuf);
+    closed = sysClose(fd);
+    if !(ok && closed = 0) {
+        d = removePrivate(path);
+        return false;
+    };
+    return true;
+};
+
+fn runLinkAndVerify(work: Int, base: Int, u1Buf: Int, mirBuf: Int, u2Buf: Int, bufCap: Int) -> Int
+[{ affirm base >= 0; affirm bufCap > 0; }] [{ }] ~ {
+    statusAddr = work;
+    argv = work + 64;
+    names = work + 512;
+    hdr1Buf = work + 1536;
+    hdr2Buf = work + 8320;
+    strBuf = work + 8192;
+    probeBuf = work + 9216;
+    envp = rtLoadWord(slotEnvp());
+
+    u1Len = readFileAll(cliArgPtr(base + 3), u1Buf, bufCap);
+    if u1Len <= 0 { return 0 - 2; };
+    u2Len = readFileAll(cliArgPtr(base + 6), u2Buf, bufCap);
+    if u2Len <= 0 { return 0 - 2; };
+
+    u1Lines = countUnitLines(u1Buf, u1Len);
+    u2Lines = countUnitLines(u2Buf, u2Len);
+    hdr1Len = formatUnitHeader(hdr1Buf, base + 1, base + 2, u1Lines);
+    hdr2Len = formatUnitHeader(hdr2Buf, base + 4, base + 5, u2Lines);
+    if hdr1Len <= 0 || hdr2Len <= 0 { return 0 - 2; };
+
+    if !writeLinkRequest(slotPtr(names, 13), strBuf, hdr1Buf, hdr1Len, u1Buf, u1Len, hdr2Buf, hdr2Len, u2Buf, u2Len) {
+        return 0 - 2;
+    };
+
+    linkStatus = runSimpleTool(toolPtr(work, 11), argv, envp, slotPtr(names, 13), slotPtr(names, 15), slotPtr(names, 14), statusAddr);
+    cLinkIn = removePrivate(slotPtr(names, 13));
+    if linkStatus = 0 - 3 { return 0 - 2; };
+    linkErrLen = readFileAll(slotPtr(names, 14), probeBuf, 1024);
+    cLinkErr = removePrivate(slotPtr(names, 14));
+    mirLen = readFileAll(slotPtr(names, 15), mirBuf, bufCap);
+
+    if !cLinkIn || !cLinkErr || linkStatus != 0 || linkErrLen != 0 || mirLen < 14
+        || !startsWithLiteral(mirBuf, mirLen, "tersus-mir 3\n")
+        || toInt(intrinsic::rawLoadByte(mirBuf + mirLen - 1)) != 10 {
+        if linkErrLen > 0 {
+            d = sysWriteAll(2, probeBuf, linkErrLen);
+        };
+        r = removePrivate(slotPtr(names, 15));
+        return 0 - 4;
+    };
+
+    verifyPrefixLen = copyLiteral(strBuf, "verify-mir3\n");
+    if !writeTwoPrivate(slotPtr(names, 16), strBuf, verifyPrefixLen, mirBuf, mirLen) {
+        r = removePrivate(slotPtr(names, 15));
+        return 0 - 2;
+    };
+
+    verifyStatus = runSimpleTool(toolPtr(work, 12), argv, envp, slotPtr(names, 16), slotPtr(names, 17), slotPtr(names, 18), statusAddr);
+    cVerIn = removePrivate(slotPtr(names, 16));
+    if verifyStatus = 0 - 3 {
+        r = removePrivate(slotPtr(names, 15));
+        return 0 - 2;
+    };
+    verifyErrLen = readFileAll(slotPtr(names, 18), probeBuf, 1024);
+    verifyOutLen = readFileAll(slotPtr(names, 17), u2Buf, bufCap);
+    cVerOut = removePrivate(slotPtr(names, 17));
+    cVerErr = removePrivate(slotPtr(names, 18));
+
+    if !cVerIn || !cVerOut || !cVerErr || verifyStatus != 0 || verifyErrLen != 0
+        || verifyOutLen < 0 || !matchesLiteral(u2Buf, verifyOutLen, "OK\n") {
+        if verifyErrLen > 0 {
+            d = sysWriteAll(2, probeBuf, verifyErrLen);
+        };
+        r = removePrivate(slotPtr(names, 15));
+        return 0 - 5;
+    };
+    return mirLen;
+};
+
+fn runProofGate(work: Int, builtinsBuf: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm mirLen > 0; affirm bufCap > 0; }] [{ }] ~ {
+    statusAddr = work;
+    argv = work + 64;
+    names = work + 512;
+    hdrBuf = work + 1536;
+    probeBuf = work + 9216;
+    envp = rtLoadWord(slotEnvp());
+
+    builtinsLen = readFileAll(toolPtr(work, 0), builtinsBuf, bufCap);
+    if builtinsLen <= 0 { return 2; };
+    if toInt(intrinsic::rawLoadByte(builtinsBuf + builtinsLen - 1)) != 10 { return 2; };
+    lineCount = countLines(builtinsBuf, builtinsLen);
+    if lineCount <= 0 { return 2; };
+
+    hdrLen = formatProofBatchHeader(hdrBuf, lineCount);
+    if hdrLen <= 0 { return 2; };
+    if !writeThreePrivate(slotPtr(names, 0), hdrBuf, hdrLen, builtinsBuf, builtinsLen, mirBuf, mirLen) { return 2; };
+
+    pbStatus = runSimpleTool(toolPtr(work, 1), argv, envp, slotPtr(names, 0), slotPtr(names, 1), slotPtr(names, 2), statusAddr);
+    cPbIn = removePrivate(slotPtr(names, 0));
+    if pbStatus = 0 - 3 { return 2; };
+    pbErrEmpty = isEmptyFile(slotPtr(names, 2), probeBuf);
+    pbOutNonempty = isNonemptyFile(slotPtr(names, 1), probeBuf);
+    cPbErr = removePrivate(slotPtr(names, 2));
+    if !cPbIn || !cPbErr || pbStatus != 0 || !pbErrEmpty || !pbOutNonempty {
+        cPbOut = removePrivate(slotPtr(names, 1));
+        return if pbStatus > 0 { pbStatus } else { 2 };
+    };
+
+    valStatus = runValidatorTool(toolPtr(work, 13), toolPtr(work, 2), argv, envp, slotPtr(names, 1), slotPtr(names, 3), slotPtr(names, 4), statusAddr);
+    cPbOut = removePrivate(slotPtr(names, 1));
+    if valStatus = 0 - 3 { return 2; };
+    valErrEmpty = isEmptyFile(slotPtr(names, 4), probeBuf);
+    valOutLen = readFileAll(slotPtr(names, 3), ioBuf, bufCap);
+    cValOut = removePrivate(slotPtr(names, 3));
+    cValErr = removePrivate(slotPtr(names, 4));
+    if !cPbOut || !cValOut || !cValErr { return 2; };
+
+    if valStatus != 0 {
+        if valOutLen > 0 {
+            d = sysWriteAll(2, ioBuf, valOutLen);
+        };
+        return if valStatus > 0 { valStatus } else { 3 };
+    };
+    if !valErrEmpty || valOutLen < 0 || !matchesLiteral(ioBuf, valOutLen, "0 -1 -1 -1\n0\n") {
+        if valOutLen > 0 {
+            d = sysWriteAll(2, ioBuf, valOutLen);
+        };
+        return 3;
+    };
+    return 0;
+};
+
+fn runPostProof(work: Int, mirBuf: Int, mirLen: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm mirLen > 0; affirm bufCap > 0; }] [{ }] ~ {
+    statusAddr = work;
+    argv = work + 64;
+    names = work + 512;
+    irHexBuf = work + 2048;
+    absIrBuf = work + 4096;
+    strBuf = work + 8192;
+    probeBuf = work + 9216;
+    envp = rtLoadWord(slotEnvp());
+
+    erasePrefixLen = copyLiteral(strBuf, "erase-prepared\n");
+    if !writeTwoPrivate(slotPtr(names, 5), strBuf, erasePrefixLen, mirBuf, mirLen) { return 2; };
+
+    eraseStatus = runSimpleTool(toolPtr(work, 3), argv, envp, slotPtr(names, 5), slotPtr(names, 6), slotPtr(names, 7), statusAddr);
+    cErIn = removePrivate(slotPtr(names, 5));
+    if eraseStatus = 0 - 3 { return 2; };
+    eraseErrEmpty = isEmptyFile(slotPtr(names, 7), probeBuf);
+    eraseOutLen = readFileAll(slotPtr(names, 6), ioBuf, bufCap);
+    cErOut = removePrivate(slotPtr(names, 6));
+    cErErr = removePrivate(slotPtr(names, 7));
+    if !cErIn || !cErOut || !cErErr || eraseStatus != 0 || !eraseErrEmpty {
+        return if eraseStatus > 0 { eraseStatus } else { 2 };
+    };
+    if eraseOutLen < 3 { return 2; };
+    if toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 3)) != 10
+        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 2)) != 48
+        || toInt(intrinsic::rawLoadByte(ioBuf + eraseOutLen - 1)) != 10 {
+        return 2;
+    };
+    erasedLen = eraseOutLen - 2;
+
+    emitPrefixLen = copyLiteral(strBuf, "pass mono-ownership-emit verify\n");
+    if !writeTwoPrivate(slotPtr(names, 8), strBuf, emitPrefixLen, ioBuf, erasedLen) { return 2; };
+
+    emitStatus = runSimpleTool(toolPtr(work, 4), argv, envp, slotPtr(names, 8), slotPtr(names, 10), slotPtr(names, 9), statusAddr);
+    cEmIn = removePrivate(slotPtr(names, 8));
+    if emitStatus = 0 - 3 { return 2; };
+    emitErrEmpty = isEmptyFile(slotPtr(names, 9), probeBuf);
+    cEmErr = removePrivate(slotPtr(names, 9));
+    if !cEmIn || !cEmErr || emitStatus != 0 || !emitErrEmpty {
+        r = removePrivate(slotPtr(names, 10));
+        return if emitStatus > 0 { emitStatus } else { 2 };
+    };
+    irLen = readFileAll(slotPtr(names, 10), ioBuf, bufCap);
+    if irLen <= 0 {
+        r = removePrivate(slotPtr(names, 10));
+        return 2;
+    };
+
+    if sha256BufferHex(ioBuf, irLen, irHexBuf) != 0 {
+        r = removePrivate(slotPtr(names, 10));
+        return 2;
+    };
+    dNul = intrinsic::rawStoreByte(irHexBuf + 64, toByte(0));
+    if !buildAbsIrPath(absIrBuf, "program.ll") {
+        r = removePrivate(slotPtr(names, 10));
+        return 2;
+    };
+
+    d0 = intrinsic::rawStoreInt(argv, toolPtr(work, 5));
+    d1 = intrinsic::rawStoreInt(argv + 8, irHexBuf);
+    d2 = intrinsic::rawStoreInt(argv + 16, absIrBuf);
+    d3 = intrinsic::rawStoreInt(argv + 24, slotPtr(names, 11));
+    d4 = intrinsic::rawStoreInt(argv + 32, toolPtr(work, 6));
+    d5 = intrinsic::rawStoreInt(argv + 40, toolPtr(work, 7));
+    d6 = intrinsic::rawStoreInt(argv + 48, toolPtr(work, 8));
+    d7 = intrinsic::rawStoreInt(argv + 56, toolPtr(work, 9));
+    d8 = intrinsic::rawStoreInt(argv + 64, toolPtr(work, 10));
+    d9 = intrinsic::rawStoreInt(argv + 72, 0);
+
+    svStatus = sysSpawnWait(toolPtr(work, 5), argv, envp);
+    if svStatus != 0 {
+        r = removePrivate(slotPtr(names, 10));
+        return if svStatus < 0 { 2 } else { svStatus };
+    };
+    if !isNonemptyFile(slotPtr(names, 12), probeBuf) {
+        r = removePrivate(slotPtr(names, 10));
+        return 2;
+    };
+    return 0;
+};
+
+fn bindPreparedTools(work: Int, base: Int, stackExec: Int) -> Int [{ affirm base >= 0; }] [{ }] {
+    d0 = storeTool(work, 0, cliArgPtr(base + 0));
+    d1 = storeTool(work, 1, cliArgPtr(base + 2));
+    d2 = storeTool(work, 2, cliArgPtr(base + 3));
+    d3 = storeTool(work, 3, cliArgPtr(base + 4));
+    d4 = storeTool(work, 4, cliArgPtr(base + 5));
+    d5 = storeTool(work, 5, cliArgPtr(base + 6));
+    d6 = storeTool(work, 6, cliArgPtr(base + 7));
+    d7 = storeTool(work, 7, cliArgPtr(base + 8));
+    d8 = storeTool(work, 8, cliArgPtr(base + 9));
+    d9 = storeTool(work, 9, cliArgPtr(base + 10));
+    d10 = storeTool(work, 10, cliArgPtr(base + 11));
+    d13 = storeTool(work, 13, stackExec);
+    return 0;
+};
+
+fn bindLinkTools(work: Int, base: Int, stackExec: Int) -> Int [{ affirm base >= 0; }] [{ }] {
+    d0 = storeTool(work, 0, cliArgPtr(base + 7));
+    d1 = storeTool(work, 1, cliArgPtr(base + 10));
+    d2 = storeTool(work, 2, cliArgPtr(base + 11));
+    d3 = storeTool(work, 3, cliArgPtr(base + 12));
+    d4 = storeTool(work, 4, cliArgPtr(base + 13));
+    d5 = storeTool(work, 5, cliArgPtr(base + 14));
+    d6 = storeTool(work, 6, cliArgPtr(base + 15));
+    d7 = storeTool(work, 7, cliArgPtr(base + 16));
+    d8 = storeTool(work, 8, cliArgPtr(base + 17));
+    d9 = storeTool(work, 9, cliArgPtr(base + 18));
+    d10 = storeTool(work, 10, cliArgPtr(base + 19));
+    d11 = storeTool(work, 11, cliArgPtr(base + 8));
+    d12 = storeTool(work, 12, cliArgPtr(base + 9));
+    d13 = storeTool(work, 13, stackExec);
+    return 0;
+};
+
+fn runPreparedPipeline(work: Int, base: Int, stackExec: Int, builtinsBuf: Int, mirBuf: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm base >= 0; affirm bufCap > 0; }] [{ }] ~ {
+    if !initNames(work + 512) { return 2; };
+    d = bindPreparedTools(work, base, stackExec);
+    mirLen = readFileAll(cliArgPtr(base + 1), mirBuf, bufCap);
+    if mirLen <= 0 { return 2; };
+    if toInt(intrinsic::rawLoadByte(mirBuf + mirLen - 1)) != 10 { return 2; };
+
+    proofStatus = runProofGate(work, builtinsBuf, mirBuf, mirLen, ioBuf, bufCap);
+    if proofStatus != 0 { return proofStatus; };
+    return runPostProof(work, mirBuf, mirLen, ioBuf, bufCap);
+};
+
+fn runLinkPipeline(work: Int, base: Int, stackExec: Int, builtinsBuf: Int, mirBuf: Int, ioBuf: Int, bufCap: Int) -> Int
+[{ affirm base >= 0; affirm bufCap > 0; }] [{ }] ~ {
+    names = work + 512;
+    if !initNames(names) { return 2; };
+    d = bindLinkTools(work, base, stackExec);
+    mirLen = runLinkAndVerify(work, base, builtinsBuf, mirBuf, ioBuf, bufCap);
+    if mirLen <= 0 { return if mirLen = 0 { 2 } else { 0 - mirLen }; };
+
+    proofStatus = runProofGate(work, builtinsBuf, mirBuf, mirLen, ioBuf, bufCap);
+    if proofStatus != 0 {
+        r = removePrivate(slotPtr(names, 15));
+        return proofStatus;
+    };
+    postStatus = runPostProof(work, mirBuf, mirLen, ioBuf, bufCap);
+    if postStatus != 0 {
+        r = removePrivate(slotPtr(names, 15));
+        return postStatus;
+    };
+    return 0;
+};
+
+fn validPreparedArgs(base: Int) -> Bool [{ affirm base >= 0; }] [{ }] ~ {
+    if rtArgCount() != base + 12 { return false; };
+    return isAbsArg(base + 0) && isAbsArg(base + 1) && isAbsArg(base + 2) && isAbsArg(base + 3)
+        && isAbsArg(base + 4) && isAbsArg(base + 5) && isAbsArg(base + 6)
+        && validDigest(base + 7) && isAbsArg(base + 8)
+        && validDigest(base + 9) && isAbsArg(base + 10)
+        && isAbsArg(base + 11);
+};
+
+fn validLinkArgs(base: Int) -> Bool [{ affirm base >= 0; }] [{ }] ~ {
+    if rtArgCount() != base + 20 { return false; };
+    return argIs(base + 0, "--link-units")
+        && validIdentArg(base + 1) && validModArg(base + 2) && isAbsArg(base + 3)
+        && validIdentArg(base + 4) && validModArg(base + 5) && isAbsArg(base + 6)
+        && isAbsArg(base + 7) && isAbsArg(base + 8) && isAbsArg(base + 9)
+        && isAbsArg(base + 10) && isAbsArg(base + 11) && isAbsArg(base + 12)
+        && isAbsArg(base + 13) && isAbsArg(base + 14)
+        && validDigest(base + 15) && isAbsArg(base + 16)
+        && validDigest(base + 17) && isAbsArg(base + 18)
+        && isAbsArg(base + 19);
+};
+
+fn runStage() -> Int [{ }] [{ }] ~ {
+    base = 0;
+    stackExec = 0;
+    if rtArgCount() >= 2 && argIs(0, "--stack-exec") {
+        if !isAbsArg(1) { return 2; };
+        base = 2;
+        stackExec = cliArgPtr(1);
+    };
+    linkMode = validLinkArgs(base);
+    if !linkMode && !validPreparedArgs(base) { return 2; };
+    work = pageAlloc(16384);
+    if work = 0 { return 2; };
+    bufCap = 16 * 1024 * 1024 + 1;
+    builtinsBuf = pageAlloc(bufCap);
+    mirBuf = pageAlloc(bufCap);
+    ioBuf = pageAlloc(bufCap);
+    status = 2;
+    if builtinsBuf != 0 && mirBuf != 0 && ioBuf != 0 {
+        if linkMode {
+            status = runLinkPipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
+        } else {
+            status = runPreparedPipeline(work, base, stackExec, builtinsBuf, mirBuf, ioBuf, bufCap);
+        };
+    };
+    f0 = if ioBuf != 0 { pageFree(ioBuf, bufCap) } else { 0 };
+    f1 = if mirBuf != 0 { pageFree(mirBuf, bufCap) } else { 0 };
+    f2 = if builtinsBuf != 0 { pageFree(builtinsBuf, bufCap) } else { 0 };
+    f3 = pageFree(work, 16384);
+    if f0 != 0 || f1 != 0 || f2 != 0 || f3 != 0 { return 2; };
+    return status;
+};
+
+d = rtEntryFinish(runStage());

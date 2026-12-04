@@ -591,7 +591,18 @@ interfaces each module is lowered with.
 
 What stayed in Haskell, and why: `Modules` captures the snapshot (directory
 listing and file reading are the host's) and reads its import prefixes with P0
-to follow them; `PackageData` holds the graph types the compiler and the tests
+to follow them. `std::sys::directory` is the Linux x86-64 enumeration
+primitive, not a snapshot builder. The caller closes the fd from
+`openDirectory`; batch and entry reads borrow it and use caller-owned buffers.
+`readDirectoryBatch` returns zero at EOF, including when the open directory
+was removed. `readDirectoryEntry` skips `.` and `..`, copies the raw name
+with its NUL, and returns the name length (zero at batch end). A short buffer
+returns `directoryBufferTooSmall()` without consuming the entry. Entry
+classification uses stat relative to the fd, following symlinks and ignoring
+`d_type`; failed stat is neither a file nor a directory. Use separate batch,
+name, and stat buffers (`directoryStatBytes()` for stat scratch).
+
+`PackageData` holds the graph types the compiler and the tests
 read; `PackageCompile` sends the request, assembles the modules the answer
 gives and finishes the units it lowered them to; `LibPackage` keeps the compiled
 libraries, selection and catalog, filled from the `libraries` answer, because
@@ -699,10 +710,56 @@ runner until native replacements can build themselves without it.
 
 ## Final host and test replacement
 
+`dev/seed-verify.tersus` is a standalone Linux x86-64 bootstrap verifier built
+with the existing compiler:
+
+```sh
+stack run tersus-exe -- --no-prelude --freestanding-checked build dev/seed-verify.tersus -o /tmp/tersus-seed-verify
+/tmp/tersus-seed-verify "$(awk 'NR == 1 { print $1 }' bootstrap/runtime.sha256)" /path/to/runtime.ll
+bash dev/install-seeds.sh /tmp/tersus-seed-verify
+```
+
+The verifier streams the file through `std::sys::sha256`, needs no hash utility,
+and returns 0 for a match, 1 for a mismatch, or 2 for invalid arguments or an
+unreadable file. The [development handoff](dev/seed-handoff.md) additionally
+returns the exact verified bytes for private LLVM staging (`--snapshot`) or
+links a verified seed directly (`--link-seed`); the production bootstrap does
+not use it. `dev/install-seeds.sh` takes an already trusted verifier, checks
+staged downloads against the checkout's pins, and installs them in
+`bootstrap/`. To use those files from another project, point the compiler at
+absolute paths:
+
+```sh
+seeds=/absolute/path/to/tersus/bootstrap
+export TERSUS_RUNTIME_SEED_FILE="$seeds/runtime.ll"
+export TERSUS_SEED_FILE="$seeds/emitter.ll"
+export TERSUS_PARSER_SEED_FILE="$seeds/parser.ll"
+export TERSUS_FRONTEND_SEED_FILE="$seeds/frontend.ll"
+```
+
+The current host bootstrap passes the bytes it checked to LLVM without
+reopening the selected seed path. It still uses host hash tools and can fetch
+missing seeds during the transition.
+
+[`dev/stack-exec`](dev/stack-exec/README.md) probes a freestanding launcher
+that raises its soft stack limit and replaces itself with a prepared executable.
+It preserves the original argument and environment bytes without spawning a
+shell. A checked launcher has matched the two production transports in
+isolated replay, including cancellation and child reaping. The production
+elaborator and validator still use the shell wrapper: neither can acquire a
+verified launcher artifact before the current checked bootstrap needs it.
+
+[`dev/stage-run`](dev/stage-run/README.md) probes a freestanding Linux x86-64
+driver that orchestrates the post-`finishLowered` native pipeline (linking
+finished MIR3 units through `E0` `pass link`, structural verification,
+proof-batch encoding, certified validation optionally wrapped by `stack-exec`,
+ghost erasure, `E1` emission, in-Tersus SHA-256 hashing, and `seed-verify --link-seed`)
+without GHC, Python, or `/bin/sh`.
+
 A Tersus entry point must load files and packages, run the compiler stages,
-invoke clang and manage bootstrap/cache failures. Primitive OS/runtime symbols
-stay outside the language where required; `LlvmRuntime`'s remaining C surface is
-a separate runtime task, not an ownership rewrite.
+invoke clang and manage bootstrap/cache failures. The default Linux x86-64
+runtime is already freestanding; the native driver must also eliminate the
+host's shell wrappers, hash tools, and automatic seed downloads.
 
 Port test groups alongside their replacements. Until the host is replaced,
 keep the Haskell harness and independent native/heap-model checks. Done means:

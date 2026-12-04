@@ -10,7 +10,7 @@ import System.Directory (copyFile, createDirectory, createDirectoryIfMissing, do
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), searchPathSeparator)
-import System.IO (hClose)
+import System.IO (IOMode (AppendMode), hClose, hSetFileSize, withBinaryFile)
 import System.Posix.Files (setFileMode)
 import qualified System.Posix.Files.ByteString as Posix
 import System.Posix.Temp (mkdtemp)
@@ -31,7 +31,7 @@ import Freestanding
     )
 import MirHousekeeping (cachedParser, emitFusedWith)
 import Native (runCommandWithInputFull, runtimeSeedBytes, runtimeSeedFile, seedBytes)
-import Pipeline (prepareForNative, validatedSourceNoPrelude)
+import Pipeline (compileSourceNoPrelude, prepareForNative, validatedSourceNoPrelude)
 import Seed (cachedFrontendSeed, cachedParserSeed)
 import TestHarness
 import Utils (Result (..), bindResult)
@@ -58,6 +58,98 @@ onlyOnLinuxX86_64 :: IO (Maybe String) -> IO (Maybe String)
 onlyOnLinuxX86_64 body = case hostTarget of
     LinuxX86_64 -> body
     OtherTarget _ _ -> pure Nothing
+
+testNativeSeedVerifier :: IO TestResult
+testNativeSeedVerifier = onlyOnLinuxX86_64 $ do
+    source <- readFile "dev/seed-verify.tersus"
+    let program = compileSourceNoPrelude True source `bindResult` prepareForNative
+    ir <- case program of
+        Error e -> pure (Error e)
+        Ok lowered -> emitFusedWith cachedEmitter lowered
+    case ir of
+        Error e -> pure (Just e)
+        Ok text -> withTempBinary $ \exe -> do
+            built <- buildFreestanding True exe text
+            case built of
+                Error e -> pure (Just e)
+                Ok () -> do
+                    audited <- auditFreestandingBinary exe
+                    case audited of
+                        Error e -> pure (Just e)
+                        Ok () -> bracket newFixture removeFile $ \path -> do
+                            let run args = readCreateProcessWithExitCode (proc exe args){env = Just [("PATH", "")]} ""
+                                abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                                large = "c526c6222044dab5674de9c4ac7f4566ebb5e4d8bf9d8ea34c9cc8a7cc3c869c"
+                            writeFile path "abc"
+                            good <- run [abc, path]
+                            lastHexMismatch <- run [init abc ++ "0", path]
+                            writeFile path "abd"
+                            altered <- run [abc, path]
+                            let chunkedInput = replicate 5000 'a'
+                                snapshot digest input = run [digest, input, "--snapshot"]
+                                missing = path ++ ".missing"
+                            writeFile path chunkedInput
+                            chunked <- run [large, path]
+                            captured <- snapshot large path
+                            refused <- snapshot abc path
+                            absent <- snapshot large missing
+                            invalid <- mapM run [[init abc, path], ['B' : tail abc, path], [abc ++ "a", path], [abc], [abc, ""], [abc, missing]]
+                            withBinaryFile path AppendMode (\h -> hSetFileSize h (96 * 1024 * 1024 + 1))
+                            oversized <- snapshot large path
+                            installation <- testSeedInstaller exe abc
+                            pure $ testAssertEq (good : lastHexMismatch : altered : chunked : invalid)
+                                ([(ExitSuccess, "", ""), (ExitFailure 1, "", ""), (ExitFailure 1, "", ""), (ExitSuccess, "", "")] ++ replicate 6 (ExitFailure 2, "", ""))
+                                <> testAssertEq [captured, refused, absent, oversized]
+                                    [(ExitSuccess, chunkedInput, ""), (ExitFailure 1, "", ""), (ExitFailure 2, "", ""), (ExitFailure 2, "", "")]
+                                <> installation
+  where
+    newFixture = do
+        tmp <- getTemporaryDirectory
+        (path, handle) <- openTempFileCloexec tmp "tersus seed fixture"
+        hClose handle
+        pure path
+
+testSeedInstaller :: FilePath -> String -> IO TestResult
+testSeedInstaller verifier digest = withSeedTestDirectory $ \dir -> do
+    oldPath <- maybe "" id <$> lookupEnv "PATH"
+    let bootstrap = dir </> "bootstrap"
+        dev = dir </> "dev"
+        bin = dir </> "bin"
+        script = dev </> "install-seeds.sh"
+        curl = bin </> "curl"
+        seeds = ["runtime", "emitter", "parser", "frontend"]
+        pin name = bootstrap </> name ++ ".sha256"
+        seed name = bootstrap </> name ++ ".ll"
+        install = readCreateProcessWithExitCode (proc "bash" [script, verifier]){cwd = Just dir} ""
+        release = "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 digest
+        shim frontend = unlines
+            [ "#!/bin/bash"
+            , "set -eu"
+            , "while [[ $1 != --output ]]; do shift; done"
+            , "case $3 in"
+            , "  " ++ release ++ "/frontend.ll) printf " ++ frontend ++ " > \"$2\" ;;"
+            , "  " ++ release ++ "/runtime.ll|" ++ release ++ "/emitter.ll|" ++ release ++ "/parser.ll) printf abc > \"$2\" ;;"
+            , "  *) exit 99 ;;"
+            , "esac"
+            ]
+    mapM_ (createDirectoryIfMissing True) [bootstrap, dev, bin]
+    copyFile "dev/install-seeds.sh" script
+    mapM_ (\name -> writeFile (pin name) (digest ++ "\n")) seeds
+    writeFile curl (shim "bad")
+    setFileMode curl 0o700
+    withSeedTestEnv "PATH" (bin ++ [searchPathSeparator] ++ oldPath) $ do
+        (badCode, _, badErr) <- install
+        published <- mapM (doesFileExist . seed) seeds
+        writeFile curl (shim "abc")
+        good <- install
+        if good /= (ExitSuccess, "", "") then pure (Just ("seed install failed: " ++ show good)) else do
+            installed <- mapM (B.readFile . seed) seeds
+            writeFile curl "#!/bin/bash\nexit 99\n"
+            reused <- install
+            pure $ testAssertTrue (badCode == ExitFailure 1 && "Downloaded frontend.ll did not verify" `isInfixOf` badErr)
+                <> testAssertEq published (replicate 4 False)
+                <> testAssertEq installed (replicate 4 (BC.pack "abc"))
+                <> testAssertEq reused (ExitSuccess, "", "")
 
 expectFreestanding :: Bool -> Bool -> String -> [String] -> String -> (ExitCode -> String -> String -> Maybe String) -> IO (Maybe String)
 expectFreestanding noPrelude = expectFreestandingIr (if noPrelude then compileNoPreludeLlvm else tersusLlvm)
@@ -651,6 +743,7 @@ testFreestanding =
                                                                 then pure Nothing
                                                                 else pure (Just ("OS services probe failed: " ++ show (code, out, err))))
                     `finally` removeDirectoryRecursive dir
+            , TestCase "standalone seed verifier checks files without PATH tools" testNativeSeedVerifier
             , TestCase "runtime.ll seed fixpoint matches bootstrap/runtime.sha256" $ onlyOnLinuxX86_64 $ do
                 pinned <- runtimeSeedBytes
                 case pinned of
