@@ -1,9 +1,9 @@
-import validation::context { analyzeContext, contextDifferent, contextEqual, contextWithin, contextWithinUnder, deriveSumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, hasOrderFact, integerValue, integerValueIn };
+import validation::context { analyzeContext, analyzeContextWith, contextDifferent, contextEqual, contextWithin, contextWithinUnder, sumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, hasOrderFact, integerValue, integerValueIn };
 import validation::differences { isSizeTerm, semanticFacts };
 import validation::execution { firstRung, lastRung, sliceBudgets };
 import validation::linear { linearEntailsIn };
 import validation::joins { linkAppend, linkPop, linkedItems, noLinks };
-import validation::model { AnalysisLookup, ApplicationTerm, CachedAnswer, ContextAnalysis, EntailmentCache, EqualityFact, ExecutionState, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, OrderFact, RelationFact, ValidatorContext, ValidatorGoal, ValueLookup };
+import validation::model { ApplicationTerm, CachedAnswer, ContextAnalysis, EntailmentCache, EqualityFact, ExecutionState, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, OrderFact, RelationFact, ValidatorContext, ValidatorGoal, ValueLookup };
 import validation::relations { closedDisequality, containsValue, emptyIntMap, hasDifferenceIn, intAt, leastClasses, minInt, sameIn };
 import validation::sequenceFacts { finiteGetEqual, forallConstant, forallEqual, forallShift, getFactsTranslated, modDifferent, modIsSelf, setGetEqual };
 
@@ -451,12 +451,12 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
 
 // Return the first unproved obligation; -1 means that every check succeeded.
 // Assumptions made later in the list cannot justify an earlier assertion.
-fn deriveRefinedOrders(context: &ValidatorContext) -> ValidatorContext {
-    facts = clone(context.orders);
-    equalities = semanticFacts(context.equalities, context.applications, context.constants);
-    equalitiesClasses = leastClasses(equalities);
-    for orderPosition in 0..size(context.orders) {
-        order = get(context.orders, orderPosition);
+// The orders with the strict ones a disequality refines derived, over the
+// orders a sum already derived (sums) and the context's disequalities.
+fn refinedStrictOrders(sums: &List<OrderFact>, context: &ValidatorContext, equalitiesClasses: &HashMap<Int, Int>) -> List<OrderFact> {
+    facts = clone(sums);
+    for orderPosition in 0..size(sums) {
+        order = get(sums, orderPosition);
         if order.strict = false {
             refined = false;
             for dPosition in 0..size(context.different) {
@@ -471,33 +471,74 @@ fn deriveRefinedOrders(context: &ValidatorContext) -> ValidatorContext {
             };
         };
     };
-    return ValidatorContext { orders: facts, ..clone(context) };
-};
-
-fn entailmentCache(context: &ValidatorContext) -> EntailmentCache {
-    return EntailmentCache { plain: clone(context), plainClassesMade: false, plainClasses: emptyIntMap(), plainAnalysis: AnalysisLookup::Missing, derivedMade: false, derived: clone(context), derivedAnalysis: AnalysisLookup::Missing };
-};
-
-// The cache with its analysis made, and the contract that says so. Making it
-// inline leaves the cast on the far side of the join of that test, where one
-// arm states Found and the other states not-Missing: two different facts, and
-// a merge keeps only what both arms state. A return path states it once.
-fn withPlainAnalysis(cache: EntailmentCache) -> EntailmentCache [{ }] [{ affirm return.plainAnalysis is AnalysisLookup::Found; }] {
-    if cache.plainAnalysis is AnalysisLookup::Missing {
-        return EntailmentCache { plainAnalysis: AnalysisLookup::Found { analysis: analyzeContext(cache.plain) }, ..cache };
-    };
-    return cache;
-};
-
-fn withDerivedAnalysis(cache: EntailmentCache) -> EntailmentCache [{ }] [{ affirm return.derivedAnalysis is AnalysisLookup::Found; }] {
-    if cache.derivedAnalysis is AnalysisLookup::Missing {
-        return EntailmentCache { derivedAnalysis: AnalysisLookup::Found { analysis: analyzeContext(cache.derived) }, ..cache };
-    };
-    return cache;
+    return facts;
 };
 
 // Whether any of the goals holds: each is tried on the context, then each on
-// the derived context, which is made only when none held on the first.
+// the derived context, which is made only when none held on the first. The
+// facts of each stage are made once here; a caller with several goals of one
+// context shares the first of them through entailmentCache.
+// of one context.
+fn entailsAnyIn(context: &ValidatorContext, goals: &List<ValidatorGoal>) -> Bool {
+    recognized = false;
+    for gPosition in 0..size(goals) {
+        if recognizedGoal(get(goals, gPosition)) { recognized = true; };
+    };
+    if recognized = false { return false; };
+    semantic = semanticFacts(context.equalities, context.applications, context.constants);
+    classes = leastClasses(semantic);
+    return entailsAnyWith(context, semantic, classes, goals);
+};
+
+// The same over the semantic facts of the context and their classes, which a
+// caller that has made them already does not make again.
+fn entailsAnyWith(context: &ValidatorContext, semantic: &List<EqualityFact>, classes: &HashMap<Int, Int>, goals: &List<ValidatorGoal>) -> Bool {
+    for gPosition in 0..size(goals) {
+        g = get(goals, gPosition);
+        if recognizedGoal(g) {
+            if entailsGoalDirectlyIn(context, classes, g) { return true; };
+        };
+    };
+    plainAnalysis = analyzeContextWith(context, semantic);
+    for gPosition in 0..size(goals) {
+        g = get(goals, gPosition);
+        if recognizedGoal(g) {
+            if entailsGoalAnalyzed(context, plainAnalysis, g) { return true; };
+        };
+    };
+    // (the derived context has more orders only: the classes of its
+    // equalities, applications and constants are the plain one's; when it
+    // derives none of its own it is the context, which every goal was asked
+    // of already)
+    orders = refinedStrictOrders(sumOrders(context, semantic, classes), context, classes);
+    if size(orders) = size(context.orders) { return false; };
+    derived = ValidatorContext { equalities: clone(context.equalities), applications: clone(context.applications), constants: clone(context.constants), orders: orders, different: clone(context.different), variants: clone(context.variants), fieldFunctions: clone(context.fieldFunctions), constructorFunctions: clone(context.constructorFunctions), constructorFields: clone(context.constructorFields), differences: clone(context.differences) };
+    for gPosition in 0..size(goals) {
+        g = get(goals, gPosition);
+        if recognizedGoal(g) {
+            if entailsGoalDirectlyIn(derived, classes, g) { return true; };
+        };
+    };
+    derivedAnalysis = analyzeContextWith(derived, semantic);
+    for gPosition in 0..size(goals) {
+        g = get(goals, gPosition);
+        if recognizedGoal(g) {
+            if entailsGoalAnalyzed(derived, derivedAnalysis, g) { return true; };
+        };
+    };
+    return false;
+};
+
+fn entailsGoal(context: &ValidatorContext, goal: ValidatorGoal) -> Bool {
+    return entailsAnyIn(context, push([], goal));
+};
+
+// The cache keeps the semantic facts of a context and their classes, so
+// several goals asked of one context make them once.
+fn entailmentCache(context: &ValidatorContext) -> EntailmentCache {
+    return EntailmentCache { plain: clone(context), plainClassesMade: false, plainSemantic: [], plainClasses: emptyIntMap() };
+};
+
 fn entailsAnyCached(cache: EntailmentCache, goals: &List<ValidatorGoal>) -> CachedAnswer {
     c = cache;
     recognized = false;
@@ -506,54 +547,16 @@ fn entailsAnyCached(cache: EntailmentCache, goals: &List<ValidatorGoal>) -> Cach
     };
     if recognized = false { return CachedAnswer { holds: false, cache: c }; };
     if c.plainClassesMade = false {
-        c = EntailmentCache { plainClasses: leastClasses(semanticFacts(c.plain.equalities, c.plain.applications, c.plain.constants)), plainClassesMade: true, ..c };
+        semantic = semanticFacts(c.plain.equalities, c.plain.applications, c.plain.constants);
+        classes = leastClasses(semantic);
+        c = EntailmentCache { plainSemantic: semantic, plainClasses: classes, plainClassesMade: true, ..c };
     };
-    for gPosition in 0..size(goals) {
-        g = get(goals, gPosition);
-        if recognizedGoal(g) {
-            if entailsGoalDirectlyIn(c.plain, c.plainClasses, g) { return CachedAnswer { holds: true, cache: c }; };
-        };
-    };
-    if recognized {
-        c = withPlainAnalysis(c);
-        plainAnalysis = (clone(c.plainAnalysis) as AnalysisLookup::Found).analysis;
-        for gPosition in 0..size(goals) {
-            g = get(goals, gPosition);
-            if recognizedGoal(g) {
-                if entailsGoalAnalyzed(c.plain, plainAnalysis, g) { return CachedAnswer { holds: true, cache: c }; };
-            };
-        };
-    };
-    if recognized {
-        if c.derivedMade = false {
-            c = EntailmentCache { derived: deriveRefinedOrders(deriveSumOrders(c.plain)), derivedMade: true, ..c };
-        };
-        // (the derived context has more orders only: the classes of its
-        // equalities, applications and constants are the plain one's)
-        for gPosition in 0..size(goals) {
-            g = get(goals, gPosition);
-            if recognizedGoal(g) {
-                if entailsGoalDirectlyIn(c.derived, c.plainClasses, g) { return CachedAnswer { holds: true, cache: c }; };
-            };
-        };
-        c = withDerivedAnalysis(c);
-        derivedAnalysis = (clone(c.derivedAnalysis) as AnalysisLookup::Found).analysis;
-        for gPosition in 0..size(goals) {
-            g = get(goals, gPosition);
-            if recognizedGoal(g) {
-                if entailsGoalAnalyzed(c.derived, derivedAnalysis, g) { return CachedAnswer { holds: true, cache: c }; };
-            };
-        };
-    };
-    return CachedAnswer { holds: false, cache: c };
+    holds = entailsAnyWith(c.plain, c.plainSemantic, c.plainClasses, goals);
+    return CachedAnswer { holds: holds, cache: c };
 };
 
 fn entailsGoalCached(cache: EntailmentCache, goal: ValidatorGoal) -> CachedAnswer {
     return entailsAnyCached(cache, push([], goal));
-};
-
-fn entailsGoal(context: &ValidatorContext, goal: ValidatorGoal) -> Bool {
-    return entailsGoalCached(entailmentCache(context), goal).holds;
 };
 
 fn noFactIndex() -> FactIndex {
