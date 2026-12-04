@@ -1,0 +1,79 @@
+import std::word { toInt };
+import std::sys::linux { errIntr, oRdonly, sysOpenAt };
+import std::sys::mem { memCopy };
+
+struct DirectoryEntry { nameBytes: Int, exists: Bool, isDirectory: Bool };
+
+fn directoryBufferTooSmall() -> Int [{ }] [{ affirm return = 0 - 4096; }] { return 0 - 4096; };
+fn directoryStatBytes() -> Int [{ }] [{ affirm return = 144; }] { return 144; };
+
+fn openDirectory(path: Int) -> Int [{ }] [{ }] ~ {
+    oDirectory = 65536;
+    oCloexec = 524288;
+    return sysOpenAt(path, oRdonly() + oDirectory + oCloexec, 0);
+};
+
+fn readDirectoryBatch(fd: Int, batch: Int, capacity: Int) -> Int [{ affirm capacity >= 0; }] [{ affirm return <= capacity; }] ~ {
+    if capacity > 2147483647 { return 0 - 22; };
+    nrGetdents64 = 217;
+    n = intrinsic::syscall3(nrGetdents64, fd, batch, capacity);
+    while n = errIntr() [{ }] ~ {
+        n = intrinsic::syscall3(nrGetdents64, fd, batch, capacity);
+    };
+    // readdir treats a directory removed after open as exhausted.
+    if n = 0 - 2 { return 0; };
+    if n = 0 - 22 { return directoryBufferTooSmall(); };
+    if n > capacity { return 0 - 5; };
+    return n;
+};
+
+fn directoryNameLength(name: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{ affirm return < limit; }] {
+    i = 0;
+    while i < limit [{ affirm i >= 0; affirm i <= limit; }] shrinks limit - i {
+        b = toInt(intrinsic::rawLoadByte(name + i));
+        if b = 0 { return i; };
+        if b = 47 { return 0 - 1; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fn directoryEntryStatus(status: Int) -> DirectoryEntry [{ }] [{ }] {
+    return DirectoryEntry { nameBytes: status, exists: false, isDirectory: false };
+};
+
+fn readDirectoryEntry(fd: Int, batch: Int, used: Int, offset: &mut Int, name: Int, capacity: Int, stat: Int) -> DirectoryEntry [{ }] [{ }] ~ {
+    pos = *offset;
+    if pos < 0 || pos > used || capacity < 0 { return directoryEntryStatus(0 - 22); };
+    while pos < used [{ affirm pos >= 0; affirm pos <= used; }] shrinks used - pos {
+        // linux_dirent64: little-endian u16 d_reclen at 16, d_type at 18, d_name at 19.
+        if used - pos < 24 { return directoryEntryStatus(0 - 5); };
+        record = batch + pos;
+        lo = toInt(intrinsic::rawLoadByte(record + 16));
+        hi = toInt(intrinsic::rawLoadByte(record + 17));
+        reclen = lo + hi * 256;
+        if reclen < 24 || reclen > used - pos || reclen % 8 != 0 { return directoryEntryStatus(0 - 5); };
+        recordName = record + 19;
+        len = directoryNameLength(recordName, reclen - 19);
+        if len <= 0 { return directoryEntryStatus(0 - 5); };
+        dot = len <= 2 && toInt(intrinsic::rawLoadByte(recordName)) = 46
+            && (len = 1 || toInt(intrinsic::rawLoadByte(recordName + 1)) = 46);
+        pos = pos + reclen;
+        if !dot {
+            if len >= capacity { return directoryEntryStatus(directoryBufferTooSmall()); };
+            // Follow links like doesDirectoryExist/doesFileExist; d_type is not authoritative.
+            nrNewfstatat = 262;
+            r = intrinsic::syscall4(nrNewfstatat, fd, recordName, stat, 0);
+            while r = errIntr() [{ }] ~ {
+                r = intrinsic::syscall4(nrNewfstatat, fd, recordName, stat, 0);
+            };
+            // Linux x86-64 struct stat: st_mode at 24, S_IFMT in the high nibble of byte 25.
+            isDir = r = 0 && intrinsic::bitAnd(toInt(intrinsic::rawLoadByte(stat + 25)), 240) = 64;
+            d = memCopy(name, recordName, len + 1);
+            *offset = pos;
+            return DirectoryEntry { nameBytes: len, exists: r = 0, isDirectory: isDir };
+        };
+    };
+    *offset = pos;
+    return directoryEntryStatus(0);
+};
