@@ -1,0 +1,291 @@
+import data::codec::codec { Token };
+import mir::full::full { FullFunction, FullProgram, FullRecord };
+import mir::full::read { fieldsEnd };
+import mir::full::records { keyOrder };
+import mir::full::tokens { appendTokens, argEnd, intToken, namesEnd, name, normalizeType, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::write { sortRecords };
+import mir::instances::complete { namedInRecordType };
+import mir::instances::names { InstanceNameClasses, instanceNameAt };
+import mir::mono::functions { monoReturn };
+import mir::mono::tokens { MonoBinding, monoForallBody, monoLookup };
+import mir::mono::types { monoFields, monoFieldTokens };
+
+struct ListContext {
+    listName: String, boxName: String, wantsLists: Bool, wantsBox: Bool,
+    classes: InstanceNameClasses, renames: HashMap<String, String>, boxedArrays: HashSet<String>,
+    fields: HashMap<String, List<MonoBinding>>
+};
+
+fn needsListTypes(context: &ListContext) -> Bool ~ { return context.wantsLists || context.wantsBox; };
+
+fn storageArgumentAt(provider: &String, ty: &List<Token>, at: Int) -> Int ~ {
+    if provider != "" && wordIs(ty, at, "named") && textAt(ty, at + 1) = provider && numberAt(ty, at + 2) = 1 && wordIs(ty, at + 3, "type") { return at + 4; };
+    return 0 - 1;
+};
+
+fn storageContentType(provider: &String, ty: &List<Token>) -> List<Token> ~ {
+    at = storageArgumentAt(provider, ty, 0);
+    if at < 0 || typeEnd(ty, at) != size(ty) { return []; };
+    return sliceTokens(ty, at, size(ty));
+};
+
+fn listElementType(context: &ListContext, ty: &List<Token>) -> List<Token> ~ {
+    return storageContentType(&context.listName, ty);
+};
+
+fn boxContentType(context: &ListContext, ty: &List<Token>) -> List<Token> ~ {
+    return storageContentType(&context.boxName, ty);
+};
+
+fn listOfType(context: &ListContext, element: &List<Token>) -> List<Token> ~ {
+    prefix = push(push(push(push([], word("named")), name(clone(context.listName))), intToken(1)), word("type"));
+    return appendTokens(prefix, element);
+};
+
+fn listTypeWrapper(ty: &List<Token>, at: Int) -> Bool ~ {
+    return wordIs(ty, at, "array") || wordIs(ty, at, "addr") || wordIs(ty, at, "uninit") || wordIs(ty, at, "ref") || wordIs(ty, at, "mutref");
+};
+
+fn lowerNamedListArgs(context: &ListContext, ty: &List<Token>, at: Int) -> List<Token> ~ {
+    n = numberAt(ty, at + 2); p = at + 3;
+    out = sliceTokens(ty, at, p);
+    if n < 0 { return out; };
+    for i in 0..n {
+        end = argEnd(ty, p);
+        if wordIs(ty, p, "type") {
+            out = appendTokens(push(out, word("type")), lowerListTypeAt(context, ty, p + 1));
+        } else { out = appendTokens(out, sliceTokens(ty, p, end)); };
+        p = end;
+    };
+    return out;
+};
+
+fn lowerListTypeAt(context: &ListContext, ty: &List<Token>, at: Int) -> List<Token> ~ {
+    end = typeEnd(ty, at);
+    if end <= at { return []; };
+    if wordIs(ty, at, "named") {
+        content = storageArgumentAt(&context.boxName, ty, at);
+        if content >= 0 && wordIs(ty, content, "array") { return listOfType(context, lowerListTypeAt(context, ty, content + 1)); };
+        return lowerNamedListArgs(context, ty, at);
+    };
+    if listTypeWrapper(ty, at) {
+        out = appendTokens(sliceTokens(ty, at, at + 1), lowerListTypeAt(context, ty, at + 1));
+        if wordIs(ty, at, "array") { return appendTokens(out, sliceTokens(ty, typeEnd(ty, at + 1), end)); };
+        return out;
+    };
+    if wordIs(ty, at, "fn") {
+        n = numberAt(ty, at + 1); p = at + 2;
+        out = sliceTokens(ty, at, p);
+        if n < 0 { return out; };
+        for i in 0..n {
+            out = appendTokens(out, lowerListTypeAt(context, ty, p));
+            p = typeEnd(ty, p);
+        };
+        return appendTokens(out, lowerListTypeAt(context, ty, p));
+    };
+    return sliceTokens(ty, at, end);
+};
+
+fn lowerListType(context: &ListContext, ty: &List<Token>) -> List<Token> ~ { return lowerListTypeAt(context, ty, 0); };
+
+fn lowerListName(context: &ListContext, name: &String) -> String ~ { return HashMap::lookup(&context.renames, name, clone(name)); };
+
+fn listFieldType(context: &ListContext, owner: &String, field: &String) -> List<Token> ~ {
+    if !HashMap::contains(&context.fields, owner) { return []; };
+    return monoLookup(HashMap::lookupRef(&context.fields, owner), field);
+};
+
+fn listRenameAndDiscover(ty: &List<Token>, at: Int, discover: Bool, context: ListContext) -> ListContext ~ {
+    if wordIs(ty, at, "named") {
+        n = numberAt(ty, at + 2); p = at + 3;
+        if n < 0 { return context; };
+        if context.boxName != "" {
+            // A boxed-array declaration is filtered, not renamed to its replacement List.
+            canonical = normalizeType(sliceTokens(ty, at, typeEnd(ty, at)));
+            old = instanceNameAt(&context.classes, &canonical, 0);
+            argsLowered = lowerNamedListArgs(&context, &canonical, 0);
+            new = instanceNameAt(&context.classes, &argsLowered, 0);
+            if old != new { context = ListContext { renames: HashMap::insert(context.renames, old, new), ..context }; }
+            else if HashMap::contains(&context.renames, &old) { context = ListContext { renames: HashMap::remove(context.renames, &old), ..context }; };
+        };
+        if discover {
+            list = storageArgumentAt(&context.listName, ty, at);
+            content = storageArgumentAt(&context.boxName, ty, at);
+            if list >= 0 || (content >= 0 && wordIs(ty, content, "array")) { context = ListContext { wantsLists: true, ..context }; }
+            else if content >= 0 { context = ListContext { wantsBox: true, ..context }; };
+        };
+        for i in 0..n {
+            if wordIs(ty, p, "type") { context = listRenameAndDiscover(ty, p + 1, discover, context); };
+            p = argEnd(ty, p);
+        };
+        return context;
+    };
+    if listTypeWrapper(ty, at) { return listRenameAndDiscover(ty, at + 1, discover, context); };
+    if wordIs(ty, at, "forall") { return listRenameAndDiscover(ty, monoForallBody(ty, at), false, context); };
+    if wordIs(ty, at, "fn") {
+        n = numberAt(ty, at + 1); p = at + 2;
+        if n < 0 { return context; };
+        for i in 0..n { p = typeEnd(ty, p); };
+        context = listRenameAndDiscover(ty, p, discover, context);
+        p = at + 2;
+        for i in 0..n { context = listRenameAndDiscover(ty, p, discover, context); p = typeEnd(ty, p); };
+    };
+    return context;
+};
+
+fn listCollectType(ty: &List<Token>, at: Int, context: ListContext) -> ListContext ~ {
+    if context.boxName != "" {
+        for t in namedInRecordType(&context.classes, ty, at, []) {
+            content = storageArgumentAt(&context.boxName, t.tokens, 0);
+            if content >= 0 && wordIs(t.tokens, content, "array") {
+                context = ListContext { boxedArrays: context.boxedArrays.insert(clone(t.name)), ..context };
+            } else if HashSet::contains(&context.boxedArrays, &t.name) {
+                context = ListContext { boxedArrays: context.boxedArrays.remove(&t.name), ..context };
+            };
+        };
+    };
+    return listRenameAndDiscover(ty, at, true, context);
+};
+
+fn listCollectLocals(function: &FullFunction, context: ListContext) -> ListContext ~ {
+    keys = [];
+    for local in &function.locals { keys = push(keys, clone(local.name)); };
+    for i in keyOrder(&keys, true) {
+        if i >= 0 && i < size(function.locals) {
+            ts = &get(function.locals, i).tokens;
+            at = 3; if wordIs(ts, 2, "some") { at = 4; };
+            context = listCollectType(ts, at, context);
+        };
+    };
+    return context;
+};
+
+fn listHasConstant(function: &FullFunction) -> Bool ~ {
+    for b in &function.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "switch") || wordIs(row, 0, "call") {
+                // In these runtime rows only a list constant has an unquoted `list` token.
+                for i in 0..size(row) { if wordIs(row, i, "list") { return true; }; };
+            };
+        };
+    };
+    return false;
+};
+
+fn listCollectFields(fields: &List<MonoBinding>, context: ListContext) -> ListContext ~ {
+    for f in fields { context = listCollectType(f.tokens, 0, context); };
+    return context;
+};
+
+fn listRecordOrder(rows: &List<FullRecord>) -> List<Int> ~ {
+    keys = [];
+    for r in rows { keys = push(keys, clone(r.name)); };
+    return keyOrder(&keys, false);
+};
+
+fn listContext(program: &FullProgram) -> ListContext ~ {
+    context = ListContext {
+        listName: "", boxName: "", wantsLists: false, wantsBox: false,
+        classes: InstanceNameClasses { ranges: [], pinned: true }, renames: HashMap::new(), boxedArrays: HashSet::new(), fields: HashMap::new()
+    };
+    for r in &program.protocols {
+        if r.name = "List" { context = ListContext { listName: textAt(r.tokens, 2), ..context }; };
+        if r.name = "Box" { context = ListContext { boxName: textAt(r.tokens, 2), ..context }; };
+    };
+    keys = [];
+    for f in &program.functions { keys = push(keys, textAt(f.header, 1)); };
+    order = keyOrder(&keys, false);
+    context = listCollectLocals(program.entry, context);
+    for i in &order {
+        if i >= 0 && i < size(program.functions) { context = listCollectLocals(get(program.functions, i), context); };
+    };
+    context = listCollectType(monoReturn(program.entry), 0, context);
+    for i in &order {
+        if i >= 0 && i < size(program.functions) { context = listCollectType(monoReturn(get(program.functions, i)), 0, context); };
+    };
+    typeOrder = listRecordOrder(program.types);
+    for i in &typeOrder {
+        if i >= 0 && i < size(program.types) {
+            d = get(program.types, i);
+            if wordIs(d.tokens, 0, "struct") {
+                fields = monoFields(d.tokens, 3, numberAt(d.tokens, 2));
+                context = listCollectFields(&fields, context);
+                context = ListContext { fields: HashMap::insert(context.fields, clone(d.name), fields), ..context };
+            };
+        };
+    };
+    for i in &typeOrder {
+        if i >= 0 && i < size(program.types) {
+            d = get(program.types, i); ts = &d.tokens; n = numberAt(ts, 2); p = 3;
+            if wordIs(ts, 0, "enum") && n >= 0 {
+                for j in 0..n {
+                    owner = textAt(ts, p); fields = monoFields(ts, p + 2, numberAt(ts, p + 1));
+                    context = listCollectFields(&fields, context);
+                    if !HashMap::contains(&context.fields, &owner) {
+                        context = ListContext { fields: HashMap::insert(context.fields, owner, fields), ..context };
+                    };
+                    p = fieldsEnd(ts, p + 1);
+                };
+            };
+        };
+    };
+    for i in listRecordOrder(program.generics) {
+        if i >= 0 && i < size(program.generics) {
+            ts = &get(program.generics, i).tokens; p = namesEnd(ts, 2);
+            context = listCollectFields(monoFields(ts, p + 1, numberAt(ts, p)), context);
+        };
+    };
+    if !context.wantsLists {
+        wantsLists = listHasConstant(program.entry);
+        for f in &program.functions { if !wantsLists { wantsLists = listHasConstant(f); }; };
+        context = ListContext { wantsLists: wantsLists, ..context };
+    };
+    return context;
+};
+
+fn lowerListFields(context: &ListContext, ts: &List<Token>, countAt: Int) -> List<Token> ~ {
+    out = [];
+    for f in monoFields(ts, countAt + 1, numberAt(ts, countAt)) {
+        out = push(out, MonoBinding { name: clone(f.name), tokens: lowerListType(context, f.tokens) });
+    };
+    return monoFieldTokens(&out);
+};
+
+fn lowerListDecl(context: &ListContext, d: &FullRecord) -> FullRecord ~ {
+    owner = lowerListName(context, d.name); ts = &d.tokens;
+    out = push(push([], word(textAt(ts, 0))), name(clone(owner)));
+    if wordIs(ts, 0, "struct") { return FullRecord { name: owner, tokens: appendTokens(out, lowerListFields(context, ts, 2)) }; };
+    n = numberAt(ts, 2); p = 3;
+    if n < 0 { return clone(d); };
+    out = push(out, intToken(n));
+    for i in 0..n {
+        out = appendTokens(push(out, name(textAt(ts, p))), lowerListFields(context, ts, p + 1));
+        p = fieldsEnd(ts, p + 1);
+    };
+    return FullRecord { name: owner, tokens: out };
+};
+
+fn lowerListDeclarations(program: FullProgram, context: &ListContext) -> FullProgram ~ {
+    if !needsListTypes(context) { return program; };
+    types = []; positions = HashMap::new();
+    for i in listRecordOrder(&program.types) {
+        if i >= 0 && i < size(program.types) {
+            d = get(&program.types, i);
+            if !HashSet::contains(&context.boxedArrays, &d.name) {
+                lowered = lowerListDecl(context, d);
+                at = HashMap::lookup(&positions, &lowered.name, 0 - 1);
+                if at >= 0 && at < size(types) { types = set(types, at, lowered); }
+                else {
+                    positions = HashMap::insert(positions, clone(lowered.name), size(types));
+                    types = push(types, lowered);
+                };
+            };
+        };
+    };
+    generics = [];
+    for g in &program.generics {
+        ts = &g.tokens; p = namesEnd(ts, 2);
+        generics = push(generics, FullRecord { name: clone(g.name), tokens: appendTokens(sliceTokens(ts, 0, p), lowerListFields(context, ts, p)) });
+    };
+    return FullProgram { types: sortRecords(types), generics: generics, ..program };
+};

@@ -1,0 +1,710 @@
+import data::codec::codec { Token, Parsed };
+import mir::full::full { FullRecord, FullBlock, FullFunction, fnIndex };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, name, numberAt, operandEnd, sliceTokens, stepsEnd, textAt, typeEnd, word, wordIs };
+import mir::instances::names { instanceNameAt };
+import mir::mono::functions { monoLocal };
+import mir::lists::types { ListContext, lowerListType, listElementType, boxContentType, listOfType, lowerListName, listFieldType };
+
+struct ListBody {
+    types: HashMap<Int, List<Token>>, temps: List<FullRecord>,
+    nextLocal: Int, nextBlock: Int, current: Int, lines: List<List<Token>>, blocks: List<FullBlock>
+};
+
+fn intType() -> List<Token> ~ { return push([], word("int")); };
+fn unknownType() -> List<Token> ~ { return push(push([], word("var")), intToken(0)); };
+fn orInt(ty: List<Token>) -> List<Token> ~ { if size(ty) = 0 { return intType(); }; return ty; };
+fn typeAt(ts: &List<Token>, at: Int) -> List<Token> ~ { return sliceTokens(ts, at, typeEnd(ts, at)); };
+fn operandAt(ts: &List<Token>, at: Int) -> List<Token> ~ { return sliceTokens(ts, at, operandEnd(ts, at)); };
+fn partAt(parts: &List<List<Token>>, i: Int) -> List<Token> ~ {
+    if i < 0 || i >= size(parts) { return []; };
+    return clone(get(parts, i));
+};
+fn localId(o: &List<Token>) -> Parsed<Int> ~ {
+    if wordIs(o, 0, "copy") || wordIs(o, 0, "move") { return integerAt(o, 1); };
+    return Parsed<Int> { value: 0, pos: 0, ok: false };
+};
+fn copyLocal(id: Int) -> List<Token> ~ { return push(push([], word("copy")), intToken(id)); };
+fn constInt(n: Int) -> List<Token> ~ { return push(push(push([], word("const")), word("int")), intToken(n)); };
+fn asConstant(c: &List<Token>) -> List<Token> ~ { return appendTokens(push([], word("const")), c); };
+fn instruction(op: String, o: &List<Token>) -> List<Token> ~ { return appendTokens(push([], word(op)), o); };
+fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 2, "some") { return 4; }; return 3; };
+fn localType(st: &ListBody, id: Int) -> List<Token> ~ { return HashMap::lookup(&st.types, &id, []); };
+
+fn constructorType(owner: &String) -> List<Token> ~ {
+    colon = false;
+    for b in &owner.bytes {
+        if b = toByte(58) && colon { return push(push([], word("variant")), name(clone(owner))); };
+        colon = b = toByte(58);
+    };
+    return push(push(push([], word("named")), name(clone(owner))), intToken(0));
+};
+
+fn unref(ty: &List<Token>) -> List<Token> ~ {
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") { return typeAt(ty, 1); };
+    return clone(ty);
+};
+fn boxedArrayElement(context: &ListContext, ty: &List<Token>) -> List<Token> ~ {
+    held = boxContentType(context, ty);
+    if wordIs(&held, 0, "array") { return typeAt(&held, 1); };
+    return [];
+};
+fn indexedType(context: &ListContext, ty: &List<Token>) -> List<Token> ~ {
+    element = listElementType(context, ty);
+    if size(element) > 0 { return element; };
+    if wordIs(ty, 0, "array") { return typeAt(ty, 1); };
+    return orInt(boxedArrayElement(context, ty));
+};
+fn unknownElement(context: &ListContext, ty: &List<Token>) -> Bool ~ {
+    if wordIs(ty, 0, "var") { return true; };
+    inner = listElementType(context, ty);
+    if size(inner) > 0 { return unknownElement(context, &inner); };
+    inner = boxContentType(context, ty);
+    if size(inner) > 0 { return unknownElement(context, &inner); };
+    if wordIs(ty, 0, "addr") || wordIs(ty, 0, "uninit") || wordIs(ty, 0, "array") {
+        return unknownElement(context, typeAt(ty, 1));
+    };
+    return false;
+};
+
+fn operandsAt(ts: &List<Token>, start: Int, count: Int) -> List<List<Token>> ~ {
+    out = [];
+    if count < 0 { return out; };
+    at = start;
+    for i in 0..count {
+        end = operandEnd(ts, at);
+        if end < 0 { return []; };
+        out = push(out, sliceTokens(ts, at, end));
+        at = end;
+    };
+    return out;
+};
+fn dataOperands(ts: &List<Token>, start: Int, count: Int) -> List<List<Token>> ~ {
+    out = [];
+    if count < 0 { return out; };
+    at = start;
+    for i in 0..count {
+        end = operandEnd(ts, at + 1);
+        if end < 0 { return []; };
+        out = push(out, sliceTokens(ts, at + 1, end));
+        at = end;
+    };
+    return out;
+};
+fn refSteps(ts: &List<Token>, p: Int) -> List<List<Token>> ~ {
+    out = [];
+    n = numberAt(ts, p);
+    if n < 0 { return out; };
+    at = p + 1;
+    for i in 0..n {
+        end = operandEnd(ts, at + 1);
+        if wordIs(ts, at, "field") { end = at + 3; };
+        if end < 0 || end > size(ts) { return []; };
+        out = push(out, sliceTokens(ts, at, end));
+        at = end;
+    };
+    return out;
+};
+fn indexOperands(out: List<List<Token>>, steps: &List<List<Token>>) -> List<List<Token>> ~ {
+    for s in steps { if wordIs(s, 0, "index") { out = push(out, operandAt(s, 1)); }; };
+    return out;
+};
+fn rvalueOperands(ts: &List<Token>, p: Int) -> List<List<Token>> ~ {
+    w = textAt(ts, p);
+    if w = "listop" { return operandsAt(ts, p + 3, numberAt(ts, p + 2)); };
+    if w = "makelist" { return operandsAt(ts, p + 2, numberAt(ts, p + 1)); };
+    if w = "binary" { return operandsAt(ts, p + 2, 2); };
+    if w = "makedata" { return dataOperands(ts, p + 3, numberAt(ts, p + 2)); };
+    if w = "borrow" || w = "borrowmut" { return indexOperands([], refSteps(ts, p + 2)); };
+    if w = "packclosure" { return operandsAt(ts, p + 1, 2); };
+    if w = "use" || w = "makebox" || w = "unbox" || w = "unsize" || w = "readfield" || w = "isvariant" || w = "asvariant" || w = "clone" || w = "deref" {
+        return operandsAt(ts, p + 1, 1);
+    };
+    return [];
+};
+fn lineOperands(ts: &List<Token>, includeAssignRef: Bool) -> List<List<Token>> ~ {
+    if wordIs(ts, 0, "assign") || wordIs(ts, 0, "peek") { return rvalueOperands(ts, 2); };
+    if includeAssignRef && wordIs(ts, 0, "assignref") { return indexOperands(rvalueOperands(ts, stepsEnd(ts, 2)), refSteps(ts, 2)); };
+    if wordIs(ts, 0, "switch") { return operandsAt(ts, 1, 1); };
+    if wordIs(ts, 0, "call") {
+        end = operandEnd(ts, 1);
+        out = push([], sliceTokens(ts, 1, end));
+        for arg in operandsAt(ts, end + 1, numberAt(ts, end)) { out = push(out, clone(arg)); };
+        return out;
+    };
+    return [];
+};
+
+fn constantHasList(ts: &List<Token>, p: Int) -> Bool ~ {
+    if wordIs(ts, p, "list") { return true; };
+    data = wordIs(ts, p, "data");
+    if !data && !wordIs(ts, p, "array") { return false; };
+    at = p + 1;
+    if data { at = at + 1; };
+    n = numberAt(ts, at);
+    if n < 0 { return false; };
+    at = at + 1;
+    for i in 0..n {
+        if data { at = at + 1; };
+        if constantHasList(ts, at) { return true; };
+        at = constantEnd(ts, at);
+        if at < 0 { return false; };
+    };
+    return false;
+};
+fn hasListConstants(function: &FullFunction) -> Bool ~ {
+    for b in &function.blocks {
+        for row in &b.lines {
+            for o in lineOperands(row, false) {
+                if wordIs(&o, 0, "const") && constantHasList(&o, 1) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn renameConstant(context: &ListContext, ts: &List<Token>, p: Int) -> List<Token> ~ {
+    data = wordIs(ts, p, "data");
+    if !data && !wordIs(ts, p, "list") && !wordIs(ts, p, "array") { return sliceTokens(ts, p, constantEnd(ts, p)); };
+    out = sliceTokens(ts, p, p + 1);
+    at = p + 1;
+    if data { out = push(out, name(lowerListName(context, textAt(ts, at)))); at = at + 1; };
+    n = numberAt(ts, at);
+    if n < 0 { return []; };
+    out = push(out, intToken(n)); at = at + 1;
+    for i in 0..n {
+        if data { out = appendTokens(out, sliceTokens(ts, at, at + 1)); at = at + 1; };
+        end = constantEnd(ts, at);
+        if end < 0 { return []; };
+        out = appendTokens(out, renameConstant(context, ts, at)); at = end;
+    };
+    return out;
+};
+fn renameOperand(context: &ListContext, o: &List<Token>) -> List<Token> ~ {
+    if wordIs(o, 0, "const") { return asConstant(renameConstant(context, o, 1)); };
+    return clone(o);
+};
+fn constantType(context: &ListContext, ts: &List<Token>, p: Int) -> List<Token> ~ {
+    if wordIs(ts, p, "int") { return intType(); };
+    if wordIs(ts, p, "bool") { return push([], word("bool")); };
+    if wordIs(ts, p, "data") { return constructorType(textAt(ts, p + 1)); };
+    if wordIs(ts, p, "list") {
+        n = numberAt(ts, p + 1);
+        at = p + 2;
+        if n >= 0 {
+            for i in 0..n {
+                ty = constantType(context, ts, at);
+                if size(ty) > 0 { return listOfType(context, &ty); };
+                at = constantEnd(ts, at);
+                if at < 0 { return []; };
+            };
+        };
+        return listOfType(context, intType());
+    };
+    return [];
+};
+fn operandType(context: &ListContext, st: &ListBody, o: &List<Token>) -> List<Token> ~ {
+    id = localId(o);
+    if id.ok { return localType(st, id.value); };
+    if wordIs(o, 0, "const") { return constantType(context, o, 1); };
+    return [];
+};
+
+fn emit(st: ListBody, row: List<Token>) -> ListBody ~ { return ListBody { lines: push(st.lines, row), ..st }; };
+fn assign(st: ListBody, dest: Int, rv: &List<Token>) -> ListBody ~ {
+    return emit(st, appendTokens(push(push([], word("assign")), intToken(dest)), rv));
+};
+fn freshLocal(st: ListBody, ty: &List<Token>) -> ListBody ~ {
+    id = st.nextLocal;
+    row = push(push(push([], word("local")), intToken(id)), word("none"));
+    d = FullRecord { name: String::fromInt(id), tokens: appendTokens(row, ty) };
+    return ListBody { types: HashMap::insert(st.types, id, clone(ty)), temps: push(st.temps, d), nextLocal: id + 1, ..st };
+};
+fn finishBlock(st: ListBody) -> ListBody ~ {
+    return ListBody { blocks: push(st.blocks, FullBlock { id: st.current, lines: st.lines }), lines: [], ..st };
+};
+fn callTo(st: ListBody, dest: Int, helper: &String, args: &List<List<Token>>) -> ListBody ~ {
+    row = push(push(push(push([], word("call")), word("const")), word("fn")), name("std$core$storage$".concat(helper)));
+    row = push(row, intToken(size(args)));
+    for o in args { row = appendTokens(row, o); };
+    next = st.nextBlock;
+    st = finishBlock(emit(st, push(push(row, intToken(dest)), intToken(next))));
+    return ListBody { current: next, nextBlock: next + 1, ..st };
+};
+
+struct ListOperand { state: ListBody, operand: List<Token> };
+fn operandFor(context: &ListContext, st: ListBody, ty: &List<Token>, o: &List<Token>) -> ListOperand ~ {
+    if wordIs(o, 0, "const") && constantHasList(o, 1) { return materialize(context, st, ty, o); };
+    return ListOperand { state: st, operand: renameOperand(context, o) };
+};
+fn scalarConstants(ts: &List<Token>, start: Int, n: Int) -> Bool ~ {
+    if n <= 0 { return false; };
+    at = start;
+    for i in 0..n {
+        if !wordIs(ts, at, "int") && !wordIs(ts, at, "bool") { return false; };
+        at = constantEnd(ts, at);
+        if at < 0 { return false; };
+    };
+    return true;
+};
+fn materialize(context: &ListContext, st: ListBody, ty: &List<Token>, o: &List<Token>) -> ListOperand ~ {
+    if wordIs(o, 1, "list") {
+        n = numberAt(o, 2);
+        if n < 0 { return ListOperand { state: st, operand: clone(o) }; };
+        elem = listElementType(context, ty);
+        listTy = sliceTokens(ty, 0, size(ty));
+        if size(elem) = 0 || unknownElement(context, &elem) {
+            listTy = constantType(context, o, 1);
+            if size(listTy) = 0 { listTy = listOfType(context, intType()); };
+            elem = orInt(listElementType(context, &listTy));
+        };
+        temp = st.nextLocal;
+        st = freshLocal(st, &listTy);
+        if (wordIs(&elem, 0, "int") || wordIs(&elem, 0, "bool") || wordIs(&elem, 0, "byte")) && scalarConstants(o, 3, n) {
+            arr = appendTokens(push([], word("array")), sliceTokens(o, 2, size(o)));
+            st = assign(st, temp, instruction("makebox", asConstant(&arr)));
+        } else {
+            st = callTo(st, temp, "listNew", []);
+            at = 3;
+            for i in 0..n {
+                end = constantEnd(o, at);
+                if end < 0 { return ListOperand { state: st, operand: copyLocal(temp) }; };
+                x = operandFor(context, st, &elem, asConstant(sliceTokens(o, at, end)));
+                st = callTo(x.state, temp, "listPush", push(push([], copyLocal(temp)), x.operand));
+                at = end;
+            };
+        };
+        return ListOperand { state: st, operand: copyLocal(temp) };
+    };
+    if wordIs(o, 1, "data") {
+        owner = textAt(o, 2);
+        n = numberAt(o, 3);
+        if n < 0 { return ListOperand { state: st, operand: clone(o) }; };
+        out = push(push(push([], word("makedata")), name(lowerListName(context, &owner))), intToken(n));
+        at = 4;
+        for i in 0..n {
+            end = constantEnd(o, at + 1);
+            if end < 0 { return ListOperand { state: st, operand: clone(o) }; };
+            field = textAt(o, at);
+            v = operandFor(context, st, orInt(listFieldType(context, &owner, &field)), asConstant(sliceTokens(o, at + 1, end)));
+            out = appendTokens(push(out, name(field)), &v.operand);
+            st = v.state;
+            at = end;
+        };
+        temp = st.nextLocal;
+        st = freshLocal(st, constructorType(&owner));
+        return ListOperand { state: assign(st, temp, &out), operand: copyLocal(temp) };
+    };
+    // Arrays are renamed, not materialized, even when a child constant is a list.
+    return ListOperand { state: st, operand: renameOperand(context, o) };
+};
+
+fn renameStep(context: &ListContext, step: &List<Token>) -> List<Token> ~ {
+    if wordIs(step, 0, "field") {
+        return push(push(push([], word("field")), name(lowerListName(context, textAt(step, 1)))), name(textAt(step, 2)));
+    };
+    return instruction("index", renameOperand(context, operandAt(step, 1)));
+};
+fn nativeBorrowSteps(context: &ListContext, out: List<List<Token>>, ty: &List<Token>, steps: &List<List<Token>>, i: Int, wanted: &List<Token>) -> List<List<Token>> ~ {
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") { return nativeBorrowSteps(context, out, typeAt(ty, 1), steps, i, wanted); };
+    held = boxContentType(context, ty);
+    if i < 0 || i >= size(steps) {
+        if size(held) > 0 && held = wanted { return push(out, instruction("index", constInt(0))); };
+        return out;
+    };
+    step = get(steps, i);
+    if wordIs(step, 0, "field") {
+        owner = textAt(step, 1);
+        if size(held) > 0 && owner != instanceNameAt(&context.classes, ty, 0) {
+            return nativeBorrowSteps(context, push(out, instruction("index", constInt(0))), &held, steps, i, wanted);
+        };
+        return nativeBorrowSteps(context, push(out, renameStep(context, step)), orInt(listFieldType(context, &owner, textAt(step, 2))), steps, i + 1, wanted);
+    };
+    return nativeBorrowSteps(context, push(out, renameStep(context, step)), indexedType(context, ty), steps, i + 1, wanted);
+};
+
+fn listRvalue(op: &String, args: &List<List<Token>>) -> List<Token> ~ {
+    out = push(push(push([], word("listop")), word(clone(op))), intToken(size(args)));
+    for o in args { out = appendTokens(out, o); };
+    return out;
+};
+fn assignGet(st: ListBody, dest: Int, l: &List<Token>, i: &List<Token>) -> ListBody ~ {
+    return assign(st, dest, listRvalue("get", push(push([], clone(l)), clone(i))));
+};
+fn lengthRvalue(l: &List<Token>, owner: &String) -> List<Token> ~ {
+    return push(push(instruction("readfield", l), name(clone(owner))), name("len"));
+};
+fn isListOperand(context: &ListContext, st: &ListBody, o: &List<Token>) -> Bool ~ {
+    if wordIs(o, 0, "const") && wordIs(o, 1, "list") { return true; };
+    ty = operandType(context, st, o);
+    return size(listElementType(context, unref(&ty))) > 0 || size(boxedArrayElement(context, &ty)) > 0;
+};
+fn lowerListOp(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Token>, op: &String, args: &List<List<Token>>) -> ListBody ~ {
+    first = partAt(args, 0);
+    ty = unref(operandType(context, &st, &first));
+    if size(ty) = 0 { ty = listOfType(context, intType()); };
+    destElem = listElementType(context, destTy);
+    if (op = "push" || op = "set" || op = "pop" || op = "uninitNew") && size(destElem) > 0 { ty = sliceTokens(destTy, 0, size(destTy)); }
+    else if (op = "first" || op = "last" || op = "get") && wordIs(&first, 0, "const") { ty = listOfType(context, destTy); };
+    element = listElementType(context, &ty);
+    if size(element) = 0 { element = boxedArrayElement(context, &ty); };
+    if size(element) = 0 { element = orInt(destElem); };
+    lowered = operandFor(context, st, &ty, &first);
+    st = lowered.state; l = lowered.operand;
+    n = size(args);
+    if n = 1 && (op = "length" || op = "last") {
+        native = lowerListType(context, &ty);
+        if !wordIs(&native, 0, "named") { native = listOfType(context, &native); };
+        owner = instanceNameAt(&context.classes, &native, 0);
+        if op = "length" { return assign(st, dest, lengthRvalue(&l, &owner)); };
+        len = st.nextLocal;
+        st = assign(freshLocal(st, intType()), len, lengthRvalue(&l, &owner));
+        i = st.nextLocal;
+        sub = appendTokens(appendTokens(push(push([], word("binary")), word("sub")), copyLocal(len)), constInt(1));
+        st = assign(freshLocal(st, intType()), i, &sub);
+        return assignGet(st, dest, &l, copyLocal(i));
+    };
+    if n = 1 && op = "first" { return assignGet(st, dest, &l, constInt(0)); };
+    if n = 2 && op = "get" { return assignGet(st, dest, &l, partAt(args, 1)); };
+    if n = 1 && op = "pop" { return callTo(st, dest, "listPop", push([], l)); };
+    if n = 2 && op = "push" {
+        v = operandFor(context, st, &element, partAt(args, 1));
+        return callTo(v.state, dest, "listPush", push(push([], l), v.operand));
+    };
+    if n = 3 && op = "set" {
+        v = operandFor(context, st, &element, partAt(args, 2));
+        return callTo(v.state, dest, "listSet", push(push(push([], l), partAt(args, 1)), v.operand));
+    };
+    out = push([], l);
+    if n > 1 { for i in 1..n { if i < size(args) { out = push(out, clone(get(args, i))); }; }; };
+    return assign(st, dest, listRvalue(op, &out));
+};
+
+fn lowerRvalue(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Token>, rv: &List<Token>) -> ListBody ~ {
+    tag = textAt(rv, 0);
+    if tag = "use" || tag = "makebox" {
+        ty = sliceTokens(destTy, 0, size(destTy));
+        if tag = "makebox" { held = boxContentType(context, destTy); if size(held) > 0 { ty = held; }; };
+        v = operandFor(context, st, &ty, operandAt(rv, 1));
+        return assign(v.state, dest, instruction(tag, &v.operand));
+    };
+    if tag = "binary" {
+        a = operandAt(rv, 2);
+        b = operandAt(rv, operandEnd(rv, 2));
+        aTy = operandType(context, &st, &a);
+        bTy = operandType(context, &st, &b);
+        ty = intType();
+        if size(aTy) > 0 && !wordIs(&a, 0, "const") { ty = aTy; }
+        else if size(bTy) > 0 && !wordIs(&b, 0, "const") { ty = bTy; }
+        else if size(aTy) > 0 { ty = aTy; }
+        else if size(bTy) > 0 { ty = bTy; };
+        lhs = operandFor(context, st, &ty, &a);
+        rhs = operandFor(context, lhs.state, &ty, &b);
+        out = appendTokens(appendTokens(sliceTokens(rv, 0, 2), &lhs.operand), &rhs.operand);
+        return assign(rhs.state, dest, &out);
+    };
+    if tag = "listop" {
+        op = textAt(rv, 1);
+        args = operandsAt(rv, 3, numberAt(rv, 2));
+        element = indexedType(context, destTy);
+        if !wordIs(destTy, 0, "array") { element = orInt(boxedArrayElement(context, destTy)); };
+        if op = "addrWrite" && size(args) > 0 {
+            address = operandType(context, &st, partAt(&args, 0));
+            if wordIs(&address, 0, "addr") { element = typeAt(&address, 1); };
+        };
+        out = [];
+        for i in 0..size(args) {
+            ty = intType();
+            if (i = 1 && (op = "newArray" || op = "newBoxed")) || (i = 2 && (op = "set" || op = "addrWrite")) { ty = sliceTokens(&element, 0, size(&element)); };
+            v = operandFor(context, st, &ty, get(&args, i));
+            st = v.state;
+            out = push(out, v.operand);
+        };
+        return assign(st, dest, listRvalue(&op, &out));
+    };
+    if tag = "makedata" {
+        owner = textAt(rv, 1);
+        n = numberAt(rv, 2);
+        if n < 0 { return assign(st, dest, rv); };
+        out = push(push(push([], word("makedata")), name(lowerListName(context, &owner))), intToken(n));
+        at = 3;
+        for i in 0..n {
+            field = textAt(rv, at);
+            end = operandEnd(rv, at + 1);
+            if end < 0 { return assign(st, dest, rv); };
+            v = operandFor(context, st, orInt(listFieldType(context, &owner, &field)), sliceTokens(rv, at + 1, end));
+            st = v.state;
+            out = appendTokens(push(out, name(field)), &v.operand);
+            at = end;
+        };
+        return assign(st, dest, &out);
+    };
+    if tag = "readfield" || tag = "isvariant" || tag = "asvariant" || tag = "unbox" || tag = "packclosure" {
+        at = operandEnd(rv, 1);
+        o = sliceTokens(rv, 1, at);
+        owner = textAt(rv, at);
+        rewritten = renameOperand(context, &o);
+        if tag = "readfield" {
+            v = operandFor(context, st, constructorType(&owner), &o);
+            st = v.state;
+            rewritten = v.operand;
+        };
+        out = instruction(clone(tag), &rewritten);
+        if tag = "readfield" || tag = "isvariant" || tag = "asvariant" { out = push(out, name(lowerListName(context, &owner))); at = at + 1; };
+        return assign(st, dest, appendTokens(out, sliceTokens(rv, at, size(rv))));
+    };
+    if tag = "borrow" || tag = "borrowmut" {
+        root = integerAt(rv, 1);
+        if !root.ok { return assign(st, dest, rv); };
+        steps = nativeBorrowSteps(context, [], orInt(localType(&st, root.value)), refSteps(rv, 2), 0, unref(destTy));
+        out = push(sliceTokens(rv, 0, 2), intToken(size(steps)));
+        for s in &steps { out = appendTokens(out, s); };
+        return assign(st, dest, &out);
+    };
+    return assign(st, dest, rv);
+};
+
+fn lowerAssign(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: ListBody, dest: Int, rv: &List<Token>) -> ListBody ~ {
+    destTy = orInt(localType(&st, dest));
+    tag = textAt(rv, 0);
+    if tag = "listop" {
+        op = textAt(rv, 1);
+        args = operandsAt(rv, 3, numberAt(rv, 2));
+        elem = boxedArrayElement(context, &destTy);
+        if size(elem) > 0 && op = "newEmptyBoxed" && size(args) = 0 { return callTo(st, dest, "listNew", []); };
+        if size(elem) > 0 && op = "newBoxed" && size(args) = 2 {
+            x = operandFor(context, st, &elem, partAt(&args, 1));
+            return callTo(x.state, dest, "listFilled", push(push([], partAt(&args, 0)), x.operand));
+        };
+        if size(args) > 0 && isListOperand(context, &st, partAt(&args, 0)) { return lowerListOp(context, st, dest, &destTy, &op, &args); };
+    };
+    if tag = "makelist" {
+        element = orInt(listElementType(context, &destTy));
+        st = callTo(st, dest, "listNew", []);
+        for raw in operandsAt(rv, 2, numberAt(rv, 1)) {
+            v = operandFor(context, st, &element, &raw);
+            st = callTo(v.state, dest, "listPush", push(push([], copyLocal(dest)), v.operand));
+        };
+        return st;
+    };
+    if tag = "unsize" { return assign(st, dest, instruction("use", renameOperand(context, operandAt(rv, 1)))); };
+    if tag = "makebox" {
+        o = operandAt(rv, 1);
+        id = localId(&o);
+        if id.ok {
+            src = HashMap::lookup(aliases, &id.value, []);
+            if size(src) > 0 { return assign(st, dest, instruction("use", &src)); };
+        };
+        held = boxContentType(context, &destTy);
+        if size(held) > 0 && !wordIs(&held, 0, "array") {
+            v = operandFor(context, st, &held, &o);
+            return callTo(v.state, dest, "boxNew", push([], v.operand));
+        };
+    };
+    if tag = "unbox" {
+        o = operandAt(rv, 1);
+        held = boxContentType(context, operandType(context, &st, &o));
+        if size(held) > 0 && !wordIs(&held, 0, "array") { return callTo(st, dest, "boxUnbox", push([], renameOperand(context, &o))); };
+    };
+    return lowerRvalue(context, st, dest, &destTy, rv);
+};
+
+fn lowerRefWrite(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: ListBody, root: Int, row: &List<Token>) -> ListBody ~ {
+    steps = refSteps(row, 2);
+    ty = unref(orInt(localType(&st, root)));
+    out = push(sliceTokens(row, 0, 2), intToken(size(steps)));
+    for step in &steps {
+        if wordIs(step, 0, "field") { ty = orInt(listFieldType(context, textAt(step, 1), textAt(step, 2))); }
+        else { ty = indexedType(context, unref(&ty)); };
+        out = appendTokens(out, renameStep(context, step));
+    };
+    at = stepsEnd(row, 2);
+    o = [];
+    if wordIs(row, at, "use") {
+        v = operandFor(context, st, &ty, operandAt(row, at + 1));
+        st = v.state; o = v.operand;
+    } else {
+        temp = st.nextLocal;
+        st = lowerAssign(context, aliases, freshLocal(st, &ty), temp, sliceTokens(row, at, size(row)));
+        o = copyLocal(temp);
+    };
+    return emit(st, appendTokens(push(out, word("use")), &o));
+};
+
+fn mentionsParameter(ts: &List<Token>, p: Int) -> Bool ~ {
+    if p < 0 || p >= size(ts) { return false; };
+    tag = textAt(ts, p);
+    if tag = "param" { return true; };
+    if tag = "addr" || tag = "block" || tag = "uninit" || tag = "ref" || tag = "mutref" || tag = "closure" || tag = "closuremut" { return mentionsParameter(ts, p + 1); };
+    if tag = "array" { return mentionsParameter(ts, p + 1) || wordIs(ts, typeEnd(ts, p + 1), "p"); };
+    if tag = "fn" || tag = "fnc" {
+        n = numberAt(ts, p + 1);
+        if n < 0 { return false; };
+        at = p + 2;
+        for i in 0..n { if mentionsParameter(ts, at) { return true; }; at = typeEnd(ts, at); };
+        return mentionsParameter(ts, at);
+    };
+    if tag = "named" {
+        n = numberAt(ts, p + 2);
+        if n < 0 { return false; };
+        at = p + 3;
+        for i in 0..n {
+            if wordIs(ts, at, "size") && wordIs(ts, at + 1, "p") { return true; };
+            if wordIs(ts, at, "type") && mentionsParameter(ts, at + 1) { return true; };
+            at = argEnd(ts, at);
+            if at < 0 { return false; };
+        };
+    };
+    return false;
+};
+fn calleeParameters(originals: &List<FullFunction>, st: &ListBody, callee: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
+        idx = fnIndex(originals, textAt(callee, 2));
+        if idx < 0 || idx >= size(originals) { return out; };
+        f = get(originals, idx);
+        n = numberAt(f.header, 3);
+        if n < 0 { return out; };
+        for i in 0..n {
+            ty = monoLocal(f, textAt(f.header, i + 4));
+            if size(ty) > 0 { out = push(out, ty); };
+        };
+        return out;
+    };
+    id = localId(callee);
+    if !id.ok { return out; };
+    ty = localType(st, id.value);
+    if !wordIs(&ty, 0, "fn") { return out; };
+    n = numberAt(&ty, 1);
+    if n < 0 { return out; };
+    at = 2;
+    for i in 0..n {
+        end = typeEnd(&ty, at);
+        if end < 0 { return []; };
+        out = push(out, sliceTokens(&ty, at, end)); at = end;
+    };
+    return out;
+};
+fn lowerTerminator(context: &ListContext, originals: &List<FullFunction>, current: &String, st: ListBody, row: &List<Token>) -> ListBody ~ {
+    if wordIs(row, 0, "switch") {
+        end = operandEnd(row, 1);
+        v = operandFor(context, st, push([], word("bool")), sliceTokens(row, 1, end));
+        return emit(v.state, appendTokens(instruction("switch", &v.operand), sliceTokens(row, end, size(row))));
+    };
+    if wordIs(row, 0, "call") {
+        end = operandEnd(row, 1);
+        n = numberAt(row, end);
+        if end < 0 || n < 0 { return emit(st, clone(row)); };
+        callee = sliceTokens(row, 1, end);
+        same = wordIs(&callee, 0, "const") && wordIs(&callee, 1, "fn") && textAt(&callee, 2) = current;
+        paramTypes = [];
+        lookedUp = false;
+        out = push(instruction("call", renameOperand(context, &callee)), intToken(n));
+        at = end + 1;
+        for i in 0..n {
+            next = operandEnd(row, at);
+            if next < 0 { return emit(st, clone(row)); };
+            arg = sliceTokens(row, at, next);
+            if wordIs(&arg, 0, "const") && constantHasList(&arg, 1) {
+                if !lookedUp { paramTypes = calleeParameters(originals, &st, &callee); lookedUp = true; };
+                wanted = partAt(&paramTypes, i);
+                if size(wanted) = 0 || (!same && mentionsParameter(&wanted, 0)) { wanted = unknownType(); };
+                v = materialize(context, st, &wanted, &arg);
+                st = v.state;
+                out = appendTokens(out, &v.operand);
+            } else { out = appendTokens(out, renameOperand(context, &arg)); };
+            at = next;
+        };
+        return emit(st, appendTokens(out, sliceTokens(row, at, size(row))));
+    };
+    return emit(st, clone(row));
+};
+
+fn boxedFromLists(context: &ListContext, types: &HashMap<Int, List<Token>>, blocks: &List<FullBlock>) -> HashMap<Int, List<Token>> ~ {
+    sources = HashMap::new();
+    anySource = false;
+    for b in blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "fromList") && numberAt(row, 4) = 1 {
+                id = integerAt(row, 1);
+                if id.ok { sources = HashMap::insert(sources, id.value, operandAt(row, 5)); anySource = true; };
+            };
+        };
+    };
+    aliases = HashMap::new();
+    if !anySource { return aliases; };
+    uses = HashMap::new();
+    for b in blocks {
+        for row in &b.lines {
+            for o in lineOperands(row, true) {
+                id = localId(&o);
+                if id.ok && HashMap::contains(&sources, &id.value) {
+                    count = HashMap::lookup(&uses, &id.value, 0);
+                    uses = HashMap::insert(uses, id.value, count + 1);
+                };
+            };
+        };
+    };
+    for b in blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "makebox") {
+                dest = integerAt(row, 1);
+                id = localId(operandAt(row, 3));
+                if dest.ok && id.ok && HashMap::lookup(&uses, &id.value, 0) = 1 {
+                    src = HashMap::lookup(&sources, &id.value, []);
+                    if size(src) > 0 && size(boxedArrayElement(context, HashMap::lookup(types, &dest.value, []))) > 0 {
+                        aliases = HashMap::insert(aliases, id.value, src);
+                    };
+                };
+            };
+        };
+    };
+    return aliases;
+};
+fn lowerHeader(context: &ListContext, header: &List<Token>) -> List<Token> ~ {
+    n = numberAt(header, 3);
+    if n < 0 { return clone(header); };
+    p = n + 4;
+    if !wordIs(header, p, "returns") || !wordIs(header, p + 1, "some") { return clone(header); };
+    end = typeEnd(header, p + 2);
+    if end < 0 { return clone(header); };
+    out = appendTokens(sliceTokens(header, 0, p + 2), lowerListType(context, sliceTokens(header, p + 2, end)));
+    return appendTokens(out, sliceTokens(header, end, size(header)));
+};
+fn lowerLocal(context: &ListContext, aliases: &HashMap<Int, List<Token>>, d: FullRecord) -> FullRecord ~ {
+    at = localTypeStart(&d.tokens);
+    id = integerAt(&d.tokens, 1);
+    ty = intType();
+    if !id.ok || !HashMap::contains(aliases, &id.value) { ty = lowerListType(context, typeAt(&d.tokens, at)); };
+    return FullRecord { tokens: appendTokens(sliceTokens(&d.tokens, 0, at), &ty), ..d };
+};
+fn lowerListFunction(context: &ListContext, originals: &List<FullFunction>, function: FullFunction) -> FullFunction ~ {
+    maxLocal = 0; maxBlock = 0; types = HashMap::new();
+    for d in &function.locals {
+        id = integerAt(&d.tokens, 1);
+        if id.ok {
+            if id.value > maxLocal { maxLocal = id.value; };
+            types = HashMap::insert(types, id.value, typeAt(&d.tokens, localTypeStart(&d.tokens)));
+        };
+    };
+    for b in &function.blocks { if b.id > maxBlock { maxBlock = b.id; }; };
+    aliases = boxedFromLists(context, &types, &function.blocks);
+    st = ListBody { types: types, temps: [], nextLocal: maxLocal + 1, nextBlock: maxBlock + 1, current: 0, lines: [], blocks: [] };
+    current = textAt(&function.header, 1);
+    for b in &function.blocks {
+        st = ListBody { current: b.id, ..st };
+        for row in &b.lines {
+            if wordIs(row, 0, "assignref") { st = lowerRefWrite(context, &aliases, st, integerAt(row, 1).value, row); }
+            else if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+                dest = integerAt(row, 1).value;
+                peek = wordIs(row, 0, "peek");
+                if peek && wordIs(row, 2, "listop") && wordIs(row, 3, "uninitEmpty") && numberAt(row, 4) = 0 { st = emit(st, clone(row)); }
+                else if peek || !HashMap::contains(&aliases, &dest) { st = lowerAssign(context, &aliases, st, dest, sliceTokens(row, 2, size(row))); };
+            } else if !wordIs(row, 0, "ghost") { st = lowerTerminator(context, originals, &current, st, row); };
+        };
+        st = finishBlock(st);
+    };
+    locals = [];
+    for d in &function.locals { locals = push(locals, lowerLocal(context, &aliases, clone(d))); };
+    for d in &st.temps { locals = push(locals, lowerLocal(context, &aliases, clone(d))); };
+    return FullFunction { header: lowerHeader(context, &function.header), locals: locals, blocks: st.blocks, ..function };
+};

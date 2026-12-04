@@ -683,12 +683,11 @@ validator, ownership and the emitter, which are Tersus programs the host runs. F
 
 ### Deferred or coordinated work
 
-Draft [PR #157](https://github.com/weirdev/tersus/pull/157) changes collection
-proof frames and overlaps moves, ownership and late list lowering. It remains
-open at this survey. Do not adopt its unlanded invariants or change its branch.
-Leave `MirLists` and `MirMoves` replacements until that design settles; the MIR
-lowering (above) keeps the check of moves in Haskell and does not touch them.
-Check fresh master before implementing each.
+Draft [PR #157](https://github.com/weirdev/tersus/pull/157) is deferred. The late
+list and Box rewrite now has a [native MIR3 differential](dev/mir-lists/README.md)
+that does not depend on its collection proof frames. Storage-unit selection,
+linking, and the production call to `MirLists.lowerLists` are unchanged.
+The MIR lowering (above) still keeps the check of moves in Haskell.
 
 Production proof encoding and on-demand refusal notes now run in Tersus
 (`lib/mir/encode/`, dispatched from `lib/mir/emit/emit.tersus` via
