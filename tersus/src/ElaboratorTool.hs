@@ -25,7 +25,7 @@ module ElaboratorTool
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
-import Control.Exception (IOException, SomeException, bracketOnError, bracket_, finally, mask, mask_, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, bracket_, finally, fromException, mask, mask_, onException, throwIO, try)
 import qualified Data.ByteString.Char8 as B
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (dropWhileEnd, isInfixOf)
@@ -175,11 +175,11 @@ spawnWorker exe = do
                     hSetBuffering hOutR (BlockBuffering Nothing)
                     seenRef <- newIORef Set.empty
                     let w = Worker hInW hOutR hErrR ph seenRef
-                    ok <- try (timeout 5000000 $ do
+                    ok <- (try (timeout 5000000 $ do
                         B.hPut hInW (B.pack "tersus-worker-hello 1\n")
                         hFlush hInW
                         line <- B.hGetLine hOutR
-                        pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))
+                        pure (line == B.pack "tersus-worker-ready 1")) :: IO (Either IOException (Maybe Bool))) `onException` closeWorker w
                     case ok of
                         Right (Just True) -> do
                             recordStat (0, 1, 0, 0, 0)
@@ -187,9 +187,11 @@ spawnWorker exe = do
                         _ -> do
                             closeWorker w
                             pure (Left "worker mode not supported")
-    pure $ case outcome :: Either SomeException (Either String Worker) of
-        Right res -> res
-        Left e -> Left (show e)
+    case outcome :: Either SomeException (Either String Worker) of
+        Right res -> pure res
+        Left e -> case fromException e :: Maybe SomeAsyncException of
+            Just _ -> throwIO e
+            Nothing -> pure (Left (show e))
 
 callWorker :: Worker -> B.ByteString -> IO (Either String [B.ByteString])
 callWorker w payload = do
