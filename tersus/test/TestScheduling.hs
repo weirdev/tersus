@@ -149,8 +149,10 @@ assignShards count names
         | otherwise = [name]
     place shards name =
         let adding = bundleFor name
-            cost (index, assigned) = (runnerSpan (assigned ++ adding), sum (map groupWeight assigned), index :: Int)
-            target = (\(_, _, index) -> index) (minimum (map cost (zip [1 ..] shards)))
+            cost (index, assigned) =
+                let shardSpan = runnerSpan (assigned ++ adding)
+                 in (not (null assigned), shardSpan >= 680, sum (map groupWeight assigned), shardSpan, index :: Int)
+            target = (\(_, _, _, _, index) -> index) (minimum (map cost (zip [1 ..] shards)))
          in [if index == target then assigned ++ adding else assigned | (index, assigned) <- zip [1 ..] shards]
 
 -- The worker processes of a CI runner (.github/workflows/ci.yml: -j 4)
