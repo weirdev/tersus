@@ -29,6 +29,7 @@ module MirPass
     , runToolBytesBS
     , runToolString
     , runToolWithWorker
+    , closeAllWorkers
     ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
@@ -84,7 +85,7 @@ isNativeBinary :: FilePath -> IO Bool
 isNativeBinary exe = do
     hdr <- try (withBinaryFile exe ReadMode (`B.hGet` 4)) :: IO (Either IOException B.ByteString)
     pure $ case hdr of
-        Right bs -> bs == Bytes.pack "\x7fELF"
+        Right bs -> bs == Bytes.pack "\x7f\&ELF"
         Left _ -> False
 
 executableKey :: FilePath -> IO (Maybe ExeKey)
@@ -140,6 +141,11 @@ closeWorker worker = mask_ $ do
     closeQuietly (wErr worker)
     _ <- try (stopOwnedProcess False (wProc worker)) :: IO (Either SomeException ())
     pure ()
+
+closeAllWorkers :: IO ()
+closeAllWorkers = mask_ $ do
+    idle <- modifyMVar workerPool $ \pool -> pure (Map.empty, concat (Map.elems pool))
+    mapM_ closeWorker idle
 
 readLineIntoBuf :: Handle -> IORef B.ByteString -> IO (Maybe B.ByteString)
 readLineIntoBuf handle bufRef = do
