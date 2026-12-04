@@ -14,7 +14,8 @@ import System.IO (IOMode (AppendMode), hClose, hSetFileSize, withBinaryFile)
 import System.Posix.Files (setFileMode)
 import qualified System.Posix.Files.ByteString as Posix
 import System.Posix.Temp (mkdtemp)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+import System.Process (CreateProcess (..), StdStream (CreatePipe), proc, readCreateProcessWithExitCode, waitForProcess, withCreateProcess)
+import System.Timeout (timeout)
 
 import Bootstrap (cachedEmitter, cachedSeed, tersusLlvm)
 import CacheLock (openTempFileCloexec)
@@ -170,6 +171,31 @@ expectFreestandingIr compileIr checked src args stdinData check = onlyOnLinuxX86
                         Ok () -> do
                             (code, out, err) <- runCommandWithInputFull bin args stdinData
                             pure (check code out err)
+
+testStderrPrompt :: IO TestResult
+testStderrPrompt = onlyOnLinuxX86_64 $ do
+    let prompt = BC.pack "Continue? "
+    ir <- tersusLlvm "\"Continue? \".printError(); return readByte();"
+    case ir of
+        Error e -> pure (Just e)
+        Ok text -> withTempBinary $ \exe -> do
+            built <- buildFreestanding False exe text
+            case built of
+                Error e -> pure (Just e)
+                Ok () -> withCreateProcess (proc exe []){std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe} $ \stdin stdout stderr child ->
+                    case (stdin, stdout, stderr) of
+                        (Just input, Just output, Just err) -> do
+                            result <- timeout (5 * 1000000) $ do
+                                actual <- B.hGet err (B.length prompt)
+                                B.hPut input (BC.pack "Z")
+                                hClose input
+                                answer <- B.hGetContents output
+                                code <- waitForProcess child
+                                pure (actual, answer, code)
+                            pure $ case result of
+                                Nothing -> Just "stderr prompt did not arrive before input"
+                                Just observed -> testAssertEq observed (prompt, BC.pack "90\n", ExitSuccess)
+                        _ -> pure (Just "could not create pipes for the interactive program")
 
 testSeedInput :: Test
 testSeedInput = TestList "testSeedInput"
@@ -469,7 +495,8 @@ testFreestanding =
             ]
         , TestList
             "freestanding Linux x86-64 runtime, allocators and OS services"
-            [ TestCase "validated checked ELF enumerates raw names with stat parity, buffer retries, and unlinked-directory EOF" directoryEnumeration
+            [ TestCase "stderr prompt without a newline is visible before stdin input" testStderrPrompt
+            , TestCase "validated checked ELF enumerates raw names with stat parity, buffer retries, and unlinked-directory EOF" directoryEnumeration
             , TestCase "ordinary program with List, Box, String, HashMap, args, stdin, stdout runs under System and Checked with zero libc/CRT" $ do
                 let src =
                         unlines
