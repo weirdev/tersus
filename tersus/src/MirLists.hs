@@ -1,8 +1,10 @@
 {-# LANGUAGE ViewPatterns #-}
+{-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
 
 module MirLists
     ( lowerLists
     , lowerListsWith
+    , lowerListsReference
     , ListLoweringPlan (..)
     , planListLowering
     , finishListLowering
@@ -16,12 +18,15 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe, listToMaybe)
+import System.IO.Unsafe (unsafePerformIO)
 
 import PreludeSource (nativeHelperName)
 import Link (linkWithLibraries)
 import MirMono (namedTypesByName)
+import MirPass (lowerListsRequest, programData, runLowerListsPassWith)
 import LibPackage (libModuleId)
 import PackageData (ModuleId (..))
+import Seed (cachedSeed)
 import Utils (Result (..), bindResult, mapResult)
 import Mir
 import Types (Arg (..), Name, Storage (..), Type (..), boxContent, instanceName, listElement, listOf, listType, mentionsParameter, renameArg)
@@ -126,14 +131,28 @@ ownerSourceId = ModuleId "native" (Just "storage-drops")
 lowerLists :: Result [(ModuleId, Program)] String -> Program -> Result Program String
 lowerLists = lowerListsWith linkWithLibraries
 
+lowerListsReference :: Result [(ModuleId, Program)] String -> Program -> Result Program String
+lowerListsReference library program =
+    planListLowering library program `bindResult` \plan -> case plan of
+        Nothing -> Ok program
+        Just (ListLoweringPlan selected replaced) ->
+            finishListLowering linkWithLibraries selected (rewriteLists replaced program)
+
 -- (the linker is given the compiler's library units, whose functions with bounds are validated where the program uses them, and
 -- the program's own)
+{-# NOINLINE lowerListsWith #-}
 lowerListsWith :: ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
 lowerListsWith linker library program =
     planListLowering library program `bindResult` \plan -> case plan of
         Nothing -> Ok program
         Just (ListLoweringPlan selected replaced) ->
-            finishListLowering linker selected (rewriteLists replaced program)
+            programData program `bindResult` \wire ->
+                unsafePerformIO (runLowerListsPassWith cachedSeed (lowerListsRequest wire)) `bindResult` \nativeProg ->
+                    let nativeUnit = nativeProg
+                            { progFunctions = Map.withoutKeys (progFunctions nativeProg) replaced
+                            , progCaptureStorage = progCaptureStorage program
+                            }
+                     in finishListLowering linker selected nativeUnit
 
 data ListLoweringPlan = ListLoweringPlan
     { listStorageUnits :: [(ModuleId, Program)]
