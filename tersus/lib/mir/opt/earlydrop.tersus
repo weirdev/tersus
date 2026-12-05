@@ -1,0 +1,278 @@
+import data::codec::codec { Type };
+import mir::reader::reader {
+    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
+    Operand, Rvalue
+};
+import mir::ownership::common {
+    needsDropFast, boolAt, intAtDef, makeBools, makeInts,
+    localSpan, operandLocal, successors, stmtDef, termDef,
+    nextBlock, sortBlocks
+};
+import mir::ownership::analysis { blockSpan };
+import mir::opt::common {
+    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals,
+    localPosMap, blockPosMap, isExternName, emptyIntList,
+    safeSetBool, safeSetInt
+};
+
+// Move Drop of pure-memory unnamed temporaries (types whose transitive Drop impls are
+// solely std List/Box storage) to right after their last use in their defining block
+// (or at the start of a Call continuation block when last-used as a lent Call arg).
+// This eliminates O(N^2) return-path drop cascades and makes short-lived drop flags dead.
+
+struct TempInfo {
+    eligible: List<Bool>,
+    defBlock: List<Int>,
+    defStmt: List<Int>,
+    lastStmt: List<Int>,
+    usedInTerm: List<Bool>,
+};
+
+fn isRefOrHolder(p: &Program, ix: &OptIndex, ty: &Type) -> Bool ~ {
+    if ty is Type::TRef || ty is Type::TMutRef { return true; };
+    if ty is Type::TNamed {
+        nm = (ty as Type::TNamed).name;
+        return HashSet::contains(&ix.own.holderSet, &nm);
+    };
+    return false;
+};
+
+fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> TempInfo [{ affirm span >= 1; }] [{ }] ~ {
+    eligible = makeBools(span, false);
+    lpos = localPosMap(&f.locals, span);
+    isParam = makeBools(span, false);
+    for pid in &f.params [{ affirm size(isParam) = span; }] {
+        if pid >= 0 && pid < span { isParam = set(isParam, pid, true); };
+    };
+    for l in &f.borrowed [{ affirm size(isParam) = span; }] {
+        if l >= 0 && l < span { isParam = set(isParam, l, true); };
+    };
+    for l in &f.mutBorrowed [{ affirm size(isParam) = span; }] {
+        if l >= 0 && l < span { isParam = set(isParam, l, true); };
+    };
+    for d in &f.locals [{ affirm size(eligible) = span; affirm size(isParam) = span; }] {
+        if d.id > 0 && d.id < span && !d.named && !get(&isParam, d.id) {
+            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) {
+                eligible = set(eligible, d.id, true);
+            };
+        };
+    };
+
+    defCount = makeInts(span, 0);
+    dropCount = makeInts(span, 0);
+    defBlock = makeInts(span, 0 - 1);
+    defStmt = makeInts(span, 0 - 1);
+    for b in &f.blocks [{ affirm size(defCount) = span; affirm size(dropCount) = span; affirm size(defBlock) = span; affirm size(defStmt) = span; affirm size(eligible) = span; }] {
+        for i in 0..size(b.stmts) [{ affirm size(defCount) = span; affirm size(dropCount) = span; affirm size(defBlock) = span; affirm size(defStmt) = span; affirm size(eligible) = span; }] {
+            st = get(&b.stmts, i);
+            if st is Statement::Assign {
+                d = (st as Statement::Assign).local;
+                if d >= 0 && d < span {
+                    defCount = set(defCount, d, get(&defCount, d) + 1);
+                    defBlock = set(defBlock, d, b.id);
+                    defStmt = set(defStmt, d, i);
+                };
+            } else if st is Statement::Peek {
+                d = (st as Statement::Peek).local;
+                if d >= 0 && d < span {
+                    defCount = set(defCount, d, get(&defCount, d) + 1);
+                    eligible = set(eligible, d, false);
+                };
+            } else if st is Statement::Drop {
+                l = (st as Statement::Drop).local;
+                if l >= 0 && l < span { dropCount = set(dropCount, l, get(&dropCount, l) + 1); };
+            } else if st is Statement::Dissolve {
+                l = (st as Statement::Dissolve).local;
+                if l >= 0 && l < span { eligible = set(eligible, l, false); };
+            } else if st is Statement::AssignRef {
+                l = (st as Statement::AssignRef).local;
+                if l >= 0 && l < span { eligible = set(eligible, l, false); };
+            };
+        };
+        td = termDef(&b.term);
+        if td >= 0 && td < span {
+            defCount = set(defCount, td, get(&defCount, td) + 1);
+            eligible = set(eligible, td, false);
+        };
+    };
+
+    for l in 0..span [{ affirm size(eligible) = span; affirm size(defCount) = span; affirm size(dropCount) = span; }] {
+        if get(&eligible, l) && (get(&defCount, l) != 1 || get(&dropCount, l) = 0) {
+            eligible = set(eligible, l, false);
+        };
+    };
+
+    // Disqualify locals read outside their defining block, read at/before defStmt, moved, borrowed, or peeked
+    lastStmt = clone(defStmt);
+    usedInTerm = makeBools(span, false);
+    for b in &f.blocks {
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            if !(st is Statement::Drop) {
+                isPeek = st is Statement::Peek;
+                reads = stmtReadLocals(st);
+                for l in &reads {
+                    if boolAt(&eligible, l) {
+                        if isPeek || b.id != intAtDef(&defBlock, l, 0 - 1) || i <= intAtDef(&defStmt, l, 0 - 1) {
+                            eligible = safeSetBool(eligible, l, false);
+                        } else if i > intAtDef(&lastStmt, l, 0 - 1) {
+                            lastStmt = safeSetInt(lastStmt, l, i);
+                        };
+                    };
+                };
+                // Also disqualify any Move / TakeField / Borrow of l
+                if st is Statement::Assign {
+                    rv = (st as Statement::Assign).rv;
+                    if rv is Rvalue::Borrow {
+                        r = (rv as Rvalue::Borrow).root;
+                        eligible = safeSetBool(eligible, r, false);
+                    } else if rv is Rvalue::TakeField {
+                        r = (rv as Rvalue::TakeField).local;
+                        eligible = safeSetBool(eligible, r, false);
+                    } else if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Move {
+                        r = ((rv as Rvalue::Use).o as Operand::Move).local;
+                        eligible = safeSetBool(eligible, r, false);
+                    } else if rv is Rvalue::MakeData {
+                        for o in (rv as Rvalue::MakeData).values {
+                            if o is Operand::Move {
+                                r = (o as Operand::Move).local;
+                                eligible = safeSetBool(eligible, r, false);
+                            };
+                        };
+                    } else if rv is Rvalue::ListOp {
+                        for o in (rv as Rvalue::ListOp).args {
+                            if o is Operand::Move {
+                                r = (o as Operand::Move).local;
+                                eligible = safeSetBool(eligible, r, false);
+                            };
+                        };
+                    } else if rv is Rvalue::PackClosure {
+                        o = (rv as Rvalue::PackClosure).env;
+                        if o is Operand::Move {
+                            r = (o as Operand::Move).local;
+                            eligible = safeSetBool(eligible, r, false);
+                        };
+                    };
+                };
+            };
+        };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            cl = operandLocal(&c.callee);
+            eligible = safeSetBool(eligible, cl, false);
+            destReturnsRef = false;
+            dp = intAtDef(&lpos, c.dest, 0 - 1);
+            if dp >= 0 && dp < size(f.locals) { destReturnsRef = isRefOrHolder(p, ix, get(&f.locals, dp).ty); };
+            for a in &c.args {
+                l = operandLocal(a);
+                if boolAt(&eligible, l) {
+                    if a is Operand::Move || destReturnsRef || b.id != intAtDef(&defBlock, l, 0 - 1) || l = c.dest {
+                        eligible = safeSetBool(eligible, l, false);
+                    } else {
+                        usedInTerm = safeSetBool(usedInTerm, l, true);
+                    };
+                };
+            };
+        } else {
+            for l in termReadLocals(&b.term) {
+                eligible = safeSetBool(eligible, l, false);
+            };
+        };
+    };
+
+    return TempInfo { eligible: eligible, defBlock: defBlock, defStmt: defStmt, lastStmt: lastStmt, usedInTerm: usedInTerm };
+};
+
+fn earlyDropFunction(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
+    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    span = localSpan(&f.locals);
+    info = analyzeEarlyDropTemps(p, ix, &f, span);
+    anyEligible = false;
+    for l in 0..span { if boolAt(&info.eligible, l) { anyEligible = true; }; };
+    if !anyEligible { return f; };
+
+    bspan = blockSpan(&f.blocks);
+    preds = makeInts(bspan, 0);
+    preds = set(preds, 0, 1);
+    for b in &f.blocks [{ affirm size(preds) = bspan; }] {
+        for s in successors(&b.term) [{ affirm size(preds) = bspan; }] {
+            if s >= 0 && s < bspan { preds = set(preds, s, get(&preds, s) + 1); };
+        };
+    };
+
+    // Collect which temps drop after each Call terminator (keyed by block id)
+    // and which temps drop after statement index i in block b
+    nb = nextBlock(&f.blocks);
+    // Map callBlock -> list of temps to drop on its Call exit
+    termDropLists = [];
+    for i in 0..bspan [{ affirm size(termDropLists) = i; }] { termDropLists = push(termDropLists, emptyIntList()); };
+    for l in 0..span [{ affirm size(termDropLists) = bspan; }] {
+        if boolAt(&info.eligible, l) && boolAt(&info.usedInTerm, l) {
+            bid = intAtDef(&info.defBlock, l, 0 - 1);
+            if bid >= 0 && bid < bspan {
+                cur = clone(get(&termDropLists, bid));
+                termDropLists = set(termDropLists, bid, push(cur, l));
+            };
+        };
+    };
+
+    // For calls whose `next` has predCount == 1, prepend drops directly to `next`;
+    // otherwise create a small bridge block.
+    prependToBlock = [];
+    for i in 0..bspan [{ affirm size(prependToBlock) = i; }] { prependToBlock = push(prependToBlock, emptyIntList()); };
+    newBlocks = [];
+    rewrittenBlocks = [];
+    for b in &f.blocks [{ affirm size(prependToBlock) = bspan; }] {
+        // Gather same-block non-term drops per statement index
+        stmts = [];
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            skip = false;
+            if st is Statement::Drop {
+                dl = (st as Statement::Drop).local;
+                if boolAt(&info.eligible, dl) { skip = true; };
+            };
+            if !skip { stmts = push(stmts, clone(st)); };
+            // Insert early drops whose lastStmt == i in this block
+            for l in 0..span {
+                if boolAt(&info.eligible, l) && !boolAt(&info.usedInTerm, l) && intAtDef(&info.defBlock, l, 0 - 1) = b.id && intAtDef(&info.lastStmt, l, 0 - 1) = i {
+                    stmts = push(stmts, Statement::Drop { local: l });
+                };
+            };
+        };
+        term = clone(b.term);
+        if b.id >= 0 && b.id < size(termDropLists) && term is Terminator::Call {
+            tdrops = get(&termDropLists, b.id);
+            if size(tdrops) > 0 {
+                c = term as Terminator::Call;
+                if c.next > 0 && c.next < bspan && intAtDef(&preds, c.next, 0) = 1 && c.next < size(prependToBlock) {
+                    cur = clone(get(&prependToBlock, c.next));
+                    for l in tdrops { cur = push(cur, l); };
+                    prependToBlock = set(prependToBlock, c.next, cur);
+                } else {
+                    bridgeId = nb;
+                    nb = nb + 1;
+                    bstmts = [];
+                    for l in tdrops { bstmts = push(bstmts, Statement::Drop { local: l }); };
+                    newBlocks = push(newBlocks, MirBlock { id: bridgeId, stmts: bstmts, term: Terminator::Goto { block: c.next } });
+                    term = Terminator::Call { callee: clone(c.callee), args: clone(c.args), dest: c.dest, next: bridgeId };
+                };
+            };
+        };
+        rewrittenBlocks = push(rewrittenBlocks, MirBlock { id: b.id, stmts: stmts, term: term });
+    };
+
+    outBlocks = [];
+    for b in &rewrittenBlocks {
+        if b.id >= 0 && b.id < size(prependToBlock) && size(get(&prependToBlock, b.id)) > 0 {
+            prefix = [];
+            for l in get(&prependToBlock, b.id) { prefix = push(prefix, Statement::Drop { local: l }); };
+            for st in &b.stmts { prefix = push(prefix, clone(st)); };
+            outBlocks = push(outBlocks, MirBlock { id: b.id, stmts: prefix, term: clone(b.term) });
+        } else {
+            outBlocks = push(outBlocks, clone(b));
+        };
+    };
+    for nbBlock in &newBlocks { outBlocks = push(outBlocks, clone(nbBlock)); };
+    return Function { blocks: sortBlocks(&outBlocks), ..f };
+};

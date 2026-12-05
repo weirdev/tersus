@@ -1,13 +1,14 @@
-import mir::emit::types { closeTypes, contextOf, dropSymbol, functionSymbol, storageOf, isExtern, isNumberWord, llvmType, needsDrop, noTypes, printSymbol, resultStruct, slotsOf };
-import mir::emit::values { Gen };
+import mir::emit::types { closeTypes, contextOf, dropSymbol, functionSymbol, storageOf, isExtern, isNumberWord, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, resultStruct, slotsOf };
+import mir::emit::values { Gen, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, externDeclaration, failedFn };
-import mir::emit::helpers { cloneFunctions, dropFunctions, printFunctions };
-import mir::support::support { noStrings, showInt, renderType, isAggregate };
+import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
+import mir::support::support { noStrings, showInt, renderType, isAggregate, sizedArray };
 import data::codec::codec { Type, Token, Parsed, tokenize, isWord };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
 import mir::reader::reader { TypeDecl, Function, Program, Statement, Rvalue, programAt, readLines, storageProblemIn };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
 import mir::ownership::fused { isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit };
+import mir::opt::opt { optimizeProgram, isOptimizeRequest, runOptimize };
 import mir::mono::mono { isMonoRequest, runMono };
 import mir::validationmono::request { isValidationMonoRequest, runValidationMono };
 import mir::encode::request { isValidationEncodeRequest, runValidationEncode };
@@ -235,36 +236,111 @@ fn bodies(program: &Program) -> List<String> ~ {
     return out;
 };
 
+fn dropRangeRoots(program: &Program) -> List<Type> ~ {
+    out = noTypes();
+    for f in &program.functions {
+        for b in &f.blocks {
+            for st in &b.stmts {
+                if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
+                    lo = (st as Statement::Assign).rv as Rvalue::ListOp;
+                    if lo.op = 32 && size(lo.args) > 0 {
+                        lt = operandLocalType(f, get(&lo.args, 0));
+                        if lt.ok && lt.ty is Type::TAddr { out = push(out, clone(Box::unbox((lt.ty as Type::TAddr).inner))); };
+                    };
+                };
+            };
+        };
+    };
+    for b in &program.entry.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
+                lo = (st as Statement::Assign).rv as Rvalue::ListOp;
+                if lo.op = 32 && size(lo.args) > 0 {
+                    lt = operandLocalType(&program.entry, get(&lo.args, 0));
+                    if lt.ok && lt.ty is Type::TAddr { out = push(out, clone(Box::unbox((lt.ty as Type::TAddr).inner))); };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn cloneRoots(program: &Program) -> List<Type> ~ {
+    out = noTypes();
+    for f in &program.functions {
+        for b in &f.blocks {
+            for st in &b.stmts {
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    if a.rv is Rvalue::Copy {
+                        lt = localTypeOf(f, a.local);
+                        if lt.ok { out = push(out, lt.ty); };
+                    } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op = 7 {
+                        lt = localTypeOf(f, a.local);
+                        if lt.ok {
+                            arr = sizedArray(&lt.ty);
+                            if arr.ok { out = push(out, arr.elem); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for b in &program.entry.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                if a.rv is Rvalue::Copy {
+                    lt = localTypeOf(&program.entry, a.local);
+                    if lt.ok { out = push(out, lt.ty); };
+                } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op = 7 {
+                    lt = localTypeOf(&program.entry, a.local);
+                    if lt.ok {
+                        arr = sizedArray(&lt.ty);
+                        if arr.ok { out = push(out, arr.elem); };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
 // The whole IR of the program: the declarations, the functions in order,
 // main, and the entry point
-fn ir(program: &Program) -> EmitResult ~ {
-    cx = contextOf(program);
+fn ir(programIn: &Program) -> EmitResult ~ {
+    opt = optimizeProgram(clone(programIn));
+    cx = contextOf(&opt);
     pieces = [];
     roots = noTypes();
-    for f in program.functions {
+    for f in &opt.functions {
         r = failedFn("");
         if isExtern(f.name) { r = externDeclaration(f); } else { r = emitFunction(cx, false, functionSymbol(f.name), f); };
         if !r.ok { return failedEntry(r.error); };
         pieces = push(pieces, r.lines);
         for t in r.types { roots = push(roots, clone(t)); };
     };
-    m = emitFunction(cx, true, "@tersus_main", program.entry);
+    m = emitFunction(cx, true, "@tersus_main", opt.entry);
     if !m.ok { return failedEntry(m.error); };
     for t in m.types { roots = push(roots, clone(t)); };
-    e = entryPoint(program.types, program, program.entry);
+    e = entryPoint(opt.types, &opt, opt.entry);
     if !e.ok { return e; };
     for t in e.types { roots = push(roots, clone(t)); };
-    closed = closeTypes(program.types, roots);
-    lines = declarationsFor(program);
+    closed = closeTypes(opt.types, roots);
+    rangeClosed = closeTypes(opt.types, dropRangeRoots(&opt));
+    cloneClosed = closeTypes(opt.types, cloneRoots(&opt));
+    printClosed = closeTypes(opt.types, e.types);
+    lines = declarationsFor(&opt);
     for b in pieces {
         for l in b { lines = push(lines, clone(l)); };
         lines = push(lines, "");
     };
     for l in m.lines { lines = push(lines, clone(l)); };
     lines = push(lines, "");
-    for l in dropFunctions(program.types, program, closed) { lines = push(lines, clone(l)); };
-    for l in cloneFunctions(cx, closed) { lines = push(lines, clone(l)); };
-    for l in printFunctions(program.types, &cx.storage, closed) { lines = push(lines, clone(l)); };
+    for l in dropOnlyFunctions(opt.types, &opt, closed) { lines = push(lines, clone(l)); };
+    for l in dropRangeFunctions(opt.types, &opt, rangeClosed) { lines = push(lines, clone(l)); };
+    for l in cloneFunctions(cx, cloneClosed) { lines = push(lines, clone(l)); };
+    for l in printFunctions(opt.types, &cx.storage, printClosed) { lines = push(lines, clone(l)); };
     for l in e.lines { lines = push(lines, clone(l)); };
     lines = push(lines, "");
     return EmitResult { ok: true, error: "", lines: lines, types: closed };
@@ -328,6 +404,7 @@ fn dispatchMirPass(rows: &List<List<Token>>) -> Int ~ {
     if isPruneExpandRequest(rows) { return if runPruneExpand(rows) { 0 } else { 1 }; };
     if isMonoOwnershipRequest(rows) { return if runMonoOwnership(rows) { 0 } else { 1 }; };
     if isMonoRequest(rows) { return if runMono(rows) { 0 } else { 1 }; };
+    if isOptimizeRequest(rows) { return if runOptimize(rows) { 0 } else { 1 }; };
     if isOwnershipRequest(rows) { return if runOwnership(rows) { 0 } else { 1 }; };
     return 0 - 1;
 };

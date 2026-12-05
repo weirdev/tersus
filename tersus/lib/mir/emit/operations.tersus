@@ -542,7 +542,9 @@ fn elementOf(g: Gen, cx: &Ctx, f: &Function, ty: &Type, container: &Operand, ind
 
 // The statement that gives a value held inline to a local, made where the local is, with no pointer to it. What the local
 // held is dropped by the statements of the MIR before it (the ownership pass), never here. The contracts (an index in range) are assumed.
-fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, dropsOld: Bool, dest: Int, ty: &Type, rv: &Rvalue) -> Gen ~ {
+// When `isPeek` is true and `rv` is MakeBox of a constant array for a List, the List points directly at the read-only constant global with cap 0.
+fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: &Type, rv: &Rvalue) -> Gen ~ {
+    dropsOld = false;
     bytes = bytesIn(cx, ty);
     owns = ownsIn(cx, ty);
     target = slot(dest);
@@ -689,8 +691,17 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, dropsOld: Bool, dest: Int, ty
             field = get(ctor.fields, i);
             j = fieldIndex2(names, field.name);
             if j < 0 || j >= size(values) { return failG(g1, "A field is missing: ".then(name).then(".").then(field.name)); };
-            g1 = elementValue(g1, cx, f, field.ty, get(values, j));
-            texts = push(texts, clone(g1.last));
+            valOp = get(values, j);
+            g1 = elementValue(g1, cx, f, field.ty, valOp);
+            srcVal = clone(g1.last);
+            if isAggregate(field.ty) && srcVal = target {
+                fbytes = bytesIn(cx, field.ty);
+                g1 = entryTemp(g1, (fbytes + 7) / 8);
+                room = clone(g1.last);
+                g1 = copyWords(g1, room, srcVal, fbytes);
+                srcVal = room;
+            };
+            texts = push(texts, srcVal);
             i = i + 1;
         };
         g2 = freeOld(g1, cx, dropsOld, ty, dest);
@@ -740,6 +751,23 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, dropsOld: Bool, dest: Int, ty
         };
         if count < 0 { return failG(g, "Box::new of an array that has no size"); };
         elementBytes = bytesIn(cx, element.ty);
+        if isPeek && o is Operand::Const {
+            g1 = g;
+            m = "0";
+            if count > 0 {
+                g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
+                src = clone(g1.last);
+                g1 = ins(g1, "m", "ptrtoint ptr ".then(src).then(" to i64"));
+                m = clone(g1.last);
+            };
+            g6 = emit(g1, "store i64 ".then(m).then(", ptr ").then(target));
+            g7 = ins(g6, "q", "getelementptr i8, ptr ".then(target).then(", i64 8"));
+            lengthAddress = clone(g7.last);
+            g8 = emit(g7, "store i64 ".then(showInt(count)).then(", ptr ").then(lengthAddress));
+            g9 = ins(g8, "q", "getelementptr i8, ptr ".then(target).then(", i64 16"));
+            capacityAddress = clone(g9.last);
+            return emit(g9, "store i64 0, ptr ".then(capacityAddress));
+        };
         g1 = operandAddress(g, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
         src = clone(g1.last);
         g2 = ins(g1, "m", "call i64 @tersus_addr_alloc(i64 ".then(showInt(count)).then(", i64 ").then(showInt(elementBytes)).then(")"));
@@ -869,7 +897,7 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
     // (a dissolve, told apart from Uninit::empty() as mir::ownership::common's dissolvedLocal says: what it takes apart is never read or dropped again)
     if peek && rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 35 && size((rv as Rvalue::ListOp).args) = 0 { return g; };
     if peek {
-        if isAggregate(lt.ty) { return assignAggregate(g, cx, f, false, dest, lt.ty, rv); };
+        if isAggregate(lt.ty) { return assignAggregate(g, cx, f, true, dest, lt.ty, rv); };
         g1 = rvalue(g, cx, f, lt.ty, rv);
         value = clone(g1.last);
         g2 = typeText(g1, lt.ty);

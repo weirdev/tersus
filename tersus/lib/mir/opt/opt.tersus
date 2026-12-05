@@ -1,0 +1,62 @@
+import data::codec::codec { Token, isWord };
+import mir::reader::reader { Program, Function, programAt };
+import mir::writer::writer { printProgram };
+import mir::opt::common { OptIndex, buildOptIndex };
+import mir::opt::cfg { simplifyFunctionCfg };
+import mir::opt::earlydrop { earlyDropFunction };
+import mir::opt::copies { forwardMoveChains, elideCloneToMove, elideCloneToPeek, elideReadOnlyLiterals };
+import mir::opt::inline { inferBorrowedParams, inlineSmallFunctions };
+
+// Full MIR optimization pipeline applied to owned, ghost-free MIR prior to LLVM lowering:
+//   1. Interprocedural: fnBorrowed inference + small-function/trait-wrapper inlining
+//   2. Per-function:
+//      a. CFG simplification (constant-bool folding, jump threading, drop-block coalescing, dead pure cleanup)
+//      b. Pure-memory early drop for unnamed temporaries (eliminates O(N^2) return drop cascades & drop flags)
+//      c. Copy/clone/literal elision (move-chain forwarding, clone-to-move, cross-block clone-to-peek, read-only byte/string literals)
+//      d. Final CFG simplification & dead-flag/local cleanup
+
+fn optimizeFunction(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
+    f1 = simplifyFunctionCfg(p, ix, f);
+    f2 = earlyDropFunction(p, ix, f1);
+    f3 = forwardMoveChains(p, ix, f2);
+    f4 = elideCloneToMove(p, ix, f3);
+    f5 = elideCloneToPeek(p, ix, f4);
+    f6 = elideReadOnlyLiterals(p, ix, f5);
+    return simplifyFunctionCfg(p, ix, f6);
+};
+
+fn optimizeProgram(p: Program) -> Program ~ {
+    ix0 = buildOptIndex(&p);
+    p1 = inferBorrowedParams(p, &ix0);
+    ix1 = buildOptIndex(&p1);
+    p2 = inlineSmallFunctions(p1, &ix1);
+    ix2 = buildOptIndex(&p2);
+    functions = [];
+    for f in &p2.functions {
+        functions = push(functions, optimizeFunction(&p2, &ix2, clone(f)));
+    };
+    entry = optimizeFunction(&p2, &ix2, clone(p2.entry));
+    return Program { functions: functions, entry: entry, ..p2 };
+};
+
+fn isOptimizeRequest(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) = 0 { return false; };
+    header = get(lines, 0);
+    return size(header) = 2 && isWord(&header, 0, "pass") && isWord(&header, 1, "optimize");
+};
+
+fn runOptimize(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) < 2 {
+        "the optimize input is not pass optimize followed by MIR v1\n".printError();
+        return false;
+    };
+    body = [];
+    for i in 1..size(lines) { body = push(body, clone(get(lines, i))); };
+    parsed = programAt(&body);
+    if !parsed.ok {
+        "the optimize input is not the MIR as data\n".printError();
+        return false;
+    };
+    printProgram(optimizeProgram(parsed.value));
+    return true;
+};
