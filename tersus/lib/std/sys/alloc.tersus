@@ -12,7 +12,7 @@
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
 import std::word { toByte, toInt };
 import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
 
 // Runtime state word indices for System and Checked allocators
@@ -56,15 +56,21 @@ fn classCapacity(c: Int) -> Int [{ affirm c >= 1; affirm c <= 44; }] [{ affirm r
 // Pick pool class 1..44 for requested byte size `req >= 1`, or 0 for direct mmap (> 2 MiB).
 fn classForSize(req: Int) -> Int [{ affirm req >= 1; }] [{ affirm return >= 0; affirm return <= 44; }] {
     if req <= 512 { return (req + 15) / 16; };
-    if req <= 1024 { return 33; };
-    if req <= 2048 { return 34; };
-    if req <= 4096 { return 35; };
-    if req <= 8192 { return 36; };
-    if req <= 16384 { return 37; };
-    if req <= 32768 { return 38; };
-    if req <= 65536 { return 39; };
-    if req <= 131072 { return 40; };
-    if req <= 262144 { return 41; };
+    if req <= 32768 {
+        if req <= 4096 {
+            if req <= 1024 { return 33; };
+            if req <= 2048 { return 34; };
+            return 35;
+        };
+        if req <= 8192 { return 36; };
+        if req <= 16384 { return 37; };
+        return 38;
+    };
+    if req <= 262144 {
+        if req <= 65536 { return 39; };
+        if req <= 131072 { return 40; };
+        return 41;
+    };
     if req <= 524288 { return 42; };
     if req <= 1048576 { return 43; };
     if req <= 2097152 { return 44; };
@@ -168,9 +174,11 @@ fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] {
             d0 = intrinsic::rawStoreInt(header + 8, req);
             return addr;
         };
+        oldReq = intrinsic::rawLoadInt(header + 8);
         grown = systemTryAlloc(req);
         if grown = 0 { return 0; };
-        d1 = memCopy(grown, addr, room);
+        copyBytes = if oldReq >= 0 && oldReq < room { oldReq } else { room };
+        d1 = memCopy(grown, addr, copyBytes);
         d2 = systemFree(addr);
         return grown;
     };
@@ -180,6 +188,16 @@ fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] {
     if oldMapped > 0 && 16 + req <= oldMapped {
         d3 = intrinsic::rawStoreInt(header + 8, req);
         return addr;
+    };
+    if oldMapped > 0 && req > 2097152 {
+        newMapped = alignUp(16 + req, 4096);
+        if newMapped > oldMapped {
+            remapped = pageRemap(header, oldMapped, newMapped);
+            if remapped != 0 {
+                d3b = intrinsic::rawStoreInt(remapped + 8, req);
+                return remapped + 16;
+            };
+        };
     };
     grown = systemTryAlloc(req);
     if grown = 0 { return 0; };

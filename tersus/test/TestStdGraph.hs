@@ -53,7 +53,7 @@ testStdGraph = TestList "testStdGraph"
     , testCase "an aliased std import names the same declarations" $
         runsWith stdRoot (noPreludePackage "import std::core::types as t;\nimport std::core::clone;\nfn count(xs: &t::List<Int>) -> Int { return size(xs); };\nxs = [4, 5];\nys = xs.clone();\nreturn count(&ys);") "2"
     , testCase "explicit listed prelude imports with noPrelude match default prelude compilation" $
-        let body = "s = \"ab\"; t = clone(s); c = \"c\"; u = t.concat(&c); m = HashMap::new(); m = m.insert(1, 2); h = HashSet::new(); h = h.insert(3); k = 1; xs = map([1, 2], fn(x: Int) -> Int => x + 1); b = toByte(2); w = I8::from(0 - 1); return size(u.bytes) + m.size() + h.size() + m.lookup(&k, 0) + size(xs) + toInt(b) + w.toInt();"
+        let body = "s = \"ab\"; t = clone(s); c = \"c\"; u = t.concat(&c); m = HashMap::new(); m = m.insert(1, 2); h = HashSet::new(); h = h.insert(3); k = 1; xs = map([1, 2], fn(x: &Int) -> Int => (*x) + 1); b = toByte(2); w = I8::from(0 - 1); return size(u.bytes) + m.size() + h.size() + m.lookup(&k, 0) + size(xs) + toInt(b) + w.toInt();"
             explicit = unlines
                 [ "import std::core::types::List;"
                 , "import std::core::types::Box;"
