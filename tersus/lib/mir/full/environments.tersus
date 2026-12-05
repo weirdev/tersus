@@ -1,9 +1,9 @@
 import data::codec::codec { Token };
 import mir::full::tokens { appendTokens, integerAt, intToken, name, sliceTokens, textAt, tokenLine, word, wordIs };
-import mir::full::records { EnvEntry, envStart, envEnd, envEntries, envTokens, mergeEntries, orderEntries };
+import mir::full::records { EnvEntry, beforeText, emptyEntries, entriesOrdered, entryAt, entryAtSorted, envStart, envEnd, envEntries, envTokens, mergeEntries, orderEntries };
 
-struct EnvBase { functions: List<EnvEntry>, other: List<EnvEntry>, keys: HashSet<String> };
-struct EnvOutput { tables: List<List<Token>>, variants: HashMap<String, Int>, contents: HashMap<String, Int> };
+struct EnvBase { functions: List<EnvEntry>, other: List<EnvEntry>, sorted: Bool };
+struct EnvOutput { tables: List<List<Token>>, variants: HashMap<String, Int>, contents: HashMap<String, Int>, byBase: List<Int> };
 struct EnvRendered { context: EnvOutput, row: List<Token> };
 
 struct EnvCompletion { tables: List<List<Token>>, mapping: List<Int>, empty: Int };
@@ -21,7 +21,13 @@ fn completeShared(tables: List<List<Token>>, globals: &List<EnvEntry>) -> EnvCom
     if id < 0 { id = size(tables); tables = push(tables, globalTable); };
     return EnvCompletion { tables: tables, mapping: mapping, empty: id };
 };
-fn emptyEnvOutput() -> EnvOutput ~ { return EnvOutput { tables: [], variants: HashMap::new(), contents: HashMap::new() }; };
+// Rows whose own environment adds no functions and shadows nothing depend only on their base, so
+// they are memoised by base index instead of by a rendered key, which is most of the rows.
+fn emptyEnvOutput(bases: Int) -> EnvOutput ~ {
+    slots = []; n = bases + 1; if n < 1 { n = 1; };
+    for i in 0..n { slots = push(slots, 0 - 2); };
+    return EnvOutput { tables: [], variants: HashMap::new(), contents: HashMap::new(), byBase: slots };
+};
 fn functionEntry(e: &EnvEntry) -> Bool ~ { return size(e.value) = 3 && wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn"); };
 fn splitFunctions(entries: &List<EnvEntry>, functions: Bool) -> List<EnvEntry> ~ {
     out = []; for e in entries { if functionEntry(e) = functions { out = push(out, clone(e)); }; }; return out;
@@ -29,13 +35,14 @@ fn splitFunctions(entries: &List<EnvEntry>, functions: Bool) -> List<EnvEntry> ~
 fn envBases(shared: &List<List<Token>>) -> List<EnvBase> ~ {
     out = [];
     for table in shared {
-        entries = envEntries(table, 0); functions = splitFunctions(&entries, true); keys = HashSet::new();
-        for f in &functions { keys = keys.insert(clone(f.name)); };
-        out = push(out, EnvBase { functions: functions, other: splitFunctions(&entries, false), keys: keys });
+        entries = envEntries(table, 0); functions = []; other = [];
+        for e in &entries { if functionEntry(e) { functions = push(functions, clone(e)); } else { other = push(other, clone(e)); }; };
+        sorted = entriesOrdered(&functions);
+        out = push(out, EnvBase { functions: functions, other: other, sorted: sorted });
     };
     return out;
 };
-fn emptyEnvBase() -> EnvBase ~ { return EnvBase { functions: [], other: [], keys: HashSet::new() }; };
+fn emptyEnvBase() -> EnvBase ~ { return EnvBase { functions: [], other: [], sorted: true }; };
 fn baseIndex(row: &List<Token>) -> Int ~ {
     at = envStart(row); id = integerAt(row, at);
     if at < 0 || !id.ok || id.value < 0 { return 0 - 1; }; return id.value;
@@ -71,14 +78,37 @@ fn withoutEnv(row: &List<Token>) -> List<Token> ~ {
     at = envStart(row); end = envEnd(row, at); if at < 0 || end < 0 { return clone(row); };
     return appendTokens(sliceTokens(row, 0, at), sliceTokens(row, end, size(row)));
 };
+fn baseHasKey(base: &EnvBase, n: &String) -> Bool ~ {
+    if base.sorted { return entryAtSorted(&base.functions, n) >= 0; };
+    return entryAt(&base.functions, n) >= 0;
+};
 fn shadowKeys(own: &List<EnvEntry>, base: &EnvBase) -> List<String> ~ {
-    out = []; for e in own { if !functionEntry(e) && HashSet::contains(&base.keys, &e.name) { out = push(out, clone(e.name)); }; }; return out;
+    out = []; for e in own { if !functionEntry(e) && baseHasKey(base, &e.name) { out = push(out, clone(e.name)); }; }; return out;
+};
+// mergeEntries followed by splitFunctions(.., false) copies every entry twice; this keeps only the
+// entries the caller wants, in the same merged order.
+fn mergeNonFunctions(a: &List<EnvEntry>, b: &List<EnvEntry>) -> List<EnvEntry> ~ {
+    out = emptyEntries(); i = 0; j = 0; active = true;
+    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if i >= size(a) && j >= size(b) { active = false; } else {
+        if j >= size(b) { if i < size(a) { x = get(a, i); if !functionEntry(x) { out = push(out, clone(x)); }; i = i + 1; }; } else {
+            if i >= size(a) { y = get(b, j); if !functionEntry(y) { out = push(out, clone(y)); }; j = j + 1; } else {
+                x = get(a, i); y = get(b, j);
+                if x.name = y.name { if !functionEntry(x) { out = push(out, clone(x)); }; i = i + 1; j = j + 1; } else {
+                    if beforeText(&x.name, &y.name) { if !functionEntry(x) { out = push(out, clone(x)); }; i = i + 1; } else { if !functionEntry(y) { out = push(out, clone(y)); }; j = j + 1; };
+                };
+            };
+        };
+        };
+    };
+    return out;
 };
 fn variantKey(id: Int, functions: &List<EnvEntry>, shadows: &List<String>) -> String ~ {
     out = push([], intToken(id)); out = appendTokens(out, envTokens(functions));
     for n in shadows { out = push(out, name(clone(n))); }; return tokenLine(&out);
 };
 fn activeFunctions(base: &EnvBase, own: &List<EnvEntry>, shadows: &List<String>) -> List<EnvEntry> ~ {
+    if size(shadows) = 0 { return mergeEntries(own, &base.functions); };
     excluded = HashSet::new(); for n in shadows { excluded = excluded.insert(clone(n)); };
     active = []; for e in &base.functions { if !HashSet::contains(&excluded, &e.name) { active = push(active, clone(e)); }; };
     return mergeEntries(own, &active);
@@ -92,8 +122,12 @@ fn renderEnv(row: List<Token>, bases: &List<EnvBase>, context: EnvOutput) -> Env
 fn renderEnvWithBase(row: List<Token>, id: Int, base: &EnvBase, context: EnvOutput) -> EnvRendered ~ {
     at = envStart(&row);
     own = envEntries(&row, at); functions = splitFunctions(&own, true); shadows = shadowKeys(&own, base);
-    key = variantKey(id, &functions, &shadows);
-    outputId = HashMap::lookup(&context.variants, &key, 0 - 2);
+    useSlot = size(functions) = 0 && size(shadows) = 0;
+    slot = 0 - 1;
+    if useSlot && id + 1 >= 0 && id + 1 < size(context.byBase) { slot = id + 1; };
+    key = ""; outputId = 0 - 2;
+    if slot >= 0 && slot < size(context.byBase) { outputId = get(&context.byBase, slot); }
+    else { key = variantKey(id, &functions, &shadows); outputId = HashMap::lookup(&context.variants, &key, 0 - 2); };
     if outputId = 0 - 2 {
         common = activeFunctions(base, &functions, &shadows);
         outputId = 0 - 1;
@@ -106,9 +140,13 @@ fn renderEnvWithBase(row: List<Token>, id: Int, base: &EnvBase, context: EnvOutp
                 context = EnvOutput { tables: tables, contents: contents, ..context };
             };
         };
-        variants = context.variants.insert(key, outputId); context = EnvOutput { variants: variants, ..context };
+        if slot >= 0 && slot < size(context.byBase) {
+            byBase = set(context.byBase, slot, outputId); context = EnvOutput { byBase: byBase, ..context };
+        } else {
+            variants = context.variants.insert(key, outputId); context = EnvOutput { variants: variants, ..context };
+        };
     };
-    locals = splitFunctions(mergeEntries(&own, &base.other), false);
+    locals = mergeNonFunctions(&own, &base.other);
     reference = word("none"); if outputId >= 0 { reference = intToken(outputId); };
     return EnvRendered { row: replaceEnvBase(&row, reference, &locals), context: context };
 };

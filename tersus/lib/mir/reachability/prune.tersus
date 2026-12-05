@@ -165,18 +165,24 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
         listRole: storageRole(p, "List"), boxRole: storageRole(p, "Box")
     };
 };
-fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List<String> ~ {
+// Appends the index of each name that is a function. The reachability walk carries dense indices
+// instead of names, so it neither hashes nor clones a string per reference.
+fn addKeptIndices(a: List<Int>, b: &List<String>, idx: &ReachIndex) -> List<Int> ~ {
+    for n in b { i = HashMap::lookup(&idx.fns, n, 0 - 1); if i >= 0 { a = push(a, i); }; };
+    return a;
+};
+fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List<Int> ~ {
     out = [];
     for b in &f.blocks { for row in &b.lines {
         if wordIs(row, 0, "ghost") {
-            if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") { out = addTexts(out, payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).value, true)); };
+            if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") { out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).value, true), idx); };
         } else {
-            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "assignref") || wordIs(row, 0, "call") || wordIs(row, 0, "switch") { out = addTexts(out, runtimeRefs(row)); };
+            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "assignref") || wordIs(row, 0, "call") || wordIs(row, 0, "switch") { out = addKeptIndices(out, runtimeRefs(row), idx); };
         };
     }; };
-    out = addTexts(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).value, false)); out = addTexts(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).value, false));
-    for loop in &f.loops { out = addTexts(out, payloadRefs(&p.arena, integerAt(&loop.tokens, 5).value, false)); };
-    found = []; for n in &out { if HashMap::contains(&idx.fns, n) { found = push(found, clone(n)); }; }; return found;
+    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).value, false), idx); out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).value, false), idx);
+    for loop in &f.loops { out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&loop.tokens, 5).value, false), idx); };
+    return out;
 };
 fn typePositions(ts: &List<Token>, pos: Int) -> List<Int> ~ {
     if typeEnd(ts, pos) < 0 { return []; };
@@ -550,8 +556,8 @@ fn constantRootsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> Lis
                 for i in 0..n {
                     expected = [];
                     if ci >= 0 && ci < size(p.functions) {
-                        callee = clone(get(&p.functions, ci)); params = intsEnd(&callee.header, 3);
-                        if 4 + i < params { pi = integerAt(&callee.header, 4 + i); if pi.ok { expected = localTypeOf(&callee, pi.value); }; };
+                        callee = get(&p.functions, ci); params = intsEnd(&callee.header, 3);
+                        if 4 + i < params { pi = integerAt(&callee.header, 4 + i); if pi.ok { expected = localTypeOf(callee, pi.value); }; };
                     };
                     out = addTexts(out, constOperandNames(row, at, &expected, list)); at = operandEnd(row, at);
                 };
@@ -562,6 +568,24 @@ fn constantRootsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> Lis
 };
 struct LiveRoots { functions: HashSet<String>, types: HashSet<String> };
 struct WorkQueue { seen: HashSet<String>, items: List<String> };
+// The function side of the walk is dense: `seen` is indexed by function index, so visiting a
+// reference costs an array probe instead of a string hash, an insert and two clones. Every name
+// that reaches this queue resolves to a function index (functionRefsWith, implRefsWith,
+// factRefsWith and the invariant refs all filter on idx.fns), so no name is lost by indexing.
+struct FnQueue { seen: List<Bool>, items: List<Int> };
+fn enqueueFns(q: FnQueue, ns: &List<Int>) -> FnQueue ~ {
+    seen = q.seen; items = q.items;
+    for k in ns {
+        i = k;
+        if i >= 0 && i < size(seen) {
+            if !get(&seen, i) {
+                seen = set(seen, i, true);
+                items = push(items, i);
+            };
+        };
+    };
+    return FnQueue { seen: seen, items: items };
+};
 fn enqueueNames(q: WorkQueue, ns: &List<String>) -> WorkQueue ~ {
     seen = q.seen; items = q.items;
     for n in ns {
@@ -572,9 +596,20 @@ fn enqueueNames(q: WorkQueue, ns: &List<String>) -> WorkQueue ~ {
     };
     return WorkQueue { seen: seen, items: items };
 };
+fn liveFunctionNames(p: &FullProgram, seen: &List<Bool>) -> HashSet<String> ~ {
+    out = HashSet::new();
+    n = size(*seen); if n > size(p.functions) { n = size(p.functions); };
+    for i in 0..n { if get(seen, i) { out = out.insert(textAt(&get(p.functions, i).header, 1)); }; };
+    return out;
+};
+fn unseenFunctions(n: Int) -> List<Bool> ~ {
+    out = [];
+    if n > 0 { for i in 0..n { out = push(out, false); }; };
+    return out;
+};
 fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
     entryFns = functionRefsWith(p, idx, &p.entry);
-    fnQ = enqueueNames(WorkQueue { seen: HashSet::new(), items: [] }, &entryFns);
+    fnQ = enqueueFns(FnQueue { seen: unseenFunctions(size(p.functions)), items: [] }, &entryFns);
     entryTys = reachableFunctionTypesWith(idx, &p.entry);
     entryImgs = functionImagesWith(idx, &p.entry);
     entryConsts = constantRootsWith(p, idx, &p.entry);
@@ -585,15 +620,14 @@ fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
     more = fi < size(fnQ.items) || ti < size(tyQ.items);
     while more [{ affirm fi >= 0; affirm ti >= 0; }] ~ {
         while fi < size(fnQ.items) [{ affirm fi >= 0; }] ~ {
-            n = clone(get(&fnQ.items, fi)); fi = fi + 1;
-            i = HashMap::lookup(&idx.fns, &n, 0 - 1);
+            i = get(&fnQ.items, fi); fi = fi + 1;
             if i >= 0 && i < size(p.functions) {
-                fun = clone(get(&p.functions, i));
-                fRefs = functionRefsWith(p, idx, &fun);
-                fTys = reachableFunctionTypesWith(idx, &fun);
-                fImgs = functionImagesWith(idx, &fun);
-                fConsts = constantRootsWith(p, idx, &fun);
-                fnQ = enqueueNames(fnQ, &fRefs);
+                fun = get(&p.functions, i);
+                fRefs = functionRefsWith(p, idx, fun);
+                fTys = reachableFunctionTypesWith(idx, fun);
+                fImgs = functionImagesWith(idx, fun);
+                fConsts = constantRootsWith(p, idx, fun);
+                fnQ = enqueueFns(fnQ, &fRefs);
                 tyQ = enqueueNames(tyQ, &fTys);
                 tyQ = enqueueNames(tyQ, &fImgs);
                 tyQ = enqueueNames(tyQ, &fConsts);
@@ -603,27 +637,28 @@ fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
             n = clone(get(&tyQ.items, ti)); ti = ti + 1;
             iRefs = implRefsWith(idx, &n);
             fcRefs = factRefsWith(p, idx, &n);
-            fnQ = enqueueNames(fnQ, &iRefs);
-            fnQ = enqueueNames(fnQ, &fcRefs);
+            iIdx = addKeptIndices([], &iRefs, idx);
+            fcIdx = addKeptIndices([], &fcRefs, idx);
+            fnQ = enqueueFns(fnQ, &iIdx);
+            fnQ = enqueueFns(fnQ, &fcIdx);
             i = HashMap::lookup(&idx.invariants, &n, 0 - 1);
             if i >= 0 && i < size(p.invariants) {
                 refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).value, false);
-                invFns = [];
-                for f in &refs { if HashMap::contains(&idx.fns, f) { invFns = push(invFns, clone(f)); }; };
-                fnQ = enqueueNames(fnQ, &invFns);
+                invIdx = addKeptIndices([], &refs, idx);
+                fnQ = enqueueFns(fnQ, &invIdx);
             };
             i = HashMap::lookup(&idx.types, &n, 0 - 1);
             if i >= 0 && i < size(p.types) {
-                decl = clone(get(&p.types, i));
-                dTys = declarationTypes(&decl);
-                dImgs = declarationImagesWith(idx, &decl);
+                decl = get(&p.types, i);
+                dTys = declarationTypes(decl);
+                dImgs = declarationImagesWith(idx, decl);
                 tyQ = enqueueNames(tyQ, &dTys);
                 tyQ = enqueueNames(tyQ, &dImgs);
             };
         };
         more = fi < size(fnQ.items) || ti < size(tyQ.items);
     };
-    return LiveRoots { functions: fnQ.seen, types: tyQ.seen };
+    return LiveRoots { functions: liveFunctionNames(p, &fnQ.seen), types: tyQ.seen };
 };
 fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
     idx = buildReachIndex(p);
