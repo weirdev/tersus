@@ -4,7 +4,6 @@ module TestMirData (testMirData, testMirLowered, everyRecord, malformedLowered) 
 
 import Control.Applicative ((<|>))
 import Control.Exception (evaluate)
-import Control.Monad (forM)
 import Data.Char (isAscii)
 import Data.List (isInfixOf, isPrefixOf, nub, sort)
 import qualified Data.Map.Strict as Map
@@ -355,12 +354,25 @@ examplesLower = do
 type UnitLowering = (String, Result Lowered String)
 
 unitsLower :: [Unit] -> IO TestResult
-unitsLower units = do
-    found <- boundedConcurrently 2 (map unitLowerings units)
-    outcomes <- forM (zip units found) $ \(unit, r) -> case r of
+unitsLower [unit] = do
+    found <- unitLowerings unit
+    case found of
         Error e -> pure (Just (show unit ++ ": " ++ e))
-        Ok lowerings -> firstLowering <$> boundedConcurrently 2 [evaluate (checkLowering x) | x <- lowerings]
-    pure (firstLowering outcomes)
+        Ok lowerings -> firstLowering <$> boundedConcurrently 2 [forceResult (checkLowering x) | x <- lowerings]
+unitsLower units =
+    firstLowering <$> boundedConcurrently 2
+        [ do
+            found <- unitLowerings unit
+            case found of
+                Error e -> pure (Just (show unit ++ ": " ++ e))
+                Ok lowerings -> forceResult (firstLowering (map checkLowering lowerings))
+        | unit <- units
+        ]
+
+forceResult :: TestResult -> IO TestResult
+forceResult result = do
+    evaluate (maybe () (\msg -> length msg `seq` ()) result)
+    pure result
 
 -- (the libraries have functions with bounds and name copies of them, so their round trips cover those records)
 librariesLower :: IO TestResult
