@@ -20,7 +20,7 @@ import MirCopiesNameProfile (nameProfilePrefix)
 import MirData (readCheckedLowered, writeCheckedLowered, writeOwnedProgram)
 import MirHousekeeping (cachedEmitter, eraseGhosts, ownedContentKey, ownedWith)
 import MirLists (rewriteLists)
-import MirMoves (checkSpawns, finishLowered)
+import qualified MirMoves
 import qualified MirPass
 import MirPass (programData)
 import qualified Modules
@@ -36,6 +36,12 @@ import TestStorage (pattern TList)
 import Types (Type (..))
 import Utils
 import ValidatorNative (validationRefusals)
+
+finishLowered :: M.Lowered -> Result M.Program String
+finishLowered = MirMoves.finishLoweredReference
+
+checkSpawns :: Set.Set String -> M.Program -> Result M.Program String
+checkSpawns = MirMoves.checkSpawnsReference
 
 {-# NOINLINE probeCache #-}
 probeCache :: MVar (Maybe (Result FilePath String))
