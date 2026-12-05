@@ -453,7 +453,7 @@ testCliConfiguredSources = TestCase "production and staged CLI resolve package a
                     expected <- case either Error compileModulesToOwned snapshot of
                         Error err -> pure (Error err)
                         Ok owned -> llvmOfOwned owned
-                    outputs <- mapM (\fused -> runIr fused (args ++ ["llvm", entry]) (maybe "" id stdinSource)) [False, True]
+                    outputs <- boundedConcurrently 2 [runIr fused (args ++ ["llvm", entry]) (maybe "" id stdinSource) | fused <- [False, True]]
                     let check (code, out, err) = testAssertEq code expectedCode `orElse` case expected of
                             Error diagnostic -> testAssertEq (code, out, err) (ExitFailure 1, "", diagnostic ++ "\n")
                             Ok ir -> testAssertEq (code, err) (ExitSuccess, "")
@@ -467,27 +467,37 @@ testCliConfiguredSources = TestCase "production and staged CLI resolve package a
             initial <- run (config ++ ["eval", standalone]) ""
             write (cwdRoot </> "package.tersus") "noPrelude = true;"
             write (cwdRoot </> "provider.tersus") "fn answer() -> Int { return 42; };"
-            results <- mapM (\(args, input, expectedCode, expectedOutput, expectedError) -> do
-                (code, output, errors) <- run args input
-                pure (fmap (++ ("\nCLI diagnostic: " ++ errors)) (testAssertEq code expectedCode <> testAssertEq (trim output) expectedOutput)
-                    <> if expectedError `isInfixOf` errors then Nothing else Just ("wrong CLI diagnostic: " ++ errors))) cases
+            results <- boundedConcurrently 2
+                [ do
+                    (code, output, errors) <- run args input
+                    pure (fmap (++ ("\nCLI diagnostic: " ++ errors)) (testAssertEq code expectedCode <> testAssertEq (trim output) expectedOutput)
+                        <> if expectedError `isInfixOf` errors then Nothing else Just ("wrong CLI diagnostic: " ++ errors))
+                | (args, input, expectedCode, expectedOutput, expectedError) <- cases
+                ]
             packageEntry <- makeAbsolute "examples/modules/app/main.tersus"
-            packageIr <- checkLlvm Modules.defaultLoadOptions [] packageEntry Nothing ExitSuccess
-            stdinIr <- checkLlvm Modules.defaultLoadOptions{Modules.packageRoots = Map.singleton "vendor" vendor, Modules.noPrelude = True}
-                config "-" (Just source) ExitSuccess
-            invalidIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True}
-                ["--no-prelude"] "-" (Just badProof) (ExitFailure 1)
-            proofOnlyIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True} ["--no-prelude"] "-" (Just proofOnly) ExitSuccess
-            legacyRefusal@(refusalCode, refusalOut, refusalErr) <- runIr False ["llvm", "-"] unicodeOwnershipRefusal
-            fusedRefusal <- runIr True ["llvm", "-"] unicodeOwnershipRefusal
-            nativeResults <- mapM (\fused -> do
-                ran <- runIr fused ["run", packageEntry] ""
-                let binary = root </> (if fused then "built-fused" else "built-legacy")
-                built <- runIr fused ["build", packageEntry, "-o", binary] ""
-                builtResult <- if built == (ExitSuccess, "", "")
-                    then testAssertEq <$> runBinary binary <*> pure (ExitSuccess, "64\n", "")
-                    else pure (testAssertEq built (ExitSuccess, "", ""))
-                pure (testAssertEq ran (ExitSuccess, "64\n", "") <> builtResult)) [False, True]
+            [packageIr, stdinIr, invalidIr, proofOnlyIr] <- boundedConcurrently 2
+                [ checkLlvm Modules.defaultLoadOptions [] packageEntry Nothing ExitSuccess
+                , checkLlvm Modules.defaultLoadOptions{Modules.packageRoots = Map.singleton "vendor" vendor, Modules.noPrelude = True}
+                    config "-" (Just source) ExitSuccess
+                , checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True}
+                    ["--no-prelude"] "-" (Just badProof) (ExitFailure 1)
+                , checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True} ["--no-prelude"] "-" (Just proofOnly) ExitSuccess
+                ]
+            [legacyRefusal@(refusalCode, refusalOut, refusalErr), fusedRefusal] <- boundedConcurrently 2
+                [ runIr False ["llvm", "-"] unicodeOwnershipRefusal
+                , runIr True ["llvm", "-"] unicodeOwnershipRefusal
+                ]
+            nativeResults <- boundedConcurrently 2
+                [ do
+                    ran <- runIr fused ["run", packageEntry] ""
+                    let binary = root </> (if fused then "built-fused" else "built-legacy")
+                    built <- runIr fused ["build", packageEntry, "-o", binary] ""
+                    builtResult <- if built == (ExitSuccess, "", "")
+                        then testAssertEq <$> runBinary binary <*> pure (ExitSuccess, "64\n", "")
+                        else pure (testAssertEq built (ExitSuccess, "", ""))
+                    pure (testAssertEq ran (ExitSuccess, "64\n", "") <> builtResult)
+                | fused <- [False, True]
+                ]
             authority <- testCliFrontendAuthority root config standalone (vendor </> "api/api.tersus") cli fusedCli
             pure (testAssertEq initial (ExitSuccess, "42\n", "")
                 <> foldr (<>) Nothing results
