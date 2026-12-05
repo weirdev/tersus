@@ -3,7 +3,7 @@ module TestParserBootstrap (testParserBootstrap, parserBootstrapGroups, withPars
 import Control.Concurrent (MVar, forkFinally, killThread, myThreadId, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, swapMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (AsyncException (ThreadKilled), IOException, SomeAsyncException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask, onException, throwIO, try)
-import Control.Monad (forM, when)
+import Control.Monad (forM, void, when)
 import qualified Data.ByteString as B
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
@@ -135,7 +135,7 @@ worker mode home overrides = timed ("worker " ++ mode) $ do
     inherited <- getEnvironment
     let changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
         environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed, key /= "TERSUS_PARSER"]
-        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N2", "-qg", "-A64m", "-n4m", "-RTS"])
+        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N2", "-qg", "-c", "-A64m", "-n4m", "-RTS"])
             {env = Just environment, create_group = True, std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
     withSpawnedProcess command $ \(input, output, errors, process) -> mask $ \restore -> (do
         pid <- getPid process >>= maybe (fail "bootstrap worker has no process group") pure
@@ -489,7 +489,13 @@ coldStages = do
                 Right [Import ["bootstrapprobe", "math"] Nothing (Just ["twice"]) 1 1] -> pure ()
                 Left e -> fail e
                 Right imports -> fail ("unexpected user-package import metadata: " ++ show imports)
-            emitter <- timed "E1+checker+eraser+ListBox" Bootstrap.cachedSourceEmitter
+            emitterSlot <- newEmptyMVar
+            emitter <- timed "E1+checker+eraser+ListBox" $ do
+                _ <- boundedConcurrently 2
+                    [ Bootstrap.cachedSourceEmitter >>= putMVar emitterSlot
+                    , void Housekeeping.prepareColdToolInputs
+                    ]
+                takeMVar emitterSlot
             parser <- timed "P1" (TersusParser.parseFileNative emptyDecls "return 42;")
             source <- timed "source" (evaluate (Pipeline.compileSource "return 42;"))
             package <- timed "user package" $ evaluate $ case Pipeline.loadFromEntry (resolver userPackage) "bootstrapprobe/main.tersus" of
