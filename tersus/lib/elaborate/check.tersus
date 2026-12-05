@@ -1005,6 +1005,37 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
     return St { names: from, ..st };
 };
 
+fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<Int>, writes: &List<String>) -> St ~ {
+    for w in writes {
+        root = clone(w);
+        field = "";
+        dot = indexOfByte(w, 46);
+        if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); field = w.slice(dot + 1, size(w.bytes)); };
+        at = indexIn(params, &root);
+        if at < 0 || at >= size(ptys) || kindOf(st, get(ptys, at)) != 11 {
+            return typeError(st, catStrings(catStrings(catStrings(catStrings("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T) of the function"));
+        };
+        if dot >= 0 {
+            st = readField(st, "", &field, argAt(st, get(ptys, at), 0));
+            if st.status != 0 { return st; };
+            st = zonk(st, st.ty);
+        };
+    };
+    return st;
+};
+
+fn bindOldParams(st: St, params: &List<String>, ptys: &List<Int>) -> St ~ {
+    i = 0;
+    while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
+        if kindOf(st, get(ptys, i)) = 11 {
+            oldName = catStrings("$old ", get(params, i));
+            st = bindInner(st, &oldName, unrefOf(st, get(ptys, i)));
+        };
+        i = i + 1;
+    };
+    return st;
+};
+
 // The body sees its parameters and the functions known at the top, itself among them (checkFunction)
 fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: Int, body: Int) -> St ~ {
     params = clone(fs.params);
@@ -1099,22 +1130,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         };
         i = i + 1;
     };
-    // (writes(...) names update parameters, whole or by a field)
-    for w in &writes {
-        root = clone(w);
-        field = "";
-        dot = indexOfByte(w, 46);
-        if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); field = w.slice(dot + 1, size(w.bytes)); };
-        at = indexIn(&params, &root);
-        if at < 0 || at >= size(ptys) || kindOf(st, get(ptys, at)) != 11 {
-            return typeError(st, catStrings(catStrings(catStrings(catStrings("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T) of the function"));
-        };
-        if dot >= 0 {
-            st = readField(st, "", &field, argAt(st, get(ptys, at), 0));
-            if st.status != 0 { return st; };
-            st = zonk(st, st.ty);
-        };
-    };
+    st = checkWriteTargets(st, name, &params, &ptys, &writes);
+    if st.status != 0 { return st; };
     outerRet = st.ret;
     outerScopes = clone(st.scopes);
     paramScope = oneScope();
@@ -1131,14 +1148,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if st.status != 0 { return st; };
     termNode = st.nid;
     // (the ensures see return and the requires' defines, in the parameters' scope)
-    i = 0;
-    while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
-        if kindOf(st, get(ptys, i)) = 11 {
-            oldName = catStrings("$old ", get(params, i));
-            st = bindInner(st, &oldName, unrefOf(st, get(ptys, i)));
-        };
-        i = i + 1;
-    };
+    st = bindOldParams(st, &params, &ptys);
     st = bindInner(st, "return", rty);
     st = rewriteOldStatements(st, outs);
     outsOld = st.nid;
@@ -1146,6 +1156,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if st.status != 0 { return st; };
     outsNode = st.nid;
     st = St { scopes: paramScope, ..st };
+    // Generated trait forwarding bodies have already had their write effects checked against the trait.
+    if size(writes) > 0 && name.contains(" for ") { st = St { writes: [], ..st }; };
     st = pushScope(st);
     bodyStmts = listItems(&st.nodes, body);
     st = checkStatements(st, false, &bodyStmts);
