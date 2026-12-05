@@ -60,11 +60,38 @@ testBorrow =
             Just err | "Parse error" `isInfixOf` err || "parse error" `isInfixOf` err -> Nothing
             _ -> Just ("Expected a parse error for: " ++ source)
         total = "fn total(a: &List<Int>) -> Int [{ define s = size(a); affirm s >= 0; }] [{ }] { t = 0; i = 0; while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i { t = t + get(a, i); i = i + 1; }; return t; }; "
+        dotCounter = "struct Counter { n: Int }; impl Counter { fn bump(self: &mut Self, by: Int) -> Int writes(self.n) [{ }] [{ affirm (*self).n = by; }] { (*self).n = by; return 0; }; }; "
+        dotCounterRef = dotCounter ++ "impl Counter { fn valueMut(self: &mut Self) -> &mut Int from self { return &mut (*self).n; }; }; "
+        dotGenericWrites bounds =
+            "struct Cell<T> { n: Int, item: T }; impl<T" ++ bounds ++ "> Cell<T> { fn clear(self: &mut Self) -> Int writes(self.n) { (*self).n = 0; return 0; }; }; "
+                ++ "struct Pair { cell: Cell<Int>, other: Int }; fn f(p: &mut Pair) -> Int writes(p.other) { return (*p).cell.clear(); }; return 0;"
      in TestList
             "testBorrow"
             [ loanTableCases
             , permissionCases
             , rootedWriteCases
+            , TestList
+                "dot receivers lent for updating"
+                [ testCase "an owned local receives the update and its postcondition" (checks (dotCounter ++ "c = Counter { n: 1 }; c.bump(4); affirm c.n = 4; return c.n;") 4)
+                , testCase "an explicitly borrowed receiver still works" (runs (dotCounter ++ "c = Counter { n: 1 }; (&mut c).bump(4); return c.n;") (VInt 4))
+                , testCase "an indexed receiver is updated in place" (runs (dotCounter ++ "xs = [Counter { n: 1 }]; get(xs, 0).bump(4); return get(xs, 0).n;") (VInt 4))
+                , testCase "an unbounded generic method infers its type from the borrowed receiver" (runs "struct Counter<T> { n: Int, tag: T }; impl<T> Counter<T> { fn clear(self: &mut Self) -> Int writes(self.n) { (*self).n = 0; return 0; }; }; c = Counter<Bool> { n: 5, tag: true }; c.clear(); return c.n;" (VInt 0))
+                , testCase "a receiver through an update reference is reborrowed" (runs (dotCounter ++ "struct Pair { counter: Counter, other: Int }; p = Pair { counter: Counter { n: 1 }, other: 2 }; r = &mut p; s = &(*r).other; (*r).counter.bump(4); n = *s; return p.counter.n + n;") (VInt 6))
+                , testCase "a trait-bound dot call borrows an owned receiver" (runs "trait Tick { fn tick(self: &mut Self) -> Int; }; struct C { n: Int }; impl Tick for C { fn tick(self: &mut Self) -> Int { (*self).n = 7; return (*self).n; }; }; fn tickLocal<T: Tick>(x: T) -> Int { return x.tick(); }; return tickLocal(C { n: 0 });" (VInt 7))
+                , testCase "a returned borrow preserves its receiver's origin" (runs (dotCounterRef ++ "fn relay(c: &mut Counter) -> &mut Int from c { return c.valueMut(); }; c = Counter { n: 1 }; r = relay(&mut c); *r = 8; return c.n;") (VInt 8))
+                , testCase "a returned borrow prevents borrowing the receiver again while live" (rejected (dotCounterRef ++ "c = Counter { n: 1 }; r = c.valueMut(); c.bump(2); return *r;") "cannot be borrowed for updating while that borrow is live")
+                , testCase "a receiver cannot overlap a live read borrow" (rejected (dotCounter ++ "c = Counter { n: 1 }; r = &c.n; c.bump(2); return *r;") "cannot be borrowed for updating while that borrow is live")
+                , testCase "another argument cannot read the receiver after its loan starts" (rejected (dotCounter ++ "c = Counter { n: 1 }; return c.bump(c.n + 1);") "cannot be read while that borrow is live")
+                , testCase "a constructor temporary is not a writable receiver" (rejected (dotCounter ++ "return Counter { n: 1 }.bump(4);") "bind the value to a variable first if it needs borrowing")
+                , testCase "a function shadowing get does not supply an indexed place" (rejected (dotCounter ++ "fn get(xs: &List<Counter>, i: Int) -> Counter { return Counter { n: 0 }; }; xs = [Counter { n: 1 }]; return get(xs, 0).bump(4);") "bind the value to a variable first if it needs borrowing")
+                , testCase "a read parameter is not a writable receiver" (rejected (dotCounter ++ "fn bad(c: &Counter) -> Int { return c.bump(4); }; return 0;") "can only be read, so it cannot be borrowed for updating")
+                , testCase "a field reached through a read reference is not a writable receiver" (rejected (dotCounter ++ "struct Pair { counter: Counter }; p = Pair { counter: Counter { n: 1 } }; r = &p; return (*r).counter.bump(4);") "cannot be made through a read reference")
+                , testCase "a free call does not infer an update borrow" (rejected "fn put(v: &mut Int) -> Int { *v = 4; return 0; }; v = 1; return put(v);" "an update reference (&mut T) is not lent silently")
+                , testCase "a qualified method call does not infer an update borrow" (rejected (dotCounter ++ "c = Counter { n: 1 }; return Counter::bump(c, 4);") "an update reference (&mut T) is not lent silently")
+                , testCase "a nonreceiver argument does not infer an update borrow" (rejected "struct C { n: Int }; impl C { fn put(self: &mut Self, v: &mut Int) -> Int { (*self).n = 4; *v = 5; return 0; }; }; c = C { n: 1 }; v = 2; return c.put(v);" "an update reference (&mut T) is not lent silently")
+                , testCase "an unbounded generic receiver obeys the caller's writes clause" (rejected (dotGenericWrites "") "this call may change p.cell, which the writes clause of the function does not allow")
+                , testCase "a bounded generic receiver obeys the caller's writes clause" (rejected (dotGenericWrites ": Clone") "this call may change p.cell, which the writes clause of the function does not allow")
+                ]
             , TestList
                 "writes through a reference local, validated"
                 [ testCase "a write through a reference is a write of what it is to" (checks "x = 0; q = &mut x; *q = 5; affirm x = 5; return x;" 5)

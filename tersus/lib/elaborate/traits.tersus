@@ -2,13 +2,14 @@ import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuilti
 import data::codec::codec { Size, catStrings, wireOwnershipRole };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
-import elaborate::check { checkFunction, checkFunctionDef, checkFunctionWith, checkItem, checkStatement, checkValidations, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::check { bindOldParams, checkFunction, checkFunctionDef, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
 import elaborate::records { NativeFn, childRefs, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName };
-import elaborate::refs { fromsOf, putRefResult, refResultIndex, traitResultFrom };
+import elaborate::proofs { rewriteOldStatements };
+import elaborate::refs { checkCallWrites, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
@@ -172,6 +173,9 @@ fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St 
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
     st = St { fns: HashMap::new(), types: st.types.insert("Self", []), traitSelf: selfFns, inTrait: true, sizeScope: [], typeScope: clone(params), ..st };
+    outerReadOnly = clone(st.readOnly);
+    outerMut = clone(st.mutParams);
+    outerWrites = clone(st.writes);
     refNames = [];
     refParams = [];
     refFroms = [];
@@ -179,34 +183,44 @@ fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St 
         tf = traitFnOf(st, f);
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
+        fname = catStrings(catStrings(clone(name), "::"), traitFnName(st, f));
         st = checkType(st, fs.rty);
         for p in &fs.ptys { st = checkType(st, p); };
         if st.status != 0 { return st; };
+        st = refResultFrom(st, &fname, &fs.params, &fs.ptys, fs.rty, &fs.froms);
+        if st.status != 0 { return st; };
+        froms = clone(st.names);
+        st = checkWriteTargets(st, &fname, &fs.params, &fs.ptys, &fs.writes);
+        if st.status != 0 { return st; };
         paramScope = oneScope();
+        readOnly = [];
+        mutParams = [];
         i = 0;
         while i < size(fs.params) && i < size(fs.ptys) [{ affirm i >= 0; }] ~ {
-            paramScope = bindIn(paramScope, &get(fs.params, i), unrefOf(st, get(fs.ptys, i)));
+            p = get(fs.params, i);
+            t = get(fs.ptys, i);
+            if kindOf(st, t) = 10 { readOnly = push(readOnly, clone(p)); };
+            if kindOf(st, t) = 11 { mutParams = push(mutParams, clone(p)); };
+            paramScope = bindIn(paramScope, &p, unrefOf(st, t));
             i = i + 1;
         };
-        st = St { ret: fs.rty, scopes: paramScope, ..st };
+        st = St { ret: fs.rty, scopes: paramScope, readOnly: readOnly, mutParams: mutParams, writes: clone(fs.writes), ..st };
         st = checkValidations(st, tf.ins);
         if st.status != 0 { return st; };
+        st = bindOldParams(st, &fs.params, &fs.ptys);
         st = bindInner(st, "return", fs.rty);
-        st = checkValidations(st, tf.outs);
+        st = rewriteOldStatements(st, tf.outs);
+        st = checkValidations(st, st.nid);
         if st.status != 0 { return st; };
-        isRef = [];
-        for p in &fs.ptys { pk = kindOf(st, p); isRef = push(isRef, pk = 10 || pk = 11); };
-        froms = traitResultFrom(&fs.froms, &fs.params, &isRef);
-        rk = kindOf(st, fs.rty);
-        if size(froms) > 0 && (rk = 10 || rk = 11) {
-            refNames = push(refNames, catStrings(catStrings(clone(name), "::"), traitFnName(st, f)));
+        if size(froms) > 0 {
+            refNames = push(refNames, fname);
             refParams = push(refParams, clone(fs.params));
             refFroms = push(refFroms, froms);
         };
     };
     stubFns = clone(fns);
     stubParams = clone(params);
-    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, types: st.types.remove("Self"), traits: st.traits.insert(clone(name)), traitFns: st.traitFns.insert(clone(name), fns), traitParams: st.traitParams.insert(clone(name), params), traitSelf: [], inTrait: false, ..st };
+    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, types: st.types.remove("Self"), traits: st.traits.insert(clone(name)), traitFns: st.traitFns.insert(clone(name), fns), traitParams: st.traitParams.insert(clone(name), params), traitSelf: [], inTrait: false, ..st };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
         st = putRefResult(st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
@@ -423,7 +437,8 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
         st = checkBoundTrait(st, b, "", catStrings(" of ", clone(name)), catStrings(" of ", clone(name)));
         if st.status != 0 { return st; };
     };
-    fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: [], froms: clone(tm.from) };
+    writes = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
+    fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: writes, froms: clone(tm.from) };
     st = checkTemplateSignature(st, &name, &fs, &bounds);
     if st.status != 0 { return st; };
     packAt = packParameter(&st, &tm);
@@ -455,6 +470,8 @@ fn checkTemplateSignature(st: St, name: &String, fs: &FnSig, bounds: &List<Bound
     st = checkType(st, fs.rty);
     for p in &fs.ptys { st = checkType(st, p); };
     for b in bounds { for t in &b.ts { st = checkType(st, t); }; };
+    if st.status != 0 { return st; };
+    st = checkWriteTargets(st, name, &fs.params, &fs.ptys, &fs.writes);
     if st.status != 0 { return st; };
     st = refResultFrom(st, name, &fs.params, &fs.ptys, fs.rty, &fs.froms);
     return St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
@@ -2213,6 +2230,7 @@ fn templateArguments(st: St, name: &String, pts: &List<Int>, inferred: &List<TE>
             };
             st = expect(st, what, unrefOf(st, ptz), atz);
         };
+        if pk = 11 { st = checkCallWrites(st, arg.node); };
         if st.status != 0 { return st; };
         args = push(args, arg);
         i = i + 1;
@@ -2995,6 +3013,10 @@ fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, pa
         st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
     };
     termNode = st.nid;
+    implementation = signatureOf(&st.nodes, sigNode);
+    declaration = signatureOf(&st.nodes, tf.sig);
+    st = emit(st, AstNode::Signature { value: AstSignature { ws: declaration.ws, fs: declaration.fs, ..implementation } });
+    wrapperSig = st.nid;
     st = emitVar(st, implFunctionName(owner, tname, &fname));
     functNode = st.nid;
     argNodes = [];
@@ -3006,7 +3028,7 @@ fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, pa
     st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
     bodyStmts = push([], st.nid);
     st = emitStatements(st, &bodyStmts);
-    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: termNode, stmts: st.nid } });
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: wrapperSig, term: termNode, stmts: st.nid } });
     bodyNode = st.nid;
     noProofs = [];
     st = emitProofs(st, &noProofs);
@@ -3042,6 +3064,46 @@ fn wrongTraitArity(st: St, tname: &String, params: &List<String>, typeName: &Str
     return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings("trait ", clone(tname)), " has parameters <"), joinWith(params, ", ")), ">, which impl "), clone(tname)), " for "), clone(typeName)), catStrings(" gives ", intText(count))));
 };
 
+
+fn checkTraitEffects(st: St, here: &String, fname: &String, fs: &FnSig, d: &Defined) -> St ~ {
+    sig = signatureOf(&st.nodes, d.sigNode);
+    if size(fs.writes) > 0 {
+        actualWrites = namesText(&st.nodes, sig.ws);
+        if size(actualWrites) = 0 {
+            i = 0;
+            while i < size(d.params) && i < size(d.ptys) [{ affirm i >= 0; }] ~ {
+                if kindOf(st, get(d.ptys, i)) = 11 { actualWrites = push(actualWrites, clone(get(d.params, i))); };
+                i = i + 1;
+            };
+        };
+        for w in &actualWrites {
+            root = clone(w);
+            suffix = "";
+            dot = indexOfByteIn(w, 46);
+            if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); suffix = w.slice(dot, size(w.bytes)); };
+            i = indexIn(&d.params, &root);
+            if i < 0 || i >= size(fs.params) { return typeError(st, catStrings(catStrings(clone(here), ": "), catStrings(clone(fname), " does not meet the trait's writes clause"))); };
+            target = get(fs.params, i);
+            exact = catStrings(clone(target), suffix);
+            if indexIn(&fs.writes, &target) < 0 && indexIn(&fs.writes, &exact) < 0 {
+                return typeError(st, catStrings(catStrings(clone(here), ": "), catStrings(clone(fname), " does not meet the trait's writes clause")));
+            };
+        };
+    };
+    if size(fs.froms) > 0 {
+        isRef = [];
+        for t in &d.ptys { k = kindOf(st, t); isRef = push(isRef, k = 10 || k = 11); };
+        actualFrom = namesText(&st.nodes, sig.fs);
+        actualFrom = traitResultFrom(&actualFrom, &d.params, &isRef);
+        for p in &actualFrom {
+            i = indexIn(&d.params, p);
+            if i < 0 || i >= size(fs.params) || indexIn(&fs.froms, &get(fs.params, i)) < 0 {
+                return typeError(st, catStrings(catStrings(clone(here), ": "), catStrings(clone(fname), " does not meet the trait's from clause")));
+            };
+        };
+    };
+    return st;
+};
 
 // The functions an impl defines are what its trait declares, with the types the trait gives them; st.n is -1 for none
 // missing, and st.names the wrappers' parameter lists are made from
@@ -3090,6 +3152,8 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
             st = fnTy(st, expected, expectedRet);
             return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(here), ": "), clone(fname)), " is "), render(st, actualTy)), ", but "), clone(tname)), catStrings(" declares ", render(st, st.ty))));
         };
+        st = checkTraitEffects(st, &here, &fname, &fs, &d);
+        if st.status != 0 { return st; };
     };
     return st;
 };

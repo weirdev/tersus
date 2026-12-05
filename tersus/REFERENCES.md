@@ -258,8 +258,8 @@ add notation only with an accompanying sound rule.
 The explicit expressions make borrowing visible at the call and distinguish a
 reference from an owned argument. They replace implicit parameter lending.
 `from` states the input/result relationship without introducing a named lifetime
-for common cases. Method receivers are the one exception: a method call
-borrows its receiver as the signature declares (see Delivery plan). These
+for common cases. A dot call may borrow its receiver as the signature declares;
+ordinary calls still lend `&T` arguments for reading (see Delivery plan). These
 spellings do not commit Tersus to Rust's other design choices.
 
 ## Core rules
@@ -496,14 +496,13 @@ mid-implementation:
   and it already treats a Drop `self` as lent. A separate `MirBorrow` pass
   would duplicate place identity and could drift from the move checker. Loan
   state is one more fact per place in `MirMoves`.
-- **Method receivers are the one implicit borrow.** Trait functions are
-  written `fn size(self: &Self)` and called as `x.size()` throughout the
-  library (`lib/std/prelude/prelude.tersus`); making receivers explicit at every call
-  site would rewrite every method call in every program for no safety gain,
-  since the receiver's permission is in the signature either way. Explicit
-  `&`/`&mut` is required for ordinary arguments; a method call borrows its
-  receiver as its signature declares. This is the one exception to explicit
-  borrowing at call sites.
+- **A dot call also lends its receiver for updating.** `x.size()` lends
+  `x` for `self: &Self`; `x.bump(n)` with `self: &mut Self` borrows a
+  writable `x` as in `Counter::bump(&mut x, n)`. The update borrow starts
+  before the other arguments run and has the same loan and `from` rules as
+  an explicit borrow. A temporary or a place reached through `&T` is not
+  a writable receiver. Neither qualified calls nor other arguments of a dot
+  call infer an update borrow of an owned place.
 
 1. **Executable rules and syntax validation.** *Done (2026-10-30): the three
    worked examples are written above and behave as stated; `DROPS.md` is
@@ -533,11 +532,10 @@ mid-implementation:
    deliberately: a call to a read parameter still lends by passing the value,
    as `total(xs)` always has, because the permission is in the callee's
    signature either way and the churn (every library, example and test call
-   site) buys no safety. Explicitness is required exactly where it is
-   load-bearing: making a reference value (`&place`, `&mut place`), giving a
-   reference on, and every update borrow — a call that updates through a
-   parameter is always written `f(&mut x)`, never inferred. What remains
-   implicit is lending for *reading* only, plus method receivers (above).
+   site) buys no safety. Explicitness matters when making a reference value
+   (`&place`, `&mut place`) or borrowing an owned place for updating in a free
+   or qualified call (`f(&mut x)`). A dot call can infer the update borrow of
+   its receiver (above).
 3. **Nonescaping exclusive updates.** *Implemented (2026-10-30), whole roots,
    fields and places through `get(...)` included; index/range splitting of a
    container into simultaneous loans is not (borrowing an element is one
