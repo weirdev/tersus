@@ -3,7 +3,61 @@ import mir::emit::values { Gen, blockLabel, copyWords, emit, entryTemp, failG, g
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import data::codec::codec { Type };
-import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function };
+import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Statement, Rvalue };
+
+fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Borrow {
+                if ((st as Statement::Assign).rv as Rvalue::Borrow).root = l { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn operandMentionsLocal(o: &Operand, l: Int) -> Bool [{ }] [{ }] {
+    if o is Operand::Copy { return (o as Operand::Copy).local = l; };
+    if o is Operand::Move { return (o as Operand::Move).local = l; };
+    return false;
+};
+
+fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
+    if entry || !f.hasReturn || !isAggregate(&f.returns) { return false; };
+    if hasInt(&f.params, 0) { return false; };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Drop && (st as Statement::Drop).local = 0 { return false; };
+            if st is Statement::AssignRef && (st as Statement::AssignRef).local = 0 { return false; };
+            hasRv = false;
+            rv = Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } };
+            if st is Statement::Assign { rv = (st as Statement::Assign).rv; hasRv = true; };
+            if st is Statement::Peek { rv = (st as Statement::Peek).rv; hasRv = true; };
+            if hasRv {
+                if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).root = 0 { return false; };
+                if rv is Rvalue::TakeField && (rv as Rvalue::TakeField).local = 0 { return false; };
+                if rv is Rvalue::Use && operandMentionsLocal((rv as Rvalue::Use).o, 0) { return false; };
+                if rv is Rvalue::ReadField && operandMentionsLocal((rv as Rvalue::ReadField).o, 0) { return false; };
+                if rv is Rvalue::IsVariant && operandMentionsLocal((rv as Rvalue::IsVariant).o, 0) { return false; };
+                if rv is Rvalue::AsVariant && operandMentionsLocal((rv as Rvalue::AsVariant).o, 0) { return false; };
+                if rv is Rvalue::Copy && operandMentionsLocal((rv as Rvalue::Copy).o, 0) { return false; };
+                if rv is Rvalue::Deref && operandMentionsLocal((rv as Rvalue::Deref).o, 0) { return false; };
+                if rv is Rvalue::MakeBox && operandMentionsLocal((rv as Rvalue::MakeBox).o, 0) { return false; };
+                if rv is Rvalue::Unbox && operandMentionsLocal((rv as Rvalue::Unbox).o, 0) { return false; };
+                if rv is Rvalue::PackClosure && operandMentionsLocal((rv as Rvalue::PackClosure).env, 0) { return false; };
+                if rv is Rvalue::MakeData { for o in (rv as Rvalue::MakeData).values { if operandMentionsLocal(o, 0) { return false; }; }; };
+                if rv is Rvalue::ListOp { for o in (rv as Rvalue::ListOp).args { if operandMentionsLocal(o, 0) { return false; }; }; };
+                if rv is Rvalue::MakeList { for o in (rv as Rvalue::MakeList).items { if operandMentionsLocal(o, 0) { return false; }; }; };
+            };
+        };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if operandMentionsLocal(&c.callee, 0) { return false; };
+            for a in &c.args { if operandMentionsLocal(a, 0) { return false; }; };
+        };
+    };
+    return true;
+};
 
 // A call of a function, given its symbol or the address of it, the types of its parameters and of its result
 fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Gen ~ {
@@ -64,18 +118,17 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
     g2 = typeText(g1, returnType);
     result = clone(g2.last);
     if isAggregate(returnType) {
-        // the callee makes a value held inline in the room it is given. If the local that gets it owns something, the room is one of the function's own and the local is given
-        // the value after what it held is freed; otherwise it is the slot of the local (the callee has copied its arguments by the time it writes, so the local may be one of them).
-        owns = ownsIn(cx, returnType);
-        // (an argument that is lent is not copied by the callee, so the room for the result is not the local that is lent)
-        lends = false;
+        // Only route sret through a scratch temp when an argument could alias `dest`
+        // (dest itself passed as an argument, or dest is borrowed and a ref arg is passed).
+        aliasesDest = false;
         for a in args {
-            if a is Operand::Copy {
-                if (a as Operand::Copy).local = dest { lends = true; };
-            };
+            if operandMentionsLocal(a, dest) { aliasesDest = true; };
+            alt = operandLocalType(f, a);
+            if alt.ok && (alt.ty is Type::TRef || alt.ty is Type::TMutRef) { aliasesDest = true; };
         };
+        if !aliasesDest && size(args) > 0 && localBorrowedIn(f, dest) { aliasesDest = true; };
         g3 = g2;
-        if owns || lends {
+        if aliasesDest {
             g3 = entryTemp(g3, slotsIn(cx, returnType));
             room = clone(g3.last);
             all = noStrings();
@@ -172,6 +225,7 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
     if !f.hasReturn { return emit(g, "ret void"); };
     ty = f.returns;
     if isAggregate(ty) {
+        if returnSlotDirect(entry, f) { return emit(g, "ret void"); };
         g1 = copyWords(g, "%ret", slot(0), bytesIn(cx, ty));
         if entry {
             g2 = ins(g1, "f", "load i1, ptr %returned");
@@ -286,8 +340,11 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     body = emitBody(cx, entry, f);
     if size(body.error.bytes) > 0 { return failedFn(prefix.then(body.error)); };
     // a parameter that is lent and held inline is the caller's words, which the function reads where they are: it has no room of its own
+    directRet = returnsAggregate && returnSlotDirect(entry, f);
     params = noStrings();
-    if returnsAggregate { params = push(params, "ptr %ret"); };
+    if returnsAggregate {
+        if directRet { params = push(params, "ptr %l.0"); } else { params = push(params, "ptr %ret"); };
+    };
     i = 0;
     while i < size(f.params) && i < size(ptexts) [{ affirm i >= 0; affirm i <= size(f.params); affirm i <= size(ptexts); }] ~ {
         p = get(f.params, i);
@@ -304,15 +361,12 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     j = 0;
     while j < size(f.locals) && j < size(localTexts) [{ affirm j >= 0; affirm j <= size(f.locals); affirm j <= size(localTexts); }] ~ {
         d = get(f.locals, j);
-        if !lentInline(f, d.id) { lines = push(lines, "    ".then(slot(d.id)).then(" = alloca ").then(get(localTexts, j))); };
+        if !lentInline(f, d.id) && !(directRet && d.id = 0) {
+            lines = push(lines, "    ".then(slot(d.id)).then(" = alloca ").then(get(localTexts, j)));
+        };
         j = j + 1;
     };
     for l in body.temps { lines = push(lines, clone(l)); };
-    for d in f.locals {
-        if isAggregate(d.ty) && needsDropIn(cx, d.ty) && !hasInt(f.params, d.id) {
-            lines = push(lines, "    call void @llvm.memset.p0.i64(ptr ".then(slot(d.id)).then(", i8 0, i64 ").then(showInt(bytesIn(cx, d.ty))).then(", i1 false)"));
-        };
-    };
     k = 0;
     while k < size(f.params) && k < size(ptexts) [{ affirm k >= 0; affirm k <= size(f.params); affirm k <= size(ptexts); }] ~ {
         p = get(f.params, k);

@@ -1,0 +1,382 @@
+import data::codec::codec { Type };
+import mir::reader::reader {
+    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
+    Operand, Constant, Rvalue
+};
+import mir::ownership::common {
+    needsDropFast, boolAt, intAtDef, makeBools, makeInts,
+    localSpan, intSetHas, operandLocal, successors, stmtDef, termDef,
+    sortBlocks, concatStatements
+};
+import mir::ownership::analysis { blockSpan };
+import mir::opt::common {
+    OptIndex, rvalueIsPure, rvalueHasMove, stmtReadLocals, termReadLocals,
+    localPosMap, blockPosMap, remapTermTargets, isExternName,
+    safeSetBool, safeSetInt
+};
+
+// Constant propagation of known Bool values (within a block and for single-def locals),
+// safe small-Int constant folding, trampoline jump threading, unreachable block removal,
+// sequential block/drop-chain coalescing, and dead pure statement/local elimination.
+
+fn smallInt(n: Int) -> Bool [{ }] [{ }] {
+    return n >= 0 - 1000000000 && n <= 1000000000;
+};
+
+fn foldBinary(op: Int, a: &Operand, b: &Operand) -> Rvalue [{ }] [{ }] {
+    if !(a is Operand::Const) || !(b is Operand::Const) {
+        return Rvalue::BinaryOp { op: op, a: clone(a), b: clone(b) };
+    };
+    ca = (a as Operand::Const).value;
+    cb = (b as Operand::Const).value;
+    if ca is Constant::CInt && cb is Constant::CInt {
+        x = (ca as Constant::CInt).n;
+        y = (cb as Constant::CInt).n;
+        if op = 0 && smallInt(x) && smallInt(y) { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: x + y } } }; };
+        if op = 1 && smallInt(x) && smallInt(y) { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: x - y } } }; };
+        if op = 2 && smallInt(x) && smallInt(y) { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: x * y } } }; };
+        if op = 5 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x = y } } }; };
+        if op = 6 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x != y } } }; };
+        if op = 7 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x < y } } }; };
+        if op = 8 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x <= y } } }; };
+        if op = 9 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x > y } } }; };
+        if op = 10 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: x >= y } } }; };
+    };
+    if ca is Constant::CBool && cb is Constant::CBool {
+        bx = (ca as Constant::CBool).b;
+        by = (cb as Constant::CBool).b;
+        if op = 5 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: bx = by } } }; };
+        if op = 6 { return Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: bx != by } } }; };
+    };
+    return Rvalue::BinaryOp { op: op, a: clone(a), b: clone(b) };
+};
+
+// Track single-def constant Bool locals (never mutably borrowed or assigned through ref):
+// state per local: 0 = unknown, 1 = const false, 2 = const true, 3 = non-constant
+fn findGlobalConstBools(f: &Function, span: Int) -> List<Int> [{ affirm span >= 1; }] [{ }] ~ {
+    state = makeInts(span, 0);
+    for p in &f.params { state = safeSetInt(state, p, 3); };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                d = a.local;
+                if d >= 0 && d < span {
+                    cur = intAtDef(&state, d, 0);
+                    val = 3;
+                    if a.rv is Rvalue::Use {
+                        o = (a.rv as Rvalue::Use).o;
+                        if o is Operand::Const && (o as Operand::Const).value is Constant::CBool {
+                            if ((o as Operand::Const).value as Constant::CBool).b { val = 2; } else { val = 1; };
+                        };
+                    };
+                    if cur = 0 { state = safeSetInt(state, d, val); }
+                    else if cur != val { state = safeSetInt(state, d, 3); };
+                };
+                if a.rv is Rvalue::Borrow && (a.rv as Rvalue::Borrow).mutable {
+                    r = (a.rv as Rvalue::Borrow).root;
+                    state = safeSetInt(state, r, 3);
+                };
+            } else if st is Statement::Peek {
+                d = (st as Statement::Peek).local;
+                state = safeSetInt(state, d, 3);
+            } else if st is Statement::AssignRef {
+                r = (st as Statement::AssignRef).local;
+                state = safeSetInt(state, r, 3);
+            };
+        };
+        td = termDef(&b.term);
+        state = safeSetInt(state, td, 3);
+    };
+    return state;
+};
+
+// Per-block constant bool propagation & binary constant folding
+fn foldBlockConsts(b: &MirBlock, globalBools: &List<Int>, span: Int) -> MirBlock ~ {
+    localBool = clone(globalBools);
+    stmts = [];
+    for st in &b.stmts {
+        if st is Statement::Assign {
+            a = st as Statement::Assign;
+            rv = clone(a.rv);
+            if rv is Rvalue::BinaryOp {
+                bo = rv as Rvalue::BinaryOp;
+                rv = foldBinary(bo.op, &bo.a, &bo.b);
+            };
+            d = a.local;
+            if d >= 0 && d < size(localBool) {
+                if rv is Rvalue::Use {
+                    o = (rv as Rvalue::Use).o;
+                    if o is Operand::Const && (o as Operand::Const).value is Constant::CBool {
+                        if ((o as Operand::Const).value as Constant::CBool).b { localBool = set(localBool, d, 2); }
+                        else { localBool = set(localBool, d, 1); };
+                    } else if o is Operand::Copy || o is Operand::Move {
+                        src = operandLocal(&o);
+                        sb = intAtDef(&localBool, src, 0);
+                        if sb = 1 || sb = 2 {
+                            rv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: sb = 2 } } };
+                            localBool = set(localBool, d, sb);
+                        } else {
+                            localBool = set(localBool, d, 3);
+                        };
+                    } else {
+                        localBool = set(localBool, d, 3);
+                    };
+                } else {
+                    localBool = set(localBool, d, 3);
+                };
+            };
+            if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
+                r = (rv as Rvalue::Borrow).root;
+                if r >= 0 && r < size(localBool) { localBool = set(localBool, r, 3); };
+            };
+            stmts = push(stmts, Statement::Assign { local: d, rv: rv });
+        } else if st is Statement::AssignRef {
+            // Any ref write might alias a borrowed local; clear non-global info
+            localBool = clone(globalBools);
+            stmts = push(stmts, clone(st));
+        } else {
+            stmts = push(stmts, clone(st));
+        };
+    };
+    term = clone(b.term);
+    if term is Terminator::Switch {
+        sw = term as Terminator::Switch;
+        if sw.yes = sw.no {
+            term = Terminator::Goto { block: sw.yes };
+        } else if sw.cond is Operand::Const && (sw.cond as Operand::Const).value is Constant::CBool {
+            if ((sw.cond as Operand::Const).value as Constant::CBool).b { term = Terminator::Goto { block: sw.yes }; }
+            else { term = Terminator::Goto { block: sw.no }; };
+        } else {
+            cl = operandLocal(&sw.cond);
+            cb = intAtDef(&localBool, cl, 0);
+            if cb = 1 { term = Terminator::Goto { block: sw.no }; }
+            else if cb = 2 { term = Terminator::Goto { block: sw.yes }; };
+        };
+    };
+    return MirBlock { id: b.id, stmts: stmts, term: term };
+};
+
+fn threadTrampolines(blocks: List<MirBlock>) -> List<MirBlock> ~ {
+    bspan = blockSpan(&blocks);
+    bpos = blockPosMap(&blocks, bspan);
+    forward = makeInts(bspan, 0 - 1);
+    for i in 0..size(blocks) [{ affirm size(forward) = bspan; }] {
+        b = get(&blocks, i);
+        if b.id > 0 && b.id < bspan && size(b.stmts) = 0 && b.term is Terminator::Goto {
+            t = (b.term as Terminator::Goto).block;
+            if t != b.id && t >= 0 && t < bspan { forward = set(forward, b.id, t); };
+        };
+    };
+    targetOf = makeInts(bspan, 0);
+    for bid in 0..bspan [{ affirm size(targetOf) = bspan; }] {
+        cur = bid;
+        steps = 0;
+        while steps < 64 && cur >= 0 && cur < bspan && get(&forward, cur) >= 0 [{ affirm steps >= 0; }] ~ {
+            nxt = get(&forward, cur);
+            if nxt = bid { steps = 64; } else { cur = nxt; steps = steps + 1; };
+        };
+        targetOf = set(targetOf, bid, cur);
+    };
+    out = [];
+    for b in &blocks {
+        out = push(out, MirBlock { id: b.id, stmts: clone(b.stmts), term: remapTermTargets(&b.term, &targetOf) });
+    };
+    return out;
+};
+
+fn pruneUnreachable(blocks: List<MirBlock>) -> List<MirBlock> ~ {
+    bspan = blockSpan(&blocks);
+    bpos = blockPosMap(&blocks, bspan);
+    seen = makeBools(bspan, false);
+    if get(&bpos, 0) < 0 { return blocks; };
+    seen = set(seen, 0, true);
+    work = push([], 0);
+    head = 0;
+    while head < size(work) [{ affirm head >= 0; affirm size(seen) = bspan; affirm size(bpos) = bspan; }] ~ {
+        bid = get(&work, head);
+        head = head + 1;
+        if bid >= 0 && bid < bspan {
+            bi = get(&bpos, bid);
+            if bi >= 0 && bi < size(blocks) {
+                b = get(&blocks, bi);
+                for s in successors(&b.term) [{ affirm size(seen) = bspan; }] {
+                    if s >= 0 && s < bspan && !get(&seen, s) {
+                        seen = set(seen, s, true);
+                        work = push(work, s);
+                    };
+                };
+            };
+        };
+    };
+    out = [];
+    for b in &blocks {
+        if b.id >= 0 && b.id < bspan && get(&seen, b.id) { out = push(out, clone(b)); };
+    };
+    return out;
+};
+
+fn mergeSequentialBlocks(blocks: List<MirBlock>) -> List<MirBlock> ~ {
+    bspan = blockSpan(&blocks);
+    bpos = blockPosMap(&blocks, bspan);
+    preds = makeInts(bspan, 0);
+    preds = set(preds, 0, 1);
+    for b in &blocks [{ affirm size(preds) = bspan; }] {
+        for s in successors(&b.term) [{ affirm size(preds) = bspan; }] {
+            if s >= 0 && s < bspan { preds = set(preds, s, get(&preds, s) + 1); };
+        };
+    };
+    gotoAbsorbable = makeBools(bspan, false);
+    for b in &blocks [{ affirm size(gotoAbsorbable) = bspan; affirm size(preds) = bspan; }] {
+        if b.term is Terminator::Goto {
+            nxt = (b.term as Terminator::Goto).block;
+            if nxt > 0 && nxt < bspan && nxt != b.id && get(&preds, nxt) = 1 {
+                gotoAbsorbable = set(gotoAbsorbable, nxt, true);
+            };
+        };
+    };
+    absorbed = makeBools(bspan, false);
+    for b in &blocks [{ affirm size(absorbed) = bspan; affirm size(preds) = bspan; affirm size(bpos) = bspan; affirm size(gotoAbsorbable) = bspan; }] {
+        if b.id >= 0 && b.id < bspan && !get(&gotoAbsorbable, b.id) {
+            curTerm = clone(b.term);
+            curId = b.id;
+            steps = 0;
+            while steps < 4096 && curTerm is Terminator::Goto [{ affirm steps >= 0; affirm size(absorbed) = bspan; affirm size(preds) = bspan; affirm size(bpos) = bspan; }] ~ {
+                nxt = (curTerm as Terminator::Goto).block;
+                if nxt > 0 && nxt < bspan && nxt != curId && get(&preds, nxt) = 1 && !get(&absorbed, nxt) {
+                    ni = get(&bpos, nxt);
+                    if ni >= 0 && ni < size(blocks) {
+                        absorbed = set(absorbed, nxt, true);
+                        curId = nxt;
+                        curTerm = clone(get(&blocks, ni).term);
+                        steps = steps + 1;
+                    } else { steps = 4096; };
+                } else { steps = 4096; };
+            };
+        };
+    };
+    out = [];
+    for b in &blocks {
+        if b.id >= 0 && b.id < bspan && !get(&absorbed, b.id) {
+            stmts = clone(b.stmts);
+            curTerm = clone(b.term);
+            curId = b.id;
+            steps = 0;
+            while steps < 4096 && curTerm is Terminator::Goto [{ affirm steps >= 0; }] ~ {
+                nxt = (curTerm as Terminator::Goto).block;
+                if nxt > 0 && nxt < bspan && nxt != curId && get(&preds, nxt) = 1 && get(&absorbed, nxt) {
+                    ni = get(&bpos, nxt);
+                    if ni >= 0 && ni < size(blocks) {
+                        nb = get(&blocks, ni);
+                        stmts = concatStatements(stmts, &nb.stmts);
+                        curTerm = clone(nb.term);
+                        curId = nxt;
+                        steps = steps + 1;
+                    } else { steps = 4096; };
+                } else { steps = 4096; };
+            };
+            out = push(out, MirBlock { id: b.id, stmts: stmts, term: curTerm });
+        };
+    };
+    return out;
+};
+
+fn computeReadCounts(blocks: &List<MirBlock>, span: Int) -> List<Int> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
+    reads = makeInts(span, 0);
+    for b in blocks [{ affirm size(reads) = span; }] {
+        for st in &b.stmts [{ affirm size(reads) = span; }] {
+            for l in stmtReadLocals(st) [{ affirm size(reads) = span; }] {
+                if l >= 0 && l < span { reads = set(reads, l, get(&reads, l) + 1); };
+            };
+        };
+        for l in termReadLocals(&b.term) [{ affirm size(reads) = span; }] {
+            if l >= 0 && l < span { reads = set(reads, l, get(&reads, l) + 1); };
+        };
+    };
+    return reads;
+};
+
+fn deadPureCleanup(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    isMutBorrowed = makeBools(span, false);
+    for l in &f.mutBorrowed [{ affirm size(isMutBorrowed) = span; }] {
+        if l >= 0 && l < span { isMutBorrowed = set(isMutBorrowed, l, true); };
+    };
+    isOwning = makeBools(span, false);
+    for d in &f.locals [{ affirm size(isOwning) = span; }] {
+        if d.id >= 0 && d.id < span && needsDropFast(p, &ix.own, &d.ty) {
+            isOwning = set(isOwning, d.id, true);
+        };
+    };
+    blocks = f.blocks;
+    round = 0;
+    changed = true;
+    while changed && round < 3 [{ affirm round >= 0; affirm span >= 1; affirm size(isMutBorrowed) = span; affirm size(isOwning) = span; }] ~ {
+        reads = computeReadCounts(&blocks, span);
+        changed = false;
+        nextBlocks = [];
+        for b in &blocks {
+            stmts = [];
+            for st in &b.stmts {
+                dropIt = false;
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    d = a.local;
+                    if d > 0 && d < span && get(&reads, d) = 0 && !get(&isMutBorrowed, d) && !get(&isOwning, d) && rvalueIsPure(&a.rv) && !rvalueHasMove(&a.rv) {
+                        dropIt = true;
+                    };
+                } else if st is Statement::Peek {
+                    pk = st as Statement::Peek;
+                    d = pk.local;
+                    if d > 0 && d < span && get(&reads, d) = 0 && !get(&isMutBorrowed, d) && rvalueIsPure(&pk.rv) && !rvalueHasMove(&pk.rv) {
+                        dropIt = true;
+                    };
+                };
+                if dropIt { changed = true; } else { stmts = push(stmts, clone(st)); };
+            };
+            nextBlocks = push(nextBlocks, MirBlock { id: b.id, stmts: stmts, term: clone(b.term) });
+        };
+        blocks = nextBlocks;
+        round = round + 1;
+    };
+    // Prune completely unreferenced non-param, non-_0 locals
+    used = makeBools(span, false);
+    used = safeSetBool(used, 0, true);
+    for pid in &f.params { used = safeSetBool(used, pid, true); };
+    for b in &blocks {
+        for st in &b.stmts {
+            sd = stmtDef(st);
+            used = safeSetBool(used, sd, true);
+            for l in stmtReadLocals(st) { used = safeSetBool(used, l, true); };
+        };
+        td = termDef(&b.term);
+        used = safeSetBool(used, td, true);
+        for l in termReadLocals(&b.term) { used = safeSetBool(used, l, true); };
+    };
+    keptLocals = [];
+    for d in &f.locals {
+        unsupported = d.ty is Type::TBlock || d.ty is Type::TParam || d.ty is Type::TVar || d.ty is Type::TForall || d.ty is Type::TList || d.ty is Type::TBox || d.ty is Type::TUninit;
+        if unsupported || boolAt(&used, d.id) { keptLocals = push(keptLocals, clone(d)); };
+    };
+    return Function { locals: keptLocals, blocks: blocks, ..f };
+};
+
+fn simplifyFunctionCfg(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
+    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    cur = f;
+    round = 0;
+    while round < 2 [{ affirm round >= 0; }] ~ {
+        span = localSpan(&cur.locals);
+        globalBools = findGlobalConstBools(&cur, span);
+        folded = [];
+        for b in &cur.blocks { folded = push(folded, foldBlockConsts(b, &globalBools, span)); };
+        threaded = threadTrampolines(folded);
+        live = pruneUnreachable(threaded);
+        merged = mergeSequentialBlocks(live);
+        cur = Function { blocks: sortBlocks(&merged), ..cur };
+        cur = deadPureCleanup(p, ix, cur);
+        round = round + 1;
+    };
+    return cur;
+};

@@ -1,0 +1,516 @@
+import data::codec::codec { Type };
+import mir::reader::reader {
+    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
+    Operand, Constant, Rvalue, RefStep
+};
+import mir::support::support { isAggregate, runtimeTypeKey };
+import mir::ownership::common {
+    needsDropFast, boolAt, intAtDef, makeBools, makeInts,
+    localSpan, intSetHas, intSetAdd, intSetInsert, operandLocal, successors,
+    stmtDef, termDef, nextLocal, nextBlock, sortBlocks, isDropFunction
+};
+import mir::ownership::analysis { blockSpan };
+import mir::opt::common {
+    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals,
+    localPosMap, blockPosMap, isExternName, emptyIntList, emptyBoolList,
+    safeSetIntList
+};
+import mir::opt::copies { analyzeLocalFlags, sameType };
+
+// Tier 2.5: Interprocedural optimizations on owned MIR:
+// 1. fnBorrowed inference: promote read-only aggregate parameters of internal
+//    non-address-taken functions to borrowed, removing callee entry memcpy and
+//    moving pure-memory drops to caller continuations (exposing clone/literal elision).
+// 2. Small-function and trait-wrapper inlining: inline tiny non-recursive callees
+//    so downstream CFG, early-drop, clone-elision, and read-only literal passes
+//    can optimize across call boundaries.
+
+fn collectConstFns(c: &Constant, out: HashSet<String>) -> HashSet<String> ~ {
+    match c {
+        Constant::CFn { name: nm } => { return HashSet::insert(out, clone(nm)); },
+        Constant::CList { items: xs } => {
+            acc = out;
+            for x in xs { acc = collectConstFns(x, acc); };
+            return acc;
+        },
+        Constant::CArray { items: xs } => {
+            acc = out;
+            for x in xs { acc = collectConstFns(x, acc); };
+            return acc;
+        },
+        Constant::CData { name: n, fields: fs, values: vs } => {
+            acc = out;
+            for v in vs { acc = collectConstFns(v, acc); };
+            return acc;
+        },
+        Constant::CInt { n: v } => { return out; },
+        Constant::CBool { b: b } => { return out; },
+    };
+};
+
+fn collectOpFns(o: &Operand, out: HashSet<String>) -> HashSet<String> ~ {
+    if o is Operand::Const { return collectConstFns((o as Operand::Const).value, out); };
+    return out;
+};
+
+fn collectRvalueFns(rv: &Rvalue, out: HashSet<String>) -> HashSet<String> ~ {
+    acc = out;
+    match rv {
+        Rvalue::Use { o: o } => { return collectOpFns(o, acc); },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => { return collectOpFns(b, collectOpFns(a, acc)); },
+        Rvalue::ListOp { op: op, args: args } => { for a in args { acc = collectOpFns(a, acc); }; return acc; },
+        Rvalue::MakeList { items: items } => { for a in items { acc = collectOpFns(a, acc); }; return acc; },
+        Rvalue::MakeBox { o: o } => { return collectOpFns(o, acc); },
+        Rvalue::PackClosure { env: env, thunk: thunk } => {
+            acc = HashSet::insert(acc, clone(thunk));
+            return collectOpFns(env, acc);
+        },
+        Rvalue::Unbox { o: o } => { return collectOpFns(o, acc); },
+        Rvalue::Unsize { o: o } => { return collectOpFns(o, acc); },
+        Rvalue::MakeData { name: n, fields: fs, values: vs } => { for a in vs { acc = collectOpFns(a, acc); }; return acc; },
+        Rvalue::ReadField { o: o, name: n, field: f } => { return collectOpFns(o, acc); },
+        Rvalue::IsVariant { o: o, name: n } => { return collectOpFns(o, acc); },
+        Rvalue::AsVariant { o: o, name: n } => { return collectOpFns(o, acc); },
+        Rvalue::Copy { o: o } => { return collectOpFns(o, acc); },
+        Rvalue::TakeField { local: l, name: n, field: f } => { return acc; },
+        Rvalue::Borrow { root: r, steps: steps, mutable: m } => {
+            for s in steps { if s is RefStep::Index { acc = collectOpFns((s as RefStep::Index).o, acc); }; };
+            return acc;
+        },
+        Rvalue::Deref { o: o } => { return collectOpFns(o, acc); },
+    };
+};
+
+fn collectAddressTakenInFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
+    acc = out;
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign { acc = collectRvalueFns((st as Statement::Assign).rv, acc); }
+            else if st is Statement::Peek { acc = collectRvalueFns((st as Statement::Peek).rv, acc); }
+            else if st is Statement::AssignRef { acc = collectRvalueFns((st as Statement::AssignRef).rv, acc); };
+        };
+        if b.term is Terminator::Switch {
+            acc = collectOpFns((b.term as Terminator::Switch).cond, acc);
+        } else if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            // Direct callee Const CFn is NOT address-taken; only arguments are!
+            for a in &c.args { acc = collectOpFns(a, acc); };
+        };
+    };
+    return acc;
+};
+
+fn collectAddressTaken(p: &Program) -> HashSet<String> ~ {
+    out = collectAddressTakenInFn(&p.entry, HashSet::new());
+    for f in &p.functions { out = collectAddressTakenInFn(f, out); };
+    return out;
+};
+
+// Rewrite callers of newly-borrowed parameters: Move arg -> Copy arg + Drop arg after call if owning
+fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &HashMap<String, List<Bool>>) -> Function ~ {
+    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    hasAny = false;
+    for b in &f.blocks {
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                nm = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if HashMap::contains(promoted, &nm) { hasAny = true; };
+            };
+        };
+    };
+    if !hasAny { return f; };
+
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    bspan = blockSpan(&f.blocks);
+    preds = makeInts(bspan, 0);
+    preds = set(preds, 0, 1);
+    for b in &f.blocks [{ affirm size(preds) = bspan; }] {
+        for s in successors(&b.term) [{ affirm size(preds) = bspan; }] {
+            if s >= 0 && s < bspan { preds = set(preds, s, get(&preds, s) + 1); };
+        };
+    };
+
+    nb = nextBlock(&f.blocks);
+    prependToBlock = [];
+    for i in 0..bspan { prependToBlock = push(prependToBlock, emptyIntList()); };
+    newBlocks = [];
+    rewritten = [];
+
+    for b in &f.blocks {
+        term = clone(b.term);
+        if term is Terminator::Call {
+            c = term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                nm = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if HashMap::contains(promoted, &nm) {
+                    flags = HashMap::lookup(promoted, &nm, emptyBoolList());
+                    newArgs = [];
+                    dropsAfter = [];
+                    for ai in 0..size(c.args) {
+                        arg = get(&c.args, ai);
+                        if ai < size(flags) && get(&flags, ai) && arg is Operand::Move {
+                            l = (arg as Operand::Move).local;
+                            newArgs = push(newArgs, Operand::Copy { local: l });
+                            lp = intAtDef(&lpos, l, 0 - 1);
+                            if lp >= 0 && lp < size(f.locals) && needsDropFast(p, &ix.own, get(&f.locals, lp).ty) {
+                                dropsAfter = push(dropsAfter, l);
+                            };
+                        } else {
+                            newArgs = push(newArgs, clone(arg));
+                        };
+                    };
+                    nextTarget = c.next;
+                    if size(dropsAfter) > 0 {
+                        if nextTarget > 0 && nextTarget < size(prependToBlock) && intAtDef(&preds, nextTarget, 0) = 1 {
+                            cur = clone(get(&prependToBlock, nextTarget));
+                            for l in &dropsAfter { cur = push(cur, l); };
+                            prependToBlock = safeSetIntList(prependToBlock, nextTarget, cur);
+                        } else {
+                            bridgeId = nb;
+                            nb = nb + 1;
+                            bstmts = [];
+                            for l in &dropsAfter { bstmts = push(bstmts, Statement::Drop { local: l }); };
+                            newBlocks = push(newBlocks, MirBlock { id: bridgeId, stmts: bstmts, term: Terminator::Goto { block: nextTarget } });
+                            nextTarget = bridgeId;
+                        };
+                    };
+                    term = Terminator::Call { callee: clone(c.callee), args: newArgs, dest: c.dest, next: nextTarget };
+                };
+            };
+        };
+        rewritten = push(rewritten, MirBlock { id: b.id, stmts: clone(b.stmts), term: term });
+    };
+
+    outBlocks = [];
+    for b in &rewritten {
+        if b.id >= 0 && b.id < size(prependToBlock) && size(get(&prependToBlock, b.id)) > 0 {
+            prefix = [];
+            for l in get(&prependToBlock, b.id) { prefix = push(prefix, Statement::Drop { local: l }); };
+            for st in &b.stmts { prefix = push(prefix, clone(st)); };
+            outBlocks = push(outBlocks, MirBlock { id: b.id, stmts: prefix, term: clone(b.term) });
+        } else {
+            outBlocks = push(outBlocks, clone(b));
+        };
+    };
+    for nbBlock in &newBlocks { outBlocks = push(outBlocks, clone(nbBlock)); };
+    return Function { blocks: sortBlocks(&outBlocks), ..f };
+};
+
+fn inferBorrowedRound(p: Program, ix: &OptIndex, addrTaken: &HashSet<String>) -> Program ~ {
+    promoted = HashMap::new();
+    anyPromoted = false;
+    newFns = [];
+
+    for f in &p.functions {
+        if isExternName(&f.name) || size(f.blocks) = 0 || HashSet::contains(addrTaken, &f.name)
+            || isDropFunction(&p, &f.name) || HashMap::contains(&ix.cloneFns, &f.name) {
+            newFns = push(newFns, clone(f));
+        } else {
+            span = localSpan(&f.locals);
+            lpos = localPosMap(&f.locals, span);
+            lf = analyzeLocalFlags(&p, ix, f, span, &lpos);
+            paramFlags = [];
+            newlyBorrowed = [];
+            for pid in &f.params {
+                canPromote = false;
+                if pid > 0 && pid < span && !boolAt(&lf.isBorrowed, pid) && !boolAt(&lf.isMutBorrowed, pid)
+                    && !intSetHas(&f.from, pid)
+                    && intAtDef(&lf.defCount, pid, 0) = 1 && boolAt(&lf.readOnly, pid)
+                    && !boolAt(&lf.isMoved, pid) && !boolAt(&lf.isBorrowRoot, pid)
+                    && !boolAt(&lf.isAssignRefRoot, pid) && !boolAt(&lf.nonReturnDrop, pid) {
+                    lp = intAtDef(&lpos, pid, 0 - 1);
+                    if lp >= 0 && lp < size(f.locals) {
+                        ty = get(&f.locals, lp).ty;
+                        if isAggregate(&ty) && typePureDropFast(&p, ix, &ty) {
+                            canPromote = true;
+                        };
+                    };
+                };
+                paramFlags = push(paramFlags, canPromote);
+                if canPromote { newlyBorrowed = intSetInsert(newlyBorrowed, pid); };
+            };
+            if size(newlyBorrowed) > 0 {
+                anyPromoted = true;
+                promoted = HashMap::insert(promoted, clone(f.name), paramFlags);
+                borrowed = clone(f.borrowed);
+                for pid in &newlyBorrowed { borrowed = intSetInsert(borrowed, pid); };
+                // Remove Drop statements for newly borrowed params
+                blocks = [];
+                for b in &f.blocks {
+                    stmts = [];
+                    for st in &b.stmts {
+                        skip = false;
+                        if st is Statement::Drop && intSetHas(&newlyBorrowed, (st as Statement::Drop).local) { skip = true; };
+                        if !skip { stmts = push(stmts, clone(st)); };
+                    };
+                    blocks = push(blocks, MirBlock { id: b.id, stmts: stmts, term: clone(b.term) });
+                };
+                newFns = push(newFns, Function { borrowed: borrowed, blocks: blocks, ..clone(f) });
+            } else {
+                newFns = push(newFns, clone(f));
+            };
+        };
+    };
+
+    if !anyPromoted { return p; };
+    p1 = Program { functions: newFns, ..p };
+    updatedFns = [];
+    for f in &p1.functions {
+        updatedFns = push(updatedFns, updateCallerForPromoted(&p1, ix, clone(f), &promoted));
+    };
+    updatedEntry = updateCallerForPromoted(&p1, ix, clone(p1.entry), &promoted);
+    return Program { functions: updatedFns, entry: updatedEntry, ..p1 };
+};
+
+fn inferBorrowedParams(p: Program, ix: &OptIndex) -> Program ~ {
+    addrTaken = collectAddressTaken(&p);
+    cur = p;
+    round = 0;
+    while round < 3 [{ affirm round >= 0; }] ~ {
+        cur = inferBorrowedRound(cur, ix, &addrTaken);
+        round = round + 1;
+    };
+    return cur;
+};
+
+// ---- Small-function & trait-wrapper inlining ----
+
+fn containsText(hay: &String, needle: &String) -> Bool ~ {
+    n = size(needle.bytes);
+    m = size(hay.bytes);
+    if n = 0 { return true; };
+    if n > m { return false; };
+    for i in 0..(m - n + 1) {
+        if hay.slice(i, i + n) = *needle { return true; };
+    };
+    return false;
+};
+
+fn isInlineCandidate(p: &Program, ix: &OptIndex, f: &Function) -> Bool ~ {
+    if isExternName(&f.name) || !f.hasReturn || size(f.blocks) = 0 { return false; };
+    if size(f.mutBorrowed) > 0 || size(f.from) > 0 { return false; };
+    if isDropFunction(p, &f.name) || HashMap::contains(&ix.cloneFns, &f.name) { return false; };
+    isWrapper = containsText(&f.name, " for ");
+    maxBlocks = 3;
+    maxStmts = 10;
+    if isWrapper { maxBlocks = 4; maxStmts = 16; };
+    if size(f.blocks) > maxBlocks { return false; };
+    totalStmts = 0;
+    totalCalls = 0;
+    hasZeroBlock = false;
+    hasZeroLocal = false;
+    for d in &f.locals { if d.id = 0 { hasZeroLocal = true; }; };
+    if !hasZeroLocal { return false; };
+    for b in &f.blocks {
+        if b.id = 0 { hasZeroBlock = true; };
+        totalStmts = totalStmts + size(b.stmts);
+        if totalStmts > maxStmts { return false; };
+        for st in &b.stmts {
+            if st is Statement::Ghost || st is Statement::AssignRef { return false; };
+            if st is Statement::Assign {
+                rv = (st as Statement::Assign).rv;
+                if rv is Rvalue::PackClosure || rv is Rvalue::Copy { return false; };
+            };
+        };
+        if b.term is Terminator::Call {
+            totalCalls = totalCalls + 1;
+            if totalCalls > 1 { return false; };
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                if ((c.callee as Operand::Const).value as Constant::CFn).name = f.name { return false; };
+            };
+        };
+    };
+    return hasZeroBlock;
+};
+
+fn shiftOperand(o: &Operand, loff: Int) -> Operand [{ }] [{ }] {
+    match o {
+        Operand::Copy { local: l } => { return Operand::Copy { local: l + loff }; },
+        Operand::Move { local: l } => { return Operand::Move { local: l + loff }; },
+        Operand::Const { value: c } => { return Operand::Const { value: clone(c) }; },
+    };
+};
+
+fn shiftOperands(os: &List<Operand>, loff: Int) -> List<Operand> ~ {
+    out = [];
+    for o in os { out = push(out, shiftOperand(o, loff)); };
+    return out;
+};
+
+fn shiftSteps(steps: &List<RefStep>, loff: Int) -> List<RefStep> ~ {
+    out = [];
+    for s in steps {
+        if s is RefStep::Index { out = push(out, RefStep::Index { o: shiftOperand((s as RefStep::Index).o, loff) }); }
+        else { out = push(out, clone(s)); };
+    };
+    return out;
+};
+
+fn shiftRvalue(rv: &Rvalue, loff: Int) -> Rvalue ~ {
+    match rv {
+        Rvalue::Use { o: o } => { return Rvalue::Use { o: shiftOperand(o, loff) }; },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => { return Rvalue::BinaryOp { op: op, a: shiftOperand(a, loff), b: shiftOperand(b, loff) }; },
+        Rvalue::ListOp { op: op, args: args } => { return Rvalue::ListOp { op: op, args: shiftOperands(args, loff) }; },
+        Rvalue::MakeList { items: items } => { return Rvalue::MakeList { items: shiftOperands(items, loff) }; },
+        Rvalue::MakeBox { o: o } => { return Rvalue::MakeBox { o: shiftOperand(o, loff) }; },
+        Rvalue::PackClosure { env: env, thunk: thunk } => { return Rvalue::PackClosure { env: shiftOperand(env, loff), thunk: clone(thunk) }; },
+        Rvalue::Unbox { o: o } => { return Rvalue::Unbox { o: shiftOperand(o, loff) }; },
+        Rvalue::Unsize { o: o } => { return Rvalue::Unsize { o: shiftOperand(o, loff) }; },
+        Rvalue::MakeData { name: n, fields: fs, values: vs } => { return Rvalue::MakeData { name: clone(n), fields: clone(fs), values: shiftOperands(vs, loff) }; },
+        Rvalue::ReadField { o: o, name: n, field: f } => { return Rvalue::ReadField { o: shiftOperand(o, loff), name: clone(n), field: clone(f) }; },
+        Rvalue::IsVariant { o: o, name: n } => { return Rvalue::IsVariant { o: shiftOperand(o, loff), name: clone(n) }; },
+        Rvalue::AsVariant { o: o, name: n } => { return Rvalue::AsVariant { o: shiftOperand(o, loff), name: clone(n) }; },
+        Rvalue::Copy { o: o } => { return Rvalue::Copy { o: shiftOperand(o, loff) }; },
+        Rvalue::TakeField { local: l, name: n, field: f } => { return Rvalue::TakeField { local: l + loff, name: clone(n), field: clone(f) }; },
+        Rvalue::Borrow { root: r, steps: steps, mutable: m } => { return Rvalue::Borrow { root: r + loff, steps: shiftSteps(steps, loff), mutable: m }; },
+        Rvalue::Deref { o: o } => { return Rvalue::Deref { o: shiftOperand(o, loff) }; },
+    };
+};
+
+fn shiftStmt(st: &Statement, loff: Int) -> Statement ~ {
+    match st {
+        Statement::Assign { local: d, rv: rv } => { return Statement::Assign { local: d + loff, rv: shiftRvalue(rv, loff) }; },
+        Statement::Peek { local: d, rv: rv } => { return Statement::Peek { local: d + loff, rv: shiftRvalue(rv, loff) }; },
+        Statement::Drop { local: l } => { return Statement::Drop { local: l + loff }; },
+        Statement::Ghost { id: id } => { return Statement::Ghost { id: id }; },
+        Statement::Dissolve { local: l } => { return Statement::Dissolve { local: l + loff }; },
+        Statement::AssignRef { local: l, steps: steps, rv: rv } => { return Statement::AssignRef { local: l + loff, steps: shiftSteps(steps, loff), rv: shiftRvalue(rv, loff) }; },
+    };
+};
+
+fn canInlineCallSite(caller: &Function, callerLpos: &List<Int>, callee: &Function, args: &List<Operand>, dest: Int) -> Bool ~ {
+    if caller.name = callee.name || size(args) != size(callee.params) { return false; };
+    if intSetHas(&caller.mutBorrowed, dest) { return false; };
+    dp = intAtDef(callerLpos, dest, 0 - 1);
+    if dp < 0 || dp >= size(caller.locals) { return false; };
+    if !sameType(get(&caller.locals, dp).ty, &callee.returns) { return false; };
+
+    cspan = localSpan(&callee.locals);
+    clpos = localPosMap(&callee.locals, cspan);
+    for k in 0..size(callee.params) {
+        pid = get(&callee.params, k);
+        arg = get(args, k);
+        pp = intAtDef(&clpos, pid, 0 - 1);
+        if pp < 0 || pp >= size(callee.locals) { return false; };
+        pty = get(&callee.locals, pp).ty;
+        if intSetHas(&callee.borrowed, pid) {
+            if !(arg is Operand::Copy) { return false; };
+            al = (arg as Operand::Copy).local;
+            ap = intAtDef(callerLpos, al, 0 - 1);
+            if ap < 0 || ap >= size(caller.locals) { return false; };
+            if !sameType(get(&caller.locals, ap).ty, &pty) { return false; };
+        } else {
+            al = operandLocal(arg);
+            if al >= 0 {
+                ap = intAtDef(callerLpos, al, 0 - 1);
+                if ap < 0 || ap >= size(caller.locals) { return false; };
+                if !sameType(get(&caller.locals, ap).ty, &pty) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: &HashMap<String, Int>) -> Function ~ {
+    if isExternName(&caller.name) || size(caller.blocks) = 0 { return caller; };
+    span = localSpan(&caller.locals);
+    callerLpos = localPosMap(&caller.locals, span);
+    nLocal = nextLocal(&caller.locals);
+    nBlock = nextBlock(&caller.blocks);
+    locals = clone(caller.locals);
+    blocks = [];
+    inlinedCount = 0;
+
+    for b in &caller.blocks {
+        inlined = false;
+        if inlinedCount < 8 && b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                fi = HashMap::lookup(candidates, &cname, 0 - 1);
+                if fi >= 0 && fi < size(p.functions) {
+                    callee = get(&p.functions, fi);
+                    if canInlineCallSite(&caller, &callerLpos, callee, &c.args, c.dest) {
+                        loff = nLocal;
+                        cspan = localSpan(&callee.locals);
+                        nLocal = loff + cspan;
+                        boff = nBlock;
+                        cbspan = blockSpan(&callee.blocks);
+                        nBlock = boff + cbspan;
+
+                        // Add shifted callee locals (unnamed so early-drop can clean them too!)
+                        for d in &callee.locals {
+                            locals = push(locals, LocalDecl { id: d.id + loff, named: false, name: "", ty: clone(d.ty) });
+                        };
+
+                        // Bind arguments at end of caller block and jump to callee entry (boff + 0)
+                        stmts = clone(b.stmts);
+                        for k in 0..size(callee.params) {
+                            if k < size(c.args) {
+                                pid = get(&callee.params, k);
+                                arg = get(&c.args, k);
+                                if intSetHas(&callee.borrowed, pid) {
+                                    stmts = push(stmts, Statement::Peek { local: pid + loff, rv: Rvalue::Use { o: clone(arg) } });
+                                } else {
+                                    stmts = push(stmts, Statement::Assign { local: pid + loff, rv: Rvalue::Use { o: clone(arg) } });
+                                };
+                            };
+                        };
+                        blocks = push(blocks, MirBlock { id: b.id, stmts: stmts, term: Terminator::Goto { block: boff } });
+
+                        // Emit shifted callee blocks
+                        retOwns = needsDropFast(p, &ix.own, &callee.returns);
+                        for cb in &callee.blocks {
+                            cstmts = [];
+                            for st in &cb.stmts { cstmts = push(cstmts, shiftStmt(st, loff)); };
+                            cterm = Terminator::Unreachable;
+                            match cb.term {
+                                Terminator::Goto { block: t } => { cterm = Terminator::Goto { block: t + boff }; },
+                                Terminator::Switch { cond: cond, yes: y, no: n } => {
+                                    cterm = Terminator::Switch { cond: shiftOperand(cond, loff), yes: y + boff, no: n + boff };
+                                },
+                                Terminator::Call { callee: ce, args: ca, dest: cd, next: cn } => {
+                                    cterm = Terminator::Call { callee: shiftOperand(ce, loff), args: shiftOperands(ca, loff), dest: cd + loff, next: cn + boff };
+                                },
+                                Terminator::Return => {
+                                    retOp = Operand::Copy { local: loff };
+                                    if retOwns { retOp = Operand::Move { local: loff }; };
+                                    cstmts = push(cstmts, Statement::Assign { local: c.dest, rv: Rvalue::Use { o: retOp } });
+                                    cterm = Terminator::Goto { block: c.next };
+                                },
+                                Terminator::Unreachable => { cterm = Terminator::Unreachable; },
+                            };
+                            blocks = push(blocks, MirBlock { id: cb.id + boff, stmts: cstmts, term: cterm });
+                        };
+                        inlinedCount = inlinedCount + 1;
+                        inlined = true;
+                    };
+                };
+            };
+        };
+        if !inlined { blocks = push(blocks, clone(b)); };
+    };
+
+    if inlinedCount = 0 { return caller; };
+    return Function { locals: locals, blocks: sortBlocks(&blocks), ..caller };
+};
+
+fn inlineSmallFunctions(p: Program, ix: &OptIndex) -> Program ~ {
+    candidates = HashMap::new();
+    for i in 0..size(p.functions) {
+        f = get(&p.functions, i);
+        if isInlineCandidate(&p, ix, f) {
+            candidates = HashMap::insert(candidates, clone(f.name), i);
+        };
+    };
+    if size(p.functions) = 0 { return p; };
+    newFns = [];
+    for f in &p.functions {
+        newFns = push(newFns, inlineIntoFunction(&p, ix, clone(f), &candidates));
+    };
+    newEntry = inlineIntoFunction(&p, ix, clone(p.entry), &candidates);
+    return Program { functions: newFns, entry: newEntry, ..p };
+};

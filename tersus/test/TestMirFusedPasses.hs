@@ -30,6 +30,7 @@ testMirFusedPasses = TestList "testMirFusedPasses"
     , TestCase "final prune keeps non-generic ghost and contract roots" postOwnershipRetainsMetadata
     , TestCase "pruned CLI emission keeps host capture and ownership-fact checks" prunedHostChecks
     , TestCase "tersusLlvm fused backend matches unfused ownedSource + llvmOfOwned byte-for-byte" endToEndFusedParity
+    , TestCase "pass optimize simplifies CFG, early-drops pure temps, elides clones/literals, infers borrows, and verifies" mirOptimizePass
     ]
 
 withSourceEmitter :: (FilePath -> IO TestResult) -> IO TestResult
@@ -376,3 +377,90 @@ endToEndFusedParity = do
                 pure (testAssertEq fused unfused)
         results <- mapM checkOne sources
         pure (foldr orElse Nothing results)
+
+mirOptimizePass :: IO TestResult
+mirOptimizePass = withSourceEmitter $ \exe -> do
+    -- 1. Multi-branch string dispatch: read-only string literals become Peek, drop blocks coalesce, passes verify
+    let dispatchSrc = unlines
+            [ "fn code(s: &String) -> Int {"
+            , "    if s = \"alpha\" { return 1; };"
+            , "    if s = \"beta\" { return 2; };"
+            , "    if s = \"gamma\" { return 3; };"
+            , "    return 0;"
+            , "};"
+            , "return code(\"beta\");"
+            ]
+        -- 2. Read-only aggregate param promoted to borrowed; mutated param stays owned
+        borrowSrc = unlines
+            [ "struct Pair { a: Int, b: Int };"
+            , "fn readPair(p: Pair) -> Int { return p.a + p.b; };"
+            , "fn bumpPair(p: Pair) -> Int { p = Pair { a: p.a + 1, b: p.b }; return p.a + p.b; };"
+            , "return readPair(Pair { a: 1, b: 2 }) + bumpPair(Pair { a: 3, b: 4 });"
+            ]
+        -- 3. Pure clone-to-peek & clone-to-move elision
+        cloneSrc = unlines
+            [ "fn useClone(s: &String) -> Int {"
+            , "    a = clone(s);"
+            , "    if size(a) > 0 { return size(a); };"
+            , "    return 0;"
+            , "};"
+            , "return useClone(\"hello\");"
+            ]
+        -- 4. Custom side-effecting Clone must NOT be elided
+        effectCloneSrc = unlines
+            [ "struct Mark { n: Int };"
+            , "impl Clone for Mark {"
+            , "    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {"
+            , "        writeByte(toByte(67));"
+            , "        return Mark { n: self.n };"
+            , "    };"
+            , "};"
+            , "fn keep(m: &Mark) -> Int { c = clone(m); return c.n; };"
+            , "return keep(Mark { n: 7 });"
+            ]
+        runOpt src = case ownedSource src of
+            Error e -> pure (Error e)
+            Ok owned -> case writeOwnedProgram owned of
+                Error e -> pure (Error e)
+                Ok mir1 -> do
+                    (code, out, err) <- runWithInputFull exe ("pass optimize\n" ++ mir1)
+                    if code /= ExitSuccess || not (null err)
+                        then pure (Error ("pass optimize failed: " ++ show (code, err)))
+                        else do
+                            v <- runWithInputFull exe ("pass verify\n" ++ out)
+                            if v /= (ExitSuccess, "OK\n", "")
+                                then pure (Error ("optimized MIR failed verify: " ++ show v))
+                                else pure (mapResult (\opt -> (owned, opt, out)) (readProgram out))
+    r1 <- runOpt dispatchSrc
+    r2 <- runOpt borrowSrc
+    r3 <- runOpt cloneSrc
+    r4 <- runOpt effectCloneSrc
+    pure $ (case r1 of
+        Error e -> Just e
+        Ok (before, after, text) ->
+            let codeBefore = M.progFunctions before Map.! "code"
+                codeAfter = M.progFunctions after Map.! "code"
+                hasPeekMakeBox = any (\b -> any (\s -> case s of M.Peek _ (M.MakeBox _) -> True; _ -> False) (M.blockStatements b)) (Map.elems (M.fnBlocks codeAfter))
+             in testAssertTrue (Map.size (M.fnBlocks codeAfter) < Map.size (M.fnBlocks codeBefore))
+                `orElse` testAssertTrue hasPeekMakeBox
+                `orElse` testAssertTrue ("tersus-mir 1" `isPrefixOf` text))
+        `orElse` (case r2 of
+            Error e -> Just e
+            Ok (_, after, _) ->
+                let rp = M.progFunctions after Map.! "readPair"
+                    bp = M.progFunctions after Map.! "bumpPair"
+                 in testAssertTrue (M.Local 1 `elem` M.fnBorrowed rp)
+                    `orElse` testAssertTrue (M.Local 1 `notElem` M.fnBorrowed bp))
+        `orElse` (case r3 of
+            Error e -> Just e
+            Ok (_, after, _) ->
+                let fn = M.progFunctions after Map.! "useClone"
+                    hasCloneCall = any (\b -> case M.blockTerminator b of M.Call (M.Const (M.CFn nm)) _ _ _ -> "Clone>::clone" `isInfixOf` nm; _ -> False) (Map.elems (M.fnBlocks fn))
+                 in testAssertTrue (not hasCloneCall))
+        `orElse` (case r4 of
+            Error e -> Just e
+            Ok (_, after, _) ->
+                let fn = M.progFunctions after Map.! "keep"
+                    hasCloneCall = any (\b -> case M.blockTerminator b of M.Call (M.Const (M.CFn nm)) _ _ _ -> "Clone>::clone" `isInfixOf` nm; _ -> False) (Map.elems (M.fnBlocks fn))
+                    hasWriteByte = any (\b -> any (\s -> case s of M.Assign _ (M.ListOp M.WriteByte _) -> True; _ -> False) (M.blockStatements b)) (Map.elems (M.fnBlocks fn))
+                 in testAssertTrue (hasCloneCall || hasWriteByte))
