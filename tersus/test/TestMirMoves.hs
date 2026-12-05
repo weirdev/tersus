@@ -18,8 +18,10 @@ import LibPackage (LibPackage (..), libPackage)
 import qualified Mir as M
 import MirCopiesNameProfile (nameProfilePrefix)
 import MirData (readCheckedLowered, writeCheckedLowered, writeOwnedProgram)
-import MirHousekeeping (ownedContentKey, ownedWith)
+import MirHousekeeping (cachedEmitter, eraseGhosts, ownedContentKey, ownedWith)
+import MirLists (rewriteLists)
 import MirMoves (checkSpawns, finishLowered)
+import qualified MirPass
 import MirPass (programData)
 import qualified Modules
 import qualified Native
@@ -525,6 +527,83 @@ wholeSourceProofClean = do
     isMovesMod (ModuleId "movesprobe" _) = True
     isMovesMod _ = False
 
+emitterPassesParity :: IO TestResult
+emitterPassesParity = do
+    emitterRes <- cachedEmitter
+    case emitterRes of
+        Error e -> pure (Just ("cachedEmitter failed: " ++ e))
+        Ok emitter -> do
+            let runOne = runAll
+                    [ checkMoveOk emitter "moves ok" "xs = push([1, 2], 3); return size(xs);"
+                    , checkMoveRefused emitter "moves refused" "xs = [1, 2]; ys = xs; return size(xs);"
+                    , checkLowerLists emitter "lower-lists ok" "xs = push([1, 2], 3); b = Box::new(42); return size(xs) + Box::unbox(b);"
+                    , checkMalformed emitter
+                    ]
+            runOne
+  where
+    checkMoveOk emitter label source = case elaborateSourceLowered source of
+        Error e -> pure (Just (label ++ ": elaborate failed: " ++ e))
+        Ok lowered -> case (finishLowered lowered, writeCheckedLowered lowered) of
+            (Ok expected, Ok wire) -> do
+                let req = MirPass.movesRequest wire
+                workerRes <- MirPass.runMovesPassWith (pure (Ok emitter)) req
+                (code, singleOut, singleErr) <- Native.runWithInputFull emitter req
+                pure $ case (workerRes, code, singleErr) of
+                    (Ok actual, ExitSuccess, "") ->
+                        let expClean = expected{M.progCaptureStorage = Map.empty}
+                            actClean = actual{M.progCaptureStorage = Map.empty}
+                         in case compareProgram expClean singleOut of
+                                Just d -> Just (label ++ ": single-shot mismatch: " ++ d)
+                                Nothing ->
+                                    if actClean == expClean
+                                        then Nothing
+                                        else Just (label ++ ": worker Program mismatch")
+                    (Error e, _, _) -> Just (label ++ ": worker error: " ++ e)
+                    _ -> Just (label ++ ": single-shot failed: " ++ show (code, take 200 singleErr))
+            (Error e, _) -> pure (Just (label ++ ": expected Ok, got: " ++ e))
+            (_, Error e) -> pure (Just (label ++ ": wire error: " ++ e))
+    checkMoveRefused emitter label source = case elaborateSourceLowered source of
+        Error e -> pure (Just (label ++ ": elaborate failed: " ++ e))
+        Ok lowered -> case (finishLowered lowered, writeCheckedLowered lowered) of
+            (Error expErr, Ok wire) -> do
+                let req = MirPass.movesRequest wire
+                workerRes <- MirPass.runMovesPassWith (pure (Ok emitter)) req
+                (code, singleOut, singleErr) <- Native.runWithInputFull emitter req
+                pure $ case (workerRes, code, singleOut) of
+                    (Error actErr, ExitSuccess, "1\n")
+                        | actErr == expErr && stripTrailingNewline singleErr == expErr -> Nothing
+                        | otherwise -> Just (label ++ ": diagnostic mismatch\nEXP: " ++ expErr ++ "\nWORKER: " ++ actErr ++ "\nSINGLE: " ++ singleErr)
+                    _ -> Just (label ++ ": expected refusal, got worker=" ++ show (mapResult (const ()) workerRes) ++ " single=" ++ show (code, singleOut, take 160 singleErr))
+            (Ok _, _) -> pure (Just (label ++ ": expected Error from Haskell finishLowered"))
+            (_, Error e) -> pure (Just (label ++ ": wire error: " ++ e))
+    checkLowerLists emitter label source = case elaborateSourceLowered source `bindResult` finishLowered `bindResult` eraseGhosts of
+        Error e -> pure (Just (label ++ ": prepare failed: " ++ e))
+        Ok erased -> case programData erased of
+            Error e -> pure (Just (label ++ ": wire error: " ++ e))
+            Ok wire -> do
+                let req = MirPass.lowerListsRequest wire
+                    expected = (rewriteLists Set.empty erased){M.progCaptureStorage = Map.empty}
+                workerRes <- MirPass.runLowerListsPassWith (pure (Ok emitter)) req
+                (code, singleOut, singleErr) <- Native.runWithInputFull emitter req
+                pure $ case (workerRes, code, singleErr) of
+                    (Ok actual, ExitSuccess, "") ->
+                        let actClean = actual{M.progCaptureStorage = Map.empty}
+                         in case compareProgram expected singleOut of
+                                Just d -> Just (label ++ ": single-shot mismatch: " ++ d)
+                                Nothing ->
+                                    if actClean == expected
+                                        then Nothing
+                                        else Just (label ++ ": worker Program mismatch")
+                    (Error e, _, _) -> Just (label ++ ": worker error: " ++ e)
+                    _ -> Just (label ++ ": single-shot failed: " ++ show (code, take 200 singleErr))
+    checkMalformed emitter = do
+        badMoves <- MirPass.runMovesPassWith (pure (Ok emitter)) "pass moves\nbad\n"
+        badLists <- MirPass.runLowerListsPassWith (pure (Ok emitter)) "pass lower-lists\ntersus-mir 3\n"
+        pure $ case (badMoves, badLists) of
+            (Error e1, Error e2)
+                | not (null e1) && "lower-lists:" `isPrefixOf` e2 -> Nothing
+            _ -> Just ("malformed pass requests were not refused cleanly: " ++ show (mapResult (const ()) badMoves, mapResult (const ()) badLists))
+
 testMirMoves :: Test
 testMirMoves = TestList "testMirMoves"
     [ TestCase "std library modules finishLowered parity" stdModulesParity
@@ -535,6 +614,7 @@ testMirMoves = TestList "testMirMoves"
     , TestCase "checkSpawns accepted, refused, and reversed enum order parity" checkSpawnsParity
     , TestCase "malformed command framing and finish-lowered alias" malformedRequestsRefused
     , TestCase "exact >Int64 literal and const-local array index identity parity" largeIndexIdentityParity
+    , TestCase "emitter pass moves and pass lower-lists parity (worker and single-shot)" emitterPassesParity
     ]
 
 testMirMovesProof :: Test

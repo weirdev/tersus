@@ -101,10 +101,8 @@ corpus =
 buildProbe :: FilePath -> IO (Result () String)
 buildProbe exe = do
     driver <- readFile "dev/mir-lists/driver.tersus"
-    body <- mapM readFile loweringFiles
     let entry = "lib/mir/listlowerprobe/driver.tersus"
-        files = (entry, driver) : zip loweringFiles body
-        merged = files ++ toolPackageFiles
+        merged = (entry, driver) : toolPackageFiles
         snapshot = Snapshot (resolverFromFiles merged) entry False
         lowered = compileModulesUsing bootstrapLoader (compileLibPackageWith bootstrapLoader) snapshot `bindResult` lowerCompiledPackage
     case lowered `bindResult` \p -> mapResult (const p) (verifyProgram p) of
@@ -127,8 +125,6 @@ buildProbe exe = do
                                     case built of
                                         Error e -> pure (Error e)
                                         Ok () -> auditFreestandingBinary exe
-  where
-    loweringFiles = ["lib/mir/lists/types.tersus", "lib/mir/lists/functions.tersus"]
 
 runCase :: FilePath -> Result [StorageUnit] String -> (String, IO (Result Program String)) -> IO (Either String Bool)
 runCase exe units (label, source) = do

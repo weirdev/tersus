@@ -4,6 +4,11 @@ module MirPass
     , programDataBytes
     , runPassWith
     , runPassWithWorker
+    , movesRequest
+    , checkSpawnsRequest
+    , lowerListsRequest
+    , runMovesPassWith
+    , runLowerListsPassWith
     , validationMonoRequest
     , validationEncodeRequest
     , validationEncodeRequestBytes
@@ -375,6 +380,25 @@ lineCountBytes :: B.ByteString -> Int
 lineCountBytes bs
     | B.null bs = 0
     | otherwise = Bytes.count '\n' bs + if Bytes.last bs == '\n' then 0 else 1
+
+movesRequest :: String -> String
+movesRequest input =
+    "pass moves\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
+
+checkSpawnsRequest :: Set.Set String -> String -> String
+checkSpawnsRequest library input =
+    "pass check-spawns\n"
+        ++ unwords (["program", show (length (lines input))] ++ map DataCodec.quote (Set.toList library))
+        ++ "\n" ++ input ++ nameProfilePrefix [input]
+
+lowerListsRequest :: String -> String
+lowerListsRequest input = "pass lower-lists\n" ++ input
+
+runMovesPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
+runMovesPassWith tool = runPassWith tool "the move checker written in Tersus"
+
+runLowerListsPassWith :: IO (Result FilePath String) -> String -> IO (Result Program String)
+runLowerListsPassWith tool = runPassWith tool "the list lowering pass written in Tersus"
 
 validationMonoRequest :: String -> String
 validationMonoRequest input = "pass validation-mono\nprogram " ++ show (length (lines input)) ++ "\n" ++ input ++ nameProfilePrefix [input]
