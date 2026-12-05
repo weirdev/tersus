@@ -3,7 +3,7 @@ import data::codec::codec { catStrings };
 import elaborate::decls { Decls, FileDecl, Variant, addImported, declarationNames, declsFromStatements, emptyDecls, fieldNamesOf, fileDeclarations, fieldsAt, fromParser, locating, nameEnt, stepEnum, stepStruct, stepTrait, textLess, toParser, variantsAt, withoutImported };
 import elaborate::records { listItems, nameText, namesText, nodeIn };
 import elaborate::rewrite { functValue, nameEnd, statementOf };
-import elaborate::snapshot { Snap, pathBaseName, canonicalRoot, dirNameOf, fileStem, hasFile, hasSuffix, joinPath, normalizePath, packageRootOf, readFile, rootsConfigured, showText, stemOf };
+import elaborate::snapshot { Dir, Snap, pathBaseName, canonicalRoot, dirNameOf, fileStem, hasFile, hasSuffix, joinPath, normalizePath, packageRootOf, readFile, rootsConfigured, showText, stemOf };
 import elaborate::state { indexIn, intText, joinWith };
 import elaborate::sourceprovider { SourceProvider, prepareSourceImport, prepareSourceRoot, readSource, sourceDirectory, sourceHasMarker, sourceMarker, sourceReadError, wireSourceProvider };
 import parser::syntax::syntax as ps;
@@ -1137,6 +1137,102 @@ fn loadLayout(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout) -> Loade
     if !ls.ok { return notLoaded(ls, ""); };
     return Loaded { ok: true, msg: "", standalone: false, standaloneProgram: AstProgram { stage: "parsed", nodes: [], root: 0 }, root: clone(layout.root), name: clone(layout.name),
         entryPath: clone(entryPath), entryId: entryId, ls: ls };
+};
+
+// ---- the installed std package, kept across a worker's requests ----
+
+// Every LoadPackage over the installed std re-parses all of lib/std out of the snapshot, though the catalog already
+// carries those modules' interfaces and answerPackage elaborates none of them again. The cache keeps what that parse
+// produced: the modules (LS.parsed) and their syntax (LS.programs). A request reads it only when the std of its own
+// snapshot is byte-for-byte the std the cache was taken from, so a custom --std-root, an edited std file, a missing
+// one or an added one parses afresh. Nothing else of LS is kept: visitModule still walks the entry's own imports, so
+// LS.order, LS.done and LS.resolved are built for this entry alone, exactly as they are without the cache.
+struct StdCache {
+    valid: Bool, dirs: HashMap<String, Dir>, files: HashMap<String, String>,
+    parsed: HashMap<String, PMod>, programs: HashMap<String, AstProgram>
+};
+
+fn newStdCache() -> StdCache ~ {
+    return StdCache { valid: false, dirs: HashMap::new(), files: HashMap::new(), parsed: HashMap::new(), programs: HashMap::new() };
+};
+
+fn isStdPath(path: &String) -> Bool [{ }] [{ }] {
+    if path.startsWith("<std>/") { return true; };
+    return clone(path) = "<std>";
+};
+
+fn isStdModule(key: &String) -> Bool [{ }] [{ }] {
+    if key.startsWith("std::") { return true; };
+    return clone(key) = "std";
+};
+
+fn stdDirsOf(snap: &Snap) -> HashMap<String, Dir> ~ {
+    return hashMapFold(&snap.dirs, HashMap::new(), fn(acc: HashMap<String, Dir>, key: &String, value: &Dir) -> HashMap<String, Dir> {
+        if isStdPath(key) { return acc.insert((*key).clone(), (*value).clone()); };
+        return acc;
+    });
+};
+
+fn stdFilesOf(snap: &Snap) -> HashMap<String, String> ~ {
+    return hashMapFold(&snap.files, HashMap::new(), fn(acc: HashMap<String, String>, key: &String, value: &String) -> HashMap<String, String> {
+        if isStdPath(key) { return acc.insert((*key).clone(), (*value).clone()); };
+        return acc;
+    });
+};
+
+fn countStdDirs(snap: &Snap) -> Int ~ {
+    return hashMapFold(&snap.dirs, 0, fn(acc: Int, key: &String, ignored: &Dir) -> Int {
+        if isStdPath(key) { return acc + 1; };
+        return acc;
+    });
+};
+
+fn countStdFiles(snap: &Snap) -> Int ~ {
+    return hashMapFold(&snap.files, 0, fn(acc: Int, key: &String, ignored: &String) -> Int {
+        if isStdPath(key) { return acc + 1; };
+        return acc;
+    });
+};
+
+fn sameDir(a: &Dir, b: &Dir) -> Bool ~ {
+    return a.subdirs.clone() = b.subdirs.clone() && a.files.clone() = b.files.clone();
+};
+
+// The snapshot's std is the cache's std: every listing and every file text the same, and no listing or file beside
+// them. A load whose std differs anywhere parses it again.
+fn stdCacheMatches(cache: &StdCache, snap: &Snap) -> Bool ~ {
+    if !cache.valid { return false; };
+    kept = 0;
+    for e in cache.dirs.entries() {
+        if !HashMap::contains(&snap.dirs, &e.key) { return false; };
+        if !sameDir(HashMap::lookupRef(&snap.dirs, &e.key), &e.value) { return false; };
+        kept = kept + 1;
+    };
+    if kept != countStdDirs(snap) { return false; };
+    kept = 0;
+    for e in cache.files.entries() {
+        if !HashMap::contains(&snap.files, &e.key) { return false; };
+        if HashMap::lookup(&snap.files, &e.key, "") != e.value.clone() { return false; };
+        kept = kept + 1;
+    };
+    return kept = countStdFiles(snap);
+};
+
+fn lsFromStdCache(cache: &StdCache) -> LS ~ {
+    ls = newLS();
+    return LS { parsed: cache.parsed.clone(), programs: cache.programs.clone(), ..ls };
+};
+
+fn stdCacheFrom(ls: &LS, snap: &Snap) -> StdCache ~ {
+    parsed = hashMapFold(&ls.parsed, HashMap::new(), fn(acc: HashMap<String, PMod>, key: &String, value: &PMod) -> HashMap<String, PMod> {
+        if isStdModule(key) { return acc.insert((*key).clone(), (*value).clone()); };
+        return acc;
+    });
+    programs = hashMapFold(&ls.programs, HashMap::new(), fn(acc: HashMap<String, AstProgram>, key: &String, value: &AstProgram) -> HashMap<String, AstProgram> {
+        if isStdPath(key) { return acc.insert((*key).clone(), (*value).clone()); };
+        return acc;
+    });
+    return StdCache { valid: true, dirs: stdDirsOf(snap), files: stdFilesOf(snap), parsed: parsed, programs: programs };
 };
 
 // The loaded module's dependencies, sorted (LoadedModule.loadedDependencies)
