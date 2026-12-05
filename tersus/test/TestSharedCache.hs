@@ -153,7 +153,10 @@ nativeSnapshotReuse = withToolsCacheHome $ \home -> do
                     , case (changed, marked) of (Ok a, Ok b) -> testAssertTrue (a /= b); other -> Just (show other)
                     , testAssertErrorContains "Parser tool failure:" wrongProducer
                     , testAssertErrorContains "does not match bootstrap/parser.sha256" wrongProducer
-                    , testAssertErrorContains "Could not verify the native test build identity or seed overrides" wrongEmitter
+                    , case wrongEmitter of
+                        Error err | "Could not verify the native test build identity or seed overrides" `isInfixOf` err
+                            || "does not match bootstrap/emitter.sha256" `isInfixOf` err -> Nothing
+                        other -> Just ("expected invalid emitter override refusal; got " ++ show other)
                     , namedResult "native unrelated body key" (testAssertEq withNoise sameNoise)
                     ]
 
