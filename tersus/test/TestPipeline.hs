@@ -219,6 +219,7 @@ exampleExpectations =
     , ("examples/types.tersus", ((ExpectReturn (VInt 6))))
     , ("examples/structs.tersus", ((ExpectReturn (VInt 11))))
     , ("examples/linked_list.tersus", ((ExpectReturn (VInt 9))))
+    , ("examples/stable_marriage.tersus", ExpectReturn (VInt 102))
     , ("examples/enums.tersus", ((ExpectReturn (VInt 27))))
     , ("examples/traits.tersus", ((ExpectReturn (VInt 55))))
     , ("examples/addresses.tersus", ((ExpectReturn (VInt 112))))
