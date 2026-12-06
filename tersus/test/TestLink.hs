@@ -617,7 +617,7 @@ responseProgram input = runReference input `bindResult` \out ->
 roundTrip :: M.Lowered -> TestResult
 roundTrip raw = inspect (writeLowered raw) $ \input -> inspect (runReference input) $ \out ->
     inspect (readLowered (outStdout out)) $ \back -> firstFailure
-        [ if raw == back && show raw == show back then Nothing else Just "the full unit or its builtin metadata changed"
+        [ if sameLoweredMetadata raw back then Nothing else Just "the full unit or its builtin metadata changed"
         , testAssertEq (writeLowered back) (Ok input)
         , testAssertEq (outValue out) Nothing
         ]
@@ -838,7 +838,7 @@ checkLinked expected result = case result of
 sameResult :: Result M.Program String -> Result M.Program String -> TestResult
 sameResult (Error expected) (Error actual) = testAssertEq actual expected
 sameResult (Ok expected) (Ok actual)
-    | expected == actual && show expected == show actual = Nothing
+    | sameProgramMetadata expected actual = Nothing
     | otherwise = Just ("program changed: functions " ++ show (Map.keys (M.progFunctions actual)) ++ "; expected " ++ show (Map.keys (M.progFunctions expected)))
 sameResult a b = Just ("acceptance/refusal changed: " ++ resultKind a ++ " versus " ++ resultKind b)
   where
@@ -1010,7 +1010,7 @@ malformed (_, _, change) = inspect (writeLowered everyRecord) $ \good -> firstFa
 canonicalRaw :: String -> TestResult
 canonicalRaw input = inspect (readLowered input) $ \expected -> inspect (runReference input) $ \out ->
     inspect (readLowered (outStdout out)) $ \actual -> firstFailure
-        [ if expected == actual && show expected == show actual then Nothing else Just "the decoded full unit changed"
+        [ if sameLoweredMetadata expected actual then Nothing else Just "the decoded full unit changed"
         , testAssertEq (mapResult (== outStdout out) (writeLowered expected)) (Ok True)
         ]
 

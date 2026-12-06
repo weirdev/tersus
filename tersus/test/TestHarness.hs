@@ -75,6 +75,8 @@ module TestHarness
     , openEntryLockFile
     , executableDigest
     , memoizedTestExecutable
+    , sameProgramMetadata
+    , sameLoweredMetadata
     ) where
 
 import Control.DeepSeq (force)
@@ -104,7 +106,8 @@ import System.Posix.Types (Fd)
 import System.Process (proc)
 
 import CacheLock (openBinaryTempFileCloexec, openLockFd)
-import Mir (Lowered, Program)
+import Mir (Lowered (..), Program (..))
+import qualified Mir as M
 import Compile (lowerSource)
 import ElaborateRequest (Extraction (..), Request (..))
 import ElaboratorTool (sourceElaborator, sourceLoader)
@@ -977,3 +980,28 @@ vecLibrary =
         , "    };"
         , "};"
         ]
+
+-- Exact structural equality including Syntax.Value builtin metadata (which Eq Value ignores):
+-- Mir.Env maps Variable to Operand, which uses derived Eq and holds no Syntax.Value, so stripping
+-- envs before Show avoids expanding shared per-function specEnv graphs (billions of cells) after
+-- derived Eq has already checked every env.
+sameProgramMetadata :: Program -> Program -> Bool
+sameProgramMetadata a b = a == b && show (stripProgramEnvs a) == show (stripProgramEnvs b)
+
+sameLoweredMetadata :: Lowered -> Lowered -> Bool
+sameLoweredMetadata a b =
+    a == b && show (a{lowProgram = stripProgramEnvs (lowProgram a)}) == show (b{lowProgram = stripProgramEnvs (lowProgram b)})
+
+stripProgramEnvs :: Program -> Program
+stripProgramEnvs p = p{progFunctions = Map.map stripFn (progFunctions p), progMain = stripFn (progMain p)}
+  where
+    stripFn fn = fn
+        { M.fnSpec = (M.fnSpec fn)
+            { M.specEnv = Map.empty
+            , M.specLoops = Map.map (\lp -> lp{M.loopEnv = Map.empty}) (M.specLoops (M.fnSpec fn))
+            }
+        , M.fnBlocks = Map.map stripBlock (M.fnBlocks fn)
+        }
+    stripBlock (M.BasicBlock ss t) = M.BasicBlock (map stripStmt ss) t
+    stripStmt (M.Ghost _ g) = M.Ghost Map.empty g
+    stripStmt s = s

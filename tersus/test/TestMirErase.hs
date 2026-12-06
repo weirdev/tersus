@@ -396,7 +396,7 @@ castCase rewrite expected = do
 everyProgram :: IO TestResult
 everyProgram = withProgram "lib/mir/mir_erase/mir_erase.tersus" "mir-erase" $ \exe -> do
     files <- mapM (\path -> (,) path <$> readFile path) nativeExamples
-    failures <- mapM (check exe) (files ++ validatedPrograms)
+    failures <- boundedConcurrently 2 (map (check exe) (files ++ validatedPrograms))
     pure $ case concat failures of
         [] -> Nothing
         bad -> Just (unlines (take 5 bad))
