@@ -99,8 +99,8 @@ def expected_chain(driver, tools_dir, stack_exec, units):
         return str(tools_dir / name)
 
     chain = [str(driver), str(stack_exec), tool("native-snapshot"), tool("ownership-handoff")]
-    chain += [tool("mir-moves")] * units                                  # per-unit finish-lowered
-    chain += [tool("E0"), tool("link-receipt"), tool("mir-moves")]        # link, receipt, check-spawns
+    chain += [tool("E0")] * units                                  # per-unit finish-lowered
+    chain += [tool("E0"), tool("link-receipt"), tool("E0")]        # link, receipt, check-spawns
     chain += [tool("proof-gate"), tool("E0"), tool("proof-gate")]         # proof-prep, encode, pack
     chain += [str(stack_exec), tool("validator"), tool("proof-gate")]     # certified verdict, check
     chain += [tool("split-backend")]                                      # split-without-generic
@@ -135,7 +135,7 @@ def write_manifest(dest, entries):
     Path(dest).write_text("".join(lines))
 
 
-def run_traced(driver, manifest, entry_dir, entry_name, std_root, work_dir, trace_path, home_dir, seed_files=None):
+def run_traced(driver, manifest, entry_dir, entry_name, std_root, work_dir, trace_path, home_dir, seed_files=None, *, package=False):
     if work_dir.exists():
         shutil.rmtree(work_dir)
     work_dir.mkdir(parents=True, mode=0o700)
@@ -149,6 +149,8 @@ def run_traced(driver, manifest, entry_dir, entry_name, std_root, work_dir, trac
         "-o", str(trace_path),
         str(driver), str(manifest), str(entry_dir), entry_name, str(std_root),
     ]
+    if package:
+        cmd.append("--pkg")
     res = subprocess.run(cmd, cwd=work_dir, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
     calls, text = parse_trace(trace_path)
     return res, calls, text
@@ -165,29 +167,27 @@ def main():
     nm = "/usr/bin/nm"
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
-    # Independently audit component-rebuild and all 10 starting tool ELFs
+    # Independently audit component-rebuild and all starting tool ELFs
     tool_names = [
-        "native-snapshot", "ownership-handoff", "mir-moves", "E0", "link-receipt",
-        "proof-gate", "stack-exec", "validator", "split-backend", "mir-lists", "seed-verify",
+        "native-snapshot", "ownership-handoff", "E0", "link-receipt",
+        "proof-gate", "stack-exec", "validator", "split-backend", "seed-verify",
     ]
     audit_freestanding_elf(driver, readelf, nm, env)
     for t in tool_names:
         audit_freestanding_elf(tools_dir / t, readelf, nm, env)
-    print("PASS: independently ELF-audited component-rebuild + all 11 declared starting tools")
+    print(f"PASS: independently ELF-audited component-rebuild + all {len(tool_names)} declared starting tools")
 
     def base_entries(stack_exec_path):
         return [
             ("builtins", in_dir / "builtins.ast"),
             ("native-snapshot", tools_dir / "native-snapshot"),
             ("ownership-handoff", tools_dir / "ownership-handoff"),
-            ("mir-moves", tools_dir / "mir-moves"),
             ("E0", tools_dir / "E0"),
             ("link-receipt", tools_dir / "link-receipt"),
             ("proof-gate", tools_dir / "proof-gate"),
             ("stack-exec", stack_exec_path),
             ("validator", tools_dir / "validator"),
             ("split-backend", tools_dir / "split-backend"),
-            ("mir-lists", tools_dir / "mir-lists"),
             ("seed-verify", tools_dir / "seed-verify"),
             ("runtime-ll", in_dir / "runtime.ll"),
             ("checked-shim-ll", in_dir / "tersus_entry_checked.ll"),
@@ -197,7 +197,7 @@ def main():
     entry_dir = tersus_dir / "dev" / "stack-exec"
     std_root = tersus_dir / "lib" / "std"
 
-    # Reference host LLVM & ELF (already recorded on master-921621a; host-built stack-exec is tools_dir/stack-exec)
+    # Host-built stack-exec is the ELF reference for this run.
     host_elf_bytes = (tools_dir / "stack-exec").read_bytes()
     host_elf_sha = hashlib.sha256(host_elf_bytes).hexdigest()
 
@@ -253,6 +253,25 @@ def main():
         f"gen1-stack-exec launched cap_pid={cap_pid2} and val_pid={val_pid2}, "
         f"gen2==gen1 (IR={len(gen2_ir)}B) and gen2==gen1==host-built ELF ({len(host_elf_bytes)}B)"
     )
+
+    storage_src = Path(__file__).resolve().parent / "fixtures" / "storagecase"
+    storage_dir = runs_dir / "storage"
+    storage_res, storage_calls, _ = run_traced(
+        driver, m1, storage_src, "main.tersus", std_root, storage_dir,
+        traces_dir / "storage-full.trace", home_dir, package=True,
+    )
+    assert (storage_res.returncode, storage_res.stdout, storage_res.stderr) == (0, b"", b""), storage_res
+    assert sorted(p.name for p in storage_dir.iterdir()) == ["program.ll", "seed.elf"]
+    audit_freestanding_elf(storage_dir / "seed.elf", readelf, nm, env)
+    names = [Path(call).name for call in storage_calls]
+    receipts = [i for i, name in enumerate(names) if name == "link-receipt"]
+    assert len(receipts) == 2, names
+    storage_link = receipts[1]
+    assert names[storage_link - 4:storage_link + 3] == [
+        "split-backend", "E0", "split-backend", "E0", "link-receipt", "E0", "split-backend",
+    ], names
+    assert names.count("validator") == 2, names
+    print(f"PASS storage package: both proof gates and checked List storage link (execs={len(names)})")
 
     # 4. Control A: False proof obligation stops at certified verdict (exit 3), zero backend/erase/emit/clang execs
     false_src_dir = runs_dir / "false-src"

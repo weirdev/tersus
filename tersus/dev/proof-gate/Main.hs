@@ -53,13 +53,11 @@ main = do
         let proofGateBin = work </> "proof-gate"
             receiptBin = work </> "link-receipt"
             handoffBin = work </> "ownership-handoff"
-            movesBin = work </> "mir-moves"
             snapBin = work </> "native-snapshot"
             stackExecBin = work </> "stack-exec"
         buildProvenFreestanding "proof-gate" True proofGateBin =<< proofGateSources
         buildProvenFreestanding "link-receipt" True receiptBin =<< linkReceiptSources
         buildProvenFreestanding "ownership-handoff" True handoffBin =<< ownershipHandoffSources
-        buildProvenFreestanding "mir-moves" False movesBin =<< mirMovesSources
         buildProvenFreestanding "native-snapshot" False snapBin =<< nativeSnapshotSources
         buildProvenFreestanding "stack-exec" True stackExecBin =<< stackExecSources
 
@@ -76,7 +74,7 @@ main = do
         putStrLn ("PASS: audited certified validator (" ++ certValidatorBin ++ ", key=" ++ vKey ++ ", fp=" ++ vHash ++ ")")
 
         (origLinkedMir, liveEncodeOut) <-
-            liveStackExecProofPipeline snapBin handoffBin movesBin e0Bin receiptBin proofGateBin stackExecBin certValidatorBin
+            liveStackExecProofPipeline snapBin handoffBin e0Bin receiptBin proofGateBin stackExecBin certValidatorBin
         proofGateControls proofGateBin e0Bin stackExecBin certValidatorBin origLinkedMir liveEncodeOut
 
 fileFingerprint :: FilePath -> IO String
@@ -131,13 +129,6 @@ ownershipHandoffSources = do
     let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "handoff.tersus", handoff), (prefix ++ "driver.tersus", driver)]
     pure (Host.Snapshot (Host.resolverFromFiles files) (prefix ++ "driver.tersus") False)
 
-mirMovesSources :: IO Host.Snapshot
-mirMovesSources = do
-    let prefix = "lib/movesprobe/"
-    driver <- readFile ("dev" </> "mir-moves" </> "driver.tersus")
-    let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "driver.tersus", driver)]
-    pure (Host.Snapshot (Host.resolverFromFiles files) (prefix ++ "driver.tersus") False)
-
 stackExecSources :: IO Host.Snapshot
 stackExecSources = do
     src <- readFile ("dev" </> "stack-exec" </> "stack-exec.tersus")
@@ -176,9 +167,9 @@ nativeSnapshotSources = do
     pure (Host.Snapshot (Host.resolverFromFiles (extra ++ frontend)) entry False)
 
 liveStackExecProofPipeline
-    :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath
+    :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath
     -> IO (String, B.ByteString)
-liveStackExecProofPipeline snapBin handoffBin movesBin e0Bin receiptBin proofGateBin stackExecBin certValidatorBin = do
+liveStackExecProofPipeline snapBin handoffBin e0Bin receiptBin proofGateBin stackExecBin certValidatorBin = do
     entry <- canonicalizePath ("dev" </> "stack-exec" </> "stack-exec.tersus")
     stdRoot <- canonicalizePath ("lib" </> "std")
     let entryDir = takeDirectory entry
@@ -191,7 +182,7 @@ liveStackExecProofPipeline snapBin handoffBin movesBin e0Bin receiptBin proofGat
         request = Host.loadRequest LoadPackage hostSnap
         emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty, Host.resolverOptions = opts }
 
-    -- Steps 1-6: Live capture -> ownership -> mir-moves -> E0 link -> link-receipt -> check-spawns
+    -- Steps 1-6: Live capture -> ownership -> finish-lowered -> E0 link -> link-receipt -> check-spawns
     nativeInput <- require (writeLoadRequest (request { lrEntry = Nothing, lrResolver = emptyResolver }))
     liveReply <- runTool "live native-snapshot" snapBin [entryDir, entryName, "native"] nativeInput
     handoffOut <- runTool "live ownership-handoff" handoffBin [] liveReply
@@ -199,14 +190,14 @@ liveStackExecProofPipeline snapBin handoffBin movesBin e0Bin receiptBin proofGat
     finishedUnits <- forM checkedUnits $ \(modId, checkedText) -> do
         let req = "pass finish-lowered\nprogram " ++ show (length (lines checkedText)) ++ "\n"
                 ++ checkedText ++ nameProfilePrefix [checkedText]
-        finishedText <- runTool ("live mir-moves on " ++ show (Host.renderModuleId modId)) movesBin [] req
+        finishedText <- runTool ("live E0 on " ++ show (Host.renderModuleId modId)) e0Bin [] req
         pure (modId, finishedText)
     let linkReqBody = "merge-copies " ++ show (length finishedUnits) ++ " 0 record\n" ++ concatMap frameUnit finishedUnits
         linkReq = "pass link\n" ++ linkReqBody ++ nameProfilePrefix [linkReqBody]
     e0LinkedText <- runTool "live E0 pass link" e0Bin [] linkReq
     let receiptReq = buildReceiptRequest 0 finishedUnits e0LinkedText
     spawnCheckReq <- runTool "live link-receipt" receiptBin [] receiptReq
-    origLinkedMir <- runTool "live mir-moves check-spawns" movesBin [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
+    origLinkedMir <- runTool "live E0 check-spawns" e0Bin [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
     let origLinkedBytes = Bytes.pack origLinkedMir
         origLinkedFp = fingerprintBytes [origLinkedBytes]
     putStrLn ("PASS: steps 1-6 live unpruned linked MIR3 ready (" ++ show (B.length origLinkedBytes) ++ " bytes, fp=" ++ origLinkedFp ++ ")")

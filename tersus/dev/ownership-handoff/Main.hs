@@ -16,7 +16,7 @@ import System.Posix.Temp (mkdtemp)
 import System.Timeout (timeout)
 
 import AstData (writeOwnershipFactsLines)
-import Bootstrap (llvmOfOwned)
+import Bootstrap (cachedSeed, llvmOfOwned)
 import DataCodec (quote)
 import DevToolHarness (parseFramedUnits, require, runTool)
 import ElaborateRequest (LoadKind (..), LoadRequest (lrEntry, lrResolver), writeLoadRequest)
@@ -44,11 +44,11 @@ main = do
     bracket (mkdtemp (tmp </> "tersus-ownership-handoff-")) removeDirectoryRecursive $ \work -> do
         let snapBin = work </> "native-snapshot"
             handoffBin = work </> "ownership-handoff"
-            movesBin = work </> "mir-moves"
         buildProvenFreestanding "ownership-handoff" True handoffBin =<< ownershipHandoffSources
-        buildProvenFreestanding "mir-moves" False movesBin =<< mirMovesSources
+        e0Bin <- cachedSeed >>= require
+        auditFreestandingBinary e0Bin >>= require
         buildProvenFreestanding "native-snapshot" False snapBin =<< nativeSnapshotSources
-        liveStackExecDifferential snapBin handoffBin movesBin
+        liveStackExecDifferential snapBin handoffBin e0Bin
         refusalAndSemanticControls handoffBin
 
 buildProvenFreestanding :: String -> Bool -> FilePath -> ([(FilePath, String)], FilePath) -> IO ()
@@ -106,15 +106,8 @@ ownershipHandoffSources = do
     let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "handoff.tersus", handoff), (prefix ++ "driver.tersus", driver)]
     pure (files, prefix ++ "driver.tersus")
 
-mirMovesSources :: IO ([(FilePath, String)], FilePath)
-mirMovesSources = do
-    let prefix = "lib/movesprobe/"
-    driver <- readFile ("dev" </> "mir-moves" </> "driver.tersus")
-    let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "driver.tersus", driver)]
-    pure (files, prefix ++ "driver.tersus")
-
 liveStackExecDifferential :: FilePath -> FilePath -> FilePath -> IO ()
-liveStackExecDifferential snapBin handoffBin movesBin = do
+liveStackExecDifferential snapBin handoffBin e0Bin = do
     entry <- canonicalizePath ("dev" </> "stack-exec" </> "stack-exec.tersus")
     stdRoot <- canonicalizePath ("lib" </> "std")
     let entryDir = takeDirectory entry
@@ -162,10 +155,10 @@ liveStackExecDifferential snapBin handoffBin movesBin = do
         putStrLn ("PASS: checked pre-finishLowered MIR3 byte-exact for module " ++ show modStr
             ++ " (" ++ show (length nCheckedText) ++ " bytes, protocols=" ++ show protoCount ++ ", owned=" ++ show ownCount ++ ")")
 
-        -- 2. Feed native checked unit straight into audited native mir-moves (pass finish-lowered)
+        -- 2. Feed native checked unit straight into audited pinned emitter (pass finish-lowered)
         let movesReq = "pass finish-lowered\nprogram " ++ show (length (lines nCheckedText)) ++ "\n"
                 ++ nCheckedText ++ nameProfilePrefix [nCheckedText]
-        nFinishedText <- runTool ("native mir-moves on " ++ show modStr) movesBin [] movesReq
+        nFinishedText <- runTool ("pinned emitter on " ++ show modStr) e0Bin [] movesReq
         nFinishedLowered <- require (readCheckedLowered nFinishedText)
         let nFinishedProg = M.lowProgram nFinishedLowered
             captureKeys = Map.keys (M.progCaptureStorage hLinkProg)
@@ -177,7 +170,7 @@ liveStackExecDifferential snapBin handoffBin movesBin = do
         hFinishedData <- require (programData hLinkProg)
         unless (nFinishedData == hFinishedData)
             (fail ("canonical post-finishLowered programData mismatch in module " ++ modStr))
-        putStrLn ("PASS: native mir-moves matches packageLinkInputs byte-for-byte for module " ++ show modStr
+        putStrLn ("PASS: pinned emitter matches packageLinkInputs byte-for-byte for module " ++ show modStr
             ++ " (" ++ show (length nFinishedData) ++ " canonical bytes; host progCaptureStorage=0)")
 
     -- Explicit check on the 3 stack-exec units' ownership counts (verifying std::sys imported types did NOT leak into entry)

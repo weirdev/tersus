@@ -42,17 +42,15 @@ main = do
     bracket (mkdtemp (tmp </> "tersus-link-receipt-")) removeDirectoryRecursive $ \work -> do
         let receiptBin = work </> "link-receipt"
             handoffBin = work </> "ownership-handoff"
-            movesBin = work </> "mir-moves"
             snapBin = work </> "native-snapshot"
         buildProvenFreestanding "link-receipt" True receiptBin =<< linkReceiptSources
         buildProvenFreestanding "ownership-handoff" True handoffBin =<< ownershipHandoffSources
-        buildProvenFreestanding "mir-moves" False movesBin =<< mirMovesSources
         buildProvenFreestanding "native-snapshot" False snapBin =<< nativeSnapshotSources
         e0Bin <- cachedSeed >>= require
         auditFreestandingBinary e0Bin >>= require
         putStrLn ("PASS: audited pinned E0 (" ++ e0Bin ++ ")")
-        (liveFinishedUnits, liveLinkedMir) <- liveStackExecLinkDifferential snapBin handoffBin movesBin e0Bin receiptBin
-        negativeReceiptAndSpawnControls receiptBin movesBin liveFinishedUnits liveLinkedMir
+        (liveFinishedUnits, liveLinkedMir) <- liveStackExecLinkDifferential snapBin handoffBin e0Bin receiptBin
+        negativeReceiptAndSpawnControls receiptBin e0Bin liveFinishedUnits liveLinkedMir
 
 buildProvenFreestanding :: String -> Bool -> FilePath -> ([(FilePath, String)], FilePath) -> IO ()
 buildProvenFreestanding label checked output (sources, entry) = do
@@ -94,13 +92,6 @@ ownershipHandoffSources = do
     let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "handoff.tersus", handoff), (prefix ++ "driver.tersus", driver)]
     pure (files, prefix ++ "driver.tersus")
 
-mirMovesSources :: IO ([(FilePath, String)], FilePath)
-mirMovesSources = do
-    let prefix = "lib/movesprobe/"
-    driver <- readFile ("dev" </> "mir-moves" </> "driver.tersus")
-    let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "driver.tersus", driver)]
-    pure (files, prefix ++ "driver.tersus")
-
 nativeSnapshotSources :: IO ([(FilePath, String)], FilePath)
 nativeSnapshotSources = do
     let entry = "lib/elaborate/moduledriver.tersus"
@@ -125,8 +116,8 @@ nativeSnapshotSources = do
             ]
     pure (extra ++ frontend, entry)
 
-liveStackExecLinkDifferential :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> IO ([(Host.ModuleId, String)], String)
-liveStackExecLinkDifferential snapBin handoffBin movesBin e0Bin receiptBin = do
+liveStackExecLinkDifferential :: FilePath -> FilePath -> FilePath -> FilePath -> IO ([(Host.ModuleId, String)], String)
+liveStackExecLinkDifferential snapBin handoffBin e0Bin receiptBin = do
     entry <- canonicalizePath ("dev" </> "stack-exec" </> "stack-exec.tersus")
     stdRoot <- canonicalizePath ("lib" </> "std")
     let entryDir = takeDirectory entry
@@ -149,13 +140,13 @@ liveStackExecLinkDifferential snapBin handoffBin movesBin e0Bin receiptBin = do
     unless (length checkedUnits == 3) (fail ("expected 3 checked units, got " ++ show (length checkedUnits)))
     putStrLn "PASS: step 2 live ownership-handoff produced 3 checked units"
 
-    -- Step 3: Live native mir-moves (pass finish-lowered) per unit
+    -- Step 3: Live pinned E0 (pass finish-lowered) per unit
     finishedUnits <- forM checkedUnits $ \(modId, checkedText) -> do
         let req = "pass finish-lowered\nprogram " ++ show (length (lines checkedText)) ++ "\n"
                 ++ checkedText ++ nameProfilePrefix [checkedText]
-        finishedText <- runTool ("live mir-moves on " ++ show (Host.renderModuleId modId)) movesBin [] req
+        finishedText <- runTool ("live E0 on " ++ show (Host.renderModuleId modId)) e0Bin [] req
         pure (modId, finishedText)
-    putStrLn "PASS: step 3 live mir-moves finished all 3 units"
+    putStrLn "PASS: step 3 live E0 finished all 3 units"
 
     -- Step 4: Live E0 pass link (explicit libCount = 0 because explicit --std-root is not cached installed std)
     let linkReqBody = "merge-copies " ++ show (length finishedUnits) ++ " 0 record\n"
@@ -174,8 +165,8 @@ liveStackExecLinkDifferential snapBin handoffBin movesBin e0Bin receiptBin = do
         (fail ("expected zero thread library functions for libCount=0, got: " ++ show (firstTwo !! 1)))
     putStrLn "PASS: step 5 live link-receipt verified checkedReceipt, explicit libCount=0, and capture-storage guard"
 
-    -- Step 6: Live native mir-moves (pass check-spawns)
-    finalLinkedText <- runTool "live native mir-moves check-spawns" movesBin [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
+    -- Step 6: Live pinned E0 (pass check-spawns)
+    finalLinkedText <- runTool "live pinned E0 check-spawns" e0Bin [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
     finalLowered <- require (readCheckedLowered finalLinkedText)
     let finalProg = M.lowProgram finalLowered
     finalCanonical <- require (programData finalProg)
@@ -198,7 +189,7 @@ liveStackExecLinkDifferential snapBin handoffBin movesBin e0Bin receiptBin = do
     pure (finishedUnits, e0LinkedText)
 
 negativeReceiptAndSpawnControls :: FilePath -> FilePath -> [(Host.ModuleId, String)] -> String -> IO ()
-negativeReceiptAndSpawnControls receiptBin movesBin liveFinishedUnits liveLinkedMir = do
+negativeReceiptAndSpawnControls receiptBin e0Bin liveFinishedUnits liveLinkedMir = do
     -- Control 1: Lost checked ownership on real linked stack-exec MIR3
     liveLinkedLow <- require (readCheckedLowered liveLinkedMir)
     let lostOwnProg = (M.lowProgram liveLinkedLow) { M.progOwnership = Nothing }
@@ -254,7 +245,7 @@ negativeReceiptAndSpawnControls receiptBin movesBin liveFinishedUnits liveLinked
         (fail "expected left-biased protocol union to pass")
     putStrLn "PASS: control left-biased protocol union precedence matches Map.unions"
 
-    -- Control 5: Explicit cached std::thread triggers failed spawn validation in mir-moves (zero MIR forwarded)
+    -- Control 5: Explicit cached std::thread triggers failed spawn validation in E0 (zero MIR forwarded)
     let spawnName = "<std$thread$thread$Thread>::spawn"
         threadUnitProg = baseUnitProg
             { M.progBounded = Map.singleton spawnName (M.BoundedFn [] [] [] [] [])
@@ -287,10 +278,10 @@ negativeReceiptAndSpawnControls receiptBin movesBin liveFinishedUnits liveLinked
         (buildReceiptRequest 1 [(Host.ModuleId "std" (Just "thread"), threadUnitMir)] badSpawnLinkedMir)
     unless (quote spawnName `isInfixOf` (lines spawnReq !! 1))
         (fail ("expected spawn library function in check-spawns header, got: " ++ show (lines spawnReq !! 1)))
-    expectRefusal "failed post-link spawn validation" movesBin
+    expectRefusal "failed post-link spawn validation" e0Bin
         (spawnReq ++ nameProfilePrefix [spawnReq])
         "Move error: Thread::spawn is given a &Int, which can hold a reference: a thread cannot hold a reference"
-    putStrLn "PASS: control explicit cached std::thread (libCount=1) triggers mir-moves check-spawns refusal with zero MIR forwarded"
+    putStrLn "PASS: control explicit cached std::thread (libCount=1) triggers E0 check-spawns refusal with zero MIR forwarded"
 
     -- Control 6: Module named std::thread in own (libCount=0) does NOT confer trusted library status
     untrustedReq <- runTool "receipt with std::thread in own (libCount=0)" receiptBin []

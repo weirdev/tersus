@@ -44,7 +44,6 @@ import ValidatorNative (validationRefusals, validatorKey, withValidatorOperation
 data PipelineTools = PipelineTools
     { ptSnap :: FilePath
     , ptHandoff :: FilePath
-    , ptMoves :: FilePath
     , ptE0 :: FilePath
     , ptReceipt :: FilePath
     , ptProofGate :: FilePath
@@ -70,11 +69,10 @@ main = do
 
         -- Always build, prove (0 refusals), and ELF-audit our new split-backend tool freshly
         buildProvenFreestanding "split-backend" True splitBin =<< splitBackendSources
-        -- Build, prove (0 refusals), cache privately by content key, and independently ELF-audit the 7 upstream tools
+        -- Build, prove (0 refusals), cache privately by content key, and independently ELF-audit the upstream tools
         proofGateBin <- buildOrReuseProvenTool "proof-gate" True =<< proofGateSources
         receiptBin <- buildOrReuseProvenTool "link-receipt" True =<< linkReceiptSources
         handoffBin <- buildOrReuseProvenTool "ownership-handoff" True =<< ownershipHandoffSources
-        movesBin <- buildOrReuseProvenTool "mir-moves" False =<< mirMovesSources
         snapBin <- buildOrReuseProvenTool "native-snapshot" False =<< nativeSnapshotSources
         stackExec0Bin <- buildOrReuseProvenTool "stack-exec-gen0" True =<< stackExecSources
         seedVerifyBin <- buildOrReuseProvenTool "seed-verify" True =<< seedVerifySources
@@ -94,7 +92,6 @@ main = do
         let tools0 = PipelineTools
                 { ptSnap = snapBin
                 , ptHandoff = handoffBin
-                , ptMoves = movesBin
                 , ptE0 = e0Bin
                 , ptReceipt = receiptBin
                 , ptProofGate = proofGateBin
@@ -161,7 +158,7 @@ runFromSourceRebuild tag tools outDir compareHost = do
         request = Host.loadRequest LoadPackage hostSnap
         emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty, Host.resolverOptions = opts }
 
-    -- Steps 1-6: live capture -> ownership -> mir-moves -> E0 pass link -> link-receipt -> check-spawns
+    -- Steps 1-6: live capture -> ownership handoff -> finish-lowered -> link -> receipt -> check-spawns
     nativeInput <- require (writeLoadRequest (request { lrEntry = Nothing, lrResolver = emptyResolver }))
     liveReply <- runTool (tag ++ " native-snapshot") (ptSnap tools) [entryDir, entryName, "native"] nativeInput
     handoffOut <- runTool (tag ++ " ownership-handoff") (ptHandoff tools) [] liveReply
@@ -169,13 +166,13 @@ runFromSourceRebuild tag tools outDir compareHost = do
     finishedUnits <- forM checkedUnits $ \(modId, checkedText) -> do
         let req = "pass finish-lowered\nprogram " ++ show (length (lines checkedText)) ++ "\n"
                 ++ checkedText ++ nameProfilePrefix [checkedText]
-        finishedText <- runTool (tag ++ " mir-moves " ++ Host.renderModuleId modId) (ptMoves tools) [] req
+        finishedText <- runTool (tag ++ " E0 " ++ Host.renderModuleId modId) (ptE0 tools) [] req
         pure (modId, finishedText)
     let linkReqBody = "merge-copies " ++ show (length finishedUnits) ++ " 0 record\n" ++ concatMap frameUnit finishedUnits
         linkReq = "pass link\n" ++ linkReqBody ++ nameProfilePrefix [linkReqBody]
     e0LinkedText <- runTool (tag ++ " E0 pass link") (ptE0 tools) [] linkReq
     spawnCheckReq <- runTool (tag ++ " link-receipt") (ptReceipt tools) [] (buildReceiptRequest 0 finishedUnits e0LinkedText)
-    origLinkedMir <- runTool (tag ++ " mir-moves check-spawns") (ptMoves tools) [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
+    origLinkedMir <- runTool (tag ++ " E0 check-spawns") (ptE0 tools) [] (spawnCheckReq ++ nameProfilePrefix [spawnCheckReq])
     let origLinkedFp = fingerprintBytes [Bytes.pack origLinkedMir]
 
     -- Steps 7-9: proof-prep -> E0 encode -> --pack-batch -> stack-exec -> certified validator -> --check-verdict
@@ -502,13 +499,6 @@ ownershipHandoffSources = do
     handoff <- readFile ("dev" </> "ownership-handoff" </> "handoff.tersus")
     driver <- readFile ("dev" </> "ownership-handoff" </> "driver.tersus")
     let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "handoff.tersus", handoff), (prefix ++ "driver.tersus", driver)]
-    pure (Host.Snapshot (Host.resolverFromFiles files) (prefix ++ "driver.tersus") False)
-
-mirMovesSources :: IO Host.Snapshot
-mirMovesSources = do
-    let prefix = "lib/movesprobe/"
-    driver <- readFile ("dev" </> "mir-moves" </> "driver.tersus")
-    let files = toolPackageFiles ++ [(prefix ++ "package.tersus", ""), (prefix ++ "driver.tersus", driver)]
     pure (Host.Snapshot (Host.resolverFromFiles files) (prefix ++ "driver.tersus") False)
 
 stackExecSources :: IO Host.Snapshot

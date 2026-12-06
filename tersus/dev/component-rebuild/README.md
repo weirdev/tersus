@@ -8,23 +8,21 @@ subprocess tree.
 
 ## Trust & Verification Boundary
 
-1. **Verified SHA-256 manifest (Step 0)**: before launching any tool or reading
-   any seed/builtins file, `component-rebuild` hashes all 15 required entries
-   (`builtins`, `native-snapshot`, `ownership-handoff`, `mir-moves`, `E0`,
-   `link-receipt`, `proof-gate`, `stack-exec`, `validator`, `split-backend`,
-   `mir-lists`, `seed-verify`, `runtime-ll`, `checked-shim-ll` or
-   `system-shim-ll`, and `/usr/bin/clang`) plus an optional 16th `emit-tool`
-   override (used solely for plain LLVM emission, preserving authoritative `E0`
-   for link, validation encoding, erasure, prune/expand, mono-ownership, and
-   verification) via `std::sys::sha256::sha256FileHex`. Any digest mismatch,
-   missing key, or non-`/usr/bin/clang` toolchain path exits `9` with zero
-   child execs.
+1. **SHA-256 manifest (Step 0)**: before launching a tool, the driver checks
+   these entries in order: `builtins`, `native-snapshot`, `ownership-handoff`,
+   `E0`, `link-receipt`, `proof-gate`, `stack-exec`, `validator`, `split-backend`,
+   `seed-verify`, `runtime-ll`, `checked-shim-ll` (or `system-shim-ll`), and
+   `clang`. Each line is `<key> <sha256> <absolute-path>`, except the last,
+   which must be `clang - /usr/bin/clang`. An optional `emit-tool` line can
+   override plain LLVM emission, not the MIR passes. Missing, out-of-order,
+   or mismatched entries exit `9` without launching a child. The manifest
+   binds the bytes; it does not establish that the tools are trusted.
 2. **Live source through certified verdicts (Steps 1–6)**:
    - `stack-exec` → `native-snapshot` (standalone `--no-prelude`, or
      default-prelude package with `0`, `1`, or `2` explicit dependency roots
-     plus explicit `--std-root`) → `ownership-handoff` → per-unit `mir-moves`
-     (`pass finish-lowered`) → `E0` (`pass link`, `merge-copies <N> 0 record`)
-     → `link-receipt` → `mir-moves` (`pass check-spawns`) → retained
+     plus explicit `--std-root`) → `ownership-handoff` → per-unit E0
+     `pass finish-lowered` → E0 `pass link` (`merge-copies <N> 0 record`)
+     → `link-receipt` → E0 `pass check-spawns` → retained
      `orig-linked.mir3` (SHA-256 recorded before proofs).
    - When `std::core` is present, live Gate 1 proves extracted physical
      `std::core` storage (`extract-native-storage` → `E0 validation-mono-encode
@@ -37,7 +35,7 @@ subprocess tree.
 3. **Split backend & private link (Steps 7–8)**:
    - Re-verifies `sha256(orig-linked.mir3)` unchanged, runs the split backend
      (`split-without-generic` → ghost erase + merge → prune → `prepare-storage-input`
-     + prune or `prune-expand`/`restore` → `plan-storage` + `mir-lists` + checked
+     + prune or `prune-expand`/`restore` → `plan-storage` + E0 `pass lower-lists` + checked
      storage link `2 1` when needed → `mono-ownership` + restore → `E0 pass verify`
      `OK\n` → final prune → plain LLVM emit with strict IR check), hashes
      `program.ll`, and links `seed.elf` via `seed-verify --link-seed`
