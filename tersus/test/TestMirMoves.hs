@@ -78,7 +78,7 @@ buildProbe = do
                                 llvm <- Native.runWithInput emitter mirText
                                 case llvm of
                                     Error e -> pure (Error e)
-                                    Ok ir -> Native.buildExecutable output ir
+                                    Ok ir -> Native.buildExecutableFast [] output ir
                 (Error e, _) -> pure (Error e)
                 (_, Error e) -> pure (Error e)
   where
@@ -188,10 +188,15 @@ runAll (act : rest) = do
         Just err -> pure (Just err)
         Nothing -> runAll rest
 
+runAllPar :: [IO TestResult] -> IO TestResult
+runAllPar actions = do
+    results <- boundedConcurrently 2 actions
+    pure (foldr (\r acc -> case r of Just err -> Just err; Nothing -> acc) Nothing results)
+
 stdModulesParity :: IO TestResult
 stdModulesParity = case libPackage of
     Error e -> pure (Just ("libPackage failed: " ++ e))
-    Ok pkg -> runAll
+    Ok pkg -> runAllPar
         [ case res of
             Error e -> pure (Just ("std::" ++ name ++ " not lowered: " ++ e))
             Ok lowered -> compareFinishLowered ("std::" ++ name) lowered
@@ -222,7 +227,7 @@ examplesParity = do
                     ]
 
 compilerPackagesParity :: IO TestResult
-compilerPackagesParity = runAll
+compilerPackagesParity = runAllPar
     [ checkPkg "lib/mir/mir_reader/mir_reader.tersus"
     , checkPkg "lib/mir/mir_verify/mir_verify.tersus"
     , checkPkg "lib/mir/mir_erase/mir_erase.tersus"
