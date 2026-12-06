@@ -54,7 +54,7 @@ import qualified MirHousekeeping as Housekeeping
 import MirEval (MirValue, runProgram)
 import ValidatorNative (validateCompiled, validateCompiledUsing, prepareCheckedBootstrap)
 import qualified ParserSeed
-import Seed (cachedParserSeedWith, frontendSeedOverride, selectExplicitFrontendSeed, selectParserSeedForSnapshotWith)
+import Seed (frontendSeedOverride, selectExplicitFrontendSeed)
 import System.Environment (lookupEnv)
 import MirCopies (withoutGeneric)
 import System.IO.Unsafe (unsafePerformIO)
@@ -317,23 +317,19 @@ compileSourceInputWith finish options file source = do
                     Nothing -> do
                         result <- selectExplicitFrontendSeed path
                         pure (Just result, result)
-                parser = ParserSeed.newImportPrefixParserWith (selectParserSeedForSnapshotWith frontend)
+                parser = ParserSeed.newImportPrefixParserWith frontend
             snapshot <- Mod.captureSnapshotWithParser parser options file source
             case snapshot of
                 Left e -> pure (Error e)
                 Right pkg -> do
-                    reader <- cachedParserSeedWith frontend
-                    case reader of
-                        Error e -> pure (Error (ParserSeed.failure e))
-                        Ok _ -> do
-                            ready <- prepareCheckedBootstrap frontend
-                            case ready of
-                                Error e -> pure (Error e)
-                                Ok inputs -> do
-                                    let linked = compileModulesUsing (Housekeeping.bootstrapPackageLoader inputs)
-                                            (Housekeeping.bootstrapLibraries inputs) pkg `bindResult` lowerCompiledPackage
-                                    finishProgram inputs (linkedToProgram (validateCompiledUsing inputs)
-                                            (Housekeeping.eraseGhostsUsing inputs) linked)
+                    ready <- prepareCheckedBootstrap frontend
+                    case ready of
+                        Error e -> pure (Error e)
+                        Ok inputs -> do
+                            let linked = compileModulesUsing (Housekeeping.bootstrapPackageLoader inputs)
+                                    (Housekeeping.bootstrapLibraries inputs) pkg `bindResult` lowerCompiledPackage
+                            finishProgram inputs (linkedToProgram (validateCompiledUsing inputs)
+                                    (Housekeeping.eraseGhostsUsing inputs) linked)
         _ -> do
             snapshot <- Mod.captureSnapshot options file source
             case snapshot of

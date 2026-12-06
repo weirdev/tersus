@@ -22,7 +22,7 @@ import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import Hash (fingerprint)
 import PreludeSource (mirPackageFiles, validationPackageFiles)
-import Seed (compilerSnapshotHash, parserSeedHash)
+import Seed (compilerSnapshotHash, frontendSeedHash)
 import qualified TestMirReader
 import TestNative (runExecutableBytes)
 import qualified Seed
@@ -89,7 +89,7 @@ testPhase1Cache = TestList "testPhase1Cache"
 nativeSnapshotReuse :: IO TestResult
 nativeSnapshotReuse = withToolsCacheHome $ \home -> do
     python <- findExecutable "python3"
-    parser <- Seed.cachedParserSeed
+    parser <- Seed.cachedFrontendSeed
     case (python, parser) of
         (Nothing, _) -> pure (Just "python3 is required for the private P0 request observer")
         (_, Error err) -> pure (Just err)
@@ -132,9 +132,9 @@ nativeSnapshotReuse = withToolsCacheHome $ \home -> do
                 writeFile entry "return 2;"
                 writeFile (takeDirectory entry </> "package.tersus") "noPrelude = false;"
                 marked <- request
-                let brokenSeed = home </> "invalid-parser-override.ll"
-                writeFile brokenSeed "not a pinned parser seed"
-                wrongProducer <- withCacheVariable "TERSUS_PARSER_SEED_FILE" brokenSeed request
+                let brokenSeed = home </> "invalid-frontend-override.ll"
+                writeFile brokenSeed "not a pinned frontend seed"
+                wrongProducer <- withCacheVariable "TERSUS_FRONTEND_SEED_FILE" brokenSeed request
                 wrongEmitter <- withCacheVariable "TERSUS_SEED_FILE" brokenSeed request
                 let noise = takeDirectory entry </> "noise" </> "noise.tersus"
                 createDirectoryIfMissing True (takeDirectory noise)
@@ -146,13 +146,13 @@ nativeSnapshotReuse = withToolsCacheHome $ \home -> do
                     [ namedResult "native first/second key" (case (first, second) of
                         (Ok a, Ok b) -> testAssertEq a b
                         other -> Just (show other))
-                    , namedResult "native warm P0 body requests" (testAssertEq after before)
+                    , namedResult "native warm F0 body requests" (testAssertEq after before)
                     , case (second, changed) of (Ok a, Ok b) -> testAssertTrue (a /= b); other -> Just (show other)
                     , testAssertEq actual (ExitSuccess, "2\n", "")
                     , testAssertErrorContains "Could not prove:" refused
                     , case (changed, marked) of (Ok a, Ok b) -> testAssertTrue (a /= b); other -> Just (show other)
                     , testAssertErrorContains "Parser tool failure:" wrongProducer
-                    , testAssertErrorContains "does not match bootstrap/parser.sha256" wrongProducer
+                    , testAssertErrorContains "does not match bootstrap/frontend.sha256" wrongProducer
                     , case wrongEmitter of
                         Error err | "Could not verify the native test build identity or seed overrides" `isInfixOf` err
                             || "does not match bootstrap/emitter.sha256" `isInfixOf` err -> Nothing
@@ -636,7 +636,7 @@ nativeLocalEmitterKey = do
             let bootstrap = home </> "bootstrap"
             createDirectoryIfMissing True bootstrap
             copyFileCloexec source (bootstrap </> "emitter.ll")
-            withCurrentDirectory home $ without "TERSUS_SEED_FILE" $ without "TERSUS_FRONTEND_SEED_FILE" $ without "TERSUS_PARSER_SEED_FILE" $ without "TERSUS_RUNTIME_SEED_FILE" $ do
+            withCurrentDirectory home $ without "TERSUS_SEED_FILE" $ without "TERSUS_FRONTEND_SEED_FILE" $ without "TERSUS_RUNTIME_SEED_FILE" $ do
                 first <- nativeCacheKey ["local-emitter"]
                 case first of
                     Error e -> pure (Just e)
@@ -747,7 +747,7 @@ binaryRuntimeScopes = withCacheHome $ \home -> do
         refused = Error "expected changed override"
     first <- sharedProgram stage source (pure (Ok richProgram))
     writeFile (home </> "wrong-seed") "not a verified seed"
-    seedMiss <- withCacheVariable "TERSUS_PARSER_SEED_FILE" (home </> "wrong-seed") $ do
+    seedMiss <- withCacheVariable "TERSUS_FRONTEND_SEED_FILE" (home </> "wrong-seed") $ do
         file <- sharedProgramCacheFile stage source
         result <- sharedProgram stage source (pure refused)
         pure (file, result)
@@ -1847,7 +1847,7 @@ testStorageErasureRetry = TestList "testStorageErasureRetry"
 
 storageRetry :: IO TestResult
 storageRetry = withNativeHome $ \home -> do
-    seeds <- sequence [Seed.cachedParserSeed, Seed.cachedSeed, Seed.cachedFrontendSeed]
+    seeds <- sequence [Seed.cachedSeed, Seed.cachedFrontendSeed]
     case [e | Error e <- seeds] of
         e : _ -> pure (Just e)
         [] -> do
@@ -1867,13 +1867,13 @@ storageRetryProbe :: IO TestResult
 storageRetryProbe = do
     Just home <- lookupEnv "XDG_CACHE_HOME"
     let broken = home </> "broken-seed.ll"
-        parser = home </> "tersus" </> ("parser-seed-" ++ parserSeedHash)
+        frontend = home </> "tersus" </> ("frontend-seed-" ++ frontendSeedHash)
         emitter = home </> "tersus" </> ("seed-" ++ Seed.seedHash)
         withBroken variable exe action = bracket_ (renameFile exe (exe ++ ".good")) (renameFile (exe ++ ".good") exe) $ do
             previous <- lookupEnv variable
             bracket_ (setEnv variable broken) (maybe (unsetEnv variable) (setEnv variable) previous) action
     writeFile broken "not the pinned seed\n"
-    parserFailed <- withBroken "TERSUS_PARSER_SEED_FILE" parser MirHousekeeping.listLibrary
+    frontendFailed <- withBroken "TERSUS_FRONTEND_SEED_FILE" frontend MirHousekeeping.listLibrary
     passFailed <- bracket_ (renameFile emitter (emitter ++ ".good")) (renameFile (emitter ++ ".good") emitter) $ do
         writeFile emitter (unlines
             [ "#!/bin/sh"
@@ -1894,7 +1894,7 @@ storageRetryProbe = do
     warmFailed <- withBroken "TERSUS_SEED_FILE" emitter MirHousekeeping.listLibrary
     warmRepaired <- MirHousekeeping.listLibrary
     pure $ firstFailure
-        [ refusedWith "does not match bootstrap/parser.sha256" parserFailed
+        [ refusedWith "does not match bootstrap/frontend.sha256" frontendFailed
         , case passFailed of
             Error e -> testAssertEq e "Validation failed: storage erasure refusal fixture"
             Ok _ -> Just "storage erasure fell back after E0 refused"
@@ -2741,7 +2741,7 @@ copyCompiledTools from to = do
 
 compiledToolName :: String -> Bool
 compiledToolName name = any (`isPrefixOf` name)
-    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "parser-seed-", "frontend-", "tersus-parser-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]
+    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "frontend-", "tersus-parser-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]
     && not (".lock" `isInfixOf` name)
 
 withCacheHome :: (FilePath -> IO a) -> IO a
@@ -2845,7 +2845,7 @@ primeBootstrapTools home = do
                         exists <- doesFileExist output
                         when (not exists) (copyCacheFile (source </> name) output))
                         [name | name <- names, '.' `notElem` name || ("frontend-" `isPrefixOf` name && ".ll" `isSuffixOf` name),
-                            any (`isPrefixOf` name) ["seed-", "parser-seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "tersus-parser-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
+                            any (`isPrefixOf` name) ["seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "tersus-parser-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 packageProcesses :: IO TestResult
 packageProcesses = do

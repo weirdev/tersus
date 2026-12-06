@@ -16,7 +16,7 @@ import qualified TersusParser
 import MirHousekeeping (cachedEmitter, toolProgram, validationEntry)
 import Native (availableProcessors, runWithInputFull)
 import ParsedFile (Decls (..), Import (..), ParsedFile (..), emptyDecls, locating)
-import Seed (cachedParserSeed)
+import Seed (cachedFrontendSeed)
 import qualified FileParserProtocol as File
 import PreludeSource (elaboratePackageFiles, toolPackageFiles, validationPackageFiles)
 import qualified Modules
@@ -332,7 +332,7 @@ parserWireOracle program input = case runProgramStreams input program of
 testParserOracle :: Test
 testParserOracle = TestList "testParserOracle"
     [ TestCase "current native parser matches the MIR oracle on exact wire replies" $ do
-        seed <- cachedParserSeed
+        seed <- cachedFrontendSeed
         case seed of
             Error e -> pure (Just e)
             Ok _ -> case toolProgram "lib/parser/parser.tersus" of

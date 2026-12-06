@@ -16,7 +16,7 @@ import System.FilePath (takeFileName, (</>))
 import System.Posix.Process (getProcessID)
 
 import qualified TersusParser
-import Seed (frontendSeedHash, parserSeedHash, parserSeedSha256, parserSeedUrl, runtimeSeedHash, runtimeSeedSha256, runtimeSeedUrl)
+import Seed (frontendSeedHash, frontendSeedSha256, frontendSeedUrl, runtimeSeedHash, runtimeSeedSha256, runtimeSeedUrl)
 import Bootstrap
 import Cli (Command (..), makesIr)
 import qualified Data.Map.Strict as Map
@@ -55,7 +55,7 @@ hashShape :: IO TestResult
 hashShape =
     pure $
         if all (\h -> length h == 16 && all isHexDigit h) [seedHash, compilerSnapshotHash, runtimeSeedHash] && seedHash /= compilerSnapshotHash
-            && compilerSnapshotHash == fingerprint ([seedHash, parserSeedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, contents) -> [path, contents]) (mirPackageFiles ++ libPackageFiles) ++ [stdlibSource, compilerSourceHash])
+            && compilerSnapshotHash == fingerprint ([seedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, contents) -> [path, contents]) (mirPackageFiles ++ libPackageFiles) ++ [stdlibSource, compilerSourceHash])
             then Nothing
             else Just ("the hashes are " ++ show (seedHash, compilerSnapshotHash))
 
@@ -63,8 +63,8 @@ seedPin :: IO TestResult
 seedPin =
     pure $
         if length seedSha256 == 64 && all isHexDigit seedSha256 && seedUrl == "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 seedSha256 ++ "/emitter.ll"
-            && length parserSeedSha256 == 64 && all isHexDigit parserSeedSha256
-            && parserSeedUrl == "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 parserSeedSha256 ++ "/parser.ll"
+            && length frontendSeedSha256 == 64 && all isHexDigit frontendSeedSha256
+            && frontendSeedUrl == "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 frontendSeedSha256 ++ "/frontend.ll"
             && length runtimeSeedSha256 == 64 && all isHexDigit runtimeSeedSha256
             && runtimeSeedUrl == "https://github.com/weirdev/tersus/releases/download/bootstrap-" ++ take 12 runtimeSeedSha256 ++ "/runtime.ll"
             then Nothing
@@ -289,7 +289,7 @@ cache zero one = do
                             , case parserIdentity of
                                 Error e -> Just e
                                 Ok key -> testAssertTrue (all (`elem` names)
-                                    ["seed-" ++ seedHash, "parser-seed-" ++ parserSeedHash, takeFileName one, "tersus-parser-" ++ key])
+                                    ["seed-" ++ seedHash, "frontend-seed-" ++ frontendSeedHash, takeFileName one, "tersus-parser-" ++ key])
                             ]
                         (Error e, _) -> Just e
                         (_, Error e) -> Just e

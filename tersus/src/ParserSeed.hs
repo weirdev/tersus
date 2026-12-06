@@ -19,9 +19,9 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Exit (ExitCode (..))
 import Data.List (isPrefixOf)
 import qualified FileParserProtocol as File
-import Native (runWithInputFull)
+import Native (runCommandWithInputFull)
 import ParsedFile (Decls, ParsedFile, Import)
-import Seed (cachedParserSeed, cachedParserSeedLeaf, selectParserSeedForSnapshot)
+import Seed (cachedFrontendSeed, selectFrontendSeed)
 import Utils
 
 {-# NOINLINE parseFileWith #-}
@@ -30,20 +30,20 @@ parseFileWith declarations source = unsafePerformIO (parseFileNative declaration
 
 {-# NOINLINE parseFileWithLeaf #-}
 parseFileWithLeaf :: Decls -> String -> Either String (ParsedFile, Decls)
-parseFileWithLeaf declarations source = unsafePerformIO (parseFileWithTool cachedParserSeedLeaf declarations source)
+parseFileWithLeaf declarations source = unsafePerformIO (parseFileWithTool cachedFrontendSeed declarations source)
 
 parseFileNative :: Decls -> String -> IO (Either String (ParsedFile, Decls))
-parseFileNative = parseFileWithTool cachedParserSeed
+parseFileNative = parseFileWithTool cachedFrontendSeed
 
 parseFileWithTool :: IO (Result FilePath String) -> Decls -> String -> IO (Either String (ParsedFile, Decls))
 parseFileWithTool makeTool declarations source = responseWithTool makeTool fileResponse (File.writeFileRequest declarations source)
 
 {-# NOINLINE parseImportPrefix #-}
 parseImportPrefix :: String -> Either String [Import]
-parseImportPrefix source = unsafePerformIO (parseImportsWith cachedParserSeed source)
+parseImportPrefix source = unsafePerformIO (parseImportsWith cachedFrontendSeed source)
 
 newImportPrefixParser :: IO (String -> IO (Either String [Import]))
-newImportPrefixParser = newImportPrefixParserWith selectParserSeedForSnapshot
+newImportPrefixParser = newImportPrefixParserWith selectFrontendSeed
 
 newImportPrefixParserWith :: IO (Result FilePath String) -> IO (String -> IO (Either String [Import]))
 newImportPrefixParserWith select = do
@@ -65,7 +65,7 @@ parseImportsWith makeTool source = responseWithTool makeTool (replyResponse "imp
 
 {-# NOINLINE parseDeclarationNames #-}
 parseDeclarationNames :: String -> Either String [String]
-parseDeclarationNames source = unsafePerformIO (responseWithTool cachedParserSeed (replyResponse "names" File.readDeclarationNames) (File.writeDeclarationNamesRequest source))
+parseDeclarationNames source = unsafePerformIO (responseWithTool cachedFrontendSeed (replyResponse "names" File.readDeclarationNames) (File.writeDeclarationNamesRequest source))
 
 responseWithTool :: IO (Result FilePath String) -> (ExitCode -> String -> String -> Either String a) -> Result String String -> IO (Either String a)
 responseWithTool makeTool respond request = case request of
@@ -75,7 +75,7 @@ responseWithTool makeTool respond request = case request of
         case tool of
             Error e -> pure (Left (failure e))
             Ok exe -> do
-                (code, out, errors) <- runWithInputFull exe input
+                (code, out, errors) <- runCommandWithInputFull exe ["parse"] input
                 pure (respond code out errors)
 
 fileResponse :: ExitCode -> String -> String -> Either String (ParsedFile, Decls)

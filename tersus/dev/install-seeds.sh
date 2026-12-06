@@ -14,7 +14,7 @@ trap 'rm -rf -- "$staging"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-for seed in runtime emitter parser frontend; do
+for seed in runtime emitter frontend; do
     read -r digest _ < "$bootstrap/$seed.sha256"
     if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
         printf 'Invalid pin: %s.sha256\n' "$seed" >&2
@@ -30,7 +30,7 @@ for seed in runtime emitter parser frontend; do
         exit 1
     fi
 done
-for seed in runtime emitter parser frontend; do
+for seed in runtime emitter frontend; do
     if [[ -f $staging/$seed.ll ]]; then
         mv -fT -- "$staging/$seed.ll" "$bootstrap/$seed.ll"
     fi

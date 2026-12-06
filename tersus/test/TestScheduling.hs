@@ -32,7 +32,6 @@ import System.Timeout (timeout)
 import Data.Ord (comparing)
 import qualified Data.Map.Strict as Map
 import TestHarness (Test (..), TestResult, batchItems, testAssertEq, testAssertTrue, testCase)
-import TestParserBootstrap (testParserBootstrap, parserBootstrapGroups)
 import TestPipeline (selfHostedFamilyManifest)
 
 data Arguments = Arguments
@@ -120,7 +119,7 @@ childCapabilities jobs processors groups = max 1 (min jobs processors `div` max 
 
 -- The runners of the CI matrix (.github/workflows/ci.yml) besides the host runner
 ciShardCount :: Int
-ciShardCount = 15
+ciShardCount = 14
 
 assignShards :: Int -> [String] -> [(String, Int)]
 assignShards count names
@@ -132,7 +131,7 @@ assignShards count names
         ++ isolated
     | otherwise = [(name, index) | (index, assigned) <- zip [1 ..] (foldl' place (replicate (min count (length names)) []) ordered), name <- assigned]
   where
-    isolated = [(name, index) | (name, index) <- zip bootstrapGroups [count - 3 ..], name `elem` names]
+    isolated = [(name, index) | (name, index) <- zip bootstrapGroups [count - 2 ..], name `elem` names]
     normalShards = [index | index <- [1 .. count], index `notElem` map snd isolated]
     -- Longest first, then place where memory admission leaves the earliest finish.
     -- Co-locate groups that share the expensive nativeCopiesProbe build so cold CI builds it once instead of four times.
@@ -333,8 +332,7 @@ measuredWeights =
     , ("testParser:2/4", 65)
     , ("testParser:3/4", 158)
     , ("testParser:4/4", 61)
-    , ("testParserBootstrap:1/2", 1141)
-    , ("testParserBootstrap:2/2", 961)
+    , ("testParserBootstrap", 1300)
     , ("testParserOracle", 62)
     , ("testParserUnicode", 20)
     , ("testPhase1Cache", 121)
@@ -512,8 +510,7 @@ measuredPeaksMiB =
     , ("testParser:2/4", 4096)
     , ("testParser:3/4", 5120)
     , ("testParser:4/4", 4352)
-    , ("testParserBootstrap:1/2", 11008)
-    , ("testParserBootstrap:2/2", 6912)
+    , ("testParserBootstrap", 11008)
     , ("testParserOracle", 4352)
     , ("testParserUnicode", 2816)
     , ("testPhase1Cache", 7424)
@@ -718,18 +715,18 @@ testScheduling names batches = TestList "testScheduling"
             (Right ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "parser", "emitter"]])
     , testCase "every group belongs to exactly one shard for every tested count" $
         testAssertTrue (all complete [1 .. length names + 1])
-    , testCase "the CI shards reserve the last four for the bootstrap groups, one each" $
+    , testCase "the CI shards reserve the last three for the bootstrap groups, one each" $
         let assigned = assignShards ciShardCount names
          in testAssertTrue (and [[name | (name, shard) <- assigned, shard == index] == [group]
-                | (group, index) <- zip bootstrapGroups [ciShardCount - 3 ..]]
+                | (group, index) <- zip bootstrapGroups [ciShardCount - 2 ..]]
             && [(name, shard) | (name, shard) <- assigned, name `notElem` bootstrapGroups]
-                == assignShards (ciShardCount - 4) (filter (`notElem` bootstrapGroups) names))
+                == assignShards (ciShardCount - 3) (filter (`notElem` bootstrapGroups) names))
     , testCase "CI shard isolation retains aliases and filtered bootstrap selection" $
         testAssertTrue (all (\index ->
             selectGroupNames (Arguments Nothing ["testBootstrap"] False (Just (index, ciShardCount))) names
                 == Right ["testBootstrap" | index == ciShardCount - 1]
             && selectGroupNames (Arguments Nothing ["testParserBootstrap"] False (Just (index, ciShardCount))) names
-                == Right (["testParserBootstrap:1/2" | index == ciShardCount - 3] ++ ["testParserBootstrap:2/2" | index == ciShardCount - 2])
+                == Right ["testParserBootstrap" | index == ciShardCount - 2]
             && selectGroupNames (Arguments Nothing ["testFrontendBootstrap"] False (Just (index, ciShardCount))) names
                 == Right ["testFrontendBootstrap" | index == ciShardCount]
             && selectGroupNames (Arguments Nothing ["testNative"] False (Just (index, ciShardCount))) names
@@ -739,13 +736,12 @@ testScheduling names batches = TestList "testScheduling"
         let c = ciShardCount
          in testAssertTrue
             ( assignShards c ["testBootstrap"] == [("testBootstrap", c - 1)]
-              && assignShards c ["testParserBootstrap:2/2"] == [("testParserBootstrap:2/2", c - 2)]
-              && assignShards c ["testParserBootstrap:1/2"] == [("testParserBootstrap:1/2", c - 3)]
+              && assignShards c ["testParserBootstrap"] == [("testParserBootstrap", c - 2)]
               && assignShards c ["testFrontendBootstrap"] == [("testFrontendBootstrap", c)]
-              && assignShards c ["testParserBootstrap:2/2", "newA", "newB", "newC", "newD", "newE", "newF", "newG"]
-                  == [("newA", 1), ("newB", 2), ("newC", 3), ("newD", 4), ("newE", 5), ("newF", 6), ("newG", 7), ("testParserBootstrap:2/2", c - 2)]
-              && assignShards c ["testBootstrap", "testParserBootstrap:1/2", "testParserBootstrap:2/2"]
-                  == [("testParserBootstrap:1/2", c - 3), ("testParserBootstrap:2/2", c - 2), ("testBootstrap", c - 1)]
+              && assignShards c ["testParserBootstrap", "newA", "newB", "newC", "newD", "newE", "newF", "newG"]
+                  == [("newA", 1), ("newB", 2), ("newC", 3), ("newD", 4), ("newE", 5), ("newF", 6), ("newG", 7), ("testParserBootstrap", c - 2)]
+              && assignShards c ["testBootstrap", "testParserBootstrap"]
+                  == [("testParserBootstrap", c - 2), ("testBootstrap", c - 1)]
               && assignShards c ["newA", "newB"] == [("newA", 1), ("newB", 2)]
               && assignShards 1 ["testBootstrap", "newA"] == [("testBootstrap", 1), ("newA", 1)]
               && sort (map snd (assignShards 2 ["testBootstrap", "newA"])) == [1, 2]
@@ -791,15 +787,6 @@ testScheduling names batches = TestList "testScheduling"
                  in all ((== 1) . length . chunks) split
                     && sort (concatMap chunks split) == ["1/4", "2/4", "3/4", "4/4"]
             else True) batches)
-    , testCase "parser bootstrap partitions retain the original ten cold and four primed cases" $
-        testAssertTrue (map (length . leafPaths) parserBootstrapGroups == [10,4]
-            && sort (concatMap (map (drop 1) . leafPaths) parserBootstrapGroups) == sort (leafPaths testParserBootstrap)
-            && map last (leafPaths (last parserBootstrapGroups))
-                == ["default whole Pipeline refuses failed native bootstrap", "public emitter bootstrap failures repair before tool and library CAF initialization", "same-process transient failures repair without stale library or executable caches", "P0 P1 current-source fixpoint regenerates identical IR and P2 behavior"])
-    , testCase "parser bootstrap aliases and child names select the two registered partitions" $
-        testAssertTrue (aliasComplete (testParserBootstrap, parserBootstrapGroups)
-            && all (\batch -> selectGroupNames (Arguments Nothing [groupName batch] True Nothing) names
-                == Right [groupName batch]) parserBootstrapGroups)
     , testCase "all old leaf paths occur exactly once in the registered batches" $
         testAssertTrue (all (\(original, split) ->
             sort (leafPaths original) == sort (concatMap (map (drop 1) . leafPaths) split)) batches)
@@ -812,8 +799,7 @@ testScheduling names batches = TestList "testScheduling"
     -- the measured values themselves.
     , testCase "batched and measured tail groups retain weights above the unprofiled fallback" $
         testAssertTrue (all (> 1) ([groupWeight (groupName batch) | (_, split) <- batches, batch <- split]
-                ++ map groupWeight ["testParity:validation:1/4", "testParity:validation:2/4", "testParity:validation:3/4", "testParity:validation:4/4", "testParity:mirReader", "testMirData", "testOwnership", "testMirEmitPrograms"]
-                ++ map (groupWeight . groupName) parserBootstrapGroups)
+                ++ map groupWeight ["testParity:validation:1/4", "testParity:validation:2/4", "testParity:validation:3/4", "testParity:validation:4/4", "testParity:mirReader", "testMirData", "testOwnership", "testMirEmitPrograms", "testParserBootstrap"])
             && all (> 0) (map groupWeight names))
     , testCase "old aliases expand to all batches without duplicates" $
         testAssertTrue (all aliasComplete batches)
@@ -966,6 +952,6 @@ testScheduling names batches = TestList "testScheduling"
     isLeft (Left _) = True
     isLeft (Right _) = False
 
--- (in the order of the last four CI shards they are given)
+-- (in the order of the last three CI shards they are given)
 bootstrapGroups :: [String]
-bootstrapGroups = ["testParserBootstrap:1/2", "testParserBootstrap:2/2", "testBootstrap", "testFrontendBootstrap"]
+bootstrapGroups = ["testParserBootstrap", "testBootstrap", "testFrontendBootstrap"]

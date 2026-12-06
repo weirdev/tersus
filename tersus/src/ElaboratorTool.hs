@@ -47,8 +47,7 @@ import {-# SOURCE #-} ElaboratorNative (frontendStage, productionTools)
 import Hash (fingerprint)
 import Native (availableProcessors, raiseStack, spawnShared, stopOwnedProcess, withPipeReader)
 import PreludeSource (elaboratePackageFiles, frontendSeedSources)
-import qualified ParserSeed
-import Seed (cachedFrontendSeed, cachedParserSeed, cachedParserSeedWith, selectFrontendSeed)
+import Seed (cachedFrontendSeed, selectFrontendSeed)
 import Utils
 
 data Worker = Worker
@@ -335,8 +334,7 @@ bootstrapLoader :: Loader
 bootstrapLoader = withStageLoader (stageExecutable 0)
 
 bootstrapLoaderFor :: FilePath -> Loader
-bootstrapLoaderFor executable = withStageLoaderUsing (cachedParserSeedWith (pure selected)) (pure selected)
-  where selected = Ok executable
+bootstrapLoaderFor executable = withStageLoader (pure (Ok executable))
 
 -- (a program or package it loads is checked and validated next, with the tools made beforehand, side by side; a tool
 -- that fails refuses the load in its own words)
@@ -365,9 +363,9 @@ sourceToolsReady = unsafePerformIO (newMVar False)
 sourceTools :: IO (Result () String)
 sourceTools = modifyMVar sourceToolsReady $ \ready ->
     if ready then pure (True, Ok ()) else do
-        reader <- cachedParserSeed
-        made <- case reader of
-            Error e -> pure (Error (ParserSeed.failure e))
+        frontend <- cachedFrontendSeed
+        made <- case frontend of
+            Error e -> pure (Error (toolFailurePrefix ++ e))
             Ok _ -> productionTools
         pure (succeeded made, made)
   where
@@ -376,20 +374,12 @@ sourceTools = modifyMVar sourceToolsReady $ \ready ->
 
 {-# NOINLINE withStageLoader #-}
 withStageLoader :: IO (Result FilePath String) -> Loader
-withStageLoader = withStageLoaderUsing cachedParserSeed
-
-{-# NOINLINE withStageLoaderUsing #-}
-withStageLoaderUsing :: IO (Result FilePath String) -> IO (Result FilePath String) -> Loader
-withStageLoaderUsing parser selectExecutable rq = unsafePerformIO $ do
-    -- (a request carries the builtin table, which P0 reads from lib/stdlib.tersus)
-    reader <- parser
-    case reader of
-        Error e -> pure (NotLoaded (ParserSeed.failure e))
-        Ok _ -> do
-            exe <- selectExecutable
-            case exe of
-                Ok path -> loaded <$> runLoader path rq
-                Error e -> pure (NotLoaded (toolFailurePrefix ++ e))
+withStageLoader selectExecutable rq = unsafePerformIO $ do
+    -- (a request carries the builtin table, which F0's parse mode reads from lib/stdlib.tersus)
+    exe <- selectExecutable
+    case exe of
+        Ok path -> loaded <$> runLoader path rq
+        Error e -> pure (NotLoaded (toolFailurePrefix ++ e))
 
 -- The executable as the compiler's elaborator. An answer it cannot give refuses the module, with a reason that says
 -- the tool failed, rather than being taken for the program's fault or answered by another elaborator.

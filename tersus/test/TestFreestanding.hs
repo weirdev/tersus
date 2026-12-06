@@ -33,7 +33,7 @@ import Freestanding
 import MirHousekeeping (cachedParser, emitFusedWith)
 import Native (runCommandWithInputFull, runtimeSeedBytes, runtimeSeedFile, seedBytes)
 import Pipeline (compileSourceNoPrelude, prepareForNative, validatedSourceNoPrelude)
-import Seed (cachedFrontendSeed, cachedParserSeed)
+import Seed (cachedFrontendSeed)
 import TestHarness
 import Utils (Result (..), bindResult)
 
@@ -118,7 +118,7 @@ testSeedInstaller verifier digest = withSeedTestDirectory $ \dir -> do
         bin = dir </> "bin"
         script = dev </> "install-seeds.sh"
         curl = bin </> "curl"
-        seeds = ["runtime", "emitter", "parser", "frontend"]
+        seeds = ["runtime", "emitter", "frontend"]
         pin name = bootstrap </> name ++ ".sha256"
         seed name = bootstrap </> name ++ ".ll"
         install = readCreateProcessWithExitCode (proc "bash" [script, verifier]){cwd = Just dir} ""
@@ -129,7 +129,7 @@ testSeedInstaller verifier digest = withSeedTestDirectory $ \dir -> do
             , "while [[ $1 != --output ]]; do shift; done"
             , "case $3 in"
             , "  " ++ release ++ "/frontend.ll) printf " ++ frontend ++ " > \"$2\" ;;"
-            , "  " ++ release ++ "/runtime.ll|" ++ release ++ "/emitter.ll|" ++ release ++ "/parser.ll) printf abc > \"$2\" ;;"
+            , "  " ++ release ++ "/runtime.ll|" ++ release ++ "/emitter.ll) printf abc > \"$2\" ;;"
             , "  *) exit 99 ;;"
             , "esac"
             ]
@@ -148,8 +148,8 @@ testSeedInstaller verifier digest = withSeedTestDirectory $ \dir -> do
             writeFile curl "#!/bin/bash\nexit 99\n"
             reused <- install
             pure $ testAssertTrue (badCode == ExitFailure 1 && "Downloaded frontend.ll did not verify" `isInfixOf` badErr)
-                <> testAssertEq published (replicate 4 False)
-                <> testAssertEq installed (replicate 4 (BC.pack "abc"))
+                <> testAssertEq published (replicate 3 False)
+                <> testAssertEq installed (replicate 3 (BC.pack "abc"))
                 <> testAssertEq reused (ExitSuccess, "", "")
 
 expectFreestanding :: Bool -> Bool -> String -> [String] -> String -> (ExitCode -> String -> String -> Maybe String) -> IO (Maybe String)
@@ -795,7 +795,6 @@ testFreestanding =
                 results <- sequence
                     [ checkTool "emitter-seed" cachedSeed
                     , checkTool "emitter" cachedEmitter
-                    , checkTool "parser-seed" cachedParserSeed
                     , checkTool "frontend-seed" cachedFrontendSeed
                     , checkTool "parser" cachedParser
                     ]

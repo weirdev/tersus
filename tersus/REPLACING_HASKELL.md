@@ -632,9 +632,9 @@ read; `PackageCompile` sends the request, assembles the modules the answer
 gives and finishes the units it lowered them to; `LibPackage` keeps the compiled
 libraries, selection and catalog, filled from the `libraries` answer, because
 `Link` links in Haskell; `TersusParser`, `ParserSeed` and `FileParserProtocol` run
-P1 and P0 for the parser's own tests, its fixpoint, `dev/parser-seed` and
-`StdLibDefs` (they stay in the library, which the tests and the seed drivers
-link). The module request's `package` section is gone on both sides. The CLI
+P1 and F0's `parse` mode for the parser's own tests, snapshot import prefixes,
+and `StdLibDefs` (there is no separate `parser.ll` seed or `dev/parser-seed`).
+The module request's `package` section is gone on both sides. The CLI
 compiles a package from one `package` load of its snapshot.
 
 The parser's Unicode classifier (`lib/data/unicode/unicode.tersus`) is checked
@@ -762,7 +762,6 @@ absolute paths:
 seeds=/absolute/path/to/tersus/bootstrap
 export TERSUS_RUNTIME_SEED_FILE="$seeds/runtime.ll"
 export TERSUS_SEED_FILE="$seeds/emitter.ll"
-export TERSUS_PARSER_SEED_FILE="$seeds/parser.ll"
 export TERSUS_FRONTEND_SEED_FILE="$seeds/frontend.ll"
 ```
 

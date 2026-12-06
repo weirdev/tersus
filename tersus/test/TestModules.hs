@@ -506,7 +506,7 @@ testSnapshotToolFailure = TestCase "snapshot capture refuses a parser tool failu
     (home, handle) <- openTempFile tmp "tersus-snapshot-tool"
     hClose handle
     removeFile home
-    let seeds = ["TERSUS_PARSER_SEED_FILE", "TERSUS_SEED_FILE", "TERSUS_FRONTEND_SEED_FILE", "TERSUS_RUNTIME_SEED_FILE"]
+    let seeds = ["TERSUS_SEED_FILE", "TERSUS_FRONTEND_SEED_FILE", "TERSUS_RUNTIME_SEED_FILE"]
         variables = "XDG_CACHE_HOME" : seeds
         badSeed = home </> "bad.ll"
     saved <- mapM lookupEnv variables

@@ -99,8 +99,8 @@ import MirPass (programData, runPassWith, runMonoOwnershipPassWith, runPruneExpa
 import MirLists (ownerSourceId, hasLists, lowerLists)
 import MirOwnershipData (ownershipInput, restoreOwnership)
 import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, cachedProgram, cachedProgramWithArtifacts, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, parallelBuilds, runWithInput, runtimeIdentity)
-import Seed (emitterSeedFile, seedSha256, frontendSeedSha256, parserSeedSha256,
-    cachedFrontendSeed, cachedSeed, cachedParserSeedWith, seedHash)
+import Seed (emitterSeedFile, seedSha256, frontendSeedSha256,
+    cachedFrontendSeed, cachedSeed, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
 import BuiltinTable (builtinTableText)
 import Compile (lowerSource)
@@ -445,8 +445,8 @@ housekeepingBox = unsafePerformIO (newMVar Nothing)
 -- Fail before forcing or memoizing any library/tool CAF on invalid seeds.
 housekeepingEmitterUsing :: BootstrapInputs -> IO (Result FilePath String)
 housekeepingEmitterUsing inputs = do
-    parser <- cachedParserSeedWith (bootstrapExecutable inputs)
-    zero <- case parser of
+    frontend <- bootstrapExecutable inputs
+    zero <- case frontend of
         Error e -> pure (Error e)
         Ok _ -> cachedSeed
     case zero of
@@ -497,15 +497,11 @@ prepareBootstrapSelecting frontend = do
     case ready of
         Error e -> pure (Error e)
         Ok () -> do
-            built <- parallelBuilds [parserThenEmitter, frontend]
+            built <- parallelBuilds [cachedSeed, frontend]
             pure $ case built of
                 [Error e, _] -> Error e
                 [Ok _, selected] -> selected
                 _ -> Error "incomplete seed bootstrap"
-  where
-    parserThenEmitter = do
-        parser <- cachedParserSeedWith frontend
-        case parser of Error e -> pure (Error e); Ok _ -> cachedSeed
 
 -- On a cold cache where the emitter association does not match, overlap the three single-threaded
 -- frontend+seed preparations (emitter, validator, parser) across cores before building executables.
@@ -646,7 +642,7 @@ preparationSnapshot :: String
 preparationSnapshot = fingerprint (seedHash : preparationInputs)
 
 preparationInputs :: [String]
-preparationInputs = [show (emitterSourceFiles, seedSha256, parserSeedSha256, frontendSeedSha256, frontendSeedSources, runtimeIdentity)]
+preparationInputs = [show (emitterSourceFiles, seedSha256, frontendSeedSha256, frontendSeedSources, runtimeIdentity)]
 
 emitterConstruction :: IO (Result (Maybe String) String)
 emitterConstruction = pure capturedEmitterConstruction

@@ -169,7 +169,6 @@ allGroups :: [Test]
 allGroups = concatMap registered originalGroups
   where
     registered original
-        | groupName original == "testParserBootstrap" = parserBootstrapGroups
         | groupName original == "testHostValidation" = hostValidationGroups
         | groupName original == "testParity" = parityGroups
         | groupName original == "testNativeStorageModules" = nativeStorageModuleGroups
@@ -320,7 +319,7 @@ runInProcess overlap selected = do
     pure (summary, True)
   where
     runGroup group
-        | "testParserBootstrap:" `isPrefixOf` groupName group = withParserBootstrapFixture (groupName group) overlap (runTest [] group)
+        | groupName group == "testParserBootstrap" = withParserBootstrapFixture (groupName group) overlap (runTest [] group)
         | otherwise = runTest [] group
 
 -- Each group runs in a process of its own, so that a group's temporary files, locale and environment are its own, and
@@ -348,7 +347,7 @@ runInParallel jobs names = do
     putStrLn ("Running " ++ show (length names) ++ " test groups in " ++ show jobs ++ " processes")
     -- Warm seeds, emitter, checked validator, and parser in one short-lived child process before spawning
     -- multi-group workers so parallel cold preparations overlap across cores and free their heap first.
-    when (jobs > 1 && length names >= 4 && not (any (`elem` ["testBootstrap", "testParserBootstrap:1/2", "testFrontendBootstrap"]) names)) $ do
+    when (jobs > 1 && length names >= 4 && not (any (`elem` ["testBootstrap", "testParserBootstrap", "testFrontendBootstrap"]) names)) $ do
         let warmEnv = ("TERSUS_TEST_WARM_TOOLS", "1") : [(key, value) | (key, value) <- environment, key /= "TERSUS_TEST_WARM_TOOLS"]
             warmCmd = (proc self ["+RTS", "-N" ++ show (max 1 processors), "-qg", "-A128m", "-n4m", "-RTS"]){env = Just warmEnv}
         void (try (readProcessOutput warmCmd "") :: IO (Either SomeException (ExitCode, String, String)))
@@ -371,7 +370,7 @@ runInParallel jobs names = do
                         -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name
-                            compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name || name == "testMirMoves" || name == "testSharedCache:2/4" || name == "testModules:1/4" || name == "testParserBootstrap:2/2"
+                            compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name || name == "testMirMoves" || name == "testSharedCache:2/4" || name == "testModules:1/4" || name == "testParserBootstrap"
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-F1.3" | host] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host || liveDiagnostics == Just "1" then readWorkerOutput command else readProcessOutput command "")

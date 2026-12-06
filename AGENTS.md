@@ -146,13 +146,11 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
   published seed instead of making the emitter from source (`STEP31.md`). CI's
   run on a push to master commits the association it certified for that
   commit when it differs; a PR that reseeds writes the digest alone.
-- `tersus/bootstrap/parser.sha256`: the SHA-256 pin of the native parser LLVM
-  seed; `TERSUS_PARSER_SEED_FILE` supplies verified local bytes before release.
 - `tersus/bootstrap/frontend.sha256`: the SHA-256 pin of the elaborator's LLVM
   seed (F0), then the fingerprint of the sources it was made from;
   `TERSUS_FRONTEND_SEED_FILE` supplies verified local bytes. The compiler
-  type-checks with F0 (see the elaborator seed under Build, Test, and
-  Development Commands).
+  type-checks and answers parser requests (`parse` mode) with F0 (see the
+  elaborator seed under Build, Test, and Development Commands).
 - `tersus/test/`: regression tests. `TestTersus.hs` runs the test groups; the
   groups live in `TestBasics`, `TestValidation`, `TestProofs`, `TestControl`,
   `TestData`, `TestPipeline`, `TestNative`, `TestOwnership`, `TestTraits`,
@@ -244,15 +242,14 @@ Work from `tersus/`.
   to the new seed and the same commit gives the same bytes. Never write into a
   seed file the running compiler is using.
 - Production parsing is in process in the elaborator written in Tersus, which
-  imports the parser's grammar (`lib/parser/syntax/`); the parser executables
-  P1 (current sources) and P0 (pinned seed) answer the file protocol for the
-  parser's tests and fixpoint. `StdLibDefs` and the snapshot's import prefixes
-  use the pinned native P0 leaf;
-  there is no Haskell grammar or fallback. Building Haskell needs no clang
-  or network; the first language parse needs clang and verified parser/emitter
-  seeds. The parser seed override is `TERSUS_PARSER_SEED_FILE` (the emitter's
-  remains `TERSUS_SEED_FILE`). `AST_DATA.md` describes seed regeneration through
-  the exact prepared parser package and its P0/P1/P2 fixpoint.
+  imports the parser's grammar (`lib/parser/syntax/`) and also answers the
+  standalone parser file protocol via `parse` mode (`frontend-seed parse`); the
+  standalone parser executable P1 (`lib/parser/parser.tersus`) remains for
+  parser tests. `StdLibDefs` and the snapshot's import prefixes use F0's
+  `parse` mode (`cachedFrontendSeed`); there is no separate parser seed and no
+  Haskell grammar or fallback. Building Haskell needs no clang or network; the
+  first language parse needs clang and verified frontend/emitter/runtime seeds
+  (`TERSUS_FRONTEND_SEED_FILE`, `TERSUS_SEED_FILE`, `TERSUS_RUNTIME_SEED_FILE`).
 - `stack test`: run the custom Haskell test harness in `test/TestTersus.hs`,
   which runs each registered group in a process of its own, with its share
   of the processors (`-N1` when a runner has more groups than workers);
@@ -269,11 +266,10 @@ Work from `tersus/`.
   in each process to preserve sharing in its program; they can run on different
   shards. The linked emitter checks share one snapshot and worker. Native
   memory-limit cases stay ordered in one batch.
-  `testBootstrap` remains one private cold group. Parser bootstrap registers
-  `testParserBootstrap:1/2` for the genuine cold/refusal/reuse checks and
-  `testParserBootstrap:2/2` for repair and fixpoint checks from independent
-  private copies of the runner's ordinary tool cache. Ordinary preparation
-  is counted in the latter group and never credited to the cold pair.
+  `testBootstrap`, `testParserBootstrap` (cold/refusal/reuse/repair checks
+  over the unified frontend and emitter seeds), and `testFrontendBootstrap`
+  (F0/F1/F2 elaborator+parser fixpoint) each run on their own reserved CI
+  runner (three bootstrap runners plus eleven ordinary runners = 14 shards).
   `testParity` registers `testParity:validation:1/4` through `testParity:validation:4/4`
   (the compiled and interpreted validator compared over the corpus, split in
   four) and `testParity:mirReader` (the Tersus MIR reader's round trips), which

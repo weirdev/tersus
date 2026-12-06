@@ -521,17 +521,17 @@ order above; nodes a failed speculation built are unreachable and dropped.
 
 The parser's grammar is a library module, `lib/parser/syntax/syntax.tersus`, with
 `parser.tersus` a driver of three lines that runs its request loop: the elaborator
-imports the library and parses in process (Loading, above), and the driver
-answers the file protocol below. The host (`src/TersusParser.hs`) runs the current
-packaged parser as a native executable (P1). `ParserSeed` first verifies
-`bootstrap/parser.sha256` and builds its pinned LLVM seed with clang (P0). P0 reads
-the compiler's own sources where the host still parses them (`StdLibDefs` and the
-snapshot's import prefixes), and the current parser and MIR packages are loaded by
-F0 and compiled as every package is. The embedded snapshot includes package
-markers, shared data modules and `lib/data/unicode/unicode.tersus`, the
-classifiers of code points from 128 up, pinned to Unicode 15.0. The emitter seed builds current E1,
-which emits P1. `Native.cachedProgram` supplies the existing caches and build
-locks; imported source, parser pin, compiler and runtime changes rekey them.
+imports the library, parses in process (Loading, above), and also dispatches the
+file protocol below when invoked with the `parse` argument. The host
+(`src/TersusParser.hs`) runs the current packaged parser as a native executable
+(P1) for parser tests, while `ParserSeed` invokes the pinned frontend seed F0
+(`bootstrap/frontend.sha256`, `TERSUS_FRONTEND_SEED_FILE`) with `parse` for
+`StdLibDefs` and snapshot import prefixes; there is no separate parser seed.
+The embedded snapshot includes package markers, shared data modules and
+`lib/data/unicode/unicode.tersus`, the classifiers of code points from 128 up,
+pinned to Unicode 15.0. The emitter seed builds current E1, which emits P1.
+`Native.cachedProgram` supplies the existing caches and build locks; imported
+source, frontend pin, compiler and runtime changes rekey them.
 
 `TERSUS_PARSER` unset or `native` selects P1. `interpreted` explicitly runs the
 current parser's linked, type-checked bootstrap MIR, but still requires verified
@@ -711,28 +711,22 @@ previous build's output.
 ## Refreshing the parser seed
 
 Use the development seed driver, not `llvm lib/parser/parser.tersus`: it emits
-the exact prepared parser package and writes the header that names the commit,
-the classifier and package fingerprints and the emitter seed.
-From `tersus/`, with the current pinned seeds available:
+The parser's grammar lives inside the frontend seed (`bootstrap/frontend.sha256`),
+which serves parser requests via `parse` mode. Regenerate and certify it with
+`dev/frontend-seed`:
 
 ```sh
-stack run parser-seed -- /tmp/parser.ll.new "$(git rev-parse HEAD)"
-sha256sum /tmp/parser.ll.new
+stack run frontend-seed -- emit /tmp/frontend.ll.new "$(git rev-parse HEAD)"
+sha256sum /tmp/frontend.ll.new
 ```
 
-The driver uses `TersusParser.emitParserIr` to read the LLVM retained by P1's
-successful build from its exact prepared owned input. It writes provenance
-comments for the source commit, classifier/source fingerprints
-and emitter seed pin. Only a successful build and verified digest may replace
-a pin. Never redirect into a seed file used by the running compiler.
-
-Publish the exact verified bytes as `parser.ll` in a new release tagged
-`bootstrap-<first 12 digest characters>`, then put the full digest in
-`bootstrap/parser.sha256`. `TERSUS_PARSER_SEED_FILE` or the ignored
-`bootstrap/parser.ll` supplies local bytes instead; the same pin is verified.
-Parser pin changes invalidate P0, E1 and downstream tool caches. Keep the emitter
-pin unchanged unless its own fixpoint requires a new seed. The cold, concurrent,
-corrupt/missing-seed, cache-reuse and fixpoint gates must pass before release.
+Publish the verified bytes as `frontend.ll` under release
+`bootstrap-<first 12 digest characters>` and update `bootstrap/frontend.sha256`
+with the digest and `frontend-seed sources` fingerprint. `TERSUS_FRONTEND_SEED_FILE`
+or the ignored `bootstrap/frontend.ll` supplies local bytes instead; the same pin
+is verified. Frontend pin changes invalidate F0, E1, and downstream tool caches;
+the F0/F1/F2 fixpoint (`testFrontendBootstrap`) and cold/refusal/reuse/repair
+gates (`testParserBootstrap`) must pass before release.
 
 
 `testAstReader` checks small interpreted round trips and the `Plus` to `Minus`
