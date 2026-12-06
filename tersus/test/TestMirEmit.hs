@@ -261,7 +261,7 @@ checkedRecords =
                     <> testAssertEq refused (ExitSuccess, "1\n", "the input is not the MIR as data: the storage list app$Seq<Int> does not have its length and room as Ints after its address\n"))
     emitted (code, out, err) = testAssertEq (code, err) (ExitSuccess, "") <> testAssertTrue ("@tersus_main" `isInfixOf` out)
     -- (the drop function of a type calls the type's drop on the value it frees)
-    calls name (_, out, _) = ("call i64 @\"fn." ++ name ++ "\"(ptr %slot)") `isInfixOf` out
+    calls name (_, out, _) = ("call i64 @\"fn." ++ name ++ "\"(") `isInfixOf` out
     defines name (_, out, _) = any (\l -> "define " `isPrefixOf` l && ("@\"fn." ++ name ++ "\"(") `isInfixOf` l) (lines out)
     -- (a row for each declared type: its drop and its clone when the program has the conventional functions of them)
     rows text =

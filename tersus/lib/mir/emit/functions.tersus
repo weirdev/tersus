@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, isRegAggregate, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
 import mir::emit::values { Gen, blockLabel, constructorG, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
@@ -99,9 +99,16 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
             if !isAggregate(wanted) {
                 address = clone(g1.last);
                 g1 = loadAt(g1, wanted, address);
+            } else if isRegAggregate(cx, wanted) {
+                address = clone(g1.last);
+                g1 = ins(g1, "rv", "load ".then(regAggregateText(cx, wanted)).then(", ptr ").then(address));
             };
         } else {
             g1 = operandValue(g1, cx, f, wanted, argument);
+            if isRegAggregate(cx, wanted) {
+                address = clone(g1.last);
+                g1 = ins(g1, "rv", "load ".then(regAggregateText(cx, wanted)).then(", ptr ").then(address));
+            };
         };
         values = push(values, clone(g1.last));
         i = i + 1;
@@ -112,6 +119,8 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
     while j < size(values) && j < size(argTypes) [{ affirm j >= 0; affirm j <= size(values); affirm j <= size(argTypes); }] ~ {
         if j < size(ptrs) && get(ptrs, j) {
             arguments = push(arguments, "ptr ".then(get(values, j)));
+        } else if isRegAggregate(cx, get(argTypes, j)) {
+            arguments = push(arguments, regAggregateText(cx, get(argTypes, j)).then(" ").then(get(values, j)));
         } else {
             g1 = typeText(g1, get(argTypes, j));
             arguments = push(arguments, clone(g1.last).then(" ").then(get(values, j)));
@@ -120,6 +129,14 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
     };
     g2 = typeText(g1, returnType);
     result = clone(g2.last);
+    if isRegAggregate(cx, returnType) {
+        rt = regAggregateText(cx, returnType);
+        g3 = ins(g2, "c", "call ".then(rt).then(" ").then(target).then("(").then(joinWith(", ", arguments)).then(")"));
+        rv = clone(g3.last);
+        g4 = emit(g3, "store ".then(rt).then(" ").then(rv).then(", ptr ").then(slot(dest)));
+        if entry && dest = 0 { g4 = emit(g4, "store i1 true, ptr %returned"); };
+        return emit(g4, "br label %".then(blockLabel(next)));
+    };
     if isAggregate(returnType) {
         // Only route sret through a scratch temp when an argument could alias `dest`:
         // either `dest` itself is passed as an argument, or `dest`'s address was taken (`localBorrowedIn` / `lentInline`).
@@ -228,6 +245,12 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
     if !f.hasReturn { return emit(g, "ret void"); };
     ty = f.returns;
     if isAggregate(ty) {
+        if !entry && isRegAggregate(cx, ty) {
+            rt = regAggregateText(cx, ty);
+            g1 = ins(g, "v", "load ".then(rt).then(", ptr ").then(slot(0)));
+            v = clone(g1.last);
+            return emit(g1, "ret ".then(rt).then(" ").then(v));
+        };
         if returnSlotDirect(entry, f) { return emit(g, "ret void"); };
         g1 = copyWords(g, "%ret", slot(0), bytesIn(cx, ty));
         if entry {
@@ -498,9 +521,13 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
         valueType = r.text;
     };
     returnsAggregate = f.hasReturn && isAggregate(f.returns);
-    // (a value held inline comes back in room that the caller gives, as the first parameter)
+    returnsRegAgg = !entry && returnsAggregate && isRegAggregate(cx, f.returns);
+    returnsSret = returnsAggregate && !returnsRegAgg;
+    // (small 8-byte-aligned 1..3-word aggregates return in registers as [N x i64]; larger aggregates use sret)
     returnType = clone(valueType);
-    if returnsAggregate {
+    if returnsRegAgg {
+        returnType = regAggregateText(cx, f.returns);
+    } else if returnsSret {
         if entry { returnType = "i1"; } else { returnType = "void"; };
     } else {
         if entry && f.hasReturn { returnType = resultStruct(valueType); };
@@ -514,9 +541,9 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     body = emitBody(cx, entry, f);
     if size(body.error.bytes) > 0 { return failedFn(prefix.then(body.error)); };
     // a parameter that is lent and held inline is the caller's words, which the function reads where they are: it has no room of its own
-    directRet = returnsAggregate && returnSlotDirect(entry, f);
+    directRet = returnsSret && returnSlotDirect(entry, f);
     params = noStrings();
-    if returnsAggregate {
+    if returnsSret {
         if directRet { params = push(params, "ptr noalias writeonly %l.0"); } else { params = push(params, "ptr noalias writeonly %ret"); };
     };
     i = 0;
@@ -528,7 +555,9 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
             params = push(params, "ptr readonly ".then(slot(p)));
         } else {
             lt = localTypeOf(f, p);
-            if lt.ok && isAggregate(lt.ty) {
+            if lt.ok && isRegAggregate(cx, lt.ty) {
+                params = push(params, regAggregateText(cx, lt.ty).then(" %p.").then(showInt(p)));
+            } else if lt.ok && isAggregate(lt.ty) {
                 params = push(params, "ptr readonly %p.".then(showInt(p)));
             } else {
                 params = push(params, clone(get(ptexts, i)).then(" %p.").then(showInt(p)));
@@ -556,10 +585,12 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     while k < size(f.params) && k < size(ptexts) [{ affirm k >= 0; affirm k <= size(f.params); affirm k <= size(ptexts); }] ~ {
         p = get(f.params, k);
         lt = localTypeOf(f, p);
-        // (a value held inline is given by its address, and the function works on its own copy, unless it is lent)
+        // (small 1..3-word aggregates arrive by value in registers; larger ones arrive by address)
         if lt.ok {
             if !lentInline(f, p) {
-                if isAggregate(lt.ty) {
+                if isRegAggregate(cx, lt.ty) {
+                    lines = push(lines, "    store ".then(regAggregateText(cx, lt.ty)).then(" %p.").then(showInt(p)).then(", ptr ").then(slot(p)));
+                } else if isAggregate(lt.ty) {
                     lines = push(lines, "    ".then(memcpyText(slot(p), "%p.".then(showInt(p)), bytesIn(cx, lt.ty))));
                 } else {
                     lines = push(lines, "    store ".then(get(ptexts, k)).then(" %p.").then(showInt(p)).then(", ptr ").then(slot(p)));

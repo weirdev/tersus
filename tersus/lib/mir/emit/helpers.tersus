@@ -1,7 +1,37 @@
-import mir::emit::types { Ctx, Storage, cloneImplName, cloneSymbol, containsName, dropRangeSymbol, dropSymbol, fieldsLayout, functionSymbol, hasDropHelper, layoutOf, needsDrop, needsDropIn, printSymbol, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneImplName, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, fieldsLayout, functionSymbol, hasDropHelper, hasInt, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, regAggregateText, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, beforeAngle, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout };
 import data::codec::codec { Type };
 import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf };
+
+fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
+    for f in &p.functions {
+        if f.name = name {
+            if size(f.params) = 0 { return true; };
+            p0 = get(&f.params, 0);
+            return hasInt(&f.borrowed, p0) || hasInt(&f.mutBorrowed, p0);
+        };
+    };
+    return true;
+};
+
+fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &String, tag: &String) -> List<String> ~ {
+    out = noStrings();
+    if isRegAggregate(cx, t) {
+        rt = regAggregateText(cx, t);
+        argText = "ptr ".then(from);
+        if !cloneTakesPtr(cx, implName) {
+            av = clone(tag).then("a");
+            out = push(out, "    ".then(av).then(" = load ").then(rt).then(", ptr ").then(from));
+            argText = clone(rt).then(" ").then(av);
+        };
+        rv = clone(tag).then("v");
+        out = push(out, "    ".then(rv).then(" = call ").then(rt).then(" ").then(functionSymbol(implName)).then("(").then(argText).then(")"));
+        out = push(out, "    store ".then(rt).then(" ").then(rv).then(", ptr ").then(to));
+        return out;
+    };
+    out = push(out, "    call void ".then(functionSymbol(implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(")"));
+    return out;
+};
 
 // The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
 fn dropFieldLines(types: &List<TypeDecl>, p: &Program, variantIndex: Int, fields: &List<Field>, start: Int) -> List<String> ~ {
@@ -78,8 +108,16 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
     };
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
-    if size(dropOf(p, n.text).bytes) > 0 {
-        out = push(out, "    %dr = call i64 ".then(functionSymbol(dropOf(p, n.text))).then("(ptr %slot)"));
+    dropFn = dropOf(p, n.text);
+    if size(dropFn.bytes) > 0 {
+        dl = layoutOf(types, t);
+        if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
+            rt = "[".then(showInt(dl.size / 8)).then(" x i64]");
+            out = push(out, "    %dv = load ".then(rt).then(", ptr %slot"));
+            out = push(out, "    %dr = call i64 ".then(functionSymbol(dropFn)).then("(").then(rt).then(" %dv)"));
+        } else {
+            out = push(out, "    %dr = call i64 ".then(functionSymbol(dropFn)).then("(ptr %slot)"));
+        };
     };
     if isEnumKind {
         out = push(out, "    %tag = load i32, ptr %slot");
@@ -187,7 +225,7 @@ fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int
             out = push(out, "    ".then(reg).then("t = getelementptr i8, ptr %to, i64 ").then(showInt(start + offset)));
             implName = cloneImplName(cx, ct);
             if implName.ok {
-                out = push(out, "    call void ".then(functionSymbol(implName.text)).then("(ptr ").then(reg).then("t, ptr ").then(reg).then("f)"));
+                for cl in emitCloneImplCall(cx, &ct, &implName.text, clone(reg).then("t"), clone(reg).then("f"), &reg) { out = push(out, clone(cl)); };
             } else {
                 out = push(out, "    call void ".then(cloneSymbol(types, ct)).then("(ptr ").then(reg).then("t, ptr ").then(reg).then("f)"));
             };
@@ -226,7 +264,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out = push(out, "    %ctp = getelementptr i8, ptr %to, i64 %coff");
             implName = cloneImplName(cx, arr.elem);
             if implName.ok {
-                out = push(out, "    call void ".then(functionSymbol(implName.text)).then("(ptr %ctp, ptr %cfp)"));
+                for cl in emitCloneImplCall(cx, &arr.elem, &implName.text, "%ctp", "%cfp", "%ca") { out = push(out, clone(cl)); };
             } else {
                 out = push(out, "    call void ".then(cloneSymbol(types, arr.elem)).then("(ptr %ctp, ptr %cfp)"));
             };
@@ -299,7 +337,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                     out = push(out, "    %ltp = getelementptr i8, ptr %copy, i64 %loff");
                     implName = cloneImplName(cx, elem);
                     if implName.ok {
-                        out = push(out, "    call void ".then(functionSymbol(implName.text)).then("(ptr %ltp, ptr %lfp)"));
+                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%ltp", "%lfp", "%cl") { out = push(out, clone(cl)); };
                     } else {
                         out = push(out, "    call void ".then(cloneSymbol(types, elem)).then("(ptr %ltp, ptr %lfp)"));
                     };
@@ -326,7 +364,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 if isAggregate(elem) {
                     implName = cloneImplName(cx, elem);
                     if implName.ok {
-                        out = push(out, "    call void ".then(functionSymbol(implName.text)).then("(ptr %copy, ptr %heldp)"));
+                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%copy", "%heldp", "%cb") { out = push(out, clone(cl)); };
                     } else {
                         out = push(out, "    call void ".then(cloneSymbol(types, elem)).then("(ptr %copy, ptr %heldp)"));
                     };
