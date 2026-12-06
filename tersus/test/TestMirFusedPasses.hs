@@ -418,6 +418,14 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
             , "fn keep(m: &Mark) -> Int { c = clone(m); return c.n; };"
             , "return keep(Mark { n: 7 });"
             ]
+        -- 5. Empty list uses AddrNull (zero AddrAlloc 0), List::drop guards on cap > 0, and push/set on static String literals verify
+        staticStrSrc = unlines
+            [ "s = \"hello\";"
+            , "s = push(s, toByte(33));"
+            , "s = set(s, 0, toByte(72));"
+            , "xs = [];"
+            , "return size(s) + size(xs);"
+            ]
         runOpt src = case ownedSource src of
             Error e -> pure (Error e)
             Ok owned -> case writeOwnedProgram owned of
@@ -435,6 +443,7 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
     r2 <- runOpt borrowSrc
     r3 <- runOpt cloneSrc
     r4 <- runOpt effectCloneSrc
+    r5 <- runOpt staticStrSrc
     pure $ (case r1 of
         Error e -> Just e
         Ok (before, after, text) ->
@@ -464,3 +473,12 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
                     hasCloneCall = any (\b -> case M.blockTerminator b of M.Call (M.Const (M.CFn nm)) _ _ _ -> "Clone>::clone" `isInfixOf` nm; _ -> False) (Map.elems (M.fnBlocks fn))
                     hasWriteByte = any (\b -> any (\s -> case s of M.Assign _ (M.ListOp M.WriteByte _) -> True; _ -> False) (M.blockStatements b)) (Map.elems (M.fnBlocks fn))
                  in testAssertTrue (hasCloneCall || hasWriteByte))
+        `orElse` (case r5 of
+            Error e -> Just e
+            Ok (_, after, _) ->
+                let listNewFns = [fn | (nm, fn) <- Map.toList (M.progFunctions after), "std$core$storage$listNew" `isPrefixOf` nm]
+                    hasAllocZero fn = any (\b -> any (\s -> case s of M.Assign _ (M.ListOp M.AddrAlloc [M.Const (M.CInt 0)]) -> True; _ -> False) (M.blockStatements b)) (Map.elems (M.fnBlocks fn))
+                    dropFns = [fn | (nm, fn) <- Map.toList (M.progFunctions after), "<std$core$types$List as std$core$ownership$Drop>::drop" `isPrefixOf` nm]
+                    hasSwitch fn = any (\b -> case M.blockTerminator b of M.SwitchBool _ _ _ -> True; _ -> False) (Map.elems (M.fnBlocks fn))
+                 in testAssertTrue (not (null listNewFns) && not (any hasAllocZero listNewFns))
+                    `orElse` testAssertTrue (not (null dropFns) && all hasSwitch dropFns))
