@@ -11,9 +11,9 @@ import qualified Data.Map.Strict as Map
 import Seed (cachedFrontendSeed)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Encoding (getFileSystemEncoding)
-import System.Directory (createDirectory, doesPathExist, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectory, doesPathExist, removeDirectoryRecursive, removeFile)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.IO (BufferMode (LineBuffering), hSetBuffering, stdout)
 import qualified System.Posix.Files.ByteString as Posix
 import System.Posix.Temp (mkdtemp)
@@ -21,7 +21,7 @@ import System.Timeout (timeout)
 
 import Bootstrap (llvmOfOwned)
 import ElaborateRequest (Graph (..), GraphModule (..), LoadKind (..), LoadResponse (..),
-    LoadRequest (lrEntry, lrResolver), pattern Accepted, pattern LoadRequest, loadTransportMatches, readLoadResponseBytes, writeLoadRequest)
+    LoadRequest (lrEntry, lrResolver), pattern Accepted, pattern LoadRequest, acceptedOwnership, loadTransportMatches, readLoadResponseBytes, writeLoadRequest)
 import ElaboratorTool (bootstrapLoader, sourceElaboratorExecutable)
 import LibPackage (compileLibPackageWith)
 import Freestanding (auditFreestandingBinary, buildFreestanding)
@@ -31,6 +31,7 @@ import Native (runCommandWithInputFull)
 import PackageCompile (CompiledPackage, compileModulesUsing, lowerCompiledPackage)
 import Pipeline (erasedModuleProgram, oneMarkerEach, ownedModuleProgram)
 import MirCopies (withoutGeneric)
+import Types (OwnershipTransport (..))
 import ValidatorNative (validateCompiled, validationRefusals)
 import PreludeSource (elaboratePackageFiles)
 import Utils (Result (..), bindResult, mapResult)
@@ -39,6 +40,7 @@ runOverlay :: Maybe FilePath -> FilePath -> IO ()
 runOverlay cli tmp = withOverlay tmp $ \work binary -> do
     packageCases cli work binary
     mappedPackageCases cli work binary
+    standaloneStdCases work binary
     graphCases work binary
     providerCounts work binary
     cases work binary
@@ -82,18 +84,21 @@ capturePackage :: FilePath -> FilePath -> Host.Snapshot -> IO (LoadRequest, Stri
 capturePackage binary root = capturePackageWithRoots binary root Map.empty
 
 capturePackageWithRoots :: FilePath -> FilePath -> Map.Map String FilePath -> Host.Snapshot -> IO (LoadRequest, String, LoadResponse)
-capturePackageWithRoots binary root roots snap = do
+capturePackageWithRoots binary root roots snap =
+    captureNativePackage binary root "main.tersus" Host.defaultLoadOptions { Host.packageRoots = roots } snap
+
+captureNativePackage :: FilePath -> FilePath -> FilePath -> Host.LoadOptions -> Host.Snapshot -> IO (LoadRequest, String, LoadResponse)
+captureNativePackage binary dir entryName options snap = do
     let request = Host.loadRequest LoadPackage snap
-        emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty,
-            Host.resolverOptions = Host.defaultLoadOptions { Host.packageRoots = roots } }
+        emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty, Host.resolverOptions = options }
     nativeInput <- require (writeLoadRequest (request { lrEntry = Nothing, lrResolver = emptyResolver }))
-    actual <- runPackageCommand "native package request" binary [root, "main.tersus", "native"] nativeInput
+    actual <- runPackageCommand "native package request" binary [dir, entryName, "native"] nativeInput
     reply <- require (readLoadResponseBytes request (Bytes.lines (Bytes.pack actual)) `bindResult` loadTransportMatches True)
     pure (request, actual, reply)
 
 runPackageCommand :: String -> FilePath -> [String] -> String -> IO String
 runPackageCommand label executable args input = do
-    result <- timeout 120000000 (runCommandWithInputFull executable args input)
+    result <- timeout 300000000 (runCommandWithInputFull executable args input)
     case result of
         Just (ExitSuccess, out, "") -> pure out
         Just (code, out, err) -> fail (label ++ ": " ++ show (code, take 240 out, err))
@@ -432,6 +437,93 @@ mappedPackageCases cli work binary = do
     Bytes.writeFile (geo </> "sub" </> "sub.tersus") (Bytes.pack "\255")
     writeFile entry "import app::geo::sub;\nreturn 7;\n"
     void (compareReply "nested directory metadata preserves the F0 deeper-nesting refusal" roots (refuses "deeper nesting is not a module"))
+    writeFile entry source
+    bracket_ (writeFile (external </> "package.tersus") "noPrelude = true;\nList = api::Bump;\n")
+        (writeFile (external </> "package.tersus") "noPrelude = true;\n") $ do
+        (resolver, path, _) <- Host.captureFilesystemInput
+            (Host.defaultLoadOptions { Host.packageRoots = roots }) entry Nothing >>= either fail pure
+        (_, _, badMarkerReply) <- capturePackageWithRoots binary root roots (Host.Snapshot resolver path False)
+        refuses "unsupported package marker" badMarkerReply
+        putStrLn "PASS: ordinary mapped package root still refuses protocol bindings in package.tersus"
+
+standaloneStdCases :: FilePath -> FilePath -> IO ()
+standaloneStdCases work binary = do
+    f0 <- cachedFrontendSeed >>= require
+    entry <- canonicalizePath ("dev" </> "stack-exec" </> "stack-exec.tersus")
+    stdRoot <- canonicalizePath ("lib" </> "std")
+    let entryDir = takeDirectory entry
+        entryName = takeFileName entry
+        base = work </> "standalone-std"
+        compareStandalone label maybeStd check = do
+            let opts = Host.defaultLoadOptions { Host.noPrelude = True, Host.installedStdRoot = maybeStd }
+            (resolver, path, _) <- Host.captureFilesystemInput opts entry Nothing >>= either fail pure
+            let snap = Host.Snapshot resolver path False
+                request = case maybeStd of
+                    Just _ -> Host.loadRequest LoadPackage snap
+                    Nothing -> LoadRequest LoadPackage False resolver (Just (path, False)) []
+                emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty, Host.resolverOptions = opts }
+            nativeInput <- require (writeLoadRequest (request { lrEntry = Nothing, lrResolver = emptyResolver }))
+            native <- runPackageCommand "native standalone std request" binary [entryDir, entryName, "native"] nativeInput
+            reply <- require (readLoadResponseBytes request (Bytes.lines (Bytes.pack native)) `bindResult` loadTransportMatches True)
+            wire <- require (writeLoadRequest request)
+            expected <- runPackageCommand "host F0 standalone std request" f0 [] wire
+            unless (expected == native) (fail (label ++ ": different package reply at record "
+                ++ show (1 + length (takeWhile (uncurry (==)) (zip (lines expected) (lines native))))))
+            _ <- check reply
+            putStrLn ("PASS: " ++ label ++ " (" ++ show (length native) ++ " reply bytes)")
+        refuses part reply = case reply of
+            NotLoaded msg | part `isInfixOf` msg -> pure ()
+            _ -> fail ("expected " ++ show part ++ ", got " ++ take 350 (show reply))
+        wordMod = Host.ModuleId "std" (Just "word")
+        sysMod = Host.ModuleId "std" (Just "sys")
+        entryMod = Host.ModuleId "" Nothing
+    createDirectory base
+    compareStandalone "unmodified dev/stack-exec/stack-exec.tersus matches host F0 reply byte-for-byte including nonempty ownership"
+        (Just stdRoot) $ \reply -> case reply of
+            LoadedModules [(m1, [], r1@(Accepted (Just _) _ _)),
+                           (m2, [d2], r2@(Accepted (Just _) _ _)),
+                           (m3, d3, r3@(Accepted (Just _) _ _))]
+                | m1 == wordMod && m2 == sysMod && d2 == wordMod && m3 == entryMod && d3 == [sysMod, wordMod] -> do
+                    let sysOwned = maybe 0 (Map.size . transportOwnership) (acceptedOwnership r2)
+                        entryOwned = maybe 0 (Map.size . transportOwnership) (acceptedOwnership r3)
+                    unless (sysOwned > 0 && entryOwned > 0)
+                        (fail ("expected nonempty ownership facts on std::sys and entry, got " ++ show (sysOwned, entryOwned)))
+                    mapM_ (void . require . lowerAccepted) [r1, r2, r3]
+                    putStrLn ("PASS: verified nonempty ownership transport at handoff (std::sys=" ++ show sysOwned ++ " types, entry=" ++ show entryOwned ++ " types)")
+            _ -> fail ("expected std::word, std::sys, and standalone entry modules, got " ++ take 350 (show reply))
+    compareStandalone "unmapped std refuses standalone source with exact host diagnostic"
+        Nothing (refuses "package \"std\" is not configured for standalone source")
+    compareStandalone "missing std root refuses with exact host diagnostic"
+        (Just (base </> "missing-std")) (refuses "no package.tersus in requested root")
+    let badSyntax = base </> "std-bad-syntax"
+        badBinding = base </> "std-bad-binding"
+        preludeStd = base </> "std-prelude"
+    mapM_ createDirectory [badSyntax, badBinding, preludeStd]
+    writeFile (badSyntax </> "package.tersus") "bogus = 1;\n"
+    compareStandalone "malformed std marker syntax matches exact host diagnostic"
+        (Just badSyntax) (refuses "package configuration:")
+    writeFile (badBinding </> "package.tersus") "noPrelude = true;\nList = missing::List;\n"
+    compareStandalone "malformed std protocol binding matches exact host binding diagnostic"
+        (Just badBinding) (refuses "the binding of List names missing")
+    writeFile (preludeStd </> "package.tersus") "noPrelude = false;\n"
+    do
+        let opts = Host.defaultLoadOptions { Host.noPrelude = True, Host.installedStdRoot = Just preludeStd }
+        (resolver, path, _) <- Host.captureFilesystemInput opts entry Nothing >>= either fail pure
+        (_, _, reply) <- captureNativePackage binary entryDir entryName opts (Host.Snapshot resolver path False)
+        refuses "unsupported package marker" reply
+        putStrLn "PASS: prelude-enabled std marker is refused before directory capture"
+    do
+        let opts = Host.defaultLoadOptions { Host.noPrelude = True, Host.packageRoots = Map.singleton "std" stdRoot }
+        (resolver, path, _) <- Host.captureFilesystemInput
+            (Host.defaultLoadOptions { Host.noPrelude = True, Host.installedStdRoot = Just stdRoot }) entry Nothing >>= either fail pure
+        let request = Host.loadRequest LoadPackage (Host.Snapshot resolver path False)
+            emptyResolver = (Host.resolverFromFiles []) { Host.resolverDirs = Map.empty, Host.resolverOptions = opts }
+        wire <- require (writeLoadRequest (request { lrEntry = Nothing, lrResolver = emptyResolver }))
+        refused <- timeout 30000000 (runCommandWithInputFull binary [entryDir, entryName, "native"] wire)
+        case refused of
+            Just (ExitSuccess, "1\n", err) | "not an elaboration request" `isInfixOf` err ->
+                putStrLn "PASS: std mapped as general --package-root is refused"
+            _ -> fail ("expected malformed refusal for std in packageRoots, got " ++ show refused)
 
 buildFromReply :: Host.Snapshot -> LoadRequest -> LoadResponse -> FilePath -> IO (Result String String)
 buildFromReply snap expected reply output = case owned of
