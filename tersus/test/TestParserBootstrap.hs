@@ -17,13 +17,16 @@ import CacheLock (copyFileCloexec, openTempFileCloexec)
 import System.IO.Error (isDoesNotExistError)
 import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Mem (performMajorGC)
 import System.Posix.Process (getProcessID, getProcessGroupID, getProcessGroupIDOf)
 import System.Timeout (timeout)
 
 import qualified AstData
 import qualified Bootstrap
 import qualified Compile
+import qualified ElaboratorTool
 import qualified FileParserProtocol as File
+import qualified MirPass
 import MirData (writeOwnedProgram)
 import MirEval (runProgram, MirValue (..))
 import Modules (LoadResult (..), resolverFromFiles)
@@ -127,6 +130,9 @@ primingSource = do
                                 (_, Left e, _) -> Left e
                                 (_, _, Error e) -> Left e
                                 (Ok _, Right _, Ok source) -> Right source
+                ElaboratorTool.closeAllWorkers
+                MirPass.closeAllWorkers
+                performMajorGC
                 pure (either (const Nothing) Just ready, ready)
 
 worker :: String -> FilePath -> [(String, String)] -> IO (ExitCode, String, String)

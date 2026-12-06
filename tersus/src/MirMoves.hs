@@ -6,7 +6,9 @@ module MirMoves
     ( checkMoves
     , checkMovesExcluding
     , finishLowered
+    , finishLoweredReference
     , checkSpawns
+    , checkSpawnsReference
     , isCopyType
     , stripPositions
     , Role (..)
@@ -24,11 +26,15 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
+import System.IO.Unsafe (unsafePerformIO)
 
 import FieldPaths (fieldPaths)
 import Mir
+import MirData (writeCheckedLowered)
+import MirPass (checkSpawnsRequest, movesRequest, programData, runMovesPassWith)
+import Seed (cachedSeed)
 import Types (Arg (..), Name, OwnershipFacts (..), Storage (..), Type (..), Variable, baseNameOf, boxContent, instanceFields, instanceName, listElement, renderTypeForName, tupleGeneric)
-import Utils (Result (..))
+import Utils (Result (..), bindResult, mapResult)
 
 -- A copy of a value is made where the program writes `clone(x)`, and nowhere else: a value that is not `Copy` is moved to where it
 -- is wanted, and the local it came from holds nothing after. So a program cannot use it again, and this checks that it does not.
@@ -2000,8 +2006,16 @@ message cx pos text = "in " ++ fnName (cxFn cx) ++ maybe "" (\(line, column) -> 
 -- on what is lowered, with the checker written in Tersus (MirHousekeeping): it is not checked here, so that the
 -- checker and the eraser can themselves be lowered to be made from the seed. The stubs stay in the program for the
 -- check of moves, so a call of one is seen with its signature; they are not checked themselves.)
+{-# NOINLINE finishLowered #-}
 finishLowered :: Lowered -> Result Program String
 finishLowered lowered =
+    writeCheckedLowered lowered `bindResult` \wire ->
+        mapResult
+            (\program -> program{progCaptureStorage = progCaptureStorage (lowProgram lowered)})
+            (unsafePerformIO (runMovesPassWith cachedSeed (movesRequest wire)))
+
+finishLoweredReference :: Lowered -> Result Program String
+finishLoweredReference lowered =
     case checkMovesExcluding (lowCopies lowered) (lowLinear lowered) (lowDrops lowered) (lowStubs lowered) completed of
         [] ->
             let stripped = stripPositions completed
@@ -2012,8 +2026,18 @@ finishLowered lowered =
 
 -- A thread shares nothing with the program that starts it (lib/std/thread/thread.tersus): each copy of the thread library's spawn
 -- is refused when the closure it is given, or the Thread it gives, can hold a reference
+{-# NOINLINE checkSpawns #-}
 checkSpawns :: Set Name -> Program -> Result Program String
 checkSpawns library program
+    | spawn `Set.notMember` library = Ok program
+    | otherwise =
+        programData program `bindResult` \wire ->
+            mapResult (const program) (unsafePerformIO (runMovesPassWith cachedSeed (checkSpawnsRequest library wire)))
+  where
+    spawn = "<std$thread$thread$Thread>::spawn"
+
+checkSpawnsReference :: Set Name -> Program -> Result Program String
+checkSpawnsReference library program
     | spawn `Set.notMember` library = Ok program
     | otherwise = case concatMap refusals copies of
         [] -> Ok program
