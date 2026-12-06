@@ -25,7 +25,7 @@ import Mir (Program)
 import MirEval (MirValue (..), Outcome (..), RunEnv (..), runProgramEnv)
 import MirHousekeeping (cachedParser, insertOwnership, nativeProgram, parserKey, parserIr, toolProgram)
 import Native (runWithInputFull)
-import Seed (cachedParserSeed)
+import Seed (cachedFrontendSeed)
 import ValidatorNative (cachedBootstrapEmitter)
 import Utils
 
@@ -137,7 +137,7 @@ interpretedToolOnce :: IO Tool
 interpretedToolOnce = modifyMVar interpretedBox $ \made -> case made of
     Just tool -> pure (made, tool)
     Nothing -> do
-        seed <- cachedParserSeed
+        seed <- cachedFrontendSeed
         let tool = case seed of
                 Error e -> ToolFailed e
                 Ok _ -> case validatedParserProgram of
@@ -148,7 +148,7 @@ interpretedToolOnce = modifyMVar interpretedBox $ \made -> case made of
 
 nativeTool :: IO Tool
 nativeTool = do
-    seed <- cachedParserSeed
+    seed <- cachedFrontendSeed
     case seed of
         Error e -> pure (ToolFailed e)
         Ok _ -> do

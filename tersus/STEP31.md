@@ -71,7 +71,8 @@ temporary file and require `cmp` to succeed against the candidate. Do not write
 over a seed file that the running compiler is using. Run `stack test` and
 `testBootstrap`, then upload the matching `emitter.ll` release asset tagged
 `bootstrap-<first 12 digits of the digest>` with the pin committed alongside it.
-The parser override remains `TERSUS_PARSER_SEED_FILE` with its independent pin.
+The frontend seed (`bootstrap/frontend.sha256`, `TERSUS_FRONTEND_SEED_FILE`)
+serves both elaboration and `parse` mode.
 
 ### The build association
 

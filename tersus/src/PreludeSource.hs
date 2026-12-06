@@ -31,7 +31,6 @@ module PreludeSource
     , emitterConstructionOf
     , validationPackageFiles
     , seedSha256
-    , parserSeedSha256
     , frontendSeedSha256
     , frontendSeedSources
     , runtimeSeedSha256
@@ -435,14 +434,6 @@ emitterConstructionOf :: String -> String
 emitterConstructionOf record = case words record of
     [_, construction] -> construction
     _ -> ""
-
-parserSeedSha256 :: String
-parserSeedSha256 =
-    $( do
-        addDependentFile "bootstrap/parser.sha256"
-        contents <- runIO (readFile "bootstrap/parser.sha256")
-        lift (head (words contents))
-     )
 
 -- (the second word of bootstrap/frontend.sha256 is the fingerprint of what the seed elaborates as: ElaboratorTool)
 frontendSeedSources :: String

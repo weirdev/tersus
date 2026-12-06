@@ -1,11 +1,10 @@
-module TestParserBootstrap (testParserBootstrap, parserBootstrapGroups, withParserBootstrapFixture, bootstrapOverlapAllowed) where
+module TestParserBootstrap (testParserBootstrap, withParserBootstrapFixture, bootstrapOverlapAllowed) where
 
 import Control.Concurrent (MVar, forkFinally, killThread, myThreadId, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, swapMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, SomeAsyncException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask, onException, throwIO, try)
-import Control.Monad (forM, void, when)
+import Control.Exception (AsyncException (ThreadKilled), SomeAsyncException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask, onException, throwIO, try)
+import Control.Monad (void, when)
 import qualified Data.ByteString as B
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
 import GHC.Clock (getMonotonicTime)
 import System.Directory (createDirectory, createDirectoryIfMissing, createFileLink, doesFileExist, findExecutable, getTemporaryDirectory, getModificationTime, listDirectory, removeDirectoryRecursive, removeFile, renameFile, setModificationTime)
@@ -14,38 +13,28 @@ import System.Exit (ExitCode (..))
 import System.Process (CreateProcess (..), StdStream (..), getPid, proc, waitForProcess)
 import System.IO (hClose, hGetContents)
 import CacheLock (copyFileCloexec, openTempFileCloexec)
-import System.IO.Error (isDoesNotExistError)
 import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Mem (performMajorGC)
 import System.Posix.Process (getProcessID, getProcessGroupID, getProcessGroupIDOf)
 import System.Timeout (timeout)
 
 import qualified AstData
 import qualified Bootstrap
 import qualified Compile
-import qualified ElaboratorTool
-import qualified FileParserProtocol as File
-import qualified MirPass
-import MirData (writeOwnedProgram)
 import MirEval (runProgram, MirValue (..))
 import Modules (LoadResult (..), resolverFromFiles)
 import qualified Modules
-import qualified PackageCompile
 import MirHousekeeping (listLibrary, prepareBootstrap)
 import qualified MirHousekeeping as Housekeeping
-import MirLists (lowerLists)
-import MirHousekeeping (expandRefWrites, insertOwnership)
-import Native (buildExecutable, cacheDirectory, runtimeSeedFile, seedBytes, seedFile, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
+import Native (cacheDirectory, runtimeSeedFile, seedBytes, seedFile, stopOwnedProcess, validSignalTarget, withSpawnedProcess)
 import Syntax (Expression (..), Statement (..), Value (..))
 import ParsedFile
 import qualified ParserSeed
 import qualified Pipeline
-import PreludeSource (compilerSourceHash, libPackageFiles, stdlibSource, toolPackageFiles, mirPackageFiles)
+import PreludeSource (compilerSourceHash, libPackageFiles, stdlibSource, mirPackageFiles)
 import Hash (fingerprint)
-import Seed (cachedParserSeed, frontendSeedHash, parserSeedHash, parserSeedSha256, runtimeSeedHash, seedHash, compilerSnapshotHash)
+import Seed (cachedFrontendSeed, frontendSeedHash, frontendSeedSha256, runtimeSeedHash, seedHash, compilerSnapshotHash)
 import qualified TersusParser
-import TestParser (libraryDecls, packageFileDecls, pairedWith)
 import TestHarness
 import Utils
 
@@ -67,8 +56,7 @@ withDirectory use = bracket make removeDirectoryRecursive use
 
 data BootstrapFixture = BootstrapFixture
     { fixtureDirectory :: FilePath
-    , phasePairResults :: Maybe (MVar (Maybe (TestResult, TestResult, TestResult)))
-    , ordinarySource :: Maybe (MVar (Maybe FilePath))
+    , phasePairResults :: Maybe (MVar (Maybe (TestResult, TestResult)))
     }
 
 {-# NOINLINE fixtureHome #-}
@@ -78,21 +66,19 @@ fixtureHome = unsafePerformIO (newMVar Nothing)
 -- An isolated group may use two N1 phase workers; a group sharing the runner stays serial.
 bootstrapOverlapAllowed :: Bool -> Int -> Int -> [String] -> Bool -> Bool
 bootstrapOverlapAllowed child jobs processors names parentDispatch =
-    processors >= 2 && names == ["testParserBootstrap:2/2"]
+    processors >= 2 && names == ["testParserBootstrap"]
         && (if child then parentDispatch else jobs >= 2)
 
 withParserBootstrapFixture :: String -> Bool -> IO a -> IO a
-withParserBootstrapFixture group overlap action = do
+withParserBootstrapFixture _group overlap action = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
         Just name | name `elem` ["emitter-corrupt", "parser-corrupt", "parser-missing", "interpreted-corrupt",
-            "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair", "fixpoint"] -> action
+            "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair"] -> action
         Just name -> fail ("unknown parser bootstrap worker: " ++ name)
         Nothing -> withDirectory $ \home -> do
-            let ordinary = group == "testParserBootstrap:2/2"
-            results <- if overlap && ordinary then Just <$> newMVar Nothing else pure Nothing
-            source <- if ordinary then Just <$> newMVar Nothing else pure Nothing
-            bracket (swapMVar fixtureHome (Just (BootstrapFixture home results source))) restoreHome $ \_ ->
+            results <- if overlap then Just <$> newMVar Nothing else pure Nothing
+            bracket (swapMVar fixtureHome (Just (BootstrapFixture home results))) restoreHome $ \_ ->
                 bracket (swapMVar coldReuseResults Nothing) restoreResults (const action)
   where
     restoreHome previous = swapMVar fixtureHome previous >> pure ()
@@ -102,38 +88,15 @@ coldCacheHome :: IO FilePath
 coldCacheHome = do
     fixture <- readMVar fixtureHome
     case fixture of
-        Just ready | Nothing <- ordinarySource ready -> pure (fixtureDirectory ready)
-        _ -> fail "genuine cold bootstrap fixture is missing"
+        Just ready -> pure (fixtureDirectory ready)
+        Nothing -> fail "genuine cold bootstrap fixture is missing"
 
 primingSource :: IO (Either String FilePath)
 primingSource = do
-    fixture <- readMVar fixtureHome
-    case fixture >>= ordinarySource of
-        Nothing -> do
-            (cold, _, _) <- coldAndReuse
-            case cold of
-                Just e -> pure (Left ("priming requires a successful cold worker: " ++ e))
-                Nothing -> Right . (</> "tersus") <$> coldCacheHome
-        Just slot -> modifyMVar slot $ \saved -> case saved of
-            Just source -> pure (saved, Right source)
-            Nothing -> do
-                ready <- timed "ordinary tool-cache preparation (not the genuine cold pair)" $ do
-                    prepped <- Housekeeping.prepareColdToolInputs
-                    case prepped of
-                        Error e -> pure (Left e)
-                        Ok () -> do
-                            emitter <- Bootstrap.cachedSourceEmitter
-                            parser <- TersusParser.runParserTool False ["return 42;"]
-                            directory <- cacheDirectory
-                            pure $ case (emitter, parser, directory) of
-                                (Error e, _, _) -> Left e
-                                (_, Left e, _) -> Left e
-                                (_, _, Error e) -> Left e
-                                (Ok _, Right _, Ok source) -> Right source
-                ElaboratorTool.closeAllWorkers
-                MirPass.closeAllWorkers
-                performMajorGC
-                pure (either (const Nothing) Just ready, ready)
+    (cold, _, _) <- coldAndReuse
+    case cold of
+        Just e -> pure (Left ("priming requires a successful cold worker: " ++ e))
+        Nothing -> Right . (</> "tersus") <$> coldCacheHome
 
 worker :: String -> FilePath -> [(String, String)] -> IO (ExitCode, String, String)
 worker mode home overrides = timed ("worker " ++ mode) $ do
@@ -250,7 +213,7 @@ copyBootstrapTools source target = do
             modified <- getModificationTime (source </> name)
             setModificationTime (target </> name) modified)
         [name | name <- names, any (`isPrefixOf` name)
-            ["parser-seed-", "tersus-parser-", "seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
+            ["tersus-parser-", "seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 wrongSeed :: String -> FilePath -> IO [(String, String)]
 wrongSeed variable home = do
@@ -274,12 +237,13 @@ failureCase mode expected = inFreshWorker mode setup $ do
     tool = case mode of
         "emitter-corrupt" -> "The emitter bootstrap seed"
         "haskell-refused" -> "Unknown TERSUS_PARSER"
-        _ -> "Parser tool failure:"
+        "interpreted-corrupt" -> "Parser tool failure:"
+        _ -> "Elaborator tool failure:"
     setup home = case mode of
         "emitter-corrupt" -> wrongSeed "TERSUS_SEED_FILE" home
-        "parser-corrupt" -> wrongSeed "TERSUS_PARSER_SEED_FILE" home
-        "parser-missing" -> pure [("TERSUS_PARSER_SEED_FILE", home </> "missing.ll")]
-        "interpreted-corrupt" -> (++ [("TERSUS_PARSER", "interpreted")]) <$> wrongSeed "TERSUS_PARSER_SEED_FILE" home
+        "parser-corrupt" -> wrongSeed "TERSUS_FRONTEND_SEED_FILE" home
+        "parser-missing" -> pure [("TERSUS_FRONTEND_SEED_FILE", home </> "missing.ll")]
+        "interpreted-corrupt" -> (++ [("TERSUS_PARSER", "interpreted")]) <$> wrongSeed "TERSUS_FRONTEND_SEED_FILE" home
         "haskell-refused" -> pure [("TERSUS_PARSER", "haskell")]
         "clang-missing" -> do
             let bin = home </> "bin"
@@ -289,10 +253,10 @@ failureCase mode expected = inFreshWorker mode setup $ do
                 case path of
                     Just executable -> createFileLink executable (bin </> name)
                     Nothing -> pure ()) ["sha256sum", "shasum", "curl"]
-            parserPath <- seedFile "parser" parserSeedSha256 parserSeedHash "TERSUS_PARSER_SEED_FILE"
+            frontendPath <- seedFile "frontend" frontendSeedSha256 frontendSeedHash "TERSUS_FRONTEND_SEED_FILE"
             runtimePath <- runtimeSeedFile
             pure $ ("PATH", bin)
-                : [("TERSUS_PARSER_SEED_FILE", path) | Ok path <- [parserPath]]
+                : [("TERSUS_FRONTEND_SEED_FILE", path) | Ok path <- [frontendPath]]
                 ++ [("TERSUS_RUNTIME_SEED_FILE", path) | Ok path <- [runtimePath]]
         _ -> fail ("unknown bootstrap control: " ++ mode)
 
@@ -309,9 +273,9 @@ withSetting name value action = bracket (lookupEnv name) restore $ \_ -> do
     restore (Just text) = setEnv name text
 
 retryStages :: IO TestResult
-retryStages = sharedPhase (\(_, y, _) -> y) retryStagesRecipe
+retryStages = sharedPhase snd retryStagesRecipe
 
-sharedPhase :: ((TestResult, TestResult, TestResult) -> TestResult) -> IO TestResult -> IO TestResult
+sharedPhase :: ((TestResult, TestResult) -> TestResult) -> IO TestResult -> IO TestResult
 sharedPhase select serial = do
     role <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     fixture <- readMVar fixtureHome
@@ -322,13 +286,11 @@ sharedPhase select serial = do
                 Nothing -> do
                     prepared <- primingSource
                     answer <- try $ case prepared of
-                        Left e -> pure (Just e, Just e, Just e)
-                        Right _ -> do
-                            ((emitterResult, repairResult), fixpointResult) <- paired (collectPhases emitterRetryStagesRecipe retryStagesRecipe) parserFixpointRecipe (\first second -> (,) <$> first <*> second)
-                            pure (emitterResult, repairResult, fixpointResult)
+                        Left e -> pure (Just e, Just e)
+                        Right _ -> collectPhases emitterRetryStagesRecipe retryStagesRecipe
                     let results = case answer of
                             Right values -> values
-                            Left ex -> let cancelled = Just ("repair/fixpoint pair interrupted: " ++ displayException (ex :: SomeException)) in (cancelled, cancelled, cancelled)
+                            Left ex -> let cancelled = Just ("repair pair interrupted: " ++ displayException (ex :: SomeException)) in (cancelled, cancelled)
                     pure (Just results, answer))
             either throwIO (pure . select) outcome
         _ -> serial
@@ -355,12 +317,12 @@ collectPhases first second = pairedResults checkedFirst checkedSecond $ \a b com
         Nothing -> pure (Just (displayException ex))
 
 retryStagesRecipe :: IO TestResult
-retryStagesRecipe = inPrimedWorker "repair" ["parser-seed-", "tersus-parser-", "seed-"] $ do
+retryStagesRecipe = inPrimedWorker "repair" ["frontend-seed-", "tersus-parser-", "seed-"] $ do
     directory <- cacheDirectory
     case directory of
         Error e -> pure (Just e)
         Ok cache -> withDirectory $ \home -> do
-            let missing = home </> "missing-parser.ll"
+            let missing = home </> "missing-frontend.ll"
                 bin = home </> "bin"
                 sourceValue answer = case answer of
                     Left e -> Just e
@@ -368,7 +330,10 @@ retryStagesRecipe = inPrimedWorker "repair" ["parser-seed-", "tersus-parser-", "
                         Error e -> Just e
                         Ok body -> testAssertTrue (not (null body)) <> testAssertEq (last body) (Return (Val (VInt 43)))
                 refused label answer = case answer of
-                    Left e -> testAssertTrue (ParserSeed.toolFailure e)
+                    Left e ->
+                        if ParserSeed.toolFailure e || "Elaborator tool failure:" `isPrefixOf` e
+                            then Nothing
+                            else Just (label ++ ": unexpected tool failure prefix: " ++ e)
                     Right _ -> Just (label ++ ": transient bootstrap error was not refused")
                 parsed answer = testAssertEq (fmap fst answer) (Right (ParsedFile [] [Return (Val (VInt 42))]))
             createDirectory bin
@@ -377,8 +342,8 @@ retryStagesRecipe = inPrimedWorker "repair" ["parser-seed-", "tersus-parser-", "
                 case found of
                     Nothing -> pure ()
                     Just path -> createFileLink path (bin </> name)) ["sha256sum", "shasum"]
-            sourceFailed <- withSetting "TERSUS_PARSER_SEED_FILE" (Just missing) (pure (resultToEither (parseStandalone "return 41;")))
-            nativeFailed <- withSetting "TERSUS_PARSER_SEED_FILE" (Just missing) (TersusParser.parseFileNative emptyDecls "return 42;")
+            sourceFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (pure (resultToEither (parseStandalone "return 41;")))
+            nativeFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (TersusParser.parseFileNative emptyDecls "return 42;")
             clangFailed <- withSetting "PATH" (Just bin) (TersusParser.parseFileNative emptyDecls "return 42;")
             evictEmitterSeed
             emitterFailed <- withSetting "TERSUS_SEED_FILE" (Just (home </> "missing-emitter.ll")) (TersusParser.parseFileNative emptyDecls "return 42;")
@@ -386,7 +351,7 @@ retryStagesRecipe = inPrimedWorker "repair" ["parser-seed-", "tersus-parser-", "
             let sourceReady = case parseStandalone "return 43;" `bindResult` AstData.writeParsed of
                     Ok wire -> Right wire
                     Error e -> Left e
-            case firstFailure [refused "source P0" sourceFailed, refused "native P0" nativeFailed, refused "clang" clangFailed, refused "emitter E0" emitterFailed, parsed nativeReady, sourceValue sourceReady] of
+            case firstFailure [refused "source F0" sourceFailed, refused "native F0" nativeFailed, refused "clang" clangFailed, refused "emitter E0" emitterFailed, parsed nativeReady, sourceValue sourceReady] of
                 Just e -> pure (Just e)
                 Nothing -> do
                     executable <- TersusParser.parserExecutable
@@ -396,15 +361,14 @@ retryStagesRecipe = inPrimedWorker "repair" ["parser-seed-", "tersus-parser-", "
                             removeFile path
                             rebuilt <- TersusParser.parseFileNative emptyDecls "return 42;"
                             present <- doesFileExist path
-                            let p0 = cache </> ("parser-seed-" ++ parserSeedHash)
-                            interpretedFailed <- bracket (renameFile p0 (p0 ++ ".held"))
-                                (\_ -> renameFile (p0 ++ ".held") p0)
-                                (\_ -> withSetting "TERSUS_PARSER_SEED_FILE" (Just missing) (TersusParser.parseFileInterpreted emptyDecls "return 42;"))
+                            let f0 = cache </> ("frontend-seed-" ++ frontendSeedHash)
+                            interpretedFailed <- bracket (renameFile f0 (f0 ++ ".held"))
+                                (\_ -> renameFile (f0 ++ ".held") f0)
+                                (\_ -> withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (TersusParser.parseFileInterpreted emptyDecls "return 42;"))
                             interpretedReady <- TersusParser.parseFileInterpreted emptyDecls "return 42;"
-                            pure (firstFailure [parsed rebuilt, testAssertTrue present, refused "interpreted P0" interpretedFailed, parsed interpretedReady])
+                            pure (firstFailure [parsed rebuilt, testAssertTrue present, refused "interpreted F0" interpretedFailed, parsed interpretedReady])
 
--- (the first parse builds the emitter seed beside the parser seed, so a step that needs the emitter seed rebuilt from a
--- bad override removes the one an earlier step built)
+-- (a step that needs the emitter seed rebuilt from a bad override removes the one an earlier step built)
 evictEmitterSeed :: IO ()
 evictEmitterSeed = do
     directory <- cacheDirectory
@@ -416,10 +380,10 @@ evictEmitterSeed = do
         Error _ -> pure ()
 
 emitterRetryStages :: IO TestResult
-emitterRetryStages = sharedPhase (\(x, _, _) -> x) emitterRetryStagesRecipe
+emitterRetryStages = sharedPhase fst emitterRetryStagesRecipe
 
 emitterRetryStagesRecipe :: IO TestResult
-emitterRetryStagesRecipe = inPrimedWorker "emitter-repair" ["parser-seed-", "seed-"] $ withDirectory $ \home -> do
+emitterRetryStagesRecipe = inPrimedWorker "emitter-repair" ["frontend-seed-", "seed-"] $ withDirectory $ \home -> do
     let bin = home </> "bin"
         refused label result = case result of
             Error _ -> Nothing
@@ -430,12 +394,12 @@ emitterRetryStagesRecipe = inPrimedWorker "emitter-repair" ["parser-seed-", "see
         case found of
             Nothing -> pure ()
             Just path -> createFileLink path (bin </> name)) ["sha256sum", "shasum"]
-    parserFailed <- withSetting "TERSUS_PARSER_SEED_FILE" (Just (home </> "missing-parser.ll")) Bootstrap.cachedSourceEmitter
+    frontendFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just (home </> "missing-frontend.ll")) Bootstrap.cachedSourceEmitter
     clangFailed <- withSetting "PATH" (Just bin) Bootstrap.cachedSourceEmitter
     evictEmitterSeed
     emitterFailed <- withSetting "TERSUS_SEED_FILE" (Just (home </> "missing-emitter.ll")) Bootstrap.cachedSourceEmitter
     ready <- Bootstrap.cachedSourceEmitter
-    case firstFailure [refused "P0" parserFailed, refused "clang" clangFailed, refused "E0" emitterFailed] of
+    case firstFailure [refused "F0" frontendFailed, refused "clang" clangFailed, refused "E0" emitterFailed] of
         Just e -> pure (Just e)
         Nothing -> case ready of
             Error e -> pure (Just e)
@@ -452,7 +416,7 @@ emitterRetryStagesRecipe = inPrimedWorker "emitter-repair" ["parser-seed-", "see
 
 bootstrapLibraryHash :: IO TestResult
 bootstrapLibraryHash = pure $ testAssertEq compilerSnapshotHash
-    (fingerprint ([seedHash, parserSeedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, text) -> [path, text]) (mirPackageFiles ++ libPackageFiles)
+    (fingerprint ([seedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, text) -> [path, text]) (mirPackageFiles ++ libPackageFiles)
         ++ [stdlibSource, compilerSourceHash]))
 
 timed :: String -> IO a -> IO a
@@ -490,7 +454,7 @@ coldStages = do
             before <- listDirectory home
             waitForColdPeer home
             _ <- timed "seeds" prepareBootstrap
-            seed <- timed "P0" cachedParserSeed
+            seed <- timed "F0" cachedFrontendSeed
             case ParserSeed.parseImportPrefix userMain of
                 Right [Import ["bootstrapprobe", "math"] Nothing (Just ["twice"]) 1 1] -> pure ()
                 Left e -> fail e
@@ -532,7 +496,7 @@ coldStages = do
                 , case package `bindResult` runProgram of Error e -> Just e; Ok answer -> testAssertEq answer (Just (MInt 42))
                 , case (emitterIdentity, parserIdentity) of
                     (Ok e, Ok p) -> testAssertTrue (all (`elem` entries)
-                        ["parser-seed-" ++ parserSeedHash, "seed-" ++ seedHash, "emitter-" ++ e, "tersus-parser-" ++ p])
+                        ["frontend-seed-" ++ frontendSeedHash, "seed-" ++ seedHash, "emitter-" ++ e, "tersus-parser-" ++ p])
                     (Error e, _) -> Just e
                     (_, Error e) -> Just e
                 , testAssertTrue (any ("tersus_rt_" `isPrefixOf`) entries && not (any (\prefix -> any (prefix `isPrefixOf`) entries) ["mir-verify-", "mir-erase-"]))
@@ -559,11 +523,11 @@ warmStages = do
 
 warmSnapshotParserOverride :: IO TestResult
 warmSnapshotParserOverride = withDirectory $ \home -> do
-    seed <- seedBytes "parser" parserSeedSha256 parserSeedHash variable
+    seed <- seedBytes "frontend" frontendSeedSha256 frontendSeedHash variable
     case seed of
         Error e -> pure (Just e)
         Ok bytes -> do
-            let path = home </> "parser.ll"
+            let path = home </> "frontend.ll"
                 entry = home </> "main.tersus"
                 capture = fmap (either Error (const (Ok ()))) $
                     Modules.captureSnapshot Modules.defaultLoadOptions entry Nothing
@@ -582,13 +546,13 @@ warmSnapshotParserOverride = withDirectory $ \home -> do
                 pure $ firstFailure
                     [ testAssertEq before (Ok ())
                     , testAssertErrorContains "Parser tool failure:" corrupt
-                    , testAssertErrorContains "does not match bootstrap/parser.sha256" corrupt
+                    , testAssertErrorContains "does not match bootstrap/frontend.sha256" corrupt
                     , testAssertErrorContains "Parser tool failure:" missing
                     , testAssertErrorContains "could not read it" missing
                     , testAssertEq repaired (Ok ())
                     ]
   where
-    variable = "TERSUS_PARSER_SEED_FILE"
+    variable = "TERSUS_FRONTEND_SEED_FILE"
 
 {-# NOINLINE coldReuseResults #-}
 coldReuseResults :: MVar (Maybe (TestResult, TestResult, TestResult))
@@ -617,7 +581,7 @@ coldAndReuse = modifyMVar coldReuseResults $ \saved -> case saved of
                         (Error e, _) -> Just e
                         (_, Error e) -> Just e
                         (Ok a@(e, p), Ok b) -> testAssertEq a b <> testAssertTrue (all (`elem` names)
-                            ["parser-seed-" ++ parserSeedHash, "emitter-" ++ e, "tersus-parser-" ++ p])]
+                            ["frontend-seed-" ++ frontendSeedHash, "emitter-" ++ e, "tersus-parser-" ++ p])]
                 reused <- case cold of
                     Just e -> pure (Just ("cache reuse requires a successful cold worker: " ++ e))
                     Nothing -> do
@@ -686,74 +650,13 @@ concurrentCold = do
             (_, _, concurrent) <- coldAndReuse
             pure concurrent
 
-parserFixpoint :: IO TestResult
-parserFixpoint = sharedPhase (\(_, _, z) -> z) parserFixpointRecipe
-
-parserFixpointRecipe :: IO TestResult
-parserFixpointRecipe = inPrimedWorker "fixpoint" [] $ do
-    emitter <- Bootstrap.cachedSourceEmitter
-    expected <- TersusParser.emitParserIr
-    compiledInput <- Housekeeping.parserInput
-    replies <- newIORef []
-    let p0File decls source = case File.writeFileRequest decls source of
-            Error e -> pure (Left (ParserSeed.failure e))
-            Ok request -> do
-                known <- readIORef replies
-                case lookup request known of
-                    Just answer -> pure answer
-                    Nothing -> do
-                        answer <- ParserSeed.parseFileNative decls source
-                        case answer of
-                            Right _ -> atomicModifyIORef' replies (\saved -> ((request, answer) : saved, ()))
-                            Left _ -> pure ()
-                        pure answer
-        package = case Modules.loadFromEntry (resolverFromFiles toolPackageFiles) "lib/parser/parser.tersus" of
-            Left e -> Error e
-            Right (PackageResult pkg) -> Ok pkg
-            Right _ -> Error "parser was not loaded as its current package"
-    prepared <- case package of
-        Ok pkg -> packageFileDecls p0File pkg
-        Error e -> pure (Left e)
-    case (emitter, expected, compiledInput, package, (,) <$> libraryDecls <*> prepared) of
-        (Ok exe, Ok currentIr, Ok actualInput, Ok pkg, Right (decls, files)) -> do
-            let samples = ["return 42;", "s = \"\955\128578\"; return size(s.bytes);", "enum E { A, B }; enum E { C }; return E::C;", "import app::geo as g { Point }; return 0;"]
-                parity parsers = fmap firstFailure $ sequence $
-                    [pairedWith True parsers declared source | (source, declared) <- files]
-                        ++ [pairedWith False parsers (locating decls) source | source <- samples]
-            current <- parity [p0File, TersusParser.parseFileNative]
-            case current of
-                Just e -> pure (Just ("P0/P1 prepared current files differ: " ++ e))
-                Nothing -> case ownPackage pkg of
-                    Error e -> pure (Just e)
-                    Ok owned | owned /= actualInput -> pure (Just "P0/P1 current checking/lowering/MIR differs")
-                    Ok owned -> do
-                        regenerated <- Bootstrap.emitWith exe owned
-                        case regenerated of
-                            Error e -> pure (Just e)
-                            Ok ir | encodeUtf8 ir /= encodeUtf8 currentIr -> pure (Just "regenerated current P1/P2 IR differs")
-                            Ok ir -> withDirectory $ \home -> do
-                                let two = home </> "parser-two"
-                                built <- buildExecutable two ir
-                                case built of
-                                    Error e -> pure (Just e)
-                                    Ok () -> fmap (fmap ("P1/P2 prepared current files differ: " ++)) (parity [TersusParser.parseFileNative, ParserSeed.parseFileWithTool (pure (Ok two))])
-        (Error e, _, _, _, _) -> pure (Just e)
-        (_, Error e, _, _, _) -> pure (Just e)
-        (_, _, Error e, _, _) -> pure (Just e)
-        (_, _, _, Error e, _) -> pure (Just e)
-        (_, _, _, _, Left e) -> pure (Just e)
-  where
-    -- (written as the prepared input is, with the checked ownership facts of the program)
-    ownPackage pkg = PackageCompile.compileModulesLinked (Modules.packageSnapshot pkg) `bindResult` \program ->
-        Housekeeping.nativeProgram program `bindResult` insertOwnership `bindResult` writeOwnedProgram
-
 overlapControls :: IO TestResult
 overlapControls = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
         Just _ -> pure Nothing
         Nothing -> do
-            failures <- collectPhases (pure (Just "repair failure")) (ioError (userError "fixpoint failure"))
+            failures <- collectPhases (pure (Just "repair failure")) (ioError (userError "retry failure"))
             firstHome <- newEmptyMVar
             secondHome <- newEmptyMVar
             let isolated own peer = withDirectory $ \home -> do
@@ -766,27 +669,21 @@ overlapControls = do
             isolation <- timeout 5000000 (collectPhases (isolated firstHome secondHome) (isolated secondHome firstHome))
             cancellation <- cancellationControl
             publication <- terminalPublicationControl
-            sourceBoundary <- withParserBootstrapFixture "testParserBootstrap:2/2" False $
-                try coldCacheHome :: IO (Either SomeException FilePath)
             pure $ firstFailure
-                [ testAssertTrue (case sourceBoundary of Left _ -> True; Right _ -> False)
-                , testAssertEq (fst failures) (Just "repair failure")
-                , testAssertTrue (maybe False ("fixpoint failure" `isInfixOf`) (snd failures))
+                [ testAssertEq (fst failures) (Just "repair failure")
+                , testAssertTrue (maybe False ("retry failure" `isInfixOf`) (snd failures))
                 , testAssertEq isolation (Just (Nothing, Nothing))
                 , cancellation
                 , publication
                 , firstFailure [testAssertEq (bootstrapOverlapAllowed child jobs processors names marker) expected
                     | (child, jobs, processors, names, marker, expected) <-
-                        [(False, 4, 4, ["testParserBootstrap:2/2"], False, True)
-                        , (False, 1, 4, ["testParserBootstrap:2/2"], True, False)
-                        , (False, 4, 1, ["testParserBootstrap:2/2"], False, False)
-                        , (False, 4, 4, ["testParserBootstrap:1/2", "testParserBootstrap:2/2"], True, False)
-                        , (False, 4, 4, ["testParserBootstrap:1/2"], True, False)
-                        , (True, 1, 4, ["testParserBootstrap:1/2"], True, False)
+                        [(False, 4, 4, ["testParserBootstrap"], False, True)
+                        , (False, 1, 4, ["testParserBootstrap"], True, False)
+                        , (False, 4, 1, ["testParserBootstrap"], False, False)
                         , (False, 4, 4, ["testParserBootstrap", "testParser"], True, False)
-                        , (True, 4, 4, ["testParserBootstrap:2/2"], False, False)
-                        , (True, 1, 4, ["testParserBootstrap:2/2"], True, True)
-                        , (True, 1, 4, ["testParserBootstrap:2/2"], False, False)]]
+                        , (True, 4, 4, ["testParserBootstrap"], False, False)
+                        , (True, 1, 4, ["testParserBootstrap"], True, True)
+                        , (True, 1, 4, ["testParserBootstrap"], False, False)]]
                 ]
 
 -- Fill the coalescing wake slot before terminal publication: neither terminal
@@ -846,35 +743,25 @@ bootstrapCase name action = TestCase name $ do
             _ <- evaluate (forceTestResult result)
             pure result
 
-parserBootstrapGroups :: [Test]
-parserBootstrapGroups = case testParserBootstrap of
-    TestList name tests ->
-        [ TestList (name ++ ":" ++ show batch ++ "/2")
-            [TestList name [test | (index, test) <- zip [0 :: Int ..] tests,
-                (index `elem` [1, 2, 3, 5]) == (batch == 2)]]
-        | batch <- [1 .. 2 :: Int]]
-    _ -> error "parser bootstrap must retain its original test list"
-
 testParserBootstrap :: Test
 testParserBootstrap = TestList "testParserBootstrap"
     -- (each in a worker process with a cache home of its own, so they run side by side on the runner's processors)
     -- (the cold pair, the longest, starts first)
     [ TestParallel "isolated workers"
         [ TestList "genuine cold pair"
-            [ bootstrapCase "cold process reaches P0 E1 P1 source and package" coldProcess
+            [ bootstrapCase "cold process reaches F0 E1 P1 source and package" coldProcess
             , bootstrapCase "fresh processes reuse every bootstrap cache entry without writes" cacheReuse
             , bootstrapCase "concurrent empty-cache processes converge" concurrentCold
             ]
-        , bootstrapCase "corrupt parser seed is an explicit tool failure" (failureCase "parser-corrupt" "bootstrap/parser.sha256")
-        , bootstrapCase "missing parser override is an explicit tool failure" (failureCase "parser-missing" "verify the parser bootstrap seed")
-        , bootstrapCase "interpreted parser still requires verified native P0" (failureCase "interpreted-corrupt" "bootstrap/parser.sha256")
-        , bootstrapCase "no clang is an explicit P0 tool failure" (failureCase "clang-missing" "Could not run clang")
+        , bootstrapCase "corrupt frontend seed is an explicit tool failure" (failureCase "parser-corrupt" "bootstrap/frontend.sha256")
+        , bootstrapCase "missing frontend override is an explicit tool failure" (failureCase "parser-missing" "verify the frontend bootstrap seed")
+        , bootstrapCase "interpreted parser still requires verified native F0" (failureCase "interpreted-corrupt" "bootstrap/frontend.sha256")
+        , bootstrapCase "no clang is an explicit F0 tool failure" (failureCase "clang-missing" "Could not run clang")
         , bootstrapCase "retired haskell backend is refused" (failureCase "haskell-refused" "expected native or interpreted")
         ]
     , bootstrapCase "default whole Pipeline refuses failed native bootstrap" (failureCase "emitter-corrupt" "bootstrap/emitter.sha256")
     , bootstrapCase "public emitter bootstrap failures repair before tool and library CAF initialization" emitterRetryStages
     , bootstrapCase "same-process transient failures repair without stale library or executable caches" retryStages
     , bootstrapCase "bootstrap fingerprints cover the complete compiler library manifest" bootstrapLibraryHash
-    , bootstrapCase "P0 P1 current-source fixpoint regenerates identical IR and P2 behavior" parserFixpoint
     , bootstrapCase "isolated phase overlap retains failure attribution, private homes and cancellation" overlapControls
     ]

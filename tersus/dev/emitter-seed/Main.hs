@@ -131,4 +131,4 @@ emitterInputs :: IO [FilePath]
 emitterInputs = do
     verified <- emitterSeedFile
     seed <- case verified of Error e -> fail e; Ok path -> pure path
-    pure (seed : ["bootstrap/emitter.sha256", "bootstrap/frontend.sha256", "bootstrap/parser.sha256"] ++ map fst emitterSourceFiles)
+    pure (seed : ["bootstrap/emitter.sha256", "bootstrap/frontend.sha256"] ++ map fst emitterSourceFiles)

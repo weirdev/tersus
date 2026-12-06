@@ -32,8 +32,8 @@ import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWit
 import ParsedFile (emptyDecls)
 import Pipeline (checkSourceInput)
 import PreludeSource (frontendSeedSha256, frontendSeedSources)
-import Seed (cachedFrontendSeed, cachedParserSeed, frontendSeedBytes, frontendSeedHash)
-import TersusParser (parserToolInput)
+import Seed (cachedFrontendSeed, frontendSeedBytes, frontendSeedHash)
+import TersusParser (parserExecutable, parserToolInput)
 import TestHarness
 import Utils
 
@@ -60,11 +60,10 @@ testFrontendBootstrap =
 
 warmGraphOverride :: IO TestResult
 warmGraphOverride = withScratch $ \home -> do
-    parser <- cachedParserSeed
     frontend <- cachedFrontendSeed
     seed <- frontendSeedBytes
-    case (parser, frontend, seed) of
-        (Ok p0, Ok f0, Ok bytes) | not (B.null bytes) -> do
+    case (frontend, seed) of
+        (Ok f0, Ok bytes) | not (B.null bytes) -> do
             let dir = home </> "tersus"
                 override = home </> "frontend.ll"
                 options = Mod.defaultLoadOptions{Mod.noPrelude = True}
@@ -72,7 +71,6 @@ warmGraphOverride = withScratch $ \home -> do
                     (Mod.sourceSnapshot options source)
                 expected = Ok (("No assumptions", ""), [])
             createDirectory dir
-            copyFile p0 (dir </> takeFileName p0)
             copyFile f0 (dir </> takeFileName f0)
             B.writeFile override bytes
             modified <- getModificationTime override
@@ -93,9 +91,8 @@ warmGraphOverride = withScratch $ \home -> do
                     , testAssertErrorContains "could not read it" missing
                     , testAssertEq repaired expected
                     ]
-        (Error e, _, _) -> pure (Just e)
-        (_, Error e, _) -> pure (Just e)
-        (_, _, Error e) -> pure (Just e)
+        (Error e, _) -> pure (Just e)
+        (_, Error e) -> pure (Just e)
         _ -> pure (Just "empty frontend seed")
 
 frontendCheckAuthority :: IO TestResult
@@ -323,18 +320,18 @@ kept = do
 frontendParseModeAgrees :: IO TestResult
 frontendParseModeAgrees = do
     frontend <- cachedFrontendSeed
-    parser <- cachedParserSeed
+    parser <- parserExecutable
     case (frontend, parser) of
         (Error e, _) -> pure (Just ("frontend seed: " ++ e))
-        (_, Error e) -> pure (Just ("parser seed: " ++ e))
-        (Ok f0, Ok p0) -> do
+        (_, Error e) -> pure (Just ("parser executable: " ++ e))
+        (Ok f0, Ok p1) -> do
             let sample = "import foo::bar { baz };\nstruct S { x: Int };\nfn f(s: S) -> Int { return s.x + 1; };\nreturn f(S { x: 41 });\n"
                 badSample = "fn f( -> Int { return 1; };\n"
                 fragmentReq kind src =
                     mapResult (\fileInput -> "tersus-fragment-parse 1\nfragment " ++ kind ++ "\n" ++ drop (length "tersus-file-parse 1\n") fileInput)
                         (File.writeFileRequest emptyDecls src)
                 req label (Error e) = pure (Just (label ++ ": request encode failed: " ++ e))
-                req label (Ok input) = compareRaw label f0 p0 input
+                req label (Ok input) = compareRaw label f0 p1 input
             firstFailure <$> sequence
                 [ req "file-parse ok" (File.writeFileRequest emptyDecls sample)
                 , req "file-parse syntax error" (File.writeFileRequest emptyDecls badSample)
@@ -342,16 +339,16 @@ frontendParseModeAgrees = do
                 , req "declaration-names" (File.writeDeclarationNamesRequest sample)
                 , req "fragment expression" (fragmentReq "expression" "1 + 2 * 3")
                 , req "fragment statement" (fragmentReq "statement" "x = 1; return x;")
-                , compareRaw "stream parse" f0 p0 (parserToolInput True ["fn g(n: Int) -> Int { return n; };", "return g(7);"])
-                , compareRaw "bad parse header" f0 p0 "not-a-parser-header\n"
+                , compareRaw "stream parse" f0 p1 (parserToolInput True ["fn g(n: Int) -> Int { return n; };", "return g(7);"])
+                , compareRaw "bad parse header" f0 p1 "not-a-parser-header\n"
                 ]
   where
-    compareRaw label f0 p0 input = do
+    compareRaw label f0 p1 input = do
         got <- runCommandWithInputFull f0 ["parse"] input
-        want <- runWithInputFull p0 input
+        want <- runWithInputFull p1 input
         pure $ if got == want
             then Nothing
-            else Just (label ++ ": frontend parse mode diverged from parser seed\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
+            else Just (label ++ ": frontend parse mode diverged from source parser\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
 
 firstFailure :: [TestResult] -> TestResult
 firstFailure results = case [e | Just e <- results] of
