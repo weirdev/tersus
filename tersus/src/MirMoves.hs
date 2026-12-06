@@ -168,18 +168,15 @@ holdsDrop cx = go Set.empty
     -- (an instance has a Clone of its own when its type has one and none of its type arguments holds a value with a drop and no
     -- Clone, which a Clone bounded by Clone on that argument could not clone: dropHolders in lib/mir/ownership/common.tersus)
     cloned seen base args = instanceName base args `Set.member` cxCloned cx && not (any (go seen) [t | ArgType t <- args])
+    -- (the same, for a caller that already has the instance's name: rendering it is most of
+    -- the work here, and one visit to a named type asked for it four times over)
+    clonedNamed seen name args = name `Set.member` cxCloned cx && not (any (go seen) [t | ArgType t <- args])
     go seen ty = case ty of
         TBoxedClosure{} -> True
         TArrayOf t _ -> go seen t
         TUninit t -> go seen t
         TAddr t -> go seen t
-        TNamed base args | cloned seen base args -> False
-        TNamed base _ | ownDrop cx base -> True
-        TNamed base args
-            | instanceName base args `Set.member` seen -> False
-            | otherwise -> case Map.lookup (instanceName base args) (progTypes program) of
-                Just decl -> declared (Set.insert (instanceName base args) seen) decl
-                Nothing -> any (go seen) [t | ArgType t <- args]
+        TNamed base args -> named seen base args (instanceName base args)
         TVariant v -> case ownerOf program v of
             -- (a variant of an instance with type arguments is taken to have no Clone of its own: its arguments are not at hand)
             Just n | baseNameOf n == n, cloned seen n [] -> False
@@ -187,6 +184,13 @@ holdsDrop cx = go Set.empty
             Just n | Just decl <- Map.lookup n (progTypes program), n `Set.notMember` seen -> declared (Set.insert n seen) decl
             _ -> False
         _ -> False
+    named seen base args name
+        | clonedNamed seen name args = False
+        | ownDrop cx base = True
+        | name `Set.member` seen = False
+        | otherwise = case Map.lookup name (progTypes program) of
+            Just decl -> declared (Set.insert name seen) decl
+            Nothing -> any (go seen) [t | ArgType t <- args]
     declared seen decl = case decl of
         StructDecl fields -> any (go seen . snd) fields
         EnumDecl variants -> any (go seen . snd) (concatMap snd variants)

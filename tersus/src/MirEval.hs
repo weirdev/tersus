@@ -213,11 +213,30 @@ minInt64Integer, maxInt64Integer :: Integer
 minInt64Integer = toInteger (minBound :: Int64)
 maxInt64Integer = toInteger (maxBound :: Int64)
 
+-- The numbers a program meets constantly (indexes, lengths, bytes, small arithmetic) are
+-- boxed once and shared. A number is compared and shown by its value, so which box holds it
+-- cannot be observed; sharing only keeps the boxes that survive a call out of the collector.
+smallIntLow, smallIntHigh :: Int64
+smallIntLow = -1024
+smallIntHigh = 4096
+
+{-# NOINLINE smallIntTable #-}
+smallIntTable :: SmallArr MirValue
+smallIntTable = smallArrFromList n [MInt64 (smallIntLow + fromIntegral i) | i <- [0 .. n - 1]]
+  where
+    n = fromIntegral (smallIntHigh - smallIntLow) + 1
+
+mkInt64 :: Int64 -> MirValue
+mkInt64 n
+    | n >= smallIntLow && n <= smallIntHigh = smallArrIndex smallIntTable (fromIntegral (n - smallIntLow))
+    | otherwise = MInt64 n
+{-# INLINE mkInt64 #-}
+
 pattern MInt :: Integer -> MirValue
 pattern MInt n <- (mirToInt -> Just n)
   where
     MInt n
-        | n >= minInt64Integer && n <= maxInt64Integer = MInt64 (fromInteger n)
+        | n >= minInt64Integer && n <= maxInt64Integer = mkInt64 (fromInteger n)
         | otherwise = MBigInt n
 
 mirToInt :: MirValue -> Maybe Integer
@@ -824,16 +843,31 @@ lookupFrame fr !l
 {-# INLINE lookupFrame #-}
 
 readLocal :: Frame s -> Int -> ST s (Result MirValue String)
-readLocal fr !l
-    | l >= 0 && l < frSize fr = do
-        v <- readSmallMutArr (frArray fr) l
-        case v of
-            MUndef -> pure (Error ("Undefined variable: " ++ show (Local l)))
-            _ -> pure (Ok v)
-    | otherwise = case IntMap.lookup l (frExtra fr) of
-        Nothing -> pure (Error ("Undefined variable: " ++ show (Local l)))
-        Just v -> pure (Ok v)
+readLocal fr !l = do
+    v <- readLocalRaw fr l
+    case v of
+        MUndef -> pure (Error (undefinedLocal l))
+        _ -> pure (Ok v)
 {-# INLINE readLocal #-}
+
+-- MUndef is the sentinel for a slot that holds no value, and no program can make one, so an
+-- operand read can give it back in place of a Result and leave the message to the one caller
+-- that finds it. That keeps the hottest path in the interpreter free of a box per read.
+readLocalRaw :: Frame s -> Int -> ST s MirValue
+readLocalRaw fr !l
+    | l >= 0 && l < frSize fr = readSmallMutArr (frArray fr) l
+    | otherwise = case IntMap.lookup l (frExtra fr) of
+        Nothing -> pure MUndef
+        Just v -> pure v
+{-# INLINE readLocalRaw #-}
+
+undefinedLocal :: Int -> String
+undefinedLocal l = "Undefined variable: " ++ show (Local l)
+
+-- A constant operand is never MUndef, so only the local spelling is ever reported.
+missingOperand :: COp -> String
+missingOperand (CLocal l) = undefinedLocal l
+missingOperand (CConst _) = "Undefined variable"
 
 writeLocal :: Frame s -> Int -> MirValue -> ST s (Frame s)
 writeLocal fr !l !v
@@ -844,17 +878,25 @@ writeLocal fr !l !v
 {-# INLINE writeLocal #-}
 
 evalOp :: Frame s -> COp -> ST s (Result MirValue String)
-evalOp fr (CLocal l) = readLocal fr l
-evalOp _ (CConst v) = pure (Ok v)
+evalOp fr o = do
+    v <- evalOpRaw fr o
+    case v of
+        MUndef -> pure (Error (missingOperand o))
+        _ -> pure (Ok v)
 {-# INLINE evalOp #-}
+
+evalOpRaw :: Frame s -> COp -> ST s MirValue
+evalOpRaw fr (CLocal l) = readLocalRaw fr l
+evalOpRaw _ (CConst v) = pure v
+{-# INLINE evalOpRaw #-}
 
 evalOps :: Frame s -> [COp] -> ST s (Result [MirValue] String)
 evalOps _ [] = pure (Ok [])
 evalOps fr (o : os) = do
-    rv <- evalOp fr o
-    case rv of
-        Error e -> pure (Error e)
-        Ok v -> do
+    v <- evalOpRaw fr o
+    case v of
+        MUndef -> pure (Error (missingOperand o))
+        _ -> do
             rvs <- evalOps fr os
             case rvs of
                 Error e -> pure (Error e)
@@ -1787,34 +1829,34 @@ evalRvalue fr rv = case rv of
         rs <- evalRefSteps fr steps
         pure (mapResult (MRef (Local root)) rs)
     CDeref o -> do
-        r <- evalOp fr o
-        case r of
-            Error e -> pure (Error e)
-            Ok v -> resolveRef fr v
+        v <- evalOpRaw fr o
+        case v of
+            MUndef -> pure (Error (missingOperand o))
+            _ -> resolveRef fr v
     CBinaryOp op a b -> do
-        ra <- evalOp fr a
-        case ra of
-            Error e -> pure (Error e)
-            Ok x -> do
-                rb <- evalOp fr b
-                case rb of
-                    Error e -> pure (Error e)
-                    Ok y -> pure (binary op x y)
+        x <- evalOpRaw fr a
+        case x of
+            MUndef -> pure (Error (missingOperand a))
+            _ -> do
+                y <- evalOpRaw fr b
+                case y of
+                    MUndef -> pure (Error (missingOperand b))
+                    _ -> pure (binary op x y)
     CListLen o -> do
-        r <- evalOp fr o
-        case r of
-            Error e -> pure (Error e)
-            Ok v0 -> do
+        v0 <- evalOpRaw fr o
+        case v0 of
+            MUndef -> pure (Error (missingOperand o))
+            _ -> do
                 rv1 <- resolveRef fr v0
                 pure $ case rv1 of
                     Error e -> Error e
-                    Ok (MSequence _ l) -> Ok (MInt64 (fromIntegral (Seq.length l)))
+                    Ok (MSequence _ l) -> Ok (mkInt64 (fromIntegral (Seq.length l)))
                     Ok _ -> Error (show Length ++ " is not defined for these values")
     CListFirst o -> do
-        r <- evalOp fr o
-        case r of
-            Error e -> pure (Error e)
-            Ok v0 -> do
+        v0 <- evalOpRaw fr o
+        case v0 of
+            MUndef -> pure (Error (missingOperand o))
+            _ -> do
                 rv1 <- resolveRef fr v0
                 pure $ case rv1 of
                     Error e -> Error e
@@ -1823,10 +1865,10 @@ evalRvalue fr rv = case rv of
                         x :< _ -> Ok x
                     Ok _ -> Error (show First ++ " is not defined for these values")
     CListLast o -> do
-        r <- evalOp fr o
-        case r of
-            Error e -> pure (Error e)
-            Ok v0 -> do
+        v0 <- evalOpRaw fr o
+        case v0 of
+            MUndef -> pure (Error (missingOperand o))
+            _ -> do
                 rv1 <- resolveRef fr v0
                 pure $ case rv1 of
                     Error e -> Error e
@@ -1835,18 +1877,18 @@ evalRvalue fr rv = case rv of
                         _ :> x -> Ok x
                     Ok _ -> Error (show Last ++ " is not defined for these values")
     CListGet lo io -> do
-        rl <- evalOp fr lo
-        case rl of
-            Error e -> pure (Error e)
-            Ok l0 -> do
+        l0 <- evalOpRaw fr lo
+        case l0 of
+            MUndef -> pure (Error (missingOperand lo))
+            _ -> do
                 rl1 <- resolveRef fr l0
                 case rl1 of
                     Error e -> pure (Error e)
                     Ok l1 -> do
-                        ri <- evalOp fr io
-                        case ri of
-                            Error e -> pure (Error e)
-                            Ok i0 -> do
+                        i0 <- evalOpRaw fr io
+                        case i0 of
+                            MUndef -> pure (Error (missingOperand io))
+                            _ -> do
                                 ri1 <- resolveRef fr i0
                                 pure $ case (l1, ri1) of
                                     (_, Error e) -> Error e
@@ -1856,26 +1898,26 @@ evalRvalue fr rv = case rv of
                                     (MSequence _ _, Ok (MBigInt _)) -> Error "Get index out of range"
                                     _ -> Error (show Get ++ " is not defined for these values")
     CListPush lo xo -> do
-        rl <- evalOp fr lo
-        case rl of
-            Error e -> pure (Error e)
-            Ok l0 -> do
+        l0 <- evalOpRaw fr lo
+        case l0 of
+            MUndef -> pure (Error (missingOperand lo))
+            _ -> do
                 rl1 <- resolveRef fr l0
                 case rl1 of
                     Error e -> pure (Error e)
                     Ok l1 -> do
-                        rx <- evalOp fr xo
-                        pure $ case (l1, rx) of
-                            (_, Error e) -> Error e
-                            (MSequence hr l, Ok x) ->
+                        x <- evalOpRaw fr xo
+                        pure $ case (l1, x) of
+                            (_, MUndef) -> Error (missingOperand xo)
+                            (MSequence hr l, _) ->
                                 let !hr' = hr || hasRef x
                                  in Ok (MSequence hr' (l |> x))
                             _ -> Error (show Push ++ " is not defined for these values")
     CListPop lo -> do
-        rl <- evalOp fr lo
-        case rl of
-            Error e -> pure (Error e)
-            Ok l0 -> do
+        l0 <- evalOpRaw fr lo
+        case l0 of
+            MUndef -> pure (Error (missingOperand lo))
+            _ -> do
                 rl1 <- resolveRef fr l0
                 pure $ case rl1 of
                     Error e -> Error e
@@ -1886,31 +1928,31 @@ evalRvalue fr rv = case rv of
                              in Ok (MSequence hr' rest)
                     Ok _ -> Error (show Pop ++ " is not defined for these values")
     CListSet lo io xo -> do
-        rl <- evalOp fr lo
-        case rl of
-            Error e -> pure (Error e)
-            Ok l0 -> do
+        l0 <- evalOpRaw fr lo
+        case l0 of
+            MUndef -> pure (Error (missingOperand lo))
+            _ -> do
                 rl1 <- resolveRef fr l0
                 case rl1 of
                     Error e -> pure (Error e)
                     Ok l1 -> do
-                        ri <- evalOp fr io
-                        case ri of
-                            Error e -> pure (Error e)
-                            Ok i0 -> do
+                        i0 <- evalOpRaw fr io
+                        case i0 of
+                            MUndef -> pure (Error (missingOperand io))
+                            _ -> do
                                 ri1 <- resolveRef fr i0
                                 case ri1 of
                                     Error e -> pure (Error e)
                                     Ok i1 -> do
-                                        rx <- evalOp fr xo
-                                        pure $ case (l1, i1, rx) of
-                                            (_, _, Error e) -> Error e
-                                            (MSequence hr l, MInt64 i, Ok x)
+                                        x <- evalOpRaw fr xo
+                                        pure $ case (l1, i1, x) of
+                                            (_, _, MUndef) -> Error (missingOperand xo)
+                                            (MSequence hr l, MInt64 i, _)
                                                 | i < 0 || i >= fromIntegral (Seq.length l) -> Error "Set index out of range"
                                                 | otherwise ->
                                                     let !hr' = hr || hasRef x
                                                      in Ok (MSequence hr' (Seq.update (fromIntegral i) x l))
-                                            (MSequence _ _, MBigInt _, Ok _) -> Error "Set index out of range"
+                                            (MSequence _ _, MBigInt _, _) -> Error "Set index out of range"
                                             _ -> Error (show Set ++ " is not defined for these values")
     CListOp op os -> do
         rArgs <- evalListOperands fr op 0 os
@@ -1921,8 +1963,10 @@ evalRvalue fr rv = case rv of
             Error e -> Error e
             Ok vs -> Ok (MSequence (any hasRef vs) (Seq.fromList vs))
     CPackClosure o thunk -> do
-        r <- evalOp fr o
-        pure (mapResult (MClosure thunk) r)
+        v <- evalOpRaw fr o
+        pure $ case v of
+            MUndef -> Error (missingOperand o)
+            _ -> Ok (MClosure thunk v)
     CMakeData sc os -> do
         let !n = rsSize sc
         marr <- newSmallMutArr n MUndef
@@ -1932,50 +1976,49 @@ evalRvalue fr rv = case rv of
             arr <- unsafeFreezeSmallMutArr marr
             pure (Ok (MRecord hr sc arr))
         fillRecord marr !i !hr (o : rest) = do
-            r <- evalOp fr o
-            case r of
-                Error e -> pure (Error e)
-                Ok !v -> do
+            !v <- evalOpRaw fr o
+            case v of
+                MUndef -> pure (Error (missingOperand o))
+                _ -> do
                     writeSmallMutArr marr i v
                     fillRecord marr (i + 1) (hr || hasRef v) rest
     CReadField o origName plainName field hint isLenOrCap -> do
-        r <- evalOp fr o
-        pure $ case r of
-            Error e -> Error e
-            Ok v -> case v of
-                MRecord _ sc vals ->
-                    case hint of
-                        Just (expectedSc, idx)
-                            | sameSchema sc expectedSc -> Ok (smallArrIndex vals idx)
-                        _
-                            | not (fastStrEq (rsName sc) plainName) ->
-                                Error ("Expected a " ++ origName ++ " but got a " ++ rsName sc)
-                            | otherwise -> case schemaFieldIndex sc field of
-                                Just idx -> Ok (smallArrIndex vals idx)
-                                Nothing -> Error ("Variant " ++ origName ++ " has no field " ++ field)
-                MRecordList _ actual fields
-                    | not (fastStrEq actual plainName) ->
-                        Error ("Expected a " ++ origName ++ " but got a " ++ actual)
-                    | otherwise ->
-                        maybe (Error ("Variant " ++ origName ++ " has no field " ++ field)) Ok (lookupFast field fields)
-                MSequence _ elems
-                    | isLenOrCap -> Ok (MInt64 (fromIntegral (Seq.length elems)))
-                _ -> Error "A field can only be read from a struct"
+        v <- evalOpRaw fr o
+        pure $ case v of
+            MUndef -> Error (missingOperand o)
+            MRecord _ sc vals ->
+                case hint of
+                    Just (expectedSc, idx)
+                        | sameSchema sc expectedSc -> Ok (smallArrIndex vals idx)
+                    _
+                        | not (fastStrEq (rsName sc) plainName) ->
+                            Error ("Expected a " ++ origName ++ " but got a " ++ rsName sc)
+                        | otherwise -> case schemaFieldIndex sc field of
+                            Just idx -> Ok (smallArrIndex vals idx)
+                            Nothing -> Error ("Variant " ++ origName ++ " has no field " ++ field)
+            MRecordList _ actual fields
+                | not (fastStrEq actual plainName) ->
+                    Error ("Expected a " ++ origName ++ " but got a " ++ actual)
+                | otherwise ->
+                    maybe (Error ("Variant " ++ origName ++ " has no field " ++ field)) Ok (lookupFast field fields)
+            MSequence _ elems
+                | isLenOrCap -> Ok (mkInt64 (fromIntegral (Seq.length elems)))
+            _ -> Error "A field can only be read from a struct"
     CIsVariant o plainName -> do
-        r <- evalOp fr o
-        pure $ case r of
-            Error e -> Error e
-            Ok (MRecord _ sc _) -> Ok (MBool (fastStrEq (rsName sc) plainName))
-            Ok (MRecordList _ actual _) -> Ok (MBool (fastStrEq actual plainName))
-            Ok _ -> Error "Is only tests the variant of an enum value"
+        v <- evalOpRaw fr o
+        pure $ case v of
+            MUndef -> Error (missingOperand o)
+            MRecord _ sc _ -> Ok (MBool (fastStrEq (rsName sc) plainName))
+            MRecordList _ actual _ -> Ok (MBool (fastStrEq actual plainName))
+            _ -> Error "Is only tests the variant of an enum value"
 
 evalListOperands :: Frame s -> ListOp -> Int -> [COp] -> ST s (Result [MirValue] String)
 evalListOperands _ _ _ [] = pure (Ok [])
 evalListOperands fr op !i (o : os) = do
-    rv <- evalOp fr o
-    case rv of
-        Error e -> pure (Error e)
-        Ok v -> do
+    v <- evalOpRaw fr o
+    case v of
+        MUndef -> pure (Error (missingOperand o))
+        _ -> do
             rv' <- if keepsOperand op i then pure (Ok v) else resolveRef fr v
             case rv' of
                 Error e -> pure (Error e)
@@ -2009,7 +2052,7 @@ addInt64Checked !a !b
             I# a# -> case fromIntegral b :: Int of
                 I# b# -> case addIntC# a# b# of
                     (# r#, c# #)
-                        | I# c# == 0 -> Ok (MInt64 (fromIntegral (I# r#)))
+                        | I# c# == 0 -> Ok (mkInt64 (fromIntegral (I# r#)))
                         | otherwise -> Error "Integer overflow"
     | otherwise = checked (toInteger a + toInteger b)
 {-# INLINE addInt64Checked #-}
@@ -2021,7 +2064,7 @@ subInt64Checked !a !b
             I# a# -> case fromIntegral b :: Int of
                 I# b# -> case subIntC# a# b# of
                     (# r#, c# #)
-                        | I# c# == 0 -> Ok (MInt64 (fromIntegral (I# r#)))
+                        | I# c# == 0 -> Ok (mkInt64 (fromIntegral (I# r#)))
                         | otherwise -> Error "Integer overflow"
     | otherwise = checked (toInteger a - toInteger b)
 {-# INLINE subInt64Checked #-}
@@ -2033,7 +2076,7 @@ mulInt64Checked !a !b
             I# a# -> case fromIntegral b :: Int of
                 I# b# -> case timesInt2# a# b# of
                     (# ov#, _, lo# #)
-                        | I# ov# == 0 -> Ok (MInt64 (fromIntegral (I# lo#)))
+                        | I# ov# == 0 -> Ok (mkInt64 (fromIntegral (I# lo#)))
                         | otherwise -> Error "Integer overflow"
     | otherwise = checked (toInteger a * toInteger b)
 {-# INLINE mulInt64Checked #-}
@@ -2045,11 +2088,11 @@ binary Mul (MInt64 a) (MInt64 b) = mulInt64Checked a b
 binary Div (MInt64 _) (MInt64 0) = Error "Division by zero"
 binary Div (MInt64 a) (MInt64 b)
     | a == minBound && b == (-1) = Error "Integer overflow"
-    | otherwise = Ok (MInt64 (a `div` b))
+    | otherwise = Ok (mkInt64 (a `div` b))
 binary Mod (MInt64 _) (MInt64 0) = Error "Modulo by zero"
 binary Mod (MInt64 a) (MInt64 b)
     | a == minBound && b == (-1) = Ok (MInt64 0)
-    | otherwise = Ok (MInt64 (a `mod` b))
+    | otherwise = Ok (mkInt64 (a `mod` b))
 binary (Compare Eq) (MInt64 a) (MInt64 b) = Ok (MBool (a == b))
 binary (Compare Eq) (MBool a) (MBool b) = Ok (MBool (a == b))
 binary (Compare NotEq) (MInt64 a) (MInt64 b) = Ok (MBool (a /= b))
@@ -2082,7 +2125,7 @@ checked n
     | otherwise = Error "Integer overflow"
 
 listOp :: ListOp -> [MirValue] -> Result MirValue String
-listOp Length [MSequence _ l] = Ok (MInt64 (fromIntegral (Seq.length l)))
+listOp Length [MSequence _ l] = Ok (mkInt64 (fromIntegral (Seq.length l)))
 listOp First [MSequence _ l] = case Seq.viewl l of
     EmptyL -> Error "First requires a non-empty list"
     x :< _ -> Ok x
