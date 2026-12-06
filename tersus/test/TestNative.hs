@@ -409,6 +409,8 @@ testNativeIr =
                     Nothing -> withIr "fn ends(a: Array<Int, 4>) -> Int { return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly %l.1) nounwind" `isInfixOf` ir))
         , TestCase "an empty list allocates no heap memory and functions carry LLVM aliasing and nounwind attributes" $
             withIr "fn make() -> List<Int> { return []; }; return size(make());" (\ir -> testAssertTrue ("ptr noalias writeonly" `isInfixOf` ir && "nounwind" `isInfixOf` ir && not ("call i64 @tersus_addr_alloc(i64 0," `isInfixOf` ir)))
+        , TestCase "a multi-arm enum match lowers its IsVariant chain to a single LLVM switch i32" $
+            withIr "enum Op { A, B, C, D }; fn code(x: &Op) -> Int { return match x { Op::A => 1, Op::B => 2, Op::C => 3, Op::D => 4 }; }; return code(Op::C);" (\ir -> testAssertTrue ("switch i32 " `isInfixOf` ir))
         , TestCase "a program that does not validate is not lowered" $ do
             ir <- tersusLlvm "x = 5; affirm x < 4;"
             pure (testAssertErrorContains "Validation failed" ir)

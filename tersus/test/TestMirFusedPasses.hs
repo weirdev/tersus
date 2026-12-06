@@ -426,6 +426,22 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
             , "xs = [];"
             , "return size(s) + size(xs);"
             ]
+        -- 6. Live-range clone-to-peek on a loop-reassigned local (not globally undisturbed)
+        loopCloneSrc = unlines
+            [ "fn totalLen(n: Int) -> Int [{ affirm n >= 0; }] [{ }] {"
+            , "    s = \"a\";"
+            , "    acc = 0;"
+            , "    i = 0;"
+            , "    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {"
+            , "        tmp = clone(s);"
+            , "        acc = acc + size(tmp);"
+            , "        s = \"bc\";"
+            , "        i = i + 1;"
+            , "    };"
+            , "    return acc;"
+            , "};"
+            , "return totalLen(3);"
+            ]
         runOpt src = case ownedSource src of
             Error e -> pure (Error e)
             Ok owned -> case writeOwnedProgram owned of
@@ -444,6 +460,7 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
     r3 <- runOpt cloneSrc
     r4 <- runOpt effectCloneSrc
     r5 <- runOpt staticStrSrc
+    r6 <- runOpt loopCloneSrc
     pure $ (case r1 of
         Error e -> Just e
         Ok (before, after, text) ->
@@ -482,3 +499,9 @@ mirOptimizePass = withSourceEmitter $ \exe -> do
                     hasSwitch fn = any (\b -> case M.blockTerminator b of M.SwitchBool _ _ _ -> True; _ -> False) (Map.elems (M.fnBlocks fn))
                  in testAssertTrue (not (null listNewFns) && not (any hasAllocZero listNewFns))
                     `orElse` testAssertTrue (not (null dropFns) && all hasSwitch dropFns))
+        `orElse` (case r6 of
+            Error e -> Just e
+            Ok (_, after, _) ->
+                let fn = M.progFunctions after Map.! "totalLen"
+                    hasCloneCall = any (\b -> case M.blockTerminator b of M.Call (M.Const (M.CFn nm)) _ _ _ -> "Clone>::clone" `isInfixOf` nm; _ -> False) (Map.elems (M.fnBlocks fn))
+                 in testAssertTrue (not hasCloneCall))
