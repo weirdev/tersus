@@ -785,6 +785,12 @@ proof-batch encoding, certified validation optionally wrapped by `stack-exec`,
 ghost erasure, `E1` emission, in-Tersus SHA-256 hashing, and `seed-verify --link-seed`)
 without GHC, Python, or `/bin/sh`.
 
+[`dev/component-rebuild`](dev/component-rebuild/README.md) starts at live
+source capture and runs through checked MIR, proof validation, LLVM emission,
+and a private ELF link. It uses separately prepared, audited tools and a
+trusted validator. It does not replace the production driver or rebuild the
+compiler from pinned seeds alone.
+
 A Tersus entry point must load files and packages, run the compiler stages,
 invoke clang and manage bootstrap/cache failures. The default Linux x86-64
 runtime is already freestanding; the native driver must also eliminate the

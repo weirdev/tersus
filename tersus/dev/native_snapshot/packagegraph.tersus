@@ -1,14 +1,31 @@
 import elaborate::capture { readSelectedSource };
 import elaborate::load { loadEntry, newLSWithSource, packageNoPrelude };
 import elaborate::moduleslice { listSelectedModule, validModuleText };
-import elaborate::snapshot { Snap, emptySnap, hasSuffix, joinPath, listDir, normalizePath, pathBaseName };
+import elaborate::snapshot { Snap, dirNameOf, emptySnap, hasSuffix, joinPath, listDir, normalizePath, pathBaseName };
 import elaborate::sourceprovider { nativeSourceProvider, sourceReadError, sourceReadCount, wireSourceProvider };
 
 struct SelectedPackage { snap: Snap, refusal: String };
+struct EntrySpec { ok: Bool, hasSub: Bool, sub: String, file: String };
 
 fn graphBasename(name: &String) -> Bool ~ {
     return size(name.bytes) > 0 && name != "." && name != ".." && normalizePath(name) = clone(name)
         && pathBaseName(name) = clone(name);
+};
+
+// Accepts either a root-level `<file>.tersus` or a one-level submodule entry `<submod>/<file>.tersus`.
+fn splitPackageEntry(entry: &String) -> EntrySpec ~ {
+    bad = EntrySpec { ok: false, hasSub: false, sub: "", file: "" };
+    if graphBasename(entry) {
+        if !hasSuffix(entry, ".tersus") || entry = "package.tersus" { return bad; };
+        return EntrySpec { ok: true, hasSub: false, sub: "", file: clone(entry) };
+    };
+    sub = dirNameOf(entry);
+    file = pathBaseName(entry);
+    if !graphBasename(&sub) || sub = "package.tersus" || !graphBasename(&file)
+        || !hasSuffix(&file, ".tersus") || file = "package.tersus" || joinPath(&sub, &file) != clone(entry) {
+        return bad;
+    };
+    return EntrySpec { ok: true, hasSub: true, sub: sub, file: file };
 };
 
 fn packageCaptureRefused(reason: String) -> SelectedPackage ~ {
@@ -56,25 +73,31 @@ fn capturePackageDirs(root: &String, budget: Int) -> SelectedPackage ~ {
     return SelectedPackage { snap: Snap { ok: true, dirs: snap.dirs.insert(clone(root), rootListing.dir), ..snap }, refusal: "" };
 };
 
-fn captureSelectedPackage(root: &String, entry: &String) -> SelectedPackage ~ {
-    if !graphRoot(root) || !graphBasename(entry) || !hasSuffix(entry, ".tersus") || entry = "package.tersus" {
+fn captureSelectedPackage(root: &String, entry: &String, allowDefaultPrelude: Bool) -> SelectedPackage ~ {
+    spec = splitPackageEntry(entry);
+    if !graphRoot(root) || !spec.ok {
         return packageCaptureRefused("unsupported package paths\n");
     };
     marker = readSelectedSource(root, "package.tersus");
     if marker.status != 0 { return packageCaptureRefused("package marker read refused\n"); };
     markerText = String { bytes: marker.bytes };
     if !validModuleText(&markerText) { return packageCaptureRefused("unsupported package marker\n"); };
+    entryDir = if spec.hasSub { joinPath(root, &spec.sub) } else { clone(root) };
+    entryPath = joinPath(&entryDir, &spec.file);
     blank = emptySnap();
-    snap = Snap { ok: true, hasEntry: true, entry: joinPath(root, entry),
+    snap = Snap { ok: true, hasEntry: true, entry: entryPath,
         files: blank.files.insert(joinPath(root, "package.tersus"), markerText), ..blank };
     provider = wireSourceProvider();
     config = packageNoPrelude(&provider, &snap, root);
-    if !config.ok || !config.noPrelude || size(config.bindings) != 0 { return packageCaptureRefused("unsupported package marker\n"); };
+    if !config.ok || (!config.noPrelude && !allowDefaultPrelude) || size(config.bindings) != 0 {
+        return packageCaptureRefused("unsupported package marker\n");
+    };
     captured = capturePackageDirs(root, 65);
     if !captured.snap.ok { return captured; };
-    listed = listDir(&captured.snap, root);
+    listed = listDir(&captured.snap, &entryDir);
+    if !listed.ok { return packageCaptureRefused("entry file not listed\n"); };
     for name in &listed.files {
-        if name = clone(entry) {
+        if name = clone(spec.file) {
             return SelectedPackage { snap: Snap { dirs: captured.snap.dirs, ..snap }, refusal: "" };
         };
     };
@@ -82,7 +105,7 @@ fn captureSelectedPackage(root: &String, entry: &String) -> SelectedPackage ~ {
 };
 
 fn probeProviderCount(root: &String, entry: &String) -> Int ~ {
-    captured = captureSelectedPackage(root, entry);
+    captured = captureSelectedPackage(root, entry, false);
     if !captured.snap.ok { return captured.refusal.printError(); };
     loaded = loadEntry(newLSWithSource(nativeSourceProvider()), &captured.snap);
     why = sourceReadError(&loaded.ls.provider);
@@ -91,12 +114,42 @@ fn probeProviderCount(root: &String, entry: &String) -> Int ~ {
     return String::fromInt(sourceReadCount(&loaded.ls.provider)).concat("\n").print();
 };
 
+fn noAncestorMarker(dir: &String) -> String ~ {
+    cur = clone(dir);
+    going = true;
+    while going ~ {
+        marker = readSelectedSource(&cur, "package.tersus");
+        if marker.status = 0 { return "standalone entry inside a package\n"; };
+        if marker.status != 0 - 2 && marker.status != 0 - 20 { return "package marker read refused\n"; };
+        parent = dirNameOf(&cur);
+        if parent = cur { going = false; } else { cur = parent; };
+    };
+    return "";
+};
+
+fn captureSelectedStandalone(root: &String, entry: &String) -> SelectedPackage ~ {
+    if !graphRoot(root) || !graphBasename(entry) || !hasSuffix(entry, ".tersus") || entry = "package.tersus" {
+        return packageCaptureRefused("unsupported package paths\n");
+    };
+    why = noAncestorMarker(root);
+    if size(why.bytes) != 0 { return packageCaptureRefused(why); };
+    source = readSelectedSource(root, entry);
+    if source.status != 0 { return packageCaptureRefused("standalone entry read refused\n"); };
+    text = String { bytes: source.bytes };
+    if !validModuleText(&text) { return packageCaptureRefused("invalid package source UTF-8\n"); };
+    blank = emptySnap();
+    entryPath = joinPath(root, entry);
+    return SelectedPackage { snap: Snap { ok: true, noPrelude: true, hasEntry: true, entry: clone(entryPath),
+        files: blank.files.insert(entryPath, text), ..blank }, refusal: "" };
+};
+
 fn selectedLoadInput(envelope: Snap) -> Snap ~ {
-    if !envelope.ok || (envelope.kind != "package" && envelope.kind != "graph") || envelope.hasEntry || envelope.fromSource || envelope.noPrelude
-        || envelope.reserving || envelope.hasStd || size(envelope.rootNames) > 8 || size(envelope.rootPaths) != size(envelope.rootNames)
+    if !envelope.ok || (envelope.kind != "package" && envelope.kind != "graph") || envelope.hasEntry || envelope.fromSource
+        || envelope.reserving || size(envelope.rootNames) > 8 || size(envelope.rootPaths) != size(envelope.rootNames)
         || envelope.canonical.size() != 0 || envelope.files.size() != 0 || envelope.dirs.size() != 0 || size(envelope.sources) != 0 {
         return emptySnap();
     };
+    if envelope.hasStd && !graphRoot(&envelope.std) { return emptySnap(); };
     let seen: HashSet<String> = HashSet::new();
     for i in 0..size(envelope.rootNames) {
         if i >= size(envelope.rootPaths) { return emptySnap(); };
@@ -106,7 +159,8 @@ fn selectedLoadInput(envelope: Snap) -> Snap ~ {
     };
     root = String::arg(0, 4096);
     entry = String::arg(1, 256);
-    captured = captureSelectedPackage(&root, &entry);
+    captured = if envelope.noPrelude { captureSelectedStandalone(&root, &entry) } else { captureSelectedPackage(&root, &entry, envelope.hasStd) };
     if !captured.snap.ok { captured.refusal.printError(); };
-    return Snap { kind: envelope.kind, rootNames: envelope.rootNames, rootPaths: envelope.rootPaths, ..captured.snap };
+    return Snap { kind: envelope.kind, noPrelude: envelope.noPrelude, hasStd: envelope.hasStd, std: envelope.std,
+        rootNames: envelope.rootNames, rootPaths: envelope.rootPaths, ..captured.snap };
 };
