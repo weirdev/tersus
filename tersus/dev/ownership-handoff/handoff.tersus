@@ -1,0 +1,166 @@
+import data::ast::ast { AstNode, AstEntries, AstEntry };
+import data::codec::codec { Token };
+import data::reader::reader { nameValue, parseAstLines, tokenizeMir, transportNames };
+import mir::full::full { FullRecord, FullProgram, fullAt };
+import mir::full::read { noFull };
+import mir::full::records { keyOrder };
+import mir::full::tokens { name, quotedAt, textAt, word };
+
+struct TransportRow { key: String, values: List<String> };
+impl Clone for TransportRow { };
+
+struct HandoffResult { ok: Bool, error: String, program: FullProgram };
+impl Clone for HandoffResult { };
+
+fn handoffErr(msg: String) -> HandoffResult ~ {
+    return HandoffResult { ok: false, error: msg, program: noFull() };
+};
+
+fn extractTransportRows(nodes: &List<AstNode>, start: Int) -> List<TransportRow> ~ {
+    let out: List<TransportRow> = [];
+    if start < 0 || start >= size(nodes) { return out; };
+    id = start;
+    while id >= 0 && id < size(nodes) [{ affirm id >= 0; affirm id < size(nodes); }] shrinks id + 1 {
+        node = get(nodes, id);
+        if !(node is AstNode::Entries) { return out; };
+        entries = (node as AstNode::Entries).value;
+        if entries is AstEntries::End { return out; };
+        part = entries as AstEntries::Cons;
+        if part.head < 0 || part.head >= size(nodes) { return out; };
+        en = get(nodes, part.head);
+        if !(en is AstNode::Entry) { return out; };
+        ev = (en as AstNode::Entry).value;
+        if !(ev is AstEntry::NamesEntry) { return out; };
+        item = ev as AstEntry::NamesEntry;
+        out = push(out, TransportRow { key: nameValue(nodes, item.n), values: transportNames(nodes, item.ns) });
+        if part.tail < 0 || part.tail >= id { return out; };
+        id = part.tail;
+    };
+    return out;
+};
+
+fn hasAngleBracket(text: &String) -> Bool ~ {
+    for b in &text.bytes {
+        if toInt(b) = 60 { return true; };
+    };
+    return false;
+};
+
+fn trailerNames(row: &List<Token>) -> List<String> ~ {
+    let out: List<String> = [];
+    if size(row) < 2 { return out; };
+    for i in 2..size(row) {
+        if quotedAt(row, i) { out = push(out, textAt(row, i)); };
+    };
+    return out;
+};
+
+fn joinWithSpace(items: &List<String>) -> String ~ {
+    out = "";
+    for i in 0..size(items) {
+        if i > 0 { out = out.concat(" "); };
+        out = out.concat(get(items, i));
+    };
+    return out;
+};
+
+fn sortStrings(xs: &List<String>) -> List<String> ~ {
+    let out: List<String> = [];
+    for idx in keyOrder(xs, false) {
+        if idx >= 0 && idx < size(xs) { out = push(out, clone(get(xs, idx))); };
+    };
+    return out;
+};
+
+fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnership: Bool, ownershipLines: &List<String>) -> HandoffResult ~ {
+    let mirRows: List<List<Token>> = [];
+    for line in mirLines {
+        tok = tokenizeMir(line);
+        if !tok.ok { return handoffErr("ownership handoff: could not tokenize MIR3"); };
+        mirRows = push(mirRows, tok.value);
+    };
+    parsed = fullAt(&mirRows);
+    if !parsed.ok { return handoffErr("ownership handoff: could not read lowered MIR3"); };
+    program = parsed.value;
+    if program.checked || size(program.protocols) != 0 || size(program.ownership) != 0 {
+        return handoffErr("ownership handoff: raw lowered MIR3 already carries checked ownership");
+    };
+    if size(program.trailer) != 7 {
+        return handoffErr("ownership handoff: lowered MIR3 missing trailer");
+    };
+    if !hasOwnership {
+        return HandoffResult { ok: true, error: "", program: program };
+    };
+    ast = parseAstLines(ownershipLines);
+    if !ast.ok || ast.value.stage != "ownership" {
+        return handoffErr("AstData: malformed ownership facts");
+    };
+    if ast.value.root < 0 || ast.value.root >= size(ast.value.nodes) {
+        return handoffErr("AstData: wrong root kind");
+    };
+    rootNode = get(&ast.value.nodes, ast.value.root);
+    if !(rootNode is AstNode::OwnershipFacts) {
+        return handoffErr("AstData: wrong root kind");
+    };
+    factsRoot = rootNode as AstNode::OwnershipFacts;
+    protoEntries = extractTransportRows(&ast.value.nodes, factsRoot.protocols);
+    ownEntries = extractTransportRows(&ast.value.nodes, factsRoot.ownership);
+
+    // Lowering.withFacts: protocol uniqueness check runs first.
+    let protoRows: List<FullRecord> = [];
+    for entry in &protoEntries {
+        if size(entry.values) > 1 {
+            return handoffErr("Type error: the protocol ".concat(&entry.key).concat(" has more than one provider"));
+        };
+        if size(entry.values) != 1 {
+            return handoffErr("AstData: malformed protocol providers");
+        };
+        row = push(push(push([], word("protocol")), name(clone(entry.key))), name(clone(get(&entry.values, 0))));
+        protoRows = push(protoRows, FullRecord { name: clone(entry.key), tokens: row });
+    };
+
+    let allOwners: HashSet<String> = HashSet::new();
+    for entry in &ownEntries {
+        allOwners = allOwners.insert(clone(entry.key));
+    };
+
+    declaredNames = trailerNames(get(&program.trailer, 4));
+    nestedNames = trailerNames(get(&program.trailer, 5));
+    let declaredSet: HashSet<String> = HashSet::new();
+    for n in &declaredNames { declaredSet = declaredSet.insert(clone(n)); };
+    let nestedSet: HashSet<String> = HashSet::new();
+    for n in &nestedNames { nestedSet = nestedSet.insert(clone(n)); };
+
+    // PackageCompile.uncoveredTypes: every declared concrete or generic type must be covered.
+    let typeNames: HashSet<String> = HashSet::new();
+    for r in &program.types { typeNames = typeNames.insert(clone(r.name)); };
+    for r in &program.generics { typeNames = typeNames.insert(clone(r.name)); };
+    let missing: List<String> = [];
+    for d in sortStrings(&declaredNames) {
+        if (typeNames.contains(&d)) && !allOwners.contains(&d) {
+            missing = push(missing, clone(d));
+        };
+    };
+    if size(missing) > 0 {
+        return handoffErr("in module ".concat(modLabel).concat(": the ownership facts omit the declared types ").concat(joinWithSpace(&missing)));
+    };
+
+    // Lowering.withFacts: keep only instances ('<' in name), declared, or nested types.
+    let ownedRows: List<FullRecord> = [];
+    for entry in &ownEntries {
+        definedHere = hasAngleBracket(&entry.key) || declaredSet.contains(&entry.key) || nestedSet.contains(&entry.key);
+        if definedHere {
+            if size(entry.values) != 7 {
+                return handoffErr("AstData: ownership facts must have seven names");
+            };
+            row = push(push([], word("owned")), name(clone(entry.key)));
+            for i in 0..7 [{ affirm size(entry.values) = 7; }] {
+                row = push(row, name(clone(get(&entry.values, i))));
+            };
+            ownedRows = push(ownedRows, FullRecord { name: clone(entry.key), tokens: row });
+        };
+    };
+
+    updated = FullProgram { protocols: protoRows, ownership: ownedRows, checked: true, ..program };
+    return HandoffResult { ok: true, error: "", program: updated };
+};
