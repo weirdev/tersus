@@ -662,7 +662,8 @@ functionPrograms =
 stringPrograms :: [(String, String)]
 stringPrograms =
     [ ("an Int as text", "return String::fromInt(0 - 4072);")
-    , ("static string literal push, set, pop, concat, and Array::fromList", "s = \"hello\"; s = push(s, toByte(33)); s = set(s, 0, toByte(72)); b = pop(\"abc\".bytes); let a: Array<Byte, 2> = Array::fromList(\"xy\".bytes); return s.concat(\" \").concat(String { bytes: b }).concat(String { bytes: [get(a, 0), get(a, 1)] });")
+    , ("static string literal push, set, pop, concat, and Array::fromList", "s = \"hello\"; s = push(s, toByte(33)); s = set(s, 0, toByte(72)); b = pop(\"abc\".bytes); let a: Array<Byte, 2> = Array::fromList(\"xy\".bytes); g = \"\".concat(\"lit\").concat(\"\"); h = \"hello world\".slice(0, 5).concat(\"!\"); return s.concat(\" \").concat(String { bytes: b }).concat(String { bytes: [get(a, 0), get(a, 1)] }).concat(g).concat(h);")
+    , ("bulk List::clone for Copy and owning elements plus flat HashMap insert, update, remove, rehash", "xs = [1, 2, 3, 4, 5, 6]; ys = clone(xs); ss = [\"a\", \"bc\", \"def\", \"ghij\", \"klmno\"]; tt = clone(ss); m = HashMap::new(); i = 0; while i < 30 [{ affirm i >= 0; affirm i <= 30; }] shrinks 30 - i { m = m.insert(i, i * 3); i = i + 1; }; m = m.insert(5, 999); m = m.remove(0).remove(15).remove(29); m = m.insert(15, 77); m2 = clone(m); return String::fromInt(size(ys) + get(ys, 5) + size(tt) + size(get(tt, 4)) + m2.size() + m2.lookup(5, 0) + m2.lookup(15, 0) + m2.lookup(0, 1));")
     , ("the least Int as text", "return String::fromInt(0 - 9223372036854775807 - 1);")
     , ("0 as text", "return String::fromInt(0);")
     , ("a slice", "return \"abcdef\".slice(1, 4);")

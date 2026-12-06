@@ -185,7 +185,7 @@ fieldIdentity = case libPackage of
             generic lib name = [fields | Just iface <- [Map.lookup lib (libInterfaces pkg)], Just (_, fields) <- [Map.lookup name (ifGenerics iface)]]
             list t = TNamed "std$core$types$List" [ArgType t]
          in testAssertEq (ctor "string" "std$string$string$String") [[("bytes", list TByte)]]
-                <> testAssertEq (map (lookup "buckets") (generic "map" "std$map$map$HashMap")) [Just (list (list (TNamed "std$map$map$Entry" [ArgType (TParam "K"), ArgType (TParam "V")])))]
+                <> testAssertEq (map (lookup "entries") (generic "map" "std$map$map$HashMap")) [Just (list (TNamed "std$map$map$Entry" [ArgType (TParam "K"), ArgType (TParam "V")]))]
 
 type Files = [(FilePath, String)]
 

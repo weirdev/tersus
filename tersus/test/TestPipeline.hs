@@ -43,7 +43,7 @@ import qualified Mir as M
 import MirEval
 import MirHousekeeping (eraseGhosts, toolProgram, validationEntry, verifyProgram)
 import Pipeline
-import SelfHostedMir (encode, validateMirSubset, verdictProved)
+import SelfHostedMir (encode, stdIntHashMap, validateMirSubset, verdictProved)
 import PackageCompile (compileModules, lowerCompiledPackage)
 import ValidatorNative (prepareTexts, validationRefusals)
 import TestParserFragments
@@ -966,7 +966,7 @@ selfHostedQueryFamilies program =
                                 _ -> Just "Context analysis has no equality classes"
                             result -> Just ("Unexpected context analysis: " ++ show result)
                 checkInconsistentPartContext = testAssertEq (runNamedFunction program "entailsGoal" [partContext [(10, 0, 0), (11, 0, -1)] [(10, 11)] [], goal "Different" 0 0]) (Ok (Just (MBool True)))
-                localsValue bindings = MData (stdName "map" "HashMap") [("buckets", MList [MList [MData (stdName "map" "Entry") [("key", MInt k), ("value", MInt v)] | (k, v) <- bindings]]), ("count", MInt (toInteger (length bindings)))]
+                localsValue bindings = stdIntHashMap [(k, MInt v) | (k, v) <- bindings]
                 initialExecution = floored $ MData "ExecutionState" [("context", emptyContext), ("locals", localsValue []), ("templates", MList []), ("floor", MInt (-999))]
                 termRef i = MData "ValueRef::Term" [("term", MInt i)]
                 localRef i = MData "ValueRef::Local" [("local", MInt i)]
@@ -1029,6 +1029,9 @@ selfHostedQueryFamilies program =
                     MInt n -> dInt n
                     MBool b -> dBool b
                     MList items -> dList (map toDriver items)
+                    MData name fields | name == stdName "map" "HashMap" ->
+                        let entries = case lookup "entries" fields of Just (MList es) -> es; _ -> []
+                         in dData "HashMap" [dList [dList (map toDriver entries)], dInt (toInteger (length entries))]
                     MData name fields -> dData (wireName name) (map (toDriver . snd) fields)
                     other -> other
                 driven blocks entry state = case runNamedFunction program "driverValidate" [blocks, MInt entry, toDriver state] of
@@ -1426,7 +1429,7 @@ selfHostedQueryFamilies program =
                             _ -> []
                         _ -> []
                     _ -> []
-                emptyMap = MData (stdName "map" "HashMap") [("buckets", MList [MList []]), ("count", MInt 0)]
+                emptyMap = stdIntHashMap []
                 checkInferenceProvenance = case indexOf inferredEntryState of
                   Left err -> Just err
                   Right index -> case runNamedFunction program "inferLoopCandidateGoals" [inferredEntryState, index, MList [MInt 1, MInt 2], MData (stdName "set" "HashSet") [("map", emptyMap)], emptyMap] of
@@ -1442,7 +1445,7 @@ selfHostedQueryFamilies program =
                 -- the view would be -1000 too, giving it a second value (x = z + 2 = 3), and the
                 -- contradiction would keep every candidate, x = y (3 = 7) among them.
                 floorEntryState = MData "ExecutionState" [("context", inferContextOf (map constant [(-1000, 0, 1), (10, 0, 3), (11, 0, 1), (12, 0, 7), (13, 0, 2)])), ("locals", localsValue [(1, 10), (2, 11), (3, 12)]), ("templates", MList []), ("floor", MInt (-2000))]
-                readOnly = MData (stdName "set" "HashSet") [("map", MData (stdName "map" "HashMap") [("buckets", MList [MList [MData (stdName "map" "Entry") [("key", MInt 3), ("value", MBool True)]]]), ("count", MInt 1)])]
+                readOnly = MData (stdName "set" "HashSet") [("map", stdIntHashMap [(3, MBool True)])]
                 goalSides goal = case goal of
                     MData "InferGoal" fields -> case (lookup "relation" fields, lookup "left" fields, lookup "right" fields) of
                         (Just (MInt r), Just (MInt l), Just (MInt t)) -> Just (r, l, t)
