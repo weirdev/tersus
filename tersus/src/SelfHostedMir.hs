@@ -6,17 +6,19 @@
 -- interpreted validator entry points used by parity and regression tests.
 module SelfHostedMir
     ( Verdict (..), verdictProved, validateMirSubset, validateByTersus
-    , encode, deserializeWireFunction
+    , encode, deserializeWireFunction, stdIntHashMap
     , sourceContainerView, validationView, retainValidationTemplates, needsValidationMono
     ) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (guard)
+import Data.Bits ((.&.), shiftR, xor)
 import qualified Data.ByteString.Char8 as BS
-import Data.List (nub)
+import Data.List (foldl', nub)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
+import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
 
@@ -403,23 +405,55 @@ encode program = case unsafePerformIO (encodeNative False program) of
     Ok (Left what) -> Left what
     Ok (Right functions) -> Right functions
 
+-- Exact mirror of `impl Hash for Int` in lib/std/prelude/prelude.tersus.
+hashInt :: Integer -> Integer
+hashInt n =
+    let w = fromIntegral n :: Word64
+        lo = w .&. 2147483647
+        hi = (w `shiftR` 31) .&. 2147483647
+        top = w `shiftR` 62
+        x0 = lo `xor` (hi `xor` top)
+        x1 = ((x0 `xor` (x0 `shiftR` 16)) * 73244475) .&. 2147483647
+        x2 = ((x1 `xor` (x1 `shiftR` 15)) * 73244475) .&. 2147483647
+     in toInteger ((x2 `xor` (x2 `shiftR` 15)) .&. 1073741823)
+
+-- Build a `std::map::HashMap<Int, V>` value in the flat dense-entries IndexMap layout.
+stdIntHashMap :: [(Integer, MirValue)] -> MirValue
+stdIntHashMap pairs =
+    let dedup = reverse (foldl' (\acc (k, v) -> (k, v) : filter ((/= k) . fst) acc) [] pairs)
+        n = length dedup
+        cap = head [c | c <- iterate (* 2) (8 :: Int), (n + 1) * 4 < c * 3]
+        insertOne (idxMap, hashMap, ents) (pos, (k, v)) =
+            let h = hashInt k
+                start = fromInteger (h `mod` toInteger cap)
+                probe i = if Map.notMember i idxMap then i else probe ((i + 1) `mod` cap)
+                slot = probe start
+                entry = MData (stdName "map" "Entry") [("key", MInt k), ("value", v)]
+             in (Map.insert slot (toInteger pos) idxMap, Map.insert slot h hashMap, ents ++ [entry])
+        (idxMap, hashMap, entries) = foldl' insertOne (Map.empty, Map.empty, []) (zip [0 :: Int ..] dedup)
+        indexList = [MInt (Map.findWithDefault (-1) i idxMap) | i <- [0 .. cap - 1]]
+        hashesList = [MInt (Map.findWithDefault 0 i hashMap) | i <- [0 .. cap - 1]]
+     in MData (stdName "map" "HashMap")
+            [ ("index", MList indexList)
+            , ("hashes", MList hashesList)
+            , ("entries", MList entries)
+            , ("used", MInt (toInteger (length entries)))
+            ]
+
 -- The wire format names the HashMap of an entry state's locals as driver.tersus reads it
 -- (or a LocalBinding list for proof rules); the interpreted validator expects std's HashMap.
 checkerNames :: MirValue -> MirValue
 checkerNames (MData "ExecutionState" fields) = MData "ExecutionState" [(f, if f == "locals" then checkerLocals v else v) | (f, v) <- fields]
   where
-    checkerLocals (MData "HashMap" [("buckets", MList buckets), count]) =
-        MData (stdName "map" "HashMap") [("buckets", MList (map checkerBucket buckets)), count]
-    checkerLocals (MList bindings) =
-        MData (stdName "map" "HashMap")
-            [ ("buckets", MList [MList [MData (stdName "map" "Entry") [("key", k), ("value", val)] | MData "LocalBinding" [("local", k), ("term", val)] <- bindings]])
-            , ("count", MInt (toInteger (length bindings)))
+    checkerLocals (MData "HashMap" [("buckets", MList buckets), _]) =
+        stdIntHashMap
+            [ (k, val)
+            | MList entries <- buckets
+            , MData "Entry" [("key", MInt k), ("value", val)] <- entries
             ]
+    checkerLocals (MList bindings) =
+        stdIntHashMap [(k, val) | MData "LocalBinding" [("local", MInt k), ("term", val)] <- bindings]
     checkerLocals other = other
-    checkerBucket (MList entries) = MList (map checkerEntry entries)
-    checkerBucket other = other
-    checkerEntry (MData "Entry" entry) = MData (stdName "map" "Entry") entry
-    checkerEntry other = other
 checkerNames other = other
 
 validateMirSubset :: M.Program -> M.Program -> Result Verdict String

@@ -114,8 +114,8 @@ testLibModules =
         , ("eq", [(["core", "types"], ["List", "Box"])])
         , ("prelude", [(["core", "types"], ["List", "Box"]), (["word"], ["toInt"]), (["core", "ownership"], ["Clone"])])
         , ("string", [(["core", "types"], ["List"]), (["core", "ownership"], ["Clone"]), (["word"], ["toByte", "toInt"]), (["eq"], ["Eq"]), (["prelude"], ["Sequence", "Growable", "Hash", "hashCombine"])])
-        , ("map", [(["core", "types"], ["List"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
-        , ("set", [(["core", "types"], ["List"]), (["map"], ["HashMap", "findNth"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
+        , ("map", [(["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
+        , ("set", [(["map"], ["HashMap"]), (["core", "ownership"], ["Clone"]), (["eq"], ["Eq"]), (["prelude"], ["Hash"])])
         , ("thread", [])
         ]
     moduleDependencies = [("core", []), ("word", []), ("eq", ["core"]), ("prelude", ["core", "word"]), ("string", ["core", "eq", "prelude", "word"]), ("map", ["core", "eq", "prelude", "word"]), ("set", ["core", "eq", "map", "prelude", "word"]), ("thread", []), ("sys", ["word"])]
@@ -146,8 +146,8 @@ testLibModules =
         , ("string declares String and its impls", (interface "string" (\iface -> Map.member string (ifTypes iface) && implsIn iface [(cloneTrait, string), (eqTrait, string), (hashTrait, string), (stdName "prelude" "Sequence", string)])))
         , ("map declares HashMap", (interface "map" (\iface -> allIn (Map.keys (ifGenerics iface)) [stdName "map" "HashMap", stdName "map" "Entry"] && implsIn iface [(cloneTrait, stdName "map" "HashMap")])))
         , ("set declares HashSet", (interface "set" (\iface -> Map.member (stdName "set" "HashSet") (ifGenerics iface) && implsIn iface [(cloneTrait, stdName "set" "HashSet")])))
-        , ("set reaches map's findNth as a function", (interface "map" (\iface -> Map.member (stdName "map" "findNth") (ifFunctions iface))))
-        , ("bounded helpers travel as templates", (both (interface "eq" (\iface -> Map.member (stdName "eq" "eqBoxedArrays") (ifTemplates iface))) (both (interface "core" (\iface -> Map.member (stdName "core/clone" "cloneBoxedArray") (ifTemplates iface))) (interface "map" (\iface -> allIn (Map.keys (ifTemplates iface)) [stdName "map" "findIn", stdName "map" "indexFor", "<" ++ stdName "map" "HashMap" ++ ">::contains"])))))
+        , ("map exports its non-generic probing helpers as functions", (interface "map" (\iface -> allIn (Map.keys (ifFunctions iface)) [stdName "map" "filledInts", stdName "map" "findInsertSlot", stdName "map" "findIndexPos"])))
+        , ("bounded helpers travel as templates", (both (interface "eq" (\iface -> Map.member (stdName "eq" "eqBoxedArrays") (ifTemplates iface))) (both (interface "core" (\iface -> Map.member (stdName "core/clone" "cloneBoxedArray") (ifTemplates iface))) (interface "map" (\iface -> allIn (Map.keys (ifTemplates iface)) [stdName "map" "findSlot", stdName "map" "findEntry", "<" ++ stdName "map" "HashMap" ++ ">::contains"])))))
         , ("generic impl methods travel as templates", (both (interface "eq" (\iface -> Map.member ("<" ++ list ++ " as " ++ eqTrait ++ ">::eq") (ifTemplates iface))) (interface "core" (\iface -> Map.member ("<" ++ list ++ " as " ++ cloneTrait ++ ">::clone") (ifTemplates iface)))))
         ]
     list = stdName "core/types" "List"

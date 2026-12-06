@@ -361,6 +361,7 @@ mirPackageFiles = dataPackageFiles ++
                 , "lib/mir/opt/cfg.tersus"
                 , "lib/mir/opt/earlydrop.tersus"
                 , "lib/mir/opt/copies.tersus"
+                , "lib/mir/opt/collections.tersus"
                 , "lib/mir/opt/inline.tersus"
                 , "lib/mir/opt/opt.tersus"
                 , "lib/mir/verify/verify.tersus"

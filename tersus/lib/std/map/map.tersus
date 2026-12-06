@@ -1,26 +1,13 @@
-import std::core::types { List };
 import std::core::ownership { Clone };
 import std::eq { Eq };
 import std::prelude { Hash };
 
-// The library a program has when it mentions `HashMap` and does not declare it itself (see Pipeline.parseSource): it is parsed
-// before the program, after the prelude and the string library, so the program's line numbers are its own.
-//
-// A HashMap<K, V> is the entries with one key in buckets chosen by the hash of the key: `hash(k) % size(buckets)` is the bucket,
-// and the entries of a bucket are scanned with `=` on their keys, so a key type needs an impl of Hash (lib/std/prelude/prelude.tersus) and
-// one of Eq (lib/std/eq/eq.tersus). A map is a value like a list: insert and remove give a new map, lookup and fetch clone the value
-// out, and the map owns its entries, which insert clones when it spreads them and remove when it rebuilds a bucket, so
-// inserting, removing and the reads that clone need Clone key and value types; contains, lookupRef and entryRef do not. lookupRef and entryRef instead read a value or an entry where it is, as a reference from
-// the map, and entries() clones every entry out where entryRef(n) gives the nth one by reference. When the count reaches four
-// times the number of buckets the entries are spread over twice as many, so a map built by inserting is built in time in
-// proportion to its count.
-//
-// What a caller can rely on today is the contracts on the count (insert adds at most one, remove takes at most one) and
-// contains saying the same as the scan it is. That lookup of a key that was inserted finds it is true when a map runs, and
-// the tests say so, but a caller cannot prove it from these contracts: the facts a proof has of a list are of its elements
-// by index (get and size), and no contract here can say that the scan of a bucket built by bucketPut finds the key, since
-// that is a fact about every entry of the bucket at once. A ghost model of the entries, as a list has its Block, is what
-// would let a caller prove it (see LANGUAGE.md, HashMap).
+// Compact open-addressed HashMap<K, V> with dense contiguous entries (IndexMap layout):
+// - `entries` stores live Entry<K, V> values densely at indices 0..size(entries)-1 so iteration,
+//   entries(), entryRef(n), and rehashing are contiguous and cache-local.
+// - `index` holds slot -> entry index (-1 = empty, -2 = tombstone, >= 0 = index into `entries`).
+// - `hashes` holds the cached hash at each occupied slot so linear probing skips key equality on
+//   hash mismatches and rehashing avoids both recomputing hashes and cloning keys/values.
 
 struct Entry<K, V> {
     key: K,
@@ -30,287 +17,313 @@ struct Entry<K, V> {
 impl<K, V> Clone for Entry<K, V> { };
 
 struct HashMap<K, V> {
-    buckets: List<List<Entry<K, V>>>,
-    count: Int,
+    index: List<Int>,
+    hashes: List<Int>,
+    entries: List<Entry<K, V>>,
+    used: Int,
 } invariant [{
-    affirm size(buckets) >= 1;
+    affirm size(index) >= 1;
+    affirm size(hashes) = size(index);
+    affirm used >= 0;
 }];
 
 impl<K, V> Clone for HashMap<K, V> { };
 
-// The index of the entry with this key in the bucket, or -1: the scan every lookup is
-fn findIn<K: Eq, V>(entries: &List<Entry<K, V>>, k: &K) -> Int [{ }] [{ affirm return >= -1; affirm return < size(entries); }] {
-    i = 0;
-    while i < size(entries) [{
-        affirm i >= 0; affirm i <= size(entries);
-    }] shrinks size(entries) - i {
-        if get(entries, i).key = k {
-            return i;
-        };
-        i = i + 1;
-    };
-    return -1;
-};
-
-// The bucket and the place in it of the nth entry in bucket order, as (bucket, place), with place -1 when there is no nth
-// entry: the scan entryRef is, as findIn is the scan lookup is
-fn findNth<K, V>(buckets: &List<List<Entry<K, V>>>, n: Int) -> (Int, Int) [{ affirm size(buckets) >= 1; affirm n >= 0; }] [{
-    affirm return.0 >= 0; affirm return.0 < size(buckets); affirm return.1 >= -1; affirm return.1 < size(get(buckets, return.0));
+// The slot index in `index` holding key `k` with hash `h`, or -1 when absent.
+fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm size(hashes) = size(index);
+    affirm h >= 0;
+}] [{
+    affirm return >= 0 - 1;
+    affirm return < size(index);
 }] {
-    seen = 0;
-    b = 0;
-    while b < size(buckets) [{
-        affirm b >= 0; affirm b <= size(buckets); affirm seen >= 0; affirm seen <= n;
-    }] shrinks size(buckets) - b {
-        bucket = &get(buckets, b);
-        if n - seen < size(bucket) {
-            return (b, n - seen);
+    cap = size(index);
+    idx = h % cap;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+        affirm size(hashes) = cap;
+    }] shrinks cap - step {
+        ei = get(index, idx);
+        if ei = 0 - 1 {
+            return 0 - 1;
         };
-        seen = seen + size(bucket);
-        b = b + 1;
+        if ei >= 0 && ei < size(entries) && get(hashes, idx) = h {
+            if get(entries, ei).key = k {
+                return idx;
+            };
+        };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
     };
-    return (0, 0 - 1);
+    return 0 - 1;
 };
 
-// The buckets with the entry for (k, v) in the bucket idx: in the place `at` of the entry the key already has (which findIn gives), or at
-// its end when `at` is -1
-fn bucketPut<K: Clone, V: Clone>(buckets: List<List<Entry<K, V>>>, idx: Int, at: Int, k: K, v: V) -> List<List<Entry<K, V>>> [{ affirm idx >= 0; affirm idx < size(buckets); affirm at >= -1; affirm at < size(get(buckets, idx)); }] [{
-    affirm size(return) = size(buckets);
+// The dense index in `entries` holding key `k` with hash `h`, or -1 when absent.
+fn findEntry<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm size(hashes) = size(index);
+    affirm h >= 0;
+}] [{
+    affirm return >= 0 - 1;
+    affirm return < size(entries);
 }] {
-    entries = clone(get(buckets, idx));
-    i = at;
-    if i >= 0 {
-        return set(buckets, idx, set(entries, i, Entry<K, V> { key: k, value: v }));
-    };
-    return set(buckets, idx, push(entries, Entry<K, V> { key: k, value: v }));
+    s = findSlot(index, hashes, entries, k, h);
+    if s < 0 { return 0 - 1; };
+    ei = get(index, s);
+    if ei >= 0 && ei < size(entries) { return ei; };
+    return 0 - 1;
 };
 
-// The buckets with the entry at `at` taken out of the bucket idx (the bucket rebuilt without it; the others are the lists they were)
-fn bucketRemove<K: Clone, V: Clone>(buckets: List<List<Entry<K, V>>>, idx: Int, at: Int) -> List<List<Entry<K, V>>> [{ affirm idx >= 0; affirm idx < size(buckets); affirm at >= 0; affirm at < size(get(buckets, idx)); }] [{ affirm size(return) = size(buckets); }] {
-    entries = &get(buckets, idx);
-    kept = [];
+// The first empty (-1) or tombstone (-2) slot from `h % size(index)` for inserting a key known to be absent.
+fn findInsertSlot(index: &List<Int>, h: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm h >= 0;
+}] [{
+    affirm return >= 0;
+    affirm return < size(index);
+}] {
+    cap = size(index);
+    idx = h % cap;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+    }] shrinks cap - step {
+        if get(index, idx) < 0 { return idx; };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
+    };
+    return 0;
+};
+
+// Locate the slot pointing at dense entry `target` (for O(1) swap-remove index fixup).
+fn findIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm h >= 0;
+}] [{
+    affirm return >= 0 - 1;
+    affirm return < size(index);
+}] {
+    cap = size(index);
+    idx = h % cap;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+    }] shrinks cap - step {
+        ei = get(index, idx);
+        if ei = target { return idx; };
+        if ei = 0 - 1 { return 0 - 1; };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
+    };
+    return 0 - 1;
+};
+
+fn makeMap<K, V>(index: List<Int>, hashes: List<Int>, entries: List<Entry<K, V>>, used: Int) -> HashMap<K, V> [{
+    affirm size(index) >= 1;
+    affirm size(hashes) = size(index);
+    affirm used >= 0;
+}] [{
+    affirm size(return) = size(entries);
+    affirm size(return.entries) = size(entries);
+    affirm size(return.index) >= 1;
+    affirm size(return.hashes) = size(return.index);
+    affirm return.index = index;
+    affirm return.hashes = hashes;
+    affirm return.entries = entries;
+    affirm return.used = used;
+}] {
+    return HashMap<K, V> { index: index, hashes: hashes, entries: entries, used: used };
+};
+
+fn filledInts(n: Int, v: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
     i = 0;
-    while i < size(entries) [{
-        affirm i >= 0; affirm i <= size(entries);
-    }] shrinks size(entries) - i {
-        if i != at {
-            kept = push(kept, clone(get(entries, i)));
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        out = push(out, v);
+        i = i + 1;
+    };
+    return out;
+};
+
+fn insertNew<K, V>(m: HashMap<K, V>, h: Int, k: K, v: V) -> HashMap<K, V> [{
+    affirm h >= 0;
+}] [{
+    affirm size(return) = size(m) + 1;
+}] {
+    slot = findInsertSlot(m.index, h);
+    reused = get(m.index, slot) != 0 - 1;
+    pos = size(m.entries);
+    newUsed = if reused { m.used } else { m.used + 1 };
+    return makeMap(set(m.index, slot, pos), set(m.hashes, slot, h), push(m.entries, Entry<K, V> { key: k, value: v }), newUsed);
+};
+
+fn rehashMap<K, V>(m: HashMap<K, V>, newCap: Int) -> HashMap<K, V> [{
+    affirm newCap >= 1;
+}] [{
+    affirm size(return) = size(m.entries);
+    affirm size(return.entries) = size(m.entries);
+    affirm size(return.index) >= 1;
+    affirm size(return.index) = newCap;
+    affirm size(return.hashes) = newCap;
+    affirm size(return.hashes) = size(return.index);
+    affirm return.used >= 0;
+}] {
+    newIndex = filledInts(newCap, 0 - 1);
+    newHashes = filledInts(newCap, 0);
+    oldIndex = m.index;
+    oldHashes = m.hashes;
+    j = 0;
+    n = size(oldIndex);
+    while j < n [{
+        affirm j >= 0; affirm j <= n;
+        affirm n = size(oldIndex);
+        affirm size(oldHashes) = n;
+        affirm size(newIndex) = newCap;
+        affirm size(newHashes) = newCap;
+    }] shrinks n - j {
+        ei = get(oldIndex, j);
+        if ei >= 0 {
+            h = get(oldHashes, j);
+            if h < 0 { h = 0; };
+            slot = findInsertSlot(newIndex, h);
+            newIndex = set(newIndex, slot, ei);
+            newHashes = set(newHashes, slot, h);
         };
-        i = i + 1;
+        j = j + 1;
     };
-    return set(buckets, idx, kept);
-};
-
-// n empty buckets
-fn emptyBuckets<K, V>(n: Int) -> List<List<Entry<K, V>>> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    buckets = [];
-    i = 0;
-    while i < n [{
-        affirm i >= 0; affirm i <= n; affirm size(buckets) = i;
-    }] shrinks n - i {
-        buckets = push(buckets, []);
-        i = i + 1;
-    };
-    return buckets;
+    return makeMap(newIndex, newHashes, m.entries, size(m.entries));
 };
 
 impl<K, V> HashMap<K, V> {
-    fn size(self: &Self) -> Int [{ }] [{ affirm return = self.count; }] {
-        return self.count;
+    fn size(self: &Self) -> Int [{ }] [{ affirm return = size(self.entries); }] {
+        return size(self.entries);
     };
 
-    // (the types of an empty map are decided by what is put in it, as the types of an empty list are; a map that is
-    // only made and measured has Int keys and values, as a list that is only made has Int elements)
     fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
-        buckets = [];
-        i = 0;
-        while i < 8 [{
-            affirm i >= 0; affirm i <= 8; affirm size(buckets) = i;
-        }] shrinks 8 - i {
-            buckets = push(buckets, []);
-            i = i + 1;
-        };
-        return Self { buckets: buckets, count: 0 };
+        index = [0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1];
+        hashes = [0, 0, 0, 0, 0, 0, 0, 0];
+        return Self { index: index, hashes: hashes, entries: [], used: 0 };
     };
 };
 
-// The map with these buckets and this count (the way a map is made in the functions below, whose types are decided by a call)
-fn makeMap<K, V>(buckets: List<List<Entry<K, V>>>, count: Int) -> HashMap<K, V> [{ affirm size(buckets) >= 1; }] [{ affirm size(return) = count; affirm return.count = count; affirm return.buckets = buckets; }] {
-    return HashMap<K, V> { buckets: buckets, count: count };
-};
-
-// Higher-order functions over a map, as free functions: a closure argument of a method does not take
-// its types from the method's bounds, so these are written as the list ones are. Each is in bucket
-// order, as entries() is.
+// Higher-order functions over a map, over its dense contiguous `entries`.
 
 fn hashMapForEach<K: Hash + Eq, V, F: FnMut(&K, &V) -> Int>(m: &HashMap<K, V>, func: &mut F) -> Int [{ }] [{ }] {
-    b = 0;
-    while b < size(m.buckets) [{ affirm b >= 0; affirm b <= size(m.buckets); }] shrinks size(m.buckets) - b {
-        bucket = &get(m.buckets, b);
-        i = 0;
-        while i < size(bucket) [{ affirm i >= 0; affirm i <= size(bucket); }] shrinks size(bucket) - i {
-            e = &get(bucket, i);
-            func(&(*e).key, &(*e).value);
-            i = i + 1;
-        };
-        b = b + 1;
+    i = 0;
+    while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
+        e = &get(m.entries, i);
+        func(&(*e).key, &(*e).value);
+        i = i + 1;
     };
-    return m.count;
+    return size(m.entries);
 };
 
 fn hashMapFold<K: Hash + Eq, V, A, F: Fn(A, &K, &V) -> A>(m: &HashMap<K, V>, init: A, func: &F) -> A [{ }] [{ }] {
     acc = init;
-    b = 0;
-    while b < size(m.buckets) [{ affirm b >= 0; affirm b <= size(m.buckets); }] shrinks size(m.buckets) - b {
-        bucket = &get(m.buckets, b);
-        i = 0;
-        while i < size(bucket) [{ affirm i >= 0; affirm i <= size(bucket); }] shrinks size(bucket) - i {
-            e = &get(bucket, i);
-            acc = func(acc, &(*e).key, &(*e).value);
-            i = i + 1;
-        };
-        b = b + 1;
+    i = 0;
+    while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
+        e = &get(m.entries, i);
+        acc = func(acc, &(*e).key, &(*e).value);
+        i = i + 1;
     };
     return acc;
 };
 
 fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&K, &V) -> Bool>(m: HashMap<K, V>, func: &F) -> HashMap<K, V> [{ }] [{ }] {
     out = HashMap::new();
-    b = 0;
-    while b < size(m.buckets) [{ affirm b >= 0; affirm b <= size(m.buckets); }] shrinks size(m.buckets) - b {
-        bucket = &get(m.buckets, b);
-        i = 0;
-        while i < size(bucket) [{ affirm i >= 0; affirm i <= size(bucket); }] shrinks size(bucket) - i {
-            e = &get(bucket, i);
-            if func(&(*e).key, &(*e).value) { out = out.insert((*e).key.clone(), (*e).value.clone()); };
-            i = i + 1;
-        };
-        b = b + 1;
+    i = 0;
+    while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
+        e = &get(m.entries, i);
+        if func(&(*e).key, &(*e).value) { out = out.insert((*e).key.clone(), (*e).value.clone()); };
+        i = i + 1;
     };
     return out;
-};
-
-// The bucket a key is in, of this many buckets
-fn indexFor<K: Hash>(buckets: Int, k: &K) -> Int [{ affirm buckets >= 1; }] [{ affirm return = Hash::hash(k) % buckets; affirm return >= 0; affirm return < buckets; }] {
-    return Hash::hash(k) % buckets;
 };
 
 // (reading a key or an entry where it is clones nothing)
 impl<K: Hash + Eq, V> HashMap<K, V> {
     fn contains(self: &Self, k: &K) -> Bool [{ }] [{
-        affirm return = (findIn(get(self.buckets, Hash::hash(k) % size(self.buckets)), k) >= 0);
+        affirm return = (findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0);
     }] {
-        entries = &get(self.buckets, indexFor(size(self.buckets), k));
-        return findIn(entries, k) >= 0;
+        return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0;
     };
 
-    // A reference to the value at k, which the caller says is there: the value is read where it is, not cloned out
-    fn lookupRef(self: &Self, k: &K) -> &V from self [{ affirm findIn(get(self.buckets, Hash::hash(k) % size(self.buckets)), k) >= 0; }] [{ }] {
-        entries = &get(self.buckets, indexFor(size(self.buckets), k));
-        i = findIn(entries, k);
-        return &get(entries, i).value;
+    fn lookupRef(self: &Self, k: &K) -> &V from self [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] {
+        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
+        return &get(self.entries, i).value;
     };
 
-    // A reference to the nth entry in the order of entries(), which the caller says is there: the entry is read where
-    // it is, not cloned out, where entries() clones every entry
-    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm findNth(self.buckets, n).1 >= 0; }] [{ }] {
-        loc = findNth(self.buckets, n);
-        bucket = &get(self.buckets, loc.0);
-        return &get(bucket, loc.1);
+    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm n < size(self.entries); }] [{ }] {
+        return &get(self.entries, n);
     };
-
 };
 
 impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
-    // (the bucket is rebuilt without the entry, from clones of the others)
     fn remove(self: Self, k: &K) -> Self [{ }] [{
-        affirm return.count <= self.count;
-        affirm return.count >= self.count - 1;
+        affirm size(return) <= size(self);
+        affirm size(return) >= size(self) - 1;
     }] {
-        idx = indexFor(size(self.buckets), k);
-        at = findIn(get(self.buckets, idx), k);
-        if at < 0 {
-            return self;
+        h = Hash::hash(k);
+        s = findSlot(self.index, self.hashes, self.entries, k, h);
+        if s < 0 { return self; };
+        ei = get(self.index, s);
+        if ei < 0 || ei >= size(self.entries) { return self; };
+        lastIdx = size(self.entries) - 1;
+        idx2 = set(self.index, s, 0 - 2);
+        if ei = lastIdx {
+            return makeMap(idx2, self.hashes, pop(self.entries), self.used);
         };
-        return makeMap(bucketRemove(self.buckets, idx, at), self.count - 1);
+        lh = Hash::hash(get(self.entries, lastIdx).key);
+        ls = findIndexPos(idx2, lh, lastIdx);
+        moved = clone(get(self.entries, lastIdx));
+        ents2 = set(self.entries, ei, moved);
+        if ls >= 0 {
+            return makeMap(set(idx2, ls, ei), self.hashes, pop(ents2), self.used);
+        };
+        return makeMap(idx2, self.hashes, pop(ents2), self.used);
     };
 
-    // The value at k, or the fallback when there is none
     fn lookup(self: &Self, k: &K, fallback: V) -> V [{ }] [{ }] {
-        entries = &get(self.buckets, indexFor(size(self.buckets), k));
-        i = findIn(entries, k);
+        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         if i >= 0 {
-            return clone(get(entries, i).value);
+            return clone(get(self.entries, i).value);
         };
         return fallback;
     };
 
-    // The value at k, which the caller says is there
-    fn fetch(self: &Self, k: &K) -> V [{ affirm findIn(get(self.buckets, Hash::hash(k) % size(self.buckets)), k) >= 0; }] [{ }] {
+    fn fetch(self: &Self, k: &K) -> V [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] {
         r = self.lookupRef(k);
         return clone(*r);
     };
 
-
-    // Every entry of the map, in bucket order (which order that is says nothing about the keys)
     fn entries(self: &Self) -> List<Entry<K, V>> [{ }] [{ }] {
-        result = [];
-        for bucket in self.buckets {
-            for e in bucket {
-                result = push(result, clone(e));
-            };
-        };
-        return result;
+        return clone(self.entries);
     };
 
     fn insert(self: Self, k: K, v: V) -> Self [{ }] [{
-        affirm return.count >= self.count;
-        affirm return.count <= self.count + 1;
+        affirm size(return) >= size(self);
+        affirm size(return) <= size(self) + 1;
     }] {
-        idx = indexFor(size(self.buckets), k);
-        at = findIn(get(self.buckets, idx), k);
-        if at >= 0 {
-            return makeMap(bucketPut(self.buckets, idx, at, k, v), self.count);
-        };
-        if self.count + 1 >= size(self.buckets) * 4 {
-            grown = self.spread();
-            // (k is not in the map, so it goes at the end of its bucket)
-            return makeMap(bucketPut(grown.buckets, indexFor(size(grown.buckets), k), -1, k, v), grown.count + 1);
-        };
-        return makeMap(bucketPut(self.buckets, idx, -1, k, v), self.count + 1);
-    };
-
-    // The same entries in twice as many buckets
-    fn spread(self: &Self) -> Self [{ }] [{ affirm return.count = self.count; affirm size(return) = size(self); }] {
-        fresh = [];
-        f = 0;
-        while f < size(self.buckets) * 2 [{
-            affirm f >= 0; affirm f <= size(self.buckets) * 2; affirm size(fresh) = f;
-        }] shrinks size(self.buckets) * 2 - f {
-            fresh = push(fresh, []);
-            f = f + 1;
-        };
-        wide = makeMap(fresh, self.count);
-        b = 0;
-        while b < size(self.buckets) [{
-            affirm b >= 0; affirm b <= size(self.buckets);
-            affirm size(wide) = size(self);
-        }] shrinks size(self.buckets) - b {
-            entries = &get(self.buckets, b);
-            i = 0;
-            while i < size(entries) [{
-                affirm i >= 0; affirm i <= size(entries);
-                affirm size(wide) = size(self);
-            }] shrinks size(entries) - i {
-                Entry { key: ek, value: ev } = clone(get(entries, i));
-                wb = wide.buckets;
-                wc = wide.count;
-                // (the keys of a map are different, so each goes at the end of its new bucket)
-                wide = makeMap(bucketPut(wb, indexFor(size(wb), ek), -1, ek, ev), wc);
-                i = i + 1;
+        h = Hash::hash(k);
+        s = findSlot(self.index, self.hashes, self.entries, k, h);
+        if s >= 0 {
+            ei = get(self.index, s);
+            if ei >= 0 && ei < size(self.entries) {
+                return makeMap(self.index, self.hashes, set(self.entries, ei, Entry<K, V> { key: k, value: v }), self.used);
             };
-            b = b + 1;
         };
-        return wide;
+        if (self.used + 1) * 4 >= size(self.index) * 3 {
+            newCap = if size(self.entries) * 2 < self.used { size(self.index) } else { size(self.index) * 2 };
+            return insertNew(rehashMap(self, newCap), h, k, v);
+        };
+        return insertNew(self, h, k, v);
     };
 };
