@@ -1,6 +1,6 @@
 module TestCopies (testCopies, boxedClonePrograms, boxedArrayClonePrograms) where
 
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as Map
 
 import qualified Compile
@@ -170,6 +170,9 @@ testCopies =
                 , testCase "and a field it binds is a part of it" (moveError "enum T { A { xs: List<Int> }, B }; fn take(t: &T) -> List<Int> { return match t { T::A { xs: xs } => xs, T::B => [] }; }; return size(take(T::A { xs: [1] }));" "is lent")
                 , testCase "a match on a value that is owned moves its fields" (runs "enum T { A { xs: List<Int> }, B }; fn take(t: T) -> List<Int> { return match t { T::A { xs: xs } => xs, T::B => [] }; }; return size(take(T::A { xs: [1, 2] }));" (VInt 2))
                 , testCase "a for loop reads the list" (runs "xs = [1, 2, 3]; total = 0; for x in xs { total = total + x; }; return total + size(xs);" (VInt 9))
+                , TestCase "a for loop peeks an undisturbed owned list" (loopSnapshotPeeks "xs = [1, 2, 3]; total = 0; for x in xs { total = total + x; }; return total;" 1)
+                , TestCase "a for loop copies its snapshot if the source is reassigned" (loopSnapshotPeeks "xs = [1, 2, 3]; total = 0; for x in xs { xs = [9]; total = total + x; }; return total;" 0)
+                , testCase "reassigning the source does not change the loop snapshot" (runs "xs = [1, 2, 3]; total = 0; for x in xs { xs = [9]; total = total + x; }; return total;" (VInt 6))
                 , testCase "and an element it binds is read" (runs "rows = push(push([], [1]), [2, 3]); total = 0; for r in rows { total = total + size(r); }; return total + size(rows);" (VInt 5))
                 , testCase "or cloned" (runs ("rows = push(push([], [1]), [2, 3]); out = []; for r in rows { out = push(out, clone(r)); }; return size(out) + size(rows);") (VInt 4))
                 , testCase "an element it binds is not moved" (moveError "rows = push([], [1]); out = []; for r in rows { out = push(out, r); }; return size(out);" "out of a list")
@@ -331,6 +334,17 @@ cloneDispatch label function body value materializations = TestList label
     [ testCase "reference Clone runs once" (cloneOutput body "C" value)
     , TestCase "expected projection materialization" (ownedCloneCopies function (tokenClone ++ body) materializations)
     ]
+
+loopSnapshotPeeks :: String -> Int -> IO TestResult
+loopSnapshotPeeks source expected = do
+    result <- (`bindResult` insertOwnership) <$> compileOnce source
+    pure $ case result of
+        Error e -> Just e
+        Ok program ->
+            let fn = M.progMain program
+                peeks = [() | block <- Map.elems (M.fnBlocks fn), M.Peek dest (M.Use _) <- M.blockStatements block,
+                    Just decl <- [Map.lookup dest (M.fnLocals fn)], Just name <- [M.localName decl], "$list " `isPrefixOf` name]
+             in testAssertEq (length peeks) expected
 
 ownedCloneCopies :: String -> String -> Int -> IO TestResult
 ownedCloneCopies name source expected = do
