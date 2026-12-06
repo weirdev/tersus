@@ -1,0 +1,107 @@
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
+import mir::full::read { noFull };
+import mir::full::records { keyOrder };
+import mir::full::tokens { textAt, wordIs };
+
+struct LinkUnit { pkg: String, hasSub: Bool, sub: String, program: FullProgram };
+impl Clone for LinkUnit { };
+
+struct ReceiptResult { ok: Bool, error: String, libraryFns: List<String>, program: FullProgram };
+impl Clone for ReceiptResult { };
+
+fn receiptErr(msg: String) -> ReceiptResult ~ {
+    return ReceiptResult { ok: false, error: msg, libraryFns: [], program: noFull() };
+};
+
+fn functionHasPackClosure(fun: &FullFunction) -> Bool ~ {
+    for b in &fun.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") { return true; };
+        };
+    };
+    return false;
+};
+
+fn programHasPackClosure(p: &FullProgram) -> Bool ~ {
+    if functionHasPackClosure(&p.entry) { return true; };
+    for f in &p.functions {
+        if functionHasPackClosure(f) { return true; };
+    };
+    return false;
+};
+
+fn protocolProvider(rec: &FullRecord) -> String ~ {
+    if size(&rec.tokens) >= 3 { return textAt(&rec.tokens, 2); };
+    return "";
+};
+
+fn expectedProtocols(units: &List<LinkUnit>) -> HashMap<String, String> ~ {
+    let expected: HashMap<String, String> = HashMap::new();
+    for u in units {
+        for rec in &u.program.protocols {
+            if !expected.contains(&rec.name) {
+                expected = expected.insert(clone(rec.name), protocolProvider(rec));
+            };
+        };
+    };
+    return expected;
+};
+
+fn protocolsMatch(expected: &HashMap<String, String>, actual: &List<FullRecord>) -> Bool ~ {
+    if size(actual) != expected.size() { return false; };
+    for rec in actual {
+        if !expected.contains(&rec.name) { return false; };
+        if expected.lookup(&rec.name, "") != protocolProvider(rec) { return false; };
+    };
+    return true;
+};
+
+fn sortNames(xs: &List<String>) -> List<String> ~ {
+    let out: List<String> = [];
+    for idx in keyOrder(xs, false) {
+        if idx >= 0 && idx < size(xs) { out = push(out, clone(get(xs, idx))); };
+    };
+    return out;
+};
+
+fn checkLinkReceipt(units: &List<LinkUnit>, libCount: Int, linked: FullProgram) -> ReceiptResult ~ {
+    if size(units) = 0 || libCount < 0 || libCount > size(units) {
+        return receiptErr("link error: no modules to link");
+    };
+    anyChecked = false;
+    for u in units {
+        if u.program.checked { anyChecked = true; };
+    };
+    if linked.checked != anyChecked {
+        return receiptErr("the linker changed checked ownership transport");
+    };
+    expected = expectedProtocols(units);
+    if !protocolsMatch(&expected, &linked.protocols) {
+        return receiptErr("the linker changed checked protocol providers");
+    };
+
+    // Only the explicit cached-library prefix [0..libCount) carries trusted std library provenance.
+    hasCachedCore = false;
+    let threadSet: HashSet<String> = HashSet::new();
+    let threadNames: List<String> = [];
+    if libCount > 0 {
+        for i in 0..libCount [{ affirm libCount <= size(units); }] {
+            u = get(units, i);
+            if u.pkg = "std" && u.hasSub && u.sub = "core" {
+                hasCachedCore = true;
+            };
+            if u.pkg = "std" && u.hasSub && u.sub = "thread" {
+                for b in &u.program.bounded {
+                    if !threadSet.contains(&b.name) {
+                        threadSet = threadSet.insert(clone(b.name));
+                        threadNames = push(threadNames, clone(b.name));
+                    };
+                };
+            };
+        };
+    };
+    if hasCachedCore && programHasPackClosure(&linked) {
+        return receiptErr("link receipt: cached std::core capture-storage metadata is not carried on MIR3 wire");
+    };
+    return ReceiptResult { ok: true, error: "", libraryFns: sortNames(&threadNames), program: linked };
+};
