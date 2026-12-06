@@ -114,7 +114,7 @@ loweredRoundTrip unit0 = case writeLowered unit0 of
     Ok text -> case readLowered text of
         Error err -> Just err
         Ok back
-            | back /= unit || show back /= show unit -> Just "the lowered unit or its builtin metadata changed"
+            | not (sameLoweredMetadata unit back) -> Just "the lowered unit or its builtin metadata changed"
             | writeLowered back /= Ok text -> Just "the lowered unit's reserialization changed"
             | otherwise -> Nothing
   where

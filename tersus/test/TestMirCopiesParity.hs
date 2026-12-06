@@ -300,7 +300,7 @@ compareProgram expected out = case readCheckedLowered out of
                     differing = find (\(_, a, b) -> a /= b) (take (max (length (lines want)) (length (lines got))) rows)
                 in case differing of
                     Just (i, a, b) -> Just ("canonical MIR3 line " ++ show i ++ ": expected " ++ show a ++ ", got " ++ show b)
-                    Nothing -> testAssertTrue (expected == actual && show expected == show actual)
+                    Nothing -> testAssertTrue (sameProgramMetadata expected actual)
             (Error e, _) -> Just ("cannot encode Haskell result: " ++ e)
             (_, Error e) -> Just ("cannot encode native result: " ++ e)
 
