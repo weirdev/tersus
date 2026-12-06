@@ -59,12 +59,11 @@ and `tupleArity`) over retained original linked MIR3 after certified validation:
   storage helpers, verifies exact `Drop` body equality against both pre-erasure
   (`ownerSourceId`) and erased `std::core` (failing closed on unauthorized Drop
   substitutions or missing helpers), and emits `NO_STORAGE` or `STORAGE_PLAN`
-  (`selectedCore` + `preRewrite` for existing `dev/mir-lists/driver.tersus`
-  `pass lower-lists`).
+  (`selectedCore` + `preRewrite` for the pinned emitter's `pass lower-lists`).
 - `pass split-complete-erased-instances`: mirrors `Mir.completeErasedInstances`
   (scrubbing `TBlock` permission fields and reusing `mir::instances::complete::completeInstances`)
   before and after checked `E0 pass link` (`merge-copies 2 1 record`) + `link-receipt`
-  + `mir-moves` (`check-spawns`).
+  + `E0 pass check-spawns`.
 
 ## Specialization/Ownership, MIR Verify & Final Prune (`split-mono-ownership-prep`, `split-restore-mono-ownership`, `split-verify-prep-owned`)
 

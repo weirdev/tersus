@@ -16,7 +16,7 @@ linked MIR3 to `mir::moves` `pass check-spawns`:
      (`index >= libCount`) never confers library status.
    - Collects `bounded` function names from explicit cached `std::thread`
      units and frames the exact `pass check-spawns\nprogram <N> "<fn>"...`
-     request for native `mir-moves`.
+     request for the pinned emitter.
 3. **Non-dropping `progCaptureStorage` guard** (`Link.hs:83-93`):
    - If an explicit cached `std::core` library unit is present (`index < libCount`)
      and the linked program contains any `packclosure` instruction, refuses
@@ -29,10 +29,9 @@ On any receipt refusal, prints the exact diagnostic to `stderr` and `1` to
 
 Builds, proves (0 refusals via `validationRefusals (oneMarkerEach linked)`), and
 ELF-audits `link-receipt` (checked allocator), `ownership-handoff` (checked
-allocator), `mir-moves`, and `native-snapshot`, plus audits pinned `E0`. Runs
-the live unmodified `dev/stack-exec/stack-exec.tersus` + `lib/std` pipeline
-(`native-snapshot → ownership-handoff → mir-moves → E0 pass link → link-receipt
-→ mir-moves pass check-spawns`), compares the resulting canonical linked MIR3
+allocator), and `native-snapshot`, and audits the pinned emitter. Runs the live
+`dev/stack-exec/stack-exec.tersus` + `lib/std` pipeline from source capture
+through handoff, `finish-lowered`, link, receipt, and `check-spawns`. It compares the canonical linked MIR3
 byte-for-byte against `PackageCompile.lowerCompiledPackage`, and stops before
 proof preparation, erasure, emission, or publication. Also runs synthetic
 negative controls for lost/invented checked ownership, altered/dropped/wrong-

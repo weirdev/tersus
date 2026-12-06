@@ -19,20 +19,17 @@ seed pins.
 2. **Single unit** (`pass ownership-handoff "<mod>"` on `stdin`): reads
    `mir <M>` followed by `ownership none` or `ownership data <K>`, runs
    `applyOwnershipHandoff`, and prints canonical checked MIR3 (or prints the
-   exact diagnostic on `stderr` and `1` on `stdout`, matching `dev/mir-moves`).
+   diagnostic on `stderr` and `1` on `stdout`).
 
 ## Verification (`ownership-handoff-test`)
 
-Builds and audits three freestanding checked binaries through the full linked
-source proof gate (`validationRefusals (oneMarkerEach linked)` +
-`auditFreestandingBinary`):
-1. `native-snapshot` overlay (`dev/native_snapshot/*`)
-2. `ownership-handoff` (`dev/ownership-handoff/{handoff,driver}.tersus`)
-3. `mir-moves` (`dev/mir-moves/driver.tersus`)
+Builds and audits `native-snapshot` and `ownership-handoff` after proving their
+full linked source with `validationRefusals (oneMarkerEach linked)`. The test
+also audits the pinned emitter and uses its `pass finish-lowered`.
 
 Runs live end-to-end differentials on unmodified
 `dev/stack-exec/stack-exec.tersus` + `lib/std` (exact checked per-unit MIR3
-before `finishLowered`, then native `mir-moves` vs `packageLinkInputs` with
+before `finishLowered`, then the pinned pass vs `packageLinkInputs` with
 explicit `progCaptureStorage` accounting) plus focused refusal controls
 (absent vs checked-empty ownership, malformed ownership AST, multiple protocol
 providers, missing concrete and generic local coverage, and imported vs
