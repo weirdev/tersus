@@ -22,15 +22,18 @@ import qualified Cli
 import Differential (Answers, Asked (..), Outcome (..), Unit (..), bootstrapFrontend, compareAnswers, executableCandidate, unitRequests)
 import qualified Modules as Mod
 import ElaborateRequest (Extraction (..), LoadKind (..), LoadResponse (..), Request (..), Response (..))
+import qualified FileParserProtocol as File
 import Syntax (Expression (..), Statement (..), Value (..))
 import ElaboratorNative (frontendStage, frontendStageIsSeed)
 import ElaboratorTool (frontendSources, frontendToolFailure, nativeElaborator, nativeLoader)
 import LibPackage (compileLibPackageWith, libPackage, libPackageWith)
 import MirHousekeeping (emitterEntry, toolProgram, toolProgramWith, validationEntry)
-import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, readProcessOutput)
+import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, readProcessOutput, runCommandWithInputFull, runWithInputFull)
+import ParsedFile (emptyDecls)
 import Pipeline (checkSourceInput)
 import PreludeSource (frontendSeedSha256, frontendSeedSources)
 import Seed (cachedFrontendSeed, cachedParserSeed, frontendSeedBytes, frontendSeedHash)
+import TersusParser (parserToolInput)
 import TestHarness
 import Utils
 
@@ -49,6 +52,7 @@ testFrontendBootstrap =
             , TestCase "the host's programs elaborated by stage 1 are the ones the seed gives" toolsAgree
             ]
         , TestCase "the seed and the stages are kept in the cache" kept
+        , TestCase "the frontend seed's parse mode matches the parser seed across all request protocols" frontendParseModeAgrees
         , TestCase "a source graph rechecks the explicit override before reusing F0" warmGraphOverride
         , TestCase "check retries explicit F0 in one process without sharing legacy std failures" frontendCheckAuthority
         , TestCase "a missing or corrupt seed is refused, and an elaborator that fails refuses the module" refusals
@@ -315,6 +319,39 @@ kept = do
         (_, Ok Nothing) -> Just "stage 1 or its IR is not in the cache"
         (Error e, _) -> Just e
         (_, Error e) -> Just e
+
+frontendParseModeAgrees :: IO TestResult
+frontendParseModeAgrees = do
+    frontend <- cachedFrontendSeed
+    parser <- cachedParserSeed
+    case (frontend, parser) of
+        (Error e, _) -> pure (Just ("frontend seed: " ++ e))
+        (_, Error e) -> pure (Just ("parser seed: " ++ e))
+        (Ok f0, Ok p0) -> do
+            let sample = "import foo::bar { baz };\nstruct S { x: Int };\nfn f(s: S) -> Int { return s.x + 1; };\nreturn f(S { x: 41 });\n"
+                badSample = "fn f( -> Int { return 1; };\n"
+                fragmentReq kind src =
+                    mapResult (\fileInput -> "tersus-fragment-parse 1\nfragment " ++ kind ++ "\n" ++ drop (length "tersus-file-parse 1\n") fileInput)
+                        (File.writeFileRequest emptyDecls src)
+                req label (Error e) = pure (Just (label ++ ": request encode failed: " ++ e))
+                req label (Ok input) = compareRaw label f0 p0 input
+            firstFailure <$> sequence
+                [ req "file-parse ok" (File.writeFileRequest emptyDecls sample)
+                , req "file-parse syntax error" (File.writeFileRequest emptyDecls badSample)
+                , req "import-prefix" (File.writeImportPrefixRequest sample)
+                , req "declaration-names" (File.writeDeclarationNamesRequest sample)
+                , req "fragment expression" (fragmentReq "expression" "1 + 2 * 3")
+                , req "fragment statement" (fragmentReq "statement" "x = 1; return x;")
+                , compareRaw "stream parse" f0 p0 (parserToolInput True ["fn g(n: Int) -> Int { return n; };", "return g(7);"])
+                , compareRaw "bad parse header" f0 p0 "not-a-parser-header\n"
+                ]
+  where
+    compareRaw label f0 p0 input = do
+        got <- runCommandWithInputFull f0 ["parse"] input
+        want <- runWithInputFull p0 input
+        pure $ if got == want
+            then Nothing
+            else Just (label ++ ": frontend parse mode diverged from parser seed\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
 
 firstFailure :: [TestResult] -> TestResult
 firstFailure results = case [e | Just e <- results] of
