@@ -549,8 +549,8 @@ loweredRoundTrip raw = case writeLowered raw of
         Error e -> Just ("not read back: " ++ e)
         Ok back
             | back /= written -> Just ("read back differently: " ++ unwords (loweredDifferences written back))
-            -- (Eq on a builtin's value ignores its metadata, which show keeps)
-            | show back /= show written -> Just "read back with different builtin metadata"
+            -- (Eq on a builtin's value ignores its metadata, which show keeps; Mir.Env holds no Value)
+            | not (sameLoweredMetadata written back) -> Just "read back with different builtin metadata"
             | writeLowered back /= Ok text -> Just "written differently the second time"
             | otherwise -> Nothing
   where

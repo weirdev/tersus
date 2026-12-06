@@ -33,7 +33,7 @@ monoDifference expected actual
         , "changed functions: " ++ show (take 6 [name | name <- Set.toList (Map.keysSet (progFunctions expected) `Set.union` Map.keysSet (progFunctions actual)), Map.lookup name (progFunctions expected) /= Map.lookup name (progFunctions actual)])
         , "main changed: " ++ show (progMain expected /= progMain actual)
         ])
-    | show expected /= show actual = Just "native mono changed retained builtin metadata"
+    | not (sameProgramMetadata expected actual) = Just "native mono changed retained builtin metadata"
     | writeLowered (unitOf expected) /= writeLowered (unitOf actual) = Just "native mono reserializes differently"
     | otherwise = Nothing
 
