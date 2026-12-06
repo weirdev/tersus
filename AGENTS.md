@@ -332,7 +332,7 @@ Keep `tersus/LANGUAGE.md` in sync with user-visible syntax (including comments),
 
 The design and status documents in `tersus/` are part of the documentation:
 update whichever of `MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`,
-`REFERENCES.md`, `ALLOCATORS.md`, `STEP31.md` and `REPLACING_HASKELL.md`
+`REFERENCES.md`, `ALLOCATORS.md`, `ASYNC.md`, `STEP31.md` and `REPLACING_HASKELL.md`
 describes the area a change touches, including its Status section when what
 is built changes, and the roadmap in `tersus/README.md` when a step's state
 changes.
