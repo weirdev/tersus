@@ -1877,10 +1877,16 @@ storageRetryProbe = do
     passFailed <- bracket_ (renameFile emitter (emitter ++ ".good")) (renameFile (emitter ++ ".good") emitter) $ do
         writeFile emitter (unlines
             [ "#!/bin/sh"
-            , "IFS= read -r pass"
-            , "test \"$pass\" = 'pass erase' || exit 2"
-            , "printf '1\\n'"
-            , "printf 'storage erasure refusal fixture\\n' >&2"
+            , "tmp=$(mktemp)"
+            , "trap 'rm -f \"$tmp\"' EXIT"
+            , "cat >\"$tmp\""
+            , "IFS= read -r pass <\"$tmp\""
+            , "if [ \"$pass\" = 'pass erase' ]; then"
+            , "  printf '1\\n'"
+            , "  printf 'storage erasure refusal fixture\\n' >&2"
+            , "  exit 0"
+            , "fi"
+            , "exec \"$0.good\" \"$@\" <\"$tmp\""
             ])
         setFileMode emitter 0o700
         MirHousekeeping.listLibrary

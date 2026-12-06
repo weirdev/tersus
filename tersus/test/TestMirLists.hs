@@ -16,7 +16,7 @@ import Link (linkWithLibraries)
 import Mir (BasicBlock (..), BlockId (..), Constant (..), Function (..), Local (..), Operand (..), Program (..), Rvalue (..), Statement (..), Terminator (..), lowProgram)
 import MirData (readCheckedLowered)
 import MirHousekeeping (Tool (..), emitFusedWith, eraseGhosts, listLibrary, prepareStorageInputWith, verifyProgram)
-import MirLists (ListLoweringPlan (..), finishListLowering, lowerLists, planListLowering, rewriteLists)
+import MirLists (ListLoweringPlan (..), finishListLowering, lowerListsReference, planListLowering, rewriteLists)
 import MirPass (programData)
 import Modules (ModuleId, Snapshot (..), findPackageRootIO, resolverFromFiles)
 import Native (runWithInputFull)
@@ -161,7 +161,7 @@ checkLowering exe units input = case programData input of
                              let nativeUnit = nativeProgram{progFunctions = Map.withoutKeys (progFunctions nativeProgram) replaced}
                                  expected = rewriteLists Set.empty input
                               in comparePrograms "pre-link" expected nativeProgram `bindResult` \() ->
-                                    lowerLists units input `bindResult` \reference ->
+                                    lowerListsReference units input `bindResult` \reference ->
                                     finishListLowering linkWithLibraries selected nativeUnit `bindResult` \actual ->
                                     comparePrograms "linked" reference actual `bindResult` \() ->
                                     mapResult (== nativeWire) (programData expected)

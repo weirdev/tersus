@@ -372,7 +372,7 @@ runInParallel jobs names = do
                         -- Compacting collector for groups that hold the full elaborator heap (testHostValidation:* and
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name || name == "testMirMovesProof"
-                            compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name || name == "testMirMoves" || name == "testSharedCache:2/4" || name == "testModules:1/4"
+                            compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name || name == "testMirMoves" || name == "testSharedCache:2/4" || name == "testModules:1/4" || name == "testParserBootstrap:2/2"
                             arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-F1.3" | host] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host || liveDiagnostics == Just "1" then readWorkerOutput command else readProcessOutput command "")
@@ -413,7 +413,7 @@ printOutcome (name, seconds, outcome) = do
     let summary = countResults out
         missing = exitCode /= ExitSuccess && summaryFailed summary == 0
     when missing $
-        putStrLn ("[CRASH] " ++ name ++ " (the process of the group failed before it reported a result)")
+        putStrLn ("[CRASH] " ++ name ++ " (" ++ show exitCode ++ "; the process of the group failed before it reported a result)")
     pure
         ( if missing
             then testSummary (summaryPassed summary) (summaryFailed summary + 1)
