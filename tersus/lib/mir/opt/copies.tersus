@@ -281,7 +281,249 @@ fn analyzeLocalFlags(p: &Program, ix: &OptIndex, f: &Function, span: Int, lpos: 
     };
 };
 
-// Pass 1: Move-chain forwarding & Call-to-temp-to-dest fusion
+// Helpers for same-block liveness & interference checks
+fn stmtTouchesLocal(st: &Statement, l: Int) -> Bool ~ {
+    if st is Statement::AssignRef { return true; };
+    if stmtDef(st) = l { return true; };
+    if st is Statement::Drop && (st as Statement::Drop).local = l { return true; };
+    if st is Statement::Dissolve && (st as Statement::Dissolve).local = l { return true; };
+    reads = stmtReadLocals(st);
+    return intSetHas(&reads, l);
+};
+
+fn stmtModifiesOrMovesLocal(p: &Program, ix: &OptIndex, st: &Statement, l: Int) -> Bool ~ {
+    if st is Statement::AssignRef { return true; };
+    if stmtDef(st) = l { return true; };
+    if st is Statement::Drop && (st as Statement::Drop).local = l { return true; };
+    if st is Statement::Dissolve && (st as Statement::Dissolve).local = l { return true; };
+    if st is Statement::Assign {
+        rv = (st as Statement::Assign).rv;
+        if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable && (rv as Rvalue::Borrow).root = l { return true; };
+        if rv is Rvalue::TakeField && (rv as Rvalue::TakeField).local = l { return true; };
+        if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Move && ((rv as Rvalue::Use).o as Operand::Move).local = l { return true; };
+        if rv is Rvalue::AsVariant && (rv as Rvalue::AsVariant).o is Operand::Move && ((rv as Rvalue::AsVariant).o as Operand::Move).local = l { return true; };
+        if rv is Rvalue::MakeBox && (rv as Rvalue::MakeBox).o is Operand::Move && ((rv as Rvalue::MakeBox).o as Operand::Move).local = l { return true; };
+        if rv is Rvalue::Unbox && (rv as Rvalue::Unbox).o is Operand::Move && ((rv as Rvalue::Unbox).o as Operand::Move).local = l { return true; };
+        if rv is Rvalue::PackClosure && (rv as Rvalue::PackClosure).env is Operand::Move && ((rv as Rvalue::PackClosure).env as Operand::Move).local = l { return true; };
+        if rv is Rvalue::MakeData {
+            for o in (rv as Rvalue::MakeData).values {
+                if o is Operand::Move && (o as Operand::Move).local = l { return true; };
+            };
+        } else if rv is Rvalue::ListOp {
+            for o in (rv as Rvalue::ListOp).args {
+                if o is Operand::Move && (o as Operand::Move).local = l { return true; };
+            };
+        } else if rv is Rvalue::MakeList {
+            for o in (rv as Rvalue::MakeList).items {
+                if o is Operand::Move && (o as Operand::Move).local = l { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn termModifiesOrMovesLocal(p: &Program, ix: &OptIndex, f: &Function, lpos: &List<Int>, t: &Terminator, l: Int) -> Bool ~ {
+    if termDef(t) = l { return true; };
+    if t is Terminator::Call {
+        c = t as Terminator::Call;
+        for ai in 0..size(c.args) {
+            a = get(&c.args, ai);
+            if operandLocal(a) = l {
+                if a is Operand::Move { return true; };
+                if !isCallParamBorrowed(p, ix, f, lpos, &c.callee, ai) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+// Pass 1a (Win #5A): Forward `Peek t (Use (Copy src))` directly to `src` when `src` is undisturbed
+// (eliminates %l->%l copies created by inlining borrowed parameters and clone-to-peek).
+fn forwardPeekAliases(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
+    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
+
+    undisturbed = makeBools(span, false);
+    for l in 0..span {
+        if boolAt(&lf.isBorrowed, l) && !boolAt(&lf.isMutBorrowed, l) && !boolAt(&lf.isMutBorrowRoot, l) && !boolAt(&lf.isAssignRefRoot, l) {
+            undisturbed = safeSetBool(undisturbed, l, true);
+        } else if !boolAt(&lf.isPeek, l) && intAtDef(&lf.defCount, l, 0) = 1 && !boolAt(&lf.isMoved, l)
+            && !boolAt(&lf.isMutBorrowed, l) && !boolAt(&lf.isMutBorrowRoot, l) && !boolAt(&lf.isAssignRefRoot, l)
+            && !boolAt(&lf.nonReturnDrop, l) {
+            undisturbed = safeSetBool(undisturbed, l, true);
+        };
+    };
+
+    aliasOf = makeInts(span, 0 - 1);
+    anyGlobal = false;
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                t = pk.local;
+                if t > 0 && t < span && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
+                    && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
+                    && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t) && !boolAt(&lf.isMoved, t)
+                    && pk.rv is Rvalue::Use && (pk.rv as Rvalue::Use).o is Operand::Copy {
+                    src = ((pk.rv as Rvalue::Use).o as Operand::Copy).local;
+                    tp = intAtDef(&lpos, t, 0 - 1);
+                    sp = intAtDef(&lpos, src, 0 - 1);
+                    if src >= 0 && src < span && src != t && boolAt(&undisturbed, src)
+                        && tp >= 0 && sp >= 0 && tp < size(f.locals) && sp < size(f.locals)
+                        && sameType(get(&f.locals, tp).ty, get(&f.locals, sp).ty) {
+                        aliasOf = safeSetInt(aliasOf, t, src);
+                        anyGlobal = true;
+                    };
+                };
+            };
+        };
+    };
+
+    if anyGlobal {
+        for l in 0..span {
+            root = intAtDef(&aliasOf, l, 0 - 1);
+            if root >= 0 {
+                steps = 0;
+                while steps < 16 && intAtDef(&aliasOf, root, 0 - 1) >= 0 [{ affirm steps >= 0; }] ~ {
+                    nxt = intAtDef(&aliasOf, root, 0 - 1);
+                    if nxt = l || nxt = root { steps = 16; } else { root = nxt; steps = steps + 1; };
+                };
+                aliasOf = safeSetInt(aliasOf, l, root);
+            };
+        };
+    };
+
+    blocks1 = [];
+    if anyGlobal {
+        for b in &f.blocks {
+            stmts = [];
+            for st in &b.stmts {
+                skip = false;
+                if st is Statement::Peek {
+                    pk = st as Statement::Peek;
+                    if intAtDef(&aliasOf, pk.local, 0 - 1) >= 0 { skip = true; };
+                };
+                if !skip {
+                    cur = clone(st);
+                    reads = stmtReadLocals(&cur);
+                    for rl in &reads {
+                        al = intAtDef(&aliasOf, rl, 0 - 1);
+                        if al >= 0 && al != rl && stmtDef(&cur) != al {
+                            cur = replaceStmtReadLocal(&cur, rl, al);
+                        };
+                    };
+                    stmts = push(stmts, cur);
+                };
+            };
+            term = clone(b.term);
+            treads = termReadLocals(&term);
+            for rl in &treads {
+                al = intAtDef(&aliasOf, rl, 0 - 1);
+                if al >= 0 && al != rl && termDef(&term) != al {
+                    term = replaceTermReadLocal(&term, rl, al);
+                };
+            };
+            blocks1 = push(blocks1, MirBlock { id: b.id, stmts: stmts, term: term });
+        };
+    } else {
+        blocks1 = clone(f.blocks);
+    };
+
+    onlyReadBlock = makeInts(span, 0 - 1);
+    for b in &blocks1 {
+        for st in &b.stmts {
+            if !(st is Statement::Drop) {
+                for rl in stmtReadLocals(st) {
+                    cur = intAtDef(&onlyReadBlock, rl, 0 - 1);
+                    if cur = 0 - 1 { onlyReadBlock = safeSetInt(onlyReadBlock, rl, b.id); }
+                    else if cur != b.id { onlyReadBlock = safeSetInt(onlyReadBlock, rl, 0 - 2); };
+                };
+            };
+        };
+        for rl in termReadLocals(&b.term) {
+            cur = intAtDef(&onlyReadBlock, rl, 0 - 1);
+            if cur = 0 - 1 { onlyReadBlock = safeSetInt(onlyReadBlock, rl, b.id); }
+            else if cur != b.id { onlyReadBlock = safeSetInt(onlyReadBlock, rl, 0 - 2); };
+        };
+    };
+
+    blocks2 = [];
+    for b in &blocks1 {
+        stmts = clone(b.stmts);
+        term = clone(b.term);
+        n = size(stmts);
+        deleted = makeBools(n + 1, false);
+        for i in 0..n {
+            if !boolAt(&deleted, i) && i < size(stmts) {
+                st = get(&stmts, i);
+                if st is Statement::Peek {
+                    pk = st as Statement::Peek;
+                    t = pk.local;
+                    if t > 0 && t < span && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
+                        && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
+                        && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t) && !boolAt(&lf.isMoved, t)
+                        && intAtDef(&onlyReadBlock, t, 0 - 2) = b.id
+                        && pk.rv is Rvalue::Use && (pk.rv as Rvalue::Use).o is Operand::Copy {
+                        src = ((pk.rv as Rvalue::Use).o as Operand::Copy).local;
+                        tp = intAtDef(&lpos, t, 0 - 1);
+                        sp = intAtDef(&lpos, src, 0 - 1);
+                        if src >= 0 && src < span && src != t
+                            && !boolAt(&lf.isMutBorrowed, src) && !boolAt(&lf.isMutBorrowRoot, src) && !boolAt(&lf.isAssignRefRoot, src)
+                            && tp >= 0 && sp >= 0 && tp < size(f.locals) && sp < size(f.locals)
+                            && sameType(get(&f.locals, tp).ty, get(&f.locals, sp).ty) {
+                            lastUse = 0 - 1;
+                            treads0 = termReadLocals(&term);
+                            usedInTerm = intSetHas(&treads0, t);
+                            for j in (i + 1)..n {
+                                if !boolAt(&deleted, j) && j < size(stmts) {
+                                    rjs = stmtReadLocals(get(&stmts, j));
+                                    if intSetHas(&rjs, t) { lastUse = j; };
+                                };
+                            };
+                            ok = true;
+                            if usedInTerm {
+                                if termDef(&term) = src || termModifiesOrMovesLocal(p, ix, &f, &lpos, &term, src) { ok = false; };
+                                for j in (i + 1)..n {
+                                    if ok && !boolAt(&deleted, j) && j < size(stmts) && stmtModifiesOrMovesLocal(p, ix, get(&stmts, j), src) { ok = false; };
+                                };
+                            } else if lastUse >= 0 {
+                                if i + 1 <= lastUse + 1 {
+                                    for j in (i + 1)..(lastUse + 1) {
+                                        if ok && !boolAt(&deleted, j) && j < size(stmts) {
+                                            sj = get(&stmts, j);
+                                            if j < lastUse && stmtModifiesOrMovesLocal(p, ix, sj, src) { ok = false; };
+                                            if j = lastUse && stmtDef(sj) = src { ok = false; };
+                                        };
+                                    };
+                                };
+                            };
+                            if ok {
+                                deleted = safeSetBool(deleted, i, true);
+                                for j in (i + 1)..n {
+                                    if !boolAt(&deleted, j) && j < size(stmts) {
+                                        rjs2 = stmtReadLocals(get(&stmts, j));
+                                        if intSetHas(&rjs2, t) {
+                                            stmts = set(stmts, j, replaceStmtReadLocal(get(&stmts, j), t, src));
+                                        };
+                                    };
+                                };
+                                if usedInTerm { term = replaceTermReadLocal(&term, t, src); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        kept = [];
+        for i in 0..n { if !boolAt(&deleted, i) && i < size(stmts) { kept = push(kept, clone(get(&stmts, i))); }; };
+        blocks2 = push(blocks2, MirBlock { id: b.id, stmts: kept, term: term });
+    };
+    return Function { blocks: blocks2, ..f };
+};
+
+// Pass 1b (Win #5B): Non-adjacent move/def coalescing + Call-temp-to-dest fusion
 fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
@@ -291,109 +533,174 @@ fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
     preds = makeInts(bspan, 0);
-    preds = set(preds, 0, 1);
-    for b in &f.blocks [{ affirm size(preds) = bspan; }] {
-        for s in successors(&b.term) [{ affirm size(preds) = bspan; }] {
-            if s >= 0 && s < bspan { preds = set(preds, s, get(&preds, s) + 1); };
+    preds = safeSetInt(preds, 0, 1);
+    for b in &f.blocks {
+        for s in successors(&b.term) {
+            preds = safeSetInt(preds, s, intAtDef(&preds, s, 0) + 1);
         };
     };
 
-    // 1a. Same-block adjacent forwarding: `t = use (move a); <next stmt using move t>` -> `<next stmt using move a>`
+    // 1a. Same-block non-adjacent forwarding of `t = use (move src)` AND backward fusion of `t = rv; ...; dest = use (move t)`
     blocks1 = [];
     for b in &f.blocks {
         stmts = clone(b.stmts);
         term = clone(b.term);
-        out = [];
-        i = 0;
         n = size(stmts);
-        while i < n [{ affirm i >= 0; affirm n = size(stmts); }] ~ {
-            st = get(&stmts, i);
-            fused = false;
-            if st is Statement::Assign {
-                a = st as Statement::Assign;
-                t = a.local;
-                if t > 0 && t < span && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
-                    && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.readCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
-                    && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t)
-                    && a.rv is Rvalue::Use && (a.rv as Rvalue::Use).o is Operand::Move {
-                    src = ((a.rv as Rvalue::Use).o as Operand::Move).local;
-                    tp = intAtDef(&lpos, t, 0 - 1);
-                    sp = intAtDef(&lpos, src, 0 - 1);
-                    if src >= 0 && src < span && src != t && tp >= 0 && sp >= 0
-                        && tp < size(f.locals) && sp < size(f.locals)
-                        && sameType(get(&f.locals, tp).ty, get(&f.locals, sp).ty) {
-                        if i + 1 < n {
-                            nxt = get(&stmts, i + 1);
-                            // Make sure `nxt` reads `t`, does not also read/define `src`
-                            nxtReads = stmtReadLocals(nxt);
-                            readsT = intSetHas(&nxtReads, t);
-                            mentionsSrc = intSetHas(&nxtReads, src) || stmtDef(nxt) = src;
-                            if readsT && !mentionsSrc && !(nxt is Statement::Drop) && !(nxt is Statement::Peek) {
-                                out = push(out, replaceStmtReadLocal(nxt, t, src));
-                                i = i + 2;
-                                fused = true;
+        deleted = makeBools(n + 1, false);
+
+        for i in 0..n {
+            if !boolAt(&deleted, i) && i < size(stmts) {
+                st = get(&stmts, i);
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    t = a.local;
+                    if t > 0 && t < span && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
+                        && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.readCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
+                        && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t)
+                        && a.rv is Rvalue::Use && (a.rv as Rvalue::Use).o is Operand::Move {
+                        src = ((a.rv as Rvalue::Use).o as Operand::Move).local;
+                        tp = intAtDef(&lpos, t, 0 - 1);
+                        sp = intAtDef(&lpos, src, 0 - 1);
+                        if src >= 0 && src < span && src != t && tp >= 0 && sp >= 0
+                            && tp < size(f.locals) && sp < size(f.locals)
+                            && sameType(get(&f.locals, tp).ty, get(&f.locals, sp).ty) {
+                            foundUse = 0 - 1;
+                            blocked = false;
+                            j = i + 1;
+                            while j < size(stmts) && foundUse < 0 && !blocked [{ affirm j >= 0; }] ~ {
+                                if !boolAt(&deleted, j) {
+                                    sj = get(&stmts, j);
+                                    readsJ = stmtReadLocals(sj);
+                                    if intSetHas(&readsJ, t) {
+                                        mentionsSrc = intSetHas(&readsJ, src) || stmtDef(sj) = src;
+                                        if !mentionsSrc && !(sj is Statement::Drop) && !(sj is Statement::Peek) {
+                                            foundUse = j;
+                                        } else { blocked = true; };
+                                    } else if stmtTouchesLocal(sj, src) {
+                                        blocked = true;
+                                    };
+                                };
+                                j = j + 1;
                             };
-                        } else {
-                            // Try forwarding into terminator
-                            treads = termReadLocals(&term);
-                            if intSetHas(&treads, t) && !intSetHas(&treads, src) && termDef(&term) != src {
-                                term = replaceTermReadLocal(&term, t, src);
-                                i = i + 1;
-                                fused = true;
+                            if foundUse >= 0 && foundUse < size(stmts) {
+                                stmts = set(stmts, foundUse, replaceStmtReadLocal(get(&stmts, foundUse), t, src));
+                                deleted = safeSetBool(deleted, i, true);
+                            } else if !blocked {
+                                treads = termReadLocals(&term);
+                                if intSetHas(&treads, t) && !intSetHas(&treads, src) && termDef(&term) != src {
+                                    term = replaceTermReadLocal(&term, t, src);
+                                    deleted = safeSetBool(deleted, i, true);
+                                };
                             };
                         };
                     };
                 };
             };
-            if !fused {
-                out = push(out, clone(st));
-                i = i + 1;
+        };
+
+        for j in 0..n {
+            if !boolAt(&deleted, j) && j < size(stmts) {
+                sj = get(&stmts, j);
+                if sj is Statement::Assign {
+                    aj = sj as Statement::Assign;
+                    dest = aj.local;
+                    if dest >= 0 && dest < span && !boolAt(&lf.isMutBorrowed, dest)
+                        && !boolAt(&lf.isBorrowRoot, dest) && !boolAt(&lf.isAssignRefRoot, dest)
+                        && aj.rv is Rvalue::Use && (aj.rv as Rvalue::Use).o is Operand::Move {
+                        t = ((aj.rv as Rvalue::Use).o as Operand::Move).local;
+                        if t > 0 && t < span && t != dest && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
+                            && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.readCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
+                            && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t) {
+                            tp = intAtDef(&lpos, t, 0 - 1);
+                            dp = intAtDef(&lpos, dest, 0 - 1);
+                            if tp >= 0 && dp >= 0 && tp < size(f.locals) && dp < size(f.locals)
+                                && sameType(get(&f.locals, tp).ty, get(&f.locals, dp).ty) {
+                                defIdx = 0 - 1;
+                                blocked = false;
+                                k = j - 1;
+                                while k >= 0 && defIdx < 0 && !blocked [{ affirm k < size(stmts); }] ~ {
+                                    if !boolAt(&deleted, k) {
+                                        sk = get(&stmts, k);
+                                        if sk is Statement::Assign && (sk as Statement::Assign).local = t {
+                                            skr = stmtReadLocals(sk);
+                                            if !intSetHas(&skr, dest) { defIdx = k; } else { blocked = true; };
+                                        } else if stmtTouchesLocal(sk, dest) {
+                                            blocked = true;
+                                        };
+                                    };
+                                    k = k - 1;
+                                };
+                                if defIdx >= 0 && defIdx < size(stmts) {
+                                    defSt = get(&stmts, defIdx);
+                                    if defSt is Statement::Assign {
+                                        stmts = set(stmts, defIdx, Statement::Assign { local: dest, rv: clone((defSt as Statement::Assign).rv) });
+                                        deleted = safeSetBool(deleted, j, true);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
             };
         };
+
+        out = [];
+        for i in 0..n { if !boolAt(&deleted, i) && i < size(stmts) { out = push(out, clone(get(&stmts, i))); }; };
         blocks1 = push(blocks1, MirBlock { id: b.id, stmts: out, term: term });
     };
 
-    // 1b. Call into temp immediately moved to dest in sole-predecessor `next` block:
-    //   call f(args) -> t, next ;  next: dest = use (move t); ...
-    // Only when dest is not mentioned in args, no ref-bearing args could alias dest, and dest is not mutBorrowed.
-    skipFirst = makeBools(bspan, false);
+    // 1b. Call into temp moved to dest in sole-predecessor `next` block (skipping unrelated preceding stmts/drops):
+    skipStmtIdx = makeInts(bspan, 0 - 1);
     newCallDest = makeInts(bspan, 0 - 1);
-    for b in &blocks1 [{ affirm size(skipFirst) = bspan; affirm size(newCallDest) = bspan; }] {
+    for b in &blocks1 {
         if b.id >= 0 && b.id < bspan && b.term is Terminator::Call {
             c = b.term as Terminator::Call;
             t = c.dest;
             if t > 0 && t < span && !boolAt(&lf.isParam, t) && !boolAt(&lf.isMutBorrowed, t)
                 && intAtDef(&lf.defCount, t, 0) = 1 && intAtDef(&lf.readCount, t, 0) = 1 && intAtDef(&lf.dropCount, t, 0) = 0
                 && !boolAt(&lf.isBorrowRoot, t) && !boolAt(&lf.isAssignRefRoot, t)
-                && c.next > 0 && c.next < bspan && c.next != b.id && get(&preds, c.next) = 1 {
-                ni = get(&bpos, c.next);
+                && c.next > 0 && c.next < bspan && c.next != b.id && intAtDef(&preds, c.next, 0) = 1 {
+                ni = intAtDef(&bpos, c.next, 0 - 1);
                 if ni >= 0 && ni < size(blocks1) {
                     nb = get(&blocks1, ni);
-                    if size(nb.stmts) > 0 && get(&nb.stmts, 0) is Statement::Assign {
-                        a = get(&nb.stmts, 0) as Statement::Assign;
-                        dest = a.local;
-                        if dest >= 0 && dest < span && dest != t && !boolAt(&lf.isMutBorrowed, dest)
-                            && a.rv is Rvalue::Use && (a.rv as Rvalue::Use).o is Operand::Move
-                            && ((a.rv as Rvalue::Use).o as Operand::Move).local = t {
-                            tp = intAtDef(&lpos, t, 0 - 1);
-                            dp = intAtDef(&lpos, dest, 0 - 1);
-                            if tp >= 0 && dp >= 0 && tp < size(f.locals) && dp < size(f.locals)
-                                && sameType(get(&f.locals, tp).ty, get(&f.locals, dp).ty) {
-                                // Ensure dest does not appear in call operands and no arg is ref/holder
-                                safe = operandLocal(&c.callee) != dest && !boolAt(&lf.isBorrowRoot, dest);
-                                for arg in &c.args {
-                                    al = operandLocal(arg);
-                                    if al = dest { safe = false; };
-                                    ap = intAtDef(&lpos, al, 0 - 1);
-                                    if ap >= 0 && ap < size(f.locals) {
-                                        aty = get(&f.locals, ap).ty;
-                                        if aty is Type::TRef || aty is Type::TMutRef { safe = false; };
-                                    };
-                                };
-                                if safe {
-                                    newCallDest = set(newCallDest, b.id, dest);
-                                    skipFirst = set(skipFirst, c.next, true);
-                                };
+                    foundJ = 0 - 1;
+                    foundDest = 0 - 1;
+                    stop = false;
+                    jj = 0;
+                    nn = size(nb.stmts);
+                    while jj < nn && foundJ < 0 && !stop [{ affirm jj >= 0; affirm jj <= nn; affirm nn = size(nb.stmts); }] ~ {
+                        sj = get(&nb.stmts, jj);
+                        if sj is Statement::Assign {
+                            a = sj as Statement::Assign;
+                            if a.rv is Rvalue::Use && (a.rv as Rvalue::Use).o is Operand::Move
+                                && ((a.rv as Rvalue::Use).o as Operand::Move).local = t {
+                                foundJ = jj;
+                                foundDest = a.local;
+                            } else if stmtTouchesLocal(sj, t) {
+                                stop = true;
+                            };
+                        } else if stmtTouchesLocal(sj, t) {
+                            stop = true;
+                        };
+                        jj = jj + 1;
+                    };
+                    if foundJ >= 0 && foundDest >= 0 && foundDest < span && foundDest != t
+                        && !boolAt(&lf.isMutBorrowed, foundDest) && !boolAt(&lf.isBorrowed, foundDest)
+                        && !boolAt(&lf.isBorrowRoot, foundDest) && !boolAt(&lf.isAssignRefRoot, foundDest) {
+                        tp = intAtDef(&lpos, t, 0 - 1);
+                        dp = intAtDef(&lpos, foundDest, 0 - 1);
+                        if tp >= 0 && dp >= 0 && tp < size(f.locals) && dp < size(f.locals)
+                            && sameType(get(&f.locals, tp).ty, get(&f.locals, dp).ty) {
+                            safe = operandLocal(&c.callee) != foundDest;
+                            for pIdx in 0..foundJ {
+                                if safe && pIdx < size(nb.stmts) && stmtTouchesLocal(get(&nb.stmts, pIdx), foundDest) { safe = false; };
+                            };
+                            for arg in &c.args {
+                                if operandLocal(arg) = foundDest { safe = false; };
+                            };
+                            if safe {
+                                newCallDest = safeSetInt(newCallDest, b.id, foundDest);
+                                skipStmtIdx = safeSetInt(skipStmtIdx, c.next, foundJ);
                             };
                         };
                     };
@@ -405,22 +712,27 @@ fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     blocks2 = [];
     for b in &blocks1 {
         stmts = clone(b.stmts);
-        if b.id >= 0 && b.id < bspan && get(&skipFirst, b.id) && size(stmts) > 0 {
+        skipJ = intAtDef(&skipStmtIdx, b.id, 0 - 1);
+        if skipJ >= 0 && skipJ < size(stmts) {
             rest = [];
-            for i in 1..size(stmts) { rest = push(rest, clone(get(&stmts, i))); };
+            for i in 0..size(stmts) {
+                if i != skipJ { rest = push(rest, clone(get(&stmts, i))); };
+            };
             stmts = rest;
         };
         term = clone(b.term);
-        if b.id >= 0 && b.id < bspan && get(&newCallDest, b.id) >= 0 && term is Terminator::Call {
+        ncd = intAtDef(&newCallDest, b.id, 0 - 1);
+        if ncd >= 0 && term is Terminator::Call {
             c = term as Terminator::Call;
-            term = Terminator::Call { callee: clone(c.callee), args: clone(c.args), dest: get(&newCallDest, b.id), next: c.next };
+            term = Terminator::Call { callee: clone(c.callee), args: clone(c.args), dest: ncd, next: c.next };
         };
         blocks2 = push(blocks2, MirBlock { id: b.id, stmts: stmts, term: term });
     };
     return Function { blocks: blocks2, ..f };
 };
 
-// Pass 2: Clone-to-Move (Rvalue::Copy or Clone::clone immediately followed by unconditional Drop of source)
+// Pass 2 (Win #6A/B/C): Liveness-based Clone-to-Move (same-block non-adjacent Drop,
+// Call-continuation non-adjacent Drop, and same-block-as-def single-read cross-block Drop)
 fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
@@ -430,66 +742,117 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
     preds = makeInts(bspan, 0);
-    preds = set(preds, 0, 1);
-    for b in &f.blocks [{ affirm size(preds) = bspan; }] {
-        for s in successors(&b.term) [{ affirm size(preds) = bspan; }] {
-            if s >= 0 && s < bspan { preds = set(preds, s, get(&preds, s) + 1); };
+    preds = safeSetInt(preds, 0, 1);
+    defBlock = makeInts(span, 0 - 1);
+    for b in &f.blocks {
+        for s in successors(&b.term) {
+            preds = safeSetInt(preds, s, intAtDef(&preds, s, 0) + 1);
         };
+        for st in &b.stmts {
+            sd = stmtDef(st);
+            if sd >= 0 { defBlock = safeSetInt(defBlock, sd, b.id); };
+        };
+        td = termDef(&b.term);
+        if td >= 0 { defBlock = safeSetInt(defBlock, td, b.id); };
     };
 
-    skipFirst = makeBools(bspan, false);
+    skipDropIdx = makeInts(bspan, 0 - 1);
+    stripAllDrops = makeBools(span, false);
     blocks1 = [];
-    for b in &f.blocks [{ affirm size(skipFirst) = bspan; }] {
+    for b in &f.blocks {
         stmts = clone(b.stmts);
-        out = [];
-        i = 0;
         n = size(stmts);
-        while i < n [{ affirm i >= 0; affirm n = size(stmts); }] ~ {
-            st = get(&stmts, i);
-            done = false;
-            if st is Statement::Assign && i + 1 < n {
-                a = st as Statement::Assign;
-                nxt = get(&stmts, i + 1);
-                if a.rv is Rvalue::Copy && (a.rv as Rvalue::Copy).o is Operand::Copy && nxt is Statement::Drop {
-                    src = ((a.rv as Rvalue::Copy).o as Operand::Copy).local;
-                    dl = (nxt as Statement::Drop).local;
-                    if src = dl && src != a.local && src >= 0 && src < span
-                        && !boolAt(&lf.isBorrowed, src) && !boolAt(&lf.isMutBorrowed, src)
-                        && !boolAt(&lf.isBorrowRoot, src) && !boolAt(&lf.isAssignRefRoot, src) && !boolAt(&lf.isPeeked, src) {
-                        sp = intAtDef(&lpos, src, 0 - 1);
-                        dp = intAtDef(&lpos, a.local, 0 - 1);
-                        if sp >= 0 && dp >= 0 && sp < size(f.locals) && dp < size(f.locals)
-                            && sameType(get(&f.locals, sp).ty, get(&f.locals, dp).ty)
-                            && typePureDropFast(p, ix, get(&f.locals, sp).ty) {
-                            out = push(out, Statement::Assign { local: a.local, rv: Rvalue::Use { o: Operand::Move { local: src } } });
-                            i = i + 2;
-                            done = true;
+        deleted = makeBools(n + 1, false);
+        for i in 0..n {
+            if !boolAt(&deleted, i) && i < size(stmts) {
+                st = get(&stmts, i);
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    if a.rv is Rvalue::Copy && (a.rv as Rvalue::Copy).o is Operand::Copy {
+                        src = ((a.rv as Rvalue::Copy).o as Operand::Copy).local;
+                        if src != a.local && src >= 0 && src < span
+                            && !boolAt(&lf.isBorrowed, src) && !boolAt(&lf.isMutBorrowed, src)
+                            && !boolAt(&lf.isBorrowRoot, src) && !boolAt(&lf.isAssignRefRoot, src) && !boolAt(&lf.isPeeked, src) {
+                            sp = intAtDef(&lpos, src, 0 - 1);
+                            dp = intAtDef(&lpos, a.local, 0 - 1);
+                            if sp >= 0 && dp >= 0 && sp < size(f.locals) && dp < size(f.locals)
+                                && sameType(get(&f.locals, sp).ty, get(&f.locals, dp).ty)
+                                && typePureDropFast(p, ix, get(&f.locals, sp).ty) {
+                                dropJ = 0 - 1;
+                                blocked = false;
+                                j = i + 1;
+                                while j < size(stmts) && dropJ < 0 && !blocked [{ affirm j >= 0; }] ~ {
+                                    if !boolAt(&deleted, j) {
+                                        sj = get(&stmts, j);
+                                        if sj is Statement::Drop && (sj as Statement::Drop).local = src {
+                                            dropJ = j;
+                                        } else if stmtTouchesLocal(sj, src) {
+                                            blocked = true;
+                                        };
+                                    };
+                                    j = j + 1;
+                                };
+                                if dropJ >= 0 {
+                                    stmts = set(stmts, i, Statement::Assign { local: a.local, rv: Rvalue::Use { o: Operand::Move { local: src } } });
+                                    deleted = safeSetBool(deleted, dropJ, true);
+                                } else if !boolAt(&lf.isParam, src) && intAtDef(&lf.defCount, src, 0) = 1
+                                    && intAtDef(&lf.readCount, src, 0) = 1 && intAtDef(&lf.dropCount, src, 0) >= 1
+                                    && !boolAt(&lf.isMoved, src) && intAtDef(&defBlock, src, 0 - 1) = b.id {
+                                    stmts = set(stmts, i, Statement::Assign { local: a.local, rv: Rvalue::Use { o: Operand::Move { local: src } } });
+                                    stripAllDrops = safeSetBool(stripAllDrops, src, true);
+                                };
+                            };
                         };
                     };
                 };
             };
-            if !done { out = push(out, clone(st)); i = i + 1; };
         };
+
+        out = [];
+        for i in 0..n { if !boolAt(&deleted, i) && i < size(stmts) { out = push(out, clone(get(&stmts, i))); }; };
         term = clone(b.term);
         if term is Terminator::Call {
             c = term as Terminator::Call;
-            if size(c.args) = 1 && get(&c.args, 0) is Operand::Copy
-                && c.next > 0 && c.next < bspan && c.next != b.id && get(&preds, c.next) = 1 {
+            if size(c.args) = 1 && get(&c.args, 0) is Operand::Copy {
                 src = (get(&c.args, 0) as Operand::Copy).local;
                 if src >= 0 && src < span && src != c.dest
                     && !boolAt(&lf.isBorrowed, src) && !boolAt(&lf.isMutBorrowed, src)
                     && !boolAt(&lf.isBorrowRoot, src) && !boolAt(&lf.isAssignRefRoot, src) && !boolAt(&lf.isPeeked, src)
                     && isCloneCallee(p, ix, &f, &lpos, &c.callee, src, c.dest) {
-                    ni = get(&bpos, c.next);
-                    if ni >= 0 && ni < size(f.blocks) {
-                        nb = get(&f.blocks, ni);
-                        if size(nb.stmts) > 0 && get(&nb.stmts, 0) is Statement::Drop && (get(&nb.stmts, 0) as Statement::Drop).local = src {
-                            sp = intAtDef(&lpos, src, 0 - 1);
-                            if sp >= 0 && sp < size(f.locals) && typePureDropFast(p, ix, get(&f.locals, sp).ty) {
-                                out = push(out, Statement::Assign { local: c.dest, rv: Rvalue::Use { o: Operand::Move { local: src } } });
-                                term = Terminator::Goto { block: c.next };
-                                skipFirst = set(skipFirst, c.next, true);
+                    sp = intAtDef(&lpos, src, 0 - 1);
+                    if sp >= 0 && sp < size(f.locals) && typePureDropFast(p, ix, get(&f.locals, sp).ty) {
+                        rewroteCall = false;
+                        if c.next > 0 && c.next < bspan && c.next != b.id && intAtDef(&preds, c.next, 0) = 1 {
+                            ni = intAtDef(&bpos, c.next, 0 - 1);
+                            if ni >= 0 && ni < size(f.blocks) {
+                                nb = get(&f.blocks, ni);
+                                dropJ = 0 - 1;
+                                blocked = false;
+                                j = 0;
+                                nn = size(nb.stmts);
+                                while j < nn && dropJ < 0 && !blocked [{ affirm j >= 0; affirm j <= nn; affirm nn = size(nb.stmts); }] ~ {
+                                    sj = get(&nb.stmts, j);
+                                    if sj is Statement::Drop && (sj as Statement::Drop).local = src {
+                                        dropJ = j;
+                                    } else if stmtTouchesLocal(sj, src) {
+                                        blocked = true;
+                                    };
+                                    j = j + 1;
+                                };
+                                if dropJ >= 0 {
+                                    out = push(out, Statement::Assign { local: c.dest, rv: Rvalue::Use { o: Operand::Move { local: src } } });
+                                    term = Terminator::Goto { block: c.next };
+                                    skipDropIdx = safeSetInt(skipDropIdx, c.next, dropJ);
+                                    rewroteCall = true;
+                                };
                             };
+                        };
+                        if !rewroteCall && !boolAt(&lf.isParam, src) && intAtDef(&lf.defCount, src, 0) = 1
+                            && intAtDef(&lf.readCount, src, 0) = 1 && intAtDef(&lf.dropCount, src, 0) >= 1
+                            && !boolAt(&lf.isMoved, src) && intAtDef(&defBlock, src, 0 - 1) = b.id {
+                            out = push(out, Statement::Assign { local: c.dest, rv: Rvalue::Use { o: Operand::Move { local: src } } });
+                            term = Terminator::Goto { block: c.next };
+                            stripAllDrops = safeSetBool(stripAllDrops, src, true);
                         };
                     };
                 };
@@ -500,35 +863,71 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
     outBlocks = [];
     for b in &blocks1 {
-        if b.id >= 0 && b.id < bspan && get(&skipFirst, b.id) && size(b.stmts) > 0 {
-            rest = [];
-            for i in 1..size(b.stmts) { rest = push(rest, clone(get(&b.stmts, i))); };
-            outBlocks = push(outBlocks, MirBlock { id: b.id, stmts: rest, term: clone(b.term) });
-        } else {
-            outBlocks = push(outBlocks, clone(b));
+        skipJ = intAtDef(&skipDropIdx, b.id, 0 - 1);
+        rest = [];
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            dropIt = i = skipJ;
+            if !dropIt && st is Statement::Drop && boolAt(&stripAllDrops, (st as Statement::Drop).local) { dropIt = true; };
+            if !dropIt { rest = push(rest, clone(st)); };
         };
+        outBlocks = push(outBlocks, MirBlock { id: b.id, stmts: rest, term: clone(b.term) });
     };
     return Function { blocks: outBlocks, ..f };
 };
 
-// Pass 3: Cross-block Clone-to-Peek (read-only clone of a globally undisturbed source)
+// Pass 3 (Win #6D): Cross-block (globally undisturbed) AND same-block live-range Clone-to-Peek
 fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
 
-    // A source `x` is globally undisturbed if:
-    // - immutable borrowed param (`isBorrowed && !isMutBorrowed && !isMutBorrowRoot && !isAssignRefRoot`), OR
-    // - single-def non-peek local never moved/mutBorrowed/mutBorrowRoot/assignRefRoot and never dropped outside a Return block
+    bspan = blockSpan(&f.blocks);
+    bpos = blockPosMap(&f.blocks, bspan);
+    preds = makeInts(bspan, 0);
+    preds = safeSetInt(preds, 0, 1);
+    onlyReadBlock = makeInts(span, 0 - 1);
+    lastReadStmt = makeInts(span, 0 - 1);
+    for b in &f.blocks {
+        for s in successors(&b.term) { preds = safeSetInt(preds, s, intAtDef(&preds, s, 0) + 1); };
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            if !(st is Statement::Drop) {
+                for rl in stmtReadLocals(st) {
+                    cur = intAtDef(&onlyReadBlock, rl, 0 - 1);
+                    if cur = 0 - 1 {
+                        onlyReadBlock = safeSetInt(onlyReadBlock, rl, b.id);
+                        lastReadStmt = safeSetInt(lastReadStmt, rl, i);
+                    } else if cur = b.id {
+                        if i > intAtDef(&lastReadStmt, rl, 0 - 1) { lastReadStmt = safeSetInt(lastReadStmt, rl, i); };
+                    } else {
+                        onlyReadBlock = safeSetInt(onlyReadBlock, rl, 0 - 2);
+                    };
+                };
+            };
+        };
+        for rl in termReadLocals(&b.term) {
+            cur = intAtDef(&onlyReadBlock, rl, 0 - 1);
+            if cur = 0 - 1 {
+                onlyReadBlock = safeSetInt(onlyReadBlock, rl, b.id);
+                lastReadStmt = safeSetInt(lastReadStmt, rl, 1000000);
+            } else if cur = b.id {
+                lastReadStmt = safeSetInt(lastReadStmt, rl, 1000000);
+            } else {
+                onlyReadBlock = safeSetInt(onlyReadBlock, rl, 0 - 2);
+            };
+        };
+    };
+
     undisturbed = makeBools(span, false);
-    for l in 0..span [{ affirm size(undisturbed) = span; }] {
+    for l in 0..span {
         if boolAt(&lf.isBorrowed, l) && !boolAt(&lf.isMutBorrowed, l) && !boolAt(&lf.isMutBorrowRoot, l) && !boolAt(&lf.isAssignRefRoot, l) {
-            undisturbed = set(undisturbed, l, true);
+            undisturbed = safeSetBool(undisturbed, l, true);
         } else if !boolAt(&lf.isPeek, l) && intAtDef(&lf.defCount, l, 0) = 1 && !boolAt(&lf.isMoved, l)
             && !boolAt(&lf.isMutBorrowed, l) && !boolAt(&lf.isMutBorrowRoot, l) && !boolAt(&lf.isAssignRefRoot, l)
             && !boolAt(&lf.nonReturnDrop, l) {
-            undisturbed = set(undisturbed, l, true);
+            undisturbed = safeSetBool(undisturbed, l, true);
         };
     };
 
@@ -536,7 +935,9 @@ fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     blocks1 = [];
     for b in &f.blocks {
         stmts = [];
-        for st in &b.stmts {
+        bn = size(b.stmts);
+        for i in 0..bn {
+            st = get(&b.stmts, i);
             rewrote = false;
             if st is Statement::Assign {
                 a = st as Statement::Assign;
@@ -547,13 +948,34 @@ fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                     x = ((a.rv as Rvalue::Copy).o as Operand::Copy).local;
                     yp = intAtDef(&lpos, y, 0 - 1);
                     xp = intAtDef(&lpos, x, 0 - 1);
-                    if x >= 0 && x < span && x != y && boolAt(&undisturbed, x)
+                    if x >= 0 && x < span && x != y
                         && yp >= 0 && xp >= 0 && yp < size(f.locals) && xp < size(f.locals)
                         && sameType(get(&f.locals, xp).ty, get(&f.locals, yp).ty)
                         && typePureDropFast(p, ix, get(&f.locals, yp).ty) {
-                        stmts = push(stmts, Statement::Peek { local: y, rv: Rvalue::Use { o: Operand::Copy { local: x } } });
-                        peeked = safeSetBool(peeked, y, true);
-                        rewrote = true;
+                        canPeek = boolAt(&undisturbed, x);
+                        if !canPeek && !boolAt(&lf.isPeek, x) && !boolAt(&lf.isMutBorrowed, x)
+                            && !boolAt(&lf.isMutBorrowRoot, x) && !boolAt(&lf.isAssignRefRoot, x) {
+                            orb = intAtDef(&onlyReadBlock, y, 0 - 2);
+                            if orb = 0 - 1 {
+                                canPeek = true;
+                            } else if orb = b.id {
+                                lastY = intAtDef(&lastReadStmt, y, 0 - 1);
+                                liveOk = true;
+                                endJ = if lastY >= bn { bn } else { lastY + 1 };
+                                if i + 1 <= endJ {
+                                    for j in (i + 1)..endJ {
+                                        if liveOk && j < bn && stmtModifiesOrMovesLocal(p, ix, get(&b.stmts, j), x) { liveOk = false; };
+                                    };
+                                };
+                                if liveOk && lastY >= bn && termModifiesOrMovesLocal(p, ix, &f, &lpos, &b.term, x) { liveOk = false; };
+                                canPeek = liveOk;
+                            };
+                        };
+                        if canPeek {
+                            stmts = push(stmts, Statement::Peek { local: y, rv: Rvalue::Use { o: Operand::Copy { local: x } } });
+                            peeked = safeSetBool(peeked, y, true);
+                            rewrote = true;
+                        };
                     };
                 };
             };
@@ -568,19 +990,45 @@ fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                 && intAtDef(&lf.defCount, y, 0) = 1 && boolAt(&lf.readOnly, y) && !boolAt(&lf.isBorrowRoot, y) && !boolAt(&lf.isAssignRefRoot, y) {
                 x = (get(&c.args, 0) as Operand::Copy).local;
                 yp = intAtDef(&lpos, y, 0 - 1);
-                if x >= 0 && x < span && x != y && boolAt(&undisturbed, x)
+                if x >= 0 && x < span && x != y
                     && yp >= 0 && yp < size(f.locals) && typePureDropFast(p, ix, get(&f.locals, yp).ty)
                     && isCloneCallee(p, ix, &f, &lpos, &c.callee, x, y) {
-                    stmts = push(stmts, Statement::Peek { local: y, rv: Rvalue::Use { o: Operand::Copy { local: x } } });
-                    term = Terminator::Goto { block: c.next };
-                    peeked = safeSetBool(peeked, y, true);
+                    canPeek = boolAt(&undisturbed, x);
+                    if !canPeek && !boolAt(&lf.isPeek, x) && !boolAt(&lf.isMutBorrowed, x)
+                        && !boolAt(&lf.isMutBorrowRoot, x) && !boolAt(&lf.isAssignRefRoot, x)
+                        && c.next > 0 && c.next < bspan && c.next != b.id && intAtDef(&preds, c.next, 0) = 1 {
+                        orb = intAtDef(&onlyReadBlock, y, 0 - 2);
+                        if orb = 0 - 1 {
+                            canPeek = true;
+                        } else if orb = c.next {
+                            ni = intAtDef(&bpos, c.next, 0 - 1);
+                            if ni >= 0 && ni < size(f.blocks) {
+                                nb = get(&f.blocks, ni);
+                                nbn = size(nb.stmts);
+                                lastY = intAtDef(&lastReadStmt, y, 0 - 1);
+                                liveOk = true;
+                                endJ = if lastY >= nbn { nbn } else { lastY + 1 };
+                                if 0 <= endJ {
+                                    for j in 0..endJ {
+                                        if liveOk && j < nbn && stmtModifiesOrMovesLocal(p, ix, get(&nb.stmts, j), x) { liveOk = false; };
+                                    };
+                                };
+                                if liveOk && lastY >= nbn && termModifiesOrMovesLocal(p, ix, &f, &lpos, &nb.term, x) { liveOk = false; };
+                                canPeek = liveOk;
+                            };
+                        };
+                    };
+                    if canPeek {
+                        stmts = push(stmts, Statement::Peek { local: y, rv: Rvalue::Use { o: Operand::Copy { local: x } } });
+                        term = Terminator::Goto { block: c.next };
+                        peeked = safeSetBool(peeked, y, true);
+                    };
                 };
             };
         };
         blocks1 = push(blocks1, MirBlock { id: b.id, stmts: stmts, term: term });
     };
 
-    // Strip all Drop statements for newly peeked locals
     anyPeeked = false;
     for l in 0..span { if boolAt(&peeked, l) { anyPeeked = true; }; };
     if !anyPeeked { return Function { blocks: blocks1, ..f }; };
@@ -1096,6 +1544,127 @@ fn rewriteListSetByteFn(f: Function) -> Function ~ {
     return Function { locals: locals, blocks: blocks, ..f };
 };
 
+// Rewrite `<std$core$types$List as std$core$ownership$Clone>::clone[Byte]` so:
+// - cap == 0 (empty or static .rodata String literal): returns { addr, len, 0 } in O(1) with zero allocation
+// - cap > 0, len == 0: returns { AddrNull, 0, 0 } with zero allocation
+// - cap > 0, len > 0: single AddrAlloc(len) + exact byte-copy loop (eliminating 4->8->16... reallocs in listPush<Byte>)
+fn rewriteListCloneByteFn(f: Function) -> Function ~ {
+    if size(f.params) != 1 || size(f.blocks) = 0 || hasCapZeroCheck(&f) { return f; };
+    p0 = get(&f.params, 0);
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    pp = intAtDef(&lpos, p0, 0 - 1);
+    if pp < 0 || pp >= size(f.locals) { return f; };
+    pTy = get(&f.locals, pp).ty;
+    if !(pTy is Type::TNamed) { return f; };
+    listTy = clone((pTy as Type::TNamed).name);
+
+    nl = span;
+    pL = nl;
+    nL = nl + 1;
+    cL = nl + 2;
+    isZeroCapL = nl + 3;
+    isEmptyL = nl + 4;
+    nullL = nl + 5;
+    naL = nl + 6;
+    kL = nl + 7;
+    condL = nl + 8;
+    byteL = nl + 9;
+    tmpL = nl + 10;
+
+    locals = clone(f.locals);
+    addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
+    locals = push(locals, LocalDecl { id: pL, named: false, name: "", ty: clone(addrByteTy) });
+    locals = push(locals, LocalDecl { id: nL, named: false, name: "", ty: Type::TInt });
+    locals = push(locals, LocalDecl { id: cL, named: false, name: "", ty: Type::TInt });
+    locals = push(locals, LocalDecl { id: isZeroCapL, named: false, name: "", ty: Type::TBool });
+    locals = push(locals, LocalDecl { id: isEmptyL, named: false, name: "", ty: Type::TBool });
+    locals = push(locals, LocalDecl { id: nullL, named: false, name: "", ty: clone(addrByteTy) });
+    locals = push(locals, LocalDecl { id: naL, named: false, name: "", ty: addrByteTy });
+    locals = push(locals, LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
+    locals = push(locals, LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
+    locals = push(locals, LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
+    locals = push(locals, LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
+
+    mdFields = [];
+    mdFields = push(mdFields, "addr");
+    mdFields = push(mdFields, "len");
+    mdFields = push(mdFields, "cap");
+
+    // bb0: read addr, len, cap; if cap == 0 -> bb1 (O(1) static/empty return) else bb2
+    s0 = [];
+    s0 = push(s0, Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "addr" } });
+    s0 = push(s0, Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "len" } });
+    s0 = push(s0, Statement::Assign { local: cL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "cap" } });
+    s0 = push(s0, Statement::Assign { local: isZeroCapL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    b0 = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isZeroCapL }, yes: 1, no: 2 } };
+
+    // bb1: return { pL, nL, 0 } (immutable static string or empty list, zero allocation)
+    staticVals = [];
+    staticVals = push(staticVals, Operand::Copy { local: pL });
+    staticVals = push(staticVals, Operand::Copy { local: nL });
+    staticVals = push(staticVals, Operand::Const { value: Constant::CInt { n: 0 } });
+    s1 = push([], Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(listTy), fields: clone(mdFields), values: staticVals } });
+    b1 = MirBlock { id: 1, stmts: s1, term: Terminator::Return };
+
+    // bb2: if nL == 0 -> bb3 (return empty { AddrNull, 0, 0 }) else bb4 (single AddrAlloc(nL) + copy)
+    s2 = push([], Statement::Assign { local: isEmptyL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Switch { cond: Operand::Copy { local: isEmptyL }, yes: 3, no: 4 } };
+
+    // bb3: return { AddrNull, 0, 0 }
+    emptyVals = [];
+    emptyVals = push(emptyVals, Operand::Copy { local: nullL });
+    emptyVals = push(emptyVals, Operand::Const { value: Constant::CInt { n: 0 } });
+    emptyVals = push(emptyVals, Operand::Const { value: Constant::CInt { n: 0 } });
+    s3 = [];
+    s3 = push(s3, Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: 22, args: [] } });
+    s3 = push(s3, Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(listTy), fields: clone(mdFields), values: emptyVals } });
+    b3 = MirBlock { id: 3, stmts: s3, term: Terminator::Return };
+
+    // bb4: naL = AddrAlloc(nL); kL = 0; goto bb5
+    s4 = [];
+    s4 = push(s4, Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: push([], Operand::Copy { local: nL }) } });
+    s4 = push(s4, Statement::Assign { local: kL, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    b4 = MirBlock { id: 4, stmts: s4, term: Terminator::Goto { block: 5 } };
+
+    // bb5: if kL < nL -> bb6 else bb7
+    s5 = push([], Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 7, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } });
+    b5 = MirBlock { id: 5, stmts: s5, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 6, no: 7 } };
+
+    // bb6: naL[kL] = pL[kL]; kL = kL + 1; goto bb5
+    getArgs = [];
+    getArgs = push(getArgs, Operand::Copy { local: pL });
+    getArgs = push(getArgs, Operand::Copy { local: kL });
+    wrArgs = [];
+    wrArgs = push(wrArgs, Operand::Copy { local: naL });
+    wrArgs = push(wrArgs, Operand::Copy { local: kL });
+    wrArgs = push(wrArgs, Operand::Copy { local: byteL });
+    s6 = [];
+    s6 = push(s6, Statement::Assign { local: byteL, rv: Rvalue::ListOp { op: 28, args: getArgs } });
+    s6 = push(s6, Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrArgs } });
+    s6 = push(s6, Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
+    b6 = MirBlock { id: 6, stmts: s6, term: Terminator::Goto { block: 5 } };
+
+    // bb7: return { naL, nL, nL }
+    heapVals = [];
+    heapVals = push(heapVals, Operand::Copy { local: naL });
+    heapVals = push(heapVals, Operand::Copy { local: nL });
+    heapVals = push(heapVals, Operand::Copy { local: nL });
+    s7 = push([], Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: heapVals } });
+    b7 = MirBlock { id: 7, stmts: s7, term: Terminator::Return };
+
+    blocks = [];
+    blocks = push(blocks, b0);
+    blocks = push(blocks, b1);
+    blocks = push(blocks, b2);
+    blocks = push(blocks, b3);
+    blocks = push(blocks, b4);
+    blocks = push(blocks, b5);
+    blocks = push(blocks, b6);
+    blocks = push(blocks, b7);
+    return Function { locals: locals, blocks: blocks, ..f };
+};
+
 fn rewriteEmptyListsAndStaticStrings(p: Program) -> Program ~ {
     functions = [];
     for f in &p.functions {
@@ -1111,6 +1680,8 @@ fn rewriteEmptyListsAndStaticStrings(p: Program) -> Program ~ {
             functions = push(functions, rewriteListPushGrowByteFn(clone(f)));
         } else if f.name = "std$core$storage$listSet<Byte>" {
             functions = push(functions, rewriteListSetByteFn(clone(f)));
+        } else if f.name = "<std$core$types$List as std$core$ownership$Clone>::clone[Byte]" {
+            functions = push(functions, rewriteListCloneByteFn(clone(f)));
         } else {
             functions = push(functions, clone(f));
         };

@@ -1,7 +1,10 @@
-import mir::emit::types { Ctx, bytesIn, functionSymbol, hasInt, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, resultStruct, sharedType, sigIndex, slotsIn };
-import mir::emit::values { Gen, blockLabel, copyWords, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::values { Gen, blockLabel, constructorG, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
+import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
+import mir::ownership::analysis { blockSpan };
+import mir::opt::common { blockPosMap, safeSetBool, safeSetInt, stmtReadLocals, termReadLocals };
 import data::codec::codec { Type };
 import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Statement, Rvalue };
 
@@ -118,15 +121,15 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
     g2 = typeText(g1, returnType);
     result = clone(g2.last);
     if isAggregate(returnType) {
-        // Only route sret through a scratch temp when an argument could alias `dest`
-        // (dest itself passed as an argument, or dest is borrowed and a ref arg is passed).
-        aliasesDest = false;
-        for a in args {
-            if operandMentionsLocal(a, dest) { aliasesDest = true; };
-            alt = operandLocalType(f, a);
-            if alt.ok && (alt.ty is Type::TRef || alt.ty is Type::TMutRef) { aliasesDest = true; };
+        // Only route sret through a scratch temp when an argument could alias `dest`:
+        // either `dest` itself is passed as an argument, or `dest`'s address was taken (`localBorrowedIn` / `lentInline`).
+        destAliased = localBorrowedIn(f, dest) || lentInline(f, dest);
+        aliasesDest = destAliased && size(args) > 0;
+        if !aliasesDest {
+            for a in args {
+                if operandMentionsLocal(a, dest) { aliasesDest = true; };
+            };
         };
-        if !aliasesDest && size(args) > 0 && localBorrowedIn(f, dest) { aliasesDest = true; };
         g3 = g2;
         if aliasesDest {
             g3 = entryTemp(g3, slotsIn(cx, returnType));
@@ -257,10 +260,181 @@ fn emitBlock(g: Gen, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Gen ~
     return emitTerminator(g1, cx, entry, f, b.term);
 };
 
-// The lines of the blocks of a function
+fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{ }] ~ {
+    preds = makeInts(bspan, 0);
+    preds = safeSetInt(preds, 0, 1);
+    for b in &f.blocks {
+        for s in successors(&b.term) {
+            preds = safeSetInt(preds, s, intAtDef(&preds, s, 0) + 1);
+        };
+    };
+    return preds;
+};
+
+fn localReadCounts(f: &Function, span: Int) -> List<Int> [{ affirm span >= 1; }] [{ }] ~ {
+    reads = makeInts(span, 0);
+    for b in &f.blocks {
+        for st in &b.stmts {
+            for rl in stmtReadLocals(st) {
+                reads = safeSetInt(reads, rl, intAtDef(&reads, rl, 0) + 1);
+            };
+        };
+        for rl in termReadLocals(&b.term) {
+            reads = safeSetInt(reads, rl, intAtDef(&reads, rl, 0) + 1);
+        };
+    };
+    return reads;
+};
+
+fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
+    if !(b.term is Terminator::Switch) || size(b.stmts) = 0 { return 0 - 1; };
+    sw = b.term as Terminator::Switch;
+    if sw.yes = sw.no || sw.no = b.id { return 0 - 1; };
+    if !(sw.cond is Operand::Copy) { return 0 - 1; };
+    cl = (sw.cond as Operand::Copy).local;
+    if intAtDef(rreads, cl, 0) != 1 { return 0 - 1; };
+    lastSt = get(&b.stmts, size(b.stmts) - 1);
+    if !(lastSt is Statement::Assign) { return 0 - 1; };
+    a = lastSt as Statement::Assign;
+    if a.local != cl || !(a.rv is Rvalue::IsVariant) { return 0 - 1; };
+    iv = a.rv as Rvalue::IsVariant;
+    if !(iv.o is Operand::Copy) { return 0 - 1; };
+    k = constructorG(newGen(""), cx, iv.name);
+    if size(k.g.error.bytes) > 0 || !ctorAt(cx, k.i).tagged { return 0 - 1; };
+    return (iv.o as Operand::Copy).local;
+};
+
+// The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
 fn emitBody(cx: &Ctx, entry: Bool, f: &Function) -> Gen ~ {
     g = newGen(f.name);
-    for b in f.blocks { g = emitBlock(g, cx, entry, f, b); };
+    if size(f.blocks) = 0 { return g; };
+    span = localSpan(&f.locals);
+    bspan = blockSpan(&f.blocks);
+    bpos = blockPosMap(&f.blocks, bspan);
+    preds = blockPredCounts(f, bspan);
+    rreads = localReadCounts(f, span);
+
+    tagEnum = makeInts(bspan, 0 - 1);
+    for b in &f.blocks {
+        el = tagSwitchEnumLocal(cx, &rreads, b);
+        if el >= 0 { tagEnum = safeSetInt(tagEnum, b.id, el); };
+    };
+
+    isMid = makeBools(bspan, false);
+    for b in &f.blocks {
+        el = intAtDef(&tagEnum, b.id, 0 - 1);
+        if el >= 0 && b.term is Terminator::Switch {
+            nxt = (b.term as Terminator::Switch).no;
+            if nxt > 0 && nxt < bspan && intAtDef(&preds, nxt, 0) = 1 && intAtDef(&tagEnum, nxt, 0 - 1) = el {
+                ni = intAtDef(&bpos, nxt, 0 - 1);
+                if ni >= 0 && ni < size(f.blocks) && size(get(&f.blocks, ni).stmts) = 1 {
+                    isMid = safeSetBool(isMid, nxt, true);
+                };
+            };
+        };
+    };
+
+    absorbed = makeBools(bspan, false);
+    for b in &f.blocks {
+        el = intAtDef(&tagEnum, b.id, 0 - 1);
+        if el >= 0 && !boolAt(&isMid, b.id) && b.term is Terminator::Switch && size(b.stmts) > 0 {
+            st0 = get(&b.stmts, size(b.stmts) - 1);
+            if st0 is Statement::Assign && (st0 as Statement::Assign).rv is Rvalue::IsVariant {
+                vname0 = ((st0 as Statement::Assign).rv as Rvalue::IsVariant).name;
+                k0 = constructorG(newGen(""), cx, vname0);
+                if size(k0.g.error.bytes) = 0 {
+                    seenTags = push([], ctorAt(cx, k0.i).tag);
+                    chainIds = [];
+                    cur = (b.term as Terminator::Switch).no;
+                    steps = 0;
+                    while steps < 128 && cur > 0 && cur < bspan && intAtDef(&preds, cur, 0) = 1 && intAtDef(&tagEnum, cur, 0 - 1) = el [{ affirm steps >= 0; }] ~ {
+                        ni = intAtDef(&bpos, cur, 0 - 1);
+                        if ni >= 0 && ni < size(f.blocks) {
+                            nb = get(&f.blocks, ni);
+                            if size(nb.stmts) = 1 && nb.term is Terminator::Switch {
+                                stn = get(&nb.stmts, 0);
+                                if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
+                                    kn = constructorG(newGen(""), cx, ((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
+                                    if size(kn.g.error.bytes) = 0 {
+                                        tn = ctorAt(cx, kn.i).tag;
+                                        if !hasInt(&seenTags, tn) {
+                                            seenTags = push(seenTags, tn);
+                                            chainIds = push(chainIds, cur);
+                                            cur = (nb.term as Terminator::Switch).no;
+                                            steps = steps + 1;
+                                        } else { steps = 128; };
+                                    } else { steps = 128; };
+                                } else { steps = 128; };
+                            } else { steps = 128; };
+                        } else { steps = 128; };
+                    };
+                    if size(seenTags) >= 3 {
+                        for cid in &chainIds { absorbed = safeSetBool(absorbed, cid, true); };
+                    };
+                };
+            };
+        };
+    };
+
+    for b in &f.blocks {
+        if !boolAt(&absorbed, b.id) {
+            emittedSwitch = false;
+            el = intAtDef(&tagEnum, b.id, 0 - 1);
+            if el >= 0 && !boolAt(&isMid, b.id) && b.term is Terminator::Switch && size(b.stmts) > 0 {
+                st0 = get(&b.stmts, size(b.stmts) - 1);
+                if st0 is Statement::Assign && (st0 as Statement::Assign).rv is Rvalue::IsVariant {
+                    vname0 = ((st0 as Statement::Assign).rv as Rvalue::IsVariant).name;
+                    k0 = constructorG(newGen(""), cx, vname0);
+                    if size(k0.g.error.bytes) = 0 {
+                        armTags = push([], ctorAt(cx, k0.i).tag);
+                        armTargets = push([], (b.term as Terminator::Switch).yes);
+                        cur = (b.term as Terminator::Switch).no;
+                        steps = 0;
+                        while steps < 128 && cur > 0 && cur < bspan && boolAt(&absorbed, cur) && intAtDef(&tagEnum, cur, 0 - 1) = el [{ affirm steps >= 0; }] ~ {
+                            ni = intAtDef(&bpos, cur, 0 - 1);
+                            if ni >= 0 && ni < size(f.blocks) {
+                                nb = get(&f.blocks, ni);
+                                if size(nb.stmts) = 1 && nb.term is Terminator::Switch {
+                                    stn = get(&nb.stmts, 0);
+                                    if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
+                                        kn = constructorG(newGen(""), cx, ((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
+                                        if size(kn.g.error.bytes) = 0 {
+                                            tn = ctorAt(cx, kn.i).tag;
+                                            if !hasInt(&armTags, tn) {
+                                                armTags = push(armTags, tn);
+                                                armTargets = push(armTargets, (nb.term as Terminator::Switch).yes);
+                                                cur = (nb.term as Terminator::Switch).no;
+                                                steps = steps + 1;
+                                            } else { steps = 128; };
+                                        } else { steps = 128; };
+                                    } else { steps = 128; };
+                                } else { steps = 128; };
+                            } else { steps = 128; };
+                        };
+                        if size(armTags) >= 3 {
+                            g = label(g, blockLabel(b.id));
+                            for i in 0..(size(b.stmts) - 1) {
+                                g = emitStatement(g, cx, entry, f, get(&b.stmts, i));
+                            };
+                            g = dataBase(g, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
+                            base = clone(g.last);
+                            g = ins(g, "t", "load i32, ptr ".then(base));
+                            tagVal = clone(g.last);
+                            cases = "";
+                            for ai in 0..size(armTags) {
+                                if ai < size(armTargets) {
+                                    cases = cases.then(" i32 ").then(showInt(get(&armTags, ai))).then(", label %").then(blockLabel(get(&armTargets, ai)));
+                                };
+                            };
+                            g = emit(g, "switch i32 ".then(tagVal).then(", label %").then(blockLabel(cur)).then(" [").then(cases).then(" ]"));
+                            emittedSwitch = true;
+                        };
+                    };
+                };
+            };
+            if !emittedSwitch { g = emitBlock(g, cx, entry, f, b); };
+        };
+    };
     return g;
 };
 
