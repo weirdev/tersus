@@ -90,7 +90,14 @@ withoutGeneric program =
     kept = Map.filter (not . validatorOnly) (progFunctions program)
     goneNames = Map.keysSet (Map.filter validatorOnly (progFunctions program))
     gone n = Set.member n goneNames
-    strip fn = mapEnvs (Map.filterWithKey (\k o -> k /= coveredKey && case o of Const (CFn n) -> not (gone n); _ -> True)) fn{fnBlocks = Map.map block (fnBlocks fn)}
+    keepEntry k o = k /= coveredKey && case o of Const (CFn n) -> not (gone n); _ -> True
+    -- Every function's environment carries the functions before it, so filtering each one
+    -- walks that environment again per function. When no function went there is nothing to
+    -- look for in it and only the one mark has to go.
+    stripEnv env
+        | Set.null goneNames = Map.delete coveredKey env
+        | otherwise = Map.filterWithKey keepEntry env
+    strip fn = mapEnvs stripEnv fn{fnBlocks = Map.map block (fnBlocks fn)}
     block (BasicBlock ss t) = BasicBlock (filter (not . marker) ss) t
     marker st = case st of
         Ghost _ (GhostFunction n _ _) -> gone n

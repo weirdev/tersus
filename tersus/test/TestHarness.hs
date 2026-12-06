@@ -86,7 +86,7 @@ import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, SomeException, bracket, bracket_, bracketOnError, displayException, finally, mask, onException, throwIO, try)
-import Control.Monad (forM, forM_, when)
+import Control.Monad (forM, when)
 import GHC.Clock (getMonotonicTime)
 import GHC.Conc (getNumCapabilities)
 import Data.Char (isHexDigit, isSpace, toLower)
@@ -668,8 +668,7 @@ sharedProgram stage source compute = do
                         result <- sharedOnDisk identity stage source compute
                         case result of
                             Error _ -> pure result
-                            Ok program -> do
-                                _ <- Exception.evaluate (force program)
+                            Ok _ -> do
                                 after <- cacheBuildScope
                                 if after /= Just identity then pure result else
                                     modifyMVar compiledSources $ \cache -> pure (Map.insert key result cache, result)
@@ -697,13 +696,13 @@ sharedOnDisk :: String -> String -> String -> IO (Result Program String) -> IO (
 sharedOnDisk identity stage source compute = do
     file <- cacheFileFor identity stage source
     case file of
-        Nothing -> compute
+        Nothing -> computeForced
         Just path -> do
             let dataDir = takeDirectory path
                 entryKey = takeFileName path
             made <- try (createDirectoryIfMissing True dataDir) :: IO (Either IOException ())
             case made of
-                Left _ -> compute
+                Left _ -> computeForced
                 Right () -> do
                     existing <- readEntry entryKey path
                     case existing of
@@ -719,19 +718,39 @@ sharedOnDisk identity stage source compute = do
                                             case result of
                                                 Error e -> pure (Error e)
                                                 Ok program -> do
-                                                    _ <- Exception.evaluate (force program)
                                                     after <- cacheBuildScope
-                                                    if after /= Just identity then pure (Ok program) else do
-                                                        forM_ (ProgramBinary.encodeEntryWithin entryKey program) $ \entry ->
-                                                            try (writeEntryAtomically dataDir path entry) :: IO (Either IOException ())
-                                                        pure (Ok program)
+                                                    if after /= Just identity then forced program else do
+                                                        -- Measuring the entry's size encodes the whole program, so
+                                                        -- an entry that came out leaves nothing to evaluate; a
+                                                        -- deepseq beside it only treads the same graph again, which
+                                                        -- a program of this size pays for in minutes. A program too
+                                                        -- large to keep is not evaluated here either: every
+                                                        -- function's spec carries the environment of the ones
+                                                        -- before it, so a deepseq walks that environment once per
+                                                        -- function however much of it the functions share, and the
+                                                        -- caller of a program that was not kept reads only the
+                                                        -- parts it needs.
+                                                        case ProgramBinary.encodeEntryWithin entryKey program of
+                                                            Nothing -> pure (Ok program)
+                                                            Just entry -> do
+                                                                _ <- try (writeEntryAtomically dataDir path entry) :: IO (Either IOException ())
+                                                                pure (Ok program)
                             locked <- withKernelLock path produce
                             case locked of
                                 Just result -> pure result
                                 -- the entry cannot be locked (an unwritable directory, a full
                                 -- disk): computing without the cache is always safe
-                                Nothing -> compute
+                                Nothing -> computeForced
   where
+    -- Every path out of here gives a program with nothing left to evaluate, so the caller
+    -- never walks it a second time: one more deepseq of a program this size is minutes of
+    -- re-treading a graph whose shared parts the walk cannot know it has already seen.
+    computeForced = do
+        result <- compute
+        case result of
+            Error _ -> pure result
+            Ok program -> forced program
+    forced program = Ok <$> Exception.evaluate (force program)
     readEntry entryKey file = do
         cached <- try (ProgramBinary.readEntryBytes file) :: IO (Either IOException BL.ByteString)
         case cached of
