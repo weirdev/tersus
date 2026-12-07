@@ -23,6 +23,9 @@ builtinFunct b = VFunct (builtinParams b) [] [] (BuiltinFunct b) []
 
 builtinParams :: BuiltinFunct -> [Variable]
 builtinParams b = case b of
+    PushMut -> ["list", "x"]
+    SetMut -> ["list", "index", "x"]
+    PopMut -> ["list"]
     Size -> ["list"]
     First -> ["list"]
     Last -> ["list"]

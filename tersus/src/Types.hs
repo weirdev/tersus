@@ -169,6 +169,7 @@ data BuiltinFunct
     | RawStoreByte
     | -- replace(a, i, x): x put in element i of a list or an array, and the element that was there, as a tuple (set(a, i, x), get(a, i))
       Replace
+    | PushMut | SetMut | PopMut
     | Rel Rel
     | -- a && b, a || b and !a: the connectives of a condition. The lowering turns them into the jumps they stand for (a && b does not
       -- evaluate b when a is false), so only the checker, the evaluation of a constant and the printer see them.

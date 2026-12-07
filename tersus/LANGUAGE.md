@@ -937,7 +937,18 @@ The standard library seeds these builtin functions:
 
 `first` and `last` have builtin input contracts requiring the list size to be greater than zero. The validator checks that with the arithmetic (see Arithmetic), so a call such as `first(l)` needs `size(l) > 0` to be known (from a literal list, a guard or an earlier `affirm`) and fails with `Could not prove: size(list) > 0` otherwise. They also export `return = get(list, 0)` and `return = get(list, size(list) - 1)`, so facts about the elements of a list (a `forall`, or `get(l, 0) = x`) reach `first(l)` and `last(l)`. Concrete evaluation still rejects empty lists and wrong argument types.
 
-The contracts of the builtins in this section are written in Tersus, in `lib/stdlib.tersus`, as `builtin fn` declarations with no body; the compiler reads them from there. A `builtin fn` names a builtin the compiler already has as an operation, so it is only for the standard library, not a way to define a function.
+The contracts for the by-value list builtins are declared in `lib/stdlib.tersus`. A `builtin fn` names a builtin the compiler already has as an operation, so it is only for the standard library, not a way to define a function.
+
+`pushMut(&mut xs, x)`, `setMut(&mut xs, i, x)`, and `popMut(&mut xs)` update a `List<T>` through a mutable reference and return `0`. They are direct calls, not methods. Borrow an owned destination explicitly, including a field or an indexed place. An existing mutable reference can be passed directly, and an incoming `&mut` parameter is reborrowed as in an ordinary call. `pushMut` and `setMut` consume `x`, and `popMut` drops the last element without returning it. The validator checks the same bounds as for `set` and `pop`, and checks the invariants of any enclosing place. These operations require an element type known not to hold references and cannot appear in a `shrinks` clause. The by-value operations are unchanged.
+
+```tersus
+xs = [1, 2];
+pushMut(&mut xs, 3);
+setMut(&mut xs, 0, 9);
+popMut(&mut xs);
+affirm size(xs) = 2;
+affirm get(xs, 0) = 9;
+```
 
 `get` and `set` have a builtin input contract requiring `index >= 0` and `index < size(list)`. It is checked with the primitive `checkRel` rewrite, so a call with a concrete list and index needs no proof, while a symbolic index must already be provable at the call site, usually from the enclosing function's contract or a loop invariant:
 

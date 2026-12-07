@@ -31,6 +31,30 @@ testSequence =
      in TestList
             "testSequence"
             [ TestList
+                "mutable List builtins"
+                [ testCase "source lowers list mutation through a reference local" (mutableListShape mutableListFixture)
+                , testCase "push, set and pop preserve proofs about a borrowed field and its siblings" (valid mutableListFixture)
+                , testCase "the index is captured before evaluating an effectful value argument" (runs "xs = [1, 2]; i = 0; setMut(&mut xs, i, { i = 1; 9 }); return get(xs, 0) * 10 + get(xs, 1);" (VInt 92))
+                , testCase "mutation in a later argument cannot change an earlier read" (runs "fn sum(a: Int, b: Int) -> Int { return a + b; }; xs = [3]; return sum(first(xs), { setMut(&mut xs, 0, 7); first(xs) });" (VInt 10))
+                , testCase "the indexed destination is borrowed before evaluating the value" (runs "rows = [[1], [2]]; i = 0; pushMut(&mut get(rows, i), { i = 1; 9 }); return size(get(rows, 0)) * 10 + size(get(rows, 1));" (VInt 21))
+                , testCase "an incoming mutable parameter is reborrowed" (valid "fn append(xs: &mut List<Int>) -> Int writes(xs) [{ }] [{ affirm size(*xs) = old(size(*xs)) + 1; }] { return pushMut(xs, 9); }; xs = [1]; append(&mut xs); affirm size(xs) = 2; return 0;")
+                , testCase "a borrowed parameter can also be reborrowed explicitly" (valid "fn append(xs: &mut List<Int>) -> Int writes(xs) [{ }] [{ affirm size(*xs) = old(size(*xs)) + 1; }] { return pushMut(&mut *xs, 9); }; xs = [1]; append(&mut xs); affirm size(xs) = 2; return 0;")
+                , testCase "literal element arguments are coerced to Byte" (runs "xs = [toByte(1)]; pushMut(&mut xs, 255); setMut(&mut xs, 0, 42); return toInt(get(xs, 0)) + toInt(get(xs, 1));" (VInt 297))
+                , testCase "the caller must lend the destination explicitly" (rejected "xs = [1]; return pushMut(xs, 2);" "write &mut and the place")
+                , testCase "a shared reference is not a destination" (rejected "xs = [1]; return pushMut(&xs, 2);" "a read reference (&T) cannot be given where an update reference (&mut T) is wanted")
+                , testCase "the loan cannot overlap a live element borrow" (rejected "xs = [1]; r = &get(xs, 0); pushMut(&mut xs, 2); return *r;" "cannot be borrowed for updating while that borrow is live")
+                , testCase "the inserted element is consumed" (rejected "xs = [[1]]; inner = [2]; pushMut(&mut xs, inner); return size(inner);" "inner was moved")
+                , testCase "set still requires an in-bounds index" (rejected "xs = [1]; return setMut(&mut xs, 1, 9);" "Could not prove: index < size(list)")
+                , testCase "pop still requires a nonempty list" (rejected "xs = [1]; popMut(&mut xs); return popMut(&mut xs);" "Could not prove: size(list) > 0")
+                , testCase "writes allows mutation through a persistent alias of the permitted field" (valid "struct Pair { left: List<Int>, right: List<Int> }; fn f(p: &mut Pair) -> Int writes(p.left) { r = &mut (*p).left; return pushMut(r, 9); }; return 0;")
+                , testCase "writes rejects mutation through a persistent alias of another field" (rejected "struct Pair { left: List<Int>, right: List<Int> }; fn f(p: &mut Pair) -> Int writes(p.left) { r = &mut (*p).right; return pushMut(r, 9); }; return 0;" "this call may change p.right")
+                , testCase "pop rejects a List whose element holds a reference" (rejected "struct Holder { r: &Int }; fn f(xs: &mut List<Holder>) -> Int { return popMut(xs); }; return 0;" "require an element type known not to hold references")
+                , testCase "a variant-typed List element is checked against its whole enum" (rejected "enum Choice { Plain { n: Int }, Borrowed { r: &Int } }; fn f(xs: &mut List<Choice::Plain>) -> Int { return popMut(xs); }; return 0;" "require an element type known not to hold references")
+                , testCase "mutation requires a known reference-free element type" (rejected "fn f<T>(xs: &mut List<T>, x: T) -> Int { return pushMut(xs, x); }; return 0;" "require an element type known not to hold references")
+                , testCase "a nested mutable List call is not a termination measure" (rejected "xs = [1]; while false shrinks 1 + popMut(&mut xs) { return 1; }; return 0;" "cannot be used in a shrinks clause")
+                , testCase "the size of a List is still a termination measure" (valid "fn f(xs: &List<Int>) -> Int shrinks size(xs) { return 0; }; return f([1]);")
+                ]
+            , TestList
                 "functions in contracts"
                 [ testCase "a call in a requires is proved from the promise of the function" (runs (double ++ "fn f(a: Int) -> Int [{ affirm double(a) > 4; }] [{ affirm return = double(a); }] { return a * 2; }; return f(3);") (VInt 6))
                 , testCase "and a caller has to meet it" (rejected (double ++ "fn f(a: Int) -> Int [{ affirm double(a) > 4; }] [{ }] { return a * 2; }; return f(1);") "Could not prove: double(a) > 4")
@@ -226,3 +250,25 @@ testSequence =
     errorHas source expected = case compileSource source of
         Error e -> if expected `isInfixOf` e || "the Tersus validator" `isInfixOf` e then Nothing else Just ("Expected an error with " ++ expected ++ ", got: " ++ e)
         Ok _ -> Just "Expected an error"
+
+mutableListFixture :: String
+mutableListFixture = unlines
+    [ "struct Holder { xs: List<Int>, guard: Int };"
+    , "s = Holder { xs: [1, 2], guard: 5 }; r = &mut s.xs;"
+    , "pushMut(r, 7); affirm size(*r) = 3; affirm get(*r, 2) = 7;"
+    , "setMut(r, 0, 9); affirm get(*r, 1) = 2;"
+    , "popMut(r); affirm size(s.xs) = 2; affirm get(s.xs, 0) = 9; affirm s.guard = 5;"
+    , "return get(s.xs, 0) + s.guard;"
+    ]
+
+mutableListShape :: String -> TestResult
+mutableListShape source = case lowerSource True source of
+    Error e -> Just e
+    Ok p ->
+        let entry = M.progMain p
+            stmts = concatMap M.blockStatements (Map.elems (M.fnBlocks entry))
+            roots = [r | M.Assign r (M.Borrow _ [_] True) <- stmts]
+            writes = [(r, path, op, length args) | M.AssignRef r path (M.ListOp op args) <- stmts]
+         in case roots of
+                [r] -> testAssertEq writes [(r, [], M.PushMut, 1), (r, [], M.SetMut, 2), (r, [], M.PopMut, 0)]
+                _ -> Just ("Expected one mutable field borrow, got " ++ show roots)

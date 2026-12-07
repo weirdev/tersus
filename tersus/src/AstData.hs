@@ -238,7 +238,7 @@ fixedBuiltins :: [(String, BuiltinFunct)]
 fixedBuiltins =
     [ (show b, b)
     | b <-
-        [ Size, First, Last, Get, Push, Pop, Set, Plus, Minus, Times, Div, Mod
+        [ PushMut, SetMut, PopMut, Size, First, Last, Get, Push, Pop, Set, Plus, Minus, Times, Div, Mod
         , NewArray, ArrayFrom, ArrayFromList, NewBoxedArray, NewEmptyArray
         , WriteByte, WriteError, ReadByte, ArgCount, ArgByte
         , PathByte, FileLoad, FileByte, StoreByte, FileStore
