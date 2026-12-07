@@ -23,7 +23,6 @@ module PreludeSource
     , parserUnicodeSource
     , astReaderPackageFiles
     , toolPackageFiles
-    , stdlibSource
     , compilerSourceHash
     , compilerSourceFiles
     , emitterSourceFiles
@@ -61,7 +60,6 @@ compilerSourceFiles =
 emitterSourceFiles :: [(FilePath, String)]
 emitterSourceFiles = compilerSourceFiles ++ toolPackageFiles ++ validationPackageFiles ++ elaboratePackageFiles
     ++ [("lib/" ++ path, text) | (path, text) <- libPackageFiles]
-    ++ [("lib/stdlib.tersus", stdlibSource)]
     ++ $(do
         let paths = ["dev/emitter-seed/Main.hs", "package.yaml", "tersus.cabal"]
         files <- mapM (\path -> do addDependentFile path; body <- runIO (readFile path); pure (path, body)) paths
@@ -235,15 +233,6 @@ cloneSource =
     $( do
         addDependentFile "lib/std/core/clone.tersus"
         contents <- runIO (readFile "lib/std/core/clone.tersus")
-        lift contents
-     )
-
--- The text of lib/stdlib.tersus: the standard library written in Tersus (see StdLibDefs)
-stdlibSource :: String
-stdlibSource =
-    $( do
-        addDependentFile "lib/stdlib.tersus"
-        contents <- runIO (readFile "lib/stdlib.tersus")
         lift contents
      )
 

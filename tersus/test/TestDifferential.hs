@@ -1,7 +1,5 @@
 module TestDifferential (testDifferential, ergonomicsUnits) where
 
-import AstData (writeBuiltinTable)
-import BuiltinTable (builtinTable)
 import CacheLock (openTempFileCloexec)
 import Compile (lowerSourceUsing)
 import Control.Exception (bracket, evaluate)
@@ -106,7 +104,7 @@ protocolRoundTrip = pure $ case [Request (ModuleId "main" Nothing) False False N
                     let (before, rest) = break (\l -> take 8 l == "builtins") (lines text)
                         after = drop 1 (dropWhile (\l -> take 11 l /= "interfaces ") rest)
                         interfacesLine = head [l | l <- rest, take 11 l == "interfaces "]
-                     in unlines (before ++ take 1 rest ++ ["data " ++ show (length (lines table))] ++ lines table ++ [interfacesLine] ++ after)
+                     in unlines (before ++ ["builtins", "data " ++ show (length (lines table))] ++ lines table ++ [interfacesLine] ++ after)
              in firstFailure
                     [ refused "a request with another header" (readRequest (unlines ("tersus-elaborate 9" : drop 1 (lines request))))
                     , refused "an unknown extraction" (readRequest (unlines [if take 8 l == "extract " then "extract all" else l | l <- lines request]))
@@ -114,13 +112,7 @@ protocolRoundTrip = pure $ case [Request (ModuleId "main" Nothing) False False N
                     , refused "a block cut short" (readRequest (unlines (init (lines request))))
                     , refused "a line after the syntax" (readRequest (request ++ "more\n"))
                     , refused "two spaces after a key" (readRequest (unlines [if take 11 l == "predeclare " then "predeclare  " ++ drop 11 l else l | l <- lines request]))
-                    , case (writeBuiltinTable builtinTable, writeBuiltinTable (take 1 builtinTable)) of
-                        (Ok same, Ok other) -> firstFailure
-                            [ either (Just . ("the same table put back: " ++)) (const Nothing) (resultEither (readRequest (withTable same request)))
-                            , refused "another builtin table" (readRequest (withTable other request))
-                            ]
-                        (Error e, _) -> Just e
-                        (_, Error e) -> Just e
+                    , refused "a malformed explicit builtin table" (readRequest (withTable "not a builtin table\n" request))
                     , refused "a response with no interface line" (readResponse (unlines (takeWhile (\l -> take 9 l /= "interface") (lines response))))
                     , case [(i, m) | Accepted i _ m <- [sourceElaborator rq]] of
                         [] -> Just "the request was not accepted"
@@ -279,7 +271,7 @@ malformedLoads = case writeLoadRequest (Mod.loadRequest LoadGraph (Mod.sourceSna
                 let cases =
                         [ ("a file with a wrong byte count", replaceLine (\l -> take 16 l == "file \"<source>\" ") (\l -> unwords (init (words l) ++ [show (read (last (words l)) + 1 :: Int)])) request)
                         , ("a count of files that is not the files given", replaceLine (\l -> take 6 l == "files ") (\l -> "files " ++ show (read (drop 6 l) + 1 :: Int)) request)
-                        , ("no builtins", replaceLine (== "builtins") (const "") request)
+                        , ("no builtins", replaceLine (\l -> take 8 l == "builtins") (const "") request)
                         , ("a record after the request", request ++ "more\n")
                         , ("an unknown kind of load", replaceLine (== "load graph") (const "load everything") request)
                         ]

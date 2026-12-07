@@ -3,12 +3,14 @@ module Main (main) where
 import GHC.IO.Encoding (char8)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Environment (getArgs, lookupEnv)
+import System.Exit (ExitCode (..))
 import System.IO (IOMode (..), hPutStr, hSetEncoding, withFile)
 
 import ElaboratorNative (frontendStage, frontendStageIr)
-import BuiltinTable (builtinTableText)
 import ElaboratorTool (frontendSources)
+import Native (runCommandWithInputFull)
 import PreludeSource (seedSha256)
+import Seed (cachedFrontendSeed)
 import Utils
 
 -- `advance <output.ll> <commit>` writes stage 2's IR, for a change to the elaborator that elaborates its own source
@@ -17,7 +19,7 @@ import Utils
 -- stage 2 from stage 1, checks that stage 2 is stage 1 (stage 1 elaborates the elaborator as stage 0 does), and writes
 -- stage 1's IR. Either output is the seed only when `emit` from it, with the same commit, gives the same bytes.
 -- `sources` prints the fingerprint the pin records after the digest (ElaboratorTool.frontendSources).
--- `builtins <output>` writes the builtin table every request carries (lib/data/builtins.ast) from BuiltinRegistry.
+-- `builtins <output>` writes the builtin table (`lib/data/builtins.ast`) from the elaborator's `builtins` mode.
 main :: IO ()
 main = do
     args <- getArgs
@@ -33,7 +35,12 @@ main = do
                     | a /= b -> fail "stage 1 elaborates the elaborator differently from stage 0"
                     | otherwise -> frontendStageIr 1 >>= written output commit
         ["sources"] -> either' frontendSources >>= putStrLn
-        ["builtins", output] -> either' builtinTableText >>= writeFile output
+        ["builtins", output] -> do
+            f0 <- either' =<< cachedFrontendSeed
+            (code, out, err) <- runCommandWithInputFull f0 ["builtins"] ""
+            case code of
+                ExitSuccess | null err -> writeFile output out
+                _ -> fail ("frontend builtins mode failed: " ++ show code ++ ": " ++ err)
         _ -> fail "usage: frontend-seed advance <output.ll> <commit> | frontend-seed emit <output.ll> <commit> | frontend-seed sources | frontend-seed builtins <output>"
   where
     either' (Ok a) = pure a

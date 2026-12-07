@@ -53,9 +53,13 @@ metadata preservation on compiler inputs.
   `SelfHostedMir.hs` are deleted; `SelfHostedMir.hs` retains only the shared
   MIR view helpers, `deserializeWireFunction`, and the interpreted validator
   bridge (`validateMirSubset` / `validateByTersus`) backed by `lib/mir/encode/`.
-- **Builtin contracts:** `lib/stdlib.tersus` supplies them through
-  `StdLibDefs`. `StdLib.hs` still contains 207 lines of primitive signatures
-  and metadata; this is not an 839-line pending contract rewrite.
+- **Builtin registry:** `lib/elaborate/builtintable.tersus` owns the 117-entry
+  builtin registry (surface namespaces, signature schemes, and all 25 primitive
+  contracts), served in-process via `"builtins default"` on elaboration requests
+  and printed by `frontend-seed builtins`. `BuiltinRegistry.hs`, `BuiltinTable.hs`,
+  `StdLibDefs.hs`, and `lib/stdlib.tersus` are deleted; `StdLib.hs` retains only
+  the reference evaluator (`evalBuiltinFunct`) and symbol helpers for `MirEval`
+  and tests.
 - **MIR checking and ghost erasure:** `mir_verify` and `mir_erase` are
   production Tersus tools hosted by `MirHousekeeping`. `MirVerify.hs` and
   `MirGhost.hs` are deleted. The host restores metadata omitted by their

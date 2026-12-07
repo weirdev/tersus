@@ -26,7 +26,7 @@ import Types (Arg (..), OwnershipFacts (..), Storage (..), Type (..), instanceNa
 import Pipeline (ownedSource, validatedSource)
 import Hash (fingerprint)
 import MirHousekeeping (Tool (..), emitterConstruction, emitterEntry, emitterIdentityAgainst, emitterOwnedProgram, ownedToolWith, ownershipTool, prepareColdToolInputs)
-import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, stdlibSource)
+import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles)
 import TestHarness
 import TestMirErase (checkSeedErasure)
 import TestNative (clangAvailable)
@@ -55,7 +55,7 @@ hashShape :: IO TestResult
 hashShape =
     pure $
         if all (\h -> length h == 16 && all isHexDigit h) [seedHash, compilerSnapshotHash, runtimeSeedHash] && seedHash /= compilerSnapshotHash
-            && compilerSnapshotHash == fingerprint ([seedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, contents) -> [path, contents]) (mirPackageFiles ++ libPackageFiles) ++ [stdlibSource, compilerSourceHash])
+            && compilerSnapshotHash == fingerprint ([seedHash, frontendSeedHash, runtimeSeedHash] ++ concatMap (\(path, contents) -> [path, contents]) (mirPackageFiles ++ libPackageFiles) ++ [compilerSourceHash])
             then Nothing
             else Just ("the hashes are " ++ show (seedHash, compilerSnapshotHash))
 

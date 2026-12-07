@@ -41,7 +41,6 @@ import System.Posix.Types (DeviceID, EpochTime, FileID, FileOffset)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), proc, waitForProcess, withCreateProcess)
 import System.Timeout (timeout)
 
-import BuiltinTable (builtinTableText)
 import ElaborateRequest
 import {-# SOURCE #-} ElaboratorNative (frontendStage, productionTools)
 import Hash (fingerprint)
@@ -415,11 +414,9 @@ sourceElaborator = withStage sourceStage
 sourceStage :: Int
 sourceStage = if frontendSources == Ok frontendSeedSources then 0 else 1
 
--- What the seed's behavior depends on besides its own IR: the elaborator's sources, the protocol, and the builtin
--- table every request carries
+-- What the seed's behavior depends on besides its own IR: the elaborator's sources (including builtintable.tersus) and the protocol
 frontendSources :: Result String String
-frontendSources = mapResult (\table -> fingerprint ([requestHeader, responseHeader, table] ++ concatMap (\(path, contents) -> [path, contents]) elaboratePackageFiles)) builtinTableText
-  where
+frontendSources = Ok (fingerprint ([requestHeader, responseHeader] ++ concatMap (\(path, contents) -> [path, contents]) elaboratePackageFiles))
 
 -- (the stage is looked up in the cache for each request, as the cache directory can change within a process)
 {-# NOINLINE withStage #-}

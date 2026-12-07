@@ -48,7 +48,6 @@ import PreludeSource
     , mirPackageFiles
     , runtimeSeedSha256
     , seedSha256
-    , stdlibSource
     )
 import Utils
 
@@ -69,7 +68,7 @@ compilerSnapshotHash =
     fingerprint
         ( [seedHash, frontendSeedHash, runtimeSeedHash]
             ++ concatMap (\(path, contents) -> [path, contents]) (mirPackageFiles ++ libPackageFiles)
-            ++ [stdlibSource, compilerSourceHash]
+            ++ [compilerSourceHash]
         )
 
 emitterSeedFile :: IO (Result FilePath String)

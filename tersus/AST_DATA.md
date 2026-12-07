@@ -26,8 +26,9 @@ readMirPayloadBytes  :: [ByteString] -> Result [Statement] String
 
 `InterfaceData.writeInterface`/`readInterface` write and read an
 `Interface.ModuleInterface` through `InterfaceRecord`, its plain-syntax form
-(`AstData` stays below the checker). `BuiltinTable.builtinTable` is the
-builtin table made from `BuiltinRegistry`.
+(`AstData` stays below the checker). The builtin table lives in Tersus
+(`lib/elaborate/builtintable.tersus`), used in-process via `"builtins default"`
+on elaboration requests and printed by `frontend-seed builtins`.
 
 `writeParsed` writes the supplied syntax, including `Mark`s when the parser
 kept locations.
@@ -219,14 +220,12 @@ SPACE NAME`, `SPACE` one of `std`, `pointer`, `ghost`, `proof`, `method`,
 `syntax`, `intrinsic`), its signature scheme (`SigFn TYPES TYPE`, with `param` types for its
 type parameters; `SigDynamic` when the program's declarations give it, as for a
 constructor; `SigValueError MESSAGE` when it cannot be used as a value) and the
-value the checker writes for it (`StdLib.builtinFunct`: its parameter names and,
-for a primitive contract, its contract). It lists every instance of
-`BuiltinRegistry`; the parameterized constructors, fields, projections, `is`
-tests and casts are made from a program's declarations. The functions of the
-standard library and the contracts of its `builtin fn` declarations are not in
-the table: they are `lib/stdlib.tersus`'s (`StdLibDefs`), which an elaborator
-reads. `lib/data/builtins.ast`
-is the table; `testAstData` checks that it is still `BuiltinTable`'s, and
+value the checker writes for it (its parameter names and, for a primitive
+contract, its contract). It is built directly by `lib/elaborate/builtintable.tersus`
+(used in-process via `"builtins default"` on elaboration requests); the
+parameterized constructors, fields, projections, `is` tests and casts are made
+from a program's declarations. `lib/data/builtins.ast` is the checked-in
+snapshot; `testAstData` checks that it matches `frontend-seed builtins`, and
 `stack run frontend-seed -- builtins lib/data/builtins.ast` writes it again.
 
 The expression tags also include `IfExpr CONDITION THEN ELSE`, `BlockExpr STATEMENTS RESULT` and `Ascribed EXPRESSION TYPE`. Conditional results remain syntax until CFG lowering; a block keeps its statements, lexical bindings and final result. An annotation is checked and erased during elaboration. The compiler's own code does not use these three tags (or `let`) yet: it is parsed by the pinned parser seed and elaborated by the pinned seed F0, which do not read them, so its text keeps to statement `match` and plain assignments until a seed that reads them is pinned. `Let NAME EXPRESSION` is both an explicit local declaration and the binding form used for patterns. The strict single-use and kind checks apply to every new child reference. Per-yield reference provenance is checker metadata, not another wire node; it is consumed during checking and the resulting syntax/type stream remains the lowering boundary.
@@ -527,7 +526,7 @@ file protocol below when invoked with the `parse` argument. The host
 (`src/TersusParser.hs`) runs the current packaged parser as a native executable
 (P1) for parser tests, while `ParserSeed` invokes the pinned frontend seed F0
 (`bootstrap/frontend.sha256`, `TERSUS_FRONTEND_SEED_FILE`) with `parse` for
-`StdLibDefs` and snapshot import prefixes; there is no separate parser seed.
+snapshot import prefixes; there is no separate parser seed.
 The embedded snapshot includes package markers, shared data modules and
 `lib/data/unicode/unicode.tersus`, the classifiers of code points from 128 up,
 pinned to Unicode 15.0. The emitter seed builds current E1, which emits P1.

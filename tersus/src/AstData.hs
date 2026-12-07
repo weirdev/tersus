@@ -17,7 +17,10 @@ module AstData
     , readInterfaceRecord
     , readInterfaceRecordLines
     , readInterfaceRecordBytes
+    , NameSpace (..)
+    , SigScheme (..)
     , BuiltinRecord (..)
+    , fixedBuiltins
     , writeBuiltinTable
     , writeBuiltinTableLines
     , readBuiltinTable
@@ -29,11 +32,19 @@ import qualified Data.IntSet as IS
 import qualified Data.IntMap.Strict as IM
 import qualified Data.ByteString.Char8 as B
 import Data.List (foldl', sortOn)
-import BuiltinRegistry (NameSpace (..), SigScheme (..), builtinRegistry, entryInstances)
 import DataCodec
 import Syntax
 import Types
 import Utils
+
+data NameSpace = StdName | PointerName | GhostName | ProofName | MethodName | SyntaxName | IntrinsicName
+    deriving (Eq, Ord, Show)
+
+data SigScheme
+    = SigFn [Type] Type
+    | SigValueError String
+    | SigDynamic
+    deriving (Eq, Show)
 
 type Build = (Int, [String])
 
@@ -224,18 +235,28 @@ putSize :: Size -> Build -> (Int, Build)
 putSize s = emit "Size" (sizeTokens s)
 
 fixedBuiltins :: [(String, BuiltinFunct)]
-fixedBuiltins = [(show b, b) | entry <- builtinRegistry, b <- entryInstances entry, not (parameterized b)]
-  where
-    parameterized b = case b of
-        Ctor{} -> True
-        Field{} -> True
-        Is{} -> True
-        Project{} -> True
-        Cast{} -> True
-        ToWord{} -> True
-        FromWord{} -> True
-        Rel{} -> True
-        _ -> False
+fixedBuiltins =
+    [ (show b, b)
+    | b <-
+        [ Size, First, Last, Get, Push, Pop, Set, Plus, Minus, Times, Div, Mod
+        , NewArray, ArrayFrom, ArrayFromList, NewBoxedArray, NewEmptyArray
+        , WriteByte, WriteError, ReadByte, ArgCount, ArgByte
+        , PathByte, FileLoad, FileByte, StoreByte, FileStore
+        , BytesFrom, Unsize, NewBox, UnBox, CloneOf
+        , BorrowOf, BorrowMutOf, DerefOf, OldOf
+        , AddrNull, AddrOffset, AddrCast, AddrToInt, AddrFromInt
+        , AddrAlloc, AddrGet, AddrWrite, AddrTake, AddrDropValue, AddrDropRange, AddrResize, AddrFree
+        , AllocPair, TakePair, ResizePair, SplitPair
+        , BlockNew, BlockTaken, BlockResized, BlockSplitLo, BlockSplitHi, BlockJoin
+        , BlockAssume, BlockAssumeShared, BlockCast
+        , BlockBase, BlockCap, BlockFilled, BlockContents, BlockOrigin, BlockStart, BlockExtent, BlockCount
+        , UninitEmpty, UninitNew, UninitGet, UninitTake, UninitDiscard, UninitFilled, UninitAt
+        , BitAnd, BitOr, BitXor, Shl, Lshr
+        , Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6
+        , RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte
+        , Replace, And, Or, Not, Within
+        ]
+    ]
 
 data Node = NName String | NType Type | NSize Size
     | NValue (Value)

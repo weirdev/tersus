@@ -47,8 +47,11 @@ import SelfHostedMir (encode, stdIntHashMap, validateMirSubset, verdictProved)
 import PackageCompile (compileModules, lowerCompiledPackage)
 import ValidatorNative (prepareTexts, validationRefusals)
 import TestParserFragments
+import AstData (BuiltinRecord (..), NameSpace (..), readBuiltinTable)
+import Native (runCommandWithInputFull)
+import Seed (cachedFrontendSeed)
 import StdLib
-import StdLibDefs (stdLibCtx, stdlibBuiltin)
+import System.Exit (ExitCode (..))
 import Compile (elaborateStatements, lowerStatements)
 import qualified Compile
 import ElaborateRequest (LoadRequest (..), LoadResponse (..))
@@ -910,21 +913,29 @@ testMir =
                 ++ validationFailuresFor ["Mir"])
         ]
 
--- The standard library is written in Tersus (lib/stdlib.tersus): the contracts the validator is
--- given for a builtin come from that text, and the names a program calls it by are all there.
+-- The builtin registry lives in Tersus (lib/elaborate/builtintable.tersus) and supplies all
+-- standard-context names and primitive contracts via `frontend-seed builtins`.
 testStdlibInTersus :: Test
 testStdlibInTersus =
-    TestCase "the standard library is written in Tersus" $
-        pure $
-            testAssertTrue
-                ( (case stdlibBuiltin Get of
-                    VFunct params inputs _ _ exported -> (params, length inputs, exported)
-                    _ -> ([], 0, []))
-                    == (["list", "index"], 4, [relProof Eq (ATerm "return") (FApp (CTerm (builtinFunct Get)) [ATerm "list", ATerm "index"])])
-                    && Map.size stdLibCtx == 29
-                    && Map.member "get" stdLibCtx
-                    && Map.member "push" stdLibCtx
-                )
+    TestCase "the builtin registry is written in Tersus" $ do
+        seed <- cachedFrontendSeed
+        case seed of
+            Error e -> pure (Just e)
+            Ok f0 -> do
+                (code, out, err) <- runCommandWithInputFull f0 ["builtins"] ""
+                pure $ case code of
+                    ExitSuccess | null err -> case readBuiltinTable out of
+                        Error e -> Just e
+                        Ok records ->
+                            let stdMap = Map.fromList [(n, brBuiltin r) | r <- records, (StdName, n) <- brSurface r]
+                                getVal = [brValue r | r <- records, brBuiltin r == Get]
+                             in testAssertTrue
+                                    ( (case getVal of [VFunct params _ _ (BuiltinFunct Get) _] -> params; _ -> []) == ["list", "index"]
+                                        && Map.size stdMap == 29
+                                        && Map.lookup "get" stdMap == Just Get
+                                        && Map.lookup "push" stdMap == Just Push
+                                    )
+                    _ -> Just ("frontend builtins mode failed: " ++ show code ++ ": " ++ err)
 
 testMirSelfHosted :: Test
 testMirSelfHosted = TestList "testMirSelfHosted"

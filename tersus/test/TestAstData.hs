@@ -18,27 +18,26 @@ import MirHousekeeping (validationEntry)
 import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..))
 import ElaboratorTool (bootstrapLoader)
 import qualified AstData as A
-import BuiltinTable (builtinTableText)
 import Interface (ModuleInterface (..))
 import PackageData (ModuleId (..))
 import InterfaceData (readInterface, writeInterface)
 import LibPackage (LibPackage (..), libPackage)
-import BuiltinRegistry (builtinRegistry, entryInstances, builtinSymbol)
 import Cli (World (..), noWorld, runProgramIn)
 import qualified ParserSeed
 import qualified TersusParser
 import qualified Mir as M
 import MirData (writeProgram)
 import MirHousekeeping (insertOwnership)
-import Native (buildExecutable, cachedProgram, runWithInput)
+import Native (buildExecutable, cachedProgram, runCommandWithInputFull, runWithInput)
 import ParsedFile (emptyDecls, locating)
 import TestParserFragments (parseStatementBlockWith)
 import Pipeline (nativeProgram, runStatements)
-import Seed (cachedSeed, compilerSnapshotHash, seedHash)
+import Seed (cachedFrontendSeed, cachedSeed, compilerSnapshotHash, seedHash)
 import Native (runtimeIdentity)
 import MirEval (fromMirValue)
-import StdLibDefs (stdlibBuiltin)
+import StdLib (builtinFunct)
 import Syntax
+import System.Exit (ExitCode (..))
 import TestHarness
 import TestNative (clangAvailable, runExecutableBytes)
 import Compile (elaborateStatements)
@@ -193,17 +192,23 @@ interfaceRoundTrips = pure $ case toolInterfaces of
     Error e -> Just e
     Ok ifaces -> firstFailure (testAssertTrue (length ifaces > 20) : map interfaceRoundTrip ifaces ++ [malformedInterfaces])
 
--- The checked-in table is the one BuiltinRegistry gives, and reads back as written
+-- The checked-in table is the one the elaborator's builtins mode produces, and reads back as written
 builtinTableCurrent :: IO TestResult
 builtinTableCurrent = do
     checkedIn <- readFile "lib/data/builtins.ast"
-    pure $ case builtinTableText of
-        Error e -> Just e
-        Ok text
-            | text /= checkedIn -> Just "lib/data/builtins.ast is not BuiltinTable.builtinTableText: regenerate it with `stack run frontend-seed -- builtins lib/data/builtins.ast`"
-            | otherwise -> case A.readBuiltinTable text `bindResult` A.writeBuiltinTable of
-                Error e -> Just e
-                Ok back -> testAssertTrue (back == text)
+    seed <- cachedFrontendSeed
+    case seed of
+        Error e -> pure (Just e)
+        Ok f0 -> do
+            (code, text, err) <- runCommandWithInputFull f0 ["builtins"] ""
+            pure $ case code of
+                ExitSuccess | null err ->
+                    if text /= checkedIn
+                        then Just "lib/data/builtins.ast is not `frontend-seed builtins`: regenerate it with `stack run frontend-seed -- builtins lib/data/builtins.ast`"
+                        else case A.readBuiltinTable text `bindResult` A.writeBuiltinTable of
+                            Error e -> Just e
+                            Ok back -> testAssertTrue (back == text)
+                _ -> Just ("frontend builtins mode failed: " ++ show code ++ ": " ++ err)
 
 -- An interface whose types are given where its constructors go, or whose map entries or set members are out of
 -- order, is refused (each beside the interface it was made from, which is not)
@@ -280,10 +285,14 @@ signature :: Signature
 signature = Signature types (TRef TInt) ["n"] ["T"] ["out"] ["input"]
 
 builtins :: [BuiltinFunct]
-builtins = concatMap entryInstances builtinRegistry ++
-    [ Ctor "Packet" [ArgType (TNamed "Inner" [ArgType TInt]), ArgSize (SizeConst 4), ArgSize SizeAny, ArgSize (SizeParam "n"), ArgSize (SizeVar 7)] ["field"]
-    , Field Nothing "field", Field (Just "Packet") "field", Is "E::V", Project "E::V" "field", Cast "E::V"
-    ] ++ map Rel [Eq, NotEq, Lt, Gt, LtEq, GtEq]
+builtins = map snd A.fixedBuiltins
+    ++ [ToWord s bits | (s, bits) <- wordSpecs]
+    ++ [FromWord s bits | (s, bits) <- wordSpecs]
+    ++ [ Ctor "Packet" [ArgType (TNamed "Inner" [ArgType TInt]), ArgSize (SizeConst 4), ArgSize SizeAny, ArgSize (SizeParam "n"), ArgSize (SizeVar 7)] ["field"]
+       , Field Nothing "field", Field (Just "Packet") "field", Is "E::V", Project "E::V" "field", Cast "E::V"
+       ] ++ map Rel [Eq, NotEq, Lt, Gt, LtEq, GtEq]
+  where
+    wordSpecs = [(False, 8), (True, 8), (True, 16), (True, 32), (False, 16), (False, 32)]
 
 functionValue :: FunctBody -> Value
 functionValue body = VFunct ["input", "other"] validations (reverse validations) body proofs
@@ -293,7 +302,7 @@ values =
     [ VInt (-9223372036854775808), VInt 9223372036854775807, VInt (10 ^ (1200 :: Int)), VList [VInt 1, VBool False]
     , VBool True, VBool False, VData "D" [("field", VList [VInt 3])], VFnRef "function"
     , functionValue (NativeFunct signature (Just (Recursing (Just (Counting (Var "n"))))) [Return (Var "input")])
-    ] ++ map (functionValue . BuiltinFunct) builtins ++ map stdlibBuiltin builtins
+    ] ++ map (functionValue . BuiltinFunct) builtins ++ map builtinFunct builtins
 
 fixtures :: [Statement]
 fixtures =
@@ -320,7 +329,7 @@ metadata =
      in if a /= b || show a == show b then Just "fixture does not exercise hidden metadata" else roundTrip [Return (Val a)]
 
 small :: [Statement]
-small = [Mark 2 3, Return (F (Val (builtinSymbol Plus)) [Val (VInt 7), Val (VInt 2)])]
+small = [Mark 2 3, Return (F (Val (builtinFunct Plus)) [Val (VInt 7), Val (VInt 2)])]
 
 deep :: [Statement]
 deep =
@@ -372,11 +381,11 @@ refusals = structural ++ mutations ++ chunkedIntegerRefusals
     marked = dataParsed [Mark 1 2]
     typed = dataParsed [StructDef "Holder" [] [("x", TFn [TInt] TInt)] []]
     zeroArgs = dataParsed [StructDef "Holder" [] [("x", TFn [] TInt)] []]
-    sized = dataParsed [Return (Val (builtinSymbol (Ctor "C" [ArgSize (SizeConst 4)] [])))]
+    sized = dataParsed [Return (Val (builtinFunct (Ctor "C" [ArgSize (SizeConst 4)] [])))]
     integerValue = dataParsed [Return (Val (VInt 7))]
     booleanValue = dataParsed [Return (Val (VBool True))]
-    relationValue = dataParsed [Return (Val (builtinSymbol (Rel Eq)))]
-    primitiveValue = dataParsed [Return (Val (builtinSymbol Plus))]
+    relationValue = dataParsed [Return (Val (builtinFunct (Rel Eq)))]
+    primitiveValue = dataParsed [Return (Val (builtinFunct Plus))]
     ifControl = header ++ "VBool true\nVal 0\nStatementsEnd\nStatementsEnd\nIf 1 2 3\nStatementsEnd\nStatementsCons 4 5\nroot 6\n"
     ifAlias = header ++ "VBool true\nVal 0\nStatementsEnd\nIf 1 2 2\nStatementsEnd\nStatementsCons 3 4\nroot 5\n"
     structural =
