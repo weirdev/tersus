@@ -1,0 +1,1034 @@
+import data::codec::codec { Type };
+import mir::reader::reader {
+    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
+    Operand, Constant, Rvalue, isStorageList
+};
+import mir::support::support { beforeAngle };
+import mir::ownership::common {
+    intAtDef, makeInts, makeBools, boolAt, localSpan
+};
+import mir::ownership::analysis { blockSpan };
+import mir::opt::common {
+    OptIndex, localPosMap, blockPosMap, safeSetInt, safeSetBool, isExternName
+};
+import mir::opt::cfg { simplifyFunctionCfg };
+
+// Interprocedural + intraprocedural interval/range arithmetic optimizer:
+// - Uses compact Int-only local indexing (`intIdx[local] -> 0..nInt-1`) so per-block interval arrays
+//   contain only Int locals (~15x smaller than full local spans) and skips functions with no BinaryOps.
+// - Seeds bounds from constants, validated storage invariants (List.len/cap >= 0, array length >= 0),
+//   narrow/widen/bitAnd/lshr intrinsics, interprocedural return summaries, and call-site argument summaries
+//   for non-address-taken internal functions.
+// - Propagates bounds across CFG edges with Switch branch-guard narrowing and widening at join points
+//   (preserving the `iMax - 1` / `iMin + 1` thresholds across loop-body merges).
+// - Rewrites proved overflow-free +, -, * to add_nsw (11), sub_nsw (12), mul_nsw (13),
+//   proved non-negative / and % (a >= 0, b >= 1) to udiv (14) and urem (15),
+//   and folds proved-constant Int comparisons.
+
+fn iMaxVal() -> Int [{ }] [{ affirm return > 0; }] { return 9223372036854775807; };
+fn iMinVal() -> Int [{ }] [{ affirm return < 0; }] { return 0 - 9223372036854775807 - 1; };
+fn halfMax() -> Int [{ }] [{ affirm return > 0; }] { return 4611686018427387900; };
+fn halfMin() -> Int [{ }] [{ affirm return < 0; }] { return 0 - 4611686018427387900; };
+fn mulMax() -> Int [{ }] [{ affirm return > 0; }] { return 3037000499; };
+fn mulMin() -> Int [{ }] [{ affirm return < 0; }] { return 0 - 3037000499; };
+
+struct Range { lo: Int, hi: Int };
+impl Clone for Range { };
+
+fn topRange() -> Range [{ }] [{ }] { return Range { lo: iMinVal(), hi: iMaxVal() }; };
+fn constRange(n: Int) -> Range [{ }] [{ }] { return Range { lo: n, hi: n }; };
+fn nonNegRange() -> Range [{ }] [{ }] { return Range { lo: 0, hi: iMaxVal() }; };
+fn minInt(a: Int, b: Int) -> Int [{ }] [{ }] { if a < b { return a; }; return b; };
+fn maxInt(a: Int, b: Int) -> Int [{ }] [{ }] { if a > b { return a; }; return b; };
+
+fn joinRange(a: Range, b: Range) -> Range [{ }] [{ }] {
+    return Range { lo: minInt(a.lo, b.lo), hi: maxInt(a.hi, b.hi) };
+};
+
+fn meetRange(a: Range, b: Range) -> Range [{ }] [{ }] {
+    lo = maxInt(a.lo, b.lo);
+    hi = minInt(a.hi, b.hi);
+    if lo > hi { return a; };
+    return Range { lo: lo, hi: hi };
+};
+
+fn safeAdd(a: &Range, b: &Range) -> Bool [{ }] [{ }] {
+    if b.lo >= 0 && b.hi >= 0 && a.hi <= iMaxVal() - b.hi { return true; };
+    if a.lo >= 0 && a.hi >= 0 && b.hi <= iMaxVal() - a.hi { return true; };
+    if b.hi <= 0 && b.lo > iMinVal() && a.lo >= iMinVal() - b.lo { return true; };
+    if a.hi <= 0 && a.lo > iMinVal() && b.lo >= iMinVal() - a.lo { return true; };
+    if a.lo >= halfMin() && a.hi <= halfMax() && b.lo >= halfMin() && b.hi <= halfMax() { return true; };
+    return false;
+};
+
+fn safeSub(a: &Range, b: &Range) -> Bool [{ }] [{ }] {
+    if a.lo >= 0 && b.lo >= 0 { return true; };
+    if a.lo >= halfMin() && a.hi <= halfMax() && b.lo >= halfMin() && b.hi <= halfMax() { return true; };
+    if b.lo >= 0 && b.hi < iMaxVal() && a.lo >= iMinVal() + b.hi { return true; };
+    if b.hi <= 0 && b.lo > iMinVal() && a.hi <= iMaxVal() + b.lo { return true; };
+    return false;
+};
+
+fn safeMul(a: &Range, b: &Range) -> Bool [{ }] [{ }] {
+    if (a.lo = 0 && a.hi = 0) || (b.lo = 0 && b.hi = 0) { return true; };
+    if (a.lo = 1 && a.hi = 1) || (b.lo = 1 && b.hi = 1) { return true; };
+    if a.lo >= mulMin() && a.hi <= mulMax() && b.lo >= mulMin() && b.hi <= mulMax() { return true; };
+    if b.lo = 2 && b.hi = 2 && a.lo >= halfMin() && a.hi <= halfMax() { return true; };
+    if a.lo = 2 && a.hi = 2 && b.lo >= halfMin() && b.hi <= halfMax() { return true; };
+    return false;
+};
+
+fn addRange(a: Range, b: Range) -> Range [{ }] [{ }] {
+    if !safeAdd(&a, &b) {
+        lo = iMinVal();
+        if a.lo >= 0 && b.lo >= 0 { lo = 0; };
+        return Range { lo: lo, hi: iMaxVal() };
+    };
+    lo = iMinVal();
+    if a.lo >= halfMin() && b.lo >= halfMin() && a.lo <= halfMax() && b.lo <= halfMax() {
+        lo = a.lo + b.lo;
+    } else if b.lo >= 0 && a.lo <= iMaxVal() - b.lo {
+        lo = a.lo + b.lo;
+    } else if a.lo >= 0 && b.lo <= iMaxVal() - a.lo {
+        lo = a.lo + b.lo;
+    } else if b.lo < 0 && b.lo > iMinVal() && a.lo >= iMinVal() - b.lo {
+        lo = a.lo + b.lo;
+    };
+    hi = iMaxVal();
+    if a.hi >= halfMin() && b.hi >= halfMin() && a.hi <= halfMax() && b.hi <= halfMax() {
+        hi = a.hi + b.hi;
+    } else if b.hi >= 0 && a.hi <= iMaxVal() - b.hi {
+        hi = a.hi + b.hi;
+    } else if a.hi >= 0 && b.hi <= iMaxVal() - a.hi {
+        hi = a.hi + b.hi;
+    } else if b.hi < 0 && b.hi > iMinVal() && a.hi >= iMinVal() - b.hi {
+        hi = a.hi + b.hi;
+    };
+    if lo > hi { return topRange(); };
+    return Range { lo: lo, hi: hi };
+};
+
+fn subRange(a: Range, b: Range) -> Range [{ }] [{ }] {
+    if !safeSub(&a, &b) { return topRange(); };
+    lo = iMinVal();
+    if a.lo >= halfMin() && b.hi >= halfMin() && a.lo <= halfMax() && b.hi <= halfMax() {
+        lo = a.lo - b.hi;
+    } else if a.lo >= 0 && b.hi >= 0 {
+        lo = a.lo - b.hi;
+    } else if b.hi >= 0 && b.hi < iMaxVal() && a.lo >= iMinVal() + b.hi {
+        lo = a.lo - b.hi;
+    };
+    hi = iMaxVal();
+    if a.hi >= halfMin() && b.lo >= halfMin() && a.hi <= halfMax() && b.lo <= halfMax() {
+        hi = a.hi - b.lo;
+    } else if a.hi >= 0 && b.lo >= 0 {
+        hi = a.hi - b.lo;
+    } else if b.lo <= 0 && b.lo > iMinVal() && a.hi <= iMaxVal() + b.lo {
+        hi = a.hi - b.lo;
+    };
+    if lo > hi { return topRange(); };
+    return Range { lo: lo, hi: hi };
+};
+
+fn mulRange(a: Range, b: Range) -> Range [{ }] [{ }] {
+    if (a.lo = 0 && a.hi = 0) || (b.lo = 0 && b.hi = 0) { return constRange(0); };
+    if b.lo = 1 && b.hi = 1 { return a; };
+    if a.lo = 1 && a.hi = 1 { return b; };
+    if a.lo >= mulMin() && a.hi <= mulMax() && b.lo >= mulMin() && b.hi <= mulMax() {
+        p1 = a.lo * b.lo;
+        p2 = a.lo * b.hi;
+        p3 = a.hi * b.lo;
+        p4 = a.hi * b.hi;
+        lo = minInt(minInt(p1, p2), minInt(p3, p4));
+        hi = maxInt(maxInt(p1, p2), maxInt(p3, p4));
+        return Range { lo: lo, hi: hi };
+    };
+    if a.lo >= 0 && b.lo >= 0 { return nonNegRange(); };
+    return topRange();
+};
+
+fn lshrHi(shift: Int) -> Int [{ }] [{ }] {
+    if shift <= 0 { return iMaxVal(); };
+    if shift >= 63 { return 1; };
+    if shift = 1 { return iMaxVal(); };
+    if shift >= 32 {
+        rem = 64 - shift;
+        r = 1;
+        i = 0;
+        while i < rem [{ affirm i >= 0; affirm i <= rem; affirm r >= 1; }] shrinks rem - i {
+            if r <= halfMax() { r = r * 2; };
+            i = i + 1;
+        };
+        return r - 1;
+    };
+    return iMaxVal();
+};
+
+struct IntIndex { map: List<Int>, count: Int };
+impl Clone for IntIndex { };
+
+fn buildIntIndex(f: &Function, span: Int) -> IntIndex [{ affirm span >= 0; }] [{ affirm return.count >= 0; }] {
+    mp = makeInts(span, 0 - 1);
+    cnt = 0;
+    for d in &f.locals {
+        if d.ty is Type::TInt && d.id >= 0 && d.id < span {
+            mp = safeSetInt(mp, d.id, cnt);
+            cnt = cnt + 1;
+        };
+    };
+    return IntIndex { map: mp, count: cnt };
+};
+
+fn fnHasIntBinOp(f: &Function) -> Bool [{ }] [{ }] {
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if sa.rv is Rvalue::BinaryOp {
+                    op = (sa.rv as Rvalue::BinaryOp).op;
+                    if op <= 10 { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn opLocalId(o: &Operand) -> Int [{ }] [{ }] {
+    if o is Operand::Copy { return (o as Operand::Copy).local; };
+    if o is Operand::Move { return (o as Operand::Move).local; };
+    return 0 - 1;
+};
+
+fn isIntOperandIdx(imap: &List<Int>, o: &Operand) -> Bool ~ {
+    if o is Operand::Const { return (o as Operand::Const).value is Constant::CInt; };
+    return intAtDef(imap, opLocalId(o), 0 - 1) >= 0;
+};
+
+fn opRange(imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, o: &Operand) -> Range ~ {
+    if o is Operand::Const {
+        c = (o as Operand::Const).value;
+        if c is Constant::CInt { return constRange((c as Constant::CInt).n); };
+        return topRange();
+    };
+    slot = intAtDef(imap, opLocalId(o), 0 - 1);
+    if slot >= 0 && slot < size(lo) && slot < size(hi) {
+        return Range { lo: get(lo, slot), hi: get(hi, slot) };
+    };
+    return topRange();
+};
+
+struct BlockEnv { lo: List<Int>, hi: List<Int> };
+impl Clone for BlockEnv { };
+
+fn topEnv(nInt: Int) -> BlockEnv [{ affirm nInt >= 0; }] [{ }] {
+    return BlockEnv { lo: makeInts(nInt, iMinVal()), hi: makeInts(nInt, iMaxVal()) };
+};
+
+fn setSlotRange(env: BlockEnv, slot: Int, r: Range) -> BlockEnv [{ }] [{ }] {
+    if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
+    return BlockEnv { lo: safeSetInt(env.lo, slot, r.lo), hi: safeSetInt(env.hi, slot, r.hi) };
+};
+
+fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, rv: &Rvalue) -> Range ~ {
+    if rv is Rvalue::Use { ru = rv as Rvalue::Use; return opRange(imap, lo, hi, &ru.o); };
+    if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return opRange(imap, lo, hi, &rc.o); };
+    if rv is Rvalue::ReadField {
+        rf = rv as Rvalue::ReadField;
+        if rf.field = "len" || rf.field = "cap" {
+            baseNm = beforeAngle(&rf.name);
+            if isStorageList(p, &baseNm) { return nonNegRange(); };
+        };
+        return topRange();
+    };
+    if rv is Rvalue::BinaryOp {
+        bo = rv as Rvalue::BinaryOp;
+        ra = opRange(imap, lo, hi, &bo.a);
+        rb = opRange(imap, lo, hi, &bo.b);
+        if bo.op = 0 || bo.op = 11 { return addRange(ra, rb); };
+        if bo.op = 1 || bo.op = 12 { return subRange(ra, rb); };
+        if bo.op = 2 || bo.op = 13 { return mulRange(ra, rb); };
+        if bo.op = 3 || bo.op = 14 {
+            if ra.lo >= 0 && rb.lo >= 1 {
+                hiQ = ra.hi;
+                if rb.lo > 1 { hiQ = ra.hi / rb.lo; };
+                return Range { lo: 0, hi: hiQ };
+            };
+            return topRange();
+        };
+        if bo.op = 4 || bo.op = 15 {
+            if rb.lo >= 1 {
+                hiR = iMaxVal();
+                if rb.hi > 0 { hiR = rb.hi - 1; };
+                if ra.lo >= 0 && ra.hi < hiR { hiR = ra.hi; };
+                return Range { lo: 0, hi: hiR };
+            };
+            return topRange();
+        };
+        return topRange();
+    };
+    if rv is Rvalue::ListOp {
+        loOp = rv as Rvalue::ListOp;
+        op = loOp.op;
+        args = &loOp.args;
+        if op = 0 || op = 13 { return nonNegRange(); };
+        if op = 12 || op = 14 || op = 17 { return Range { lo: 0 - 1, hi: 255 }; };
+        if op = 21 { return Range { lo: 0, hi: 255 }; };
+        if op = 55 && size(args) = 2 {
+            ra = opRange(imap, lo, hi, &get(args, 0));
+            rb = opRange(imap, lo, hi, &get(args, 1));
+            if ra.lo >= 0 && rb.lo >= 0 { return Range { lo: 0, hi: minInt(ra.hi, rb.hi) }; };
+            if rb.lo >= 0 { return Range { lo: 0, hi: rb.hi }; };
+            if ra.lo >= 0 { return Range { lo: 0, hi: ra.hi }; };
+            return topRange();
+        };
+        if op = 59 && size(args) = 2 {
+            rb = opRange(imap, lo, hi, &get(args, 1));
+            if rb.lo >= 1 && rb.lo = rb.hi { return Range { lo: 0, hi: lshrHi(rb.lo) }; };
+            if rb.lo >= 1 { return nonNegRange(); };
+            return topRange();
+        };
+        return topRange();
+    };
+    return topRange();
+};
+
+fn negateCmp(op: Int) -> Int [{ }] [{ }] {
+    if op = 5 { return 6; };
+    if op = 6 { return 5; };
+    if op = 7 { return 10; };
+    if op = 8 { return 9; };
+    if op = 9 { return 8; };
+    if op = 10 { return 7; };
+    return 0;
+};
+
+fn refineSlot(env: BlockEnv, slot: Int, r: Range) -> BlockEnv [{ }] [{ }] {
+    if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
+    cur = Range { lo: get(&env.lo, slot), hi: get(&env.hi, slot) };
+    m = meetRange(cur, r);
+    return BlockEnv { lo: safeSetInt(env.lo, slot, m.lo), hi: safeSetInt(env.hi, slot, m.hi) };
+};
+
+fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: Int, a: &Operand, b: &Operand, addDest: Int, addBase: Int, addK: Int) -> BlockEnv ~ {
+    ra = opRange(imap, &env.lo, &env.hi, a);
+    rb = opRange(imap, &env.lo, &env.hi, b);
+    la = opLocalId(a);
+    lb = opLocalId(b);
+    sa = intAtDef(imap, la, 0 - 1);
+    sb = intAtDef(imap, lb, 0 - 1);
+    e = env;
+    if op = 5 {
+        e = refineSlot(e, sa, rb);
+        e = refineSlot(e, sb, ra);
+        return e;
+    };
+    if op = 6 {
+        if rb.lo = 0 && rb.hi = 0 && ra.lo >= 0 { e = refineSlot(e, sa, Range { lo: 1, hi: iMaxVal() }); };
+        if ra.lo = 0 && ra.hi = 0 && rb.lo >= 0 { e = refineSlot(e, sb, Range { lo: 1, hi: iMaxVal() }); };
+        return e;
+    };
+    if op = 7 {
+        if rb.hi > iMinVal() { e = refineSlot(e, sa, Range { lo: iMinVal(), hi: rb.hi - 1 }); };
+        if ra.lo < iMaxVal() { e = refineSlot(e, sb, Range { lo: ra.lo + 1, hi: iMaxVal() }); };
+        return e;
+    };
+    if op = 8 {
+        e = refineSlot(e, sa, Range { lo: iMinVal(), hi: rb.hi });
+        e = refineSlot(e, sb, Range { lo: ra.lo, hi: iMaxVal() });
+        if la >= 0 && la = addDest && addK > 0 && rb.hi >= iMinVal() + addK {
+            sx = intAtDef(imap, addBase, 0 - 1);
+            e = refineSlot(e, sx, Range { lo: iMinVal(), hi: rb.hi - addK });
+        };
+        return e;
+    };
+    if op = 9 {
+        if ra.hi > iMinVal() { e = refineSlot(e, sb, Range { lo: iMinVal(), hi: ra.hi - 1 }); };
+        if rb.lo < iMaxVal() { e = refineSlot(e, sa, Range { lo: rb.lo + 1, hi: iMaxVal() }); };
+        return e;
+    };
+    if op = 10 {
+        e = refineSlot(e, sb, Range { lo: iMinVal(), hi: ra.hi });
+        e = refineSlot(e, sa, Range { lo: rb.lo, hi: iMaxVal() });
+        return e;
+    };
+    return e;
+};
+
+struct MergeRes { env: BlockEnv, changed: Bool };
+impl Clone for MergeRes { };
+
+fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, hasPrev: Bool, widen: Bool) -> MergeRes [{ }] [{ }] {
+    if !hasPrev {
+        return MergeRes { env: clone(inc), changed: true };
+    };
+    n = size(cur.lo);
+    nlo = cur.lo;
+    nhi = cur.hi;
+    changed = false;
+    i = 0;
+    while i < n && i < size(nlo) && i < size(nhi) && i < size(inc.lo) && i < size(inc.hi) [{
+        affirm i >= 0; affirm i <= n;
+    }] shrinks n - i {
+        clo = get(&nlo, i);
+        chi = get(&nhi, i);
+        ilo = get(&inc.lo, i);
+        ihi = get(&inc.hi, i);
+        newLo = clo;
+        newHi = chi;
+        if ilo < clo {
+            if widen {
+                if ilo >= 0 { newLo = 0; }
+                else if ilo >= iMinVal() + 1 { newLo = iMinVal() + 1; }
+                else { newLo = iMinVal(); };
+            } else {
+                newLo = ilo;
+            };
+        };
+        if ihi > chi {
+            if widen {
+                if ihi <= iMaxVal() - 1 { newHi = iMaxVal() - 1; }
+                else { newHi = iMaxVal(); };
+            } else {
+                newHi = ihi;
+            };
+        };
+        if newLo != clo {
+            nlo = safeSetInt(nlo, i, newLo);
+            changed = true;
+        };
+        if newHi != chi {
+            nhi = safeSetInt(nhi, i, newHi);
+            changed = true;
+        };
+        i = i + 1;
+    };
+    return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: changed };
+};
+
+fn makeBlockEnvs(n: Int, nInt: Int) -> List<BlockEnv> [{ affirm n >= 0; affirm nInt >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        out = push(out, topEnv(nInt));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn setBlockEnv(xs: List<BlockEnv>, i: Int, v: BlockEnv) -> List<BlockEnv> [{ }] [{ }] {
+    if i >= 0 && i < size(xs) { return set(xs, i, v); };
+    return xs;
+};
+
+fn calleeNameOf(o: &Operand) -> String [{ }] [{ }] {
+    if o is Operand::Const {
+        c = (o as Operand::Const).value;
+        if c is Constant::CFn { return clone((c as Constant::CFn).name); };
+    };
+    return "";
+};
+
+struct FnRangeSummary { retLo: HashMap<String, Int>, retHi: HashMap<String, Int>, hasParam: HashSet<String>, paramLo: HashMap<String, List<Int>>, paramHi: HashMap<String, List<Int>> };
+impl Clone for FnRangeSummary { };
+
+struct FlowOut { envs: List<BlockEnv>, visited: List<Bool>, retRange: Range, hasRet: Bool };
+impl Clone for FlowOut { };
+
+fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<Int>, sum: &FnRangeSummary, useParamSeed: Bool) -> FlowOut ~ {
+    nb = size(f.blocks);
+    nInt = ii.count;
+    if nb = 0 || nInt <= 0 {
+        return FlowOut { envs: [], visited: [], retRange: topRange(), hasRet: false };
+    };
+    bspan = blockSpan(&f.blocks);
+    bpos = blockPosMap(&f.blocks, bspan);
+
+    envs = makeBlockEnvs(nb, nInt);
+    visited = makeBools(nb, false);
+    visits = makeInts(nb, 0);
+
+    entryIdx = intAtDef(&bpos, 0, 0);
+    if entryIdx < 0 || entryIdx >= nb { entryIdx = 0; };
+    entryEnv = topEnv(nInt);
+    if useParamSeed && HashSet::contains(&sum.hasParam, &f.name) {
+        plo = HashMap::lookup(&sum.paramLo, &f.name, []);
+        phi = HashMap::lookup(&sum.paramHi, &f.name, []);
+        pi = 0;
+        while pi < size(f.params) && pi < size(plo) && pi < size(phi) [{
+            affirm pi >= 0; affirm pi <= size(f.params);
+        }] shrinks size(f.params) - pi {
+            pl = get(&f.params, pi);
+            ps = intAtDef(&ii.map, pl, 0 - 1);
+            if ps >= 0 {
+                entryEnv = setSlotRange(entryEnv, ps, Range { lo: get(&plo, pi), hi: get(&phi, pi) });
+            };
+            pi = pi + 1;
+        };
+    };
+    envs = setBlockEnv(envs, entryIdx, entryEnv);
+    visited = safeSetBool(visited, entryIdx, true);
+
+    queue = push([], entryIdx);
+    inQ = safeSetBool(makeBools(nb, false), entryIdx, true);
+    qHead = 0;
+    maxSteps = nb * 8 + 16;
+    steps = 0;
+
+    while qHead < size(queue) && steps < maxSteps [{
+        affirm qHead >= 0; affirm steps >= 0;
+    }] ~ {
+        bi = get(&queue, qHead);
+        qHead = qHead + 1;
+        steps = steps + 1;
+        if bi >= 0 && bi < nb && bi < size(envs) && bi < size(f.blocks) {
+            inQ = safeSetBool(inQ, bi, false);
+            vCount = intAtDef(&visits, bi, 0) + 1;
+            visits = safeSetInt(visits, bi, vCount);
+
+            cur = clone(get(&envs, bi));
+            cmpLocal = 0 - 1;
+            cmpOp = 0;
+            cmpA = Operand::Const { value: Constant::CInt { n: 0 } };
+            cmpB = Operand::Const { value: Constant::CInt { n: 0 } };
+            addDest = 0 - 1;
+            addBase = 0 - 1;
+            addK = 0;
+
+            blk = get(f.blocks, bi);
+            for st in &blk.stmts {
+                if st is Statement::Assign {
+                    sa = st as Statement::Assign;
+                    slot = intAtDef(&ii.map, sa.local, 0 - 1);
+                    if slot >= 0 {
+                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
+                        cur = setSlotRange(cur, slot, r);
+                        if sa.rv is Rvalue::BinaryOp {
+                            bo = sa.rv as Rvalue::BinaryOp;
+                            if (bo.op = 0 || bo.op = 11) && bo.b is Operand::Const {
+                                c = (bo.b as Operand::Const).value;
+                                if c is Constant::CInt && (c as Constant::CInt).n > 0 {
+                                    addDest = sa.local;
+                                    addBase = opLocalId(&bo.a);
+                                    addK = (c as Constant::CInt).n;
+                                };
+                            };
+                        };
+                    } else if sa.rv is Rvalue::BinaryOp {
+                        bo = sa.rv as Rvalue::BinaryOp;
+                        if bo.op >= 5 && bo.op <= 10 && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
+                            cmpLocal = sa.local;
+                            cmpOp = bo.op;
+                            cmpA = clone(bo.a);
+                            cmpB = clone(bo.b);
+                        };
+                    };
+                } else if st is Statement::Peek {
+                    sp = st as Statement::Peek;
+                    slot = intAtDef(&ii.map, sp.local, 0 - 1);
+                    if slot >= 0 {
+                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+                        cur = setSlotRange(cur, slot, r);
+                    };
+                } else if st is Statement::AssignRef {
+                    ar = st as Statement::AssignRef;
+                    slot = intAtDef(&ii.map, ar.local, 0 - 1);
+                    if slot >= 0 { cur = setSlotRange(cur, slot, topRange()); };
+                };
+            };
+
+            if blk.term is Terminator::Goto {
+                ti = intAtDef(&bpos, (blk.term as Terminator::Goto).block, 0 - 1);
+                if ti >= 0 && ti < nb && ti < size(envs) {
+                    w = intAtDef(&visits, ti, 0) >= 2;
+                    mr = mergeBlockEnv(clone(get(&envs, ti)), &cur, boolAt(&visited, ti), w);
+                    if mr.changed {
+                        envs = setBlockEnv(envs, ti, mr.env);
+                        visited = safeSetBool(visited, ti, true);
+                        if !boolAt(&inQ, ti) { queue = push(queue, ti); inQ = safeSetBool(inQ, ti, true); };
+                    };
+                };
+            } else if blk.term is Terminator::Switch {
+                sw = blk.term as Terminator::Switch;
+                yesEnv = clone(cur);
+                noEnv = cur;
+                if cmpLocal >= 0 && opLocalId(&sw.cond) = cmpLocal {
+                    yesEnv = refineByCmp(yesEnv, &ii.map, cmpOp, &cmpA, &cmpB, addDest, addBase, addK);
+                    noEnv = refineByCmp(noEnv, &ii.map, negateCmp(cmpOp), &cmpA, &cmpB, addDest, addBase, addK);
+                };
+                yi = intAtDef(&bpos, sw.yes, 0 - 1);
+                if yi >= 0 && yi < nb && yi < size(envs) {
+                    wy = intAtDef(&visits, yi, 0) >= 2;
+                    mry = mergeBlockEnv(clone(get(&envs, yi)), &yesEnv, boolAt(&visited, yi), wy);
+                    if mry.changed {
+                        envs = setBlockEnv(envs, yi, mry.env);
+                        visited = safeSetBool(visited, yi, true);
+                        if !boolAt(&inQ, yi) { queue = push(queue, yi); inQ = safeSetBool(inQ, yi, true); };
+                    };
+                };
+                ni = intAtDef(&bpos, sw.no, 0 - 1);
+                if ni >= 0 && ni < nb && ni < size(envs) {
+                    wn = intAtDef(&visits, ni, 0) >= 2;
+                    mrn = mergeBlockEnv(clone(get(&envs, ni)), &noEnv, boolAt(&visited, ni), wn);
+                    if mrn.changed {
+                        envs = setBlockEnv(envs, ni, mrn.env);
+                        visited = safeSetBool(visited, ni, true);
+                        if !boolAt(&inQ, ni) { queue = push(queue, ni); inQ = safeSetBool(inQ, ni, true); };
+                    };
+                };
+            } else if blk.term is Terminator::Call {
+                tc = blk.term as Terminator::Call;
+                nextEnv = cur;
+                ds = intAtDef(&ii.map, tc.dest, 0 - 1);
+                if ds >= 0 {
+                    cname = calleeNameOf(&tc.callee);
+                    rRet = topRange();
+                    if size(cname.bytes) > 0 && HashMap::contains(&sum.retLo, &cname) {
+                        rRet = Range { lo: HashMap::lookup(&sum.retLo, &cname, iMinVal()), hi: HashMap::lookup(&sum.retHi, &cname, iMaxVal()) };
+                    };
+                    nextEnv = setSlotRange(nextEnv, ds, rRet);
+                };
+                for arg in &tc.args {
+                    al = opLocalId(arg);
+                    if al >= 0 {
+                        ap = intAtDef(lpos, al, 0 - 1);
+                        if ap >= 0 && ap < size(f.locals) && get(&f.locals, ap).ty is Type::TMutRef {
+                            nextEnv = topEnv(nInt);
+                        };
+                    };
+                };
+                ni = intAtDef(&bpos, tc.next, 0 - 1);
+                if ni >= 0 && ni < nb && ni < size(envs) {
+                    wn = intAtDef(&visits, ni, 0) >= 2;
+                    mrn = mergeBlockEnv(clone(get(&envs, ni)), &nextEnv, boolAt(&visited, ni), wn);
+                    if mrn.changed {
+                        envs = setBlockEnv(envs, ni, mrn.env);
+                        visited = safeSetBool(visited, ni, true);
+                        if !boolAt(&inQ, ni) { queue = push(queue, ni); inQ = safeSetBool(inQ, ni, true); };
+                    };
+                };
+            };
+        };
+    };
+
+    hasRet = false;
+    retR = topRange();
+    retSlot = intAtDef(&ii.map, 0, 0 - 1);
+    if retSlot >= 0 {
+        bi = 0;
+        while bi < nb && bi < size(envs) [{ affirm bi >= 0; affirm bi <= nb; }] shrinks nb - bi {
+            if boolAt(&visited, bi) {
+                blk = get(f.blocks, bi);
+                if blk.term is Terminator::Return {
+                    cur = clone(get(&envs, bi));
+                    for st in &blk.stmts {
+                        if st is Statement::Assign {
+                            sa = st as Statement::Assign;
+                            slot = intAtDef(&ii.map, sa.local, 0 - 1);
+                            if slot >= 0 {
+                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
+                                cur = setSlotRange(cur, slot, r);
+                            };
+                        } else if st is Statement::Peek {
+                            sp = st as Statement::Peek;
+                            slot = intAtDef(&ii.map, sp.local, 0 - 1);
+                            if slot >= 0 {
+                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+                                cur = setSlotRange(cur, slot, r);
+                            };
+                        };
+                    };
+                    if retSlot < size(cur.lo) && retSlot < size(cur.hi) {
+                        rr = Range { lo: get(&cur.lo, retSlot), hi: get(&cur.hi, retSlot) };
+                        if !hasRet { retR = rr; hasRet = true; } else { retR = joinRange(retR, rr); };
+                    };
+                };
+            };
+            bi = bi + 1;
+        };
+    };
+    return FlowOut { envs: envs, visited: visited, retRange: retR, hasRet: hasRet };
+};
+
+fn collectAddrTakenConst(c: &Constant, out: HashSet<String>) -> HashSet<String> ~ {
+    if c is Constant::CFn { cf = c as Constant::CFn; return HashSet::insert(out, clone(cf.name)); };
+    if c is Constant::CList {
+        cl = c as Constant::CList;
+        acc = out;
+        for x in &cl.items { acc = collectAddrTakenConst(x, acc); };
+        return acc;
+    };
+    if c is Constant::CArray {
+        ca = c as Constant::CArray;
+        acc = out;
+        for x in &ca.items { acc = collectAddrTakenConst(x, acc); };
+        return acc;
+    };
+    if c is Constant::CData {
+        cd = c as Constant::CData;
+        acc = out;
+        for v in &cd.values { acc = collectAddrTakenConst(v, acc); };
+        return acc;
+    };
+    return out;
+};
+
+fn collectAddrTakenOp(o: &Operand, out: HashSet<String>) -> HashSet<String> ~ {
+    if o is Operand::Const { oc = o as Operand::Const; return collectAddrTakenConst(&oc.value, out); };
+    return out;
+};
+
+fn collectAddrTakenRv(rv: &Rvalue, out: HashSet<String>) -> HashSet<String> ~ {
+    acc = out;
+    if rv is Rvalue::Use { ru = rv as Rvalue::Use; return collectAddrTakenOp(&ru.o, acc); };
+    if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return collectAddrTakenOp(&rc.o, acc); };
+    if rv is Rvalue::MakeBox { rb = rv as Rvalue::MakeBox; return collectAddrTakenOp(&rb.o, acc); };
+    if rv is Rvalue::PackClosure {
+        pc = rv as Rvalue::PackClosure;
+        acc = collectAddrTakenOp(&pc.env, acc);
+        return HashSet::insert(acc, clone(pc.thunk));
+    };
+    if rv is Rvalue::MakeList {
+        ml = rv as Rvalue::MakeList;
+        for x in &ml.items { acc = collectAddrTakenOp(x, acc); };
+        return acc;
+    };
+    if rv is Rvalue::MakeData {
+        md = rv as Rvalue::MakeData;
+        for v in &md.values { acc = collectAddrTakenOp(v, acc); };
+        return acc;
+    };
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        for a in &lo.args { acc = collectAddrTakenOp(a, acc); };
+        return acc;
+    };
+    return acc;
+};
+
+fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
+    acc = out;
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign { sa = st as Statement::Assign; acc = collectAddrTakenRv(&sa.rv, acc); }
+            else if st is Statement::Peek { sp = st as Statement::Peek; acc = collectAddrTakenRv(&sp.rv, acc); }
+            else if st is Statement::AssignRef { sr = st as Statement::AssignRef; acc = collectAddrTakenRv(&sr.rv, acc); };
+        };
+        if blk.term is Terminator::Call {
+            tc = blk.term as Terminator::Call;
+            for a in &tc.args { acc = collectAddrTakenOp(a, acc); };
+        };
+    };
+    return acc;
+};
+
+// Fast 1-pass call-site Int argument collector using already-known return ranges and simple block defs (no worklist!)
+fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String>, sum: FnRangeSummary) -> FnRangeSummary ~ {
+    s = sum;
+    span = localSpan(&f.locals);
+    ii = buildIntIndex(f, span);
+    nInt = ii.count;
+    // Track simple definition-based bounds (constants, List.len/cap, bitAnd, return summaries) in one flat pass
+    lo = makeInts(nInt, iMinVal());
+    hi = makeInts(nInt, iMaxVal());
+    // Count how many times each Int local is defined; only keep single-def facts across blocks!
+    defs = makeInts(nInt, 0);
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign {
+                slot = intAtDef(&ii.map, (st as Statement::Assign).local, 0 - 1);
+                if slot >= 0 { defs = safeSetInt(defs, slot, intAtDef(&defs, slot, 0) + 1); };
+            } else if st is Statement::Peek {
+                slot = intAtDef(&ii.map, (st as Statement::Peek).local, 0 - 1);
+                if slot >= 0 { defs = safeSetInt(defs, slot, intAtDef(&defs, slot, 0) + 1); };
+            } else if st is Statement::AssignRef {
+                slot = intAtDef(&ii.map, (st as Statement::AssignRef).local, 0 - 1);
+                if slot >= 0 { defs = safeSetInt(defs, slot, 2); };
+            };
+        };
+        if blk.term is Terminator::Call {
+            slot = intAtDef(&ii.map, (blk.term as Terminator::Call).dest, 0 - 1);
+            if slot >= 0 { defs = safeSetInt(defs, slot, intAtDef(&defs, slot, 0) + 1); };
+        };
+    };
+    for pId in &f.params {
+        slot = intAtDef(&ii.map, pId, 0 - 1);
+        if slot >= 0 { defs = safeSetInt(defs, slot, 2); };
+    };
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                slot = intAtDef(&ii.map, sa.local, 0 - 1);
+                if slot >= 0 && intAtDef(&defs, slot, 0) = 1 {
+                    r = evalRvalueRange(p, &ii.map, &lo, &hi, &sa.rv);
+                    lo = safeSetInt(lo, slot, r.lo);
+                    hi = safeSetInt(hi, slot, r.hi);
+                };
+            };
+        };
+        if blk.term is Terminator::Call {
+            tc = blk.term as Terminator::Call;
+            cname = calleeNameOf(&tc.callee);
+            slot = intAtDef(&ii.map, tc.dest, 0 - 1);
+            if slot >= 0 && intAtDef(&defs, slot, 0) = 1 && size(cname.bytes) > 0 && HashMap::contains(&s.retLo, &cname) {
+                lo = safeSetInt(lo, slot, HashMap::lookup(&s.retLo, &cname, iMinVal()));
+                hi = safeSetInt(hi, slot, HashMap::lookup(&s.retHi, &cname, iMaxVal()));
+            };
+        };
+    };
+    for blk in &f.blocks {
+        if blk.term is Terminator::Call {
+            tc = blk.term as Terminator::Call;
+            cname = calleeNameOf(&tc.callee);
+            if size(cname.bytes) > 0 && HashSet::contains(intParamFns, &cname) {
+                na = size(tc.args);
+                if !HashSet::contains(&s.hasParam, &cname) {
+                    plo = [];
+                    phi = [];
+                    for arg in &tc.args {
+                        ar = opRange(&ii.map, &lo, &hi, arg);
+                        plo = push(plo, ar.lo);
+                        phi = push(phi, ar.hi);
+                    };
+                    s = FnRangeSummary {
+                        hasParam: HashSet::insert(s.hasParam, clone(cname)),
+                        paramLo: HashMap::insert(s.paramLo, clone(cname), plo),
+                        paramHi: HashMap::insert(s.paramHi, cname, phi),
+                        ..s
+                    };
+                } else {
+                    oldLo = HashMap::lookup(&s.paramLo, &cname, []);
+                    oldHi = HashMap::lookup(&s.paramHi, &cname, []);
+                    nlo = [];
+                    nhi = [];
+                    ai = 0;
+                    while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
+                        ar = opRange(&ii.map, &lo, &hi, &get(tc.args, ai));
+                        olo = intAtDef(&oldLo, ai, iMinVal());
+                        ohi = intAtDef(&oldHi, ai, iMaxVal());
+                        nlo = push(nlo, minInt(olo, ar.lo));
+                        nhi = push(nhi, maxInt(ohi, ar.hi));
+                        ai = ai + 1;
+                    };
+                    s = FnRangeSummary {
+                        paramLo: HashMap::insert(s.paramLo, clone(cname), nlo),
+                        paramHi: HashMap::insert(s.paramHi, cname, nhi),
+                        ..s
+                    };
+                };
+            };
+        };
+    };
+    return s;
+};
+
+struct RewriteFnRes { f: Function, foldedCmp: Bool };
+impl Clone for RewriteFnRes { };
+
+fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> RewriteFnRes ~ {
+    nb = size(f.blocks);
+    if nb = 0 { return RewriteFnRes { f: f, foldedCmp: false }; };
+    outBlocks = [];
+    folded = false;
+    bi = 0;
+    while bi < nb [{ affirm bi >= 0; affirm bi <= nb; }] shrinks nb - bi {
+        blk = get(f.blocks, bi);
+        if !boolAt(&fl.visited, bi) || bi >= size(fl.envs) {
+            outBlocks = push(outBlocks, clone(blk));
+        } else {
+            cur = clone(get(&fl.envs, bi));
+            newStmts = [];
+            for st in &blk.stmts {
+                if st is Statement::Assign {
+                    sa = st as Statement::Assign;
+                    newRv = clone(sa.rv);
+                    if sa.rv is Rvalue::BinaryOp {
+                        bo = sa.rv as Rvalue::BinaryOp;
+                        ra = opRange(&ii.map, &cur.lo, &cur.hi, &bo.a);
+                        rb = opRange(&ii.map, &cur.lo, &cur.hi, &bo.b);
+                        if bo.op = 0 && safeAdd(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: 11, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op = 1 && safeSub(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: 12, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op = 2 && safeMul(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: 13, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op = 3 && ra.lo >= 0 && rb.lo >= 1 {
+                            newRv = Rvalue::BinaryOp { op: 14, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op = 4 && ra.lo >= 0 && rb.lo >= 1 {
+                            newRv = Rvalue::BinaryOp { op: 15, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op >= 5 && bo.op <= 10 && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
+                            if bo.op = 5 {
+                                if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                } else if ra.hi < rb.lo || rb.hi < ra.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                };
+                            } else if bo.op = 6 {
+                                if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                } else if ra.hi < rb.lo || rb.hi < ra.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                };
+                            } else if bo.op = 7 {
+                                if ra.hi < rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                } else if ra.lo >= rb.hi {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                };
+                            } else if bo.op = 8 {
+                                if ra.hi <= rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                } else if ra.lo > rb.hi {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                };
+                            } else if bo.op = 9 {
+                                if ra.lo > rb.hi {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                } else if ra.hi <= rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                };
+                            } else if bo.op = 10 {
+                                if ra.lo >= rb.hi {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
+                                    folded = true;
+                                } else if ra.hi < rb.lo {
+                                    newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
+                                    folded = true;
+                                };
+                            };
+                        };
+                    };
+                    slot = intAtDef(&ii.map, sa.local, 0 - 1);
+                    if slot >= 0 {
+                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &newRv);
+                        cur = setSlotRange(cur, slot, r);
+                    };
+                    newStmts = push(newStmts, Statement::Assign { local: sa.local, rv: newRv });
+                } else if st is Statement::Peek {
+                    sp = st as Statement::Peek;
+                    slot = intAtDef(&ii.map, sp.local, 0 - 1);
+                    if slot >= 0 {
+                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+                        cur = setSlotRange(cur, slot, r);
+                    };
+                    newStmts = push(newStmts, clone(st));
+                } else if st is Statement::AssignRef {
+                    ar = st as Statement::AssignRef;
+                    slot = intAtDef(&ii.map, ar.local, 0 - 1);
+                    if slot >= 0 { cur = setSlotRange(cur, slot, topRange()); };
+                    newStmts = push(newStmts, clone(st));
+                } else {
+                    newStmts = push(newStmts, clone(st));
+                };
+            };
+            outBlocks = push(outBlocks, MirBlock { id: blk.id, stmts: newStmts, term: clone(blk.term) });
+        };
+        bi = bi + 1;
+    };
+    return RewriteFnRes { f: Function { blocks: outBlocks, ..f }, foldedCmp: folded };
+};
+
+fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
+    // 1. Collect address-taken functions & runtime entry points, plus identify Int-param callees
+    addrTaken = HashSet::new();
+    addrTaken = collectAddrTakenFn(&p.entry, addrTaken);
+    for f in &p.functions {
+        if f.name.startsWith("std$sys$runtime$rt") || isExternName(&f.name) {
+            addrTaken = HashSet::insert(addrTaken, clone(f.name));
+        };
+        addrTaken = collectAddrTakenFn(f, addrTaken);
+    };
+
+    intParamFns = HashSet::new();
+    for f in &p.functions {
+        if !HashSet::contains(&addrTaken, &f.name) && size(f.params) > 0 && fnHasIntBinOp(f) {
+            span = localSpan(&f.locals);
+            lpos = localPosMap(&f.locals, span);
+            hasIntP = false;
+            for pId in &f.params {
+                pp = intAtDef(&lpos, pId, 0 - 1);
+                if pp >= 0 && pp < size(f.locals) && get(&f.locals, pp).ty is Type::TInt { hasIntP = true; };
+            };
+            if hasIntP { intParamFns = HashSet::insert(intParamFns, clone(f.name)); };
+        };
+    };
+
+    // 2. Pass 1: infer return ranges ONLY for Int-returning functions
+    sum = FnRangeSummary {
+        retLo: HashMap::new(),
+        retHi: HashMap::new(),
+        hasParam: HashSet::new(),
+        paramLo: HashMap::new(),
+        paramHi: HashMap::new()
+    };
+    for f in &p.functions {
+        if f.returns is Type::TInt && size(f.blocks) > 0 {
+            span = localSpan(&f.locals);
+            ii = buildIntIndex(f, span);
+            if ii.count > 0 {
+                lpos = localPosMap(&f.locals, span);
+                fl = analyzeFunctionRanges(&p, f, &ii, &lpos, &sum, false);
+                if fl.hasRet && (fl.retRange.lo > iMinVal() || fl.retRange.hi < iMaxVal()) {
+                    sum = FnRangeSummary {
+                        retLo: HashMap::insert(sum.retLo, clone(f.name), fl.retRange.lo),
+                        retHi: HashMap::insert(sum.retHi, clone(f.name), fl.retRange.hi),
+                        ..sum
+                    };
+                };
+            };
+        };
+    };
+
+    // 3. Fast linear call-site scan for Int-param functions (no extra worklist passes!)
+    sum = collectSimpleCallArgs(&p, &p.entry, &intParamFns, sum);
+    for f in &p.functions {
+        sum = collectSimpleCallArgs(&p, f, &intParamFns, sum);
+    };
+
+    // 4. Single worklist + rewrite pass ONLY for functions containing BinaryOps
+    functions = [];
+    for f in &p.functions {
+        if !fnHasIntBinOp(f) {
+            functions = push(functions, clone(f));
+        } else {
+            span = localSpan(&f.locals);
+            ii = buildIntIndex(f, span);
+            if ii.count = 0 {
+                functions = push(functions, clone(f));
+            } else {
+                lpos = localPosMap(&f.locals, span);
+                fl = analyzeFunctionRanges(&p, f, &ii, &lpos, &sum, true);
+                rw = rewriteArithInFn(&p, clone(f), &ii, &fl);
+                if rw.foldedCmp {
+                    functions = push(functions, simplifyFunctionCfg(&p, ix, rw.f));
+                } else {
+                    functions = push(functions, rw.f);
+                };
+            };
+        };
+    };
+    entryOut = clone(p.entry);
+    if fnHasIntBinOp(&p.entry) {
+        spanE = localSpan(&p.entry.locals);
+        iiE = buildIntIndex(&p.entry, spanE);
+        if iiE.count > 0 {
+            lposE = localPosMap(&p.entry.locals, spanE);
+            flE = analyzeFunctionRanges(&p, &p.entry, &iiE, &lposE, &sum, false);
+            rwE = rewriteArithInFn(&p, entryOut, &iiE, &flE);
+            entryOut = rwE.f;
+            if rwE.foldedCmp { entryOut = simplifyFunctionCfg(&p, ix, entryOut); };
+        };
+    };
+    return Program { functions: functions, entry: entryOut, ..p };
+};

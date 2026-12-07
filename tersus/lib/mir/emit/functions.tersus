@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, isRegAggregate, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, isRegAggregate, layoutIn, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
 import mir::emit::values { Gen, blockLabel, constructorG, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
@@ -503,6 +503,69 @@ fn externDeclaration(f: &Function) -> FnOut ~ {
     return FnOut { ok: true, error: "", lines: push(noStrings(), line), types: noTypes() };
 };
 
+fn ptrParamAttrs(cx: &Ctx, t: &Type, extra: &String) -> String ~ {
+    target = clone(t);
+    if target is Type::TRef || target is Type::TMutRef { target = refTargetOf(target); };
+    l = layoutIn(cx, target);
+    base = "ptr ".then(extra).then(" nonnull");
+    if l.size > 0 && l.align > 0 {
+        return base.then(" dereferenceable(").then(showInt(l.size)).then(") align ").then(showInt(l.align));
+    };
+    return base;
+};
+
+// Local leaf purity check (only when function has no calls and no overflow block):
+// 2 = memory(none), 1 = memory(read), 0 = impure
+fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
+    if size(f.mutBorrowed) > 0 { return 0; };
+    reads = size(f.borrowed) > 0;
+    for p in &f.params {
+        lt = localTypeOf(f, p);
+        if lt.ok {
+            if lt.ty is Type::TMutRef { return 0; };
+            if lt.ty is Type::TRef || (isAggregate(lt.ty) && !isRegAggregate(cx, lt.ty)) { reads = true; };
+        };
+    };
+    for blk in &f.blocks {
+        if blk.term is Terminator::Call { return 0; };
+        for st in &blk.stmts {
+            if st is Statement::AssignRef { return 0; };
+            if st is Statement::Drop {
+                dl = (st as Statement::Drop).local;
+                lt = localTypeOf(f, dl);
+                if lt.ok && ownsIn(cx, lt.ty) { return 0; };
+            };
+            hasRv = false;
+            rv = Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } };
+            if st is Statement::Assign { hasRv = true; rv = clone((st as Statement::Assign).rv); }
+            else if st is Statement::Peek { hasRv = true; rv = clone((st as Statement::Peek).rv); };
+            if hasRv {
+                if rv is Rvalue::MakeBox || rv is Rvalue::Unbox || rv is Rvalue::PackClosure { return 0; };
+                if rv is Rvalue::Deref { reads = true; };
+                if rv is Rvalue::Copy {
+                    cl = 0 - 1;
+                    co = (rv as Rvalue::Copy).o;
+                    if co is Operand::Copy { cl = (co as Operand::Copy).local; }
+                    else if co is Operand::Move { cl = (co as Operand::Move).local; };
+                    if cl >= 0 {
+                        lt = localTypeOf(f, cl);
+                        if lt.ok && ownsIn(cx, lt.ty) { return 0; };
+                    };
+                };
+                if rv is Rvalue::ListOp {
+                    op = (rv as Rvalue::ListOp).op;
+                    if (op >= 10 && op <= 19) || op = 27 || (op >= 29 && op <= 34) || (op >= 60 && op <= 66) || op = 69 || op = 71 || op = 72 {
+                        return 0;
+                    };
+                    if op = 28 || op = 67 || op = 68 || op = 70 { reads = true; };
+                };
+            };
+        };
+    };
+    if reads { return 1; };
+    return 2;
+};
+
 // The IR of a function: `entry` is for main, which also keeps whether the return slot was assigned
 fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~ {
     prefix = "In ".then(f.name).then(": ");
@@ -544,29 +607,41 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     directRet = returnsSret && returnSlotDirect(entry, f);
     params = noStrings();
     if returnsSret {
-        if directRet { params = push(params, "ptr noalias writeonly %l.0"); } else { params = push(params, "ptr noalias writeonly %ret"); };
+        sretAttrs = ptrParamAttrs(cx, f.returns, "noalias writeonly");
+        if directRet { params = push(params, sretAttrs.then(" %l.0")); } else { params = push(params, sretAttrs.then(" %ret")); };
     };
     i = 0;
     while i < size(f.params) && i < size(ptexts) [{ affirm i >= 0; affirm i <= size(f.params); affirm i <= size(ptexts); }] ~ {
         p = get(f.params, i);
+        lt = localTypeOf(f, p);
         if hasInt(f.mutBorrowed, p) {
-            params = push(params, "ptr noalias ".then(slot(p)));
+            if lt.ok { params = push(params, ptrParamAttrs(cx, lt.ty, "noalias").then(" ").then(slot(p))); }
+            else { params = push(params, "ptr noalias nonnull ".then(slot(p))); };
         } else if hasInt(f.borrowed, p) {
-            params = push(params, "ptr readonly ".then(slot(p)));
+            if lt.ok { params = push(params, ptrParamAttrs(cx, lt.ty, "readonly").then(" ").then(slot(p))); }
+            else { params = push(params, "ptr readonly nonnull ".then(slot(p))); };
         } else {
-            lt = localTypeOf(f, p);
             if lt.ok && isRegAggregate(cx, lt.ty) {
                 params = push(params, regAggregateText(cx, lt.ty).then(" %p.").then(showInt(p)));
             } else if lt.ok && isAggregate(lt.ty) {
-                params = push(params, "ptr readonly %p.".then(showInt(p)));
+                params = push(params, ptrParamAttrs(cx, lt.ty, "readonly").then(" %p.").then(showInt(p)));
+            } else if lt.ok && (lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
+                extra = if lt.ty is Type::TMutRef { "noalias" } else { "readonly" };
+                params = push(params, ptrParamAttrs(cx, lt.ty, extra).then(" %p.").then(showInt(p)));
             } else {
-                params = push(params, clone(get(ptexts, i)).then(" %p.").then(showInt(p)));
+                params = push(params, clone(get(ptexts, i)).then(" noundef %p.").then(showInt(p)));
             };
         };
         i = i + 1;
     };
     fnAttrs = "nounwind";
-    if f.name = "std$core$storage$listPushGrow<Byte>" { fnAttrs = "noinline cold nounwind"; };
+    if f.name = "std$core$storage$listPushGrow<Byte>" {
+        fnAttrs = "noinline cold nounwind";
+    } else if !entry && !body.hasOverflow && !returnsSret {
+        pur = leafPurity(cx, f);
+        if pur = 2 { fnAttrs = "nounwind memory(none)"; }
+        else if pur = 1 { fnAttrs = "nounwind memory(read)"; };
+    };
     header = "define internal ".then(returnType).then(" ").then(symbol).then("(").then(joinWith(", ", params)).then(") ").then(fnAttrs).then(" {");
     lines = noStrings();
     for l in body.globals { lines = push(lines, clone(l)); };
@@ -608,9 +683,11 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     };
     lines = push(lines, "    br label %bb0");
     for l in body.lines { lines = push(lines, clone(l)); };
-    lines = push(lines, "overflow:");
-    lines = push(lines, "    call void @tersus_overflow()");
-    lines = push(lines, "    unreachable");
+    if body.hasOverflow {
+        lines = push(lines, "overflow:");
+        lines = push(lines, "    call void @tersus_overflow()");
+        lines = push(lines, "    unreachable");
+    };
     lines = push(lines, "}");
     newest = noTypes();
     m = size(body.types);

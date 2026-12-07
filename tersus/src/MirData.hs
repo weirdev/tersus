@@ -280,7 +280,9 @@ binOpWord op = case op of
     Compare GtEq -> "gteq"
 
 binOps :: [(String, BinOp)]
-binOps = [(binOpWord op, op) | op <- [Add, Sub, Mul, Div, Mod] ++ map Compare [Eq, NotEq, Lt, LtEq, Gt, GtEq]]
+binOps =
+    [(binOpWord op, op) | op <- [Add, Sub, Mul, Div, Mod] ++ map Compare [Eq, NotEq, Lt, LtEq, Gt, GtEq]]
+    ++ [("add_nsw", Add), ("sub_nsw", Sub), ("mul_nsw", Mul), ("udiv", Div), ("urem", Mod)]
 
 listOps :: [(String, ListOp)]
 listOps =
@@ -301,6 +303,7 @@ listOps =
     , ("syscall0", Syscall0), ("syscall1", Syscall1), ("syscall2", Syscall2), ("syscall3", Syscall3), ("syscall4", Syscall4), ("syscall5", Syscall5), ("syscall6", Syscall6)
     , ("runtimeState", RuntimeState)
     , ("rawLoadInt", RawLoadInt), ("rawStoreInt", RawStoreInt), ("rawLoadByte", RawLoadByte), ("rawStoreByte", RawStoreByte)
+    , ("addrCopy", AddrCopy)
     ]
 
 listOpWord :: ListOp -> String

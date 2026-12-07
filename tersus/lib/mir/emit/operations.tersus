@@ -9,7 +9,8 @@ fn stopOn(g: Gen, flag: &String) -> Gen [{ }] [{ }] {
     g1 = freshLabel(g, "ok");
     next = clone(g1.last);
     g2 = emit(g1, "br i1 ".then(flag).then(", label %overflow, label %").then(next));
-    return label(g2, next);
+    g3 = label(g2, next);
+    return Gen { hasOverflow: true, ..g3 };
 };
 
 // Arithmetic that stops the program when the result does not fit in an Int; the value is in `last`
@@ -55,11 +56,17 @@ fn toWord(g: Gen, t: &Type, value: &String) -> Gen [{ }] [{ }] {
     return ins(g, "w", "ptrtoint ptr ".then(value).then(" to i64"));
 };
 
-// The binary operations: 0 add, 1 sub, 2 mul, 3 div, 4 mod, and the relations; the value is in `last`
+// The binary operations: 0 add, 1 sub, 2 mul, 3 div, 4 mod, 5..10 relations,
+// 11 add_nsw, 12 sub_nsw, 13 mul_nsw, 14 udiv, 15 urem; the value is in `last`
 fn binary(g: Gen, cx: &Ctx, op: Int, ty: &Type, x: &String, y: &String) -> Gen ~ {
     if op = 0 { return checked(g, "sadd", x, y); };
     if op = 1 { return checked(g, "ssub", x, y); };
     if op = 2 { return checked(g, "smul", x, y); };
+    if op = 11 { return ins(g, "r", "add nsw i64 ".then(x).then(", ").then(y)); };
+    if op = 12 { return ins(g, "r", "sub nsw i64 ".then(x).then(", ").then(y)); };
+    if op = 13 { return ins(g, "r", "mul nsw i64 ".then(x).then(", ").then(y)); };
+    if op = 14 { return ins(g, "q", "udiv i64 ".then(x).then(", ").then(y)); };
+    if op = 15 { return ins(g, "r", "urem i64 ".then(x).then(", ").then(y)); };
     if op = 3 {
         // the one quotient that does not fit, which sdiv does not define
         g1 = ins(g, "c", "icmp eq i64 ".then(x).then(", ").then(intMin()));
@@ -140,57 +147,91 @@ fn addressElement(f: &Function, o: &Operand) -> LT [{ }] [{ }] {
     return LT { ok: false, ty: Type::TInt };
 };
 
-// The address of the slot i of the memory at p, as a number in `last`
-fn slotNumber(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen ~ {
+// The address of the slot i of the memory at p, as an LLVM ptr in `last` (using getelementptr inbounds, zero inttoptr)
+fn slotAddress(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen ~ {
     e = addressElement(f, p);
     if !e.ok { return failG(g, "Not an address"); };
     bytes = bytesIn(cx, e.ty);
-    g1 = operandValue(g, cx, f, Type::TInt, p);
-    a = clone(g1.last);
+    addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
+    g1 = operandValue(g, cx, f, addrTy, p);
+    base = clone(g1.last);
     g2 = operandValue(g1, cx, f, Type::TInt, i);
     x = clone(g2.last);
+    if bytes = 1 {
+        if x = "0" { return giving(g2, base); };
+        return ins(g2, "p", "getelementptr inbounds i8, ptr ".then(base).then(", i64 ").then(x));
+    };
+    if x = "0" { return giving(g2, base); };
     g3 = ins(g2, "o", "mul i64 ".then(x).then(", ").then(showInt(bytes)));
     o = clone(g3.last);
-    return ins(g3, "a", "add i64 ".then(a).then(", ").then(o));
+    return ins(g3, "p", "getelementptr inbounds i8, ptr ".then(base).then(", i64 ").then(o));
 };
 
-// The same as a pointer
-fn slotAddress(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen ~ {
-    g1 = slotNumber(g, cx, f, p, i);
-    n = clone(g1.last);
-    return ins(g1, "p", "inttoptr i64 ".then(n).then(" to ptr"));
-};
-
-// The operations on addresses (POINTERS.md), whose permissions are erased: an address is an i64, the memory of an allocation is slots of the bytes of a
-// value of the type one after another, and a value is in a slot as it is in an element of an array. The runtime allocates, resizes and frees.
+// The operations on addresses (POINTERS.md), whose permissions are erased: an address is an LLVM ptr,
+// the memory of an allocation is slots of the bytes of a value of the type one after another, and the runtime allocates, resizes and frees.
 fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &List<Operand>) -> Gen ~ {
     n = size(args);
     // 22 addrNull, 23 addrOffset, 24 addrCast, 25 addrToInt, 26 addrFromInt, 27 addrAlloc, 28 addrGet, 29 addrWrite, 30 addrTake, 31 addrDropValue, 32 addrDropRange,
-    // 33 addrResize, 34 addrFree
-    if op = 22 && n = 0 { return giving(g, "0"); };
-    if op = 23 && n = 2 { return slotNumber(g, cx, f, get(args, 0), get(args, 1)); };
-    if (op = 24 || op = 25 || op = 26) && n = 1 { return operandValue(g, cx, f, Type::TInt, get(args, 0)); };
+    // 33 addrResize, 34 addrFree, 72 addrCopy
+    if op = 22 && n = 0 { return giving(g, "null"); };
+    if op = 23 && n = 2 { return slotAddress(g, cx, f, get(args, 0), get(args, 1)); };
+    if op = 24 && n = 1 {
+        lt = operandLocalType(f, get(args, 0));
+        srcTy = if lt.ok { lt.ty } else { clone(destType) };
+        return operandValue(g, cx, f, srcTy, get(args, 0));
+    };
+    if op = 25 && n = 1 {
+        lt = operandLocalType(f, get(args, 0));
+        srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
+        g1 = operandValue(g, cx, f, srcTy, get(args, 0));
+        return ins(g1, "ai", "ptrtoint ptr ".then(clone(g1.last)).then(" to i64"));
+    };
+    if op = 26 && n = 1 {
+        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        return ins(g1, "ap", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
+    };
     if op = 27 && n = 1 {
         if !(destType is Type::TAddr) { return failG(g, "Addr::alloc gives an address"); };
         bytes = bytesIn(cx, Box::unbox((destType as Type::TAddr).inner));
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         x = clone(g1.last);
-        return ins(g1, "m", "call i64 @tersus_addr_alloc(i64 ".then(x).then(", i64 ").then(showInt(bytes)).then(")"));
+        return ins(g1, "m", "call ptr @tersus_addr_alloc(i64 ".then(x).then(", i64 ").then(showInt(bytes)).then(")"));
     };
     if op = 33 && n = 2 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
         bytes = bytesIn(cx, e.ty);
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
+        g1 = operandValue(g, cx, f, addrTy, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
         x = clone(g2.last);
-        return ins(g2, "m", "call i64 @tersus_addr_resize(i64 ".then(a).then(", i64 ").then(x).then(", i64 ").then(showInt(bytes)).then(")"));
+        return ins(g2, "m", "call ptr @tersus_addr_resize(ptr ".then(a).then(", i64 ").then(x).then(", i64 ").then(showInt(bytes)).then(")"));
     };
     if op = 34 && n = 1 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        lt = operandLocalType(f, get(args, 0));
+        srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
+        g1 = operandValue(g, cx, f, srcTy, get(args, 0));
         a = clone(g1.last);
-        return giving(emit(g1, "call void @tersus_addr_free(i64 ".then(a).then(")")), "0");
+        return giving(emit(g1, "call void @tersus_addr_free(ptr ".then(a).then(")")), "0");
+    };
+    if op = 72 && n = 5 {
+        e = addressElement(f, get(args, 0));
+        if !e.ok { return failG(g, "Not an address"); };
+        bytes = bytesIn(cx, e.ty);
+        if bytes = 0 { return giving(g, "0"); };
+        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        dstP = clone(g1.last);
+        g2 = slotAddress(g1, cx, f, get(args, 2), get(args, 3));
+        srcP = clone(g2.last);
+        g3 = operandValue(g2, cx, f, Type::TInt, get(args, 4));
+        cnt = clone(g3.last);
+        if bytes = 1 {
+            return giving(emit(g3, "call void @llvm.memcpy.p0.p0.i64(ptr ".then(dstP).then(", ptr ").then(srcP).then(", i64 ").then(cnt).then(", i1 false)")), "0");
+        };
+        g4 = ins(g3, "nb", "mul i64 ".then(cnt).then(", ").then(showInt(bytes)));
+        nb = clone(g4.last);
+        return giving(emit(g4, "call void @llvm.memcpy.p0.p0.i64(ptr ".then(dstP).then(", ptr ").then(srcP).then(", i64 ").then(nb).then(", i1 false)")), "0");
     };
     if (op = 28 || op = 30) && n = 2 {
         g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
@@ -221,12 +262,12 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &Li
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
             if !ownsIn(cx, e.ty) { return giving(g, "0"); };
-        g1 = slotNumber(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
         at = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 2));
         count = clone(g2.last);
         g3 = descriptor(g2, cx, e.ty);
-        return giving(emit(g3, "call void ".then(dropRangeSymbol(&cx.types, e.ty)).then("(i64 ").then(at).then(", i64 ").then(count).then(")")), "0");
+        return giving(emit(g3, "call void ".then(dropRangeSymbol(&cx.types, e.ty)).then("(ptr ").then(at).then(", i64 ").then(count).then(")")), "0");
     };
     return failG(g, "Native code does not support this operation on an address");
 };
@@ -310,8 +351,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if !(destType is Type::TBoxedClosure) || !ty.ok { return failG(g, "a boxed closure needs a typed capture local"); };
         bytes = bytesIn(cx, ty.ty);
         g1 = descriptor(g, cx, ty.ty);
-        g1 = ins(g1, "heap", "call i64 @tersus_addr_alloc(i64 1, i64 ".then(showInt(24 + bytes)).then(")"));
-        g1 = ins(g1, "env", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
+        g1 = ins(g1, "env", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(24 + bytes)).then(")"));
         env = clone(g1.last);
         g1 = emit(g1, "store ptr ".then(functionSymbol(pack.thunk)).then(", ptr ").then(env));
         g1 = ins(g1, "drop", "getelementptr ptr, ptr ".then(env).then(", i64 1"));
@@ -357,7 +397,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         n = size(args);
         // 10 writeByte, 11 writeError, 12 readByte, 13 argCount, 14 argByte, 15 pathByte, 16 fileLoad, 17 fileByte, 18 storeByte, 19 fileStore, 20 toByte, 21 fromByte,
         // 22 to 34 the operations on addresses
-        if op >= 22 && op <= 34 { return addressOp(g, cx, f, destType, op, args); };
+        if (op >= 22 && op <= 34) || op = 72 { return addressOp(g, cx, f, destType, op, args); };
         // 35 uninitEmpty, 36 uninitNew, 37 uninitGet, 38 uninitTake, 39 uninitDiscard: an Uninit<T> is a T (an empty one is a T that is 0)
         if op = 35 && n = 0 {
             g1 = typeText(g, destType);
@@ -586,8 +626,8 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             l = (o as Operand::Move).local;
             elem = clone(Box::unbox((ty as Type::TArray).elem));
             elemBytes = bytesIn(cx, elem);
-            g1 = ins(g, "m", "load i64, ptr ".then(slot(l)));
-            m = clone(g1.last);
+            g1 = ins(g, "p", "load ptr, ptr ".then(slot(l)));
+            p = clone(g1.last);
             g2 = ins(g1, "q", "getelementptr i8, ptr ".then(slot(l)).then(", i64 8"));
             countAddress = clone(g2.last);
             g3 = ins(g2, "c", "load i64, ptr ".then(countAddress));
@@ -596,9 +636,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             capAddress = clone(g3a.last);
             g3b = ins(g3a, "cap", "load i64, ptr ".then(capAddress));
             cap = clone(g3b.last);
-            g4 = ins(g3b, "p", "inttoptr i64 ".then(m).then(" to ptr"));
-            p = clone(g4.last);
-            g5 = ins(g4, "b", "mul i64 ".then(count).then(", ").then(showInt(elemBytes)));
+            g5 = ins(g3b, "b", "mul i64 ".then(count).then(", ").then(showInt(elemBytes)));
             total = clone(g5.last);
             g6 = freeOld(g5, cx, dropsOld, ty, dest);
             g7 = emit(g6, "call void @llvm.memcpy.p0.p0.i64(ptr ".then(target).then(", ptr ").then(p).then(", i64 ").then(total).then(", i1 false)"));
@@ -610,7 +648,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             flDone = clone(g10.last);
             g11 = emit(g10, "br i1 ".then(hasCap).then(", label %").then(flFree).then(", label %").then(flDone));
             g12 = label(g11, flFree);
-            g13 = emit(g12, "call void @tersus_addr_free(i64 ".then(m).then(")"));
+            g13 = emit(g12, "call void @tersus_addr_free(ptr ".then(p).then(")"));
             g14 = emit(g13, "br label %".then(flDone));
             return label(g14, flDone);
         };
@@ -767,14 +805,12 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         elementBytes = bytesIn(cx, element.ty);
         if count = 0 || ((isPeek || element.ty is Type::TByte) && o is Operand::Const) {
             g1 = g;
-            m = "0";
+            m = "null";
             if count > 0 {
                 g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
-                src = clone(g1.last);
-                g1 = ins(g1, "m", "ptrtoint ptr ".then(src).then(" to i64"));
                 m = clone(g1.last);
             };
-            g6 = emit(g1, "store i64 ".then(m).then(", ptr ").then(target));
+            g6 = emit(g1, "store ptr ".then(m).then(", ptr ").then(target));
             g7 = ins(g6, "q", "getelementptr i8, ptr ".then(target).then(", i64 8"));
             lengthAddress = clone(g7.last);
             g8 = emit(g7, "store i64 ".then(showInt(count)).then(", ptr ").then(lengthAddress));
@@ -784,13 +820,11 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         };
         g1 = operandAddress(g, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
         src = clone(g1.last);
-        g2 = ins(g1, "m", "call i64 @tersus_addr_alloc(i64 ".then(showInt(count)).then(", i64 ").then(showInt(elementBytes)).then(")"));
-        m = clone(g2.last);
-        g3 = ins(g2, "p", "inttoptr i64 ".then(m).then(" to ptr"));
-        p = clone(g3.last);
-        g4 = copyWords(g3, p, src, count * elementBytes);
+        g2 = ins(g1, "p", "call ptr @tersus_addr_alloc(i64 ".then(showInt(count)).then(", i64 ").then(showInt(elementBytes)).then(")"));
+        p = clone(g2.last);
+        g4 = copyWords(g2, p, src, count * elementBytes);
         g5 = freeOld(g4, cx, dropsOld, ty, dest);
-        g6 = emit(g5, "store i64 ".then(m).then(", ptr ").then(target));
+        g6 = emit(g5, "store ptr ".then(p).then(", ptr ").then(target));
         g7 = ins(g6, "q", "getelementptr i8, ptr ".then(target).then(", i64 8"));
         lengthAddress = clone(g7.last);
         g8 = emit(g7, "store i64 ".then(showInt(count)).then(", ptr ").then(lengthAddress));
@@ -805,15 +839,13 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         if o is Operand::Copy { l = (o as Operand::Copy).local; };
         if o is Operand::Move { l = (o as Operand::Move).local; };
         if o is Operand::Move {
-            g1 = ins(g, "m", "load i64, ptr ".then(slot(l)));
-            m = clone(g1.last);
+            g1 = ins(g, "p", "load ptr, ptr ".then(slot(l)));
+            p = clone(g1.last);
             g1a = ins(g1, "cp", "getelementptr i8, ptr ".then(slot(l)).then(", i64 16"));
             capAddress = clone(g1a.last);
             g1b = ins(g1a, "cap", "load i64, ptr ".then(capAddress));
             cap = clone(g1b.last);
-            g2 = ins(g1b, "p", "inttoptr i64 ".then(m).then(" to ptr"));
-            p = clone(g2.last);
-            g3 = freeOld(g2, cx, dropsOld, ty, dest);
+            g3 = freeOld(g1b, cx, dropsOld, ty, dest);
             g4 = copyWords(g3, target, p, bytes);
             g5 = ins(g4, "hc", "icmp sgt i64 ".then(cap).then(", 0"));
             hasCap = clone(g5.last);
@@ -823,7 +855,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             ubDone = clone(g7.last);
             g8 = emit(g7, "br i1 ".then(hasCap).then(", label %").then(ubFree).then(", label %").then(ubDone));
             g9 = label(g8, ubFree);
-            g10 = emit(g9, "call void @tersus_addr_free(i64 ".then(m).then(")"));
+            g10 = emit(g9, "call void @tersus_addr_free(ptr ".then(p).then(")"));
             g11 = emit(g10, "br label %".then(ubDone));
             return label(g11, ubDone);
         };
