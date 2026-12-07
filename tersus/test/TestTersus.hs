@@ -371,7 +371,7 @@ runInParallel jobs names = do
                         -- testDifferential, which otherwise peak above 14 GiB under copying GC on cold 16 GiB CI runners).
                         let host = "testHostValidation:" `isPrefixOf` name
                             compact = host || "testDifferential" `isPrefixOf` name || "testMirLowered:" `isPrefixOf` name || name == "testMirMoves" || name == "testSharedCache:2/4" || name == "testModules:1/4" || name == "testParserBootstrap"
-                            arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-F1.3" | host] ++ ["-RTS"]
+                            arguments = [name, "--child", "+RTS"] ++ rtsOptions ++ ["-c" | compact] ++ ["-F1.3" | host || name == "testModules:1/4"] ++ ["-RTS"]
                             command = (proc self arguments){env = Just environment}
                         outcome <- try (if host || liveDiagnostics == Just "1" then readWorkerOutput command else readProcessOutput command "")
                         finished <- getMonotonicTime
