@@ -11,7 +11,6 @@ import Mir
 import MirData (readLowered, readProgram, writeProgramWithGhosts, writeLowered)
 import MirOwnershipData (ownershipInput, restoreOwnership)
 import MirHousekeeping (Tool (..), monomorphizeWith, ownershipTool, toolProgram, emitterEntry, eraseGhosts, nativeProgram, verifyCaptureEffects)
-import MirMono (monomorphizeForValidation)
 import qualified MirMonoOracle as Oracle
 import Native (runWithInputFull)
 import PreludeSource (stdName)
@@ -78,7 +77,7 @@ sourceStorageProvenance :: (Bool -> String -> Result Program String) -> TestResu
 sourceStorageProvenance lower = case lower True source of
     Error e -> Just e
     Ok raw ->
-        let mono = monomorphizeForValidation raw
+        let mono = Oracle.monomorphizeForValidation raw
             decoded = writeLowered (unitOf raw) `bindResult` readLowered
          in testAssertTrue (Map.member (stdName "core/types" "List") (progCaptureStorage raw))
             <> testAssertTrue (any ("keep<" `isPrefixOf`) (Map.keys (progFunctions mono)))
@@ -100,8 +99,6 @@ testMirMonoUsing lower = TestList "testMirMono"
     , testCurrentLoweredMetadataHost
     , testCurrentLoweredMetadataUsing ownershipTool
     , TestList "complete metadata and substitution" [TestCase label (compareWire p) | (label, p) <- monoFixtures]
-    , TestList "validation adapter retains contracts and ghosts"
-        [ testCase label (monoDifference (Oracle.monomorphizeForValidation p) (monomorphizeForValidation p)) | (label, p) <- monoFixtures ]
     , TestCase "source storage provenance survives validation Mono but not MIR3" $ pure $ sourceStorageProvenance lower
     , TestCase "the no-generic fast path does not request a native tool" $ do
         actual <- monomorphizeWith (error "the fast path forced the tool") metadataProgram
@@ -219,9 +216,6 @@ currentMutationResult original changed =
 testCurrentLoweredMetadataHost :: Test
 testCurrentLoweredMetadataHost = TestList "current full Lowered metadata host"
     [ TestList "canonical mixed payloads" [testCase label (loweredRoundTrip value) | (label,value) <- currentLoweredFixtures]
-    , testCase "validation specialization preserves the new program payloads" $
-        let original = lowProgram (snd (last currentLoweredFixtures))
-         in testAssertEq (show (monomorphizeForValidation original)) (show (Oracle.monomorphizeForValidation original))
     , TestList "strict payload mutations" [testCase label (currentMutationResult wire changed)
         | Ok wire <- [writeLowered (snd (head currentLoweredFixtures))], (label,changed) <- currentLoweredMutations wire]
     ]

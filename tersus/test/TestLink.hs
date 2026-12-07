@@ -27,7 +27,7 @@ import MirData (readCheckedLowered, readLowered, writeLowered)
 import qualified MirData
 import MirEval (RunEnv (..), Outcome (..), MirValue (..), runProgramEnv)
 import MirPass (programData)
-import MirMono (monomorphizeForValidation)
+import MirMonoOracle (monomorphizeForValidation)
 import ElaboratorTool (bootstrapLoader)
 import LibPackage (libPackage)
 import PackageCompile (compileModulesUsing, lowerCompiledPackage, packageLinkInputs)

@@ -10,15 +10,15 @@ module TestParserFragments
 
 import System.IO.Unsafe (unsafePerformIO)
 import qualified FileParserProtocol as File
-import Native (runWithInputFull)
+import Native (runCommandWithInputFull)
 import ParsedFile
 import qualified ParserSeed
+import Seed (cachedFrontendSeed)
 import Syntax (Expression, Statement (..))
-import qualified TersusParser
 import Utils (Result (..))
 
 parseFileWith :: Decls -> String -> Either String (ParsedFile, Decls)
-parseFileWith = TersusParser.parseFileWith
+parseFileWith = ParserSeed.parseFileWith
 
 parseFile :: String -> Either String ParsedFile
 parseFile source = fst <$> parseFileWith emptyDecls source
@@ -43,12 +43,12 @@ parseFragment :: String -> String -> Either String [Statement]
 parseFragment kind source = unsafePerformIO $ case File.writeFileRequest emptyDecls source of
     Error e -> pure (Left (ParserSeed.failure e))
     Ok fileInput -> do
-        ready <- TersusParser.parserExecutable
+        ready <- cachedFrontendSeed
         case ready of
             Error e -> pure (Left (ParserSeed.failure e))
             Ok exe -> do
                 let input = "tersus-fragment-parse 1\nfragment " ++ kind ++ "\n" ++ drop (length "tersus-file-parse 1\n") fileInput
-                (code, out, errors) <- runWithInputFull exe input
+                (code, out, errors) <- runCommandWithInputFull exe ["parse"] input
                 pure (fmap (fileBody . fst) (ParserSeed.fileResponse code out errors))
 
 parseStatement :: String -> Either String Statement

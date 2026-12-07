@@ -1,4 +1,4 @@
-module TestParser (testParser, testParserOracle, libraryDecls, packageFileDecls, pairedWith) where
+module TestParser (testParser, libraryDecls, packageFileDecls, pairedWith) where
 
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM)
@@ -8,13 +8,10 @@ import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.Exit (ExitCode (..))
 
 import qualified AstData as A
-import qualified Mir as M
-import MirEval (MirValue (MInt), runProgramStreams)
 import qualified Data.Map as Map
 import qualified Compile
-import qualified TersusParser
-import MirHousekeeping (cachedEmitter, toolProgram, validationEntry)
-import Native (availableProcessors, runWithInputFull)
+import MirHousekeeping (validationEntry)
+import Native (availableProcessors, runCommandWithInputFull)
 import ParsedFile (Decls (..), Import (..), ParsedFile (..), emptyDecls, locating)
 import Seed (cachedFrontendSeed)
 import qualified FileParserProtocol as File
@@ -58,11 +55,26 @@ seedPlainData = writeData . seedPlainParsed
 tersusData :: String -> IO (Either String String)
 tersusData source = case libraryDecls of
     Left e -> pure (Left e)
-    Right decls -> writeData . fmap (fileBody . fst) <$> TersusParser.parseFileNative (locating decls) source
+    Right decls -> writeData . fmap (fileBody . fst) <$> ParserSeed.parseFileNative (locating decls) source
 
--- The source alone, unlocated, through the interpreted tool: the shape of the generated snippets
+-- The source alone, unlocated, through frontend-seed parse stream protocol
 tersusPlain :: String -> IO (Either String String)
-tersusPlain source = TersusParser.runParserTool False [source]
+tersusPlain source = do
+    seed <- cachedFrontendSeed
+    case seed of
+        Error e -> pure (Left (ParserSeed.failure e))
+        Ok exe -> do
+            let encoded = encodeUtf8 source
+                input = "tersus-parse 1\n0 1\n" ++ show (length encoded) ++ "\n" ++ encoded
+            (code, out, err) <- runCommandWithInputFull exe ["parse"] input
+            pure $ case code of
+                ExitFailure n -> Left (ParserSeed.failure ("native parser exited " ++ show n ++ ": " ++ err))
+                ExitSuccess
+                    | take 11 out == "tersus-ast " -> case A.readParsed out of
+                        Ok _ -> Right out
+                        Error e -> Left (ParserSeed.failure ("invalid AstData: " ++ e))
+                    | out == "1\n" && not (null err) -> Left (reverse (dropWhile (== '\n') (reverse err)))
+                    | otherwise -> Left (ParserSeed.failure ("no valid AST or refusal: " ++ show (take 80 out)))
 
 
 compareWith :: (String -> Either String String) -> (String -> IO (Either String String)) -> String -> IO TestResult
@@ -219,7 +231,7 @@ compareLoadedPackage workers pkg = do
         if length batch >= limit then flush (done, batch) else pure (done, batch)
     flush (done, pending) = do
         checked <- boundedConcurrently limit
-            [ do answer <- TersusParser.parseFileNative decls source
+            [ do answer <- ParserSeed.parseFileNative decls source
                  let result = sameParserFile (Right reply) answer
                  _ <- evaluate (forceTestResult result)
                  pure (source, result)
@@ -265,7 +277,7 @@ walkPackageFiles parser observe initial pkg = case libraryDecls of
 pairedFile :: String -> IO TestResult
 pairedFile source = case libraryDecls of
     Left e -> pure (Just e)
-    Right decls -> pairedWith False [ParserSeed.parseFileNative, TersusParser.parseFileNative] (locating decls) source
+    Right decls -> pairedWith False [ParserSeed.parseFileNative] (locating decls) source
 
 -- The parsers give the same file and final declarations, or refuse alike; reading, the first has to read it
 pairedWith :: Bool -> [Decls -> String -> IO (Either String (ParsedFile, Decls))] -> Decls -> String -> IO TestResult
@@ -321,75 +333,6 @@ preparedEmitterHelper = do
                             (Just "requested corpus source was not observed by the paired P0/P1 parsers")
                         ]
         Right _ -> pure (Just "emitter helper fixture did not load as a package")
-
-parserWireOracle :: M.Program -> String -> Either String (ExitCode, String, String)
-parserWireOracle program input = case runProgramStreams input program of
-    Error e -> Left ("parser oracle evaluation failed: " ++ e)
-    Ok (out, err, Nothing) -> Right (ExitSuccess, out, err)
-    Ok (out, err, Just (MInt 1)) -> Right (ExitSuccess, out ++ "1\n", err)
-    Ok (_, _, value) -> Left ("unexpected parser oracle return value: " ++ show value)
-
-testParserOracle :: Test
-testParserOracle = TestList "testParserOracle"
-    [ TestCase "current native parser matches the MIR oracle on exact wire replies" $ do
-        seed <- cachedFrontendSeed
-        case seed of
-            Error e -> pure (Just e)
-            Ok _ -> case toolProgram "lib/parser/parser.tersus" of
-                Error e -> pure (Just e)
-                Ok program -> do
-                    native <- TersusParser.parserExecutable
-                    case native of
-                        Error e -> pure (Just e)
-                        Ok exe -> firstFailure <$> sequence
-                            [ streamSuccess exe program "return 1 + 2;"
-                            , streamSuccess exe program "struct Point { x: Int }; p = Point { x: 2 }; return p.x;"
-                            , compareWire exe program "stream syntax" (TersusParser.parserToolInput False [loopAssignment])
-                                (refusalContaining knownSubstring)
-                            , fileReply exe program declarations source $ \out -> case File.readParsedFile out of
-                                Error e -> Just e
-                                Ok (parsed, final) -> firstFailure
-                                    [ testAssertEq (fileImports parsed) [Import ["other", "types"] Nothing (Just ["Point"]) 1 1]
-                                    , testAssertTrue (Mark 2 1 `elem` fileBody parsed)
-                                    , testAssertEq (Map.lookup "Local" (declCtors final)) (Just ["point"])
-                                    , testAssertEq (Map.lookup "Point" (declCtors final)) (Just ["x"])
-                                    ]
-                            , case File.writeFileRequest emptyDecls loopAssignment of
-                                Error e -> pure (Just e)
-                                Ok request -> compareWire exe program "file syntax" request (refusalContaining knownSubstring)
-                            , case File.writeFileRequest emptyDecls "x" of
-                                Error e -> pure (Just e)
-                                Ok request -> compareWire exe program "short file source" (init request)
-                                    (exactRefusal "tersus parser: short source\n")
-                            ]
-    ]
-  where
-    loopAssignment = "for i in 0..3 { i = 4; }; return 0;"
-    declarations = (locating emptyDecls)
-        { declCtors = Map.singleton "Point" ["x"]
-        , declTypes = Map.singleton "Point" ["Point"]
-        , declFieldTypes = Map.singleton "Point" [("x", TInt)]
-        }
-    source = "import other::types { Point }; // café\nstruct Local { point: Point }; p = Point { x: 2 }; return p.x;"
-    streamSuccess exe program text = compareWire exe program text (TersusParser.parserToolInput False [text]) $ \reply ->
-        case seedPlainData text of
-            Left e -> Just e
-            Right ast -> exactSuccess (sameData "P0 AST" ast) reply
-    fileReply exe program decls text check = case File.writeFileRequest decls text of
-        Error e -> pure (Just e)
-        Ok request -> compareWire exe program "seeded file" request (exactSuccess check)
-    exactSuccess check (ExitSuccess, out, "") = check out
-    exactSuccess _ reply = Just ("expected a successful wire reply, got " ++ show reply)
-    exactRefusal err reply = testAssertEq reply (ExitSuccess, "1\n", err)
-    refusalContaining reason reply@(ExitSuccess, "1\n", err)
-        | reason `isInfixOf` err = Nothing
-        | otherwise = Just ("unexpected syntax refusal: " ++ show reply)
-    refusalContaining _ reply = Just ("expected a syntax refusal, got " ++ show reply)
-    compareWire exe program label request check = do
-        native <- runWithInputFull exe request
-        pure $ fmap ((label ++ ": ") ++) $ case parserWireOracle program request of
-            Left e -> Just e
-            Right expected -> testAssertEq native expected <> check native
 
 snippets :: [(String, String)]
 snippets =
@@ -520,20 +463,6 @@ firstFailure [] = Nothing
 firstFailure (Nothing : xs) = firstFailure xs
 firstFailure (e : _) = e
 
-responseVerdicts :: IO TestResult
-responseVerdicts = pure $ case A.writeParsed [] of
-    Error e -> Just e
-    Ok ast -> firstFailure
-        [ testAssertEq (TersusParser.parserResponse ExitSuccess ast "") (Right ast)
-        , testAssertEq (failed (TersusParser.parserResponse (ExitFailure 9) ast "process failure")) True
-        , testAssertEq (failed (TersusParser.parserResponse ExitSuccess (ast ++ "0\n") "")) True
-        , testAssertEq (failed (TersusParser.parserResponse ExitSuccess "" "")) True
-        , testAssertEq (TersusParser.parserResponse ExitSuccess "1\n" "refused\n") (Left "refused")
-        ]
-  where
-    failed (Left _) = True
-    failed _ = False
-
 fragmentEnds :: IO TestResult
 fragmentEnds = pure $ firstFailure
     [ testAssertEq (Fragment.parseExpression "1") (Right (Val (VInt 1)))
@@ -564,24 +493,6 @@ constructorConditions = pure $ firstFailure
         Right _ -> Just "a later malformed assignment was accepted"
     ]
 
-noArenaCopies :: IO TestResult
-noArenaCopies = do
-    emitter <- cachedEmitter
-    pure $ case emitter of
-        Error e -> Just e
-        Ok _ -> case TersusParser.ownedParserProgram of
-            Error e -> Just e
-            Ok program -> case Map.lookup "parser$syntax$syntax$nameLedExpr" (M.progFunctions program) of
-                Nothing -> Just "nameLedExpr is missing"
-                Just fn -> testAssertEq
-                    [operand | body <- Map.elems (M.fnBlocks fn), M.Assign _ (M.CopyOf operand) <- M.blockStatements body, operandType fn operand == Just (TNamed "parser$syntax$syntax$St" [])]
-                    []
-  where
-    operandType fn operand = case operand of
-        M.Copy local -> M.localType <$> Map.lookup local (M.fnLocals fn)
-        M.Move local -> M.localType <$> Map.lookup local (M.fnLocals fn)
-        _ -> Nothing
-
 largeConstructorFallback :: IO TestResult
 largeConstructorFallback = pure $ testAssertEq
     (Fragment.parseStatementBlock ("struct P { x: Int };\n" ++ concat ["x" ++ show i ++ " = P;\n" | i <- [0 :: Int .. 1023]]))
@@ -589,7 +500,7 @@ largeConstructorFallback = pure $ testAssertEq
 
 contractedFunctionTypes :: IO TestResult
 contractedFunctionTypes = do
-    result <- TersusParser.parseFileNative emptyDecls $ unlines
+    result <- ParserSeed.parseFileNative emptyDecls $ unlines
         [ "struct Callbacks { cb: fn(x: Int, Bool) -> Int [{ affirm x > 0; }] [{ affirm return > x; }] };"
         , "fn make() -> (fn(x: Int, Bool) -> Int [{ affirm x > 0; }] [{ affirm return > x; }]) [{ affirm true; }] [{ affirm true; }] ~ { return 0; };"
         , "struct Envelope<T> { value: T };"
@@ -601,7 +512,7 @@ contractedFunctionTypes = do
             [StructDef "Callbacks" [] [("cb", cb)] [], Assign "make" (Val (VFunct [] [_] [_] (NativeFunct (Signature [] ret [] [] [] []) _ _) [])),
                 StructDef "Envelope" ["T"] [("value", TParam "T")] [],
                 StructDef "Nested" [] [("outer", outer), ("inner", inner), ("generic", generic)] []] -> do
-                    roundTrip <- TersusParser.parseFileNative decls "return 0;"
+                    roundTrip <- ParserSeed.parseFileNative decls "return 0;"
                     pure $ firstFailure
                         [ testAssertEq (cb, ret, outer, inner, generic)
                             (named, named, TFnContract [TInt] thin requiresOnly, TFn [TInt] requiresOnlyType, TNamed "Envelope" [ArgType requiresOnlyType])
@@ -619,7 +530,7 @@ contractedFunctionTypes = do
 
 rejectFunctionTypeContracts :: IO TestResult
 rejectFunctionTypeContracts = fmap firstFailure $ forM cases $ \(suffix, wanted) -> do
-    result <- TersusParser.parseFileNative emptyDecls ("fn use(f: fn(x: Int) -> Int " ++ suffix ++ ") -> Int ~ { return 0; };")
+    result <- ParserSeed.parseFileNative emptyDecls ("fn use(f: fn(x: Int) -> Int " ++ suffix ++ ") -> Int ~ { return 0; };")
     pure $ case result of
         Left e | wanted `isInfixOf` e -> Nothing
         Left e -> Just ("expected " ++ wanted ++ ", got: " ++ e)
@@ -652,7 +563,7 @@ wireFunctionTypeContracts = case File.writeFileRequest emptyDecls "" of
 
 boxedDeclarationTransport :: IO TestResult
 boxedDeclarationTransport = do
-    result <- TersusParser.parseFileNative input "return 0;"
+    result <- ParserSeed.parseFileNative input "return 0;"
     pure (testAssertEq (fmap (declFieldTypes . snd) result) (Right fields))
   where
     contract = FnContract [] [FnClause [FnWord "list", FnWord "0007", FnWord "closure", FnName "x"]] []
@@ -671,10 +582,8 @@ testParser = TestList "testParser"
     , testCase "malformed function type contracts are rejected in declaration transport" wireFunctionTypeContracts
     , TestCase "large located arena exceeds former recursive stack limit" (compareWith seedData tersusData (concat ["x" ++ show i ++ " = " ++ show i ++ ";\n" | i <- [0 :: Int .. 4095]] ++ "return 0;\n"))
     , TestCase "many function-body arenas retain canonical order" (compareWith seedData tersusData (concat ["fn f" ++ show i ++ "() -> Int ~ { return " ++ show i ++ "; };\n" | i <- [0 :: Int .. 255]] ++ "return 0;\n"))
-    , TestCase "native response framing and OS failures" responseVerdicts
     , TestCase "native fragments preserve strict ends and original source coordinates" fragmentEnds
     , TestCase "constructor-name conditions retain variable ASTs and later errors" constructorConditions
-    , TestCase "diagnostic observation borrows the parser state without copying its arena" noArenaCopies
     , TestCase "many known-constructor variables preserve exact fallback ASTs" largeConstructorFallback
     , TestCase "imports are not linked yet" importsVerdict
     , TestCase "generated Eq and Clone retain ordered fields, variants and recursive prefixes" accumulatingImplParity

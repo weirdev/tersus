@@ -34,7 +34,6 @@ import qualified Pipeline
 import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles)
 import Hash (fingerprint)
 import Seed (cachedFrontendSeed, frontendSeedHash, frontendSeedSha256, runtimeSeedHash, seedHash, compilerSnapshotHash)
-import qualified TersusParser
 import TestHarness
 import Utils
 
@@ -74,8 +73,8 @@ withParserBootstrapFixture :: String -> Bool -> IO a -> IO a
 withParserBootstrapFixture group overlap action = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
-        Just name | name `elem` ["emitter-corrupt", "parser-corrupt", "parser-missing", "interpreted-corrupt",
-            "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair"] -> action
+        Just name | name `elem` ["emitter-corrupt", "parser-corrupt", "parser-missing",
+            "clang-missing", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair"] -> action
         Just name -> fail ("unknown parser bootstrap worker: " ++ name)
         Nothing -> withDirectory $ \home -> do
             let usePair = overlap || group == "testParserBootstrapRepair"
@@ -117,7 +116,7 @@ worker mode home overrides = timed ("worker " ++ mode) $ do
     inherited <- getEnvironment
     let targetGroup = if mode `elem` ["emitter-corrupt", "repair", "emitter-repair"] then "testParserBootstrapRepair" else "testParserBootstrap"
         changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
-        environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed, key /= "TERSUS_PARSER"]
+        environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed]
         command = (proc self [targetGroup, "--child", "+RTS", "-N2", "-qg", "-c", "-A64m", "-n4m", "-RTS"])
             {env = Just environment, create_group = True, std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
     withSpawnedProcess command $ \(input, output, errors, process) -> mask $ \restore -> (do
@@ -208,9 +207,7 @@ primedWorker source mode evicted = withDirectory $ \home -> do
     copyBootstrapTools source target
     names <- listDirectory target
     mapM_ (removeFile . (target </>))
-        [name | name <- names,
-            ('.' `notElem` name || ("tersus-parser-" `isPrefixOf` name && ".ll" `isSuffixOf` name)),
-            any (`isPrefixOf` name) evicted]
+        [name | name <- names, '.' `notElem` name, any (`isPrefixOf` name) evicted]
     (status, out, err) <- worker mode home []
     pure $ case status of
         ExitSuccess -> Nothing
@@ -227,7 +224,7 @@ copyBootstrapTools source target = do
             modified <- getModificationTime (source </> name)
             setModificationTime (target </> name) modified)
         [name | name <- names, any (`isPrefixOf` name)
-            ["tersus-parser-", "seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
+            ["seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 wrongSeed :: String -> FilePath -> IO [(String, String)]
 wrongSeed variable home = do
@@ -237,9 +234,7 @@ wrongSeed variable home = do
 
 failureCase :: String -> String -> IO TestResult
 failureCase mode expected = inFreshWorker mode setup $ do
-    result <- if mode `elem` ["haskell-refused", "interpreted-corrupt"]
-        then evaluate (either Error (const (Ok ())) (TersusParser.parseFileWith emptyDecls "return 17;"))
-        else evaluate (mapResult (const ()) (Pipeline.compileSource "return 17;"))
+    result <- evaluate (mapResult (const ()) (Pipeline.compileSource "return 17;"))
     pure $ case result of
         Error err -> firstFailure
             [ testAssertErrorContains expected (Error err :: Result () String)
@@ -250,15 +245,11 @@ failureCase mode expected = inFreshWorker mode setup $ do
     -- (the tool that fails, in its own words)
     tool = case mode of
         "emitter-corrupt" -> "The emitter bootstrap seed"
-        "haskell-refused" -> "Unknown TERSUS_PARSER"
-        "interpreted-corrupt" -> "Parser tool failure:"
         _ -> "Elaborator tool failure:"
     setup home = case mode of
         "emitter-corrupt" -> wrongSeed "TERSUS_SEED_FILE" home
         "parser-corrupt" -> wrongSeed "TERSUS_FRONTEND_SEED_FILE" home
         "parser-missing" -> pure [("TERSUS_FRONTEND_SEED_FILE", home </> "missing.ll")]
-        "interpreted-corrupt" -> (++ [("TERSUS_PARSER", "interpreted")]) <$> wrongSeed "TERSUS_FRONTEND_SEED_FILE" home
-        "haskell-refused" -> pure [("TERSUS_PARSER", "haskell")]
         "clang-missing" -> do
             let bin = home </> "bin"
             createDirectory bin
@@ -331,7 +322,7 @@ collectPhases first second = pairedResults checkedFirst checkedSecond $ \a b com
         Nothing -> pure (Just (displayException ex))
 
 retryStagesRecipe :: IO TestResult
-retryStagesRecipe = inPrimedWorker "repair" ["frontend-seed-", "tersus-parser-", "seed-"] $ do
+retryStagesRecipe = inPrimedWorker "repair" ["frontend-seed-", "seed-"] $ do
     directory <- cacheDirectory
     case directory of
         Error e -> pure (Just e)
@@ -357,30 +348,20 @@ retryStagesRecipe = inPrimedWorker "repair" ["frontend-seed-", "tersus-parser-",
                     Nothing -> pure ()
                     Just path -> createFileLink path (bin </> name)) ["sha256sum", "shasum"]
             sourceFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (pure (resultToEither (parseStandalone "return 41;")))
-            nativeFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (TersusParser.parseFileNative emptyDecls "return 42;")
-            clangFailed <- withSetting "PATH" (Just bin) (TersusParser.parseFileNative emptyDecls "return 42;")
-            evictEmitterSeed
-            emitterFailed <- withSetting "TERSUS_SEED_FILE" (Just (home </> "missing-emitter.ll")) (TersusParser.parseFileNative emptyDecls "return 42;")
-            nativeReady <- TersusParser.parseFileNative emptyDecls "return 42;"
+            nativeFailed <- withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (ParserSeed.parseFileNative emptyDecls "return 42;")
+            clangFailed <- withSetting "PATH" (Just bin) (ParserSeed.parseFileNative emptyDecls "return 42;")
+            nativeReady <- ParserSeed.parseFileNative emptyDecls "return 42;"
             let sourceReady = case parseStandalone "return 43;" `bindResult` AstData.writeParsed of
                     Ok wire -> Right wire
                     Error e -> Left e
-            case firstFailure [refused "source F0" sourceFailed, refused "native F0" nativeFailed, refused "clang" clangFailed, refused "emitter E0" emitterFailed, parsed nativeReady, sourceValue sourceReady] of
+            case firstFailure [refused "source F0" sourceFailed, refused "native F0" nativeFailed, refused "clang" clangFailed, parsed nativeReady, sourceValue sourceReady] of
                 Just e -> pure (Just e)
                 Nothing -> do
-                    executable <- TersusParser.parserExecutable
-                    case executable of
-                        Error e -> pure (Just e)
-                        Ok path -> do
-                            removeFile path
-                            rebuilt <- TersusParser.parseFileNative emptyDecls "return 42;"
-                            present <- doesFileExist path
-                            let f0 = cache </> ("frontend-seed-" ++ frontendSeedHash)
-                            interpretedFailed <- bracket (renameFile f0 (f0 ++ ".held"))
-                                (\_ -> renameFile (f0 ++ ".held") f0)
-                                (\_ -> withSetting "TERSUS_FRONTEND_SEED_FILE" (Just missing) (TersusParser.parseFileInterpreted emptyDecls "return 42;"))
-                            interpretedReady <- TersusParser.parseFileInterpreted emptyDecls "return 42;"
-                            pure (firstFailure [parsed rebuilt, testAssertTrue present, refused "interpreted F0" interpretedFailed, parsed interpretedReady])
+                    let f0 = cache </> ("frontend-seed-" ++ frontendSeedHash)
+                    removeFile f0
+                    rebuilt <- ParserSeed.parseFileNative emptyDecls "return 42;"
+                    present <- doesFileExist f0
+                    pure (firstFailure [parsed rebuilt, testAssertTrue present])
 
 -- (a step that needs the emitter seed rebuilt from a bad override removes the one an earlier step built)
 evictEmitterSeed :: IO ()
@@ -480,7 +461,7 @@ coldStages = do
                     , void Housekeeping.prepareColdToolInputs
                     ]
                 takeMVar emitterSlot
-            parser <- timed "P1" (TersusParser.parseFileNative emptyDecls "return 42;")
+            parser <- timed "F0 parse" (ParserSeed.parseFileNative emptyDecls "return 42;")
             source <- timed "source" (evaluate (Pipeline.compileSource "return 42;"))
             package <- timed "user package" $ evaluate $ case Pipeline.loadFromEntry (resolver userPackage) "bootstrapprobe/main.tersus" of
                 Left e -> Error e
@@ -490,9 +471,8 @@ coldStages = do
                     Error e -> Error e
                     Ok path | "emitter-" `isPrefixOf` takeFileName path -> Ok (drop (length "emitter-") (takeFileName path))
                             | otherwise -> Error ("forced SOURCE returned a non-source emitter: " ++ path)
-            parserIdentity <- TersusParser.parserKey
-            case (emitterIdentity, parserIdentity) of
-                (Ok e, Ok p) -> putStrLn ("[BOOT-KEYS] " ++ e ++ " " ++ p)
+            case emitterIdentity of
+                Ok e -> putStrLn ("[BOOT-KEYS] " ++ e)
                 _ -> pure ()
             entries <- listDirectory home
             prepared <- mapM (readFile . (home </>))
@@ -508,11 +488,10 @@ coldStages = do
                 , case parser of Left e -> Just e; Right (parsed, _) -> testAssertEq (fileBody parsed) [Return (Val (VInt 42))]
                 , case source `bindResult` runProgram of Error e -> Just e; Ok answer -> testAssertEq answer (Just (MInt 42))
                 , case package `bindResult` runProgram of Error e -> Just e; Ok answer -> testAssertEq answer (Just (MInt 42))
-                , case (emitterIdentity, parserIdentity) of
-                    (Ok e, Ok p) -> testAssertTrue (all (`elem` entries)
-                        ["frontend-seed-" ++ frontendSeedHash, "seed-" ++ seedHash, "emitter-" ++ e, "tersus-parser-" ++ p])
-                    (Error e, _) -> Just e
-                    (_, Error e) -> Just e
+                , case emitterIdentity of
+                    Ok e -> testAssertTrue (all (`elem` entries)
+                        ["frontend-seed-" ++ frontendSeedHash, "seed-" ++ seedHash, "emitter-" ++ e])
+                    Error e -> Just e
                 , testAssertTrue (any ("tersus_rt_" `isPrefixOf`) entries && not (any (\prefix -> any (prefix `isPrefixOf`) entries) ["mir-verify-", "mir-erase-"]))
                 ]
   where
@@ -530,7 +509,7 @@ coldStages = do
 warmStages :: IO TestResult
 warmStages = do
     emitter <- Bootstrap.cachedSourceEmitter
-    answer <- TersusParser.parseFileNative emptyDecls "return 42;"
+    answer <- ParserSeed.parseFileNative emptyDecls "return 42;"
     ir <- Bootstrap.tersusLlvm "return 42;"
     pure $ firstFailure [case emitter of Error e -> Just e; Ok _ -> Nothing,
         either Just (const Nothing) answer, case ir of Error e -> Just e; Ok _ -> Nothing]
@@ -588,14 +567,14 @@ coldAndReuse = modifyMVar coldReuseResults $ \saved -> case saved of
                 let identities outcome = case outcome of
                         Right (ExitSuccess, out, _) -> case [words (drop (length "[BOOT-KEYS] ") line)
                             | line <- lines out, "[BOOT-KEYS] " `isPrefixOf` line] of
-                                [[e, p]] -> Ok (e, p)
+                                [[e]] -> Ok e
                                 _ -> Error "cold worker did not report its prepared executable identities"
                         _ -> Error "cold worker did not complete"
                     concurrent = firstFailure [cold, peer, case (identities first, identities second) of
                         (Error e, _) -> Just e
                         (_, Error e) -> Just e
-                        (Ok a@(e, p), Ok b) -> testAssertEq a b <> testAssertTrue (all (`elem` names)
-                            ["frontend-seed-" ++ frontendSeedHash, "emitter-" ++ e, "tersus-parser-" ++ p])]
+                        (Ok e, Ok b) -> testAssertEq e b <> testAssertTrue (all (`elem` names)
+                            ["frontend-seed-" ++ frontendSeedHash, "emitter-" ++ e])]
                 reused <- case cold of
                     Just e -> pure (Just ("cache reuse requires a successful cold worker: " ++ e))
                     Nothing -> do
@@ -769,9 +748,7 @@ testParserBootstrap = TestList "testParserBootstrap"
             ]
         , bootstrapCase "corrupt frontend seed is an explicit tool failure" (failureCase "parser-corrupt" "bootstrap/frontend.sha256")
         , bootstrapCase "missing frontend override is an explicit tool failure" (failureCase "parser-missing" "verify the frontend bootstrap seed")
-        , bootstrapCase "interpreted parser still requires verified native F0" (failureCase "interpreted-corrupt" "bootstrap/frontend.sha256")
         , bootstrapCase "no clang is an explicit F0 tool failure" (failureCase "clang-missing" "Could not run clang")
-        , bootstrapCase "retired haskell backend is refused" (failureCase "haskell-refused" "expected native or interpreted")
         ]
     , bootstrapCase "bootstrap fingerprints cover the complete compiler library manifest" bootstrapLibraryHash
     , bootstrapCase "isolated phase overlap retains failure attribution, private homes and cancellation" overlapControls

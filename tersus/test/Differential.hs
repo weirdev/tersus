@@ -111,7 +111,7 @@ suiteUnits = do
     tersusFiles dir = map ((dir ++ "/") ++) . filter (".tersus" `isSuffixOf`) . sort <$> listDirectory dir
 
 toolPackages :: [FilePath]
-toolPackages = ["lib/parser/parser.tersus", "lib/ast_reader/ast_reader.tersus", "lib/mir/emit/emit.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", validationEntry]
+toolPackages = ["lib/ast_reader/ast_reader.tersus", "lib/mir/emit/emit.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", validationEntry]
 
 -- The requests the compiler makes compiling a unit, in the order it makes them, with the given frontend's answers, none of
 -- which may be a failure of the elaborator as a tool or a program it does not handle

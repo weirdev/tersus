@@ -23,7 +23,7 @@ import System.FilePath (takeDirectory, (</>))
 import qualified Bootstrap
 import qualified AstData
 import qualified PackageCompile
-import PreludeSource (libPackageFiles, parserPackageFiles, astReaderPackageFiles, toolPackageFiles, validationPackageFiles, typesSource, cloneSource, eqSource, preludeSource, stringSource, mapSource, setSource, threadSource)
+import PreludeSource (libPackageFiles, astReaderPackageFiles, toolPackageFiles, validationPackageFiles, typesSource, cloneSource, eqSource, preludeSource, stringSource, mapSource, setSource, threadSource)
 import qualified MirHousekeeping
 import qualified Compile
 import FileParserProtocol
@@ -43,9 +43,8 @@ import Modules
 import TestParserFragments
 import ParsedFile
 import qualified ParserSeed as Oracle
-import qualified TersusParser as NativeParser
 import qualified Native
-import Seed (compilerSnapshotHash)
+import Seed (cachedFrontendSeed, compilerSnapshotHash)
 import Hash (fingerprint)
 import System.Exit (ExitCode (..))
 import Pipeline (CompiledModule (..), CompiledPackage (..), assumptionsOfPackage, compileModules, compileModulesToOwned, compileModulesToProgram, compileModulesValidated, compileSource)
@@ -1340,7 +1339,7 @@ nativeFileVerdict accepted decls source actual = case actual of
 
 nativeFileCase :: String -> Bool -> Decls -> String -> Test
 nativeFileCase label accepted decls source = TestCase label $ do
-    actual <- NativeParser.parseFileNative decls source
+    actual <- Oracle.parseFileNative decls source
     pure (nativeFileVerdict accepted decls source actual)
 
 nativeFileSequence :: String -> [(Bool, String)] -> Test
@@ -1348,7 +1347,7 @@ nativeFileSequence label = TestCase label . go (locating emptyDecls) (locating e
   where
     go _ _ [] = pure Nothing
     go nativeDecls oracleDecls ((accepted, source) : rest) = do
-        actual <- NativeParser.parseFileNative nativeDecls source
+        actual <- Oracle.parseFileNative nativeDecls source
         case nativeFileVerdict accepted oracleDecls source actual of
             Just err -> pure (Just err)
             Nothing -> case (actual, Oracle.parseFileWith oracleDecls source) of
@@ -1356,29 +1355,15 @@ nativeFileSequence label = TestCase label . go (locating emptyDecls) (locating e
                 (Left _, Left _) -> go nativeDecls oracleDecls rest
                 _ -> pure (Just "file sequence lost its accepted/rejected control")
 
-withNativeBackend :: IO TestResult -> IO TestResult
-withNativeBackend action = bracket (lookupEnv "TERSUS_PARSER") restore $ \_ -> do
-    setEnv "TERSUS_PARSER" "native"
-    result <- action
-    _ <- evaluate (forceTestResult result)
-    pure result
-  where
-    restore Nothing = unsetEnv "TERSUS_PARSER"
-    restore (Just backend) = setEnv "TERSUS_PARSER" backend
-
 nativeSourceRecordLf :: IO TestResult
 nativeSourceRecordLf = do
-    ready <- NativeParser.runParserTool False ["return 1;"]
-    directory <- Native.cacheDirectory
-    case (ready, directory, File.writeFileRequest emptyDecls "") of
-        (Left err, _, _) -> pure (Just err)
-        (_, Error err, _) -> pure (Just err)
-        (_, _, Error err) -> pure (Just err)
-        (Right _, Ok home, Ok request) -> do
-            identity <- NativeParser.parserKey >>= \result -> case result of Error e -> fail e; Ok key -> pure key
-            let exe = home </> ("tersus-parser-" ++ identity)
-                unterminated = take (length request - 1) request
-            (code, out, err) <- Native.runWithInputFull exe unterminated
+    seed <- cachedFrontendSeed
+    case (seed, File.writeFileRequest emptyDecls "") of
+        (Error err, _) -> pure (Just err)
+        (_, Error err) -> pure (Just err)
+        (Ok exe, Ok request) -> do
+            let unterminated = take (length request - 1) request
+            (code, out, err) <- Native.runCommandWithInputFull exe ["parse"] unterminated
             pure $ case File.readFileRequest unterminated of
                 Ok _ -> Just "the malformed request control was unexpectedly valid"
                 Error _ -> if code == ExitSuccess && out == "1\n" && not (null err)
@@ -1424,7 +1409,7 @@ testNativeFiles = TestList "native-file-transport"
             Left e -> pure (Just e)
             Right declared -> do
                 let source = "// String in a comment is not a declaration\ns = \"λ🙂\"; return size(s.bytes);"
-                actual <- NativeParser.parseFileNative (locating declared) source
+                actual <- Oracle.parseFileNative (locating declared) source
                 pure (nativeFileVerdict True (locating declared) source actual)])
     , TestList "per-run-declaration-shadowing"
         [ nativeFileSequence "struct field order"
@@ -1469,8 +1454,8 @@ testNativeFiles = TestList "native-file-transport"
             , (True, "return clone(3);")
             ]
         ]
-    , TestCase "selected parseFileWith is native" $ withNativeBackend $
-        pure (nativeFileVerdict True (locating emptyDecls) source (NativeParser.parseFileWith (locating emptyDecls) source))
+    , TestCase "parseFileWith uses frontend parse mode" $
+        pure (nativeFileVerdict True (locating emptyDecls) source (Oracle.parseFileWith (locating emptyDecls) source))
     , TestCase "native source record requires terminal LF" nativeSourceRecordLf
     , testCase "tool failure is not a matching parser rejection" $
         testAssertEq (nativeFileVerdict False emptyDecls "import app { };" (Left "Parser tool failure: sentinel")) (Just "Parser tool failure: sentinel")
@@ -1553,11 +1538,11 @@ testNativeModuleLoader = TestList "native-module-loader"
         ]
     , TestList "compiler tool packages beside the validator and the libraries"
         [ TestCase path (toolPackageIsolation path)
-        | path <- ["lib/mir/emit/emit.tersus", "lib/mir/mir_reader/mir_reader.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", "lib/parser/parser.tersus", "lib/ast_reader/ast_reader.tersus"]
+        | path <- ["lib/mir/emit/emit.tersus", "lib/mir/mir_reader/mir_reader.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", "lib/ast_reader/ast_reader.tersus"]
         ]
     , TestList "AST tool package snapshots"
         [ nativeLoadCase path True (pure (loadFromEntry resolver path)) (\parser -> pure (loadFromEntryWith parser resolver path)) Nothing
-        | (path, files) <- [("lib/ast_reader/ast_reader.tersus", astReaderPackageFiles), ("lib/parser/parser.tersus", parserPackageFiles)]
+        | (path, files) <- [("lib/ast_reader/ast_reader.tersus", astReaderPackageFiles)]
         , let resolver = resolverFromFiles files
         ]
     , testCase "loader tool failure is not a matching rejection" $

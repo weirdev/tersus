@@ -298,7 +298,6 @@ originalGroups =
     , testOwnershipCodec
     , testDataCodec
     , testParser
-    , testParserOracle
     , testParserBootstrap
     , testParserBootstrapRepair
     , testParserUnicode

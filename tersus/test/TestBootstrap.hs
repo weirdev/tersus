@@ -15,7 +15,6 @@ import CacheLock (openTempFileCloexec)
 import System.FilePath (takeFileName, (</>))
 import System.Posix.Process (getProcessID)
 
-import qualified TersusParser
 import Seed (frontendSeedHash, frontendSeedSha256, frontendSeedUrl, runtimeSeedHash, runtimeSeedSha256, runtimeSeedUrl)
 import Bootstrap
 import Cli (Command (..), makesIr)
@@ -147,24 +146,19 @@ bootstrap = do
                     case built1 of
                         Error e -> pure (Just ("stage 1: " ++ e))
                         Ok one -> do
-                            parserSlot <- newEmptyMVar
                             fixpointSlot <- newEmptyMVar
                             erasureSlot <- newEmptyMVar
-                            _ <- boundedConcurrently 4
-                                [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
-                                , sameEmitter zero one >>= putMVar fixpointSlot
+                            _ <- boundedConcurrently 3
+                                [ sameEmitter zero one >>= putMVar fixpointSlot
                                 , checkSeedErasure zero one >>= putMVar erasureSlot
                                 , void (evaluate (validatedSource "return 0;"))
                                 ]
-                            nativeParser <- takeMVar parserSlot
                             fixpoint <- takeMVar fixpointSlot
                             erasure <- takeMVar erasureSlot
                             kept <- cache zero one
-                            pure $ case nativeParser of
-                                Left err -> Just ("native parser bootstrap smoke: " ++ err)
-                                Right _ -> case fixpoint of
-                                    [] -> firstFailure [selection, kept, erasure]
-                                    found -> Just (unlines (take 5 found))
+                            pure $ case fixpoint of
+                                [] -> firstFailure [selection, kept, erasure]
+                                found -> Just (unlines (take 5 found))
   where
     -- Stage 0 and stage 1 each expand and own the emitter's source and write its IR: the same owned MIR, the same IR, and that IR
     -- is the pinned seed, so the emitter built by stage 1 would be stage 1 again
@@ -279,7 +273,6 @@ cache zero one = do
             case primed of
                 Error e -> pure (Just e)
                 Ok initial -> do
-                    parserIdentity <- TersusParser.parserKey
                     names <- sort <$> listDirectory directory
                     before <- mapM (getModificationTime . (directory </>)) names
                     reusedZero <- cachedSeed
@@ -295,10 +288,8 @@ cache zero one = do
                             [ if text == fromStage1 && text == initial then Nothing else Just "the IR is not what stage 1 writes"
                             , testAssertEq (reusedZero, reusedOne) (Ok zero, Ok one)
                             , testAssertEq (afterNames, after) (names, before)
-                            , case parserIdentity of
-                                Error e -> Just e
-                                Ok key -> testAssertTrue (all (`elem` names)
-                                    ["seed-" ++ seedHash, "frontend-seed-" ++ frontendSeedHash, takeFileName one, "tersus-parser-" ++ key])
+                            , testAssertTrue (all (`elem` names)
+                                ["seed-" ++ seedHash, "frontend-seed-" ++ frontendSeedHash, takeFileName one])
                             ]
                         (Error e, _) -> Just e
                         (_, Error e) -> Just e

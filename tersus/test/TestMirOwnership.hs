@@ -12,7 +12,7 @@ import Mir
 import MirData (forNative, readProgram, writeOwnedProgramWithGhosts, writeProgramWithGhosts)
 import MirEval (MirValue (..), RunEnv (..), Outcome (..), runProgram, runProgramEnv)
 import TestOwnership (runOwned, usesArrays)
-import MirMono (monomorphizeForValidation)
+import MirMonoOracle (monomorphizeForValidation)
 import System.IO.Unsafe (unsafePerformIO)
 import MirLists (lowerLists)
 import MirHousekeeping (Tool (..), eraseGhosts, expandRefWrites, insertOwnership, monomorphizeWith, nativeProgram, ownershipTool, toolProgram, emitterEntry, verifyProgram)

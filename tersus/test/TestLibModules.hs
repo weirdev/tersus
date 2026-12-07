@@ -47,14 +47,7 @@ testLibModules =
         "testLibModules"
         [ TestList
             "the lib package standalone"
-            [ TestCase "bootstrap is independent of the production parser" $
-                bracket (lookupEnv "TERSUS_PARSER") restoreParser $ \_ -> do
-                    -- Run first in this cold group: an invalid backend must not
-                    -- affect the libraries needed to build the native parser.
-                    setEnv "TERSUS_PARSER" "unavailable-bootstrap-guard"
-                    _ <- evaluate (forceTestResult compiles)
-                    pure compiles
-            , testCase "it compiles" compiles
+            [ testCase "it compiles" compiles
             , testCase "implicit snapshots are the source files without an importing adapter" $
                 testAssertEq [lookup ("std/" ++ libraryPath name ++ ".tersus") libPackageFiles | (name, _) <- implicitSources]
                     [Just source | (_, source) <- implicitSources]
@@ -157,8 +150,6 @@ testLibModules =
     cloneTrait = stdName "core/ownership" "Clone"
     hashTrait = stdName "prelude" "Hash"
     dropTrait = stdName "core/ownership" "Drop"
-    restoreParser Nothing = unsetEnv "TERSUS_PARSER"
-    restoreParser (Just backend) = setEnv "TERSUS_PARSER" backend
     compiledRuns source expected = case compileSource source `bindResult` runProgram of
         Error err -> Just ("compiling and running failed: " ++ err)
         Ok result -> testAssertEq (fmap fromMirValue result) (Just expected)
@@ -203,8 +194,6 @@ nativeStorageModuleGroups =
                     <> testAssertEq (Set.difference coreStorageHelpers (Map.keysSet (M.progFunctions physical))) Set.empty
                 _ -> Just "could not load the source and physical std::core units"
         ]
-    , TestList "testNativeStorageModules:parser"
-        [testCase "parser owned MIR constructs before guest compilation" (bootstrapOwned "lib/parser/parser.tersus")]
     , TestList "testNativeStorageModules:emitter"
         [testCase "emitter owned MIR constructs before guest compilation" (bootstrapOwned "lib/mir/emit/emit.tersus")]
     ]

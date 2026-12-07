@@ -16,7 +16,7 @@ import qualified Mir as M
 import MirData (readCheckedLowered, writeOwnedProgram)
 import MirEval (MirValue (..))
 import MirHousekeeping (emitterForIdentity, emitterIdentity, guardEmitterDirectory, ownedWith, ownedContentKey)
-import MirMono (monomorphizeForValidation)
+import MirMonoOracle (monomorphizeForValidation)
 import MirPass (programData, runPassWith, runValidationEncodePassWith, runValidationNotePassWith, validationEncodeRequest, validationMonoRequest, validationNoteRequest)
 import qualified Native
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)

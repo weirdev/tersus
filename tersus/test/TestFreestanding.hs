@@ -30,7 +30,7 @@ import Freestanding
     , hostTarget
     , requireFreestandingTarget
     )
-import MirHousekeeping (cachedParser, emitFusedWith)
+import MirHousekeeping (emitFusedWith)
 import Native (runCommandWithInputFull, runtimeSeedBytes, runtimeSeedFile, seedBytes)
 import Pipeline (compileSourceNoPrelude, prepareForNative, validatedSourceNoPrelude)
 import Seed (cachedFrontendSeed)
@@ -804,7 +804,6 @@ testFreestanding =
                     [ checkTool "emitter-seed" cachedSeed
                     , checkTool "emitter" cachedEmitter
                     , checkTool "frontend-seed" cachedFrontendSeed
-                    , checkTool "parser" cachedParser
                     ]
                 pure $ case [e | Just e <- results] of
                     e : _ -> Just e
