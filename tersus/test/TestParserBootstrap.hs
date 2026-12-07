@@ -1,4 +1,4 @@
-module TestParserBootstrap (testParserBootstrap, withParserBootstrapFixture, bootstrapOverlapAllowed) where
+module TestParserBootstrap (testParserBootstrap, testParserBootstrapRepair, withParserBootstrapFixture, bootstrapOverlapAllowed) where
 
 import Control.Concurrent (MVar, forkFinally, killThread, myThreadId, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, threadDelay)
 import Control.Concurrent.MVar (modifyMVar, swapMVar, tryPutMVar, tryReadMVar)
@@ -55,7 +55,8 @@ withDirectory use = bracket make removeDirectoryRecursive use
         pure home
 
 data BootstrapFixture = BootstrapFixture
-    { fixtureDirectory :: FilePath
+    { fixtureGroup :: String
+    , fixtureDirectory :: FilePath
     , phasePairResults :: Maybe (MVar (Maybe (TestResult, TestResult)))
     }
 
@@ -70,15 +71,16 @@ bootstrapOverlapAllowed child jobs processors names parentDispatch =
         && (if child then parentDispatch else jobs >= 2)
 
 withParserBootstrapFixture :: String -> Bool -> IO a -> IO a
-withParserBootstrapFixture _group overlap action = do
+withParserBootstrapFixture group overlap action = do
     mode <- lookupEnv "TERSUS_PARSER_BOOTSTRAP_WORKER"
     case mode of
         Just name | name `elem` ["emitter-corrupt", "parser-corrupt", "parser-missing", "interpreted-corrupt",
             "clang-missing", "haskell-refused", "cold", "concurrent", "reuse", "snapshot-authority", "repair", "emitter-repair"] -> action
         Just name -> fail ("unknown parser bootstrap worker: " ++ name)
         Nothing -> withDirectory $ \home -> do
-            results <- if overlap then Just <$> newMVar Nothing else pure Nothing
-            bracket (swapMVar fixtureHome (Just (BootstrapFixture home results))) restoreHome $ \_ ->
+            let usePair = overlap || group == "testParserBootstrapRepair"
+            results <- if usePair then Just <$> newMVar Nothing else pure Nothing
+            bracket (swapMVar fixtureHome (Just (BootstrapFixture group home results))) restoreHome $ \_ ->
                 bracket (swapMVar coldReuseResults Nothing) restoreResults (const action)
   where
     restoreHome previous = swapMVar fixtureHome previous >> pure ()
@@ -93,18 +95,30 @@ coldCacheHome = do
 
 primingSource :: IO (Either String FilePath)
 primingSource = do
-    (cold, _, _) <- coldAndReuse
-    case cold of
-        Just e -> pure (Left ("priming requires a successful cold worker: " ++ e))
-        Nothing -> Right . (</> "tersus") <$> coldCacheHome
+    fixture <- readMVar fixtureHome
+    case fixtureGroup <$> fixture of
+        Just "testParserBootstrapRepair" -> do
+            _ <- prepareBootstrap
+            emitter <- Housekeeping.cachedEmitter
+            dir <- cacheDirectory
+            pure $ case (emitter, dir) of
+                (Error e, _) -> Left e
+                (_, Error e) -> Left e
+                (Ok _, Ok ready) -> Right ready
+        _ -> do
+            (cold, _, _) <- coldAndReuse
+            case cold of
+                Just e -> pure (Left ("priming requires a successful cold worker: " ++ e))
+                Nothing -> Right . (</> "tersus") <$> coldCacheHome
 
 worker :: String -> FilePath -> [(String, String)] -> IO (ExitCode, String, String)
 worker mode home overrides = timed ("worker " ++ mode) $ do
     self <- getExecutablePath
     inherited <- getEnvironment
-    let changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
+    let targetGroup = if mode `elem` ["emitter-corrupt", "repair", "emitter-repair"] then "testParserBootstrapRepair" else "testParserBootstrap"
+        changed = ("TERSUS_PARSER_BOOTSTRAP_WORKER", mode) : ("XDG_CACHE_HOME", home) : overrides
         environment = changed ++ [(key, value) | (key, value) <- inherited, key `notElem` map fst changed, key /= "TERSUS_PARSER"]
-        command = (proc self ["testParserBootstrap", "--child", "+RTS", "-N2", "-qg", "-c", "-A64m", "-n4m", "-RTS"])
+        command = (proc self [targetGroup, "--child", "+RTS", "-N2", "-qg", "-c", "-A64m", "-n4m", "-RTS"])
             {env = Just environment, create_group = True, std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
     withSpawnedProcess command $ \(input, output, errors, process) -> mask $ \restore -> (do
         pid <- getPid process >>= maybe (fail "bootstrap worker has no process group") pure
@@ -759,9 +773,17 @@ testParserBootstrap = TestList "testParserBootstrap"
         , bootstrapCase "no clang is an explicit F0 tool failure" (failureCase "clang-missing" "Could not run clang")
         , bootstrapCase "retired haskell backend is refused" (failureCase "haskell-refused" "expected native or interpreted")
         ]
-    , bootstrapCase "default whole Pipeline refuses failed native bootstrap" (failureCase "emitter-corrupt" "bootstrap/emitter.sha256")
-    , bootstrapCase "public emitter bootstrap failures repair before tool and library CAF initialization" emitterRetryStages
-    , bootstrapCase "same-process transient failures repair without stale library or executable caches" retryStages
     , bootstrapCase "bootstrap fingerprints cover the complete compiler library manifest" bootstrapLibraryHash
     , bootstrapCase "isolated phase overlap retains failure attribution, private homes and cancellation" overlapControls
+    ]
+
+-- Repair and refusal checks run in private copies of the runner's warm tool cache so they do not
+-- extend the genuinely cold testParserBootstrap shard serially after the cold pair finishes.
+testParserBootstrapRepair :: Test
+testParserBootstrapRepair = TestList "testParserBootstrapRepair"
+    [ TestParallel "repair and refusal"
+        [ bootstrapCase "default whole Pipeline refuses failed native bootstrap" (failureCase "emitter-corrupt" "bootstrap/emitter.sha256")
+        , bootstrapCase "public emitter bootstrap failures repair before tool and library CAF initialization" emitterRetryStages
+        , bootstrapCase "same-process transient failures repair without stale library or executable caches" retryStages
+        ]
     ]
