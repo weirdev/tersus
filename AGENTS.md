@@ -240,9 +240,11 @@ Work from `tersus/`.
 - Production parsing is in process in the elaborator written in Tersus, which
   imports the parser's grammar (`lib/parser/syntax/`) and also answers the
   standalone parser file protocol via `parse` mode (`frontend-seed parse`);
-  `TersusParser.hs` and standalone `lib/parser/parser.tersus` are retired.
-  Snapshot import prefixes use F0's `parse` mode (`cachedFrontendSeed`), and
-  the builtin table lives directly in `lib/elaborate/builtintable.tersus`
+  `TersusParser.hs` and standalone `lib/parser/parser.tersus` are retired, and
+  `ParserSeed.hs` and `FileParserProtocol.hs` live only in `test/` for parser
+  protocol tests. Filesystem snapshot capture (`Modules.captureFilesystemInput`)
+  runs natively in process in F0's `snapshot` mode (`lib/elaborate/snapshotcapture.tersus`),
+  and the builtin table lives directly in `lib/elaborate/builtintable.tersus`
   (`builtins default` on requests and `frontend-seed builtins`); there is no
   separate parser seed, no `BuiltinRegistry.hs` / `StdLibDefs.hs`, and no
   Haskell grammar or fallback. Building Haskell needs no clang or network; the
