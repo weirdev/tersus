@@ -4,13 +4,7 @@ import Data.List (nub, sort)
 import ElaboratorTool (bootstrapLoader)
 import qualified Modules as Mod
 import qualified PackageCompile
-import PreludeSource (toolPackageFiles, parserPackageFiles)
-import qualified TersusParser
-import qualified MirHousekeeping
-import MirData (writeOwnedProgram)
-import Seed (compilerSnapshotHash)
-import Native (runtimeIdentity)
-import Hash (fingerprint)
+import PreludeSource (toolPackageFiles)
 import DataCodec (parseLine, tokenize, typeP, typeTokens)
 import MirEval (fromMirValue, runProgramEnv, RunEnv (..), Outcome (..))
 import Syntax (Value (..))
@@ -21,7 +15,6 @@ import Utils
 entries :: [FilePath]
 entries =
     [ "lib/ast_reader/ast_reader.tersus"
-    , "lib/parser/parser.tersus"
     , "lib/mir/reader/reader.tersus"
     , "lib/mir/mir_reader/mir_reader.tersus"
     , "lib/mir/emit/emit.tersus"
@@ -165,21 +158,6 @@ testDataCodec :: Test
 testDataCodec = TestList "testDataCodec"
     [ TestCase "boxed closure keys agree and distinguish nominal, plain and contracted signatures" boxedKeyParity
     , TestList "canonical shared imports" [testCase entry (sharing entry) | entry <- entries]
-    , TestCase "parser cache covers the complete package snapshot" $ do
-        producer <- MirHousekeeping.emitterKey
-        actual <- TersusParser.parserKey
-        let hash files = fingerprint ([compilerSnapshotHash] ++ concatMap (\(path, source) -> [path, source]) files ++ [runtimeIdentity])
-            original = hash parserPackageFiles
-            changed target = [(path, source ++ if path == target then "\n" else "") | (path, source) <- parserPackageFiles]
-            manifest = testAssertTrue (all (\(path, _) -> hash (changed path) /= original) parserPackageFiles)
-        pure $ case (producer, actual, TersusParser.ownedParserProgram) of
-            -- (the owned input is written with its checked facts, as MirHousekeeping.prepareProgram writes it)
-            (Ok emitter, Ok key, Ok program) -> case writeOwnedProgram program of
-                Error e -> Just e
-                Ok input -> firstFailure [testAssertEq key (MirHousekeeping.ownedContentKey emitter input []), manifest]
-            (Error e, _, _) -> Just e
-            (_, Error e, _) -> Just e
-            (_, _, Error e) -> Just e
     , TestCase "numeric, escaping and truncated-type refusals" readerBounds
     , TestCase "named type tokens and escaped bytes remain exact" writerMetadata
     , testCase "contract function types round trip and malformed ones are refused (Haskell)" haskellContractTypes

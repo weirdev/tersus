@@ -24,7 +24,6 @@ import InterfaceData (readInterface, writeInterface)
 import LibPackage (LibPackage (..), libPackage)
 import Cli (World (..), noWorld, runProgramIn)
 import qualified ParserSeed
-import qualified TersusParser
 import qualified Mir as M
 import MirData (writeProgram)
 import MirHousekeeping (insertOwnership)
@@ -57,7 +56,7 @@ corpusUnits :: IO [[(String, Result [Statement] String)]]
 corpusUnits = do
     paths <- concat <$> mapM files ["examples", "examples/rejected", "lib"]
     fromFiles <- mapM (\p -> (,) p <$> readFile p) paths
-    let packages = ["lib/parser/parser.tersus", readerPath, validationEntry]
+    let packages = [readerPath, validationEntry]
         packageTrees entry = case Mod.loadFromEntry (Mod.resolverFromFiles (if entry == validationEntry then validationPackageFiles else toolPackageFiles)) entry of
             Left err -> [(entry, Error err)]
             Right (Mod.PackageResult pkg) -> [(Mod.loadedFilePath file, Ok (fileBody (Mod.loadedParsed file))) | modu <- Mod.packageModules pkg, file <- Mod.loadedModuleFiles modu]
@@ -155,7 +154,7 @@ packageLoweredRoundTrips = pure $ firstFailure
     [case toolLowered entry of
         Error err -> Just err
         Ok modules -> firstFailure (map loweredRoundTrip modules)
-    | entry <- [readerPath, "lib/parser/parser.tersus", validationEntry]]
+    | entry <- [readerPath, validationEntry]]
 
 -- Every interface the compiler makes of the compiler's own packages and libraries
 toolInterfaces :: Result [ModuleInterface] String
@@ -169,7 +168,7 @@ toolInterfaces =
         Right _ -> Error "not a package"
 
 toolEntries :: [FilePath]
-toolEntries = [readerPath, "lib/parser/parser.tersus", "lib/mir/emit/emit.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", validationEntry]
+toolEntries = [readerPath, "lib/mir/emit/emit.tersus", "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", validationEntry]
 
 interfaceText :: ModuleInterface -> String
 interfaceText iface = case writeInterface iface of
@@ -513,14 +512,11 @@ buildAstReaderExe = do
     case snapshot of
         Left err -> pure (Error err)
         Right captured@(_, _, input) -> do
-            backend <- lookupEnv "TERSUS_PARSER"
-            parser <- TersusParser.parserKey
             seed <- cachedSeed
-            case (parser, seed) of
-                (Error e, _) -> pure (Error e)
-                (_, Error e) -> pure (Error e)
-                (Ok identity, Ok compiler) -> do
-                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, seedHash, runtimeIdentity]
+            case seed of
+                Error e -> pure (Error e)
+                Ok compiler -> do
+                    key <- nativeCacheKey [input, compilerSnapshotHash, seedHash, runtimeIdentity]
                     let build completeKey output = do
                             owned <- sharedProgram "ast-reader-owned" completeKey $ do
                                 checked <- cachedFilesystemSnapshot "program" captured

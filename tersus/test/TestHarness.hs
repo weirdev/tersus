@@ -814,11 +814,10 @@ cacheFileFor identity stage source = do
 cacheBuildScope :: IO (Maybe String)
 cacheBuildScope = do
     build <- executableBuildIdentity
-    backend <- lookupEnv "TERSUS_PARSER"
     path <- lookupEnv "PATH"
     overrides <- mapM seedIdentity
         [("TERSUS_SEED_FILE", seedSha256), ("TERSUS_FRONTEND_SEED_FILE", frontendSeedSha256), ("TERSUS_RUNTIME_SEED_FILE", runtimeSeedSha256)]
-    pure $ (\b seeds -> show (b, backend, path, seeds)) <$> build <*> sequence overrides
+    pure $ (\b seeds -> show (b, path, seeds)) <$> build <*> sequence overrides
   where
     seedIdentity (variable, expected) = do
         override <- lookupEnv variable

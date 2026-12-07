@@ -9,7 +9,7 @@ import MirEval (MirValue (..), runNamedFunction)
 import ParsedFile (emptyDecls, fileBody)
 import qualified ParserSeed
 import PreludeSource (parserUnicodeSource)
-import qualified TersusParser
+import qualified ParserSeed
 import Syntax (Expression (..), Statement (..), Value (..))
 import TestHarness
 import Utils
@@ -74,7 +74,7 @@ identifier cp letter = do
     let name = [chr cp]
         source = name ++ " = 1; return " ++ name ++ ";"
         expected = [Assign name (Val (VInt 1)), Return (Var name)]
-    native <- TersusParser.parseFileNative emptyDecls source
+    native <- ParserSeed.parseFileNative emptyDecls source
     let production = parseStandalone source
     pure $ case (native, production) of
         (Left e, _) | ParserSeed.toolFailure e -> Just e

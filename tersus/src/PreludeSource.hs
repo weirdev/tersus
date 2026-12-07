@@ -19,7 +19,6 @@ module PreludeSource
     , stdPackageSource
     , mirPackageFiles
     , elaboratePackageFiles
-    , parserPackageFiles
     , parserUnicodeSource
     , astReaderPackageFiles
     , toolPackageFiles
@@ -469,14 +468,6 @@ parserUnicodeSource =
         lift contents
      )
 
-parserPackageFiles :: [(FilePath, String)]
-parserPackageFiles = dataPackageFiles ++
-    $( do
-        let paths = ["lib/parser/package.tersus", "lib/parser/parser.tersus", "lib/parser/syntax/syntax.tersus"]
-        files <- mapM (\path -> do addDependentFile path; contents <- runIO (readFile path); pure (path, contents)) paths
-        lift files
-     )
-
 astReaderPackageFiles :: [(FilePath, String)]
 astReaderPackageFiles = dataPackageFiles ++
     $( do
@@ -495,4 +486,4 @@ elaboratePackageFiles = dataPackageFiles ++
      )
 
 toolPackageFiles :: [(FilePath, String)]
-toolPackageFiles = mirPackageFiles ++ parserPackageFiles ++ astReaderPackageFiles
+toolPackageFiles = mirPackageFiles ++ astReaderPackageFiles

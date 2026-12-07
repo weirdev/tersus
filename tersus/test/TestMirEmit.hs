@@ -13,7 +13,6 @@ import Bootstrap (compilerSnapshotHash, emitWith, llvmOfOwned)
 import Native (runtimeIdentity)
 import qualified Modules
 import Native (buildExecutableFast, cachedProgram)
-import qualified TersusParser
 
 import Cli (World (..), noWorld, runProgramIn)
 import Compile (lowerSource)
@@ -413,14 +412,11 @@ outlineDispatch = withEmitter $ \exe -> do
         Right _ | same -> (`bindResult` (readProgram . snd)) <$> prepareEmitterInput
         Right captured -> cachedFilesystemSnapshot "owned" captured
     input <- mirDataOf "fn double(n: Int) -> Int { return n + n; }; return double(3);"
-    backend <- lookupEnv "TERSUS_PARSER"
-    parser <- TersusParser.parserKey
-    case (loaded, input, parser, snapshot) of
-        (Error e, _, _, _) -> pure (Just e)
-        (_, Error e, _, _) -> pure (Just e)
-        (_, _, Error e, _) -> pure (Just e)
-        (_, _, _, Left e) -> pure (Just e)
-        (Ok program, Ok text, Ok identity, Right (_, _, snapshotInput)) -> case Map.lookup "outline" (progFunctions program) of
+    case (loaded, input, snapshot) of
+        (Error e, _, _) -> pure (Just e)
+        (_, Error e, _) -> pure (Just e)
+        (_, _, Left e) -> pure (Just e)
+        (Ok program, Ok text, Right (_, _, snapshotInput)) -> case Map.lookup "outline" (progFunctions program) of
             Nothing -> pure (Just "the emitter has no outline function")
             Just fn -> case Map.lookup (BlockId 0) (fnBlocks fn) of
                 Nothing -> pure (Just "outline has no entry block")
@@ -433,7 +429,7 @@ outlineDispatch = withEmitter $ \exe -> do
                                 (fnBlocks fn)
                             }
                         instrumented = program{progFunctions = Map.insert "outline" marked (progFunctions program)}
-                        inputs = [snapshotInput, writeProgram instrumented, show backend, compilerSnapshotHash, identity, runtimeIdentity, "-O0"]
+                        inputs = [snapshotInput, writeProgram instrumented, compilerSnapshotHash, runtimeIdentity, "-O0"]
                         build output = do
                             ir <- llvmOfOwned instrumented
                             case ir of

@@ -253,7 +253,6 @@ measuredWeights =
     , ("testHostValidation:mirErase", 89)
     , ("testHostValidation:mirReader", 51)
     , ("testHostValidation:mirVerify", 108)
-    , ("testHostValidation:parser", 235)
     , ("testIfJoin", 38)
     , ("testInferredInvariants", 26)
     , ("testIntRange", 16)
@@ -314,7 +313,6 @@ measuredWeights =
     , ("testNativeStorageModules:contracts", 9)
     , ("testNativeStorageModules:emitter", 279)
     , ("testNativeStorageModules:helpers", 13)
-    , ("testNativeStorageModules:parser", 94)
     , ("testOwnership", 243)
     , ("testOwnershipCodec", 66)
     , ("testOwnershipInterpreted", 185)
@@ -334,7 +332,6 @@ measuredWeights =
     , ("testParser:4/4", 79)
     , ("testParserBootstrap", 700)
     , ("testParserBootstrapRepair", 680)
-    , ("testParserOracle", 49)
     , ("testParserUnicode", 21)
     , ("testPhase1Cache", 97)
     , ("testPhase1Packages", 25)
@@ -441,7 +438,6 @@ measuredPeaksMiB =
     , ("testHostValidation:mirErase", 1536)
     , ("testHostValidation:mirReader", 1536)
     , ("testHostValidation:mirVerify", 1792)
-    , ("testHostValidation:parser", 3072)
     , ("testIfJoin", 2816)
     , ("testInferredInvariants", 2816)
     , ("testIntRange", 2816)
@@ -494,7 +490,6 @@ measuredPeaksMiB =
     , ("testNativeErgonomics", 2560)
     , ("testNativeStorageModules:emitter", 10752)
     , ("testNativeStorageModules:helpers", 2816)
-    , ("testNativeStorageModules:parser", 3328)
     , ("testOwnership", 3072)
     , ("testOwnershipCodec", 5376)
     , ("testOwnershipInterpreted", 9728)
@@ -513,7 +508,6 @@ measuredPeaksMiB =
     , ("testParser:4/4", 4352)
     , ("testParserBootstrap", 11008)
     , ("testParserBootstrapRepair", 4096)
-    , ("testParserOracle", 4352)
     , ("testParserUnicode", 2816)
     , ("testPhase1Cache", 7424)
     , ("testPhase1Packages", 2816)
@@ -619,7 +613,6 @@ splitTestGroups count original
         path | "linked emitter" `elem` path -> 60
         path | "validator package keeps bare helpers and reference calls never run driver main" `elem` path -> 250
         path | "late top-level definitions consume expression types once" `elem` path && last path == "0" -> 110
-        path | "native-module-loader" `elem` path && "lib/parser/parser.tersus" `elem` path -> 85
         path | "lib/mir/emit/emit.tersus" `elem` path || "lib/mir/mir_reader/mir_reader.tersus" `elem` path -> 30
         path | "the IR of a loop, interpreted" `elem` path || "raw lists and Boxes library" `elem` path -> 30
         path | "products" `elem` path && last path == "3" -> 70
@@ -710,11 +703,11 @@ testScheduling names batches = TestList "testScheduling"
         routingProbe ["-j", "4", "--shard", "999/999", "testSharedCacheProbe"] Nothing False True
     , testCase "all registered group names are unique" $
         testAssertEq (length names) (length (unique names))
-    , testCase "the native-storage alias selects all four independent groups" $
+    , testCase "the native-storage alias selects all three independent groups" $
         testAssertEq (filter ("testNativeStorageModules:" `isPrefixOf`) names)
-            ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "parser", "emitter"]]
+            ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "emitter"]]
         <> testAssertEq (selectGroupNames (Arguments Nothing ["testNativeStorageModules"] False Nothing) names)
-            (Right ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "parser", "emitter"]])
+            (Right ["testNativeStorageModules:" ++ suffix | suffix <- ["helpers", "contracts", "emitter"]])
     , testCase "every group belongs to exactly one shard for every tested count" $
         testAssertTrue (all complete [1 .. length names + 1])
     , testCase "the CI shards reserve the last three for the bootstrap groups, one each" $
@@ -885,7 +878,7 @@ testScheduling names batches = TestList "testScheduling"
     , testCase "the host runner's groups launch once, with estimated memory within the budget whenever two run" $
         case selectGroupNames (Arguments Nothing ["testHostValidation"] False Nothing) names of
             Right host -> let trace = admissionTrace host
-                 in testAssertTrue (length host == 7 && sort [name | (_, _, _, name) <- trace] == sort host
+                 in testAssertTrue (length host == 6 && sort [name | (_, _, _, name) <- trace] == sort host
                     && all (\(_, running, used, _) -> running < 2 || used <= memoryBudgetMiB) trace)
             Left e -> Just e
     , testCase "naming an opt-in group with a shard is refused" $

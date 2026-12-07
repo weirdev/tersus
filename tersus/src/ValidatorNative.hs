@@ -35,7 +35,7 @@ import qualified Mir as M
 import CacheLock (copyFileCloexec, openLockHandle, openTempFileCloexec)
 import Hash (fingerprint, fingerprintBytes)
 import MirHousekeeping (BootstrapInputs, bootstrapInputs, bootstrapInputsFor, cachedEmitter, cachedEmitterUsing,
-    cachedParser, cachedSourceEmitterUsing, cachedUncheckedValidatorFromUsing, emitterIdentity, emitterIdentityUsing,
+    cachedSourceEmitterUsing, cachedUncheckedValidatorFromUsing, emitterIdentity, emitterIdentityUsing,
     emitterForIdentityUsing, guardEmitterDirectory, cachedEmitterContentKeyFor, prepareValidatorForUsing,
     nativeStorageUsing, prepareBootstrapUsing, prepareBootstrapSelecting, prepareColdToolInputs, cachedPreparedInput,
     bootstrapPackageLoader, bootstrapLibraries)
@@ -686,7 +686,6 @@ warmNativeTools = do
             built <- parallelBuilds
                 [ mapResult (const ()) <$> cachedEmitter
                 , mapResult (const ()) <$> validatorExecutable
-                , mapResult (const ()) <$> cachedParser
                 ]
             pure $ case [e | Error e <- built] of
                 e : _ -> Error e

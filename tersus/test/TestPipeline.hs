@@ -38,7 +38,7 @@ import qualified Data.Map as Map
 import Cli
 import Modules (LoadResult (..))
 import qualified Modules
-import PreludeSource (parserPackageFiles, stdName)
+import PreludeSource (stdName)
 import qualified Mir as M
 import MirEval
 import MirHousekeeping (eraseGhosts, toolProgram, validationEntry, verifyProgram)
@@ -79,9 +79,7 @@ testExampleFile path expectation = TestCase path $ do
     lowered <- case root of
         Nothing -> compileSource <$> readFile path
         Just _ -> do
-            loaded <- if path == "lib/parser/parser.tersus"
-                then pure (Modules.loadFromEntry (Modules.resolverFromFiles parserPackageFiles) path)
-                else loadFromFilesystem path
+            loaded <- loadFromFilesystem path
             case loaded of
                 Left err -> pure (Error err)
                 Right (PackageResult pkg) -> pure (compileModulesToProgram (Modules.packageSnapshot pkg))
@@ -117,8 +115,7 @@ testModulesPackageExample = TestCase "examples/modules/app/main.tersus" $ do
 -- Each is a group of its own: compiled in one process, they held 13 GiB at once.
 hostPrograms :: [(String, FilePath)]
 hostPrograms =
-    [ ("parser", "lib/parser/parser.tersus")
-    , ("astReader", "lib/ast_reader/ast_reader.tersus")
+    [ ("astReader", "lib/ast_reader/ast_reader.tersus")
     , ("mirReader", "lib/mir/mir_reader/mir_reader.tersus")
     , ("mirVerify", "lib/mir/mir_verify/mir_verify.tersus")
     , ("mirErase", "lib/mir/mir_erase/mir_erase.tersus")
@@ -189,9 +186,7 @@ hostSnapshot path
                 Modules.InPackage{} -> Right (Modules.withInstalledStd snap)
                 Modules.Standalone{} -> Left "not a package"
     | otherwise = do
-        loaded <- if path == "lib/parser/parser.tersus"
-            then pure (Modules.loadFromEntry (Modules.resolverFromFiles parserPackageFiles) path)
-            else loadFromFilesystem path
+        loaded <- loadFromFilesystem path
         pure $ loaded >>= \result -> case result of
             PackageResult pkg -> Right (Modules.packageSnapshot pkg)
             _ -> Left "not a package"

@@ -110,9 +110,8 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `needsValidationMono`, `retainValidationTemplates`), the wire
     deserializer (`deserializeWireFunction`), and the interpreted validator
     entry points (`validateMirSubset`, `validateByTersus`) backed by the
-    native encoder. `pass validation-mono` and
-    `MirMono.monomorphizeForValidation` remain only for standalone
-    validation-mono parity tests.
+    native encoder. `MirMono.hs` is retired (`MirMonoOracle` in `test/` holds
+    the pure validation-mono reference for tests).
     `mir/link/` uses the same complete MIR3 codec for `pass link`; the Haskell
     `Link` wrapper uses the pinned emitter seed to avoid cycling through stage 1.
     `TestLink` checks canonical MIR3 fingerprints and exact Link refusals.
@@ -240,13 +239,13 @@ Work from `tersus/`.
   seed file the running compiler is using.
 - Production parsing is in process in the elaborator written in Tersus, which
   imports the parser's grammar (`lib/parser/syntax/`) and also answers the
-  standalone parser file protocol via `parse` mode (`frontend-seed parse`); the
-  standalone parser executable P1 (`lib/parser/parser.tersus`) remains for
-  parser tests. Snapshot import prefixes use F0's `parse` mode
-  (`cachedFrontendSeed`), and the builtin table lives directly in
-  `lib/elaborate/builtintable.tersus` (`builtins default` on requests and
-  `frontend-seed builtins`); there is no separate parser seed, no
-  `BuiltinRegistry.hs` / `StdLibDefs.hs`, and no Haskell grammar or fallback. Building Haskell needs no clang or network; the
+  standalone parser file protocol via `parse` mode (`frontend-seed parse`);
+  `TersusParser.hs` and standalone `lib/parser/parser.tersus` are retired.
+  Snapshot import prefixes use F0's `parse` mode (`cachedFrontendSeed`), and
+  the builtin table lives directly in `lib/elaborate/builtintable.tersus`
+  (`builtins default` on requests and `frontend-seed builtins`); there is no
+  separate parser seed, no `BuiltinRegistry.hs` / `StdLibDefs.hs`, and no
+  Haskell grammar or fallback. Building Haskell needs no clang or network; the
   first language parse needs clang and verified frontend/emitter/runtime seeds
   (`TERSUS_FRONTEND_SEED_FILE`, `TERSUS_SEED_FILE`, `TERSUS_RUNTIME_SEED_FILE`).
 - `stack test`: run the custom Haskell test harness in `test/TestTersus.hs`,

@@ -31,9 +31,9 @@ import MirHousekeeping (emitterEntry, toolProgram, toolProgramWith, validationEn
 import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWithArtifacts, readProcessOutput, runCommandWithInputFull, runWithInputFull)
 import ParsedFile (emptyDecls)
 import Pipeline (checkSourceInput)
+import qualified AstData as A
 import PreludeSource (frontendSeedSha256, frontendSeedSources)
 import Seed (cachedFrontendSeed, frontendSeedBytes, frontendSeedHash)
-import TersusParser (parserExecutable, parserToolInput)
 import TestHarness
 import Utils
 
@@ -291,7 +291,7 @@ toolsAgree = do
             let libraries = compileLibPackageWith (nativeLoader exe)
             firstFailure <$> boundedConcurrently 2 [same exe libraries entry | entry <- entries]
   where
-    entries = [emitterEntry, "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", "lib/parser/parser.tersus", "lib/ast_reader/ast_reader.tersus", validationEntry]
+    entries = [emitterEntry, "lib/mir/mir_verify/mir_verify.tersus", "lib/mir/mir_erase/mir_erase.tersus", "lib/ast_reader/ast_reader.tersus", validationEntry]
     same exe libraries entry = do
         pair <- boundedConcurrently 2
             [ Left <$> evaluate (toolProgramWith (nativeLoader exe) libraries entry)
@@ -321,35 +321,58 @@ kept = do
 frontendParseModeAgrees :: IO TestResult
 frontendParseModeAgrees = do
     frontend <- cachedFrontendSeed
-    parser <- parserExecutable
-    case (frontend, parser) of
-        (Error e, _) -> pure (Just ("frontend seed: " ++ e))
-        (_, Error e) -> pure (Just ("parser executable: " ++ e))
-        (Ok f0, Ok p1) -> do
+    case frontend of
+        Error e -> pure (Just ("frontend seed: " ++ e))
+        Ok f0 -> do
             let sample = "import foo::bar { baz };\nstruct S { x: Int };\nfn f(s: S) -> Int { return s.x + 1; };\nreturn f(S { x: 41 });\n"
                 badSample = "fn f( -> Int { return 1; };\n"
                 fragmentReq kind src =
                     mapResult (\fileInput -> "tersus-fragment-parse 1\nfragment " ++ kind ++ "\n" ++ drop (length "tersus-file-parse 1\n") fileInput)
                         (File.writeFileRequest emptyDecls src)
-                req label (Error e) = pure (Just (label ++ ": request encode failed: " ++ e))
-                req label (Ok input) = compareRaw label f0 p1 input
+                streamReq locate segs =
+                    let encoded = map encodeUtf8 segs
+                     in "tersus-parse 1\n" ++ (if locate then "1 " else "0 ") ++ show (length encoded) ++ "\n"
+                            ++ concatMap (\s -> show (length s) ++ "\n" ++ s) encoded
+                runReq label input check = do
+                    (code, out, err) <- runCommandWithInputFull f0 ["parse"] input
+                    pure (check label code out err)
+                req label encoded check = case encoded of
+                    Error e -> pure (Just (label ++ ": request encode failed: " ++ e))
+                    Ok input -> runReq label input check
+                okAst label code out err = case (code, err) of
+                    (ExitSuccess, "") -> case A.readParsed out of
+                        Ok _ -> Nothing
+                        Error e -> Just (label ++ ": invalid AST: " ++ e)
+                    _ -> Just (label ++ ": failed: " ++ show (code, err))
+                okFile label code out err = case (code, err) of
+                    (ExitSuccess, "") -> case File.readParsedFile out of
+                        Ok _ -> Nothing
+                        Error e -> Just (label ++ ": invalid parsed file: " ++ e)
+                    _ -> Just (label ++ ": failed: " ++ show (code, err))
+                okImports label code out err = case (code, err) of
+                    (ExitSuccess, "") -> case File.readImportPrefix out of
+                        Ok [_] -> Nothing
+                        other -> Just (label ++ ": unexpected import prefix: " ++ show other)
+                    _ -> Just (label ++ ": failed: " ++ show (code, err))
+                okNames label code out err = case (code, err) of
+                    (ExitSuccess, "") -> case File.readDeclarationNames out of
+                        Ok names | "S" `elem` names -> Nothing
+                        other -> Just (label ++ ": unexpected declaration names: " ++ show other)
+                    _ -> Just (label ++ ": failed: " ++ show (code, err))
+                refused label code out err = case code of
+                    ExitSuccess | out == "1\n" && not (null err) -> Nothing
+                    ExitFailure _ -> Nothing
+                    _ -> Just (label ++ ": expected refusal, got " ++ show (code, take 80 out, err))
             firstFailure <$> sequence
-                [ req "file-parse ok" (File.writeFileRequest emptyDecls sample)
-                , req "file-parse syntax error" (File.writeFileRequest emptyDecls badSample)
-                , req "import-prefix" (File.writeImportPrefixRequest sample)
-                , req "declaration-names" (File.writeDeclarationNamesRequest sample)
-                , req "fragment expression" (fragmentReq "expression" "1 + 2 * 3")
-                , req "fragment statement" (fragmentReq "statement" "x = 1; return x;")
-                , compareRaw "stream parse" f0 p1 (parserToolInput True ["fn g(n: Int) -> Int { return n; };", "return g(7);"])
-                , compareRaw "bad parse header" f0 p1 "not-a-parser-header\n"
+                [ req "file-parse ok" (File.writeFileRequest emptyDecls sample) okFile
+                , req "file-parse syntax error" (File.writeFileRequest emptyDecls badSample) refused
+                , req "import-prefix" (File.writeImportPrefixRequest sample) okImports
+                , req "declaration-names" (File.writeDeclarationNamesRequest sample) okNames
+                , req "fragment expression" (fragmentReq "expression" "1 + 2 * 3") okFile
+                , req "fragment statement" (fragmentReq "statement" "return 1") okFile
+                , runReq "stream parse" (streamReq True ["fn g(n: Int) -> Int { return n; };", "return g(7);"]) okAst
+                , runReq "bad parse header" "not-a-parser-header\n" refused
                 ]
-  where
-    compareRaw label f0 p1 input = do
-        got <- runCommandWithInputFull f0 ["parse"] input
-        want <- runWithInputFull p1 input
-        pure $ if got == want
-            then Nothing
-            else Just (label ++ ": frontend parse mode diverged from source parser\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
 
 frontendBuiltinsAgrees :: IO TestResult
 frontendBuiltinsAgrees = do

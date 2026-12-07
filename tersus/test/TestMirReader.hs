@@ -2,8 +2,6 @@ module TestMirReader (testMirReader, withProgram, programExecutable, sameText) w
 
 import Control.Concurrent.MVar (MVar, newMVar)
 import System.IO.Unsafe (unsafePerformIO)
-import qualified TersusParser
-import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 
 import Bootstrap (compilerSnapshotHash, llvmOfOwned, tersusLlvm)
@@ -150,8 +148,6 @@ programExecutable path name = do
     case snapshot of
         Left err -> pure (Error err)
         Right captured@(resolver, entry, input) -> do
-            backend <- lookupEnv "TERSUS_PARSER"
-            parser <- TersusParser.parserKey
             let build output = do
                     ir <- if embeddedToolFile entry
                         then cachedFilesystemSnapshot "owned" captured >>= \owned -> case owned of
@@ -163,13 +159,10 @@ programExecutable path name = do
                     case ir of
                         Error e -> pure (Error e)
                         Ok text -> buildExecutable output text
-            case parser of
-                Error e -> pure (Error e)
-                Ok identity -> do
-                    key <- nativeCacheKey [input, show backend, compilerSnapshotHash, identity, runtimeIdentity]
-                    case key of
-                        Error err -> pure (Error err)
-                        Ok completeKey -> cachedProgram ("test-" ++ name) completeKey ("the test " ++ name) build
+            key <- nativeCacheKey [input, compilerSnapshotHash, runtimeIdentity]
+            case key of
+                Error err -> pure (Error err)
+                Ok completeKey -> cachedProgram ("test-" ++ name) completeKey ("the test " ++ name) build
 
 {-# NOINLINE readerExecutable #-}
 readerExecutable :: MVar (Maybe FilePath)

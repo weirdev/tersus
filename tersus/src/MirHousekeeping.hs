@@ -50,12 +50,8 @@ module MirHousekeeping
     , ownedToolWith
     , ownedWith
     , ownedProgramOf
-    , cachedParser
-    , parserInput
-    , parserIr
     , prepareEmitterInput
     , emitterKey
-    , parserKey
     , validationEntry
     , prepareValidator
     , ownedContentKey
@@ -526,11 +522,9 @@ prepareColdToolInputs = do
                 Ok dir -> do
                     emitterPresent <- if sourceMatches then pure True else doesFileExist (preparedInputPath dir emitterEntry [])
                     validatorPresent <- doesFileExist (preparedInputPath dir "validator" [])
-                    parserPresent <- doesFileExist (preparedInputPath dir "lib/parser/parser.tersus" [])
                     let tasks =
                             [mapResult (const ()) <$> prepareEmitterInput | not emitterPresent]
                             ++ [mapResult (const ()) <$> prepareProgram "validator" (toolProgram validationEntry) | not validatorPresent]
-                            ++ [mapResult (const ()) <$> prepareProgram "lib/parser/parser.tersus" (toolProgram "lib/parser/parser.tersus") | not parserPresent]
                     if null tasks
                         then pure (Ok ())
                         else do
@@ -551,69 +545,6 @@ buildHousekeepingEmitter inputs = do
                 _ -> case [e | Error e <- built] of
                     e : _ -> Error e
                     [] -> Error "incomplete native tool build"
-
-cachedParser :: IO (Result FilePath String)
-cachedParser = do
-    ready <- cachedEmitter
-    case ready of
-        Error e -> pure (Error e)
-        Ok _ -> cachedParserExe
-
-cachedParserExe :: IO (Result FilePath String)
-cachedParserExe = do
-    selected <- emitterIdentity
-    case selected of
-        Error e -> pure (Error e)
-        Ok producer -> guardEmitterDirectory producer $ do
-            let entry = "lib/parser/parser.tersus"
-            key <- cachedEmitterContentKeyFor producer entry [] [(entry, [])] $
-                fmap (mapResult (\(identity, _, _) -> identity)) (preparedDerivedFor producer entry (toolProgram entry) [])
-            case key of
-                Error e -> pure (Error e)
-                Ok identity -> do
-                    existing <- cachedProgramIfPresentWithArtifacts [".ll"] "tersus-parser" identity
-                    case existing of
-                        Error e -> pure (Error e)
-                        Ok (Just exe) -> pure (Ok exe)
-                        Ok Nothing -> do
-                            prepared <- preparedDerivedFor producer entry (toolProgram entry) []
-                            case prepared of
-                                Error e -> pure (Error e)
-                                Ok (actual, _, input) -> cachedProgramWithArtifacts [".ll"] "tersus-parser" actual "the parser written in Tersus" $ \output -> do
-                                    emitter <- emitterForIdentity producer
-                                    case emitter of
-                                        Error e -> pure (Error e)
-                                        Ok exe -> do
-                                            emitted <- runWithInput exe input
-                                            case emitted of
-                                                Error e -> pure (Error e)
-                                                Ok ir -> do
-                                                    built <- buildExecutable output ir
-                                                    case built of
-                                                        Error e -> pure (Error e)
-                                                        Ok () -> do
-                                                            let path = takeDirectory output </> ("tersus-parser-" ++ actual ++ ".ll")
-                                                            withExecutableTempFile (takeDirectory output) "parser-ir.tmp" $ \(temporary, handle) -> do
-                                                                hPutStr handle ir
-                                                                hClose handle
-                                                                renameFile temporary path
-                                                            pure (Ok ())
-
-parserInput :: IO (Result String String)
-parserInput = do
-    ready <- prepareBootstrap
-    case ready of
-        Error e -> pure (Error e)
-        Ok () -> fmap (mapResult snd) (prepareProgram "lib/parser/parser.tersus" (toolProgram "lib/parser/parser.tersus"))
-
-parserIr :: IO (Result String String)
-parserIr = do
-    parser <- cachedParser
-    case parser of
-        Error e -> pure (Error e)
-        Ok executable -> do
-            stored <- try (do text <- readFile (executable ++ ".ll"); _ <- evaluate (length text); pure text) :: IO (Either IOException String)
-            pure $ either (\e -> Error ("Could not read the successfully built parser IR: " ++ show e)) Ok stored
 
 cachedUncheckedValidator :: IO (Result FilePath String)
 cachedUncheckedValidator = do
@@ -896,13 +827,6 @@ sourceEmitterKey inputs = cachedContentKey emitterEntry [] [(emitterEntry, [])] 
     case prepared of
         Error e -> pure (Error e)
         Ok (_, input) -> Ok <$> preparedContentKey emitterEntry seedHash input []
-
-parserKey :: IO (Result String String)
-parserKey = do
-    ready <- prepareBootstrap
-    case ready of
-        Error e -> pure (Error e)
-        Ok () -> derivedKey "lib/parser/parser.tersus" (toolProgram "lib/parser/parser.tersus") []
 
 validationEntry :: FilePath
 validationEntry = "lib/validation/driver.tersus"

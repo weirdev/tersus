@@ -26,7 +26,6 @@ import Seed (compilerSnapshotHash, frontendSeedHash)
 import qualified TestMirReader
 import TestNative (runExecutableBytes)
 import qualified Seed
-import qualified TersusParser
 import ElaboratorTool (bootstrapLoader, runElaboratorRaw, runElaboratorReading, sourceElaboratorExecutable)
 import LibPackage (libPackage)
 import qualified Modules
@@ -443,10 +442,10 @@ testSharedCache =
         ])
   where
     requireParser (TestCase name action) = TestCase name $ do
-        ready <- TersusParser.runParserTool False ["return 0;"]
+        ready <- Seed.cachedFrontendSeed
         case ready of
-            Left e -> pure (Just e)
-            Right _ -> action
+            Error e -> pure (Just e)
+            Ok _ -> action
     requireParser test = test
 
 singleSourceCases :: [Test]
@@ -751,13 +750,12 @@ binaryRuntimeScopes = withCacheHome $ \home -> do
         file <- sharedProgramCacheFile stage source
         result <- sharedProgram stage source (pure refused)
         pure (file, result)
-    backendMiss <- withCacheVariable "TERSUS_PARSER" "invalid-probe-backend" (sharedProgram stage source (pure refused))
     path <- maybe "" id <$> lookupEnv "PATH"
     pathMiss <- withCacheVariable "PATH" (path ++ ":" ++ home) (sharedProgram stage source (pure refused))
     restored <- sharedProgram stage source (throwIO (userError "restored memory scope missed"))
     pure $ firstFailure
         [ testAssertEq first (Ok richProgram), testAssertEq seedMiss (Nothing, refused)
-        , testAssertEq backendMiss refused, testAssertEq pathMiss refused
+        , testAssertEq pathMiss refused
         , testAssertEq restored (Ok richProgram), testAssertEq (show restored) (show (Ok richProgram :: Result Program String))
         ]
 
@@ -1617,21 +1615,18 @@ validatorFlagNamespace = withCacheHome $ \home -> do
 
 rawNamedTruncation :: String -> String -> IO TestResult
 rawNamedTruncation name suffix = do
-    cache <- cacheDirectory
-    key <- TersusParser.parserKey
-    case (cache, key) of
-        (Error e, _) -> pure (Just e)
-        (_, Error e) -> pure (Just e)
-        (Ok dir, Ok identity) -> do
-            let exe = dir </> ("tersus-parser-" ++ identity)
-                request ty = unlines
+    seed <- Seed.cachedFrontendSeed
+    case seed of
+        Error e -> pure (Just e)
+        Ok exe -> do
+            let request ty = unlines
                     [ "tersus-file-parse 1", "decls", "ctors 0", "types 0", "self none"
                     , "selfType some " ++ ty, "typeParams 0", "generics 0", "implParams 0"
                     , "ownClone false", "locate false", "fieldTypes 0", "endDecls", "source 0"
                     ]
                 prefix = "named " ++ show name ++ " 1"
-            (goodCode, goodOut, _) <- runWithInputFull exe (request (prefix ++ " type int"))
-            (badCode, badOut, errors) <- runWithInputFull exe (request (prefix ++ suffix))
+            (goodCode, goodOut, _) <- runCommandWithInputFull exe ["parse"] (request (prefix ++ " type int"))
+            (badCode, badOut, errors) <- runCommandWithInputFull exe ["parse"] (request (prefix ++ suffix))
             pure $ firstFailure
                 [ testAssertEq goodCode ExitSuccess
                 , testAssertTrue ("tersus-file 1\n" `isPrefixOf` goodOut)
@@ -1788,28 +1783,23 @@ contentRestoreProbe directory = do
     built <- Bootstrap.tersusLlvm "return 42;"
     elapsed <- (subtract start) <$> getMonotonicTime
     emitter <- MirHousekeeping.emitterKey
-    parser <- TersusParser.parserKey
     checked <- ValidatorNative.validatorKey
     validator <- MirHousekeeping.cachedPreparedInput "validator" [] (const True) (pure (Error "validator input was not prepared"))
     emitterInput <- MirHousekeeping.cachedPreparedInput MirHousekeeping.emitterEntry [] (const True) (pure (Error "emitter input was not prepared"))
-    parserInput <- MirHousekeeping.cachedPreparedInput "lib/parser/parser.tersus" [] (const True) (pure (Error "parser input was not prepared"))
-    case (built, emitter, parser, checked, validator, emitterInput, parserInput) of
-        (Ok ir, Ok e, Ok p, Ok v, Ok validatorBytes, Ok emitterBytes, Ok parserBytes) -> do
+    case (built, emitter, checked, validator, emitterInput) of
+        (Ok ir, Ok e, Ok v, Ok validatorBytes, Ok emitterBytes) -> do
             createDirectoryIfMissing True directory
-            writeFile (directory </> "identity") (show (compilerSnapshotHash, e, p, v))
+            writeFile (directory </> "identity") (show (compilerSnapshotHash, e, v))
             writeFile (directory </> "e1-owned.mir") emitterBytes
-            writeFile (directory </> "p1-owned.mir") parserBytes
             writeFile (directory </> "validator-owned.mir") validatorBytes
             writeFile (directory </> "result.ll") ir
             putStrLn ("[CONTENT-READY] " ++ show elapsed ++ "s")
             pure Nothing
-        (Error e, _, _, _, _, _, _) -> pure (Just e)
-        (_, Error e, _, _, _, _, _) -> pure (Just e)
-        (_, _, Error e, _, _, _, _) -> pure (Just e)
-        (_, _, _, Error e, _, _, _) -> pure (Just e)
-        (_, _, _, _, Error e, _, _) -> pure (Just e)
-        (_, _, _, _, _, Error e, _) -> pure (Just e)
-        (_, _, _, _, _, _, Error e) -> pure (Just e)
+        (Error e, _, _, _, _) -> pure (Just e)
+        (_, Error e, _, _, _) -> pure (Just e)
+        (_, _, Error e, _, _) -> pure (Just e)
+        (_, _, _, Error e, _) -> pure (Just e)
+        (_, _, _, _, Error e) -> pure (Just e)
 
 cacheProbe :: IO TestResult
 cacheProbe = do
@@ -2741,7 +2731,7 @@ copyCompiledTools from to = do
 
 compiledToolName :: String -> Bool
 compiledToolName name = any (`isPrefixOf` name)
-    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "frontend-", "tersus-parser-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]
+    ["validator-", "emitter-", "mir-verify-", "mir-erase-", "seed-", "frontend-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]
     && not (".lock" `isInfixOf` name)
 
 withCacheHome :: (FilePath -> IO a) -> IO a
@@ -2828,24 +2818,20 @@ packageAliases = do
 -- bootstrap and native erasure are covered separately, not by these child deadlines.
 primeBootstrapTools :: FilePath -> IO ()
 primeBootstrapTools home = do
-    ready <- TersusParser.runParserTool False ["return 0;"]
+    ready <- Seed.cachedFrontendSeed
     case ready of
-        Left e -> fail e
-        Right _ -> do
-            tool <- TersusParser.parserExecutable
-            case tool of
-                Error e -> fail e
-                Ok executable -> do
-                    let source = takeDirectory executable
-                        target = home </> "tersus"
-                    createDirectoryIfMissing True target
-                    names <- listDirectory source
-                    mapM_ (\name -> do
-                        let output = target </> name
-                        exists <- doesFileExist output
-                        when (not exists) (copyCacheFile (source </> name) output))
-                        [name | name <- names, '.' `notElem` name || ("frontend-" `isPrefixOf` name && ".ll" `isSuffixOf` name),
-                            any (`isPrefixOf` name) ["seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "tersus-parser-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
+        Error e -> fail e
+        Ok executable -> do
+            let source = takeDirectory executable
+                target = home </> "tersus"
+            createDirectoryIfMissing True target
+            names <- listDirectory source
+            mapM_ (\name -> do
+                let output = target </> name
+                exists <- doesFileExist output
+                when (not exists) (copyCacheFile (source </> name) output))
+                [name | name <- names, '.' `notElem` name || ("frontend-" `isPrefixOf` name && ".ll" `isSuffixOf` name),
+                    any (`isPrefixOf` name) ["seed-", "frontend-", "emitter-", "mir-verify-", "mir-erase-", "validator-", "tersus_rt_", "tersus_entry_", "prepared-", "content-key-"]]
 
 packageProcesses :: IO TestResult
 packageProcesses = do
@@ -2854,7 +2840,7 @@ packageProcesses = do
         primeBootstrapTools home
         (entry, _) <- packageFixture home
         let run = do
-                child <- spawnProbe home [("TERSUS_PACKAGE_CACHE_PROBE", entry), ("TERSUS_PARSER", "native")]
+                child <- spawnProbe home [("TERSUS_PACKAGE_CACHE_PROBE", entry)]
                 code <- waitChild 300 child
                 marker <- readMarker (home </> "marker")
                 files <- entryFiles home
@@ -3012,7 +2998,7 @@ ciPackageProcesses concurrent =
     primeBootstrapTools home
     (entry, _) <- ciPackageFixture home
     let markers = if concurrent then ["first" ++ show i | i <- [1 .. 4 :: Int]] else ["first"]
-        extra marker = [("TERSUS_PACKAGE_CACHE_PROBE", entry), ("TERSUS_SHARED_CACHE_PROBE", home </> marker), ("TERSUS_PARSER", "native")]
+        extra marker = [("TERSUS_PACKAGE_CACHE_PROBE", entry), ("TERSUS_SHARED_CACHE_PROBE", home </> marker)]
     bracket (mapM (spawnProbe home . extra) markers)
         (mapM_ (\child -> stopOwnedProcess False child >> waitForProcess child >> pure ())) $ \children -> do
         codes <- mapM (waitChild 30) children
