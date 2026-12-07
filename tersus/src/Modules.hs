@@ -13,7 +13,7 @@ module Modules
     , snapshotFromFilesystemWith
     , captureFilesystemInput
     , captureSnapshot
-    , captureSnapshotWithParser
+    , captureSnapshotWithTool
     , entryModuleOf
     , findPackageRootIO
     , installedStdMount
@@ -25,26 +25,26 @@ module Modules
     , graphResult
     ) where
 
-import Control.Monad (filterM, forM_, when)
 import Control.Exception (IOException, try)
-import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (intercalate, isPrefixOf, isSuffixOf, nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import qualified Data.Set as Set
-import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, getCurrentDirectory, listDirectory)
-import System.FilePath (isRelative, makeRelative, takeDirectory, (</>))
+import System.Directory (doesFileExist, getCurrentDirectory)
+import System.Exit (ExitCode (..))
+import System.FilePath (isRelative, takeDirectory, (</>))
 
+import DataCodec (Token (..), tokenize)
 import ElaborateRequest (Graph (..), GraphFile (..), GraphModule (..), LoadKind (..), LoadRequest (..), LoadResponse (..))
 import ElaboratorTool (Loader, bootstrapLoader)
+import Native (runCommandWithInputFull)
 import PackageData
-import ParsedFile (Import (..), ParsedFile (..))
-import qualified ParserSeed
+import ParsedFile (ParsedFile (..))
 import PreludeSource (libPackageFiles)
+import Seed (selectFrontendSeed)
+import Utils (Result (..), decodeUtf8, encodeUtf8)
 
--- The host's side of loading: it captures the snapshot of what a load reads (the files and directories, as the loader
--- written in Tersus asks for them; lib/elaborate/load.tersus), and the loader answers with the module graph
--- (AST_DATA.md, "Loading").
+-- The host's side of loading: native filesystem snapshot capture runs in process in the elaborator (`frontend-seed snapshot`),
+-- and the loader answers with the module graph (AST_DATA.md, "Loading").
 
 joinPath :: FilePath -> String -> FilePath
 joinPath dir name
@@ -86,88 +86,11 @@ discoverEntry resolver entry = case findPackageRoot resolver (normalizePath entr
     Nothing -> Standalone (normalizePath entry)
     Just root -> InPackage root (baseNameOf root)
 
--- Package layout, as the resolver reports it (no file contents yet).
-
-data FileEntry = FileEntry
-    { feName :: String
-    , feStem :: String
-    , fePath :: FilePath
-    }
-    deriving (Eq, Show)
-
-data Layout = Layout
-    { layName :: String
-    , layRootFiles :: [FileEntry]
-    , layModules :: Map.Map String [FileEntry]
-    }
-
-tersusFiles :: FilePath -> [String] -> [FileEntry]
-tersusFiles dir names =
-    [ FileEntry name (takeWhile (/= '.') name) (joinPath dir name)
-    | name <- sort names
-    , ".tersus" `isSuffixOf` name
-    ]
-  where
-    isSuffixOf suffix text = drop (length text - length suffix) text == suffix
-
-buildLayout :: Resolver -> FilePath -> Either String Layout
-buildLayout resolver root = case resolverListDir resolver root of
-    Nothing -> Left ("package directory " ++ root ++ " not found")
-    Just (subdirs, files) ->
-        let moduleOf sub = case resolverListDir resolver (joinPath root sub) of
-                Nothing -> Nothing
-                Just (_, subFiles) ->
-                    let entries = tersusFiles (joinPath root sub) subFiles
-                     in if null entries then Nothing else Just (sub, entries)
-         in Right
-                Layout
-                    { layName = baseNameOf root
-                    , layRootFiles = [entry | entry <- tersusFiles root files, feName entry /= "package.tersus"]
-                    , layModules = Map.fromList [entry | Just entry <- map moduleOf subdirs]
-                    }
-
-layoutModuleFiles :: Layout -> Maybe String -> [FileEntry]
-layoutModuleFiles layout Nothing = layRootFiles layout
-layoutModuleFiles layout (Just name) = fromMaybe [] (Map.lookup name (layModules layout))
-
-layoutCollapsedFile :: Layout -> Maybe String -> Maybe FileEntry
-layoutCollapsedFile layout moduleName =
-    let entries = layoutModuleFiles layout moduleName
-        dirLabel = fromMaybe (layName layout) moduleName
-     in case entries of
-            [entry] | feStem entry == dirLabel -> Just entry
-            _ -> Nothing
-
--- (the root declarations the loader written in Tersus reads to disambiguate an import, rootProbe in load.tersus: the
--- snapshot has to hold every file it reads, or the load sees the file as absent)
-rootProbeEntries :: Layout -> [String] -> [FileEntry]
-rootProbeEntries layout path = case path of
-    [name]
-        | Map.member name (layModules layout) || any ((== name) . feStem) (layRootFiles layout) -> maybe [] pure (layoutCollapsedFile layout Nothing)
-        | otherwise -> layRootFiles layout
-    [name, _, _] | Map.member name (layModules layout) -> []
-    name : _ -> filter ((== name) . feStem) (layRootFiles layout)
-    [] -> layRootFiles layout
-
-requestedRoots :: LoadOptions -> String -> [FilePath]
-requestedRoots options pkg = nub (map normalizePath
-    (maybe [] pure (Map.lookup pkg (packageRoots options))
-        ++ [root | pkg == "std", Just root <- [installedStdRoot options]]))
-
-eligibleRoots :: LoadOptions -> Maybe (String, FilePath) -> String -> (FilePath -> Bool) -> [FilePath]
-eligibleRoots options context pkg marker = requestedRoots options pkg ++ case context of
-    Nothing -> []
-    Just (name, root) -> [root | pkg == name] ++ [sibling | marker sibling]
-      where sibling = joinPath (dirNameOf root) pkg
-
 loadFromEntry :: Resolver -> FilePath -> Either String LoadResult
 loadFromEntry = loadFromEntryWith bootstrapLoader
 
 loadFromEntryWith :: Loader -> Resolver -> FilePath -> Either String LoadResult
 loadFromEntryWith loader resolver entry = graphResult (Snapshot resolver (normalizePath entry) False) loader
-
--- Snapshot reachable modules and the root declarations used to disambiguate
--- imports; directory metadata does not require unrelated source contents.
 
 findPackageRootIO :: FilePath -> IO (Maybe FilePath)
 findPackageRootIO entry = go (takeDirectory entry)
@@ -200,189 +123,151 @@ loadFilesystemInput loader options rawEntry source = do
         Right (resolver, entry, _) -> graphResult (Snapshot resolver entry (source /= Nothing)) loader
 
 captureFilesystemInput :: LoadOptions -> FilePath -> Maybe String -> IO (Either String (Resolver, FilePath, String))
-captureFilesystemInput = captureFilesystemInputWith ParserSeed.newImportPrefixParser
+captureFilesystemInput = captureFilesystemInputWithTool selectFrontendSeed
 
-type ImportParser = String -> IO (Either String [Import])
-
-captureFilesystemInputWith :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Either String (Resolver, FilePath, String))
-captureFilesystemInputWith newParser options rawEntry source = do
-    snapshot <- try (do
-        (resolved, entry) <- resolveFilesystemInputs options rawEntry
-        (resolver, _, identity) <- filesystemSnapshot newParser resolved entry source
-        pure (resolver, entry, identity)) :: IO (Either IOException (Resolver, FilePath, String))
-    pure $ case snapshot of
-        Left err -> Left ("source snapshot for " ++ rawEntry ++ ": " ++ show err)
-        Right captured -> Right captured
-
-resolveFilesystemInputs :: LoadOptions -> FilePath -> IO (LoadOptions, FilePath)
-resolveFilesystemInputs options entry
-    | Map.null (packageRoots options) && installedStdRoot options == Nothing = do
-        physical <- canonicalizePath entry
+captureFilesystemInputWithTool :: IO (Result FilePath String) -> LoadOptions -> FilePath -> Maybe String -> IO (Either String (Resolver, FilePath, String))
+captureFilesystemInputWithTool selectTool options rawEntry source = do
+    outcome <- try (do
         cwd <- getCurrentDirectory
-        let path = if isRelative entry then makeRelative cwd physical else physical
-        pure (options, normalizePath path)
-    | otherwise = do
-        roots <- mapM canonicalizePath (packageRoots options)
-        std <- mapM canonicalizePath (installedStdRoot options)
-        canonical <- canonicalizePath entry
-        pure (options{packageRoots = roots, installedStdRoot = std}, normalizePath canonical)
+        tool <- selectTool
+        case tool of
+            Error e -> pure (Left ("source snapshot for " ++ rawEntry ++ ": Parser tool failure: " ++ e))
+            Ok exe -> do
+                let request = encodeSnapshotRequest options cwd rawEntry source
+                (code, out, errs) <- runCommandWithInputFull exe ["snapshot"] request
+                pure $ case code of
+                    ExitFailure n -> Left ("source snapshot for " ++ rawEntry ++ ": native snapshot exited " ++ show n ++ ": " ++ trimEnd (decodeUtf8 errs))
+                    ExitSuccess
+                        | out == "1\n" && not (null errs) -> Left ("source snapshot for " ++ rawEntry ++ ": " ++ trimEnd (decodeUtf8 errs))
+                        | otherwise -> case decodeSnapshotResponse options cwd out of
+                            Left err -> Left ("source snapshot for " ++ rawEntry ++ ": invalid snapshot response: " ++ err)
+                            Right captured -> Right captured) :: IO (Either IOException (Either String (Resolver, FilePath, String)))
+    pure $ case outcome of
+        Left err -> Left ("source snapshot for " ++ rawEntry ++ ": " ++ show err)
+        Right result -> result
 
 snapshotFromFilesystem :: FilePath -> IO [(FilePath, String)]
 snapshotFromFilesystem = snapshotFromFilesystemWith defaultLoadOptions
 
 snapshotFromFilesystemWith :: LoadOptions -> FilePath -> IO [(FilePath, String)]
 snapshotFromFilesystemWith options rawEntry = do
-    (resolved, entry) <- resolveFilesystemInputs options rawEntry
-    (_, files, _) <- filesystemSnapshot ParserSeed.newImportPrefixParser resolved entry Nothing
-    pure files
+    captured <- captureFilesystemInput options rawEntry Nothing
+    case captured of
+        Left err -> ioError (userError err)
+        Right (resolver, _, _) -> pure (Map.toAscList (resolverFiles resolver))
 
-filesystemSnapshot :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Resolver, [(FilePath, String)], String)
-filesystemSnapshot newParser options rawEntry source = do
-    contents <- newIORef Map.empty
-    directories <- newIORef Map.empty
-    visited <- newIORef Set.empty
-    roots <- newIORef Map.empty
-    canonicalRoots <- newIORef Map.empty
-    cwd <- getCurrentDirectory
-    parser <- newParser
-    let canonicalRoot root = do
-            physical <- canonicalizePath root
-            let path = normalizePath (if isRelative rawEntry then makeRelative cwd physical else physical)
-            modifyIORef' canonicalRoots (Map.insert (normalizePath root) path)
-            pure path
-        entry = normalizePath rawEntry
-        readSource path = do
-            saved <- readIORef contents
-            case Map.lookup path saved of
-                Just text -> pure text
-                Nothing -> do
-                    text <- readFile path
-                    length text `seq` modifyIORef' contents (Map.insert path text)
-                    pure text
-        readMarker root = do
-            let marker = joinPath root "package.tersus"
-            present <- doesFileExist marker
-            when present (readSource marker >> pure ())
-            pure present
-        readDirectory dir = do
-            saved <- readIORef directories
-            case Map.lookup dir saved of
-                Just names -> pure names
-                Nothing -> do
-                    exists <- doesDirectoryExist (if null dir then "." else dir)
-                    names <- if not exists then pure ([], []) else do
-                        allNames <- sort <$> listDirectory (if null dir then "." else dir)
-                        subdirs <- filterM (doesDirectoryExist . joinPath dir) allNames
-                        files <- filterM (doesFileExist . joinPath dir) allNames
-                        pure (subdirs, files)
-                    modifyIORef' directories (Map.insert dir names)
-                    pure names
-        rootDirectories root = do
-            (subdirs, _) <- readDirectory root
-            forM_ subdirs (\sub -> readDirectory (joinPath root sub) >> pure ())
-        readRootProbes root pkg path = do
-            saved <- readIORef contents
-            dirs <- readIORef directories
-            let resolver = (resolverFromFiles (Map.toAscList saved)){resolverDirs = dirs}
-            case buildLayout resolver root of
-                Left _ -> pure ()
-                Right layout -> forM_ (rootProbeEntries layout{layName = pkg} path) (\file -> readSource (fePath file) >> pure ())
-        walkModule root pkg name isEntryRoot = do
-            seen <- readIORef visited
-            let key = (root, name)
-            when (Set.notMember key seen) $ do
-                modifyIORef' visited (Set.insert key)
-                rootDirectories root
-                markerPresent <- readMarker root
-                markerText <- if markerPresent then readSource (joinPath root "package.tersus") else pure ""
-                let unitNoPrelude = markerDisablesPrelude markerText || (isEntryRoot && noPrelude options)
-                let dir = maybe root (joinPath root) name
-                (_, files) <- readDirectory dir
-                forM_ [file | file <- tersusFiles dir files, feName file /= "package.tersus"] $ \file -> do
-                    text <- readSource (fePath file)
-                    walkImports root (Just pkg) unitNoPrelude text
-        walkImportPath root pkg segments = do
-            let targetPkg = head segments
-                rest = tail segments
-                requested = requestedRoots options targetPkg
-                sibling = joinPath (dirNameOf root) targetPkg
-            known <- Map.lookup targetPkg <$> readIORef roots
-            siblingPresent <- if pkg == Nothing then pure False else readMarker sibling
-            forM_ requested (\candidate -> readMarker candidate >> pure ())
-            let context = fmap (\name -> (name, root)) pkg
-            candidates <- fmap nub (mapM canonicalRoot (eligibleRoots options context targetPkg (\path -> path == sibling && siblingPresent)))
-            present <- mapM readMarker candidates
-            when (and present && length candidates == 1 && maybe True (== head candidates) known) $ do
-                let target = head candidates
-                modifyIORef' roots (Map.insert targetPkg target)
-                rootDirectories target
-                dirs <- readIORef directories
-                let isModule m = case Map.lookup (joinPath target m) dirs of
-                        Just (_, files) -> not (null (tersusFiles (joinPath target m) files))
-                        Nothing -> False
-                    name = case rest of
-                        m : _ | isModule m -> Just m
-                        _ -> Nothing
-                readRootProbes target targetPkg rest
-                walkModule target targetPkg name False
-        walkImports root pkg unitNoPrelude text = do
-            imports <- parser text
-            case imports of
-                Left err | ParserSeed.toolFailure err -> ioError (userError err)
-                         | otherwise -> pure ()
-                Right paths -> do
-                    when (not unitNoPrelude) $ forM_ preludeImportPaths (walkImportPath root pkg)
-                    forM_ paths (walkImportPath root pkg . importPath)
-    case source of
-        Just text -> do
-            modifyIORef' contents (Map.insert entry text)
-            walkImports (dirNameOf entry) Nothing (noPrelude options) text
-        Nothing -> do
-            root <- findPackageRootIO entry
-            case root of
-                Nothing -> do
-                    exists <- doesFileExist entry
-                    when exists $ do
-                        text <- readSource entry
-                        walkImports (dirNameOf entry) Nothing (noPrelude options) text
-                Just packageRoot -> do
-                    let normalized = normalizePath packageRoot
-                        pkg = baseNameOf normalized
-                        dir = dirNameOf entry
-                        name = if dir == normalized then Nothing else Just (baseNameOf dir)
-                    _ <- readMarker normalized
-                    modifyIORef' roots (Map.insert pkg normalized)
-                    walkModule normalized pkg name True
-    files <- Map.toAscList <$> readIORef contents
-    dirs <- readIORef directories
-    canonical <- readIORef canonicalRoots
-    selectedRoots <- readIORef roots
-    let resolver = (resolverFromFiles files){resolverOptions = options, resolverDirs = dirs, resolverCanonical = canonical}
-        identity = show (options, entry, if isRelative entry then Just cwd else Nothing,
-            files, Map.toAscList dirs, Map.toAscList selectedRoots, Map.toAscList canonical)
-    pure (resolver, files, identity)
-
-preludeImportPaths :: [[String]]
-preludeImportPaths = [["std", m] | m <- ["core", "word", "eq", "prelude", "string", "map", "set", "thread"]]
-
-markerDisablesPrelude :: String -> Bool
-markerDisablesPrelude text = hasSetting (tokens (stripComments text))
+encodeSnapshotRequest :: LoadOptions -> FilePath -> FilePath -> Maybe String -> String
+encodeSnapshotRequest options cwd rawEntry source =
+    let roots = Map.toAscList (packageRoots options)
+        rootLine = "roots " ++ show (length roots) ++ concatMap (\(k, v) -> " " ++ quoteText k ++ " " ++ quoteText v) roots
+        stdLine = maybe "std none" (\p -> "std " ++ quoteText p) (installedStdRoot options)
+        entryLine = "entry " ++ quoteText rawEntry ++ if source == Nothing then " file" else " source"
+        srcBlock = case source of
+            Nothing -> ""
+            Just text -> let bytes = encodeUtf8 text in show (length bytes) ++ "\n" ++ bytes ++ "\n"
+     in unlines
+            [ "tersus-snapshot 1"
+            , "noPrelude " ++ if noPrelude options then "true" else "false"
+            , rootLine
+            , stdLine
+            , "cwd " ++ quoteText cwd
+            , entryLine
+            ] ++ srcBlock
   where
-    stripComments [] = []
-    stripComments ('/' : '/' : rest) = stripComments (dropWhile (/= '\n') rest)
-    stripComments ('/' : '*' : rest) = stripComments (dropBlock rest)
-    stripComments (c : rest) = c : stripComments rest
-    dropBlock [] = []
-    dropBlock ('*' : '/' : rest) = rest
-    dropBlock (_ : rest) = dropBlock rest
-    tokens [] = []
-    tokens (c : rest)
-        | c `elem` (" \t\r\n" :: String) = tokens rest
-        | c `elem` ("=;" :: String) = [c] : tokens rest
-        | otherwise = let (word, more) = span (\ch -> ch `notElem` (" \t\r\n=;" :: String)) (c : rest) in word : tokens more
-    hasSetting ("noPrelude" : "=" : "true" : ";" : _) = True
-    hasSetting (_ : rest) = hasSetting rest
-    hasSetting [] = False
+    quoteText s = "\"" ++ concatMap escapeChar s ++ "\""
+    escapeChar '\\' = "\\\\"
+    escapeChar '"' = "\\\""
+    escapeChar '\n' = "\\n"
+    escapeChar '\r' = "\\r"
+    escapeChar '\t' = "\\t"
+    escapeChar c = [c]
+
+decodeSnapshotResponse :: LoadOptions -> FilePath -> String -> Either String (Resolver, FilePath, String)
+decodeSnapshotResponse options cwd raw = do
+    (hdr, r0) <- takeLine raw
+    if hdr /= "tersus-snapshot-out 1" then Left ("bad header: " ++ hdr) else Right ()
+    (lEntry, r1) <- takeLine r0
+    entry <- case tokE lEntry of
+        Right ["entry", e] -> Right e
+        _ -> Left ("bad entry line: " ++ lEntry)
+    (lRoots, r2) <- takeLine r1
+    resolvedRoots <- parsePairs "roots" lRoots
+    (lStd, r3) <- takeLine r2
+    resolvedStd <- case tokE lStd of
+        Right ["std", "none"] -> Right Nothing
+        Right ["std", p] -> Right (Just p)
+        _ -> Left ("bad std line: " ++ lStd)
+    (lCanon, r4) <- takeLine r3
+    canonical <- parsePairs "canonical" lCanon
+    (lDirs, r5) <- takeLine r4
+    nDirs <- case tokE lDirs of
+        Right ["dirs", n] -> readCount n
+        _ -> Left ("bad dirs line: " ++ lDirs)
+    (dirs, r6) <- parseDirs nDirs Map.empty r5
+    (lSelected, r7) <- takeLine r6
+    selectedRoots <- parsePairs "selected" lSelected
+    (lFiles, r8) <- takeLine r7
+    nFiles <- case tokE lFiles of
+        Right ["files", n] -> readCount n
+        _ -> Left ("bad files line: " ++ lFiles)
+    (filesMap, _) <- parseFiles nFiles Map.empty r8
+    let resolvedOpts = options{packageRoots = resolvedRoots, installedStdRoot = resolvedStd}
+        files = Map.toAscList filesMap
+        resolver = (resolverFromFiles files){resolverOptions = resolvedOpts, resolverDirs = dirs, resolverCanonical = canonical}
+        identity = show (resolvedOpts, entry, if isRelative entry then Just cwd else Nothing,
+            files, Map.toAscList dirs, Map.toAscList selectedRoots, Map.toAscList canonical)
+    Right (resolver, entry, identity)
+  where
+    tokText (Word s) = s
+    tokText (Str s) = s
+    tokE line = case tokenize line of
+        Ok ws -> Right (map tokText ws)
+        Error e -> Left e
+    takeLine s = case break (== '\n') s of
+        (h, '\n' : t) -> Right (h, t)
+        _ -> Left "unexpected EOF"
+    readCount s = case reads s of
+        [(n, "")] | n >= (0 :: Int) -> Right n
+        _ -> Left ("bad count: " ++ s)
+    parsePairs tag line = case tokE line of
+        Right (t : nStr : rest) | t == tag -> do
+            n <- readCount nStr
+            if length rest /= 2 * n then Left ("bad pair count in " ++ tag) else Right (Map.fromList (pairsOf rest))
+        _ -> Left ("bad " ++ tag ++ " line: " ++ line)
+    pairsOf (a : b : xs) = (a, b) : pairsOf xs
+    pairsOf _ = []
+    parseDirs 0 acc rest = Right (acc, rest)
+    parseDirs k acc rest = do
+        (line, rest1) <- takeLine rest
+        ws <- tokE line
+        case ws of
+            "dir" : path : nSubStr : after -> do
+                nSub <- readCount nSubStr
+                let (subs, afterSub) = splitAt nSub after
+                case afterSub of
+                    nFileStr : files -> do
+                        nFile <- readCount nFileStr
+                        if length subs == nSub && length files == nFile
+                            then parseDirs (k - 1) (Map.insert path (subs, files) acc) rest1
+                            else Left ("bad dir counts: " ++ line)
+                    [] -> Left ("missing file count in dir: " ++ line)
+            _ -> Left ("bad dir line: " ++ line)
+    parseFiles 0 acc rest = Right (acc, rest)
+    parseFiles k acc rest = do
+        (line, rest1) <- takeLine rest
+        ws <- tokE line
+        case ws of
+            ["file", path, nStr] -> do
+                n <- readCount nStr
+                let (body, after) = splitAt n rest1
+                case after of
+                    '\n' : rest2 | length body == n ->
+                        parseFiles (k - 1) (Map.insert path (decodeUtf8 body) acc) rest2
+                    _ -> Left ("truncated file body for " ++ path)
+            _ -> Left ("bad file line: " ++ line)
+
+trimEnd :: String -> String
+trimEnd = reverse . dropWhile (== '\n') . reverse
 
 -- ---------------------------------------------------------------------------
 -- Installed std package and the load the loader written in Tersus answers
@@ -470,14 +355,12 @@ loadRequest kind snapshot =
     let Snapshot resolver entry source = withInstalledStd snapshot
      in LoadRequest kind False resolver (Just (entry, source)) []
 
--- A snapshot of the filesystem as loading the entry reads it (or of the given source as the entry, read from standard
--- input)
 captureSnapshot :: LoadOptions -> FilePath -> Maybe String -> IO (Either String Snapshot)
-captureSnapshot = captureSnapshotWithParser ParserSeed.newImportPrefixParser
+captureSnapshot = captureSnapshotWithTool selectFrontendSeed
 
-captureSnapshotWithParser :: IO ImportParser -> LoadOptions -> FilePath -> Maybe String -> IO (Either String Snapshot)
-captureSnapshotWithParser newParser options rawEntry source = do
-    captured <- captureFilesystemInputWith newParser options (maybe rawEntry (const "<stdin>.tersus") source) source
+captureSnapshotWithTool :: IO (Result FilePath String) -> LoadOptions -> FilePath -> Maybe String -> IO (Either String Snapshot)
+captureSnapshotWithTool selectTool options rawEntry source = do
+    captured <- captureFilesystemInputWithTool selectTool options (maybe rawEntry (const "<stdin>.tersus") source) source
     pure (fmap (\(resolver, entry, _) -> Snapshot resolver entry (source /= Nothing)) captured)
 
 -- The module a load of the snapshot enters at (loadLayout in load.tersus): a program alone, or one from standard input,
@@ -506,4 +389,3 @@ packageOfGraph snapshot graph = LoadedPackage (graphRoot graph) (graphName graph
         (ParsedFile [imp | (imp, _, _, _, _, _) <- gfImports f] (gfBody f)) (gfDeclNames f)
         [ResolvedImport imp level target file symbol canonical | (imp, level, target, file, symbol, canonical) <- gfImports f]
         (fromMaybe "" (resolverReadFile resolver (gfPath f)))
-

@@ -55,7 +55,6 @@ import MirHousekeeping (eraseGhosts, insertOwnership, verifyProgram)
 import qualified MirHousekeeping as Housekeeping
 import MirEval (MirValue, runProgram)
 import ValidatorNative (validateCompiled, validateCompiledUsing, validationRefusalsFiltered, prepareCheckedBootstrap)
-import qualified ParserSeed
 import Seed (frontendSeedOverride, selectExplicitFrontendSeed)
 import System.Environment (lookupEnv)
 import MirCopies (withoutGeneric)
@@ -331,8 +330,7 @@ compileSourceInputWith finish options file source = do
                     Nothing -> do
                         result <- selectExplicitFrontendSeed path
                         pure (Just result, result)
-                parser = ParserSeed.newImportPrefixParserWith frontend
-            snapshot <- Mod.captureSnapshotWithParser parser options file source
+            snapshot <- Mod.captureSnapshotWithTool frontend options file source
             case snapshot of
                 Left e -> pure (Error e)
                 Right pkg -> do
