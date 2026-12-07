@@ -269,15 +269,15 @@ Work from `tersus/`.
   `testBootstrap`, `testParserBootstrap` (cold/refusal/reuse/repair checks
   over the unified frontend and emitter seeds), and `testFrontendBootstrap`
   (F0/F1/F2 elaborator+parser fixpoint) each run on their own reserved CI
-  runner (three bootstrap runners plus eleven ordinary runners = 14 shards).
+  runner (three bootstrap runners plus twelve ordinary runners = 15 shards).
   `testParity` registers `testParity:validation:1/4` through `testParity:validation:4/4`
   (the compiled and interpreted validator compared over the corpus, split in
   four) and `testParity:mirReader` (the Tersus MIR reader's round trips), which
   build none of the same programs.
   `testFrontendBootstrap` builds the elaborator seed F0 and the stages F1 and
   F2 and checks their fixpoint (`REPLACING_HASKELL.md`, "The frontend seed").
-  CI reserves one runner for each of these four bootstrap groups; the
-  remaining groups use eleven runners, with four worker processes per runner.
+  CI reserves one runner for each of these three bootstrap groups; the
+  remaining groups use twelve runners, with four worker processes per runner.
   Native-storage helper, contract, parser and emitter checks are separate
   groups so their slow checks can run on different runners.
   Each group goes to the runner it lengthens least, by a simulation of how the
