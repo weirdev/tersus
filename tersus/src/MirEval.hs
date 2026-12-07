@@ -385,6 +385,7 @@ data CRvalue
 data CStmt
     = CAssign {-# UNPACK #-} !Int !CRvalue
     | CAssignRef {-# UNPACK #-} !Int ![CRefStep] !CRvalue
+    | CListMutation {-# UNPACK #-} !Int ![CRefStep] !ListOp ![COp]
     | CPathByte {-# UNPACK #-} !Int !COp
     | CFileLoad {-# UNPACK #-} !Int
     | CFileByte {-# UNPACK #-} !Int !COp
@@ -609,6 +610,8 @@ compileProgram program = CompiledProgram{cpMain = mainFn, cpFunctions = fnMap, c
     compileStmts (Drop{} : rest) = compileStmts rest
     compileStmts (Peek dest rv : rest) = compileAssign dest rv : compileStmts rest
     compileStmts (Assign dest rv : rest) = compileAssign dest rv : compileStmts rest
+    compileStmts (AssignRef (Local r) steps (ListOp op args) : rest) | Just transform <- listMutation op =
+        CListMutation r (map compileStep steps) transform (map compileOp args) : compileStmts rest
     compileStmts (AssignRef (Local r) steps rv : rest) =
         CAssignRef r (map compileStep steps) (compileRvalue rv) : compileStmts rest
 
@@ -1261,6 +1264,20 @@ runBlock ctx fn !blkId !frame =
                         Ok evalSteps -> do
                             rFr <- writePlace fr root evalSteps v
                             case rFr of
+                                Error e -> pure (Error e)
+                                Ok fr' -> runStmts fr' rest term
+        CListMutation root steps op operands -> do
+            rSteps <- evalRefSteps fr steps
+            case rSteps of
+                Error e -> pure (Error e)
+                Ok path -> do
+                    old <- readPlace fr root path
+                    args <- evalListOperands fr op 1 operands
+                    case old `bindResult` (\v -> args `bindResult` \os -> listOp op (v : os)) of
+                        Error e -> pure (Error e)
+                        Ok !v -> do
+                            updated <- writePlace fr root path v
+                            case updated of
                                 Error e -> pure (Error e)
                                 Ok fr' -> runStmts fr' rest term
         CPathByte d o -> do

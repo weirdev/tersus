@@ -18,9 +18,9 @@ import Lowering (lowerAccepted)
 import MirMoves (finishLowered)
 import ElaborateRequest (Extraction (..), Request (..), Response (..))
 import ElaboratorTool (sourceElaborator)
-import LibPackage (LibPackage (..), libPackage, libModuleId, compileLibPackageWith)
+import LibPackage (LibPackage (..), coreStorageHelpers, libCatalog, libPackage, libModuleId, libUnit, compileLibPackageWith)
 import PreludeSource (libPackageFiles)
-import ElaborateRequest (LoadKind (..), LoadRequest (..), LoadResponse (..))
+import ElaborateRequest (Library (..), LoadKind (..), LoadRequest (..), LoadResponse (..))
 import ElaboratorTool (bootstrapLoader, sourceLoader)
 import Link (linkPrograms, pruneProgram)
 import MirLists (lowerLists)
@@ -192,7 +192,17 @@ nativeStorageModuleGroups =
     , TestList "testNativeStorageModules:contracts"
         [testCase "linked helper contracts meet physical-container proofs" $ case validateLibrary storageProgram of
             Error e -> Just e
-            Ok _ -> Nothing]
+            Ok _ -> Nothing
+        , testCase "raw storage helpers are private to the physical unit" $ case libPackage of
+            Error e -> Just e
+            Ok pkg -> case ([libraryInterface l | l <- libCatalog pkg, libraryName l == "core"], libUnit pkg "core", nativeStorage) of
+                ([visible], Ok (_, source), Ok (_, physical)) ->
+                    testAssertEq (Set.intersection coreStorageHelpers
+                        (Map.keysSet (ifFunctions visible) <> Map.keysSet (ifTemplates visible)
+                            <> Map.keysSet (M.progFunctions source) <> Map.keysSet (M.progBounded source))) Set.empty
+                    <> testAssertEq (Set.difference coreStorageHelpers (Map.keysSet (M.progFunctions physical))) Set.empty
+                _ -> Just "could not load the source and physical std::core units"
+        ]
     , TestList "testNativeStorageModules:parser"
         [testCase "parser owned MIR constructs before guest compilation" (bootstrapOwned "lib/parser/parser.tersus")]
     , TestList "testNativeStorageModules:emitter"

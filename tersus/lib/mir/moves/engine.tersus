@@ -19,7 +19,7 @@ import mir::moves::base {
     isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences,
     foreignSharedBlock, foreignBlockType, implOwner, ownerOf,
     cachedMayHoldRef, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
-    localTypeOf, placeTypeOf
+    localTypeOf, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
     FnCx, isCopyLocal, isReferenceLocal, isPackRoot, readLentParam, incomingRoot,
@@ -142,8 +142,8 @@ fn isPassThroughListOp(op: &String) -> Bool ~ {
 };
 
 fn isCarryListOp(op: &String) -> Bool ~ {
-    if op = "push" { return true; };
-    if op = "set" { return true; };
+    if op = "push" || op = "pushMut" { return true; };
+    if op = "set" || op = "setMut" { return true; };
     if op = "newArray" { return true; };
     if op = "newBoxed" { return true; };
     return isPassThroughListOp(op);
@@ -210,6 +210,12 @@ fn isProjection(line: &List<Token>, rvPos: Int) -> Bool ~ {
 
 fn listOpRoles(op: &String, ops: &List<List<Token>>) -> List<OpRole> ~ {
     n = size(ops);
+    if op = "pushMut" && n = 1 {
+        return [OpRole { op: clone(get(ops, 0)), consume: true }];
+    };
+    if op = "setMut" && n = 2 {
+        return [OpRole { op: clone(get(ops, 0)), consume: false }, OpRole { op: clone(get(ops, 1)), consume: true }];
+    };
     if op = "push" && n = 2 {
         return [OpRole { op: clone(get(ops, 0)), consume: true }, OpRole { op: clone(get(ops, 1)), consume: true }];
     };
@@ -2020,9 +2026,11 @@ fn updatePlaceErrors(
     };
 
     if tag != "use" && tag != "clone" {
+        op = textAt(line, rvPos + 1);
+        mutation = tag = "listop" && (op = "pushMut" || op = "setMut" || op = "popMut");
         anyHolds = false;
         for t in targets {
-            pt = placeTypeOf(mp, fnInfo, t);
+            pt = projectedPlaceType(mp, fnInfo, t, mutation);
             if !pt.found || cachedMayHoldRef(mp, cache, &pt.ty) { anyHolds = true; };
         };
         if anyHolds { outErrs = push(outErrs, unmodelledLoan(fnInfo, pos, root)); };
@@ -2051,6 +2059,26 @@ fn updatePlaceErrors(
     return appendErrs(outErrs, take1Err(&rawDist));
 };
 
+fn assignRefTargets(fnInfo: &FnInfo, st: &MoveState, root: Int, steps: &List<Step>) -> List<Place> ~ {
+    bases = [];
+    if st.exact.contains(&root) {
+        bases = [clone(*st.exact.lookupRef(&root))];
+    } else if st.loans.contains(&root) {
+        bases = [clone((*st.loans.lookupRef(&root)).place)];
+        if st.extraLoans.contains(&root) {
+            more = clone(*st.extraLoans.lookupRef(&root));
+            for p in &more { bases = push(bases, clone(p)); };
+        };
+    } else {
+        bases = placesOf(st, root);
+    };
+    targets = [];
+    for b in &bases {
+        targets = push(targets, resolvePlace(fnInfo, st, Place { root: b.root, steps: concatSteps(&b.steps, steps) }));
+    };
+    return sortPlaces(&targets);
+};
+
 fn updatePlace(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -2067,30 +2095,24 @@ fn updatePlace(
 ) -> StateErrs ~ {
     mappedSteps = mapRefSteps(steps);
     rvAcc = rvalueAccesses(line, rvPos);
-    allAcc = push(clone(rvAcc), AccessItem { local: root, steps: clone(mappedSteps), consume: false });
-    acc = StateErrs { st: st0, errs: [] };
-    for a in &allAcc { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, a); };
-    st1 = acc.st;
-
-    bases = [];
-    if st1.exact.contains(&root) {
-        bases = [clone(*st1.exact.lookupRef(&root))];
-    } else if st1.loans.contains(&root) {
-        bases = [clone((*st1.loans.lookupRef(&root)).place)];
-        if st1.extraLoans.contains(&root) {
-            loopListp = clone(*st1.extraLoans.lookupRef(&root)); for p in &loopListp { bases = push(bases, clone(p)); };
-        };
-    } else {
-        bases = placesOf(&st1, root);
-    };
-    rawTargets = [];
-    for b in &bases {
-        rawTargets = push(rawTargets, resolvePlace(fnInfo, &st1, Place { root: b.root, steps: concatSteps(&b.steps, &mappedSteps) }));
-    };
-    targets = sortPlaces(&rawTargets);
-
     rvConsumed = [];
     for a in &rvAcc { if a.consume { rvConsumed = push(rvConsumed, a.local); }; };
+    op = textAt(line, rvPos + 1);
+    mutation = wordIs(line, rvPos, "listop") && (op = "pushMut" || op = "setMut" || op = "popMut");
+    same = [];
+    if mutation && collectErrs {
+        same = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, "borrowed for this list mutation", assignRefTargets(fnInfo, &st0, root, &mappedSteps), &rvConsumed, false, []));
+    };
+    acc = StateErrs { st: st0, errs: same };
+    if mutation {
+        rhsLive = clone(liveNow).insert(root);
+        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, &rhsLive, pos, collectErrs, false, [], acc, a); };
+    } else {
+        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, a); };
+    };
+    acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, AccessItem { local: root, steps: clone(mappedSteps), consume: false });
+    st1 = acc.st;
+    targets = assignRefTargets(fnInfo, &st1, root, &mappedSteps);
     sharedOut = clone(st1.shared);
     if sharedTransfer(mp, cache, fnInfo, cx, &st1, &rvConsumed, line, rvPos) {
         for t in &targets {

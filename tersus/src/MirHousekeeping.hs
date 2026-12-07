@@ -91,7 +91,7 @@ import System.Exit (ExitCode (..))
 
 import Hash (fingerprint)
 import ElaboratorTool (Loader, bootstrapLoader, bootstrapLoaderFor)
-import LibPackage (LibPackage (..), libModuleId, libPackage, libPackageWith)
+import LibPackage (LibPackage (..), coreStorageHelpers, libModuleId, libPackage, libPackageWith)
 import Link (pruneProgram)
 import Mir
 import MirData (readProgram, writeOwnedProgram, writeOwnedProgramWithGhosts, writeProgram, writeProgramWithGhosts)
@@ -106,7 +106,7 @@ import Compile (lowerSource)
 import Modules (ModuleId, Snapshot (..), resolverFromFiles)
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)
 import PreludeSource (emitterSourceFiles, emitterSeedConstruction, frontendSeedSources,
-    nativeHelperName, toolPackageFiles, validationPackageFiles)
+    toolPackageFiles, validationPackageFiles)
 import qualified Types as T
 import Types (Arg (..), Type (..), instanceFields, instanceName)
 import Utils
@@ -306,7 +306,13 @@ emitFused prune getEmitter program = case verifyCaptureEffects program of
 hasExpandableWrites :: Program -> Bool
 hasExpandableWrites program = any expandable (progMain program : Map.elems (progFunctions program))
   where
-    expandable fn = or [not (isReference (Map.lookup root (fnLocals fn))) | BasicBlock stmts _ <- Map.elems (fnBlocks fn), AssignRef root _ _ <- stmts]
+    expandable fn = or
+        [ atomic rv || not (isReference (Map.lookup root (fnLocals fn)))
+        | BasicBlock stmts _ <- Map.elems (fnBlocks fn)
+        , AssignRef root _ rv <- stmts
+        ]
+    atomic (ListOp op _) = case listMutation op of Just _ -> True; Nothing -> False
+    atomic _ = False
     isReference (Just (LocalDecl (TRef _) _)) = True
     isReference (Just (LocalDecl (TMutRef _) _)) = True
     isReference _ = False
@@ -1118,8 +1124,7 @@ nativeStorageUsing inputs = bootstrapLibraries inputs `bindResult` \pkg -> case 
     Just core ->
         let storage = progStorage core
             dropNames = Set.fromList [callee | owner <- [T.storageList storage, T.storageBox storage], Just callee <- [dropFunction core owner]]
-            helperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled", "boxNew", "boxUnbox"])
-            keepFns = dropNames <> helperNames
+            keepFns = dropNames <> coreStorageHelpers
             storageTypeNames = Set.fromList [T.storageList storage, T.storageBox storage]
             templateTypeNames = Set.fromList [T.storageList storage ++ "<'T>", T.storageBox storage ++ "<'T>"]
             storageProg = core

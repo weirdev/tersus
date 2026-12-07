@@ -1,9 +1,10 @@
-import data::codec::codec { Token, Parsed };
+import data::codec::codec { Token, Parsed, indexOf };
 import mir::full::full { FullRecord, FullBlock, FullFunction, fnIndex };
 import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, name, numberAt, operandEnd, sliceTokens, stepsEnd, textAt, typeEnd, word, wordIs };
 import mir::instances::names { instanceNameAt };
 import mir::mono::functions { monoLocal };
 import mir::lists::types { ListContext, lowerListType, listElementType, boxContentType, listOfType, lowerListName, listFieldType };
+import mir::reader::reader { listWords, listMutationArity, listMutationHelper };
 
 struct ListBody {
     types: HashMap<Int, List<Token>>, temps: List<FullRecord>,
@@ -479,10 +480,13 @@ fn lowerAssign(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: L
     };
     if tag = "makelist" {
         element = orInt(listElementType(context, &destTy));
-        st = callTo(st, dest, "listNew", []);
-        for raw in operandsAt(rv, 2, numberAt(rv, 1)) {
-            v = operandFor(context, st, &element, &raw);
-            st = callTo(v.state, dest, "listPush", push(push([], copyLocal(dest)), v.operand));
+        args = operandsAt(rv, 2, numberAt(rv, 1));
+        if size(args) = 0 { return callTo(st, dest, "listNew", []); };
+        cap = [word("const"), word("int"), intToken(size(args))];
+        st = callTo(st, dest, "listWithCapacity", [cap]);
+        for raw in &args {
+            v = operandFor(context, st, &element, raw);
+            st = callTo(v.state, dest, "listPushReserved", [copyLocal(dest), v.operand]);
         };
         return st;
     };
@@ -508,6 +512,22 @@ fn lowerAssign(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: L
     return lowerRvalue(context, st, dest, &destTy, rv);
 };
 
+fn lowerListWrite(context: &ListContext, st: ListBody, row: &List<Token>, target: List<Token>, element: &List<Token>, at: Int, op: Int, helper: String) -> ListBody ~ {
+    count = listMutationArity(op);
+    args = operandsAt(row, at + 3, count);
+    if numberAt(row, at + 2) != count || size(args) != count { return emit(st, clone(row)); };
+    call = push(push(target, word("listop")), word(textAt(row, at + 1)));
+    call = push(push(push(push(call, intToken(count + 1)), word("const")), word("fn")), name(helper));
+    for i in 0..count {
+        ty = intType();
+        if i = count - 1 { ty = clone(element); };
+        arg = operandFor(context, st, &ty, partAt(&args, i));
+        st = arg.state;
+        call = appendTokens(call, &arg.operand);
+    };
+    return emit(st, call);
+};
+
 fn lowerRefWrite(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: ListBody, root: Int, row: &List<Token>) -> ListBody ~ {
     steps = refSteps(row, 2);
     ty = unref(orInt(localType(&st, root)));
@@ -518,6 +538,15 @@ fn lowerRefWrite(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st:
         out = appendTokens(out, renameStep(context, step));
     };
     at = stepsEnd(row, 2);
+    if size(steps) = 0 && wordIs(row, at, "listop") {
+        op = indexOf(listWords(), textAt(row, at + 1));
+        helper = listMutationHelper(op);
+        if helper != "" {
+            element = listElementType(context, &ty);
+            if size(element) = 0 { return emit(st, clone(row)); };
+            return lowerListWrite(context, st, row, out, &element, at, op, helper);
+        };
+    };
     o = [];
     if wordIs(row, at, "use") {
         v = operandFor(context, st, &ty, operandAt(row, at + 1));

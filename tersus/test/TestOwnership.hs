@@ -14,7 +14,7 @@ import qualified Data.Set as Set
 
 import Mir
 import MirEval (MirValue (..), runProgram)
-import MirMoves (operandLocal)
+import MirMoves (checkMoves, operandLocal)
 import MirHousekeeping (expandRefWrites, insertOwnership, verifyProgram)
 import Compile (lowerSource)
 import Modules (LoadResult (..))
@@ -23,7 +23,7 @@ import TestCopies (boxedClonePrograms)
 import TestErgonomics (ergonomicsPrograms)
 import TestNative (freshClone, lentPartPrograms, nativeExamples, ownRoleEntry, ownRoleFiles, ownRolePrograms, referenceWritePrograms, unvalidatedPrograms, validatedPrograms)
 import Types (Arg (..), Name, OwnershipFacts (..), Rel (..), Size (..), Storage (..), Type (..), Variable, instanceName)
-import TestStorage (pattern TList, pattern TBox)
+import TestStorage (pattern TList, pattern TBox, stdProtocols)
 import TestHarness
 import Utils
 
@@ -1539,6 +1539,33 @@ stateJoinTests =
             testAssertEq (runOwned owned) (Right (Just (MInt 9)))
             `orElseT` testAssertTrue (any ((== TBool) . localType) (Map.elems (fnLocals (progMain owned))))
 
+mutableListMoveTests :: [Test]
+mutableListMoveTests =
+    [ testCase "PushMut and SetMut consume an owning element" $
+        testAssertEq (map (check []) mutations) [[], []]
+            `orElseT` testAssertTrue (all (any ("moved" `isInfixOf`) . check reuse) mutations)
+    ]
+  where
+    list = TList TInt
+    nested = TList list
+    xs = Local 1
+    r = Local 2
+    element = Local 3
+    copied = Local 4
+    mutations = [ListOp PushMut [Copy element], ListOp SetMut [Const (CInt 0), Copy element]]
+    reuse = [Assign copied (Use (Copy element))]
+    check after rv = checkMoves Set.empty Set.empty Set.empty (input{progProtocols = stdProtocols})
+      where
+        input = mainProgram
+            [(xs, nested), (r, TMutRef nested), (element, list), (copied, list)]
+            ([ Assign xs (Use (Const (CList [CList [CInt 1]])))
+             , Assign element (Use (Const (CList [CInt 2])))
+             , Assign r (Borrow xs [] True)
+             , AssignRef r [] rv
+             ] ++ after)
+    orElseT Nothing b = b
+    orElseT a _ = a
+
 testOwnership :: Test
 testOwnership =
     TestList
@@ -1560,6 +1587,7 @@ testOwnership =
         , TestList "what a part may be read after" windowTests
         , TestList "reference heap model" referenceModelTests
         , TestList "borrowed roots" borrowedRootTests
+        , TestList "mutable list element moves" mutableListMoveTests
         , TestList "joined ownership states" stateJoinTests
         , TestList "mistakes the model finds" mistakeTests
         ]
