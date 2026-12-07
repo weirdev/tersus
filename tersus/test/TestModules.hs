@@ -13,8 +13,13 @@ import MirCopies (withoutGeneric)
 import TestStorage (pattern TList, pattern TBox)
 import Control.Exception (bracket, evaluate, finally, try, SomeException)
 import Control.Monad (when)
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
+import Data.Bits (xor)
+import qualified Data.ByteString as B
+import Data.Char (ord)
+import Data.List (foldl', isInfixOf, isPrefixOf, isSuffixOf)
 import qualified Data.Map.Strict as Map
+import Data.Word (Word64, Word8)
+import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, withCurrentDirectory)
 import System.IO (hClose, openTempFile)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -45,7 +50,6 @@ import ParsedFile
 import qualified ParserSeed as Oracle
 import qualified Native
 import Seed (cachedFrontendSeed, compilerSnapshotHash)
-import Hash (fingerprint)
 import System.Exit (ExitCode (..))
 import Pipeline (CompiledModule (..), CompiledPackage (..), assumptionsOfPackage, compileModules, compileModulesToOwned, compileModulesToProgram, compileModulesValidated, compileSource)
 import Syntax
@@ -1750,6 +1754,7 @@ testValidatorPackage = TestCase "validator package keeps bare helpers and refere
                             typeNames = [name | lowered <- units, name <- Set.toList (M.lowDeclared lowered), Map.member name (M.progTypes (M.lowProgram lowered)) || Map.member name (M.progGenerics (M.lowProgram lowered))]
                             markers = [(name, source, top) | block <- Map.elems (M.fnBlocks (M.progMain raw)), M.Ghost _ (M.GhostFunction name source top) <- M.blockStatements block]
                             trapped = checker{M.progMain = (M.progMain checker){M.fnBlocks = Map.singleton (M.BlockId 0) (M.BasicBlock [] M.Unreachable)}}
+                            rawFingerprint = validatorMetadataFingerprint raw
                          in foldr (<>) Nothing
                             [ case reference of
                                 Error e -> Just e
@@ -1759,11 +1764,11 @@ testValidatorPackage = TestCase "validator package keeps bare helpers and refere
                                 Ok cached -> testAssertEq (Map.keys (M.progFunctions cached)) (Map.keys (M.progFunctions (withoutGeneric raw)))
                             , case refused of Error _ -> Nothing; Ok _ -> Just "changed same-path validator bypassed validation"
                             , testAssertEq (length markers) (Map.size (Map.fromList [(marker, ()) | marker <- markers]))
-                            , testAssertEq (validatorMetadataFingerprint raw) "fc0d6ae10a506e8f"
+                            , testAssertEq rawFingerprint "fc0d6ae10a506e8f"
                             , case Compile.completeSpecEnvs raw of
                                 Error e -> Just e
-                                Ok completed -> testAssertEq (validatorMetadataFingerprint completed) (validatorMetadataFingerprint raw)
-                            , testAssertTrue (all ((/= validatorMetadataFingerprint raw) . validatorMetadataFingerprint) (metadataMutations raw))
+                                Ok completed -> testAssertEq (validatorMetadataFingerprint completed) rawFingerprint
+                            , testAssertTrue (all ((/= rawFingerprint) . validatorMetadataFingerprint) (metadataMutations raw))
                             , testAssertTrue (all (\name -> case Map.lookup name (M.progFunctions raw) of
                                 Nothing -> False
                                 Just fn -> let env = M.specEnv (M.fnSpec fn) in
@@ -1793,16 +1798,63 @@ testValidatorPackage = TestCase "validator package keeps bare helpers and refere
     definitions (BoundedDef _ statement) = definitions statement
     definitions _ = 0
 
+-- Stream the exact same FNV-1a bytes as Hash.fingerprint over derived Show, memoizing the shared specEnv
+-- entries as unboxed ByteStrings so 1,100+ functions do not re-allocate show(specEnv) quadratically.
 validatorMetadataFingerprint :: M.Program -> String
-validatorMetadataFingerprint program = fingerprint
-    [ show (M.progTypes program, M.progGenerics program, M.progInvariants program)
-    , show (metadata (M.progMain program))
-    , show [(name, metadata fn) | (name,fn) <- Map.toAscList (M.progFunctions program)]
-    ]
+validatorMetadataFingerprint program = formatHex h3
   where
-    metadata fn = (M.fnName fn, M.fnParams fn, M.fnReturns fn, M.fnLocals fn,
-        M.fnSizeParams fn, M.fnTypeParams fn, M.fnBorrowed fn, M.fnMutBorrowed fn, M.fnFrom fn, M.fnSpec fn,
-        [(block, [ghost | ghost@M.Ghost{} <- M.blockStatements body]) | (block,body) <- Map.toAscList (M.fnBlocks fn)])
+    fnvOffset = 14695981039346656037 :: Word64
+    fnvPrime = 1099511628211 :: Word64
+    stepChar :: Word64 -> Char -> Word64
+    stepChar h c = (h `xor` fromIntegral (ord c)) * fnvPrime
+    stepByte :: Word64 -> Word8 -> Word64
+    stepByte h b = (h `xor` fromIntegral b) * fnvPrime
+    stepStr :: Word64 -> String -> Word64
+    stepStr = foldl' stepChar
+    stepPart :: Word64 -> String -> Word64
+    stepPart h part = stepChar (stepStr h part) '\0'
+    formatHex h = let digits = showHex h "" in replicate (16 - length digits) '0' ++ digits
+    sharedEntries = case Map.elems (M.progFunctions program) of
+        [] -> Map.empty
+        (fn0 : _) -> Map.mapMaybeWithKey (\k v ->
+            let s = show (k, v)
+             in if all (< '\128') s then Just (v, B.pack (map (fromIntegral . ord) s)) else Nothing)
+            (M.specEnv (M.fnSpec fn0))
+    stepEnv h0 env =
+        let go h _ [] = h
+            go h first ((k, v) : rest) =
+                let h' = if first then h else stepChar h ','
+                    h'' = case Map.lookup k sharedEntries of
+                        Just (v0, bs) | v == v0 -> B.foldl' stepByte h' bs
+                        _ -> stepStr h' (show (k, v))
+                 in go h'' False rest
+         in stepChar (go (stepStr h0 "fromList [") True (Map.toAscList env)) ']'
+    stepMetadata h0 fn =
+        let spec = M.fnSpec fn
+            ghosts = [(block, [ghost | ghost@M.Ghost{} <- M.blockStatements body]) | (block, body) <- Map.toAscList (M.fnBlocks fn)]
+            h1 = stepStr h0 $ "(" ++ show (M.fnName fn) ++ "," ++ show (M.fnParams fn) ++ "," ++ show (M.fnReturns fn)
+                ++ "," ++ show (M.fnLocals fn) ++ "," ++ show (M.fnSizeParams fn) ++ "," ++ show (M.fnTypeParams fn)
+                ++ "," ++ show (M.fnBorrowed fn) ++ "," ++ show (M.fnMutBorrowed fn) ++ "," ++ show (M.fnFrom fn)
+                ++ ",FunctionSpec {specRequires = " ++ show (M.specRequires spec)
+                ++ ", specEnsures = " ++ show (M.specEnsures spec)
+                ++ ", specTermination = " ++ show (M.specTermination spec)
+                ++ ", specLoops = " ++ show (M.specLoops spec)
+                ++ ", specEnv = "
+            h2 = stepEnv h1 (M.specEnv spec)
+         in stepStr h2 $ ", specWrites = " ++ show (M.specWrites spec)
+                ++ ", specMutParams = " ++ show (M.specMutParams spec)
+                ++ ", specFrom = " ++ show (M.specFrom spec)
+                ++ "}," ++ show ghosts ++ ")"
+    stepFuncs h0 fns =
+        let go h _ [] = h
+            go h first ((name, fn) : rest) =
+                let h' = if first then h else stepChar h ','
+                    h'' = stepChar (stepMetadata (stepStr h' ("(" ++ show name ++ ",")) fn) ')'
+                 in go h'' False rest
+         in stepChar (go (stepChar h0 '[') True fns) ']'
+    h1 = stepPart fnvOffset (show (M.progTypes program, M.progGenerics program, M.progInvariants program))
+    h2 = stepChar (stepMetadata h1 (M.progMain program)) '\0'
+    h3 = stepChar (stepFuncs h2 (Map.toAscList (M.progFunctions program))) '\0'
 
 metadataMutations :: M.Program -> [M.Program]
 metadataMutations program =
