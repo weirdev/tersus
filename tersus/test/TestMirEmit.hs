@@ -199,11 +199,13 @@ structuralCloneCopies = withEmitter $ \exe -> do
   where
     useStructuralCopies [] = []
     useStructuralCopies (l : rest)
+        | "owned \"std$core$types$List<Cell>\" " `isPrefixOf` l =
+            "owned \"std$core$types$List<Cell>\" \"\" \"std$core$ownership$Drop\" \"<std$core$types$List as std$core$ownership$Drop>::drop<Cell>\" \"\" \"\" \"\" \"\"" : useStructuralCopies rest
         | any (`isPrefixOf` l) (map (("function " ++) . show) targets) =
             let (locals, body) = span ("local " `isPrefixOf`) rest
              in l : locals ++ ["block 0", "assign 0 clone copy 1", "return", "end"] ++ useStructuralCopies (drop 1 (dropWhile (/= "end") body))
         | otherwise = l : useStructuralCopies rest
-    targets = ["<std$core$types$List as std$core$ownership$Clone>::clone[Cell]", "copyArray", "copyZero"]
+    targets = ["copyList", "copyArray", "copyZero"]
     copyCounts ir = firstFailure
         [ copies "Array<Cell, 2>" 0
         , copies "Array<Cell, 0>" 0
