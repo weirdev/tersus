@@ -167,6 +167,16 @@ data BuiltinFunct
     | RawStoreInt
     | RawLoadByte
     | RawStoreByte
+    | AtomicLoad32
+    | AtomicStore32
+    | AtomicRmw32
+    | AtomicCmpXchg32
+    | AtomicLoad64
+    | AtomicStore64
+    | AtomicRmw64
+    | AtomicCmpXchg64
+    | AtomicFence
+    | SpinHint
     | -- replace(a, i, x): x put in element i of a list or an array, and the element that was there, as a tuple (set(a, i, x), get(a, i))
       Replace
     | PushMut | SetMut | PopMut
@@ -193,7 +203,7 @@ data BuiltinFunct
 -- so a validator does not say that two calls are the same value, and a proof may not call one
 readsWorld :: BuiltinFunct -> Bool
 -- An allocation is new each time, so a call of one that makes one is not a function of its arguments either (two blocks of 4 slots are not the same).
-readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte]
+readsWorld b = b `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte, AtomicLoad32, AtomicStore32, AtomicRmw32, AtomicCmpXchg32, AtomicLoad64, AtomicStore64, AtomicRmw64, AtomicCmpXchg64, AtomicFence, SpinHint]
 
 -- The builtins of permissions that give a ghost value or speak of one: they are not in the program that runs
 ghostBuiltin :: BuiltinFunct -> Bool

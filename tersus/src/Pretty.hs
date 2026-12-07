@@ -210,6 +210,16 @@ builtinName RawLoadInt = "intrinsic::rawLoadInt"
 builtinName RawStoreInt = "intrinsic::rawStoreInt"
 builtinName RawLoadByte = "intrinsic::rawLoadByte"
 builtinName RawStoreByte = "intrinsic::rawStoreByte"
+builtinName AtomicLoad32 = "intrinsic::atomicLoad32"
+builtinName AtomicStore32 = "intrinsic::atomicStore32"
+builtinName AtomicRmw32 = "intrinsic::atomicRmw32"
+builtinName AtomicCmpXchg32 = "intrinsic::atomicCmpXchg32"
+builtinName AtomicLoad64 = "intrinsic::atomicLoad64"
+builtinName AtomicStore64 = "intrinsic::atomicStore64"
+builtinName AtomicRmw64 = "intrinsic::atomicRmw64"
+builtinName AtomicCmpXchg64 = "intrinsic::atomicCmpXchg64"
+builtinName AtomicFence = "intrinsic::atomicFence"
+builtinName SpinHint = "intrinsic::spinHint"
 
 renderValue :: Value -> String
 renderValue (VInt i) = show i

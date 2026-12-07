@@ -122,6 +122,16 @@ builtinParams b = case b of
     RawStoreInt -> ["addr", "value"]
     RawLoadByte -> ["addr"]
     RawStoreByte -> ["addr", "value"]
+    AtomicLoad32 -> ["addr", "ord"]
+    AtomicStore32 -> ["addr", "value", "ord"]
+    AtomicRmw32 -> ["addr", "op", "value", "ord"]
+    AtomicCmpXchg32 -> ["addr", "expected", "desired", "okOrd", "failOrd"]
+    AtomicLoad64 -> ["addr", "ord"]
+    AtomicStore64 -> ["addr", "value", "ord"]
+    AtomicRmw64 -> ["addr", "op", "value", "ord"]
+    AtomicCmpXchg64 -> ["addr", "expected", "desired", "okOrd", "failOrd"]
+    AtomicFence -> ["ord"]
+    SpinHint -> []
     Replace -> ["list", "index", "x"]
     Rel _ -> ["a", "b"]
     And -> ["a", "b"]
@@ -271,6 +281,8 @@ evalBuiltinFunct b _ | b `elem` [Syscall0, Syscall1, Syscall2, Syscall3, Syscall
 evalBuiltinFunct RuntimeState _ = Error "intrinsic::runtimeState requires native execution"
 evalBuiltinFunct b _ | b `elem` [RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte] =
     Error "raw memory intrinsics require native execution"
+evalBuiltinFunct b _ | b `elem` [AtomicLoad32, AtomicStore32, AtomicRmw32, AtomicCmpXchg32, AtomicLoad64, AtomicStore64, AtomicRmw64, AtomicCmpXchg64, AtomicFence, SpinHint] =
+    Error "atomic intrinsics require native execution"
 -- (an address is not a value a proof works out: it is new at each allocation, and memory is what a permission says)
 evalBuiltinFunct b _ = Error (show b ++ " is an operation on memory, so it has no value to evaluate")
 

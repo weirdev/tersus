@@ -2199,6 +2199,10 @@ listOp op _ | op `elem` [Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Sysca
 listOp RuntimeState [] = Error "intrinsic::runtimeState requires native execution"
 listOp op _ | op `elem` [RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte] =
     Error "raw memory intrinsics require native execution"
+listOp AtomicFence _ = Ok (MInt64 0)
+listOp SpinHint [] = Ok (MInt64 0)
+listOp op _ | op `elem` [AtomicLoad32, AtomicStore32, AtomicRmw32, AtomicCmpXchg32, AtomicLoad64, AtomicStore64, AtomicRmw64, AtomicCmpXchg64] =
+    Error "atomic memory intrinsics require native execution"
 listOp ReadByte _ = Error "readByte is run by the statement that calls it"
 listOp ArgCount _ = Error "argCount is run by the statement that calls it"
 listOp ArgByte _ = Error "argByte is run by the statement that calls it"

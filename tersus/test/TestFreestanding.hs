@@ -499,7 +499,58 @@ testFreestanding =
                     ( case runSource Interpret "return intrinsic::syscall0(39);" of Error _ -> True; Ok _ -> False
                         && case runSource Interpret "return intrinsic::runtimeState();" of Error _ -> True; Ok _ -> False
                         && case runSource Interpret "return intrinsic::rawLoadInt(0);" of Error _ -> True; Ok _ -> False
+                        && case runSource Interpret "return intrinsic::atomicLoad64(0, 4);" of Error _ -> True; Ok _ -> False
+                        && case runSource Interpret "d1 = intrinsic::atomicFence(4); d2 = intrinsic::spinHint(); return d1 + d2;" of Ok "0" -> True; _ -> False
                     )
+            , TestCase "std::atomic and Linux futex/schedYield syscalls work freestanding under System and Checked" $ do
+                let src =
+                        unlines
+                            [ "import std::atomic { AtomicU32, AtomicInt, AtomicBool, Ordering, CmpXchg, fence, spinHint };"
+                            , "import std::sys::linux { sysSchedYield, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeOne, sysFutexWakeAll, errAgain, errTimedOut };"
+                            , "u = AtomicU32::new(10);"
+                            , "if u.load(Ordering::Acquire) != 10 { return 1; };"
+                            , "d0 = u.store(20, Ordering::Release);"
+                            , "if u.swap(30, Ordering::AcqRel) != 20 { return 2; };"
+                            , "if u.fetchAdd(5, Ordering::Relaxed) != 30 { return 3; };"
+                            , "if u.fetchSub(3, Ordering::SeqCst) != 35 { return 4; };"
+                            , "if u.fetchOr(64, Ordering::Relaxed) != 32 { return 5; };"
+                            , "if u.fetchAnd(95, Ordering::Relaxed) != 96 { return 6; };"
+                            , "if u.fetchXor(15, Ordering::Relaxed) != 64 { return 7; };"
+                            , "c1 = u.compareExchange(79, 100, Ordering::AcqRel, Ordering::Acquire);"
+                            , "if !c1.ok || c1.value != 79 { return 8; };"
+                            , "c2 = u.compareExchange(79, 200, Ordering::SeqCst, Ordering::Relaxed);"
+                            , "if c2.ok || c2.value != 100 { return 9; };"
+                            , "a = AtomicInt::new(0 - 50);"
+                            , "if a.fetchAdd(100, Ordering::SeqCst) != 0 - 50 { return 10; };"
+                            , "if a.load(Ordering::SeqCst) != 50 { return 11; };"
+                            , "c3 = a.compareExchange(50, 0 - 999999999999, Ordering::AcqRel, Ordering::Acquire);"
+                            , "if !c3.ok || c3.value != 50 { return 12; };"
+                            , "if a.load(Ordering::Acquire) != 0 - 999999999999 { return 13; };"
+                            , "b = AtomicBool::new(false);"
+                            , "if b.load(Ordering::Relaxed) { return 14; };"
+                            , "if !b.compareExchange(false, true, Ordering::AcqRel, Ordering::Acquire) { return 15; };"
+                            , "if !b.swap(false, Ordering::SeqCst) { return 16; };"
+                            , "if b.load(Ordering::Acquire) { return 17; };"
+                            , "df = fence(Ordering::SeqCst);"
+                            , "dh = spinHint();"
+                            , "dy = sysSchedYield();"
+                            , "if dy != 0 { return 18; };"
+                            , "w1 = sysFutexWakeOne(u.rawAddr());"
+                            , "w2 = sysFutexWakeAll(u.rawAddr());"
+                            , "if w1 != 0 || w2 != 0 { return 19; };"
+                            , "if sysFutexWait(u.rawAddr(), 99) != errAgain() { return 20; };"
+                            , "wt = sysFutexWaitTimeout(u.rawAddr(), 100, 1000000);"
+                            , "if wt != errTimedOut() && wt != 0 - 4 { return 21; };"
+                            , "return u.load(Ordering::Relaxed) + df + dh;"
+                            ]
+                    check code out err =
+                        if code == ExitSuccess && out == "100\n" && null err
+                            then Nothing
+                            else Just ("unexpected atomic/futex result: " ++ show (code, out, err))
+                r1 <- expectFreestanding False False src [] "" check
+                case r1 of
+                    Just e -> pure (Just ("System mode: " ++ e))
+                    Nothing -> expectFreestanding False True src [] "" check
             ]
         , TestList
             "freestanding Linux x86-64 runtime, allocators and OS services"

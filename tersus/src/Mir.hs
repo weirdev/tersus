@@ -267,6 +267,9 @@ data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBox
     | Syscall0 | Syscall1 | Syscall2 | Syscall3 | Syscall4 | Syscall5 | Syscall6
     | RuntimeState | RawLoadInt | RawStoreInt | RawLoadByte | RawStoreByte | AddrCopy
     | PushMut | SetMut | PopMut
+    | AtomicLoad32 | AtomicStore32 | AtomicRmw32 | AtomicCmpXchg32
+    | AtomicLoad64 | AtomicStore64 | AtomicRmw64 | AtomicCmpXchg64
+    | AtomicFence | SpinHint
     deriving (Show, Eq, Read)
 
 -- These operations are only valid in AssignRef, which supplies their list operand.
@@ -760,7 +763,7 @@ renderTerminator Unreachable = "unreachable;"
 
 -- The operations that give something outside the program: the input and the arguments, and a new allocation
 readsWorldOp :: ListOp -> Bool
-readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte]
+readsWorldOp op = op `elem` [ReadByte, ArgCount, ArgByte, PathByte, FileLoad, FileByte, StoreByte, FileStore, AddrAlloc, AddrResize, BlockAssume, BlockAssumeShared, Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6, RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte, AtomicLoad32, AtomicStore32, AtomicRmw32, AtomicCmpXchg32, AtomicLoad64, AtomicStore64, AtomicRmw64, AtomicCmpXchg64, AtomicFence, SpinHint]
 
 -- `Tr for O::g`, the check of the impl function `<O as Tr>::g` against its trait.
 companionOf :: Name -> Maybe Name
