@@ -149,15 +149,17 @@ bootstrap = do
                         Ok one -> do
                             parserSlot <- newEmptyMVar
                             fixpointSlot <- newEmptyMVar
-                            _ <- boundedConcurrently 3
+                            erasureSlot <- newEmptyMVar
+                            _ <- boundedConcurrently 4
                                 [ TersusParser.runParserTool False ["return 0;"] >>= putMVar parserSlot
                                 , sameEmitter zero one >>= putMVar fixpointSlot
+                                , checkSeedErasure zero one >>= putMVar erasureSlot
                                 , void (evaluate (validatedSource "return 0;"))
                                 ]
                             nativeParser <- takeMVar parserSlot
                             fixpoint <- takeMVar fixpointSlot
+                            erasure <- takeMVar erasureSlot
                             kept <- cache zero one
-                            erasure <- checkSeedErasure zero one
                             pure $ case nativeParser of
                                 Left err -> Just ("native parser bootstrap smoke: " ++ err)
                                 Right _ -> case fixpoint of
@@ -168,17 +170,24 @@ bootstrap = do
     -- is the pinned seed, so the emitter built by stage 1 would be stage 1 again
     -- (the pipeline's owned emitter is stage 1's: its ownership tool is the stage 1 executable, which is checked first)
     sameEmitter zero one = do
-        fromZero <- ownedToolWith zero emitterEntry
+        fromZeroSlot <- newEmptyMVar
+        owned1Slot <- newEmptyMVar
+        _ <- boundedConcurrently 2
+            [ ownedToolWith zero emitterEntry >>= putMVar fromZeroSlot
+            , evaluate emitterOwnedProgram >>= putMVar owned1Slot
+            ]
+        fromZero <- takeMVar fromZeroSlot
+        owned1Result <- takeMVar owned1Slot
         current <- cachedEmitter
         tool <- ownershipTool
         case (current, tool) of
             (Ok expected, ToolNative path) | path /= expected -> pure ["the pipeline's ownership tool is not the selected current emitter: " ++ path]
-            (Ok _, ToolNative _) -> compareOwned fromZero
+            (Ok _, ToolNative _) -> compareOwned fromZero owned1Result
             (Error e, _) -> pure ["the selected current emitter: " ++ e]
             (_, ToolFailed e) -> pure ["the pipeline's ownership tool: " ++ e]
             (_, ToolInterpreted _) -> pure ["the pipeline's ownership tool is interpreted, not native"]
       where
-        compareOwned fromZero = case (fromZero, emitterOwnedProgram) of
+        compareOwned fromZero owned1Result = case (fromZero, owned1Result) of
             (Error e, _) -> pure ["stage 0 owning the emitter: " ++ e]
             (_, Error e) -> pure ["stage 1 owning the emitter: " ++ e]
             (Ok owned0, Ok owned1)
