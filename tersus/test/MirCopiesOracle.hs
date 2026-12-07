@@ -22,7 +22,6 @@ import Data.Map.Strict (Map)
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
 
-import BuiltinRegistry (methodBuiltinByName)
 import Mir
 import MirPacksOracle (Expanded (..), expandPack, isPackName, movesClosureCaptures)
 import Pretty (renderType)
@@ -494,6 +493,10 @@ resolveBound cx constants fn library trait function t args dest
     sequenceBuiltin = case (methodBuiltinByName function, sequenceType (oracleStorage (cxProgram cx)) t) of
         (Just b, True) | Just op <- listOpOf b -> Just (Inline (InlineBuiltin b op))
         _ -> Nothing
+    methodBuiltinByName name = lookup name
+        [ ("size", T.Size), ("first", T.First), ("last", T.Last), ("get", T.Get)
+        , ("push", T.Push), ("pop", T.Pop), ("set", T.Set)
+        ]
     word ty = case unref ty of
         TInt -> True
         TByte -> True
@@ -966,7 +969,7 @@ proofName cx n
     , Map.lookup n (progInstances (cxProgram cx)) == Just (libraryBuiltin, [])
     , Just t <- lookup p (cxTypes cx)
     , sequenceType (oracleStorage (cxProgram cx)) t
-    , Just b <- methodBuiltinByName function = return (Right b)
+    , Just b <- lookup function [("size", T.Size), ("get", T.Get)] = return (Right b)
     | Map.member n (progInstances (cxProgram cx)) || Map.member n (cxLifted cx) || isBound = do
         t <- target cx Map.empty noFunction n [] Nothing
         case t of

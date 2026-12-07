@@ -102,7 +102,6 @@ import Native (buildExecutable, buildExecutableWith, cacheDirectory, cacheLock, 
 import Seed (emitterSeedFile, seedSha256, frontendSeedSha256,
     cachedFrontendSeed, cachedSeed, seedHash)
 import EmitterProvenance (constructionIdentity, matchesConstruction, emitterSourcesMatch)
-import BuiltinTable (builtinTableText)
 import Compile (lowerSource)
 import Modules (ModuleId, Snapshot (..), resolverFromFiles)
 import PackageCompile (compileModulesUsing, lowerCompiledPackage)
@@ -650,9 +649,7 @@ emitterConstruction = pure capturedEmitterConstruction
 
 {-# NOINLINE capturedEmitterConstruction #-}
 capturedEmitterConstruction :: Result (Maybe String) String
-capturedEmitterConstruction = case builtinTableText of
-    Error e -> Error e
-    Ok table -> unsafePerformIO (constructionIdentity (table : preparationInputs))
+capturedEmitterConstruction = unsafePerformIO (constructionIdentity preparationInputs)
 
 preparedInputPath :: FilePath -> FilePath -> [String] -> FilePath
 preparedInputPath dir entry flags = dir </> ("prepared-" ++ fingerprint [show (preparationSnapshot, entry, flags)])

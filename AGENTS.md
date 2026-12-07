@@ -62,9 +62,6 @@ The active implementation lives in `tersus/`, a Stack-based Haskell package.
     `std` explicitly.
   - `thread/thread`: the linear `Thread`, selected for programs that mention it.
   - `sys/{mem,linux,console,alloc,io,sha256,runtime}`: zero-container freestanding OS, raw-page/fixed allocator (`System` with 16 B–2 MiB pooled free lists, `Checked`, `Arena`, `Fixed`), buffered I/O, diagnostics, and SHA-256 modules built over explicit `intrinsic::*` machine/kernel ABI intrinsics (`src/Native.hs`, `src/Freestanding.hs`, `test/TestFreestanding.hs`). Not in the default prelude; provides the default freestanding Linux x86-64 static ELF runtime pinned by `bootstrap/runtime.sha256` (`$TERSUS_RUNTIME_SEED_FILE`, `dev/runtime-seed/Main.hs`) with zero C runtime (`LlvmRuntime.hs` deleted), zero default libc/CRT linkage, and fail-closed target gating for non-`linux-x86_64` hosts. Programs with explicit foreign `extern fn` declarations link against host libc while keeping all `@tersus_*` runtime services in pure-Tersus `runtime.ll`.
-  - `stdlib.tersus`: the standard library written in Tersus. Embedded by
-    `PreludeSource` and parsed by `StdLibDefs`, which is where the builtins it
-    declares get their contracts; it is not linked into user programs.
   - `validation/`: the validator package. Fourteen declarative sibling files
     separate the data model, relations, differences, context/linear reasoning, sequence facts,
     goal proofs, state/joins, evaluation/execution, saturation and control flow.
@@ -245,9 +242,11 @@ Work from `tersus/`.
   imports the parser's grammar (`lib/parser/syntax/`) and also answers the
   standalone parser file protocol via `parse` mode (`frontend-seed parse`); the
   standalone parser executable P1 (`lib/parser/parser.tersus`) remains for
-  parser tests. `StdLibDefs` and the snapshot's import prefixes use F0's
-  `parse` mode (`cachedFrontendSeed`); there is no separate parser seed and no
-  Haskell grammar or fallback. Building Haskell needs no clang or network; the
+  parser tests. Snapshot import prefixes use F0's `parse` mode
+  (`cachedFrontendSeed`), and the builtin table lives directly in
+  `lib/elaborate/builtintable.tersus` (`builtins default` on requests and
+  `frontend-seed builtins`); there is no separate parser seed, no
+  `BuiltinRegistry.hs` / `StdLibDefs.hs`, and no Haskell grammar or fallback. Building Haskell needs no clang or network; the
   first language parse needs clang and verified frontend/emitter/runtime seeds
   (`TERSUS_FRONTEND_SEED_FILE`, `TERSUS_SEED_FILE`, `TERSUS_RUNTIME_SEED_FILE`).
 - `stack test`: run the custom Haskell test harness in `test/TestTersus.hs`,

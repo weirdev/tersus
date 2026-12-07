@@ -21,7 +21,6 @@ import ValidatorNative (validateCompiled)
 import MirHousekeeping (eraseGhosts, storageProgram, toolProgram, validationEntry)
 import Compile (lowerSource, lowerStatements)
 import SelfHostedMir (validateMirSubset, sourceContainerView, verdictProved)
-import StdLibDefs (stdLibValCtx)
 import Syntax
 import TestHarness
 import TestMirReader (sameText)
@@ -514,7 +513,7 @@ unsupportedShape program
         ]
     badDefinitions =
         any (\(isMain, blockId, _, _, top) -> not top || not isMain || blockId /= M.BlockId 0) definitions
-            || any (\name -> Map.member name (fst stdLibValCtx)) sources
+            || any (`elem` stdLibNames) sources
             || length sources /= length (nub sources)
             || length targets /= length (nub targets)
             || length targets /= Map.size (M.progFunctions program)
@@ -523,6 +522,13 @@ unsupportedShape program
       where
         sources = [source | (_, _, _, source, _) <- definitions]
         targets = [name | (_, _, name, _, _) <- definitions]
+        stdLibNames =
+            [ "size", "first", "last", "get", "push", "pop", "set"
+            , "+", "-", "*", "/", "%", "array"
+            , "writeByte", "writeError", "readByte", "argCount", "argByte"
+            , "pathByte", "fileLoad", "fileByte", "storeByte", "fileStore"
+            , "=", "!=", "<", ">", "<=", ">="
+            ]
     genericInvariantInstance =
         or
             [ not (null clauses) && not (null args)

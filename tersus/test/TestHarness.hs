@@ -117,7 +117,7 @@ import Lowering (lowerAccepted)
 import MirEval (MirValue, fromMirValue, runProgram)
 import MirHousekeeping (eraseGhosts, toolProgram, validationEntry, verifyProgram)
 import MirMoves (finishLowered)
-import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, runtimeSeedSha256, seedSha256, stdlibSource, toolPackageFiles, validationPackageFiles, elaboratePackageFiles, frontendSeedSha256)
+import PreludeSource (compilerSourceHash, libPackageFiles, mirPackageFiles, runtimeSeedSha256, seedSha256, toolPackageFiles, validationPackageFiles, elaboratePackageFiles, frontendSeedSha256)
 import Hash (fingerprint)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, runIO)
 import MirData (writeProgram)
@@ -894,7 +894,6 @@ compilerIdentity =
         , harnessSourceHash
         , concreteBuildIdentity
         , ProgramBinary.codecVersion
-        , stdlibSource
         , seedSha256
         ]
             ++ concatMap (\(path, contents) -> [path, contents]) libPackageFiles

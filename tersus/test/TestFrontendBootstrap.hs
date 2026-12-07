@@ -17,7 +17,6 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Process (CreateProcess (env), proc)
 import System.Timeout (timeout)
 
-import BuiltinTable (builtinTableText)
 import CacheLock (openTempFileCloexec)
 import qualified Cli
 import Differential (Answers, Asked (..), Outcome (..), Unit (..), bootstrapFrontend, compareAnswers, executableCandidate, unitRequests)
@@ -356,33 +355,33 @@ frontendBuiltinsAgrees :: IO TestResult
 frontendBuiltinsAgrees = do
     frontend <- cachedFrontendSeed
     checkedIn <- readFile "lib/data/builtins.ast"
-    case (frontend, builtinTableText) of
-        (Error e, _) -> pure (Just ("frontend seed: " ++ e))
-        (_, Error e) -> pure (Just ("builtinTableText: " ++ e))
-        (Ok f0, Ok expected) -> do
+    case frontend of
+        Error e -> pure (Just ("frontend seed: " ++ e))
+        Ok f0 -> do
             (code, out, err) <- runCommandWithInputFull f0 ["builtins"] ""
             if code /= ExitSuccess || not (null err)
                 then pure (Just ("frontend builtins mode failed: " ++ show code ++ ": " ++ err))
-                else if out /= expected || out /= checkedIn
-                    then pure (Just ("frontend builtins output differed from BuiltinTable / lib/data/builtins.ast (" ++ show (length (lines out)) ++ " vs " ++ show (length (lines expected)) ++ " lines)"))
+                else if out /= checkedIn
+                    then pure (Just ("frontend builtins output differed from lib/data/builtins.ast (" ++ show (length (lines out)) ++ " vs " ++ show (length (lines checkedIn)) ++ " lines)"))
                     else do
                         let resolver = Mod.resolverFromFiles [("main.tersus", "fn add(a: Int, b: Int) -> Int { return a + b; }; return add(20, 22);")]
                             rq = LoadRequest LoadPackage False resolver (Just ("main.tersus", True)) []
                         case writeLoadRequest rq of
                             Error e -> pure (Just ("writeLoadRequest: " ++ e))
-                            Ok fullReq -> do
-                                let defaultReq = replaceBuiltinsWithDefault fullReq
+                            Ok defaultReq -> do
+                                let explicitReq = replaceDefaultWithExplicit checkedIn defaultReq
                                 got <- runWithInputFull f0 defaultReq
-                                want <- runWithInputFull f0 fullReq
+                                want <- runWithInputFull f0 explicitReq
                                 pure $ if got == want
                                     then Nothing
                                     else Just ("builtins default diverged from explicit builtins block\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
   where
-    replaceBuiltinsWithDefault text =
-        let (before, rest) = break (== "builtins") (lines text)
+    replaceDefaultWithExplicit table text =
+        let (before, rest) = break (== "builtins default") (lines text)
+            tableLines = lines table
          in case rest of
-                "builtins" : dataHdr : afterHdr | ["data", nText] <- words dataHdr, [(n, "")] <- reads nText ->
-                    unlines (before ++ ["builtins default"] ++ drop n afterHdr)
+                "builtins default" : after ->
+                    unlines (before ++ ["builtins", "data " ++ show (length tableLines)] ++ tableLines ++ after)
                 _ -> text
 
 firstFailure :: [TestResult] -> TestResult

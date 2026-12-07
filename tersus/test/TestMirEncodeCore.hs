@@ -9,7 +9,7 @@ import qualified Data.Set as Set
 import System.Exit (ExitCode (..))
 import System.IO.Unsafe (unsafePerformIO)
 
-import AstData (readParsed)
+import AstData (BuiltinRecord (..), readBuiltinTable, readParsed)
 import Bootstrap (cachedSeed, compilerSnapshotHash, llvmOfOwned)
 import Compile (lowerSource)
 import DataCodec (quote)
@@ -32,9 +32,10 @@ import MirPass
     , validationMonoNoteRequest
     , validationNoteRequest
     )
-import Native (buildExecutableFast, cachedProgram, runWithInputFull, runtimeIdentity)
+import Native (buildExecutableFast, cachedProgram, runCommandWithInputFull, runWithInputFull, runtimeIdentity)
 import Pipeline (compileSource, validatedSource)
 import Pretty (renderExpression, renderType, renderVarProof)
+import Seed (cachedFrontendSeed)
 import SelfHostedMir (Verdict (..), deserializeWireFunction, validateMirSubset, validationView, verdictProved)
 import StdLib (builtinFunct)
 import qualified Syntax as S
@@ -972,7 +973,19 @@ worldReadersFixtures = scalarFixture id program `bindResult` \(input, _) ->
     program = M.Program Map.empty functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 builtinSpecParity :: IO TestResult
-builtinSpecParity = withProbe $ \exe -> foldr orElse Nothing <$> mapM (check exe) builtins
+builtinSpecParity = withProbe $ \exe -> do
+    seed <- cachedFrontendSeed
+    case seed of
+        Error e -> pure (Just ("frontend seed: " ++ e))
+        Ok f0 -> do
+            (bcode, bout, berr) <- runCommandWithInputFull f0 ["builtins"] ""
+            if bcode /= ExitSuccess || not (null berr)
+                then pure (Just ("frontend builtins mode failed: " ++ show bcode ++ ": " ++ berr))
+                else case readBuiltinTable bout of
+                    Error e -> pure (Just ("readBuiltinTable: " ++ e))
+                    Ok records ->
+                        let tableMap = Map.fromList [(brBuiltin r, brValue r) | r <- records]
+                         in foldr orElse Nothing <$> mapM (check exe tableMap) builtins
   where
     builtins =
         [ T.AddrNull, T.AddrOffset, T.AddrCast, T.AddrToInt, T.AddrFromInt, T.AddrAlloc, T.AddrGet, T.AddrWrite
@@ -983,17 +996,17 @@ builtinSpecParity = withProbe $ \exe -> foldr orElse Nothing <$> mapM (check exe
         ]
     wireName (c : cs) = toLower c : cs
     wireName [] = []
-    check exe builtin = do
+    check exe tableMap builtin = do
         let key = wireName (show builtin)
         (code, out, err) <- runWithInputFull exe ("builtin-spec " ++ key ++ "\nunused\n")
         if code /= ExitSuccess || not (null err)
             then pure (Just (key ++ ": " ++ show code ++ ": " ++ err))
-            else case builtinFunct builtin of
-                S.VFunct params ins outs _ extra -> pure $ case readParsed out of
+            else case Map.lookup builtin tableMap of
+                Just (S.VFunct params ins outs _ extra) -> pure $ case readParsed out of
                     Error e -> Just (key ++ ": " ++ e)
                     Ok actual -> fmap ((key ++ ": ") ++) $
                         testAssertEq actual [S.ProofDef key params ins (outs ++ map S.ProofAssert extra) []]
-                _ -> pure (Just (key ++ ": Haskell registry returned a non-function value"))
+                _ -> pure (Just (key ++ ": Tersus builtin table returned no function value"))
 
 prettyProofNotesCheck :: IO TestResult
 prettyProofNotesCheck = withProbe $ \exe -> case prettyProofNotesFixture of

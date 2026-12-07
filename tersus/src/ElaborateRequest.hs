@@ -43,8 +43,7 @@ import qualified Data.Map as Map
 import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import System.IO.Unsafe (unsafePerformIO)
 
-import AstData (readOwnershipFactsBytes, readParsedBytes, readParsedLines, writeOwnershipFactsLines, writeParsedLines)
-import BuiltinTable (builtinTableLines)
+import AstData (readBuiltinTable, readOwnershipFactsBytes, readParsedBytes, readParsedLines, writeOwnershipFactsLines, writeParsedLines)
 import DataCodec (Token (..), quote, strictTokenize)
 import Hash (fingerprint)
 import Interface (ModuleInterface (..))
@@ -141,7 +140,6 @@ writeRequest :: Request -> Result String String
 writeRequest rq =
     syntax `bindResult` \() ->
     protocolRecords (rqProtocols rq) `bindResult` \protocols ->
-    builtinTableLines `bindResult` \builtins ->
     mapAll linesOf (rqInterfaces rq) `bindResult` \ifaces ->
         mapAll writeDefinition (rqDefinitions rq) `bindResult` \definitions ->
         mapAll writeLibrary (rqLibraries rq) `bindResult` \libraries ->
@@ -154,9 +152,8 @@ writeRequest rq =
                       , "library " ++ boolWord (rqLibrary rq)
                       , "extract " ++ extractionWord (rqExtraction rq)
                       ] ++ protocols ++
-                      [ "builtins"
+                      [ "builtins default"
                       ]
-                        ++ block builtins
                         ++ ["interfaces " ++ show (length ifaces)]
                         ++ concatMap block ifaces
                         ++ ["definitions " ++ show (length definitions)]
@@ -217,7 +214,7 @@ requestEnvelope _ = Error "ElaborateRequest: not an elaboration request"
 readRequestRecords :: Maybe (Map.Map Name [Name]) -> [String] -> Result Request String
 readRequestRecords protocols records = case records of
     "tersus-elaborate 1" : moduleLine : predeclareLine : libraryLine : extractLine : builtinsLine : afterBuiltins ->
-        (if builtinsLine == "builtins" then Ok () else Error "ElaborateRequest: expected builtins") `bindResult` \() ->
+        readBuiltins builtinsLine afterBuiltins `bindResult` \afterTable ->
         moduleOf moduleLine `bindResult` \modu ->
         wordAfter "predeclare" predeclareLine `bindResult` \predeclare ->
         boolOf predeclare `bindResult` \flag ->
@@ -225,9 +222,6 @@ readRequestRecords protocols records = case records of
         boolOf library `bindResult` \libraryFlag ->
         wordAfter "extract" extractLine `bindResult` \extract ->
         extractionOf extract `bindResult` \extraction ->
-        blocks 1 afterBuiltins `bindResult` \(builtinTexts, afterTable) ->
-        builtinTableLines `bindResult` \table ->
-        (if builtinTexts == [table] then Ok () else Error "ElaborateRequest: the request's builtin table is not this compiler's") `bindResult` \() ->
         firstLine afterTable `bindResult` \(countLine, rest) ->
         wordAfter "interfaces" countLine `bindResult` \countText ->
         countOf countText `bindResult` \count ->
@@ -276,6 +270,13 @@ readRequestRecords protocols records = case records of
     extractionOf w = case [e | e <- [NoInterface, ModuleInterfaceOf, LibInterfaceOf], extractionWord e == w] of
         [e] -> Ok e
         _ -> Error "ElaborateRequest: unknown extraction"
+    readBuiltins "builtins default" rest = Ok rest
+    readBuiltins "builtins" rest =
+        blocks 1 rest `bindResult` \(builtinTexts, afterTable) ->
+            case builtinTexts of
+                [table] -> readBuiltinTable (unlines table) `bindResult` \_ -> Ok afterTable
+                _ -> Error "ElaborateRequest: malformed builtins block"
+    readBuiltins _ _ = Error "ElaborateRequest: expected builtins"
 
 writeResponse :: Response -> Result String String
 writeResponse response = case response of
@@ -489,7 +490,6 @@ writeLoadRequest :: LoadRequest -> Result String String
 writeLoadRequest rq =
     checkCatalog rq `bindResult` \() ->
     protocolRecords (lrProtocols rq) `bindResult` \protocols ->
-    builtinTableLines `bindResult` \builtins ->
     mapAll writeLibrary (lrLibraries rq) `bindResult` \libraries ->
         Ok $ concat
             ( map (++ "\n")
@@ -508,7 +508,7 @@ writeLoadRequest rq =
                     ++ ["files " ++ show (Map.size (resolverFiles resolver))]
                 )
                 ++ [counted ("file " ++ quote path) text | (path, text) <- Map.toList (resolverFiles resolver)]
-                ++ map (++ "\n") (["sources 0", "builtins"] ++ block builtins ++ (if null libraries then [] else ("libraries " ++ show (length libraries)) : concat libraries))
+                ++ map (++ "\n") (["sources 0", "builtins default"] ++ (if null libraries then [] else ("libraries " ++ show (length libraries)) : concat libraries))
             )
   where
     resolver = lrResolver rq
@@ -666,10 +666,6 @@ makeCachedBlock ls =
         bytes = B.pack (unlines ls)
      in CachedBlock key (length ls) bytes
 
-{-# NOINLINE builtinTableBlock #-}
-builtinTableBlock :: Result CachedBlock String
-builtinTableBlock = mapResult makeCachedBlock builtinTableLines
-
 {-# NOINLINE interfaceBlockCache #-}
 interfaceBlockCache :: MVar (Map.Map ModuleId (ModuleInterface, CachedBlock))
 interfaceBlockCache = unsafePerformIO (newMVar Map.empty)
@@ -704,11 +700,10 @@ mapAllIO f (x : xs) = do
 prepareWorkerRequest :: Request -> IO (Result [WorkerPart] String)
 prepareWorkerRequest rq
     | length (rqStatements rq) /= 1 = pure (Error "ElaborateRequest: the syntax is not one block")
-    | otherwise = case (protocolRecords (rqProtocols rq), builtinTableBlock, mapAll writeParsedLines (rqStatements rq)) of
-        (Error e, _, _) -> pure (Error e)
-        (_, Error e, _) -> pure (Error e)
-        (_, _, Error e) -> pure (Error e)
-        (Ok protocols, Ok builtins, Ok asts) -> do
+    | otherwise = case (protocolRecords (rqProtocols rq), mapAll writeParsedLines (rqStatements rq)) of
+        (Error e, _) -> pure (Error e)
+        (_, Error e) -> pure (Error e)
+        (Ok protocols, Ok asts) -> do
             ifacesRes <- mapAllIO cachedInterfaceBlock (rqInterfaces rq)
             case ifacesRes of
                 Error e -> pure (Error e)
@@ -729,12 +724,12 @@ prepareWorkerRequest rq
                                                 , "predeclare " ++ boolWord (rqPredeclare rq)
                                                 , "library " ++ boolWord (rqLibrary rq)
                                                 , "extract " ++ extractionWord (rqExtraction rq)
-                                                ] ++ protocols ++ ["builtins"]
+                                                ] ++ protocols ++ ["builtins default"]
                                         ifaceParts = RawBytes (B.pack ("interfaces " ++ show (length ifaces) ++ "\n")) : map BlockRef ifaces
                                         defParts = RawBytes (B.pack ("definitions " ++ show (length defs) ++ "\n")) : concat defs
                                         libParts = if null libs then [] else RawBytes (B.pack ("libraries " ++ show (length libs) ++ "\n")) : concat libs
                                         tailBytes = RawBytes (B.pack (unlines (concatMap block asts ++ ["end-request"])))
-                                     in Ok ([hdr, BlockRef builtins] ++ ifaceParts ++ defParts ++ libParts ++ [tailBytes])
+                                     in Ok ([hdr] ++ ifaceParts ++ defParts ++ libParts ++ [tailBytes])
   where
     prepDef [] = pure (Error "ElaborateRequest: empty defining context")
     prepDef context = do
@@ -745,11 +740,10 @@ prepareWorkerRequest rq
         pure $ mapResult (\b -> [RawBytes (B.pack (unwords (["library", quote name, show (length imports)] ++ map quote imports) ++ "\n")), BlockRef b]) cb
 
 prepareWorkerLoadRequest :: LoadRequest -> IO (Result [WorkerPart] String)
-prepareWorkerLoadRequest rq = case (checkCatalog rq, protocolRecords (lrProtocols rq), builtinTableBlock) of
-    (Error e, _, _) -> pure (Error e)
-    (_, Error e, _) -> pure (Error e)
-    (_, _, Error e) -> pure (Error e)
-    (Ok (), Ok protocols, Ok builtins) -> do
+prepareWorkerLoadRequest rq = case (checkCatalog rq, protocolRecords (lrProtocols rq)) of
+    (Error e, _) -> pure (Error e)
+    (_, Error e) -> pure (Error e)
+    (Ok (), Ok protocols) -> do
         libsRes <- mapAllIO prepLib (lrLibraries rq)
         pure $ case libsRes of
             Error e -> Error e
@@ -778,10 +772,10 @@ prepareWorkerLoadRequest rq = case (checkCatalog rq, protocolRecords (lrProtocol
                                     ++ ["files " ++ show (Map.size (resolverFiles resolver))]
                                 )
                                 ++ [counted ("file " ++ quote path) text | (path, text) <- Map.toList (resolverFiles resolver)]
-                                ++ ["sources 0\n", "builtins\n"]
+                                ++ ["sources 0\n", "builtins default\n"]
                             )
                     libParts = if null libs then [] else RawBytes (B.pack ("libraries " ++ show (length libs) ++ "\n")) : concat libs
-                 in Ok ([prefix, BlockRef builtins] ++ libParts ++ [RawBytes (B.pack "end-request\n")])
+                 in Ok ([prefix] ++ libParts ++ [RawBytes (B.pack "end-request\n")])
   where
     prepLib (Library name imports iface) = do
         cb <- cachedInterfaceBlock iface
