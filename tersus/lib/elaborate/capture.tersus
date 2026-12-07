@@ -1,0 +1,169 @@
+import std::core::types { List };
+import std::eq { Eq };
+import std::string { String };
+import std::word { toByte, toInt };
+import std::sys::directory { directoryStatBytes, openDirectory };
+import std::sys::linux { atFdcwd, errIntr, nrOpenat, pageAlloc, pageFree, sysClose, sysRead };
+
+struct SelectedSource { status: Int, bytes: List<Byte> };
+struct PathResult { status: Int, path: String };
+
+fn sourceError(status: Int) -> SelectedSource [{ }] [{ }] {
+    return SelectedSource { status: status, bytes: [] };
+};
+
+fn exactCString(path: &String, dest: Int, capacity: Int, basename: Bool) -> Bool [{ }] [{ }] ~ {
+    n = size(path.bytes);
+    if n = 0 || n >= capacity { return false; };
+    for i in 0..n {
+        b = get(path.bytes, i);
+        if toInt(b) = 0 || (basename && toInt(b) = 47) { return false; };
+        d = intrinsic::rawStoreByte(dest + i, b);
+    };
+    d = intrinsic::rawStoreByte(dest + n, toByte(0));
+    return true;
+};
+
+fn readSelectedSource(dir: &String, name: &String) -> SelectedSource [{ }] [{ }] ~ {
+    if name = "." || name = ".." { return sourceError(0 - 22); };
+    buffer = pageAlloc(8192);
+    if buffer = 0 { return sourceError(0 - 12); };
+    source = readFromDirectory(dir, name, buffer);
+    released = pageFree(buffer, 8192);
+    if source.status = 0 && released != 0 { return sourceError(released); };
+    return source;
+};
+
+fn readFromDirectory(dir: &String, name: &String, buffer: Int) -> SelectedSource [{ }] [{ }] ~ {
+    filename = buffer + 4096;
+    if !exactCString(dir, buffer, 4096, false) || !exactCString(name, filename, 256, true) {
+        return sourceError(0 - 22);
+    };
+    fd = openDirectory(buffer);
+    if fd < 0 { return sourceError(fd); };
+    stat = buffer + 8192 - directoryStatBytes();
+    source = readRelativeFile(fd, filename, buffer, stat);
+    closed = sysClose(fd);
+    if source.status = 0 && closed != 0 { return sourceError(closed); };
+    return source;
+};
+
+fn readRegularFile(path: &String) -> SelectedSource [{ }] [{ }] ~ {
+    buffer = pageAlloc(8192);
+    if buffer = 0 { return sourceError(0 - 12); };
+    source = readRegularAt(path, buffer);
+    released = pageFree(buffer, 8192);
+    if source.status = 0 && released != 0 { return sourceError(released); };
+    return source;
+};
+
+fn readRegularAt(path: &String, buffer: Int) -> SelectedSource [{ }] [{ }] ~ {
+    if !exactCString(path, buffer, 4096, false) { return sourceError(0 - 22); };
+    stat = buffer + 8192 - directoryStatBytes();
+    return readRelativeFile(atFdcwd(), buffer, buffer, stat);
+};
+
+fn readRelativeFile(dir: Int, name: Int, buffer: Int, stat: Int) -> SelectedSource [{ }] [{ }] ~ {
+    oNonblockCloexec = 2048 + 524288;
+    fd = intrinsic::syscall4(nrOpenat(), dir, name, oNonblockCloexec, 0);
+    while fd = errIntr() [{ }] ~ { fd = intrinsic::syscall4(nrOpenat(), dir, name, oNonblockCloexec, 0); };
+    if fd < 0 { return sourceError(fd); };
+    nrFstat = 5;
+    checked = intrinsic::syscall2(nrFstat, fd, stat);
+    while checked = errIntr() [{ }] ~ { checked = intrinsic::syscall2(nrFstat, fd, stat); };
+    source = if checked != 0 { sourceError(checked) }
+        else if intrinsic::bitAnd(toInt(intrinsic::rawLoadByte(stat + 25)), 240) != 128 { sourceError(0 - 22) }
+        else { readSourceBytes(fd, buffer) };
+    closed = sysClose(fd);
+    if source.status = 0 && closed != 0 { return sourceError(closed); };
+    return source;
+};
+
+fn readSourceBytes(fd: Int, buffer: Int) -> SelectedSource [{ }] [{ }] ~ {
+    bytes = [];
+    got = sysRead(fd, buffer, 4096);
+    while got > 0 && got <= 4096 [{ }] ~ {
+        for i in 0..got { bytes = push(bytes, intrinsic::rawLoadByte(buffer + i)); };
+        got = sysRead(fd, buffer, 4096);
+    };
+    if got < 0 { return sourceError(got); };
+    if got != 0 { return sourceError(0 - 5); };
+    return SelectedSource { status: 0, bytes: bytes };
+};
+
+// 0 = absent, 1 = non-directory file (following symlinks), 2 = directory (following symlinks).
+fn pathStatKind(path: &String) -> Int [{ }] [{ }] ~ {
+    buffer = pageAlloc(8192);
+    if buffer = 0 { return 0; };
+    kind = pathStatKindAt(path, buffer);
+    released = pageFree(buffer, 8192);
+    return kind;
+};
+
+fn pathStatKindAt(path: &String, buffer: Int) -> Int [{ }] [{ }] ~ {
+    if !exactCString(path, buffer, 4096, false) { return 0; };
+    stat = buffer + 8192 - directoryStatBytes();
+    nrNewfstatat = 262;
+    r = intrinsic::syscall4(nrNewfstatat, atFdcwd(), buffer, stat, 0);
+    while r = errIntr() [{ }] ~ {
+        r = intrinsic::syscall4(nrNewfstatat, atFdcwd(), buffer, stat, 0);
+    };
+    if r != 0 { return 0; };
+    if intrinsic::bitAnd(toInt(intrinsic::rawLoadByte(stat + 25)), 240) = 64 { return 2; };
+    return 1;
+};
+
+fn currentWorkingDir() -> PathResult [{ }] [{ }] ~ {
+    buffer = pageAlloc(4096);
+    if buffer = 0 { return PathResult { status: 0 - 12, path: "" }; };
+    nrGetcwd = 79;
+    got = intrinsic::syscall2(nrGetcwd, buffer, 4096);
+    result = if got <= 1 || got > 4096 { PathResult { status: 0 - 5, path: "" } }
+        else { copyBufferString(buffer, got - 1) };
+    released = pageFree(buffer, 4096);
+    if result.status = 0 && released != 0 { return PathResult { status: released, path: "" }; };
+    return result;
+};
+
+fn resolveExistingPath(path: &String) -> PathResult [{ }] [{ }] ~ {
+    buffer = pageAlloc(8192);
+    if buffer = 0 { return PathResult { status: 0 - 12, path: "" }; };
+    result = resolveExistingAt(path, buffer);
+    released = pageFree(buffer, 8192);
+    if result.status = 0 && released != 0 { return PathResult { status: released, path: "" }; };
+    return result;
+};
+
+fn resolveExistingAt(path: &String, buffer: Int) -> PathResult [{ }] [{ }] ~ {
+    if !exactCString(path, buffer, 4096, false) { return PathResult { status: 0 - 22, path: "" }; };
+    oPathCloexec = 2097152 + 524288;
+    fd = intrinsic::syscall4(nrOpenat(), atFdcwd(), buffer, oPathCloexec, 0);
+    while fd = errIntr() [{ }] ~ {
+        fd = intrinsic::syscall4(nrOpenat(), atFdcwd(), buffer, oPathCloexec, 0);
+    };
+    if fd < 0 { return PathResult { status: fd, path: "" }; };
+    proc = "/proc/self/fd/".concat(String::fromInt(fd));
+    out = buffer + 4096;
+    result = if !exactCString(&proc, buffer, 4096, false) { PathResult { status: 0 - 22, path: "" } }
+        else { readLinkBuffer(buffer, out, 4095) };
+    closed = sysClose(fd);
+    if result.status = 0 && closed != 0 { return PathResult { status: closed, path: "" }; };
+    return result;
+};
+
+fn readLinkBuffer(procPath: Int, out: Int, capacity: Int) -> PathResult [{ affirm capacity >= 0; }] [{ }] ~ {
+    nrReadlinkat = 267;
+    got = intrinsic::syscall4(nrReadlinkat, atFdcwd(), procPath, out, capacity);
+    while got = errIntr() [{ }] ~ {
+        got = intrinsic::syscall4(nrReadlinkat, atFdcwd(), procPath, out, capacity);
+    };
+    if got < 0 { return PathResult { status: got, path: "" }; };
+    if got = 0 || got >= capacity { return PathResult { status: 0 - 36, path: "" }; };
+    return copyBufferString(out, got);
+};
+
+fn copyBufferString(buffer: Int, count: Int) -> PathResult [{ affirm count >= 0; }] [{ }] ~ {
+    bytes = [];
+    for i in 0..count { bytes = push(bytes, intrinsic::rawLoadByte(buffer + i)); };
+    return PathResult { status: 0, path: String { bytes: bytes } };
+};

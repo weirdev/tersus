@@ -1,0 +1,589 @@
+import data::codec::codec { catStrings };
+import elaborate::capture { currentWorkingDir, pathStatKind, readRegularFile, resolveExistingPath };
+import elaborate::load { FE, nubTexts, sortNames, tersusFiles };
+import elaborate::moduleslice { listSelectedModule, validModuleText };
+import elaborate::out { quotedName };
+import elaborate::resolve { Line, countAt, quotedAt, readLine, textAt, wordIs };
+import elaborate::snapshot { Dir, allQuoted, boolWord, dirNameOf, joinPath, normalizePath, pathBaseName, readBytes };
+import elaborate::state { indexIn, intText };
+import parser::syntax::syntax as ps;
+
+// Native filesystem snapshot capture (`frontend-seed snapshot`), replacing Haskell's Modules.filesystemSnapshot
+// and ParserSeed import-prefix subprocess calls.
+
+struct SnapReq {
+    ok: Bool, noPrelude: Bool, rootNames: List<String>, rootPaths: List<String>,
+    hasStd: Bool, std: String, hasCwd: Bool, cwd: String,
+    entry: String, fromSource: Bool, sourceText: String
+};
+
+struct Cap {
+    ok: Bool, err: String, noPrelude: Bool,
+    rootNames: List<String>, rootPaths: List<String>, hasStd: Bool, std: String,
+    isRel: Bool, cwd: String,
+    files: HashMap<String, String>,
+    dirs: HashMap<String, Dir>,
+    visited: HashSet<String>,
+    roots: HashMap<String, String>,
+    canonical: HashMap<String, String>
+};
+
+struct ReadText { cap: Cap, text: String };
+struct BoolCap { cap: Cap, value: Bool };
+struct DirCap { cap: Cap, dir: Dir };
+struct StrCap { cap: Cap, text: String };
+struct OptPath { found: Bool, path: String };
+
+fn emptyReq() -> SnapReq ~ {
+    return SnapReq {
+        ok: false, noPrelude: false, rootNames: [], rootPaths: [],
+        hasStd: false, std: "", hasCwd: false, cwd: "",
+        entry: "", fromSource: false, sourceText: ""
+    };
+};
+
+fn readSnapshotRequest() -> SnapReq ~ {
+    bad = emptyReq();
+    hdr = readLine();
+    if size(hdr.words) != 2 || !wordIs(&hdr, 0, "tersus-snapshot") || !wordIs(&hdr, 1, "1") { return bad; };
+    lPre = readLine();
+    pre = boolWord(&lPre, 1);
+    if !wordIs(&lPre, 0, "noPrelude") || size(lPre.words) != 2 || pre < 0 { return bad; };
+    lRoots = readLine();
+    nr = countAt(&lRoots, 1);
+    if !wordIs(&lRoots, 0, "roots") || nr < 0 || size(lRoots.words) != 2 + 2 * nr || !allQuoted(&lRoots, 2, 2 * nr) { return bad; };
+    rNames = [];
+    rPaths = [];
+    for i in 0..nr {
+        rNames = push(rNames, textAt(&lRoots, 2 + 2 * i));
+        rPaths = push(rPaths, textAt(&lRoots, 3 + 2 * i));
+    };
+    lStd = readLine();
+    if !wordIs(&lStd, 0, "std") || size(lStd.words) != 2 || (!quotedAt(&lStd, 1) && !wordIs(&lStd, 1, "none")) { return bad; };
+    hasStd = quotedAt(&lStd, 1);
+    stdPath = if hasStd { textAt(&lStd, 1) } else { "" };
+    lCwd = readLine();
+    if !wordIs(&lCwd, 0, "cwd") || size(lCwd.words) != 2 || (!quotedAt(&lCwd, 1) && !wordIs(&lCwd, 1, "none")) { return bad; };
+    hasCwd = quotedAt(&lCwd, 1);
+    cwdPath = if hasCwd { textAt(&lCwd, 1) } else { "" };
+    lEntry = readLine();
+    if !wordIs(&lEntry, 0, "entry") || size(lEntry.words) != 3 || !quotedAt(&lEntry, 1)
+        || (!wordIs(&lEntry, 2, "file") && !wordIs(&lEntry, 2, "source")) { return bad; };
+    entry = textAt(&lEntry, 1);
+    fromSource = wordIs(&lEntry, 2, "source");
+    srcText = "";
+    if fromSource {
+        lLen = readLine();
+        nBytes = countAt(&lLen, 0);
+        if size(lLen.words) != 1 || nBytes < 0 { return bad; };
+        body = readBytes(nBytes);
+        if !body.ok { return bad; };
+        srcText = body.text;
+    };
+    return SnapReq {
+        ok: true, noPrelude: pre = 1, rootNames: rNames, rootPaths: rPaths,
+        hasStd: hasStd, std: stdPath, hasCwd: hasCwd, cwd: cwdPath,
+        entry: entry, fromSource: fromSource, sourceText: srcText
+    };
+};
+
+fn fsDirOrDot(dir: &String) -> String ~ {
+    if size(dir.bytes) = 0 { return "."; };
+    return clone(dir);
+};
+
+fn makeRelativePath(cwd: &String, physical: &String) -> String ~ {
+    if physical = cwd { return "."; };
+    prefix = if cwd = "/" { "/" } else { catStrings(cwd, "/") };
+    if physical.startsWith(&prefix) {
+        n = size(prefix.bytes);
+        m = size(physical.bytes);
+        bytes = [];
+        if n <= m {
+            for i in n..m { bytes = push(bytes, get(&physical.bytes, i)); };
+        };
+        return String { bytes: bytes };
+    };
+    return clone(physical);
+};
+
+fn canonicalizeFsPath(cwd: &String, raw: &String) -> String ~ {
+    target = if size(raw.bytes) = 0 { clone(cwd) }
+        else if raw.startsWith("/") { clone(raw) }
+        else { joinPath(cwd, raw) };
+    direct = resolveExistingPath(&target);
+    if direct.status = 0 { return normalizePath(&direct.path); };
+    // Non-existent path: walk up until an existing parent resolves, then re-append tail segments.
+    cur = normalizePath(&target);
+    tail = [];
+    going = true;
+    while going ~ {
+        base = pathBaseName(&cur);
+        parent = dirNameOf(&cur);
+        if size(base.bytes) = 0 || parent = cur {
+            going = false;
+        } else {
+            tail = push(tail, base);
+            cur = parent;
+            probe = resolveExistingPath(&cur);
+            if probe.status = 0 {
+                cur = normalizePath(&probe.path);
+                going = false;
+            };
+        };
+    };
+    n = size(tail);
+    if n > 0 {
+        for j in 0..n {
+            idx = n - 1 - j;
+            if idx >= 0 && idx < size(tail) {
+                cur = joinPath(&cur, get(&tail, idx));
+            };
+        };
+    };
+    return normalizePath(&cur);
+};
+
+fn failCap(cap: Cap, msg: String) -> Cap ~ {
+    if !cap.ok { return cap; };
+    return Cap { ok: false, err: msg, ..cap };
+};
+
+fn capReadSource(cap: Cap, path: &String) -> ReadText ~ {
+    if !cap.ok { return ReadText { cap: cap, text: "" }; };
+    if cap.files.contains(path) {
+        return ReadText { cap: cap, text: cap.files.lookup(path, "") };
+    };
+    res = readRegularFile(path);
+    if res.status != 0 {
+        return ReadText { cap: failCap(cap, catStrings(catStrings("source snapshot read failed for ", path), catStrings(": status ", intText(res.status)))), text: "" };
+    };
+    text = String { bytes: res.bytes };
+    if !validModuleText(&text) {
+        return ReadText { cap: failCap(cap, catStrings("invalid byte sequence in ", path)), text: "" };
+    };
+    files = cap.files.insert(clone(path), clone(text));
+    return ReadText { cap: Cap { files: files, ..cap }, text: text };
+};
+
+fn capReadMarker(cap: Cap, root: &String) -> BoolCap ~ {
+    if !cap.ok { return BoolCap { cap: cap, value: false }; };
+    marker = joinPath(root, "package.tersus");
+    if pathStatKind(&marker) = 1 {
+        rt = capReadSource(cap, &marker);
+        return BoolCap { cap: rt.cap, value: rt.cap.ok };
+    };
+    return BoolCap { cap: cap, value: false };
+};
+
+fn capReadDirectory(cap: Cap, dir: &String) -> DirCap ~ {
+    empty = Dir { subdirs: [], files: [] };
+    if !cap.ok { return DirCap { cap: cap, dir: empty }; };
+    if cap.dirs.contains(dir) {
+        return DirCap { cap: cap, dir: cap.dirs.lookup(dir, empty) };
+    };
+    actual = fsDirOrDot(dir);
+    if pathStatKind(&actual) != 2 {
+        dirs = cap.dirs.insert(clone(dir), clone(empty));
+        return DirCap { cap: Cap { dirs: dirs, ..cap }, dir: empty };
+    };
+    listed = listSelectedModule(&actual);
+    if listed.status != 0 {
+        return DirCap { cap: failCap(cap, catStrings(catStrings("directory listing failed for ", dir), catStrings(": status ", intText(listed.status)))), dir: empty };
+    };
+    dirs = cap.dirs.insert(clone(dir), clone(listed.dir));
+    return DirCap { cap: Cap { dirs: dirs, ..cap }, dir: listed.dir };
+};
+
+fn capRootDirectories(cap: Cap, root: &String) -> Cap ~ {
+    DirCap { cap: cap, dir: rootDir } = capReadDirectory(cap, root);
+    if !cap.ok { return cap; };
+    for sub in &rootDir.subdirs {
+        subPath = joinPath(root, sub);
+        DirCap { cap: cap, dir: subDir } = capReadDirectory(cap, &subPath);
+        if !cap.ok { return cap; };
+    };
+    return cap;
+};
+
+fn capCanonicalRoot(cap: Cap, root: &String) -> StrCap ~ {
+    physical = canonicalizeFsPath(&cap.cwd, root);
+    path = normalizePath(if cap.isRel { makeRelativePath(&cap.cwd, &physical) } else { physical });
+    canon = cap.canonical.insert(normalizePath(root), clone(path));
+    return StrCap { cap: Cap { canonical: canon, ..cap }, text: path };
+};
+
+fn markerDisablesPreludeFast(text: &String) -> Bool ~ {
+    // Strip // and /* */ comments, tokenize words and '=' / ';', look for noPrelude = true ;
+    n = size(text.bytes);
+    i = 0;
+    tokens = [];
+    while i < n [{ affirm i >= 0; }] ~ {
+        c = toInt(get(&text.bytes, i));
+        if c = 47 && i + 1 < n && toInt(get(&text.bytes, i + 1)) = 47 {
+            i = i + 2;
+            while i < n && toInt(get(&text.bytes, i)) != 10 [{ affirm i >= 0; }] ~ { i = i + 1; };
+        } else if c = 47 && i + 1 < n && toInt(get(&text.bytes, i + 1)) = 42 {
+            i = i + 2;
+            while i + 1 < n && !(toInt(get(&text.bytes, i)) = 42 && toInt(get(&text.bytes, i + 1)) = 47) [{ affirm i >= 0; }] ~ { i = i + 1; };
+            i = if i + 1 < n { i + 2 } else { n };
+        } else if c = 32 || c = 9 || c = 13 || c = 10 {
+            i = i + 1;
+        } else if c = 61 {
+            tokens = push(tokens, "=");
+            i = i + 1;
+        } else if c = 59 {
+            tokens = push(tokens, ";");
+            i = i + 1;
+        } else {
+            w = [];
+            inWord = true;
+            while i < n && inWord [{ affirm i >= 0; }] ~ {
+                b = toInt(get(&text.bytes, i));
+                if b = 32 || b = 9 || b = 13 || b = 10 || b = 61 || b = 59
+                    || (b = 47 && i + 1 < n && (toInt(get(&text.bytes, i + 1)) = 47 || toInt(get(&text.bytes, i + 1)) = 42)) {
+                    inWord = false;
+                } else {
+                    w = push(w, get(&text.bytes, i));
+                    i = i + 1;
+                };
+            };
+            tokens = push(tokens, String { bytes: w });
+        };
+    };
+    m = size(tokens);
+    if m >= 4 {
+        for k in 0..(m - 3) {
+            if get(&tokens, k) = "noPrelude" && get(&tokens, k + 1) = "=" && get(&tokens, k + 2) = "true" && get(&tokens, k + 3) = ";" {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn capRequestedRoots(cap: &Cap, pkg: &String) -> List<String> ~ {
+    raw = [];
+    idx = indexIn(&cap.rootNames, pkg);
+    if idx >= 0 && idx < size(cap.rootPaths) {
+        raw = push(raw, normalizePath(get(&cap.rootPaths, idx)));
+    };
+    if pkg = "std" && cap.hasStd {
+        raw = push(raw, normalizePath(&cap.std));
+    };
+    return nubTexts(&raw);
+};
+
+fn capDirHasModule(cap: &Cap, root: &String, name: &String) -> Bool ~ {
+    subPath = joinPath(root, name);
+    if !cap.dirs.contains(&subPath) { return false; };
+    d = cap.dirs.lookup(&subPath, Dir { subdirs: [], files: [] });
+    return size(tersusFiles(&subPath, &d.files)) > 0;
+};
+
+fn capRootFiles(cap: &Cap, root: &String) -> List<FE> ~ {
+    d = cap.dirs.lookup(root, Dir { subdirs: [], files: [] });
+    out = [];
+    for fe in tersusFiles(root, &d.files) {
+        if fe.name != "package.tersus" { out = push(out, clone(fe)); };
+    };
+    return out;
+};
+
+fn capReadRootProbes(cap: Cap, root: &String, pkg: &String, rest: &List<String>) -> Cap ~ {
+    if !cap.ok || !cap.dirs.contains(root) { return cap; };
+    rfiles = capRootFiles(&cap, root);
+    rn = size(rest);
+    probes = [];
+    if rn = 0 {
+        probes = rfiles;
+    } else if rn = 1 {
+        first = get(rest, 0);
+        hasStem = false;
+        for fe in &rfiles { if fe.stem = clone(first) { hasStem = true; }; };
+        if capDirHasModule(&cap, root, first) || hasStem {
+            if size(rfiles) = 1 && get(&rfiles, 0).stem = clone(pkg) {
+                probes = push(probes, clone(get(&rfiles, 0)));
+            };
+        } else {
+            probes = rfiles;
+        };
+    } else if rn = 3 && capDirHasModule(&cap, root, get(rest, 0)) {
+        probes = [];
+    } else {
+        first = get(rest, 0);
+        for fe in &rfiles {
+            if fe.stem = clone(first) { probes = push(probes, clone(fe)); };
+        };
+    };
+    for fe in &probes {
+        rt = capReadSource(cap, &fe.path);
+        cap = rt.cap;
+        if !cap.ok { return cap; };
+    };
+    return cap;
+};
+
+fn capPreludePaths() -> List<List<String>> ~ {
+    mods = push(push(push(push(push(push(push(push([], "core"), "word"), "eq"), "prelude"), "string"), "map"), "set"), "thread");
+    out = [];
+    for m in &mods {
+        out = push(out, push(push([], "std"), clone(m)));
+    };
+    return out;
+};
+
+fn capWalkImports(cap: Cap, root: &String, hasPkg: Bool, pkg: &String, unitNoPrelude: Bool, text: &String) -> Cap ~ {
+    if !cap.ok { return cap; };
+    parsed = ps::importPrefixText(ps::newSt(), clone(text));
+    if !parsed.ok { return cap; };
+    if !unitNoPrelude {
+        for p in capPreludePaths() {
+            cap = capWalkImportPath(cap, root, hasPkg, pkg, &p);
+            if !cap.ok { return cap; };
+        };
+    };
+    for imp in &parsed.imports {
+        cap = capWalkImportPath(cap, root, hasPkg, pkg, &imp.path);
+        if !cap.ok { return cap; };
+    };
+    return cap;
+};
+
+fn capWalkImportPath(cap: Cap, root: &String, hasPkg: Bool, pkg: &String, segments: &List<String>) -> Cap ~ {
+    if !cap.ok || size(segments) = 0 { return cap; };
+    targetPkg = get(segments, 0);
+    rest = [];
+    for i in 1..size(segments) { rest = push(rest, clone(get(segments, i))); };
+    requested = capRequestedRoots(&cap, targetPkg);
+    sibling = joinPath(dirNameOf(root), targetPkg);
+    hasKnown = cap.roots.contains(targetPkg);
+    known = cap.roots.lookup(targetPkg, "");
+    siblingPresent = false;
+    if hasPkg {
+        bc = capReadMarker(cap, &sibling);
+        cap = bc.cap;
+        siblingPresent = bc.value;
+        if !cap.ok { return cap; };
+    };
+    for cand in &requested {
+        bc = capReadMarker(cap, cand);
+        cap = bc.cap;
+        if !cap.ok { return cap; };
+    };
+    eligible = requested;
+    if hasPkg {
+        if clone(targetPkg) = clone(pkg) { eligible = push(eligible, clone(root)); };
+        if siblingPresent { eligible = push(eligible, clone(sibling)); };
+    };
+    canonList = [];
+    for e in &eligible {
+        sc = capCanonicalRoot(cap, e);
+        cap = sc.cap;
+        canonList = push(canonList, sc.text);
+    };
+    candidates = nubTexts(&canonList);
+    allPresent = true;
+    for c in &candidates {
+        bc = capReadMarker(cap, c);
+        cap = bc.cap;
+        if !cap.ok { return cap; };
+        if !bc.value { allPresent = false; };
+    };
+    if allPresent && size(candidates) = 1 {
+        target = clone(get(&candidates, 0));
+        if !hasKnown || target = known {
+            cap = Cap { roots: cap.roots.insert(clone(targetPkg), clone(target)), ..cap };
+            cap = capRootDirectories(cap, &target);
+            if !cap.ok { return cap; };
+            hasSub = false;
+            subName = "";
+            if size(rest) > 0 && capDirHasModule(&cap, &target, get(&rest, 0)) {
+                hasSub = true;
+                subName = clone(get(&rest, 0));
+            };
+            cap = capReadRootProbes(cap, &target, targetPkg, &rest);
+            if !cap.ok { return cap; };
+            cap = capWalkModule(cap, &target, targetPkg, hasSub, &subName, false);
+        };
+    };
+    return cap;
+};
+
+fn capWalkModule(cap: Cap, root: &String, pkg: &String, hasMod: Bool, modName: &String, isEntryRoot: Bool) -> Cap ~ {
+    if !cap.ok { return cap; };
+    vkey = if hasMod { catStrings(catStrings(root, "\n1\n"), modName) } else { catStrings(root, "\n0\n") };
+    if cap.visited.contains(&vkey) { return cap; };
+    cap = Cap { visited: cap.visited.insert(vkey), ..cap };
+    cap = capRootDirectories(cap, root);
+    if !cap.ok { return cap; };
+    BoolCap { cap: cap, value: hasMarker } = capReadMarker(cap, root);
+    if !cap.ok { return cap; };
+    markerText = "";
+    if hasMarker {
+        markerPath = joinPath(root, "package.tersus");
+        ReadText { cap: cap, text: mt } = capReadSource(cap, &markerPath);
+        if !cap.ok { return cap; };
+        markerText = mt;
+    };
+    unitNoPrelude = markerDisablesPreludeFast(&markerText) || (isEntryRoot && cap.noPrelude);
+    dir = if hasMod { joinPath(root, modName) } else { clone(root) };
+    DirCap { cap: cap, dir: modDir } = capReadDirectory(cap, &dir);
+    if !cap.ok { return cap; };
+    for fe in tersusFiles(&dir, &modDir.files) {
+        if fe.name != "package.tersus" {
+            ReadText { cap: cap, text: srcText } = capReadSource(cap, &fe.path);
+            if !cap.ok { return cap; };
+            cap = capWalkImports(cap, root, true, pkg, unitNoPrelude, &srcText);
+            if !cap.ok { return cap; };
+        };
+    };
+    return cap;
+};
+
+fn findPackageRootFs(entry: &String) -> OptPath ~ {
+    cur = dirNameOf(entry);
+    going = true;
+    while going ~ {
+        marker = joinPath(&cur, "package.tersus");
+        if pathStatKind(&marker) = 1 {
+            return OptPath { found: true, path: cur };
+        };
+        parent = dirNameOf(&cur);
+        if parent = cur { going = false; } else { cur = parent; };
+    };
+    return OptPath { found: false, path: "" };
+};
+
+fn mapKeysSorted<V: Clone>(m: &HashMap<String, V>) -> List<String> ~ {
+    keys = [];
+    for row in m.entries() { keys = push(keys, clone(row.key)); };
+    return sortNames(keys);
+};
+
+fn printSnapshotOut(entry: &String, cap: &Cap) -> Int ~ {
+    n = "tersus-snapshot-out 1\n".print();
+    n = n + catStrings("entry ", catStrings(quotedName(entry), "\n")).print();
+    rline = catStrings("roots ", intText(size(cap.rootNames)));
+    for i in 0..size(cap.rootNames) {
+        if i < size(cap.rootPaths) {
+            rline = catStrings(rline, catStrings(" ", catStrings(quotedName(get(&cap.rootNames, i)), catStrings(" ", quotedName(get(&cap.rootPaths, i))))));
+        };
+    };
+    n = n + catStrings(rline, "\n").print();
+    if cap.hasStd {
+        n = n + catStrings("std ", catStrings(quotedName(&cap.std), "\n")).print();
+    } else {
+        n = n + "std none\n".print();
+    };
+    ckeys = mapKeysSorted(&cap.canonical);
+    cline = catStrings("canonical ", intText(size(ckeys)));
+    for k in &ckeys {
+        v = cap.canonical.lookup(k, "");
+        cline = catStrings(cline, catStrings(" ", catStrings(quotedName(k), catStrings(" ", quotedName(&v)))));
+    };
+    n = n + catStrings(cline, "\n").print();
+    dkeys = mapKeysSorted(&cap.dirs);
+    n = n + catStrings("dirs ", catStrings(intText(size(dkeys)), "\n")).print();
+    for k in &dkeys {
+        d = cap.dirs.lookup(k, Dir { subdirs: [], files: [] });
+        dline = catStrings("dir ", catStrings(quotedName(k), catStrings(" ", intText(size(d.subdirs)))));
+        for s in &d.subdirs { dline = catStrings(dline, catStrings(" ", quotedName(s))); };
+        dline = catStrings(dline, catStrings(" ", intText(size(d.files))));
+        for f in &d.files { dline = catStrings(dline, catStrings(" ", quotedName(f))); };
+        n = n + catStrings(dline, "\n").print();
+    };
+    skeys = mapKeysSorted(&cap.roots);
+    sline = catStrings("selected ", intText(size(skeys)));
+    for k in &skeys {
+        v = cap.roots.lookup(k, "");
+        sline = catStrings(sline, catStrings(" ", catStrings(quotedName(k), catStrings(" ", quotedName(&v)))));
+    };
+    n = n + catStrings(sline, "\n").print();
+    fkeys = mapKeysSorted(&cap.files);
+    n = n + catStrings("files ", catStrings(intText(size(fkeys)), "\n")).print();
+    for k in &fkeys {
+        body = cap.files.lookup(k, "");
+        n = n + catStrings("file ", catStrings(quotedName(k), catStrings(" ", catStrings(intText(size(body.bytes)), "\n")))).print();
+        n = n + body.print();
+        n = n + "\n".print();
+    };
+    return 0;
+};
+
+fn runSnapshotRequest() -> Int ~ {
+    req = readSnapshotRequest();
+    if !req.ok {
+        "malformed snapshot request\n".printError();
+        "1\n".print();
+        return 0;
+    };
+    cwd = req.cwd;
+    if !req.hasCwd {
+        got = currentWorkingDir();
+        if got.status != 0 {
+            "could not determine current working directory\n".printError();
+            "1\n".print();
+            return 0;
+        };
+        cwd = got.path;
+    };
+    cwd = normalizePath(&cwd);
+    isRel = !req.entry.startsWith("/");
+    rNames = req.rootNames;
+    rPaths = [];
+    hasStd = req.hasStd;
+    stdPath = req.std;
+    entry = "";
+    if size(rNames) = 0 && !hasStd {
+        physical = canonicalizeFsPath(&cwd, &req.entry);
+        entry = normalizePath(if isRel { makeRelativePath(&cwd, &physical) } else { physical });
+    } else {
+        for p in &req.rootPaths {
+            rPaths = push(rPaths, canonicalizeFsPath(&cwd, p));
+        };
+        if hasStd { stdPath = canonicalizeFsPath(&cwd, &req.std); };
+        entry = canonicalizeFsPath(&cwd, &req.entry);
+        isRel = !entry.startsWith("/");
+    };
+    cap = Cap {
+        ok: true, err: "", noPrelude: req.noPrelude,
+        rootNames: rNames, rootPaths: rPaths, hasStd: hasStd, std: stdPath,
+        isRel: isRel, cwd: cwd,
+        files: HashMap::new(), dirs: HashMap::new(), visited: HashSet::new(),
+        roots: HashMap::new(), canonical: HashMap::new()
+    };
+    if req.fromSource {
+        cap = Cap { files: cap.files.insert(clone(entry), clone(req.sourceText)), ..cap };
+        cap = capWalkImports(cap, dirNameOf(&entry), false, "", req.noPrelude, &req.sourceText);
+    } else {
+        found = findPackageRootFs(&entry);
+        if !found.found {
+            if pathStatKind(&entry) = 1 {
+                rt = capReadSource(cap, &entry);
+                cap = rt.cap;
+                if cap.ok {
+                    cap = capWalkImports(cap, dirNameOf(&entry), false, "", req.noPrelude, &rt.text);
+                };
+            };
+        } else {
+            pkgRoot = normalizePath(&found.path);
+            pkg = pathBaseName(&pkgRoot);
+            entryDir = dirNameOf(&entry);
+            hasMod = entryDir != pkgRoot;
+            modName = if hasMod { pathBaseName(&entryDir) } else { "" };
+            bc = capReadMarker(cap, &pkgRoot);
+            cap = bc.cap;
+            if cap.ok {
+                cap = Cap { roots: cap.roots.insert(clone(pkg), clone(pkgRoot)), ..cap };
+                cap = capWalkModule(cap, &pkgRoot, &pkg, hasMod, &modName, true);
+            };
+        };
+    };
+    if !cap.ok {
+        catStrings(&cap.err, "\n").printError();
+        "1\n".print();
+        return 0;
+    };
+    return printSnapshotOut(&entry, &cap);
+};

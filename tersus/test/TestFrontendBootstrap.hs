@@ -8,6 +8,7 @@ import Control.Monad (forM_, when)
 import qualified Data.ByteString as B
 import Data.Char (isHexDigit)
 import Data.List (isInfixOf)
+import qualified Data.Map.Strict as Map
 import System.Directory (copyFile, createDirectory, doesFileExist, getModificationTime, getTemporaryDirectory, listDirectory, removeDirectoryRecursive, removeFile, setModificationTime)
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -32,6 +33,7 @@ import Native (cacheDirectory, cachedProgramIfPresent, cachedProgramIfPresentWit
 import ParsedFile (emptyDecls)
 import Pipeline (checkSourceInput)
 import qualified AstData as A
+import DataCodec (Token (..), tokenize)
 import PreludeSource (frontendSeedSha256, frontendSeedSources)
 import Seed (cachedFrontendSeed, frontendSeedBytes, frontendSeedHash)
 import TestHarness
@@ -54,6 +56,7 @@ testFrontendBootstrap =
         , TestCase "the seed and the stages are kept in the cache" kept
         , TestCase "the frontend seed's parse mode matches the parser seed across all request protocols" frontendParseModeAgrees
         , TestCase "the frontend seed's builtins mode matches BuiltinTable and builtins default agrees with explicit tables" frontendBuiltinsAgrees
+        , TestCase "the frontend seed's snapshot mode matches Modules.captureFilesystemInput across packages, standalone files, and stdin" frontendSnapshotAgrees
         , TestCase "a source graph rechecks the explicit override before reusing F0" warmGraphOverride
         , TestCase "check retries explicit F0 in one process without sharing legacy std failures" frontendCheckAuthority
         , TestCase "a missing or corrupt seed is refused, and an elaborator that fails refuses the module" refusals
@@ -406,6 +409,133 @@ frontendBuiltinsAgrees = do
                 "builtins default" : after ->
                     unlines (before ++ ["builtins", "data " ++ show (length tableLines)] ++ tableLines ++ after)
                 _ -> text
+
+frontendSnapshotAgrees :: IO TestResult
+frontendSnapshotAgrees = do
+    frontend <- cachedFrontendSeed
+    case frontend of
+        Error e -> pure (Just ("frontend seed: " ++ e))
+        Ok f0 -> firstFailure <$> sequence
+            [ checkCase f0 "standalone example" Mod.defaultLoadOptions "examples/arithmetic.tersus" Nothing
+            , checkCase f0 "ast_reader package" Mod.defaultLoadOptions "lib/ast_reader/ast_reader.tersus" Nothing
+            , checkCase f0 "emitter package" Mod.defaultLoadOptions "lib/mir/emit/emit.tersus" Nothing
+            , checkCase f0 "stdin source" Mod.defaultLoadOptions{Mod.noPrelude = True} "<stdin>.tersus" (Just "return 42;")
+            , checkCase f0 "missing file" Mod.defaultLoadOptions "no_such_snapshot_entry.tersus" Nothing
+            ]
+  where
+    checkCase f0 label opts entry src = do
+        host <- Mod.captureFilesystemInput opts entry src
+        case host of
+            Left err -> pure (Just (label ++ ": host capture failed: " ++ err))
+            Right (resolver, resolvedEntry, _) -> do
+                let req = buildReq opts entry src
+                (code, out, err) <- runCommandWithInputFull f0 ["snapshot"] req
+                if code /= ExitSuccess || not (null err)
+                    then pure (Just (label ++ ": frontend snapshot failed: " ++ show (code, err)))
+                    else case parseSnapOut out of
+                        Left e -> pure (Just (label ++ ": invalid snapshot reply: " ++ e))
+                        Right (gotEntry, gotCanon, gotDirs, gotFiles) ->
+                            pure $ firstFailure
+                                [ testAssertEq gotEntry resolvedEntry
+                                , testAssertEq gotCanon (Mod.resolverCanonical resolver)
+                                , testAssertEq gotDirs (Mod.resolverDirs resolver)
+                                , testAssertEq gotFiles (Mod.resolverFiles resolver)
+                                ]
+    buildReq opts entry src =
+        let roots = Map.toAscList (Mod.packageRoots opts)
+            rootLine = "roots " ++ show (length roots) ++ concatMap (\(k, v) -> " " ++ quoteText k ++ " " ++ quoteText v) roots
+            stdLine = maybe "std none" (\p -> "std " ++ quoteText p) (Mod.installedStdRoot opts)
+            entryLine = "entry " ++ quoteText entry ++ if src == Nothing then " file" else " source"
+            srcBlock = case src of
+                Nothing -> ""
+                Just text -> let bytes = encodeUtf8 text in show (length bytes) ++ "\n" ++ bytes ++ "\n"
+         in unlines
+                [ "tersus-snapshot 1"
+                , "noPrelude " ++ if Mod.noPrelude opts then "true" else "false"
+                , rootLine
+                , stdLine
+                , "cwd none"
+                , entryLine
+                ] ++ srcBlock
+    quoteText s = "\"" ++ concatMap escapeChar s ++ "\""
+      where
+        escapeChar '\\' = "\\\\"
+        escapeChar '"' = "\\\""
+        escapeChar '\n' = "\\n"
+        escapeChar '\r' = "\\r"
+        escapeChar '\t' = "\\t"
+        escapeChar c = [c]
+    tokText (Word s) = s
+    tokText (Str s) = s
+    tokE line = case tokenize line of
+        Ok ws -> Right (map tokText ws)
+        Error e -> Left e
+    parseSnapOut :: String -> Either String (FilePath, Map.Map FilePath FilePath, Map.Map FilePath ([String], [String]), Map.Map FilePath String)
+    parseSnapOut raw = do
+        (hdr, r0) <- takeLine raw
+        if hdr /= "tersus-snapshot-out 1" then Left ("bad header: " ++ hdr) else Right ()
+        (lEntry, r1) <- takeLine r0
+        gotEntry <- case tokE lEntry of
+            Right ["entry", e] -> Right e
+            _ -> Left ("bad entry line: " ++ lEntry)
+        (_, r2) <- takeLine r1 -- roots
+        (_, r3) <- takeLine r2 -- std
+        (lCanon, r4) <- takeLine r3
+        gotCanon <- parsePairs "canonical" lCanon
+        (lDirs, r5) <- takeLine r4
+        nDirs <- case tokE lDirs of
+            Right ["dirs", n] -> readCount n
+            _ -> Left ("bad dirs line: " ++ lDirs)
+        (gotDirs, r6) <- parseDirs nDirs Map.empty r5
+        (_, r7) <- takeLine r6 -- selected
+        (lFiles, r8) <- takeLine r7
+        nFiles <- case tokE lFiles of
+            Right ["files", n] -> readCount n
+            _ -> Left ("bad files line: " ++ lFiles)
+        (gotFiles, _) <- parseFiles nFiles Map.empty r8
+        Right (gotEntry, gotCanon, gotDirs, gotFiles)
+    takeLine s = case break (== '\n') s of
+        (h, '\n' : t) -> Right (h, t)
+        _ -> Left "unexpected EOF"
+    readCount s = case reads s of
+        [(n, "")] | n >= (0 :: Int) -> Right n
+        _ -> Left ("bad count: " ++ s)
+    parsePairs tag line = case tokE line of
+        Right (t : nStr : rest) | t == tag -> do
+            n <- readCount nStr
+            if length rest /= 2 * n then Left ("bad pair count in " ++ tag) else Right (Map.fromList (pairsOf rest))
+        _ -> Left ("bad " ++ tag ++ " line: " ++ line)
+    pairsOf (a : b : xs) = (a, b) : pairsOf xs
+    pairsOf _ = []
+    parseDirs 0 acc rest = Right (acc, rest)
+    parseDirs k acc rest = do
+        (line, rest1) <- takeLine rest
+        ws <- tokE line
+        case ws of
+            "dir" : path : nSubStr : after -> do
+                nSub <- readCount nSubStr
+                let (subs, afterSub) = splitAt nSub after
+                case afterSub of
+                    nFileStr : files -> do
+                        nFile <- readCount nFileStr
+                        if length subs == nSub && length files == nFile
+                            then parseDirs (k - 1) (Map.insert path (subs, files) acc) rest1
+                            else Left ("bad dir counts: " ++ line)
+                    [] -> Left ("missing file count in dir: " ++ line)
+            _ -> Left ("bad dir line: " ++ line)
+    parseFiles 0 acc rest = Right (acc, rest)
+    parseFiles k acc rest = do
+        (line, rest1) <- takeLine rest
+        ws <- tokE line
+        case ws of
+            ["file", path, nStr] -> do
+                n <- readCount nStr
+                let (body, after) = splitAt n rest1
+                case after of
+                    '\n' : rest2 | length body == n ->
+                        parseFiles (k - 1) (Map.insert path (decodeUtf8 body) acc) rest2
+                    _ -> Left ("truncated file body for " ++ path)
+            _ -> Left ("bad file line: " ++ line)
 
 firstFailure :: [TestResult] -> TestResult
 firstFailure results = case [e | Just e <- results] of
