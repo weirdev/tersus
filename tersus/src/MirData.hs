@@ -304,6 +304,7 @@ listOps =
     , ("runtimeState", RuntimeState)
     , ("rawLoadInt", RawLoadInt), ("rawStoreInt", RawStoreInt), ("rawLoadByte", RawLoadByte), ("rawStoreByte", RawStoreByte)
     , ("addrCopy", AddrCopy)
+    , ("pushMut", PushMut), ("setMut", SetMut), ("popMut", PopMut)
     ]
 
 listOpWord :: ListOp -> String

@@ -3,6 +3,7 @@
 module MirLists
     ( lowerLists
     , lowerListsWith
+    , lowerListsUsing
     , ListLoweringPlan (..)
     , planListLowering
     , finishListLowering
@@ -14,9 +15,8 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import System.IO.Unsafe (unsafePerformIO)
 
-import PreludeSource (nativeHelperName)
-import Link (linkWithLibraries)
-import LibPackage (libModuleId)
+import Link (linkWithLibraries, linkWithLibrariesUsing)
+import LibPackage (coreBoxStorageHelpers, coreListStorageHelpers, coreStorageHelpers, libModuleId)
 import Mir
 import MirPass (lowerListsRequest, programData, runLowerListsPassWith)
 import PackageData (ModuleId (..))
@@ -109,12 +109,19 @@ lowerLists = lowerListsWith linkWithLibraries
 
 {-# NOINLINE lowerListsWith #-}
 lowerListsWith :: ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
-lowerListsWith linker library program =
+lowerListsWith = lowerListsWithTool cachedSeed
+
+lowerListsUsing :: IO (Result FilePath String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
+lowerListsUsing tool = lowerListsWithTool tool (linkWithLibrariesUsing tool)
+
+{-# NOINLINE lowerListsWithTool #-}
+lowerListsWithTool :: IO (Result FilePath String) -> ([(ModuleId, Program)] -> [(ModuleId, Program)] -> Result Program String) -> Result [(ModuleId, Program)] String -> Program -> Result Program String
+lowerListsWithTool tool linker library program =
     planListLowering library program `bindResult` \plan -> case plan of
         Nothing -> Ok program
         Just (ListLoweringPlan selected replaced) ->
             programData program `bindResult` \wire ->
-                unsafePerformIO (runLowerListsPassWith cachedSeed (lowerListsRequest wire)) `bindResult` \nativeProg ->
+                unsafePerformIO (runLowerListsPassWith tool (lowerListsRequest wire)) `bindResult` \nativeProg ->
                     let nativeUnit = nativeProg
                             { progFunctions = Map.withoutKeys (progFunctions nativeProg) replaced
                             , progCaptureStorage = progCaptureStorage program
@@ -137,16 +144,14 @@ planListLowering library program
         (Just own, Just original) -> body own == body original || body own == body erasedFn
         _ -> False
     body f = (fnParams f, fnReturns f, fnTypeParams f, fnSizeParams f, fnLocals f, fnBlocks f)
-    listHelperNames = Set.fromList (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled"])
-    boxHelperNames = Set.fromList (map nativeHelperName ["boxNew", "boxUnbox"])
     wanted = storageModules program
     wantedHelpers =
-        (if "lists" `elem` wanted then listHelperNames else Set.empty)
-            <> (if "box" `elem` wanted then boxHelperNames else Set.empty)
+        (if "lists" `elem` wanted then coreListStorageHelpers else Set.empty)
+            <> (if "box" `elem` wanted then coreBoxStorageHelpers else Set.empty)
     st = progStorage program
     unusedTypes = Set.fromList [ty | (modu, ty) <- [("lists", storageList st), ("box", storageBox st)], modu `notElem` wanted]
     ownedNames units = Set.unions
-        [ Set.fromList [name | (name, fn) <- Map.toList (progFunctions unit), Set.notMember name (listHelperNames <> boxHelperNames), same units name fn]
+        [ Set.fromList [name | (name, fn) <- Map.toList (progFunctions unit), Set.notMember name coreStorageHelpers, same units name fn]
         | (modu, unit) <- units
         , modu == ownerId
         ]
@@ -157,7 +162,7 @@ planListLowering library program
             , progGenerics = Map.withoutKeys (progGenerics unit) unusedTypes
             , progGenericEnums = Map.withoutKeys (progGenericEnums unit) unusedTypes
             , progInvariants = Map.withoutKeys (progInvariants unit) unusedTypes
-            , progFunctions = Map.filterWithKey (\n f -> Set.member n wantedHelpers || (Set.notMember n (listHelperNames <> boxHelperNames) && same units n f)) (progFunctions unit)
+            , progFunctions = Map.filterWithKey (\n f -> Set.member n wantedHelpers || (Set.notMember n coreStorageHelpers && same units n f)) (progFunctions unit)
             }
         )
     selected units = [selectCore units pair | pair@(modu, _) <- units, modu == ownerId]

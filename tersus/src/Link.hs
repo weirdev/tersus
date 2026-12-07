@@ -3,6 +3,7 @@
 module Link
     ( linkPrograms
     , linkWithLibraries
+    , linkWithLibrariesUsing
     , linkValidatedPrograms
     , pruneProgram
     , completeSpecEnvs
@@ -66,16 +67,19 @@ linkPrograms :: [(ModuleId, M.Program)] -> Result M.Program String
 linkPrograms = linkWithLibraries []
 
 linkWithLibraries :: [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> Result M.Program String
-linkWithLibraries libraries own = linkWith True libraries own
+linkWithLibraries = linkWithLibrariesUsing cachedSeed
+
+linkWithLibrariesUsing :: IO (Result FilePath String) -> [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> Result M.Program String
+linkWithLibrariesUsing tool = linkWith tool True
 
 linkValidatedPrograms :: [(ModuleId, M.Program)] -> Result M.Program String
-linkValidatedPrograms libraries = linkWith False libraries []
+linkValidatedPrograms libraries = linkWith cachedSeed False libraries []
 
 -- The selected library prefix is explicit; a user's package name does not confer library status.
-linkWith :: Bool -> [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> Result M.Program String
-linkWith _ [] [] = Error "link error: no modules to link"
-linkWith recording libraries own =
-    unsafePerformIO (linkWithIO recording libraries own)
+linkWith :: IO (Result FilePath String) -> Bool -> [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> Result M.Program String
+linkWith _ _ [] [] = Error "link error: no modules to link"
+linkWith tool recording libraries own =
+    unsafePerformIO (linkWithIO tool recording libraries own)
         `bindResult` checkedReceipt programs
         `bindResult` \linked ->
             checkSpawns threadLibrary linked{M.progCaptureStorage = captureStorage linked}
@@ -94,8 +98,8 @@ linkWith recording libraries own =
     programs = map snd (libraries ++ own)
     threadLibrary = Set.fromList [n | (ModuleId "std" (Just "thread"), p) <- libraries, n <- Map.keys (M.progBounded p)]
 
-linkWithIO :: Bool -> [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> IO (Result M.Program String)
-linkWithIO recording libraries own = do
+linkWithIO :: IO (Result FilePath String) -> Bool -> [(ModuleId, M.Program)] -> [(ModuleId, M.Program)] -> IO (Result M.Program String)
+linkWithIO tool recording libraries own = do
     libResults <- mapM cachedUnitData libraries
     case sequenceResults libResults of
         Error e -> pure (Error e)
@@ -114,7 +118,7 @@ linkWithIO recording libraries own = do
                     fallbackRequest =
                         let body = header ++ concatMap libUnitText libCached ++ concatMap ownUnitText ownParts
                          in "pass link\n" ++ body ++ nameProfilePrefix [body]
-                 in runPassWithWorker cachedSeed "the linker written in Tersus" buildWorkerBody fallbackRequest
+                 in runPassWithWorker tool "the linker written in Tersus" buildWorkerBody fallbackRequest
   where
     maxCachedUnits = 28
     sequenceResults [] = Ok []

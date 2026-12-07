@@ -19,6 +19,7 @@ module Mir
     , RefStep (..)
     , BinOp (..)
     , ListOp (..)
+    , listMutation
     , ghostOp
     , Operand (..)
     , Constant (..)
@@ -265,7 +266,15 @@ data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBox
       BitAnd | BitOr | BitXor | Shl | Lshr
     | Syscall0 | Syscall1 | Syscall2 | Syscall3 | Syscall4 | Syscall5 | Syscall6
     | RuntimeState | RawLoadInt | RawStoreInt | RawLoadByte | RawStoreByte | AddrCopy
+    | PushMut | SetMut | PopMut
     deriving (Show, Eq, Read)
+
+-- These operations are only valid in AssignRef, which supplies their list operand.
+listMutation :: ListOp -> Maybe ListOp
+listMutation PushMut = Just Push
+listMutation SetMut = Just Set
+listMutation PopMut = Just Pop
+listMutation _ = Nothing
 
 -- The operations that make a permission, which are erased with it
 ghostOp :: ListOp -> Bool

@@ -1,8 +1,8 @@
-import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbol, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, listElement, localTypeOf, needsDropIn, ownsIn, sharedType };
+import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbol, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 import data::codec::codec { Size, Type };
-import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
+import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, isListMutation, listMutationArity, noOperand };
 
 // Goes to the overflow block when the flag is set, and carries on in a new block otherwise
 fn stopOn(g: Gen, flag: &String) -> Gen [{ }] [{ }] {
@@ -903,6 +903,51 @@ fn cloneInto(g: Gen, cx: &Ctx, f: &Function, dest: Int, destType: &Type, o: &Ope
     return cloneValue(g, cx, f.name, destType, slot(dest), source);
 };
 
+fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, op: Int, args: &List<Operand>) -> Gen ~ {
+    n = listMutationArity(op);
+    if size(args) != n + 1 || size(args) = 0 || !isListStruct(&cx.storage, ty) { return failG(g, "a mutable list operation must be lowered before native emission"); };
+    callee = get(args, 0);
+    if !(callee is Operand::Const) || !((callee as Operand::Const).value is Constant::CFn) { return failG(g, "a mutable list operation is missing its storage helper"); };
+    target = ((callee as Operand::Const).value as Constant::CFn).name;
+    idx = sigIndex(cx, target);
+    if idx < 0 || idx >= size(cx.sigs) { return failG(g, "unknown mutable list storage helper"); };
+    sig = get(cx.sigs, idx);
+    if size(sig.params) != size(args) || !sig.hasReturn || sig.returns != ty { return failG(g, "incorrect mutable list storage helper signature"); };
+    for ptr in sig.ptrs { if ptr { return failG(g, "a mutable list storage helper must take its arguments by value"); }; };
+    cur = g;
+    callArgs = "ptr ".then(place);
+    if isRegAggregate(cx, ty) {
+        rt0 = regAggregateText(cx, ty);
+        cur = ins(cur, "lv", "load ".then(rt0).then(", ptr ").then(place));
+        callArgs = clone(rt0).then(" ").then(clone(cur.last));
+    };
+    for i in 1..size(args) {
+        if i >= size(sig.params) { return failG(cur, "incorrect mutable list storage helper arity"); };
+        argTy = get(sig.params, i);
+        cur = operandValue(cur, cx, f, argTy, get(args, i));
+        val = clone(cur.last);
+        if isRegAggregate(cx, argTy) {
+            rt = regAggregateText(cx, argTy);
+            cur = ins(cur, "rv", "load ".then(rt).then(", ptr ").then(val));
+            callArgs = callArgs.then(", ").then(rt).then(" ").then(clone(cur.last));
+        } else {
+            cur = typeText(cur, argTy);
+            callArgs = callArgs.then(", ").then(cur.last).then(" ").then(val);
+        };
+    };
+    if isRegAggregate(cx, ty) {
+        rt = regAggregateText(cx, ty);
+        cur = ins(cur, "mr", "call ".then(rt).then(" ").then(functionSymbol(target)).then("(").then(callArgs).then(")"));
+        res = clone(cur.last);
+        return emit(cur, "store ".then(rt).then(" ").then(res).then(", ptr ").then(place));
+    };
+    // The helper consumes the old header. Its noalias return slot cannot overlap that input.
+    cur = entryTemp(cur, slotsIn(cx, ty));
+    result = clone(cur.last);
+    cur = emit(cur, "call void ".then(functionSymbol(target)).then("(ptr ").then(result).then(", ").then(callArgs).then(")"));
+    return copyWords(cur, place, result, bytesIn(cx, ty));
+};
+
 fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) -> Gen ~ {
     if st is Statement::Drop {
         l = (st as Statement::Drop).local;
@@ -931,6 +976,10 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
         if size(g1.error.bytes) > 0 { return g1; };
         addr = clone(g1.last);
         ty = assignRefType(cx, f, root, steps);
+        if rv2 is Rvalue::ListOp && isListMutation((rv2 as Rvalue::ListOp).op) {
+            op = rv2 as Rvalue::ListOp;
+            return emitListMutation(g1, cx, f, &ty, &addr, op.op, op.args);
+        };
         if isAggregate(ty) {
             if rv2 is Rvalue::Use {
                 g2 = operandAddress(g1, cx, f, ty, (rv2 as Rvalue::Use).o);

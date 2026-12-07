@@ -15,7 +15,7 @@ import data::codec::codec { Token, Size, Type, quoted, parseInt, isWord, wordOf,
 // over the owned MIR go through again before native code is made of a program (MirVerify.verifyProgram
 // in Haskell, which has to agree with this on every program the format can carry).
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, isStorageBox, isStorageList, listWords, programAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, isStorageBox, isStorageList, isListMutation, listMutationArity, listMutationHelper, listWords, programAt, readLines };
 
 
 // ---- the emitter ----
@@ -1192,7 +1192,64 @@ fn blockOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap
     return out;
 };
 
+fn listMutationHelperWhy(p: &Program, funcs: &FunctionIndex, ty: &Type, elem: &Type, op: Int, o: &Operand) -> List<String> ~ {
+    if !(o is Operand::Const) || !((o as Operand::Const).value is Constant::CFn) { return one("a native list mutation needs its storage helper"); };
+    name = ((o as Operand::Const).value as Constant::CFn).name;
+    if beforeAngle(name) != listMutationHelper(op) { return one("a native list mutation names the wrong storage helper"); };
+    sig = functionTypeOfName(p, funcs, name);
+    if !sig.ok || !(sig.ty is Type::TFn) { return one("a native list mutation needs a specialized storage helper"); };
+    fnType = sig.ty as Type::TFn;
+    expected = [clone(ty)];
+    if op = 74 { expected = push(expected, Type::TInt); };
+    if op != 75 { expected = push(expected, clone(elem)); };
+    if size(fnType.args) != size(expected) || !typeEq(ty, Box::unbox(fnType.ret)) { return one("a native list mutation helper must take and return the same List by value"); };
+    for i in 0..size(expected) {
+        if i >= size(fnType.args) || !typeEq(get(expected, i), get(fnType.args, i)) { return one("a native list mutation helper has the wrong parameter types"); };
+    };
+    return [];
+};
+
+fn listMutationWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>, op: Int, args: &List<Operand>) -> List<String> ~ {
+    lt = localTy(f, locals, root);
+    if !lt.ok { return []; };
+    if size(steps) != 0 { return one("mutable list operations need a reborrow of the destination place"); };
+    ty = lt.ty;
+    if ty is Type::TMutRef {
+        ty = Box::unbox((ty as Type::TMutRef).inner);
+    } else {
+        mutable = false;
+        borrowed = false;
+        parameter = false;
+        for id in f.mutBorrowed { if id = root { mutable = true; }; };
+        for id in f.borrowed { if id = root { borrowed = true; }; };
+        for id in f.params { if id = root { parameter = true; }; };
+        if !mutable || !borrowed || !parameter { return one("mutable list operations need a mutable reference or a mutable borrowed parameter"); };
+    };
+    elem = listElemOf(p, ty);
+    if !elem.ok { return one("mutable list operations need a List referent"); };
+    want = listMutationArity(op);
+    offset = 0;
+    out = [];
+    if size(args) = want + 1 {
+        offset = 1;
+        out = listMutationHelperWhy(p, funcs, &ty, &elem.ty, op, argAt(args, 0));
+    } else if size(args) != want { return one(wordOf(listWords(), op).concat(" has the wrong number of operands")); };
+    if op = 74 {
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, offset))) { out = push(out, clone(w)); };
+    };
+    if want > 0 {
+        x = argAt(args, offset + want - 1);
+        if offset = 1 && !(x is Operand::Const) {
+            for w in exactOperandWhy(p, funcs, f, locals, elem.ty, x) { out = push(out, clone(w)); };
+        } else if !fits(p, funcs, f, locals, elem.ty, x) {
+            out = push(out, renderOperand(p, f, locals, x).concat(" is not ").concat(renderType(elem.ty)));
+        };
+    };
+    return out;
+};
+
 fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: Int, args: &List<Operand>, inSet: Bool) -> List<String> ~ {
+    if isListMutation(op) { return one("mutable list operations need an assignref destination"); };
     out = [];
     n = size(args);
     if op = 0 {
@@ -2016,7 +2073,10 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
                     dst = placeWhy(p, f, locals, dl, steps);
                     if rv is Rvalue::PackClosure { out = push(out, clone(bp).concat("packclosure needs a local destination")); };
-                    if dst.ok {
+                    if rv is Rvalue::ListOp && isListMutation((rv as Rvalue::ListOp).op) {
+                        list = rv as Rvalue::ListOp;
+                        for w in listMutationWhy(p, funcs, f, locals, dl, steps, list.op, list.args) { out = push(out, clone(bp).concat("is ill typed: ").concat(w)); };
+                    } else if dst.ok {
                         for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out = push(out, clone(bp).concat("is ill typed: ").concat(w)); };
                         held = heldTy(p, f, locals, dl, steps);
                         if size(steps) > 0 && held.ok && isReferenceType(held.ty) && writesNonReference(p, funcs, f, locals, rv) { out = push(out, clone(bp).concat("is ill typed: a value that is not a reference is written where a reference is held")); };

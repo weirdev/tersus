@@ -21,6 +21,16 @@ Facts about Tersus that decide the shape (from `Parse` and the semantics of the 
 - **Partial operations have contracts the validator discharged** (`get` in range, `/` and `%` by non-zero, `first`/`last` of a non-empty list, `Cast`). The MIR keeps them as ordinary operations with documented preconditions, as `unreachable` would be in LLVM; the interpreter still checks them and reports an error, which turns any validator bug into a test failure instead of a wrong answer.
 - **Proof-only constructs** (`affirm`, `define`, `rewrite`, `axiom`, `proof`, invariants, `shrinks`, contracts) have no run-time meaning. The validator reads them from the MIR (see Specifications and Validation); the executor ignores them.
 
+### Mutable list operations (MIR3 consumer stage)
+
+`assignref r 0 listop pushMut 1 x`, `setMut 2 i x`, and `popMut 0` update the `List<T>` reached through `r`. The destination is an explicit mutable reference (or a mutable borrowed parameter); borrow a field or indexed place first. The value operand of `pushMut` or `setMut` is consumed; `popMut` does not return the removed element.
+
+The native proof encoder emits the same `Push`, `Set`, or `Pop` steps as for the by-value operations, including their bounds obligations, then writes the result through the reference. This uses the ordinary reference-write rules for sibling fields and struct invariants. The interpreter makes the same update through its place model.
+
+Native list lowering attaches the existing consuming storage helper. Monomorphization specializes that helper with the list's element type. The emitter passes the old header by address to the helper, which gets a distinct return slot, then installs the returned header in the borrowed place. Ownership does not drop the old header at that write: the helper consumed it. The element-level drops and resizing still happen in the ordinary storage helpers.
+
+The frontend does not emit these words yet. Build and reseed the native consumers using unchanged MIR3 bootstrap inputs before enabling source emission.
+
 ## Data model
 
 ```haskell

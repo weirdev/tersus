@@ -1784,7 +1784,7 @@ testValidatorPackage = TestCase "validator package keeps bare helpers and refere
                                 Just fn -> let env = M.specEnv (M.fnSpec fn) in
                                     all (`Map.member` env) (Map.keys (M.progFunctions raw)) && not (Map.member "countParsed" env))
                                 ["containsValue", "commonContext", "driverReadAll"])
-                            , testAssertEq (Map.size (M.progFunctions raw)) 1129
+                            , testAssertEq (Map.size (M.progFunctions raw)) 1130
                             , testAssertEq (Map.keys (M.progFunctions checker)) (Map.keys (M.progFunctions (withoutGeneric raw)))
                             , testAssertTrue (all (`Map.member` M.progFunctions raw) declared)
                             , testAssertTrue (all (`Map.member` M.progFunctions checker) declared)
@@ -1797,7 +1797,7 @@ testValidatorPackage = TestCase "validator package keeps bare helpers and refere
                             , testAssertEq [loadedFileStem file | file <- valFiles, "JoinedFact" `elem` loadedDeclNames file] ["joins"]
                             , testAssertEq [loadedFileStem file | file <- valFiles, "commonFacts" `elem` loadedDeclNames file] ["joins"]
                             , testAssertEq [loadedFileStem file | file <- valFiles, "commonContext" `elem` loadedDeclNames file] ["joins"]
-                            , testAssertEq (sum [definitions stmt | file <- valFiles, stmt <- fileBody (loadedParsed file)]) 637
+                            , testAssertEq (sum [definitions stmt | file <- valFiles, stmt <- fileBody (loadedParsed file)]) 638
                             , testAssertTrue (all (`Map.member` M.progFunctions checker) ["validateExecution", "noTemplates", "commonContext", "driverReadAll"])
                             , testAssertTrue (all (not . isInfixOf "validation$") (Map.keys (M.progFunctions checker)))
                             , testAssertEq (runNamedFunction trapped "noTemplates" []) (Ok (Just (MList [])))

@@ -7,6 +7,8 @@ module LibPackage
     , libModuleNames
     , libModuleId
     , libUnit
+    , coreListStorageHelpers
+    , coreBoxStorageHelpers
     , coreStorageHelpers
     , stripCoreStorageHelpers
     , libCatalog
@@ -125,22 +127,44 @@ libraryBoundedNames for = for `seq` unsafePerformIO (do
     names (Error _) = Set.empty
 
 libCatalog :: LibPackage -> [Library]
-libCatalog pkg = [Library name (Map.findWithDefault [] name (libImports pkg)) iface | name <- libOrder pkg, Just iface <- [Map.lookup name (libInterfaces pkg)]]
+libCatalog pkg =
+    [ Library name (Map.findWithDefault [] name (libImports pkg)) visible
+    | name <- libOrder pkg
+    , Just iface <- [Map.lookup name (libInterfaces pkg)]
+    , let visible = if name == "core"
+              then iface { ifFunctions = Map.withoutKeys (ifFunctions iface) coreStorageHelpers
+                         , ifTemplates = Map.withoutKeys (ifTemplates iface) coreStorageHelpers
+                         }
+              else iface
+    ]
+
+coreListStorageHelpers :: Set.Set String
+coreListStorageHelpers = Set.fromList (map nativeHelperName
+    [ "listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled"
+    , "listWithCapacity", "listPushReserved", "listReserve", "listTruncate", "listClear", "listPopValue", "listReplace"
+    , "listSwap", "listSwapOrdered", "listSwapRemove", "listCopyRange", "listExtend", "listSliceCopy", "listMaterialize"
+    ])
+
+coreBoxStorageHelpers :: Set.Set String
+coreBoxStorageHelpers = Set.fromList (map nativeHelperName ["boxNew", "boxUnbox"])
 
 coreStorageHelpers :: Set.Set String
-coreStorageHelpers =
-    Set.fromList
-        (map nativeHelperName ["listNew", "listLen", "listGet", "listFirst", "listLast", "listPop", "listSet", "listPush", "listPushGrow", "listFilled", "boxNew", "boxUnbox"])
+coreStorageHelpers = coreListStorageHelpers <> coreBoxStorageHelpers
 
 stripCoreStorageHelpers :: M.Program -> M.Program
 stripCoreStorageHelpers program =
-    let mainFn = M.progMain program
+    let instances = M.progInstances program
+        hiddenInstances = Map.keysSet (Map.filter (\(callee, _) -> Set.member callee coreStorageHelpers) instances)
+        hidden = coreStorageHelpers <> hiddenInstances
+        mainFn = M.progMain program
         keepStmt stmt = case stmt of
-            M.Ghost _ (M.GhostFunction name _ _) -> Set.notMember name coreStorageHelpers
+            M.Ghost _ (M.GhostFunction name _ _) -> Set.notMember name hidden
             _ -> True
         cleanMain = mainFn{M.fnBlocks = Map.map (\b -> b{M.blockStatements = filter keepStmt (M.blockStatements b)}) (M.fnBlocks mainFn)}
      in program
-            { M.progFunctions = Map.withoutKeys (M.progFunctions program) coreStorageHelpers
+            { M.progFunctions = Map.withoutKeys (M.progFunctions program) hidden
+            , M.progBounded = Map.withoutKeys (M.progBounded program) hidden
+            , M.progInstances = Map.withoutKeys instances hidden
             , M.progMain = cleanMain
             }
 

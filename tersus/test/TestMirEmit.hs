@@ -177,7 +177,54 @@ orderedTypeClosure =
         [] -> Nothing
 
 testMirEmitRecords :: Test
-testMirEmitRecords = TestList "testMirEmitRecords" checkedRecords
+testMirEmitRecords = TestList "testMirEmitRecords" (checkedRecords ++ [TestCase "structural clones initialize owning elements only once" structuralCloneCopies])
+
+structuralCloneCopies :: IO TestResult
+structuralCloneCopies = withEmitter $ \exe -> do
+    owned <- ownedOnce source
+    case owned `bindResult` writeOwnedProgram of
+        Error e -> pure (Just e)
+        Ok text -> do
+            (status, ir, err) <- runExecutableBytes exe [] (unlines (useStructuralCopies (lines text)))
+            case testAssertEq (status, err) (ExitSuccess, "") <> copyCounts ir of
+                Just failure -> pure (Just failure)
+                Nothing -> do
+                    key <- nativeCacheKey [ir, runtimeIdentity, "-DTERSUS_CHECK"]
+                    built <- case key of
+                        Error e -> pure (Error e)
+                        Ok k -> cachedProgram "test-emit-structural-clone" k "structural clone regression" (\output -> buildExecutableFast ["-DTERSUS_CHECK"] output ir)
+                    case built of
+                        Error e -> pure (Just e)
+                        Ok program -> (`testAssertEq` (ExitSuccess, "4\n", "")) <$> runExecutableBytes program [] ""
+  where
+    useStructuralCopies [] = []
+    useStructuralCopies (l : rest)
+        | any (`isPrefixOf` l) (map (("function " ++) . show) targets) =
+            let (locals, body) = span ("local " `isPrefixOf`) rest
+             in l : locals ++ ["block 0", "assign 0 clone copy 1", "return", "end"] ++ useStructuralCopies (drop 1 (dropWhile (/= "end") body))
+        | otherwise = l : useStructuralCopies rest
+    targets = ["<std$core$types$List as std$core$ownership$Clone>::clone[Cell]", "copyArray", "copyZero"]
+    copyCounts ir = firstFailure
+        [ copies "Array<Cell, 2>" 0
+        , copies "Array<Cell, 0>" 0
+        , copies "std$core$types$List<Cell>" 1
+        ]
+      where
+        copies ty expected = case dropWhile (not . definition ty) (lines ir) of
+            _ : body -> testAssertEq (length (filter (isInfixOf "@llvm.memcpy") (takeWhile (/= "}") body))) expected
+            [] -> Just ("missing structural clone for " ++ ty)
+        definition ty l = "define " `isPrefixOf` l && ("@\"clone." ++ ty ++ "\"") `isInfixOf` l
+    source = unlines
+        [ "struct Cell { xs: List<Int> }; impl Clone for Cell { };"
+        , "fn copyList(a: &List<Cell>) -> List<Cell> [{ }] [{ affirm size(return) = size(a); }] { return clone(a); };"
+        , "fn copyArray(a: &Array<Cell, 2>) -> Array<Cell, 2> { return clone(a); };"
+        , "fn copyZero(a: &Array<Cell, 0>) -> Array<Cell, 0> { return clone(a); };"
+        , "cell = Cell { xs: [1] }; xs = [clone(cell)]; ys = copyList(&xs);"
+        , "a = array(2, clone(cell)); b = copyArray(&a);"
+        , "z = array(0, cell); zero = copyZero(&z);"
+        , "empty = []; copiedEmpty = copyList(&empty);"
+        , "return size(get(ys, 0).xs) + size(get(b, 0).xs) + size(b) + size(zero) + size(copiedEmpty);"
+        ]
 
 -- The MIR the host gives the emitter may say each type's checked ownership facts and which declarations native storage
 -- is (MIR.md, "Ownership and storage"); then the facts, not the spelling of a function, say what drops a value

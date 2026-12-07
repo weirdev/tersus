@@ -4,7 +4,7 @@
 import std::core::types { List, Box };
 import std::core::ownership { Clone };
 
-fn listNew<T>() -> List<T> [{ }] [{ affirm return.len = 0; }] {
+fn listNew<T>() -> List<T> [{ }] [{ affirm return.len = 0; affirm return.cap = 0; }] {
     (a, b) = Addr::alloc(0);
     return List<T> { addr: a, len: 0, cap: 0, blk: b };
 };
@@ -69,6 +69,201 @@ fn listFilled<T>(n: Int, x: &T) -> List<T> [{ affirm n >= 0; }] [{ affirm return
         i = i + 1;
     };
     return List<T> { addr: a, len: n, cap: n, blk: b };
+};
+
+fn listWithCapacity<T>(capacity: Int) -> List<T> [{ affirm capacity >= 0; }] [{
+    affirm return.len = 0; affirm return.cap = capacity;
+}] {
+    if capacity = 0 { return listNew(); };
+    (a, b) = Addr::alloc(capacity);
+    return List<T> { addr: a, len: 0, cap: capacity, blk: b };
+};
+
+fn listReserve<T>(l: List<T>, additional: Int) -> List<T> [{
+    affirm additional >= 0; affirm additional <= 9223372036854775807 - l.len;
+}] [{
+    affirm return.len = l.len; affirm return.cap >= l.len + additional;
+    affirm forall j in 0..l.len: at(return.blk, j) = at(l.blk, j);
+}] {
+    if additional = 0 { return l; };
+    // An empty list can still point into a static literal after truncation.
+    if l.cap = 0 { return listMaterialize(l, additional); };
+    required = l.len + additional;
+    if required <= l.cap { return l; };
+    List { addr: p, len: n, cap: c, blk: k } = l;
+    (a, b) = Addr::resize(p, required, k);
+    return List<T> { addr: a, len: n, cap: required, blk: b };
+};
+
+fn listTruncate<T>(l: List<T>, newLen: Int) -> List<T> [{
+    affirm newLen >= 0; affirm newLen <= l.len;
+}] [{
+    affirm return.len = newLen; affirm return.cap = l.cap;
+    affirm forall j in 0..newLen: at(return.blk, j) = at(l.blk, j);
+}] {
+    List { addr: a, len: n, cap: c, blk: b } = l;
+    return List<T> { addr: a, len: newLen, cap: c, blk: Addr::dropRange(a, newLen, n - newLen, b) };
+};
+
+fn listClear<T>(l: List<T>) -> List<T> [{ }] [{
+    affirm return.len = 0; affirm return.cap = l.cap;
+}] {
+    return listTruncate(l, 0);
+};
+
+fn listPopValue<T>(l: List<T>) -> (List<T>, T) [{ affirm l.len > 0; }] [{
+    affirm return.0.len = l.len - 1; affirm return.0.cap = l.cap;
+    affirm return.1 = at(l.blk, l.len - 1);
+    affirm forall j in 0..return.0.len: at(return.0.blk, j) = at(l.blk, j);
+}] {
+    List { addr: a, len: n, cap: c, blk: b } = l;
+    (value, rest) = Addr::take(a, n - 1, b);
+    return (List<T> { addr: a, len: n - 1, cap: c, blk: rest }, value);
+};
+
+fn listReplace<T>(l: List<T>, i: Int, x: T) -> (List<T>, T) [{
+    affirm i >= 0; affirm i < l.len;
+}] [{
+    affirm return.0.len = l.len; affirm return.0.cap = l.cap;
+    affirm return.1 = at(l.blk, i); affirm at(return.0.blk, i) = x;
+    affirm forall j where j >= 0, j < l.len, j != i: at(return.0.blk, j) = at(l.blk, j);
+}] {
+    owned = if l.cap = 0 { listMaterialize(l, 0) } else { l };
+    List { addr: a, len: n, cap: c, blk: b } = owned;
+    (old, rest) = Addr::take(a, i, b);
+    return (List<T> { addr: a, len: n, cap: c, blk: Addr::write(a, i, x, rest) }, old);
+};
+
+fn listSwap<T>(l: List<T>, i: Int, j: Int) -> List<T> [{
+    affirm i >= 0; affirm i < l.len; affirm j >= 0; affirm j < l.len;
+}] [{
+    affirm return.len = l.len; affirm return.cap = l.cap;
+    affirm at(return.blk, i) = at(l.blk, j); affirm at(return.blk, j) = at(l.blk, i);
+    affirm forall k where k >= 0, k < l.len, k != i, k != j: at(return.blk, k) = at(l.blk, k);
+}] {
+    if i = j { return l; };
+    if i < j { return listSwapOrdered(l, i, j); };
+    return listSwapOrdered(l, j, i);
+};
+
+fn listSwapOrdered<T>(l: List<T>, i: Int, j: Int) -> List<T> [{
+    affirm i >= 0; affirm i < j; affirm j < l.len;
+}] [{
+    affirm return.len = l.len; affirm return.cap = l.cap;
+    affirm at(return.blk, i) = at(l.blk, j); affirm at(return.blk, j) = at(l.blk, i);
+    affirm forall k where k >= 0, k < l.len, k != i, k != j: at(return.blk, k) = at(l.blk, k);
+}] {
+    // Keeping the last element as scratch avoids exposing a block with two holes to the prover.
+    last = l.len - 1;
+    (prefix, tail) = listPopValue(l);
+    if j < last {
+        (withTail, x) = listReplace(prefix, i, tail);
+        (withX, y) = listReplace(withTail, j, x);
+        (swapped, tailAgain) = listReplace(withX, i, y);
+        return listPushReserved(swapped, tailAgain);
+    };
+    (swapped, x) = listReplace(prefix, i, tail);
+    return listPushReserved(swapped, x);
+};
+
+fn listPushReserved<T>(l: List<T>, x: T) -> List<T> [{ affirm l.len < l.cap; }] [{
+    affirm return.len = l.len + 1; affirm return.cap = l.cap;
+    affirm at(return.blk, l.len) = x;
+    affirm forall j in 0..l.len: at(return.blk, j) = at(l.blk, j);
+}] {
+    List { addr: a, len: n, cap: c, blk: b } = l;
+    return List<T> { addr: a, len: n + 1, cap: c, blk: Addr::write(a, n, x, b) };
+};
+
+fn listSwapRemove<T>(l: List<T>, i: Int) -> (List<T>, T) [{
+    affirm i >= 0; affirm i < l.len;
+}] [{
+    affirm return.0.len = l.len - 1; affirm return.0.cap = l.cap;
+    affirm return.1 = at(l.blk, i);
+    affirm forall j where j >= 0, j < return.0.len, j != i: at(return.0.blk, j) = at(l.blk, j);
+    affirm forall j where j = i, j < return.0.len: at(return.0.blk, j) = at(l.blk, l.len - 1);
+}] {
+    last = l.len - 1;
+    if i < last {
+        (prefix, tail) = listPopValue(l);
+        return listReplace(prefix, i, tail);
+    };
+    return listPopValue(l);
+};
+
+fn listCopyRange<T>(l: List<T>, source: &List<T>, start: Int, end: Int) -> List<T> [{
+    affirm start >= 0; affirm start <= end; affirm end <= source.len;
+    affirm end - start <= l.cap - l.len;
+}] [{
+    affirm return.len = l.len + (end - start); affirm return.cap = l.cap;
+    affirm forall j in 0..l.len: at(return.blk, j) = at(l.blk, j);
+    affirm forall j in l.len..return.len: at(return.blk, j) = at(source.blk, start + (j - l.len));
+}] {
+    List { addr: a, len: n, cap: c, blk: b } = l;
+    limit = n + (end - start);
+    i = n;
+    while i < limit [{
+        affirm i >= n; affirm i <= limit;
+        affirm base(b) = a; affirm whole(b); affirm cap(b) = c; affirm count(b) = i;
+        affirm forall j in 0..i: filled(b, j) = true;
+        affirm forall j in i..c: filled(b, j) = false;
+        affirm forall j in 0..n: at(b, j) = at(l.blk, j);
+        affirm forall j in n..i: at(b, j) = at(source.blk, start + (j - n));
+    }] shrinks limit - i {
+        value = clone(Addr::get(source.addr, start + (i - n), source.blk));
+        b = Addr::write(a, i, value, b);
+        i = i + 1;
+    };
+    return List<T> { addr: a, len: limit, cap: c, blk: b };
+};
+
+fn listExtend<T: Clone>(l: List<T>, other: &List<T>) -> List<T> [{
+    affirm other.len <= 9223372036854775807 - l.len;
+}] [{
+    affirm return.len = l.len + other.len;
+    affirm forall j in 0..l.len: at(return.blk, j) = at(l.blk, j);
+    affirm forall j in l.len..return.len: at(return.blk, j) = at(other.blk, j - l.len);
+}] {
+    ready = listReserve(l, other.len);
+    return listCopyRange(ready, other, 0, other.len);
+};
+
+fn listSliceCopy<T: Clone>(l: &List<T>, start: Int, end: Int) -> List<T> [{
+    affirm start >= 0; affirm start <= end; affirm end <= l.len;
+}] [{
+    affirm return.len = end - start; affirm return.cap = end - start;
+    affirm forall j in 0..return.len: at(return.blk, j) = at(l.blk, start + j);
+}] {
+    ready = listWithCapacity(end - start);
+    return listCopyRange(ready, l, start, end);
+};
+
+fn listMaterialize<T>(l: List<T>, additional: Int) -> List<T> [{
+    affirm additional >= 0; affirm additional <= 9223372036854775807 - l.len;
+    affirm l.len + additional > 0;
+}] [{
+    affirm return.len = l.len; affirm return.cap = l.len + additional;
+    affirm forall j in 0..l.len: at(return.blk, j) = at(l.blk, j);
+}] {
+    n = l.len;
+    c = n + additional;
+    (a, b) = Addr::alloc(c);
+    rest = l;
+    i = n;
+    while i > 0 [{
+        affirm i >= 0; affirm i <= n; affirm rest.len = i;
+        affirm base(b) = a; affirm whole(b); affirm cap(b) = c; affirm count(b) = n - i;
+        affirm forall j in 0..i: at(rest.blk, j) = at(l.blk, j);
+        affirm forall j in i..n: at(b, j) = at(l.blk, j);
+        affirm forall j in 0..i: filled(b, j) = false;
+        affirm forall j in i..n: filled(b, j) = true;
+        affirm forall j in n..c: filled(b, j) = false;
+    }] shrinks i {
+        (rest, value) = listPopValue(rest);
+        i = i - 1;
+        b = Addr::write(a, i, value, b);
+    };
+    return List<T> { addr: a, len: n, cap: c, blk: b };
 };
 
 fn boxNew<T>(x: T) -> Box<T> [{ }] [{ affirm at(return.blk, 0) = x; }] {
