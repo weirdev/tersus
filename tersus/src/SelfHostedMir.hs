@@ -480,7 +480,7 @@ validateMirSubset checker program = verifyProgram program `bindResult` \_ ->
     checkFunctions ((name, (blocks, initial, entry)) : rest) = runNamedFunction checker "validateExecution" [blocks, MInt entry, checkerNames initial] `bindResult` \result -> case result of
         Just (MData "ExecutionFlowResult" fields) -> case (lookup "status" fields, lookup "block" fields, lookup "step" fields) of
             (Just (MInt 0), _, _) -> checkFunctions rest
-            (Just (MInt 1), Just (MInt b), Just (MInt i)) -> Ok (Unproved (name ++ ", block " ++ show b ++ ", step " ++ show i))
+            (Just (MInt st), Just (MInt b), Just (MInt i)) | st == 1 || st >= 16 -> Ok (Unproved (name ++ ", block " ++ show b ++ ", step " ++ show i))
             (Just (MInt 2), Just (MInt b), _) -> Ok (Unmodeled ("an operation in " ++ name ++ ", block " ++ show b))
             (Just (MInt 3), _, _) -> Ok (Unmodeled ("the control flow of " ++ name))
             (Just (MInt _), Just (MInt b), _) -> Ok (Unmodeled ("a loop of " ++ name ++ " at block " ++ show b))

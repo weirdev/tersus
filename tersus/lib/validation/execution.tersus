@@ -2,7 +2,7 @@ import validation::context { closeContext, knownVariant };
 import validation::differences { safeBoundDifference, safeBoundSum };
 import validation::evaluation { addOffsetFacts, builtinFacts, contextWithApplication, readThroughSequence, recordEvaluatedSize, recordEvaluatedValue, stateWithApplication, stateWithConstant };
 import validation::joins { mint, splitReadOverWrite };
-import validation::model { ApplicationTerm, ArgumentsLookup, ConstantTerm, DisequalityFact, EqualityFact, ExecutionResult, ExecutionState, ExecutionStep, FactIndex, IntegerLookup, Minted, NearApplications, OrderFact, Saturation, Stepped, StepsRun, SumResult, ValidatorContext, ValidatorGoal, ValueLookup, ValueRef, VariantFact };
+import validation::model { ApplicationTerm, ArgumentsLookup, ConstantTerm, DisequalityFact, EqualityFact, ExecutionResult, ExecutionState, ExecutionStep, FactIndex, ForallTemplate, IntegerLookup, Minted, NearApplications, OrderFact, Saturation, Stepped, StepsRun, SumResult, TemplateNode, TemplateRelation, ValidatorContext, ValidatorGoal, ValueLookup, ValueRef, VariantFact };
 import validation::relations { boolAt, containsValue, emptyIntMap, equalArguments, hasEquality, intAt, leastClasses };
 import validation::saturation { noBlocked, noClosed, noDoneKeys, proveBySaturation };
 import validation::state { assumesForall, bindLocal, booleanCheck, localsUndone, stateLocalsBefore, noTemplates, resolveArguments, resolveValue, termInUse };
@@ -901,6 +901,9 @@ fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactI
                 b = (right as ValueLookup::Found).term;
                 sliced = checkInSlices(state.context, index, relation, a, b);
                 SliceAnswer { holds: ok, budget: rung, admitted: admitted, operations: operations, walk: walk } = sliced;
+                sliceCapped = walk.capped;
+                satCapped = false;
+                rowCapped = false;
                 if ok = false && quiet = false {
                     // (a term the engines make must be new to the whole state, not
                     // only to the slice: the goal's own terms can be ones the slice
@@ -912,17 +915,30 @@ fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactI
                         // (each saturation of a large slice is costly: a check it cannot
                         // prove is given up after fewer of them)
                         saturations = 40;
-                        if size(near.context.applications) > 150 { saturations = 12; };
-                        ok = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, saturations, noBlocked(), floor).holds;
+                        if size(near.context.applications) > 250 { saturations = 24; };
+                        satRes = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, saturations, noBlocked(), floor);
+                        ok = satRes.holds;
+                        if ok = false && satRes.used >= saturations { satCapped = true; };
                     };
                     if ok = false {
                         // (a small slice affords more cases: each costs about its size)
-                        budget = 8;
-                        if size(near.context.applications) < 200 { budget = 24; };
-                        ok = splitReadOverWrite(near, localGoal(relation, a, b), 3, budget, floor).holds;
+                        budget = 16;
+                        if size(near.context.applications) < 250 { budget = 24; };
+                        rowRes = splitReadOverWrite(near, localGoal(relation, a, b), 3, budget, floor);
+                        ok = rowRes.holds;
+                        if ok = false && rowRes.used >= budget { rowCapped = true; };
                     };
                 };
-                if ok = false { return stepped(1, i, state, index); };
+                if ok = false {
+                    hint = 0;
+                    if sliceCapped { hint = hint + 1; };
+                    if satCapped { hint = hint + 2; };
+                    if rowCapped { hint = hint + 4; };
+                    if size(state.templates) > 32 { hint = hint + 8; };
+                    failStatus = 1;
+                    if quiet = false && hint > 0 { failStatus = 16 + hint; };
+                    return stepped(failStatus, i, state, index);
+                };
                 checked = assumedState(state, index, relation, a, b);
                 return stepped(0, -1, checked, index);
             };
@@ -953,13 +969,57 @@ fn contextWithVariant(context: ValidatorContext, fact: VariantFact) -> Validator
     return ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: push(variants, fact), fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
 };
 
+fn sameValueRef(a: &ValueRef, b: &ValueRef) -> Bool {
+    if a is ValueRef::Term && b is ValueRef::Term {
+        return (a as ValueRef::Term).term = (b as ValueRef::Term).term;
+    };
+    if a is ValueRef::Local && b is ValueRef::Local {
+        return (a as ValueRef::Local).local = (b as ValueRef::Local).local;
+    };
+    return false;
+};
+
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn sameTemplateNode(a: &TemplateNode, b: &TemplateNode) -> Bool {
+    if a.kind != b.kind || a.function != b.function { return false; };
+    if sameValueRef(a.value, b.value) = false { return false; };
+    return sameIntList(a.arguments, b.arguments);
+};
+
+fn sameTemplateRelation(a: &TemplateRelation, b: &TemplateRelation) -> Bool {
+    return a.relation = b.relation && a.left = b.left && a.right = b.right;
+};
+
+fn sameTemplate(a: &ForallTemplate, b: &ForallTemplate) -> Bool {
+    if sameTemplateRelation(a.body, b.body) = false { return false; };
+    if size(a.nodes) != size(b.nodes) || size(a.guards) != size(b.guards) { return false; };
+    for i in 0..size(a.nodes) {
+        if sameTemplateNode(get(a.nodes, i), get(b.nodes, i)) = false { return false; };
+    };
+    for j in 0..size(a.guards) {
+        if sameTemplateRelation(get(a.guards, j), get(b.guards, j)) = false { return false; };
+    };
+    return true;
+};
+
 fn stepAssumeForall(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
     state = initial;
     if step is ExecutionStep::AssumeForall {
         assumed = step as ExecutionStep::AssumeForall;
         newTemplate = clone(assumed.template);
         kept = noTemplates();
-        for t in state.templates { if t.id != newTemplate.id { kept = push(kept, clone(t)); }; };
+        for t in state.templates {
+            if t.id != newTemplate.id && sameTemplate(t, newTemplate) = false {
+                kept = push(kept, clone(t));
+            };
+        };
         kept = push(kept, newTemplate);
         state = ExecutionState { templates: kept, ..state };
         return ExecutionResult { status: 0, failedAt: -1, state: state };

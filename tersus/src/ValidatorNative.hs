@@ -14,10 +14,11 @@
 -- freestanding runtime support. The
 -- interpreted validator (SelfHostedMir.validateMirSubset) remains for
 -- that test; nothing else runs it.
-module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUsing, validateCompiledUncached, validationRefusals, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapEmitterUsing, prepareCheckedBootstrap, cachedBootstrapSourceEmitter, cachedBootstrapSourceEmitterUsing, validatorKey, certificateKey, encodeSelfCheck, readSelfCheck, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
+module ValidatorNative (withValidatorOperation, validateCompiled, validateCompiledUsing, validateCompiledUncached, validationRefusals, validationRefusalsFiltered, inBatches, validateLibrary, validationCacheHits, withVerdictLock, inParallel, cachedBootstrapEmitter, cachedBootstrapEmitterUsing, prepareCheckedBootstrap, cachedBootstrapSourceEmitter, cachedBootstrapSourceEmitterUsing, validatorKey, certificateKey, encodeSelfCheck, readSelfCheck, prepareTexts, prepareValidationWith, ValidationNotes (..), validateTexts, raiseStack, warmNativeTools) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, takeMVar, withMVar)
-import Data.List (isSuffixOf, sortOn)
+import Data.Bits ((.&.))
+import Data.List (intercalate, isSuffixOf, sortOn, stripPrefix)
 import Data.Ord (Down (..))
 import Control.Exception (IOException, bracket, evaluate, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -169,7 +170,7 @@ validateEntries check (NativeNotes lookupNote) entries = do
             [] -> pure (Ok ())
             (index, verdict@(status, block, step)) : _ -> do
                 let name = fst (entries !! index)
-                note <- if status == 1 then lookupNote name block step else pure Nothing
+                note <- if isUnprovedStatus status || status == 2 then lookupNote name block step else pure Nothing
                 pure (Error (refusalMessage note name verdict))
 
 validateTexts :: ([String] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> [(String, String)] -> IO (Result () String)
@@ -178,15 +179,54 @@ validateTexts = validateEntries
 validateTextBytes :: ([BS.ByteString] -> IO (Result [Maybe (Int, Int, Int)] String)) -> ValidationNotes -> [(String, BS.ByteString)] -> IO (Result () String)
 validateTextBytes = validateEntries
 
+isUnprovedStatus :: Int -> Bool
+isUnprovedStatus status = status == 1 || status >= 16
+
+hintReasons :: Int -> [String]
+hintReasons mask =
+    [label | (bit, label) <-
+        [ (1, "slice capped")
+        , (2, "saturation budget exhausted")
+        , (4, "read-over-write split budget exhausted")
+        , (8, "forall template cap reached")
+        ]
+    , mask .&. bit /= 0
+    ]
+
+splitNote :: Maybe String -> (Maybe String, [String])
+splitNote Nothing = (Nothing, [])
+splitNote (Just raw) = case stripPrefix "op:" raw of
+    Just _ -> (Nothing, [])
+    Nothing -> case break (== '\t') raw of
+        (body, '\t' : ctx) | not (null ctx) -> (Just body, [ctx])
+        (body, _) -> (Just body, [])
+
+opNote :: Maybe String -> Maybe String
+opNote (Just raw) = stripPrefix "op:" raw
+opNote Nothing = Nothing
+
 refusalMessage :: Maybe String -> String -> (Int, Int, Int) -> String
-refusalMessage note name (status, block, step) = case status of
-    1 -> case (note, parseImplCheckName name) of
-        (Just text, Just (trait, owner, function)) -> "impl " ++ trait ++ " for " ++ owner ++ ": " ++ function ++ " does not meet what " ++ trait ++ " declares: could not prove " ++ text
-        (Just text, Nothing) -> "Could not prove: " ++ text ++ " (in " ++ shown ++ ")"
-        _ -> "Could not prove: an obligation could not be proved by the Tersus validator (in " ++ shown ++ ", block " ++ show block ++ ", step " ++ show step ++ ")"
-    2 -> unmodeledMessage ("an operation in " ++ name ++ ", block " ++ show block)
-    3 -> unmodeledMessage ("the control flow of " ++ name)
-    _ -> unmodeledMessage ("a loop of " ++ name ++ " at block " ++ show block)
+refusalMessage note name (status, block, step)
+    | isUnprovedStatus status =
+        let (cleanNote, ctxParts) = splitNote note
+            limitParts = if status >= 16
+                then case hintReasons (status - 16) of
+                    [] -> []
+                    rs -> ["validator limit: " ++ intercalate "; " rs]
+                else []
+            extra = ctxParts ++ limitParts
+            suffix = if null extra then "" else " [" ++ intercalate "; " extra ++ "]"
+         in case (cleanNote, parseImplCheckName name) of
+                (Just text, Just (trait, owner, function)) -> "impl " ++ trait ++ " for " ++ owner ++ ": " ++ function ++ " does not meet what " ++ trait ++ " declares: could not prove " ++ text ++ suffix
+                (Just text, Nothing) -> "Could not prove: " ++ text ++ " (in " ++ shown ++ ")" ++ suffix
+                _ -> "Could not prove: an obligation could not be proved by the Tersus validator (in " ++ shown ++ ", block " ++ show block ++ ", step " ++ show step ++ ")" ++ suffix
+    | status == 2 =
+        let detail = case opNote note of
+                Just op -> " (" ++ op ++ ")"
+                Nothing -> ""
+         in unmodeledMessage ("an operation in " ++ name ++ ", block " ++ show block ++ ", step " ++ show step ++ detail)
+    | status == 3 = unmodeledMessage ("the control flow of " ++ name)
+    | otherwise = unmodeledMessage ("a loop of " ++ name ++ " at block " ++ show block)
   where
     unmodeledMessage what = "the program uses a feature the Tersus validator does not model yet: " ++ what
     -- (MirCopies.packContracts: the reads of the pack in a variadic function's contracts)
@@ -198,12 +238,27 @@ refusalMessage note name (status, block, step) = case status of
 -- with the verdicts validateCompiled keeps on disk: what each function refused, or that the validator could not
 -- check it, in the program's order.
 validationRefusals :: M.Program -> IO (Result [String] String)
-validationRefusals raw = do
+validationRefusals = validationRefusalsFiltered Nothing
+
+validationRefusalsFiltered :: Maybe [String] -> M.Program -> IO (Result [String] String)
+validationRefusalsFiltered wanted raw = do
     encoded <- encodeNativeBytes False raw
     case encoded of
         Error e -> pure (Error e)
-        Ok (producer, needsMono, mirBytes, entries) -> stream producer needsMono mirBytes entries
+        Ok (producer, needsMono, mirBytes, entries) -> case selectEntries wanted entries of
+            Error e -> pure (Error e)
+            Ok selected -> stream producer needsMono mirBytes selected
   where
+    matchesTarget target entryName =
+        entryName == target
+            || ("$" ++ target) `isSuffixOf` entryName
+            || entryName == target ++ "$contract"
+            || ("$" ++ target ++ "$contract") `isSuffixOf` entryName
+    selectEntries Nothing entries = Ok entries
+    selectEntries (Just targets) entries =
+        case [t | t <- targets, not (any (matchesTarget t . fst) entries)] of
+            (missing : _) -> Error ("No function named " ++ missing ++ " to check")
+            [] -> Ok [entry | entry@(entryName, _) <- entries, any (`matchesTarget` entryName) targets]
     stream producer needsMono mirBytes entries = guardEmitterDirectory producer $ do
         namespace <- validatorKeyFor producer
         built <- validatorExecutableFor producer
@@ -219,7 +274,7 @@ validationRefusals raw = do
     failure _ _ _ name (Error e) = pure (Just ("the compiled validator could not check " ++ name ++ ": " ++ e))
     failure producer needsMono mirBytes name (Ok verdict@(status, block, step))
         | status == 0 = pure Nothing
-        | status == 1 = do
+        | isUnprovedStatus status || status == 2 = do
             note <- nativeNoteFor producer (emitterForIdentityUsing bootstrapInputs producer) False needsMono mirBytes name block step
             pure (Just (refusalMessage note name verdict))
         | otherwise = pure (Just (refusalMessage Nothing name verdict))

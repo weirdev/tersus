@@ -1,6 +1,6 @@
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::ast::ast { AstNode };
+import data::ast::ast { AstNode, AstValidation };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, entryAt };
@@ -8,15 +8,17 @@ import mir::full::tokens { argEnd, integerAt, intToken, numberAt, operandEnd, qu
 import mir::instances::names { instanceNameAt };
 import mir::encode::calls { indexInstances };
 import mir::encode::checks { localTypeOf };
-import mir::encode::contracts { RuleState, appendSteps, bindRuleLocal, contractClauses, contractSteps };
-import mir::encode::notes { maybeWithNote };
+import mir::encode::contracts { RuleState, appendSteps, bindRuleLocal, contractClauses, contractSteps, proofHasForall };
+import mir::encode::notes { maybeWithNote, tagStepsContext };
+import mir::encode::proofs { proofCheck };
+import mir::encode::quantifiers { finishForall };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, listElement, listHasString, scalarType, splitEnvHas, typeKey };
 import mir::encode::variants { variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
     BuildState, CtorFieldId, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, WireVal,
     assumeStep, checkStep, fieldKey, fresh, literalInt, localRef, namedFunction, operandAt,
-    ownSplitEnv, prependCtorFields, step, termRef, wBool, wData, wInt, wList
+    ownSplitEnv, prependCtorFields, splitNodeAt, step, termRef, wBool, wData, wInt, wList
 };
 
 struct InvariantsMap { ok: Bool, clauses: HashMap<String, List<Int>> };
@@ -285,6 +287,87 @@ fn structTypeFacts(
     return TypedSteps { ok: false, ..acc };
 };
 
+fn addElementInvariant(
+    penv: &ProgramEnv,
+    listLocal: Int,
+    sizeLocal: Int,
+    decl: &TypeDeclInfo,
+    clauseId: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    node = splitNodeAt(&penv.baseArena, &acc.extra, clauseId);
+    if !(node is AstNode::Validation) { return acc; };
+    clause = (node as AstNode::Validation).value;
+    if !(clause is AstValidation::ProofAssert) { return acc; };
+    proofId = (clause as AstValidation::ProofAssert).p;
+    if proofHasForall(&penv.baseArena, &acc.extra, proofId) { return acc; };
+    savedState = clone(acc.state);
+    mAlloc = fresh(acc.state);
+    marker = -1 - mAlloc.id;
+    eAlloc = fresh(mAlloc.state);
+    elemLocal = -1 - eAlloc.id;
+    proj = StructProjAcc {
+        steps: [applyStep(elemLocal, -14, [localRef(listLocal), localRef(marker)])],
+        env: [],
+        fieldIds: [],
+        state: eAlloc.state
+    };
+    for f in &decl.structFields {
+        proj = projectStructField(elemLocal, &f.name, proj);
+    };
+    fieldEnv = ownSplitEnv(proj.env);
+    checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, proj.state);
+    if checked.ok && (checked.value is WireVal::WData) && (checked.value as WireVal::WData).name = "ExecutionStep::Check" {
+        zero = literalInt(0, checked.state);
+        if zero.ok {
+            checks = [
+                checkStep(3, termRef(zero.id), localRef(marker)),
+                checkStep(2, localRef(marker), localRef(sizeLocal)),
+                checked.value
+            ];
+            allApps = appendSteps(proj.steps, &checked.steps);
+            attempt = finishForall(checked.extra, marker, [], &checks, &allApps, zero.state);
+            if !attempt.omitted && attempt.result.ok {
+                return TypedSteps { ok: true, extra: attempt.result.extra, steps: appendSteps(acc.steps, &attempt.result.steps), state: attempt.result.state };
+            };
+            return TypedSteps { ok: true, extra: attempt.result.extra, steps: acc.steps, state: savedState };
+        };
+        return TypedSteps { ok: true, extra: checked.extra, steps: acc.steps, state: savedState };
+    };
+    return TypedSteps { ok: true, extra: checked.extra, steps: acc.steps, state: savedState };
+};
+
+fn listElementInvariants(
+    penv: &ProgramEnv,
+    listLocal: Int,
+    sizeLocal: Int,
+    elemTy: &List<Token>,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !acc.state.keepForalls || acc.state.inlineDepth > 0 || !wordIs(elemTy, 0, "named") {
+        return acc;
+    };
+    elemBase = textAt(elemTy, 1);
+    clauses = penv.invariants.lookup(&elemBase, []);
+    if size(&clauses) = 0 { return acc; };
+    elemInst = instanceNameAt(&penv.table.classes, elemTy, 0);
+    hasDecl = false;
+    decl = TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
+    if penv.table.decls.contains(&elemInst) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&elemInst, decl);
+    } else if penv.table.decls.contains(&elemBase) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&elemBase, decl);
+    };
+    if !hasDecl || !decl.isStruct { return acc; };
+    cur = acc;
+    for clauseId in &clauses {
+        cur = addElementInvariant(penv, listLocal, sizeLocal, &decl, clauseId, cur);
+    };
+    return cur;
+};
+
 fn typeFacts(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -326,11 +409,16 @@ fn typeFacts(
     if asize.kind = 2 {
         return sizedByParamSteps(fnInfo, local, &asize.paramName, acc);
     };
-    if listElement(&penv.storage, ty).found || proofPackElement(&penv.storage, ty) {
+    le = listElement(&penv.storage, ty);
+    if le.found || proofPackElement(&penv.storage, ty) {
         alloc = fresh(acc.state);
         sizeLocal = -1 - alloc.id;
         steps = push(acc.steps, applyStep(sizeLocal, -13, [localRef(local)]));
-        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+        sized = TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
+        if le.found {
+            return listElementInvariants(penv, local, sizeLocal, &le.ty, sized);
+        };
+        return sized;
     };
     if wordIs(ty, 0, "named") {
         return structTypeFacts(penv, ty, local, acc);
@@ -446,6 +534,7 @@ fn finishTypedComposite(
 
 fn encodeMakeDataInvariants(
     penv: &ProgramEnv,
+    structName: &String,
     clauses: &List<Int>,
     fields: &List<MakeDataField>,
     acc: TypedSteps
@@ -455,8 +544,11 @@ fn encodeMakeDataInvariants(
     for f in fields {
         fieldEnv = bindEnvEntry(fieldEnv, clone(f.name), clone(f.op));
     };
+    startLen = size(&acc.steps);
     rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state, env: ownSplitEnv(fieldEnv), nextLocal: 0 });
-    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+    ctxText = "invariant of ".concat(structName);
+    tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
 };
 
 fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<WireVal>, state: BuildState) -> StepsResult ~ {
@@ -482,7 +574,7 @@ fn encodeMakeData(
     if !parsed.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
     base = baseNameOf(&parsed.name);
     clauses = penv.invariants.lookup(&base, []);
-    cur = encodeMakeDataInvariants(penv, &clauses, &parsed.fields, acc);
+    cur = encodeMakeDataInvariants(penv, &base, &clauses, &parsed.fields, acc);
     if !cur.ok { return CompositeStmtResult { handled: true, ok: false, extra: cur.extra, steps: cur.steps, state: cur.state }; };
     curExtra = cur.extra;
     curSteps = cur.steps;

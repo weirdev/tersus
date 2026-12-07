@@ -1017,14 +1017,14 @@ prettyProofNotesFixture = scalarFixture id program `bindResult` \(input, decoded
                     ( renderProgramTypesAndExprs decoded
                         ++ [ "note b0s0 FOUND first note"
                            , "note b0s1 FOUND renamed note"
-                           , "note b0s2 NONE"
+                           , "note b0s2 FOUND op:ExecutionStep::Check"
                            , "note b0s3 FOUND " ++ firstProofText
                            , "note b0s4 NONE"
-                           , "note b0neg NONE"
+                           , "note b0neg FOUND op:ExecutionEnd::Done"
                            , "note b1inv FOUND the invariant i <= n of the loop at block 1"
                            , "note b1meas FOUND that the measure of the loop at block 1 (its shrinks) is not negative and smaller after each iteration"
                            , "note b1fall FOUND post-check step"
-                           , "note b1unnoted NONE"
+                           , "note b1unnoted FOUND op:ExecutionStep::Check"
                            , "note noblock NONE"
                            , "note nofn NONE"
                            , "stripped " ++ buildBlocks ""
@@ -1465,11 +1465,16 @@ obligationNoteTest = withProbe $ \exe -> case compileSource noteSrc of
                                 , "that the measure of the loop at block "
                                 ]
                             missingSubs = filter (\sub -> not (any (sub `isInfixOf`) foundTexts)) requiredSubs
-                            extraNoneProbes = [("main", 999 :: Int, 0 :: Int), ("noSuchFn", 0, 0), ("main", 0, -1)]
+                            extraNoneProbes = [("main", 999 :: Int, 0 :: Int), ("noSuchFn", 0, 0)]
                         noneResults <- mapM (\(fnName, bid, stp) -> do
                             res <- runWithInputFull exe ("obligation-note " ++ quote fnName ++ " " ++ show bid ++ " " ++ show stp ++ "\n" ++ input)
                             pure (testAssertEq res (ExitSuccess, "NONE\n", ""))) extraNoneProbes
+                        endRes <- runWithInputFull exe ("obligation-note \"main\" 0 -1\n" ++ input)
+                        let endCheck = case endRes of
+                                (ExitSuccess, out, "") | "FOUND op:ExecutionEnd::" `isPrefixOf` out -> Nothing
+                                other -> Just ("expected op:ExecutionEnd:: note for step -1, got " ++ show other)
                         pure $ (if null missingSubs then Nothing else Just ("obligationNoteTest missing expected note kinds: " ++ show missingSubs ++ " in " ++ show foundTexts))
+                            `orElse` endCheck
                             `orElse` foldr orElse Nothing noneResults
   where
     noteSrc = unlines

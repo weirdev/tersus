@@ -170,6 +170,58 @@ testForallProof =
             , parseValidateFailProgramHelper
                 "fn id(l: List<Int>) -> List<Int> [{ affirm forall j in 0..size(l): get(l, j) = 0; }] [{ affirm forall j in 0..size(return): get(return, j) = 1; }] { return l; };"
                 "Could not prove"
+            , -- Soundness regressions: rangeBounds must never drop extra guards, duplicate bounds, strict lower bounds, or index-dependent bounds
+              parseValidateFailProgramHelper
+                "fn bad(a: &List<Int>, b: &List<Int>, i: Int) -> Int [{ affirm size(a) = size(b); affirm i >= 0; affirm i < size(a); affirm forall j where j >= 0, j < size(a), get(b, j) > 0: get(a, j) = 1; }] [{ affirm return = 1; }] { return get(a, i); };"
+                "Could not prove"
+            , parseValidateFailProgramHelper
+                "fn bad(a: &List<Int>, b: &List<Int>, i: Int) -> Int [{ affirm size(a) = size(b); affirm i >= 0; affirm i < size(a); affirm forall j where j >= 0, j < size(a), get(b, j) > 0: get(a, j) = get(b, j); }] [{ affirm return = get(b, i); }] { return get(a, i); };"
+                "Could not prove"
+            , parseValidateFailProgramHelper
+                "fn bad(a: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(a); affirm forall j where 0 < j, j < size(a): get(a, j) = 1; }] [{ affirm return = 1; }] { return get(a, 0); };"
+                "Could not prove"
+            , parseValidateFailProgramHelper
+                "fn bad(a: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(a); affirm forall j where j >= 0, j < size(a), j != 0, j != 1: get(a, j) = 1; }] [{ affirm return = 1; }] { return get(a, 1); };"
+                "Could not prove"
+            , -- forall in lo..hi where g1, g2: P
+              parseValidProgramHelper
+                "fn f(a: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(a); affirm get(a, i) > 0; affirm forall j in 0..size(a) where get(a, j) > 0: get(a, j) < 10; }] [{ affirm return < 10; }] { return get(a, i); };"
+            , parseValidateFailProgramHelper
+                "fn f(a: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(a); affirm forall j in 0..size(a) where get(a, j) > 0: get(a, j) > 5; }] [{ affirm return > 5; }] { return get(a, i); };"
+                "Could not prove"
+            , -- Implication A => B (top-level and inside forall)
+              parseValidProgramHelper
+                "fn signClamp(x: Int) -> Int [{ }] [{ affirm x < 0 => return = -1; affirm x >= 0 => return = x; }] { if x < 0 { return -1; }; return x; }; fn use(n: Int) -> Int [{ }] [{ affirm return >= 0; }] { r = signClamp(n); if n < 0 { affirm r = -1; return 0; }; return r; };"
+            , parseValidProgramHelper
+                "fn f(a: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(a); affirm get(a, i) > 5; affirm forall j in 0..size(a): get(a, j) > 5 => get(a, j) < 100; }] [{ affirm return < 100; }] { return get(a, i); };"
+            , parseValidateFailProgramHelper
+                "fn f(x: Int) -> Int [{ }] [{ affirm x < 0 => return = 1; }] { return x; };"
+                "Could not prove: x < 0 => return = 1"
+            , -- Named contract predicates pred name(p1, p2) [{ ... }]; (plus pred as an ordinary variable)
+              parseValidProgramHelper
+                "pred nonNeg(l) [{ affirm forall j in 0..size(l): get(l, j) >= 0; }]; pred bounded(l, hi) [{ affirm nonNeg(l); affirm forall j in 0..size(l) where get(l, j) > 0: get(l, j) < hi; }]; fn f(a: &List<Int>, i: Int) -> Int [{ affirm bounded(a, 10); affirm i >= 0; affirm i < size(a); affirm get(a, i) > 0; }] [{ affirm return >= 0; affirm return < 10; }] { pred = 1; return get(a, i); };"
+            , -- Proved affirm forall in a function body is kept for later checks
+              parseValidProgramHelper
+                "fn f(a: &List<Int>, b: &List<Int>, i: Int) -> Int [{ affirm size(a) = size(b); affirm i >= 0; affirm i < size(a); affirm forall j in 0..size(a): get(a, j) = get(b, j); affirm forall j in 0..size(b): get(b, j) >= 0; }] [{ affirm return >= 0; }] { affirm forall j in 0..size(a): get(a, j) >= 0; return get(a, i); };"
+            , -- set(...) in assumed contracts
+              parseValidProgramHelper
+                "fn s(a: List<Int>, i: Int, v: Int) -> List<Int> [{ affirm i >= 0; affirm i < size(a); }] [{ affirm return = set(a, i, v); }] { return set(a, i, v); }; fn u(a: List<Int>) -> Int [{ affirm size(a) >= 2; }] [{ affirm return = 42; }] { b = s(a, 0, 42); return get(b, 0); };"
+            , -- assume false closes dead branch
+              parseValidProgramHelper
+                "fn f(x: Int) -> Int [{ }] [{ affirm return >= 0; }] { if x < 0 { assume false; return -1; }; return x; };"
+            , -- Element struct invariants on List<S>
+              parseValidProgramHelper
+                "struct Pos { v: Int } invariant [{ affirm v >= 0; }]; impl Clone for Pos { }; impl Copy for Pos { }; fn f(xs: &List<Pos>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(xs); }] [{ affirm return >= 0; }] { return get(xs, i).v; };"
+            , -- Error context diagnostics
+              parseValidateFailProgramHelper
+                "fn f(x: Int) -> Int [{ }] [{ affirm return > 0; }] { return x; };"
+                "[output contract]"
+            , parseValidateFailProgramHelper
+                "struct Pos { v: Int } invariant [{ affirm v >= 0; }]; fn f(x: Int) -> Pos { return Pos { v: x }; };"
+                "[invariant of Pos]"
+            , parseValidateFailProgramHelper
+                "fn g(x: Int) -> Int [{ affirm x > 0; }] [{ }] { return x; }; fn f(x: Int) -> Int { return g(x); };"
+                "[calling g]"
             ]
 
 -- x != y is a fact, and c * x for a constant c is related to the terms it is made from by the difference constraints
