@@ -17,11 +17,12 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Process (CreateProcess (env), proc)
 import System.Timeout (timeout)
 
+import BuiltinTable (builtinTableText)
 import CacheLock (openTempFileCloexec)
 import qualified Cli
 import Differential (Answers, Asked (..), Outcome (..), Unit (..), bootstrapFrontend, compareAnswers, executableCandidate, unitRequests)
 import qualified Modules as Mod
-import ElaborateRequest (Extraction (..), LoadKind (..), LoadResponse (..), Request (..), Response (..))
+import ElaborateRequest (Extraction (..), LoadKind (..), LoadRequest (..), LoadResponse (..), Request (..), Response (..), writeLoadRequest)
 import qualified FileParserProtocol as File
 import Syntax (Expression (..), Statement (..), Value (..))
 import ElaboratorNative (frontendStage, frontendStageIsSeed)
@@ -53,6 +54,7 @@ testFrontendBootstrap =
             ]
         , TestCase "the seed and the stages are kept in the cache" kept
         , TestCase "the frontend seed's parse mode matches the parser seed across all request protocols" frontendParseModeAgrees
+        , TestCase "the frontend seed's builtins mode matches BuiltinTable and builtins default agrees with explicit tables" frontendBuiltinsAgrees
         , TestCase "a source graph rechecks the explicit override before reusing F0" warmGraphOverride
         , TestCase "check retries explicit F0 in one process without sharing legacy std failures" frontendCheckAuthority
         , TestCase "a missing or corrupt seed is refused, and an elaborator that fails refuses the module" refusals
@@ -349,6 +351,39 @@ frontendParseModeAgrees = do
         pure $ if got == want
             then Nothing
             else Just (label ++ ": frontend parse mode diverged from source parser\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
+
+frontendBuiltinsAgrees :: IO TestResult
+frontendBuiltinsAgrees = do
+    frontend <- cachedFrontendSeed
+    checkedIn <- readFile "lib/data/builtins.ast"
+    case (frontend, builtinTableText) of
+        (Error e, _) -> pure (Just ("frontend seed: " ++ e))
+        (_, Error e) -> pure (Just ("builtinTableText: " ++ e))
+        (Ok f0, Ok expected) -> do
+            (code, out, err) <- runCommandWithInputFull f0 ["builtins"] ""
+            if code /= ExitSuccess || not (null err)
+                then pure (Just ("frontend builtins mode failed: " ++ show code ++ ": " ++ err))
+                else if out /= expected || out /= checkedIn
+                    then pure (Just ("frontend builtins output differed from BuiltinTable / lib/data/builtins.ast (" ++ show (length (lines out)) ++ " vs " ++ show (length (lines expected)) ++ " lines)"))
+                    else do
+                        let resolver = Mod.resolverFromFiles [("main.tersus", "fn add(a: Int, b: Int) -> Int { return a + b; }; return add(20, 22);")]
+                            rq = LoadRequest LoadPackage False resolver (Just ("main.tersus", True)) []
+                        case writeLoadRequest rq of
+                            Error e -> pure (Just ("writeLoadRequest: " ++ e))
+                            Ok fullReq -> do
+                                let defaultReq = replaceBuiltinsWithDefault fullReq
+                                got <- runWithInputFull f0 defaultReq
+                                want <- runWithInputFull f0 fullReq
+                                pure $ if got == want
+                                    then Nothing
+                                    else Just ("builtins default diverged from explicit builtins block\nGOT: " ++ show got ++ "\nWANT: " ++ show want)
+  where
+    replaceBuiltinsWithDefault text =
+        let (before, rest) = break (== "builtins") (lines text)
+         in case rest of
+                "builtins" : dataHdr : afterHdr | ["data", nText] <- words dataHdr, [(n, "")] <- reads nText ->
+                    unlines (before ++ ["builtins default"] ++ drop n afterHdr)
+                _ -> text
 
 firstFailure :: [TestResult] -> TestResult
 firstFailure results = case [e | Just e <- results] of
