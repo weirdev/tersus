@@ -264,7 +264,7 @@ data ListOp = Length | First | Last | Get | Push | Pop | Set | NewArray | NewBox
     | -- Explicit machine/kernel intrinsics (Phase 6)
       BitAnd | BitOr | BitXor | Shl | Lshr
     | Syscall0 | Syscall1 | Syscall2 | Syscall3 | Syscall4 | Syscall5 | Syscall6
-    | RuntimeState | RawLoadInt | RawStoreInt | RawLoadByte | RawStoreByte
+    | RuntimeState | RawLoadInt | RawStoreInt | RawLoadByte | RawStoreByte | AddrCopy
     deriving (Show, Eq, Read)
 
 -- The operations that make a permission, which are erased with it

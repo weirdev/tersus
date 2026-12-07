@@ -343,25 +343,25 @@ testNativeIr =
         [ TestCase "overflow-checked add" $
             withIr "return 1 + 2;" (\ir -> testAssertTrue ("@llvm.sadd.with.overflow.i64" `isInfixOf` ir && "@tersus_overflow" `isInfixOf` ir))
         , TestCase "comparison" $
-            withIr "x = 3; return x < 4;" (\ir -> testAssertTrue ("icmp slt i64" `isInfixOf` ir && not ("@\"type." `isInfixOf` ir)))
+            withIr "x = argCount(); return x < 4;" (\ir -> testAssertTrue ("icmp slt i64" `isInfixOf` ir && not ("@\"type." `isInfixOf` ir)))
         , TestCase "function" $
-            withIr "fn f(a: Int) -> Int [{ affirm a >= 0; }] [{ }] shrinks a { if a = 0 { return 0; }; return a + f(a - 1); }; return f(1);" (\ir -> testAssertTrue ("define internal i64 @\"fn.f\"(i64 %p.1)" `isInfixOf` ir && "call i64 @\"fn.f\"" `isInfixOf` ir))
+            withIr "fn f(a: Int) -> Int [{ affirm a >= 0; }] [{ }] shrinks a { if a = 0 { return 0; }; return a + f(a - 1); }; return f(1);" (\ir -> testAssertTrue ("define internal i64 @\"fn.f\"(i64 noundef %p.1)" `isInfixOf` ir && "call i64 @\"fn.f\"" `isInfixOf` ir))
         , TestCase "no return" $
             withIr "x = 1;" (\ir -> testAssertTrue ("define internal void @tersus_main()" `isInfixOf` ir))
         , TestCase "ghost statements are dropped" $
             withIr "x = 1; affirm x = 1; return x;" (\ir -> testAssertTrue (not ("affirm" `isInfixOf` ir)))
         , TestCase "a list is the struct of the library, which holds its elements in memory at an address" $
-            withIr "x = push([1], 2); return x;" (\ir -> testAssertTrue ("call i64 @tersus_addr_alloc" `isInfixOf` ir && "call i64 @tersus_addr_resize" `isInfixOf` ir && not ("@\"data." `isInfixOf` ir) && not ("tersus_clone" `isInfixOf` ir)))
+            withIr "x = push([1], 2); return x;" (\ir -> testAssertTrue ("call ptr @tersus_addr_alloc" `isInfixOf` ir && "call ptr @tersus_addr_resize" `isInfixOf` ir && not ("@\"data." `isInfixOf` ir) && not ("tersus_clone" `isInfixOf` ir)))
         , TestCase "a struct is held in the frame, as its fields" $
             withIr "struct P { x: Int, y: Int }; p = P { x: 1, y: 2 }; return p;" (\ir -> testAssertTrue ("= alloca [2 x i64]" `isInfixOf` ir && "define internal void @\"print.P\"" `isInfixOf` ir && not ("@\"data." `isInfixOf` ir) && not ("tersus_data_new" `isInfixOf` ir)))
         , TestCase "an enum value is a tag (a U32) and the widest of its variants, in the frame" $
             withIr "enum S { A, B { w: Int } }; x = S::B { w: 2 }; return x is S::B;" (\ir -> testAssertTrue ("= alloca [2 x i64]" `isInfixOf` ir && "store i32 1, ptr" `isInfixOf` ir && "icmp eq i32" `isInfixOf` ir))
         , TestCase "a Box takes room on the heap for what it holds" $
-            withIr "struct P { x: Int, y: Int }; b = Box::new(P { x: 1, y: 2 }); return b.y;" (\ir -> testAssertTrue ("call i64 @tersus_addr_alloc(i64 1, i64 16)" `isInfixOf` ir && "@\"fn.std$core$storage$boxNew<P>\"" `isInfixOf` ir))
+            withIr "struct P { x: Int, y: Int }; b = Box::new(P { x: 1, y: 2 }); return b.y;" (\ir -> testAssertTrue ("call ptr @tersus_addr_alloc(i64 1, i64 16)" `isInfixOf` ir && "@\"fn.std$core$storage$boxNew<P>\"" `isInfixOf` ir))
         , TestCase "a Box of an array is a list of the library" $
-            withIr "a = Array::boxed(3, 1); b = Box::new(#[1, 2]); return size(a) + get(b, 1);" (\ir -> testAssertTrue ("@\"fn.std$core$storage$listFilled<Int>\"" `isInfixOf` ir && "call i64 @tersus_addr_alloc(i64 2, i64 8)" `isInfixOf` ir))
+            withIr "a = Array::boxed(3, 1); b = Box::new(#[1, 2]); return size(a) + get(b, 1);" (\ir -> testAssertTrue ("@\"fn.std$core$storage$listFilled<Int>\"" `isInfixOf` ir && "call ptr @tersus_addr_alloc(i64 2, i64 8)" `isInfixOf` ir))
         , TestCase "a string literal reads directly from a constant array of its bytes without heap allocation" $
-            withIr "return \"hello\";" (\ir -> testAssertTrue ("private constant [5 x i8] [i8 104, i8 101, i8 108, i8 108, i8 111]" `isInfixOf` ir && not ("call i64 @tersus_addr_alloc(i64 5, i64 1)" `isInfixOf` ir)))
+            withIr "return \"hello\";" (\ir -> testAssertTrue ("private constant [5 x i8] [i8 104, i8 101, i8 108, i8 108, i8 111]" `isInfixOf` ir && not ("call ptr @tersus_addr_alloc(i64 5, i64 1)" `isInfixOf` ir)))
                 >>= \r -> case r of
                     Just _ -> pure r
                     Nothing -> withIr "s = \"hello\"; return size(s);" (\ir -> testAssertTrue ("private constant [5 x i8] [i8 104, i8 101, i8 108, i8 108, i8 111]" `isInfixOf` ir && not ("call i64 @tersus_addr_alloc(i64 5, i64 1)" `isInfixOf` ir)))
@@ -401,16 +401,18 @@ testNativeIr =
         , TestCase "a list that is cloned for a call is copied, and one that is moved is not" $
             withIr "fn total(a: List<Int>) -> Int { return size(a); }; l = push([], 1); return total(clone(l)) + total(l);" (\ir -> testAssertTrue ("Clone>::clone" `isInfixOf` ir))
         , TestCase "an array that is lent is read where it is, and one that is given is copied into the function" $
-            withIr "fn ends(a: &Array<Int, 4>) -> Int { return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly %l.1) nounwind" `isInfixOf` ir))
+            withIr "fn ends(a: &Array<Int, 4>) -> Int { return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly nonnull dereferenceable(32) align 8 %l.1) nounwind" `isInfixOf` ir))
         , TestCase "an array that is given and updated has room of its own in the function, while a read-only one is borrowed" $
-            withIr "fn ends(a: Array<Int, 4>) -> Int { a = set(a, 0, 9); return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly %p.1) nounwind" `isInfixOf` ir && "%l.1 = alloca [4 x i64]" `isInfixOf` ir))
+            withIr "fn ends(a: Array<Int, 4>) -> Int { a = set(a, 0, 9); return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly nonnull dereferenceable(32) align 8 %p.1) nounwind" `isInfixOf` ir && "%l.1 = alloca [4 x i64]" `isInfixOf` ir))
                 >>= \r -> case r of
                     Just _ -> pure r
-                    Nothing -> withIr "fn ends(a: Array<Int, 4>) -> Int { return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly %l.1) nounwind" `isInfixOf` ir))
+                    Nothing -> withIr "fn ends(a: Array<Int, 4>) -> Int { return get(a, 0) + get(a, 3); }; x = #[1, 2, 3, 4]; return ends(x);" (\ir -> testAssertTrue ("define internal i64 @\"fn.ends\"(ptr readonly nonnull dereferenceable(32) align 8 %l.1) nounwind" `isInfixOf` ir))
         , TestCase "an empty list allocates no heap memory, small aggregates return in registers, and large aggregates keep sret aliasing attrs" $
-            withIr "fn make() -> List<Int> { return []; }; fn big() -> Array<Int, 4> { return #[1, 2, 3, 4]; }; a = big(); return size(make()) + get(a, 0);" (\ir -> testAssertTrue ("define internal [3 x i64] @\"fn.make\"() nounwind" `isInfixOf` ir && "ptr noalias writeonly" `isInfixOf` ir && not ("call i64 @tersus_addr_alloc(i64 0," `isInfixOf` ir)))
+            withIr "fn make() -> List<Int> { return []; }; fn big() -> Array<Int, 4> { return #[1, 2, 3, 4]; }; a = big(); return size(make()) + get(a, 0);" (\ir -> testAssertTrue ("define internal { ptr, i64, i64 } @\"fn.make\"() nounwind" `isInfixOf` ir && "ptr noalias writeonly nonnull dereferenceable(32) align 8" `isInfixOf` ir && not ("call ptr @tersus_addr_alloc(i64 0," `isInfixOf` ir)))
         , TestCase "small 2-word structs pass by value and return in [2 x i64] registers" $
-            withIr "struct P { x: Int, y: Int }; fn bump(p: P, d: Int) -> P { p = P { x: p.x + d, y: p.y + 1 }; return p; }; r = bump(P { x: 1, y: 2 }, 3); return r.x + r.y;" (\ir -> testAssertTrue ("define internal [2 x i64] @\"fn.bump\"([2 x i64] %p.1, i64 %p.2) nounwind" `isInfixOf` ir))
+            withIr "struct P { x: Int, y: Int }; fn bump(p: P, d: Int) -> P { p = P { x: p.x + d, y: p.y + 1 }; return p; }; r = bump(P { x: 1, y: 2 }, 3); return r.x + r.y;" (\ir -> testAssertTrue ("define internal [2 x i64] @\"fn.bump\"([2 x i64] %p.1, i64 noundef %p.2) nounwind" `isInfixOf` ir))
+        , TestCase "proved loop increments, non-negative div/mod, and Addr ptr GEP omit overflow and inttoptr barriers" $
+            withIr "fn sumMod(xs: &List<Int>, k: Int) -> Int [{ affirm k >= 1; }] [{ }] { n = size(xs); s = 0; i = 0; while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { s = s + (i % k) + (i / k); i = i + 1; }; return s; }; xs = [1, 2, 3, 4]; return sumMod(&xs, 3);" (\ir -> testAssertTrue ("add nsw i64" `isInfixOf` ir && "udiv i64" `isInfixOf` ir && "urem i64" `isInfixOf` ir && "getelementptr inbounds" `isInfixOf` ir && not ("inttoptr i64" `isInfixOf` ir)))
         , TestCase "a multi-arm enum match lowers its IsVariant chain to a single LLVM switch i32" $
             withIr "enum Op { A, B, C, D }; fn code(x: &Op) -> Int { return match x { Op::A => 1, Op::B => 2, Op::C => 3, Op::D => 4 }; }; return code(Op::C);" (\ir -> testAssertTrue ("switch i32 " `isInfixOf` ir))
         , TestCase "a program that does not validate is not lowered" $ do
