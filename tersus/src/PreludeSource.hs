@@ -11,6 +11,7 @@ module PreludeSource
     , mapSource
     , setSource
     , threadSource
+    , atomicSource
     , libModules
     , nativeHelperName
     , stdName
@@ -77,6 +78,7 @@ libModules =
     , ("map", "the map library", mapSource)
     , ("set", "the set library", setSource)
     , ("thread", "the thread library", threadSource)
+    , ("atomic", "atomic operations and memory ordering", atomicSource)
     , ("sys/mem", "raw memory primitives", sysMemSource)
     , ("sys/linux", "Linux x86-64 kernel ABI", sysLinuxSource)
     , ("sys/directory", "freestanding directory enumeration", sysDirectorySource)
@@ -277,6 +279,14 @@ threadSource =
     $( do
         addDependentFile "lib/std/thread/thread.tersus"
         contents <- runIO (readFile "lib/std/thread/thread.tersus")
+        lift contents
+     )
+
+atomicSource :: String
+atomicSource =
+    $( do
+        addDependentFile "lib/std/atomic/atomic.tersus"
+        contents <- runIO (readFile "lib/std/atomic/atomic.tersus")
         lift contents
      )
 

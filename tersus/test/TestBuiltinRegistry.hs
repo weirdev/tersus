@@ -114,6 +114,16 @@ testBuiltinRegistry =
                         , ("intrinsic::rawStoreInt", RawStoreInt)
                         , ("intrinsic::rawLoadByte", RawLoadByte)
                         , ("intrinsic::rawStoreByte", RawStoreByte)
+                        , ("intrinsic::atomicLoad32", AtomicLoad32)
+                        , ("intrinsic::atomicStore32", AtomicStore32)
+                        , ("intrinsic::atomicRmw32", AtomicRmw32)
+                        , ("intrinsic::atomicCmpXchg32", AtomicCmpXchg32)
+                        , ("intrinsic::atomicLoad64", AtomicLoad64)
+                        , ("intrinsic::atomicStore64", AtomicStore64)
+                        , ("intrinsic::atomicRmw64", AtomicRmw64)
+                        , ("intrinsic::atomicCmpXchg64", AtomicCmpXchg64)
+                        , ("intrinsic::atomicFence", AtomicFence)
+                        , ("intrinsic::spinHint", SpinHint)
                         ]
                  in testAssertTrue
                         ( all (\(n, b) -> lookup n intrinsics == Just b && not (readsWorld b)) pureBits

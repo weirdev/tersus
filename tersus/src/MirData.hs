@@ -305,6 +305,9 @@ listOps =
     , ("rawLoadInt", RawLoadInt), ("rawStoreInt", RawStoreInt), ("rawLoadByte", RawLoadByte), ("rawStoreByte", RawStoreByte)
     , ("addrCopy", AddrCopy)
     , ("pushMut", PushMut), ("setMut", SetMut), ("popMut", PopMut)
+    , ("atomicLoad32", AtomicLoad32), ("atomicStore32", AtomicStore32), ("atomicRmw32", AtomicRmw32), ("atomicCmpXchg32", AtomicCmpXchg32)
+    , ("atomicLoad64", AtomicLoad64), ("atomicStore64", AtomicStore64), ("atomicRmw64", AtomicRmw64), ("atomicCmpXchg64", AtomicCmpXchg64)
+    , ("atomicFence", AtomicFence), ("spinHint", SpinHint)
     ]
 
 listOpWord :: ListOp -> String

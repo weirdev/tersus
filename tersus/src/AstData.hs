@@ -254,6 +254,9 @@ fixedBuiltins =
         , BitAnd, BitOr, BitXor, Shl, Lshr
         , Syscall0, Syscall1, Syscall2, Syscall3, Syscall4, Syscall5, Syscall6
         , RuntimeState, RawLoadInt, RawStoreInt, RawLoadByte, RawStoreByte
+        , AtomicLoad32, AtomicStore32, AtomicRmw32, AtomicCmpXchg32
+        , AtomicLoad64, AtomicStore64, AtomicRmw64, AtomicCmpXchg64
+        , AtomicFence, SpinHint
         , Replace, And, Or, Not, Within
         ]
     ]
