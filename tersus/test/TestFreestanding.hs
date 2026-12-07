@@ -474,6 +474,14 @@ testFreestanding =
                 testAssertEq
                     (runSource Interpret "a = intrinsic::bitXor(intrinsic::bitOr(intrinsic::shl(14, 8), 131), 0); b = intrinsic::bitAnd(a, 255); c = intrinsic::lshr(0 - 1, 60); return a + toInt(toByte(b)) + c;")
                     (Ok "3861")
+            , testCase "a dynamic nonnegative bit mask bounds the result" $
+                testAssertEq
+                    (runSource Check "fn index(h: Int, m: Int) -> Int [{ affirm m >= 0; }] [{ affirm return >= 0; affirm return <= m; }] { return intrinsic::bitAnd(h, m); }; return index(-1, 7);")
+                    (Ok "OK")
+            , testCase "a negative bit mask does not imply a nonnegative result" $
+                case runSource Check "fn index(h: Int, m: Int) -> Int [{ affirm m < 0; }] [{ affirm return >= 0; }] { return intrinsic::bitAnd(h, m); }; return index(-1, -1);" of
+                    Error e | "Could not prove" `isInfixOf` e -> Nothing
+                    other -> Just ("expected the unproved sign to be refused, got " ++ show other)
             , testCase "shift count >= 64 is rejected by the validator" $
                 case runSource Check "return intrinsic::shl(1, 64);" of
                     Error _ -> Nothing
