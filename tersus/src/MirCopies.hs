@@ -85,7 +85,7 @@ withoutGeneric program =
   where
     derived name =
         let base = baseNameOf name
-         in base /= name && maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program)))
+         in base /= name && (maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program))) || Map.member base (progGenericEnums program))
     validatorOnly fn = Map.member genericKey (specEnv (fnSpec fn)) || isStubName (fnName fn) || fnName fn `elem` [packSliceName, packConsName]
     kept = Map.filter (not . validatorOnly) (progFunctions program)
     goneNames = Map.keysSet (Map.filter validatorOnly (progFunctions program))

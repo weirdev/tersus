@@ -141,7 +141,8 @@ referencedStdModules candidates fnOwners modules = foldl step Set.empty modules
                 stubs = lowStubs lowered
                 fns = M.progMain p : [fn | (name, fn) <- Map.toList (M.progFunctions p), Set.notMember name stubs]
                 acc1 = foldl scanTypeDecl acc [v | (k, v) <- Map.toList (M.progTypes p), not ("std$" `isPrefixOf` k), not ("Tuple" `isPrefixOf` k)]
-                acc2 = foldl (\a (_, fs) -> foldl (\a' (_, t) -> scanType a' t) a fs) acc1 [v | (k, v) <- Map.toList (M.progGenerics p), not ("std$" `isPrefixOf` k)]
+                acc2a = foldl (\a (_, fs) -> foldl (\a' (_, t) -> scanType a' t) a fs) acc1 [v | (k, v) <- Map.toList (M.progGenerics p), not ("std$" `isPrefixOf` k)]
+                acc2 = foldl (\a (_, vs) -> foldl (\a' (_, fs) -> foldl (\a'' (_, t) -> scanType a'' t) a' fs) a vs) acc2a [v | (k, v) <- Map.toList (M.progGenericEnums p), not ("std$" `isPrefixOf` k)]
                 acc3 = foldl (\a (k, (fnName, args)) -> foldl scanArg (scanName (scanName a k) fnName) args) acc2 (Map.toList (M.progInstances p))
                 acc4 = foldl scanBounded acc3 (Map.elems (M.progBounded p))
                 acc5 = foldl (\a vs -> scanValStmts a vs) acc4 [vs | (k, vs) <- Map.toList (M.progInvariants p), not ("std$" `isPrefixOf` k)]
@@ -292,6 +293,7 @@ stripUnusedStdModule unused unusedFns modu = modu
     stripProgram stubs p = p
         { M.progTypes = Map.filterWithKey (\k v -> not (hasUnused k) && not ("Tuple" `isPrefixOf` k && hasUnusedDecl v)) (M.progTypes p)
         , M.progGenerics = Map.filterWithKey keepKey (M.progGenerics p)
+        , M.progGenericEnums = Map.filterWithKey keepKey (M.progGenericEnums p)
         , M.progInvariants = Map.filterWithKey keepKey (M.progInvariants p)
         , M.progProtocols = Map.filter (not . hasUnused) (M.progProtocols p)
         , M.progOwnership = fmap (Map.filterWithKey keepKey) (M.progOwnership p)
@@ -320,7 +322,7 @@ normalizeParseError text = text
 uncoveredTypes :: Maybe OwnershipTransport -> Lowered -> [String]
 uncoveredTypes facts lowered = case facts of
     Nothing -> []
-    Just transport -> [name | name <- Set.toList (lowDeclared lowered), Map.member name (M.progTypes (lowProgram lowered)) || Map.member name (M.progGenerics (lowProgram lowered)), not (Map.member name (transportOwnership transport))]
+    Just transport -> [name | name <- Set.toList (lowDeclared lowered), Map.member name (M.progTypes (lowProgram lowered)) || Map.member name (M.progGenerics (lowProgram lowered)) || Map.member name (M.progGenericEnums (lowProgram lowered)), not (Map.member name (transportOwnership transport))]
 
 packageFailure :: Mod.ModuleId -> Response -> String
 packageFailure moduId response = case response of

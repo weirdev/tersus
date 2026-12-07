@@ -77,7 +77,7 @@ mainCalling ghosts calls =
             ++ [BasicBlock [] Return]
 
 program :: [Function] -> Function -> [(String, BoundedFn)] -> [(String, (String, [Arg]))] -> Program
-program fns main' bounded instances = Program Map.empty (Map.fromList [(fnName f, f) | f <- fns]) main' Map.empty Map.empty (Map.fromList bounded) (Map.fromList instances) Map.empty protocols (Just facts)
+program fns main' bounded instances = Program Map.empty (Map.fromList [(fnName f, f) | f <- fns]) main' Map.empty Map.empty Map.empty (Map.fromList bounded) (Map.fromList instances) Map.empty protocols (Just facts)
   where
     -- (the fixtures' own traits Clone and Eq are the build's providers, and S's checked Clone is its impl)
     protocols = Map.union stdProtocols (Map.fromList [("Clone", "Clone"), ("Eq", "Eq")])

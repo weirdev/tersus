@@ -3,6 +3,7 @@ import data::reader::reader { nameValue };
 import mir::copies::calls { CopyTarget, libraryBuiltin, sequenceType, target };
 import mir::copies::keys { CopyCx, CopyNeed, DispatchEdge, appendDispatch };
 import mir::copies::keys { Maybe, boundCallParts, copyLookup, instanceAtIndexed };
+import mir::copies::types { typeNameIn };
 import mir::full::full { FullProgram };
 import mir::full::read { noFunction };
 import mir::full::records { listItems, nodeAt, statementAt };
@@ -83,10 +84,46 @@ fn rewriteName(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx
     };
     return CopyProof { node: id, arena: arena, needs: [], dispatch: [], error: "internal compiler error: ".concat(n).concat(" is in a proof in ").concat(&cx.copy).concat(", which has no proof form for the type it is copied for") };
 };
-fn rewriteTermGroup(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int, proof: Bool) -> CopyProof ~ {
+fn rewriteVariantBuiltin(arena: List<AstNode>, id: Int, vId: Int, renames: &HashMap<String, String>, proof: Bool) -> CopyProof ~ {
+    if renames.size() = 0 { return kept(arena, id); };
+    node = nodeAt(&arena, vId);
+    if !(node is AstNode::Value) { return kept(arena, id); };
+    v = (node as AstNode::Value).value;
+    if !(v is AstValue::VFunct) { return kept(arena, id); };
+    vf = v as AstValue::VFunct;
+    bnode = nodeAt(&arena, vf.body);
+    if !(bnode is AstNode::Body) || !((bnode as AstNode::Body).value is AstBody::BuiltinFunct) { return kept(arena, id); };
+    biId = ((bnode as AstNode::Body).value as AstBody::BuiltinFunct).b;
+    binode = nodeAt(&arena, biId);
+    if !(binode is AstNode::Builtin) { return kept(arena, id); };
+    b = (binode as AstNode::Builtin).value;
+    nId = 0 - 1;
+    if b is AstBuiltin::Is { nId = (b as AstBuiltin::Is).n; };
+    if b is AstBuiltin::Cast { nId = (b as AstBuiltin::Cast).n; };
+    if b is AstBuiltin::Project { nId = (b as AstBuiltin::Project).n; };
+    if b is AstBuiltin::Ctor { nId = (b as AstBuiltin::Ctor).n; };
+    if nId < 0 { return kept(arena, id); };
+    old = nameValue(&arena, nId);
+    renamed = typeNameIn(renames, &old);
+    if renamed = old { return kept(arena, id); };
+    r = addName(arena, renamed); nameId = r.id; arena = r.arena;
+    updated = clone(b);
+    if b is AstBuiltin::Is { updated = AstBuiltin::Is { n: nameId }; };
+    if b is AstBuiltin::Cast { updated = AstBuiltin::Cast { n: nameId }; };
+    if b is AstBuiltin::Project { pr = b as AstBuiltin::Project; updated = AstBuiltin::Project { n: nameId, f: pr.f }; };
+    if b is AstBuiltin::Ctor { ct = b as AstBuiltin::Ctor; updated = AstBuiltin::Ctor { n: nameId, args: ct.args, fs: ct.fs }; };
+    r = addPayload(arena, AstNode::Builtin { value: updated }); newB = r.id;
+    r = addPayload(r.arena, AstNode::Body { value: AstBody::BuiltinFunct { b: newB } }); newBody = r.id;
+    r = addPayload(r.arena, AstNode::Value { value: AstValue::VFunct { body: newBody, ..vf } }); newV = r.id;
+    if proof { r = addPayload(r.arena, AstNode::Proof { value: AstProof::CTerm { v: newV } }); return kept(r.arena, r.id); };
+    r = addPayload(r.arena, AstNode::Expression { value: AstExpression::Val { v: newV } });
+    return kept(r.arena, r.id);
+};
+
+fn rewriteTermGroup(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int, proof: Bool) -> CopyProof ~ {
     old = termItems(&arena, id); ids = []; needs = []; dispatch = [];
     for p in &old {
-        mapped = rewriteTerm(classes, program, cx, arena, p, proof);
+        mapped = rewriteTerm(classes, program, cx, renames, arena, p, proof);
         if mapped.error != "" { return mapped; };
         ids = push(ids, mapped.node); needs = proofNeeds(needs, &mapped.needs); dispatch = appendDispatch(dispatch, &mapped.dispatch); arena = mapped.arena;
     };
@@ -94,27 +131,31 @@ fn rewriteTermGroup(classes: &InstanceNameClasses, program: &FullProgram, cx: &C
     out = addTermList(arena, &ids, proof);
     return CopyProof { node: out.id, needs: needs, dispatch: dispatch, arena: out.arena, error: "" };
 };
-fn rewriteTerm(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int, proof: Bool) -> CopyProof ~ {
+fn rewriteTerm(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int, proof: Bool) -> CopyProof ~ {
     term = termView(&arena, id);
     if term is PackTerm::Atom {
         n = nameValue(&arena, (term as PackTerm::Atom).n);
         return rewriteName(classes, program, cx, arena, id, &n, proof, false);
     };
-    if !proof && term is PackTerm::Constant {
-        node = nodeAt(&arena, (term as PackTerm::Constant).v);
-        if node is AstNode::Value {
-            v = (node as AstNode::Value).value;
-            if v is AstValue::VFnRef {
-                n = nameValue(&arena, (v as AstValue::VFnRef).n);
-                return rewriteName(classes, program, cx, arena, id, &n, false, true);
+    if term is PackTerm::Constant {
+        vId = (term as PackTerm::Constant).v;
+        if !proof {
+            node = nodeAt(&arena, vId);
+            if node is AstNode::Value {
+                v = (node as AstNode::Value).value;
+                if v is AstValue::VFnRef {
+                    n = nameValue(&arena, (v as AstValue::VFnRef).n);
+                    return rewriteName(classes, program, cx, arena, id, &n, false, true);
+                };
             };
         };
+        return rewriteVariantBuiltin(arena, id, vId, renames, proof);
     };
     if term is PackTerm::Call {
         call = term as PackTerm::Call;
-        f = rewriteTerm(classes, program, cx, arena, call.f, proof);
+        f = rewriteTerm(classes, program, cx, renames, arena, call.f, proof);
         if f.error != "" { return f; };
-        nameId = f.node; xs = rewriteTermGroup(classes, program, cx, f.arena, call.xs, proof);
+        nameId = f.node; xs = rewriteTermGroup(classes, program, cx, renames, f.arena, call.xs, proof);
         if xs.error != "" { return xs; };
         needs = proofNeeds(f.needs, &xs.needs); dispatch = appendDispatch(f.dispatch, &xs.dispatch);
         if nameId = call.f && xs.node = call.xs { return CopyProof { node: id, needs: needs, dispatch: dispatch, ..xs }; };
@@ -123,9 +164,9 @@ fn rewriteTerm(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx
     };
     if term is PackTerm::Quantifier {
         q = term as PackTerm::Quantifier;
-        guards = rewriteTermGroup(classes, program, cx, arena, q.gs, true);
+        guards = rewriteTermGroup(classes, program, cx, renames, arena, q.gs, true);
         if guards.error != "" { return guards; };
-        gs = guards.node; body = rewriteTerm(classes, program, cx, guards.arena, q.b, true);
+        gs = guards.node; body = rewriteTerm(classes, program, cx, renames, guards.arena, q.b, true);
         if body.error != "" { return body; };
         b = body.node; body = CopyProof { node: id, needs: proofNeeds(guards.needs, &body.needs), dispatch: appendDispatch(guards.dispatch, &body.dispatch), ..body };
         if gs = q.gs && b = q.b { return body; };
@@ -134,12 +175,12 @@ fn rewriteTerm(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx
     return kept(arena, id);
 };
 
-fn rewriteRuleNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteRuleNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     node = nodeAt(&arena, id);
     if !(node is AstNode::Rule) { return kept(arena, id); };
     rule = (node as AstNode::Rule).value; p = unaryRuleTerm(&rule);
     if p >= 0 {
-        r = rewriteTerm(classes, program, cx, arena, p, true);
+        r = rewriteTerm(classes, program, cx, renames, arena, p, true);
         if r.error != "" { return r; };
         newP = r.node; r = CopyProof { node: id, ..r };
         if newP = p { return r; };
@@ -147,7 +188,7 @@ fn rewriteRuleNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &Co
     };
     if rule is AstRule::UserRewrite {
         u = rule as AstRule::UserRewrite;
-        r = rewriteTermGroup(classes, program, cx, arena, u.xs, true);
+        r = rewriteTermGroup(classes, program, cx, renames, arena, u.xs, true);
         if r.error != "" { return r; };
         xs = r.node; r = CopyProof { node: id, ..r };
         if xs = u.xs { return r; };
@@ -155,27 +196,27 @@ fn rewriteRuleNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &Co
     };
     return kept(arena, id);
 };
-fn rewriteValidationNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteValidationNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     node = nodeAt(&arena, id);
     if !(node is AstNode::Validation) { return kept(arena, id); };
     v = (node as AstNode::Validation).value;
     p = proofOf(&v);
     if p >= 0 {
-        r = rewriteTerm(classes, program, cx, arena, p, true);
+        r = rewriteTerm(classes, program, cx, renames, arena, p, true);
         if r.error != "" { return r; };
         newP = r.node; r = CopyProof { node: id, ..r };
         if newP = p { return r; };
         return changed(r, AstNode::Validation { value: proofWith(&v, newP) });
     };
     if v is AstValidation::AssignProofVar {
-        a = v as AstValidation::AssignProofVar; r = rewriteTerm(classes, program, cx, arena, a.e, false);
+        a = v as AstValidation::AssignProofVar; r = rewriteTerm(classes, program, cx, renames, arena, a.e, false);
         if r.error != "" { return r; };
         e = r.node; r = CopyProof { node: id, ..r };
         if e = a.e { return r; };
         return changed(r, AstNode::Validation { value: AstValidation::AssignProofVar { n: a.n, e: e } });
     };
     if v is AstValidation::Rewrite {
-        old = (v as AstValidation::Rewrite).r; result = rewriteRuleNode(classes, program, cx, arena, old);
+        old = (v as AstValidation::Rewrite).r; result = rewriteRuleNode(classes, program, cx, renames, arena, old);
         if result.error != "" { return result; };
         r = result.node; result = CopyProof { node: id, ..result };
         if r = old { return result; };
@@ -183,26 +224,26 @@ fn rewriteValidationNode(classes: &InstanceNameClasses, program: &FullProgram, c
     };
     return kept(arena, id);
 };
-fn rewriteValidationChain(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteValidationChain(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     node = nodeAt(&arena, id);
     if !(node is AstNode::Validations) { return kept(arena, id); };
     vs = (node as AstNode::Validations).value;
     if !(vs is AstValidations::Cons) { return kept(arena, id); };
     c = vs as AstValidations::Cons;
-    head = rewriteValidationNode(classes, program, cx, arena, c.head);
+    head = rewriteValidationNode(classes, program, cx, renames, arena, c.head);
     if head.error != "" { return head; };
-    newHead = head.node; tail = rewriteValidationChain(classes, program, cx, head.arena, c.tail);
+    newHead = head.node; tail = rewriteValidationChain(classes, program, cx, renames, head.arena, c.tail);
     if tail.error != "" { return tail; };
     newTail = tail.node; tail = CopyProof { node: id, needs: proofNeeds(head.needs, &tail.needs), dispatch: appendDispatch(head.dispatch, &tail.dispatch), ..tail };
     if newHead = c.head && newTail = c.tail { return tail; };
     return changed(tail, AstNode::Validations { value: AstValidations::Cons { head: newHead, tail: newTail } });
 };
-fn rewriteTerminationNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteTerminationNode(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     node = nodeAt(&arena, id);
     if !(node is AstNode::Termination) { return kept(arena, id); };
     term = (node as AstNode::Termination).value; e = -1;
     if term is AstTermination::Recursing {
-        t = (term as AstTermination::Recursing).t; r = rewriteTerminationOpt(classes, program, cx, arena, t);
+        t = (term as AstTermination::Recursing).t; r = rewriteTerminationOpt(classes, program, cx, renames, arena, t);
         if r.error != "" { return r; };
         t1 = r.node; r = CopyProof { node: id, ..r };
         if t1 = t { return r; };
@@ -212,7 +253,7 @@ fn rewriteTerminationNode(classes: &InstanceNameClasses, program: &FullProgram, 
     if term is AstTermination::Counting { e = (term as AstTermination::Counting).e; };
     if term is AstTermination::Parts { e = (term as AstTermination::Parts).e; };
     if e < 0 { return kept(arena, id); };
-    r = rewriteTerm(classes, program, cx, arena, e, false);
+    r = rewriteTerm(classes, program, cx, renames, arena, e, false);
     if r.error != "" { return r; };
     e1 = r.node; r = CopyProof { node: id, ..r };
     if e1 = e { return r; };
@@ -221,24 +262,24 @@ fn rewriteTerminationNode(classes: &InstanceNameClasses, program: &FullProgram, 
     if term is AstTermination::Counting { next = AstTermination::Counting { e: e1 }; };
     return changed(r, AstNode::Termination { value: next });
 };
-fn rewriteTerminationOpt(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteTerminationOpt(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     node = nodeAt(&arena, id);
     if !(node is AstNode::OptTermination) { return kept(arena, id); };
     opt = (node as AstNode::OptTermination).value;
     if !(opt is AstOptTermination::SomeTermination) { return kept(arena, id); };
-    t = (opt as AstOptTermination::SomeTermination).t; r = rewriteTerminationNode(classes, program, cx, arena, t);
+    t = (opt as AstOptTermination::SomeTermination).t; r = rewriteTerminationNode(classes, program, cx, renames, arena, t);
     if r.error != "" { return r; };
     t1 = r.node; r = CopyProof { node: id, ..r };
     if t1 = t { return r; };
     return changed(r, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: t1 } });
 };
-fn rewriteCopyPayload(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, id: Int, arena: List<AstNode>) -> CopyProof ~ {
-    return rewriteStatement(classes, program, cx, arena, id);
+fn rewriteCopyPayload(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, id: Int, arena: List<AstNode>) -> CopyProof ~ {
+    return rewriteStatement(classes, program, cx, renames, arena, id);
 };
-fn rewriteStatement(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, arena: List<AstNode>, id: Int) -> CopyProof ~ {
+fn rewriteStatement(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, arena: List<AstNode>, id: Int) -> CopyProof ~ {
     stmt = statementAt(&arena, id);
     if stmt is AstStatement::ValidationStatement {
-        v = (stmt as AstStatement::ValidationStatement).v; r = rewriteValidationNode(classes, program, cx, arena, v);
+        v = (stmt as AstStatement::ValidationStatement).v; r = rewriteValidationNode(classes, program, cx, renames, arena, v);
         if r.error != "" { return r; };
         v1 = r.node; r = CopyProof { node: id, ..r };
         if v1 = v { return r; };
@@ -247,7 +288,7 @@ fn rewriteStatement(classes: &InstanceNameClasses, program: &FullProgram, cx: &C
     if stmt is AstStatement::Block {
         old = listItems(&arena, (stmt as AstStatement::Block).xs); ids = []; needs = []; dispatch = [];
         for v in &old {
-            r = rewriteStatement(classes, program, cx, arena, v);
+            r = rewriteStatement(classes, program, cx, renames, arena, v);
             if r.error != "" { return r; };
             ids = push(ids, r.node); needs = proofNeeds(needs, &r.needs); dispatch = appendDispatch(dispatch, &r.dispatch); arena = r.arena;
         };
@@ -256,27 +297,27 @@ fn rewriteStatement(classes: &InstanceNameClasses, program: &FullProgram, cx: &C
         return CopyProof { node: r.id, needs: needs, dispatch: dispatch, arena: r.arena, error: "" };
     };
     if stmt is AstStatement::While {
-        w = stmt as AstStatement::While; r = rewriteTerminationOpt(classes, program, cx, arena, w.t);
+        w = stmt as AstStatement::While; r = rewriteTerminationOpt(classes, program, cx, renames, arena, w.t);
         if r.error != "" { return r; };
         t = r.node; r = CopyProof { node: id, ..r };
         if t = w.t { return r; };
         return changed(r, AstNode::Statement { value: AstStatement::While { e: w.e, vs: w.vs, t: t, xs: w.xs } });
     };
     if stmt is AstStatement::AxiomDef {
-        a = stmt as AstStatement::AxiomDef; ins = rewriteValidationChain(classes, program, cx, arena, a.ins);
+        a = stmt as AstStatement::AxiomDef; ins = rewriteValidationChain(classes, program, cx, renames, arena, a.ins);
         if ins.error != "" { return ins; };
-        i = ins.node; outs = rewriteValidationChain(classes, program, cx, ins.arena, a.outs);
+        i = ins.node; outs = rewriteValidationChain(classes, program, cx, renames, ins.arena, a.outs);
         if outs.error != "" { return outs; };
         o = outs.node; outs = CopyProof { node: id, needs: proofNeeds(ins.needs, &outs.needs), dispatch: appendDispatch(ins.dispatch, &outs.dispatch), ..outs };
         if i = a.ins && o = a.outs { return outs; };
         return changed(outs, AstNode::Statement { value: AstStatement::AxiomDef { n: a.n, ps: a.ps, ins: i, outs: o } });
     };
     if stmt is AstStatement::ProofDef {
-        p = stmt as AstStatement::ProofDef; ins = rewriteValidationChain(classes, program, cx, arena, p.ins);
+        p = stmt as AstStatement::ProofDef; ins = rewriteValidationChain(classes, program, cx, renames, arena, p.ins);
         if ins.error != "" { return ins; };
-        i = ins.node; outs = rewriteValidationChain(classes, program, cx, ins.arena, p.outs);
+        i = ins.node; outs = rewriteValidationChain(classes, program, cx, renames, ins.arena, p.outs);
         if outs.error != "" { return outs; };
-        o = outs.node; body = rewriteValidationChain(classes, program, cx, outs.arena, p.body);
+        o = outs.node; body = rewriteValidationChain(classes, program, cx, renames, outs.arena, p.body);
         if body.error != "" { return body; };
         b = body.node; body = CopyProof { node: id, needs: proofNeeds(proofNeeds(ins.needs, &outs.needs), &body.needs), dispatch: appendDispatch(appendDispatch(ins.dispatch, &outs.dispatch), &body.dispatch), ..body };
         if i = p.ins && o = p.outs && b = p.body { return body; };

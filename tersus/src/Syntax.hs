@@ -92,8 +92,8 @@ data Statement
       -- Array<Int, n> }`) is a type for each list of sizes, `Packet<4>`: see TNamed. The last field is the invariant, `struct Vec<T> {
       -- data: Box<Array<T>>, len: Int } invariant [{ affirm len >= 0; }]`, which every value of the struct meets.
       StructDef Name [Variable] [(Variable, Type)] [ValidationStatement]
-    | -- enum Name { Variant { field: Type, ... }, ... } with the variants' full names (Name::Variant)
-      EnumDef Name [(Name, [(Variable, Type)])]
+    | -- enum Name<params> { Variant { field: Type, ... }, ... } with the variants' full names (Name::Variant)
+      EnumDef Name [Variable] [(Name, [(Variable, Type)])]
     | AxiomDef Variable [Variable] [ValidationStatement] [ValidationStatement]
     | ProofDef Variable [Variable] [ValidationStatement] [ValidationStatement] [ValidationStatement]
     | Block [Statement]

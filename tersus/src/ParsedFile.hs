@@ -42,12 +42,12 @@ declsFromStatements = foldl step
                 , declFieldTypes = Map.insert name fields (declFieldTypes d)
                 , declGenerics = if null params then Map.delete name (declGenerics d) else Map.insert name params (declGenerics d)
                 }
-        EnumDef name variants ->
+        EnumDef name params variants ->
             d
                 { declCtors = foldr (\(v, fields) m -> Map.insert v (map fst fields) m) (shadowedCtors name d) variants
                 , declFieldTypes = foldr (\(v, fields) m -> Map.insert v fields m) (declFieldTypes d) variants
                 , declTypes = Map.insert name (map fst variants) (declTypes d)
-                , declGenerics = Map.delete name (declGenerics d)
+                , declGenerics = if null params then Map.delete name (declGenerics d) else Map.insert name params (declGenerics d)
                 }
         TraitDef name params _ ->
             d

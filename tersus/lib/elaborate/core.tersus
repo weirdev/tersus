@@ -1,6 +1,6 @@
 import data::codec::codec { catStrings };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, nth, protocolName, rawInstanceName, render, resolve, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // Types.tupleGeneric: TupleN for N from 2 to 16 is a struct with parameters T0..T(N-1) and fields 0..N-1
 fn tupleArity(base: &String) -> Int ~ {
@@ -23,7 +23,7 @@ fn isTuple(base: &String) -> Bool ~ { return tupleArity(base) > 0; };
 // The declaration of a struct with parameters, the program's or a tuple's, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
     if HashMap::contains(&st.generics, base) {
-        g = HashMap::lookup(&st.generics, base, Generic { params: [], names: [], types: [] });
+        g = HashMap::lookup(&st.generics, base, noGeneric());
         return St { gen: g, ok: true, ..st };
     };
     n = tupleArity(base);
@@ -38,7 +38,7 @@ fn genericOf(st: St, base: &String) -> St ~ {
         names = push(names, intText(i));
         types = push(types, st.ty);
     };
-    return St { gen: Generic { params: params, names: names, types: types }, ok: true, ..st };
+    return St { gen: structGeneric(params, names, types), ok: true, ..st };
 };
 
 // Types.instanceFields: the fields for the arguments, or ok false
@@ -75,14 +75,52 @@ fn instanceFields(st: St, params: &List<String>, args: &List<Int>, types: &List<
 
 fn genericParamsText(params: &List<String>) -> String ~ { return joinWith(params, ", "); };
 
-// A struct with sizes and types is a struct for each list of them, declared the first time it is looked at (ensureInstance)
+fn splitVariantName(name: &String) -> List<String> ~ {
+    n = size(name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon < 0 || lastColon + 2 > n { return []; };
+    return push(push([], name.slice(0, lastColon)), name.slice(lastColon + 2, n));
+};
+
+fn replaceVariantOwner(vname: &String, newOwner: &String) -> String ~ {
+    parts = splitVariantName(vname);
+    if size(parts) != 2 { return clone(vname); };
+    return catStrings(catStrings(clone(newOwner), "::"), clone(get(&parts, 1)));
+};
+
+fn variantBaseName(name: &String) -> String ~ {
+    parts = splitVariantName(name);
+    if size(parts) = 2 { return baseNameOf(get(&parts, 0)); };
+    return baseNameOf(name);
+};
+
+fn genericVariantIndex(g: &Generic, suffix: &String) -> Int ~ {
+    i = 0;
+    for vn in &g.variantNames {
+        parts = splitVariantName(vn);
+        if size(parts) = 2 && get(&parts, 1) = suffix { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+// A struct or enum with sizes and types is a type for each list of them, declared the first time it is looked at (ensureInstance)
 fn ensureInstance(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
     if x.kind != 4 { return st; };
     name = rawInstanceName(st, t);
     // (a library's interface gives the constructor of its own body's instance, List<'T>, as a physical view without its type)
-    if (HashMap::contains(&st.ctors, &name) && HashMap::contains(&st.types, &name)) || size(x.args) = 0 { return st; };
+    if HashMap::contains(&st.types, &name) || size(x.args) = 0 { return st; };
     tuple = isTuple(&x.name);
     st = genericOf(st, &x.name);
     if !st.ok { return st; };
@@ -103,6 +141,43 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
             i = i + 1;
         };
     };
+    if g.isEnum {
+        instVariants = [];
+        instFieldNames = [];
+        instFieldTypes = [];
+        vi = 0;
+        while vi < size(g.variantNames) [{ affirm vi >= 0; }] ~ {
+            vname = replaceVariantOwner(get(&g.variantNames, vi), &name);
+            vFieldNames = [];
+            if vi < size(g.variantFieldNames) { vFieldNames = clone(get(&g.variantFieldNames, vi)); };
+            vFieldTys = [];
+            if vi < size(g.variantFieldTypes) { vFieldTys = clone(get(&g.variantFieldTypes, vi)); };
+            st = instanceFields(st, &g.params, &x.args, &vFieldTys);
+            if !st.ok {
+                parts = [];
+                for p in &g.params {
+                    if isTypeName(p) { parts = push(parts, catStrings(p, " is a type")); } else { parts = push(parts, catStrings(p, " is a size")); };
+                };
+                return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " gives a size where "), catStrings(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")"));
+            };
+            instVariants = push(instVariants, vname);
+            instFieldNames = push(instFieldNames, vFieldNames);
+            instFieldTypes = push(instFieldTypes, clone(st.te.types));
+            vi = vi + 1;
+        };
+        ctors = st.ctors;
+        tTypes = st.trialTypes;
+        tCtors = st.trialCtors;
+        if st.trialRound && !HashMap::contains(&st.types, &name) { tTypes = push(tTypes, clone(name)); };
+        vi = 0;
+        while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
+            vname = get(&instVariants, vi);
+            if st.trialRound && !HashMap::contains(&ctors, vname) { tCtors = push(tCtors, clone(vname)); };
+            ctors = ctors.insert(clone(vname), CtorInfo { owner: clone(name), ownerTy: t, names: clone(get(&instFieldNames, vi)), types: clone(get(&instFieldTypes, vi)) });
+            vi = vi + 1;
+        };
+        return St { types: st.types.insert(clone(name), instVariants), ctors: ctors, storeCache: HashMap::new(), trialTypes: tTypes, trialCtors: tCtors, ..st };
+    };
     st = instanceFields(st, &g.params, &x.args, &g.types);
     if !st.ok {
         parts = [];
@@ -118,7 +193,7 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         if !HashMap::contains(&st.types, &name) { tTypes = push(tTypes, clone(name)); };
         if !HashMap::contains(&st.ctors, &name) { tCtors = push(tCtors, clone(name)); };
     };
-    return St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), names: clone(g.names), types: fields }), storeCache: HashMap::new(), trialTypes: tTypes, trialCtors: tCtors, ..st };
+    return St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields }), storeCache: HashMap::new(), trialTypes: tTypes, trialCtors: tCtors, ..st };
 };
 
 fn argKnown(st: St, p: &String, a: Int, name: &String) -> St ~ {
@@ -134,7 +209,7 @@ fn argKnown(st: St, p: &String, a: Int, name: &String) -> St ~ {
     return checkType(st, t);
 };
 
-fn noCtor() -> CtorInfo ~ { return CtorInfo { owner: "", names: [], types: [] }; };
+fn noCtor() -> CtorInfo ~ { return CtorInfo { owner: "", ownerTy: 0 - 1, names: [], types: [] }; };
 
 fn ctorInfo(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
@@ -144,22 +219,35 @@ fn ctorInfo(st: St, name: &String) -> St ~ {
     };
     // (a generic struct of the program is its own constructor, with the fields its declaration gives)
     if HashMap::contains(&st.generics, name) {
-        g = HashMap::lookup(&st.generics, name, Generic { params: [], names: [], types: [] });
-        return St { ctor: CtorInfo { owner: clone(name), names: g.names, types: g.types }, ..st };
+        g = HashMap::lookup(&st.generics, name, noGeneric());
+        if !g.isEnum { return St { ctor: CtorInfo { owner: clone(name), ownerTy: 0 - 1, names: g.names, types: g.types }, ..st }; };
+    };
+    parts = splitVariantName(name);
+    if size(parts) = 2 {
+        base = baseNameOf(get(&parts, 0));
+        if HashMap::contains(&st.generics, &base) {
+            g = HashMap::lookup(&st.generics, &base, noGeneric());
+            if g.isEnum {
+                vi = genericVariantIndex(&g, get(&parts, 1));
+                if vi >= 0 && vi < size(g.variantFieldNames) && vi < size(g.variantFieldTypes) {
+                    return St { ctor: CtorInfo { owner: base, ownerTy: 0 - 1, names: clone(get(&g.variantFieldNames, vi)), types: clone(get(&g.variantFieldTypes, vi)) }, ..st };
+                };
+            };
+        };
     };
     return typeError(st, catStrings("unknown struct or variant ", clone(name)));
 };
 
 fn typeCtors(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
+    if HashMap::contains(&st.generics, name) {
+        g = HashMap::lookup(&st.generics, name, noGeneric());
+        ps = genericParamsText(&g.params);
+        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " has parameters <"), ps), catStrings(">, which a type gives, as in ", clone(name))), catStrings(catStrings("<", ps), ">")));
+    };
     if HashMap::contains(&st.types, name) {
         ctors = HashMap::lookup(&st.types, name, []);
         return St { names: ctors, ..st };
-    };
-    if HashMap::contains(&st.generics, name) {
-        g = HashMap::lookup(&st.generics, name, Generic { params: [], names: [], types: [] });
-        ps = genericParamsText(&g.params);
-        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " has parameters <"), ps), catStrings(">, which a type gives, as in ", clone(name))), catStrings(catStrings("<", ps), ">")));
     };
     return typeError(st, catStrings("unknown type ", clone(name)));
 };
@@ -266,9 +354,11 @@ fn ctorResultType(st: St, typeName: &String, declared: &List<Int>) -> St ~ {
     base = baseNameOf(typeName);
     if isTuple(&base) { return tupleType(st, declared); };
     if HashMap::contains(&st.generics, &base) {
-        g = HashMap::lookup(&st.generics, &base, Generic { params: [], names: [], types: [] });
-        st = solveInstanceArgs(st, &g.params, &g.types, declared);
-        return namedTy(st, base, clone(st.te.types));
+        g = HashMap::lookup(&st.generics, &base, noGeneric());
+        if !g.isEnum {
+            st = solveInstanceArgs(st, &g.params, &g.types, declared);
+            return namedTy(st, base, clone(st.te.types));
+        };
     };
     return namedTy(st, clone(typeName), []);
 };
@@ -280,13 +370,28 @@ fn tupleType(st: St, parts: &List<Int>) -> St ~ {
 // The instance type a constructor with these argument types builds (instanceTypeFor); st.ty -1 for none
 fn instanceTypeFor(st: St, base: &String, argTys: &List<Int>) -> St ~ {
     if !HashMap::contains(&st.generics, base) { return withTy(st, 0 - 1); };
-    g = HashMap::lookup(&st.generics, base, Generic { params: [], names: [], types: [] });
+    g = HashMap::lookup(&st.generics, base, noGeneric());
+    if g.isEnum { return withTy(st, 0 - 1); };
+    return instanceTypeWithFields(st, base, &g.params, &g.types, argTys);
+};
+
+fn instanceTypeForVariant(st: St, base: &String, suffix: &String, argTys: &List<Int>) -> St ~ {
+    if !HashMap::contains(&st.generics, base) { return withTy(st, 0 - 1); };
+    g = HashMap::lookup(&st.generics, base, noGeneric());
+    if !g.isEnum { return withTy(st, 0 - 1); };
+    vi = genericVariantIndex(&g, suffix);
+    if vi < 0 || vi >= size(g.variantFieldTypes) { return withTy(st, 0 - 1); };
+    vFieldTys = clone(get(&g.variantFieldTypes, vi));
+    return instanceTypeWithFields(st, base, &g.params, &vFieldTys, argTys);
+};
+
+fn instanceTypeWithFields(st: St, base: &String, params: &List<String>, fieldTys: &List<Int>, argTys: &List<Int>) -> St ~ {
     vars = [];
     sizeNames = [];
     sizes = [];
     typeNames = [];
     types = [];
-    for p in &g.params {
+    for p in params {
         if isTypeName(p) {
             st = freshVar(st);
             typeNames = push(typeNames, clone(p));
@@ -299,8 +404,8 @@ fn instanceTypeFor(st: St, base: &String, argTys: &List<Int>) -> St ~ {
         vars = push(vars, st.ty);
     };
     i = 0;
-    while i < size(g.types) && i < size(argTys) [{ affirm i >= 0; }] ~ {
-        st = substitute(st, get(g.types, i), &sizeNames, &sizes, &typeNames, &types);
+    while i < size(fieldTys) && i < size(argTys) [{ affirm i >= 0; }] ~ {
+        st = substitute(st, get(fieldTys, i), &sizeNames, &sizes, &typeNames, &types);
         st = unify(st, st.ty, get(argTys, i));
         i = i + 1;
     };
@@ -312,23 +417,37 @@ fn instanceTypeFor(st: St, base: &String, argTys: &List<Int>) -> St ~ {
     return namedTy(st, clone(base), args);
 };
 
-// A struct built from values for its fields, in declaration order (checkConstruct)
+// A struct or enum variant built from values for its fields, in declaration order (checkConstruct)
 fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
     argTys = [];
     for a in argTys0 { st = zonk(st, a); argTys = push(argTys, st.ty); };
     x = tyAt(st, ty0);
     ty = ty0;
+    variantSuffix = "";
     if x.kind = 4 {
         if isTuple(&x.name) {
             st = tupleType(st, &argTys);
             ty = st.ty;
         } else {
-            if hasColons(&x.name) {
-                st = ctorInfo(st, &x.name);
-                if st.status != 0 { return st; };
-                st = namedTy(st, clone(st.ctor.owner), []);
-                ty = st.ty;
+            vparts = splitVariantName(&x.name);
+            if size(vparts) = 2 {
+                variantSuffix = clone(get(&vparts, 1));
+                ownerBase = baseNameOf(get(&vparts, 0));
+                if size(x.args) > 0 {
+                    st = namedTy(st, ownerBase, clone(x.args));
+                    ty = st.ty;
+                } else {
+                    st = instanceTypeForVariant(st, &ownerBase, &variantSuffix, &argTys);
+                    if st.ty >= 0 {
+                        ty = st.ty;
+                    } else {
+                        st = ctorInfo(st, &x.name);
+                        if st.status != 0 { return st; };
+                        if st.ctor.ownerTy >= 0 { ty = st.ctor.ownerTy; }
+                        else { st = namedTy(st, clone(st.ctor.owner), []); ty = st.ty; };
+                    };
+                };
             } else {
                 if size(x.args) = 0 {
                     st = instanceTypeFor(st, &x.name, &argTys);
@@ -342,7 +461,9 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
     name = "";
     if kindOf(st, ty) = 4 { name = instanceName(st, ty); };
     ctorName = clone(name);
-    if x.kind = 4 && hasColons(&x.name) { ctorName = clone(x.name); };
+    if size(variantSuffix.bytes) > 0 {
+        ctorName = catStrings(catStrings(clone(name), "::"), clone(variantSuffix));
+    };
     st = ctorInfo(st, &ctorName);
     if st.status != 0 { return st; };
     declared = clone(st.ctor);
@@ -441,7 +562,7 @@ fn registerCtors(st: St, typeName: &String, ctors: &List<String>, fieldNames: &L
     i = size(ctors) - 1;
     while i >= 0 [{ affirm i < size(ctors); }] shrinks i + 1 {
         if i < size(fieldNames) && i < size(fieldTypes) {
-            st = St { ctors: st.ctors.insert(clone(get(ctors, i)), CtorInfo { owner: clone(typeName), names: clone(get(fieldNames, i)), types: clone(get(fieldTypes, i)) }), ..st };
+            st = St { ctors: st.ctors.insert(clone(get(ctors, i)), CtorInfo { owner: clone(typeName), ownerTy: 0 - 1, names: clone(get(fieldNames, i)), types: clone(get(fieldTypes, i)) }), ..st };
         };
         i = i - 1;
     };
@@ -629,7 +750,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
 fn ghostNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
     if HashSet::contains(&st.drops, &x.name) { return St { ok: false, ..st }; };
     if HashSet::contains(&st.linearTypes, &x.name) { return St { ok: true, ..st }; };
-    if size(x.args) > 0 && !HashMap::contains(&st.ctors, n) { st = ensureInstance(st, t); };
+    if size(x.args) > 0 && !HashMap::contains(&st.types, n) { st = ensureInstance(st, t); };
     st = St { seen: push(st.seen, clone(n)), ..st };
     for c in HashMap::lookup(&st.types, n, []) {
         if HashMap::contains(&st.ctors, &c) {
@@ -651,7 +772,7 @@ fn holdsRef(st: St, t: Int) -> St ~ {
 };
 
 fn refNamed(st: St, t: Int, hasArgs: Bool, n: &String) -> St ~ {
-    if hasArgs && !HashMap::contains(&st.ctors, n) { st = ensureInstance(st, t); };
+    if hasArgs && !HashMap::contains(&st.types, n) { st = ensureInstance(st, t); };
     st = St { seen: push(st.seen, clone(n)), ..st };
     ctors = [];
     if HashMap::contains(&st.types, n) { ctors = (*HashMap::lookupRef(&st.types, n)).clone(); };
@@ -726,7 +847,7 @@ fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
     if x.kind = 4 {
         n = instanceName(st, t);
         if indexIn(&seen, &n) >= 0 || x.name = "Self" { return St { ok: false, ..st }; };
-        if size(x.args) > 0 && !HashMap::contains(&st.ctors, &n) { st = ensureInstance(st, t); };
+        if size(x.args) > 0 && !HashMap::contains(&st.types, &n) { st = ensureInstance(st, t); };
         inner = push(clone(seen), clone(n));
         owns = false;
         for c in HashMap::lookup(&st.types, &n, []) {
@@ -850,7 +971,9 @@ fn typeWords(st: St, t0: Int) -> St ~ {
     };
     if x.kind = 5 {
         if HashMap::contains(&st.ctors, &x.name) {
-            st = namedTy(st, clone(HashMap::lookup(&st.ctors, &x.name, noCtor()).owner), []);
+            ci = HashMap::lookup(&st.ctors, &x.name, noCtor());
+            if ci.ownerTy >= 0 { return typeWords(st, ci.ownerTy); };
+            st = namedTy(st, clone(ci.owner), []);
             return typeWords(st, st.ty);
         };
         return St { big: bigOf(1), ..st };

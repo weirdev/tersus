@@ -4,7 +4,7 @@ import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitValidations };
 import elaborate::records { fieldCodecTypes, fieldNames, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn };
-import elaborate::state { CtorInfo, Generic, St, Template, firstText, indexIn, isTypeName, joinWith, notModelled, nth, typeError , protocolIs };
+import elaborate::state { CtorInfo, Generic, St, Template, enumGeneric, firstText, indexIn, isTypeName, joinWith, notModelled, nth, structGeneric, typeError , protocolIs };
 import elaborate::traits { optName, sortTexts, textBefore };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
@@ -25,9 +25,9 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                 fieldTypes = clone(st.te.types);
                 names = fieldNames(&st.nodes, fs);
                 if size(params) = 0 {
-                    st = St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), names: names, types: fieldTypes }), storeCache: HashMap::new(), ..st };
+                    st = St { types: st.types.insert(clone(name), push([], clone(name))), ctors: st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: 0 - 1, names: names, types: fieldTypes }), storeCache: HashMap::new(), ..st };
                 } else {
-                    st = St { generics: st.generics.insert(clone(name), Generic { params: params, names: names, types: fieldTypes }), storeCache: HashMap::new(), ..st };
+                    st = St { generics: st.generics.insert(clone(name), structGeneric(params, names, fieldTypes)), storeCache: HashMap::new(), ..st };
                 };
                 st = St { predeclared: st.predeclared.insert(name), ..st };
         };
@@ -55,10 +55,30 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                     variantName = nameText(&st.nodes, variant.n);
                     names = fieldNames(&st.nodes, variant.fs);
                     types = clone(st.te.types);
-                    st = St { ctors: st.ctors.insert(variantName, CtorInfo { owner: clone(name), names: names, types: types }), storeCache: HashMap::new(), ..st };
+                    st = St { ctors: st.ctors.insert(variantName, CtorInfo { owner: clone(name), ownerTy: 0 - 1, names: names, types: types }), storeCache: HashMap::new(), ..st };
                     k = k - 1;
                 };
                 st = St { types: st.types.insert(clone(name), variantNames), predeclared: st.predeclared.insert(name), ..st };
+        };
+        if (stmt is AstStatement::GenericEnumDef) {
+                ged = stmt as AstStatement::GenericEnumDef;
+                name = nameText(&st.nodes, ged.n);
+                params = namesText(&st.nodes, ged.ps);
+                variantNames = [];
+                variantFieldNames = [];
+                variantFieldTypes = [];
+                for v in listItems(&st.nodes, ged.vs) {
+                    node = nodeIn(&st.nodes, v);
+                    if (node is AstNode::Variant) {
+                        variant = (node as AstNode::Variant).value;
+                        variantNames = push(variantNames, nameText(&st.nodes, variant.n));
+                        variantFieldNames = push(variantFieldNames, fieldNames(&st.nodes, variant.fs));
+                        tycs = fieldCodecTypes(&st.nodes, variant.fs);
+                        st = fromCodecs(st, &tycs);
+                        variantFieldTypes = push(variantFieldTypes, clone(st.te.types));
+                    };
+                };
+                st = St { generics: st.generics.insert(clone(name), enumGeneric(params, variantNames, variantFieldNames, variantFieldTypes)), storeCache: HashMap::new(), predeclared: st.predeclared.insert(name), ..st };
         };
         if (stmt is AstStatement::TraitDef) {
                 td = stmt as AstStatement::TraitDef;
@@ -113,6 +133,17 @@ fn checkOwnFinite(st: St, stmts: &List<Int>) -> St ~ {
                 ed = stmt as AstStatement::EnumDef;
                 name = nameText(&st.nodes, ed.n);
                 for v in listItems(&st.nodes, ed.vs) {
+                    node = nodeIn(&st.nodes, v);
+                    if (node is AstNode::Variant) {
+                        for t in fieldCodecTypes(&st.nodes, (node as AstNode::Variant).value.fs) { for b in heldBases(&t) { bases = push(bases, clone(b)); }; };
+                    };
+                };
+                isType = true;
+            };
+            if sweep = 1 && (stmt is AstStatement::GenericEnumDef) {
+                ged = stmt as AstStatement::GenericEnumDef;
+                name = nameText(&st.nodes, ged.n);
+                for v in listItems(&st.nodes, ged.vs) {
                     node = nodeIn(&st.nodes, v);
                     if (node is AstNode::Variant) {
                         for t in fieldCodecTypes(&st.nodes, (node as AstNode::Variant).value.fs) { for b in heldBases(&t) { bases = push(bases, clone(b)); }; };
@@ -389,6 +420,7 @@ fn ownNamesOf(st: &St, original: &List<Int>) -> List<String> ~ {
         stmt = stmtOf(st, s);
         if (stmt is AstStatement::StructDef) { ownNames = push(ownNames, nameText(&st.nodes, (stmt as AstStatement::StructDef).n)); };
         if (stmt is AstStatement::EnumDef) { ownNames = push(ownNames, nameText(&st.nodes, (stmt as AstStatement::EnumDef).n)); };
+        if (stmt is AstStatement::GenericEnumDef) { ownNames = push(ownNames, nameText(&st.nodes, (stmt as AstStatement::GenericEnumDef).n)); };
         if (stmt is AstStatement::TraitDef) { ownNames = push(ownNames, nameText(&st.nodes, (stmt as AstStatement::TraitDef).n)); };
     };
     return ownNames;
@@ -411,6 +443,13 @@ fn typesSection(st: St, elaborated: &List<Int>) -> St ~ {
             ed = stmt as AstStatement::EnumDef;
             name = nameText(&st.nodes, ed.n);
             variantNames = variantNamesOf(st, ed.vs);
+            st = namesEntry(st, &name, &variantNames);
+            enumTypes = replaceKeyed(enumTypes, Keyed { a: name, b: "", node: st.nid });
+        };
+        if (stmt is AstStatement::GenericEnumDef) {
+            ged = stmt as AstStatement::GenericEnumDef;
+            name = nameText(&st.nodes, ged.n);
+            variantNames = variantNamesOf(st, ged.vs);
             st = namesEntry(st, &name, &variantNames);
             enumTypes = replaceKeyed(enumTypes, Keyed { a: name, b: "", node: st.nid });
         };
@@ -510,6 +549,15 @@ fn genericsSection(st: St, elaborated: &List<Int>) -> St ~ {
                 name = nameText(&st.nodes, sd.n);
                 st = emitName(st, clone(name));
                 st = emit(st, AstNode::Entry { value: AstEntry::GenericEntry { n: st.nid, ps: sd.ps, fs: sd.fs } });
+                generics = replaceKeyed(generics, Keyed { a: name, b: "", node: st.nid });
+            };
+        };
+        if (stmt is AstStatement::GenericEnumDef) {
+            ged = stmt as AstStatement::GenericEnumDef;
+            if size(namesText(&st.nodes, ged.ps)) > 0 {
+                name = nameText(&st.nodes, ged.n);
+                st = emitName(st, clone(name));
+                st = emit(st, AstNode::Entry { value: AstEntry::GenericEnumEntry { n: st.nid, ps: ged.ps, vs: ged.vs } });
                 generics = replaceKeyed(generics, Keyed { a: name, b: "", node: st.nid });
             };
         };

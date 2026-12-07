@@ -178,9 +178,10 @@ abiView program = either Error Ok $ do
     mapM_ checkInstance (Map.elems (progInstances program))
     types <- traverse declaration (progTypes program)
     generics <- traverse (\(params, fs) -> (,) params <$> fields fs) (progGenerics program)
+    genericEnums <- traverse (\(params, vs) -> (,) params <$> traverse (\(v, fs) -> (,) v <$> fields fs) vs) (progGenericEnums program)
     functions <- traverse function (progFunctions program)
     main <- function (progMain program)
-    pure program{progTypes = types, progGenerics = generics, progFunctions = functions, progMain = main}
+    pure program{progTypes = types, progGenerics = generics, progGenericEnums = genericEnums, progFunctions = functions, progMain = main}
   where
     fields = traverse (\(name, ty) -> (,) name <$> abiType ty)
     declaration (StructDecl fs) = StructDecl <$> fields fs
@@ -1127,6 +1128,7 @@ nativeStorageUsing inputs = bootstrapLibraries inputs `bindResult` \pkg -> case 
             storageProg = core
                 { progTypes = Map.filterWithKey (\k _ -> Set.member k templateTypeNames || "Tuple" `isPrefixOf` k) (progTypes core)
                 , progGenerics = Map.restrictKeys (progGenerics core) storageTypeNames
+                , progGenericEnums = Map.empty
                 , progInvariants = Map.restrictKeys (progInvariants core) storageTypeNames
                 , progBounded = Map.empty
                 , progInstances = Map.empty
@@ -1173,6 +1175,7 @@ listLibraryUsing inputs = do
             dropSourceUnit = storageProg
                 { progTypes = Map.empty
                 , progGenerics = Map.empty
+                , progGenericEnums = Map.empty
                 , progInvariants = Map.empty
                 , progBounded = Map.empty
                 , progInstances = Map.empty
@@ -1187,6 +1190,7 @@ mergeErased :: Program -> Program -> Program
 mergeErased original erased =
     erased
         { progGenerics = Map.map scrubGeneric (progGenerics original)
+        , progGenericEnums = Map.map scrubGenericEnum (progGenericEnums original)
         , progFunctions = Map.mapWithKey mergeFunction (progFunctions erased)
         , progMain = mergeFn original (progMain original) (progMain erased)
         , progProtocols = progProtocols original
@@ -1194,6 +1198,7 @@ mergeErased original erased =
         }
   where
     scrubGeneric (params, fields) = (params, [(f, t) | (f, t) <- fields, not (ghostType original t)])
+    scrubGenericEnum (params, variants) = (params, [(v, [(f, t) | (f, t) <- fields, not (ghostType original t)]) | (v, fields) <- variants])
     mergeFunction name erasedFn = case Map.lookup name (progFunctions original) of
         Nothing -> erasedFn
         Just originalFn -> mergeFn original originalFn erasedFn

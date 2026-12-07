@@ -2226,7 +2226,16 @@ constantValue (CFn name) = MFn name
 -- A struct with sizes is one struct to a program that runs: the sizes are in the name of each copy that native code makes, and
 -- not in a value (`Packet<n>` and `Packet<3>` are both a Packet)
 plain :: Name -> Name
-plain = takeWhile (/= '<')
+plain s = case lastColons s of
+    Just i -> takeWhile (/= '<') (take i s) ++ drop i s
+    Nothing -> takeWhile (/= '<') s
+  where
+    lastColons = walk (0 :: Int) (0 :: Int) Nothing
+    walk _ _ acc [] = acc
+    walk d i acc ('<' : rest) = walk (d + 1) (i + 1) acc rest
+    walk d i acc ('>' : rest) = walk (max 0 (d - 1)) (i + 1) acc rest
+    walk 0 i _ (':' : ':' : rest) = walk 0 (i + 2) (Just i) rest
+    walk d i acc (_ : rest) = walk d (i + 1) acc rest
 
 renderMirValue :: MirValue -> String
 renderMirValue (MInt i) = show i

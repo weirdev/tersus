@@ -36,6 +36,7 @@ restoreOwnership original output
                     { progFunctions = Map.fromList functions
                     , progMain = mainFn
                     , progGenerics = progGenerics original
+                    , progGenericEnums = progGenericEnums original
                     , progInvariants = progInvariants original
                     , progProtocols = progProtocols original
                     , progOwnership = progOwnership original

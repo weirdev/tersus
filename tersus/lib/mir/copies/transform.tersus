@@ -8,7 +8,7 @@ import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites,
 import mir::instances::names { InstanceNameClasses };
 import mir::instances::complete { tupleArity };
 import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, Maybe, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallParts, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
-import mir::copies::types { renamesOf, substituteArg, substituteType, typeNameIn };
+import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
 import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, target, unref, unsizedBoxed };
 import mir::copies::proofs { rewriteCopyPayload };
 
@@ -161,6 +161,7 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
     sizesAt = end + 1;
     typesAt = namesEnd(&fun.header, sizesAt) + 1;
     constants = functionConstants(own, &fun.header, sizesAt);
+    renames = renamesOf(classes, own, &fun);
     locals = []; maxLocal = 0; maxBlock = 0; opaque = [];
     for d in &fun.locals {
         id = integerAt(&d.tokens, 1).value;
@@ -175,13 +176,14 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
             for b in &own.types { extra = push(extra, clone(b)); };
             ty = substituteType(&ty, &own.sizes, &extra);
         } else { ty = substituteType(&ty, &own.sizes, &own.types); };
+        ty = renameVariantTokens(&ty, &renames);
         row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
         locals = push(locals, FullRecord { tokens: row, ..clone(d) });
     };
     for b in &fun.blocks { if b.id > maxBlock { maxBlock = b.id; }; };
     st = CopyWalk { needs: [], dispatch: [], error: "", nextLocal: maxLocal + 1, nextBlock: maxBlock + 1, locals: [] };
-    body = FullFunction { header: copiedHeader(&fun, own, returns, sizesAt, typesAt, false), locals: locals, ..clone(fun) };
-    blocks = []; renames = renamesOf(classes, own, &fun);
+    body = FullFunction { header: renameVariantTokens(copiedHeader(&fun, own, returns, sizesAt, typesAt, false), &renames), locals: locals, ..clone(fun) };
+    blocks = [];
     keys = []; for b in &fun.blocks { keys = push(keys, String::fromInt(b.id)); };
     for i in keyOrder(&keys, true) {
         if i >= 0 && i < size(fun.blocks) {
@@ -199,7 +201,7 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
             if st.error != "" { return failedCopy(fun, arena, st); };
         };
     };
-    payloads = transformPayloads(classes, program, own, clone(fun.spec), arena, &mut st);
+    payloads = transformPayloads(classes, program, own, &renames, clone(fun.spec), arena, &mut st);
     spec = payloads.row; arena = payloads.arena;
     if st.error != "" { return failedCopy(fun, arena, st); };
     loops = []; keys = []; for l in &fun.loops { keys = push(keys, clone(l.name)); };
@@ -208,14 +210,15 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
             loop = get(&fun.loops, i);
             extra = HashMap::lookup(&own.blockTypes, integerAt(&loop.tokens, 1).value, []);
             if size(extra) = 0 {
-                payloads = transformPayloads(classes, program, own, clone(loop.tokens), arena, &mut st);
+                payloads = transformPayloads(classes, program, own, &renames, clone(loop.tokens), arena, &mut st);
                 arena = payloads.arena;
                 if st.error != "" { return failedCopy(fun, arena, st); };
                 row = transformEnv(classes, program, own, &constants, &payloads.row, []);
                 loops = push(loops, FullRecord { tokens: row, ..clone(loop) });
             } else {
                 lc = copyTypeContext(own, extra);
-                payloads = transformPayloads(classes, program, &lc, clone(loop.tokens), arena, &mut st);
+                lr = renamesOf(classes, &lc, &fun);
+                payloads = transformPayloads(classes, program, &lc, &lr, clone(loop.tokens), arena, &mut st);
                 arena = payloads.arena;
                 if st.error != "" { return failedCopy(fun, arena, st); };
                 row = transformEnv(classes, program, &lc, &constants, &payloads.row, []);
@@ -227,17 +230,17 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
     env = transformEnv(classes, program, own, &constants, &fun.env, &opaque);
     locals = body.locals;
     for d in &st.locals { locals = push(locals, clone(d)); };
-    header = copiedHeader(&fun, own, returns, sizesAt, typesAt, true);
+    header = renameVariantTokens(copiedHeader(&fun, own, returns, sizesAt, typesAt, true), &renames);
     out = FullFunction { header: header, blocks: mergeInlined(&fun.loops, blocks), spec: spec, env: env, locals: locals, loops: loops };
     return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: "" };
 };
 struct ProofRow { row: List<Token>, arena: List<AstNode> };
-fn transformPayloads(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
+fn transformPayloads(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
     slots = payloadSlots(&row);
     for at in &slots {
         id = integerAt(&row, at);
         if id.ok && at >= 0 && at < size(row) {
-            result = rewriteCopyPayload(classes, program, cx, id.value, arena);
+            result = rewriteCopyPayload(classes, program, cx, renames, id.value, arena);
             arena = result.arena;
             if result.error != "" { (*st).error = result.error; return ProofRow { row: row, arena: arena }; };
             needs = clone((*st).needs);
@@ -426,7 +429,7 @@ fn transformGhost(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, arena
         };
         return ProofRow { row: row, arena: arena };
     };
-    return transformPayloads(cx.classes, program, cx.bindings, row, arena, &mut *st);
+    return transformPayloads(cx.classes, program, cx.bindings, cx.renames, row, arena, &mut *st);
 };
 fn transformStatement(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, st: &mut CopyWalk) -> List<Token> ~ {
     if wordIs(&row, 0, "drop") { return row; };

@@ -308,7 +308,7 @@ trackedBorrowFixture name = scalarFixture id program `bindResult` \(input, decod
         [M.BasicBlock [] M.Return]) { M.fnFrom = origins, M.fnSpec = M.emptySpec { M.specFrom = ["r"] } }
     functions = [statements, calls, callee "identity" ref [l 4], callee "fieldResult" (TRef pair) [l 4], callee "wrongOrigin" ref [l 7]]
     program = M.Program (Map.singleton "Pair" (M.StructDecl [("items", TArrayOf TInt (T.SizeConst 2)), ("value", TInt)]))
-        (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+        (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     survivors = case name of
         "assignments" -> [(8, 10, [])] ++ [(d, 1, pathToItem) | d <- [3, 10, 19, 20, 22]]
         _ -> (21, 1, []) : [(d, 1, pathToItem) | d <- [3, 10]]
@@ -331,7 +331,7 @@ aliasEffectsCheck name = withProbe $ \exe -> case scalarFixture id aliasEffectsP
             `orElse` (if null missing then Nothing else Just ("missing alias summary rows: " ++ show missing ++ " in " ++ show rows))
 
 aliasEffectsProgram :: M.Program
-aliasEffectsProgram = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+aliasEffectsProgram = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
   where
     l = M.Local
     b = M.BlockId
@@ -470,7 +470,7 @@ localLivenessFixture name = scalarFixture id program `bindResult` \(input, _) ->
         , M.Ghost (Map.singleton "ghostOnly" (copy 24)) (M.GhostDissolve (l 23))
         , assign 0 (M.Use (copy 21))
         ] M.Return)]
-    program = M.Program Map.empty (Map.singleton "cfg" cfg) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    program = M.Program Map.empty (Map.singleton "cfg" cfg) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 formatLiveness :: (Map.Map M.BlockId [Set.Set M.Local], Map.Map M.BlockId (Set.Set M.Local)) -> String
 formatLiveness (afters, outs) = unlines (concatMap rows (Map.toAscList outs))
@@ -565,7 +565,7 @@ validationLivenessFixtures = scalarFixture id program `bindResult` \(input, _) -
         ]
     types = Map.singleton "Holder" (M.StructDecl [("slot", TMutRef TInt)])
     program = M.Program types (Map.fromList [(M.fnName f, f) | f <- [loops, held, refused, constantOnly]])
-        mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+        mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 heldParamsCheck :: IO TestResult
 heldParamsCheck = withProbe $ \exe -> case heldParamsFixtures of
@@ -657,7 +657,7 @@ heldParamsFixtures = scalarFixture id program `bindResult` \(input, _) ->
         ]
     functions = [f | (f, _) <- cases, M.fnName f /= "main"] ++ callees
     program = M.Program types (Map.fromList [(M.fnName f, f) | f <- functions]) mainFn
-        Map.empty Map.empty Map.empty Map.empty Map.empty (Map.singleton "Box" "StorageBox") Nothing
+        Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty (Map.singleton "Box" "StorageBox") Nothing
 
 localReferenceLeavesCheck :: IO TestResult
 localReferenceLeavesCheck = withProbe $ \exe -> case localReferenceLeavesFixtures of
@@ -739,7 +739,7 @@ localReferenceLeavesFixtures = scalarFixture reorderBlocks program `bindResult` 
         , ("Choice<Bool>", M.EnumDecl [("Pick", [("value", sr)])])
         , ("List<Int>", M.StructDecl [("ordinary", mr)])]
     mainFn = M.Function "main" [l 10, l 14, l 15] (Just TInt) locals blocks [] [] [] [] [] M.emptySpec
-    program = M.Program types Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
+    program = M.Program types Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.singleton "List" "StorageList") Nothing
 
 candidateInputsCheck :: IO TestResult
@@ -851,7 +851,7 @@ candidateInputFixtures = scalarFixture id program `bindResult` \(input, _) ->
         ]
     types = Map.fromList [("Holder", M.StructDecl [("slot", ref)]), ("Choice", M.EnumDecl [("Pick", [("slot", ref)])])]
     functions = Map.fromList [(M.fnName f, f) | f <- callees ++ map fst (drop 1 cases)]
-    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty
+    program = M.Program types functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
         (Map.fromList [("List", "StorageList"), ("Box", "StorageBox")]) Nothing
 
 worldReadersCheck :: IO TestResult
@@ -969,7 +969,7 @@ worldReadersFixtures = scalarFixture id program `bindResult` \(input, _) ->
     expectedInput = Set.toAscList expectedInputSet
     expectedWorld = Set.toAscList expectedWorldSet
     functions = Map.fromList [(M.fnName f, f) | f <- allFns]
-    program = M.Program Map.empty functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    program = M.Program Map.empty functions mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 builtinSpecParity :: IO TestResult
 builtinSpecParity = withProbe $ \exe -> foldr orElse Nothing <$> mapM (check exe) builtins
@@ -1192,7 +1192,7 @@ prettyProofNotesFixture = scalarFixture id program `bindResult` \(input, decoded
             M.Return))
         [] [] [] [] [] M.emptySpec
 
-    program = M.Program Map.empty (Map.singleton "helper" helperFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    program = M.Program Map.empty (Map.singleton "helper" helperFn) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
     renderVal prefix v = case v of
         S.ProofAssert p -> [prefix ++ " affirm " ++ renderVarProof p]
@@ -1308,7 +1308,7 @@ encodeProgramMultiTest = withProbe $ \exe -> do
             , set 0 (M.Use (int 7))
             ] M.Return))
         [] [] [] [] [] M.emptySpec
-    physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     multiSrc = unlines
         [ "struct Pos { v: Int } invariant [{ affirm v >= 0; }];"
         , "enum Choice { Num { n: Int }, Empty };"
@@ -1346,7 +1346,7 @@ encodeProgramRefusalTest = withProbe $ \exe -> do
     okMain stmts = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
         (Map.singleton (bb 0) (M.BasicBlock (stmts ++ [set 0 (M.Use (int 0))]) M.Return))
         [] [] [] [] [] M.emptySpec
-    mkProg fns mainFn = M.Program Map.empty (Map.fromList fns) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+    mkProg fns mainFn = M.Program Map.empty (Map.fromList fns) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     leafFn name = M.Function name [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
         (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.Use (int 1))] M.Return))
         [] [] [] [] [] M.emptySpec
@@ -1393,7 +1393,7 @@ encodeProgramRefusalTest = withProbe $ \exe -> do
             (Map.fromList [(l 0, M.LocalDecl TInt Nothing), (l 1, M.LocalDecl (TNamed "List" [T.ArgType TInt]) Nothing)])
             (Map.singleton (bb 0) (M.BasicBlock [set 0 (M.ListOp M.Length [M.Copy (l 1)])] M.Return))
             [] [] [] [] [] M.emptySpec)
-        Map.empty Map.empty Map.empty Map.empty Map.empty (Map.fromList [("List", "List"), ("Box", "Box")]) Nothing
+        Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty (Map.fromList [("List", "List"), ("Box", "Box")]) Nothing
     cycleSrc = unlines
         [ "fn f(g: fn(Int) -> Int, x: Int) -> Int { return g(x); };"
         , "fn h(x: Int) -> Int { return f(h, x); };"
@@ -1606,7 +1606,7 @@ emitterValidationPassTest = do
                 , set 0 (M.Use (int 7))
                 ] M.Return))
             [] [] [] [] [] M.emptySpec
-        physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+        physProg = M.Program Map.empty (Map.singleton "idGeneric" physFn) physMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     checkEncodeMono emitter src = case lowerSource False src of
         Error e -> pure (Just e)
         Ok raw -> do
@@ -1643,7 +1643,7 @@ emitterValidationPassTest = do
                 , set 0 (M.Use (int 0))
                 ] M.Return))
             [] [] [] [] [] M.emptySpec
-        badProg = M.Program Map.empty (Map.singleton badName badFn) badMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+        badProg = M.Program Map.empty (Map.singleton badName badFn) badMain Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     probesOf entries =
         [ (fnName, bid, stp)
         | (fnName, (MList blks, _, _)) <- entries

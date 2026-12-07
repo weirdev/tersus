@@ -1,4 +1,4 @@
-import data::codec::codec { Token, Parsed, Size, Type, FnContract, typeAt, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderTypeForName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
+import data::codec::codec { Token, Parsed, Size, Type, FnContract, sizeAt, typeAt, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderTypeForName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
 import data::ast::ast { AstName, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstProof, AstRule, AstStatement, AstSignature, AstTraitFn, AstBound, AstField, AstVariant, AstValueField, AstArg, AstOptName, AstOptTermination, AstBuiltin, AstNames, AstValues, AstStatements, AstExpressions, AstValidations, AstProofs, AstFields, AstVariants, AstValueFields, AstTypes, AstArgs, AstTraitFns, AstBounds, AstElaborated, AstNode, AstProgram, printBool, printAst, relationWords };
 import data::arena::arena { reorderArena, nodeChildren };
 import data::unicode::unicode { parserUnicodeAlphaNum, parserUnicodeLetter, parserUnicodeLower, parserUnicodeUpper };
@@ -1229,10 +1229,70 @@ fn hasCtor(st: &St, name: &String) -> Bool ~ {
     return get(st.ctors, idx).active;
 };
 
+fn stripVariantGenericArgs(name: &String) -> String ~ {
+    n = size(name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon < 0 { return clone(name); };
+    owner = name.slice(0, lastColon);
+    return catStrings(baseNameOf(&owner), name.slice(lastColon, n));
+};
+
+fn selfTypeArgs(t: &Type) -> List<ArgV> ~ {
+    if !(t is Type::TNamed) { return []; };
+    nt = t as Type::TNamed;
+    out = [];
+    pos = 0;
+    k = 0;
+    while k < nt.argc && pos >= 0 && pos < size(nt.argTokens) [{ affirm pos >= 0; }] ~ {
+        tok = get(&nt.argTokens, pos);
+        if !tok.quoted && tok.text = "type" {
+            if pos + 1 >= size(nt.argTokens) { return out; };
+            p = typeAt(&nt.argTokens, pos + 1);
+            if !p.ok { return out; };
+            out = push(out, ArgV { isSize: false, size: Size::SAny, ty: p.value });
+            pos = p.pos;
+        } else if !tok.quoted && tok.text = "size" {
+            if pos + 1 >= size(nt.argTokens) { return out; };
+            p = sizeAt(&nt.argTokens, pos + 1);
+            if !p.ok { return out; };
+            out = push(out, ArgV { isSize: true, size: p.value, ty: Type::TInt });
+            pos = p.pos;
+        } else { return out; };
+        k = k + 1;
+    };
+    return out;
+};
+
+fn variantSuffixOf(v: &String) -> String ~ {
+    n = size(v.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        b = toInt(get(&v.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&v.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon < 0 || lastColon + 2 > n { return clone(v); };
+    return v.slice(lastColon + 2, n);
+};
+
 fn matchedCtorName(st: &St, name: &String) -> String ~ {
-    if hasCtor(st, name) { return clone(name); };
-    if !containsText(name, "::") { return ""; };
-    segs = splitPath(name);
+    plain = stripVariantGenericArgs(name);
+    if hasCtor(st, &plain) { return plain; };
+    if !containsText(&plain, "::") { return ""; };
+    segs = splitPath(&plain);
     i = 1;
     while i < size(segs) ~ {
         cand = joinFrom(segs, i);
@@ -1868,7 +1928,10 @@ fn namedType(sourceText: &Input, st: St) -> Res<Type> ~ {
                 s = resultPartswState;
                 selfTyCopy = clone(s.selfTy);
                 match s.selfTy {
-                    Type::TNamed { name: n, base: b, argc: c, argTokens: ts } => { return ok( s, Type::TVariant { name: cat3(b, "::", resultPartswValue) }); },
+                    Type::TNamed { name: n, base: b, argc: c, argTokens: ts } => {
+                        if c > 0 { return ok( s, Type::TVariant { name: cat3(n, "::", resultPartswValue) }); };
+                        return ok( s, Type::TVariant { name: cat3(b, "::", resultPartswValue) });
+                    },
                     Type::TInt => { return ok( s, selfTyCopy); },
                     Type::TByte => { return ok( s, selfTyCopy); },
                     Type::TBool => { return ok( s, selfTyCopy); },
@@ -1915,7 +1978,18 @@ fn namedType(sourceText: &Input, st: St) -> Res<Type> ~ {
         pparams = genericsForPath( s3, full);
         if size(pparams) > 0 && hasGenericArguments(sourceText, s3, pparams) {
             g = genericArguments(sourceText, skipWs(sourceText, s3), pparams); Res { st: resultPartsgState, v: resultPartsgValue, ok: resultPartsgOk } = g;
-            if resultPartsgOk { return ok( resultPartsgState, namedTypeOf(full, resultPartsgValue)); }; s3 = resultPartsgState;
+            if resultPartsgOk {
+                sg = resultPartsgState;
+                if peekIs(sourceText, &sg, "::") {
+                    saveVar = checkpoint(&sg);
+                    sg2 = St { pos: sg.pos + 2, ..sg };
+                    w = parseVariable(sourceText, sg2); Res { st: resultPartswState, v: resultPartswValue, ok: resultPartswOk } = w;
+                    if resultPartswOk { return ok( resultPartswState, Type::TVariant { name: cat3(instanceNameOf(full, resultPartsgValue), "::", resultPartswValue) }); };
+                    sg = restore(resultPartswState, saveVar);
+                };
+                return ok( sg, namedTypeOf(full, resultPartsgValue));
+            };
+            s3 = resultPartsgState;
         };
         if size(extraSegs) = 1 { return ok( s3, Type::TVariant { name: full }); };
         return ok( s3, namedTypeOf(full, []));
@@ -1986,7 +2060,18 @@ fn namedType(sourceText: &Input, st: St) -> Res<Type> ~ {
     if size(params) > 0 {
         if hasGenericArguments(sourceText, s2, params) {
             g = genericArguments(sourceText, skipWs(sourceText, s2), params); Res { st: resultPartsgState, v: resultPartsgValue, ok: resultPartsgOk } = g;
-            if resultPartsgOk { return ok( resultPartsgState, namedTypeOf(name, resultPartsgValue)); }; s2 = resultPartsgState;
+            if resultPartsgOk {
+                sg = resultPartsgState;
+                if peekIs(sourceText, &sg, "::") {
+                    saveVar = checkpoint(&sg);
+                    sg2 = St { pos: sg.pos + 2, ..sg };
+                    w = parseVariable(sourceText, sg2); Res { st: resultPartswState, v: resultPartswValue, ok: resultPartswOk } = w;
+                    if resultPartswOk { return ok( resultPartswState, Type::TVariant { name: cat3(instanceNameOf(name, resultPartsgValue), "::", resultPartswValue) }); };
+                    sg = restore(resultPartswState, saveVar);
+                };
+                return ok( sg, namedTypeOf(name, resultPartsgValue));
+            };
+            s2 = resultPartsgState;
         };
         return ok( s2, namedTypeOf(name, []));
     };
@@ -2199,10 +2284,42 @@ fn exprMultiplicative(sourceText: &Input, st: St) -> Res<Int> ~ {
 };
 
 fn declaredCtorNode(sourceText: &Input, st: St) -> Res<String> ~ {
-    q = qualifiedName(sourceText, st); Res { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk } = q;
+    s0 = st;
+    if s0.hasSelf && peekIs(sourceText, &s0, "Self::") {
+        saveSelf = checkpoint(&s0);
+        p0 = namePathOf(sourceText, s0); Res { st: p0State, v: p0Segs, ok: p0Ok } = p0;
+        if p0Ok && size(p0Segs) = 2 && get(&p0Segs, 0) = "Self" && p0State.hasSelf {
+            owner = clone(p0State.selfName);
+            if p0State.hasSelfTy && p0State.selfTy is Type::TNamed {
+                nt = p0State.selfTy as Type::TNamed;
+                if nt.argc > 0 { owner = clone(nt.name); };
+            };
+            cand = cat3(owner, "::", get(&p0Segs, 1));
+            if size(matchedCtorName(&p0State, &cand).bytes) > 0 { return ok(p0State, cand); };
+        };
+        s0 = restore(p0State, saveSelf);
+    };
+    q = qualifiedName(sourceText, s0); Res { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk } = q;
     if !resultPartsqOk { return Res<String> { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk }; };
-    if size(matchedCtorName( resultPartsqState, resultPartsqValue).bytes) = 0 { return fail( resultPartsqState, "", cat3("Unknown struct or variant ", resultPartsqValue, "")); };
-    return Res<String> { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk };
+    s = resultPartsqState;
+    base = resultPartsqValue;
+    genParams = genericsForPath(&s, &base);
+    if size(genParams) > 0 && hasGenericArguments(sourceText, &s, &genParams) {
+        saveG = checkpoint(&s);
+        g = genericArguments(sourceText, skipWs(sourceText, s), &genParams); Res { st: gState, v: gArgs, ok: gOk } = g;
+        if gOk && peekIs(sourceText, &gState, "::") {
+            s2 = St { pos: gState.pos + 2, ..gState };
+            w = parseVariable(sourceText, s2); Res { st: wState, v: wVal, ok: wOk } = w;
+            if wOk {
+                cand = cat3(instanceNameOf(&base, &gArgs), "::", &wVal);
+                if size(matchedCtorName(&wState, &cand).bytes) = 0 { return fail(wState, "", cat3("Unknown struct or variant ", cand, "")); };
+                return ok(wState, cand);
+            };
+            s = restore(wState, saveG);
+        } else { s = restore(gState, saveG); };
+    };
+    if size(matchedCtorName(&s, &base).bytes) = 0 { return fail( s, "", cat3("Unknown struct or variant ", base, "")); };
+    return ok(s, base);
 };
 
 fn scopedExpr(st: St, stmts: &List<Int>, value: Int) -> Res<Int> ~ {
@@ -2958,10 +3075,58 @@ fn clonedBaseOf(st: &St, e: Int) -> List<Int> ~ {
 
 fn litHead(sourceText: &Input, st: St) -> Res<LitOut> ~ {
     // qualified name known to ctors, with generic arguments and an opening brace consumed (or a fieldless variant)
-    q = qualifiedName(sourceText, st); Res { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk } = q;
+    s0 = st;
+    if s0.hasSelf && peekIs(sourceText, &s0, "Self::") {
+        saveSelf = checkpoint(&s0);
+        p0 = namePathOf(sourceText, s0); Res { st: p0State, v: p0Segs, ok: p0Ok } = p0;
+        if p0Ok && size(p0Segs) = 2 && get(&p0Segs, 0) = "Self" && p0State.hasSelf {
+            selfArgs = selfTypeArgs(&p0State.selfTy);
+            candidate = cat3(clone(p0State.selfName), "::", get(&p0Segs, 1));
+            matchedSelf = matchedCtorName(&p0State, &candidate);
+            if size(matchedSelf.bytes) > 0 {
+                declaredSelf = findCtor(&p0State, &matchedSelf);
+                if size(declaredSelf) = 0 {
+                    p0State = skipWs(sourceText, p0State);
+                    return ok(p0State, LitOut { name: candidate, ctorArgs: selfArgs, declared: declaredSelf, isVariant: true });
+                };
+                p0State = skipWs(sourceText, p0State);
+                if byteAt(sourceText, &p0State, p0State.pos) != 123 { return fail(p0State, LitOut { name: "", ctorArgs: [], declared: [], isVariant: false }, "expected {"); };
+                p0State = St { pos: p0State.pos + 1, ..p0State };
+                return ok(p0State, LitOut { name: candidate, ctorArgs: selfArgs, declared: declaredSelf, isVariant: true });
+            };
+        };
+        s0 = restore(p0State, saveSelf);
+    };
+    q = qualifiedName(sourceText, s0); Res { st: resultPartsqState, v: resultPartsqValue, ok: resultPartsqOk } = q;
     if !resultPartsqOk { return Res<LitOut> { st: resultPartsqState, v: LitOut { name: "", ctorArgs: [], declared: [], isVariant: false }, ok: false }; };
     s = resultPartsqState;
     base = resultPartsqValue;
+    // Generic enum variant literal with explicit type arguments: Enum<T>::Variant { ... } or Enum<T>::Unit
+    genParams = genericsForPath(&s, &base);
+    if size(genParams) > 0 && hasGenericArguments(sourceText, &s, &genParams) {
+        saveG = checkpoint(&s);
+        g = genericArguments(sourceText, skipWs(sourceText, s), &genParams); Res { st: gState, v: gArgs, ok: gOk } = g;
+        if gOk && peekIs(sourceText, &gState, "::") {
+            s2 = St { pos: gState.pos + 2, ..gState };
+            w = parseVariable(sourceText, s2); Res { st: wState, v: wVal, ok: wOk } = w;
+            if wOk {
+                baseVar = cat3(&base, "::", &wVal);
+                matchedVar = matchedCtorName(&wState, &baseVar);
+                if size(matchedVar.bytes) = 0 { return fail(wState, LitOut { name: "", ctorArgs: [], declared: [], isVariant: false }, "not a struct or variant"); };
+                declaredVar = findCtor(&wState, &matchedVar);
+                candidateVar = cat3(instanceNameOf(&base, &gArgs), "::", &wVal);
+                if size(declaredVar) = 0 {
+                    wState = skipWs(sourceText, wState);
+                    return ok(wState, LitOut { name: candidateVar, ctorArgs: gArgs, declared: declaredVar, isVariant: true });
+                };
+                wState = skipWs(sourceText, wState);
+                if byteAt(sourceText, &wState, wState.pos) != 123 { return fail(wState, LitOut { name: "", ctorArgs: [], declared: [], isVariant: false }, "expected {"); };
+                wState = St { pos: wState.pos + 1, ..wState };
+                return ok(wState, LitOut { name: candidateVar, ctorArgs: gArgs, declared: declaredVar, isVariant: true });
+            };
+            s = restore(wState, saveG);
+        } else { s = restore(gState, saveG); };
+    };
     matched = matchedCtorName( s, base);
     if size(matched.bytes) = 0 { return fail( s, LitOut { name: "", ctorArgs: [], declared: [], isVariant: false }, "not a struct or variant"); };
     declared = findCtor( s, matched);
@@ -2996,7 +3161,7 @@ fn tryStructLiteralExpr(sourceText: &Input, st: St) -> Res<Int> ~ {
     s = resultPartsheadState;
     h = resultPartsheadValue;
     if size(h.declared) = 0 && h.isVariant {
-        ctor = ctorValue( s, &h.name, [], []); Res { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk } = ctor;
+        ctor = ctorValue( s, &h.name, &h.ctorArgs, []); Res { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk } = ctor;
         if !resultPartsctorOk { return Res<Int> { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk }; };
         ve = valExpr( resultPartsctorState, resultPartsctorValue); Res { st: resultPartsveState, v: resultPartsveValue, ok: resultPartsveOk } = ve;
         if !resultPartsveOk { return Res<Int> { st: resultPartsveState, v: resultPartsveValue, ok: resultPartsveOk }; };
@@ -3637,7 +3802,7 @@ fn tryStructLiteralProof(sourceText: &Input, st: St) -> Res<Int> ~ {
     s = resultPartsheadState;
     h = resultPartsheadValue;
     if size(h.declared) = 0 && h.isVariant {
-        ctor = ctorSymbolProof( s, &h.name, [], []); Res { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk } = ctor;
+        ctor = ctorSymbolProof( s, &h.name, &h.ctorArgs, []); Res { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk } = ctor;
         if !resultPartsctorOk { return Res<Int> { st: resultPartsctorState, v: resultPartsctorValue, ok: resultPartsctorOk }; };
         xs = proofsList( resultPartsctorState, []); Res { st: resultPartsxsState, v: resultPartsxsValue, ok: resultPartsxsOk } = xs;
         if !resultPartsxsOk { return Res<Int> { st: resultPartsxsState, v: resultPartsxsValue, ok: resultPartsxsOk }; };
@@ -4884,6 +5049,7 @@ fn linearStatements(sourceText: &Input, st: St) -> Res<List<Int>> ~ {
         match v {
             AstStatement::StructDef { n: a, ps: b, fs: c, vs: d } => { name = nameText( s, a); isStruct = true; },
             AstStatement::EnumDef { n: a, vs: b } => { name = nameText( s, a); isStruct = true; },
+            AstStatement::GenericEnumDef { n: a, ps: p, vs: b } => { name = nameText( s, a); isStruct = true; },
             AstStatement::Assign { n: a, e: b } => { isStruct = false; },
             AstStatement::AssignDeref { a: a, b: b } => { isStruct = false; },
             AstStatement::Let { n: a, e: b } => { isStruct = false; },
@@ -5536,13 +5702,14 @@ fn matchStatement(sourceText: &Input, st: St) -> Res<List<Int>> ~ {
 };
 
 fn variantIdentity(st: &St, name: &String) -> String ~ {
-    matched = matchedCtorName(st, name);
+    plain = stripVariantGenericArgs(name);
+    matched = matchedCtorName(st, &plain);
     if size(matched.bytes) = 0 { return ""; };
     if hasTypeNamed(st, baseNameOf(matched)) {
         variants = typeVariantsOf(st, baseNameOf(matched));
         if size(variants) = 1 {
             identity = clone(get(variants, 0));
-            if matched != name && containsText(identity, "$") { return ""; };
+            if matched != plain && containsText(identity, "$") { return ""; };
             return identity;
         };
     };
@@ -5555,7 +5722,7 @@ fn variantIdentity(st: &St, name: &String) -> String ~ {
     for identity in typeVariantsOf(st, owner) {
         identityParts = splitPath(identity);
         if size(identityParts) > 0 && get(identityParts, size(identityParts) - 1) = variant {
-            if matched != name && containsText(identity, "$" ) { return ""; };
+            if matched != plain && containsText(identity, "$" ) { return ""; };
             return clone(identity);
         };
     };
@@ -6440,7 +6607,33 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
     if !resultPartsvOk { return Res<Int> { st: resultPartsvState, v: 0, ok: false }; };
     name = resultPartsvValue;
     s = skipWs(sourceText, resultPartsvState);
-    if byteAt(sourceText, s, s.pos) != 123 { return fail( s, 0, "expected {"); };
+    params = [];
+    save = checkpoint(&s);
+    if byteAt(sourceText, &s, s.pos) = 60 {
+        s = St { pos: s.pos + 1, ..s };
+        s = skipWs(sourceText, s);
+        ploop = true;
+        okParams = true;
+        while ploop ~ {
+            pw = parseVariable(sourceText, s); Res { st: pwState, v: pwValue, ok: pwOk } = pw;
+            if !pwOk { okParams = false; s = pwState; ploop = false; }
+            else {
+                s = skipWs(sourceText, pwState);
+                params = push(params, pwValue);
+                if byteAt(sourceText, &s, s.pos) = 44 { s = St { pos: s.pos + 1, ..s }; s = skipWs(sourceText, s); } else { ploop = false; };
+            };
+        };
+        if okParams && byteAt(sourceText, &s, s.pos) = 62 { s = St { pos: s.pos + 1, ..s }; s = skipWs(sourceText, s); } else { s = restore(s, save); params = []; };
+    };
+    savedTypeParams = clone(s.typeParams);
+    savedGenerics = clone(s.generics);
+    if size(params) > 0 {
+        tp = clone(s.typeParams);
+        for p in &params { if isTypeParamName(p) { tp = push(tp, clone(p)); }; };
+        s = St { typeParams: tp, ..s };
+        s = setGenerics(s, name, clone(params));
+    };
+    if byteAt(sourceText, s, s.pos) != 123 { return fail( St { typeParams: savedTypeParams, generics: savedGenerics, ..s }, 0, "expected {"); };
     s = St { pos: s.pos + 1, ..s };
     s = skipWs(sourceText, s);
     variantNames = [];
@@ -6449,7 +6642,7 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
         loop = true;
         while loop ~ {
             w = parseVariable(sourceText, s); Res { st: resultPartswState, v: resultPartswValue, ok: resultPartswOk } = w;
-            if !resultPartswOk { return Res<Int> { st: resultPartswState, v: 0, ok: false }; };
+            if !resultPartswOk { return Res<Int> { st: St { typeParams: savedTypeParams, generics: savedGenerics, ..resultPartswState }, v: 0, ok: false }; };
             s = skipWs(sourceText, resultPartswState);
             full = cat3(name, "::", resultPartswValue);
             fnames = [];
@@ -6461,7 +6654,7 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
                     loop2 = true;
                     while loop2 ~ {
                         f = structField(sourceText, s); Res { st: resultPartsfState, v: resultPartsfValue, ok: resultPartsfOk } = f;
-                        if !resultPartsfOk { return Res<Int> { st: resultPartsfState, v: 0, ok: false }; };
+                        if !resultPartsfOk { return Res<Int> { st: St { typeParams: savedTypeParams, generics: savedGenerics, ..resultPartsfState }, v: 0, ok: false }; };
                         s = resultPartsfState;
                         fnames = push(fnames, clone(resultPartsfValue.name));
                         ftys = push(ftys, resultPartsfValue.ty);
@@ -6469,11 +6662,11 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
                         if byteAt(sourceText, s, s.pos) = 44 { s = St { pos: s.pos + 1, ..s }; s = skipWs(sourceText, s); if byteAt(sourceText, s, s.pos) = 125 { loop2 = false; }; } else { loop2 = false; };
                     };
                 };
-                if byteAt(sourceText, s, s.pos) != 125 { return fail( s, 0, "expected }"); };
+                if byteAt(sourceText, s, s.pos) != 125 { return fail( St { typeParams: savedTypeParams, generics: savedGenerics, ..s }, 0, "expected }"); };
                 s = St { pos: s.pos + 1, ..s };
                 s = skipWs(sourceText, s);
             };
-            if hasDupStrings(fnames) { return fail( s, 0, cat3("Variant ", resultPartswValue, " repeats a field")); };
+            if hasDupStrings(fnames) { return fail( St { typeParams: savedTypeParams, generics: savedGenerics, ..s }, 0, cat3("Variant ", resultPartswValue, " repeats a field")); };
             variantNames = push(variantNames, clone(full));
             variantFields = push(variantFields, clone(fnames));
             // store field types under the variant name
@@ -6484,8 +6677,8 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
             if byteAt(sourceText, s, s.pos) = 44 { s = St { pos: s.pos + 1, ..s }; s = skipWs(sourceText, s); if byteAt(sourceText, s, s.pos) = 125 { loop = false; }; } else { loop = false; };
         };
     };
-    if byteAt(sourceText, s, s.pos) != 125 { return fail( s, 0, "expected }"); };
-    s = St { pos: s.pos + 1, ..s };
+    if byteAt(sourceText, s, s.pos) != 125 { return fail( St { typeParams: savedTypeParams, generics: savedGenerics, ..s }, 0, "expected }"); };
+    s = St { pos: s.pos + 1, typeParams: savedTypeParams, ..s };
     s = skipWs(sourceText, s);
     if name = "Int" || name = "Bool" || name = "List" || name = "Array" || name = "Box" || name = "Self" { return fail( s, 0, cat3(name, " is a builtin type and cannot be an enum name", "")); };
     if size(variantNames) = 0 { return fail( s, 0, cat3("Enum ", name, " has no variants")); };
@@ -6495,7 +6688,7 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
         if fieldIndex >= size(variantFields) { return fail( s, 0, "internal enum field count mismatch"); };
         s = setCtor( s, get(variantNames, fieldIndex), get(variantFields, fieldIndex));
     };
-    s = removeGenerics( s, name);
+    if size(params) > 0 { s = setGenerics( s, name, clone(params)); } else { s = removeGenerics( s, name); };
     s = setTypeInfo( s, name, variantNames);
     nn = putName( s, name); Res { st: resultPartsnnState, v: resultPartsnnValue, ok: resultPartsnnOk } = nn;
     if !resultPartsnnOk { return Res<Int> { st: resultPartsnnState, v: resultPartsnnValue, ok: resultPartsnnOk }; };
@@ -6521,6 +6714,11 @@ fn enumStatement(sourceText: &Input, st: St) -> Res<Int> ~ {
     };
     vs = variantsList( s, ids); Res { st: resultPartsvsState, v: resultPartsvsValue, ok: resultPartsvsOk } = vs;
     if !resultPartsvsOk { return Res<Int> { st: resultPartsvsState, v: resultPartsvsValue, ok: resultPartsvsOk }; };
+    if size(params) > 0 {
+        psNode = namesList( resultPartsvsState, params); Res { st: psNodeState, v: psNodeValue, ok: psNodeOk } = psNode;
+        if !psNodeOk { return Res<Int> { st: psNodeState, v: psNodeValue, ok: psNodeOk }; };
+        return stmtNode( psNodeState, AstStatement::GenericEnumDef { n: resultPartsnnValue, ps: psNodeValue, vs: resultPartsvsValue });
+    };
     return stmtNode( resultPartsvsState, AstStatement::EnumDef { n: resultPartsnnValue, vs: resultPartsvsValue });
 };
 
@@ -7568,6 +7766,7 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::ValidationStatement { v: a } => { out = []; },
             AstStatement::StructDef { n: a, ps: b, fs: c, vs: d } => { out = []; },
             AstStatement::EnumDef { n: a, vs: b } => { out = []; },
+            AstStatement::GenericEnumDef { n: a, ps: p, vs: b } => { out = []; },
             AstStatement::AxiomDef { n: a, ps: b, ins: c, outs: d } => { out = []; },
             AstStatement::ProofDef { n: a, ps: b, ins: c, outs: d, body: e } => { out = []; },
             AstStatement::Block { xs: a } => { out = []; },
@@ -7697,14 +7896,15 @@ fn standardEqText(st: &St, typeName: &String) -> String ~ {
         body = body.concat("return true;");
     } else {
         for v in variants {
+            sv = cat3("Self", "::", variantSuffixOf(&v));
             fields = fieldsOfVariant( st, v);
             inner = "";
             i = 0;
             for f in fields {
-                inner = inner.concat(compareFieldText( st, typeName, i, clone(f), cat3("(self as ", v, ")"), cat3("(other as ", v, ")")));
+                inner = inner.concat(compareFieldText( st, typeName, i, clone(f), cat3("(self as ", &sv, ")"), cat3("(other as ", &sv, ")")));
                 i = i + 1;
             };
-            body = body.concat(catStrings(cat3(cat3("if self is ", v, " { if other is "), v, " { "), inner.concat("return true; }; return false; }; ")));
+            body = body.concat(catStrings(cat3(cat3("if self is ", &sv, " { if other is "), &sv, " { "), inner.concat("return true; }; return false; }; ")));
         };
         body = body.concat("return false;");
     };
@@ -7766,13 +7966,14 @@ fn standardCloneText(st: &St, typeName: &String) -> String ~ {
     } else {
         vi = 0;
         for v in variants {
+            sv = cat3("Self", "::", variantSuffixOf(&v));
             fields = fieldsOfVariant( st, v);
-            src = cat3("(self as ", v, ")");
+            src = cat3("(self as ", &sv, ")");
             parts = clonePartsPrefixed( st, typeName, fields, src);
-            built = clone(v);
-            if size(fields) > 0 { built = cat3(catStrings(v, " { "), nameAtOr(parts, 1, ""), " }"); };
+            built = clone(sv);
+            if size(fields) > 0 { built = cat3(catStrings(clone(sv), " { "), nameAtOr(parts, 1, ""), " }"); };
             if vi < size(variants) - 1 {
-                body = body.concat(catStrings(catStrings(cat3("if self is ", v, " { "), nameAtOr(parts, 0, "")), cat3("return ", built, "; }; ")));
+                body = body.concat(catStrings(catStrings(cat3("if self is ", &sv, " { "), nameAtOr(parts, 0, "")), cat3("return ", built, "; }; ")));
             } else {
                 body = body.concat(catStrings(nameAtOr(parts, 0, ""), cat3("return ", built, ";")));
             };

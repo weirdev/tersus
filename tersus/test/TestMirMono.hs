@@ -277,6 +277,7 @@ metadataProgram = Program
     (Map.singleton "plain" emptyFunction{fnName = "plain", fnSpec = metadataSpec})
     emptyFunction{fnSpec = metadataSpec, fnBlocks = Map.singleton (BlockId 0) (BasicBlock [Ghost (Map.singleton "value" (Const (CInt 7))) (GhostValidation (S.ProofAssert (S.CTerm (S.VBool True)))), Assign (Local 0) (Use (Const (CInt 1)))] Return)}
     (Map.singleton "Unused" (["T"], [("ghost", TBlock (TParam "T"))]))
+    Map.empty
     (Map.singleton "Plain" [S.ProofAssert (S.CTerm (S.VBool True))])
     Map.empty Map.empty Map.empty Map.empty Nothing
   where
@@ -300,6 +301,7 @@ sizeProgram :: Integer -> Program
 sizeProgram n = genericProgram
     { progFunctions = Map.singleton "sized" sized, progMain = main
     , progGenerics = Map.singleton "Packet" (["T", "n"], [("data", TArrayOf (TParam "T") (SizeParam "n")), ("value", TParam "T"), ("ghost", TBlock (TParam "T"))])
+    , progGenericEnums = Map.empty
     , progTypes = Map.singleton "Packet<Int, n>" (StructDecl [("data", TArrayOf TInt (SizeParam "n")), ("value", TInt), ("ghost", TBlock TInt)])
     }
   where

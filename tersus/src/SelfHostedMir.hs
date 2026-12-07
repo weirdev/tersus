@@ -62,11 +62,24 @@ verdictProved verdict = case verdict of
 viewFor :: Bool -> M.Program -> M.Program
 viewFor physical program = if physical then program else sourceContainerView program
 
+-- The enum name before the last :: outside <> (variantOwnerName)
+variantOwnerName :: Name -> Name
+variantOwnerName s = case walk (0 :: Int) (0 :: Int) Nothing s of
+    Just i -> take i s
+    Nothing -> takeWhile (/= ':') s
+  where
+    walk _ _ acc [] = acc
+    walk d i acc ('<' : rest) = walk (d + 1) (i + 1) acc rest
+    walk d i acc ('>' : rest) = walk (max 0 (d - 1)) (i + 1) acc rest
+    walk 0 i _ (':' : ':' : rest) = walk 0 (i + 2) (Just i) rest
+    walk d i acc (_ : rest) = walk d (i + 1) acc rest
+
 -- The bridge models source containers; their canonical native layouts are not proof facts.
 sourceContainerView :: M.Program -> M.Program
 sourceContainerView program = program
     { M.progTypes = Map.filterWithKey keep (M.progTypes program)
     , M.progGenerics = Map.filterWithKey keep (M.progGenerics program)
+    , M.progGenericEnums = Map.filterWithKey keep (M.progGenericEnums program)
     , M.progInvariants = Map.filterWithKey keep (M.progInvariants program)
     }
   where
@@ -98,6 +111,7 @@ validationView physical raw
                 M.StructDecl fields -> map snd fields
                 M.EnumDecl variants -> map snd (concatMap snd variants)]
         ++ [ty | (_, fields) <- Map.elems (M.progGenerics raw), (_, ty) <- fields]
+        ++ [ty | (_, variants) <- Map.elems (M.progGenericEnums raw), (_, fields) <- variants, (_, ty) <- fields]
         ++ [ty | (_, args) <- Map.elems (M.progInstances raw), ArgType ty <- args]
     badBoxedSignature ty = case ty of
         TBoxedClosure _ signature -> not (boxedSignatureStable signature && isJust (fnValueSignature (M.progStorage program0) (M.progTypes program0) signature)) || badBoxedSignature signature
@@ -148,7 +162,7 @@ holdsRefStored storage types startTy = go Set.empty [startTy]
                     Nothing -> go seen (element : rest)
         TNamed name args | Map.member (instanceName name args) types -> declHolds seen (instanceName name args) rest
         TNamed name args -> declHolds seen name ([a | ArgType a <- args] ++ rest)
-        TVariant name -> declHolds seen (takeWhile (/= ':') name) rest
+        TVariant name -> declHolds seen (variantOwnerName name) rest
         _ -> go seen rest
     declHolds seen name rest = case Map.lookup name types of
         Just decl -> inDecl seen name decl rest
@@ -232,7 +246,7 @@ fnValueSignature storage types ty = do
                 let name = instanceName base namedArgs
                     argTypes = [t | ArgType t <- namedArgs]
                  in declarationFree seen name base (argTypes ++ rest)
-            TVariant name -> declarationFree seen name (takeWhile (/= ':') name) rest
+            TVariant name -> declarationFree seen name (variantOwnerName name) rest
             _ -> go seen rest
         declarationFree seen name base rest
             | Set.member name seen = go seen rest

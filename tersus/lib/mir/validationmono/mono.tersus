@@ -1,22 +1,29 @@
+import data::arena::arena { remapNode };
+import data::ast::ast { AstBuiltin, AstNode };
 import data::codec::codec { Token };
+import data::reader::reader { nameValue, nodeRefs };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::environments { baseIndex, replaceEnvBase };
 import mir::full::read { fieldsEnd };
-import mir::full::records { EnvEntry, entryAt, envEntries, envStart, orderEntries };
-import mir::full::tokens { appendTokens, decimalText, intToken, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::records { EnvEntry, entryAt, envEntries, envStart, orderEntries, payloadSlots };
+import mir::full::tokens { appendTokens, decimalText, intToken, integerAt, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { sortFunctions };
 import mir::instances::complete { completeInstancesWith, namedInLocals };
 import mir::instances::names { InstanceNameClasses, instanceNameAt };
 import mir::mono::functions { MonoKey, MonoCall, MonoRedirect, monoArgumentType, monoFunctionIndex, monoKept, monoLocal, monoRenameLine, monoReturn, monoSection, monoSectionTokens };
-import mir::mono::tokens { MonoBinding, monoBind, monoLookup, monoSubstitute };
+import mir::mono::tokens { MonoBinding, monoBind, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoSubstitute };
 import mir::mono::types { monoFields };
+import mir::pack::proofs { addName };
 import mir::validationmono::types { compareKeys, instanceLabel, matchSizes, namedTypes, symbolic, typeMatch };
 
 struct ValidationInstance { key: MonoKey, function: FullFunction };
 impl Clone for ValidationInstance { };
 struct ValidationRole { owner: String, role: Int, key: MonoKey };
 impl Clone for ValidationRole { };
-struct Work { seen: HashSet<String>, copies: List<ValidationInstance> };
+struct Work { seen: HashSet<String>, copies: List<ValidationInstance>, arena: List<AstNode> };
+struct RenamedPayload { arena: List<AstNode>, root: Int };
+struct RenamedRow { arena: List<AstNode>, row: List<Token> };
+struct InstResult { function: FullFunction, arena: List<AstNode> };
 
 fn emptyIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
 fn emptyRoleMap() -> HashMap<String, List<ValidationRole>> ~ { return HashMap::new(); };
@@ -62,7 +69,16 @@ fn originalNames(classes: &InstanceNameClasses, p: &FullProgram) -> HashMap<Stri
             };
         };
     };
-    for d in &p.generics { named = collectFields(classes, &d.tokens, namesEnd(&d.tokens, 2), named); };
+    for d in &p.generics {
+        if wordIs(&d.tokens, 0, "genericenum") {
+            at = namesEnd(&d.tokens, 2); n = numberAt(&d.tokens, at); at = at + 1;
+            if n >= 0 {
+                for i in 0..n { named = collectFields(classes, &d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
+            };
+        } else {
+            named = collectFields(classes, &d.tokens, namesEnd(&d.tokens, 2), named);
+        };
+    };
     result = HashMap::new();
     for b in &named { result = result.insert(clone(b.name), clone(b.tokens)); };
     return result;
@@ -181,7 +197,119 @@ fn specializedHeader(f: &FullFunction, label: String, kept: &List<String>, remov
     return header;
 };
 
-fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>) -> FullFunction ~ {
+fn builtinRenamed(arena: &List<AstNode>, b: &AstBuiltin, names: &List<MonoBinding>) -> String ~ {
+    n = 0 - 1;
+    if b is AstBuiltin::Is { n = (b as AstBuiltin::Is).n; };
+    if b is AstBuiltin::Cast { n = (b as AstBuiltin::Cast).n; };
+    if b is AstBuiltin::Project { n = (b as AstBuiltin::Project).n; };
+    if b is AstBuiltin::Ctor { n = (b as AstBuiltin::Ctor).n; };
+    if n < 0 { return ""; };
+    old = nameValue(arena, n);
+    rep = monoRenameLookup(names, &old);
+    if size(rep) = 0 { return ""; };
+    renamed = textAt(&rep, 0);
+    if renamed = old { return ""; };
+    return renamed;
+};
+
+fn sortIntsAsc(xs: List<Int>) -> List<Int> ~ {
+    n = size(xs);
+    if n <= 1 { return xs; };
+    i = 1;
+    while i < n [{ affirm i >= 1; affirm i <= n; affirm size(xs) = n; }] ~ {
+        key = get(&xs, i);
+        j = i;
+        while j > 0 && get(&xs, j - 1) > key [{ affirm j >= 0; affirm j <= i; affirm size(xs) = n; }] ~ {
+            xs = set(xs, j, get(&xs, j - 1));
+            j = j - 1;
+        };
+        xs = set(xs, j, key);
+        i = i + 1;
+    };
+    return xs;
+};
+
+fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>) -> RenamedPayload ~ {
+    if size(names) = 0 || root < 0 || root >= size(arena) { return RenamedPayload { arena: arena, root: root }; };
+    seen = HashSet::new();
+    stack = [root];
+    order = [];
+    anyChanged = false;
+    while size(stack) > 0 [{ }] ~ {
+        top = size(stack) - 1;
+        id = get(&stack, top);
+        stack = pop(stack);
+        if id >= 0 && id < size(arena) && !seen.contains(&id) {
+            seen = seen.insert(id);
+            order = push(order, id);
+            node = get(&arena, id);
+            if node is AstNode::Builtin {
+                bval = (node as AstNode::Builtin).value;
+                if size(builtinRenamed(&arena, &bval, names).bytes) > 0 { anyChanged = true; };
+            };
+            for c in nodeRefs(&node) { if !seen.contains(&c) { stack = push(stack, c); }; };
+        };
+    };
+    if !anyChanged { return RenamedPayload { arena: arena, root: root }; };
+    order = sortIntsAsc(order);
+    mapping = [];
+    for i in 0..size(arena) { mapping = push(mapping, i); };
+    for id in &order {
+        if id >= 0 && id < size(arena) && id < size(mapping) {
+            node = clone(get(&arena, id));
+            handled = false;
+            if node is AstNode::Builtin {
+                b = (node as AstNode::Builtin).value;
+                renamed = builtinRenamed(&arena, &b, names);
+                if size(renamed.bytes) > 0 {
+                    added = addName(arena, renamed);
+                    arena = added.arena;
+                    nameId = added.id;
+                    remapped = remapNode(clone(node), &mapping);
+                    if remapped is AstNode::Builtin {
+                        rb = (remapped as AstNode::Builtin).value;
+                        updated = clone(rb);
+                        if rb is AstBuiltin::Is { updated = AstBuiltin::Is { n: nameId }; };
+                        if rb is AstBuiltin::Cast { updated = AstBuiltin::Cast { n: nameId }; };
+                        if rb is AstBuiltin::Project { pr = rb as AstBuiltin::Project; updated = AstBuiltin::Project { n: nameId, f: pr.f }; };
+                        if rb is AstBuiltin::Ctor { ct = rb as AstBuiltin::Ctor; updated = AstBuiltin::Ctor { n: nameId, args: ct.args, fs: ct.fs }; };
+                        newId = size(arena);
+                        arena = push(arena, AstNode::Builtin { value: updated });
+                        if id >= 0 && id < size(mapping) { mapping = set(mapping, id, newId); };
+                        handled = true;
+                    };
+                };
+            };
+            if !handled {
+                childChanged = false;
+                for c in nodeRefs(&node) { if c >= 0 && c < size(mapping) && get(&mapping, c) != c { childChanged = true; }; };
+                if childChanged {
+                    newId = size(arena);
+                    arena = push(arena, remapNode(node, &mapping));
+                    if id >= 0 && id < size(mapping) { mapping = set(mapping, id, newId); };
+                };
+            };
+        };
+    };
+    newRoot = root;
+    if root >= 0 && root < size(mapping) { newRoot = get(&mapping, root); };
+    return RenamedPayload { arena: arena, root: newRoot };
+};
+
+fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, names: &List<MonoBinding>) -> RenamedRow ~ {
+    if size(names) = 0 { return RenamedRow { arena: arena, row: row }; };
+    for at in payloadSlots(&row) {
+        id = integerAt(&row, at);
+        if id.ok && at >= 0 && at < size(row) {
+            r = renamePayloadRoot(arena, id.value, names);
+            arena = r.arena;
+            if r.root != id.value { row = set(row, at, intToken(r.root)); };
+        };
+    };
+    return RenamedRow { arena: arena, row: row };
+};
+
+fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, arena: List<AstNode>) -> InstResult ~ {
     tail = headerTail(&f.header);
     params = monoSection(&f.header, "params"); typeParams = monoSection(&tail, "typeparams"); sizeParams = monoSection(&tail, "sizeparams");
     kept = []; removed = []; types = []; sizes = []; values = [];
@@ -210,21 +338,30 @@ fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, sh
     while i > 0 [{ affirm i <= size(values); }] ~ { i = i - 1; b = get(&values, i); operands = monoBind(operands, clone(b.name), clone(b.tokens)); };
     locals = [];
     for row in &f.locals {
-        if size(monoKept([clone(row.name)], &removed)) > 0 { locals = push(locals, FullRecord { tokens: monoSubstitute(&row.tokens, &sizes, &types), ..clone(row) }); };
+        if size(monoKept([clone(row.name)], &removed)) > 0 { locals = push(locals, FullRecord { tokens: monoRenameVariantTokens(monoSubstitute(&row.tokens, &sizes, &types), &names), ..clone(row) }); };
     };
     loops = [];
-    for row in &f.loops { loops = push(loops, FullRecord { tokens: renameEnv(&row.tokens, &operands, &names, shared), ..clone(row) }); };
+    for row in &f.loops {
+        rr = renameRowPayloads(arena, renameEnv(&row.tokens, &operands, &names, shared), &names);
+        arena = rr.arena;
+        loops = push(loops, FullRecord { tokens: rr.row, ..clone(row) });
+    };
     blocks = [];
     for b in &f.blocks {
         rows = [];
         for row in &b.lines {
-            if wordIs(row, 0, "ghost") { rows = push(rows, renameEnv(row, &operands, &names, shared)); }
-            else { rows = push(rows, monoRenameLine(row, &operands, &names)); };
+            if wordIs(row, 0, "ghost") {
+                rr = renameRowPayloads(arena, renameEnv(row, &operands, &names, shared), &names);
+                arena = rr.arena;
+                rows = push(rows, rr.row);
+            } else { rows = push(rows, monoRenameLine(row, &operands, &names)); };
         };
         blocks = push(blocks, FullBlock { lines: rows, ..clone(b) });
     };
-    header = specializedHeader(&f, instanceLabel(classes, key), &kept, &removed, &sizes, &types);
-    return FullFunction { header: header, locals: locals, blocks: blocks, env: renameEnv(&f.env, &operands, &names, shared), loops: loops, ..f };
+    specRes = renameRowPayloads(arena, clone(f.spec), &names);
+    arena = specRes.arena;
+    header = monoRenameVariantTokens(specializedHeader(&f, instanceLabel(classes, key), &kept, &removed, &sizes, &types), &names);
+    return InstResult { function: FullFunction { header: header, locals: locals, blocks: blocks, spec: specRes.row, env: renameEnv(&f.env, &operands, &names, shared), loops: loops }, arena: arena };
 };
 
 fn identity(key: &MonoKey) -> String ~ {
@@ -241,10 +378,10 @@ fn build(classes: &InstanceNameClasses, originals: &List<FullFunction>, pending:
         if !work.seen.contains(&id) {
             idx = monoFunctionIndex(originals, &key.name);
             if idx >= 0 && idx < size(originals) {
-                copy = instantiate(classes, clone(get(originals, idx)), &key, shared);
-                rewritten = redirect(classes, copy, originals);
+                inst = instantiate(classes, clone(get(originals, idx)), &key, shared, work.arena);
+                rewritten = redirect(classes, inst.function, originals);
                 for k in &rewritten.needs { pending = push(pending, clone(k)); };
-                work = Work { seen: work.seen.insert(id), copies: push(work.copies, ValidationInstance { key: key, function: rewritten.function }) };
+                work = Work { seen: work.seen.insert(id), copies: push(work.copies, ValidationInstance { key: key, function: rewritten.function }), arena: inst.arena };
             };
         };
         i = i + 1;
@@ -375,8 +512,9 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
     };
     originals = p.functions;
     checked = p.checked; ownership = clone(p.ownership);
+    startArena = clone(p.arena);
     base = FullProgram { entry: main.function, functions: [], ..p };
-    work = build(classes, &originals, pending, Work { seen: HashSet::new(), copies: [] }, &shared);
+    work = build(classes, &originals, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
     if checked {
         fnIdx = emptyIntMap();
         for i in 0..size(originals) {
@@ -414,7 +552,7 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
             if size(pending) = 0 || round = 4 { round = 5; }
             else { work = build(classes, &originals, pending, work, &shared); round = round + 1; };
         };
-        base = FullProgram { ownership: retarget(classes, &ownership, &owners), ..base };
+        base = FullProgram { ownership: retarget(classes, &ownership, &owners), arena: work.arena, ..base };
         return completed(classes, FullProgram { functions: winners(classes, &plain, &work.copies, false), ..base }, &named);
     };
     for round in 0..4 {
@@ -425,8 +563,8 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
                 if !work.seen.contains(identity(key)) { pending = push(pending, clone(key)); };
             };
         };
-        if size(pending) = 0 { return completed(classes, FullProgram { functions: winners(classes, &plain, &work.copies, true), ..base }, &named); };
+        if size(pending) = 0 { return completed(classes, FullProgram { functions: winners(classes, &plain, &work.copies, true), arena: work.arena, ..base }, &named); };
         work = build(classes, &originals, pending, work, &shared);
     };
-    return completed(classes, FullProgram { functions: winners(classes, &plain, &work.copies, true), ..base }, &named);
+    return completed(classes, FullProgram { functions: winners(classes, &plain, &work.copies, true), arena: work.arena, ..base }, &named);
 };

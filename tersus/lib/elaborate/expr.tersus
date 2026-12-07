@@ -3,8 +3,8 @@ import data::codec::codec { catStrings, wireOwnershipRole };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue };
 import elaborate::calls { scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
 import elaborate::check { checkStatements, fnSigOf, mentionsParameter };
-import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, hasColons, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, literalOk, ownsHeap, readField, tupleType, typeCtors, unrefOf };
-import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitType, emitVal, emitValidations, emitVar };
+import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, fieldOf, hasColons, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, literalOk, ownsHeap, readField, splitVariantName, tupleType, typeCtors, unrefOf };
+import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
 import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, addTy, argAt, arrayTy, beginTry, boxTy, builtinKindAt, builtinValueAt, endTry, expect, fail, firstText, fnTy, freshSize, freshVar, indexIn, instanceName, intText, isSize, joinWith, kindOf, listTy, maxInt, namedTy, notModelled, nth, ownedParameter, parameterOwner, parametersClone, productFits, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
@@ -346,9 +346,11 @@ fn branchType(st: St, a: Int, b: Int) -> St ~ {
         st = ctorInfo(st, &xt.name);
         if st.status != 0 { return st; };
         owner = clone(st.ctor.owner);
+        ownerTy = st.ctor.ownerTy;
         st = ctorInfo(st, &yt.name);
         if st.status != 0 { return st; };
         if owner != st.ctor.owner { return typeError(st, "branches have variants of different enums"); };
+        if ownerTy >= 0 { return withTy(st, ownerTy); };
         return namedTy(st, owner, []);
     };
     if xt.kind = 5 && yt.kind = 4 { return branchType(st, y, x); };
@@ -709,8 +711,93 @@ fn inferCall(st: St, e: Int) -> St ~ {
     args = clone(c.args);
     if c.key = "Field" && size(args) = 1 { return inferFieldCall(st, c.head, nth(&args, 0)); };
     if c.key = "Ctor" { return inferCtorCall(st, c.head, &args); };
+    if (c.key = "Is" || c.key = "Cast" || c.key = "Project") && size(args) = 1 { return inferVariantCall(st, c.head, &c.key, nth(&args, 0)); };
     if c.key = "BorrowOf" || c.key = "BorrowMutOf" { return inferBorrowCall(st, c.key = "BorrowMutOf", &args); };
     return inferPlaceCall(st, e, c);
+};
+
+fn unwrapVariantOwnerTy(st: &St, t0: Int) -> Int ~ {
+    t = resolve(st, t0);
+    unwrapping = true;
+    while unwrapping [{ }] ~ {
+        if isBoxTy(st, t) || kindOf(st, t) = 10 || kindOf(st, t) = 11 {
+            t = resolve(st, argAt(st, t, 0));
+        } else { unwrapping = false; };
+    };
+    return t;
+};
+
+fn emitVariantBuiltinValue(st: St, key: &String, variant: String, field: String) -> St ~ {
+    st = emitName(st, variant);
+    vnode = st.nid;
+    if key = "Is" {
+        st = emit(st, AstNode::Builtin { value: AstBuiltin::Is { n: vnode } });
+    } else if key = "Cast" {
+        st = emit(st, AstNode::Builtin { value: AstBuiltin::Cast { n: vnode } });
+    } else {
+        st = emitName(st, field);
+        st = emit(st, AstNode::Builtin { value: AstBuiltin::Project { n: vnode, f: st.nid } });
+    };
+    params = push([], "value");
+    return emitBuiltinValue(st, st.nid, &params);
+};
+
+fn inferVariantCall(st: St, funct: Int, key: &String, arg: Int) -> St ~ {
+    b = builtinHead(st, funct);
+    if b < 0 { argList = push([], arg); return general(st, funct, &argList); };
+    rec = builtinRecord(st, b);
+    vname = "";
+    fname = "";
+    if rec is AstBuiltin::Is { vname = nameText(&st.nodes, (rec as AstBuiltin::Is).n); };
+    if rec is AstBuiltin::Cast { vname = nameText(&st.nodes, (rec as AstBuiltin::Cast).n); };
+    if rec is AstBuiltin::Project { pr = rec as AstBuiltin::Project; vname = nameText(&st.nodes, pr.n); fname = nameText(&st.nodes, pr.f); };
+    vparts = splitVariantName(&vname);
+    if size(vparts) != 2 { argList = push([], arg); return general(st, funct, &argList); };
+    vowner = clone(get(&vparts, 0));
+    vsuffix = clone(get(&vparts, 1));
+    vbase = baseNameOf(&vowner);
+    if !HashMap::contains(&st.generics, &vbase) { argList = push([], arg); return general(st, funct, &argList); };
+    st = inferExpr(st, arg);
+    if st.status != 0 { return st; };
+    argTE = clone(st.te);
+    st = derefExpr(st, argTE);
+    if st.status != 0 { return st; };
+    argTE = clone(st.te);
+    rawArgTy = teHead(&argTE);
+    st = zonk(st, rawArgTy);
+    unwrapped = unwrapVariantOwnerTy(&st, st.ty);
+    ux = tyAt(st, unwrapped);
+    if ux.kind != 4 || ux.name != vbase || size(ux.args) = 0 {
+        return typeError(st, catStrings(catStrings(catStrings("expected ", clone(vowner)), ", got "), render(st, unwrapped)));
+    };
+    st = ensureInstance(st, unwrapped);
+    if st.status != 0 { return st; };
+    ownerInst = instanceName(&st, unwrapped);
+    if vowner != vbase && vowner != ownerInst {
+        return typeError(st, catStrings(catStrings(catStrings("expected ", clone(vowner)), ", got "), clone(ownerInst)));
+    };
+    resolved = catStrings(catStrings(clone(ownerInst), "::"), clone(vsuffix));
+    st = ctorInfo(st, &resolved);
+    if st.status != 0 { return st; };
+    resTy = 0;
+    if key = "Is" {
+        st = simpleTy(st, 2);
+        resTy = st.ty;
+    } else if key = "Cast" {
+        st = addTy(st, Ty { kind: 5, name: clone(resolved), args: [], n: 0, flag: false, sizes: [], types: [] });
+        resTy = st.ty;
+    } else {
+        ft = fieldOf(&st.ctor, &fname);
+        if ft < 0 { return typeError(st, catStrings(catStrings(clone(resolved), " has no field "), clone(fname))); };
+        resTy = ft;
+    };
+    st = emitVariantBuiltinValue(st, key, resolved, fname);
+    st = emitVal(st, st.nid);
+    callee = st.nid;
+    callArgs = push([], argTE.node);
+    st = emitCall(st, callee, &callArgs);
+    parts = push([], argTE);
+    return typed(st, st.nid, resTy, &parts);
 };
 
 fn inferBorrowCall(st: St, mutable: Bool, args: &List<Int>) -> St ~ {
@@ -1324,18 +1411,26 @@ fn derefOwner(st: St, t0: Int) -> St ~ {
 fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St ~ {
     name = nameText(&st.nodes, ctor.n);
     fields = namesText(&st.nodes, ctor.fs);
+    vparts = splitVariantName(&name);
+    hasVariant = size(vparts) = 2;
     base = baseNameOf(&name);
+    if hasVariant { base = baseNameOf(get(&vparts, 0)); };
     st = ctorArgTypes(st, ctor.args);
     ctorArgs = clone(st.te.types);
+    tyName = clone(base);
+    if hasVariant { tyName = catStrings(catStrings(clone(base), "::"), clone(get(&vparts, 1))); };
     st = namedTy(st, clone(base), clone(ctorArgs));
-    ty0 = st.ty;
+    ownerTy0 = st.ty;
+    ty0 = ownerTy0;
+    if hasVariant { st = namedTy(st, clone(tyName), clone(ctorArgs)); ty0 = st.ty; };
     callee = funct;
     tuple = isTuple(&base);
-    if !tuple { st = ensureInstance(st, ty0); };
-    // (a struct built with its type arguments is the instance they make, by its canonical name: the name as written
-    // spells a list or a Box by the language's word, not by the declaration it is)
-    if !tuple && !hasColons(&name) && size(ctorArgs) > 0 {
-        key = instanceName(&st, ty0);
+    if !tuple { st = ensureInstance(st, ownerTy0); };
+    // (a struct or enum variant built with its type arguments is the instance they make, by its canonical name:
+    // the name as written spells a list or a Box by the language's word, not by the declaration it is)
+    if !tuple && size(ctorArgs) > 0 {
+        key = instanceName(&st, ownerTy0);
+        if hasVariant { key = catStrings(catStrings(key, "::"), clone(get(&vparts, 1))); };
         if key != name {
             st = emitCtorValue(st, clone(key), &ctorArgs, &fields);
             st = emitVal(st, st.nid);
@@ -1981,8 +2076,13 @@ fn emitFieldValue(st: St, owner: String, field: String) -> St ~ {
 fn emitCtorValue(st: St, name: String, args: &List<Int>, fields: &List<String>) -> St ~ {
     argNodes = [];
     for a in args {
-        st = emitType(st, a);
-        st = emit(st, AstNode::Arg { value: AstArg::ArgType { t: st.nid } });
+        if isSize(&st, a) {
+            st = emitSize(st, a);
+            st = emit(st, AstNode::Arg { value: AstArg::ArgSize { s: st.nid } });
+        } else {
+            st = emitType(st, a);
+            st = emit(st, AstNode::Arg { value: AstArg::ArgType { t: st.nid } });
+        };
         argNodes = push(argNodes, st.nid);
     };
     st = emit(st, AstNode::Args { value: AstArgs::End });
@@ -2023,6 +2123,9 @@ fn defaultUnknown(st: St, t: Int) -> St ~ {
         return unify(st, t, st.ty);
     };
     if isListTy(st, t) || isBoxTy(st, t) || x.kind = 6 { return defaultUnknown(st, nth(&x.args, 0)); };
+    if x.kind = 4 {
+        for a in x.args { if !isSize(&st, a) { st = defaultUnknown(st, a); }; };
+    };
     return st;
 };
 

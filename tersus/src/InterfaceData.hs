@@ -37,6 +37,7 @@ recordOf iface =
         , irTypes = Map.toAscList (ifTypes iface)
         , irCtors = Map.toAscList (ifCtors iface)
         , irGenerics = Map.toAscList (ifGenerics iface)
+        , irGenericEnums = Map.toAscList (ifGenericEnums iface)
         , irInvariants = Map.toAscList (ifInvariants iface)
         , irTraits = Map.toAscList (ifTraits iface)
         , irTraitParams = Map.toAscList (ifTraitParams iface)
@@ -66,6 +67,7 @@ interfaceOf r =
     ascending (map fst (irTypes r)) `bindResult` \types ->
     ascending (map fst (irCtors r)) `bindResult` \ctors ->
     ascending (map fst (irGenerics r)) `bindResult` \generics ->
+    ascending (map fst (irGenericEnums r)) `bindResult` \genericEnums ->
     ascending (map fst (irInvariants r)) `bindResult` \invariants ->
     ascending (map fst (irTraits r)) `bindResult` \traits ->
     ascending (map fst (irTraitParams r)) `bindResult` \traitParams ->
@@ -87,6 +89,7 @@ interfaceOf r =
                 , ifTypes = Map.fromDistinctAscList (zip types (map snd (irTypes r)))
                 , ifCtors = Map.fromDistinctAscList (zip ctors (map snd (irCtors r)))
                 , ifGenerics = Map.fromDistinctAscList (zip generics (map snd (irGenerics r)))
+                , ifGenericEnums = Map.fromDistinctAscList (zip genericEnums (map snd (irGenericEnums r)))
                 , ifInvariants = Map.fromDistinctAscList (zip invariants (map snd (irInvariants r)))
                 , ifTraits = Map.fromDistinctAscList (zip traits (map snd (irTraits r)))
                 , ifTraitParams = Map.fromDistinctAscList (zip traitParams (map snd (irTraitParams r)))

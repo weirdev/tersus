@@ -301,7 +301,8 @@ fixtures =
     , Return (IfExpr (Val (VBool True)) (BlockExpr [Let "branch" (Val (VInt 3))] (Var "branch")) (Val (VInt 4)))
     , Let "typed" (Ascribed (Val (VList [])) (SyntaxList TInt))
     , StructDef "Packet" ["T", "n"] [("field", t) | t <- types] validations
-    , EnumDef "E" [("E::V", [("field", TInt)]), ("E::Empty", [])]
+    , EnumDef "E" [] [("E::V", [("field", TInt)]), ("E::Empty", [])]
+    , EnumDef "Poll" ["T"] [("Poll::Ready", [("value", TParam "T")]), ("Poll::Pending", [])]
     , AxiomDef "axiom" ["x"] validations validations, ProofDef "proof" ["x"] validations validations validations
     , Block [Mark 4 8, Dissolve "x"], If (Val (VBool True)) [] [Return (Val (VInt 1))]
     , TraitDef "Trait" ["T"] [TraitFn "method" ["self"] signature validations validations]
@@ -626,6 +627,7 @@ contractFnAst =
             , ifTypes = Map.empty
             , ifCtors = Map.fromList [("Callback", ("Callback", [("f", contractFnType), ("g", boxedType)]))]
             , ifGenerics = Map.empty
+            , ifGenericEnums = Map.fromList [("Poll", (["T"], [("Poll::Ready", [("value", TParam "T")]), ("Poll::Pending", [])]))]
             , ifInvariants = Map.empty
             , ifTraits = Map.empty
             , ifTraitParams = Map.empty
