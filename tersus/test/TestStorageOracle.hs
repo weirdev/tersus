@@ -17,6 +17,7 @@ eraseStorageHelper p
     | otherwise = Ok p
         { progTypes = Map.map eraseDecl (progTypes p)
         , progGenerics = Map.map (\(params, fields) -> (params, runtimeFields fields)) (progGenerics p)
+        , progGenericEnums = Map.map (\(params, variants) -> (params, [(v, runtimeFields fields) | (v, fields) <- variants])) (progGenericEnums p)
         , progInvariants = Map.empty
         , progFunctions = Map.map eraseFunction (progFunctions p)
         , progMain = eraseFunction (progMain p)

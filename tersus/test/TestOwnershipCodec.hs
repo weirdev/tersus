@@ -45,7 +45,7 @@ request :: Request
 request = Request (ModuleId "main" Nothing) False False NoInterface [] [] [] [statements]
 
 iface :: InterfaceRecord
-iface = InterfaceRecord "vendor" Nothing [("Cell",["Cell"])] [("Cell",("Cell",[("n",TInt)]))] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] Nothing
+iface = InterfaceRecord "vendor" Nothing [("Cell",["Cell"])] [("Cell",("Cell",[("n",TInt)]))] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] [] Nothing
 
 testOwnershipCodec :: Test
 testOwnershipCodec = TestList "testOwnershipCodec"

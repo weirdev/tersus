@@ -98,6 +98,7 @@ storageParity zero one = case nativeStorage of
                                 , testAssertEq drops original
                                     { progTypes = Map.empty
                                     , progGenerics = Map.empty
+                                    , progGenericEnums = Map.empty
                                     , progInvariants = Map.empty
                                     , progBounded = Map.empty
                                     , progInstances = Map.empty

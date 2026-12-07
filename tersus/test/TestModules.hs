@@ -2569,8 +2569,48 @@ phase2RoundTrip = case phase2Load phase2Private of
         Error err -> Just err
         Ok decoded -> testAssertEq decoded (compiledInterface modu)
 
+testModuleGenericEnum :: Test
+testModuleGenericEnum = TestList "cross-module generic enums"
+    [ testCase "import and use a generic enum with impl and derived traits across modules" $
+        case loadFromEntry (resolverFromFiles files) "app/main.tersus" of
+            Left err -> Just err
+            Right (PackageResult pkg) -> case PackageCompile.compileModulesWith sourceLoader (packageSnapshot pkg) of
+                Error err -> Just err
+                Ok compiled -> foldr (<>) Nothing (map roundTrip (compiledModules compiled))
+                    <> case PackageCompile.lowerCompiledPackage compiled `bindResult` runProgram of
+                        Error err -> Just err
+                        Ok value -> testAssertEq value (Just (MInt 42))
+            Right _ -> Just "expected package"
+    ]
+  where
+    files =
+        [ ("app/package.tersus", "")
+        , ("app/task/task.tersus", unlines
+            [ "enum Poll<T> { Ready { value: T }, Pending };"
+            , "impl<T: Clone> Clone for Poll<T> { };"
+            , "impl<T: Eq> Eq for Poll<T> { };"
+            , "impl<T> Poll<T> {"
+            , "    fn isReady(self: &Self) -> Bool [{ }] [{ affirm return = (self is Self::Ready); }] { return self is Self::Ready; };"
+            , "    fn ready(v: T) -> Self [{ }] [{ affirm return is Self::Ready; }] { return Self::Ready { value: v }; };"
+            , "};"
+            ])
+        , ("app/main.tersus", unlines
+            [ "import app::task { Poll };"
+            , "p1 = Poll::ready(21);"
+            , "p2 = clone(p1);"
+            , "let p3: Poll<Int> = Poll::Pending;"
+            , "if p1 = p2 && p1 != p3 && p1.isReady() {"
+            , "    return (p1 as Poll::Ready).value + (p2 as Poll::Ready).value;"
+            , "};"
+            , "return 0;"
+            ])
+        ]
+    roundTrip modu = case writeInterface (compiledInterface modu) `bindResult` readInterface of
+        Error err -> Just err
+        Ok decoded -> testAssertEq decoded (compiledInterface modu)
+
 testModules :: Test
-testModules = TestList "testModules" [testModuleLateDeclarations, testValidatorPackage, testCrossPackageBoundaries, testCrossPackageConstructors, testNativeFiles, testNativeModuleLoader, testFileProtocol, testLoaderInjection, testPaths, testMatchOverReference, testCanonical, testImports, testLoaderDiscovery, testLoaderGraph, testLoaderErrors, testLoaderLevels, testLoaderFilesystem, testSnapshotToolFailure, testModuleCheckBasic, testModuleCheckTraits, testModuleCheckWithin, testModuleLinkEval, testModuleLinkPrune, testModuleLinkGenerics, testModuleLinkDrop, testModuleLinkMutual, testModuleLinkRoot, testModuleForwardCall, testModuleLinkExtern, testModuleLinkBorrow, testModuleQualifiedGenerics, testModuleAssumptions, testModuleCliFilesystem, testModuleLibraries, testModuleLinkLibCollision]
+testModules = TestList "testModules" [testModuleGenericEnum, testModuleLateDeclarations, testValidatorPackage, testCrossPackageBoundaries, testCrossPackageConstructors, testNativeFiles, testNativeModuleLoader, testFileProtocol, testLoaderInjection, testPaths, testMatchOverReference, testCanonical, testImports, testLoaderDiscovery, testLoaderGraph, testLoaderErrors, testLoaderLevels, testLoaderFilesystem, testSnapshotToolFailure, testModuleCheckBasic, testModuleCheckTraits, testModuleCheckWithin, testModuleLinkEval, testModuleLinkPrune, testModuleLinkGenerics, testModuleLinkDrop, testModuleLinkMutual, testModuleLinkRoot, testModuleForwardCall, testModuleLinkExtern, testModuleLinkBorrow, testModuleQualifiedGenerics, testModuleAssumptions, testModuleCliFilesystem, testModuleLibraries, testModuleLinkLibCollision]
 
 -- The names a file declares at its top: types, variants, traits, functions (in impls too), axioms and proofs
 declarationNames :: [Statement] -> [Name]
@@ -2578,7 +2618,7 @@ declarationNames = concatMap top
   where
     top stmt = case stmt of
         StructDef name _ _ _ -> [name]
-        EnumDef name variants -> name : map fst variants
+        EnumDef name _ variants -> name : map fst variants
         TraitDef name _ _ -> [name]
         Assign name (Val VFunct{}) -> [name]
         BoundedDef _ inner -> top inner

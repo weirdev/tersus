@@ -64,6 +64,7 @@ programTypes program =
         ++ [t | StructDecl fields <- Map.elems (progTypes program), (_, t) <- fields]
         ++ [t | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants, (_, t) <- fields]
         ++ [t | (_, fields) <- Map.elems (progGenerics program), (_, t) <- fields]
+        ++ [t | (_, variants) <- Map.elems (progGenericEnums program), (_, fields) <- variants, (_, t) <- fields]
 
 statementConstants :: Statement -> [Constant]
 statementConstants s = case s of
@@ -154,6 +155,7 @@ planListLowering library program
         , unit
             { progTypes = Map.withoutKeys (progTypes unit) unusedTypes
             , progGenerics = Map.withoutKeys (progGenerics unit) unusedTypes
+            , progGenericEnums = Map.withoutKeys (progGenericEnums unit) unusedTypes
             , progInvariants = Map.withoutKeys (progInvariants unit) unusedTypes
             , progFunctions = Map.filterWithKey (\n f -> Set.member n wantedHelpers || (Set.notMember n (listHelperNames <> boxHelperNames) && same units n f)) (progFunctions unit)
             }

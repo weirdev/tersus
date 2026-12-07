@@ -14,7 +14,8 @@ import Data.Map.Strict (Map)
 
 import Mir
 import Pretty (renderType)
-import Types (Arg (..), Name, OwnershipFacts (..), Size (..), Type (..), Variable, boxedTypeKey, containsBoxedClosure, instanceName, mentionsParameter, substitute)
+import qualified Syntax as S
+import Types (Arg (..), BuiltinFunct (Cast, Ctor, Is, Project), Name, OwnershipFacts (..), Size (..), Type (..), Variable, boxedTypeKey, containsBoxedClosure, instanceName, mentionsParameter, substitute)
 
 -- A function with type parameters (`fn first<T>(a: &List<T>) -> T`) is made the same way, a copy for each list of types. A call does not
 -- say them: they are what the types of the arguments and of the local that gets the result make the types of the parameters and of the
@@ -142,8 +143,8 @@ instantiate fn tys sizes =
     fn
         { fnName = fnInstanceName (fnName fn) tys sizes
         , fnParams = keptParams
-        , fnReturns = fmap types (fnReturns fn)
-        , fnLocals = Map.map (\d -> d{localType = types (localType d)}) (Map.filterWithKey (\l _ -> l `notElem` sizeLocals) (fnLocals fn))
+        , fnReturns = fmap typesWithVariants (fnReturns fn)
+        , fnLocals = Map.map (\d -> d{localType = typesWithVariants (localType d)}) (Map.filterWithKey (\l _ -> l `notElem` sizeLocals) (fnLocals fn))
         , fnBlocks = Map.map block (fnBlocks fn)
         , fnSizeParams = []
         , fnTypeParams = []
@@ -159,9 +160,36 @@ instantiate fn tys sizes =
     values = Map.fromList (zip sizeLocals sizes)
     pairs = zip (fnSizeParams fn) (map SizeConst sizes)
     types = substitute pairs (zip (fnTypeParams fn) tys)
-    -- (the name of a struct with sizes names them, from the types this function has)
-    named name = Map.findWithDefault name name renames
+    typesWithVariants = renameVariantType . types
+    renameVariantType ty = case ty of
+        TVariant v -> TVariant (named v)
+        TArrayOf u s -> TArrayOf (renameVariantType u) s
+        TAddr u -> TAddr (renameVariantType u)
+        TBlock u -> TBlock (renameVariantType u)
+        TUninit u -> TUninit (renameVariantType u)
+        TRef u -> TRef (renameVariantType u)
+        TMutRef u -> TMutRef (renameVariantType u)
+        TNamed b a -> TNamed b [case x of ArgType u -> ArgType (renameVariantType u); _ -> x | x <- a]
+        TFn as r -> TFn (map renameVariantType as) (renameVariantType r)
+        TFnContract as r c -> TFnContract (map renameVariantType as) (renameVariantType r) c
+        TBoxedClosure n sig -> TBoxedClosure n (renameVariantType sig)
+        TForall ss ts u -> TForall ss ts (renameVariantType u)
+        _ -> ty
+    -- (the name of a struct or enum variant with parameters names them, from the types this function has)
+    named name = case Map.lookup name renames of
+        Just target -> target
+        Nothing -> case lastColons name of
+            Just i -> case Map.lookup (take i name) renames of
+                Just owner' -> owner' ++ drop i name
+                Nothing -> name
+            Nothing -> name
       where
+        lastColons = walk (0 :: Int) (0 :: Int) Nothing
+        walk _ _ acc [] = acc
+        walk d i acc ('<' : rest) = walk (d + 1) (i + 1) acc rest
+        walk d i acc ('>' : rest) = walk (max 0 (d - 1)) (i + 1) acc rest
+        walk 0 i _ (':' : ':' : rest) = walk 0 (i + 2) (Just i) rest
+        walk d i acc (_ : rest) = walk d (i + 1) acc rest
         renames = Map.fromList [(instanceName b a, case types (TNamed b a) of TNamed b' a' -> instanceName b' a'; _ -> instanceName b a) | ty <- map localType (Map.elems (fnLocals fn)) ++ maybe [] (: []) (fnReturns fn), (b, a) <- namedSubs ty]
         namedSubs ty = case ty of
             TNamed b a -> (b, a) : concat [namedSubs u | ArgType u <- a]
@@ -188,11 +216,46 @@ instantiate fn tys sizes =
         _ -> o
     env = Map.map operand
     block (BasicBlock stmts term) = BasicBlock (map statement stmts) (terminator term)
+    renameBuiltin b = case b of
+        Is n -> Is (named n)
+        Cast n -> Cast (named n)
+        Project n f -> Project (named n) f
+        Ctor n args fs -> Ctor (named n) args fs
+        _ -> b
+    renameValue v = case v of
+        S.VFunct ps ins outs (S.BuiltinFunct b) ex -> S.VFunct ps (map renameVal ins) (map renameVal outs) (S.BuiltinFunct (renameBuiltin b)) ex
+        _ -> v
+    renameProof p = case p of
+        S.CTerm v -> S.CTerm (renameValue v)
+        S.FApp f xs -> S.FApp (renameProof f) (map renameProof xs)
+        S.Forall n gs b -> S.Forall n (map renameProof gs) (renameProof b)
+        _ -> p
+    renameExpr e = case e of
+        S.Val v -> S.Val (renameValue v)
+        S.F f xs -> S.F (renameExpr f) (map renameExpr xs)
+        _ -> e
+    renameRule r = case r of
+        S.UserRewrite n xs -> S.UserRewrite n (map renameProof xs)
+        _ -> r
+    renameVal v = case v of
+        S.ProofAssert p -> S.ProofAssert (renameProof p)
+        S.Assume p -> S.Assume (renameProof p)
+        S.AssignProofVar n e -> S.AssignProofVar n (renameExpr e)
+        S.Rewrite r -> S.Rewrite (renameRule r)
+        _ -> v
+    renameTerm t = case t of
+        S.Shrinks e -> S.Shrinks (renameExpr e)
+        S.Counting e -> S.Counting (renameExpr e)
+        S.Parts e -> S.Parts (renameExpr e)
+        _ -> t
+    renameGhost g = case g of
+        GhostValidation v -> GhostValidation (renameVal v)
+        _ -> g
     statement s = case s of
         Assign l rv -> Assign l (rvalue rv)
         Peek l rv -> Peek l (rvalue rv)
         AssignRef root steps rv -> AssignRef root (map refStep steps) (rvalue rv)
-        Ghost e g -> Ghost (env e) g
+        Ghost e g -> Ghost (env e) (renameGhost g)
         Drop _ -> s
     terminator t = case t of
         SwitchBool o yes no -> SwitchBool (operand o) yes no
@@ -219,7 +282,13 @@ instantiate fn tys sizes =
         TakeField l name field -> TakeField l (named name) field
     refStep (RefField n f) = RefField (named n) f
     refStep (RefIndex o) = RefIndex (operand o)
-    spec s = s{specEnv = env (specEnv s), specLoops = Map.map (\l -> l{loopEnv = env (loopEnv l)}) (specLoops s)}
+    spec s = s
+        { specEnv = env (specEnv s)
+        , specRequires = map renameVal (specRequires s)
+        , specEnsures = map renameVal (specEnsures s)
+        , specTermination = fmap renameTerm (specTermination s)
+        , specLoops = Map.map (\l -> l{loopEnv = env (loopEnv l), loopInvariant = map renameVal (loopInvariant l), loopTermination = fmap renameTerm (loopTermination l)}) (specLoops s)
+        }
 
 -- The function with each call of a function with size parameters made a call of the copy for its sizes, and the copies that need
 -- making. The sizes are the last arguments of the call, which are constants here.
@@ -309,7 +378,7 @@ matchArg _ _ = []
 namedTypesByName :: Program -> Map Name Type
 namedTypesByName program = Map.fromList [(instanceName b a, TNamed b a) | ty <- allTypes, (b, a) <- subs ty]
   where
-    allTypes = [localType d | f <- progMain program : Map.elems (progFunctions program), d <- Map.elems (fnLocals f)] ++ [ty | f <- progMain program : Map.elems (progFunctions program), Just ty <- [fnReturns f]] ++ [ty | StructDecl fields <- Map.elems (progTypes program), (_, ty) <- fields] ++ [ty | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants, (_, ty) <- fields] ++ [ty | (_, fields) <- Map.elems (progGenerics program), (_, ty) <- fields]
+    allTypes = [localType d | f <- progMain program : Map.elems (progFunctions program), d <- Map.elems (fnLocals f)] ++ [ty | f <- progMain program : Map.elems (progFunctions program), Just ty <- [fnReturns f]] ++ [ty | StructDecl fields <- Map.elems (progTypes program), (_, ty) <- fields] ++ [ty | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants, (_, ty) <- fields] ++ [ty | (_, fields) <- Map.elems (progGenerics program), (_, ty) <- fields] ++ [ty | (_, variants) <- Map.elems (progGenericEnums program), (_, fields) <- variants, (_, ty) <- fields]
     subs ty = case ty of
         TNamed b a -> (b, a) : concat [subs u | ArgType u <- a]
         TArrayOf u _ -> subs u

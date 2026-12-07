@@ -524,7 +524,8 @@ that can be supplied dynamically, and the operation cannot be used with
 ```
 tersus-mir 3
 struct ... | enum ...                  as in version 1
-generic "S" N "n"... M ("f" TYPE)...   a struct with sizes: its sizes and fields
+generic "S" N "n"... M ("f" TYPE)...          a generic struct: its parameters and fields
+genericenum "E" N "n"... K ("V" M ("f" TYPE)...)...  a generic enum: its parameters and variants
 invariant "S" P                        what every value of the struct meets
 bounded "f" N "s"... M "p"... K "g"... a function with bounds: the sizes its bounds name, its
   J LOOP...                            type parameters bounded by Copy, the functions lifted out of it,

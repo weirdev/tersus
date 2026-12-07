@@ -154,9 +154,9 @@ checkSpawnsTest = do
         mainFn = M.Function "main" [] (Just TInt) (Map.singleton (l 0) (M.LocalDecl TInt Nothing))
             (Map.singleton (M.BlockId 0) (M.BasicBlock [] M.Return)) [] [] [] [] [] M.emptySpec
         badProg = M.Program (Map.singleton "$closure$1" closureDecl) (Map.singleton (M.fnName badCopy) badCopy) mainFn
-            Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+            Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
         okProg = M.Program Map.empty (Map.singleton (M.fnName okCopy) okCopy) mainFn
-            Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+            Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
     pure $ foldr (<|>) Nothing
         [ case checkSpawns Set.empty badProg of
             Ok _ -> Nothing
@@ -234,7 +234,7 @@ largeIndexIdentityTest = pure $ foldr (<|>) Nothing
                 , (l 5, M.LocalDecl TInt (Just "i2"))
                 ]
             mainFn = M.Function "main" [] (Just TInt) locals (Map.singleton (M.BlockId 0) (M.BasicBlock stmts M.Return)) [] [] [] [] [] M.emptySpec
-            prog = M.Program Map.empty Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+            prog = M.Program Map.empty Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
          in M.Lowered prog Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty []
 
 testMirMoves :: Test

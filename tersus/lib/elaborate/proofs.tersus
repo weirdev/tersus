@@ -3,8 +3,8 @@ import data::codec::codec { catStrings };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf };
 import elaborate::calls { bindInner, builtinIndexType, builtinRecord, checkCall, ctorArgTypes, emitIntValue, inScope, keyType, lookupProofVar, lookupVar, popScope, pushScope, teHead, valueInt, valueType };
 import elaborate::check { fnSigOf };
-import elaborate::core { arrayOk, baseNameOf, checkConstruct, holdsGhost, isBoxTy, isListTy, literalOk, readField };
-import elaborate::expr { elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitFieldValue, functionOf, genericCall, isLookThroughKey, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath };
+import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ensureInstance, fieldOf, holdsGhost, isBoxTy, isListTy, literalOk, readField, splitVariantName };
+import elaborate::expr { elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, isLookThroughKey, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath, unwrapVariantOwnerTy };
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { callOf };
@@ -117,6 +117,7 @@ fn inferProofCall(st: St, p: Int, funct: Int, args: &List<Int>) -> St ~ {
     rec = builtinRecord(st, b);
     if rec is AstBuiltin::FieldBuiltin && size(args) = 1 { return proofField(st, funct, rec as AstBuiltin::FieldBuiltin, nth(args, 0)); };
     if rec is AstBuiltin::Ctor { return proofCtorCall(st, funct, rec as AstBuiltin::Ctor, args); };
+    if (rec is AstBuiltin::Is || rec is AstBuiltin::Cast || rec is AstBuiltin::Project) && size(args) = 1 { return proofVariantCall(st, p, funct, &key, rec, nth(args, 0)); };
     return proofArrayCall(st, p, funct, args, &key);
 };
 
@@ -243,19 +244,93 @@ fn proofDerefCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     return St { ty: referent, ..st };
 };
 
+fn proofVariantCall(st: St, p: Int, funct: Int, key: &String, rec: AstBuiltin, arg: Int) -> St ~ {
+    vname = "";
+    fname = "";
+    if rec is AstBuiltin::Is { vname = nameText(&st.nodes, (rec as AstBuiltin::Is).n); };
+    if rec is AstBuiltin::Cast { vname = nameText(&st.nodes, (rec as AstBuiltin::Cast).n); };
+    if rec is AstBuiltin::Project { pr = rec as AstBuiltin::Project; vname = nameText(&st.nodes, pr.n); fname = nameText(&st.nodes, pr.f); };
+    vparts = splitVariantName(&vname);
+    if size(vparts) != 2 { argList = push([], arg); return proofArrayCall(st, p, funct, &argList, key); };
+    vowner = clone(get(&vparts, 0));
+    vsuffix = clone(get(&vparts, 1));
+    vbase = baseNameOf(&vowner);
+    if !HashMap::contains(&st.generics, &vbase) { argList = push([], arg); return proofArrayCall(st, p, funct, &argList, key); };
+    st = inferProof(st, arg);
+    if st.status != 0 { return st; };
+    argNode = st.nid;
+    argTy = st.ty;
+    looking = true;
+    while looking [{ }] ~ {
+        st = derefStepProof(st, argTy, argNode);
+        if st.status != 0 { return st; };
+        if st.ok { argTy = st.ty; argNode = st.nid; } else { looking = false; };
+    };
+    st = zonk(st, argTy);
+    unwrapped = unwrapVariantOwnerTy(&st, st.ty);
+    ux = tyAt(st, unwrapped);
+    if ux.kind != 4 || ux.name != vbase || size(ux.args) = 0 {
+        return typeError(st, catStrings(catStrings(catStrings("expected ", clone(vowner)), ", got "), render(st, unwrapped)));
+    };
+    st = ensureInstance(st, unwrapped);
+    if st.status != 0 { return st; };
+    ownerInst = instanceName(&st, unwrapped);
+    if vowner != vbase && vowner != ownerInst {
+        return typeError(st, catStrings(catStrings(catStrings("expected ", clone(vowner)), ", got "), clone(ownerInst)));
+    };
+    resolved = catStrings(catStrings(clone(ownerInst), "::"), clone(vsuffix));
+    st = ctorInfo(st, &resolved);
+    if st.status != 0 { return st; };
+    resTy = 0;
+    if key = "Is" {
+        st = simpleTy(st, 2);
+        resTy = st.ty;
+    } else if key = "Cast" {
+        st = addTy(st, Ty { kind: 5, name: clone(resolved), args: [], n: 0, flag: false, sizes: [], types: [] });
+        resTy = st.ty;
+    } else {
+        ft = fieldOf(&st.ctor, &fname);
+        if ft < 0 { return typeError(st, catStrings(catStrings(clone(resolved), " has no field "), clone(fname))); };
+        resTy = ft;
+    };
+    st = emitVariantBuiltinValue(st, key, resolved, fname);
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    callee = st.nid;
+    callArgs = push([], argNode);
+    st = emitFApp(st, callee, &callArgs);
+    return St { ty: resTy, ..st };
+};
+
 fn proofCtorCall(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St ~ {
     st = inferProofs(st, args);
     if st.status != 0 { return st; };
     argTys = clone(st.te.types);
     argNodes = clone(st.outs);
     name = nameText(&st.nodes, ctor.n);
+    vparts = splitVariantName(&name);
+    hasVariant = size(vparts) = 2;
+    base = baseNameOf(&name);
+    if hasVariant { base = baseNameOf(get(&vparts, 0)); };
     st = ctorArgTypes(st, ctor.args);
-    st = namedTy(st, baseNameOf(&name), clone(st.te.types));
+    ctorArgs = clone(st.te.types);
+    tyName = clone(base);
+    if hasVariant { tyName = catStrings(catStrings(clone(base), "::"), clone(get(&vparts, 1))); };
+    st = namedTy(st, clone(tyName), clone(ctorArgs));
     ctorFields = namesText(&st.nodes, ctor.fs);
     st = checkConstruct(st, st.ty, &ctorFields, &argTys);
     if st.status != 0 { return st; };
     t = st.ty;
-    st = emitFApp(st, funct, &argNodes);
+    callee = funct;
+    if hasVariant && kindOf(st, t) = 4 {
+        resolved = catStrings(catStrings(instanceName(&st, t), "::"), clone(get(&vparts, 1)));
+        if resolved != name {
+            tArgs = clone(tyAt(st, t).args);
+            st = emitCtorValue(st, resolved, &tArgs, &ctorFields);
+            st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+            callee = st.nid;
+        };
+    };
+    st = emitFApp(st, callee, &argNodes);
     return St { ty: t, ..st };
 };
 

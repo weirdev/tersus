@@ -855,7 +855,7 @@ firstFailure (Just e : _) = Just e
 firstFailure (Nothing : rest) = firstFailure rest
 
 empty :: M.Program
-empty = M.Program Map.empty Map.empty (function "" 0){M.fnReturns = Nothing, M.fnLocals = Map.empty, M.fnBlocks = Map.singleton (M.BlockId 0) (M.BasicBlock [] M.Return)} Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+empty = M.Program Map.empty Map.empty (function "" 0){M.fnReturns = Nothing, M.fnLocals = Map.empty, M.fnBlocks = Map.singleton (M.BlockId 0) (M.BasicBlock [] M.Return)} Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
 
 function :: String -> Integer -> M.Function
 function n value = M.Function n [] (Just TInt) (Map.singleton (M.Local 0) (M.LocalDecl TInt Nothing))

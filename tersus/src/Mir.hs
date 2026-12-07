@@ -99,6 +99,7 @@ data Program = Program
     , progFunctions :: Map Name Function -- every function but main, a nested one lifted to the top (outer::inner)
     , progMain :: Function -- the statements of the program; no parameters
     , progGenerics :: Map Name ([Variable], [(Variable, Type)]) -- the structs with sizes: their sizes and fields (see completeInstances)
+    , progGenericEnums :: Map Name ([Variable], [(Name, [(Variable, Type)])]) -- the enums with parameters: their parameters and variants (see completeInstances)
     , progInvariants :: Map Name [ValidationStatement] -- what every value of a struct meets, by the name of the struct (not of an instance of it)
     , progBounded :: Map Name BoundedFn -- the functions with bounds, lowered once with their type parameters (MirCopies makes their copies)
     , progInstances :: Map Name (Name, [Arg]) -- what each name a reference to a copy is written with stands for: the function with bounds and its type and bounded size arguments
@@ -347,8 +348,19 @@ completeInstancesWith erased program
     | otherwise = program
         { progTypes = go (Map.map eraseDecl (progTypes program)) argMap (Set.toList mentioned)
         , progGenerics = Map.map (\(params, fields) -> (params, eraseFields fields)) (progGenerics program)
+        , progGenericEnums = Map.map (\(params, variants) -> (params, [(v, eraseFields fs) | (v, fs) <- variants])) (progGenericEnums program)
         }
   where
+    replaceVariantOwner vname newOwner = case findLastColons vname of
+        Just i -> newOwner ++ drop i vname
+        Nothing -> vname
+    findLastColons s = walk (0 :: Int) (0 :: Int) Nothing s
+      where
+        walk _ _ acc [] = acc
+        walk d i acc ('<' : rest) = walk (d + 1) (i + 1) acc rest
+        walk d i acc ('>' : rest) = walk (max 0 (d - 1)) (i + 1) acc rest
+        walk 0 i _ (':' : ':' : rest) = walk 0 (i + 2) (Just i) rest
+        walk d i acc (_ : rest) = walk d (i + 1) acc rest
     eraseFields fields = [(f, t) | (f, t) <- fields, not (erased && isPermission t)]
     eraseDecl (StructDecl fields) = StructDecl (eraseFields fields)
     eraseDecl (EnumDecl variants) = EnumDecl [(name, eraseFields fields) | (name, fields) <- variants]
@@ -390,6 +402,12 @@ completeInstancesWith erased program
                     let fields' = eraseFields fields0
                         discovered = [(instanceName b a, (b, a)) | (_, t) <- fields', (b, a) <- namedArgs t]
                      in go (Map.insert name (StructDecl fields') types) (foldr (uncurry Map.insert) argsMap discovered) (concatMap (typeNames . snd) fields' ++ rest)
+                | Just (params, variants) <- Map.lookup base (progGenericEnums program)
+                , Just variants0 <- traverse (\(v, fs) -> (,) (replaceVariantOwner v name) <$> instanceFields params args fs) variants ->
+                    let variants' = [(v, eraseFields fs) | (v, fs) <- variants0]
+                        allFs = concatMap snd variants'
+                        discovered = [(instanceName b a, (b, a)) | (_, t) <- allFs, (b, a) <- namedArgs t]
+                     in go (Map.insert name (EnumDecl variants') types) (foldr (uncurry Map.insert) argsMap discovered) (concatMap (typeNames . snd) allFs ++ rest)
             _ -> go types argsMap rest
     isPermission t = case t of
         TBlock _ -> True

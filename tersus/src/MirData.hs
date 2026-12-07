@@ -19,7 +19,7 @@ module MirData
 
 import Control.Monad (replicateM)
 import qualified Data.ByteString.Char8 as B
-import Data.List (mapAccumL, sort)
+import Data.List (mapAccumL, sort, sortOn)
 import DataCodec
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -74,6 +74,7 @@ forNative program =
         { progFunctions = Map.map plain (progFunctions program)
         , progMain = plain (progMain program)
         , progGenerics = Map.empty
+        , progGenericEnums = Map.empty
         , progInvariants = Map.empty
         , progCaptureStorage = Map.empty
         }
@@ -447,7 +448,7 @@ fileFrom :: [[Token]] -> ([(Name, TypeDecl)], [Function], Maybe Function) -> Res
 fileFrom [] (types, fns, Just mainFn) =
     unique "type" (map fst types) `bindResult` \_ ->
         unique "function" (map fnName fns) `bindResult` \_ ->
-            Ok (Program (Map.fromList (reverse types)) (Map.fromList [(fnName f, f) | f <- reverse fns]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing)
+            Ok (Program (Map.fromList (reverse types)) (Map.fromList [(fnName f, f) | f <- reverse fns]) mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing)
 fileFrom [] _ = Error "the program has no main"
 fileFrom (record : rest) (types, fns, mainFn) = case record of
     Word "struct" : ts -> parseLine structP ts `bindResult` \d -> fileFrom rest (d : types, fns, mainFn)
@@ -573,7 +574,7 @@ loweredLines checked lowered = do
     pure
         ( "tersus-mir 3"
             : concatMap typeLines (Map.toList (progTypes program))
-            ++ map genericLine (Map.toList (progGenerics program))
+            ++ map snd (sortOn fst ([(n, genericLine (n, g)) | (n, g) <- Map.toList (progGenerics program)] ++ [(n, genericEnumLine (n, g)) | (n, g) <- Map.toList (progGenericEnums program)]))
             ++ invariants
             ++ map boundedLine (Map.toList (progBounded program))
             ++ concatMap boundedFactsLines (Map.toList (progBounded program))
@@ -594,6 +595,8 @@ loweredLines checked lowered = do
     program = lowProgram lowered
     namesLine w names = unwords (w : namesTokens (Set.toList names))
     genericLine (n, (sizes, fields)) = unwords (["generic", quote n] ++ namesTokens sizes ++ [show (length fields)] ++ concatMap fieldTokens fields)
+    genericEnumLine (n, (params, variants)) = unwords (["genericenum", quote n] ++ namesTokens params ++ [show (length variants)] ++ concatMap variantTokens variants)
+    variantTokens (v, fields) = quote v : show (length fields) : concatMap fieldTokens fields
     boundedLine (n, BoundedFn sizes copy lifted loops _) = unwords (["bounded", quote n] ++ namesTokens sizes ++ namesTokens copy ++ namesTokens lifted ++ [show (length loops)] ++ concatMap packLoopTokens loops)
     boundedFactsLines (n, bounded) = [unwords (["boundedfacts", quote n] ++ typeTokens owner ++ map quote (factNames facts)) | (owner, facts) <- boundedFacts bounded]
     checkedLines =
@@ -618,6 +621,7 @@ unwritable program =
         concat [map snd fields | StructDecl fields <- Map.elems (progTypes program)]
             ++ concat [map snd fields | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants]
             ++ concat [map snd fields | (_, fields) <- Map.elems (progGenerics program)]
+            ++ concat [map snd fields | (_, variants) <- Map.elems (progGenericEnums program), (_, fields) <- variants]
             ++ [t | (_, args) <- Map.elems (progInstances program), ArgType t <- args]
             ++ concat [maybe [] (: []) (fnReturns f) ++ map localType (Map.elems (fnLocals f)) | f <- functions]
     operations = [op | f <- functions, BasicBlock stmts _ <- Map.elems (fnBlocks f), ListOp op _ <- concatMap rvalues stmts]
@@ -778,8 +782,10 @@ readLoweredBytesWith checked ls = case ls of
 loweredFrom :: Bool -> Map.Map Int S.Statement -> [[Token]] -> Result Lowered String
 loweredFrom checked payloads records0 =
     recordsWhile typeRecord records0 `bindResult` \(types, r1) ->
-        recordsWhile genericRecord r1 `bindResult` \(generics, r2) ->
-            recordsWhile invariantRecord r2 `bindResult` \(invariants, r2') ->
+        recordsWhile genericRecord r1 `bindResult` \(rawGenerics, r2) ->
+            let generics = [(n, g) | (n, Left g) <- rawGenerics]
+                genericEnums = [(n, g) | (n, Right g) <- rawGenerics]
+             in recordsWhile invariantRecord r2 `bindResult` \(invariants, r2') ->
                 recordsWhile boundedRecord r2' `bindResult` \(bounded0, r2a) ->
                 recordsWhile boundedFactsRecord r2a `bindResult` \(boundedFactRows, r2'') ->
                 withBoundedFacts bounded0 boundedFactRows `bindResult` \bounded ->
@@ -791,7 +797,7 @@ loweredFrom checked payloads records0 =
                     mainFrom tables r4 `bindResult` \(mainFn, mainUses, r5) ->
                         trailer r5 `bindResult` \(copies, linear, drops, stubs, declared, nested, (assumes, assumeUses)) ->
                             unique "type" (map fst types) `bindResult` \_ ->
-                                unique "generic" (map fst generics) `bindResult` \_ ->
+                                unique "generic" (map fst rawGenerics) `bindResult` \_ ->
                                     unique "invariant" (map (fst . fst) invariants) `bindResult` \_ ->
                                     unique "bounded" (map fst bounded) `bindResult` \_ ->
                                     unique "instance" (map fst instances) `bindResult` \_ ->
@@ -799,7 +805,7 @@ loweredFrom checked payloads records0 =
                                             payloadUses (map snd invariants ++ fnUses ++ mainUses ++ assumeUses) `bindResult` \_ ->
                                                 Ok
                                                     Lowered
-                                                        { lowProgram = Program (Map.fromList types) (Map.fromList [(fnName f, f) | f <- fns]) mainFn (Map.fromList generics) (Map.fromList (map fst invariants)) (Map.fromList bounded) (Map.fromList instances) Map.empty protocols ownership
+                                                        { lowProgram = Program (Map.fromList types) (Map.fromList [(fnName f, f) | f <- fns]) mainFn (Map.fromList generics) (Map.fromList genericEnums) (Map.fromList (map fst invariants)) (Map.fromList bounded) (Map.fromList instances) Map.empty protocols ownership
                                                         , lowCopies = copies
                                                         , lowLinear = linear
                                                         , lowDrops = drops
@@ -814,7 +820,8 @@ loweredFrom checked payloads records0 =
         Word "enum" : ts -> Just (parseLine enumP ts)
         _ -> Nothing
     genericRecord record = case record of
-        Word "generic" : ts -> Just (parseLine ((,) <$> name <*> ((,) <$> namesP <*> fieldsP)) ts)
+        Word "generic" : ts -> Just (parseLine ((\n g -> (n, Left g)) <$> name <*> ((,) <$> namesP <*> fieldsP)) ts)
+        Word "genericenum" : ts -> Just (parseLine ((\n g -> (n, Right g)) <$> name <*> ((,) <$> namesP <*> (itemCount >>= \k -> replicateM k ((,) <$> name <*> fieldsP)))) ts)
         _ -> Nothing
     invariantRecord record = case record of
         Word "invariant" : ts -> Just (parseLine ((\n (vs, i) -> ((n, vs), i)) <$> name <*> payloadP (Tables payloads Map.empty) "a list of validation statements" validationsOf) ts)

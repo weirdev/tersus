@@ -1030,7 +1030,7 @@ finish program named used dispatch roots main' made =
     -- functions with bounds named go with them)
     derived name =
         let base = baseNameOf name
-         in base /= name && maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program)))
+         in base /= name && (maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program))) || Map.member base (progGenericEnums program))
     functions = Map.fromList [(fnName f, covered f) | f <- roots ++ concat [copy : liftedCopies | (_, copy, liftedCopies) <- made]]
     names = Set.unions [Set.singleton (fnName main'), Map.keysSet functions, Map.keysSet generic]
     copyEnv = Map.fromList [(n, Const (CFn n)) | n <- Set.toList names, n /= fnName main']
@@ -1389,7 +1389,7 @@ withoutGeneric program =
   where
     derived name =
         let base = baseNameOf name
-         in base /= name && maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program)))
+         in base /= name && (maybe False (const True) (maybe (tupleGeneric base) Just (Map.lookup base (progGenerics program))) || Map.member base (progGenericEnums program))
     validatorOnly fn = Map.member genericKey (specEnv (fnSpec fn)) || isStubName (fnName fn) || fnName fn `elem` [packSliceName, packConsName]
     kept = Map.filter (not . validatorOnly) (progFunctions program)
     goneNames = Map.keysSet (Map.filter validatorOnly (progFunctions program))

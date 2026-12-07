@@ -26,6 +26,7 @@ data ModuleInterface = ModuleInterface
     , ifTypes :: Map.Map Name [Name]
     , ifCtors :: Map.Map Name (Name, [(Variable, Type)])
     , ifGenerics :: Map.Map Name ([Variable], [(Variable, Type)])
+    , ifGenericEnums :: Map.Map Name ([Variable], [(Name, [(Variable, Type)])])
     , ifInvariants :: Map.Map Name [ValidationStatement]
     , ifTraits :: Map.Map Name [TraitFn]
     , ifTraitParams :: Map.Map Name [Variable]

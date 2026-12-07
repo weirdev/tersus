@@ -110,7 +110,7 @@ testMirData =
                     []
                     []
                     emptySpec
-            program = Program (Map.fromList [("Callback", StructDecl [("f", contractFnType)])]) Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
+            program = Program (Map.fromList [("Callback", StructDecl [("f", contractFnType)])]) Map.empty mainFn Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Nothing
             boxed = TNamed "Holder" [ArgType (TBoxedClosure True (TFn [TBoxedClosure False contractFnType] TInt))]
             boxedProgram = program{progTypes = Map.insert "Holder" (StructDecl [("callback", boxed)]) (progTypes program)}
             boxedText = writeProgramWithGhosts boxedProgram
@@ -201,6 +201,7 @@ nestedInstanceIsDeclared =
                         [ ("Outer", (["T"], [("inner", TNamed "Inner" [ArgType (TParam "T")]), ("tag", TInt)]))
                         , ("Inner", (["T"], [("value", TParam "T")]))
                         ]
+                , progGenericEnums = Map.empty
                 , progInvariants = Map.empty
                 , progBounded = Map.empty
                 , progInstances = Map.empty
@@ -226,12 +227,14 @@ existingPermissionsAreErased =
                 , fnBlocks = Map.singleton (BlockId 0) (BasicBlock [] Return)
                 }
             , progGenerics = Map.singleton "Wrapped" (["T"], [("value", TParam "T"), ("blk", TBlock (TParam "T"))])
+            , progGenericEnums = Map.singleton "Opt" (["T"], [("Opt::Some", [("value", TParam "T"), ("blk", TBlock (TParam "T"))]), ("Opt::None", [])])
             }
-        completed = completeErasedInstances program
+        completed = completeErasedInstances (program{progMain = (progMain program){fnLocals = Map.fromList [(Local 0, LocalDecl (TNamed "Wrapped" [ArgType TInt]) Nothing), (Local 1, LocalDecl (TNamed "Opt" [ArgType TInt]) Nothing)]}})
         expected = Map.fromList
             [ ("Box<Int>", StructDecl [("addr", TAddr TInt)])
             , ("E", EnumDecl [("E::Held", [("addr", TAddr TInt)])])
             , ("Wrapped<Int>", StructDecl [("value", TInt)])
+            , ("Opt<Int>", EnumDecl [("Opt<Int>::Some", [("value", TInt)]), ("Opt<Int>::None", [])])
             ]
      in if progTypes completed == expected && all (\(name, declaration) -> Map.lookup name (progTypes (completeInstances program)) == Just declaration) (Map.toList declarations)
             then Nothing
@@ -244,6 +247,7 @@ roundTripsNames =
         , progFunctions = Map.fromList [(oddName, fn oddName)]
         , progMain = fn "main"
         , progGenerics = Map.empty
+        , progGenericEnums = Map.empty
         , progInvariants = Map.empty
         , progBounded = Map.empty
         , progInstances = Map.empty
@@ -599,6 +603,7 @@ everyRecord =
                 , progFunctions = Map.singleton "f" f
                 , progMain = mainFn
                 , progGenerics = Map.singleton "G" (["n"], [("a", TArrayOf TInt (SizeParam "n"))])
+                , progGenericEnums = Map.empty
                 , progInvariants = Map.singleton "P" [holds]
                 , progBounded = Map.singleton "f" (BoundedFn ["n"] ["T"] ["f::g"] [PackLoop (BlockId 1) (BlockId 2) (BlockId 3) [BlockId 2, BlockId 4] [Local 7, Local 8] (Local 4) (Local 6) "..T@0" (Local 2) (Local 3) Nothing, PackLoop (BlockId 5) (BlockId 6) (BlockId 7) [BlockId 6] [] (Local 9) (Local 10) "..T@1" (Local 11) (Local 12) (Just (Local 13))] [(TNamed "Pair" [ArgType (TParam "T")], OwnershipFacts Nothing (Just ("Drop", "<Pair as Drop>::drop")) (Just ("Clone", "g[T]")) Nothing)])
                 , progInstances = Map.fromList [("f[Int, 3]", ("f", [ArgType TInt, ArgSize (SizeConst 3)])), ("g[T]", ("f", [ArgType (TParam "T")])), ("<$param T as Hash>::hash", ("", []))]

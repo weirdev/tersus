@@ -197,6 +197,7 @@ an `Entries` list (`EntriesEnd`, `EntriesCons ENTRY TAIL`) in ascending key
 order, with no key twice, and every entry of one map is of the one kind it
 holds: `NamesEntry NAME NAMES` (types, trait parameters, companions),
 `CtorEntry NAME OWNER FIELDS`, `GenericEntry NAME NAMES FIELDS`,
+`GenericEnumEntry NAME NAMES VARIANTS` (in the `GENERICS` list alongside `GenericEntry`),
 `InvariantEntry NAME VALIDATIONS`, `TraitEntry NAME TRAITFNS`,
 `FunctionEntry NAME NAMES SIGNATURE VALIDATIONS VALIDATIONS OPTTERMINATION
 PROOFS`, `PairEntry NAME NAME` (impls), `AssocEntry NAME NAME OPTNAMES`,

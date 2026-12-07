@@ -7,7 +7,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
 import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, nth, oneScope, render, simpleTy, tyAt, typeError, typesChanged, zonk };
+import elaborate::state { CtorInfo, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
 import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, templateOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -402,6 +402,9 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::EnumDef { n: n, vs: vs } => {
             return checkStatementEnumDef(st, s, n, vs);
         },
+        AstStatement::GenericEnumDef { n: n, ps: ps, vs: vs } => {
+            return checkStatementGenericEnumDef(st, s, n, ps, vs);
+        },
         AstStatement::Block { xs: xs } => {
             return checkStatementBlock(st, xs);
         },
@@ -579,6 +582,27 @@ fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
     for tys in &variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
     st = registerCtors(st, &name, &variantNames, &variantFieldNames, &variantFieldTypes);
     st = checkFinite(st, &name, &variantFieldTypes);
+    if st.status != 0 { return st; };
+    return St { nid: s, te: TE { node: s, types: [] }, ..st };
+};
+
+fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St ~ {
+    name = nameText(&st.nodes, n);
+    params = namesText(&st.nodes, ps);
+    variantNames = [];
+    variantFieldNames = [];
+    variantFieldTypes = [];
+    for v in listItems(&st.nodes, vs) {
+        vn = nodeIn(&st.nodes, v);
+        if vn is AstNode::Variant {
+            variant = (vn as AstNode::Variant).value;
+            variantNames = push(variantNames, nameText(&st.nodes, variant.n));
+            variantFieldNames = push(variantFieldNames, fieldNames(&st.nodes, variant.fs));
+            tycs = fieldCodecTypes(&st.nodes, variant.fs); st = fromCodecs(st, &tycs);
+            variantFieldTypes = push(variantFieldTypes, clone(st.te.types));
+        };
+    };
+    st = declareGenericEnum(st, &name, &params, &variantNames, &variantFieldNames, &variantFieldTypes);
     if st.status != 0 { return st; };
     return St { nid: s, te: TE { node: s, types: [] }, ..st };
 };
@@ -1335,11 +1359,11 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
         i = i + 1;
     };
     if predeclared {
-        st = St { generics: st.generics.insert(clone(name), Generic { params: clone(params), names: clone(names), types: clone(types) }), storeCache: HashMap::new(), predeclared: st.predeclared.remove(name), ..st };
+        st = St { generics: st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types))), storeCache: HashMap::new(), predeclared: st.predeclared.remove(name), ..st };
         if !distinct { return typeError(st, catStrings(clone(name), " names a parameter twice")); };
     } else {
         if !distinct { return typeError(st, catStrings(clone(name), " names a parameter twice")); };
-        st = St { generics: st.generics.insert(clone(name), Generic { params: clone(params), names: clone(names), types: clone(types) }), storeCache: HashMap::new(), ..st };
+        st = St { generics: st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types))), storeCache: HashMap::new(), ..st };
     };
     for t in types {
         if selfExpands(st, name, t) {
@@ -1356,6 +1380,48 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     st = St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
     variantTypes = push([], clone(types));
     return checkFinite(st, name, &variantTypes);
+};
+
+fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames: &List<String>, variantFieldNames: &List<List<String>>, variantFieldTypes: &List<List<Int>>) -> St ~ {
+    if st.status != 0 { return st; };
+    predeclared = HashSet::contains(&st.predeclared, name);
+    if !predeclared && (HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name)) {
+        return fail(st, catStrings("Type already defined: ", clone(name)));
+    };
+    distinct = true;
+    i = 0;
+    while i < size(params) [{ affirm i >= 0; }] shrinks size(params) - i {
+        j = i + 1;
+        while j < size(params) [{ affirm j > i; }] shrinks size(params) - j {
+            if get(params, i) = get(params, j) { distinct = false; };
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    g = enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes));
+    if predeclared {
+        st = St { generics: st.generics.insert(clone(name), g), storeCache: HashMap::new(), predeclared: st.predeclared.remove(name), ..st };
+        if !distinct { return typeError(st, catStrings(clone(name), " names a parameter twice")); };
+    } else {
+        if !distinct { return typeError(st, catStrings(clone(name), " names a parameter twice")); };
+        st = St { generics: st.generics.insert(clone(name), g), storeCache: HashMap::new(), ..st };
+    };
+    for tys in variantFieldTypes {
+        for t in tys {
+            if selfExpands(st, name, t) {
+                return typeError(st, catStrings(clone(name), " uses itself with a type made of its own parameters, which would make an enum for each depth: an enum that holds itself gives its own parameters as they are"));
+            };
+        };
+    };
+    sizes = [];
+    typeNames = [];
+    for p in params { if isTypeName(p) { typeNames = push(typeNames, clone(p)); } else { sizes = push(sizes, clone(p)); }; };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    st = St { sizeScope: sizes, typeScope: typeNames, ..st };
+    for tys in variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
+    return checkFinite(st, name, variantFieldTypes);
 };
 
 fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {

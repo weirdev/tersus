@@ -1282,6 +1282,7 @@ mainProgram locals stmts =
                 , fnSpec = emptySpec
                 }
         , progGenerics = Map.empty
+        , progGenericEnums = Map.empty
         , progInvariants = Map.empty
         , progBounded = Map.empty
         , progInstances = Map.empty

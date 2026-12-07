@@ -28,7 +28,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.IntSet as IS
 import qualified Data.IntMap.Strict as IM
 import qualified Data.ByteString.Char8 as B
-import Data.List (foldl')
+import Data.List (foldl', sortOn)
 import BuiltinRegistry (NameSpace (..), SigScheme (..), builtinRegistry, entryInstances)
 import DataCodec
 import Syntax
@@ -45,6 +45,7 @@ data InterfaceRecord = InterfaceRecord
     , irTypes :: [(Name, [Name])]
     , irCtors :: [(Name, (Name, [(Variable, Type)]))]
     , irGenerics :: [(Name, ([Variable], [(Variable, Type)]))]
+    , irGenericEnums :: [(Name, ([Variable], [(Name, [(Variable, Type)])]))]
     , irInvariants :: [(Name, [ValidationStatement])]
     , irTraits :: [(Name, [TraitFn])]
     , irTraitParams :: [(Name, [Variable])]
@@ -88,6 +89,7 @@ data Entry
     = ENames Name [Name]
     | ECtor Name Name [(Variable, Type)]
     | EGeneric Name [Variable] [(Variable, Type)]
+    | EGenericEnum Name [Variable] [(Name, [(Variable, Type)])]
     | EInvariant Name [ValidationStatement]
     | ETrait Name [TraitFn]
     | EFunction Name FunctionRecord
@@ -122,7 +124,7 @@ writeInterfaceRecordLines :: InterfaceRecord -> Result [String] String
 writeInterfaceRecordLines r = case irOwnershipTransport r of
     Nothing -> finish "interface" (putInterface r (0, []))
     Just transport -> validTransport transport `bindResult` \() ->
-        completeTransport (map fst (irTypes r) ++ map fst (irGenerics r)) transport `bindResult` \() ->
+        completeTransport (map fst (irTypes r) ++ map fst (irGenerics r) ++ map fst (irGenericEnums r)) transport `bindResult` \() ->
         let (i, b) = putInterface r (0, [])
             (p, b') = putEntries [ENames name providers | (name, providers) <- Map.toAscList (transportProtocols transport)] b
             (o, b'') = putEntries [ENames name (ownershipNames facts) | (name, facts) <- Map.toAscList (transportOwnership transport)] b'
@@ -435,10 +437,16 @@ putStatement value b0 = case value of
             (r2, b3) = putFields fs b2
             (r3, b4) = putValidations vs b3
          in emit "StructDef" [show r0, show r1, show r2, show r3] b4
-    EnumDef n vs ->
-        let (r0, b1) = putName n b0
-            (r1, b2) = putVariants vs b1
-         in emit "EnumDef" [show r0, show r1] b2
+    EnumDef n ps vs
+        | null ps ->
+            let (r0, b1) = putName n b0
+                (r1, b2) = putVariants vs b1
+             in emit "EnumDef" [show r0, show r1] b2
+        | otherwise ->
+            let (r0, b1) = putName n b0
+                (r1, b2) = putNames ps b1
+                (r2, b3) = putVariants vs b2
+             in emit "GenericEnumDef" [show r0, show r1, show r2] b3
     AxiomDef n ps ins outs ->
         let (r0, b1) = putName n b0
             (r1, b2) = putNames ps b1
@@ -712,7 +720,7 @@ putInterface r b0 =
         (r1, b2) = putOptName (irModule r) b1
         (r2, b3) = putEntries [ENames k v | (k, v) <- irTypes r] b2
         (r3, b4) = putEntries [ECtor k o fs | (k, (o, fs)) <- irCtors r] b3
-        (r4, b5) = putEntries [EGeneric k ps fs | (k, (ps, fs)) <- irGenerics r] b4
+        (r4, b5) = putEntries (map snd (sortOn fst ([(k, EGeneric k ps fs) | (k, (ps, fs)) <- irGenerics r] ++ [(k, EGenericEnum k ps vs) | (k, (ps, vs)) <- irGenericEnums r]))) b4
         (r5, b6) = putEntries [EInvariant k vs | (k, vs) <- irInvariants r] b5
         (r6, b7) = putEntries [ETrait k fs | (k, fs) <- irTraits r] b6
         (r7, b8) = putEntries [ENames k v | (k, v) <- irTraitParams r] b7
@@ -747,6 +755,11 @@ putEntry e b0 = case e of
             (r1, b2) = putNames ps b1
             (r2, b3) = putFields fs b2
          in emit "GenericEntry" [show r0, show r1, show r2] b3
+    EGenericEnum k ps vs ->
+        let (r0, b1) = putName k b0
+            (r1, b2) = putNames ps b1
+            (r2, b3) = putVariants vs b2
+         in emit "GenericEnumEntry" [show r0, show r1, show r2] b3
     EInvariant k vs ->
         let (r0, b1) = putName k b0
             (r1, b2) = putValidations vs b1
@@ -963,7 +976,7 @@ nodeParsers = Map.fromList
     , ("OwnershipInterface", \nodes -> do
         (iface, i) <- ref nodes (\node -> case node of NInterface r | irOwnershipTransport r == Nothing -> Just r; _ -> Nothing)
         (transport, refs) <- transportP nodes
-        case completeTransport (map fst (irTypes iface) ++ map fst (irGenerics iface)) transport of Error e -> failP e; Ok () -> pure ()
+        case completeTransport (map fst (irTypes iface) ++ map fst (irGenerics iface) ++ map fst (irGenericEnums iface)) transport of Error e -> failP e; Ok () -> pure ()
         pure (NInterface iface{irOwnershipTransport = Just transport}, i : refs)
       )
     , ("VInt", \nodes -> do
@@ -1151,7 +1164,13 @@ nodeParsers = Map.fromList
     , ("EnumDef", \nodes -> do
         (n, r0) <- ref nodes (\node -> case node of NName payload -> Just payload; _ -> Nothing)
         (vs, r1) <- ref nodes (\node -> case node of NVariants payload -> Just payload; _ -> Nothing)
-        pure (NStatement (EnumDef n vs), [r0, r1])
+        pure (NStatement (EnumDef n [] vs), [r0, r1])
+      )
+    , ("GenericEnumDef", \nodes -> do
+        (n, r0) <- ref nodes (\node -> case node of NName payload -> Just payload; _ -> Nothing)
+        (ps, r1) <- ref nodes (\node -> case node of NNames payload -> Just payload; _ -> Nothing)
+        (vs, r2) <- ref nodes (\node -> case node of NVariants payload -> Just payload; _ -> Nothing)
+        pure (NStatement (EnumDef n ps vs), [r0, r1, r2])
       )
     , ("AxiomDef", \nodes -> do
         (n, r0) <- ref nodes (\node -> case node of NName payload -> Just payload; _ -> Nothing)
@@ -1450,7 +1469,9 @@ nodeParsers = Map.fromList
         (modu, r1) <- ref nodes (\node -> case node of NOptName payload -> Just payload; _ -> Nothing)
         (types, r2) <- entries nodes (\e -> case e of ENames k v -> Just (k, v); _ -> Nothing)
         (ctors, r3) <- entries nodes (\e -> case e of ECtor k o fs -> Just (k, (o, fs)); _ -> Nothing)
-        (generics, r4) <- entries nodes (\e -> case e of EGeneric k ps fs -> Just (k, (ps, fs)); _ -> Nothing)
+        (rawGenerics, r4) <- entries nodes (\e -> case e of EGeneric k ps fs -> Just (Left (k, (ps, fs))); EGenericEnum k ps vs -> Just (Right (k, (ps, vs))); _ -> Nothing)
+        let generics = [g | Left g <- rawGenerics]
+            genericEnums = [g | Right g <- rawGenerics]
         (invariants, r5) <- entries nodes (\e -> case e of EInvariant k vs -> Just (k, vs); _ -> Nothing)
         (traits, r6) <- entries nodes (\e -> case e of ETrait k fs -> Just (k, fs); _ -> Nothing)
         (traitParams, r7) <- entries nodes (\e -> case e of ENames k v -> Just (k, v); _ -> Nothing)
@@ -1467,7 +1488,7 @@ nodeParsers = Map.fromList
         (externs, r18) <- refNames nodes
         (templates, r19) <- entries nodes (\e -> case e of ETemplate k t -> Just (k, t); _ -> Nothing)
         (companions, r20) <- entries nodes (\e -> case e of ENames k v -> Just (k, v); _ -> Nothing)
-        pure (NInterface (InterfaceRecord pkg modu types ctors generics invariants traits traitParams functions impls assoc implArgs implBounds copies linear drops axioms proofs externs templates companions Nothing), [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20])
+        pure (NInterface (InterfaceRecord pkg modu types ctors generics genericEnums invariants traits traitParams functions impls assoc implArgs implBounds copies linear drops axioms proofs externs templates companions Nothing), [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20])
       )
     , ("NamesEntry", \nodes -> do
         (k, r0) <- refName nodes
@@ -1485,6 +1506,12 @@ nodeParsers = Map.fromList
         (ps, r1) <- refNames nodes
         (fs, r2) <- refFields nodes
         pure (NEntry (EGeneric k ps fs), [r0, r1, r2])
+      )
+    , ("GenericEnumEntry", \nodes -> do
+        (k, r0) <- refName nodes
+        (ps, r1) <- refNames nodes
+        (vs, r2) <- ref nodes (\node -> case node of NVariants payload -> Just payload; _ -> Nothing)
+        pure (NEntry (EGenericEnum k ps vs), [r0, r1, r2])
       )
     , ("InvariantEntry", \nodes -> do
         (k, r0) <- refName nodes

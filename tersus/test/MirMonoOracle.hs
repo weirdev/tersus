@@ -270,7 +270,7 @@ matchArg _ _ = []
 namedTypesByName :: Program -> Map Name Type
 namedTypesByName program = Map.fromList [(instanceName b a, TNamed b a) | ty <- allTypes, (b, a) <- subs ty]
   where
-    allTypes = [localType d | f <- progMain program : Map.elems (progFunctions program), d <- Map.elems (fnLocals f)] ++ [ty | f <- progMain program : Map.elems (progFunctions program), Just ty <- [fnReturns f]] ++ [ty | StructDecl fields <- Map.elems (progTypes program), (_, ty) <- fields] ++ [ty | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants, (_, ty) <- fields] ++ [ty | (_, fields) <- Map.elems (progGenerics program), (_, ty) <- fields]
+    allTypes = [localType d | f <- progMain program : Map.elems (progFunctions program), d <- Map.elems (fnLocals f)] ++ [ty | f <- progMain program : Map.elems (progFunctions program), Just ty <- [fnReturns f]] ++ [ty | StructDecl fields <- Map.elems (progTypes program), (_, ty) <- fields] ++ [ty | EnumDecl variants <- Map.elems (progTypes program), (_, fields) <- variants, (_, ty) <- fields] ++ [ty | (_, fields) <- Map.elems (progGenerics program), (_, ty) <- fields] ++ [ty | (_, variants) <- Map.elems (progGenericEnums program), (_, fields) <- variants, (_, ty) <- fields]
     subs ty = case ty of
         TNamed b a -> (b, a) : concat [subs u | ArgType u <- a]
         TList u -> subs u
