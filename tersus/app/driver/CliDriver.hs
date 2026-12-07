@@ -12,7 +12,7 @@ import qualified Modules
 import Native (buildExecutable, runExecutable)
 import Mir (Program)
 import MirHousekeeping (BootstrapInputs)
-import Pipeline (checkSourceInput, compileSourceInputWith)
+import Pipeline (checkSourceInput, checkSourceInputAll, compileSourceInputWith)
 import Utils
 
 runCli :: (BootstrapInputs -> Program -> IO (Result String String)) -> IO ()
@@ -29,6 +29,13 @@ runCli compileLlvm = do
             case result of
                 Error e -> failWith e
                 Ok () -> putStrLn "OK"
+        Just (_, options, CheckAll wanted, file, _) -> do
+            source <- if file == "-" then Just <$> readSourceFile file else pure Nothing
+            result <- checkSourceInputAll wanted options file source
+            case result of
+                Error e -> failWith e
+                Ok [] -> putStrLn "OK"
+                Ok refusals -> mapM_ (hPutStrLn stderr) refusals >> exitWith (ExitFailure 1)
         Just (mode, options, command, file, programArgs) -> do
             source <- if file == "-" then Just <$> readSourceFile file else pure Nothing
             result <- if makesIr command

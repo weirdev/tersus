@@ -219,6 +219,7 @@ exampleExpectations =
     , ("examples/types.tersus", ((ExpectReturn (VInt 6))))
     , ("examples/structs.tersus", ((ExpectReturn (VInt 11))))
     , ("examples/linked_list.tersus", ((ExpectReturn (VInt 9))))
+    , ("examples/stable_marriage.tersus", ((ExpectReturn (VInt 102))))
     , ("examples/enums.tersus", ((ExpectReturn (VInt 27))))
     , ("examples/traits.tersus", ((ExpectReturn (VInt 55))))
     , ("examples/addresses.tersus", ((ExpectReturn (VInt 112))))
@@ -362,7 +363,21 @@ testCliRun =
         [Ok "2", Ok "[3, 4]", Ok "true", Ok "", Ok ""]
 
 testCliCheck :: TestResult
-testCliCheck = testAssertEq (runSource Check "x = 5; affirm x = 5; return x;") (Ok "OK")
+testCliCheck =
+    testAssertEq (runSource Check "x = 5; affirm x = 5; return x;") (Ok "OK")
+        <> testAssertEq (parseCommandLine ["check", "--all", "a.tersus"]) (Just (CheckAll Nothing, "a.tersus"))
+        <> testAssertEq (parseCommandLine ["check", "--fn", "foo", "--fn", "bar", "a.tersus"]) (Just (CheckAll (Just ["foo", "bar"]), "a.tersus"))
+        <> testAssertEq (runSource (CheckAll (Just ["good"])) multiFn) (Ok "OK")
+        <> case runSource (CheckAll Nothing) multiFn of
+            Error e | "bad1" `isInfixOf` e && "bad2" `isInfixOf` e -> Nothing
+            other -> Just ("check --all should report both bad1 and bad2, got " ++ show other)
+  where
+    multiFn = unlines
+        [ "fn bad1(x: Int) -> Int [{ }] [{ affirm return > 0; }] { return x; };"
+        , "fn good(x: Int) -> Int [{ }] [{ affirm return = x; }] { return x; };"
+        , "fn bad2(x: Int) -> Int [{ }] [{ affirm return < 0; }] { return x; };"
+        , "return 0;"
+        ]
 
 -- A program with a letter that is not ASCII loads under a locale that is not UTF-8
 testCliReadsUtf8 :: Test
@@ -2069,7 +2084,7 @@ selfHostedQueryFamilies program =
                       , checkSliceStale, checkSliceEarlyStop, checkIndexWork, checkSliceConstantSeeds, checkSliceConstantSeedsCapped
                       , checkGoalTerms "Equal", checkGoalTerms "Different", checkGoalTerms "Less", checkGoalTerms "AtMost"
                       , checkExecution sliceExtensionSteps 0 (-1), checkExecution (init sliceExtensionSteps ++ [checkTerms 2 1 9]) 1 3
-                      , checkExecution (floorSteps ++ [checkLocal (termRef (-1000)) 1]) 1 (toInteger (length floorSteps))
+                      , checkExecution (floorSteps ++ [checkLocal (termRef (-1000)) 1]) 17 (toInteger (length floorSteps))
                       , checkExecution (floorSteps ++ [applyTo 2 21 50 [localRef 1], checkLocal (localRef 2) 1]) 0 (-1)
                       ])
                 ]

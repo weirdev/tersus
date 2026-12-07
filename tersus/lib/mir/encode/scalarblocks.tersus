@@ -4,7 +4,7 @@ import data::ast::ast { AstNode, AstValidation };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::tokens { integerAt, intToken, operandEnd, sliceTokens, textAt, word, wordIs };
-import mir::pack::proofs { ghostValidationAt };
+import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::encode::analysis {
     LocalBlockLiveness, aliasingOfWithConflicted, candidateModelled, candidatePlaces,
     definitelyAssigned, heldStale, invariantParents, loopRegions,
@@ -27,9 +27,10 @@ import mir::encode::loops {
     CondEntry, LoopEncoding, VariantTestInfo, blockIndexById, compareRel, encodeLoop,
     noVariantTestInfo, variantTestIn
 };
-import mir::encode::notes { maybeNotedProof };
+import mir::encode::notes { maybeNotedProof, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofs { proofCheck, proofOperand };
+import mir::encode::quantifiers { assumedForall };
 import mir::encode::references {
     ReassignedParam, RefContext, afterChange, encodeAssignRefStatement,
     encodeBorrowStatement, entryOldAndReassignedSteps,
@@ -42,7 +43,7 @@ import mir::encode::wire {
     ArenaStepsResult, BuildState, FnInfo, FnTable, LoopInfo, ProofRule, RefResult, SplitEnv, StepsResult, StorageInfo, WireVal,
     assumeStep, buildFnTable, checkStep, contextWithApps, emptyBuild, fresh, isCopyName, literalInt,
     localRef, namedFunction, operandAt, parseFnInfo, protocolStorageOf,
-    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitValidationAt, step, termRef, wData, wInt, wList
+    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, step, termRef, wData, wInt, wList
 };
 
 fn blockWire(id: Int, steps: List<WireVal>, ending: WireVal) -> WireVal ~ {
@@ -387,7 +388,16 @@ fn scalarAssignment(
     row: &List<Token>,
     acc: BlockSteps
 ) -> BlockSteps ~ {
-    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "function") || wordIs(row, 1, "proof") || wordIs(row, 1, "axiom") || wordIs(row, 1, "position") || wordIs(row, 1, "dissolve")) {
+    if wordIs(row, 0, "ghost") && wordIs(row, 1, "position") {
+        if acc.state.keepNotes && size(row) >= 4 {
+            ln = integerAt(row, size(row) - 2);
+            if ln.ok {
+                return BlockSteps { state: BuildState { currentLine: ln.value, ..acc.state }, ..acc };
+            };
+        };
+        return acc;
+    };
+    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "function") || wordIs(row, 1, "proof") || wordIs(row, 1, "axiom") || wordIs(row, 1, "dissolve")) {
         return acc;
     };
     if wordIs(row, 0, "assignref") {
@@ -697,10 +707,13 @@ fn finishScalarBlock(
             accSteps = push(accSteps, step("RequireDefined", [localRef(0)]));
         };
         env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &accState);
+        startLen = size(&accSteps);
         initial = RuleState { ok: true, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 };
         checked = functionContract(penv, fnInfo.ensuresNode, false, initial);
         if !checked.ok { return rejectedBlock(checked.extra, checked.state); };
-        return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, checked.steps, wData("ExecutionEnd::Done", [])), state: checked.state };
+        outCtx = "output contract";
+        tagged = tagStepsContext(checked.state.keepNotes, checked.steps, startLen, &outCtx);
+        return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, tagged, wData("ExecutionEnd::Done", [])), state: checked.state };
     };
     if size(row) = 2 && wordIs(row, 0, "goto") {
         target = integerAt(row, 1);
@@ -804,6 +817,15 @@ fn scalarStatement(
         chkState = checked.state;
         noted = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, proofId, chkValue);
         steps = push(appendSteps(instSteps, &chkSteps), noted);
+        term = splitTermView(&penv.baseArena, &chkExtra, proofId);
+        if term is PackTerm::Quantifier {
+            q = term as PackTerm::Quantifier;
+            kept = assumedForall(penv, chkExtra, &env, q.n, q.gs, q.b, chkState);
+            if kept.ok {
+                return BlockSteps { ok: true, extra: kept.extra, steps: appendSteps(steps, &kept.steps), state: kept.state, conditions: accConds };
+            };
+            return BlockSteps { ok: true, extra: kept.extra, steps: steps, state: kept.state, conditions: accConds };
+        };
         return BlockSteps { ok: true, extra: chkExtra, steps: steps, state: chkState, conditions: accConds };
     };
     return scalarAssignment(penv, ctx, fnInfo, row, acc);
@@ -857,6 +879,12 @@ fn afterBlockStatement(
     return acc;
 };
 
+fn tagLineSteps(acc: BlockSteps, startLen: Int) -> BlockSteps ~ {
+    if !acc.state.keepNotes || acc.state.currentLine <= 0 { return acc; };
+    ctxText = "line ".concat(String::fromInt(acc.state.currentLine));
+    return BlockSteps { steps: tagStepsContext(true, acc.steps, startLen, &ctxText), ..acc };
+};
+
 fn runBlockStatementNoLive(
     penv: &ProgramEnv,
     ctx: &ScalarContext,
@@ -865,8 +893,10 @@ fn runBlockStatementNoLive(
     acc: BlockSteps
 ) -> BlockSteps ~ {
     if !acc.ok { return acc; };
+    startLen = size(&acc.steps);
     stepped = scalarStatement(penv, ctx, fnInfo, row, acc);
-    return afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    return tagLineSteps(done, startLen);
 };
 
 fn runBlockStatement(
@@ -879,6 +909,7 @@ fn runBlockStatement(
     acc: BlockSteps
 ) -> BlockSteps ~ {
     if !acc.ok { return acc; };
+    startLen = size(&acc.steps);
     accOk = acc.ok;
     accExtra = acc.extra;
     accSteps = acc.steps;
@@ -893,7 +924,8 @@ fn runBlockStatement(
     nextSt = BuildState { hasLive: true, live: liveNow, ..st0 };
     withLive = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: nextSt, conditions: accConds };
     stepped = scalarStatement(penv, ctx, fnInfo, row, withLive);
-    return afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    return tagLineSteps(done, startLen);
 };
 
 fn finishScalarBlockAcc(

@@ -330,7 +330,7 @@ native lowering.
 
 The CLI in `app/Main.hs` drives these paths over a source file (logic in `src/Cli.hs`):
 
-- `stack run -- check <file>` parses the program, lowers it to the MIR and validates that, printing `OK` on success.
+- `stack run -- check <file>` parses the program, lowers it to the MIR and validates that, printing `OK` on success (`check --all <file>` checks every function and prints all failures; `check --fn <name> ... <file>` checks only the named functions).
 - `stack run -- run <file>` validates the program, and only if that succeeds compiles it to native code (the lowering and LLVM path of `build`, so it needs `clang`), runs the executable and prints its return value (nothing is printed when the program does not `return`). The executable is removed afterwards and its exit status is the one of `run`.
 - `stack run -- eval <file>` validates the program and runs its MIR with the reference interpreter (`MirEval`), which needs no compiler. It is what native code is tested against, and not the way a program is run.
 - `stack run -- mir <file>` validates the program, and only if that succeeds prints its MIR.

@@ -53,7 +53,7 @@ import Utils
 -- `Llvm` prints the LLVM IR of the validated program, and `Build` compiles that to the
 -- executable at the path.
 -- `Assumptions` lists what the program takes on trust, which the validator does not prove.
-data Command = Check | Run | Interpret | Mir | MirText | GhostText | Owned | Llvm | Build FilePath | Assumptions deriving (Show, Eq)
+data Command = Check | CheckAll (Maybe [String]) | Run | Interpret | Mir | MirText | GhostText | Owned | Llvm | Build FilePath | Assumptions deriving (Show, Eq)
 
 data RuntimeMode = PortableRuntime | FreestandingRuntime Bool deriving (Show, Eq)
 
@@ -64,6 +64,10 @@ usage =
         , ""
         , "Commands:"
         , "  check <file>  Parse and validate a program"
+        , "  check --all <file>"
+        , "                Validate every function in a program and report all refusals"
+        , "  check --fn <name> [--fn <name> ...] <file>"
+        , "                Validate only the named function(s) and report all refusals"
         , "  run <file> [args]"
         , "                Validate a program, compile it to native code (needs clang), run it with the arguments and print its return value"
         , "  eval <file> [args]"
@@ -88,7 +92,20 @@ usage =
 
 -- Splits the command line into a command and the file it applies to.
 parseCommandLine :: [String] -> Maybe (Command, FilePath)
-parseCommandLine ["check", file] = Just (Check, file)
+parseCommandLine ("check" : rest) = parseCheckArgs False [] rest
+  where
+    parseCheckArgs allFlag fns ("--all" : xs)
+        | not allFlag && null fns = parseCheckArgs True fns xs
+        | otherwise = Nothing
+    parseCheckArgs allFlag fns ("--fn" : name : xs)
+        | not allFlag && not (null name) = parseCheckArgs False (fns ++ [name]) xs
+        | otherwise = Nothing
+    parseCheckArgs allFlag fns [file]
+        | file == "--all" || file == "--fn" = Nothing
+        | allFlag = Just (CheckAll Nothing, file)
+        | not (null fns) = Just (CheckAll (Just fns), file)
+        | otherwise = Just (Check, file)
+    parseCheckArgs _ _ _ = Nothing
 parseCommandLine ["run", file] = Just (Run, file)
 parseCommandLine ["eval", file] = Just (Interpret, file)
 parseCommandLine ["mir", file] = Just (Mir, file)
@@ -178,6 +195,10 @@ runSourceFiles = runSourceFilesNoPrelude False
 runSourceFilesNoPrelude :: Bool -> World -> Command -> String -> Result ((String, String), [(FilePath, String)]) String
 runSourceFilesNoPrelude noPrelude world command source = case command of
     Check -> mapResult (\_ -> (("OK", ""), [])) compiled
+    CheckAll wanted -> case unsafePerformIO (checkSourceInputAll wanted Modules.defaultLoadOptions{Modules.noPrelude = noPrelude} "-" (Just source)) of
+        Error e -> Error e
+        Ok [] -> Ok (("OK", ""), [])
+        Ok refusals -> Error (intercalate "\n" refusals)
     Interpret -> compiled `bindResult` runProgramIn world
     Mir -> output renderProgram compiled
     Owned -> output renderProgram owned
@@ -201,6 +222,10 @@ runProgramIn world program =
 
 runPackageFiles :: World -> Command -> Snapshot -> Result ((String, String), [(FilePath, String)]) String
 runPackageFiles _ Check pkg = mapResult (\_ -> (("OK", ""), [])) (compileModulesToProgram pkg)
+runPackageFiles _ (CheckAll wanted) pkg = case unsafePerformIO (checkModulesAll wanted pkg) of
+    Error e -> Error e
+    Ok [] -> Ok (("OK", ""), [])
+    Ok refusals -> Error (intercalate "\n" refusals)
 runPackageFiles world Interpret pkg = compileModulesToProgram pkg `bindResult` runProgramIn world
 runPackageFiles _ Mir pkg = mapResult (\program -> ((renderProgram program, ""), [])) (compileModulesToProgram pkg)
 runPackageFiles _ Owned pkg = mapResult (\program -> ((renderProgram program, ""), [])) (compileModulesToOwned pkg)

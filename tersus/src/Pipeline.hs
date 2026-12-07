@@ -21,6 +21,8 @@ module Pipeline
     , compileModulesBootstrapWith
     , compileModulesToProgram
     , checkSourceInput
+    , checkSourceInputAll
+    , checkModulesAll
     , compileSourceInputWith
     , compileModulesToOwned
     , erasedModuleProgram
@@ -52,7 +54,7 @@ import qualified Modules as Mod
 import MirHousekeeping (eraseGhosts, insertOwnership, verifyProgram)
 import qualified MirHousekeeping as Housekeeping
 import MirEval (MirValue, runProgram)
-import ValidatorNative (validateCompiled, validateCompiledUsing, prepareCheckedBootstrap)
+import ValidatorNative (validateCompiled, validateCompiledUsing, validationRefusalsFiltered, prepareCheckedBootstrap)
 import qualified ParserSeed
 import Seed (frontendSeedOverride, selectExplicitFrontendSeed)
 import System.Environment (lookupEnv)
@@ -304,6 +306,18 @@ eraseModuleUsing erase program = erase program `bindResult` pruneProgram
 
 checkSourceInput :: Mod.LoadOptions -> FilePath -> Maybe String -> IO (Result () String)
 checkSourceInput = compileSourceInputWith (\_ _ -> pure (Ok ()))
+
+checkModulesAll :: Maybe [String] -> Mod.Snapshot -> IO (Result [String] String)
+checkModulesAll wanted pkg = case compileModulesLinked pkg of
+    Error e -> pure (Error e)
+    Ok program -> validationRefusalsFiltered wanted (oneMarkerEach program)
+
+checkSourceInputAll :: Maybe [String] -> Mod.LoadOptions -> FilePath -> Maybe String -> IO (Result [String] String)
+checkSourceInputAll wanted options file source = do
+    snapshot <- Mod.captureSnapshot options file source
+    case snapshot of
+        Left e -> pure (Error e)
+        Right pkg -> checkModulesAll wanted pkg
 
 compileSourceInputWith :: (Housekeeping.BootstrapInputs -> M.Program -> IO (Result a String))
     -> Mod.LoadOptions -> FilePath -> Maybe String -> IO (Result a String)
