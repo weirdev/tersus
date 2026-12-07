@@ -465,6 +465,8 @@ testCliConfiguredSources = TestCase "production and staged CLI resolve package a
             write (root </> "foo/api/api.tersus") "fn answer() -> Int { return 99; };"
             write standalone source
             initial <- run (config ++ ["eval", standalone]) ""
+            -- Prime tersus-fused-cli on a cold cache so its one-time emitter build notice does not appear in checkLlvm stderr.
+            _ <- runIr True (config ++ ["llvm", standalone]) ""
             write (cwdRoot </> "package.tersus") "noPrelude = true;"
             write (cwdRoot </> "provider.tersus") "fn answer() -> Int { return 42; };"
             results <- boundedConcurrently 2
@@ -475,14 +477,12 @@ testCliConfiguredSources = TestCase "production and staged CLI resolve package a
                 | (args, input, expectedCode, expectedOutput, expectedError) <- cases
                 ]
             packageEntry <- makeAbsolute "examples/modules/app/main.tersus"
-            [packageIr, stdinIr, invalidIr, proofOnlyIr] <- boundedConcurrently 2
-                [ checkLlvm Modules.defaultLoadOptions [] packageEntry Nothing ExitSuccess
-                , checkLlvm Modules.defaultLoadOptions{Modules.packageRoots = Map.singleton "vendor" vendor, Modules.noPrelude = True}
-                    config "-" (Just source) ExitSuccess
-                , checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True}
-                    ["--no-prelude"] "-" (Just badProof) (ExitFailure 1)
-                , checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True} ["--no-prelude"] "-" (Just proofOnly) ExitSuccess
-                ]
+            packageIr <- checkLlvm Modules.defaultLoadOptions [] packageEntry Nothing ExitSuccess
+            stdinIr <- checkLlvm Modules.defaultLoadOptions{Modules.packageRoots = Map.singleton "vendor" vendor, Modules.noPrelude = True}
+                config "-" (Just source) ExitSuccess
+            invalidIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True}
+                ["--no-prelude"] "-" (Just badProof) (ExitFailure 1)
+            proofOnlyIr <- checkLlvm Modules.defaultLoadOptions{Modules.noPrelude = True} ["--no-prelude"] "-" (Just proofOnly) ExitSuccess
             [legacyRefusal@(refusalCode, refusalOut, refusalErr), fusedRefusal] <- boundedConcurrently 2
                 [ runIr False ["llvm", "-"] unicodeOwnershipRefusal
                 , runIr True ["llvm", "-"] unicodeOwnershipRefusal
