@@ -21,7 +21,7 @@ import Utils (Result (..), bindResult, flatResultMap, mapResult)
 
 testMirSupport :: Test
 testMirSupport = TestList "testMirSupport"
-    [ TestList "actual tool snapshots"
+    [ TestParallel "actual tool snapshots"
         [ TestList name
             [ testCase label (inspect snapshot inspector)
             | (label, inspector) <- snapshotInspectors

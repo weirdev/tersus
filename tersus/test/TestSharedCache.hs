@@ -1308,20 +1308,19 @@ validatorCertificateRejections = do
                                     , prepareVariant "driverPrintVerdict"
                                     , pure (Ok ("wire-context", malformed, wireKey, "2"))
                                     ]
-                            results <- forM variantActions $ \makeVariant -> do
-                                variant <- makeVariant
-                                case variant of
-                                    Error e -> pure (Just e)
-                                    Ok (name, wire, key, status) -> withCacheHome $ \home -> do
-                                        let rejected = "rejected certificate " ++ name
-                                        result <- cachedProgram "validator" key "invalid validator certificate control" $ \output -> do
-                                            (exit, out, errors) <- runCommandWithInputFull "/bin/sh" ["-c", "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\"", exe] ("1\n" ++ wire)
-                                            case (exit, words (takeWhile (/= '\n') out)) of
-                                                (ExitSuccess, first : _) | first == status -> pure (Error rejected)
-                                                (ExitSuccess, "0" : _) -> writeFile output "incorrectly checked" >> pure (Ok ())
-                                                _ -> pure (Error ("certificate control failed: " ++ show exit ++ take 200 out ++ take 200 errors))
-                                        published <- doesFileExist (home </> "tersus" </> ("validator-" ++ key))
-                                        pure $ firstFailure [testAssertTrue (key /= baseKey), testAssertEq result (Error rejected), testAssertEq published False]
+                            variants <- boundedConcurrently 2 variantActions
+                            results <- forM variants $ \variant -> case variant of
+                                Error e -> pure (Just e)
+                                Ok (name, wire, key, status) -> withCacheHome $ \home -> do
+                                    let rejected = "rejected certificate " ++ name
+                                    result <- cachedProgram "validator" key "invalid validator certificate control" $ \output -> do
+                                        (exit, out, errors) <- runCommandWithInputFull "/bin/sh" ["-c", "ulimit -s unlimited 2>/dev/null || ulimit -s 65532 2>/dev/null; exec \"$0\"", exe] ("1\n" ++ wire)
+                                        case (exit, words (takeWhile (/= '\n') out)) of
+                                            (ExitSuccess, first : _) | first == status -> pure (Error rejected)
+                                            (ExitSuccess, "0" : _) -> writeFile output "incorrectly checked" >> pure (Ok ())
+                                            _ -> pure (Error ("certificate control failed: " ++ show exit ++ take 200 out ++ take 200 errors))
+                                    published <- doesFileExist (home </> "tersus" </> ("validator-" ++ key))
+                                    pure $ firstFailure [testAssertTrue (key /= baseKey), testAssertEq result (Error rejected), testAssertEq published False]
                             pure (firstFailure (supportRejection : results))
                 (Error e, _, _) -> pure (Just e)
                 (_, Error e, _) -> pure (Just e)
