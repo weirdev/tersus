@@ -7,7 +7,8 @@ import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsE
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import mir::instances::names { InstanceNameClasses };
 import mir::instances::complete { tupleArity };
-import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, Maybe, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallParts, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
+import std::core::types { Option };
+import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallParts, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
 import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, target, unref, unsizedBoxed };
 import mir::copies::proofs { rewriteCopyPayload };
@@ -306,19 +307,21 @@ fn transformEnv(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyC
             if HashMap::contains(&cx.lifted, &n) {
                 entries = push(entries, EnvEntry { name: clone(e.name), value: functionOperand(HashMap::lookup(&cx.lifted, &n, "")) });
             } else {
-                if !boundCallParts(&n).found {
+                if boundCallParts(&n) is Option::None {
                     found = instanceAtIndexed(program, &cx.instances, &n);
-                    if found.found {
+                    if found is Option::Some {
+                        fv = (found as Option::Some).value;
                         key = if size(cx.sizes) = 0 && size(cx.types) = 0 {
-                            concreteKey(&found.value)
+                            concreteKey(&fv)
                         } else {
                             args = [];
-                            for arg in &found.value.args { args = push(args, substituteArg(arg, &cx.sizes, &cx.types)); };
-                            inst = CopyInstance { function: clone(found.value.function), args: args };
+                            for arg in &fv.args { args = push(args, substituteArg(arg, &cx.sizes, &cx.types)); };
+                            inst = CopyInstance { function: clone(fv.function), args: args };
                             concreteKey(&inst)
                         };
-                        if key.found {
-                            entries = push(entries, EnvEntry { name: clone(e.name), value: functionOperand(nameOf(classes, &cx.named, &key.value)) });
+                        if key is Option::Some {
+                            kv = (key as Option::Some).value;
+                            entries = push(entries, EnvEntry { name: clone(e.name), value: functionOperand(nameOf(classes, &cx.named, &kv)) });
                         };
                     } else { entries = push(entries, clone(e)); };
                 };
@@ -359,7 +362,7 @@ fn transformConstant(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>, a
     if wordIs(row, at, "fn") {
         n = textAt(row, at + 1);
         args = emptyCopyArgs();
-        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Maybe<Int> { found: false, value: 0 }), &mut *st);
+        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::None), &mut *st);
         if (*st).error != "" { return []; };
         if t is CopyTarget::Named { return push(push([], word("fn")), name((t as CopyTarget::Named).name)); };
         (*st).error = "internal compiler error: ".concat(&n).concat(" is used as a value in ").concat(copyContextName(cx.bindings)).concat(", and it is not a function there");
@@ -479,7 +482,7 @@ fn transformTerminator(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>,
     if wordIs(&call.callee, 0, "const") && wordIs(&call.callee, 1, "fn") {
         n = textAt(&call.callee, 2);
         args = []; for a in &call.args { args = push(args, operandWith(cx.constants, a)); };
-        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Maybe<Int> { found: true, value: call.dest }), &mut *st);
+        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::Some { value: call.dest }), &mut *st);
         if (*st).error != "" { return before; };
         if t is CopyTarget::Named {
             named = t as CopyTarget::Named;
@@ -522,7 +525,7 @@ fn transformBlock(classes: &InstanceNameClasses, program: &FullProgram, bindings
                     a = operandWith(constants, sliceTokens(row, 3, size(row)));
                     concrete = substituteType(&ty, &bindings.sizes, &bindings.types);
                     args = push([], clone(a));
-                    t = collectCall(cloneTarget(classes, program, bindings, constants, fun, &concrete, &args, Maybe<Int> { found: true, value: dest }), &mut *st);
+                    t = collectCall(cloneTarget(classes, program, bindings, constants, fun, &concrete, &args, Option::Some { value: dest }), &mut *st);
                     if (*st).error != "" { return WrittenBody { blocks: blocks, arena: arena }; };
                     if t is CopyTarget::Named {
                         named = t as CopyTarget::Named;
@@ -594,7 +597,7 @@ fn inlineCall(cx: &CopyRowCx, t: &CopyTarget, args: &List<List<Token>>, st: &mut
 struct MaterializedClone { call: CopyCallRow, before: List<List<Token>> };
 fn cloneByValue(classes: &InstanceNameClasses, program: &FullProgram, ty: &List<Token>) -> Bool ~ {
     base = unref(ty);
-    if unsizedBoxed(program, &base).found { return false; };
+    if unsizedBoxed(program, &base) is Option::Some { return false; };
     if wordIs(&base, 0, "named") && tupleArity(textAt(&base, 1)) > 0 { return true; };
     if program.checked || size(program.protocols) > 0 { return inlineClone(&base) && checkedClone(classes, program, &base) = ""; };
     owner = ownerOfType(program, unref(&base));
@@ -662,8 +665,10 @@ fn materializeBoundClone(classes: &InstanceNameClasses, program: &FullProgram, c
         arg = get(&call.args, 0);
         if wordIs(arg, 0, "copy") {
             bound = boundCallParts(textAt(&call.callee, 2));
-            if bound.found && copyRoleIs(program, "Clone", &bound.value.trait) && bound.value.method = "clone" {
-                ty = contextType(cx.bindings, &bound.value.param);
+            if bound is Option::Some {
+                bv = (bound as Option::Some).value;
+                if copyRoleIs(program, "Clone", &bv.trait) && bv.method = "clone" {
+                    ty = contextType(cx.bindings, &bv.param);
                 if size(ty) > 0 {
                     local = integerAt(arg, 1).value; n = size(before);
                     for i in 0..n {
@@ -684,6 +689,7 @@ fn materializeBoundClone(classes: &InstanceNameClasses, program: &FullProgram, c
                             return MaterializedClone { call: call, before: before };
                         };
                     };
+                };
                 };
             };
         };
