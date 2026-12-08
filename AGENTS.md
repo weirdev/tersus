@@ -17,7 +17,7 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `lib/validation/`: the formal validator written in Tersus (`driver.tersus` entry). Certified by a fresh 3-side self-check (physical `std::core` storage, validator's own unpruned source, and freestanding runtime support) before caching or trusting.
   - `lib/elaborate/`: the elaborator (type checker, resolver, module loader, and MIR lowerer) written in Tersus (`elaborate.tersus` entry, importing `lib/parser/syntax/` and `lib/data/`).
   - `lib/mir/`: the native MIR passes (`emit`, `link`, `moves`, `lists`, `mono`, `validationmono`, `encode`, `ownership`, `opt`, `erase`, `verify`, `full`, `instances`) dispatched from `lib/mir/emit/emit.tersus`.
-  - `lib/data/`: shared token, type, and AST codecs plus `builtins.ast`.
+  - `lib/data/`: shared token, type, and AST codecs.
   - `lib/parser/`: parser grammar (`syntax/`), imported in process by `lib/elaborate/`.
 - `tersus/bootstrap/`:
   - `frontend.sha256`, `emitter.sha256`, `runtime.sha256`, `compiler.sha256`: SHA-256 pins of the pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`).
