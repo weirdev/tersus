@@ -1,0 +1,494 @@
+import std::core::ownership { Clone };
+import std::atomic::atomic { AtomicU32, Ordering, CmpXchg, spinHint };
+import std::sys::linux { errTimedOut };
+import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
+
+// ---- Mutex<T> (3-state futex: 0 = unlocked, 1 = locked uncontended, 2 = locked contended) ----
+
+linear struct MutexToken {
+    stateAddr: Int,
+    backend: WaitBackend,
+};
+
+linear enum TryMutexToken {
+    Acquired { token: MutexToken },
+    Busy,
+};
+
+impl TryMutexToken {
+    fn withAcquired<R, F: FnOnce(MutexToken) -> R>(self: Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        match self {
+            TryMutexToken::Acquired { token: tok } => { return f(tok); },
+            TryMutexToken::Busy => { return onBusy; },
+        };
+        return onBusy;
+    };
+};
+
+fn mutexLockAddr(stateAddr: Int, backend: WaitBackend) -> MutexToken [{ }] [{ }] ~ {
+    // Fast path: 0 -> 1 with Acquire
+    old = intrinsic::atomicCmpXchg32(stateAddr, 0, 1, 1, 0);
+    if old = 0 {
+        return MutexToken { stateAddr: stateAddr, backend: backend };
+    };
+    // Short adaptive spin before parking in the OS/backend
+    c = old;
+    spins = 0;
+    while c = 1 && spins < 40 [{ affirm spins >= 0; affirm spins <= 40; }] shrinks 40 - spins {
+        d = spinHint();
+        c = intrinsic::atomicLoad32(stateAddr, 0);
+        if c = 0 {
+            got = intrinsic::atomicCmpXchg32(stateAddr, 0, 1, 1, 0);
+            if got = 0 {
+                return MutexToken { stateAddr: stateAddr, backend: backend };
+            };
+            c = got;
+        };
+        spins = spins + 1;
+    };
+    // Contended path: mark state = 2 (waiters present) and park while state == 2
+    if c != 2 {
+        c = intrinsic::atomicRmw32(stateAddr, 0, 2, 1);
+    };
+    while c != 0 [{ }] ~ {
+        d = waitWordWith(backend, stateAddr, 2);
+        c = intrinsic::atomicRmw32(stateAddr, 0, 2, 1);
+    };
+    return MutexToken { stateAddr: stateAddr, backend: backend };
+};
+
+fn mutexTryLockAddr(stateAddr: Int, backend: WaitBackend) -> TryMutexToken [{ }] [{ }] {
+    old = intrinsic::atomicCmpXchg32(stateAddr, 0, 1, 1, 0);
+    if old = 0 {
+        return TryMutexToken::Acquired { token: MutexToken { stateAddr: stateAddr, backend: backend } };
+    };
+    return TryMutexToken::Busy;
+};
+
+// Release a MutexToken; wakes one waiter if the lock was marked contended (state == 2).
+fn unlockMutex(tok: MutexToken) -> Int [{ }] [{ }] {
+    MutexToken { stateAddr: addr, backend: bk } = tok;
+    prev = intrinsic::atomicRmw32(addr, 0, 0, 2);
+    if prev = 2 {
+        return wakeOneWith(bk, addr);
+    };
+    return 0;
+};
+
+struct Mutex<T> {
+    state: AtomicU32,
+    value: T,
+    backend: WaitBackend,
+};
+
+impl<T> Mutex<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), value: value, backend: defaultBackend() };
+    };
+
+    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), value: value, backend: backend };
+    };
+
+    fn rawLock(self: &Self) -> MutexToken [{ }] [{ }] ~ {
+        return mutexLockAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn tryRawLock(self: &Self) -> TryMutexToken [{ }] [{ }] {
+        return mutexTryLockAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn withLock<R, F: FnOnce(&mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        res = f(&mut (*self).value);
+        d = unlockMutex(tok);
+        return res;
+    };
+
+    fn set(self: &mut Self, value: T) -> Int [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        (*self).value = value;
+        return unlockMutex(tok);
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        Mutex { state: ignoredState, value: v, backend: ignoredBackend } = self;
+        return v;
+    };
+};
+
+impl<T: Clone> Mutex<T> {
+    fn get(self: &Self) -> T [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        out = self.value.clone();
+        d = unlockMutex(tok);
+        return out;
+    };
+};
+
+// ---- RwLock<T> (writer-preferring single-word AtomicU32 futex) ----
+// Bit 31 (2147483648): WRITER_LOCKED
+// Bit 30 (1073741824): WRITER_WAITING (blocks new readers to prevent writer starvation)
+// Bits 0..29 (1073741823): active reader count
+
+fn rwWriterLocked() -> Int [{ }] [{ affirm return = 2147483648; }] { return 2147483648; };
+fn rwWriterWaiting() -> Int [{ }] [{ affirm return = 1073741824; }] { return 1073741824; };
+fn rwReaderMask() -> Int [{ }] [{ affirm return = 1073741823; }] { return 1073741823; };
+
+linear struct ReadToken {
+    stateAddr: Int,
+    backend: WaitBackend,
+};
+
+linear enum TryReadToken {
+    Acquired { token: ReadToken },
+    Busy,
+};
+
+impl TryReadToken {
+    fn withAcquired<R, F: FnOnce(ReadToken) -> R>(self: Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        match self {
+            TryReadToken::Acquired { token: tok } => { return f(tok); },
+            TryReadToken::Busy => { return onBusy; },
+        };
+        return onBusy;
+    };
+};
+
+linear struct WriteToken {
+    stateAddr: Int,
+    backend: WaitBackend,
+};
+
+linear enum TryWriteToken {
+    Acquired { token: WriteToken },
+    Busy,
+};
+
+impl TryWriteToken {
+    fn withAcquired<R, F: FnOnce(WriteToken) -> R>(self: Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        match self {
+            TryWriteToken::Acquired { token: tok } => { return f(tok); },
+            TryWriteToken::Busy => { return onBusy; },
+        };
+        return onBusy;
+    };
+};
+
+fn rwTryReadAddr(stateAddr: Int, backend: WaitBackend) -> TryReadToken [{ }] [{ }] {
+    cur = intrinsic::atomicLoad32(stateAddr, 0);
+    if intrinsic::bitAnd(cur, rwWriterLocked() + rwWriterWaiting()) != 0 {
+        return TryReadToken::Busy;
+    };
+    readers = intrinsic::bitAnd(cur, rwReaderMask());
+    if readers >= rwReaderMask() {
+        return TryReadToken::Busy;
+    };
+    old = intrinsic::atomicCmpXchg32(stateAddr, cur, cur + 1, 1, 0);
+    if old = cur {
+        return TryReadToken::Acquired { token: ReadToken { stateAddr: stateAddr, backend: backend } };
+    };
+    return TryReadToken::Busy;
+};
+
+fn rwReadLockAddr(stateAddr: Int, backend: WaitBackend) -> ReadToken [{ }] [{ }] ~ {
+    acquired = 0;
+    while acquired = 0 [{ }] ~ {
+        cur = intrinsic::atomicLoad32(stateAddr, 0);
+        if intrinsic::bitAnd(cur, rwWriterLocked() + rwWriterWaiting()) != 0 {
+            d = waitWordWith(backend, stateAddr, cur);
+        } else {
+            readers = intrinsic::bitAnd(cur, rwReaderMask());
+            if readers < rwReaderMask() {
+                old = intrinsic::atomicCmpXchg32(stateAddr, cur, cur + 1, 1, 0);
+                if old = cur {
+                    acquired = 1;
+                };
+            } else {
+                d = spinHint();
+            };
+        };
+    };
+    return ReadToken { stateAddr: stateAddr, backend: backend };
+};
+
+fn unlockRead(tok: ReadToken) -> Int [{ }] [{ }] {
+    ReadToken { stateAddr: addr, backend: bk } = tok;
+    prev = intrinsic::atomicRmw32(addr, 2, 1, 2);
+    // If this was the last active reader and a writer is waiting, wake waiters
+    if intrinsic::bitAnd(prev, rwReaderMask()) = 1 && intrinsic::bitAnd(prev, rwWriterWaiting()) != 0 {
+        return wakeAllWith(bk, addr);
+    };
+    return 0;
+};
+
+fn rwTryWriteAddr(stateAddr: Int, backend: WaitBackend) -> TryWriteToken [{ }] [{ }] {
+    old = intrinsic::atomicCmpXchg32(stateAddr, 0, rwWriterLocked(), 1, 0);
+    if old = 0 {
+        return TryWriteToken::Acquired { token: WriteToken { stateAddr: stateAddr, backend: backend } };
+    };
+    return TryWriteToken::Busy;
+};
+
+fn rwWriteLockAddr(stateAddr: Int, backend: WaitBackend) -> WriteToken [{ }] [{ }] ~ {
+    // Fast path: uncontended 0 -> WRITER_LOCKED
+    old = intrinsic::atomicCmpXchg32(stateAddr, 0, rwWriterLocked(), 1, 0);
+    if old = 0 {
+        return WriteToken { stateAddr: stateAddr, backend: backend };
+    };
+    acquired = 0;
+    while acquired = 0 [{ }] ~ {
+        cur = intrinsic::atomicLoad32(stateAddr, 0);
+        if cur = 0 || cur = rwWriterWaiting() {
+            got = intrinsic::atomicCmpXchg32(stateAddr, cur, rwWriterLocked(), 1, 0);
+            if got = cur {
+                acquired = 1;
+            };
+        } else {
+            if intrinsic::bitAnd(cur, rwWriterWaiting()) = 0 {
+                marked = intrinsic::bitOr(cur, rwWriterWaiting());
+                got = intrinsic::atomicCmpXchg32(stateAddr, cur, marked, 0, 0);
+                if got = cur {
+                    d = waitWordWith(backend, stateAddr, marked);
+                };
+            } else {
+                d = waitWordWith(backend, stateAddr, cur);
+            };
+        };
+    };
+    return WriteToken { stateAddr: stateAddr, backend: backend };
+};
+
+fn unlockWrite(tok: WriteToken) -> Int [{ }] [{ }] {
+    WriteToken { stateAddr: addr, backend: bk } = tok;
+    d = intrinsic::atomicStore32(addr, 0, 2);
+    return wakeAllWith(bk, addr);
+};
+
+struct RwLock<T> {
+    state: AtomicU32,
+    value: T,
+    backend: WaitBackend,
+};
+
+impl<T> RwLock<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), value: value, backend: defaultBackend() };
+    };
+
+    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), value: value, backend: backend };
+    };
+
+    fn rawReadLock(self: &Self) -> ReadToken [{ }] [{ }] ~ {
+        return rwReadLockAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn tryRawReadLock(self: &Self) -> TryReadToken [{ }] [{ }] {
+        return rwTryReadAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn rawWriteLock(self: &Self) -> WriteToken [{ }] [{ }] ~ {
+        return rwWriteLockAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn tryRawWriteLock(self: &Self) -> TryWriteToken [{ }] [{ }] {
+        return rwTryWriteAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn withRead<R, F: FnOnce(&T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] ~ {
+        tok = rwReadLockAddr(self.state.rawAddr(), self.backend);
+        res = f(&self.value);
+        d = unlockRead(tok);
+        return res;
+    };
+
+    fn withWrite<R, F: FnOnce(&mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] ~ {
+        tok = rwWriteLockAddr(self.state.rawAddr(), self.backend);
+        res = f(&mut (*self).value);
+        d = unlockWrite(tok);
+        return res;
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        RwLock { state: ignoredState, value: v, backend: ignoredBackend } = self;
+        return v;
+    };
+};
+
+// ---- CondVar (sequence-counter futex) ----
+
+linear struct CondWaitResult {
+    token: MutexToken,
+    timedOut: Bool,
+};
+
+impl CondWaitResult {
+    fn intoParts(self: Self) -> (MutexToken, Bool) [{ }] [{ }] {
+        CondWaitResult { token: tok, timedOut: to } = self;
+        return (tok, to);
+    };
+};
+
+struct CondVar {
+    seq: AtomicU32,
+    backend: WaitBackend,
+};
+
+impl CondVar {
+    fn new() -> Self [{ }] [{ }] {
+        return Self { seq: AtomicU32::new(0), backend: defaultBackend() };
+    };
+
+    fn withBackend(backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { seq: AtomicU32::new(0), backend: backend };
+    };
+
+    fn notifyOne(self: &Self) -> Int [{ }] [{ }] {
+        d = self.seq.fetchAdd(1, Ordering::Release);
+        return wakeOneWith(self.backend, self.seq.rawAddr());
+    };
+
+    fn notifyAll(self: &Self) -> Int [{ }] [{ }] {
+        d = self.seq.fetchAdd(1, Ordering::Release);
+        return wakeAllWith(self.backend, self.seq.rawAddr());
+    };
+
+    fn wait(self: &Self, tok: MutexToken) -> MutexToken [{ }] [{ }] ~ {
+        MutexToken { stateAddr: lockAddr, backend: lockBk } = tok;
+        s = self.seq.load(Ordering::Relaxed);
+        prev = intrinsic::atomicRmw32(lockAddr, 0, 0, 2);
+        if prev = 2 { d0 = wakeOneWith(lockBk, lockAddr); };
+        d1 = waitWordWith(self.backend, self.seq.rawAddr(), s);
+        return mutexLockAddr(lockAddr, lockBk);
+    };
+
+    fn waitTimeout(self: &Self, tok: MutexToken, timeoutNs: Int) -> CondWaitResult [{ affirm timeoutNs >= 0; }] [{ }] ~ {
+        MutexToken { stateAddr: lockAddr, backend: lockBk } = tok;
+        s = self.seq.load(Ordering::Relaxed);
+        prev = intrinsic::atomicRmw32(lockAddr, 0, 0, 2);
+        if prev = 2 { d0 = wakeOneWith(lockBk, lockAddr); };
+        r = waitWordTimeoutWith(self.backend, self.seq.rawAddr(), s, timeoutNs);
+        reacquired = mutexLockAddr(lockAddr, lockBk);
+        return CondWaitResult { token: reacquired, timedOut: r = errTimedOut() };
+    };
+
+    fn waitWhile<T, P: Fn(&T) -> Bool>(self: &Self, m: &Mutex<T>, tok: MutexToken, pred: P) -> MutexToken [{ }] [{ }] ~ {
+        cur = tok;
+        while pred(&m.value) [{ }] ~ {
+            cur = self.wait(cur);
+        };
+        return cur;
+    };
+};
+
+// ---- OnceCell<T> (lock-free Acquire-load fast path once initialized) ----
+// State: 0 = EMPTY, 1 = INIT, 2 = READY, 3 = INIT_CONTENDED
+
+enum OnceValue<T> {
+    Empty,
+    Value { value: T },
+};
+
+struct OnceCell<T> {
+    state: AtomicU32,
+    slot: OnceValue<T>,
+    backend: WaitBackend,
+};
+
+impl<T> OnceCell<T> {
+    fn new() -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), slot: OnceValue::Empty, backend: defaultBackend() };
+    };
+
+    fn withBackend(backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), slot: OnceValue::Empty, backend: backend };
+    };
+
+    fn isInitialized(self: &Self) -> Bool [{ }] [{ }] {
+        return self.state.load(Ordering::Acquire) = 2;
+    };
+
+    fn withRef<R, F: FnOnce(&T) -> R>(self: &Self, fallback: R, f: F) -> R [{ }] [{ }] {
+        if self.state.load(Ordering::Acquire) != 2 {
+            return fallback;
+        };
+        match self.slot {
+            OnceValue::Value { value: v } => { return f(v); },
+            OnceValue::Empty => { return fallback; },
+        };
+        return fallback;
+    };
+
+    fn set(self: &mut Self, value: T) -> Bool [{ }] [{ }] {
+        c = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+        if !c.ok {
+            return false;
+        };
+        (*self).slot = OnceValue::Value { value: value };
+        prev = self.state.swap(2, Ordering::Release);
+        if prev = 3 {
+            d = wakeAllWith(self.backend, self.state.rawAddr());
+        };
+        return true;
+    };
+
+    fn getOrInit<R, I: FnOnce() -> T, F: FnOnce(&T) -> R>(self: &mut Self, init: I, f: F) -> R [{ }] [{ }] ~ {
+        // Lock-free fast path
+        if self.state.load(Ordering::Acquire) = 2 {
+            match self.slot {
+                OnceValue::Value { value: v } => { return f(v); },
+                OnceValue::Empty => { },
+            };
+        };
+        c = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+        if c.ok {
+            v = init();
+            res = f(&v);
+            (*self).slot = OnceValue::Value { value: v };
+            prev = self.state.swap(2, Ordering::Release);
+            if prev = 3 {
+                d = wakeAllWith(self.backend, self.state.rawAddr());
+            };
+            return res;
+        };
+        // Another thread is initializing; wait until state == 2
+        cur = c.value;
+        while cur != 2 [{ }] ~ {
+            if cur = 1 {
+                m = self.state.compareExchange(1, 3, Ordering::Relaxed, Ordering::Relaxed);
+                cur = if m.ok { 3 } else { m.value };
+            };
+            if cur = 3 {
+                d = waitWordWith(self.backend, self.state.rawAddr(), 3);
+            };
+            cur = self.state.load(Ordering::Acquire);
+        };
+        match self.slot {
+            OnceValue::Value { value: val } => { return f(val); },
+            OnceValue::Empty => { },
+        };
+        v2 = init();
+        res2 = f(&v2);
+        (*self).slot = OnceValue::Value { value: v2 };
+        return res2;
+    };
+
+    fn intoInner(self: Self) -> OnceValue<T> [{ }] [{ }] {
+        OnceCell { state: ignoredState, slot: s, backend: ignoredBackend } = self;
+        return s;
+    };
+};
+
+impl<T: Clone> OnceCell<T> {
+    fn getCloned(self: &Self) -> OnceValue<T> [{ }] [{ }] {
+        if self.state.load(Ordering::Acquire) != 2 {
+            return OnceValue::Empty;
+        };
+        match self.slot {
+            OnceValue::Value { value: v } => { return OnceValue::Value { value: v.clone() }; },
+            OnceValue::Empty => { return OnceValue::Empty; },
+        };
+        return OnceValue::Empty;
+    };
+};
