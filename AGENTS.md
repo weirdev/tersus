@@ -18,14 +18,14 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `lib/elaborate/`: the elaborator (type checker, resolver, module loader, and MIR lowerer) written in Tersus (`elaborate.tersus` entry, importing `lib/parser/syntax/` and `lib/data/`).
   - `lib/mir/`: the native MIR passes (`emit`, `link`, `moves`, `lists`, `mono`, `validationmono`, `encode`, `ownership`, `opt`, `erase`, `verify`, `full`, `instances`) dispatched from `lib/mir/emit/emit.tersus`.
   - `lib/data/`: shared token, type, and AST codecs plus `builtins.ast`.
-  - `lib/parser/` and `lib/ast_reader/`: standalone parser and AST reader packages.
+  - `lib/parser/`: parser grammar (`syntax/`), imported in process by `lib/elaborate/`.
 - `tersus/bootstrap/`:
   - `frontend.sha256`, `emitter.sha256`, `runtime.sha256`, `compiler.sha256`: SHA-256 pins of the pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`).
   - `entry_fast.ll`: freestanding Linux x86-64 `_start` entry shim.
   - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `compiler.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
 - `tersus/examples/`: example Tersus programs checked by `tests/corpus/examples.tests`.
 - `tersus/tests/`:
-  - `tests/corpus/*.tests`: 30 byte-counted declarative test suites (4,090 cases; format in `tests/FORMAT.md`).
+  - `tests/corpus/*.tests`: 31 byte-counted declarative test suites (format in `tests/FORMAT.md`).
   - `tests/integration/*.tersus`: native Tersus integration tests (freestanding allocators/SHA-256/memfd, ELF audit, Unicode parser classifier, `E0`/`F0` pass contracts, CLI and seed-mismatch refusal).
 
 ## Build, Test, and Development Commands
