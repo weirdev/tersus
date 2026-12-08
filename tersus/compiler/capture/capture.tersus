@@ -1,0 +1,372 @@
+import compiler::os { DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName, isDir, isFile, joinPath, listDirectory, normalizePath, readFdAll, readFileAll, sortStrings };
+
+struct PkgRoot { name: String, path: String };
+impl Clone for PkgRoot { };
+
+struct CaptureOpts {
+    noPrelude: Bool,
+    stdRoot: String,
+    builtinsPath: String,
+    pkgRoots: List<PkgRoot>,
+    catalog: String
+};
+impl Clone for CaptureOpts { };
+
+struct DirNode { subdirs: List<String>, files: List<String> };
+impl Clone for DirNode { };
+
+struct CaptureOut { ok: Bool, error: String, request: String };
+impl Clone for CaptureOut { };
+
+fn captureErr(msg: String) -> CaptureOut ~ {
+    return CaptureOut { ok: false, error: msg, request: "" };
+};
+
+fn quoteWire(s: &String) -> String ~ {
+    let out: List<Byte> = push([], toByte(34));
+    for b in &s.bytes {
+        c = toInt(b);
+        if c = 34 || c = 92 {
+            out = push(out, toByte(92));
+        };
+        out = push(out, b);
+    };
+    out = push(out, toByte(34));
+    return String::fromBytes(out);
+};
+
+fn pushStr(bs: List<Byte>, s: &String) -> List<Byte> ~ {
+    for b in &s.bytes { bs = push(bs, b); };
+    return bs;
+};
+
+fn pushLine(bs: List<Byte>, s: &String) -> List<Byte> ~ {
+    bs = pushStr(bs, s);
+    return push(bs, toByte(10));
+};
+
+fn validUtf8(s: &String) -> Bool ~ {
+    n = size(&s.bytes);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(&s.bytes, i));
+        if c < 128 {
+            i = i + 1;
+        } else if c >= 194 && c <= 223 {
+            if i + 1 >= n { return false; };
+            c1 = toInt(get(&s.bytes, i + 1));
+            if c1 < 128 || c1 > 191 { return false; };
+            i = i + 2;
+        } else if c >= 224 && c <= 239 {
+            if i + 2 >= n { return false; };
+            c1 = toInt(get(&s.bytes, i + 1));
+            c2 = toInt(get(&s.bytes, i + 2));
+            if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 { return false; };
+            if c = 224 && c1 < 160 { return false; };
+            if c = 237 && c1 >= 160 { return false; };
+            i = i + 3;
+        } else if c >= 240 && c <= 244 {
+            if i + 3 >= n { return false; };
+            c1 = toInt(get(&s.bytes, i + 1));
+            c2 = toInt(get(&s.bytes, i + 2));
+            c3 = toInt(get(&s.bytes, i + 3));
+            if c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191 || c3 < 128 || c3 > 191 { return false; };
+            if c = 240 && c1 < 144 { return false; };
+            if c = 244 && c1 > 143 { return false; };
+            i = i + 4;
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+
+struct TreeAccum { ok: Bool, error: String, dirs: HashMap<String, DirNode>, files: HashMap<String, String> };
+impl Clone for TreeAccum { };
+
+fn collectTersusTree(acc: TreeAccum, realDir: &String, logicalDir: &String, depth: Int) -> TreeAccum
+[{ affirm depth >= 0; }] [{ }] ~ {
+    if !acc.ok { return acc; };
+    listing = listDirectory(realDir);
+    if !listing.ok {
+        return TreeAccum { ok: false, error: "could not list directory: ".concat(realDir), ..acc };
+    };
+    let tersusFiles: List<String> = [];
+    for f in &listing.files {
+        if f.endsWith(".tersus") {
+            tersusFiles = push(tersusFiles, f.clone());
+            fp = joinPath(realDir, f);
+            rd = readFileAll(&fp);
+            if !rd.ok {
+                return TreeAccum { ok: false, error: "could not read source file: ".concat(&fp), ..acc };
+            };
+            if !validUtf8(&rd.value) {
+                return TreeAccum { ok: false, error: "invalid UTF-8 in source file: ".concat(&fp), ..acc };
+            };
+            acc = TreeAccum { files: acc.files.insert(joinPath(logicalDir, f), rd.value), ..acc };
+        };
+    };
+    let keptSubdirs: List<String> = [];
+    if depth > 0 {
+        for sub in &listing.dirs {
+            if !sub.startsWith(".") {
+                keptSubdirs = push(keptSubdirs, sub.clone());
+                subReal = joinPath(realDir, sub);
+                subLog = joinPath(logicalDir, sub);
+                acc = collectTersusTree(acc, &subReal, &subLog, depth - 1);
+                if !acc.ok { return acc; };
+            };
+        };
+    };
+    node = DirNode { subdirs: keptSubdirs, files: tersusFiles };
+    return TreeAccum { dirs: acc.dirs.insert(logicalDir.clone(), node), ..acc };
+};
+
+fn addAncestorDirs(acc: TreeAccum, path: &String) -> TreeAccum ~ {
+    cur = dirName(path);
+    child = baseName(path);
+    going = true;
+    steps = 0;
+    while going && steps < 32 [{ affirm steps >= 0; affirm steps <= 32; }] shrinks 32 - steps {
+        if cur = "/" || cur = "." || size(&cur.bytes) = 0 {
+            going = false;
+        } else {
+            if !acc.dirs.contains(&cur) {
+                acc = TreeAccum { dirs: acc.dirs.insert(cur.clone(), DirNode { subdirs: push([], child.clone()), files: [] }), ..acc };
+            };
+            child = baseName(&cur);
+            cur = dirName(&cur);
+        };
+        steps = steps + 1;
+    };
+    return acc;
+};
+
+fn findPackageRoot(startDir: &String) -> MaybeString ~ {
+    cur = normalizePath(startDir);
+    steps = 0;
+    while steps < 32 [{ affirm steps >= 0; affirm steps <= 32; }] shrinks 32 - steps {
+        marker = joinPath(&cur, "package.tersus");
+        if isFile(&marker) {
+            return MaybeString { ok: true, value: cur };
+        };
+        parent = dirName(&cur);
+        if parent = cur {
+            return MaybeString { ok: false, value: "" };
+        };
+        cur = parent;
+        steps = steps + 1;
+    };
+    return MaybeString { ok: false, value: "" };
+};
+
+fn serializeRequest(
+    opts: &CaptureOpts,
+    hasStd: Bool,
+    entryPath: &String,
+    fromSource: Bool,
+    canonKeys: &List<String>,
+    canonVals: &List<String>,
+    dirs: &HashMap<String, DirNode>,
+    files: &HashMap<String, String>
+) -> CaptureOut ~ {
+    builtins = readFileAll(&opts.builtinsPath);
+    if !builtins.ok {
+        return captureErr("could not read builtins.ast at ".concat(&opts.builtinsPath));
+    };
+
+    let out: List<Byte> = [];
+    out = pushLine(out, "tersus-elaborate 2");
+    out = pushLine(out, "load package");
+    out = pushLine(out, "protocols 0");
+    out = pushLine(out, if opts.noPrelude { "noPrelude true" } else { "noPrelude false" });
+    out = pushLine(out, "reserving false");
+
+    // roots line
+    rCnt = String::fromInt(size(&opts.pkgRoots));
+    rLine = "roots ".concat(&rCnt);
+    for r in &opts.pkgRoots {
+        qn = quoteWire(&r.name);
+        qp = quoteWire(&r.path);
+        rLine = rLine.concat(" ").concat(&qn).concat(" ").concat(&qp);
+    };
+    out = pushLine(out, &rLine);
+    out = pushLine(out, if hasStd { "std \"<std>\"" } else { "std none" });
+
+    qe = quoteWire(entryPath);
+    eLine = "entry ".concat(&qe).concat(if fromSource { " source" } else { " file" });
+    out = pushLine(out, &eLine);
+
+    cCnt = String::fromInt(size(canonKeys));
+    cLine = "canonical ".concat(&cCnt);
+    for i in 0..size(canonKeys) {
+        if i < size(canonVals) {
+            qk = quoteWire(get(canonKeys, i));
+            qv = quoteWire(get(canonVals, i));
+            cLine = cLine.concat(" ").concat(&qk).concat(" ").concat(&qv);
+        };
+    };
+    out = pushLine(out, &cLine);
+
+    // Sort dir keys for deterministic output
+    let dKeys: List<String> = [];
+    for ent in dirs.entries() { dKeys = push(dKeys, ent.key.clone()); };
+    dKeys = sortStrings(dKeys);
+    dCnt = String::fromInt(size(&dKeys));
+    dHdr = "dirs ".concat(&dCnt);
+    out = pushLine(out, &dHdr);
+    for dk in &dKeys {
+        node = dirs.lookup(dk, DirNode { subdirs: [], files: [] });
+        qdk = quoteWire(dk);
+        sn = String::fromInt(size(&node.subdirs));
+        line = "dir ".concat(&qdk).concat(" ").concat(&sn);
+        for s in &node.subdirs { qs = quoteWire(s); line = line.concat(" ").concat(&qs); };
+        fnm = String::fromInt(size(&node.files));
+        line = line.concat(" ").concat(&fnm);
+        for f in &node.files { qf = quoteWire(f); line = line.concat(" ").concat(&qf); };
+        out = pushLine(out, &line);
+    };
+
+    // Sort file keys for deterministic output
+    let fKeys: List<String> = [];
+    for ent in files.entries() { fKeys = push(fKeys, ent.key.clone()); };
+    fKeys = sortStrings(fKeys);
+    fCnt = String::fromInt(size(&fKeys));
+    fCntLine = "files ".concat(&fCnt);
+    out = pushLine(out, &fCntLine);
+    for fk in &fKeys {
+        body = files.lookup(fk, "");
+        qfk = quoteWire(fk);
+        bl = String::fromInt(size(&body.bytes));
+        fHdr = "file ".concat(&qfk).concat(" ").concat(&bl);
+        out = pushLine(out, &fHdr);
+        out = pushStr(out, &body);
+        out = push(out, toByte(10));
+    };
+
+    out = pushLine(out, "sources 0");
+    out = pushLine(out, "builtins");
+    bLines = String::fromInt(countNewlines(&builtins.value));
+    dLine = "data ".concat(&bLines);
+    out = pushLine(out, &dLine);
+    out = pushStr(out, &builtins.value);
+    if size(&opts.catalog.bytes) > 0 {
+        out = pushStr(out, &opts.catalog);
+    };
+    return CaptureOut { ok: true, error: "", request: String::fromBytes(out) };
+};
+
+fn mountStd(acc: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
+    acc = collectTersusTree(acc, stdRoot, stdRoot, 4);
+    if !acc.ok { return acc; };
+    acc = collectTersusTree(acc, stdRoot, "<std>", 4);
+    if !acc.ok { return acc; };
+    acc = TreeAccum { dirs: acc.dirs.insert("", DirNode { subdirs: push([], "<std>"), files: [] }), ..acc };
+    acc = TreeAccum { dirs: acc.dirs.insert("/", DirNode { subdirs: [], files: [] }), ..acc };
+    return acc;
+};
+
+fn captureSourceText(opts: &CaptureOpts, sourceText: &String) -> CaptureOut ~ {
+    if !validUtf8(sourceText) {
+        return captureErr("invalid UTF-8 in source input");
+    };
+    stdAbs = absPath(&opts.stdRoot);
+    acc = TreeAccum { ok: true, error: "", dirs: HashMap::new(), files: HashMap::new() };
+    acc = mountStd(acc, &stdAbs);
+    if !acc.ok { return captureErr(acc.error); };
+
+    let cKeys: List<String> = push(push([], stdAbs.clone()), "<std>");
+    let cVals: List<String> = push(push([], "<std>"), "<std>");
+    for r in &opts.pkgRoots {
+        rAbs = absPath(&r.path);
+        acc = collectTersusTree(acc, &rAbs, &rAbs, 3);
+        if !acc.ok { return captureErr(acc.error); };
+        cKeys = push(cKeys, rAbs.clone());
+        cVals = push(cVals, rAbs);
+    };
+
+    acc = TreeAccum { files: acc.files.insert("<source>", sourceText.clone()), ..acc };
+    return serializeRequest(opts, true, "<source>", true, &cKeys, &cVals, &acc.dirs, &acc.files);
+};
+
+fn captureFileEntry(opts: &CaptureOpts, rawEntry: &String) -> CaptureOut ~ {
+    entryAbs = absPath(rawEntry);
+    if !isFile(&entryAbs) {
+        return captureErr("could not open file: ".concat(rawEntry));
+    };
+    stdAbs = absPath(&opts.stdRoot);
+    entryDir = dirName(&entryAbs);
+    pkgRoot = findPackageRoot(&entryDir);
+    hasUserStd = false;
+    if pkgRoot.ok {
+        parentDir0 = dirName(&pkgRoot.value);
+        userStdDir = joinPath(&parentDir0, "std");
+        userStdMarker = joinPath(&userStdDir, "package.tersus");
+        if userStdDir != stdAbs && isFile(&userStdMarker) {
+            hasUserStd = true;
+        };
+    };
+
+    acc = TreeAccum { ok: true, error: "", dirs: HashMap::new(), files: HashMap::new() };
+    let cKeys: List<String> = [];
+    let cVals: List<String> = [];
+    if !hasUserStd {
+        acc = mountStd(acc, &stdAbs);
+        if !acc.ok { return captureErr(acc.error); };
+        cKeys = push(push(cKeys, stdAbs.clone()), "<std>");
+        cVals = push(push(cVals, "<std>"), "<std>");
+    } else {
+        acc = TreeAccum { dirs: acc.dirs.insert("/", DirNode { subdirs: [], files: [] }), ..acc };
+    };
+
+    if pkgRoot.ok {
+        acc = collectTersusTree(acc, &pkgRoot.value, &pkgRoot.value, 3);
+        if !acc.ok { return captureErr(acc.error); };
+        cKeys = push(cKeys, pkgRoot.value.clone());
+        cVals = push(cVals, pkgRoot.value.clone());
+        // Discover sibling packages beside pkgRoot (matching Modules.hs sibling package resolution).
+        parentDir = dirName(&pkgRoot.value);
+        sibs = listDirectory(&parentDir);
+        if sibs.ok {
+            let sibNames: List<String> = [];
+            for sd in &sibs.dirs {
+                sibPath = joinPath(&parentDir, sd);
+                sibMarker = joinPath(&sibPath, "package.tersus");
+                if isFile(&sibMarker) {
+                    sibNames = push(sibNames, sd.clone());
+                    if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
+                        acc = collectTersusTree(acc, &sibPath, &sibPath, 3);
+                        if !acc.ok { return captureErr(acc.error); };
+                        cKeys = push(cKeys, sibPath.clone());
+                        cVals = push(cVals, sibPath);
+                    };
+                };
+            };
+            acc = TreeAccum { dirs: acc.dirs.insert(parentDir.clone(), DirNode { subdirs: sibNames, files: [] }), ..acc };
+        };
+    } else {
+        rd = readFileAll(&entryAbs);
+        if !rd.ok { return captureErr("could not read file: ".concat(&entryAbs)); };
+        if !validUtf8(&rd.value) { return captureErr("invalid UTF-8 in file: ".concat(&entryAbs)); };
+        acc = TreeAccum { files: acc.files.insert(entryAbs.clone(), rd.value), ..acc };
+        acc = TreeAccum { dirs: acc.dirs.insert(entryDir.clone(), DirNode { subdirs: [], files: push([], baseName(&entryAbs)) }), ..acc };
+        cKeys = push(cKeys, entryDir.clone());
+        cVals = push(cVals, entryDir.clone());
+    };
+
+    for r in &opts.pkgRoots {
+        rAbs = absPath(&r.path);
+        acc = collectTersusTree(acc, &rAbs, &rAbs, 3);
+        if !acc.ok { return captureErr(acc.error); };
+        cKeys = push(cKeys, rAbs.clone());
+        cVals = push(cVals, rAbs);
+    };
+
+    return serializeRequest(opts, !hasUserStd, &entryAbs, false, &cKeys, &cVals, &acc.dirs, &acc.files);
+};
+
+fn captureStdin(opts: &CaptureOpts) -> CaptureOut ~ {
+    rd = readFdAll(0, 16777216);
+    if !rd.ok { return captureErr("could not read source from standard input"); };
+    return captureSourceText(opts, &rd.value);
+};

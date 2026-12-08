@@ -1,0 +1,139 @@
+import std::sys::linux { oRdonly, pageAlloc, pageFree, sysClose, sysOpenAt, sysWriteAll };
+import std::sys::runtime { rtEntryFinish };
+import compiler::elf { AuditResult, auditElfFd, auditElfPath };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL elf_audit_test: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn memfdWith(bytes: &List<Byte>) -> Int ~ {
+    nb = pageAlloc(4096);
+    if nb = 0 { return 0 - 1; };
+    d0 = intrinsic::rawStoreByte(nb, toByte(101));
+    d1 = intrinsic::rawStoreByte(nb + 1, toByte(0));
+    fd = intrinsic::syscall2(319, nb, 1);
+    df = pageFree(nb, 4096);
+    if fd < 0 { return 0 - 1; };
+    n = size(bytes);
+    if n > 0 {
+        buf = pageAlloc(4096);
+        if buf = 0 { dc = sysClose(fd); return 0 - 1; };
+        for i in 0..n {
+            if i < 4096 { ds = intrinsic::rawStoreByte(buf + i, get(bytes, i)); };
+        };
+        dw = sysWriteAll(fd, buf, if n < 4096 { n } else { 4096 });
+        df2 = pageFree(buf, 4096);
+    };
+    return fd;
+};
+
+fn put8(bs: List<Byte>, off: Int, v: Int) -> List<Byte> ~ {
+    if off >= 0 && off < size(&bs) && v >= 0 && v <= 255 { bs = set(bs, off, toByte(v)); };
+    return bs;
+};
+
+fn put16(bs: List<Byte>, off: Int, v: Int) -> List<Byte> ~ {
+    bs = put8(bs, off, intrinsic::bitAnd(v, 255));
+    return put8(bs, off + 1, intrinsic::bitAnd(v / 256, 255));
+};
+
+fn put32(bs: List<Byte>, off: Int, v: Int) -> List<Byte> ~ {
+    bs = put16(bs, off, intrinsic::bitAnd(v, 65535));
+    return put16(bs, off + 2, intrinsic::bitAnd(v / 65536, 65535));
+};
+
+fn minimalElfHeader() -> List<Byte> ~ {
+    let bs: List<Byte> = [];
+    for i in 0..256 { bs = push(bs, toByte(0)); };
+    bs = set(bs, 0, toByte(127));
+    bs = set(bs, 1, toByte(69));
+    bs = set(bs, 2, toByte(76));
+    bs = set(bs, 3, toByte(70));
+    bs = set(bs, 4, toByte(2)); // ELFCLASS64
+    bs = set(bs, 5, toByte(1)); // LE
+    bs = set(bs, 6, toByte(1)); // EV_CURRENT
+    bs = put16(bs, 16, 2);      // ET_EXEC
+    bs = put16(bs, 18, 62);     // EM_X86_64
+    bs = put32(bs, 20, 1);      // EV_CURRENT
+    bs = put32(bs, 32, 64);     // e_phoff = 64
+    bs = put32(bs, 40, 128);    // e_shoff = 128
+    bs = put16(bs, 52, 64);     // e_ehsize
+    bs = put16(bs, 54, 56);     // e_phentsize
+    bs = put16(bs, 56, 1);      // e_phnum
+    bs = put16(bs, 58, 64);     // e_shentsize
+    bs = put16(bs, 60, 1);      // e_shnum
+    return bs;
+};
+
+fn testAll() -> Int ~ {
+    // 1. Self binary (/proc/self/exe) MUST pass freestanding audit!
+    selfRes = auditElfPath("/proc/self/exe");
+    if !selfRes.ok { return fail("self binary failed audit: ".concat(&selfRes.error)); };
+
+    // 2. Truncated file (< 64 bytes) rejected
+    let tiny: List<Byte> = push(push([], toByte(127)), toByte(69));
+    fd1 = memfdWith(&tiny);
+    r1 = auditElfFd(fd1);
+    dc1 = sysClose(fd1);
+    if r1.ok { return fail("truncated ELF was accepted"); };
+
+    // 3. Bad magic rejected
+    badMag = put8(minimalElfHeader(), 0, 0);
+    fd2 = memfdWith(&badMag);
+    r2 = auditElfFd(fd2);
+    dc2 = sysClose(fd2);
+    if r2.ok { return fail("bad magic was accepted"); };
+
+    // 4. PIE / ET_DYN (e_type = 3) rejected
+    dynElf = put16(minimalElfHeader(), 16, 3);
+    fd3 = memfdWith(&dynElf);
+    r3 = auditElfFd(fd3);
+    dc3 = sysClose(fd3);
+    if r3.ok { return fail("ET_DYN executable was accepted"); };
+
+    // 5. Wrong arch (e_machine = 183 ARM64) rejected
+    armElf = put16(minimalElfHeader(), 18, 183);
+    fd4 = memfdWith(&armElf);
+    r4 = auditElfFd(fd4);
+    dc4 = sysClose(fd4);
+    if r4.ok { return fail("non-x86_64 ELF was accepted"); };
+
+    // 6. PT_INTERP (p_type = 3 at offset 64) rejected
+    interpElf = put32(minimalElfHeader(), 64, 3);
+    fd5 = memfdWith(&interpElf);
+    r5 = auditElfFd(fd5);
+    dc5 = sysClose(fd5);
+    if r5.ok { return fail("PT_INTERP ELF was accepted"); };
+
+    // 7. PT_DYNAMIC (p_type = 2 at offset 64) rejected
+    ptDynElf = put32(minimalElfHeader(), 64, 2);
+    fd6 = memfdWith(&ptDynElf);
+    r6 = auditElfFd(fd6);
+    dc6 = sysClose(fd6);
+    if r6.ok { return fail("PT_DYNAMIC ELF was accepted"); };
+
+    // 8. W+X PT_LOAD (p_type = 1, p_flags = 7 = R|W|X) rejected
+    wxElf = put32(put32(minimalElfHeader(), 64, 1), 68, 7);
+    fd7 = memfdWith(&wxElf);
+    r7 = auditElfFd(fd7);
+    dc7 = sysClose(fd7);
+    if r7.ok { return fail("W+X PT_LOAD ELF was accepted"); };
+
+    // 9. Missing symbol table rejected
+    noSymElf = put32(put32(minimalElfHeader(), 64, 1), 68, 5);
+    fd8 = memfdWith(&noSymElf);
+    r8 = auditElfFd(fd8);
+    dc8 = sysClose(fd8);
+    if r8.ok { return fail("ELF without symbol table was accepted"); };
+
+    // 10. Host libc binary (/bin/true or /usr/bin/clang) MUST be rejected as non-freestanding
+    hostRes = auditElfPath("/usr/bin/clang");
+    if hostRes.ok { return fail("dynamically linked /usr/bin/clang passed freestanding audit"); };
+
+    return 0;
+};
+
+rtEntryFinish(testAll());

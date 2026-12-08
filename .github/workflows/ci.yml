@@ -8,40 +8,27 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch makes the run it supersedes pointless, so stop it instead of paying for both.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  haskell:
-    name: ${{ matrix.label || format('Haskell build and tests ({0}/15)', matrix.shard) }}
+  native:
+    name: ${{ matrix.label || format('Native tests ({0}/8)', matrix.shard) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
         include:
-          - shard: 13
-            test-cache-scope: parser-bootstrap
-          - shard: 14
-            test-cache-scope: emitter-bootstrap
-          - shard: 15
-            test-cache-scope: frontend-bootstrap
-          - shard: host
-            label: Host validation (AST reader, MIR tools)
-            test-groups: testHostValidation:astReader testHostValidation:mirReader testHostValidation:mirVerify testHostValidation:mirErase
-          - shard: host-emitter
-            label: Host validation (emitter)
-            test-groups: testHostValidation:emitter
-          - shard: host-elaborator
-            label: Host validation (elaborator)
-            test-groups: testHostValidation:elaborator
-          - shard: certify
-            label: Certify the emitter association
-          - shard: association
-            label: Verify ordinary emitter selection
-    # Keep the failure bound independent of the measured turnaround target.
+          - shard: integration
+            label: Native integration and self-check
+          - shard: bootstrap-compiler
+            label: Cold bootstrap fixpoint (compiler C1==C0)
+          - shard: bootstrap-emitter
+            label: Cold bootstrap fixpoint (emitter E1==E0)
+          - shard: bootstrap-frontend
+            label: Cold bootstrap fixpoint (frontend F1==F2)
     timeout-minutes: 60
     defaults:
       run:
@@ -49,294 +36,165 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # (the toolchain: it changes only when the resolver does, so a miss here rarely rebuilds a snapshot;
-      # share one key across the matrix instead of saving 20 identical ~326 MiB copies toward the 10 GiB repo cache cap)
-      - name: Restore Stack
-        id: stack-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.stack
-          key: stack-${{ runner.os }}-${{ hashFiles('tersus/stack.yaml', 'tersus/stack.yaml.lock') }}
-          restore-keys: |
-            stack-${{ runner.os }}-${{ hashFiles('tersus/stack.yaml', 'tersus/stack.yaml.lock') }}-
-            stack-${{ runner.os }}-
+      - name: Verify zero Haskell files remain
+        if: ${{ matrix.shard == 'integration' }}
+        run: |
+          set -euo pipefail
+          hs_count=$(find . -name '*.hs' -o -name '*.hsc' -o -name '*.cabal' | wc -l)
+          echo "Haskell source files: $hs_count"
+          test "$hs_count" -eq 0
 
-      # (the package's own build output: keyed on everything it is made of and shared across shards with the same build
-      # targets so the matrix does not fill the 10 GiB cache budget and evict the emitter/tool caches below)
-      - name: Restore build output
-        id: build-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: tersus/.stack-work
-          key: stack-work-${{ runner.os }}-all-${{ hashFiles('tersus/package.yaml', 'tersus/stack.yaml', 'tersus/stack.yaml.lock', 'tersus/src/**', 'tersus/app/**', 'tersus/dev/**', 'tersus/test/**', 'tersus/lib/**', 'tersus/examples/**', 'tersus/bootstrap/**') }}
-          restore-keys: |
-            stack-work-${{ runner.os }}-all-
-
-      # `build`, `llvm` and `run` write the IR with the emitter written in Tersus (lib/mir/emit/emit.tersus), which is built with clang the first time from the seed
-      # (a release asset pinned by bootstrap/emitter.sha256, fetched and verified on first use) and kept in ~/.cache/tersus under a name made from what it is made of, so a cache entry that is out of date is only not used.
-      # This has to be restored before the tests run: the test groups build the emitter (and the programs they build with it) into the same directory, and a restore
-      # after them only ever helped the two CLI checks at the end. A restore key of an older entry is still useful, for the same reason: what it holds is named
-      # for what it is made of, so what is out of date is only not used.
-      - name: Identify runner image
-        id: runner-image
-        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the emitter and test compilation
-        id: tersus-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/tersus
-          # Keep lookups within this lane and image. The image delimiter also keeps `host`
-          # from matching `host-emitter` or `host-elaborator`.
-          key: emitter-${{ runner.os }}-shard-${{ matrix.test-cache-scope || matrix.shard }}-${{ steps.runner-image.outputs.version }}-${{ github.sha }}
-          restore-keys: |
-            emitter-${{ runner.os }}-shard-${{ matrix.test-cache-scope || matrix.shard }}-${{ steps.runner-image.outputs.version }}-
-            ${{ matrix.test-cache-scope && format('emitter-{0}-shard-{1}-{2}-', runner.os, matrix.shard, steps.runner-image.outputs.version) || '' }}
-
-      # The executables built from the pinned seeds (the emitter's and the elaborator's F0, which also serves
-      # parser requests), which every runner needs before anything else and which change only with their pin: one
-      # cache for each, so that a new pin rebuilds only its own seed, and so that what a cache saves is complete (a
-      # runner that built none of a seed saves nothing under its key, and the next runner that builds it does).
-      # (Their names say what they are made of, so a stale one is only not used.)
-      - name: Cache the emitter seed
+      - name: Cache verified bootstrap seeds
+        id: seeds-cache
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/tersus/seed-*
-            ~/.cache/tersus/tersus_rt_core_*.o
-            ~/.cache/tersus/tersus_entry_*.o
-          key: seed-emitter-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/emitter.sha256', 'tersus/bootstrap/runtime.sha256', 'tersus/src/Native.hs') }}
+          path: ~/.cache/tersus-seeds
+          key: seeds-v1-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
 
-      - name: Cache the elaborator seed
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/tersus/frontend-seed-*
-          key: seed-frontend-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/frontend.sha256', 'tersus/bootstrap/runtime.sha256', 'tersus/src/Native.hs') }}
-
-      # On master the host runner proves every function itself, so the verdicts it saves, which pull requests start
-      # from, were given by master's own code.
-      - name: Forget the restored verdicts on master
-        if: ${{ startsWith(matrix.shard, 'host') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-        run: rm -rf ~/.cache/tersus/verdicts-*
-
-      # Stack's GHC 9.6.5 links with -fuse-ld=gold, and the ubuntu-26.04 runner image has no ld.gold, so gcc
-      # reports "cannot find 'ld'". ld.bfd takes the same options, so let it answer to that name.
-      - name: Provide ld.gold
-        run: command -v ld.gold || sudo ln -s "$(command -v ld.bfd)" /usr/local/bin/ld.gold
-
-      - name: Provide lld for parallel ThinLTO
-        run: command -v ld.lld || (sudo apt-get update -qq && sudo apt-get install -y -qq lld)
-
-      - name: Build
-        run: |
-          if [[ "${{ matrix.shard }}" == "certify" ]]; then
-            stack build tersus:lib tersus:exe:emitter-seed
-          elif [[ "${{ matrix.shard }}" == "association" ]]; then
-            stack build tersus:lib tersus:exe:tersus-exe tersus:exe:emitter-seed
-          else
-            stack build tersus:lib tersus:exe:tersus-exe tersus:exe:tersus-fused-cli tersus:test:tersus-test --no-run-tests
-          fi
-
-      # Save after the ordinary build, before Verify temporarily replaces the pin.
-      - name: Save Stack
-        if: ${{ matrix.shard == 'host' && steps.stack-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.stack
-          key: ${{ steps.stack-cache.outputs.cache-primary-key }}
-
-      - name: Save build output
-        if: ${{ matrix.shard == 'host' && steps.build-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: tersus/.stack-work
-          key: ${{ steps.build-cache.outputs.cache-primary-key }}
-
-      # Warm the derived native tools in a separate short-lived process before non-bootstrap test shards and
-      # host validation so cold tool-build heap (including stage-1 emitter builds on reseed PRs) is freed
-      # before parallel workers or large host-validation programs run.
-      - name: Prime native tools
-        if: ${{ matrix.shard != 'certify' && matrix.shard != 'association' && matrix.shard != 13 && matrix.shard != 14 && matrix.shard != 15 }}
+      - name: Fetch and verify pinned LLVM seeds
         env:
-          TERSUS_TEST_WARM_TOOLS: '1'
-        run: stack test tersus:test:tersus-test --test-arguments="+RTS -N4 -qg -A128m -n4m -RTS"
-
-      # The harness prints [PASS]/[FAIL] per case and exits non-zero if any case fails. It runs each group in a process
-      # of its own, several at a time, prints [TIME] for each, and adds the results up into one Summary line;
-      # `stack test --test-arguments='-j 1'` runs the groups one at a time when a failure needs a quiet log.
-      # It loads examples/ relative to the package directory, so run from tersus/.
-      - name: Test
-        id: test
-        if: ${{ matrix.shard != 'certify' && matrix.shard != 'association' }}
-        env:
-          GHCRTS: -A32m
-          TERSUS_TEST_RTS_STATS: '1'
-          TERSUS_TEST_LIVE_DIAGNOSTICS: '1'
-          TEST_GROUPS: ${{ matrix.test-groups || format('--shard {0}/15', matrix.shard) }}
-          TEST_TIMEOUT: ${{ github.event_name == 'pull_request' && matrix.shard < 13 && '50m' || '0' }}
-          HOST_RTS: ${{ startsWith(matrix.shard, 'host') && '-c' || '' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Leave time to upload diagnostics for a timed-out ordinary PR shard.
-          timeout --kill-after=30s "$TEST_TIMEOUT" python3 dev/ci_resources.py -- /usr/bin/time -v \
-            stack test tersus:test:tersus-test --test-arguments="-j 4 $TEST_GROUPS +RTS -N2 -qg $HOST_RTS -RTS" \
-            2>&1 | tee "$RUNNER_TEMP/tersus-test.log"
-
-      - name: Retain failed test diagnostics
-        if: ${{ failure() && steps.test.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-diagnostics-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tersus-test.log
-          retention-days: 3
-
-      # (the package has two executables and `stack run` without a target runs the first of them, which is `parity`, so
-      # every check below names the command line one; without that these steps ran the parity harness instead)
-      # (on a warm ordinary shard with time to spare, avoiding a cold rebuild on the bootstrap runner)
-      - name: Check an example through the CLI
-        if: ${{ matrix.shard == 12 }}
-        run: stack run tersus-exe -- run examples/frame_facts.tersus
-
-      - name: Certify the current emitter pin
-        if: ${{ matrix.shard == 'certify' }}
-        env:
-          GHCRTS: -A128m -n4m
-        run: |
-          set -euo pipefail
-          unset TERSUS_TEST_APPROVED_BUILD_IDENTITY TERSUS_EMITTER_BUILD_MANIFEST
-          stack exec -- emitter-seed profile > "$RUNNER_TEMP/emitter-profile.txt"
-          git rev-parse HEAD > "$RUNNER_TEMP/emitter-source.txt"
-          time stack exec -- emitter-seed certify "$RUNNER_TEMP/emitter-certified.ll" "$RUNNER_TEMP/emitter-certified.pin" +RTS -A128m -n4m -qg -N4 -RTS
-
-      - name: Verify ordinary build emitter selection
-        if: ${{ matrix.shard == 'association' }}
-        env:
-          GHCRTS: -A128m -n4m
-        run: |
-          set -euo pipefail
-          unset TERSUS_TEST_APPROVED_BUILD_IDENTITY TERSUS_EMITTER_BUILD_MANIFEST
-          original="$RUNNER_TEMP/emitter-original.pin"
-          cp bootstrap/emitter.sha256 "$original"
-          trap 'cp "$original" bootstrap/emitter.sha256' EXIT
-          # This candidate is a test fixture, never the artifact adopted on master.
-          stack exec -- emitter-seed candidate-pin > "$RUNNER_TEMP/emitter-candidate.pin"
-          cache_home="${XDG_CACHE_HOME:-$HOME/.cache}"
-          # Build the two pinned seed executables and runtime objects once before launching source_home and known_home in parallel.
-          XDG_CACHE_HOME="$cache_home" stack exec -- emitter-seed warm-seeds
-          prime_seed_cache() {
-            local file name dest="$1/tersus"
-            mkdir -p "$dest"
-            for file in "$cache_home/tersus"/{seed-,frontend-seed-}* "$cache_home/tersus"/{tersus_rt_core_,tersus_entry_}*.o; do
-              name=${file##*/}
-              if [[ ($name =~ ^(seed|frontend-seed)-[0-9a-f]{16}$ && -x $file) || $name =~ ^(tersus_rt_core|tersus_entry)_[0-9a-f]+\.o$ ]] && [[ -f $file && ! -L $file ]]; then
-                cp -p -- "$file" "$dest/"
-              fi
-            done
+          mkdir -p ~/.cache/tersus-seeds
+          fetch_seed() {
+            name="$1"
+            pin=$(awk '{print $1; exit}' "bootstrap/${name}.sha256")
+            dest="$HOME/.cache/tersus-seeds/${name}-${pin}.ll"
+            if [ -f "$dest" ] && [ "$(sha256sum "$dest" | awk '{print $1}')" = "$pin" ]; then
+              echo "Cached verified seed: $name ($pin)"
+              return 0
+            fi
+            tag="bootstrap-${pin%"${pin#????????????}"}"
+            gh release download "$tag" -p "${name}.ll" -O "$dest.tmp" --clobber
+            got=$(sha256sum "$dest.tmp" | awk '{print $1}')
+            if [ "$got" != "$pin" ]; then
+              echo "SHA-256 mismatch for $name: expected $pin, got $got" >&2
+              exit 1
+            fi
+            mv "$dest.tmp" "$dest"
           }
+          fetch_seed runtime
+          fetch_seed frontend
+          fetch_seed emitter
+          fetch_seed compiler
 
-          # A stale or absent association already exercises the source route.
-          if cmp -s "$original" "$RUNNER_TEMP/emitter-candidate.pin"; then
-            printf '%s %064d\n' "$(cut -d' ' -f1 "$original")" 0 > bootstrap/emitter.sha256
-            stack build tersus:lib tersus:exe:tersus-exe tersus:exe:emitter-seed
-          fi
-          # Snapshot the source-route tersus-exe so source_home can run in parallel with the candidate-pin build and known_home.
-          cp "$(stack exec -- which tersus-exe)" "$RUNNER_TEMP/tersus-exe-source"
-          source_home="$RUNNER_TEMP/emitter-source"
-          prime_seed_cache "$source_home"
-          (time XDG_CACHE_HOME="$source_home" "$RUNNER_TEMP/tersus-exe-source" llvm examples/loops.tersus > "$RUNNER_TEMP/emitter-source.ll") &
-          source_pid=$!
-
-          cp "$RUNNER_TEMP/emitter-candidate.pin" bootstrap/emitter.sha256
-          stack build tersus:lib tersus:exe:tersus-exe tersus:exe:emitter-seed
-          known_home="$RUNNER_TEMP/emitter-known"
-          prime_seed_cache "$known_home"
-          time XDG_CACHE_HOME="$known_home" stack exec -- tersus-exe llvm examples/loops.tersus > "$RUNNER_TEMP/emitter-known.ll"
-          test -n "$(compgen -G "$known_home/tersus/seed-*")"
-          test -z "$(compgen -G "$known_home/tersus/emitter-*")"
-          XDG_CACHE_HOME="$known_home" stack exec -- emitter-seed check-validator-operation | tee "$RUNNER_TEMP/validator-operation-pin.log"
-          grep -Fx '[VALIDATOR_OPERATION_MODE] PIN' "$RUNNER_TEMP/validator-operation-pin.log"
-
-          wait "$source_pid"
-          test -n "$(compgen -G "$source_home/tersus/emitter-*")"
-          cmp "$RUNNER_TEMP/emitter-known.ll" "$RUNNER_TEMP/emitter-source.ll"
-
-          # A matching pin must not change the explicit source route used by regeneration.
-          source_exe=$(XDG_CACHE_HOME="$source_home" stack exec -- emitter-seed source-executable)
-          [[ $source_exe == "$source_home/tersus/emitter-"* && -x $source_exe ]]
-
-      - name: Retain verified ordinary emitter association
-        if: ${{ success() && matrix.shard == 'certify' }}
-        uses: actions/upload-artifact@v4
+      - name: Cache compiled native toolchain and verdicts
+        uses: actions/cache@v4
         with:
-          name: ordinary-emitter-association-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/emitter-certified.pin
-            ${{ runner.temp }}/emitter-profile.txt
-            ${{ runner.temp }}/emitter-source.txt
-          if-no-files-found: error
+          path: ~/.cache/tersus-native
+          key: native-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          restore-keys: |
+            native-${{ runner.os }}-${{ matrix.shard }}-
+            native-${{ runner.os }}-
 
-      # The command line itself (the tests call its parts): the emitter in Tersus writes the IR
-      - name: Check the emitter in Tersus through the CLI
-        if: ${{ matrix.shard == 11 }}
-        run: stack run tersus-exe -- llvm examples/loops.tersus > "$RUNNER_TEMP/tersus.ll"
+      - name: Forget restored verdicts on master push
+        if: ${{ startsWith(matrix.shard, 'bootstrap-') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        run: rm -rf ~/.cache/tersus-native/verdicts-*
 
-      # A function's verdict is kept under the build of the validator that gave it, and a run uses one build, so the
-      # verdicts under any other are never used again: keep only the newest.
-      - name: Drop the verdicts of older validators
-        if: ${{ !cancelled() && matrix.shard == 'host' }}
-        run: |
-          namespaces=(~/.cache/tersus/verdicts-*)
-          if [ -e "${namespaces[0]}" ]; then ls -dt "${namespaces[@]}" | tail -n +2 | xargs -r rm -rf; fi
-
-      # Keep successfully compiled entries even when later tests or CLI checks fail.
-      - name: Save the emitter and test compilation
-        if: ${{ !cancelled() && steps.tersus-cache.outputs.cache-hit != 'true' && steps.tersus-cache.outputs.cache-primary-key != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/tersus
-          key: ${{ steps.tersus-cache.outputs.cache-primary-key }}
-
-  # The association covers the source, so any source or seed change leaves the committed one stale. On master, commit
-  # the one shard 8 just certified for this exact commit. The pin is not hashed into it, so the commit does not stale
-  # itself, and a push made with GITHUB_TOKEN starts no new run.
-  adopt-association:
-    name: Adopt the certified emitter association
-    needs: haskell
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.haskell.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: ordinary-emitter-association-${{ github.sha }}
-          path: ${{ runner.temp }}/association
-
-      - name: Commit the association if it changed
+      - name: Cold-build freestanding native tersus binary
         run: |
           set -euo pipefail
-          certified="$RUNNER_TEMP/association/emitter-certified.pin"
-          pin=tersus/bootstrap/emitter.sha256
-          test "$(cat "$RUNNER_TEMP/association/emitter-source.txt")" = "$GITHUB_SHA"
-          read -r digest association extra < "$certified" || true
-          read -r pinned _ < "$pin" || true
-          [[ -z ${extra:-} && $digest == "$pinned" && $association =~ ^[0-9a-f]{64}$ ]]
-          if cmp -s "$certified" "$pin"; then echo "The committed association is current."; exit 0; fi
-          master_moved() { git fetch --quiet origin master && [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; }
-          if master_moved; then echo "Master moved on; its own run adopts for its source."; exit 0; fi
-          cp "$certified" "$pin"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit --quiet -m "Adopt the ordinary-CI emitter association for ${GITHUB_SHA::12}" -- "$pin"
-          git push origin HEAD:master || { master_moved && echo "Master moved on; its own run adopts for its source."; }
+          rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
+          fe_pin=$(awk '{print $1; exit}' bootstrap/frontend.sha256)
+          em_pin=$(awk '{print $1; exit}' bootstrap/emitter.sha256)
+          cp_pin=$(awk '{print $1; exit}' bootstrap/compiler.sha256)
+          {
+            echo "TERSUS_RUNTIME_SEED_FILE=$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+            echo "TERSUS_FRONTEND_SEED_FILE=$HOME/.cache/tersus-seeds/frontend-${fe_pin}.ll"
+            echo "TERSUS_SEED_FILE=$HOME/.cache/tersus-seeds/emitter-${em_pin}.ll"
+            echo "TERSUS_COMPILER_SEED_FILE=$HOME/.cache/tersus-seeds/compiler-${cp_pin}.ll"
+            echo "TERSUS_CACHE_DIR=$HOME/.cache/tersus-native"
+            echo "TERSUS_ROOT=$PWD"
+            echo "TERSUS_BIN=$PWD/tersus"
+            echo "TERSUS_VAL_WORKERS=4"
+          } >> "$GITHUB_ENV"
+          TERSUS_COMPILER_SEED_FILE="$HOME/.cache/tersus-seeds/compiler-${cp_pin}.ll" \
+          TERSUS_RUNTIME_SEED_FILE="$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll" \
+            sh bootstrap/build.sh "$PWD/tersus"
 
-  complete:
-    name: Haskell build and tests
-    needs: haskell
-    if: ${{ always() }}
+      - name: Run native corpus shard (4 parallel sub-shards per runner)
+        if: ${{ matrix.shard != 'integration' && !startsWith(matrix.shard, 'bootstrap-') }}
+        run: |
+          set -euo pipefail
+          ./tersus check examples/hello.tersus
+          base=$(( (${{ matrix.shard }} - 1) * 4 ))
+          pids=""
+          for i in 1 2 3 4; do
+            sub=$(( base + i ))
+            ./tersus test --shard "${sub}/32" tests/corpus > "/tmp/sub-${sub}.log" 2>&1 &
+            pids="$pids $!"
+          done
+          fail=0
+          for p in $pids; do
+            wait "$p" || fail=1
+          done
+          for i in 1 2 3 4; do
+            sub=$(( base + i ))
+            echo "=== sub-shard ${sub}/32 ==="
+            cat "/tmp/sub-${sub}.log"
+          done
+          exit "$fail"
+
+      - name: Run native validator self-check and integration tests
+        if: ${{ matrix.shard == 'integration' }}
+        run: |
+          set -euo pipefail
+          ./tersus validate-self
+          ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
+          ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
+          ./tersus --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
+          ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
+          ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+
+      - name: Verify compiler fixpoint (C1 == pinned C0)
+        if: ${{ matrix.shard == 'bootstrap-compiler' }}
+        run: |
+          set -euo pipefail
+          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" llvm compiler/compiler.tersus > /tmp/c1.ll
+          expected=$(awk '{print $1; exit}' bootstrap/compiler.sha256)
+          actual=$(sha256sum /tmp/c1.ll | awk '{print $1}')
+          echo "C0 (pinned): $expected"
+          echo "C1 (built):  $actual"
+          test "$actual" = "$expected"
+
+      - name: Verify emitter fixpoint (E1 == pinned E0)
+        if: ${{ matrix.shard == 'bootstrap-emitter' }}
+        run: |
+          set -euo pipefail
+          # lib/mir/emit/emit.tersus (~46 MiB IR) peaks near the 16 GiB ubuntu-latest RAM ceiling during mono-ownership-emit; add NVMe swap headroom.
+          sudo fallocate -l 12G /mnt/tersus-swapfile
+          sudo chmod 600 /mnt/tersus-swapfile
+          sudo mkswap /mnt/tersus-swapfile
+          sudo swapon /mnt/tersus-swapfile
+          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" llvm lib/mir/emit/emit.tersus > /tmp/e1.ll
+          expected=$(awk '{print $1; exit}' bootstrap/emitter.sha256)
+          actual=$(sha256sum /tmp/e1.ll | awk '{print $1}')
+          echo "E0 (pinned): $expected"
+          echo "E1 (built):  $actual"
+          test "$actual" = "$expected"
+
+      - name: Verify frontend fixpoint (F1 == F2)
+        if: ${{ matrix.shard == 'bootstrap-frontend' }}
+        run: |
+          set -euo pipefail
+          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" llvm lib/elaborate/elaborate.tersus > /tmp/f1.ll
+          f1_sha=$(sha256sum /tmp/f1.ll | awk '{print $1}')
+          echo "F1: $f1_sha"
+          # Point frontend.sha256 temporarily at F1 and verify F1 reproduces itself identically.
+          cp bootstrap/frontend.sha256 /tmp/frontend.sha256.orig
+          trap 'mv /tmp/frontend.sha256.orig bootstrap/frontend.sha256' EXIT
+          printf '%s\n' "$f1_sha" > bootstrap/frontend.sha256
+          TERSUS_FRONTEND_SEED_FILE=/tmp/f1.ll ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" llvm lib/elaborate/elaborate.tersus > /tmp/f2.ll
+          f2_sha=$(sha256sum /tmp/f2.ll | awk '{print $1}')
+          echo "F2: $f2_sha"
+          test "$f1_sha" = "$f2_sha"
+
+  ci-pass:
+    name: CI
     runs-on: ubuntu-latest
+    needs: [native]
+    if: always()
     steps:
-      - name: Require all shards to pass
-        run: test '${{ needs.haskell.result }}' = 'success'
+      - name: Require all native jobs to succeed
+        run: test "${{ needs.native.result }}" = "success"

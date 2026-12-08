@@ -1,0 +1,197 @@
+import compiler::os { ReadBytes, readFileAll, strSlice };
+
+struct TestFile { relPath: String, content: String };
+impl Clone for TestFile { };
+
+struct TestCase {
+    name: String,
+    kind: String,
+    noPrelude: Bool,
+    args: List<String>,
+    hasExpect: Bool,
+    expect: String,
+    stdinText: String,
+    hasSource: Bool,
+    source: String,
+    files: List<TestFile>,
+    dataFiles: List<TestFile>
+};
+impl Clone for TestCase { };
+
+struct ParsedCorpus { ok: Bool, error: String, cases: List<TestCase> };
+impl Clone for ParsedCorpus { };
+
+struct LineCursor { ok: Bool, line: String, next: Int };
+impl Clone for LineCursor { };
+
+struct IntParsed { ok: Bool, value: Int };
+impl Clone for IntParsed { };
+
+fn parseNonNegInt(s: &String) -> IntParsed ~ {
+    n = size(&s.bytes);
+    if n = 0 || n > 12 { return IntParsed { ok: false, value: 0 }; };
+    val = 0;
+    for i in 0..n {
+        c = toInt(get(&s.bytes, i));
+        if c < 48 || c > 57 { return IntParsed { ok: false, value: 0 }; };
+        val = val * 10 + (c - 48);
+    };
+    return IntParsed { ok: true, value: val };
+};
+
+fn nextLine(text: &String, pos: Int) -> LineCursor ~ {
+    n = size(&text.bytes);
+    if pos < 0 || pos >= n { return LineCursor { ok: false, line: "", next: pos }; };
+    i = pos;
+    while i < n && toInt(get(&text.bytes, i)) != 10 [{ affirm i >= pos; affirm i <= n; }] shrinks n - i {
+        i = i + 1;
+    };
+    line = strSlice(text, pos, i);
+    nxt = if i < n { i + 1 } else { n };
+    return LineCursor { ok: true, line: line, next: nxt };
+};
+
+fn readBlob(text: &String, pos: Int, count: Int) -> LineCursor ~ {
+    n = size(&text.bytes);
+    if pos < 0 || count < 0 || count > n - pos {
+        return LineCursor { ok: false, line: "", next: pos };
+    };
+    blob = strSlice(text, pos, pos + count);
+    after = pos + count;
+    if after < n && toInt(get(&text.bytes, after)) = 10 {
+        after = after + 1;
+    };
+    return LineCursor { ok: true, line: blob, next: after };
+};
+
+fn emptyCase(name: String) -> TestCase ~ {
+    return TestCase {
+        name: name, kind: "", noPrelude: false, args: [],
+        hasExpect: false, expect: "", stdinText: "",
+        hasSource: false, source: "", files: [], dataFiles: []
+    };
+};
+
+fn lastSpace(s: &String) -> Int ~ {
+    n = size(&s.bytes);
+    i = n;
+    while i > 0 [{ affirm i >= 0; affirm i <= n; }] shrinks i {
+        if toInt(get(&s.bytes, i - 1)) = 32 { return i - 1; };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+
+fn parseCorpusText(text: &String) -> ParsedCorpus ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    let cases: List<TestCase> = [];
+
+    // Skip leading comment/blank lines
+    skipping = true;
+    while skipping && pos < n [{ }] ~ {
+        lc = nextLine(text, pos);
+        if !lc.ok {
+            skipping = false;
+        } else if size(&lc.line.bytes) = 0 || lc.line.startsWith("#") {
+            pos = lc.next;
+        } else {
+            skipping = false;
+        };
+    };
+
+    while pos < n [{ }] ~ {
+        lc = nextLine(text, pos);
+        if !lc.ok { return ParsedCorpus { ok: true, error: "", cases: cases }; };
+        pos = lc.next;
+        if size(&lc.line.bytes) = 0 || lc.line.startsWith("#") {
+        } else if !lc.line.startsWith("CASE ") {
+            return ParsedCorpus { ok: false, error: "expected CASE header, got: ".concat(&lc.line), cases: [] };
+        } else {
+            cName = strSlice(&lc.line, 5, size(&lc.line.bytes));
+            tc = emptyCase(cName);
+            inCase = true;
+            while inCase [{ }] ~ {
+                fl = nextLine(text, pos);
+                if !fl.ok {
+                    return ParsedCorpus { ok: false, error: "unexpected EOF inside case: ".concat(&tc.name), cases: [] };
+                };
+                pos = fl.next;
+                line = fl.line;
+                if line = "END" {
+                    inCase = false;
+                } else if line.startsWith("KIND ") {
+                    tc = TestCase { kind: strSlice(&line, 5, size(&line.bytes)), ..tc };
+                } else if line = "OPT no-prelude" {
+                    tc = TestCase { noPrelude: true, ..tc };
+                } else if line.startsWith("OPT arg ") {
+                    lenStr = strSlice(&line, 8, size(&line.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad OPT arg length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated OPT arg blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { args: push(tc.args, bl.line), ..tc };
+                } else if line.startsWith("EXPECT ") {
+                    lenStr = strSlice(&line, 7, size(&line.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad EXPECT length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated EXPECT blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { hasExpect: true, expect: bl.line, ..tc };
+                } else if line.startsWith("STDIN ") {
+                    lenStr = strSlice(&line, 6, size(&line.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad STDIN length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated STDIN blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { stdinText: bl.line, ..tc };
+                } else if line.startsWith("SOURCE ") {
+                    lenStr = strSlice(&line, 7, size(&line.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad SOURCE length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated SOURCE blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { hasSource: true, source: bl.line, ..tc };
+                } else if line.startsWith("FILE ") {
+                    rest = strSlice(&line, 5, size(&line.bytes));
+                    sp = lastSpace(&rest);
+                    if sp <= 0 { return ParsedCorpus { ok: false, error: "malformed FILE line in ".concat(&tc.name), cases: [] }; };
+                    rel = strSlice(&rest, 0, sp);
+                    lenStr = strSlice(&rest, sp + 1, size(&rest.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad FILE length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated FILE blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { files: push(tc.files, TestFile { relPath: rel, content: bl.line }), ..tc };
+                } else if line.startsWith("DATA ") {
+                    rest = strSlice(&line, 5, size(&line.bytes));
+                    sp = lastSpace(&rest);
+                    if sp <= 0 { return ParsedCorpus { ok: false, error: "malformed DATA line in ".concat(&tc.name), cases: [] }; };
+                    rel = strSlice(&rest, 0, sp);
+                    lenStr = strSlice(&rest, sp + 1, size(&rest.bytes));
+                    lp = parseNonNegInt(&lenStr);
+                    if !lp.ok { return ParsedCorpus { ok: false, error: "bad DATA length in ".concat(&tc.name), cases: [] }; };
+                    bl = readBlob(text, pos, lp.value);
+                    if !bl.ok { return ParsedCorpus { ok: false, error: "truncated DATA blob in ".concat(&tc.name), cases: [] }; };
+                    pos = bl.next;
+                    tc = TestCase { dataFiles: push(tc.dataFiles, TestFile { relPath: rel, content: bl.line }), ..tc };
+                } else {
+                    return ParsedCorpus { ok: false, error: "unknown field in case ".concat(&tc.name).concat(": ").concat(&line), cases: [] };
+                };
+            };
+            cases = push(cases, tc);
+        };
+    };
+    return ParsedCorpus { ok: true, error: "", cases: cases };
+};
+
+fn loadCorpusFile(path: &String) -> ParsedCorpus ~ {
+    rd = readFileAll(path);
+    if !rd.ok { return ParsedCorpus { ok: false, error: "could not read corpus file: ".concat(path), cases: [] }; };
+    return parseCorpusText(&rd.value);
+};

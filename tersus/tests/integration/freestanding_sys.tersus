@@ -1,0 +1,116 @@
+import std::sys::alloc {
+    Arena, Fixed, arenaDestroy, arenaNew, arenaReset, arenaTryAlloc,
+    checkedAlloc, checkedFree, checkedLiveBlocks, checkedResize,
+    fixedNew, fixedRemaining, fixedReset, fixedTryAlloc,
+    systemAlloc, systemFree, systemResize
+};
+import std::sys::linux { pageAlloc, pageFree, sysClose };
+import std::sys::runtime { rtEntryFinish };
+import std::sys::sha256 { sha256BufferHex };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL freestanding_sys: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn shaHex(s: &String) -> String ~ {
+    n = size(&s.bytes);
+    mem = pageAlloc(8192);
+    if mem = 0 { return ""; };
+    for i in 0..n {
+        if i < 4096 { d = intrinsic::rawStoreByte(mem + i, get(&s.bytes, i)); };
+    };
+    rc = sha256BufferHex(mem, n, mem + 4096);
+    if rc != 0 { df = pageFree(mem, 8192); return ""; };
+    let bs: List<Byte> = [];
+    for i in 0..64 {
+        bs = push(bs, intrinsic::rawLoadByte(mem + 4096 + i));
+    };
+    df2 = pageFree(mem, 8192);
+    return String::fromBytes(bs);
+};
+
+fn testAll() -> Int ~ {
+    // 1. SHA-256 NIST vectors
+    h0 = shaHex("");
+    if h0 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+        return fail("SHA-256 empty vector mismatch: ".concat(&h0));
+    };
+    hAbc = shaHex("abc");
+    if hAbc != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+        return fail("SHA-256 'abc' vector mismatch: ".concat(&hAbc));
+    };
+    h56 = shaHex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    if h56 != "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" {
+        return fail("SHA-256 2-block vector mismatch: ".concat(&h56));
+    };
+
+    // 2. System pooled allocator + direct mmap (> 2 MiB) + resize + free
+    p1 = systemAlloc(24);
+    if p1 = 0 { return fail("systemAlloc(24) returned 0"); };
+    d1 = intrinsic::rawStoreInt(p1, 123456789);
+    if intrinsic::rawLoadInt(p1) != 123456789 { return fail("systemAlloc readback failed"); };
+    p1g = systemResize(p1, 4096);
+    if p1g = 0 || intrinsic::rawLoadInt(p1g) != 123456789 { return fail("systemResize failed"); };
+    df1 = systemFree(p1g);
+
+    pBig = systemAlloc(3145728);
+    if pBig = 0 { return fail("systemAlloc(3MiB) returned 0"); };
+    d2 = intrinsic::rawStoreInt(pBig + 3000000, 999);
+    if intrinsic::rawLoadInt(pBig + 3000000) != 999 { return fail("large mmap readback failed"); };
+    df2 = systemFree(pBig);
+
+    // 3. Checked allocator live block tracking + resize + free
+    before = checkedLiveBlocks();
+    c1 = checkedAlloc(64);
+    if c1 = 0 { return fail("checkedAlloc(64) failed"); };
+    if checkedLiveBlocks() != before + 1 { return fail("checkedLiveBlocks did not increment"); };
+    d3 = intrinsic::rawStoreInt(c1, 4242);
+    c1r = checkedResize(c1, 256);
+    if c1r = 0 || intrinsic::rawLoadInt(c1r) != 4242 { return fail("checkedResize failed"); };
+    df3 = checkedFree(c1r);
+    if checkedLiveBlocks() != before { return fail("checkedLiveBlocks did not return to baseline"); };
+
+    // 4. Arena bump allocator + bulk reset + destroy
+    ar = arenaNew(65536);
+    ap1 = arenaTryAlloc(&mut ar, 128);
+    if ap1 = 0 { return fail("arenaTryAlloc(128) failed"); };
+    d4 = intrinsic::rawStoreInt(ap1, 777);
+    if intrinsic::rawLoadInt(ap1) != 777 { return fail("arena readback failed"); };
+    dr1 = arenaReset(&mut ar);
+    ap2 = arenaTryAlloc(&mut ar, 128);
+    if ap2 = 0 { return fail("arenaTryAlloc after reset failed"); };
+    df4 = arenaDestroy(&mut ar);
+
+    // 5. Fixed allocator exhaustion + reset
+    fbuf = pageAlloc(4096);
+    if fbuf = 0 { return fail("pageAlloc for Fixed failed"); };
+    fx = fixedNew(fbuf, 1024);
+    fa = fixedTryAlloc(&mut fx, 512);
+    if fa = 0 || fixedRemaining(&fx) != 512 { return fail("fixedTryAlloc(512) failed"); };
+    fb = fixedTryAlloc(&mut fx, 2048);
+    if fb != 0 { return fail("fixedTryAlloc(2048) should fail on 1024-byte buffer"); };
+    dr2 = fixedReset(&mut fx);
+    fc = fixedTryAlloc(&mut fx, 512);
+    if fc = 0 { return fail("fixedTryAlloc after reset failed"); };
+    df5 = pageFree(fbuf, 4096);
+
+    // 6. Sealable memfd_create + F_ADD_SEALS (0xF) + F_GET_SEALS
+    nameBuf = pageAlloc(4096);
+    if nameBuf = 0 { return fail("pageAlloc failed"); };
+    ds0 = intrinsic::rawStoreByte(nameBuf, toByte(116));
+    ds1 = intrinsic::rawStoreByte(nameBuf + 1, toByte(0));
+    mfd = intrinsic::syscall2(319, nameBuf, 3);
+    df6 = pageFree(nameBuf, 4096);
+    if mfd < 0 { return fail("memfd_create failed"); };
+    sRc = intrinsic::syscall3(72, mfd, 1033, 15);
+    gRc = intrinsic::syscall3(72, mfd, 1034, 0);
+    dc = sysClose(mfd);
+    if sRc != 0 || gRc != 15 { return fail("memfd sealing failed"); };
+
+    return 0;
+};
+
+rtEntryFinish(testAll());

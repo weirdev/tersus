@@ -2,63 +2,35 @@ Well typed implementation of ideas I wrote in black FB notebook.
 
 See [LANGUAGE.md](LANGUAGE.md) for the current syntax and language constructs.
 
-[AST_DATA.md](AST_DATA.md) describes the development-stage AST data bridge:
-checked Haskell readers/writers and a Tersus typed AST reader/writer built from
-shared data modules,
-including contracts, proofs, builtin metadata and elaborated occurrence types.
-The AST format is the production parser boundary. Parsing and validation run
-in Tersus; Haskell retains type checking, lowering and the host bridges.
+Tersus is self-hosted in Tersus (`compiler/`, `lib/`). There is no Haskell
+compiler, no MIR interpreter (`MirEval`), and no C runtime dependency for
+freestanding programs (`REPLACING_HASKELL.md`).
 
-## Tests
+## Build and Tests
 
-`stack test --test-arguments='-j 4'` runs up to four group processes, each
-with its share of the processors (one Haskell capability when there are more
-groups than processes). Native, MIR emitter, MIR verifier, self-hosted
-validator, shared cache and lowered MIR tests are each split into four batches. Original names such as
-`testNative` select all four; `testNative:2/4` selects just that batch.
-`--shard k/n` intersects these selections with the full-suite shard assignment.
-Every original leaf action is retained. Native memory-limit cases stay together
-because they execute one shared file. The linked emitter checks share a single
-worker and MIR snapshot. Self-hosted query batches are independently shardable;
-each builds its interpreted validator in process to preserve sharing that the
-disk cache does not retain. The bootstrap test still runs as a single group with
-its own cold cache.
+Cold-build the freestanding native `tersus` compiler from verified LLVM IR
+seeds (`bootstrap/*.sha256`) and `clang`:
 
-Package test compilations use a lossless generic binary cache, retaining every
-contract, proof, ghost, invariant and generic field. Keys include the selected
-package sources, resolution probes, roots and unit policy, compiler/harness/codec source and version, actual selected
-Haskell package identities, parser backend and runtime seed inputs. Unknown build
-options conservatively add the compiled executable's SHA256; cross-rebuild
-source-only reuse requires an explicitly approved build manifest. Interpreted
-GHC/runghc execution bypasses this cache. Malformed, truncated, miskeyed or trailing
-input is rejected, never tried with a legacy decoder. Only successful results are
-retained; failures can be retried. See `dev/cache-codec/README.md` for measurements,
-identity policy and scoped checks. Test executables use the native cache's existing
-cross-process build lock. Group workers take the next heaviest group from one
-bounded queue; results are still printed in registration order.
+```sh
+sh bootstrap/build.sh ./tersus
+```
 
-CI uses a 16 MiB GHC nursery and sequential garbage collection (`-qg`), and
-the harness gives each group's process `-qg` too. Each group prints its processor
-time as `[CPU] <group> <s>s` and each case its time after its `[PASS]`/`[FAIL]`
-line; `dev/ci_weights.py` turns the `[CPU]` lines of CI logs into the weights
-that balance the runners. `[PEAK] <group> <own>MiB <children>MiB` gives the
-largest resident sets of a group's process and of the processes it waited for,
-which `TestScheduling.estimatedPeakMiB` has to cover. `dev/ci_resources.py` records the runner's CPU
-and memory limits; `/usr/bin/time` records the unchanged test command's resource
-use. `TERSUS_TEST_RTS_STATS=1` adds GHC allocation/GC statistics only to group
-workers, not to command-line or probe processes they launch. These diagnostics
-do not select or skip any test groups.
+Run the native test suite (4,090 corpus cases in `tests/corpus/*.tests` plus
+5 native integration suites in `tests/integration/*.tersus`):
 
-CI runs `testHostValidation` for the compiler's own programs in full, one group
-per program, and fails on any function that no longer validates. A worker logs
-`[HOST_PHASE]` with cumulative wall time and CPU time for the worker and its
-completed subprocesses, in milliseconds. The phase lines stay visible even if
-the worker times out. The verdicts are kept per function under
-the validator's build in `~/.cache/tersus`, which the runner restores and
-saves, so a pull request proves again only the functions whose data it
-changed (the programs are still compiled on every run); the runner drops the
-verdicts of older validators before saving, and on master it proves every
-function itself rather than trusting restored verdicts.
+```sh
+./tersus validate-self
+./tersus test tests/corpus
+./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
+./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
+./tersus --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
+./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
+./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+```
+
+Use `./tersus test --shard k/n tests/corpus` to shard the corpus across CI
+runners, and `./tersus bootstrap --check-fixpoints` to rebuild and verify the
+stage-1/stage-2 fixpoints (`F1 == F2`, `E1 == E2`, `C1 == C2`).
 
 ## Validator written in Tersus
 
@@ -330,7 +302,7 @@ native lowering.
 
 The CLI in `app/Main.hs` drives these paths over a source file (logic in `src/Cli.hs`):
 
-- `stack run -- check <file>` parses the program, lowers it to the MIR and validates that, printing `OK` on success (`check --all <file>` checks every function and prints all failures; `check --fn <name> ... <file>` checks only the named functions).
+- `stack run -- check <file>` parses the program, lowers it to the MIR and validates that, printing `OK` on success.
 - `stack run -- run <file>` validates the program, and only if that succeeds compiles it to native code (the lowering and LLVM path of `build`, so it needs `clang`), runs the executable and prints its return value (nothing is printed when the program does not `return`). The executable is removed afterwards and its exit status is the one of `run`.
 - `stack run -- eval <file>` validates the program and runs its MIR with the reference interpreter (`MirEval`), which needs no compiler. It is what native code is tested against, and not the way a program is run.
 - `stack run -- mir <file>` validates the program, and only if that succeeds prints its MIR.
