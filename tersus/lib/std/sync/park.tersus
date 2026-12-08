@@ -1,0 +1,122 @@
+import std::core::ownership { Clone, Copy };
+import std::eq::eq { Eq };
+import std::atomic::atomic { Ordering, spinHint };
+import std::sys::linux { sysFutexWait, sysFutexWaitTimeout, sysFutexWakeOne, sysFutexWakeAll, sysSchedYield, errAgain, errTimedOut };
+
+// Backend for blocking/waking on a 32-bit atomic word:
+//   - LinuxFutex: zero-syscall uncontended path + Linux SYS_futex sleep/wake on contention
+//   - PortableSpin: target-independent pure-LLVM atomic spin-wait with adaptive backoff
+//     (works on any LLVM target without OS syscalls)
+enum WaitBackend {
+    LinuxFutex,
+    PortableSpin,
+};
+
+impl Clone for WaitBackend { };
+impl Copy for WaitBackend { };
+impl Eq for WaitBackend { };
+
+fn defaultBackend() -> WaitBackend [{ }] [{ }] {
+    return WaitBackend::LinuxFutex;
+};
+
+fn portableSpinStep(iters: Int) -> Int [{ affirm iters >= 0; }] [{ }] {
+    i = 0;
+    while i < iters [{ affirm i >= 0; affirm i <= iters; }] shrinks iters - i {
+        d = spinHint();
+        i = i + 1;
+    };
+    return 0;
+};
+
+// Wait until the 32-bit atomic word at `addr` is no longer equal to `expected`.
+fn waitWordWith(backend: WaitBackend, addr: Int, expected: Int) -> Int [{ }] [{ }] ~ {
+    exp32 = intrinsic::bitAnd(expected, 4294967295);
+    match backend {
+        WaitBackend::LinuxFutex => {
+            return sysFutexWait(addr, exp32);
+        },
+        WaitBackend::PortableSpin => {
+            spins = 1;
+            cur = intrinsic::atomicLoad32(addr, 1);
+            if cur != exp32 { return errAgain(); };
+            while cur = exp32 [{ affirm spins >= 1; }] ~ {
+                d = portableSpinStep(spins);
+                if spins < 64 { spins = spins * 2; };
+                cur = intrinsic::atomicLoad32(addr, 1);
+            };
+            return 0;
+        },
+    };
+    return 0;
+};
+
+// Wait until the 32-bit atomic word at `addr` differs from `expected` or `timeoutNs` expires.
+// Returns 0 on wake/change, errAgain() (-11) on immediate mismatch, or errTimedOut() (-110) on timeout.
+fn waitWordTimeoutWith(backend: WaitBackend, addr: Int, expected: Int, timeoutNs: Int) -> Int [{ affirm timeoutNs >= 0; }] [{ }] {
+    exp32 = intrinsic::bitAnd(expected, 4294967295);
+    match backend {
+        WaitBackend::LinuxFutex => {
+            return sysFutexWaitTimeout(addr, exp32, timeoutNs);
+        },
+        WaitBackend::PortableSpin => {
+            cur = intrinsic::atomicLoad32(addr, 1);
+            if cur != exp32 { return errAgain(); };
+            budget = timeoutNs / 1000;
+            if budget < 1 { budget = 1; };
+            if budget > 100000 { budget = 100000; };
+            i = 0;
+            while i < budget [{ affirm i >= 0; affirm i <= budget; }] shrinks budget - i {
+                d = spinHint();
+                if intrinsic::atomicLoad32(addr, 1) != exp32 { return 0; };
+                i = i + 1;
+            };
+            return errTimedOut();
+        },
+    };
+    return 0;
+};
+
+fn wakeOneWith(backend: WaitBackend, addr: Int) -> Int [{ }] [{ }] {
+    match backend {
+        WaitBackend::LinuxFutex => { return sysFutexWakeOne(addr); },
+        WaitBackend::PortableSpin => { return 0; },
+    };
+    return 0;
+};
+
+fn wakeAllWith(backend: WaitBackend, addr: Int) -> Int [{ }] [{ }] {
+    match backend {
+        WaitBackend::LinuxFutex => { return sysFutexWakeAll(addr); },
+        WaitBackend::PortableSpin => { return 0; },
+    };
+    return 0;
+};
+
+fn yieldNowWith(backend: WaitBackend) -> Int [{ }] [{ }] {
+    match backend {
+        WaitBackend::LinuxFutex => { return sysSchedYield(); },
+        WaitBackend::PortableSpin => { return spinHint(); },
+    };
+    return 0;
+};
+
+fn waitWord(addr: Int, expected: Int) -> Int [{ }] [{ }] ~ {
+    return waitWordWith(defaultBackend(), addr, expected);
+};
+
+fn waitWordTimeout(addr: Int, expected: Int, timeoutNs: Int) -> Int [{ affirm timeoutNs >= 0; }] [{ }] {
+    return waitWordTimeoutWith(defaultBackend(), addr, expected, timeoutNs);
+};
+
+fn wakeOne(addr: Int) -> Int [{ }] [{ }] {
+    return wakeOneWith(defaultBackend(), addr);
+};
+
+fn wakeAll(addr: Int) -> Int [{ }] [{ }] {
+    return wakeAllWith(defaultBackend(), addr);
+};
+
+fn yieldNow() -> Int [{ }] [{ }] {
+    return yieldNowWith(defaultBackend());
+};
