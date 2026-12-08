@@ -1,0 +1,1747 @@
+import std::sys::io { rtArgCount, rtArgByte };
+import std::sys::linux { nrFork, sysClose, sysExit, sysGetPid };
+import std::sys::runtime { rtEntryFinish };
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { FullProgram, fullAt, printFull };
+import mir::full::read { noFull };
+import mir::full::tokens { integerAt, name, quotedAt, textAt, tokenLine, word, wordIs };
+import mir::full::write { emitFull, outputFull };
+
+import compiler::elf { AuditResult, auditElfPath };
+import compiler::os { DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Worker, absPath, captureStdoutBegin, captureStdoutEnd, closeWorker, countNewlines, dirName, ensureDir, execMemfd, getCwd, getEnv, getExePath, isDir, isFile, joinPath, listDirectory, monotonicMs, readFdAll, readFileAll, removeTree, renamePath, sha256File, sha256String, splitLines, startWorker, strSlice, stringToMemfd, trimAscii, unlinkPath, waitPidExit, writeFileAtomic, writeFileMode, callF0Worker, callE0Worker };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, captureFileEntry, captureSourceText, captureStdin, quoteWire };
+import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply };
+import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
+import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractDataRows, extractNativeStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView, prepareProofViewWithStorage };
+import compiler::backend { BackendResult, ParsedMir12, StoragePlanOut, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, planStorageLowering, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
+import compiler::bootstrap { StatusOut, Toolchain, buildAndRunIr, buildAndRunIrCaptured, initToolchain, materializeExecutable, runtimeDriverSource, statusErr, statusOk };
+import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
+
+struct ParsedFull { ok: Bool, error: String, program: FullProgram };
+impl Clone for ParsedFull { };
+
+struct LinkOut {
+    ok: Bool,
+    error: String,
+    linkedMir: String,
+    linkedProg: FullProgram,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String
+};
+impl Clone for LinkOut { };
+
+struct ProofOut {
+    ok: Bool,
+    error: String,
+    hasStorage: Bool,
+    storageProg: FullProgram
+};
+impl Clone for ProofOut { };
+
+struct ValInfo {
+    ok: Bool,
+    error: String,
+    path: String,
+    hash16: String
+};
+impl Clone for ValInfo { };
+
+struct CliArgs {
+    ok: Bool,
+    error: String,
+    cmd: String,
+    target: String,
+    output: String,
+    stdRoot: String,
+    repoRoot: String,
+    cacheDir: String,
+    noPrelude: Bool,
+    checked: Bool,
+    mirData: Bool,
+    mirGhostData: Bool,
+    checkFixpoints: Bool,
+    pkgRoots: List<PkgRoot>,
+    extraArgs: List<String>
+};
+impl Clone for CliArgs { };
+
+fn eprintLine(msg: &String) -> Int ~ {
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 0;
+};
+
+fn failLine(prefix: &String, msg: &String) -> Int ~ {
+    s = prefix.clone().concat(msg);
+    return eprintLine(&s);
+};
+
+fn getArg(idx: Int) -> String ~ {
+    let bs: List<Byte> = [];
+    i = 0;
+    going = true;
+    while going && i < 16384 [{ affirm i >= 0; affirm i <= 16384; }] ~ {
+        b = rtArgByte(idx, i);
+        if b < 0 {
+            going = false;
+        } else {
+            bs = push(bs, toByte(b));
+            i = i + 1;
+        };
+    };
+    return String::fromBytes(bs);
+};
+
+fn getAllArgs() -> List<String> ~ {
+    n = rtArgCount();
+    let out: List<String> = [];
+    if n <= 0 { return out; };
+    for i in 0..n {
+        out = push(out, getArg(i));
+    };
+    return out;
+};
+
+fn parseFullLines(lines: &List<String>) -> ParsedFull ~ {
+    let rows: List<List<Token>> = [];
+    for l in lines {
+        tok = tokenizeMir(l);
+        if !tok.ok { return ParsedFull { ok: false, error: "malformed MIR record line", program: noFull() }; };
+        rows = push(rows, tok.value);
+    };
+    parsed = fullAt(&rows);
+    if !parsed.ok { return ParsedFull { ok: false, error: "could not parse MIR3 program", program: noFull() }; };
+    return ParsedFull { ok: true, error: "", program: parsed.value };
+};
+
+fn parseFullText(text: &String) -> ParsedFull ~ {
+    lines = splitLines(text);
+    return parseFullLines(&lines);
+};
+
+fn captureFullMir(p: &FullProgram) -> StatusOut ~ {
+    cap = captureStdoutBegin();
+    if !cap.ok { return statusErr("could not capture stdout for MIR"); };
+    out = outputFull(p);
+    d = emitFull(&out);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return statusErr("could not finalize captured MIR"); };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if !rd.ok { return statusErr("could not read captured MIR"); };
+    return statusOk(rd.value);
+};
+
+fn captureErasePrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkEraseScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cap = captureStdoutBegin();
+    if !cap.ok { return statusErr("could not capture stdout for erase prep"); };
+    ok = emitMirForErase(p);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return statusErr("could not finalize erase prep"); };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if !ok || !rd.ok { return statusErr("could not emit erase prep MIR"); };
+    return statusOk(rd.value);
+};
+
+fn captureOwnershipPrep(p: &FullProgram) -> StatusOut ~ {
+    cap = captureStdoutBegin();
+    if !cap.ok { return statusErr("could not capture stdout for ownership prep"); };
+    err = emitMirForOwnership(p);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return statusErr("could not finalize ownership prep"); };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if size(&err.bytes) > 0 { return statusErr(err); };
+    if !rd.ok { return statusErr("could not read ownership prep MIR"); };
+    return statusOk(rd.value);
+};
+
+fn captureVerifyPrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkVerifyScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cap = captureStdoutBegin();
+    if !cap.ok { return statusErr("could not capture stdout for verify prep"); };
+    ok = emitMirForVerify(p);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return statusErr("could not finalize verify prep"); };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if !ok || !rd.ok { return statusErr("could not emit verify prep MIR"); };
+    return statusOk(rd.value);
+};
+
+fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
+    why = checkVerifyScope(p);
+    if size(&why.bytes) > 0 { return statusErr(why); };
+    cap = captureStdoutBegin();
+    if !cap.ok { return statusErr("could not capture stdout for emit prep"); };
+    err = emitOwnedMir1ForEmitter(p);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return statusErr("could not finalize emit prep"); };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if size(&err.bytes) > 0 { return statusErr(err); };
+    if !rd.ok { return statusErr("could not read emit prep MIR"); };
+    return statusOk(rd.value);
+};
+
+fn runE0(e0: &Worker, body: &String, label: &String) -> StatusOut ~ {
+    res = callE0Worker(e0, body);
+    if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
+    if res.code != 0 {
+        if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
+        return statusErr("emitter pass ".concat(label).concat(" exited nonzero"));
+    };
+    return statusOk(res.stdout);
+};
+
+fn buildCheckSpawnsReq(libFns: &List<String>, mir: &String) -> String ~ {
+    lcStr = String::fromInt(countNewlines(mir));
+    hdr = "pass check-spawns\nprogram ".concat(&lcStr);
+    for f in libFns {
+        qf = quoteWire(f);
+        hdr = hdr.concat(" ").concat(&qf);
+    };
+    return hdr.concat("\n").concat(mir);
+};
+
+fn isCompilerStdUnit(pkg: &String, hasSub: Bool, sub: &String) -> Bool ~ {
+    if pkg != "std" || !hasSub { return false; };
+    return sub = "core" || sub = "word" || sub = "eq" || sub = "prelude"
+        || sub = "string" || sub = "map" || sub = "set" || sub = "thread" || sub = "sys" || sub = "atomic";
+};
+
+fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String) -> LinkOut ~ {
+    bad = LinkOut { ok: false, error: "", linkedMir: "", linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: "" };
+    f0Res = callF0Worker(f0, req);
+    if !f0Res.ok { return LinkOut { error: "elaborator worker crashed or closed", ..bad }; };
+    if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
+        msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { "elaborator exited nonzero" };
+        return LinkOut { error: msg, ..bad };
+    };
+    replyLines = splitLines(&f0Res.stdout);
+    parsed = parsePackageReply(&replyLines);
+    if !parsed.ok { return LinkOut { error: parsed.error, ..bad }; };
+    nUnits = size(&parsed.units);
+    if nUnits = 0 { return LinkOut { error: "elaborator returned zero units", ..bad }; };
+
+    let libUnits: List<LinkUnit> = [];
+    let libMirs: List<String> = [];
+    let userUnits: List<LinkUnit> = [];
+    let userMirs: List<String> = [];
+    hasCore = false;
+    coreProg = noFull();
+    coreMir = "";
+
+    for u in &parsed.units {
+        uMir = captureFullMir(&u.program);
+        if !uMir.ok { return LinkOut { error: uMir.error, ..bad }; };
+        uLines = String::fromInt(countNewlines(&uMir.value));
+        finReq = "pass finish-lowered\nprogram ".concat(&uLines).concat("\n").concat(&uMir.value);
+        fin = runE0(e0, &finReq, "finish-lowered");
+        if !fin.ok { return LinkOut { error: "Lowering failed: ".concat(&fin.error), ..bad }; };
+        fp = parseFullText(&fin.value);
+        if !fp.ok { return LinkOut { error: fp.error, ..bad }; };
+        if u.pkg = "std" && u.hasSub && u.sub = "core" {
+            hasCore = true;
+            coreProg = clone(fp.program);
+            coreMir = fin.value.clone();
+        };
+        lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp.program };
+        if isCompilerStdUnit(&u.pkg, u.hasSub, &u.sub) {
+            libUnits = push(libUnits, lu);
+            libMirs = push(libMirs, fin.value);
+        } else {
+            userUnits = push(userUnits, lu);
+            userMirs = push(userMirs, fin.value);
+        };
+    };
+
+    libCount = size(&libUnits);
+    let linkUnits: List<LinkUnit> = [];
+    let finMirs: List<String> = [];
+    for lu in &libUnits { linkUnits = push(linkUnits, clone(lu)); };
+    for fm in &libMirs { finMirs = push(finMirs, fm.clone()); };
+    for lu in &userUnits { linkUnits = push(linkUnits, clone(lu)); };
+    for fm in &userMirs { finMirs = push(finMirs, fm.clone()); };
+
+    // Build pass link merge-copies request (library units first, counted by libCount)
+    nStr = String::fromInt(nUnits);
+    libStr = String::fromInt(libCount);
+    linkReq = "pass link\nmerge-copies ".concat(&nStr).concat(" ").concat(&libStr).concat(" record\n");
+    for i in 0..nUnits {
+        if i < size(&linkUnits) && i < size(&finMirs) {
+            lu = get(&linkUnits, i);
+            fm = get(&finMirs, i);
+            lc = countNewlines(fm);
+            lcStr = String::fromInt(lc);
+            uhdr = push(push([], word("unit")), name(lu.pkg.clone()));
+            if lu.hasSub {
+                uhdr = push(push(uhdr, word("some")), name(lu.sub.clone()));
+            } else {
+                uhdr = push(uhdr, word("none"));
+            };
+            uLine = tokenLine(&uhdr).concat(" ").concat(&lcStr).concat("\n");
+            linkReq = linkReq.concat(&uLine).concat(fm);
+        };
+    };
+
+    linked = runE0(e0, &linkReq, "link");
+    if !linked.ok { return LinkOut { error: linked.error, ..bad }; };
+    lp = parseFullText(&linked.value);
+    if !lp.ok { return LinkOut { error: lp.error, ..bad }; };
+
+    rcpt = checkLinkReceipt(&linkUnits, libCount, lp.program);
+    if !rcpt.ok { return LinkOut { error: rcpt.error, ..bad }; };
+
+    spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &linked.value);
+    sp = runE0(e0, &spReq, "check-spawns");
+    if !sp.ok { return LinkOut { error: sp.error, ..bad }; };
+
+    return LinkOut {
+        ok: true, error: "",
+        linkedMir: linked.value,
+        linkedProg: rcpt.program,
+        hasCore: hasCore,
+        coreProg: coreProg,
+        coreMir: coreMir
+    };
+};
+
+fn verdictMarkerPath(cacheDir: &String, valHash16: &String, frameSha: &String) -> String ~ {
+    vDirName = "verdicts-".concat(valHash16);
+    vDir = joinPath(cacheDir, &vDirName);
+    return joinPath(&vDir, frameSha);
+};
+
+fn shownFrameName(frameName: &String) -> String ~ {
+    if frameName.endsWith("$contract") && size(&frameName.bytes) > 9 {
+        base = strSlice(frameName, 0, size(&frameName.bytes) - 9);
+        return "the contracts of ".concat(&base);
+    };
+    return frameName.clone();
+};
+
+fn isUnprovedStatus(status: Int) -> Bool ~ {
+    return status = 1 || status >= 16;
+};
+
+fn formatHintReasons(mask: Int) -> String ~ {
+    let parts: List<String> = [];
+    if (mask % 2) != 0 { parts = push(parts, "slice capped"); };
+    if ((mask / 2) % 2) != 0 { parts = push(parts, "saturation budget exhausted"); };
+    if ((mask / 4) % 2) != 0 { parts = push(parts, "read-over-write split budget exhausted"); };
+    if ((mask / 8) % 2) != 0 { parts = push(parts, "forall template cap reached"); };
+    if size(&parts) = 0 { return ""; };
+    out = "validator limit: ";
+    for i in 0..size(&parts) {
+        if i > 0 { out = out.concat("; "); };
+        out = out.concat(get(&parts, i));
+    };
+    return out;
+};
+
+fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, status: Int, block: Int, step: Int) -> String ~ {
+    shown = shownFrameName(frameName);
+    bStr = String::fromInt(block);
+    sStr = String::fromInt(step);
+    if status = 2 {
+        detail = "";
+        if hasNote && noteText.startsWith("op:") && size(&noteText.bytes) > 3 {
+            op = strSlice(noteText, 3, size(&noteText.bytes));
+            detail = " (".concat(&op).concat(")");
+        };
+        return "the program uses a feature the Tersus validator does not model yet: an operation in "
+            .concat(frameName).concat(", block ").concat(&bStr).concat(", step ").concat(&sStr).concat(&detail);
+    };
+    if status = 3 {
+        return "the program uses a feature the Tersus validator does not model yet: the control flow of ".concat(frameName);
+    };
+    if !isUnprovedStatus(status) {
+        return "the program uses a feature the Tersus validator does not model yet: a loop of ".concat(frameName).concat(" at block ").concat(&bStr);
+    };
+
+    // Split raw note: ignore "op:..." on unproved status; split optional "\t<ctx>" context suffix.
+    hasBody = false;
+    bodyText = "";
+    ctxText = "";
+    if hasNote && !noteText.startsWith("op:") {
+        tabPos = noteText.find(toByte(9), 0);
+        if tabPos >= 0 && tabPos < size(&noteText.bytes) {
+            bodyText = strSlice(noteText, 0, tabPos);
+            if tabPos + 1 < size(&noteText.bytes) {
+                ctxText = strSlice(noteText, tabPos + 1, size(&noteText.bytes));
+            };
+        } else {
+            bodyText = noteText.clone();
+        };
+        hasBody = true;
+    };
+
+    limitText = if status >= 16 { formatHintReasons(status - 16) } else { "" };
+    suffix = "";
+    if size(&ctxText.bytes) > 0 && size(&limitText.bytes) > 0 {
+        suffix = " [".concat(&ctxText).concat("; ").concat(&limitText).concat("]");
+    } else if size(&ctxText.bytes) > 0 {
+        suffix = " [".concat(&ctxText).concat("]");
+    } else if size(&limitText.bytes) > 0 {
+        suffix = " [".concat(&limitText).concat("]");
+    };
+
+    if hasBody {
+        // Check for trait impl contract check frame: "<Trait> for <Owner>::<method>"
+        forPos = frameName.findStr(" for ", 0);
+        if forPos > 0 && forPos + 5 <= size(&frameName.bytes) {
+            ccPos = frameName.findStr("::", forPos + 5);
+            if ccPos > forPos + 5 && ccPos + 2 < size(&frameName.bytes) {
+                traitName = strSlice(frameName, 0, forPos);
+                ownerName = strSlice(frameName, forPos + 5, ccPos);
+                fnName = strSlice(frameName, ccPos + 2, size(&frameName.bytes));
+                return "impl ".concat(&traitName).concat(" for ").concat(&ownerName)
+                    .concat(": ").concat(&fnName).concat(" does not meet what ").concat(&traitName)
+                    .concat(" declares: could not prove ").concat(&bodyText).concat(&suffix);
+            };
+        };
+        return "Could not prove: ".concat(&bodyText).concat(" (in ").concat(&shown).concat(")").concat(&suffix);
+    };
+    return "Could not prove: an obligation could not be proved by the Tersus validator (in "
+        .concat(&shown).concat(", block ").concat(&bStr).concat(", step ").concat(&sStr).concat(")").concat(&suffix);
+};
+
+fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &String, status: Int, block: Int, step: Int) -> String ~ {
+    if !isUnprovedStatus(status) && status != 2 {
+        return formatRefusalWithNote(false, "", frameName, status, block, step);
+    };
+    passName = if mono { "pass validation-mono-note " } else { "pass validation-note " };
+    bStr = String::fromInt(block);
+    sStr = String::fromInt(step);
+    nLines = String::fromInt(countNewlines(viewMir));
+    qName = "\"".concat(frameName).concat("\"");
+    req = passName.concat(&qName).concat(" ").concat(&bStr).concat(" ").concat(&sStr)
+        .concat("\nprogram ").concat(&nLines).concat("\n").concat(viewMir);
+    res = callE0Worker(e0, &req);
+    if res.ok && res.code = 0 && size(&res.stdout.bytes) > 0 {
+        raw = trimAscii(&res.stdout);
+        tok = tokenizeMir(&raw);
+        if tok.ok && size(&tok.value) = 2 && wordIs(&tok.value, 0, "NOTE") && quotedAt(&tok.value, 1) {
+            noteText = textAt(&tok.value, 1);
+            return formatRefusalWithNote(true, &noteText, frameName, status, block, step);
+        };
+    };
+    return formatRefusalWithNote(false, "", frameName, status, block, step);
+};
+
+fn runValidatorChunk(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    chunk: &List<EncodedFrame>,
+    chunkHashes: &List<String>,
+    skipCache: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String,
+    fetchNote: Bool
+) -> StatusOut ~ {
+    batch = packFramesBatch(chunk);
+    bFd = stringToMemfd("val-batch", &batch);
+    if bFd < 0 { return statusErr("could not stage validator batch memfd"); };
+    let noArgs: List<String> = [];
+    vRes = execMemfd(valPath, &noArgs, bFd, true);
+    dClose = sysClose(bFd);
+    if !vRes.ok { return statusErr("could not run certified validator"); };
+    verdict = parseValidatorVerdict(&vRes.stdout, &vRes.stderr);
+    if !verdict.ok { return statusErr("Validation failed: ".concat(&verdict.error)); };
+    if !verdict.proved {
+        if !fetchNote { return statusErr("Validation failed"); };
+        fName = "<unknown>";
+        if verdict.index >= 0 && verdict.index < size(chunk) {
+            fName = get(chunk, verdict.index).name.clone();
+        };
+        note = fetchFailureNote(e0, mono, viewMir, &fName, verdict.status, verdict.block, verdict.step);
+        return statusErr("Validation failed: ".concat(&note));
+    };
+
+    if !skipCache && size(&cacheDir.bytes) > 0 && size(&valHash16.bytes) > 0 {
+        for fh in chunkHashes {
+            mp = verdictMarkerPath(cacheDir, valHash16, fh);
+            dw = writeFileAtomic(&mp, "ok\n", 384);
+        };
+    };
+    return statusOk(sha256String(&batch));
+};
+
+// Bounds per-invocation validator heap by chunking large batches into 24-frame runs.
+fn runOneValidatorBatch(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    uncached: &List<EncodedFrame>,
+    uncachedHashes: &List<String>,
+    skipCache: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String,
+    fetchNote: Bool
+) -> StatusOut ~ {
+    n = size(uncached);
+    if n <= 24 {
+        return runValidatorChunk(valPath, valHash16, cacheDir, uncached, uncachedHashes, skipCache, e0, mono, viewMir, fetchNote);
+    };
+    pos = 0;
+    lastDigest = "";
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        end = pos + 24;
+        if end > n { end = n; };
+        let subF: List<EncodedFrame> = [];
+        let subH: List<String> = [];
+        for i in pos..end [{ affirm pos >= 0; affirm end <= size(uncached); }] {
+            subF = push(subF, clone(get(uncached, i)));
+            if i < size(uncachedHashes) { subH = push(subH, get(uncachedHashes, i).clone()); };
+        };
+        res = runValidatorChunk(valPath, valHash16, cacheDir, &subF, &subH, skipCache, e0, mono, viewMir, fetchNote);
+        if !res.ok { return res; };
+        lastDigest = res.value;
+        pos = end;
+    };
+    return statusOk(lastDigest);
+};
+
+fn runValidatorFrames(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    frames: &List<EncodedFrame>,
+    skipCache: Bool,
+    e0: &Worker,
+    mono: Bool,
+    viewMir: &String
+) -> StatusOut ~ {
+    let uncached: List<EncodedFrame> = [];
+    let uncachedHashes: List<String> = [];
+    for f in frames {
+        fh = sha256String(&f.payload);
+        hit = false;
+        if !skipCache && size(&cacheDir.bytes) > 0 && size(&valHash16.bytes) > 0 {
+            mp = verdictMarkerPath(cacheDir, valHash16, &fh);
+            if isFile(&mp) { hit = true; };
+        };
+        if !hit {
+            uncached = push(uncached, clone(f));
+            uncachedHashes = push(uncachedHashes, fh);
+        };
+    };
+    total = size(&uncached);
+    if total = 0 { return statusOk(""); };
+
+    // Small batch: run directly in one validator process.
+    if total <= 32 {
+        return runOneValidatorBatch(valPath, valHash16, cacheDir, &uncached, &uncachedHashes, skipCache, e0, mono, viewMir, true);
+    };
+
+    // Large batch: fork parallel validator workers (default 4, overridable via TERSUS_VAL_WORKERS).
+    workers = 4;
+    wEnv = getEnv("TERSUS_VAL_WORKERS");
+    if wEnv.ok && size(&wEnv.value.bytes) > 0 {
+        wp = parseNonNegInt(&wEnv.value);
+        if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
+    };
+    let pids: List<Int> = [];
+    let pidStripes: List<Int> = [];
+    for w in 0..workers {
+        let subF: List<EncodedFrame> = [];
+        let subH: List<String> = [];
+        for i in 0..total {
+            if (i % workers) = w && i < size(&uncachedHashes) {
+                subF = push(subF, clone(get(&uncached, i)));
+                subH = push(subH, get(&uncachedHashes, i).clone());
+            };
+        };
+        if size(&subF) > 0 {
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                // Child never touches shared E0 pipes (fetchNote = false).
+                res = runOneValidatorBatch(valPath, valHash16, cacheDir, &subF, &subH, skipCache, e0, mono, viewMir, false);
+                de = sysExit(if res.ok { 0 } else { 1 });
+            } else if pid > 0 {
+                pids = push(pids, pid);
+                pidStripes = push(pidStripes, w);
+            } else {
+                // Fork failed: run inline fallback.
+                res = runOneValidatorBatch(valPath, valHash16, cacheDir, &subF, &subH, skipCache, e0, mono, viewMir, true);
+                if !res.ok { return res; };
+            };
+        };
+    };
+
+    failedShard = 0 - 1;
+    for idx in 0..size(&pids) {
+        rc = waitPidExit(get(&pids, idx));
+        if rc != 0 && failedShard < 0 && idx < size(&pidStripes) {
+            failedShard = get(&pidStripes, idx);
+        };
+    };
+    if failedShard >= 0 {
+        // Re-run only the failing stripe inline to fetch the exact obligation note from E0.
+        let subF: List<EncodedFrame> = [];
+        let subH: List<String> = [];
+        for i in 0..total {
+            if (i % workers) = failedShard && i < size(&uncachedHashes) {
+                subF = push(subF, clone(get(&uncached, i)));
+                subH = push(subH, get(&uncachedHashes, i).clone());
+            };
+        };
+        retry = runOneValidatorBatch(valPath, valHash16, cacheDir, &subF, &subH, true, e0, mono, viewMir, true);
+        if !retry.ok { return retry; };
+        return statusErr("Validation failed: validator worker exited nonzero");
+    };
+    return statusOk("parallel-ok");
+};
+
+fn tokenizeTextLines(text: &String) -> List<List<Token>> ~ {
+    lines = splitLines(text);
+    let out: List<List<Token>> = [];
+    for l in &lines {
+        tok = tokenizeMir(l);
+        if tok.ok { out = push(out, tok.value); };
+    };
+    return out;
+};
+
+fn validateLinkedProgram(
+    e0: &Worker,
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    linked: &LinkOut,
+    skipCache: Bool
+) -> ProofOut ~ {
+    bad = ProofOut { ok: false, error: "", hasStorage: false, storageProg: noFull() };
+    hasStorage = false;
+    storageProg = noFull();
+    storageMir = "";
+
+    if linked.hasCore {
+        st = extractNativeStorage(linked.coreProg.clone());
+        if !st.ok { return ProofOut { error: st.error, ..bad }; };
+        sMirRes = captureFullMir(&st.view);
+        if !sMirRes.ok { return ProofOut { error: sMirRes.error, ..bad }; };
+        sLines = String::fromInt(countNewlines(&sMirRes.value));
+        sEncReq = "pass validation-mono-encode physical\nprogram ".concat(&sLines).concat("\n").concat(&sMirRes.value);
+        sEnc = runE0(e0, &sEncReq, "validation-mono-encode physical");
+        if !sEnc.ok { return ProofOut { error: "Validation failed: ".concat(&sEnc.error), ..bad }; };
+        sBatch = parseEncodedFrames(&sEnc.value);
+        if !sBatch.ok { return ProofOut { error: sBatch.error, ..bad }; };
+        sCheck = runValidatorFrames(valPath, valHash16, cacheDir, &sBatch.frames, skipCache, e0, true, &sMirRes.value);
+        if !sCheck.ok { return ProofOut { error: sCheck.error, ..bad }; };
+        stReparsed = parseFullText(&sMirRes.value);
+        if !stReparsed.ok { return ProofOut { error: stReparsed.error, ..bad }; };
+        hasStorage = true;
+        storageProg = stReparsed.program;
+        storageMir = sMirRes.value;
+    };
+
+    prep = if hasStorage {
+        origRows = tokenizeTextLines(&linked.linkedMir);
+        origData = extractDataRows(&origRows);
+        stRows = tokenizeTextLines(&storageMir);
+        stData = extractDataRows(&stRows);
+        prepareProofViewWithStorage(linked.linkedProg.clone(), &origData, &storageProg, &stData)
+    } else {
+        prepareProofView(linked.linkedProg.clone())
+    };
+    if !prep.ok { return ProofOut { error: prep.error, ..bad }; };
+
+    viewMirRes = captureFullMir(&prep.view);
+    if !viewMirRes.ok { return ProofOut { error: viewMirRes.error, ..bad }; };
+    vLines = String::fromInt(countNewlines(&viewMirRes.value));
+    encCmd = if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " };
+    encReq = encCmd.concat(&vLines).concat("\n").concat(&viewMirRes.value);
+    enc = runE0(e0, &encReq, "validation-encode");
+    if !enc.ok { return ProofOut { error: "Validation failed: ".concat(&enc.error), ..bad }; };
+    batch = parseEncodedFrames(&enc.value);
+    if !batch.ok { return ProofOut { error: batch.error, ..bad }; };
+    vCheck = runValidatorFrames(valPath, valHash16, cacheDir, &batch.frames, skipCache, e0, prep.mono, &viewMirRes.value);
+    if !vCheck.ok { return ProofOut { error: vCheck.error, ..bad }; };
+
+    return ProofOut { ok: true, error: "", hasStorage: hasStorage, storageProg: storageProg };
+};
+
+fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
+    prep = captureErasePrep(&prog);
+    if !prep.ok { return ParsedFull { ok: false, error: prep.error, program: noFull() }; };
+    er = runE0(e0, &prep.value, "erase");
+    if !er.ok { return ParsedFull { ok: false, error: er.error, program: noFull() }; };
+    erLines = splitLines(&er.value);
+    parsedEr = parseMir12(&erLines, 0, size(&erLines), "1");
+    if !parsedEr.ok { return ParsedFull { ok: false, error: parsedEr.error, program: noFull() }; };
+    merged = mergeErasedProgram(prog, &parsedEr);
+    if !merged.ok { return ParsedFull { ok: false, error: merged.error, program: noFull() }; };
+    return ParsedFull { ok: true, error: "", program: merged.program };
+};
+
+fn pruneProgram(e0: &Worker, prog: &FullProgram) -> ParsedFull ~ {
+    m = captureFullMir(prog);
+    if !m.ok { return ParsedFull { ok: false, error: m.error, program: noFull() }; };
+    req = "pass link\nprune\n".concat(&m.value);
+    pr = runE0(e0, &req, "link prune");
+    if !pr.ok { return ParsedFull { ok: false, error: pr.error, program: noFull() }; };
+    return parseFullText(&pr.value);
+};
+
+fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+    bad = ParsedFull { ok: false, error: "", program: noFull() };
+    wg = withoutGenericProgram(prog);
+    if !wg.ok { return ParsedFull { error: wg.error, ..bad }; };
+    cur = wg.program;
+
+    if !skipGeneralErase {
+        er = eraseProgram(e0, cur.clone());
+        if !er.ok { return ParsedFull { error: er.error, ..bad }; };
+        pr = pruneProgram(e0, &er.program);
+        if !pr.ok { return ParsedFull { error: pr.error, ..bad }; };
+        cur = pr.program;
+    };
+
+    // Expandable writes / pre-storage prune
+    why1 = checkEraseScope(&cur);
+    if size(&why1.bytes) > 0 { return ParsedFull { error: why1, ..bad }; };
+    if hasExpandableWrites(&cur) {
+        m = captureFullMir(&cur);
+        if !m.ok { return ParsedFull { error: m.error, ..bad }; };
+        req = "pass prune-expand\n".concat(&m.value);
+        pe = runE0(e0, &req, "prune-expand");
+        if !pe.ok { return ParsedFull { error: pe.error, ..bad }; };
+        peLines = splitLines(&pe.value);
+        rest = restorePruneExpandStream(&peLines, 0);
+        if !rest.ok { return ParsedFull { error: rest.error, ..bad }; };
+        cur = rest.program;
+    } else {
+        pr2 = pruneProgram(e0, &cur);
+        if !pr2.ok { return ParsedFull { error: pr2.error, ..bad }; };
+        cur = pr2.program;
+    };
+
+    // Storage lowering (physical std::core List/Box storage)
+    if hasStorage {
+        erSt = eraseProgram(e0, storageProg.clone());
+        if !erSt.ok { return ParsedFull { error: erSt.error, ..bad }; };
+        plan = planStorageLowering(cur.clone(), storageProg, &erSt.program);
+        if !plan.ok { return ParsedFull { error: plan.error, ..bad }; };
+        if plan.needed {
+            preMir = captureFullMir(&plan.preRewrite);
+            if !preMir.ok { return ParsedFull { error: preMir.error, ..bad }; };
+            llReq = "pass lower-lists\n".concat(&preMir.value);
+            ll = runE0(e0, &llReq, "lower-lists");
+            if !ll.ok { return ParsedFull { error: ll.error, ..bad }; };
+            llProg = parseFullText(&ll.value);
+            if !llProg.ok { return ParsedFull { error: llProg.error, ..bad }; };
+            comp1 = completeErasedInstancesProgram(llProg.program);
+            comp1Mir = captureFullMir(&comp1);
+            if !comp1Mir.ok { return ParsedFull { error: comp1Mir.error, ..bad }; };
+            coreMir = captureFullMir(&plan.coreUnit);
+            if !coreMir.ok { return ParsedFull { error: coreMir.error, ..bad }; };
+            cLines = String::fromInt(countNewlines(&coreMir.value));
+            pLines = String::fromInt(countNewlines(&comp1Mir.value));
+            mReq = "pass link\nmerge-copies 2 1 record\nunit \"std\" some \"core\" "
+                .concat(&cLines).concat("\n").concat(&coreMir.value)
+                .concat("unit \"main\" none ").concat(&pLines).concat("\n").concat(&comp1Mir.value);
+            mergedSt = runE0(e0, &mReq, "storage link");
+            if !mergedSt.ok { return ParsedFull { error: mergedSt.error, ..bad }; };
+            mp = parseFullText(&mergedSt.value);
+            if !mp.ok { return ParsedFull { error: mp.error, ..bad }; };
+            let stUnits: List<LinkUnit> = push(
+                push([], LinkUnit { pkg: "std", hasSub: true, sub: "core", program: plan.coreUnit }),
+                LinkUnit { pkg: "main", hasSub: false, sub: "", program: comp1 }
+            );
+            rcpt = checkLinkReceipt(&stUnits, 1, mp.program);
+            if !rcpt.ok { return ParsedFull { error: rcpt.error, ..bad }; };
+            spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &mergedSt.value);
+            sp = runE0(e0, &spReq, "storage check-spawns");
+            if !sp.ok { return ParsedFull { error: sp.error, ..bad }; };
+            cur = completeErasedInstancesProgram(rcpt.program);
+        } else {
+            cur = plan.preRewrite;
+        };
+    };
+    return ParsedFull { ok: true, error: "", program: cur };
+};
+
+// Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+    post = lowerToPostStorage(e0, prog, hasStorage, storageProg, skipGeneralErase);
+    if !post.ok { return statusErr(post.error); };
+    cur = post.program;
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    m = captureFullMir(&cur);
+    if !m.ok { return m; };
+    mode = if programHasPackClosure(&cur) { "verify-pack-pruned" } else { "verify-pruned" };
+    req = "pass mono-ownership-emit ".concat(&mode).concat("\n").concat(&m.value);
+    return runE0(e0, &req, "mono-ownership-emit");
+};
+
+fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+    post = lowerToPostStorage(e0, prog, hasStorage, storageProg, skipGeneralErase);
+    if !post.ok { return statusErr(post.error); };
+    cur = post.program;
+
+    // Ownership (mono-ownership if generic functions remain, else ownership)
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    if hasAnyGenericFn(&cur) {
+        m = captureFullMir(&cur);
+        if !m.ok { return m; };
+        moReq = "pass mono-ownership\n".concat(&m.value);
+        mo = runE0(e0, &moReq, "mono-ownership");
+        if !mo.ok { return mo; };
+        moLines = splitLines(&mo.value);
+        rest = restoreMonoOwnershipStream(&moLines, 0);
+        if !rest.ok { return statusErr(rest.error); };
+        cur = rest.program;
+    } else {
+        op = captureOwnershipPrep(&cur);
+        if !op.ok { return op; };
+        ow = runE0(e0, &op.value, "ownership");
+        if !ow.ok { return ow; };
+        owLines = splitLines(&ow.value);
+        pm = parseMir12(&owLines, 0, size(&owLines), "2");
+        if !pm.ok { return statusErr(pm.error); };
+        rest = restoreOwnershipProgram(cur.clone(), &pm);
+        if !rest.ok { return statusErr(rest.error); };
+        cur = rest.program;
+    };
+
+    // Structural verify
+    vp = captureVerifyPrep(&cur);
+    if !vp.ok { return vp; };
+    vr = runE0(e0, &vp.value, "verify");
+    if !vr.ok { return vr; };
+    if trimAscii(&vr.value) != "OK" {
+        return statusErr("MIR verify refused lowered program: ".concat(&vr.value));
+    };
+
+    // Final prune + owned MIR 1 for emitter
+    finalPr = pruneProgram(e0, &cur);
+    if !finalPr.ok { return statusErr(finalPr.error); };
+    return captureEmitPrep(&finalPr.program);
+};
+
+fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
+    return runE0(e0, ownedMir1, "emit");
+};
+
+fn hashDirTree(dir: &String, depth: Int) -> String ~ {
+    if depth <= 0 { return ""; };
+    listing = listDirectory(dir);
+    if !listing.ok { return ""; };
+    acc = "";
+    for f in &listing.files {
+        if f.endsWith(".tersus") {
+            fp = joinPath(dir, f);
+            rd = readFileAll(&fp);
+            if rd.ok {
+                fh = sha256String(&rd.value);
+                acc = acc.concat(f).concat(":").concat(&fh).concat("\n");
+            };
+        };
+    };
+    for sub in &listing.dirs {
+        if !sub.startsWith(".") {
+            sp = joinPath(dir, sub);
+            sh = hashDirTree(&sp, depth - 1);
+            acc = acc.concat(sub).concat("/").concat(&sh).concat("\n");
+        };
+    };
+    return sha256String(&acc);
+};
+
+// REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.
+fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -> ValInfo ~ {
+    bad = ValInfo { ok: false, error: "", path: "", hash16: "" };
+    libDir = joinPath(&tc.repoDir, "lib");
+    valDir = joinPath(&libDir, "validation");
+    valEntry = joinPath(&valDir, "driver.tersus");
+    if !isFile(&valEntry) {
+        return ValInfo { error: "could not find validator source at ".concat(&valEntry), ..bad };
+    };
+    valSrcHash = hashDirTree(&valDir, 3);
+    stdSrcHash = hashDirTree(&tc.stdRoot, 4);
+    f0H = sha256File(&tc.f0Path);
+    e0H = sha256File(&tc.e0Path);
+    rtH = sha256File(&tc.runtimeObj);
+    if !f0H.ok || !e0H.ok || !rtH.ok {
+        return ValInfo { error: "could not hash bootstrap artifacts for validator key", ..bad };
+    };
+    keyInput = "val-v3\n".concat(&valSrcHash).concat("\n").concat(&stdSrcHash)
+        .concat("\n").concat(&f0H.value).concat("\n").concat(&e0H.value).concat("\n").concat(&rtH.value);
+    keySha = sha256String(&keyInput);
+    key16 = strSlice(&keySha, 0, 16);
+
+    binName = "validator-checked-".concat(&key16);
+    certName = "validator-checked-".concat(&key16).concat(".cert");
+    valBin = joinPath(&tc.cacheDir, &binName);
+    certPath = joinPath(&tc.cacheDir, &certName);
+
+    if !forceFresh && isFile(&valBin) && isFile(&certPath) {
+        certRd = readFileAll(&certPath);
+        binSha = sha256File(&valBin);
+        if certRd.ok && binSha.ok {
+            expectedPrefix = "checks-v3 ".concat(&binSha.value);
+            if certRd.value.startsWith(&expectedPrefix) {
+                aud = auditElfPath(&valBin);
+                if aud.ok {
+                    return ValInfo { ok: true, error: "", path: valBin, hash16: strSlice(&binSha.value, 0, 16) };
+                };
+            };
+        };
+    };
+
+    // 1. Build candidate validator from lib/validation/driver.tersus (erasing physical storage only).
+    let noRoots: List<PkgRoot> = [];
+    valOpts = CaptureOpts {
+        noPrelude: false,
+        stdRoot: tc.stdRoot.clone(),
+        builtinsPath: tc.builtinsPath.clone(),
+        pkgRoots: noRoots,
+        catalog: ""
+    };
+    capVal = captureFileEntry(&valOpts, &valEntry);
+    if !capVal.ok { return ValInfo { error: "validator capture failed: ".concat(&capVal.error), ..bad }; };
+    valLinked = elaborateAndLink(f0, e0, &capVal.request);
+    if !valLinked.ok { return ValInfo { error: "validator link failed: ".concat(&valLinked.error), ..bad }; };
+    if !valLinked.hasCore { return ValInfo { error: "validator link missing std::core", ..bad }; };
+
+    st = extractNativeStorage(valLinked.coreProg.clone());
+    if !st.ok { return ValInfo { error: "validator storage extract failed: ".concat(&st.error), ..bad }; };
+    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), true, &st.view, true);
+    if !valIr.ok { return ValInfo { error: "validator emit failed: ".concat(&valIr.error), ..bad }; };
+
+    candName = "validator-unchecked-".concat(&key16);
+    candPath = joinPath(&tc.cacheDir, &candName);
+    mat = materializeExecutable(tc, &valIr.value, &candPath, false, "-O2");
+    if !mat.ok { return ValInfo { error: "validator link/audit failed: ".concat(&mat.error), ..bad }; };
+    candSha = sha256File(&candPath);
+    if !candSha.ok { return ValInfo { error: "could not hash candidate validator", ..bad }; };
+
+    // 2. Fresh 3-side self-check using the candidate validator itself (skipCache = true).
+    // Side 1 (physical std::core storage) + Side 2 (validator's complete unpruned own source):
+    s12 = validateLinkedProgram(e0, &candPath, "", "", &valLinked, true);
+    if !s12.ok {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "validator self-check failed (side 1/2): ".concat(&s12.error), ..bad };
+    };
+
+    // Side 3: freestanding runtime support (runtimeDriverSource, noPrelude = true).
+    let rtNoRoots: List<PkgRoot> = [];
+    rtOpts = CaptureOpts {
+        noPrelude: true,
+        stdRoot: tc.stdRoot.clone(),
+        builtinsPath: tc.builtinsPath.clone(),
+        pkgRoots: rtNoRoots,
+        catalog: ""
+    };
+    rtSrc = runtimeDriverSource();
+    capRt = captureSourceText(&rtOpts, &rtSrc);
+    if !capRt.ok {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "validator self-check side 3 capture failed: ".concat(&capRt.error), ..bad };
+    };
+    rtLinked = elaborateAndLink(f0, e0, &capRt.request);
+    if !rtLinked.ok {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "validator self-check side 3 link failed: ".concat(&rtLinked.error), ..bad };
+    };
+    s3 = validateLinkedProgram(e0, &candPath, "", "", &rtLinked, true);
+    if !s3.ok {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "validator self-check failed (side 3 runtime): ".concat(&s3.error), ..bad };
+    };
+
+    // 3. Publish certificate + certified validator binary atomically.
+    certBody = "checks-v3 ".concat(&candSha.value).concat("\n");
+    if !writeFileAtomic(&certPath, &certBody, 384) {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "could not write validator certificate", ..bad };
+    };
+    if !renamePath(&candPath, &valBin) {
+        du = unlinkPath(&candPath);
+        return ValInfo { error: "could not publish certified validator", ..bad };
+    };
+    return ValInfo { ok: true, error: "", path: valBin, hash16: strSlice(&candSha.value, 0, 16) };
+};
+
+fn renderAssumptions(p: &FullProgram) -> String ~ {
+    let out: List<String> = [];
+    for f in &p.functions {
+        if size(&f.header) >= 2 && quotedAt(&f.header, 1) {
+            fname = textAt(&f.header, 1);
+            if fname.startsWith("extern ") && size(&fname.bytes) > 7 {
+                en = strSlice(&fname, 7, size(&fname.bytes));
+                out = push(out, "line 1:1: extern fn ".concat(&en));
+            };
+        };
+        for b in &f.blocks {
+            for row in &b.lines {
+                if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
+                    out = push(out, tokenLine(row));
+                };
+            };
+        };
+    };
+    for b in &p.entry.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
+                out = push(out, tokenLine(row));
+            };
+        };
+    };
+    if size(&out) = 0 { return "No assumptions\n"; };
+    res = "";
+    for line in &out {
+        res = res.concat(line).concat("\n");
+    };
+    return res;
+};
+
+fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
+    wg = withoutGenericProgram(prog);
+    if !wg.ok { return statusErr(wg.error); };
+    // Unsized refs are allowed by `check` (refused only at native codegen); only run `pass erase`
+    // to enforce Block::cast slot-size checks when erase scope holds.
+    why = checkEraseScope(&wg.program);
+    if size(&why.bytes) > 0 { return statusOk(""); };
+    er = eraseProgram(e0, wg.program);
+    if !er.ok { return statusErr(er.error); };
+    return statusOk("");
+};
+
+fn matchExpectedFail(c: &TestCase, err: &String) -> StatusOut ~ {
+    if c.hasExpect && !err.contains(&c.expect) {
+        return statusErr("expected error containing [".concat(&c.expect).concat("], got [").concat(err).concat("]"));
+    };
+    return statusOk("");
+};
+
+fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool) -> StatusOut ~ {
+    isPkg = c.kind.startsWith("pkg-");
+    let noRoots: List<PkgRoot> = [];
+    opts = CaptureOpts {
+        noPrelude: c.noPrelude,
+        stdRoot: tc.stdRoot.clone(),
+        builtinsPath: tc.builtinsPath.clone(),
+        pkgRoots: noRoots,
+        catalog: ""
+    };
+
+    tmpPkgDir = "";
+    cap = CaptureOut { ok: false, error: "empty case", request: "" };
+    if isPkg {
+        pidStr = String::fromInt(sysGetPid());
+        idxStr = String::fromInt(caseIdx);
+        pkgName = "tpkg-".concat(&pidStr).concat("-").concat(&idxStr);
+        tmpBase = joinPath(&tc.cacheDir, "tmp");
+        tmpPkgDir = joinPath(&tmpBase, &pkgName);
+        dRm0 = removeTree(&tmpPkgDir, 8);
+        if !ensureDir(&tmpPkgDir) { return statusErr("could not create temp package dir"); };
+        for tf in &c.files {
+            fp = joinPath(&tmpPkgDir, &tf.relPath);
+            fpDir = dirName(&fp);
+            dMk = ensureDir(&fpDir);
+            if !writeFileMode(&fp, &tf.content, 384) {
+                dRm = removeTree(&tmpPkgDir, 8);
+                return statusErr("could not write package test file: ".concat(&tf.relPath));
+            };
+        };
+        entryPath = joinPath(&tmpPkgDir, "app/main.tersus");
+        if !isFile(&entryPath) {
+            entryPath = joinPath(&tmpPkgDir, "main.tersus");
+        };
+        cap = captureFileEntry(&opts, &entryPath);
+        dRm = removeTree(&tmpPkgDir, 8);
+    } else {
+        cap = captureSourceText(&opts, &c.source);
+    };
+
+    if c.kind = "check-fail" || c.kind = "pkg-check-fail" {
+        if !cap.ok { return matchExpectedFail(c, &cap.error); };
+        linked = elaborateAndLink(f0, e0, &cap.request);
+        if !linked.ok { return matchExpectedFail(c, &linked.error); };
+        proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+        if !proved.ok { return matchExpectedFail(c, &proved.error); };
+        erChk = checkPostValidateErase(e0, linked.linkedProg);
+        if !erChk.ok { return matchExpectedFail(c, &erChk.error); };
+        return statusErr("expected failure, but check succeeded");
+    };
+
+    if c.kind = "run-fail" {
+        if !cap.ok { return matchExpectedFail(c, &cap.error); };
+        linked = elaborateAndLink(f0, e0, &cap.request);
+        if !linked.ok { return matchExpectedFail(c, &linked.error); };
+        proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+        if !proved.ok { return matchExpectedFail(c, &proved.error); };
+        ir = lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        if !ir.ok { return matchExpectedFail(c, &ir.error); };
+        ran = buildAndRunIrCaptured(tc, &ir.value, &c.args, &c.stdinText, "", checked);
+        if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
+        if ran.code = 0 { return statusErr("expected runtime failure, but exited 0"); };
+        return matchExpectedFail(c, &ran.stderr);
+    };
+
+    if !cap.ok { return statusErr("capture failed: ".concat(&cap.error)); };
+    linked = elaborateAndLink(f0, e0, &cap.request);
+    if !linked.ok { return statusErr("elaborate/link failed: ".concat(&linked.error)); };
+
+    if c.kind = "assumptions-eq" {
+        got = renderAssumptions(&linked.linkedProg);
+        if got != c.expect {
+            return statusErr("assumptions mismatch: expected [".concat(&c.expect).concat("], got [").concat(&got).concat("]"));
+        };
+        return statusOk("");
+    };
+
+    proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+    if !proved.ok { return statusErr("validation failed: ".concat(&proved.error)); };
+
+    if c.kind = "check-pass" || c.kind = "pkg-check-pass" {
+        erChk = checkPostValidateErase(e0, linked.linkedProg);
+        if !erChk.ok { return statusErr("erase check failed: ".concat(&erChk.error)); };
+        return statusOk("");
+    };
+
+    if c.kind = "run-eq" || c.kind = "pkg-run-eq" {
+        ir = lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        if !ir.ok { return statusErr("backend failed: ".concat(&ir.error)); };
+        workDir = "";
+        if size(&c.dataFiles) > 0 {
+            pidStr = String::fromInt(sysGetPid());
+            idxStr = String::fromInt(caseIdx);
+            dName = "tdata-".concat(&pidStr).concat("-").concat(&idxStr);
+            tmpBase = joinPath(&tc.cacheDir, "tmp");
+            workDir = joinPath(&tmpBase, &dName);
+            dRm0 = removeTree(&workDir, 8);
+            if !ensureDir(&workDir) { return statusErr("could not create temp data dir"); };
+            for df in &c.dataFiles {
+                fp = joinPath(&workDir, &df.relPath);
+                fpDir = dirName(&fp);
+                dMk = ensureDir(&fpDir);
+                if !writeFileMode(&fp, &df.content, 384) {
+                    dRm = removeTree(&workDir, 8);
+                    return statusErr("could not write DATA file: ".concat(&df.relPath));
+                };
+            };
+        };
+        ran = buildAndRunIrCaptured(tc, &ir.value, &c.args, &c.stdinText, &workDir, checked);
+        if size(&workDir.bytes) > 0 { dRm = removeTree(&workDir, 8); };
+        if !ran.ok { return statusErr("run harness error: ".concat(&ran.stderr)); };
+        if ran.code != 0 {
+            cStr = String::fromInt(ran.code);
+            return statusErr("program exited ".concat(&cStr).concat(": ").concat(&ran.stderr));
+        };
+        if ran.stdout != c.expect {
+            return statusErr("stdout mismatch: expected [".concat(&c.expect).concat("], got [").concat(&ran.stdout).concat("]"));
+        };
+        return statusOk("");
+    };
+
+    return statusErr("unknown test kind: ".concat(&c.kind));
+};
+
+fn collectTestPaths(inputs: &List<String>) -> List<String> ~ {
+    let out: List<String> = [];
+    for inp in inputs {
+        p = absPath(inp);
+        if isFile(&p) {
+            out = push(out, p);
+        } else if isDir(&p) {
+            listing = listDirectory(&p);
+            if listing.ok {
+                for f in &listing.files {
+                    if f.endsWith(".tests") || f.endsWith(".tersus") {
+                        out = push(out, joinPath(&p, f));
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Int ~ {
+    // Parse optional --shard k/n and --filter substr from cli.extraArgs
+    shardIdx = 0;
+    shardTotal = 1;
+    filterSub = "";
+    let paths: List<String> = [];
+    n = size(&cli.extraArgs);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        a = get(&cli.extraArgs, i);
+        if a = "--shard" && i + 1 < n {
+            sp = get(&cli.extraArgs, i + 1);
+            sl = sp.find(toByte(47), 0);
+            if sl > 0 && sl + 1 < size(&sp.bytes) {
+                s1 = strSlice(sp, 0, sl);
+                s2 = strSlice(sp, sl + 1, size(&sp.bytes));
+                p1 = parseNonNegInt(&s1);
+                p2 = parseNonNegInt(&s2);
+                if p1.ok && p2.ok && p1.value >= 1 && p2.value >= 1 && p1.value <= p2.value {
+                    shardIdx = p1.value - 1;
+                    shardTotal = p2.value;
+                };
+            };
+            i = i + 2;
+        } else if a = "--filter" && i + 1 < n {
+            filterSub = get(&cli.extraArgs, i + 1).clone();
+            i = i + 2;
+        } else {
+            paths = push(paths, a.clone());
+            i = i + 1;
+        };
+    };
+    if size(&paths) = 0 {
+        defTests = joinPath(&tc.repoDir, "tests/corpus");
+        paths = push(paths, defTests);
+    };
+    files = collectTestPaths(&paths);
+    if size(&files) = 0 {
+        d = eprintLine("tersus test: no .tests or .tersus files found");
+        return 1;
+    };
+
+    if shardTotal <= 0 { shardTotal = 1; };
+    passed = 0;
+    failed = 0;
+    globalIdx = 0;
+    tStart = monotonicMs();
+
+    for fpath in &files {
+        if fpath.endsWith(".tests") {
+            corp = loadCorpusFile(fpath);
+            if !corp.ok {
+                d = failLine("FAIL corpus load: ", &corp.error);
+                failed = failed + 1;
+            } else {
+                gStart = monotonicMs();
+                gPass = 0;
+                gFail = 0;
+                for c in &corp.cases {
+                    inShard = (globalIdx % shardTotal) = shardIdx;
+                    matchesFilter = size(&filterSub.bytes) = 0 || c.name.contains(&filterSub);
+                    if inShard && matchesFilter {
+                        res = runOneTestCase(tc, f0, e0, val, c, globalIdx, cli.checked);
+                        if res.ok {
+                            gPass = gPass + 1;
+                            passed = passed + 1;
+                        } else {
+                            gFail = gFail + 1;
+                            failed = failed + 1;
+                            "[FAIL] ".print(); c.name.print(); ": ".print(); res.error.print(); "\n".print();
+                        };
+                    };
+                    globalIdx = globalIdx + 1;
+                };
+                if gPass + gFail > 0 {
+                    elapsed = (monotonicMs() - gStart) / 1000;
+                    "[GROUP] ".print(); fpath.print(); " ".print();
+                    String::fromInt(gPass).print(); " passed, ".print();
+                    String::fromInt(gFail).print(); " failed (".print();
+                    String::fromInt(elapsed).print(); "s)\n".print();
+                };
+            };
+        } else if fpath.endsWith(".tersus") {
+            inShard = (globalIdx % shardTotal) = shardIdx;
+            matchesFilter = size(&filterSub.bytes) = 0 || fpath.contains(&filterSub);
+            if inShard && matchesFilter {
+                opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), builtinsPath: tc.builtinsPath.clone(), pkgRoots: clone(cli.pkgRoots), catalog: "" };
+                ir = compileEntryToIr(tc, f0, e0, val, &opts, fpath, false);
+                if !ir.ok {
+                    failed = failed + 1;
+                    "[FAIL] ".print(); fpath.print(); ": ".print(); ir.error.print(); "\n".print();
+                } else {
+                    let noArgs: List<String> = [];
+                    ran = buildAndRunIrCaptured(tc, &ir.value, &noArgs, "", "", true);
+                    if !ran.ok || ran.code != 0 {
+                        failed = failed + 1;
+                        "[FAIL] ".print(); fpath.print(); ": ".print(); ran.stderr.print(); "\n".print();
+                    } else {
+                        passed = passed + 1;
+                        "[PASS] ".print(); fpath.print(); "\n".print();
+                    };
+                };
+            };
+            globalIdx = globalIdx + 1;
+        };
+    };
+
+    totalSec = (monotonicMs() - tStart) / 1000;
+    "Summary: ".print(); String::fromInt(passed).print(); " passed, ".print();
+    String::fromInt(failed).print(); " failed (".print();
+    String::fromInt(totalSec).print(); "s)\n".print();
+    return if failed = 0 { 0 } else { 1 };
+};
+
+fn compileEntryToIr(
+    tc: &Toolchain,
+    f0: &Worker,
+    e0: &Worker,
+    val: &ValInfo,
+    opts: &CaptureOpts,
+    target: &String,
+    skipCache: Bool
+) -> StatusOut ~ {
+    cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
+    if !cap.ok { return statusErr(cap.error); };
+    linked = elaborateAndLink(f0, e0, &cap.request);
+    if !linked.ok { return statusErr(linked.error); };
+    proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
+    if !proved.ok { return statusErr(proved.error); };
+    return lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+};
+
+fn runBootstrapCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, checkFixpoints: Bool) -> Int ~ {
+    libDir = joinPath(&tc.repoDir, "lib");
+    dataDir = joinPath(&libDir, "data");
+    mirDir = joinPath(&libDir, "mir");
+    parserDir = joinPath(&libDir, "parser");
+    elabDir = joinPath(&libDir, "elaborate");
+    emitDir = joinPath(&mirDir, "emit");
+    compDir = joinPath(&tc.repoDir, "compiler");
+    elabEntry = joinPath(&elabDir, "elaborate.tersus");
+    emitEntry = joinPath(&emitDir, "emit.tersus");
+    compEntry = joinPath(&compDir, "compiler.tersus");
+
+    let elabRoots: List<PkgRoot> = push(push([], PkgRoot { name: "data", path: dataDir.clone() }), PkgRoot { name: "parser", path: parserDir.clone() });
+    elabOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), builtinsPath: tc.builtinsPath.clone(), pkgRoots: elabRoots, catalog: "" };
+
+    let emitRoots: List<PkgRoot> = push([], PkgRoot { name: "data", path: dataDir.clone() });
+    emitOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), builtinsPath: tc.builtinsPath.clone(), pkgRoots: emitRoots, catalog: "" };
+
+    let compRoots: List<PkgRoot> = push(push([], PkgRoot { name: "data", path: dataDir.clone() }), PkgRoot { name: "mir", path: mirDir.clone() });
+    compOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), builtinsPath: tc.builtinsPath.clone(), pkgRoots: compRoots, catalog: "" };
+
+    "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
+
+    // Stage 1 Frontend (F1)
+    f1Ir = compileEntryToIr(tc, f0, e0, val, &elabOpts, &elabEntry, false);
+    if !f1Ir.ok { d = failLine("bootstrap F1 failed: ", &f1Ir.error); return 1; };
+    f1Sha = sha256String(&f1Ir.value);
+    "F1.ll: ".print(); f1Sha.print(); "\n".print();
+
+    // Stage 1 Emitter (E1)
+    e1Ir = compileEntryToIr(tc, f0, e0, val, &emitOpts, &emitEntry, false);
+    if !e1Ir.ok { d = failLine("bootstrap E1 failed: ", &e1Ir.error); return 1; };
+    e1Sha = sha256String(&e1Ir.value);
+    "E1.ll: ".print(); e1Sha.print(); "\n".print();
+
+    // Stage 1 Compiler (C1)
+    c1Ir = compileEntryToIr(tc, f0, e0, val, &compOpts, &compEntry, false);
+    if !c1Ir.ok { d = failLine("bootstrap C1 failed: ", &c1Ir.error); return 1; };
+    c1Sha = sha256String(&c1Ir.value);
+    "C1.ll: ".print(); c1Sha.print(); "\n".print();
+
+    if !checkFixpoints {
+        "BOOTSTRAP_OK\n".print();
+        return 0;
+    };
+
+    // Materialize F1, E1, C1 binaries and check F1==F2, E1==E2, C1==C2!
+    bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint");
+    dMk = ensureDir(&bootTmp);
+    f1Bin = joinPath(&bootTmp, "F1");
+    e1Bin = joinPath(&bootTmp, "E1");
+    c1Bin = joinPath(&bootTmp, "C1");
+    mF1 = materializeExecutable(tc, &f1Ir.value, &f1Bin, false, "-O2");
+    if !mF1.ok { d = failLine("bootstrap F1 link failed: ", &mF1.error); return 1; };
+    mE1 = materializeExecutable(tc, &e1Ir.value, &e1Bin, false, "-O2");
+    if !mE1.ok { d = failLine("bootstrap E1 link failed: ", &mE1.error); return 1; };
+    mC1 = materializeExecutable(tc, &c1Ir.value, &c1Bin, false, "-O2");
+    if !mC1.ok { d = failLine("bootstrap C1 link failed: ", &mC1.error); return 1; };
+
+    wF1 = startWorker(&f1Bin, true);
+    if !wF1.ok { d = eprintLine("bootstrap could not start F1 worker"); return 1; };
+    wE1 = startWorker(&e1Bin, false);
+    if !wE1.ok { dc = closeWorker(wF1); d = eprintLine("bootstrap could not start E1 worker"); return 1; };
+
+    f2Ir = compileEntryToIr(tc, &wF1, &wE1, val, &elabOpts, &elabEntry, false);
+    e2Ir = compileEntryToIr(tc, &wF1, &wE1, val, &emitOpts, &emitEntry, false);
+    c2Ir = compileEntryToIr(tc, &wF1, &wE1, val, &compOpts, &compEntry, false);
+    dCf = closeWorker(wF1);
+    dCe = closeWorker(wE1);
+
+    if !f2Ir.ok { d = failLine("bootstrap F2 failed: ", &f2Ir.error); return 1; };
+    if !e2Ir.ok { d = failLine("bootstrap E2 failed: ", &e2Ir.error); return 1; };
+    if !c2Ir.ok { d = failLine("bootstrap C2 failed: ", &c2Ir.error); return 1; };
+
+    f2Sha = sha256String(&f2Ir.value);
+    e2Sha = sha256String(&e2Ir.value);
+    c2Sha = sha256String(&c2Ir.value);
+    "F2.ll: ".print(); f2Sha.print(); "\n".print();
+    "E2.ll: ".print(); e2Sha.print(); "\n".print();
+    "C2.ll: ".print(); c2Sha.print(); "\n".print();
+
+    if f1Sha != f2Sha { d = eprintLine("bootstrap fixpoint mismatch: F1 != F2"); return 1; };
+    if e1Sha != e2Sha { d = eprintLine("bootstrap fixpoint mismatch: E1 != E2"); return 1; };
+    if c1Sha != c2Sha { d = eprintLine("bootstrap fixpoint mismatch: C1 != C2"); return 1; };
+    "FIXPOINTS_OK F1==F2 E1==E2 C1==C2\n".print();
+    return 0;
+};
+
+fn parsePkgRootArg(spec: &String) -> PkgRoot ~ {
+    eq = spec.find(toByte(61), 0);
+    if eq <= 0 || eq + 1 >= size(&spec.bytes) {
+        return PkgRoot { name: "", path: "" };
+    };
+    return PkgRoot { name: strSlice(spec, 0, eq), path: strSlice(spec, eq + 1, size(&spec.bytes)) };
+};
+
+fn discoverRepoRoot(explicit: &String, stdExplicit: &String) -> String ~ {
+    if size(&explicit.bytes) > 0 { return absPath(explicit); };
+    if size(&stdExplicit.bytes) > 0 {
+        stdA = absPath(stdExplicit);
+        p1 = dirName(&stdA);
+        p2 = dirName(&p1);
+        b2 = joinPath(&p2, "bootstrap/frontend.sha256");
+        if isFile(&b2) { return p2; };
+    };
+    ev = getEnv("TERSUS_ROOT");
+    if ev.ok && size(&ev.value.bytes) > 0 { return absPath(&ev.value); };
+    cwd = getCwd();
+    if cwd.ok {
+        cur = cwd.value;
+        for step in 0..8 {
+            cand = joinPath(&cur, "bootstrap/frontend.sha256");
+            if isFile(&cand) { return cur; };
+            sub = joinPath(&cur, "tersus/bootstrap/frontend.sha256");
+            if isFile(&sub) { return joinPath(&cur, "tersus"); };
+            parent = dirName(&cur);
+            if parent != cur { cur = parent; };
+        };
+    };
+    exe = getExePath();
+    if exe.ok {
+        cur = dirName(&exe.value);
+        for step in 0..8 {
+            cand = joinPath(&cur, "bootstrap/frontend.sha256");
+            if isFile(&cand) { return cur; };
+            sub = joinPath(&cur, "tersus/bootstrap/frontend.sha256");
+            if isFile(&sub) { return joinPath(&cur, "tersus"); };
+            parent = dirName(&cur);
+            if parent != cur { cur = parent; };
+        };
+    };
+    return ".";
+};
+
+fn defaultCacheDir() -> String ~ {
+    ev1 = getEnv("TERSUS_CACHE_DIR");
+    if ev1.ok && size(&ev1.value.bytes) > 0 { return ev1.value; };
+    ev2 = getEnv("XDG_CACHE_HOME");
+    if ev2.ok && size(&ev2.value.bytes) > 0 { return joinPath(&ev2.value, "tersus-native"); };
+    ev3 = getEnv("HOME");
+    if ev3.ok && size(&ev3.value.bytes) > 0 { return joinPath(&ev3.value, ".cache/tersus-native"); };
+    return "/tmp/tersus-native-cache";
+};
+
+fn parseCli(argv: &List<String>) -> CliArgs ~ {
+    let emptyRoots: List<PkgRoot> = [];
+    let emptyExtra: List<String> = [];
+    out = CliArgs {
+        ok: true, error: "", cmd: "", target: "", output: "",
+        stdRoot: "", repoRoot: "", cacheDir: "",
+        noPrelude: false, checked: false, mirData: false, mirGhostData: false,
+        checkFixpoints: false, pkgRoots: emptyRoots, extraArgs: emptyExtra
+    };
+    n = size(argv);
+    i = 0;
+    // Global flags before subcommand
+    while i < n && size(&out.cmd.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
+        a = get(argv, i);
+        if a = "--no-prelude" {
+            out = CliArgs { noPrelude: true, ..out };
+            i = i + 1;
+        } else if a = "--freestanding" {
+            i = i + 1;
+        } else if a = "--freestanding-checked" {
+            out = CliArgs { checked: true, ..out };
+            i = i + 1;
+        } else if a = "--std-root" && i + 1 < n {
+            out = CliArgs { stdRoot: get(argv, i + 1).clone(), ..out };
+            i = i + 2;
+        } else if a = "--repo-root" && i + 1 < n {
+            out = CliArgs { repoRoot: get(argv, i + 1).clone(), ..out };
+            i = i + 2;
+        } else if a = "--cache-dir" && i + 1 < n {
+            out = CliArgs { cacheDir: get(argv, i + 1).clone(), ..out };
+            i = i + 2;
+        } else if a = "--package-root" && i + 1 < n {
+            pr = parsePkgRootArg(get(argv, i + 1));
+            if size(&pr.name.bytes) = 0 {
+                return CliArgs { ok: false, error: "invalid --package-root (expected name=dir)", ..out };
+            };
+            out = CliArgs { pkgRoots: push(out.pkgRoots, pr), ..out };
+            i = i + 2;
+        } else if a.startsWith("-") && a != "-" {
+            return CliArgs { ok: false, error: "unknown option: ".concat(a), ..out };
+        } else {
+            out = CliArgs { cmd: a.clone(), ..out };
+            i = i + 1;
+        };
+    };
+
+    if size(&out.cmd.bytes) = 0 {
+        return CliArgs { ok: false, error: "usage: tersus [options] <check|llvm|build|run|mir|owned|assumptions|bootstrap|validate-self> ...", ..out };
+    };
+
+    // Command-specific arguments
+    if out.cmd = "bootstrap" || out.cmd = "validate-self" {
+        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+            a = get(argv, i);
+            if a = "--check-fixpoints" {
+                out = CliArgs { checkFixpoints: true, ..out };
+            };
+            i = i + 1;
+        };
+        return out;
+    };
+
+    if out.cmd = "mir" {
+        while i < n && size(&out.target.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
+            a = get(argv, i);
+            if a = "--data" {
+                out = CliArgs { mirData: true, ..out };
+                i = i + 1;
+            } else if a = "--ghost-data" {
+                out = CliArgs { mirGhostData: true, ..out };
+                i = i + 1;
+            } else {
+                out = CliArgs { target: a.clone(), ..out };
+                i = i + 1;
+            };
+        };
+        if size(&out.target.bytes) = 0 { return CliArgs { ok: false, error: "missing input file for mir", ..out }; };
+        return out;
+    };
+
+    if out.cmd = "build" {
+        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+            a = get(argv, i);
+            if a = "-o" && i + 1 < n {
+                out = CliArgs { output: get(argv, i + 1).clone(), ..out };
+                i = i + 2;
+            } else if a = "--freestanding" {
+                i = i + 1;
+            } else if a = "--freestanding-checked" {
+                out = CliArgs { checked: true, ..out };
+                i = i + 1;
+            } else if size(&out.target.bytes) = 0 {
+                out = CliArgs { target: a.clone(), ..out };
+                i = i + 1;
+            } else {
+                return CliArgs { ok: false, error: "unexpected argument to build: ".concat(a), ..out };
+            };
+        };
+        if size(&out.target.bytes) = 0 || size(&out.output.bytes) = 0 {
+            return CliArgs { ok: false, error: "usage: tersus build <file|-> -o <output>", ..out };
+        };
+        return out;
+    };
+
+    if out.cmd = "run" {
+        if i >= n { return CliArgs { ok: false, error: "usage: tersus run <file|-> [args...]", ..out }; };
+        out = CliArgs { target: get(argv, i).clone(), ..out };
+        i = i + 1;
+        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+            out = CliArgs { extraArgs: push(out.extraArgs, get(argv, i).clone()), ..out };
+            i = i + 1;
+        };
+        return out;
+    };
+
+    if out.cmd = "test" {
+        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+            out = CliArgs { extraArgs: push(out.extraArgs, get(argv, i).clone()), ..out };
+            i = i + 1;
+        };
+        return out;
+    };
+
+    if out.cmd = "check" || out.cmd = "llvm" || out.cmd = "owned" || out.cmd = "assumptions" {
+        if i >= n { return CliArgs { ok: false, error: "missing input file", ..out }; };
+        out = CliArgs { target: get(argv, i).clone(), ..out };
+        return out;
+    };
+
+    return CliArgs { ok: false, error: "unknown command: ".concat(&out.cmd), ..out };
+};
+
+fn runMain() -> Int ~ {
+    argv = getAllArgs();
+    cli = parseCli(&argv);
+    if !cli.ok {
+        d = eprintLine(&cli.error);
+        return 2;
+    };
+
+    repoRoot = discoverRepoRoot(&cli.repoRoot, &cli.stdRoot);
+    stdRoot = if size(&cli.stdRoot.bytes) > 0 { absPath(&cli.stdRoot) } else { joinPath(&repoRoot, "lib/std") };
+    cacheDir = if size(&cli.cacheDir.bytes) > 0 { absPath(&cli.cacheDir) } else { defaultCacheDir() };
+
+    tc = initToolchain(&repoRoot, &stdRoot, &cacheDir);
+    if !tc.ok {
+        d = eprintLine(&tc.error);
+        return 1;
+    };
+
+    f0 = startWorker(&tc.f0Path, true);
+    if !f0.ok {
+        d = eprintLine("could not start persistent frontend worker");
+        return 1;
+    };
+    e0 = startWorker(&tc.e0Path, false);
+    if !e0.ok {
+        dc = closeWorker(f0);
+        d = eprintLine("could not start persistent emitter worker");
+        return 1;
+    };
+
+    forceVal = cli.cmd = "validate-self";
+    val = ensureValidator(&tc, &f0, &e0, forceVal);
+    if !val.ok {
+        dc1 = closeWorker(f0);
+        dc2 = closeWorker(e0);
+        d = eprintLine(&val.error);
+        return 1;
+    };
+
+    if cli.cmd = "validate-self" {
+        dc1 = closeWorker(f0);
+        dc2 = closeWorker(e0);
+        "VALIDATOR_SELF_CHECK_OK ".print();
+        val.hash16.print();
+        "\n".print();
+        return 0;
+    };
+
+    if cli.cmd = "bootstrap" {
+        rc = runBootstrapCommand(&tc, &f0, &e0, &val, cli.checkFixpoints);
+        dc1 = closeWorker(f0);
+        dc2 = closeWorker(e0);
+        return rc;
+    };
+
+    if cli.cmd = "test" {
+        rc = runTestCommand(&tc, &f0, &e0, &val, &cli);
+        dc1 = closeWorker(f0);
+        dc2 = closeWorker(e0);
+        return rc;
+    };
+
+    opts = CaptureOpts {
+        noPrelude: cli.noPrelude,
+        stdRoot: stdRoot,
+        builtinsPath: tc.builtinsPath.clone(),
+        pkgRoots: cli.pkgRoots,
+        catalog: ""
+    };
+
+    cap = if cli.target = "-" { captureStdin(&opts) } else { captureFileEntry(&opts, &cli.target) };
+    if !cap.ok {
+        dc1 = closeWorker(f0); dc2 = closeWorker(e0);
+        d = eprintLine(&cap.error);
+        return 1;
+    };
+
+    linked = elaborateAndLink(&f0, &e0, &cap.request);
+    // F0 is no longer needed for single-file commands; close it now to free its heap before validation/emission.
+    dcF0 = closeWorker(f0);
+    if !linked.ok {
+        dc2 = closeWorker(e0);
+        d = eprintLine(&linked.error);
+        return 1;
+    };
+
+    if cli.cmd = "assumptions" {
+        dc2 = closeWorker(e0);
+        text = renderAssumptions(&linked.linkedProg);
+        text.print();
+        return 0;
+    };
+
+    proved = validateLinkedProgram(&e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+    if !proved.ok {
+        dc2 = closeWorker(e0);
+        d = eprintLine(&proved.error);
+        return 1;
+    };
+
+    if cli.cmd = "check" {
+        erChk = checkPostValidateErase(&e0, linked.linkedProg);
+        dc2 = closeWorker(e0);
+        if !erChk.ok { d = eprintLine(&erChk.error); return 1; };
+        "OK\n".print();
+        return 0;
+    };
+
+    if cli.cmd = "mir" {
+        if cli.mirGhostData {
+            dc2 = closeWorker(e0);
+            linked.linkedMir.print();
+            return 0;
+        };
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        dc2 = closeWorker(e0);
+        if !owned.ok { d = eprintLine(&owned.error); return 1; };
+        owned.value.print();
+        return 0;
+    };
+
+    if cli.cmd = "owned" {
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        dc2 = closeWorker(e0);
+        if !owned.ok { d = eprintLine(&owned.error); return 1; };
+        owned.value.print();
+        return 0;
+    };
+
+    ir = lowerAndEmitFused(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    dc2 = closeWorker(e0);
+    if !ir.ok {
+        d = eprintLine(&ir.error);
+        return 1;
+    };
+
+    if cli.cmd = "llvm" {
+        ir.value.print();
+        return 0;
+    };
+
+    if cli.cmd = "build" {
+        outAbs = absPath(&cli.output);
+        built = materializeExecutable(&tc, &ir.value, &outAbs, cli.checked, "-O2");
+        if !built.ok { d = eprintLine(&built.error); return 1; };
+        return 0;
+    };
+
+    if cli.cmd = "run" {
+        ran = buildAndRunIr(&tc, &ir.value, &cli.extraArgs, cli.checked);
+        if !ran.ok { d = eprintLine(&ran.error); return 1; };
+        // Parse integer exit code
+        codeStr = ran.value;
+        code = 0;
+        for b in &codeStr.bytes {
+            c = toInt(b);
+            if c >= 48 && c <= 57 { code = code * 10 + (c - 48); };
+        };
+        return code;
+    };
+
+    return 2;
+};
+
+rtEntryFinish(runMain());

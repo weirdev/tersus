@@ -1,0 +1,463 @@
+import std::sys::linux { oRdonly, sysClose, sysGetPid, sysOpenAt };
+import compiler::elf { AuditResult, auditElfFd, auditElfPath };
+import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, writeFdString, writeFileAtomic, writeFileMode };
+
+struct Toolchain {
+    ok: Bool,
+    error: String,
+    repoDir: String,
+    stdRoot: String,
+    builtinsPath: String,
+    cacheDir: String,
+    clangPath: String,
+    f0Path: String,
+    e0Path: String,
+    runtimeObj: String,
+    entryFastObj: String,
+    entryCheckedObj: String,
+    hostedFastObj: String,
+    hostedCheckedObj: String
+};
+impl Clone for Toolchain { };
+
+struct StatusOut { ok: Bool, error: String, value: String };
+impl Clone for StatusOut { };
+
+fn statusOk(val: String) -> StatusOut ~ { return StatusOut { ok: true, error: "", value: val }; };
+fn statusErr(msg: String) -> StatusOut ~ { return StatusOut { ok: false, error: msg, value: "" }; };
+
+fn freestandingEntryShimIr(checked: Bool) -> String ~ {
+    flag = if checked { "1" } else { "0" };
+    return "declare void @tersus_freestanding_start(i64, i64) noreturn\n\n"
+        .concat("define void @_start() naked noreturn {\nentry:\n")
+        .concat("    call void asm sideeffect \"movq %rsp, %rdi\\0Aandq $$-16, %rsp\\0Acall tersus_entry_thunk\", \"\"()\n")
+        .concat("    unreachable\n}\n\n")
+        .concat("define void @tersus_entry_thunk(i64 %sp) noreturn {\nentry:\n")
+        .concat("    call void @tersus_freestanding_start(i64 %sp, i64 ").concat(&flag).concat(")\n")
+        .concat("    unreachable\n}\n\n")
+        .concat("define ptr @memcpy(ptr %dst, ptr %src, i64 %n) nobuiltin {\nentry:\n")
+        .concat("    %empty = icmp eq i64 %n, 0\n    br i1 %empty, label %done, label %copy\ncopy:\n")
+        .concat("    %r = call { ptr, ptr, i64 } asm sideeffect \"cld\\0Arep movsb\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, ptr %src, i64 %n)\n")
+        .concat("    br label %done\ndone:\n    ret ptr %dst\n}\n\n")
+        .concat("define ptr @memmove(ptr %dst, ptr %src, i64 %n) nobuiltin {\nentry:\n")
+        .concat("    %empty = icmp eq i64 %n, 0\n    %same = icmp eq ptr %dst, %src\n")
+        .concat("    %skip = or i1 %empty, %same\n    br i1 %skip, label %done, label %check\ncheck:\n")
+        .concat("    %di = ptrtoint ptr %dst to i64\n    %si = ptrtoint ptr %src to i64\n")
+        .concat("    %end = add i64 %si, %n\n    %lt = icmp ult i64 %di, %si\n")
+        .concat("    %ge = icmp uge i64 %di, %end\n    %fwd = or i1 %lt, %ge\n")
+        .concat("    br i1 %fwd, label %forward, label %backward\nforward:\n")
+        .concat("    %rf = call { ptr, ptr, i64 } asm sideeffect \"cld\\0Arep movsb\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, ptr %src, i64 %n)\n")
+        .concat("    br label %done\nbackward:\n")
+        .concat("    %last = sub i64 %n, 1\n    %dlast = getelementptr i8, ptr %dst, i64 %last\n")
+        .concat("    %slast = getelementptr i8, ptr %src, i64 %last\n")
+        .concat("    %rb = call { ptr, ptr, i64 } asm sideeffect \"std\\0Arep movsb\\0Acld\", \"={rdi},={rsi},={rcx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dlast, ptr %slast, i64 %n)\n")
+        .concat("    br label %done\ndone:\n    ret ptr %dst\n}\n\n")
+        .concat("define ptr @memset(ptr %dst, i32 %c, i64 %n) nobuiltin {\nentry:\n")
+        .concat("    %empty = icmp eq i64 %n, 0\n    br i1 %empty, label %done, label %fill\nfill:\n")
+        .concat("    %b = and i32 %c, 255\n")
+        .concat("    %r = call { ptr, i64 } asm sideeffect \"cld\\0Arep stosb\", \"={rdi},={rcx},0,{eax},1,~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %dst, i32 %b, i64 %n)\n")
+        .concat("    br label %done\ndone:\n    ret ptr %dst\n}\n");
+};
+
+fn hostedEntryShimIr(checked: Bool) -> String ~ {
+    flag = if checked { "1" } else { "0" };
+    return "declare void @tersus_hosted_ctor(i64)\ndeclare void @tersus_hosted_dtor()\n\n"
+        .concat("define internal void @tersus_ffi_init() {\nentry:\n")
+        .concat("    call void @tersus_hosted_ctor(i64 ").concat(&flag).concat(")\n    ret void\n}\n\n")
+        .concat("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @tersus_ffi_init, ptr null }]\n")
+        .concat("@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @tersus_hosted_dtor, ptr null }]\n");
+};
+
+fn irUsesForeignExtern(ir: &String) -> Bool ~ {
+    lines = splitLines(ir);
+    for l in &lines {
+        if l.startsWith("declare ") && !l.contains("@llvm.") && !l.contains("@tersus_") {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn runtimeDriverSource() -> String ~ {
+    return "import std::sys::runtime {\n"
+        .concat("    rtEntryStart, rtSetCheckedMode, rtEntryFinishNoExit, rtEntryFinish, rtSymOverflow,\n")
+        .concat("    rtSymWriteByte, rtSymWriteError, rtSymReadByte,\n")
+        .concat("    rtSymArgCount, rtSymArgByte,\n")
+        .concat("    rtSymPathByte, rtSymFileLoad, rtSymFileByte, rtSymStoreByte, rtSymFileStore,\n")
+        .concat("    rtSymBoxNew, rtSymBoxFree,\n")
+        .concat("    rtSymAddrAlloc, rtSymAddrResize, rtSymAddrFree,\n")
+        .concat("    rtSymMemCopy, rtSymMemSet\n")
+        .concat("};\n\n")
+        .concat("x = 0;\n")
+        .concat("if x = 1 { d = rtEntryStart(0, 0); };\n")
+        .concat("if x = 2 { d = rtSetCheckedMode(0); };\n")
+        .concat("if x = 3 { d = rtEntryFinishNoExit(); };\n")
+        .concat("if x = 4 { d = rtEntryFinish(0); };\n")
+        .concat("if x = 6 { d = rtSymOverflow(); };\n")
+        .concat("if x = 7 { d = rtSymWriteByte(0); };\n")
+        .concat("if x = 8 { d = rtSymWriteError(0); };\n")
+        .concat("if x = 9 { d = rtSymReadByte(); };\n")
+        .concat("if x = 10 { d = rtSymArgCount(); };\n")
+        .concat("if x = 11 { d = rtSymArgByte(0, 0); };\n")
+        .concat("if x = 12 { d = rtSymPathByte(0); };\n")
+        .concat("if x = 13 { d = rtSymFileLoad(); };\n")
+        .concat("if x = 14 { d = rtSymFileByte(0); };\n")
+        .concat("if x = 15 { d = rtSymStoreByte(0); };\n")
+        .concat("if x = 16 { d = rtSymFileStore(); };\n")
+        .concat("if x = 17 { d = rtSymBoxNew(1); };\n")
+        .concat("if x = 18 { d = rtSymBoxFree(0); };\n")
+        .concat("if x = 19 { d = rtSymAddrAlloc(1, 1); };\n")
+        .concat("if x = 20 { d = rtSymAddrResize(0, 1, 1); };\n")
+        .concat("if x = 21 { d = rtSymAddrFree(0); };\n")
+        .concat("if x = 22 { d = rtSymMemCopy(0, 0, 0); };\n")
+        .concat("if x = 23 { d = rtSymMemSet(0, 0, 0); };\n")
+        .concat("return 0;\n");
+};
+
+fn readPinDigest(pinPath: &String) -> StatusOut ~ {
+    rd = readFileAll(pinPath);
+    if !rd.ok { return statusErr("could not read pin file: ".concat(pinPath)); };
+    trimmed = trimAscii(&rd.value);
+    if size(&trimmed.bytes) < 64 { return statusErr("malformed pin file: ".concat(pinPath)); };
+    hex = trimmed.slice(0, 64);
+    for i in 0..64 {
+        b = toInt(get(&hex.bytes, i));
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return statusErr("invalid hex digest in pin file: ".concat(pinPath));
+        };
+    };
+    return statusOk(hex);
+};
+
+fn makeTag() -> String ~ {
+    p = String::fromInt(sysGetPid());
+    m = String::fromInt(monotonicMs());
+    return p.concat("-").concat(&m);
+};
+
+// Reads seed bytes ONCE and verifies their SHA-256 against the pin. Zero network downloads.
+fn loadVerifiedSeed(repoDir: &String, name: &String, envVar: &String) -> StatusOut ~ {
+    bootDir = joinPath(repoDir, "bootstrap");
+    pinFile = clone(name).concat(".sha256");
+    pinPath = joinPath(&bootDir, &pinFile);
+    pin = readPinDigest(&pinPath);
+    if !pin.ok { return pin; };
+    expected = pin.value;
+
+    seedPath = "";
+    ev = getEnv(envVar);
+    if ev.ok && size(&ev.value.bytes) > 0 {
+        seedPath = ev.value;
+    } else {
+        llFile = clone(name).concat(".ll");
+        local = joinPath(&bootDir, &llFile);
+        if isFile(&local) {
+            seedPath = local;
+        } else {
+            return statusErr("missing seed ".concat(name).concat(": set ").concat(envVar).concat(" or place ").concat(&local));
+        };
+    };
+    rd = readFileAll(&seedPath);
+    if !rd.ok { return statusErr("could not read seed file: ".concat(&seedPath)); };
+    actual = sha256String(&rd.value);
+    if actual != expected {
+        return statusErr("seed SHA-256 mismatch for ".concat(name).concat(": expected ").concat(&expected).concat(", got ").concat(&actual));
+    };
+    return statusOk(rd.value);
+};
+
+fn compileIrToObject(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, tmpDir: &String) -> StatusOut ~ {
+    if isFile(objPath) { return statusOk(clone(objPath)); };
+    if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concat(tmpDir)); };
+    parent = dirName(objPath);
+    if !ensureDir(&parent) { return statusErr("could not create object dir: ".concat(&parent)); };
+    tag = makeTag();
+    irName = "ir-".concat(&tag).concat(".ll");
+    irTmp = joinPath(tmpDir, &irName);
+    objTmp = clone(objPath).concat(".tmp.").concat(&tag);
+    if !writeFileMode(&irTmp, ir, 384) {
+        return statusErr("could not stage IR file: ".concat(&irTmp));
+    };
+    let args: List<String> = [];
+    args = push(args, optLevel.clone());
+    args = push(args, "-ffreestanding");
+    args = push(args, "-fno-builtin");
+    args = push(args, "-Wno-override-module");
+    args = push(args, "-c");
+    args = push(args, "-o");
+    args = push(args, clone(objTmp));
+    args = push(args, clone(irTmp));
+    res = execMemfd(clangPath, &args, 0 - 1, false);
+    d0 = unlinkPath(&irTmp);
+    if !res.ok || res.code != 0 {
+        d1 = unlinkPath(&objTmp);
+        return statusErr("clang object compile failed: ".concat(&res.stderr));
+    };
+    if !renamePath(&objTmp, objPath) {
+        d2 = unlinkPath(&objTmp);
+        if !isFile(objPath) { return statusErr("could not publish object: ".concat(objPath)); };
+    };
+    return statusOk(clone(objPath));
+};
+
+fn linkFreestandingObjects(clangPath: &String, objs: &List<String>, outPath: &String, hosted: Bool, tmpDir: &String) -> StatusOut ~ {
+    parent = dirName(outPath);
+    if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr("could not create output dir"); };
+    tag = makeTag();
+    exeTmp = clone(outPath).concat(".tmp.").concat(&tag);
+    let args: List<String> = [];
+    if !hosted {
+        args = push(args, "-nostdlib");
+        args = push(args, "-static");
+    };
+    args = push(args, "-o");
+    args = push(args, clone(exeTmp));
+    for o in objs { args = push(args, o.clone()); };
+    res = execMemfd(clangPath, &args, 0 - 1, false);
+    if !res.ok || res.code != 0 {
+        d0 = unlinkPath(&exeTmp);
+        return statusErr("clang link failed: ".concat(&res.stderr));
+    };
+    if !hosted {
+        aud = auditElfPath(&exeTmp);
+        if !aud.ok {
+            d1 = unlinkPath(&exeTmp);
+            return statusErr("freestanding ELF audit failed: ".concat(&aud.error));
+        };
+    };
+    if !renamePath(&exeTmp, outPath) {
+        d2 = unlinkPath(&exeTmp);
+        return statusErr("could not move linked executable to ".concat(outPath));
+    };
+    return statusOk(clone(outPath));
+};
+
+fn materializeExecutable(tc: &Toolchain, ir: &String, outPath: &String, checked: Bool, optLevel: &String) -> StatusOut ~ {
+    tmpDir = joinPath(&tc.cacheDir, "tmp");
+    hosted = irUsesForeignExtern(ir);
+    tag = makeTag();
+    progName = "prog-".concat(&tag).concat(".o");
+    progObj = joinPath(&tmpDir, &progName);
+    cRes = compileIrToObject(&tc.clangPath, ir, &progObj, optLevel, &tmpDir);
+    if !cRes.ok { return cRes; };
+    entryObj = if hosted {
+        if checked { tc.hostedCheckedObj.clone() } else { tc.hostedFastObj.clone() }
+    } else {
+        if checked { tc.entryCheckedObj.clone() } else { tc.entryFastObj.clone() }
+    };
+    let objs: List<String> = push(push(push([], clone(progObj)), tc.runtimeObj.clone()), entryObj);
+    lRes = linkFreestandingObjects(&tc.clangPath, &objs, outPath, hosted, &tmpDir);
+    d0 = unlinkPath(&progObj);
+    return lRes;
+};
+
+fn buildAndRunIr(tc: &Toolchain, ir: &String, progArgs: &List<String>, checked: Bool) -> StatusOut ~ {
+    tmpDir = joinPath(&tc.cacheDir, "tmp");
+    if !ensureDir(&tmpDir) { return statusErr("could not create temp dir"); };
+    hosted = irUsesForeignExtern(ir);
+    tag = makeTag();
+    runName = "run-".concat(&tag);
+    exePath = joinPath(&tmpDir, &runName);
+    built = materializeExecutable(tc, ir, &exePath, checked, "-O2");
+    if !built.ok { return built; };
+
+    if hosted {
+        rc = execInteractive(&exePath, progArgs);
+        d0 = unlinkPath(&exePath);
+        if rc < 0 { return statusErr("could not execute hosted binary"); };
+        return statusOk(String::fromInt(rc));
+    };
+
+    // Freestanding: copy into sealed immutable memfd, audit that sealed descriptor, execveat(AT_EMPTY_PATH).
+    rd = readFileAll(&exePath);
+    d1 = unlinkPath(&exePath);
+    if !rd.ok { return statusErr("could not read built executable for sealed run"); };
+    mfd = createMemfd("tersus-run", true);
+    if mfd < 0 { return statusErr("kernel refused sealable memfd for run"); };
+    if !writeFdString(mfd, &rd.value) || !seekStart(mfd) || !sealMemfd(mfd) {
+        d2 = sysClose(mfd);
+        return statusErr("could not stage or seal executable memfd");
+    };
+    aud = auditElfFd(mfd);
+    if !aud.ok {
+        d3 = sysClose(mfd);
+        return statusErr("sealed run audit failed: ".concat(&aud.error));
+    };
+    rc = execSealedFd(mfd, "tersus-prog", progArgs);
+    d4 = sysClose(mfd);
+    if rc < 0 { return statusErr("could not execute sealed binary"); };
+    return statusOk(String::fromInt(rc));
+};
+
+fn buildAndRunIrCaptured(tc: &Toolchain, ir: &String, progArgs: &List<String>, stdinText: &String, workDir: &String, checked: Bool) -> ExecOut ~ {
+    bad = ExecOut { ok: false, code: 0 - 1, stdout: "", stderr: "" };
+    tmpDir = joinPath(&tc.cacheDir, "tmp");
+    if !ensureDir(&tmpDir) { return ExecOut { stderr: "could not create temp dir", ..bad }; };
+    hosted = irUsesForeignExtern(ir);
+    tag = makeTag();
+    runName = "trun-".concat(&tag);
+    exePath = joinPath(&tmpDir, &runName);
+    built = materializeExecutable(tc, ir, &exePath, checked, "-O0");
+    if !built.ok { return ExecOut { stderr: built.error, ..bad }; };
+
+    inFd = if size(&stdinText.bytes) > 0 { stringToMemfd("t-stdin", stdinText) } else { 0 - 1 };
+
+    if hosted {
+        res = execMemfdInDir(&exePath, progArgs, inFd, false, workDir);
+        if inFd >= 0 { dC = sysClose(inFd); };
+        d0 = unlinkPath(&exePath);
+        return res;
+    };
+
+    rd = readFileAll(&exePath);
+    d1 = unlinkPath(&exePath);
+    if !rd.ok {
+        if inFd >= 0 { dC = sysClose(inFd); };
+        return ExecOut { stderr: "could not read built executable", ..bad };
+    };
+    mfd = createMemfd("tersus-trun", true);
+    if mfd < 0 {
+        if inFd >= 0 { dC = sysClose(inFd); };
+        return ExecOut { stderr: "kernel refused sealable memfd", ..bad };
+    };
+    if !writeFdString(mfd, &rd.value) || !seekStart(mfd) || !sealMemfd(mfd) {
+        d2 = sysClose(mfd);
+        if inFd >= 0 { dC = sysClose(inFd); };
+        return ExecOut { stderr: "could not stage or seal executable memfd", ..bad };
+    };
+    aud = auditElfFd(mfd);
+    if !aud.ok {
+        d3 = sysClose(mfd);
+        if inFd >= 0 { dC = sysClose(inFd); };
+        return ExecOut { stderr: "sealed run audit failed: ".concat(&aud.error), ..bad };
+    };
+    res = execSealedFdCaptured(mfd, "tersus-prog", progArgs, inFd, workDir);
+    d4 = sysClose(mfd);
+    if inFd >= 0 { dC = sysClose(inFd); };
+    return res;
+};
+
+fn ensureSeedBinary(
+    repoDir: &String,
+    cacheDir: &String,
+    clangPath: &String,
+    runtimeObj: &String,
+    runtimeKey: &String,
+    entryObj: &String,
+    entryKey: &String,
+    seedName: &String,
+    envVar: &String
+) -> StatusOut ~ {
+    bootDir = joinPath(repoDir, "bootstrap");
+    pinFile = clone(seedName).concat(".sha256");
+    pinPath = joinPath(&bootDir, &pinFile);
+    pin = readPinDigest(&pinPath);
+    if !pin.ok { return pin; };
+    keyInput = pin.value.clone().concat(":").concat(runtimeKey).concat(":").concat(entryKey);
+    keySha = sha256String(&keyInput);
+    key = strSlice(&keySha, 0, 16);
+    binFile = clone(seedName).concat("-seed-").concat(&key);
+    binPath = joinPath(cacheDir, &binFile);
+    evExplicit = getEnv(envVar);
+    if evExplicit.ok && size(&evExplicit.value.bytes) > 0 {
+        chk = loadVerifiedSeed(repoDir, seedName, envVar);
+        if !chk.ok { return chk; };
+    };
+    if isFile(&binPath) {
+        aud = auditElfPath(&binPath);
+        if aud.ok { return statusOk(binPath); };
+        d0 = unlinkPath(&binPath);
+    };
+    seedIr = loadVerifiedSeed(repoDir, seedName, envVar);
+    if !seedIr.ok { return seedIr; };
+    tmpDir = joinPath(cacheDir, "tmp");
+    objFile = clone(seedName).concat("-").concat(&key).concat(".o");
+    objPath = joinPath(&tmpDir, &objFile);
+    cRes = compileIrToObject(clangPath, &seedIr.value, &objPath, "-O2", &tmpDir);
+    if !cRes.ok { return cRes; };
+    let objs: List<String> = push(push(push([], clone(objPath)), runtimeObj.clone()), entryObj.clone());
+    lRes = linkFreestandingObjects(clangPath, &objs, &binPath, false, &tmpDir);
+    d1 = unlinkPath(&objPath);
+    return lRes;
+};
+
+fn initToolchain(repoDir: &String, stdRoot: &String, cacheDir: &String) -> Toolchain ~ {
+    bad = Toolchain {
+        ok: false, error: "", repoDir: "", stdRoot: "", builtinsPath: "", cacheDir: "",
+        clangPath: "", f0Path: "", e0Path: "", runtimeObj: "", entryFastObj: "",
+        entryCheckedObj: "", hostedFastObj: "", hostedCheckedObj: ""
+    };
+    if !ensureDir(cacheDir) { return Toolchain { error: "could not create cache dir: ".concat(cacheDir), ..bad }; };
+    tmpDir = joinPath(cacheDir, "tmp");
+    if !ensureDir(&tmpDir) { return Toolchain { error: "could not create cache tmp dir", ..bad }; };
+
+    clangPath = "/usr/bin/clang";
+    evClang = getEnv("TERSUS_CLANG");
+    if evClang.ok && size(&evClang.value.bytes) > 0 { clangPath = evClang.value; };
+
+    bootDir = joinPath(repoDir, "bootstrap");
+    rtPinPath = joinPath(&bootDir, "runtime.sha256");
+    rtPin = readPinDigest(&rtPinPath);
+    if !rtPin.ok { return Toolchain { error: rtPin.error, ..bad }; };
+    rtKey = strSlice(&rtPin.value, 0, 16);
+    rtObjName = "runtime-".concat(&rtKey).concat(".o");
+    rtObj = joinPath(cacheDir, &rtObjName);
+    if !isFile(&rtObj) {
+        rtIr = loadVerifiedSeed(repoDir, "runtime", "TERSUS_RUNTIME_SEED_FILE");
+        if !rtIr.ok { return Toolchain { error: rtIr.error, ..bad }; };
+        cRt = compileIrToObject(&clangPath, &rtIr.value, &rtObj, "-O2", &tmpDir);
+        if !cRt.ok { return Toolchain { error: cRt.error, ..bad }; };
+    };
+
+    fastShim = freestandingEntryShimIr(false);
+    fastSha = sha256String(&fastShim);
+    fastKey = strSlice(&fastSha, 0, 16);
+    efName = "entry-fast-".concat(&fastKey).concat(".o");
+    entryFastObj = joinPath(cacheDir, &efName);
+    cEf = compileIrToObject(&clangPath, &fastShim, &entryFastObj, "-O2", &tmpDir);
+    if !cEf.ok { return Toolchain { error: cEf.error, ..bad }; };
+
+    chkShim = freestandingEntryShimIr(true);
+    chkSha = sha256String(&chkShim);
+    chkKey = strSlice(&chkSha, 0, 16);
+    ecName = "entry-checked-".concat(&chkKey).concat(".o");
+    entryCheckedObj = joinPath(cacheDir, &ecName);
+    cEc = compileIrToObject(&clangPath, &chkShim, &entryCheckedObj, "-O2", &tmpDir);
+    if !cEc.ok { return Toolchain { error: cEc.error, ..bad }; };
+
+    hFastShim = hostedEntryShimIr(false);
+    hfSha = sha256String(&hFastShim);
+    hfKey = strSlice(&hfSha, 0, 16);
+    hfName = "hosted-fast-".concat(&hfKey).concat(".o");
+    hostedFastObj = joinPath(cacheDir, &hfName);
+    cHf = compileIrToObject(&clangPath, &hFastShim, &hostedFastObj, "-O2", &tmpDir);
+    if !cHf.ok { return Toolchain { error: cHf.error, ..bad }; };
+
+    hChkShim = hostedEntryShimIr(true);
+    hcSha = sha256String(&hChkShim);
+    hcKey = strSlice(&hcSha, 0, 16);
+    hcName = "hosted-checked-".concat(&hcKey).concat(".o");
+    hostedCheckedObj = joinPath(cacheDir, &hcName);
+    cHc = compileIrToObject(&clangPath, &hChkShim, &hostedCheckedObj, "-O2", &tmpDir);
+    if !cHc.ok { return Toolchain { error: cHc.error, ..bad }; };
+
+    f0 = ensureSeedBinary(repoDir, cacheDir, &clangPath, &rtObj, &rtKey, &entryFastObj, &fastKey, "frontend", "TERSUS_FRONTEND_SEED_FILE");
+    if !f0.ok { return Toolchain { error: f0.error, ..bad }; };
+    e0 = ensureSeedBinary(repoDir, cacheDir, &clangPath, &rtObj, &rtKey, &entryFastObj, &fastKey, "emitter", "TERSUS_SEED_FILE");
+    if !e0.ok { return Toolchain { error: e0.error, ..bad }; };
+
+    libDir = joinPath(repoDir, "lib");
+    builtinsPath = joinPath(&libDir, "data/builtins.ast");
+    if !isFile(&builtinsPath) {
+        stdParent = dirName(stdRoot);
+        builtinsPath = joinPath(&stdParent, "data/builtins.ast");
+    };
+    return Toolchain {
+        ok: true, error: "",
+        repoDir: clone(repoDir), stdRoot: clone(stdRoot), builtinsPath: builtinsPath,
+        cacheDir: clone(cacheDir), clangPath: clangPath,
+        f0Path: f0.value, e0Path: e0.value,
+        runtimeObj: rtObj, entryFastObj: entryFastObj, entryCheckedObj: entryCheckedObj,
+        hostedFastObj: hostedFastObj, hostedCheckedObj: hostedCheckedObj
+    };
+};

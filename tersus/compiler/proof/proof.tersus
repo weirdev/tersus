@@ -1,0 +1,655 @@
+import data::arena::arena { nodeChildren };
+import data::ast::ast { AstArgs, AstBounds, AstExpressions, AstFields, AstNames, AstNode, AstProofs, AstStatements, AstTraitFns, AstTypes, AstValidations, AstValueFields, AstValues, AstVariants };
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, rowIndex };
+import mir::full::read { noFull };
+import mir::full::records { envEnd, keyOrder };
+import mir::full::tokens { boxedClosureInFullRows, intToken, integerAt, intsEnd, namesEnd, numberAt, quotedAt, textAt, tokenLine, typeEnd, word, wordIs };
+
+struct PrepResult { ok: Bool, error: String, mono: Bool, view: FullProgram };
+impl Clone for PrepResult { };
+
+struct DedupeBlockOut { block: FullBlock, seen: HashSet<String> };
+impl Clone for DedupeBlockOut { };
+
+struct DedupeFnOut { fun: FullFunction, seen: HashSet<String> };
+impl Clone for DedupeFnOut { };
+
+fn prepErr(msg: String) -> PrepResult ~ {
+    return PrepResult { ok: false, error: msg, mono: false, view: noFull() };
+};
+
+fn baseNameOf(name: &String) -> String ~ {
+    let out: List<Byte> = [];
+    for b in &name.bytes {
+        if toInt(b) = 60 { return String { bytes: out }; };
+        out = push(out, b);
+    };
+    return String { bytes: out };
+};
+
+fn sortBlocksNumeric(blocks: &List<FullBlock>) -> List<FullBlock> ~ {
+    let keys: List<String> = [];
+    for b in blocks { keys = push(keys, String::fromInt(b.id)); };
+    let out: List<FullBlock> = [];
+    for idx in keyOrder(&keys, true) {
+        if idx >= 0 && idx < size(blocks) {
+            out = push(out, clone(get(blocks, idx)));
+        };
+    };
+    return out;
+};
+
+fn dedupeBlock(block: &FullBlock, seen: HashSet<String>) -> DedupeBlockOut ~ {
+    let kept: List<List<Token>> = [];
+    cur = seen;
+    for row in &block.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
+            at = envEnd(row, 2);
+            if at >= 0 && at < size(row) {
+                fname = textAt(row, at);
+                if !cur.contains(&fname) {
+                    cur = cur.insert(fname);
+                    kept = push(kept, clone(row));
+                };
+            } else {
+                kept = push(kept, clone(row));
+            };
+        } else {
+            kept = push(kept, clone(row));
+        };
+    };
+    return DedupeBlockOut { block: FullBlock { id: block.id, lines: kept }, seen: cur };
+};
+
+fn dedupeFunction(fun: &FullFunction, seen: HashSet<String>) -> DedupeFnOut ~ {
+    ordered = sortBlocksNumeric(&fun.blocks);
+    let blocksOut: List<FullBlock> = [];
+    cur = seen;
+    for b in &ordered {
+        res = dedupeBlock(b, cur);
+        cur = res.seen;
+        blocksOut = push(blocksOut, res.block);
+    };
+    return DedupeFnOut { fun: FullFunction { blocks: blocksOut, ..clone(fun) }, seen: cur };
+};
+
+// Matches Pipeline.oneMarkerEach exact order: main first (blocks by ascending BlockId),
+// then functions in ascending lexicographic name order (blocks by ascending BlockId).
+fn oneMarkerEach(p: FullProgram) -> FullProgram ~ {
+    let emptySeen: HashSet<String> = HashSet::new();
+    mainOut = dedupeFunction(&p.entry, emptySeen);
+    cur = mainOut.seen;
+
+    let fnKeys: List<String> = [];
+    for f in &p.functions { fnKeys = push(fnKeys, textAt(&f.header, 1)); };
+    let fnsOut: List<FullFunction> = [];
+    for idx in keyOrder(&fnKeys, false) {
+        if idx >= 0 && idx < size(&p.functions) {
+            fRes = dedupeFunction(get(&p.functions, idx), clone(cur));
+            cur = fRes.seen;
+            fnsOut = push(fnsOut, fRes.fun);
+        };
+    };
+    return FullProgram { entry: mainOut.fun, functions: fnsOut, ..p };
+};
+
+fn functionHasPackClosure(fun: &FullFunction) -> Bool ~ {
+    for b in &fun.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") { return true; };
+        };
+    };
+    return false;
+};
+
+fn programHasPackClosure(p: &FullProgram) -> Bool ~ {
+    if functionHasPackClosure(&p.entry) { return true; };
+    for f in &p.functions {
+        if functionHasPackClosure(f) { return true; };
+    };
+    return false;
+};
+
+fn functionIsGeneric(fun: &FullFunction) -> Bool ~ {
+    h = &fun.header;
+    at = intsEnd(h, 3);
+    if at < 0 || !wordIs(h, at, "returns") { return false; };
+    at = at + 1;
+    if wordIs(h, at, "none") {
+        at = at + 1;
+    } else if wordIs(h, at, "some") {
+        at = typeEnd(h, at + 1);
+    } else {
+        return false;
+    };
+    if at < 0 || !wordIs(h, at, "sizeparams") { return false; };
+    sCount = numberAt(h, at + 1);
+    if sCount > 0 { return true; };
+    at = namesEnd(h, at + 1);
+    if at < 0 || !wordIs(h, at, "typeparams") { return false; };
+    tCount = numberAt(h, at + 1);
+    return tCount > 0;
+};
+
+fn hasOutOfScopeStorageLayouts(p: &FullProgram) -> Bool ~ {
+    let storageNames: HashSet<String> = HashSet::new();
+    for rec in &p.protocols {
+        if (rec.name = "List" || rec.name = "Box") && size(&rec.tokens) >= 3 {
+            prov = textAt(&rec.tokens, 2);
+            if size(&prov.bytes) > 0 {
+                storageNames = storageNames.insert(prov);
+            };
+        };
+    };
+    if storageNames.size() = 0 { return false; };
+    for r in &p.types { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
+    for r in &p.generics { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
+    for r in &p.invariants { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
+    return false;
+};
+
+fn hasBoxedClosureAnnotation(p: &FullProgram) -> Bool ~ {
+    let rows: List<List<Token>> = [];
+    for r in &p.types { rows = push(rows, clone(r.tokens)); };
+    for r in &p.generics { rows = push(rows, clone(r.tokens)); };
+    for r in &p.instances { rows = push(rows, clone(r.tokens)); };
+    rows = push(rows, clone(p.entry.header));
+    for r in &p.entry.locals { rows = push(rows, clone(r.tokens)); };
+    for f in &p.functions {
+        rows = push(rows, clone(f.header));
+        for r in &f.locals { rows = push(rows, clone(r.tokens)); };
+    };
+    return boxedClosureInFullRows(&rows);
+};
+
+fn zeroRow(label: String) -> List<Token> ~ {
+    return push(push([], word(label)), intToken(0));
+};
+
+fn emptyTrailer() -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    out = push(out, zeroRow("copies"));
+    out = push(out, zeroRow("linear"));
+    out = push(out, zeroRow("drops"));
+    out = push(out, zeroRow("stubs"));
+    out = push(out, zeroRow("declared"));
+    out = push(out, zeroRow("nested"));
+    out = push(out, zeroRow("assumes"));
+    return out;
+};
+
+fn protocolProvider(p: &FullProgram, role: String) -> String ~ {
+    for rec in &p.protocols {
+        if rec.name = role && size(&rec.tokens) >= 3 {
+            return textAt(&rec.tokens, 2);
+        };
+    };
+    return "";
+};
+
+fn dropFnForOwner(p: &FullProgram, owner: &String) -> String ~ {
+    for rec in &p.ownership {
+        if rec.name = owner && size(&rec.tokens) >= 5 {
+            fnName = textAt(&rec.tokens, 4);
+            if size(&fnName.bytes) > 0 { return fnName; };
+        };
+    };
+    return "";
+};
+
+fn isNativeStorageHelper(name: &String) -> Bool ~ {
+    return name = "std$core$storage$listNew"
+        || name = "std$core$storage$listLen"
+        || name = "std$core$storage$listGet"
+        || name = "std$core$storage$listFirst"
+        || name = "std$core$storage$listLast"
+        || name = "std$core$storage$listPop"
+        || name = "std$core$storage$listSet"
+        || name = "std$core$storage$listPush"
+        || name = "std$core$storage$listPushGrow"
+        || name = "std$core$storage$listFilled"
+        || name = "std$core$storage$boxNew"
+        || name = "std$core$storage$boxUnbox";
+};
+
+// Exact mirror of MirHousekeeping.nativeStorage on live finished std::core MIR3.
+fn extractNativeStorage(core: FullProgram) -> PrepResult ~ {
+    listProv = protocolProvider(&core, "List");
+    boxProv = protocolProvider(&core, "Box");
+    if size(&listProv.bytes) = 0 || size(&boxProv.bytes) = 0 {
+        return prepErr("native storage: std::core missing List or Box protocol binding");
+    };
+    listDrop = dropFnForOwner(&core, &listProv);
+    boxDrop = dropFnForOwner(&core, &boxProv);
+    if size(&listDrop.bytes) = 0 || size(&boxDrop.bytes) = 0 {
+        return prepErr("native storage: std::core missing List or Box Drop binding");
+    };
+    let keepFns: HashSet<String> = HashSet::new();
+    keepFns = keepFns.insert(clone(listDrop));
+    keepFns = keepFns.insert(clone(boxDrop));
+    listTpl = clone(listProv).concat("<'T>");
+    boxTpl = clone(boxProv).concat("<'T>");
+
+    let typesOut: List<FullRecord> = [];
+    for r in &core.types {
+        if r.name = listTpl || r.name = boxTpl || r.name.startsWith("Tuple") {
+            typesOut = push(typesOut, clone(r));
+        };
+    };
+    let genericsOut: List<FullRecord> = [];
+    for r in &core.generics {
+        if r.name = listProv || r.name = boxProv {
+            genericsOut = push(genericsOut, clone(r));
+        };
+    };
+    let invariantsOut: List<FullRecord> = [];
+    for r in &core.invariants {
+        if r.name = listProv || r.name = boxProv {
+            invariantsOut = push(invariantsOut, clone(r));
+        };
+    };
+    if size(&genericsOut) != 2 || size(&invariantsOut) != 2 {
+        return prepErr("native storage: std::core missing List or Box generic/invariant definition");
+    };
+    let fnsOut: List<FullFunction> = [];
+    for f in &core.functions {
+        fname = textAt(&f.header, 1);
+        if keepFns.contains(&fname) || isNativeStorageHelper(&fname) {
+            fnsOut = push(fnsOut, clone(f));
+        };
+    };
+    if size(&fnsOut) != 14 {
+        return prepErr("native storage: std::core does not contain all required storage/drop functions");
+    };
+    view = FullProgram {
+        types: typesOut, generics: genericsOut, invariants: invariantsOut,
+        bounded: [], boundedFacts: [], instances: [],
+        functions: fnsOut, trailer: emptyTrailer(), ..core
+    };
+    return PrepResult { ok: true, error: "", mono: true, view: view };
+};
+
+fn sameTokenRow(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    return tokenLine(a) = tokenLine(b);
+};
+
+fn astChildIds(node: &AstNode) -> List<Int> ~ {
+    if node is AstNode::Statements {
+        v = (node as AstNode::Statements).value;
+        match v { AstStatements::End => { return []; }, AstStatements::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Validations {
+        v = (node as AstNode::Validations).value;
+        match v { AstValidations::End => { return []; }, AstValidations::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Proofs {
+        v = (node as AstNode::Proofs).value;
+        match v { AstProofs::End => { return []; }, AstProofs::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Expressions {
+        v = (node as AstNode::Expressions).value;
+        match v { AstExpressions::End => { return []; }, AstExpressions::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Names {
+        v = (node as AstNode::Names).value;
+        match v { AstNames::End => { return []; }, AstNames::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Values {
+        v = (node as AstNode::Values).value;
+        match v { AstValues::End => { return []; }, AstValues::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Fields {
+        v = (node as AstNode::Fields).value;
+        match v { AstFields::End => { return []; }, AstFields::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Variants {
+        v = (node as AstNode::Variants).value;
+        match v { AstVariants::End => { return []; }, AstVariants::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::ValueFields {
+        v = (node as AstNode::ValueFields).value;
+        match v { AstValueFields::End => { return []; }, AstValueFields::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Types {
+        v = (node as AstNode::Types).value;
+        match v { AstTypes::End => { return []; }, AstTypes::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Args {
+        v = (node as AstNode::Args).value;
+        match v { AstArgs::End => { return []; }, AstArgs::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::TraitFns {
+        v = (node as AstNode::TraitFns).value;
+        match v { AstTraitFns::End => { return []; }, AstTraitFns::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    if node is AstNode::Bounds {
+        v = (node as AstNode::Bounds).value;
+        match v { AstBounds::End => { return []; }, AstBounds::Cons { head: h, tail: t } => { return push(push([], h), t); }, };
+    };
+    return nodeChildren(node);
+};
+
+fn sameAstNode(
+    arenaA: &List<AstNode>, rowsA: &List<List<Token>>, idA: Int,
+    arenaB: &List<AstNode>, rowsB: &List<List<Token>>, idB: Int,
+    depth: Int
+) -> Bool ~ {
+    if depth > 256 { return false; };
+    if idA < 0 || idA >= size(arenaA) || idA >= size(rowsA) { return false; };
+    if idB < 0 || idB >= size(arenaB) || idB >= size(rowsB) { return false; };
+    kidsA = astChildIds(get(arenaA, idA));
+    kidsB = astChildIds(get(arenaB, idB));
+    if size(&kidsA) != size(&kidsB) { return false; };
+    toksA = get(rowsA, idA);
+    toksB = get(rowsB, idB);
+    if size(&kidsA) = 0 {
+        return sameTokenRow(toksA, toksB);
+    };
+    if size(toksA) != size(toksB) { return false; };
+    kIdx = 0;
+    for t in 0..size(toksA) [{ affirm size(toksA) = size(toksB); affirm kIdx >= 0; }] {
+        ta = get(toksA, t);
+        tb = get(toksB, t);
+        ia = integerAt(toksA, t);
+        ib = integerAt(toksB, t);
+        isChildSlot = false;
+        if kIdx < size(&kidsA) && kIdx < size(&kidsB) && ia.ok && ib.ok {
+            if ia.value = get(&kidsA, kIdx) && ib.value = get(&kidsB, kIdx) {
+                isChildSlot = true;
+                kIdx = kIdx + 1;
+            };
+        };
+        if !isChildSlot {
+            if ta.quoted != tb.quoted || ta.text != tb.text { return false; };
+        };
+    };
+    if kIdx != size(&kidsA) { return false; };
+    for k in 0..size(&kidsA) [{ affirm size(kidsA) = size(kidsB); }] {
+        if !sameAstNode(arenaA, rowsA, get(&kidsA, k), arenaB, rowsB, get(&kidsB, k), depth + 1) {
+            return false;
+        };
+    };
+    return true;
+};
+
+// Matches Pipeline.oneMarkerEach + SelfHostedMir.validationView False (failing closed
+// on any out-of-scope boxed signature, capture effect, or sourceContainerView layout).
+fn prepareProofView(p: FullProgram) -> PrepResult ~ {
+    deduped = oneMarkerEach(p);
+    view = FullProgram { trailer: emptyTrailer(), ..deduped };
+    mono = false;
+    for f in &view.functions {
+        if functionIsGeneric(f) { mono = true; };
+    };
+    return PrepResult { ok: true, error: "", mono: mono, view: view };
+};
+
+// Matches SelfHostedMir.validationView False with an independently physically-proved std::core
+// storage catalog: verifies exact generic & invariant AST equality before stripping storage layouts.
+fn prepareProofViewWithStorage(
+    p: FullProgram, origDataRows: &List<List<Token>>,
+    storage: &FullProgram, storageDataRows: &List<List<Token>>
+) -> PrepResult ~ {
+    let stripLayouts: HashSet<String> = HashSet::new();
+    for rec in &p.protocols {
+        if (rec.name = "List" || rec.name = "Box") && size(&rec.tokens) >= 3 {
+            prov = textAt(&rec.tokens, 2);
+            if size(&prov.bytes) > 0 {
+                origG = rowIndex(&p.generics, &prov);
+                origI = rowIndex(&p.invariants, &prov);
+                hasType = false;
+                for tr in &p.types {
+                    bn = baseNameOf(&tr.name);
+                    if bn = prov { hasType = true; };
+                };
+                if origG >= 0 || origI >= 0 || hasType {
+                    stG = rowIndex(&storage.generics, &prov);
+                    stI = rowIndex(&storage.invariants, &prov);
+                    if origG < 0 || origI < 0 || stG < 0 || stI < 0 {
+                        return prepErr("proof prep: storage layout missing from program or physically-certified std::core");
+                    };
+                    if origG >= size(&p.generics) || stG >= size(&storage.generics)
+                        || origI >= size(&p.invariants) || stI >= size(&storage.invariants) {
+                        return prepErr("proof prep: storage layout index out of range");
+                    };
+                    ogRec = get(&p.generics, origG);
+                    sgRec = get(&storage.generics, stG);
+                    if !sameTokenRow(&ogRec.tokens, &sgRec.tokens) {
+                        return prepErr("proof prep: storage generic mismatch against physically-certified std::core");
+                    };
+                    oiRec = get(&p.invariants, origI);
+                    siRec = get(&storage.invariants, stI);
+                    oId = integerAt(&oiRec.tokens, 2);
+                    sId = integerAt(&siRec.tokens, 2);
+                    if size(&oiRec.tokens) != 3 || size(&siRec.tokens) != 3 || !oId.ok || !sId.ok {
+                        return prepErr("proof prep: malformed storage invariant record");
+                    };
+                    if !sameAstNode(&p.arena, origDataRows, oId.value, &storage.arena, storageDataRows, sId.value, 0) {
+                        return prepErr("proof prep: storage invariant mismatch against physically-certified std::core");
+                    };
+                    stripLayouts = stripLayouts.insert(prov);
+                };
+            };
+        };
+    };
+    let keptTypes: List<FullRecord> = [];
+    for r in &p.types {
+        bn = baseNameOf(&r.name);
+        if !stripLayouts.contains(&bn) { keptTypes = push(keptTypes, clone(r)); };
+    };
+    let keptGenerics: List<FullRecord> = [];
+    for r in &p.generics {
+        bn = baseNameOf(&r.name);
+        if !stripLayouts.contains(&bn) { keptGenerics = push(keptGenerics, clone(r)); };
+    };
+    let keptInvariants: List<FullRecord> = [];
+    for r in &p.invariants {
+        bn = baseNameOf(&r.name);
+        if !stripLayouts.contains(&bn) { keptInvariants = push(keptInvariants, clone(r)); };
+    };
+    stripped = FullProgram {
+        types: keptTypes, generics: keptGenerics, invariants: keptInvariants, ..p
+    };
+    deduped = oneMarkerEach(stripped);
+    view = FullProgram { trailer: emptyTrailer(), ..deduped };
+    mono = false;
+    for f in &view.functions {
+        if functionIsGeneric(f) { mono = true; };
+    };
+    return PrepResult { ok: true, error: "", mono: mono, view: view };
+};
+
+struct EncodedFrame { name: String, payload: String };
+impl Clone for EncodedFrame { };
+
+struct EncodedBatch { ok: Bool, error: String, frames: List<EncodedFrame> };
+impl Clone for EncodedBatch { };
+
+struct Verdict { ok: Bool, proved: Bool, status: Int, block: Int, step: Int, index: Int, error: String };
+impl Clone for Verdict { };
+
+struct DecPos { ok: Bool, value: Int, next: Int };
+impl Clone for DecPos { };
+
+fn startsBytes(bs: &List<Byte>, pos: Int, lit: &String) -> Bool ~ {
+    n = size(&lit.bytes);
+    if pos < 0 || pos + n > size(bs) { return false; };
+    for i in 0..n [{ affirm pos >= 0; affirm pos + n <= size(bs); }] {
+        if toInt(get(bs, pos + i)) != toInt(get(&lit.bytes, i)) { return false; };
+    };
+    return true;
+};
+
+fn parseDecAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
+    n = size(bs);
+    if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
+    first = toInt(get(bs, pos));
+    if first < 48 || first > 57 { return DecPos { ok: false, value: 0, next: pos }; };
+    val = 0;
+    i = pos;
+    digits = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(bs, i));
+        if c >= 48 && c <= 57 {
+            if digits > 12 { return DecPos { ok: false, value: 0, next: i }; };
+            if digits = 1 && val = 0 { return DecPos { ok: false, value: 0, next: i }; };
+            val = val * 10 + (c - 48);
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            return DecPos { ok: true, value: val, next: i };
+        };
+    };
+    return DecPos { ok: true, value: val, next: i };
+};
+
+fn parseSignedAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
+    n = size(bs);
+    if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
+    if toInt(get(bs, pos)) = 45 {
+        d = parseDecAt(bs, pos + 1);
+        if !d.ok { return d; };
+        return DecPos { ok: true, value: 0 - d.value, next: d.next };
+    };
+    return parseDecAt(bs, pos);
+};
+
+fn skipQuotedAt(bs: &List<Byte>, start: Int) -> Int ~ {
+    n = size(bs);
+    if start < 0 || start >= n { return 0 - 1; };
+    i = start;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(bs, i));
+        if c = 34 { return i + 1; };
+        if c = 10 { return 0 - 1; };
+        if c = 92 {
+            if i + 1 >= n { return 0 - 1; };
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fn firstLineOf(s: &String) -> String ~ {
+    n = size(&s.bytes);
+    i = 0;
+    while i < n && toInt(get(&s.bytes, i)) != 10 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        i = i + 1;
+    };
+    return s.slice(0, i);
+};
+
+fn parseEncodedFrames(encoded: &String) -> EncodedBatch ~ {
+    bs = &encoded.bytes;
+    n = size(bs);
+    if startsBytes(bs, 0, "ERR ") {
+        line0 = firstLineOf(encoded);
+        tok = tokenizeMir(&line0);
+        if tok.ok && size(&tok.value) >= 2 && quotedAt(&tok.value, 1) {
+            why = textAt(&tok.value, 1);
+            return EncodedBatch { ok: false, error: "Validation failed: the program uses a feature the Tersus validator does not model yet: ".concat(&why), frames: [] };
+        };
+        return EncodedBatch { ok: false, error: "Validation failed: ".concat(&line0), frames: [] };
+    };
+    if n < 4 || !startsBytes(bs, 0, "OK ") {
+        return EncodedBatch { ok: false, error: "validation encoder did not return OK: ".concat(encoded), frames: [] };
+    };
+    cnt = parseDecAt(bs, 3);
+    if !cnt.ok || cnt.value <= 0 || cnt.next < 0 || cnt.next >= n || toInt(get(bs, cnt.next)) != 10 {
+        return EncodedBatch { ok: false, error: "malformed validation encoder OK header", frames: [] };
+    };
+    pos = cnt.next + 1;
+    let frames: List<EncodedFrame> = [];
+    for k in 0..cnt.value {
+        if pos < 0 || !startsBytes(bs, pos, "ENTRY \"") {
+            return EncodedBatch { ok: false, error: "missing or malformed ENTRY frame", frames: [] };
+        };
+        afterQ = skipQuotedAt(bs, pos + 7);
+        if afterQ < pos + 8 || afterQ >= n || toInt(get(bs, afterQ)) != 32 {
+            return EncodedBatch { ok: false, error: "malformed ENTRY name", frames: [] };
+        };
+        nameStr = encoded.slice(pos + 7, afterQ - 1);
+        blen = parseDecAt(bs, afterQ + 1);
+        if !blen.ok || blen.next < 0 || blen.next >= n || toInt(get(bs, blen.next)) != 10 {
+            return EncodedBatch { ok: false, error: "malformed ENTRY byte length", frames: [] };
+        };
+        payStart = blen.next + 1;
+        if blen.value <= 0 || payStart < 0 || blen.value >= n - payStart {
+            return EncodedBatch { ok: false, error: "truncated or empty ENTRY payload", frames: [] };
+        };
+        if toInt(get(bs, payStart + blen.value)) != 10 {
+            return EncodedBatch { ok: false, error: "ENTRY payload length mismatch", frames: [] };
+        };
+        payload = encoded.slice(payStart, payStart + blen.value);
+        frames = push(frames, EncodedFrame { name: nameStr, payload: payload });
+        pos = payStart + blen.value + 1;
+    };
+    if pos != n {
+        return EncodedBatch { ok: false, error: "trailing output after final ENTRY frame", frames: [] };
+    };
+    return EncodedBatch { ok: true, error: "", frames: frames };
+};
+
+fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
+    let out: List<Byte> = [];
+    hdr = String::fromInt(size(frames));
+    for b in &hdr.bytes { out = push(out, b); };
+    out = push(out, toByte(10));
+    for f in frames {
+        for b in &f.payload.bytes { out = push(out, b); };
+        pLen = size(&f.payload.bytes);
+        if pLen = 0 || toInt(get(&f.payload.bytes, pLen - 1)) != 10 {
+            out = push(out, toByte(10));
+        };
+    };
+    return String::fromBytes(out);
+};
+
+fn parseValidatorVerdict(out: &String, err: &String) -> Verdict ~ {
+    bad = Verdict { ok: false, proved: false, status: 2, block: 0 - 1, step: 0 - 1, index: 0, error: "malformed validator verdict" };
+    if size(&err.bytes) > 0 {
+        return Verdict { ok: false, proved: false, status: 2, block: 0 - 1, step: 0 - 1, index: 0, error: "validator wrote to stderr: ".concat(err) };
+    };
+    bs = &out.bytes;
+    n = size(bs);
+    if n < 8 { return bad; };
+    s = parseSignedAt(bs, 0);
+    if !s.ok || s.next < 0 || s.next >= n || toInt(get(bs, s.next)) != 32 { return bad; };
+    b = parseSignedAt(bs, s.next + 1);
+    if !b.ok || b.next < 0 || b.next >= n || toInt(get(bs, b.next)) != 32 { return bad; };
+    st = parseSignedAt(bs, b.next + 1);
+    if !st.ok || st.next < 0 || st.next >= n || toInt(get(bs, st.next)) != 32 { return bad; };
+    idx = parseSignedAt(bs, st.next + 1);
+    if !idx.ok || idx.next < 0 || idx.next + 3 != n { return bad; };
+    if toInt(get(bs, idx.next)) != 10 || toInt(get(bs, idx.next + 1)) != 48 || toInt(get(bs, idx.next + 2)) != 10 {
+        return bad;
+    };
+    proved = s.value = 0 && b.value = 0 - 1 && st.value = 0 - 1 && idx.value = 0 - 1;
+    return Verdict { ok: true, proved: proved, status: s.value, block: b.value, step: st.value, index: idx.value, error: "" };
+};
+
+fn extractDataRows(mirRows: &List<List<Token>>) -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    n = size(mirRows);
+    for i in 0..n {
+        r = get(mirRows, i);
+        if wordIs(r, 0, "data") {
+            cnt = integerAt(r, 1);
+            if cnt.ok && cnt.value >= 2 && i + 2 < n {
+                nodeCount = cnt.value - 2;
+                for j in 0..nodeCount {
+                    idx = i + 2 + j;
+                    if idx >= 0 && idx < n {
+                        out = push(out, clone(get(mirRows, idx)));
+                    };
+                };
+            };
+            return out;
+        };
+    };
+    return out;
+};

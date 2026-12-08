@@ -1,0 +1,103 @@
+import std::sys::linux { sysClose, sysGetPid };
+import std::sys::runtime { rtEntryFinish };
+import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, startWorker, stringToMemfd, trimAscii, writeFileMode };
+import compiler::bootstrap { Toolchain, initToolchain };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL mir_passes_and_cli: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn findRepo() -> String ~ {
+    ev = getEnv("TERSUS_ROOT");
+    if ev.ok && size(&ev.value.bytes) > 0 { return ev.value; };
+    cwd = getCwd();
+    if cwd.ok {
+        cand = joinPath(&cwd.value, "bootstrap/frontend.sha256");
+        if isFile(&cand) { return cwd.value; };
+        sub = joinPath(&cwd.value, "tersus/bootstrap/frontend.sha256");
+        if isFile(&sub) { return joinPath(&cwd.value, "tersus"); };
+    };
+    return ".";
+};
+
+fn testAll() -> Int ~ {
+    repo = findRepo();
+    stdRoot = joinPath(&repo, "lib/std");
+    evCache = getEnv("TERSUS_CACHE_DIR");
+    cacheDir = if evCache.ok && size(&evCache.value.bytes) > 0 { evCache.value } else { "/tmp/tersus-int-cache" };
+
+    tc = initToolchain(&repo, &stdRoot, &cacheDir);
+    if !tc.ok { return fail("initToolchain failed: ".concat(&tc.error)); };
+
+    // 1. Test E0 worker directly: pass verify (valid MIR1 accepted, malformed MIR1 refused)
+    e0 = startWorker(&tc.e0Path, false);
+    if !e0.ok { return fail("could not start E0 worker"); };
+
+    validMir = "pass verify\ntersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nlocal 0 none int\nblock 0\nassign 0 use const int 7\nreturn\nend\n";
+    vOk = callE0Worker(&e0, &validMir);
+    if !vOk.ok || vOk.code != 0 || trimAscii(&vOk.stdout) != "OK" {
+        dc = closeWorker(e0);
+        return fail("E0 pass verify rejected valid MIR1: ".concat(&vOk.stderr));
+    };
+
+    badTypeMir = "pass verify\ntersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nlocal 0 none int\nblock 0\nassign 0 use const bool true\nreturn\nend\n";
+    vBad = callE0Worker(&e0, &badTypeMir);
+    if !vBad.ok || vBad.code = 0 {
+        dc = closeWorker(e0);
+        return fail("E0 pass verify accepted ill-typed MIR1");
+    };
+
+    // 2. Test E0 pass erase on valid MIR2 with a ghost local
+    eraseMir = "pass erase\ntersus-mir 2\nstorage \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nlocal 0 none int\nlocal 1 none block int\nblock 0\nassign 0 use const int 5\nreturn\nend\n";
+    erRes = callE0Worker(&e0, &eraseMir);
+    if !erRes.ok || erRes.code != 0 || !erRes.stdout.startsWith("tersus-mir 1\n") {
+        dc = closeWorker(e0);
+        return fail("E0 pass erase failed: ".concat(&erRes.stderr));
+    };
+
+    // 3. Test E0 pass ownership on MIR2
+    ownMir = "pass ownership\ntersus-mir 2\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nlocal 0 none int\nblock 0\nassign 0 use const int 9\nreturn\nend\n";
+    ownRes = callE0Worker(&e0, &ownMir);
+    if !ownRes.ok || ownRes.code != 0 || !ownRes.stdout.startsWith("tersus-mir 2\n") {
+        dc = closeWorker(e0);
+        return fail("E0 pass ownership failed: ".concat(&ownRes.stderr));
+    };
+
+    // 4. Test E0 LLVM IR emission on MIR1
+    emitMir = "tersus-mir 1\nstorage \"\" \"\"\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nlocal 0 none int\nblock 0\nassign 0 use const int 13\nreturn\nend\n";
+    emRes = callE0Worker(&e0, &emitMir);
+    if !emRes.ok || emRes.code != 0 || !emRes.stdout.contains("define ") {
+        dc = closeWorker(e0);
+        return fail("E0 emit failed: ".concat(&emRes.stderr));
+    };
+
+    dcE = closeWorker(e0);
+
+    // 5. Test F0 standalone `parse` mode (replaces P0/Haskell parser!)
+    parseIn = "tersus-parse 1\n1 1\n10\nreturn 7;\n";
+    pFd = stringToMemfd("f0-parse", &parseIn);
+    if pFd < 0 { return fail("could not create memfd for F0 parse"); };
+    let parseArgs: List<String> = push([], "parse");
+    pRes = execMemfd(&tc.f0Path, &parseArgs, pFd, true);
+    dcP = sysClose(pFd);
+    if !pRes.ok || pRes.code != 0 || !pRes.stdout.contains("tersus-ast 1") {
+        return fail("F0 parse mode failed: ".concat(&pRes.stderr));
+    };
+
+    // 6. Test F0 parse refusal on syntax error
+    badParseIn = "tersus-parse 1\n1 1\n8\nfn (;;;\n";
+    bpFd = stringToMemfd("f0-bad-parse", &badParseIn);
+    if bpFd < 0 { return fail("could not create memfd for F0 bad parse"); };
+    bpRes = execMemfd(&tc.f0Path, &parseArgs, bpFd, true);
+    dcBP = sysClose(bpFd);
+    if !bpRes.ok || !bpRes.stderr.contains("expected a name") {
+        return fail("F0 parse did not report syntax error");
+    };
+
+    return 0;
+};
+
+rtEntryFinish(testAll());

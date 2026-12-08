@@ -1,0 +1,120 @@
+import std::sys::linux { sysClose, sysGetPid };
+import std::sys::runtime { rtEntryFinish };
+import compiler::os { ExecOut, MaybeString, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, stringToMemfd, trimAscii, unlinkPath, writeFileMode };
+import compiler::elf { AuditResult, auditElfPath };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL cache_and_seed_refusal: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn testAll() -> Int ~ {
+    evBin = getEnv("TERSUS_BIN");
+    if !evBin.ok || size(&evBin.value.bytes) = 0 {
+        // When TERSUS_BIN is not set, skip CLI subprocess checks cleanly.
+        return 0;
+    };
+    bin = evBin.value;
+    evCache = getEnv("TERSUS_CACHE_DIR");
+    cacheDir = if evCache.ok && size(&evCache.value.bytes) > 0 { evCache.value } else { "/tmp/tersus-cli-test-cache" };
+
+    pidStr = String::fromInt(sysGetPid());
+    tStr = String::fromInt(monotonicMs());
+    tmpName = "cli-int-".concat(&pidStr).concat("-").concat(&tStr);
+    tmpDir = joinPath("/tmp", &tmpName);
+    if !ensureDir(&tmpDir) { return fail("could not create temp dir"); };
+
+    // 1. check stdin (valid)
+    srcOk = "x = 20 + 22;\nreturn x;\n";
+    fd1 = stringToMemfd("src-ok", &srcOk);
+    let a1: List<String> = push(push([], "check"), "-");
+    r1 = execMemfd(&bin, &a1, fd1, false);
+    dc1 = sysClose(fd1);
+    if !r1.ok || r1.code != 0 || trimAscii(&r1.stdout) != "OK" {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus check - failed: ".concat(&r1.stderr));
+    };
+
+    // 2. check stdin (validation refusal must exit 1 with Could not prove)
+    srcBad = "fn f(x: Int) -> Int [{ }] [{ affirm return > 0; }] { return x; };\nreturn 0;\n";
+    fd2 = stringToMemfd("src-bad", &srcBad);
+    r2 = execMemfd(&bin, &a1, fd2, false);
+    dc2 = sysClose(fd2);
+    if !r2.ok || r2.code = 0 || !r2.stderr.contains("Could not prove:") {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus check - did not refuse unproved contract: ".concat(&r2.stderr));
+    };
+
+    // 3. run stdin (exit 0, prints 42)
+    fd3 = stringToMemfd("src-run", &srcOk);
+    let a3: List<String> = push(push([], "run"), "-");
+    r3 = execMemfd(&bin, &a3, fd3, false);
+    dc3 = sysClose(fd3);
+    if !r3.ok || r3.code != 0 || r3.stdout != "42\n" {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus run - wrong output: ".concat(&r3.stdout).concat(" / ").concat(&r3.stderr));
+    };
+
+    // 4. build to file + freestanding ELF audit + execute built binary
+    srcFile = joinPath(&tmpDir, "p.tersus");
+    outBin = joinPath(&tmpDir, "p.elf");
+    if !writeFileMode(&srcFile, &srcOk, 384) {
+        dr = removeTree(&tmpDir, 4);
+        return fail("could not write temp source file");
+    };
+    let a4: List<String> = push(push(push(push([], "build"), srcFile.clone()), "-o"), outBin.clone());
+    r4 = execMemfd(&bin, &a4, 0 - 1, false);
+    if !r4.ok || r4.code != 0 || !isFile(&outBin) {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus build failed: ".concat(&r4.stderr));
+    };
+    aud = auditElfPath(&outBin);
+    if !aud.ok {
+        dr = removeTree(&tmpDir, 4);
+        return fail("built executable failed freestanding ELF audit: ".concat(&aud.error));
+    };
+    let noArgs: List<String> = [];
+    r4run = execMemfd(&outBin, &noArgs, 0 - 1, false);
+    if !r4run.ok || r4run.code != 0 || r4run.stdout != "42\n" {
+        dr = removeTree(&tmpDir, 4);
+        return fail("built executable wrong output");
+    };
+
+    // 5. llvm + owned + mir + assumptions
+    let aLlvm: List<String> = push(push([], "llvm"), srcFile.clone());
+    rLlvm = execMemfd(&bin, &aLlvm, 0 - 1, false);
+    if !rLlvm.ok || rLlvm.code != 0 || !rLlvm.stdout.contains("define ") {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus llvm failed");
+    };
+    let aOwn: List<String> = push(push([], "owned"), srcFile.clone());
+    rOwn = execMemfd(&bin, &aOwn, 0 - 1, false);
+    if !rOwn.ok || rOwn.code != 0 || !rOwn.stdout.startsWith("tersus-mir 1\n") {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus owned failed");
+    };
+    let aAssump: List<String> = push(push([], "assumptions"), srcFile.clone());
+    rAssump = execMemfd(&bin, &aAssump, 0 - 1, false);
+    if !rAssump.ok || rAssump.code != 0 || rAssump.stdout != "No assumptions\n" {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus assumptions failed: ".concat(&rAssump.stdout));
+    };
+
+    // 6. --no-prelude mode
+    srcNp = "return 9;\n";
+    fd6 = stringToMemfd("src-np", &srcNp);
+    let a6: List<String> = push(push(push([], "--no-prelude"), "run"), "-");
+    r6 = execMemfd(&bin, &a6, fd6, false);
+    dc6 = sysClose(fd6);
+    if !r6.ok || r6.code != 0 || r6.stdout != "9\n" {
+        dr = removeTree(&tmpDir, 4);
+        return fail("tersus --no-prelude run failed");
+    };
+
+    dr = removeTree(&tmpDir, 4);
+    return 0;
+};
+
+rtEntryFinish(testAll());

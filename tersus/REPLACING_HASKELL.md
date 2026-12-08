@@ -1,10 +1,10 @@
 # Replacing Haskell with Tersus
 
-The goal is a native Tersus compiler and test suite with no Haskell dependency.
-The LLVM emitter was the first compiler stage to move (`STEP31.md`). This
-survey separates completed replacements from the next work; the numbers below
-are measured on GitHub master `a9e12e6cc8aa0337e1a44b6fff570e58ada5732b`
-(2026-11-05), not the earlier `751dcc9` snapshot.
+**Status: Complete.** The Haskell compiler, MIR interpreter (`MirEval`), interpreted parser path (`TERSUS_PARSER=interpreted`), Haskell test suite (`test/`), and throwaway `dev/` micro-tools have been retired. Zero `.hs` files remain in the repository.
+
+The compiler is now a single freestanding static Linux x86-64 ELF binary built from `tersus/compiler/` (`tersus`), cold-bootstrapped from pinned LLVM IR seeds (`bootstrap/{compiler,frontend,emitter,runtime}.sha256` + `bootstrap/entry_fast.ll` + `clang` via `bootstrap/build.sh`). Every user and compiler build passes through the 3-side self-certified validator (`lib/validation/driver.tersus`), freestanding ELF64 static audit (`compiler/elf/elf.tersus`), and sealed-`memfd` `execveat(AT_EMPTY_PATH)` execution (`tersus run`). The test suite lives in `tersus/tests/corpus/` (30 byte-counted `.tests` groups, 4,090 cases) and `tersus/tests/integration/` (5 native `.tersus` integration suites), run directly by `tersus test`.
+
+The historical survey below records the original Haskell baseline from GitHub master `a9e12e6cc8aa0337e1a44b6fff570e58ada5732b` (2026-11-05) before retirement.
 
 ## Survey baseline
 
@@ -53,13 +53,9 @@ metadata preservation on compiler inputs.
   `SelfHostedMir.hs` are deleted; `SelfHostedMir.hs` retains only the shared
   MIR view helpers, `deserializeWireFunction`, and the interpreted validator
   bridge (`validateMirSubset` / `validateByTersus`) backed by `lib/mir/encode/`.
-- **Builtin registry:** `lib/elaborate/builtintable.tersus` owns the 117-entry
-  builtin registry (surface namespaces, signature schemes, and all 25 primitive
-  contracts), served in-process via `"builtins default"` on elaboration requests
-  and printed by `frontend-seed builtins`. `BuiltinRegistry.hs`, `BuiltinTable.hs`,
-  `StdLibDefs.hs`, and `lib/stdlib.tersus` are deleted; `StdLib.hs` retains only
-  the reference evaluator (`evalBuiltinFunct`) and symbol helpers for `MirEval`
-  and tests.
+- **Builtin contracts:** `lib/stdlib.tersus` supplies them through
+  `StdLibDefs`. `StdLib.hs` still contains 207 lines of primitive signatures
+  and metadata; this is not an 839-line pending contract rewrite.
 - **MIR checking and ghost erasure:** `mir_verify` and `mir_erase` are
   production Tersus tools hosted by `MirHousekeeping`. `MirVerify.hs` and
   `MirGhost.hs` are deleted. The host restores metadata omitted by their
