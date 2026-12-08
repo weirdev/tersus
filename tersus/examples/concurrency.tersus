@@ -1,0 +1,100 @@
+// Synchronous concurrency primitives alongside linear Threads:
+//   - OnceCell<Int>      : lock-free lazy initialization of shared config
+//   - Channel<Int>       : bounded work queue (drain-on-close semantics)
+//   - Thread::spawn/join : linear worker handles (every thread must be joined)
+//   - AtomicInt          : lock-free shared processed-item counter across threads
+//   - Mutex<List<Int>>   : closure-scoped exclusive aggregation of worker outputs
+//   - RwLock<Int>        : read-mostly published total (multiple readers, exclusive writer)
+//   - Oneshot<Int>       : single-shot reply with linear OneshotTx (must send or close)
+
+import std::atomic::atomic { AtomicInt, Ordering };
+import std::sync::locks { Mutex, RwLock, OnceCell };
+import std::sync::channel { Channel, Oneshot, OneshotTx, SendResult, TrySendResult, RecvResult };
+
+fn workerJob(workerId: Int, jobs: List<Int>, scale: Int, doneCounterAddr: Int) -> Int [{ }] [{ }] ~ {
+    acc = 0;
+    for item in jobs {
+        acc = acc + item * scale + workerId;
+        // Atomically bump the shared processed-job counter (op 1 = add, ord 4 = SeqCst).
+        prev = intrinsic::atomicRmw64(doneCounterAddr, 1, 1, 4);
+    };
+    return acc;
+};
+
+// 1. Lazy one-time configuration via OnceCell<Int>.
+config = OnceCell::new();
+scale = config.getOrInit(fn() -> Int => 10, fn(v: &Int) -> Int => *v);
+
+// 2. Stage a batch of jobs in a bounded Channel<Int> (cap = 4), then close it so
+//    consumers drain all buffered items in FIFO order before observing Closed.
+queue = Channel::bounded(4);
+(queue, s1) = queue.send(1);
+(queue, s2) = queue.send(2);
+(queue, s3) = queue.send(3);
+(queue, s4) = queue.send(4);
+// Queue is full: trySend returns the unsent item without losing ownership.
+(queue, overflow) = queue.trySend(99);
+rejected = if overflow is TrySendResult::Full { (overflow as TrySendResult::Full).value } else { 0 };
+queue = queue.close();
+
+// Partition drained jobs into two owned batches for two worker threads.
+let batchA: List<Int> = [];
+let batchB: List<Int> = [];
+idx = 0;
+draining = 1;
+while draining = 1 [{ }] ~ {
+    (queue, msg) = queue.recv();
+    if msg is RecvResult::Value {
+        v = (msg as RecvResult::Value).value;
+        if idx % 2 = 0 {
+            batchA = push(batchA, v);
+        } else {
+            batchB = push(batchB, v);
+        };
+        idx = idx + 1;
+    } else {
+        draining = 0;
+    };
+};
+
+// 3. Shared lock-free counter + two linear Threads (ownership moves batchA/batchB in).
+processed = AtomicInt::new(0);
+counterAddr = processed.rawAddr();
+
+t1 = Thread::spawn(fn() -> Int ~ => workerJob(1, batchA, scale, counterAddr));
+t2 = Thread::spawn(fn() -> Int ~ => workerJob(2, batchB, scale, counterAddr));
+
+// Every linear Thread must be joined; aggregate outputs under a Mutex<List<Int>>.
+r1 = t1.join();
+r2 = t2.join();
+
+results = Mutex::new([]);
+d1 = results.withLock(fn(xs: &mut List<Int>) -> Int {
+    *xs = push(clone(xs), r1);
+    *xs = push(clone(xs), r2);
+    return size(xs);
+});
+
+// 4. Publish the combined total into a read-mostly RwLock<Int>.
+summary = RwLock::new(0);
+total = results.withLock(fn(xs: &mut List<Int>) -> Int {
+    s = 0;
+    for x in *xs { s = s + x; };
+    return s;
+});
+dw = summary.withWrite(fn(slot: &mut Int) -> Int {
+    *slot = total;
+    return *slot;
+});
+published = summary.withRead(fn(slot: &Int) -> Int => *slot);
+
+// 5. Deliver the final report through a Oneshot<Int> (linear OneshotTx guarantees reply).
+(replyCh, replyTx) = Oneshot::new();
+finalVal = published * 1000 + processed.load(Ordering::Acquire) * 100 + rejected;
+(replyCh, sent) = replyTx.send(replyCh, finalVal);
+
+answer = replyCh.recv();
+if answer is RecvResult::Value {
+    return (answer as RecvResult::Value).value;
+};
+return 0;

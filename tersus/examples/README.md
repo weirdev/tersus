@@ -25,6 +25,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `stored_callbacks.tersus` | Owned boxed callbacks made from a named function and a capturing closure, stored in a list and a field, and returned from a function | returns `29` |
 | `higher_order.tersus` | Higher-order library functions: `map`/`filter`/`fold`/`any`/`all`/`find`/`sortBy` over lists, the `mapArray`/`sortArrayBy`/`foldArray` array forms, and the `hashMap`/`hashSet` `ForEach`/`Fold`/`RetainIf` free functions with closures | returns `187971457` |
 | `threads.tersus` | Threads: a sum split across four threads, each part a closure started with `Thread::spawn` and joined | returns `499500` |
+| `concurrency.tersus` | Synchronous concurrency primitives alongside linear `Thread`s: `OnceCell`, bounded `Channel`, `AtomicInt`, `Mutex`, `RwLock`, and `Oneshot` with linear `OneshotTx` | returns `106499` |
 | `booleans.tersus` | `true`/`false` literals and relations such as `x < 6` producing booleans | returns `true` |
 | `proofs.tersus` | `affirm`, `define`, and the `eval`, `eqToGtZero`, and `eqToLtPlus1` rewrites | validates |
 | `rewrites.tersus` | The primitive `refl` and `evalAll` rewrites | validates |
