@@ -11,8 +11,8 @@
 //   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, slotAllocLock };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
 
 // Runtime state word indices for System and Checked allocators
@@ -72,17 +72,19 @@ fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
 
 // ---------------- System allocator (raw pages + pooled size-class free lists up to 64 KiB) ----------------
 
-fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] {
+fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] ~ {
     if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
     req = if size = 0 { 1 } else { size };
     if req <= 0 { return 0; };
     sizeClass = classForSize(req);
     if sizeClass >= 1 && sizeClass <= 39 {
+        dl0 = rtLockAcquire(slotAllocLock());
         slot = classSlot(sizeClass);
         head = rtLoadWord(slot);
         if head != 0 {
             nextFree = intrinsic::rawLoadInt(head);
             d0 = rtStoreWord(slot, nextFree);
+            du0 = rtLockRelease(slotAllocLock());
             d0b = intrinsic::rawStoreInt(head - 8, req);
             return head;
         };
@@ -91,7 +93,10 @@ fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] {
         cend = rtLoadWord(slotChunkEnd());
         if cnext = 0 || cend - cnext < total {
             chunk = pageAlloc(chunkBytes());
-            if chunk = 0 { return 0; };
+            if chunk = 0 {
+                du2 = rtLockRelease(slotAllocLock());
+                return 0;
+            };
             prevChunk = rtLoadWord(slotLastChunk());
             d1 = intrinsic::rawStoreInt(chunk, prevChunk);
             d2 = rtStoreWord(slotLastChunk(), chunk);
@@ -101,6 +106,7 @@ fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] {
         };
         header = cnext;
         d4 = rtStoreWord(slotChunkNext(), cnext + total);
+        du3 = rtLockRelease(slotAllocLock());
         d5 = intrinsic::rawStoreInt(header, sizeClass);
         d6 = intrinsic::rawStoreInt(header + 8, req);
         return header + 16;
@@ -120,7 +126,7 @@ fn systemAlloc(size: Int) -> Int [{ }] [{ }] ~ {
     return p;
 };
 
-fn systemFree(addr: Int) -> Int [{ }] [{ }] {
+fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
     if addr = 0 { return 0; };
     header = addr - 16;
     sizeClass = intrinsic::rawLoadInt(header);
@@ -133,15 +139,17 @@ fn systemFree(addr: Int) -> Int [{ }] [{ }] {
         return 0;
     };
     if sizeClass >= 1 && sizeClass <= 39 {
+        dl0 = rtLockAcquire(slotAllocLock());
         slot = classSlot(sizeClass);
         prev = rtLoadWord(slot);
         d1 = intrinsic::rawStoreInt(addr, prev);
         d2 = rtStoreWord(slot, addr);
+        du0 = rtLockRelease(slotAllocLock());
     };
     return 0;
 };
 
-fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] {
+fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
     if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
     if addr = 0 { return systemTryAlloc(newSize); };
     req = if newSize = 0 { 1 } else { newSize };
@@ -194,6 +202,7 @@ fn systemResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
 
 // Release all 4 MiB System pooled chunks back to the OS.
 fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
+    dl0 = rtLockAcquire(slotAllocLock());
     cur = rtLoadWord(slotLastChunk());
     while cur != 0 [{ }] ~ {
         prev = intrinsic::rawLoadInt(cur);
@@ -208,6 +217,7 @@ fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
         d4 = rtStoreWord(classSlot(i), 0);
         i = i + 1;
     };
+    du0 = rtLockRelease(slotAllocLock());
     return 0;
 };
 
@@ -222,7 +232,7 @@ fn isCheckedMode() -> Bool [{ }] [{ }] {
 };
 
 fn checkedLiveBlocks() -> Int [{ }] [{ }] {
-    return rtLoadWord(slotLiveBlocks());
+    return intrinsic::atomicLoad64(rtWordAddr(slotLiveBlocks()), 1);
 };
 
 fn checkedTryAlloc(size: Int) -> Int [{ }] [{ }] {
@@ -259,8 +269,7 @@ fn checkedTryAlloc(size: Int) -> Int [{ }] [{ }] {
     d5 = intrinsic::rawStoreInt(base + 24, dataBytes);
     d6 = intrinsic::rawStoreInt(base + 32, userPtr);
     d7 = intrinsic::rawStoreInt(base + 40, totalMapped);
-    live = rtLoadWord(slotLiveBlocks());
-    d8 = rtStoreWord(slotLiveBlocks(), live + 1);
+    d8 = intrinsic::atomicRmw64(rtWordAddr(slotLiveBlocks()), 1, 1, 0);
     return userPtr;
 };
 
@@ -286,7 +295,7 @@ fn checkedFree(userPtr: Int) -> Int [{ }] [{ }] ~ {
     if userPtr = 0 { return rtMemoryCheckFailedCode(1); };
     if userPtr < 8192 { return rtMemoryCheckFailedCode(1); };
     meta = pageAlignDown(userPtr) - 4096;
-    state = intrinsic::rawLoadInt(meta);
+    state = intrinsic::atomicCmpXchg64(meta, blockMagicLive(), blockMagicFreed(), 3, 0);
     recordedPtr = intrinsic::rawLoadInt(meta + 32);
     if state != blockMagicLive() || recordedPtr != userPtr {
         return rtMemoryCheckFailedCode(1);
@@ -300,9 +309,7 @@ fn checkedFree(userPtr: Int) -> Int [{ }] [{ }] ~ {
     d0 = verifyCanary(userPtr, req, alignedSize);
     // Poison freed bytes with 0xDD before protecting data pages PROT_NONE for hardware UAF trapping.
     d1 = memSet(userPtr, toByte(221), req);
-    d2 = intrinsic::rawStoreInt(meta, blockMagicFreed());
-    live = rtLoadWord(slotLiveBlocks());
-    d3 = rtStoreWord(slotLiveBlocks(), live - 1);
+    d3 = intrinsic::atomicRmw64(rtWordAddr(slotLiveBlocks()), 1, 0 - 1, 0);
     d4 = pageProtect(meta + 4096, dataBytes, protNone());
     return 0;
 };
@@ -332,7 +339,7 @@ fn checkedResize(userPtr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
 
 fn checkedCheckLeaks() -> Int [{ }] [{ }] ~ {
     if rtLoadWord(slotStopped()) = 0 {
-        live = rtLoadWord(slotLiveBlocks());
+        live = checkedLiveBlocks();
         if live != 0 {
             return rtMemoryLeakFailed(live);
         };

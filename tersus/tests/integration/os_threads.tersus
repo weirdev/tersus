@@ -1,0 +1,118 @@
+// Integration test for freestanding Linux OS threads (SYS_clone + futex join),
+// thread-safe std::sys allocators/console/io, and InlineSequential fallback.
+import std::atomic::atomic { AtomicInt, Ordering, spinHint };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sync::thread { OsThread, ThreadBackend, defaultThreadBackend, spawn, spawnWithBackend };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL os_threads: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+// Worker 1: 2-thread rendezvous proving real concurrent execution (fails if sequential).
+// shared layout: [0] ready (i64), [8] go (i64), [16] ack (i64)
+fn rendezvousWorker(sharedAddr: Int) -> Int [{ }] [{ }] {
+    d0 = intrinsic::atomicStore64(sharedAddr, 1, 2);
+    spins = 0;
+    saw = 0;
+    while saw = 0 && spins < 50000000 [{ affirm spins >= 0; affirm spins <= 50000000; }] shrinks 50000000 - spins {
+        if intrinsic::atomicLoad64(sharedAddr + 8, 1) != 0 {
+            saw = 1;
+        } else {
+            dh = spinHint();
+        };
+        spins = spins + 1;
+    };
+    if saw = 0 { return 0; };
+    d1 = intrinsic::atomicStore64(sharedAddr + 16, 42, 2);
+    return 100 + 23;
+};
+
+// Worker 2: concurrent heap allocations (List + String) + atomic counter accumulation.
+fn allocWorker(counterAddr: Int) -> Int [{ }] [{ }] {
+    let xs: List<Int> = [];
+    i = 0;
+    while i < 200 [{ affirm i >= 0; affirm i <= 200; }] shrinks 200 - i {
+        xs = push(xs, i * 3 + 1);
+        s = "w-".concat(String::fromInt(i));
+        if size(&s.bytes) > 0 {
+            prev = intrinsic::atomicRmw64(counterAddr, 1, 1, 0);
+        };
+        i = i + 1;
+    };
+    total = 0;
+    for v in &xs { total = total + v; };
+    return total;
+};
+
+fn inlineWorker(x: Int) -> Int [{ }] [{ }] {
+    return x * 7 + 5;
+};
+
+fn testAll() -> Int ~ {
+    if defaultThreadBackend() != ThreadBackend::LinuxClone {
+        return fail("expected LinuxClone default backend in freestanding mode");
+    };
+
+    // 1. InlineSequential fallback (zero OS calls)
+    ti = spawnWithBackend(ThreadBackend::InlineSequential, inlineWorker, 6);
+    if !ti.isValid() {
+        di = ti.join();
+        return fail("InlineSequential handle reported invalid");
+    };
+    ri = ti.join();
+    if ri != 47 {
+        return fail("InlineSequential returned wrong result");
+    };
+
+    // 2. Real OS thread rendezvous (impossible sequentially)
+    mem = pageAlloc(4096);
+    if mem = 0 { return fail("pageAlloc failed"); };
+    d0 = intrinsic::atomicStore64(mem, 0, 2);
+    d1 = intrinsic::atomicStore64(mem + 8, 0, 2);
+    d2 = intrinsic::atomicStore64(mem + 16, 0, 2);
+    tr = spawn(rendezvousWorker, mem);
+    if !tr.isValid() {
+        dr = tr.join();
+        df = pageFree(mem, 4096);
+        return fail("LinuxClone thread spawn failed");
+    };
+    while intrinsic::atomicLoad64(mem, 1) = 0 [{ }] ~ {
+        dh = spinHint();
+    };
+    d3 = intrinsic::atomicStore64(mem + 8, 1, 2);
+    rVal = tr.join();
+    ack = intrinsic::atomicLoad64(mem + 16, 1);
+    df = pageFree(mem, 4096);
+    if rVal != 123 || ack != 42 {
+        return fail("rendezvous worker returned unexpected values");
+    };
+
+    // 3. Four concurrent OS threads exercising List/String allocations + atomic counter
+    counter = AtomicInt::new(0);
+    cAddr = counter.rawAddr();
+    t1 = spawn(allocWorker, cAddr);
+    t2 = spawn(allocWorker, cAddr);
+    t3 = spawn(allocWorker, cAddr);
+    t4 = spawn(allocWorker, cAddr);
+    mRes = allocWorker(cAddr);
+    r1 = t1.join();
+    r2 = t2.join();
+    r3 = t3.join();
+    r4 = t4.join();
+    expectedEach = 59900;
+    if r1 != expectedEach || r2 != expectedEach || r3 != expectedEach || r4 != expectedEach || mRes != expectedEach {
+        return fail("allocWorker sum mismatch");
+    };
+    if counter.load(Ordering::SeqCst) != 1000 {
+        return fail("atomic counter mismatch across 5 threads");
+    };
+
+    "OS_THREADS_OK\n".print();
+    return 0;
+};
+
+rc = testAll();
+return rc;
