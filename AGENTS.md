@@ -66,4 +66,4 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 ```
 
 ## Documentation Guidelines
-Keep `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `STEP31.md`) in sync with implementation changes.
+Keep `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `CONCURRENCY_PROOFS.md`, `STEP31.md`) in sync with implementation changes.
