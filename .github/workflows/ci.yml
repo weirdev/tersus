@@ -23,13 +23,9 @@ jobs:
         include:
           - shard: integration
             label: Native integration and self-check
-          - shard: bootstrap-compiler
-            label: Cold bootstrap fixpoint (compiler C1==C0)
-          - shard: bootstrap-emitter
-            label: Cold bootstrap fixpoint (emitter E1==E0)
-          - shard: bootstrap-frontend
-            label: Cold bootstrap fixpoint (frontend F1==F2)
-    timeout-minutes: 60
+          - shard: bootstrap-tersus
+            label: Cold bootstrap fixpoint (tersus T1 == pinned T0)
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: tersus
@@ -49,9 +45,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-seeds
-          key: seeds-v1-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
+          key: seeds-v2-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
 
-      - name: Fetch and verify pinned LLVM seeds
+      - name: Fetch and verify pinned LLVM seeds (tersus + runtime)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -75,46 +71,48 @@ jobs:
             mv "$dest.tmp" "$dest"
           }
           fetch_seed runtime
-          fetch_seed frontend
-          fetch_seed emitter
-          fetch_seed compiler
+          fetch_seed tersus
 
       - name: Cache compiled native toolchain and verdicts
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-native
-          key: native-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          key: native-v2-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
           restore-keys: |
-            native-${{ runner.os }}-${{ matrix.shard }}-
-            native-${{ runner.os }}-
+            native-v2-${{ runner.os }}-${{ matrix.shard }}-
+            native-v2-${{ runner.os }}-
 
       - name: Forget restored verdicts on master push
-        if: ${{ (startsWith(matrix.shard, 'bootstrap-') || matrix.shard == 'integration') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ (matrix.shard == 'bootstrap-tersus' || matrix.shard == 'integration') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
 
-      - name: Cold-build freestanding native tersus binary
+      - name: Build freestanding native tersus binary
         run: |
           set -euo pipefail
           rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
-          fe_pin=$(awk '{print $1; exit}' bootstrap/frontend.sha256)
-          em_pin=$(awk '{print $1; exit}' bootstrap/emitter.sha256)
-          cp_pin=$(awk '{print $1; exit}' bootstrap/compiler.sha256)
+          ts_pin=$(awk '{print $1; exit}' bootstrap/tersus.sha256)
           {
             echo "TERSUS_RUNTIME_SEED_FILE=$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
-            echo "TERSUS_FRONTEND_SEED_FILE=$HOME/.cache/tersus-seeds/frontend-${fe_pin}.ll"
-            echo "TERSUS_SEED_FILE=$HOME/.cache/tersus-seeds/emitter-${em_pin}.ll"
-            echo "TERSUS_COMPILER_SEED_FILE=$HOME/.cache/tersus-seeds/compiler-${cp_pin}.ll"
+            echo "TERSUS_SEED_FILE=$HOME/.cache/tersus-seeds/tersus-${ts_pin}.ll"
             echo "TERSUS_CACHE_DIR=$HOME/.cache/tersus-native"
             echo "TERSUS_ROOT=$PWD"
             echo "TERSUS_BIN=$PWD/tersus"
             echo "TERSUS_VAL_WORKERS=4"
           } >> "$GITHUB_ENV"
-          TERSUS_COMPILER_SEED_FILE="$HOME/.cache/tersus-seeds/compiler-${cp_pin}.ll" \
-          TERSUS_RUNTIME_SEED_FILE="$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll" \
-            sh bootstrap/build.sh "$PWD/tersus"
+          mkdir -p "$HOME/.cache/tersus-native"
+          cached_bin="$HOME/.cache/tersus-native/tersus-${ts_pin%"${ts_pin#????????????????}"}-${rt_pin%"${rt_pin#????????????????}"}"
+          if [ "${{ matrix.shard }}" != "bootstrap-tersus" ] && [ -x "$cached_bin" ]; then
+            echo "Reusing cached freestanding native compiler: $cached_bin"
+            cp "$cached_bin" "$PWD/tersus"
+          else
+            TERSUS_SEED_FILE="$HOME/.cache/tersus-seeds/tersus-${ts_pin}.ll" \
+            TERSUS_RUNTIME_SEED_FILE="$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll" \
+              sh bootstrap/build.sh "$PWD/tersus"
+            cp "$PWD/tersus" "$cached_bin.tmp.$$" && mv "$cached_bin.tmp.$$" "$cached_bin"
+          fi
 
       - name: Run native corpus shard (4 parallel sub-shards per runner)
-        if: ${{ matrix.shard != 'integration' && !startsWith(matrix.shard, 'bootstrap-') }}
+        if: ${{ matrix.shard != 'integration' && matrix.shard != 'bootstrap-tersus' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
@@ -147,47 +145,21 @@ jobs:
           ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
           ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
 
-      - name: Verify compiler fixpoint (C1 == pinned C0)
-        if: ${{ matrix.shard == 'bootstrap-compiler' }}
+      - name: Verify unified tersus fixpoint (T1 == pinned T0, proving T0 == T1 == T2)
+        if: ${{ matrix.shard == 'bootstrap-tersus' }}
         run: |
           set -euo pipefail
-          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" llvm compiler/compiler.tersus > /tmp/c1.ll
-          expected=$(awk '{print $1; exit}' bootstrap/compiler.sha256)
-          actual=$(sha256sum /tmp/c1.ll | awk '{print $1}')
-          echo "C0 (pinned): $expected"
-          echo "C1 (built):  $actual"
-          test "$actual" = "$expected"
-
-      - name: Verify emitter fixpoint (E1 == pinned E0)
-        if: ${{ matrix.shard == 'bootstrap-emitter' }}
-        run: |
-          set -euo pipefail
-          # lib/mir/emit/emit.tersus (~46 MiB IR) peaks near the 16 GiB ubuntu-latest RAM ceiling during mono-ownership-emit; add NVMe swap headroom.
-          sudo fallocate -l 12G /mnt/tersus-swapfile
+          # lib/mir/emit/emit.tersus (~47 MiB IR) peaks near the 16 GiB ubuntu-latest RAM ceiling during mono-ownership-emit; add NVMe swap headroom.
+          sudo fallocate -l 16G /mnt/tersus-swapfile
           sudo chmod 600 /mnt/tersus-swapfile
           sudo mkswap /mnt/tersus-swapfile
           sudo swapon /mnt/tersus-swapfile
-          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" llvm lib/mir/emit/emit.tersus > /tmp/e1.ll
-          expected=$(awk '{print $1; exit}' bootstrap/emitter.sha256)
-          actual=$(sha256sum /tmp/e1.ll | awk '{print $1}')
-          echo "E0 (pinned): $expected"
-          echo "E1 (built):  $actual"
+          ./tersus bootstrap --emit-seed /tmp/t1.ll
+          expected=$(awk '{print $1; exit}' bootstrap/tersus.sha256)
+          actual=$(sha256sum /tmp/t1.ll | awk '{print $1}')
+          echo "T0 (pinned): $expected"
+          echo "T1 (built):  $actual"
           test "$actual" = "$expected"
-
-      - name: Verify frontend fixpoint (F1 == pinned F0 == F2)
-        if: ${{ matrix.shard == 'bootstrap-frontend' }}
-        run: |
-          set -euo pipefail
-          ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" llvm lib/elaborate/elaborate.tersus > /tmp/f1.ll
-          expected=$(awk '{print $1; exit}' bootstrap/frontend.sha256)
-          f1_sha=$(sha256sum /tmp/f1.ll | awk '{print $1}')
-          echo "F0 (pinned): $expected"
-          echo "F1 (built):  $f1_sha"
-          test "$f1_sha" = "$expected"
-          TERSUS_FRONTEND_SEED_FILE=/tmp/f1.ll ./tersus --std-root "$PWD/lib/std" --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" llvm lib/elaborate/elaborate.tersus > /tmp/f2.ll
-          f2_sha=$(sha256sum /tmp/f2.ll | awk '{print $1}')
-          echo "F2 (rebuilt): $f2_sha"
-          test "$f1_sha" = "$f2_sha"
 
   ci-pass:
     name: CI
