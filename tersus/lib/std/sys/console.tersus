@@ -1,8 +1,8 @@
 // Buffered stdin/stdout/stderr and zero-allocation diagnostics (OOM, overflow, memory checks).
 // Depends only on std::word, std::sys::mem, and std::sys::linux (zero allocator or container dependencies).
 import std::word { toByte, toInt };
-import std::sys::mem { rtLoadWord, rtStoreWord, rtStdoutBuf, rtStdinBuf, rtScratchBuf, rtStderrBuf };
-import std::sys::linux { sysRead, sysWriteAll, sysExit };
+import std::sys::mem { rtLoadWord, rtStoreWord, rtStdoutBuf, rtStdinBuf, rtScratchBuf, rtStderrBuf, slotStdoutLock, slotStderrLock, slotStdinLock, slotFailLock };
+import std::sys::linux { sysRead, sysWriteAll, sysExit, rtLockAcquire, rtLockRelease };
 
 fn slotStopped() -> Int [{ }] [{ affirm return = 38; }] { return 38; };
 fn slotStdoutLen() -> Int [{ }] [{ affirm return = 42; }] { return 42; };
@@ -12,7 +12,7 @@ fn slotStderrLen() -> Int [{ }] [{ affirm return = 1667; }] { return 1667; };
 
 // ---------------- Buffered console I/O ----------------
 
-fn rtFlushStdout() -> Int [{ }] [{ }] ~ {
+fn rtFlushStdoutUnlocked() -> Int [{ }] [{ }] ~ {
     len = rtLoadWord(slotStdoutLen());
     if len <= 0 { return 0; };
     d0 = rtStoreWord(slotStdoutLen(), 0);
@@ -20,23 +20,32 @@ fn rtFlushStdout() -> Int [{ }] [{ }] ~ {
     return sysWriteAll(1, rtStdoutBuf(), len);
 };
 
+fn rtFlushStdout() -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotStdoutLock());
+    r = rtFlushStdoutUnlocked();
+    du = rtLockRelease(slotStdoutLock());
+    return r;
+};
+
 fn rtWriteByte(byte: Int) -> Int [{ }] [{ }] ~ {
     b = intrinsic::bitAnd(byte, 255);
+    dl = rtLockAcquire(slotStdoutLock());
     len = rtLoadWord(slotStdoutLen());
     if len < 0 || len >= 4096 {
-        d0 = rtFlushStdout();
+        d0 = rtFlushStdoutUnlocked();
         len = 0;
     };
     d1 = intrinsic::rawStoreByte(rtStdoutBuf() + len, toByte(b));
     len = len + 1;
     d2 = rtStoreWord(slotStdoutLen(), len);
     if len >= 4096 {
-        d3 = rtFlushStdout();
+        d3 = rtFlushStdoutUnlocked();
     };
+    du = rtLockRelease(slotStdoutLock());
     return byte;
 };
 
-fn rtFlushStderr() -> Int [{ }] [{ }] ~ {
+fn rtFlushStderrUnlocked() -> Int [{ }] [{ }] ~ {
     len = rtLoadWord(slotStderrLen());
     if len <= 0 { return 0; };
     d0 = rtStoreWord(slotStderrLen(), 0);
@@ -44,28 +53,39 @@ fn rtFlushStderr() -> Int [{ }] [{ }] ~ {
     return sysWriteAll(2, rtStderrBuf(), len);
 };
 
+fn rtFlushStderr() -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotStderrLock());
+    r = rtFlushStderrUnlocked();
+    du = rtLockRelease(slotStderrLock());
+    return r;
+};
+
 fn rtWriteError(byte: Int) -> Int [{ }] [{ }] ~ {
     b = intrinsic::bitAnd(byte, 255);
+    dl = rtLockAcquire(slotStderrLock());
     len = rtLoadWord(slotStderrLen());
     if len < 0 || len >= 1024 {
-        d0 = rtFlushStderr();
+        d0 = rtFlushStderrUnlocked();
         len = 0;
     };
     d1 = intrinsic::rawStoreByte(rtStderrBuf() + len, toByte(b));
     len = len + 1;
     d2 = rtStoreWord(slotStderrLen(), len);
     if b = 10 || len >= 1024 {
-        d3 = rtFlushStderr();
+        d3 = rtFlushStderrUnlocked();
     };
+    du = rtLockRelease(slotStderrLock());
     return byte;
 };
 
 fn rtReadByte() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
+    dl = rtLockAcquire(slotStdinLock());
     pos = rtLoadWord(slotStdinPos());
     len = rtLoadWord(slotStdinLen());
     if pos >= 0 && pos < len && len <= 4096 {
         b = toInt(intrinsic::rawLoadByte(rtStdinBuf() + pos));
         d0 = rtStoreWord(slotStdinPos(), pos + 1);
+        du0 = rtLockRelease(slotStdinLock());
         return b;
     };
     dFlush = rtFlushStdout();
@@ -74,11 +94,13 @@ fn rtReadByte() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] 
     if got <= 0 || got > 4096 {
         d1 = rtStoreWord(slotStdinPos(), 0);
         d2 = rtStoreWord(slotStdinLen(), 0);
+        du1 = rtLockRelease(slotStdinLock());
         return 0 - 1;
     };
     b = toInt(intrinsic::rawLoadByte(rtStdinBuf()));
     d3 = rtStoreWord(slotStdinPos(), 1);
     d4 = rtStoreWord(slotStdinLen(), got);
+    du2 = rtLockRelease(slotStdinLock());
     return b;
 };
 
@@ -148,6 +170,7 @@ fn putMemCheckPrefix(buf: Int) -> Int [{ }] [{ affirm return = 21; }] {
 };
 
 fn rtFailOverflow() -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotFailLock());
     d0 = rtFlushStdout();
     de = rtFlushStderr();
     d1 = rtStoreWord(slotStopped(), 1);
@@ -164,6 +187,7 @@ fn rtFailOverflow() -> Int [{ }] [{ }] ~ {
 };
 
 fn rtFailOutOfMemory() -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotFailLock());
     d0 = rtFlushStdout();
     de = rtFlushStderr();
     d1 = rtStoreWord(slotStopped(), 1);
@@ -179,6 +203,7 @@ fn rtFailOutOfMemory() -> Int [{ }] [{ }] ~ {
 };
 
 fn rtMemoryCheckFailedCode(code: Int) -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotFailLock());
     d0 = rtFlushStdout();
     de = rtFlushStderr();
     buf = rtScratchBuf();
@@ -221,6 +246,7 @@ fn rtMemoryCheckFailedCode(code: Int) -> Int [{ }] [{ }] ~ {
 };
 
 fn rtMemoryLeakFailed(live: Int) -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotFailLock());
     d0 = rtFlushStdout();
     de = rtFlushStderr();
     buf = rtScratchBuf();
