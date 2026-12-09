@@ -31,6 +31,8 @@ Native list lowering attaches the existing consuming storage helper. Monomorphiz
 
 The frontend lowers `pushMut`, `setMut`, and `popMut` calls to this form after evaluating the arguments in order. A projected destination is borrowed into a reference local; the `AssignRef` itself has no projection steps.
 
+`assign d listop replace 3 a i x` moves `x` into slot `i` of a `List<T>`, `Array<T, n>`, or `Box<Array<T>>` and moves the previous element out as `Tuple2`, lowering to `std$core$storage$listReplace` for lists and direct slot movement for inline arrays. `assign d listop swapRef 2 r x` (lowered from `mem::replace`) moves `x` into `*r` and moves the previous `*r` into `d` without dropping or cloning `*r`, encoding the read and `writeVia` update for validation and acting as a reference-write barrier in ownership and MIR optimization passes.
+
 ## Data model
 
 ```haskell

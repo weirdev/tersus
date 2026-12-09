@@ -545,7 +545,9 @@ fn total() -> Int {
 
 `filled(u)` and `at(u)` say what the validator knows of one. `array(n, Uninit::empty())` and `Array::uninit(n)` (a Box of an array of `n` empty slots) are arrays of them. An `Uninit` of a value that owns nothing (an `Int`, a struct of them) is copied as its bits; one of a value that owns something (a list) is linear, since nothing frees what it holds but taking it out, and so it is in no array. An `Uninit` is not compared. Natively an `Uninit<T>` is a `T`, and an empty one its words cleared; `eval` keeps an empty one as no value, and reports a read of it.
 
-`replace(a, i, x)` puts `x` in element `i` of a list or an array and gives `(set(a, i, x), get(a, i))`: the new list or array and the element that was there.
+`replace(a, i, x)` moves `x` into element `i` of a list or an array and moves out the previous element as `(set(a, i, x), get(a, i))` without requiring `Clone`.
+
+`mem::replace(&mut target, value)` moves `value` into the place referenced by `target` and returns the previous value without requiring `Clone`. The destination must be an explicit mutable reference or reborrowed `&mut` parameter of a type known not to hold references; it checks `writes(...)` and enclosing struct invariants and cannot appear in proofs or `shrinks` clauses.
 
 ## Assumptions
 
