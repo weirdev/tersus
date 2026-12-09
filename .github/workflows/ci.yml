@@ -23,9 +23,13 @@ jobs:
         include:
           - shard: integration
             label: Native integration and self-check
-          - shard: bootstrap-tersus
-            label: Cold bootstrap fixpoint (tersus T1 == pinned T0)
-    timeout-minutes: 90
+          - shard: bootstrap-compiler
+            label: Cold bootstrap unit (compiler C1)
+          - shard: bootstrap-frontend
+            label: Cold bootstrap unit (frontend F1)
+          - shard: bootstrap-emitter
+            label: Cold bootstrap unit (emitter E1)
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: tersus
@@ -83,7 +87,7 @@ jobs:
             native-v2-${{ runner.os }}-
 
       - name: Forget restored verdicts on master push
-        if: ${{ (matrix.shard == 'bootstrap-tersus' || matrix.shard == 'integration') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        if: ${{ (startsWith(matrix.shard, 'bootstrap-') || matrix.shard == 'integration') && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
 
       - name: Build freestanding native tersus binary
@@ -101,7 +105,7 @@ jobs:
           } >> "$GITHUB_ENV"
           mkdir -p "$HOME/.cache/tersus-native"
           cached_bin="$HOME/.cache/tersus-native/tersus-${ts_pin%"${ts_pin#????????????????}"}-${rt_pin%"${rt_pin#????????????????}"}"
-          if [ "${{ matrix.shard }}" != "bootstrap-tersus" ] && [ -x "$cached_bin" ]; then
+          if [ "${{ matrix.shard }}" != "bootstrap-compiler" ] && [ -x "$cached_bin" ]; then
             echo "Reusing cached freestanding native compiler: $cached_bin"
             cp "$cached_bin" "$PWD/tersus"
           else
@@ -112,7 +116,7 @@ jobs:
           fi
 
       - name: Run native corpus shard (4 parallel sub-shards per runner)
-        if: ${{ matrix.shard != 'integration' && matrix.shard != 'bootstrap-tersus' }}
+        if: ${{ matrix.shard != 'integration' && !startsWith(matrix.shard, 'bootstrap-') }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
@@ -145,16 +149,56 @@ jobs:
           ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
           ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
 
-      - name: Verify unified tersus fixpoint (T1 == pinned T0, proving T0 == T1 == T2)
-        if: ${{ matrix.shard == 'bootstrap-tersus' }}
+      - name: Emit bootstrap unit IR in parallel across 3 runners
+        if: ${{ startsWith(matrix.shard, 'bootstrap-') }}
         run: |
           set -euo pipefail
-          # lib/mir/emit/emit.tersus (~47 MiB IR) peaks near the 16 GiB ubuntu-latest RAM ceiling during mono-ownership-emit; add NVMe swap headroom.
-          sudo fallocate -l 16G /mnt/tersus-swapfile
-          sudo chmod 600 /mnt/tersus-swapfile
-          sudo mkswap /mnt/tersus-swapfile
-          sudo swapon /mnt/tersus-swapfile
-          ./tersus bootstrap --emit-seed /tmp/t1.ll
+          unit="${{ matrix.shard }}"
+          unit="${unit#bootstrap-}"
+          if [ "$unit" = "emitter" ]; then
+            sudo fallocate -l 12G /mnt/tersus-swapfile
+            sudo chmod 600 /mnt/tersus-swapfile
+            sudo mkswap /mnt/tersus-swapfile
+            sudo swapon /mnt/tersus-swapfile
+          fi
+          mkdir -p /tmp/boot-unit
+          ./tersus bootstrap --emit-unit "$unit" "/tmp/boot-unit/${unit}.ll"
+          if [ "$unit" = "compiler" ]; then
+            cp "$PWD/tersus" /tmp/boot-unit/tersus
+          fi
+
+      - name: Upload bootstrap unit artifact
+        if: ${{ startsWith(matrix.shard, 'bootstrap-') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.shard }}
+          path: /tmp/boot-unit
+          retention-days: 1
+
+  bootstrap-verify:
+    name: Cold bootstrap fixpoint (combine C1+F1+E1 == pinned T0)
+    runs-on: ubuntu-latest
+    needs: [native]
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tersus
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bootstrap-*
+          path: /tmp/boot-units
+          merge-multiple: true
+      - name: Combine C1 + F1 + E1 into T1 and verify T1 == pinned T0 (proves T0 == T1 == T2)
+        run: |
+          set -euo pipefail
+          chmod +x /tmp/boot-units/tersus
+          /tmp/boot-units/tersus bootstrap --combine-seed \
+            /tmp/boot-units/compiler.ll \
+            /tmp/boot-units/frontend.ll \
+            /tmp/boot-units/emitter.ll \
+            /tmp/t1.ll
           expected=$(awk '{print $1; exit}' bootstrap/tersus.sha256)
           actual=$(sha256sum /tmp/t1.ll | awk '{print $1}')
           echo "T0 (pinned): $expected"
@@ -164,8 +208,8 @@ jobs:
   ci-pass:
     name: CI
     runs-on: ubuntu-latest
-    needs: [native]
+    needs: [native, bootstrap-verify]
     if: always()
     steps:
-      - name: Require all native jobs to succeed
-        run: test "${{ needs.native.result }}" = "success"
+      - name: Require all native jobs and bootstrap fixpoint to succeed
+        run: test "${{ needs.native.result }}" = "success" && test "${{ needs.bootstrap-verify.result }}" = "success"
