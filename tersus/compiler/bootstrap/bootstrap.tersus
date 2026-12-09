@@ -1,6 +1,6 @@
 import std::sys::linux { oRdonly, sysClose, sysGetPid, sysOpenAt };
 import compiler::elf { AuditResult, auditElfFd, auditElfPath };
-import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, writeFdString, writeFileAtomic, writeFileMode };
+import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, getExePath, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, writeFdString, writeFileAtomic, writeFileMode };
 
 struct Toolchain {
     ok: Bool,
@@ -336,48 +336,158 @@ fn buildAndRunIrCaptured(tc: &Toolchain, ir: &String, progArgs: &List<String>, s
     return res;
 };
 
-fn ensureSeedBinary(
-    repoDir: &String,
-    cacheDir: &String,
-    clangPath: &String,
-    runtimeObj: &String,
-    runtimeKey: &String,
-    entryObj: &String,
-    entryKey: &String,
-    seedName: &String,
-    envVar: &String
-) -> StatusOut ~ {
-    bootDir = joinPath(repoDir, "bootstrap");
-    pinFile = clone(seedName).concat(".sha256");
-    pinPath = joinPath(&bootDir, &pinFile);
-    pin = readPinDigest(&pinPath);
-    if !pin.ok { return pin; };
-    keyInput = pin.value.clone().concat(":").concat(runtimeKey).concat(":").concat(entryKey);
-    keySha = sha256String(&keyInput);
-    key = strSlice(&keySha, 0, 16);
-    binFile = clone(seedName).concat("-seed-").concat(&key);
-    binPath = joinPath(cacheDir, &binFile);
-    evExplicit = getEnv(envVar);
-    if evExplicit.ok && size(&evExplicit.value.bytes) > 0 {
-        chk = loadVerifiedSeed(repoDir, seedName, envVar);
-        if !chk.ok { return chk; };
+// Namespace one compiled Tersus LLVM IR module (`c`, `f`, or `e`) so all three
+// link together cleanly into one single `tersus.ll` seed without symbol collisions.
+fn appendBytes(out: List<Byte>, text: &String) -> List<Byte> ~ {
+    res = out;
+    n = size(&text.bytes);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        res = push(res, get(&text.bytes, i));
+        i = i + 1;
     };
-    if isFile(&binPath) {
-        aud = auditElfPath(&binPath);
-        if aud.ok { return statusOk(binPath); };
-        d0 = unlinkPath(&binPath);
+    return res;
+};
+
+fn rewriteUnitLine(out: List<Byte>, line: &String, tag: &String, prefix: &String) -> List<Byte> ~ {
+    if line.startsWith("define i32 @main(") {
+        hdr = "define internal i32 @tersus_entry_".concat(tag).concat("(");
+        rest = strSlice(line, 17, size(&line.bytes));
+        return appendBytes(appendBytes(out, &hdr), &rest);
     };
-    seedIr = loadVerifiedSeed(repoDir, seedName, envVar);
-    if !seedIr.ok { return seedIr; };
-    tmpDir = joinPath(cacheDir, "tmp");
-    objFile = clone(seedName).concat("-").concat(&key).concat(".o");
-    objPath = joinPath(&tmpDir, &objFile);
-    cRes = compileIrToObject(clangPath, &seedIr.value, &objPath, "-O2", &tmpDir);
-    if !cRes.ok { return cRes; };
-    let objs: List<String> = push(push(push([], clone(objPath)), runtimeObj.clone()), entryObj.clone());
-    lRes = linkFreestandingObjects(clangPath, &objs, &binPath, false, &tmpDir);
-    d1 = unlinkPath(&objPath);
-    return lRes;
+    res = out;
+    n = size(&line.bytes);
+    i = 0;
+    inCStr = false;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        b = get(&line.bytes, i);
+        c = toInt(b);
+        if inCStr {
+            res = push(res, b);
+            if c = 34 { inCStr = false; };
+            i = i + 1;
+        } else if c = 99 && i + 1 < n && toInt(get(&line.bytes, i + 1)) = 34 {
+            // `c"..."` constant string literal: copy verbatim without rewriting `@"`.
+            res = push(res, b);
+            res = push(res, get(&line.bytes, i + 1));
+            inCStr = true;
+            i = i + 2;
+        } else if c = 64 && i + 1 < n && toInt(get(&line.bytes, i + 1)) = 34 {
+            // `@"` -> `@"<prefix>`
+            res = push(res, b);
+            res = push(res, get(&line.bytes, i + 1));
+            res = appendBytes(res, prefix);
+            i = i + 2;
+        } else if c = 64 && i + 12 <= n && strSlice(line, i, i + 12) = "@tersus_main" {
+            rep = "@tersus_main_".concat(tag);
+            res = appendBytes(res, &rep);
+            i = i + 12;
+        } else {
+            res = push(res, b);
+            i = i + 1;
+        };
+    };
+    return res;
+};
+
+fn appendRewrittenUnit(out: List<Byte>, ir: &String, tag: &String, prefix: &String, emitHeader: Bool) -> List<Byte> ~ {
+    res = out;
+    lines = splitLines(ir);
+    n = size(&lines);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        line = get(&lines, i);
+        isHdr = line.startsWith("declare ") || line.startsWith("@tersus_rt_state =");
+        if isHdr {
+            if emitHeader {
+                res = appendBytes(res, line);
+                res = push(res, toByte(10));
+            };
+        } else {
+            res = rewriteUnitLine(res, line, tag, prefix);
+            res = push(res, toByte(10));
+        };
+        i = i + 1;
+    };
+    return res;
+};
+
+fn unifiedMainDispatcherIr() -> String ~ {
+    return "\ndefine internal i1 @tersus_arg_eq(ptr %s, ptr %lit, i64 %len) nounwind {\n"
+        .concat("entry:\n")
+        .concat("    br label %loop\n")
+        .concat("loop:\n")
+        .concat("    %i = phi i64 [0, %entry], [%next, %cont]\n")
+        .concat("    %done = icmp eq i64 %i, %len\n")
+        .concat("    br i1 %done, label %check_nul, label %cmp_byte\n")
+        .concat("cmp_byte:\n")
+        .concat("    %p1 = getelementptr i8, ptr %s, i64 %i\n")
+        .concat("    %p2 = getelementptr i8, ptr %lit, i64 %i\n")
+        .concat("    %b1 = load i8, ptr %p1\n")
+        .concat("    %b2 = load i8, ptr %p2\n")
+        .concat("    %eq = icmp eq i8 %b1, %b2\n")
+        .concat("    br i1 %eq, label %cont, label %no\n")
+        .concat("cont:\n")
+        .concat("    %next = add i64 %i, 1\n")
+        .concat("    br label %loop\n")
+        .concat("check_nul:\n")
+        .concat("    %pn = getelementptr i8, ptr %s, i64 %len\n")
+        .concat("    %bn = load i8, ptr %pn\n")
+        .concat("    %is_nul = icmp eq i8 %bn, 0\n")
+        .concat("    ret i1 %is_nul\n")
+        .concat("no:\n")
+        .concat("    ret i1 false\n")
+        .concat("}\n")
+        .concat("@\"tersus.tag.fe\" = private constant [11 x i8] c\"__tersus_fe\"\n")
+        .concat("@\"tersus.tag.em\" = private constant [11 x i8] c\"__tersus_em\"\n")
+        .concat("define i32 @main(i32 %argc, ptr %argv) nounwind {\n")
+        .concat("entry:\n")
+        .concat("    call void @tersus_init(i32 %argc, ptr %argv)\n")
+        .concat("    %p_argc = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 39\n")
+        .concat("    %p_argv = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 40\n")
+        .concat("    %rt_argc = load i64, ptr %p_argc\n")
+        .concat("    %rt_argv_i = load i64, ptr %p_argv\n")
+        .concat("    %has = icmp sge i64 %rt_argc, 2\n")
+        .concat("    %has_ptr = icmp ne i64 %rt_argv_i, 0\n")
+        .concat("    %ok = and i1 %has, %has_ptr\n")
+        .concat("    br i1 %ok, label %check_fe, label %run_c\n")
+        .concat("check_fe:\n")
+        .concat("    %rt_argv = inttoptr i64 %rt_argv_i to ptr\n")
+        .concat("    %p1 = getelementptr ptr, ptr %rt_argv, i64 1\n")
+        .concat("    %a1 = load ptr, ptr %p1\n")
+        .concat("    %is_fe = call i1 @tersus_arg_eq(ptr %a1, ptr @\"tersus.tag.fe\", i64 11)\n")
+        .concat("    br i1 %is_fe, label %run_fe, label %check_em\n")
+        .concat("run_fe:\n")
+        .concat("    %new_argc_fe = sub i64 %rt_argc, 1\n")
+        .concat("    %new_argv_fe = add i64 %rt_argv_i, 8\n")
+        .concat("    store i64 %new_argc_fe, ptr %p_argc\n")
+        .concat("    store i64 %new_argv_fe, ptr %p_argv\n")
+        .concat("    %r_fe = call i32 @tersus_entry_f(i32 0, ptr null)\n")
+        .concat("    ret i32 %r_fe\n")
+        .concat("check_em:\n")
+        .concat("    %is_em = call i1 @tersus_arg_eq(ptr %a1, ptr @\"tersus.tag.em\", i64 11)\n")
+        .concat("    br i1 %is_em, label %run_em, label %run_c\n")
+        .concat("run_em:\n")
+        .concat("    %new_argc_em = sub i64 %rt_argc, 1\n")
+        .concat("    %new_argv_em = add i64 %rt_argv_i, 8\n")
+        .concat("    store i64 %new_argc_em, ptr %p_argc\n")
+        .concat("    store i64 %new_argv_em, ptr %p_argv\n")
+        .concat("    %r_em = call i32 @tersus_entry_e(i32 0, ptr null)\n")
+        .concat("    ret i32 %r_em\n")
+        .concat("run_c:\n")
+        .concat("    %r_c = call i32 @tersus_entry_c(i32 0, ptr null)\n")
+        .concat("    ret i32 %r_c\n")
+        .concat("}\n");
+};
+
+fn combineUnifiedSeed(compilerIr: &String, frontendIr: &String, emitterIr: &String) -> String ~ {
+    let out: List<Byte> = [];
+    out = appendRewrittenUnit(out, compilerIr, "c", "c$", true);
+    out = appendRewrittenUnit(out, frontendIr, "f", "f$", false);
+    out = appendRewrittenUnit(out, emitterIr, "e", "e$", false);
+    disp = unifiedMainDispatcherIr();
+    out = appendBytes(out, &disp);
+    return String::fromBytes(out);
 };
 
 fn initToolchain(repoDir: &String, stdRoot: &String, cacheDir: &String) -> Toolchain ~ {
@@ -440,16 +550,26 @@ fn initToolchain(repoDir: &String, stdRoot: &String, cacheDir: &String) -> Toolc
     cHc = compileIrToObject(&clangPath, &hChkShim, &hostedCheckedObj, "-O2", &tmpDir);
     if !cHc.ok { return Toolchain { error: cHc.error, ..bad }; };
 
-    f0 = ensureSeedBinary(repoDir, cacheDir, &clangPath, &rtObj, &rtKey, &entryFastObj, &fastKey, "frontend", "TERSUS_FRONTEND_SEED_FILE");
-    if !f0.ok { return Toolchain { error: f0.error, ..bad }; };
-    e0 = ensureSeedBinary(repoDir, cacheDir, &clangPath, &rtObj, &rtKey, &entryFastObj, &fastKey, "emitter", "TERSUS_SEED_FILE");
-    if !e0.ok { return Toolchain { error: e0.error, ..bad }; };
+    selfExe = getExePath();
+    toolExe = selfExe.value;
+    if !selfExe.ok || !isFile(&toolExe) {
+        evBin = getEnv("TERSUS_BIN");
+        if evBin.ok && size(&evBin.value.bytes) > 0 && isFile(&evBin.value) {
+            toolExe = evBin.value;
+        } else {
+            candBin = joinPath(repoDir, "tersus");
+            if isFile(&candBin) { toolExe = candBin; };
+        };
+    };
+    if !isFile(&toolExe) {
+        return Toolchain { error: "could not locate unified tersus binary for internal workers", ..bad };
+    };
 
     return Toolchain {
         ok: true, error: "",
         repoDir: clone(repoDir), stdRoot: clone(stdRoot),
         cacheDir: clone(cacheDir), clangPath: clangPath,
-        f0Path: f0.value, e0Path: e0.value,
+        f0Path: toolExe.clone(), e0Path: toolExe,
         runtimeObj: rtObj, entryFastObj: entryFastObj, entryCheckedObj: entryCheckedObj,
         hostedFastObj: hostedFastObj, hostedCheckedObj: hostedCheckedObj
     };

@@ -20,9 +20,9 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `lib/data/`: shared token, type, and AST codecs.
   - `lib/parser/`: parser grammar (`syntax/`), imported in process by `lib/elaborate/`.
 - `tersus/bootstrap/`:
-  - `frontend.sha256`, `emitter.sha256`, `runtime.sha256`, `compiler.sha256`: SHA-256 pins of the pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`).
+  - `tersus.sha256`, `runtime.sha256`: SHA-256 pins of the 2 pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`). `tersus.ll` combines the separately compiled compiler CLI, elaborator/parser (`lib/elaborate/`), and MIR passes/emitter (`lib/mir/emit/`) into a single freestanding multi-mode binary that spawns itself for internal workers (`__tersus_fe`, `__tersus_em`); `runtime.ll` is the freestanding `@tersus_*` runtime linked into compiled programs.
   - `entry_fast.ll`: freestanding Linux x86-64 `_start` entry shim.
-  - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `compiler.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
+  - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `tersus.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
 - `tersus/examples/`: example Tersus programs checked by `tests/corpus/examples.tests`.
 - `tersus/tests/`:
   - `tests/corpus/*.tests`: 31 byte-counted declarative test suites (format in `tests/FORMAT.md`).
@@ -31,8 +31,8 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
 ## Build, Test, and Development Commands
 Work from `tersus/`.
 
-### Cold build (zero Haskell, `clang` + verified seeds only)
-Provide verified seed files via `TERSUS_COMPILER_SEED_FILE`, `TERSUS_RUNTIME_SEED_FILE`, `TERSUS_FRONTEND_SEED_FILE`, and `TERSUS_SEED_FILE` (or place them under `bootstrap/`):
+### Cold build (zero Haskell, `clang` + 2 verified seeds only)
+Provide verified seed files via `TERSUS_SEED_FILE` (`tersus.ll`) and `TERSUS_RUNTIME_SEED_FILE` (`runtime.ll`) (or place them under `bootstrap/`):
 ```sh
 sh bootstrap/build.sh ./tersus
 ```
@@ -47,12 +47,12 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 - `./tersus owned <file|->`: print ownership-annotated MIR1.
 - `./tersus assumptions <file|->`: list unproved assumptions (`assume`, `axiom`, `extern fn`).
 - `./tersus validate-self`: rebuild the validator from `lib/validation/driver.tersus` and run a fresh uncached 3-side self-check.
-- `./tersus bootstrap [--check-fixpoints]`: rebuild `F1`, `E1`, `C1` from source and verify `F1 == F2`, `E1 == E2`, `C1 == C2`.
+- `./tersus bootstrap [--check-fixpoints] [--emit-seed <path>]`: rebuild `C1`, `F1`, `E1` from source, combine into unified `T1` (`tersus.ll`), and optionally write it or verify `T1 == T2`.
 - `./tersus test [--shard k/n] [--filter <substr>] [paths...]`: run `.tests` corpus suites and `.tersus` integration tests over persistent workers.
 
 ### Self-hosting rebuild
 ```sh
-./tersus --std-root lib/std --package-root data=lib/data --package-root mir=lib/mir build compiler/compiler.tersus -o ./tersus.new && mv ./tersus.new ./tersus
+./tersus bootstrap --emit-seed /tmp/tersus.ll && TERSUS_SEED_FILE=/tmp/tersus.ll sh bootstrap/build.sh ./tersus.new && mv ./tersus.new ./tersus
 ```
 
 ### Running tests
