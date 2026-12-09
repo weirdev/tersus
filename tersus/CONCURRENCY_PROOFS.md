@@ -1,6 +1,6 @@
 # Concurrency proofs (design)
 
-> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Nothing below is built yet: see Status at the end.
+> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Phase 1 is implemented; Phases 2–5 are design only (see Status at the end).
 
 ## Motivation
 
@@ -281,4 +281,6 @@ Phases 1–4 require almost no new solver theory: they reuse `MirMoves` linearit
 
 ## Status
 
-Design only; none of Phases 1–5 are implemented yet. The synchronous concurrency standard library foundation (`std::atomic`, `std::sync::{park,locks,channel}`, `examples/concurrency.tersus`) has landed on `master` (PRs #370, #373, #375, #379).
+- **Synchronous concurrency stdlib foundation**: Landed (`std::atomic`, `std::sync::{park,locks,channel}`, `examples/concurrency.tersus`, PRs #370, #373, #375, #379).
+- **Phase 1 (General `ghost` types and ghost functions)**: **Done** — `ghost struct`, `ghost linear struct`, `ghost enum`, `ghost linear enum`, `ghost fn` (top-level and `impl` methods), `ghost` parameters/returns/fields/tuples/locals/expressions, elaborator non-interference & purity checks, `MirMoves` linearity, cross-module interface export, and zero-runtime-cost erasure in `lib/mir/erase/erase.tersus` (`tests/corpus/ghost.tests`).
+- **Phases 2–5**: Design only; not implemented yet.

@@ -8,7 +8,7 @@ import mir::full::tokens { boxedClosureInFullRows, intToken, integerAt, intsEnd,
 import mir::full::write { FullOutput, emitFull, outputFull, sortFunctions, sortRecords };
 import mir::instances::complete { completeInstances, tupleArity };
 import mir::ownership::mono { checkedMeta, ownershipRows };
-import mir::reader::reader { Field, Program, TypeDecl, declAt, noProgram };
+import mir::reader::reader { Field, Program, ProgramMeta, TypeDecl, declAt, noProgram };
 
 struct BackendResult { ok: Bool, error: String, program: FullProgram };
 impl Clone for BackendResult { };
@@ -60,15 +60,28 @@ fn sameDecl(a: &TypeDecl, b: &TypeDecl) -> Bool ~ {
     return false;
 };
 
+fn ghostRecordSet(recs: &List<FullRecord>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for r in recs { out = out.insert(clone(r.name)); };
+    return out;
+};
+
+fn isGhostNameIn(set: &HashSet<String>, name: &String) -> Bool ~ {
+    if set.contains(name) { return true; };
+    base = baseNameOf(name);
+    return set.contains(&base);
+};
+
 // Reuse the shared eraser's own declaration projection (`eraseDecls` + `plainProgram`) from
 // `erased-types-check` as the sole authority for licensed type changes in an erased reply.
-fn licensedTypes(origTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> String ~ {
+fn licensedTypes(origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> String ~ {
     origDecls = declsOfRecords(origTypes);
     if !origDecls.ok { return "split backend: unreadable original type declarations"; };
     replyDecls = declsOfRecords(replyTypes);
     if !replyDecls.ok { return "split backend: unreadable erased type declarations"; };
     empty = noProgram();
-    staged = Program { types: eraseDecls(&origDecls.decls), functions: [], entry: empty.entry, meta: empty.meta };
+    meta = ProgramMeta { ghostTypes: ghostRecordSet(origGhostTypes), ..empty.meta };
+    staged = Program { types: eraseDecls(&meta, &origDecls.decls), functions: [], entry: empty.entry, meta: meta };
     expected = plainProgram(&staged).types;
     if size(&expected) != size(&replyDecls.decls) {
         return "the eraser changed the type declarations";
@@ -648,6 +661,8 @@ fn emitMirForErase(p: &FullProgram) -> Bool ~ {
         sRow = push(push(push([], word("storage")), Token { quoted: true, text: listProv }), Token { quoted: true, text: boxProv });
         d = printRow(&sRow);
     };
+    for r in sortRecords(clone(p.ghostTypes)) { d = printRow(&r.tokens); };
+    for r in sortRecords(clone(p.ghostFns)) { d = printRow(&r.tokens); };
     for f in sortFunctions(clone(p.functions)) { d = printFnMir(&f, false, 1); };
     d = printFnMir(&p.entry, true, 1);
     return true;
@@ -1080,8 +1095,15 @@ fn scrubGenericRecord(origTypes: &List<FullRecord>, rec: &FullRecord) -> FullRec
 };
 
 fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult ~ {
-    // Hardening from defensive-fixes: ghost erasure maps the function set one for one.
-    if size(&erased.functions) != size(&orig.functions) {
+    gFnSet = ghostRecordSet(&orig.ghostFns);
+    gTypeSet = ghostRecordSet(&orig.ghostTypes);
+    expectedFnCount = 0;
+    for of in &orig.functions {
+        oname = textAt(&of.header, 1);
+        if !isGhostNameIn(&gFnSet, &oname) { expectedFnCount = expectedFnCount + 1; };
+    };
+    // Hardening from defensive-fixes: ghost erasure maps the non-ghost function set one for one.
+    if size(&erased.functions) != expectedFnCount {
         return backendErr("the eraser changed the function set");
     };
     if textAt(&erased.entry.header, 1) != textAt(&orig.entry.header, 1) {
@@ -1089,7 +1111,7 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
     };
     // Hardening from erased-types-check: only eraser-projected type changes are licensed.
     sortedOrigTypes = sortRecords(clone(orig.types));
-    whyTypes = licensedTypes(&sortedOrigTypes, &erased.types);
+    whyTypes = licensedTypes(&sortedOrigTypes, &orig.ghostTypes, &erased.types);
     if size(&whyTypes.bytes) > 0 { return backendErr(whyTypes); };
 
     // Storage metadata agreement: if original declares List/Box storage, reply must echo it verbatim.
@@ -1129,10 +1151,13 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
     mainOut = mergeFnErased(&orig.types, &orig.shared, &sharedOpaque, &orig.entry, &erased.entry);
     let scrubbedGenerics: List<FullRecord> = [];
     for g in &orig.generics {
-        scrubbedGenerics = push(scrubbedGenerics, scrubGenericRecord(&orig.types, g));
+        if !isGhostNameIn(&gTypeSet, &g.name) {
+            scrubbedGenerics = push(scrubbedGenerics, scrubGenericRecord(&orig.types, g));
+        };
     };
     merged = FullProgram {
         types: clone(erased.types), generics: scrubbedGenerics, invariants: [], bounded: [], boundedFacts: [], instances: [],
+        ghostTypes: [], ghostFns: [],
         protocols: orig.protocols, ownership: orig.ownership, checked: orig.checked,
         functions: fnsOut, entry: mainOut, trailer: emptyTrailer(), arena: orig.arena, shared: orig.shared
     };
@@ -1557,6 +1582,7 @@ fn planStorageLowering(written: FullProgram, preEraseStorage: &FullProgram, eras
     coreUnit = FullProgram {
         types: coreTypes, generics: coreGenerics, invariants: coreInvariants,
         bounded: [], boundedFacts: [], instances: [],
+        ghostTypes: [], ghostFns: [],
         protocols: clone(erasedStorage.protocols), ownership: [], checked: true,
         functions: coreFns, entry: clone(erasedStorage.entry),
         trailer: emptyTrailer(), arena: clone(erasedStorage.arena), shared: clone(erasedStorage.shared)
@@ -1895,6 +1921,7 @@ fn restoreOwnershipProgram(orig: FullProgram, owned: &ParsedMir12) -> BackendRes
     updated = FullProgram {
         types: orig.types, generics: orig.generics, invariants: orig.invariants,
         bounded: orig.bounded, boundedFacts: orig.boundedFacts, instances: orig.instances,
+        ghostTypes: orig.ghostTypes, ghostFns: orig.ghostFns,
         protocols: orig.protocols, ownership: orig.ownership, checked: orig.checked,
         functions: fnsOut, entry: mainRes.fun, trailer: emptyTrailer(), arena: orig.arena, shared: orig.shared
     };

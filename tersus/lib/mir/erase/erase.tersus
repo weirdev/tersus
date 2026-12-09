@@ -24,7 +24,7 @@ import data::codec::codec { Token, Size, Type, quoted, parseInt, isWord };
 // data; earlier this file's copy of the reader ordered that table differently and used its own numbers 35 to 42,
 // 48 (for `uninitEmpty`) and 42 (for `blockCast`), which are 46 to 53, 35 and 53 in the shared table.
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ghostProgramAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ProgramMeta, ghostProgramAt, readLines };
 import mir::writer::writer { printProgramAsRead };
 
 
@@ -356,19 +356,60 @@ fn noLocalInfo() -> LocalInfo [{ }] [{ }] {
     return LocalInfo { ghostBool: false, position: -1 };
 };
 
-// Whether a type is only for the validator: a permission, or a struct made only of them (and that has some)
-fn ghostTypeAt(types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
+fn isGhostTypeName(meta: &ProgramMeta, name: &String) -> Bool ~ {
+    if HashSet::contains(&meta.ghostTypes, name) { return true; };
+    base = beforeAngle(name);
+    return HashSet::contains(&meta.ghostTypes, &base);
+};
+
+fn isGhostFnName(meta: &ProgramMeta, name: &String) -> Bool ~ {
+    if HashSet::contains(&meta.ghostFns, name) { return true; };
+    base = beforeAngle(name);
+    return HashSet::contains(&meta.ghostFns, &base);
+};
+
+fn isGhostCallee(meta: &ProgramMeta, callee: &Operand) -> Bool ~ {
+    if callee is Operand::Const {
+        cv = (callee as Operand::Const).value;
+        if cv is Constant::CFn {
+            fnm = clone((cv as Constant::CFn).name);
+            return isGhostFnName(meta, &fnm);
+        };
+    };
+    return false;
+};
+
+fn beforeColon(s: &String) -> String [{ }] [{ }] {
+    i = 0;
+    n = size(s.bytes);
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if toInt(get(s.bytes, i)) = 58 && toInt(get(s.bytes, i + 1)) = 58 { return s.slice(0, i); };
+        i = i + 1;
+    };
+    return clone(s);
+};
+
+// Whether a type is only for the validator: a permission, a ghost struct/enum, a reference to one, or a struct made only of them
+fn ghostTypeAt(meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
     if depth > 16 { return false; };
     if t is Type::TBlock { return true; };
+    if t is Type::TRef { return ghostTypeAt(meta, types, Box::unbox((t as Type::TRef).inner), depth + 1); };
+    if t is Type::TMutRef { return ghostTypeAt(meta, types, Box::unbox((t as Type::TMutRef).inner), depth + 1); };
+    if t is Type::TVariant {
+        vowner = beforeColon((t as Type::TVariant).name);
+        return isGhostTypeName(meta, &vowner);
+    };
     if t is Type::TNamed {
-        i = lookupDecl(types, (t as Type::TNamed).name);
+        nm = clone((t as Type::TNamed).name);
+        if isGhostTypeName(meta, &nm) { return true; };
+        i = lookupDecl(types, &nm);
         if i >= 0 {
             d = get(types, i);
             if d is TypeDecl::DStruct {
                 fields = (d as TypeDecl::DStruct).fields;
                 if size(fields) = 0 { return false; };
                 for fd in fields {
-                    if !ghostTypeAt(types, fd.ty, depth + 1) { return false; };
+                    if !ghostTypeAt(meta, types, fd.ty, depth + 1) { return false; };
                 };
                 return true;
             };
@@ -377,8 +418,8 @@ fn ghostTypeAt(types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
     return false;
 };
 
-fn ghostType(types: &List<TypeDecl>, t: &Type) -> Bool ~ {
-    return ghostTypeAt(types, t, 0);
+fn ghostType(meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type) -> Bool ~ {
+    return ghostTypeAt(meta, types, t, 0);
 };
 
 // Index the first declaration of each explicit ID, not the ID's position in the list.
@@ -387,19 +428,68 @@ fn emptyLocalIndex() -> HashMap<Int, LocalInfo> [{ }] [{ }] {
     return HashMap::new();
 };
 
-fn localInfo(types: &List<TypeDecl>, d: &LocalDecl, position: Int) -> LocalInfo ~ {
-    return LocalInfo { ghostBool: ghostType(types, &d.ty), position: position };
+fn localInfo(meta: &ProgramMeta, types: &List<TypeDecl>, d: &LocalDecl, position: Int) -> LocalInfo ~ {
+    return LocalInfo { ghostBool: ghostType(meta, types, &d.ty), position: position };
 };
 
-fn indexLocals(types: &List<TypeDecl>, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
+    r = false;
+    match clone(rv) {
+        Rvalue::Use { o: o } => { r = ghostOperand(locals, &o); },
+        Rvalue::Copy { o: o } => { r = ghostOperand(locals, &o); },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => { r = ghostOperand(locals, &a) || ghostOperand(locals, &b); },
+        Rvalue::ReadField { o: o, name: name, field: field } => { r = ghostOperand(locals, &o); },
+        Rvalue::TakeField { local: l, name: name, field: field } => { r = isGhostLocal(locals, l); },
+        Rvalue::IsVariant { o: o, name: name } => { r = ghostOperand(locals, &o); },
+        Rvalue::AsVariant { o: o, name: name } => { r = ghostOperand(locals, &o); },
+        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => { r = isGhostLocal(locals, root); },
+        Rvalue::Deref { o: o } => { r = ghostOperand(locals, &o); },
+        Rvalue::ListOp { op: op, args: args } => { r = ghostOp(op); },
+        Rvalue::MakeData { name: name, fields: fields, values: values } => { },
+        Rvalue::MakeList { items: items } => { },
+        Rvalue::MakeBox { o: o } => { },
+        Rvalue::PackClosure { env: env, thunk: thunk } => { },
+        Rvalue::Unbox { o: o } => { },
+        Rvalue::Unsize { o: o } => { },
+    };
+    return r;
+};
+
+fn indexLocals(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function) -> HashMap<Int, LocalInfo> ~ {
     locals = emptyLocalIndex();
     i = 0;
     while i < size(f.locals) [{ affirm i >= 0; affirm i <= size(f.locals); }] shrinks size(f.locals) - i {
         d = &get(f.locals, i);
         if !locals.contains((*d).id) {
-            locals = locals.insert((*d).id, localInfo(types, d, i));
+            locals = locals.insert((*d).id, localInfo(meta, types, d, i));
         };
         i = i + 1;
+    };
+    if meta.ghostTypes.size() > 0 || meta.ghostFns.size() > 0 {
+        changed = 1;
+        while changed = 1 [{ }] ~ {
+            changed = 0;
+            for b in &f.blocks {
+                for st in &b.stmts {
+                    if st is Statement::Assign {
+                        a = st as Statement::Assign;
+                        if !isGhostLocal(&locals, a.local) && rvalueUsesGhostLocal(&locals, &a.rv) {
+                            cur = locals.lookup(a.local, noLocalInfo());
+                            locals = locals.insert(a.local, LocalInfo { ghostBool: true, position: cur.position });
+                            changed = 1;
+                        };
+                    };
+                };
+                if b.term is Terminator::Call {
+                    c = b.term as Terminator::Call;
+                    if isGhostCallee(meta, &c.callee) && !isGhostLocal(&locals, c.dest) {
+                        cur = locals.lookup(c.dest, noLocalInfo());
+                        locals = locals.insert(c.dest, LocalInfo { ghostBool: true, position: cur.position });
+                        changed = 1;
+                    };
+                };
+            };
+        };
     };
     return locals;
 };
@@ -481,9 +571,9 @@ fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Stat
                 out = push(out, Statement::Assign { local: l, rv: eraseRvalue(locals, rv) });
             };
         },
-        Statement::Peek { local: l, rv: rv } => { out = push(out, clone(st)); },
-        Statement::Drop { local: l } => { out = push(out, clone(st)); },
-        Statement::AssignRef { local: root, steps: steps, rv: rv } => { out = push(out, clone(st)); },
+        Statement::Peek { local: l, rv: rv } => { if !isGhostLocal(locals, l) { out = push(out, clone(st)); }; },
+        Statement::Drop { local: l } => { if !isGhostLocal(locals, l) { out = push(out, clone(st)); }; },
+        Statement::AssignRef { local: root, steps: steps, rv: rv } => { if !isGhostLocal(locals, root) { out = push(out, clone(st)); }; },
         Statement::Ghost { id: id } => { },
         Statement::Dissolve { local: l } => {
             if !isGhostLocal(locals, l) {
@@ -505,7 +595,7 @@ fn retargetId(oldIds: &List<Int>, newIds: &List<Int>, id: Int) -> Int ~ {
     return id;
 };
 
-fn eraseFunction(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseFunction(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
     // A new local for each operation or call that gives a permission to a ghost local: it gives 0 there instead
     firstFree = 1;
     for d in f.locals {
@@ -536,13 +626,13 @@ fn eraseFunction(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
         };
         term1 = clone(b.term);
         if b.term is Terminator::Call {
-            dest = (b.term as Terminator::Call).dest;
-            if dest != 0 && isGhostLocal(locals, dest) {
+            c = b.term as Terminator::Call;
+            if !isGhostCallee(meta, &c.callee) && c.dest != 0 && isGhostLocal(locals, c.dest) {
                 nid = firstFree + size(newIds);
-                oldIds = push(oldIds, dest);
+                oldIds = push(oldIds, c.dest);
                 newIds = push(newIds, nid);
                 newDecls = push(newDecls, LocalDecl { id: nid, named: false, name: "", ty: Type::TInt });
-                term1 = Terminator::Call { callee: clone((b.term as Terminator::Call).callee), args: clone((b.term as Terminator::Call).args), dest: nid, next: (b.term as Terminator::Call).next };
+                term1 = Terminator::Call { callee: clone(c.callee), args: clone(c.args), dest: nid, next: c.next };
             };
         };
         blocks1 = push(blocks1, MirBlock { id: b.id, stmts: stmts1, term: term1 });
@@ -580,12 +670,20 @@ fn eraseFunction(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
         };
         term = clone(b.term);
         if b.term is Terminator::Call {
-            term = Terminator::Call { callee: clone((b.term as Terminator::Call).callee), args: runtimeOperands(locals, (b.term as Terminator::Call).args), dest: (b.term as Terminator::Call).dest, next: (b.term as Terminator::Call).next };
+            c = b.term as Terminator::Call;
+            if isGhostCallee(meta, &c.callee) {
+                if c.dest = 0 && isGhostLocal(locals, 0) {
+                    stmts = push(stmts, Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
+                };
+                term = Terminator::Goto { block: c.next };
+            } else {
+                term = Terminator::Call { callee: clone(c.callee), args: runtimeOperands(locals, c.args), dest: c.dest, next: c.next };
+            };
         };
         blocks = push(blocks, MirBlock { id: b.id, stmts: stmts, term: term });
     };
     returns = clone(f.returns);
-    if f.hasReturn && ghostType(types, f.returns) { returns = Type::TInt; };
+    if f.hasReturn && ghostType(meta, types, f.returns) { returns = Type::TInt; };
     return Function {
         name: clone(f.name), params: params, hasReturn: f.hasReturn, returns: returns,
         sizeParams: clone(f.sizeParams), typeParams: clone(f.typeParams), borrowed: borrowed, mutBorrowed: mutBorrowed, from: fromList,
@@ -593,27 +691,31 @@ fn eraseFunction(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
     };
 };
 
-fn eraseDecls(types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
     out = [];
     for d in types {
         match clone(d) {
             TypeDecl::DStruct { name: name, fields: fields } => {
-                kept = [];
-                for fd in fields {
-                    if !ghostType(types, fd.ty) { kept = push(kept, clone(fd)); };
+                if !isGhostTypeName(meta, &name) {
+                    kept = [];
+                    for fd in fields {
+                        if !ghostType(meta, types, fd.ty) { kept = push(kept, clone(fd)); };
+                    };
+                    out = push(out, TypeDecl::DStruct { name: clone(name), fields: kept });
                 };
-                out = push(out, TypeDecl::DStruct { name: clone(name), fields: kept });
             },
             TypeDecl::DEnum { name: name, variants: variants } => {
-                keptVars = [];
-                for v in variants {
-                    kept = [];
-                    for fd in v.fields {
-                        if !ghostType(types, fd.ty) { kept = push(kept, clone(fd)); };
+                if !isGhostTypeName(meta, &name) {
+                    keptVars = [];
+                    for v in variants {
+                        kept = [];
+                        for fd in v.fields {
+                            if !ghostType(meta, types, fd.ty) { kept = push(kept, clone(fd)); };
+                        };
+                        keptVars = push(keptVars, Variant { name: clone(v.name), fields: kept });
                     };
-                    keptVars = push(keptVars, Variant { name: clone(v.name), fields: kept });
+                    out = push(out, TypeDecl::DEnum { name: clone(name), variants: keptVars });
                 };
-                out = push(out, TypeDecl::DEnum { name: clone(name), variants: keptVars });
             },
         };
     };
@@ -917,14 +1019,17 @@ fn plainProgram(p: &Program) -> Program ~ {
 };
 
 fn eraseProgram(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
-    types = eraseDecls(p.types);
+    types = eraseDecls(&p.meta, p.types);
     functions = [];
     i = 0;
     while i < size(p.functions) && i < size(indexes) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(indexes); }] shrinks size(p.functions) - i {
-        functions = push(functions, eraseFunction(p.types, &get(p.functions, i), &get(indexes, i)));
+        f = &get(p.functions, i);
+        if !isGhostFnName(&p.meta, &(*f).name) {
+            functions = push(functions, eraseFunction(&p.meta, p.types, f, &get(indexes, i)));
+        };
         i = i + 1;
     };
-    erased = Program { types: types, functions: functions, entry: eraseFunction(p.types, &p.entry, entryIndex), meta: clone(p.meta) };
+    erased = Program { types: types, functions: functions, entry: eraseFunction(&p.meta, p.types, &p.entry, entryIndex), meta: clone(p.meta) };
     return plainProgram(erased);
 };
 
@@ -1061,10 +1166,10 @@ fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
     prog = (program.out as Option::Some).value;
     i = 0;
     while i < size(prog.functions) [{ affirm i >= 0; affirm i <= size(prog.functions); }] shrinks size(prog.functions) - i {
-        indexes = push(indexes, indexLocals(prog.types, &get(prog.functions, i)));
+        indexes = push(indexes, indexLocals(&prog.meta, prog.types, &get(prog.functions, i)));
         i = i + 1;
     };
-    entryIndex = indexLocals(prog.types, &prog.entry);
+    entryIndex = indexLocals(&prog.meta, prog.types, &prog.entry);
     problem = castProblem(prog, indexes, entryIndex);
     if problem != "" {
         problem.printError();

@@ -425,7 +425,15 @@ return q * 10 + r;   // 32
 ```
 
 - **A tuple is a struct of the language**, `Tuple2<A, B>` for two parts and so on (`Tuple0` and `Tuple1<A>` for none and one, up to `Tuple32`), with fields named `0`, `1`, ...: it is compared, cloned, moved and held as a struct is, and is Copy when all of its parts are. The name `Tuple2` cannot be declared by a program, and a tuple is printed as that struct (`Tuple2 { 0: 3, 1: 2 }`).
-- **A part can be `ghost`** (`(Addr<T>, ghost Block<T>)`): a part that is a permission is erased with it (see Addresses and permissions).
+- **A part can be `ghost`** (`(Addr<T>, ghost Block<T>)` or `(Int, ghost Held)`): a part that is a permission or a `ghost` type is erased with it (see Addresses and permissions and General ghost types below).
+
+## General ghost types and ghost functions
+
+In addition to `Block<T>`, user-defined types and functions can be declared `ghost` (`CONCURRENCY_PROOFS.md`, Phase 1):
+
+- **`ghost struct`, `ghost linear struct`, `ghost enum`, `ghost linear enum`**: validated with full invariants, contracts, and (when `linear`) `MirMoves` once-per-path linearity, then completely erased by `lib/mir/erase/` before ownership and LLVM emission (zero runtime bytes, zero runtime instructions; `impl Drop` is refused on ghost types).
+- **`ghost fn`** (top-level or inside an `impl`): pure, terminating (`~` is refused, `&mut` to runtime values is refused, world/IO/atomic/memory-mutating builtins are refused) functions whose definitions and calls are completely erased before codegen. Inside a `ghost fn`, branching (`if`, `while` with `shrinks`, `match`) on ghost values is permitted.
+- **Ghost annotations and non-interference**: `ghost` may prefix parameters (`ghost h: Held`), return types (`-> ghost Held`), struct fields (`ghost tok: Held`), tuple parts (`(Int, ghost Held)`), bindings (`let ghost h = ...;`, `ghost h = ...;`, `(x, ghost h) = ...;`), and expressions (`return ghost Held { ... };`). Runtime values may flow into ghost expressions, but outside of proofs and `ghost fn` bodies, ghost values may never control runtime branching (`if`/`while`), flow into runtime variables, return from runtime functions, or be passed to runtime parameters, runtime fields, or runtime collections.
 
 ## Addresses and permissions
 
