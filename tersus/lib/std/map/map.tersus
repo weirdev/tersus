@@ -1,4 +1,4 @@
-import std::core::types { Option };
+import std::core::types { List, Option };
 import std::core::ownership { Clone };
 import std::eq { Eq };
 import std::prelude { Hash };
@@ -6,9 +6,10 @@ import std::prelude { Hash };
 // Compact open-addressed HashMap<K, V> with dense contiguous entries (IndexMap layout):
 // - `entries` stores live Entry<K, V> values densely at indices 0..size(entries)-1 so iteration,
 //   entries(), entryRef(n), and rehashing are contiguous and cache-local.
-// - `index` holds slot -> entry index (-1 = empty, -2 = tombstone, >= 0 = index into `entries`).
+// - `index` holds slot -> dense entry index + 1 (0 = empty, > 0 = entryIdx + 1); empty maps have size(index) = 0 (zero allocations).
 // - `hashes` holds the cached hash at each occupied slot so linear probing skips key equality on
 //   hash mismatches and rehashing avoids both recomputing hashes and cloning keys/values.
+// - Deletion uses backward-shift on `index`/`hashes` (zero tombstones).
 
 struct Entry<K, V> {
     key: K,
@@ -21,25 +22,40 @@ struct HashMap<K, V> {
     index: List<Int>,
     hashes: List<Int>,
     entries: List<Entry<K, V>>,
-    used: Int,
-} invariant [{
-    affirm size(index) >= 1;
-    affirm size(hashes) = size(index);
-    affirm used >= 0;
-}];
+};
 
 impl<K, V> Clone for HashMap<K, V> { };
 
+fn nextPow2Map(minCap: Int) -> Int [{ affirm minCap >= 1; }] [{ affirm return >= 8; affirm return >= minCap; }] {
+    cap = 8;
+    while cap < minCap && cap <= 2305843009213693952 [{
+        affirm cap >= 8;
+    }] shrinks minCap - cap {
+        cap = cap + cap;
+    };
+    if cap < minCap { return minCap; };
+    return cap;
+};
+
+fn zeroInts(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        pushMut(&mut out, 0);
+        i = i + 1;
+    };
+    return out;
+};
+
 // The slot index in `index` holding key `k` with hash `h`, or -1 when absent.
 fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm size(hashes) = size(index);
     affirm h >= 0;
 }] [{
     affirm return >= 0 - 1;
     affirm return < size(index);
 }] {
     cap = size(index);
+    if cap < 1 || size(hashes) != cap { return 0 - 1; };
     idx = intrinsic::bitAnd(h, cap - 1);
     if idx < 0 || idx >= cap { idx = 0; };
     step = 0;
@@ -49,14 +65,11 @@ fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entr
         affirm cap = size(index);
         affirm size(hashes) = cap;
     }] shrinks cap - step {
-        ei = get(index, idx);
-        if ei = 0 - 1 {
-            return 0 - 1;
-        };
+        raw = get(index, idx);
+        if raw = 0 { return 0 - 1; };
+        ei = raw - 1;
         if ei >= 0 && ei < size(entries) && get(hashes, idx) = h {
-            if get(entries, ei).key = k {
-                return idx;
-            };
+            if get(entries, ei).key = k { return idx; };
         };
         if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
         step = step + 1;
@@ -66,8 +79,6 @@ fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entr
 
 // The dense index in `entries` holding key `k` with hash `h`, or -1 when absent.
 fn findEntry<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm size(hashes) = size(index);
     affirm h >= 0;
 }] [{
     affirm return >= 0 - 1;
@@ -75,12 +86,12 @@ fn findEntry<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Ent
 }] {
     s = findSlot(index, hashes, entries, k, h);
     if s < 0 { return 0 - 1; };
-    ei = get(index, s);
+    ei = get(index, s) - 1;
     if ei >= 0 && ei < size(entries) { return ei; };
     return 0 - 1;
 };
 
-// The first empty (-1) or tombstone (-2) slot from `h % size(index)` for inserting a key known to be absent.
+// First empty (0) slot from `bitAnd(h, cap - 1)` for inserting a key known to be absent.
 fn findInsertSlot(index: &List<Int>, h: Int) -> Int [{
     affirm size(index) >= 1;
     affirm h >= 0;
@@ -97,14 +108,14 @@ fn findInsertSlot(index: &List<Int>, h: Int) -> Int [{
         affirm idx >= 0; affirm idx < cap;
         affirm cap = size(index);
     }] shrinks cap - step {
-        if get(index, idx) < 0 { return idx; };
+        if get(index, idx) = 0 { return idx; };
         if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
         step = step + 1;
     };
     return 0;
 };
 
-// Locate the slot pointing at dense entry `target` (for O(1) swap-remove index fixup).
+// Locate the slot storing raw value `target + 1` (for O(1) swap-remove index fixup).
 fn findIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
     affirm size(index) >= 1;
     affirm h >= 0;
@@ -115,95 +126,117 @@ fn findIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
     cap = size(index);
     idx = intrinsic::bitAnd(h, cap - 1);
     if idx < 0 || idx >= cap { idx = 0; };
+    want = target + 1;
     step = 0;
     while step < cap [{
         affirm step >= 0; affirm step <= cap;
         affirm idx >= 0; affirm idx < cap;
         affirm cap = size(index);
     }] shrinks cap - step {
-        ei = get(index, idx);
-        if ei = target { return idx; };
-        if ei = 0 - 1 { return 0 - 1; };
+        raw = get(index, idx);
+        if raw = want { return idx; };
+        if raw = 0 { return 0 - 1; };
         if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
         step = step + 1;
     };
     return 0 - 1;
 };
 
-fn makeMap<K, V>(index: List<Int>, hashes: List<Int>, entries: List<Entry<K, V>>, used: Int) -> HashMap<K, V> [{
+fn patchSlotMap(xs: List<Int>, pos: Int, val: Int) -> List<Int> [{ }] [{ affirm size(return) = size(xs); }] {
+    if pos >= 0 && pos < size(xs) { return set(xs, pos, val); };
+    return xs;
+};
+
+fn shouldShiftMap(cap: Int, hole: Int, next: Int, nh: Int) -> Bool [{ affirm cap >= 1; }] [{ }] {
+    ideal = if nh >= 0 { intrinsic::bitAnd(nh, cap - 1) } else { 0 };
+    if ideal < 0 || ideal >= cap { ideal = 0; };
+    if hole < next { return ideal <= hole || ideal > next; };
+    return ideal <= hole && ideal > next;
+};
+
+fn shiftStepMap(outI: List<Int>, outH: List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int) -> (List<Int>, List<Int>, Int) [{
+    affirm cap >= 1;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+}] [{
+    affirm size(return.0) = cap;
+    affirm size(return.1) = cap;
+    affirm return.2 >= 0; affirm return.2 < cap;
+}] {
+    if shouldShiftMap(cap, hole, next, nh) {
+        i1 = set(outI, hole, val);
+        i2 = set(i1, next, 0);
+        h1 = set(outH, hole, nh);
+        h2 = set(h1, next, 0);
+        return (i2, h2, next);
+    };
+    return (outI, outH, hole);
+};
+
+fn backwardShiftMap(index: List<Int>, hashes: List<Int>, start: Int) -> (List<Int>, List<Int>) [{
     affirm size(index) >= 1;
     affirm size(hashes) = size(index);
-    affirm used >= 0;
+    affirm start >= 0;
+    affirm start < size(index);
 }] [{
-    affirm size(return) = size(entries);
-    affirm size(return.entries) = size(entries);
-    affirm size(return.index) >= 1;
-    affirm size(return.hashes) = size(return.index);
-    affirm return.index = index;
-    affirm return.hashes = hashes;
-    affirm return.entries = entries;
-    affirm return.used = used;
+    affirm size(return.0) = size(index);
+    affirm size(return.1) = size(hashes);
 }] {
-    return HashMap<K, V> { index: index, hashes: hashes, entries: entries, used: used };
-};
-
-fn filledInts(n: Int, v: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    out = [];
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        out = push(out, v);
-        i = i + 1;
+    cap = size(index);
+    hole = start;
+    outI = set(index, hole, 0);
+    outH = set(hashes, hole, 0);
+    next = if hole + 1 < cap { hole + 1 } else { 0 };
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm hole >= 0; affirm hole < cap;
+        affirm next >= 0; affirm next < cap;
+        affirm size(outI) = cap;
+        affirm size(outH) = cap;
+    }] shrinks cap - step {
+        val = get(outI, next);
+        if val = 0 { return (outI, outH); };
+        nh = get(outH, next);
+        (outI, outH, hole) = shiftStepMap(outI, outH, cap, hole, next, val, nh);
+        next = if next + 1 < cap { next + 1 } else { 0 };
+        step = step + 1;
     };
-    return out;
+    return (outI, outH);
 };
 
-fn insertNew<K, V>(m: HashMap<K, V>, h: Int, k: K, v: V) -> HashMap<K, V> [{
-    affirm h >= 0;
+fn rehashIndex(oldIndex: &List<Int>, oldHashes: &List<Int>, newCap: Int) -> (List<Int>, List<Int>) [{
+    affirm newCap >= 8;
 }] [{
-    affirm size(return) = size(m) + 1;
+    affirm size(return.0) = newCap;
+    affirm size(return.1) = newCap;
 }] {
-    slot = findInsertSlot(m.index, h);
-    reused = get(m.index, slot) != 0 - 1;
-    pos = size(m.entries);
-    newUsed = if reused { m.used } else { m.used + 1 };
-    return makeMap(set(m.index, slot, pos), set(m.hashes, slot, h), push(m.entries, Entry<K, V> { key: k, value: v }), newUsed);
-};
-
-fn rehashMap<K, V>(m: HashMap<K, V>, newCap: Int) -> HashMap<K, V> [{
-    affirm newCap >= 1;
-}] [{
-    affirm size(return) = size(m.entries);
-    affirm size(return.entries) = size(m.entries);
-    affirm size(return.index) >= 1;
-    affirm size(return.index) = newCap;
-    affirm size(return.hashes) = newCap;
-    affirm size(return.hashes) = size(return.index);
-    affirm return.used >= 0;
-}] {
-    newIndex = filledInts(newCap, 0 - 1);
-    newHashes = filledInts(newCap, 0);
-    oldIndex = m.index;
-    oldHashes = m.hashes;
-    j = 0;
+    newIndex = zeroInts(newCap);
+    newHashes = zeroInts(newCap);
     n = size(oldIndex);
-    while j < n [{
-        affirm j >= 0; affirm j <= n;
-        affirm n = size(oldIndex);
-        affirm size(oldHashes) = n;
-        affirm size(newIndex) = newCap;
-        affirm size(newHashes) = newCap;
-    }] shrinks n - j {
-        ei = get(oldIndex, j);
-        if ei >= 0 {
-            h = get(oldHashes, j);
-            if h < 0 { h = 0; };
-            slot = findInsertSlot(newIndex, h);
-            newIndex = set(newIndex, slot, ei);
-            newHashes = set(newHashes, slot, h);
+    if size(oldHashes) = n {
+        j = 0;
+        while j < n [{
+            affirm j >= 0; affirm j <= n;
+            affirm n = size(oldIndex);
+            affirm size(oldHashes) = n;
+            affirm size(newIndex) = newCap;
+            affirm size(newHashes) = newCap;
+        }] shrinks n - j {
+            raw = get(oldIndex, j);
+            if raw > 0 {
+                h = get(oldHashes, j);
+                if h < 0 { h = 0; };
+                slot = findInsertSlot(&newIndex, h);
+                newIndex = set(newIndex, slot, raw);
+                newHashes = set(newHashes, slot, h);
+            };
+            j = j + 1;
         };
-        j = j + 1;
     };
-    return makeMap(newIndex, newHashes, m.entries, size(m.entries));
+    return (newIndex, newHashes);
 };
 
 impl<K, V> HashMap<K, V> {
@@ -211,10 +244,49 @@ impl<K, V> HashMap<K, V> {
         return size(self.entries);
     };
 
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ affirm return = (size(self.entries) = 0); }] {
+        return size(self.entries) = 0;
+    };
+
     fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
-        index = [0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1];
-        hashes = [0, 0, 0, 0, 0, 0, 0, 0];
-        return Self { index: index, hashes: hashes, entries: [], used: 0 };
+        return Self { index: [], hashes: [], entries: [] };
+    };
+
+    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return) = 0; }] {
+        if capacity = 0 { return Self::new(); };
+        need = (capacity * 4) / 3 + 1;
+        cap = nextPow2Map(need);
+        return Self { index: zeroInts(cap), hashes: zeroInts(cap), entries: [] };
+    };
+
+    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm size((*self).entries) = 0; }] {
+        (*self).index = [];
+        (*self).hashes = [];
+        (*self).entries = [];
+        return 0;
+    };
+
+    fn reserve(self: &mut Self, additional: Int) -> Int writes(self) [{ affirm additional >= 0; }] [{
+        affirm size((*self).entries) = old(size((*self).entries));
+    }] {
+        if additional = 0 { return 0; };
+        target = size((*self).entries) + additional;
+        if target * 4 <= size((*self).index) * 3 && size((*self).hashes) = size((*self).index) { return 0; };
+        need = (target * 4) / 3 + 1;
+        cap = nextPow2Map(need);
+        (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, cap);
+        (*self).index = ni;
+        (*self).hashes = nh;
+        return 0;
+    };
+
+    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm n < size(self.entries); }] [{ }] {
+        return &get(self.entries, n);
+    };
+
+    fn valueRefAt(self: &Self, idx: Int) -> &V from self [{ affirm idx >= 0; affirm idx < size(self.entries); }] [{ }] {
+        e = self.entryRef(idx);
+        return &(*e).value;
     };
 };
 
@@ -241,18 +313,18 @@ fn hashMapFold<K: Hash + Eq, V, A, F: Fn(A, &K, &V) -> A>(m: &HashMap<K, V>, ini
     return acc;
 };
 
-fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&K, &V) -> Bool>(m: HashMap<K, V>, func: &F) -> HashMap<K, V> [{ }] [{ }] {
+fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&K, &V) -> Bool>(m: &HashMap<K, V>, func: &F) -> HashMap<K, V> [{ }] [{ }] {
     out = HashMap::new();
     i = 0;
     while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
         e = &get(m.entries, i);
-        if func(&(*e).key, &(*e).value) { out = out.insert((*e).key.clone(), (*e).value.clone()); };
+        if func(&(*e).key, &(*e).value) { out.insert((*e).key.clone(), (*e).value.clone()); };
         i = i + 1;
     };
     return out;
 };
 
-// (reading a key or an entry where it is clones nothing)
+// Operations requiring no Clone bound on K or V
 impl<K: Hash + Eq, V> HashMap<K, V> {
     fn contains(self: &Self, k: &K) -> Bool [{ }] [{
         affirm return = (findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0);
@@ -260,54 +332,113 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0;
     };
 
+    fn lookupIndex(self: &Self, k: &K) -> Int [{ }] [{
+        affirm return >= 0 - 1;
+        affirm return < size(self.entries);
+        affirm return = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
+    }] {
+        return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
+    };
+
     fn lookupRef(self: &Self, k: &K) -> &V from self [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         return &get(self.entries, i).value;
     };
 
-    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm n < size(self.entries); }] [{ }] {
-        return &get(self.entries, n);
+    fn lookupRefOr(self: &Self, k: &K, fallback: &V) -> &V from (self, fallback) [{ }] [{ }] {
+        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
+        if i >= 0 { return self.valueRefAt(i); };
+        return fallback;
+    };
+
+    fn insert(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+    }] {
+        h = Hash::hash(k);
+        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, &k, h);
+        if s >= 0 {
+            ei = get((*self).index, s) - 1;
+            if ei >= 0 && ei < size((*self).entries) {
+                setMut(&mut (*self).entries, ei, Entry<K, V> { key: k, value: v });
+                return false;
+            };
+        };
+        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
+            curCap = size((*self).index);
+            newCap = if curCap < 8 { 8 } else { curCap + curCap };
+            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            slot = findInsertSlot(&(*self).index, h);
+            pos = size((*self).entries);
+            pushMut(&mut (*self).entries, Entry<K, V> { key: k, value: v });
+            setMut(&mut (*self).index, slot, pos + 1);
+            setMut(&mut (*self).hashes, slot, h);
+            return true;
+        };
+        slot = findInsertSlot(&(*self).index, h);
+        pos = size((*self).entries);
+        pushMut(&mut (*self).entries, Entry<K, V> { key: k, value: v });
+        setMut(&mut (*self).index, slot, pos + 1);
+        setMut(&mut (*self).hashes, slot, h);
+        return true;
+    };
+
+    fn insertIfAbsent(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+    }] {
+        h = Hash::hash(k);
+        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, &k, h);
+        if s >= 0 { return false; };
+        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
+            curCap = size((*self).index);
+            newCap = if curCap < 8 { 8 } else { curCap + curCap };
+            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            slot = findInsertSlot(&(*self).index, h);
+            pos = size((*self).entries);
+            pushMut(&mut (*self).entries, Entry<K, V> { key: k, value: v });
+            setMut(&mut (*self).index, slot, pos + 1);
+            setMut(&mut (*self).hashes, slot, h);
+            return true;
+        };
+        slot = findInsertSlot(&(*self).index, h);
+        pos = size((*self).entries);
+        pushMut(&mut (*self).entries, Entry<K, V> { key: k, value: v });
+        setMut(&mut (*self).index, slot, pos + 1);
+        setMut(&mut (*self).hashes, slot, h);
+        return true;
     };
 };
 
-impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
-    fn remove(self: Self, k: &K) -> Self [{ }] [{
-        affirm size(return) <= size(self);
-        affirm size(return) >= size(self) - 1;
-    }] {
-        h = Hash::hash(k);
-        s = findSlot(self.index, self.hashes, self.entries, k, h);
-        if s < 0 { return self; };
-        ei = get(self.index, s);
-        if ei < 0 || ei >= size(self.entries) { return self; };
-        lastIdx = size(self.entries) - 1;
-        idx2 = set(self.index, s, 0 - 2);
-        if ei = lastIdx {
-            return makeMap(idx2, self.hashes, pop(self.entries), self.used);
+impl<K: Hash + Eq, V: Eq> HashMap<K, V> {
+    fn equals(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        if size(self.entries) != size(other.entries) { return false; };
+        i = 0;
+        while i < size(self.entries) [{ affirm i >= 0; affirm i <= size(self.entries); }] shrinks size(self.entries) - i {
+            e = &get(self.entries, i);
+            oi = other.lookupIndex(&(*e).key);
+            if oi < 0 { return false; };
+            if get(other.entries, oi).value != (*e).value { return false; };
+            i = i + 1;
         };
-        lh = Hash::hash(get(self.entries, lastIdx).key);
-        ls = findIndexPos(idx2, lh, lastIdx);
-        moved = clone(get(self.entries, lastIdx));
-        ents2 = set(self.entries, ei, moved);
-        if ls >= 0 {
-            return makeMap(set(idx2, ls, ei), self.hashes, pop(ents2), self.used);
-        };
-        return makeMap(idx2, self.hashes, pop(ents2), self.used);
+        return true;
     };
+};
 
+impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
     fn lookup(self: &Self, k: &K, fallback: V) -> V [{ }] [{ }] {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 {
-            return clone(get(self.entries, i).value);
-        };
+        if i >= 0 { return clone(get(self.entries, i).value); };
         return fallback;
     };
 
     fn get(self: &Self, k: &K) -> Option<V> [{ }] [{ }] {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 {
-            return Option::Some { value: clone(get(self.entries, i).value) };
-        };
+        if i >= 0 { return Option::Some { value: clone(get(self.entries, i).value) }; };
         return Option::None;
     };
 
@@ -316,26 +447,74 @@ impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
         return clone(*r);
     };
 
-    fn entries(self: &Self) -> List<Entry<K, V>> [{ }] [{ }] {
-        return clone(self.entries);
+    fn lookupOrElse<F: Fn() -> V>(self: &Self, k: &K, fallback: &F) -> V [{ }] [{ }] {
+        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
+        if i >= 0 { return clone(get(self.entries, i).value); };
+        return fallback();
     };
+};
 
-    fn insert(self: Self, k: K, v: V) -> Self [{ }] [{
-        affirm size(return) >= size(self);
-        affirm size(return) <= size(self) + 1;
+impl<K: Clone, V> HashMap<K, V> {
+    fn keys(self: &Self) -> List<K> [{ }] [{ affirm size(return) = size(self.entries); }] {
+        out = [];
+        i = 0;
+        while i < size(self.entries) [{ affirm i >= 0; affirm i <= size(self.entries); affirm size(out) = i; }] shrinks size(self.entries) - i {
+            pushMut(&mut out, clone(get(self.entries, i).key));
+            i = i + 1;
+        };
+        return out;
+    };
+};
+
+impl<K, V: Clone> HashMap<K, V> {
+    fn values(self: &Self) -> List<V> [{ }] [{ affirm size(return) = size(self.entries); }] {
+        out = [];
+        i = 0;
+        while i < size(self.entries) [{ affirm i >= 0; affirm i <= size(self.entries); affirm size(out) = i; }] shrinks size(self.entries) - i {
+            pushMut(&mut out, clone(get(self.entries, i).value));
+            i = i + 1;
+        };
+        return out;
+    };
+};
+
+impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
+    fn remove(self: &mut Self, k: &K) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) <= old(size((*self).entries));
+        affirm size((*self).entries) >= old(size((*self).entries)) - 1;
     }] {
         h = Hash::hash(k);
-        s = findSlot(self.index, self.hashes, self.entries, k, h);
-        if s >= 0 {
-            ei = get(self.index, s);
-            if ei >= 0 && ei < size(self.entries) {
-                return makeMap(self.index, self.hashes, set(self.entries, ei, Entry<K, V> { key: k, value: v }), self.used);
-            };
+        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, k, h);
+        if s < 0 { return false; };
+        cap = size((*self).index);
+        if cap < 1 || size((*self).hashes) != cap { return false; };
+        ei = get((*self).index, s) - 1;
+        if ei < 0 || ei >= size((*self).entries) { return false; };
+        lastIdx = size((*self).entries) - 1;
+        if ei = lastIdx {
+            oldI = mem::replace(&mut (*self).index, []);
+            oldH = mem::replace(&mut (*self).hashes, []);
+            (ni, nh) = backwardShiftMap(oldI, oldH, s);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            popMut(&mut (*self).entries);
+            return true;
         };
-        if (self.used + 1) * 4 >= size(self.index) * 3 {
-            newCap = if size(self.entries) * 2 < self.used { size(self.index) } else { size(self.index) * 2 };
-            return insertNew(rehashMap(self, newCap), h, k, v);
-        };
-        return insertNew(self, h, k, v);
+        lh = Hash::hash(get((*self).entries, lastIdx).key);
+        ls = findIndexPos(&(*self).index, lh, lastIdx);
+        oldI = mem::replace(&mut (*self).index, []);
+        oldH = mem::replace(&mut (*self).hashes, []);
+        oldI = patchSlotMap(oldI, ls, ei + 1);
+        (ni, nh) = backwardShiftMap(oldI, oldH, s);
+        (*self).index = ni;
+        (*self).hashes = nh;
+        moved = clone(get((*self).entries, lastIdx));
+        setMut(&mut (*self).entries, ei, moved);
+        popMut(&mut (*self).entries);
+        return true;
+    };
+
+    fn entries(self: &Self) -> List<Entry<K, V>> [{ }] [{ affirm size(return) = size(self.entries); }] {
+        return clone(self.entries);
     };
 };

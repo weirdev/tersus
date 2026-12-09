@@ -1,102 +1,447 @@
-import std::map { HashMap };
+import std::core::types { List };
 import std::core::ownership { Clone };
 import std::eq { Eq };
 import std::prelude { Hash };
 
-// A HashSet<K> is the keys of a HashMap<K, Bool>.
+// Dedicated open-addressed HashSet<K> with dense contiguous keys:
+// - `keys` stores live K values densely at 0..size(keys)-1 (no Bool value padding or HashMap wrapper).
+// - `index` holds slot -> dense key index + 1 (0 = empty, > 0 = keyIdx + 1); empty sets have size(index) = 0 (zero allocations).
+// - `hashes` holds cached hashes per occupied slot.
+// - Deletion uses backward-shift on `index`/`hashes` (zero tombstones).
 
 struct HashSet<K> {
-    map: HashMap<K, Bool>,
+    index: List<Int>,
+    hashes: List<Int>,
+    keys: List<K>,
 };
 
 impl<K> Clone for HashSet<K> { };
 
-fn makeSet<K>(map: HashMap<K, Bool>) -> HashSet<K> [{ }] [{
-    affirm size(return) = size(map);
-    affirm size(return.map.entries) = size(map.entries);
-}] {
-    return HashSet<K> { map: map };
+fn nextPow2Set(minCap: Int) -> Int [{ affirm minCap >= 1; }] [{ affirm return >= 8; affirm return >= minCap; }] {
+    cap = 8;
+    while cap < minCap && cap <= 2305843009213693952 [{
+        affirm cap >= 8;
+    }] shrinks minCap - cap {
+        cap = cap + cap;
+    };
+    if cap < minCap { return minCap; };
+    return cap;
 };
 
-impl<K> HashSet<K> {
-    fn size(self: &Self) -> Int [{ }] [{ affirm return = size(self.map.entries); }] {
-        return self.map.size();
-    };
-
-    fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
-        return Self { map: HashMap::new() };
-    };
-};
-
-impl<K: Hash + Eq> HashSet<K> {
-    fn contains(self: &Self, k: &K) -> Bool [{ }] [{ }] {
-        return self.map.contains(k);
-    };
-
-    fn elementRef(self: &Self, n: Int) -> &K from self [{ affirm n >= 0; affirm n < size(self.map.entries); }] [{ }] {
-        e = self.map.entryRef(n);
-        return &(*e).key;
-    };
-};
-
-// Higher-order functions over a set, over its dense contiguous `entries`.
-
-fn hashSetForEach<K: Hash + Eq, F: FnMut(&K) -> Int>(s: &HashSet<K>, func: &mut F) -> Int [{ }] [{ }] {
+fn zeroIntsSet(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = [];
     i = 0;
-    while i < size(s.map.entries) [{ affirm i >= 0; affirm i <= size(s.map.entries); }] shrinks size(s.map.entries) - i {
-        e = &get(s.map.entries, i);
-        func(&(*e).key);
-        i = i + 1;
-    };
-    return size(s.map.entries);
-};
-
-fn hashSetFold<K: Hash + Eq, A, F: Fn(A, &K) -> A>(s: &HashSet<K>, init: A, func: &F) -> A [{ }] [{ }] {
-    acc = init;
-    i = 0;
-    while i < size(s.map.entries) [{ affirm i >= 0; affirm i <= size(s.map.entries); }] shrinks size(s.map.entries) - i {
-        e = &get(s.map.entries, i);
-        acc = func(acc, &(*e).key);
-        i = i + 1;
-    };
-    return acc;
-};
-
-fn hashSetRetainIf<K: Hash + Eq + Clone, F: Fn(&K) -> Bool>(s: HashSet<K>, func: &F) -> HashSet<K> [{ }] [{ }] {
-    out = HashSet::new();
-    i = 0;
-    while i < size(s.map.entries) [{ affirm i >= 0; affirm i <= size(s.map.entries); }] shrinks size(s.map.entries) - i {
-        e = &get(s.map.entries, i);
-        k = &(*e).key;
-        if func(k) { out = out.insert((*k).clone()); };
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+        pushMut(&mut out, 0);
         i = i + 1;
     };
     return out;
 };
 
-impl<K: Hash + Eq + Clone> HashSet<K> {
-    fn remove(self: Self, k: &K) -> Self [{ }] [{
-        affirm size(return) <= size(self);
-        affirm size(return) >= size(self) - 1;
-    }] {
-        return makeSet(self.map.remove(k));
+fn findSetSlot<K: Eq>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, k: &K, h: Int) -> Int [{
+    affirm h >= 0;
+}] [{
+    affirm return >= 0 - 1;
+    affirm return < size(index);
+}] {
+    cap = size(index);
+    if cap < 1 || size(hashes) != cap { return 0 - 1; };
+    idx = intrinsic::bitAnd(h, cap - 1);
+    if idx < 0 || idx >= cap { idx = 0; };
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+        affirm size(hashes) = cap;
+    }] shrinks cap - step {
+        raw = get(index, idx);
+        if raw = 0 { return 0 - 1; };
+        ki = raw - 1;
+        if ki >= 0 && ki < size(keys) && get(hashes, idx) = h {
+            if get(keys, ki) = k { return idx; };
+        };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
+    };
+    return 0 - 1;
+};
+
+fn findSetInsertSlot(index: &List<Int>, h: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm h >= 0;
+}] [{
+    affirm return >= 0;
+    affirm return < size(index);
+}] {
+    cap = size(index);
+    idx = intrinsic::bitAnd(h, cap - 1);
+    if idx < 0 || idx >= cap { idx = 0; };
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+    }] shrinks cap - step {
+        if get(index, idx) = 0 { return idx; };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
+    };
+    return 0;
+};
+
+fn findSetIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm h >= 0;
+}] [{
+    affirm return >= 0 - 1;
+    affirm return < size(index);
+}] {
+    cap = size(index);
+    idx = intrinsic::bitAnd(h, cap - 1);
+    if idx < 0 || idx >= cap { idx = 0; };
+    want = target + 1;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(index);
+    }] shrinks cap - step {
+        raw = get(index, idx);
+        if raw = want { return idx; };
+        if raw = 0 { return 0 - 1; };
+        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        step = step + 1;
+    };
+    return 0 - 1;
+};
+
+fn patchSlotSet(xs: List<Int>, pos: Int, val: Int) -> List<Int> [{ }] [{ affirm size(return) = size(xs); }] {
+    if pos >= 0 && pos < size(xs) { return set(xs, pos, val); };
+    return xs;
+};
+
+fn shouldShiftSet(cap: Int, hole: Int, next: Int, nh: Int) -> Bool [{ affirm cap >= 1; }] [{ }] {
+    ideal = if nh >= 0 { intrinsic::bitAnd(nh, cap - 1) } else { 0 };
+    if ideal < 0 || ideal >= cap { ideal = 0; };
+    if hole < next { return ideal <= hole || ideal > next; };
+    return ideal <= hole && ideal > next;
+};
+
+fn shiftStepSet(outI: List<Int>, outH: List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int) -> (List<Int>, List<Int>, Int) [{
+    affirm cap >= 1;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+}] [{
+    affirm size(return.0) = cap;
+    affirm size(return.1) = cap;
+    affirm return.2 >= 0; affirm return.2 < cap;
+}] {
+    if shouldShiftSet(cap, hole, next, nh) {
+        i1 = set(outI, hole, val);
+        i2 = set(i1, next, 0);
+        h1 = set(outH, hole, nh);
+        h2 = set(h1, next, 0);
+        return (i2, h2, next);
+    };
+    return (outI, outH, hole);
+};
+
+fn backwardShiftSet(index: List<Int>, hashes: List<Int>, start: Int) -> (List<Int>, List<Int>) [{
+    affirm size(index) >= 1;
+    affirm size(hashes) = size(index);
+    affirm start >= 0;
+    affirm start < size(index);
+}] [{
+    affirm size(return.0) = size(index);
+    affirm size(return.1) = size(hashes);
+}] {
+    cap = size(index);
+    hole = start;
+    outI = set(index, hole, 0);
+    outH = set(hashes, hole, 0);
+    next = if hole + 1 < cap { hole + 1 } else { 0 };
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm hole >= 0; affirm hole < cap;
+        affirm next >= 0; affirm next < cap;
+        affirm size(outI) = cap;
+        affirm size(outH) = cap;
+    }] shrinks cap - step {
+        val = get(outI, next);
+        if val = 0 { return (outI, outH); };
+        nh = get(outH, next);
+        (outI, outH, hole) = shiftStepSet(outI, outH, cap, hole, next, val, nh);
+        next = if next + 1 < cap { next + 1 } else { 0 };
+        step = step + 1;
+    };
+    return (outI, outH);
+};
+
+fn rehashSetIndex(oldIndex: &List<Int>, oldHashes: &List<Int>, newCap: Int) -> (List<Int>, List<Int>) [{
+    affirm newCap >= 8;
+}] [{
+    affirm size(return.0) = newCap;
+    affirm size(return.1) = newCap;
+}] {
+    newIndex = zeroIntsSet(newCap);
+    newHashes = zeroIntsSet(newCap);
+    n = size(oldIndex);
+    if size(oldHashes) = n {
+        j = 0;
+        while j < n [{
+            affirm j >= 0; affirm j <= n;
+            affirm n = size(oldIndex);
+            affirm size(oldHashes) = n;
+            affirm size(newIndex) = newCap;
+            affirm size(newHashes) = newCap;
+        }] shrinks n - j {
+            raw = get(oldIndex, j);
+            if raw > 0 {
+                h = get(oldHashes, j);
+                if h < 0 { h = 0; };
+                slot = findSetInsertSlot(&newIndex, h);
+                newIndex = set(newIndex, slot, raw);
+                newHashes = set(newHashes, slot, h);
+            };
+            j = j + 1;
+        };
+    };
+    return (newIndex, newHashes);
+};
+
+impl<K> HashSet<K> {
+    fn size(self: &Self) -> Int [{ }] [{ affirm return = size(self.keys); }] {
+        return size(self.keys);
     };
 
-    fn insert(self: Self, k: K) -> Self [{ }] [{
-        affirm size(return) >= size(self);
-        affirm size(return) <= size(self) + 1;
-    }] {
-        return makeSet(self.map.insert(k, true));
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ affirm return = (size(self.keys) = 0); }] {
+        return size(self.keys) = 0;
     };
 
-    fn elements(self: &Self) -> List<K> [{ }] [{ }] {
-        result = [];
+    fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
+        return Self { index: [], hashes: [], keys: [] };
+    };
+
+    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return) = 0; }] {
+        if capacity = 0 { return Self::new(); };
+        need = (capacity * 4) / 3 + 1;
+        cap = nextPow2Set(need);
+        return Self { index: zeroIntsSet(cap), hashes: zeroIntsSet(cap), keys: [] };
+    };
+
+    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm size((*self).keys) = 0; }] {
+        (*self).index = [];
+        (*self).hashes = [];
+        (*self).keys = [];
+        return 0;
+    };
+
+    fn reserve(self: &mut Self, additional: Int) -> Int writes(self) [{ affirm additional >= 0; }] [{
+        affirm size((*self).keys) = old(size((*self).keys));
+    }] {
+        if additional = 0 { return 0; };
+        target = size((*self).keys) + additional;
+        if target * 4 <= size((*self).index) * 3 && size((*self).hashes) = size((*self).index) { return 0; };
+        need = (target * 4) / 3 + 1;
+        cap = nextPow2Set(need);
+        (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, cap);
+        (*self).index = ni;
+        (*self).hashes = nh;
+        return 0;
+    };
+
+    fn elementRef(self: &Self, n: Int) -> &K from self [{ affirm n >= 0; affirm n < size(self.keys); }] [{ }] {
+        return &get(self.keys, n);
+    };
+};
+
+// Higher-order functions over a set, over its dense contiguous `keys`.
+
+fn hashSetForEach<K: Hash + Eq, F: FnMut(&K) -> Int>(s: &HashSet<K>, func: &mut F) -> Int [{ }] [{ }] {
+    i = 0;
+    while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
+        func(&get(s.keys, i));
+        i = i + 1;
+    };
+    return size(s.keys);
+};
+
+fn hashSetFold<K: Hash + Eq, A, F: Fn(A, &K) -> A>(s: &HashSet<K>, init: A, func: &F) -> A [{ }] [{ }] {
+    acc = init;
+    i = 0;
+    while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
+        acc = func(acc, &get(s.keys, i));
+        i = i + 1;
+    };
+    return acc;
+};
+
+fn hashSetRetainIf<K: Hash + Eq + Clone, F: Fn(&K) -> Bool>(s: &HashSet<K>, func: &F) -> HashSet<K> [{ }] [{ }] {
+    out = HashSet::new();
+    i = 0;
+    while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
+        k = &get(s.keys, i);
+        if func(k) { out.insert((*k).clone()); };
+        i = i + 1;
+    };
+    return out;
+};
+
+// Operations requiring no Clone bound on K
+impl<K: Hash + Eq> HashSet<K> {
+    fn contains(self: &Self, k: &K) -> Bool [{ }] [{ }] {
+        return findSetSlot(self.index, self.hashes, self.keys, k, Hash::hash(k)) >= 0;
+    };
+
+    fn insert(self: &mut Self, k: K) -> Bool writes(self) [{ }] [{
+        affirm size((*self).keys) >= old(size((*self).keys));
+        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
+    }] {
+        h = Hash::hash(k);
+        if findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, &k, h) >= 0 { return false; };
+        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).keys) + 1) * 4 > size((*self).index) * 3 {
+            curCap = size((*self).index);
+            newCap = if curCap < 8 { 8 } else { curCap + curCap };
+            (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, newCap);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            slot = findSetInsertSlot(&(*self).index, h);
+            pos = size((*self).keys);
+            pushMut(&mut (*self).keys, k);
+            setMut(&mut (*self).index, slot, pos + 1);
+            setMut(&mut (*self).hashes, slot, h);
+            return true;
+        };
+        slot = findSetInsertSlot(&(*self).index, h);
+        pos = size((*self).keys);
+        pushMut(&mut (*self).keys, k);
+        setMut(&mut (*self).index, slot, pos + 1);
+        setMut(&mut (*self).hashes, slot, h);
+        return true;
+    };
+
+    fn isSubset(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        if size(self.keys) > size(other.keys) { return false; };
         i = 0;
-        while i < size(self.map.entries) [{ affirm i >= 0; affirm i <= size(self.map.entries); }] shrinks size(self.map.entries) - i {
-            e = &get(self.map.entries, i);
-            result = push(result, clone((*e).key));
+        while i < size(self.keys) [{ affirm i >= 0; affirm i <= size(self.keys); }] shrinks size(self.keys) - i {
+            if !other.contains(&get(self.keys, i)) { return false; };
             i = i + 1;
         };
-        return result;
+        return true;
+    };
+
+    fn sameElements(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        if size(self.keys) != size(other.keys) { return false; };
+        return self.isSubset(other);
+    };
+};
+
+impl<K: Hash + Eq + Clone> HashSet<K> {
+    fn remove(self: &mut Self, k: &K) -> Bool writes(self) [{ }] [{
+        affirm size((*self).keys) <= old(size((*self).keys));
+        affirm size((*self).keys) >= old(size((*self).keys)) - 1;
+    }] {
+        h = Hash::hash(k);
+        s = findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, k, h);
+        if s < 0 { return false; };
+        cap = size((*self).index);
+        if cap < 1 || size((*self).hashes) != cap { return false; };
+        ki = get((*self).index, s) - 1;
+        if ki < 0 || ki >= size((*self).keys) { return false; };
+        lastIdx = size((*self).keys) - 1;
+        if ki = lastIdx {
+            oldI = mem::replace(&mut (*self).index, []);
+            oldH = mem::replace(&mut (*self).hashes, []);
+            (ni, nh) = backwardShiftSet(oldI, oldH, s);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            popMut(&mut (*self).keys);
+            return true;
+        };
+        lh = Hash::hash(get((*self).keys, lastIdx));
+        ls = findSetIndexPos(&(*self).index, lh, lastIdx);
+        oldI = mem::replace(&mut (*self).index, []);
+        oldH = mem::replace(&mut (*self).hashes, []);
+        oldI = patchSlotSet(oldI, ls, ki + 1);
+        (ni, nh) = backwardShiftSet(oldI, oldH, s);
+        (*self).index = ni;
+        (*self).hashes = nh;
+        moved = clone(get((*self).keys, lastIdx));
+        setMut(&mut (*self).keys, ki, moved);
+        popMut(&mut (*self).keys);
+        return true;
+    };
+
+    fn elements(self: &Self) -> List<K> [{ }] [{ affirm size(return) = size(self.keys); }] {
+        return clone(self.keys);
+    };
+
+    fn fromList(xs: &List<K>) -> Self [{ }] [{ }] {
+        out = Self::withCapacity(size(xs));
+        i = 0;
+        while i < size(xs) [{ affirm i >= 0; affirm i <= size(xs); }] shrinks size(xs) - i {
+            out.insert(clone(get(xs, i)));
+            i = i + 1;
+        };
+        return out;
+    };
+
+    fn extend(self: &mut Self, other: &Self) -> Int writes(self) [{ }] [{ }] {
+        i = 0;
+        while i < size(other.keys) [{ affirm i >= 0; affirm i <= size(other.keys); }] shrinks size(other.keys) - i {
+            self.insert(clone(get(other.keys, i)));
+            i = i + 1;
+        };
+        return 0;
+    };
+
+    fn extendList(self: &mut Self, xs: &List<K>) -> Int writes(self) [{ }] [{ }] {
+        i = 0;
+        while i < size(xs) [{ affirm i >= 0; affirm i <= size(xs); }] shrinks size(xs) - i {
+            self.insert(clone(get(xs, i)));
+            i = i + 1;
+        };
+        return 0;
+    };
+
+    fn union(self: &Self, other: &Self) -> Self [{ }] [{ }] {
+        out = clone(*self);
+        out.extend(other);
+        return out;
+    };
+
+    fn intersection(self: &Self, other: &Self) -> Self [{ }] [{ }] {
+        out = Self::new();
+        if size(self.keys) <= size(other.keys) {
+            i = 0;
+            while i < size(self.keys) [{ affirm i >= 0; affirm i <= size(self.keys); }] shrinks size(self.keys) - i {
+                k = &get(self.keys, i);
+                if other.contains(k) { out.insert((*k).clone()); };
+                i = i + 1;
+            };
+        } else {
+            i = 0;
+            while i < size(other.keys) [{ affirm i >= 0; affirm i <= size(other.keys); }] shrinks size(other.keys) - i {
+                k = &get(other.keys, i);
+                if self.contains(k) { out.insert((*k).clone()); };
+                i = i + 1;
+            };
+        };
+        return out;
+    };
+
+    fn difference(self: &Self, other: &Self) -> Self [{ }] [{ }] {
+        out = Self::new();
+        i = 0;
+        while i < size(self.keys) [{ affirm i >= 0; affirm i <= size(self.keys); }] shrinks size(self.keys) - i {
+            k = &get(self.keys, i);
+            if !other.contains(k) { out.insert((*k).clone()); };
+            i = i + 1;
+        };
+        return out;
     };
 };
