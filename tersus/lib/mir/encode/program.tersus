@@ -6,16 +6,16 @@ import data::codec::codec { Token, quoteName };
 import mir::copies::keys { parseImplCheckName };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd };
-import mir::full::tokens { argEnd, intToken, namesEnd, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
-import mir::encode::analysis { worldReadersByMap };
+import mir::full::tokens { argEnd, intToken, integerAt, namesEnd, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::encode::analysis { swapRefRootTok, worldReadersByMap };
 import mir::encode::calls { conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, sameConversion };
-import mir::encode::checks { FnConversion, buildCallGraph, fnConversions, indirectCycleWithMain };
+import mir::encode::checks { FnConversion, buildCallGraph, fnConversions, indirectCycleWithMain, localTypeOf };
 import mir::encode::composites { buildInvariantsMap };
 import mir::encode::contracts { RuleState, collectRules, contractClauses, genericClauses };
 import mir::encode::loops { mayDivergeFn };
 import mir::encode::notes { NoteResult, noteFromBlocks };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
-import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, buildSharedEnvData, buildTypeTable, ruleProgramEnv, splitEnvHas };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, buildSharedEnvData, buildTypeTable, holdsRefStored, ruleProgramEnv, splitEnvHas };
 import mir::encode::wire {
     BuildState, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, WireVal, contextOf, emptyBuild,
     buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isStubName, ownSplitEnv,
@@ -372,6 +372,40 @@ fn collectGhostDefsOf(fnInfo: &FnInfo, acc: GhostDefsAcc) -> GhostDefsAcc ~ {
     return out;
 };
 
+fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
+    if size(&fnInfo.typeParams) > 0 { return false; };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                row = get(&blk.lines, si);
+                if swapRefRootTok(row) is Option::Some {
+                    dest = integerAt(row, 1);
+                    if dest is Option::Some {
+                        lt = localTypeOf(fnInfo, (dest as Option::Some).value);
+                        if lt is Option::Some {
+                            dty = (lt as Option::Some).value;
+                            if holdsRefStored(storage, table, &dty) { return true; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn swapRefHoldsRefError(storage: &StorageInfo, table: &TypeTable, mainInfo: &FnInfo, allFns: &FnTable, sortedFnNames: &List<String>) -> Bool ~ {
+    if fnHasRefSwapRef(storage, table, mainInfo) { return true; };
+    for name in sortedFnNames {
+        fi = fnTableIndex(allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            if fnHasRefSwapRef(storage, table, &get(allFns.items, fi)) { return true; };
+        };
+    };
+    return false;
+};
+
 fn isMissingDirectCalleeTerm(allFns: &FnTable, term: &List<Token>) -> Bool ~ {
     if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
         cname = textAt(term, 3);
@@ -541,6 +575,9 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     cyc = indirectCycleWithMain(&allFns, true, &mainInfo, &sortedAllNames, &conversions);
     if size(cyc.bytes) > 0 {
         return coreError("potential recursion through a function value in ".concat(&cyc));
+    };
+    if swapRefHoldsRefError(&storage, &table, &mainInfo, &allFns, &sortedFnNames) {
+        return coreError("mem::replace requires a value type known not to hold references");
     };
 
     wAcc = WitnessAcc { ok: true, error: "", extra: registry.extra, witnesses: [] };
