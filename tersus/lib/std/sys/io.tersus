@@ -1,8 +1,8 @@
 // Freestanding Linux x86-64 entry/argv/envp and file I/O (raw openat/read/write/close + System allocator).
 // Zero libc, zero stdio, zero List/Box/String allocations.
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, memCopy, cstrLen, rtLoadWord, rtStoreWord, rtPathBuf };
-import std::sys::linux { oRdonly, oWronlyCreatTrunc, sysOpenAt, sysRead, sysWriteAll, sysClose };
+import std::sys::mem { maxAllocBytes, memCopy, cstrLen, rtLoadWord, rtStoreWord, rtPathBuf, rtThreadsStarted, slotIoLock };
+import std::sys::linux { oRdonly, oWronlyCreatTrunc, sysOpenAt, sysRead, sysWriteAll, sysClose, rtLockAcquire, rtLockRelease };
 import std::sys::console { rtFailOutOfMemory };
 import std::sys::alloc { systemTryAlloc, systemTryResize, systemResize, systemFree };
 
@@ -58,15 +58,19 @@ fn rtArgByte(i: Int, j: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm retu
     if argv = 0 { return 0 - 1; };
     argPtr = intrinsic::rawLoadInt(argv + (i + 1) * 8);
     if argPtr = 0 { return 0 - 1; };
-    cachedPtr = rtLoadWord(slotArgCachePtr());
     argLen = 0;
-    if cachedPtr = argPtr && rtLoadWord(slotArgCacheIdx()) = i {
-        argLen = rtLoadWord(slotArgCacheLen());
+    if !rtThreadsStarted() {
+        cachedPtr = rtLoadWord(slotArgCachePtr());
+        if cachedPtr = argPtr && rtLoadWord(slotArgCacheIdx()) = i {
+            argLen = rtLoadWord(slotArgCacheLen());
+        } else {
+            argLen = cstrLen(argPtr);
+            d0 = rtStoreWord(slotArgCacheIdx(), i);
+            d1 = rtStoreWord(slotArgCachePtr(), argPtr);
+            d2 = rtStoreWord(slotArgCacheLen(), argLen);
+        };
     } else {
         argLen = cstrLen(argPtr);
-        d0 = rtStoreWord(slotArgCacheIdx(), i);
-        d1 = rtStoreWord(slotArgCachePtr(), argPtr);
-        d2 = rtStoreWord(slotArgCacheLen(), argLen);
     };
     if j >= argLen { return 0 - 1; };
     return toInt(intrinsic::rawLoadByte(argPtr + j));
@@ -104,7 +108,8 @@ fn rtEnvLookup(namePtr: Int, nameLen: Int, outBuf: Int, outCap: Int) -> Int [{ a
 
 // ---------------- File I/O ----------------
 
-fn rtPathByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+fn rtPathByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     len = rtLoadWord(slotPathLen());
     if len < 0 { len = 0; };
     if len < 4095 {
@@ -113,10 +118,12 @@ fn rtPathByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] {
         len = len + 1;
         d1 = rtStoreWord(slotPathLen(), len);
     };
+    du = rtLockRelease(slotIoLock());
     return len;
 };
 
 fn rtFileLoad() -> Int [{ }] [{ affirm return >= 0 - 1; }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     plen = rtLoadWord(slotPathLen());
     if plen < 0 { plen = 0; };
     if plen > 4095 { plen = 4095; };
@@ -128,14 +135,21 @@ fn rtFileLoad() -> Int [{ }] [{ affirm return >= 0 - 1; }] ~ {
         d3 = rtStoreWord(slotLoadedPtr(), 0);
         d4 = rtStoreWord(slotLoadedLen(), 0);
     };
-    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 { return 0 - 1; };
+    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 {
+        du0 = rtLockRelease(slotIoLock());
+        return 0 - 1;
+    };
     fd = sysOpenAt(rtPathBuf(), oRdonly(), 0);
-    if fd < 0 { return 0 - 1; };
+    if fd < 0 {
+        du1 = rtLockRelease(slotIoLock());
+        return 0 - 1;
+    };
     cap = 4096;
     len = 0;
     contents = systemTryAlloc(cap);
     if contents = 0 {
         dc = sysClose(fd);
+        du2 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
     failed = 0;
@@ -179,21 +193,30 @@ fn rtFileLoad() -> Int [{ }] [{ affirm return >= 0 - 1; }] ~ {
     dc = sysClose(fd);
     if failed != 0 {
         df = systemFree(contents);
+        du3 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
     d5 = rtStoreWord(slotLoadedPtr(), contents);
     d6 = rtStoreWord(slotLoadedLen(), len);
+    du4 = rtLockRelease(slotIoLock());
     return len;
 };
 
-fn rtFileByte(index: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] {
+fn rtFileByte(index: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     len = rtLoadWord(slotLoadedLen());
     ptr = rtLoadWord(slotLoadedPtr());
-    if ptr = 0 || index < 0 || index >= len { return 0 - 1; };
-    return toInt(intrinsic::rawLoadByte(ptr + index));
+    if ptr = 0 || index < 0 || index >= len {
+        du0 = rtLockRelease(slotIoLock());
+        return 0 - 1;
+    };
+    res = toInt(intrinsic::rawLoadByte(ptr + index));
+    du1 = rtLockRelease(slotIoLock());
+    return res;
 };
 
 fn rtStoreByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     len = rtLoadWord(slotStoredLen());
     cap = rtLoadWord(slotStoredCap());
     ptr = rtLoadWord(slotStoredPtr());
@@ -210,10 +233,12 @@ fn rtStoreByte(byte: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {
     d2 = intrinsic::rawStoreByte(ptr + len, toByte(b));
     len = len + 1;
     d3 = rtStoreWord(slotStoredLen(), len);
+    du = rtLockRelease(slotIoLock());
     return len;
 };
 
 fn rtFileStore() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     plen = rtLoadWord(slotPathLen());
     if plen < 0 { plen = 0; };
     if plen > 4095 { plen = 4095; };
@@ -221,20 +246,28 @@ fn rtFileStore() -> Int [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] 
     d1 = rtStoreWord(slotPathLen(), 0);
     len = rtLoadWord(slotStoredLen());
     d2 = rtStoreWord(slotStoredLen(), 0);
-    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 { return 0 - 1; };
+    if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 {
+        du0 = rtLockRelease(slotIoLock());
+        return 0 - 1;
+    };
     fd = sysOpenAt(rtPathBuf(), oWronlyCreatTrunc(), 438);
-    if fd < 0 { return 0 - 1; };
+    if fd < 0 {
+        du1 = rtLockRelease(slotIoLock());
+        return 0 - 1;
+    };
     ok = true;
     if len > 0 {
         ptr = rtLoadWord(slotStoredPtr());
         if ptr = 0 || sysWriteAll(fd, ptr, len) != 0 { ok = false; };
     };
     closed = sysClose(fd);
+    du2 = rtLockRelease(slotIoLock());
     if ok && closed = 0 { return 0; };
     return 0 - 1;
 };
 
 fn rtCleanupIoBuffers() -> Int [{ }] [{ }] ~ {
+    dl = rtLockAcquire(slotIoLock());
     lp = rtLoadWord(slotLoadedPtr());
     if lp != 0 {
         d0 = systemFree(lp);
@@ -248,5 +281,6 @@ fn rtCleanupIoBuffers() -> Int [{ }] [{ }] ~ {
         d5 = rtStoreWord(slotStoredLen(), 0);
         d6 = rtStoreWord(slotStoredCap(), 0);
     };
+    du = rtLockRelease(slotIoLock());
     return 0;
 };

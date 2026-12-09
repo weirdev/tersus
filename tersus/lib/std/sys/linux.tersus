@@ -1,7 +1,7 @@
 // Explicit Linux x86-64 kernel ABI wrappers over intrinsic::syscall0..6.
 // No libc, no CRT, no allocating containers.
 // Only valid on Linux x86-64; native compilation gates non-Linux targets fail-closed.
-import std::sys::mem { alignUp, rtScratchBuf };
+import std::sys::mem { alignUp, rtScratchBuf, rtWordAddr, rtThreadsStarted, rtThreadBackend };
 
 fn sysPageSize() -> Int [{ }] [{ affirm return = 4096; }] { return 4096; };
 
@@ -168,10 +168,15 @@ fn sysSchedYield() -> Int [{ }] [{ }] {
     return intrinsic::syscall0(nrSchedYield());
 };
 
-// Sleep on a 32-bit futex word at `addr` while `*addr == expected`.
+// Sleep on a 32-bit futex word at `addr` while `*addr == expected` (process-private).
 // Returns 0 on wake, errAgain() (-11) if `*addr != expected`, or errIntr() (-4) on signal.
 fn sysFutexWait(addr: Int, expected: Int) -> Int [{ }] [{ }] {
     return intrinsic::syscall6(nrFutex(), addr, futexWaitPrivate(), expected, 0, 0, 0);
+};
+
+// Sleep on a 32-bit futex word in the shared bucket (required for kernel CLONE_CHILD_CLEARTID wakes).
+fn sysFutexWaitShared(addr: Int, expected: Int) -> Int [{ }] [{ }] {
+    return intrinsic::syscall6(nrFutex(), addr, 0, expected, 0, 0, 0);
 };
 
 // Sleep on a 32-bit futex word at `addr` for at most `timeoutNs` nanoseconds (relative).
@@ -200,4 +205,56 @@ fn sysFutexWakeOne(addr: Int) -> Int [{ }] [{ }] {
 // Wake all waiters sleeping on the 32-bit futex word at `addr`.
 fn sysFutexWakeAll(addr: Int) -> Int [{ }] [{ }] {
     return intrinsic::syscall6(nrFutex(), addr, futexWakePrivate(), 2147483647, 0, 0, 0);
+};
+
+// Lightweight runtime mutex over a 32-bit slot in @tersus_rt_state.
+// Zero-overhead fast path while single-threaded; uses Linux futex on freestanding Linux
+// and portable LLVM atomic spin-wait on hosted/non-Linux backends.
+fn rtLockAcquire(lockSlot: Int) -> Int [{ affirm lockSlot >= 0; affirm lockSlot < 2048; }] [{ }] ~ {
+    if !rtThreadsStarted() { return 0; };
+    addr = rtWordAddr(lockSlot);
+    prev = intrinsic::atomicCmpXchg32(addr, 0, 1, 1, 0);
+    if prev = 0 { return 0; };
+    if rtThreadBackend() != 0 {
+        spins = 1;
+        while intrinsic::atomicCmpXchg32(addr, 0, 1, 1, 0) != 0 [{ affirm spins >= 1; }] ~ {
+            k = 0;
+            while k < spins [{ affirm k >= 0; affirm k <= spins; }] shrinks spins - k {
+                dh = intrinsic::spinHint();
+                k = k + 1;
+            };
+            if spins < 64 { spins = spins * 2; };
+        };
+        return 0;
+    };
+    spins = 0;
+    while spins < 64 [{ affirm spins >= 0; affirm spins <= 64; }] shrinks 64 - spins {
+        dh = intrinsic::spinHint();
+        if intrinsic::atomicCmpXchg32(addr, 0, 1, 1, 0) = 0 { return 0; };
+        spins = spins + 1;
+    };
+    done = 0;
+    while done = 0 [{ }] ~ {
+        old = intrinsic::atomicRmw32(addr, 0, 2, 1);
+        if old = 0 {
+            done = 1;
+        } else {
+            dw = sysFutexWait(addr, 2);
+        };
+    };
+    return 0;
+};
+
+fn rtLockRelease(lockSlot: Int) -> Int [{ affirm lockSlot >= 0; affirm lockSlot < 2048; }] [{ }] {
+    if !rtThreadsStarted() { return 0; };
+    addr = rtWordAddr(lockSlot);
+    if rtThreadBackend() != 0 {
+        return intrinsic::atomicStore32(addr, 0, 2);
+    };
+    old = intrinsic::atomicRmw32(addr, 2, 1, 2);
+    if old != 1 {
+        d0 = intrinsic::atomicStore32(addr, 0, 2);
+        d1 = sysFutexWakeOne(addr);
+    };
+    return 0;
 };
