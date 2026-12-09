@@ -838,6 +838,42 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g6 = dropElement(g5, cx, arr.elem, target, index);
             return writeElement(g6, cx, arr.elem, target, index, value);
         };
+        if op = 86 && n = 3 {
+            if !(ty is Type::TNamed) { return failG(g, "replace destination is not a pair"); };
+            k = constructorG(g, cx, (ty as Type::TNamed).name);
+            if size(k.g.error.bytes) > 0 { return k.g; };
+            ctor = ctorAt(cx, k.i);
+            if size(ctor.fields) != 2 { return failG(k.g, "replace destination is not a pair"); };
+            arrTy = get(ctor.fields, 0).ty;
+            elemTy = get(ctor.fields, 1).ty;
+            aInfo = sizedArray(&arrTy);
+            if !aInfo.ok { return failG(k.g, "replace requires a sized array in native code"); };
+            g1 = operandAddress(k.g, cx, f, &arrTy, get(args, 0));
+            src = clone(g1.last);
+            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            index = clone(g2.last);
+            g3 = elementValue(g2, cx, f, &elemTy, get(args, 2));
+            value = clone(g3.last);
+            g4 = entryTemp(g3, (bytes + 7) / 8);
+            room = clone(g4.last);
+            g5 = ins(g4, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 0))));
+            f0 = clone(g5.last);
+            g6 = ins(g5, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 1))));
+            f1 = clone(g6.last);
+            g7 = copyWords(g6, f0, src, bytesIn(cx, &arrTy));
+            g8 = elementAddress(g7, f0, index, bytesIn(cx, &elemTy));
+            ep = clone(g8.last);
+            g9 = if isAggregate(&elemTy) {
+                copyWords(g8, f1, ep, bytesIn(cx, &elemTy))
+            } else {
+                gl = loadAt(g8, &elemTy, ep);
+                oldScalar = clone(gl.last);
+                storeAt(gl, &elemTy, f1, oldScalar)
+            };
+            g10 = writeElement(g9, cx, &elemTy, f0, index, value);
+            g11 = freeOld(g10, cx, dropsOld, ty, dest);
+            return copyWords(g11, target, room, bytes);
+        };
         // an element that is a value held inline, of an array or of a list
         if op = 3 && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 1));
@@ -1110,6 +1146,36 @@ fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, o
     return copyWords(cur, place, result, bytesIn(cx, ty));
 };
 
+fn emitSwapRef(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, ty: &Type, args: &List<Operand>) -> Gen ~ {
+    if size(args) != 2 { return failG(g, "swapRef requires a reference and a replacement value"); };
+    r = get(args, 0);
+    root = 0 - 1;
+    if r is Operand::Copy { root = (r as Operand::Copy).local; }
+    else if r is Operand::Move { root = (r as Operand::Move).local; };
+    if root < 0 { return failG(g, "swapRef requires a reference local"); };
+    g1 = placeAddress(g, cx, f, root, []);
+    if size(g1.error.bytes) > 0 { return g1; };
+    place = clone(g1.last);
+    if isAggregate(ty) {
+        bytes = bytesIn(cx, ty);
+        g2 = operandAddress(g1, cx, f, ty, get(args, 1));
+        newAddr = clone(g2.last);
+        g3 = entryTemp(g2, (bytes + 7) / 8);
+        tmp = clone(g3.last);
+        g4 = copyWords(g3, tmp, place, bytes);
+        g5 = copyWords(g4, place, newAddr, bytes);
+        g6 = copyWords(g5, slot(dest), tmp, bytes);
+        if entry && dest = 0 { return emit(g6, "store i1 true, ptr %returned"); };
+        return g6;
+    };
+    g2 = operandValue(g1, cx, f, ty, get(args, 1));
+    newVal = clone(g2.last);
+    g3 = loadAt(g2, ty, place);
+    oldVal = clone(g3.last);
+    g4 = storeAt(g3, ty, place, newVal);
+    return storeResult(g4, cx, entry, f, dest, oldVal);
+};
+
 fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) -> Gen ~ {
     if st is Statement::Drop {
         l = (st as Statement::Drop).local;
@@ -1179,6 +1245,9 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
         g1 = cloneInto(g, cx, f, dest, lt.ty, (rv as Rvalue::Copy).o);
         if returned { return emit(g1, "store i1 true, ptr %returned"); };
         return g1;
+    };
+    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 87 {
+        return emitSwapRef(g, cx, entry, f, dest, lt.ty, (rv as Rvalue::ListOp).args);
     };
     if isAggregate(lt.ty) {
         g1 = assignAggregate(g, cx, f, false, dest, lt.ty, rv);

@@ -1,5 +1,5 @@
 import data::ast::ast { AstExpression, AstNode, AstStatement, AstValue };
-import elaborate::builtins { isListMutationBuiltin };
+import elaborate::builtins { isListMutationBuiltin, isMutatingBuiltin };
 import elaborate::out { hexText };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::state { intText };
@@ -556,17 +556,23 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
     // (the sequence a read of it is from is lent to the read, so a later argument that changes it is not seen)
     references = [];
     mutation = bi.kind = 0 && isListMutationBuiltin(&bi.name);
-    if mutation { references = [1]; };
+    swap = bi.kind = 0 && bi.name = "MemReplace";
+    if mutation || swap { references = [1]; };
     if isPrim(&bi, "Get") || isPrim(&bi, "First") || isPrim(&bi, "Last") || isPrim(&bi, "Size") { references = push(references, 0); };
     LoweredOps { ls: next, ops: ops, tys: tys } = lowerOperands(ls, src, &references, args, false);
     ls = next;
     if !ls.ok { return ls; };
     if mutation { return lowerListMutation(ls, &bi, &ops, result); };
+    if swap {
+        if size(ops) != 2 { return wrongArity(ls, &bi); };
+        if get(&ops, 0).k != 0 { return lfail(ls, "mem::replace needs a reference local"); };
+        return LowSt { pend: rvPend(listRv("swapRef", &ops)), ty: result, ..ls };
+    };
     pair = pairWords(&bi);
     if size(pair) = 2 {
         ls = pairRvalue(ls, &bi, &pair, result, &ops);
     } else {
-        if isPrim(&bi, "Replace") && size(ops) = 3 { ls = replaceRvalue(ls, result, &ops); } else { ls = builtinRvalue(ls, src, &bi, &tys, &ops); };
+        if isPrim(&bi, "Replace") && size(ops) = 3 { ls = LowSt { pend: rvPend(listRv("replace", &ops)), ty: result, ..ls }; } else { ls = builtinRvalue(ls, src, &bi, &tys, &ops); };
     };
     if !ls.ok { return ls; };
     rv = clone(ls.pend.rv);
@@ -645,27 +651,6 @@ fn pairRvalue(ls: LowSt, bi: &Bi, words: &List<String>, result: Int, ops: &List<
     };
     ls = emitAssign(ls, y, listRv(&get(words, 1), &second));
     pair = pairRvOf(typeNameOf(&ls, result), x, y);
-    return LowSt { pend: rvPend(pair), ..ls };
-};
-
-// replace(a, i, x): the element is copied out, then x is put in its place
-fn replaceRvalue(ls: LowSt, result: Int, ops: &List<Op>) -> LowSt ~ {
-    parts = tupleParts(&ls, result);
-    if !parts.ok || size(parts.types) != 2 { return lfail(ls, "The result of replace is not a pair"); };
-    if size(ops) < 3 { return ls; };
-    containerTy = intAt(&parts.types, 0);
-    elementTy = intAt(&parts.types, 1);
-    getOps = push(push([], clone(get(ops, 0))), clone(get(ops, 1)));
-    ls = tempLocal(ls, elementTy);
-    view = ls.root;
-    ls = emitAssign(ls, view, listRv("get", &getOps));
-    ls = tempLocal(ls, elementTy);
-    previous = ls.root;
-    ls = emitAssign(ls, previous, unaryRv("clone", copyOp(view)));
-    ls = tempLocal(ls, containerTy);
-    changed = ls.root;
-    ls = emitAssign(ls, changed, listRv("set", ops));
-    pair = pairRvOf(typeNameOf(&ls, result), changed, previous);
     return LowSt { pend: rvPend(pair), ..ls };
 };
 
@@ -969,7 +954,7 @@ fn headMutates(ls: &LowSt, src: &List<AstNode>, f: Int) -> Bool ~ {
     b = builtinOfExpr(src, f);
     if b >= 0 {
         bi = biOf(src, b);
-        return bi.kind = 0 && isListMutationBuiltin(&bi.name);
+        return bi.kind = 0 && isMutatingBuiltin(&bi.name);
     };
     x = exprAt(src, f);
     if !(x is AstExpression::Var) { return true; };
