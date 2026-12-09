@@ -2263,13 +2263,13 @@ line.print();
 
 ```tersus
 trait Format {
-    fn writeTo(self: &Self, out: String) -> String [{ }] [{ }];   // appends the text of self to out
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }];   // appends the text of self to out
 };
 
 impl String {
     fn format<..T: Format>(self: &Self, args: &..T) -> String [{ }] [{ }];
-    fn formatInto<..T: Format>(self: &Self, out: String, args: &..T) -> String [{ }] [{ }];
-    fn formatPart(self: &Self, out: String, from: Int, toHole: Bool) -> (String, Int) [{ }] [{ }];
+    fn formatInto<..T: Format>(self: &Self, out: &mut String, args: &..T) -> Int writes(out) [{ }] [{ }];
+    fn formatPart(self: &Self, out: &mut String, from: Int, toHole: Bool) -> Int writes(out) [{ }] [{ }];
 };
 ```
 
@@ -2277,12 +2277,12 @@ impl String {
 
 - **The template is read once, left to right.** `{{` writes `{` and `}}` writes `}`. Any other brace, `{x}` included, is written as it is. Inserted text is not read again: `"{}{}".format("{}", 7)` is `{}7`.
 - **A count that does not match is not an error.** A `{}` with no argument left is written as nothing, and arguments after the last `{}` are not written: `"a{}b{}c".format(1)` is `a1bc`, and `"a{}b".format(1, 2)` is `a1b`. The template is a `String` like any other, known only when the program runs, so nothing checks the count.
-- **`formatInto(out, args)`** formats onto the end of `out` and gives it back, and `format` is `formatInto` on an empty string. A type is made formattable with one method, which can format its parts into the same buffer:
+- **`formatInto(&mut out, args)`** formats onto the end of `out` in place and returns its new byte length, and `format` runs `formatInto` on an empty string. A type is made formattable with one method, which can format its parts into the same buffer:
 
   ```tersus
   struct Point { x: Int, y: Int };
   impl Format for Point {
-      fn writeTo(self: &Self, out: String) -> String { return "({}, {})".formatInto(out, self.x, self.y); };
+      fn writeTo(self: &Self, out: &mut String) -> Int writes(out) { return "({}, {})".formatInto(out, self.x, self.y); };
   };
   s = "p = {}".format(Point { x: 3, y: 0 - 4 });   // "p = (3, -4)"
   ```
