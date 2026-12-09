@@ -1,0 +1,97 @@
+// Integration test for hosted POSIX OS threads (pthread_create / pthread_join),
+// used on macOS, BSD, and hosted Linux binaries with foreign extern functions.
+import std::atomic::atomic { AtomicInt, Ordering, spinHint };
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+import std::sync::thread { OsThread, ThreadBackend, defaultThreadBackend, spawn };
+
+extern fn abs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL os_threads_posix: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn rendezvousWorker(sharedAddr: Int) -> Int [{ }] [{ }] {
+    d0 = intrinsic::atomicStore64(sharedAddr, 1, 2);
+    spins = 0;
+    saw = 0;
+    while saw = 0 && spins < 50000000 [{ affirm spins >= 0; affirm spins <= 50000000; }] shrinks 50000000 - spins {
+        if intrinsic::atomicLoad64(sharedAddr + 8, 1) != 0 {
+            saw = 1;
+        } else {
+            dh = spinHint();
+        };
+        spins = spins + 1;
+    };
+    if saw = 0 { return 0; };
+    d1 = intrinsic::atomicStore64(sharedAddr + 16, 77, 2);
+    return 55;
+};
+
+fn allocWorker(counterAddr: Int) -> Int [{ }] [{ }] {
+    let xs: List<Int> = [];
+    i = 0;
+    while i < 100 [{ affirm i >= 0; affirm i <= 100; }] shrinks 100 - i {
+        xs = push(xs, i + 1);
+        prev = intrinsic::atomicRmw64(counterAddr, 1, 1, 0);
+        i = i + 1;
+    };
+    total = 0;
+    for v in &xs { total = total + v; };
+    return total;
+};
+
+fn waitNonZero(addr: Int) -> Int [{ }] [{ }] ~ {
+    while intrinsic::atomicLoad64(addr, 1) = 0 [{ }] ~ {
+        dh = spinHint();
+    };
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    if abs(0 - 3) != 3 { return fail("hosted extern fn abs failed"); };
+    if defaultThreadBackend() != ThreadBackend::PosixPthread {
+        return fail("expected PosixPthread default backend in hosted mode");
+    };
+
+    mem = rtAllocBytes(24);
+    d0 = intrinsic::atomicStore64(mem, 0, 2);
+    d1 = intrinsic::atomicStore64(mem + 8, 0, 2);
+    d2 = intrinsic::atomicStore64(mem + 16, 0, 2);
+    tr = spawn(rendezvousWorker, mem);
+    if !tr.isValid() {
+        dr = tr.join();
+        df = rtFreePtr(mem);
+        return fail("PosixPthread spawn failed");
+    };
+    dw = waitNonZero(mem);
+    d3 = intrinsic::atomicStore64(mem + 8, 1, 2);
+    rVal = tr.join();
+    ack = intrinsic::atomicLoad64(mem + 16, 1);
+    df = rtFreePtr(mem);
+    if rVal != 55 || ack != 77 {
+        return fail("PosixPthread rendezvous mismatch");
+    };
+
+    counter = AtomicInt::new(0);
+    cAddr = counter.rawAddr();
+    t1 = spawn(allocWorker, cAddr);
+    t2 = spawn(allocWorker, cAddr);
+    mRes = allocWorker(cAddr);
+    r1 = t1.join();
+    r2 = t2.join();
+    if r1 != 5050 || r2 != 5050 || mRes != 5050 {
+        return fail("PosixPthread allocWorker sum mismatch");
+    };
+    if counter.load(Ordering::SeqCst) != 300 {
+        return fail("PosixPthread atomic counter mismatch");
+    };
+
+    "OS_THREADS_POSIX_OK\n".print();
+    return 0;
+};
+
+rc = testAll();
+return rc;
