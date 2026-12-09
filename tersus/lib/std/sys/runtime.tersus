@@ -1,19 +1,21 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
 import std::word { toByte, toInt };
-import std::sys::mem { memCopy, memSet };
-import std::sys::linux { sysExit };
+import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysExit, sysFutexWaitShared };
 import std::sys::console { rtFlushStdout, rtFlushStderr, rtWriteByte, rtWriteError, rtReadByte, rtFailOverflow };
 import std::sys::alloc { setCheckedMode, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtAllocBytes, rtAllocSlots, rtResizeSlots, rtFreePtr };
 import std::sys::io { rtInitFromStack, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtCleanupIoBuffers };
 
 // Entry initialization and teardown (called by freestanding _start shim and hosted FFI ctors/dtors)
 fn rtEntryStart(sp: Int, checked: Int) -> Int [{ }] [{ }] {
+    db = rtSetThreadBackend(0);
     d0 = setCheckedMode(checked != 0);
     return rtInitFromStack(sp);
 };
 
 fn rtSetCheckedMode(checked: Int) -> Int [{ }] [{ }] {
+    db = rtSetThreadBackend(1);
     return setCheckedMode(checked != 0);
 };
 
@@ -41,9 +43,9 @@ fn rtSymWriteError(byte: Int) -> Int [{ }] [{ }] ~ { return rtWriteError(byte); 
 fn rtSymReadByte() -> Int [{ }] [{ }] ~ { return rtReadByte(); };
 fn rtSymArgCount() -> Int [{ }] [{ }] { return rtArgCount(); };
 fn rtSymArgByte(i: Int, j: Int) -> Int [{ }] [{ }] ~ { return rtArgByte(i, j); };
-fn rtSymPathByte(byte: Int) -> Int [{ }] [{ }] { return rtPathByte(byte); };
+fn rtSymPathByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtPathByte(byte); };
 fn rtSymFileLoad() -> Int [{ }] [{ }] ~ { return rtFileLoad(); };
-fn rtSymFileByte(index: Int) -> Int [{ }] [{ }] { return rtFileByte(index); };
+fn rtSymFileByte(index: Int) -> Int [{ }] [{ }] ~ { return rtFileByte(index); };
 fn rtSymStoreByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtStoreByte(byte); };
 fn rtSymFileStore() -> Int [{ }] [{ }] ~ { return rtFileStore(); };
 fn rtSymBoxNew(bytes: Int) -> Int [{ }] [{ }] ~ { return rtAllocBytes(bytes); };
@@ -58,4 +60,60 @@ fn rtSymMemCopy(dst: Int, src: Int, n: Int) -> Int [{ }] [{ }] {
 fn rtSymMemSet(dst: Int, byte: Int, n: Int) -> Int [{ }] [{ }] {
     if n > 0 { d = memSet(dst, toByte(intrinsic::bitAnd(byte, 255)), n); };
     return dst;
+};
+
+// Thread runtime helpers (used by freestanding Linux SYS_clone and hosted POSIX pthread entry shims)
+fn rtSymMarkThreadsStarted() -> Int [{ }] [{ }] {
+    return rtMarkThreadsStarted();
+};
+
+fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
+    // 4 KiB PROT_NONE guard page + 8 MiB stack (lazily committed by Linux mmap).
+    total = 8392704;
+    base = pageAlloc(total);
+    if base = 0 { return 0; };
+    gp = pageProtect(base, 4096, protNone());
+    if isSysError(gp) {
+        df = pageFree(base, total);
+        return 0;
+    };
+    // 48-byte control block in the top 64 bytes of the mapped region (64-byte aligned):
+    //   +0  tid (u32 futex word cleared by CLONE_CHILD_CLEARTID)
+    //   +8  entry fn ptr
+    //   +16 arg (i64)
+    //   +24 result (i64, release-stored by trampoline)
+    //   +32 stackBase
+    //   +40 stackTotal
+    ctrl = base + total - 64;
+    d0 = intrinsic::atomicStore32(ctrl, 1, 0);
+    d1 = intrinsic::rawStoreInt(ctrl + 24, 0);
+    d2 = intrinsic::rawStoreInt(ctrl + 32, base);
+    d3 = intrinsic::rawStoreInt(ctrl + 40, total);
+    return ctrl;
+};
+
+fn rtSymLinuxThreadFreeStack(ctrl: Int) -> Int [{ }] [{ }] {
+    if ctrl = 0 { return 0; };
+    base = intrinsic::rawLoadInt(ctrl + 32);
+    total = intrinsic::rawLoadInt(ctrl + 40);
+    if base != 0 && total > 0 {
+        df = pageFree(base, total);
+    };
+    return 0;
+};
+
+fn rtSymLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
+    if ctrl = 0 { return 0; };
+    tid = intrinsic::atomicLoad32(ctrl, 1);
+    while tid != 0 [{ }] ~ {
+        dw = sysFutexWaitShared(ctrl, tid);
+        tid = intrinsic::atomicLoad32(ctrl, 1);
+    };
+    res = intrinsic::atomicLoad64(ctrl + 24, 1);
+    base = intrinsic::rawLoadInt(ctrl + 32);
+    total = intrinsic::rawLoadInt(ctrl + 40);
+    if base != 0 && total > 0 {
+        df = pageFree(base, total);
+    };
+    return res;
 };
