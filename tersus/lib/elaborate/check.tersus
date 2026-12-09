@@ -1,15 +1,15 @@
-import data::ast::ast { AstBody, AstExpression, AstNode, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { catStrings };
+import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
+import data::codec::codec { Type, catStrings };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
-import elaborate::core { checkFieldType, checkFinite, checkType, declareTypeWith, holdsRef, isBoxTy, isListTy, readField, registerCtors, unrefOf };
+import elaborate::core { checkFieldType, checkFinite, checkType, declareTypeWith, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
 import elaborate::expr { derefExpr, freshElementType, inferExpected, inferExpr, packIndexFolds };
 import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations };
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
 import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
 import elaborate::state { CtorInfo, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
-import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, templateOf };
+import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, templateOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
@@ -333,6 +333,17 @@ fn scopeTermination(st: St, t: Int) -> St ~ {
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
 fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
+    if top {
+        for s0 in stmts {
+            st0 = stmtOf(st, s0);
+            if st0 is AstStatement::GhostDef {
+                st = typesChanged(St { ghostTypes: st.ghostTypes.insert(nameText(&st.nodes, (st0 as AstStatement::GhostDef).n)), ..st });
+            };
+            if st0 is AstStatement::GhostFnDef {
+                st = St { ghostFns: st.ghostFns.insert(nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n)), ..st };
+            };
+        };
+    };
     out = [];
     types = [];
     for s in stmts {
@@ -340,6 +351,12 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         if st.status != 0 { return st; };
         for o in &st.outs { out = push(out, o); };
         for t in &st.te.types { types = push(types, t); };
+    };
+    if top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0) {
+        gInit = HashSet::new();
+        rInit = HashSet::new();
+        gRes = checkGhostStmts(&st, false, false, &out, gInit, rInit);
+        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
     };
     st = emitStatements(st, &out);
     return St { te: TE { node: st.nid, types: types }, ..st };
@@ -429,6 +446,16 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::LinearDef { n: n } => {
             linearName = nameText(&st.nodes, n);
             st = typesChanged(St { linearTypes: st.linearTypes.insert(linearName), ..st });
+            return St { nid: s, te: TE { node: s, types: [] }, ..st };
+        },
+        AstStatement::GhostDef { n: n } => {
+            ghostName = nameText(&st.nodes, n);
+            st = typesChanged(St { ghostTypes: st.ghostTypes.insert(ghostName), ..st });
+            return St { nid: s, te: TE { node: s, types: [] }, ..st };
+        },
+        AstStatement::GhostFnDef { n: n } => {
+            gfnName = nameText(&st.nodes, n);
+            st = St { ghostFns: st.ghostFns.insert(gfnName), ..st };
             return St { nid: s, te: TE { node: s, types: [] }, ..st };
         },
         AstStatement::AssignDeref { a: a, b: b } => { return checkAssignDeref(st, a, b); },
@@ -772,6 +799,8 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         savedCtors = HashMap::new();
         savedGenerics = HashMap::new();
         savedLinearTypes = HashSet::new();
+        savedGhostTypes = HashSet::new();
+        savedGhostFns = HashSet::new();
         savedDrops = HashSet::new();
         savedTraits = HashSet::new();
         savedTraitFns = HashMap::new();
@@ -786,6 +815,8 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             savedCtors = st.ctors;
             savedGenerics = st.generics;
             savedLinearTypes = st.linearTypes;
+            savedGhostTypes = st.ghostTypes;
+            savedGhostFns = st.ghostFns;
             savedDrops = st.drops;
             savedTraits = st.traits;
             savedTraitFns = st.traitFns;
@@ -797,7 +828,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             savedFns = st.fns;
             st = St {
                 types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(),
-                linearTypes: HashSet::new(), drops: HashSet::new(),
+                linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(),
                 traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(),
                 assoc: HashMap::new(), impls: HashSet::new(), implArgs: HashMap::new(),
                 templates: HashMap::new(), fns: HashMap::new(),
@@ -820,7 +851,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         if lendDecls {
             working = St {
                 types: savedTypes, ctors: savedCtors, generics: savedGenerics,
-                linearTypes: savedLinearTypes, drops: savedDrops,
+                linearTypes: savedLinearTypes, ghostTypes: savedGhostTypes, ghostFns: savedGhostFns, drops: savedDrops,
                 traits: savedTraits, traitFns: savedTraitFns, traitParams: savedTraitParams,
                 assoc: savedAssoc, impls: savedImpls, implArgs: savedImplArgs,
                 templates: savedTemplates, fns: savedFns,
@@ -855,7 +886,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             tCtors = working.trialCtors;
             st = St {
                 types: removeKeysTypes(working.types, &tTypes), ctors: removeKeysCtors(working.ctors, &tCtors),
-                generics: working.generics, linearTypes: working.linearTypes, drops: working.drops,
+                generics: working.generics, linearTypes: working.linearTypes, ghostTypes: working.ghostTypes, ghostFns: working.ghostFns, drops: working.drops,
                 traits: working.traits, traitFns: working.traitFns, traitParams: working.traitParams,
                 assoc: working.assoc, impls: working.impls, implArgs: working.implArgs,
                 templates: working.templates, fns: working.fns,
@@ -1188,6 +1219,36 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st = checkStatements(st, false, &bodyStmts);
     if st.status != 0 { return st; };
     bodyTE = clone(st.te);
+    isGhostFn = HashSet::contains(&st.ghostFns, name);
+    if isGhostFn {
+        if isMayDiverge(&st, term) {
+            return typeError(st, catStrings(catStrings("ghost function ", clone(name)), " must terminate and cannot be marked ~"));
+        };
+        pi = 0;
+        while pi < size(ptys) [{ affirm pi >= 0; }] shrinks size(ptys) - pi {
+            pTy = get(&ptys, pi);
+            if kindOf(&st, pTy) = 11 && !isGhostTy(&st, argAt(&st, pTy, 0)) {
+                return typeError(st, catStrings(catStrings("ghost function ", clone(name)), " cannot take a mutable reference to a runtime value"));
+            };
+            pi = pi + 1;
+        };
+    };
+    if isGhostFn || st.ghostTypes.size() > 0 || st.ghostFns.size() > 0 {
+        gVars = HashSet::new();
+        rVars = HashSet::new();
+        pi = 0;
+        while pi < size(params) && pi < size(ptys) [{ affirm pi >= 0; }] ~ {
+            if isGhostTy(&st, get(&ptys, pi)) {
+                gVars = gVars.insert(clone(get(&params, pi)));
+            } else {
+                rVars = rVars.insert(clone(get(&params, pi)));
+            };
+            pi = pi + 1;
+        };
+        bodyNodes = listItems(&st.nodes, bodyTE.node);
+        gRes = checkGhostStmts(&st, isGhostFn, isGhostTy(&st, rty), &bodyNodes, gVars, rVars);
+        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+    };
     // (a function in another's body is known by its name only there: its range is kept apart from the unit's functions')
     if size(sizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st = St { genericBodies: st.genericBodies.insert(clone(name), push(push([], bodyStart), size(st.tys))), ..st }; } else { st = St { genericNested: push(push(clone(st.genericNested), bodyStart), size(st.tys)), ..st }; };
@@ -1619,4 +1680,387 @@ fn heldElement(st: &St, t: Int, from: Int) -> Bool ~ {
     };
     for g in &x.args { if heldElement(st, g, from) { return true; }; };
     return false;
+};
+
+// ---- Phase 1: General ghost types, ghost functions, and non-interference ----
+
+fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || t < 0 { return false; };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = 8 { return true; };
+    if x.kind = 10 { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = 4 {
+        if HashSet::contains(&st.ghostTypes, &x.name) { return true; };
+        cs = HashMap::lookup(&st.types, &x.name, []);
+        if size(&cs) = 1 {
+            cName = get(&cs, 0);
+            if HashMap::contains(&st.ctors, cName) {
+                ci = HashMap::lookup(&st.ctors, cName, noCtor());
+                if size(&ci.types) > 0 {
+                    allG = true;
+                    for ft in &ci.types {
+                        if !isGhostTyAt(st, ft, depth + 1) { allG = false; };
+                    };
+                    if allG { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if x.kind = 5 {
+        if HashMap::contains(&st.ctors, &x.name) {
+            ci = HashMap::lookup(&st.ctors, &x.name, noCtor());
+            if HashSet::contains(&st.ghostTypes, &ci.owner) { return true; };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn isGhostTy(st: &St, t: Int) -> Bool ~ {
+    return isGhostTyAt(st, t, 0);
+};
+
+fn isImpureGhostKey(k: &String) -> Bool ~ {
+    return k = "WriteByte" || k = "WriteError" || k = "ReadByte" || k = "ArgCount" || k = "ArgByte"
+        || k = "PathByte" || k = "FileLoad" || k = "FileByte" || k = "StoreByte" || k = "FileStore"
+        || k = "Syscall0" || k = "Syscall1" || k = "Syscall2" || k = "Syscall3" || k = "Syscall4" || k = "Syscall5" || k = "Syscall6"
+        || k = "RuntimeState" || k = "RawLoadInt" || k = "RawStoreInt" || k = "RawLoadByte" || k = "RawStoreByte"
+        || k = "AtomicLoad32" || k = "AtomicStore32" || k = "AtomicRmw32" || k = "AtomicCmpXchg32"
+        || k = "AtomicLoad64" || k = "AtomicStore64" || k = "AtomicRmw64" || k = "AtomicCmpXchg64"
+        || k = "AtomicFence" || k = "SpinHint"
+        || k = "AddrAlloc" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange"
+        || k = "AddrResize" || k = "AddrFree" || k = "AllocPair" || k = "TakePair" || k = "ResizePair"
+        || k = "PushMut" || k = "SetMut" || k = "PopMut" || k = "AddrCopy";
+};
+
+fn isCollectionKey(k: &String) -> Bool ~ {
+    return k = "NewArray" || k = "ArrayFrom" || k = "ArrayFromList" || k = "NewBoxedArray" || k = "NewBox"
+        || k = "Push" || k = "Set" || k = "Replace";
+};
+
+fn isPureOpKey(k: &String) -> Bool ~ {
+    return k = "Plus" || k = "Minus" || k = "Times" || k = "Div" || k = "Mod"
+        || k = "And" || k = "Or" || k = "Not" || k = "Within"
+        || k = "BitAnd" || k = "BitOr" || k = "BitXor" || k = "Shl" || k = "Lshr"
+        || k = "CloneOf" || k = "DerefOf" || k = "BorrowOf" || k = "BorrowMutOf"
+        || k = "Rel 0" || k = "Rel 1" || k = "Rel 2" || k = "Rel 3" || k = "Rel 4" || k = "Rel 5"
+        || k = "Is" || k = "Cast" || k = "Field" || k = "Project"
+        || k = "Size" || k = "First" || k = "Last" || k = "Get";
+};
+
+fn isBlockResultKey(k: &String) -> Bool ~ {
+    return k = "BlockNew" || k = "BlockTaken" || k = "BlockResized" || k = "BlockSplitLo" || k = "BlockSplitHi"
+        || k = "BlockJoin" || k = "BlockAssume" || k = "BlockAssumeShared" || k = "BlockCast";
+};
+
+fn isAddrPermKey(k: &String) -> Bool ~ {
+    return k = "AddrGet" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange"
+        || k = "AddrResize" || k = "AddrFree" || k = "AddrAlloc" || k = "AllocPair" || k = "TakePair"
+        || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy";
+};
+
+struct GhostRes { err: String, isGhost: Bool, gVars: HashSet<String>, rVars: HashSet<String> };
+impl Clone for GhostRes { };
+
+fn gOk(isGhost: Bool, gVars: HashSet<String>, rVars: HashSet<String>) -> GhostRes ~ {
+    return GhostRes { err: "", isGhost: isGhost, gVars: gVars, rVars: rVars };
+};
+
+fn gErr(msg: String, gVars: HashSet<String>, rVars: HashSet<String>) -> GhostRes ~ {
+    return GhostRes { err: msg, isGhost: false, gVars: gVars, rVars: rVars };
+};
+
+fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<Int>, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+    gVars = gVars0;
+    rVars = rVars0;
+    for s in stmts {
+        stmt = stmtOf(st, s);
+        if stmt is AstStatement::ValidationStatement || stmt is AstStatement::AxiomDef || stmt is AstStatement::ProofDef
+            || stmt is AstStatement::Mark || stmt is AstStatement::CopyDef || stmt is AstStatement::LinearDef
+            || stmt is AstStatement::DropDef || stmt is AstStatement::ExternDef || stmt is AstStatement::GhostDef
+            || stmt is AstStatement::GhostFnDef || stmt is AstStatement::Dissolve
+            || stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef
+            || stmt is AstStatement::TraitDef || stmt is AstStatement::ImplDef || stmt is AstStatement::BoundedDef
+            || stmt is AstStatement::Instance {
+            // declarations, markers, and proof statements are always allowed
+        } else if stmt is AstStatement::Assign {
+            a = stmt as AstStatement::Assign;
+            if functionValue(st, a.e) < 0 {
+                vname = nameText(&st.nodes, a.n);
+                er = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+                if size(&er.err.bytes) > 0 { return er; };
+                gVars = er.gVars;
+                rVars = er.rVars;
+                if !inGhostFn {
+                    if er.isGhost {
+                        if HashSet::contains(&rVars, &vname) {
+                            return gErr("a ghost value cannot flow into a runtime variable", gVars, rVars);
+                        };
+                        gVars = gVars.insert(vname);
+                    } else {
+                        if !HashSet::contains(&gVars, &vname) {
+                            rVars = rVars.insert(vname);
+                        };
+                    };
+                };
+            };
+        } else if stmt is AstStatement::Let {
+            a = stmt as AstStatement::Let;
+            vname = nameText(&st.nodes, a.n);
+            er = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            if size(&er.err.bytes) > 0 { return er; };
+            gVars = er.gVars;
+            rVars = er.rVars;
+            if !inGhostFn {
+                if er.isGhost { gVars = gVars.insert(vname); } else { rVars = rVars.insert(vname); };
+            };
+        } else if stmt is AstStatement::AssignDeref {
+            a = stmt as AstStatement::AssignDeref;
+            er1 = checkGhostExpr(st, inGhostFn, returnsGhost, a.a, gVars, rVars);
+            if size(&er1.err.bytes) > 0 { return er1; };
+            er2 = checkGhostExpr(st, inGhostFn, returnsGhost, a.b, er1.gVars, er1.rVars);
+            if size(&er2.err.bytes) > 0 { return er2; };
+            gVars = er2.gVars;
+            rVars = er2.rVars;
+            if inGhostFn {
+                return gErr("a ghost function cannot write through a mutable reference", gVars, rVars);
+            };
+            if er1.isGhost || er2.isGhost {
+                return gErr("a ghost value cannot be written through a runtime reference", gVars, rVars);
+            };
+        } else if stmt is AstStatement::Return {
+            er = checkGhostExpr(st, inGhostFn, returnsGhost, (stmt as AstStatement::Return).e, gVars, rVars);
+            if size(&er.err.bytes) > 0 { return er; };
+            gVars = er.gVars;
+            rVars = er.rVars;
+            if !inGhostFn && er.isGhost && !returnsGhost {
+                return gErr("a ghost value cannot be returned from a runtime function", gVars, rVars);
+            };
+        } else if stmt is AstStatement::Block {
+            bxs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
+            br = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars), clone(rVars));
+            if size(&br.err.bytes) > 0 { return br; };
+        } else if stmt is AstStatement::If {
+            a = stmt as AstStatement::If;
+            cr = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            if size(&cr.err.bytes) > 0 { return cr; };
+            gVars = cr.gVars;
+            rVars = cr.rVars;
+            if !inGhostFn && cr.isGhost {
+                return gErr("a ghost value cannot control runtime branching", gVars, rVars);
+            };
+            axs = listItems(&st.nodes, a.a);
+            yr = checkGhostStmts(st, inGhostFn, returnsGhost, &axs, clone(gVars), clone(rVars));
+            if size(&yr.err.bytes) > 0 { return yr; };
+            bxs = listItems(&st.nodes, a.b);
+            nr = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars), clone(rVars));
+            if size(&nr.err.bytes) > 0 { return nr; };
+        } else if stmt is AstStatement::While {
+            a = stmt as AstStatement::While;
+            cr = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            if size(&cr.err.bytes) > 0 { return cr; };
+            gVars = cr.gVars;
+            rVars = cr.rVars;
+            if !inGhostFn && cr.isGhost {
+                return gErr("a ghost value cannot control runtime branching", gVars, rVars);
+            };
+            wxs = listItems(&st.nodes, a.xs);
+            br = checkGhostStmts(st, inGhostFn, returnsGhost, &wxs, clone(gVars), clone(rVars));
+            if size(&br.err.bytes) > 0 { return br; };
+        };
+    };
+    return gOk(false, gVars, rVars);
+};
+
+fn fieldIsGhostType(st: &St, ownerOpt: Int, fieldName: &String) -> Bool ~ {
+    if ownerOpt >= 0 {
+        node = nodeIn(&st.nodes, ownerOpt);
+        if node is AstNode::OptName && (node as AstNode::OptName).value is AstOptName::SomeName {
+            owner = nameText(&st.nodes, ((node as AstNode::OptName).value as AstOptName::SomeName).n);
+            if HashSet::contains(&st.ghostTypes, &owner) { return true; };
+            cs = HashMap::lookup(&st.types, &owner, []);
+            for cName in &cs {
+                if HashMap::contains(&st.ctors, cName) {
+                    ci = HashMap::lookup(&st.ctors, cName, noCtor());
+                    fi = 0;
+                    while fi < size(&ci.names) && fi < size(&ci.types) [{ affirm fi >= 0; }] ~ {
+                        if get(&ci.names, fi) = fieldName && isGhostTy(st, get(&ci.types, fi)) { return true; };
+                        fi = fi + 1;
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Ascribed {
+        ae = ex as AstExpression::Ascribed;
+        inner = checkGhostExpr(st, inGhostFn, returnsGhost, ae.e, gVars0, rVars0);
+        if size(&inner.err.bytes) > 0 { return inner; };
+        tyc = codecTypeAt(&st.nodes, ae.ty);
+        if tyc is Type::TBlock { return gOk(true, inner.gVars, inner.rVars); };
+        if tyc is Type::TNamed {
+            tnBase = clone((tyc as Type::TNamed).base);
+            if HashSet::contains(&st.ghostTypes, &tnBase) { return gOk(true, inner.gVars, inner.rVars); };
+        };
+        return inner;
+    };
+    if ex is AstExpression::Var {
+        vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
+        isG = HashSet::contains(&gVars0, &vn) || HashSet::contains(&st.ghostFns, &vn);
+        return gOk(isG, gVars0, rVars0);
+    };
+    if ex is AstExpression::Val {
+        return gOk(false, gVars0, rVars0);
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        cr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.c, gVars0, rVars0);
+        if size(&cr.err.bytes) > 0 { return cr; };
+        if !inGhostFn && cr.isGhost {
+            return gErr("a ghost value cannot control runtime branching", cr.gVars, cr.rVars);
+        };
+        yr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.a, clone(cr.gVars), clone(cr.rVars));
+        if size(&yr.err.bytes) > 0 { return yr; };
+        nr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.b, clone(cr.gVars), clone(cr.rVars));
+        if size(&nr.err.bytes) > 0 { return nr; };
+        return gOk(yr.isGhost || nr.isGhost, cr.gVars, cr.rVars);
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        bxs = listItems(&st.nodes, be.xs);
+        sr = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars0), clone(rVars0));
+        if size(&sr.err.bytes) > 0 { return sr; };
+        er = checkGhostExpr(st, inGhostFn, returnsGhost, be.e, sr.gVars, sr.rVars);
+        if size(&er.err.bytes) > 0 { return er; };
+        return gOk(er.isGhost, gVars0, rVars0);
+    };
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        args = listItems(&st.nodes, call.xs);
+        gVars = gVars0;
+        rVars = rVars0;
+        let argGhosts: List<Bool> = [];
+        anyArgGhost = false;
+        for a in &args {
+            ar = checkGhostExpr(st, inGhostFn, returnsGhost, a, gVars, rVars);
+            if size(&ar.err.bytes) > 0 { return ar; };
+            gVars = ar.gVars;
+            rVars = ar.rVars;
+            argGhosts = push(argGhosts, ar.isGhost);
+            if ar.isGhost { anyArgGhost = true; };
+        };
+        fex = exprOf(st, call.f);
+        if fex is AstExpression::Val {
+            vn = nodeIn(&st.nodes, (fex as AstExpression::Val).v);
+            if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                bodyNode = nodeIn(&st.nodes, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+                if bodyNode is AstNode::Body && (bodyNode as AstNode::Body).value is AstBody::BuiltinFunct {
+                    bn = nodeIn(&st.nodes, ((bodyNode as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                    if bn is AstNode::Builtin {
+                        bv = (bn as AstNode::Builtin).value;
+                        if bv is AstBuiltin::Ctor {
+                            ct = bv as AstBuiltin::Ctor;
+                            cname = nameText(&st.nodes, ct.n);
+                            if HashMap::contains(&st.ctors, &cname) {
+                                ci = HashMap::lookup(&st.ctors, &cname, noCtor());
+                                if HashSet::contains(&st.ghostTypes, &ci.owner) {
+                                    return gOk(true, gVars, rVars);
+                                };
+                                allFieldsG = size(&ci.types) > 0;
+                                fi = 0;
+                                while fi < size(&argGhosts) && fi < size(&ci.types) [{ affirm fi >= 0; }] ~ {
+                                    fIsG = isGhostTy(st, get(&ci.types, fi));
+                                    if !fIsG { allFieldsG = false; };
+                                    if !inGhostFn && get(&argGhosts, fi) && !fIsG {
+                                        return gErr("a ghost value cannot be stored in a runtime field", gVars, rVars);
+                                    };
+                                    fi = fi + 1;
+                                };
+                                return gOk(allFieldsG, gVars, rVars);
+                            };
+                            return gOk(HashSet::contains(&st.ghostTypes, &cname), gVars, rVars);
+                        };
+                        if bv is AstBuiltin::FieldBuiltin {
+                            fb = bv as AstBuiltin::FieldBuiltin;
+                            fname = nameText(&st.nodes, fb.n);
+                            fTyG = fieldIsGhostType(st, fb.owner, &fname);
+                            return gOk(anyArgGhost || fTyG, gVars, rVars);
+                        };
+                        if bv is AstBuiltin::Project {
+                            pb = bv as AstBuiltin::Project;
+                            cname = nameText(&st.nodes, pb.n);
+                            fname = nameText(&st.nodes, pb.f);
+                            fTyG = false;
+                            if HashMap::contains(&st.ctors, &cname) {
+                                ci = HashMap::lookup(&st.ctors, &cname, noCtor());
+                                if HashSet::contains(&st.ghostTypes, &ci.owner) { fTyG = true; };
+                                fi = 0;
+                                while fi < size(&ci.names) && fi < size(&ci.types) [{ affirm fi >= 0; }] ~ {
+                                    if get(&ci.names, fi) = fname && isGhostTy(st, get(&ci.types, fi)) { fTyG = true; };
+                                    fi = fi + 1;
+                                };
+                            };
+                            return gOk(anyArgGhost || fTyG, gVars, rVars);
+                        };
+                        if bv is AstBuiltin::Is || bv is AstBuiltin::Cast {
+                            return gOk(anyArgGhost, gVars, rVars);
+                        };
+                    };
+                };
+            };
+        };
+        hk = headKey(st, call.f);
+        if size(&hk.bytes) > 0 {
+            if inGhostFn && isImpureGhostKey(&hk) {
+                return gErr("a ghost function cannot perform runtime side effects", gVars, rVars);
+            };
+            if isBlockResultKey(&hk) { return gOk(true, gVars, rVars); };
+            if isAddrPermKey(&hk) { return gOk(false, gVars, rVars); };
+            if !inGhostFn && anyArgGhost && isCollectionKey(&hk) {
+                return gErr("a ghost value cannot be stored in a runtime collection", gVars, rVars);
+            };
+            if isPureOpKey(&hk) { return gOk(anyArgGhost, gVars, rVars); };
+            if !inGhostFn && anyArgGhost {
+                return gErr("a ghost value cannot be passed to a runtime operation", gVars, rVars);
+            };
+            return gOk(false, gVars, rVars);
+        };
+        if fex is AstExpression::Var {
+            fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
+            if HashSet::contains(&st.ghostFns, &fname) {
+                return gOk(true, gVars, rVars);
+            };
+            if HashMap::contains(&st.fns, &fname) {
+                ft = tyAt(st, resolve(st, HashMap::lookup(&st.fns, &fname, 0 - 1)));
+                if ft.kind = 13 && size(&ft.args) >= 1 { ft = tyAt(st, resolve(st, get(&ft.args, 0))); };
+                if ft.kind = 14 && size(&ft.args) >= 1 {
+                    retTy = get(&ft.args, size(&ft.args) - 1);
+                    if !inGhostFn {
+                        pi = 0;
+                        while pi < size(&argGhosts) && pi + 1 < size(&ft.args) [{ affirm pi >= 0; }] ~ {
+                            if get(&argGhosts, pi) && !isGhostTy(st, get(&ft.args, pi)) {
+                                return gErr("a ghost value cannot be passed to a runtime parameter", gVars, rVars);
+                            };
+                            pi = pi + 1;
+                        };
+                    };
+                    return gOk(isGhostTy(st, retTy), gVars, rVars);
+                };
+            };
+            if !inGhostFn && anyArgGhost {
+                // Template/generic or closure call with ghost arg: allow if callee is a ghost fn base
+                bname = clone(fname);
+                lt = indexOfByte(&fname, 60);
+                if lt > 0 && lt < size(&fname.bytes) { bname = fname.slice(0, lt); };
+                if HashSet::contains(&st.ghostFns, &bname) { return gOk(true, gVars, rVars); };
+            };
+        };
+        return gOk(false, gVars, rVars);
+    };
+    return gOk(false, gVars0, rVars0);
 };
