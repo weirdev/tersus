@@ -1159,6 +1159,7 @@ fn resolveRefGo(borrows: &HashMap<Int, PlaceVal>, seen: HashSet<Int>, l: Int) ->
 struct AliasEffects {
     borrows: TrackedBorrows,
     escaped: HashSet<Int>,
+    mutEscaped: HashSet<Int>,
     escapedPaths: HashMap<Int, List<List<RefStepVal>>>,
     unplaced: HashSet<Int>,
     refRoots: HashSet<Int>,
@@ -1166,21 +1167,33 @@ struct AliasEffects {
     callChanges: HashMap<Int, List<Int>>
 };
 
+struct AliasLeak { place: PlaceVal, mutable: Bool };
+impl Clone for AliasLeak { };
 struct AliasWrite { place: PlaceVal, placed: Bool };
 struct AliasCall { block: Int, call: ParsedCall };
 
-fn appendLenderLeaks(leaks: List<PlaceVal>, ops: &List<List<Token>>, borrows: &TrackedBorrows, fnInfo: &FnInfo) -> List<PlaceVal> ~ {
+fn localLeakIsMutable(fnInfo: &FnInfo, l: Int) -> Bool ~ {
+    if intListHas(&fnInfo.mutBorrowed, l) { return true; };
+    if fnInfo.locals.contains(&l) {
+        d = fnInfo.locals.lookupRef(&l);
+        if isMutRef(&(*d).ty) { return true; };
+    };
+    return false;
+};
+
+fn appendLenderLeaks(leaks: List<AliasLeak>, ops: &List<List<Token>>, borrows: &TrackedBorrows, fnInfo: &FnInfo) -> List<AliasLeak> ~ {
     out = leaks;
     for op in ops {
         l = operandLocalTok(op);
         if (l is Option::Some) && (borrows.places.contains((l as Option::Some).value) || intListHas(&fnInfo.mutBorrowed, (l as Option::Some).value)) {
-            out = push(out, PlaceVal { root: (l as Option::Some).value, steps: [] });
+            lv = (l as Option::Some).value;
+            out = push(out, AliasLeak { place: PlaceVal { root: lv, steps: [] }, mutable: localLeakIsMutable(fnInfo, lv) });
         };
     };
     return out;
 };
 
-fn statementLeaks(leaks: List<PlaceVal>, line: &List<Token>, borrows: &TrackedBorrows, fnInfo: &FnInfo, storage: &StorageInfo, table: &TypeTable) -> List<PlaceVal> ~ {
+fn statementLeaks(leaks: List<AliasLeak>, line: &List<Token>, borrows: &TrackedBorrows, fnInfo: &FnInfo, storage: &StorageInfo, table: &TypeTable) -> List<AliasLeak> ~ {
     assign = wordIs(line, 0, "assign");
     through = wordIs(line, 0, "assignref");
     if !assign && !through && !wordIs(line, 0, "peek") { return leaks; };
@@ -1190,7 +1203,7 @@ fn statementLeaks(leaks: List<PlaceVal>, line: &List<Token>, borrows: &TrackedBo
         if wordIs(line, 2, "borrow") || wordIs(line, 2, "borrowmut") {
             if tracked { return leaks; };
             path = parseRefSteps(line, 4);
-            return push(leaks, PlaceVal { root: integerAt(line, 3).unwrapOr(0), steps: path.steps });
+            return push(leaks, AliasLeak { place: PlaceVal { root: integerAt(line, 3).unwrapOr(0), steps: path.steps }, mutable: wordIs(line, 2, "borrowmut") });
         };
         if tracked && wordIs(line, 2, "use") { return leaks; };
     };
@@ -1218,7 +1231,7 @@ fn writeTarget(alias: &AliasEffects, root: Int) -> AliasWrite ~ {
 fn staleLocals(alias: &AliasEffects, includeEscaped: Bool, skip: Option<Int>) -> List<Int> ~ {
     reached = clone(alias.unplaced);
     if includeEscaped {
-        for l in alias.escaped.elements() { reached.insert(l); };
+        for l in alias.mutEscaped.elements() { reached.insert(l); };
     };
     if (skip is Option::Some) { reached.remove((skip as Option::Some).value); };
     keys = reached.elements();
@@ -1356,17 +1369,19 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
         };
     };
     let escaped: HashSet<Int> = HashSet::new();
+    let mutEscaped: HashSet<Int> = HashSet::new();
     let escapedPaths: HashMap<Int, List<List<RefStepVal>>> = HashMap::new();
     // Map.fromListWith (++) puts each later path first, without removing duplicates.
     for i in 0..size(&leaks) {
         leak = get(&leaks, size(&leaks) - 1 - i);
-        top = resolveRef(&borrows.places, leak.root);
-        path = concatRefPaths(&top.steps, &leak.steps);
+        top = resolveRef(&borrows.places, leak.place.root);
+        path = concatRefPaths(&top.steps, &leak.place.steps);
         paths = escapedPaths.lookup(&top.root, []);
         escapedPaths.insert(top.root, push(paths, path));
         escaped.insert(top.root);
+        if leak.mutable { mutEscaped.insert(top.root); };
     };
-    alias = AliasEffects { borrows: borrows, escaped: escaped, escapedPaths: escapedPaths, unplaced: sets.unplaced, refRoots: sets.refRoots, holders: sets.holders, callChanges: HashMap::new() };
+    alias = AliasEffects { borrows: borrows, escaped: escaped, mutEscaped: mutEscaped, escapedPaths: escapedPaths, unplaced: sets.unplaced, refRoots: sets.refRoots, holders: sets.holders, callChanges: HashMap::new() };
     let callChanges: HashMap<Int, List<Int>> = HashMap::new();
     for row in &calls {
         callChanges.insert(row.block, callChangesOf(fns, fnInfo, &alias, &row.call));
