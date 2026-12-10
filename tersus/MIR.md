@@ -23,13 +23,13 @@ Facts about Tersus that decide the shape (from `Parse` and the semantics of the 
 
 ### Mutable list operations
 
-`assignref r 0 listop pushMut 1 x`, `setMut 2 i x`, and `popMut 0` update the `List<T>` reached through `r`. The destination is an explicit mutable reference (or a mutable borrowed parameter); borrow a field or indexed place first. The value operand of `pushMut` or `setMut` is consumed; `popMut` does not return the removed element.
+`assignref r 0 listop pushMut 1 x`, `setMut 2 i x`, and `popMut 0` update the `List<T>` (or `Array<T, n>` / `Box<Array<T>>` for `setMut`) reached through `r`. The destination is an explicit mutable reference (or a mutable borrowed parameter); borrow a field or indexed place first. The value operand of `pushMut` or `setMut` is consumed; `popMut` does not return the removed element.
 
-The native proof encoder emits the same `Push`, `Set`, or `Pop` steps as for the by-value operations, including their bounds obligations, then writes the result through the reference. This uses the ordinary reference-write rules for sibling fields and struct invariants. The interpreter makes the same update through its place model.
+The native proof encoder emits `Push`, `Set`, or `Pop` steps including their bounds obligations, then writes the result through the reference. This uses the ordinary reference-write rules for sibling fields and struct invariants.
 
-Native list lowering attaches the existing consuming storage helper. Monomorphization specializes that helper with the list's element type. The emitter passes the old header by address to the helper, which gets a distinct return slot, then installs the returned header in the borrowed place. Ownership does not drop the old header at that write: the helper consumed it. The element-level drops and resizing still happen in the ordinary storage helpers.
+Native list lowering attaches the existing consuming storage helper for `List<T>` and `Box<Array<T>>` (`listPush`, `listSet`, `listPop`). Monomorphization specializes that helper with the list's element type. The emitter passes the old header by address to the helper, which gets a distinct return slot, then installs the returned header in the borrowed place. For inline `Array<T, n>`, `setMut` drops the overwritten slot (when owning) and writes the new element directly in place. Ownership does not drop the old header at that write: the helper consumed it.
 
-The frontend lowers `pushMut`, `setMut`, and `popMut` calls to this form after evaluating the arguments in order. A projected destination is borrowed into a reference local; the `AssignRef` itself has no projection steps.
+The frontend lowers `push`, `set`, and `pop` calls (both free-function `&mut` calls and auto-`&mut` dot-method calls) to this form after evaluating the arguments in order. A projected destination is borrowed into a reference local; the `AssignRef` itself has no projection steps.
 
 `assign d listop replace 3 a i x` moves `x` into slot `i` of a `List<T>`, `Array<T, n>`, or `Box<Array<T>>` and moves the previous element out as `Tuple2`, lowering to `std$core$storage$listReplace` for lists and direct slot movement for inline arrays. `assign d listop swapRef 2 r x` (lowered from `mem::replace`) moves `x` into `*r` and moves the previous `*r` into `d` without dropping or cloning `*r`, encoding the read and `writeVia` update for validation and acting as a reference-write barrier in ownership and MIR optimization passes.
 

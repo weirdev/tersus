@@ -673,7 +673,7 @@ trait Sequence<E> {
 };
 
 trait Growable<E> {                             // a trait may call the functions of the traits before it
-    fn push(self: Self, x: E) -> Self [{ }] [{ affirm size(return) = size(self) + 1; }];
+    fn push(self: &mut Self, x: E) -> Int writes(self) [{ }] [{ affirm size(*self) = old(size(*self)) + 1; }];
 };
 
 struct Two<T> { a: T, b: T, n: Int } invariant [{ affirm n >= 0; }];
@@ -935,10 +935,10 @@ The standard library seeds these builtin functions:
 - `last(list)`: returns the last element of a non-empty list.
 - `get(list, index)`: returns the element at `index`, counting from 0. The index must satisfy `0 <= index < size(list)`.
 - `toByte(x)` and `toInt(b)`: an `Int` from 0 to 255 as a `Byte`, and a `Byte` as an `Int` (see Bytes).
-- `push(list, x)`: returns a new list with `x` added at the end. Lists are values, so the argument list is unchanged.
-- `pop(list)`: returns a new list without the last element. The list must not be empty (`Could not prove: size(list) > 0` otherwise), the result is one shorter and keeps the others in their places. There is no `pop` of an array, whose size never changes.
-- **Methods.** The functions of a list can be written as methods: `l.push(x)`, `l.pop()`, `l.size()`, `l.get(i)`, `l.set(i, x)`, `l.first()`, `l.last()` are `push(l, x)` and so on, and `size`, `first`, `last`, `get` and `set` are methods of an array and of a Box of an array too (`examples/list_methods.tersus`). A list literal is not given a method (`[1, 2].size()` does not parse): name it first.
-- `set(list, index, x)`: returns a new list with the element at `index` replaced by `x`. The index must satisfy `0 <= index < size(list)`, and the argument list is unchanged.
+- `push(&mut list, x)` / `list.push(x)`: appends `x` to `list` in place and returns `0`. Free-function calls require an explicit `&mut` borrow (or an incoming `&mut` parameter); method syntax `list.push(x)` borrows the receiver mutably automatically.
+- `pop(&mut list)` / `list.pop()`: drops the last element of `list` in place and returns `0`. The list must not be empty (`Could not prove: size(list) > 0` otherwise); the remaining elements stay in their places. There is no `pop` of an array, whose size never changes.
+- **Methods.** The functions of a list can be written as methods: `l.push(x)`, `l.pop()`, `l.size()`, `l.get(i)`, `l.set(i, x)`, `l.first()`, `l.last()` are `push(&mut l, x)`, `pop(&mut l)`, `size(&l)`, `get(&l, i)`, `set(&mut l, i, x)`, `first(&l)`, `last(&l)`, and `size`, `first`, `last`, `get` and `set` are methods of an array and of a Box of an array too (`examples/list_methods.tersus`). A list literal is not given a method (`[1, 2].size()` does not parse): name it first.
+- `set(&mut seq, index, x)` / `seq.set(index, x)`: replaces the element at `index` of a `List<T>`, `Array<T, n>`, or `Box<Array<T>>` in place and returns `0`. The index must satisfy `0 <= index < size(seq)`.
 - `array(n, x)`: returns an array of `n` copies of `x`, an `Array<T, n>`. The size is a constant that is not negative (see Arrays).
 - `#[1, 2, 3]`: an array written out, the elements being literals, an `Array<Int, 3>`.
 - `+` and `-`: integer arithmetic.
@@ -947,15 +947,13 @@ The standard library seeds these builtin functions:
 
 `first` and `last` have builtin input contracts requiring the list size to be greater than zero. The validator checks that with the arithmetic (see Arithmetic), so a call such as `first(l)` needs `size(l) > 0` to be known (from a literal list, a guard or an earlier `affirm`) and fails with `Could not prove: size(list) > 0` otherwise. They also export `return = get(list, 0)` and `return = get(list, size(list) - 1)`, so facts about the elements of a list (a `forall`, or `get(l, 0) = x`) reach `first(l)` and `last(l)`. Concrete evaluation still rejects empty lists and wrong argument types.
 
-The contracts for the by-value list builtins are declared in `lib/stdlib.tersus`. A `builtin fn` names a builtin the compiler already has as an operation, so it is only for the standard library, not a way to define a function.
-
-`pushMut(&mut xs, x)`, `setMut(&mut xs, i, x)`, and `popMut(&mut xs)` update a `List<T>` through a mutable reference and return `0`. They are direct calls, not methods. Borrow an owned destination explicitly, including a field or an indexed place. An existing mutable reference can be passed directly, and an incoming `&mut` parameter is reborrowed as in an ordinary call. `pushMut` and `setMut` consume `x`, and `popMut` drops the last element without returning it. The validator checks the same bounds as for `set` and `pop`, and checks the invariants of any enclosing place. These operations require an element type known not to hold references and cannot appear in a `shrinks` clause. The by-value operations are unchanged.
+`push`, `set`, and `pop` update a sequence in place through a mutable reference and return `0`. Free-function calls borrow an owned destination explicitly (`push(&mut xs, x)`), including a field or an indexed place, while dot-method calls (`xs.push(x)`, `xs.set(i, x)`, `xs.pop()`) auto-borrow the receiver mutably. An existing mutable reference can be passed directly, and an incoming `&mut` parameter is reborrowed as in an ordinary call. `push` and `set` consume `x`, and `pop` drops the last element without returning it. The validator checks bounds and enclosing struct invariants; these operations require an element type that does not hold references and cannot appear in a proof or `shrinks` clause.
 
 ```tersus
 xs = [1, 2];
-pushMut(&mut xs, 3);
-setMut(&mut xs, 0, 9);
-popMut(&mut xs);
+xs.push(3);
+xs.set(0, 9);
+xs.pop();
 affirm size(xs) = 2;
 affirm get(xs, 0) = 9;
 ```
