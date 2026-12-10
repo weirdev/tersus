@@ -366,12 +366,11 @@ stack run frontend-spike -- validate --cold
 #### Data contracts and the differential harness
 
 Built: what an elaborator written in Tersus needs from the host and gives back
-is data (`AST_DATA.md`). A module interface is `tersus-ast 1 interface`
-(`InterfaceData`, read in Tersus by `data::reader`), the builtins the checker
-knows are the table `lib/data/builtins.ast` (`BuiltinTable`, made from
-`BuiltinRegistry` and checked against it), and an elaboration is a
-`tersus-elaborate 1` request answered by a `tersus-elaborated 1` response
-(`ElaborateRequest`). Until the flip the compiler elaborated every program and
+is data (`AST_DATA.md`). Module interfaces and AST payloads use `tersus-ast 2`
+(read in Tersus by `data::reader`), the builtins the checker knows live in
+`lib/elaborate/builtintable.tersus`, and elaboration uses `tersus-elaborate 2`
+requests answered by `tersus-elaborated 1` responses (the legacy v1 wire formats
+were retired after Haskell retirement). Until the flip the compiler elaborated every program and
 module through that request in process, with the Haskell `respond`, and
 `test/Differential.hs` recorded the requests it made over the corpus and
 compared another elaborator's responses with `respond`'s: agreement, a refusal
