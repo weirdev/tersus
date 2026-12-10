@@ -15,7 +15,7 @@ import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply }
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractDataRows, extractNativeStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView, prepareProofViewWithStorage };
 import compiler::backend { BackendResult, ParsedMir12, StoragePlanOut, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, planStorageLowering, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
-import compiler::bootstrap { StatusOut, Toolchain, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeDriverSource, statusErr, statusOk };
+import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeDriverSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
 struct ParsedFull { ok: Bool, error: String, program: FullProgram };
@@ -1318,16 +1318,13 @@ fn compileEntryToIr(
     return lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
 };
 
-fn compileEntryToIrIsolated(
+fn compileCapturedToIrIsolated(
     tc: &Toolchain,
     toolBin: &String,
     val: &ValInfo,
-    opts: &CaptureOpts,
-    target: &String,
+    cap: &CaptureOut,
     skipCache: Bool
 ) -> StatusOut ~ {
-    cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
-    if !cap.ok { return statusErr(cap.error); };
     fW = startWorker(toolBin, true);
     if !fW.ok { return statusErr("could not start frontend worker"); };
     eW = startWorker(toolBin, false);
@@ -1345,6 +1342,40 @@ fn compileEntryToIrIsolated(
     ir = lowerAndEmitFused(&eW2, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
     dE2 = closeWorker(eW2);
     return ir;
+};
+
+fn compileEntryToIrIsolated(
+    tc: &Toolchain,
+    toolBin: &String,
+    val: &ValInfo,
+    opts: &CaptureOpts,
+    target: &String,
+    skipCache: Bool
+) -> StatusOut ~ {
+    cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
+    if !cap.ok { return statusErr(cap.error); };
+    return compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
+};
+
+fn compileRuntimeToIrIsolated(
+    tc: &Toolchain,
+    toolBin: &String,
+    val: &ValInfo,
+    skipCache: Bool
+) -> StatusOut ~ {
+    let rtNoRoots: List<PkgRoot> = [];
+    rtOpts = CaptureOpts {
+        noPrelude: true,
+        stdRoot: tc.stdRoot.clone(),
+        pkgRoots: rtNoRoots,
+        catalog: ""
+    };
+    rtSrc = runtimeDriverSource();
+    cap = captureSourceText(&rtOpts, &rtSrc);
+    if !cap.ok { return statusErr(cap.error); };
+    ir = compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
+    if !ir.ok { return ir; };
+    return statusOk(assembleRuntimeCoreIr(&ir.value));
 };
 
 fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String, modeTarget: &String, extra: &List<String>) -> Int ~ {
@@ -1370,14 +1401,16 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
 
     "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
 
-    // Single-unit emission mode: `--emit-unit <compiler|frontend|emitter> <out.ll>`
-    if modeTarget = "compiler" || modeTarget = "frontend" || modeTarget = "emitter" {
+    // Single-unit emission mode: `--emit-unit <compiler|frontend|emitter|runtime> <out.ll>`
+    if modeTarget = "compiler" || modeTarget = "frontend" || modeTarget = "emitter" || modeTarget = "runtime" {
         uIr = if modeTarget = "compiler" {
             compileEntryToIrIsolated(tc, &tc.e0Path, val, &compOpts, &compEntry, false)
         } else if modeTarget = "frontend" {
             compileEntryToIrIsolated(tc, &tc.e0Path, val, &elabOpts, &elabEntry, false)
-        } else {
+        } else if modeTarget = "emitter" {
             compileEntryToIrIsolated(tc, &tc.e0Path, val, &emitOpts, &emitEntry, false)
+        } else {
+            compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false)
         };
         if !uIr.ok { d = failLine("bootstrap unit failed: ", &uIr.error); return 1; };
         uSha = sha256String(&uIr.value);
@@ -1466,7 +1499,12 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
         return 0;
     };
 
-    // Materialize unified T1 binary and check T1 == T2 using T1's own internal frontend & emitter workers!
+    // Materialize unified T1 binary and check T1 == T2 and R1 == R2 using T1's own internal workers.
+    r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
+    if !r1Ir.ok { d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
+    r1Sha = sha256String(&r1Ir.value);
+    "R1.ll: ".print(); r1Sha.print(); "\n".print();
+
     bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint");
     dMk = ensureDir(&bootTmp);
     t1Bin = joinPath(&bootTmp, "T1");
@@ -1479,13 +1517,18 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
     if !f2Ir.ok { d = failLine("bootstrap F2 failed: ", &f2Ir.error); return 1; };
     e2Ir = compileEntryToIrIsolated(tc, &t1Bin, val, &emitOpts, &emitEntry, false);
     if !e2Ir.ok { d = failLine("bootstrap E2 failed: ", &e2Ir.error); return 1; };
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
+    if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
 
     t2Ir = combineUnifiedSeed(&c2Ir.value, &f2Ir.value, &e2Ir.value);
     t2Sha = sha256String(&t2Ir);
     "T2.ll: ".print(); t2Sha.print(); "\n".print();
+    r2Sha = sha256String(&r2Ir.value);
+    "R2.ll: ".print(); r2Sha.print(); "\n".print();
 
     if t1Sha != t2Sha { d = eprintLine("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
-    "FIXPOINTS_OK T1==T2\n".print();
+    if r1Sha != r2Sha { d = eprintLine("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
+    "FIXPOINTS_OK T1==T2 R1==R2\n".print();
     return 0;
 };
 
