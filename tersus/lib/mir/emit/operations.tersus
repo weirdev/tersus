@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbol, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbol, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 import data::codec::codec { Size, Type };
@@ -589,6 +589,18 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if op >= 40 && op <= 44 && n = 1 { return operandValue(g, cx, f, Type::TInt, get(args, 0)); };
         // 55 to 71, 76 to 85, and 88 to 89 explicit machine/kernel/thread intrinsics
         if (op >= 55 && op <= 71) || (op >= 76 && op <= 85) || op = 88 || op = 89 { return machineIntrinsicOp(g, cx, f, op, args); };
+        // 92 joinTask returning a scalar T
+        if op = 92 && n = 2 {
+            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            h = clone(g1.last);
+            g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(destType)) }, get(args, 1));
+            s = clone(g2.last);
+            g3 = ins(g2, "tj", "call i64 @tersus_thread_join(i64 ".then(h).then(", i64 -1)"));
+            g4 = loadAt(g3, destType, s);
+            val = clone(g4.last);
+            g5 = emit(g4, "call void @tersus_addr_free(ptr ".then(s).then(")"));
+            return giving(g5, val);
+        };
         if op = 12 && n = 0 { return ins(g, "r", "call i64 @tersus_readByte()"); };
         if op = 16 && n = 0 { return ins(g, "l", "call i64 @tersus_fileLoad()"); };
         if op = 19 && n = 0 { return ins(g, "t", "call i64 @tersus_fileStore()"); };
@@ -892,6 +904,72 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return copyWords(g11, target, room, bytes);
         };
         // an element that is a value held inline, of an array or of a list
+        if (op = 90 || op = 91) && n = 2 {
+            if !(ty is Type::TNamed) { return failG(g, "thread spawn destination is not a pair"); };
+            a0 = get(args, 0);
+            if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CFn) {
+                return failG(g, "thread spawn is missing its constant function callee");
+            };
+            callee = ((a0 as Operand::Const).value as Constant::CFn).name;
+            idx = sigIndex(cx, callee);
+            if idx < 0 || idx >= size(cx.sigs) { return failG(g, "thread spawn refers to unknown callee"); };
+            sig = get(cx.sigs, idx);
+            k = constructorG(g, cx, (ty as Type::TNamed).name);
+            if size(k.g.error.bytes) > 0 { return k.g; };
+            ctor = ctorAt(cx, k.i);
+            if size(ctor.fields) != 2 { return failG(k.g, "thread spawn destination is not a pair"); };
+            resBytes = if sig.hasReturn { bytesIn(cx, sig.returns) } else { 8 };
+            slotBytes = if resBytes > 8 { resBytes } else { 8 };
+            g1 = ins(k.g, "tslot", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(slotBytes)).then(")"));
+            slotPtr = clone(g1.last);
+            scoped = op = 91;
+            argTy = if size(sig.params) > 0 { clone(get(sig.params, 0)) } else { Type::TInt };
+            argBytes = if scoped { 8 } else if size(sig.params) > 0 { bytesIn(cx, argTy) } else { 8 };
+            payloadBytes = if argBytes > 8 { argBytes } else { 8 };
+            g2 = ins(g1, "tjob", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(8 + payloadBytes)).then(")"));
+            jobPtr = clone(g2.last);
+            g3 = emit(g2, "store ptr ".then(slotPtr).then(", ptr ").then(jobPtr).then(", align 8"));
+            g4 = ins(g3, "tpay", "getelementptr i8, ptr ".then(jobPtr).then(", i64 8"));
+            payPtr = clone(g4.last);
+            g5 = g4;
+            if size(sig.params) > 0 {
+                if scoped {
+                    g5 = operandValue(g5, cx, f, Type::TRef { inner: Box::new(clone(argTy)) }, get(args, 1));
+                    g5 = emit(g5, "store ptr ".then(clone(g5.last)).then(", ptr ").then(payPtr).then(", align 8"));
+                } else if isAggregate(argTy) {
+                    g5 = operandAddress(g5, cx, f, argTy, get(args, 1));
+                    srcAddr = clone(g5.last);
+                    nb = bytesIn(cx, argTy);
+                    if nb > 0 { g5 = copyWords(g5, payPtr, srcAddr, nb); };
+                } else {
+                    g5 = operandValue(g5, cx, f, argTy, get(args, 1));
+                    av = clone(g5.last);
+                    g5 = storeAt(g5, argTy, payPtr, av);
+                };
+            };
+            g6 = ins(g5, "tji", "ptrtoint ptr ".then(jobPtr).then(" to i64"));
+            ji = clone(g6.last);
+            tramp = threadTrampolineSymbol(scoped, callee);
+            g7 = ins(g6, "th", "call i64 @tersus_thread_spawn(ptr ".then(tramp).then(", i64 ").then(ji).then(", i64 -1)"));
+            hVal = clone(g7.last);
+            g8 = freeOld(g7, cx, dropsOld, ty, dest);
+            g9 = ins(g8, "tp0", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 0))));
+            p0 = clone(g9.last);
+            g10 = emit(g9, "store i64 ".then(hVal).then(", ptr ").then(p0));
+            g11 = ins(g10, "tp1", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 1))));
+            p1 = clone(g11.last);
+            return emit(g11, "store ptr ".then(slotPtr).then(", ptr ").then(p1));
+        };
+        if op = 92 && n = 2 {
+            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            h = clone(g1.last);
+            g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(ty)) }, get(args, 1));
+            s = clone(g2.last);
+            g3 = ins(g2, "tj", "call i64 @tersus_thread_join(i64 ".then(h).then(", i64 -1)"));
+            g4 = freeOld(g3, cx, dropsOld, ty, dest);
+            g5 = copyWords(g4, target, s, bytes);
+            return emit(g5, "call void @tersus_addr_free(ptr ".then(s).then(")"));
+        };
         if op = 3 && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 1));
             index = clone(g1.last);

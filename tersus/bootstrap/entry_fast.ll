@@ -83,7 +83,9 @@ entry:
 define i64 @tersus_thread_spawn(ptr %fn, i64 %arg, i64 %mode) nounwind {
 entry:
     %is_linux = icmp eq i64 %mode, 0
-    br i1 %is_linux, label %do_linux, label %fail
+    %is_auto = icmp eq i64 %mode, -1
+    %use_linux = or i1 %is_linux, %is_auto
+    br i1 %use_linux, label %do_linux, label %fail
 do_linux:
     %dm = call i64 @tersus_rt_mark_threads_started()
     %ctrl = call i64 @tersus_linux_thread_alloc_stack()
@@ -115,8 +117,10 @@ fail:
 define i64 @tersus_thread_join(i64 %handle, i64 %mode) nounwind {
 entry:
     %is_linux = icmp eq i64 %mode, 0
+    %is_auto = icmp eq i64 %mode, -1
+    %use_linux = or i1 %is_linux, %is_auto
     %ok = icmp ne i64 %handle, 0
-    %go = and i1 %is_linux, %ok
+    %go = and i1 %use_linux, %ok
     br i1 %go, label %do_join, label %zero
 do_join:
     %r = call i64 @tersus_linux_thread_join(i64 %handle)

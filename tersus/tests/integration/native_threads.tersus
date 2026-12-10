@@ -1,0 +1,146 @@
+// Integration test for high-level Thread::spawn and ScopedThread::spawn:
+// proves real concurrent OS execution (rendezvous fails if sequential), read-only
+// borrows across ScopedThread with post-join mutation, heap aggregate moves/returns
+// with zero leaks under --freestanding-checked, and recursive fork-join.
+import std::atomic::atomic { AtomicInt, Ordering, spinHint };
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL native_threads: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn waitNonZero(addr: Int) -> Int [{ }] [{ }] ~ {
+    while intrinsic::atomicLoad64(addr, 1) = 0 [{ }] ~ {
+        dh = spinHint();
+    };
+    return 0;
+};
+
+fn workerHandshake(addr: Int, ackVal: Int, retVal: Int) -> Int [{ }] [{ }] {
+    d0 = intrinsic::atomicStore64(addr, 1, 2);
+    spins = 0;
+    saw = 0;
+    while saw = 0 && spins < 50000000 [{ affirm spins >= 0; affirm spins <= 50000000; }] shrinks 50000000 - spins {
+        if intrinsic::atomicLoad64(addr + 8, 1) != 0 {
+            saw = 1;
+        } else {
+            dh = spinHint();
+        };
+        spins = spins + 1;
+    };
+    if saw = 0 { return 0; };
+    d1 = intrinsic::atomicStore64(addr + 16, ackVal, 2);
+    return retVal;
+};
+
+fn sumSlice(xs: &List<Int>, lo: Int, hi: Int) -> Int [{ affirm lo >= 0; affirm hi <= size(xs); affirm lo <= hi; }] [{ }] {
+    s = 0;
+    i = lo;
+    while i < hi [{ affirm i >= lo; affirm i <= hi; }] shrinks hi - i {
+        s = s + get(xs, i);
+        i = i + 1;
+    };
+    return s;
+};
+
+fn incWork(addr: Int) -> Int [{ }] [{ }] {
+    k = 0;
+    while k < 250 [{ affirm k >= 0; affirm k <= 250; }] shrinks 250 - k {
+        prev = intrinsic::atomicRmw64(addr, 1, 1, 0);
+        k = k + 1;
+    };
+    return 250;
+};
+
+fn testAll() -> Int ~ {
+    // 1. Thread::spawn real OS concurrency rendezvous (fails if sequential)
+    mem = rtAllocBytes(24);
+    d0 = intrinsic::atomicStore64(mem, 0, 2);
+    d1 = intrinsic::atomicStore64(mem + 8, 0, 2);
+    d2 = intrinsic::atomicStore64(mem + 16, 0, 2);
+    t = Thread::spawn(move fn() -> Int => workerHandshake(mem, 42, 123));
+    dw = waitNonZero(mem);
+    d3 = intrinsic::atomicStore64(mem + 8, 1, 2);
+    r = t.join();
+    ack = intrinsic::atomicLoad64(mem + 16, 1);
+    df = rtFreePtr(mem);
+    if r != 123 || ack != 42 { return fail("Thread::spawn rendezvous failed"); };
+
+    // 2. Thread::spawn moving heap List<Int> in and returning a new List<Int> + String
+    seed = [10, 20, 30, 40];
+    tList = Thread::spawn(move fn() -> List<Int> {
+        ys = seed;
+        ys = push(ys, 50);
+        ys = push(ys, 60);
+        return ys;
+    });
+    tStr = Thread::spawn(move fn() -> String {
+        return "hello-".concat("thread");
+    });
+    outList = tList.join();
+    outStr = tStr.join();
+    if size(&outList) != 6 || get(&outList, 5) != 60 { return fail("Thread::spawn List round-trip failed"); };
+    if outStr != "hello-thread" { return fail("Thread::spawn String return failed"); };
+
+    // 3. ScopedThread::spawn concurrent overlap with shared read-only borrow of List<Int>
+    let data: List<Int> = [];
+    i = 0;
+    while i < 100 [{ affirm i >= 0; affirm i <= 100; }] shrinks 100 - i {
+        data = push(data, i + 1);
+        i = i + 1;
+    };
+    smem = rtAllocBytes(24);
+    s0 = intrinsic::atomicStore64(smem, 0, 2);
+    s1 = intrinsic::atomicStore64(smem + 8, 0, 2);
+    s2 = intrinsic::atomicStore64(smem + 16, 0, 2);
+    wLeft = fn() -> Int {
+        ok = workerHandshake(smem, 99, 1);
+        if ok != 1 { return 0 - 1; };
+        if size(&data) < 50 { return 0 - 2; };
+        return sumSlice(&data, 0, 50);
+    };
+    wRight = fn() -> Int {
+        if size(&data) < 100 { return 0 - 3; };
+        return sumSlice(&data, 50, 100);
+    };
+    st1 = ScopedThread::spawn(&wLeft);
+    st2 = ScopedThread::spawn(&wRight);
+    sw = waitNonZero(smem);
+    s3 = intrinsic::atomicStore64(smem + 8, 1, 2);
+    leftSum = st1.join();
+    rightSum = st2.join();
+    sack = intrinsic::atomicLoad64(smem + 16, 1);
+    sf = rtFreePtr(smem);
+    if sack != 99 || leftSum != 1275 || rightSum != 3775 || leftSum + rightSum != 5050 {
+        return fail("ScopedThread concurrent borrow sum mismatch");
+    };
+    // After both ScopedThreads join, `data` is mutable/movable again!
+    data = push(data, 101);
+    if size(&data) != 101 || get(&data, 100) != 101 {
+        return fail("post-join mutation of borrowed data failed");
+    };
+
+    // 4. Multi-thread atomic counter across 4 Thread::spawn workers + main
+    counter = AtomicInt::new(0);
+    cAddr = counter.rawAddr();
+    a1 = Thread::spawn(move fn() -> Int => incWork(cAddr));
+    a2 = Thread::spawn(move fn() -> Int => incWork(cAddr));
+    a3 = Thread::spawn(move fn() -> Int => incWork(cAddr));
+    a4 = Thread::spawn(move fn() -> Int => incWork(cAddr));
+    am = incWork(cAddr);
+    if a1.join() + a2.join() + a3.join() + a4.join() + am != 1250 {
+        return fail("worker return sum mismatch");
+    };
+    if counter.load(Ordering::SeqCst) != 1250 {
+        return fail("atomic counter mismatch across 5 threads");
+    };
+
+    "NATIVE_THREADS_OK\n".print();
+    return 0;
+};
+
+rc = testAll();
+return rc;

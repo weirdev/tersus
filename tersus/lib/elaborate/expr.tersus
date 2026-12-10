@@ -1144,6 +1144,77 @@ fn ghostExpr(st: St, name: String, index: Int, key: String, funct: Int, args: &L
 };
 
 // Addr::alloc(n), Addr::get(p, i, b), Block::split(b, i), ...: the operations on addresses and permissions
+fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
+    if st.inGhost { return typeError(st, "a thread cannot be spawned in a proof"); };
+    if size(inferred0) != 1 { return typeError(st, "thread spawn expects one callable argument"); };
+    isScoped = key = "SpawnScoped";
+    arg0 = get(inferred0, 0);
+    st = zonk(st, head(&arg0.types));
+    argTy = st.ty;
+    if isScoped && tyAt(st, argTy).kind != 10 {
+        return typeError(st, "intrinsic::spawnScoped expects a shared reference to a callable");
+    };
+    inner = if isScoped { unrefOf(st, argTy) } else { argTy };
+    x = tyAt(st, inner);
+    owner = "";
+    if x.kind = 12 {
+        owner = parameterOwner(&x.name);
+    } else {
+        st = ownerOfValue(st, "call", inner);
+        if st.status != 0 { return st; };
+        owner = firstText(&st.names);
+    };
+    if size(owner.bytes) = 0 {
+        return typeError(st, "thread spawn requires a callable implementing FnOnce/Fn");
+    };
+    traitName = "";
+    for e in HashMap::entries(&st.traitFns) {
+        if HashMap::contains(&st.implArgs, pairKey(&e.key, &owner)) && traitFnNamed(st, &e.value, "call") >= 0 {
+            if isScoped {
+                if size(e.key.bytes) > 3 && e.key.slice(0, 3) = "Fn$" { traitName = clone(e.key); };
+            } else {
+                if size(e.key.bytes) > 7 && e.key.slice(0, 7) = "FnOnce$" {
+                    traitName = clone(e.key);
+                } else if size(traitName.bytes) = 0 && ((size(e.key.bytes) > 3 && e.key.slice(0, 3) = "Fn$") || (size(e.key.bytes) > 6 && e.key.slice(0, 6) = "FnMut$")) {
+                    traitName = clone(e.key);
+                };
+            };
+        };
+    };
+    if size(traitName.bytes) = 0 {
+        if isScoped { return typeError(st, "intrinsic::spawnScoped requires a callable implementing Fn() -> T"); };
+        return typeError(st, "intrinsic::spawnOwned requires a callable implementing FnOnce() -> T");
+    };
+    calleeName = implFunctionName(&owner, &traitName, "call");
+    st = callResolved(st, clone(calleeName), inferred0);
+    if st.status != 0 { return st; };
+    callTe = clone(st.te);
+    callRetT = head(&callTe.types);
+    coercedArgTypes = [];
+    if size(&callTe.types) > 1 {
+        for ti in 1..size(&callTe.types) { coercedArgTypes = push(coercedArgTypes, get(&callTe.types, ti)); };
+    };
+    callExpr = exprOf(st, callTe.node);
+    coercedArgNode = arg0.node;
+    if callExpr is AstExpression::F {
+        cargs = listItems(&st.nodes, (callExpr as AstExpression::F).xs);
+        if size(&cargs) = 1 { coercedArgNode = get(&cargs, 0); };
+    };
+    st = simpleTy(st, 0);
+    intTy = st.ty;
+    st = wrapTy(st, 7, callRetT);
+    addrTy = st.ty;
+    pairParts = push(push([], intTy), addrTy);
+    st = tupleType(st, &pairParts);
+    resultT = st.ty;
+    st = emitVar(st, calleeName);
+    calleeNode = st.nid;
+    spawnTes = push(push([], TE { node: calleeNode, types: push([], intTy) }), TE { node: coercedArgNode, types: coercedArgTypes });
+    argNodes = push(push([], calleeNode), coercedArgNode);
+    st = emitBuiltinCall(st, key, &argNodes);
+    return typed(st, st.nid, resultT, &spawnTes);
+};
+
 fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     st = inferAll(st, args);
     if st.status != 0 { return st; };
@@ -1152,6 +1223,7 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
     ft = st.ty;
     key = builtinKindAt(st, index);
+    if key = "SpawnOwned" || key = "SpawnScoped" { return spawnTaskCall(st, key, &inferred0); };
     mutation = isListMutationBuiltin(&key);
     swap = key = "MemReplace";
     if mutation && st.inGhost { return typeError(st, "a mutable List operation cannot be used in a proof"); };

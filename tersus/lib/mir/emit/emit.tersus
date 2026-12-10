@@ -1,12 +1,12 @@
 import std::core::types { Option };
-import mir::emit::types { closeTypes, contextOf, dropSymbol, functionSymbol, storageOf, isExtern, isNumberWord, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, resultStruct, slotsOf };
+import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbol, storageOf, isExtern, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
 import mir::emit::values { Gen, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::support::support { noStrings, showInt, renderType, isAggregate, sizedArray };
 import data::codec::codec { Type, Token, Parsed, tokenize, isWord };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
-import mir::reader::reader { TypeDecl, Function, Program, Statement, Rvalue, programAt, readLines, storageProblemIn };
+import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue, programAt, readLines, storageProblemIn };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
 import mir::ownership::fused { isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit };
 import mir::opt::opt { optimizeProgram, isOptimizeRequest, runOptimize };
@@ -309,6 +309,130 @@ fn cloneRoots(program: &Program) -> List<Type> ~ {
     return out;
 };
 
+struct ThreadTrampKey { scoped: Bool, callee: String };
+impl Clone for ThreadTrampKey { };
+
+fn hasTrampKey(keys: &List<ThreadTrampKey>, scoped: Bool, callee: &String) -> Bool [{ }] [{ }] {
+    for k in keys {
+        if k.scoped = scoped && k.callee = callee { return true; };
+    };
+    return false;
+};
+
+fn collectTrampKeysFn(f: &Function, acc: List<ThreadTrampKey>) -> List<ThreadTrampKey> ~ {
+    out = acc;
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
+                lo = (st as Statement::Assign).rv as Rvalue::ListOp;
+                if (lo.op = 90 || lo.op = 91) && size(lo.args) = 2 {
+                    a0 = get(&lo.args, 0);
+                    if a0 is Operand::Const && (a0 as Operand::Const).value is Constant::CFn {
+                        cname = clone(((a0 as Operand::Const).value as Constant::CFn).name);
+                        scoped = lo.op = 91;
+                        if !hasTrampKey(&out, scoped, &cname) {
+                            out = push(out, ThreadTrampKey { scoped: scoped, callee: cname });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn emitThreadTrampoline(cx: &Ctx, key: &ThreadTrampKey) -> List<String> ~ {
+    idx = sigIndex(cx, &key.callee);
+    if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
+    sig = get(cx.sigs, idx);
+    target = functionSymbol(&key.callee);
+    tramp = threadTrampolineSymbol(key.scoped, &key.callee);
+    out = noStrings();
+    out = push(out, "define internal i64 ".then(tramp).then("(i64 %job_i64) nounwind {"));
+    out = push(out, "entry:");
+    out = push(out, "    %job = inttoptr i64 %job_i64 to ptr");
+    out = push(out, "    %slot = load ptr, ptr %job, align 8");
+    out = push(out, "    %payload = getelementptr i8, ptr %job, i64 8");
+    argText = "";
+    if size(sig.params) = 0 {
+        out = push(out, "    call void @tersus_addr_free(ptr %job)");
+    } else {
+        argTy = get(sig.params, 0);
+        argIsPtr = size(sig.ptrs) > 0 && get(sig.ptrs, 0);
+        if key.scoped {
+            out = push(out, "    %fref = load ptr, ptr %payload, align 8");
+            out = push(out, "    call void @tersus_addr_free(ptr %job)");
+            if argIsPtr {
+                argText = "ptr %fref";
+            } else if isRegAggregate(cx, argTy) {
+                rt = regAggregateText(cx, argTy);
+                out = push(out, "    %aval = load ".then(rt).then(", ptr %fref"));
+                argText = rt.then(" %aval");
+            } else if isAggregate(argTy) {
+                argText = "ptr %fref";
+            } else {
+                at = llvmType(argTy).text;
+                out = push(out, "    %aval = load ".then(at).then(", ptr %fref"));
+                argText = at.then(" %aval");
+            };
+        } else if isRegAggregate(cx, argTy) && !argIsPtr {
+            rt = regAggregateText(cx, argTy);
+            out = push(out, "    %aval = load ".then(rt).then(", ptr %payload"));
+            out = push(out, "    call void @tersus_addr_free(ptr %job)");
+            argText = rt.then(" %aval");
+        } else if isAggregate(argTy) {
+            ns = slotsIn(cx, argTy);
+            nb = bytesIn(cx, argTy);
+            out = push(out, "    %abuf = alloca [".then(showInt(ns)).then(" x i64]"));
+            if nb > 0 {
+                out = push(out, "    call void @llvm.memcpy.p0.p0.i64(ptr %abuf, ptr %payload, i64 ".then(showInt(nb)).then(", i1 false)"));
+            };
+            out = push(out, "    call void @tersus_addr_free(ptr %job)");
+            argText = "ptr %abuf";
+        } else {
+            at = llvmType(argTy).text;
+            out = push(out, "    %aval = load ".then(at).then(", ptr %payload"));
+            out = push(out, "    call void @tersus_addr_free(ptr %job)");
+            if argIsPtr {
+                out = push(out, "    %abuf = alloca ".then(at));
+                out = push(out, "    store ".then(at).then(" %aval, ptr %abuf"));
+                argText = "ptr %abuf";
+            } else {
+                argText = at.then(" %aval");
+            };
+        };
+    };
+    if !sig.hasReturn {
+        out = push(out, "    call void ".then(target).then("(").then(argText).then(")"));
+    } else if isRegAggregate(cx, sig.returns) {
+        rt = regAggregateText(cx, sig.returns);
+        out = push(out, "    %rv = call ".then(rt).then(" ").then(target).then("(").then(argText).then(")"));
+        out = push(out, "    store ".then(rt).then(" %rv, ptr %slot"));
+    } else if isAggregate(sig.returns) {
+        sretArgs = if size(argText.bytes) > 0 { "ptr %slot, ".then(argText) } else { "ptr %slot" };
+        out = push(out, "    call void ".then(target).then("(").then(sretArgs).then(")"));
+    } else {
+        rt = llvmType(sig.returns).text;
+        out = push(out, "    %rv = call ".then(rt).then(" ").then(target).then("(").then(argText).then(")"));
+        out = push(out, "    store ".then(rt).then(" %rv, ptr %slot"));
+    };
+    out = push(out, "    ret i64 0");
+    out = push(out, "}");
+    out = push(out, "");
+    return out;
+};
+
+fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
+    keys = [];
+    for f in &program.functions { keys = collectTrampKeysFn(f, keys); };
+    keys = collectTrampKeysFn(&program.entry, keys);
+    out = noStrings();
+    for k in &keys {
+        for l in emitThreadTrampoline(cx, k) { out = push(out, clone(l)); };
+    };
+    return out;
+};
+
 // The whole IR of the program: the declarations, the functions in order,
 // main, and the entry point
 fn ir(programIn: &Program) -> EmitResult ~ {
@@ -344,6 +468,7 @@ fn ir(programIn: &Program) -> EmitResult ~ {
     for l in dropRangeFunctions(opt.types, &opt, rangeClosed) { lines = push(lines, clone(l)); };
     for l in cloneFunctions(cx, cloneClosed) { lines = push(lines, clone(l)); };
     for l in printFunctions(opt.types, &cx.storage, printClosed) { lines = push(lines, clone(l)); };
+    for l in threadTrampolineFunctions(&cx, &opt) { lines = push(lines, clone(l)); };
     for l in e.lines { lines = push(lines, clone(l)); };
     lines = push(lines, "");
     return EmitResult { ok: true, error: "", lines: lines, types: closed };
@@ -365,6 +490,7 @@ fn outline(program: &Program) -> EmitResult ~ {
     for l in dropFunctions(program.types, program, closed) { lines = push(lines, clone(l)); };
     for l in cloneFunctions(cx, closed) { lines = push(lines, clone(l)); };
     for l in printFunctions(program.types, &cx.storage, closed) { lines = push(lines, clone(l)); };
+    for l in threadTrampolineFunctions(&cx, program) { lines = push(lines, clone(l)); };
     for l in entry.lines { lines = push(lines, clone(l)); };
     lines = push(lines, "");
     return EmitResult { ok: true, error: "", lines: lines, types: closed };
