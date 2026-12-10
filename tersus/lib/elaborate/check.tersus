@@ -1,4 +1,4 @@
-import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
+import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
 import data::codec::codec { Type, catStrings };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
@@ -8,7 +8,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
 import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
 import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, templateOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -119,6 +119,11 @@ fn scopeStatement(st: St, s: Int) -> St ~ {
         st = localScopes(st, &body);
         st = St { localNames: outer, ..st };
         return emit(st, AstNode::Statement { value: AstStatement::ImplDef { traitName: a.traitName, args: a.args, n: a.n, ty: a.ty, bs: a.bs, xs: st.nid } });
+    };
+    if stmt is AstStatement::AttrDef {
+        a = stmt as AstStatement::AttrDef;
+        st = scopeStatement(st, a.s);
+        return emit(st, AstNode::Statement { value: AstStatement::AttrDef { attrs: a.attrs, s: st.nid } });
     };
     if stmt is AstStatement::BoundedDef {
         a = stmt as AstStatement::BoundedDef;
@@ -363,8 +368,81 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     return St { te: TE { node: st.nid, types: types }, ..st };
 };
 
+fn readAstAttrs(nodes: &List<AstNode>, attrsId: Int) -> List<DeclAttr> ~ {
+    out = [];
+    for aid in listItems(nodes, attrsId) {
+        nd = nodeIn(nodes, aid);
+        if nd is AstNode::Attr {
+            av = (nd as AstNode::Attr).value;
+            aname = nameText(nodes, av.n);
+            argKind = 0;
+            argText = "";
+            match av.arg {
+                AstAttrArg::NoArg => { argKind = 0; argText = ""; },
+                AstAttrArg::StrArg { v: sv } => { argKind = 1; argText = nameText(nodes, sv); },
+                AstAttrArg::IdentArg { n: id } => { argKind = 2; argText = nameText(nodes, id); },
+            };
+            out.push(DeclAttr { name: aname, argKind: argKind, arg: argText });
+        };
+    };
+    return out;
+};
+
+fn attrTargetName(nodes: &List<AstNode>, s: Int) -> String ~ {
+    stmt = stmtOfNodes(nodes, s);
+    if stmt is AstStatement::AttrDef { return attrTargetName(nodes, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::BoundedDef { return attrTargetName(nodes, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::StructDef { return nameText(nodes, (stmt as AstStatement::StructDef).n); };
+    if stmt is AstStatement::EnumDef { return nameText(nodes, (stmt as AstStatement::EnumDef).n); };
+    if stmt is AstStatement::GenericEnumDef { return nameText(nodes, (stmt as AstStatement::GenericEnumDef).n); };
+    if stmt is AstStatement::TraitDef { return nameText(nodes, (stmt as AstStatement::TraitDef).n); };
+    if stmt is AstStatement::Assign { return nameText(nodes, (stmt as AstStatement::Assign).n); };
+    if stmt is AstStatement::AxiomDef { return nameText(nodes, (stmt as AstStatement::AxiomDef).n); };
+    if stmt is AstStatement::ProofDef { return nameText(nodes, (stmt as AstStatement::ProofDef).n); };
+    if stmt is AstStatement::PredDef { return nameText(nodes, (stmt as AstStatement::PredDef).n); };
+    return "";
+};
+
+fn stmtOfNodes(nodes: &List<AstNode>, s: Int) -> AstStatement ~ {
+    node = nodeIn(nodes, s);
+    if node is AstNode::Statement { return clone((node as AstNode::Statement).value); };
+    return AstStatement::Mark { line: 0, col: 0 };
+};
+
+fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
+    if size(targetName.bytes) = 0 { return st; };
+    parsed = readAstAttrs(&st.nodes, attrsNode);
+    if size(&parsed) = 0 { return st; };
+    existing = HashMap::lookup(&st.declAttrs, targetName, []);
+    for a in &parsed { existing.push(clone(a)); };
+    st.declAttrs.insert(clone(targetName), existing);
+    return st;
+};
+
 fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     stmt = stmtOf(st, s);
+    if stmt is AstStatement::PredDef {
+        return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
+    };
+    if stmt is AstStatement::AttrDef {
+        if !top { return fail(st, "Type error: attributes can only be written on top-level declarations"); };
+        ad = stmt as AstStatement::AttrDef;
+        target = attrTargetName(&st.nodes, ad.s);
+        st = recordDeclAttrs(st, ad.attrs, &target);
+        innerStmt = stmtOf(st, ad.s);
+        st = checkItem(st, top, ad.s);
+        if st.status != 0 { return st; };
+        if !(innerStmt is AstStatement::ImplDef) && !(innerStmt is AstStatement::TraitDef) && !(innerStmt is AstStatement::BoundedDef) && !(innerStmt is AstStatement::PredDef) {
+            outs = clone(st.outs);
+            if size(&outs) > 0 {
+                firstOut = get(&outs, 0);
+                st = emit(st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: firstOut } });
+                outs.set(0, st.nid);
+                return St { outs: outs, ..st };
+            };
+        };
+        return st;
+    };
     if stmt is AstStatement::TraitDef {
         if !top { return fail(st, "Type error: a trait can only be defined at the top of the program"); };
         td = stmt as AstStatement::TraitDef;
@@ -464,6 +542,8 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::TraitDef { n: n, ps: ps, fs: fs } => { return fail(st, "Type error: a trait can only be defined at the top of the program"); },
         AstStatement::ImplDef { traitName: tn, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return fail(st, "Type error: an impl can only be written at the top of the program"); },
         AstStatement::BoundedDef { bs: bs, s: inner } => { return fail(st, "Type error: a function with bounds on its types cannot be written in a block"); },
+        AstStatement::AttrDef { attrs: attrs, s: inner } => { return fail(st, "Type error: attributes can only be written on top-level declarations"); },
+        AstStatement::PredDef { n: n, ps: ps, vs: vs } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
         AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig } => { return fail(st, "Type error: an instance record is written by the elaborator, not by a program"); },
         AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return checkStatementPackLoop(st, i, a, p, lo, hi, take, inv, xs); },
     };
@@ -689,7 +769,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     beforeInvariant = clone(st.scopes);
     st = checkValidations(st, vs);
     if st.status != 0 { return st; };
-    invariant = st.nid;
+    invNode = st.nid;
     st = St { scopes: beforeInvariant, ..st };
     st = resolveTermination(st, t);
     if st.status != 0 { return st; };
@@ -702,7 +782,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     if st.status != 0 { return st; };
     body = clone(st.te);
     st = joinBranchReferences(st, &beforeLoopBody);
-    st = emit(st, AstNode::Statement { value: AstStatement::While { e: cond.node, vs: invariant, t: term, xs: body.node } });
+    st = emit(st, AstNode::Statement { value: AstStatement::While { e: cond.node, vs: invNode, t: term, xs: body.node } });
     types = clone(cond.types);
     for ty in &body.types { types.push(ty); };
     return St { te: TE { node: st.nid, types: types }, ..st };
@@ -1623,7 +1703,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     beforeInvariant = clone(st.scopes);
     st = checkValidations(st, inv);
     if st.status != 0 { return st; };
-    invariant = st.nid;
+    invNode = st.nid;
     st = St { scopes: beforeInvariant, ..st };
     outerReadOnly = clone(st.readOnly);
     outerIndexNames = clone(st.packIndexNames);
@@ -1658,7 +1738,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     pNode = st.nid;
     // (a loop over a lent pack reads its elements, however it is written)
     takes = take && !st.packLent;
-    st = emit(st, AstNode::Statement { value: AstStatement::PackLoop { i: iNode, a: aNode, p: pNode, lo: loTE.node, hi: hiTE.node, take: takes, inv: invariant, xs: body.node } });
+    st = emit(st, AstNode::Statement { value: AstStatement::PackLoop { i: iNode, a: aNode, p: pNode, lo: loTE.node, hi: hiTE.node, take: takes, inv: invNode, xs: body.node } });
     types = [elementTy];
     for t in &loTE.types { types.push(t); };
     for t in &hiTE.types { types.push(t); };
@@ -1785,6 +1865,7 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
             || stmt is AstStatement::GhostFnDef || stmt is AstStatement::Dissolve
             || stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef
             || stmt is AstStatement::TraitDef || stmt is AstStatement::ImplDef || stmt is AstStatement::BoundedDef
+            || stmt is AstStatement::AttrDef || stmt is AstStatement::PredDef
             || stmt is AstStatement::Instance {
             // declarations, markers, and proof statements are always allowed
         } else if stmt is AstStatement::Assign {

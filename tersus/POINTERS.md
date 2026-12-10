@@ -19,7 +19,7 @@ The permission is a value, so the validator's model survives. A write takes the 
 - no element is lost when a block is freed;
 - the permission to memory is exclusive.
 
-**What is unsafe is an assumption, not a pointer.** Code that uses addresses needs no mark, because what it does is proved. What cannot be proved is said with `assume`, `Block::assume` or the contract of an `extern fn`, and `tersus assumptions` lists them. Rust marks `unsafe fn` because its caller has to uphold something the compiler cannot check; in Tersus that something is an input contract, which the caller proves. So no function is marked.
+**What is unsafe is an assumption, not a pointer.** Code that uses addresses needs no mark, because what it does is proved. What cannot be proved is said with `assume`, `Block::assumeRaw` or the contract of an `extern fn`, and `tersus assumptions` lists them. Rust marks `unsafe fn` because its caller has to uphold something the compiler cannot check; in Tersus that something is an input contract, which the caller proves. So no function is marked.
 
 ## Design choices
 
@@ -150,7 +150,7 @@ A block comes from one of these, and from nothing else:
 | `Block::split` and `Block::join` of blocks the program holds | yes |
 | `Block::cast` of a block the program holds | yes, when the layouts match (below) |
 | a ghost field or tuple part of a value that is taken apart | yes: it is a move |
-| `Block::assume(p, n)` | no: an assumption |
+| `Block::assumeRaw(p, n)` | no: an assumption |
 | `Block::assumeShared(p, n)` | no: an assumption for initialized slots holding shared references to scalars |
 | the contract of an `extern fn` that returns one | no: an assumption; the slot type must not hold references |
 
@@ -216,7 +216,7 @@ What the validator cannot prove, a program says explicitly:
 | Form | What is assumed |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
-| `Block::assume(p, n)` | a whole block of `n` slots of `T` at `p`, with a new origin and no slot filled, for memory the program did not allocate |
+| `Block::assumeRaw(p, n)` | a whole block of `n` slots of `T` at `p`, with a new origin and no slot filled, for memory the program did not allocate |
 | `Block::assumeShared(p, n)` | a whole, exclusively owned slot buffer at `p` with `n` initialized shared references to immutable scalars that live for the whole program |
 | `extern fn` | the contract of a function with no body that the emitter declares (step 30: `write`, `exit`, the system's allocator, a C library) |
 | `axiom` | a rule of proof, as now |
@@ -244,16 +244,16 @@ This operation admits only shared references to scalars (`Int`, `Bool`, `Byte`
 and fixed-width integers). There is no corresponding import operation for
 mutable, nested or abstract reference types. Use ordinary `Addr::get` and
 `Addr::take` afterwards; the usual bounds, initialization and permission checks
-still apply. An ordinary `Block::assume` starts with empty slots. A separate
+still apply. An ordinary `Block::assumeRaw` starts with empty slots. A separate
 `assume` about `filled` remains unchecked trust; it does not record where any
 reference came from. Reference-free imports do not need the new operation.
 
 **What needs an assumption, at first:**
 
-- **Memory that `alloc` did not make**: from C, the system, `mmap`, memory-mapped I/O. Use `Block::assume` for empty slots or `Block::assumeShared` for the initialized shared-reference layout above. Foreign functions still cannot supply a reference-bearing permission directly.
+- **Memory that `alloc` did not make**: from C, the system, `mmap`, memory-mapped I/O. Use `Block::assumeRaw` for empty slots or `Block::assumeShared` for the initialized shared-reference layout above. Foreign functions still cannot supply a reference-bearing permission directly.
 - **Shared memory that is written**: a reference count over a mutable value, or memory shared between threads. Shared memory that is only read can be proved later with fractional permissions (a permission split into read-only parts that join back).
 - **Reinterpretation** beyond what `Block::cast` checks.
-- **A structure spread over many blocks**, such as a linked list of nodes allocated one by one. Each node has its own permission, so the structure needs a ghost collection of permissions (Verus uses ghost maps). Until that exists, a structure inside one block is proved (an arena, where links are indexes into the same block), and one over many blocks uses `Block::assume`.
+- **A structure spread over many blocks**, such as a linked list of nodes allocated one by one. Each node has its own permission, so the structure needs a ghost collection of permissions (Verus uses ghost maps). Until that exists, a structure inside one block is proved (an arena, where links are indexes into the same block), and one over many blocks uses `Block::assumeRaw`.
 
 ## The library on top
 
@@ -376,7 +376,7 @@ Not every collection needs addresses. `Uninit<T>` is room for one `T` that may h
 4. **Ghost values**: ghost locals, parameters, fields and tuple parts, the check that they do not flow into runtime values, the linear check over them, and the erasure pass.
 5. **Layout in bytes**: 8-bit `Byte` and `Bool`, the fixed-width integers, C's rules for structs, in both emitters and the runtime. This is independent of 1 to 4 and can be done at any point before 6.
 6. **`Addr<T>` and `Block<T>`**: the types, the operations, the ghost functions and the two offset facts in the proof engine, split and join, the heap in `MirEval`, the emitters and runtime, `Buffer<T>`, `examples/addresses.tersus` (a buffer, a buffer split between two functions, and an arena-linked list, all proved), and a rejected program for each contract: read of an empty slot, write over a filled one, out of bounds, the permission of one block with the address of another, free of a part, join of blocks from two allocations, free with a slot filled, use after free, a view used after its block changed, a permission dropped.
-7. **Assumptions**: `assume`, `Block::assume`, `extern fn`, and `tersus assumptions`.
+7. **Assumptions**: `assume`, `Block::assumeRaw`, `extern fn`, and `tersus assumptions`.
 8. **Drops (step 26)**, then `StdList` on an address, then `Box` in the library (step 29).
 
 ## Changes to other documents
@@ -406,7 +406,7 @@ Built, as LANGUAGE.md (Tuples, Addresses and permissions, Linear types, Uninit, 
 4. **Ghost values**, by type: a value is ghost when its type is `Block<T>` (or a struct made only of them, as the tuple `Block::split` gives). `ghost` before a parameter, a field or a part of a tuple is checked to be before such a type. The ghost erasure (`lib/mir/mir_erase/mir_erase.tersus`, run by `MirHousekeeping`) runs after `validateProgram` and before everything else, as written above, and also checks that `Block::cast` is between slots laid out alike.
 5. **Layout in bytes**: `Byte` and `Bool` are 8 bits, the fixed-width integers `I8`, `I16`, `I32`, `U16` and `U32` exist (with `I32::from` and the others, and `toInt` to widen), structs use C's rules, an enum is a `U32` tag and its variant, and arrays are their elements (`Mir.layoutOf`, `Mir.fieldOffsets`). In both emitters a number is an `i64` in a register and its own width in memory; the runtime's descriptors hold a size in bytes and each field's offset, and `tersus_drop`, `tersus_clone`, `tersus_equal` and `tersus_print` walk values by them. The array that a frame can hold is still counted in words (8192), not in bytes.
 6. **`Addr<T>` and `Block<T>`**: the types, every operation of the tables above, the ghost functions, `Block::split`, `join`, `cast` and `assume`, the heap in `MirEval`, both emitters (an address is an `i64`) and the runtime (`tersus_addr_alloc`, `tersus_addr_resize`, `tersus_addr_free`, `tersus_drop_slots`), and `examples/addresses.tersus` with a buffer, a `Vec<T>` (`examples/vec.tersus` on an address), a buffer split between two functions and an arena-linked list, all proved; `TestPointers` has a rejected program for each contract.
-7. **Assumptions**: `assume e;`, `Block::assume`, `extern fn` (a function of C with no body: native code declares and calls it, `eval` refuses to, and its contract is assumed) and `tersus assumptions`.
+7. **Assumptions**: `assume e;`, `Block::assumeRaw`, `extern fn` (a function of C with no body: native code declares and calls it, `eval` refuses to, and its contract is assumed) and `tersus assumptions`.
 
 Where the built form differs from the text above:
 
