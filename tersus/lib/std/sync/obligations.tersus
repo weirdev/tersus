@@ -1,0 +1,285 @@
+// Phase 4 (CONCURRENCY_PROOFS.md): Linear ghost obligations for channels and condition
+// variables (blocking liveness & deadlock freedom via Chalice / Leino-Muller wait-order).
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { AtomicU32, Ordering };
+import std::sys::mem { memCopy };
+import std::sync::park { WaitBackend, defaultBackend, waitWordWith, wakeAllWith };
+import std::sync::locks { CondVar };
+import std::sync::ordered { Held, LevelTag, OrderedMutex, OrderedMutexGuard };
+
+// ---- Wait-order obligation debt tracker (zero runtime cost) ----
+
+// Tracks the minimum wait-level of any MustSend / MustSignal obligation currently owed by
+// this thread. When pending = 0, the thread owes no obligations and may wait at any level
+// strictly above held.maxLevel. When pending > 0, the thread may only wait at a level
+// strictly below minLevel (ruling out self-deadlock and cross-channel / condvar wait cycles).
+ghost linear struct OblDebt {
+    pending: Int,
+    minLevel: Int,
+};
+
+impl OblDebt {
+    ghost fn empty() -> Self [{ }] [{ affirm return.pending = 0; affirm return.minLevel = 0; }] {
+        return Self { pending: 0, minLevel: 0 };
+    };
+
+    ghost fn single(level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.pending = 1; affirm return.minLevel = level; }]
+    {
+        return Self { pending: 1, minLevel: level };
+    };
+
+    ghost fn add(self: Self, level: Int) -> Self
+        [{ affirm self.pending >= 0; affirm level > 0; }]
+        [{
+            affirm return.pending = self.pending + 1;
+            affirm self.pending = 0 => return.minLevel = level;
+            affirm self.pending > 0 => return.minLevel <= self.minLevel;
+            affirm self.pending > 0 => return.minLevel <= level;
+        }]
+    {
+        OblDebt { pending: p, minLevel: m } = self;
+        if p = 0 {
+            return Self { pending: 1, minLevel: level };
+        };
+        if level <= m {
+            return Self { pending: p + 1, minLevel: level };
+        };
+        return Self { pending: p + 1, minLevel: m };
+    };
+
+    ghost fn clearOne(self: Self) -> Self
+        [{ affirm self.pending = 1; }]
+        [{ affirm return.pending = 0; affirm return.minLevel = 0; }]
+    {
+        OblDebt { pending: ignoredP, minLevel: ignoredM } = self;
+        return Self { pending: 0, minLevel: 0 };
+    };
+
+    // Consume an empty OblDebt when a thread exits with all obligations discharged.
+    ghost fn finish(self: Self) -> Int [{ affirm self.pending = 0; }] [{ }] {
+        OblDebt { pending: ignoredP, minLevel: ignoredM } = self;
+        return 0;
+    };
+};
+
+// ---- Obligation-tracked Oneshot channel ----
+
+// Linear ghost obligation proving the holder MUST send on channel chId (at wait level `level`).
+// Because MustSend is linear, MirMoves rejects any code path (including early returns) that
+// drops or forgets to discharge it; termination (no `~`) guarantees discharge in finite steps.
+ghost linear struct MustSend<T> {
+    chId: Int,
+    level: Int,
+};
+
+// State: 0 = EMPTY, 1 = READY, 2 = WAITING
+struct OblOneshot<T> {
+    state: AtomicU32,
+    data: Addr<T>,
+    level: Int,
+    backend: WaitBackend,
+    ghost blk: Block<T>,
+} invariant [{
+    affirm base(blk) = data;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+    affirm level > 0;
+}];
+
+impl<T> Drop for OblOneshot<T> {
+    fn drop(self: Self) -> Int {
+        return Addr::free(self.data, Addr::dropValue(self.data, 0, self.blk));
+    };
+};
+
+impl<T> OblOneshot<T> {
+    // Create an obligation-tracked oneshot channel at wait level `level > 0`, returning
+    // both the shared channel handle and the linear ghost `MustSend<T>` obligation.
+    fn new(placeholder: T, level: Int) -> (Self, ghost MustSend<T>)
+        [{ affirm level > 0; }]
+        [{
+            affirm return.0.level = level;
+            affirm return.1.chId = Addr::toInt(return.0.data);
+            affirm return.1.level = level;
+        }]
+    {
+        (p, ghost b) = Addr::alloc(1);
+        ghost b = Addr::write(p, 0, placeholder, b);
+        ch = Self {
+            state: AtomicU32::new(0),
+            data: p,
+            level: level,
+            backend: defaultBackend(),
+            blk: b,
+        };
+        ghost obl = MustSend<T> { chId: Addr::toInt(p), level: level };
+        return (ch, ghost obl);
+    };
+
+    fn withBackend(placeholder: T, level: Int, backend: WaitBackend) -> (Self, ghost MustSend<T>)
+        [{ affirm level > 0; }]
+        [{
+            affirm return.0.level = level;
+            affirm return.1.chId = Addr::toInt(return.0.data);
+            affirm return.1.level = level;
+        }]
+    {
+        (p, ghost b) = Addr::alloc(1);
+        ghost b = Addr::write(p, 0, placeholder, b);
+        ch = Self {
+            state: AtomicU32::new(0),
+            data: p,
+            level: level,
+            backend: backend,
+            blk: b,
+        };
+        ghost obl = MustSend<T> { chId: Addr::toInt(p), level: level };
+        return (ch, ghost obl);
+    };
+
+    fn id(self: &Self) -> Int [{ }] [{ affirm return = Addr::toInt(self.data); }] {
+        return Addr::toInt(self.data);
+    };
+};
+
+impl<T: Copy> OblOneshot<T> {
+    // Send `val` and discharge the linear `MustSend<T>` obligation (terminating: no `~`).
+    fn send(self: &Self, val: T, ghost obl: MustSend<T>) -> Int
+        [{ affirm obl.chId = Addr::toInt(self.data); affirm obl.level = self.level; }]
+        [{ }]
+    {
+        MustSend { chId: ignoredId, level: ignoredLvl } = obl;
+        (tmp, ghost tb) = Addr::alloc(1);
+        ghost tb = Addr::write(tmp, 0, val, tb);
+        elemBytes = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+        if elemBytes > 0 {
+            d0 = memCopy(Addr::toInt(self.data), Addr::toInt(tmp), elemBytes);
+        };
+        ghost tb = Addr::dropValue(tmp, 0, tb);
+        d1 = Addr::free(tmp, tb);
+        prev = self.state.swap(1, Ordering::Release);
+        if prev = 2 {
+            d2 = wakeAllWith(self.backend, self.state.rawAddr());
+            return d1 + d2;
+        };
+        return d1;
+    };
+};
+
+impl<T: Clone> OblOneshot<T> {
+    // Wait for the value in strict wait-order:
+    //   1. `self.level > held.maxLevel` (cannot block while holding a lock at >= self.level)
+    //   2. `debt.pending > 0 => self.level < debt.minLevel` (cannot self-deadlock or form a wait cycle)
+    fn recv(self: &Self, ghost held: Held, ghost debt: OblDebt) -> (T, ghost Held, ghost OblDebt)
+        [{
+            affirm held.maxLevel >= 0;
+            affirm debt.pending >= 0;
+            affirm self.level > held.maxLevel;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{
+            affirm return.1.maxLevel = held.maxLevel;
+            affirm return.2.pending = debt.pending;
+            affirm return.2.minLevel = debt.minLevel;
+        }] ~
+    {
+        s = self.state.load(Ordering::Acquire);
+        while s = 0 || s = 2 [{ }] ~ {
+            if s = 0 {
+                m = self.state.compareExchange(0, 2, Ordering::Relaxed, Ordering::Acquire);
+                s = if m.ok { 2 } else { m.value };
+            };
+            if s = 2 {
+                d = waitWordWith(self.backend, self.state.rawAddr(), 2);
+                s = self.state.load(Ordering::Acquire);
+            };
+        };
+        val = clone(Addr::get(self.data, 0, self.blk));
+        return (val, ghost held, ghost debt);
+    };
+};
+
+// ---- Obligation-tracked Condition Variable ----
+
+// Linear ghost obligation proving the holder MUST signal condition variable cvId at `level`.
+ghost linear struct MustSignal {
+    cvId: Int,
+    level: Int,
+};
+
+struct OblCondVar {
+    cv: CondVar,
+    level: Int,
+} invariant [{
+    affirm level > 0;
+}];
+
+impl OblCondVar {
+    fn new(level: Int) -> Self [{ affirm level > 0; }] [{ affirm return.level = level; }] {
+        return Self { cv: CondVar::new(), level: level };
+    };
+
+    fn withBackend(level: Int, backend: WaitBackend) -> Self [{ affirm level > 0; }] [{ affirm return.level = level; }] {
+        return Self { cv: CondVar::withBackend(backend), level: level };
+    };
+
+    fn id(self: &Self) -> Int [{ }] [{ affirm return = Addr::toInt(self.cv.seq.addr); }] {
+        return Addr::toInt(self.cv.seq.addr);
+    };
+
+    // Reserve a linear signal obligation on this condition variable.
+    fn reserve(self: &Self) -> ghost MustSignal
+        [{ }]
+        [{ affirm return.cvId = Addr::toInt(self.cv.seq.addr); affirm return.level = self.level; }]
+    {
+        return ghost MustSignal { cvId: Addr::toInt(self.cv.seq.addr), level: self.level };
+    };
+
+    // Signal one waiter and discharge the linear `MustSignal` obligation (terminating: no `~`).
+    fn signalOne(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = Addr::toInt(self.cv.seq.addr); affirm obl.level = self.level; }]
+        [{ }]
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.cv.notifyOne();
+    };
+
+    // Wake all waiters and discharge the linear `MustSignal` obligation (terminating: no `~`).
+    fn signalAll(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = Addr::toInt(self.cv.seq.addr); affirm obl.level = self.level; }]
+        [{ }]
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.cv.notifyAll();
+    };
+
+    // Atomically release `guard`, wait on this condition variable, and reacquire `guard`,
+    // checking wait-order against any outer locks (`self.level > guard.prev.value`) and any
+    // pending obligations (`debt.pending > 0 => self.level < debt.minLevel`).
+    fn wait<T>(self: &Self, guard: OrderedMutexGuard<T>, ghost held: Held, ghost debt: OblDebt) -> (OrderedMutexGuard<T>, ghost Held, ghost OblDebt)
+        [{
+            affirm held.maxLevel = guard.level;
+            affirm guard.prev.value >= 0;
+            affirm debt.pending >= 0;
+            affirm self.level > guard.prev.value;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{
+            affirm return.0.lockAddr = guard.lockAddr;
+            affirm return.0.level = guard.level;
+            affirm return.0.prev.value = guard.prev.value;
+            affirm return.1.maxLevel = held.maxLevel;
+            affirm return.2.pending = debt.pending;
+            affirm return.2.minLevel = debt.minLevel;
+        }] ~
+    {
+        OrderedMutexGuard { tok: t, lockAddr: la, level: lv, prev: prevTag } = guard;
+        reacquired = self.cv.wait(t);
+        outGuard = OrderedMutexGuard<T> { tok: reacquired, lockAddr: la, level: lv, prev: prevTag };
+        return (outGuard, ghost held, ghost debt);
+    };
+};
