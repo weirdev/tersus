@@ -17,7 +17,7 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences,
+    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle,
     foreignSharedBlock, foreignBlockType, implOwner, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
     localTypeOf, placeTypeOf, projectedPlaceType
@@ -140,6 +140,7 @@ fn isPassThroughListOp(op: &String) -> Bool ~ {
     if op = "blockSplitHi" { return true; };
     if op = "blockJoin" { return true; };
     if op = "blockCast" { return true; };
+    if op = "spawnTask" { return true; };
     return false;
 };
 
@@ -237,16 +238,10 @@ fn listOpRoles(op: &String, ops: &List<List<Token>>) -> List<OpRole> ~ {
             OpRole { op: clone(get(ops, 1)), consume: true }
         ];
     };
-    if op = "spawnOwned" && n = 2 {
+    if op = "spawnTask" && n = 2 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: true }
-        ];
-    };
-    if op = "spawnScoped" && n = 2 {
-        return [
-            OpRole { op: clone(get(ops, 0)), consume: false },
-            OpRole { op: clone(get(ops, 1)), consume: false }
         ];
     };
     if op = "addrWrite" && n >= 3 {
@@ -2414,7 +2409,7 @@ fn callApplyResultState(
     returnedFields: MoveState,
     dest: Int,
     resultType: &List<Token>,
-    declared: &List<List<Token>>,
+    declared: &List<SourceArg>,
     sources: &List<SourceArg>,
     boundary: &List<BoundaryHolder>
 ) -> MoveState ~ {
@@ -2434,7 +2429,7 @@ fn callApplyResultState(
             more = [];
             for i in 1..size(&resultPlaces) { more.push(clone(get(&resultPlaces, i))); };
             loaned = MoveState { extraLoans: keepExtrasMap(loaned.extraLoans, dest, more), ..loaned }; loaned.loans.insert(dest, Loan { place: p0, mutable: isMutRef(resultType), pos: clone(pos) });
-        } else if cachedMayHoldRef(mp, cache, resultType) {
+        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || mayHoldThreadHandle(mp, resultType) {
             loaned.loans.remove(&dest); loaned.extraLoans.insert(dest, clone(resultPlaces));
         } else {
             loaned.loans.remove(&dest); loaned.extraLoans.remove(&dest);
@@ -2490,9 +2485,7 @@ fn callApplyResultState(
         };
     };
 
-    declSrcs = [];
-    for da in declared { declSrcs.push(SourceArg { op: clone(da), borrowed: true }); };
-    declaredPlaces = resultSourcePlaces(&returnedFields, &declSrcs);
+    declaredPlaces = resultSourcePlaces(&returnedFields, declared);
     exactResult = stored;
     if referenceType(resultType) {
         innerTarget = sliceTokens(resultType, 1, size(resultType));
@@ -2689,14 +2682,17 @@ fn checkCallTerminator(
             aOp = get(&call.args, i);
             b = get(&lent, i);
             ol = operandLocalTok(aOp);
-            if (ol is Option::Some) && (b || cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, (ol as Option::Some).value))) {
-                defaultSources.push(SourceArg { op: clone(aOp), borrowed: b });
+            if (ol is Option::Some) {
+                argTy = localTypeOf(fnInfo, (ol as Option::Some).value);
+                if b || cachedMayHoldRef(mp, cache, &argTy) || mayHoldThreadHandle(mp, &argTy) {
+                    defaultSources.push(SourceArg { op: clone(aOp), borrowed: b });
+                };
             };
         };
     };
     sources = [];
-    for da in &declared { sources.push(SourceArg { op: clone(da), borrowed: true }); };
-    if (size(&declared) = 0 && cachedMayHoldRef(mp, cache, &resultType)) || holdsPermissionReferences(mp, &resultType) {
+    for da in &declared { sources.push(clone(da)); };
+    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, &resultType) || mayHoldThreadHandle(mp, &resultType))) || holdsPermissionReferences(mp, &resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
 
@@ -2733,7 +2729,7 @@ fn checkReturnTerminator(
         acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], acc, AccessItem { local: 0, steps: [], consume: true });
     };
     ownReturned = [];
-    if fnInfo.locals.contains(0) && cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, 0)) {
+    if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, 0)) || st.extraLoans.contains(0)) {
         ps = [];
         if st.loans.contains(0) { ps.push(clone((*st.loans.lookupRef(0)).place)); };
         p5i183 = st.extraLoans.lookupIndex(0);

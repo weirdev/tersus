@@ -9,7 +9,7 @@ import mir::encode::wire { FnInfo, parseFnInfo, parseNameList };
 import mir::encode::types { listHasString };
 import mir::moves::base {
     MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
-    parameterCopy, mayHoldReference, mayHoldUpdate, localTypeOf
+    parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, localTypeOf
 };
 import mir::moves::engine { checkFunction };
 
@@ -183,57 +183,11 @@ fn spawnResultType(destTy: &List<Token>) -> List<Token> ~ {
     return [];
 };
 
-fn isThreadHandleName(name: &String) -> Bool ~ {
-    return name = "std$thread$thread$Thread"
-        || name.startsWith("std$thread$thread$Thread<")
-        || name.startsWith("std$thread$thread$Thread[")
-        || name = "std$thread$thread$ScopedThread"
-        || name.startsWith("std$thread$thread$ScopedThread<")
-        || name.startsWith("std$thread$thread$ScopedThread[")
-        || name = "std$sync$thread$OsThread";
-};
-
-fn mayHoldThreadHandle(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
-    queue = [clone(startTy)];
-    qi = 0;
-    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
-        ty = clone(get(&queue, qi));
-        qi = qi + 1;
-        if size(&ty) > 0 {
-            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "box") || wordIs(&ty, 0, "uninit") {
-                queue.push(sliceTokens(&ty, 1, size(&ty)));
-            } else if wordIs(&ty, 0, "array") {
-                queue.push(sliceTokens(&ty, 1, size(&ty)));
-            } else if wordIs(&ty, 0, "named") {
-                inst = instanceNameAt(&mp.table.classes, &ty, 0);
-                if isThreadHandleName(&inst) { return true; };
-                if !HashSet::contains(&seen, &inst) {
-                    seen.insert(clone(inst));
-                    if mp.table.decls.contains(&inst) {
-                        d = mp.table.decls.lookupRef(&inst);
-                        if (*d).isStruct {
-                            fs = clone((*d).structFields);
-                            for f in &fs { queue.push(clone(f.ty)); };
-                        } else {
-                            vs = clone((*d).enumVariants);
-                            for v in &vs {
-                                for f in &v.fields { queue.push(clone(f.ty)); };
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return false;
-};
-
 fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> List<String> ~ {
     hasSpawn = false;
     for b in &f.blocks {
         for row in &b.lines {
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                 hasSpawn = true;
             };
         };
@@ -242,8 +196,7 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
     fnInfo = parseFnInfo(f);
     for b in &f.blocks {
         for row in &b.lines {
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
-                scoped = wordIs(row, 3, "spawnScoped");
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                 dest = integerAt(row, 1).unwrapOr(0 - 1);
                 argLocal = 0 - 1;
                 if size(row) >= 10 && (wordIs(row, 8, "copy") || wordIs(row, 8, "move")) {
@@ -251,23 +204,15 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
                 };
                 if argLocal >= 0 && fnInfo.locals.contains(&argLocal) {
                     argTy = localTypeOf(&fnInfo, argLocal);
-                    if scoped {
-                        fTy = if wordIs(&argTy, 0, "ref") { sliceTokens(&argTy, 1, size(&argTy)) } else { clone(argTy) };
-                        if mayHoldUpdate(mp, &fTy) {
-                            errs.push("ScopedThread::spawn is lent ".concat(describeSpawnParam(mp, &fTy)).concat(" for updating: a scoped thread only reads what it borrows"));
-                        };
-                    } else {
-                        if mayHoldReference(mp, &argTy) {
-                            errs.push("Thread::spawn is given ".concat(describeSpawnParam(mp, &argTy)).concat(": a thread cannot hold a reference (capture by value with move fn)"));
-                        };
+                    if mayHoldUpdate(mp, &argTy) {
+                        errs.push("Thread::spawn is given ".concat(describeSpawnParam(mp, &argTy)).concat(" for updating: a thread only reads what it borrows"));
                     };
                 };
                 if dest >= 0 && fnInfo.locals.contains(&dest) {
                     destTy = localTypeOf(&fnInfo, dest);
                     resTy = spawnResultType(&destTy);
                     if size(&resTy) > 0 && mayHoldReference(mp, &resTy) {
-                        who = if scoped { "ScopedThread::spawn" } else { "Thread::spawn" };
-                        errs.push(who.concat(" gives a ").concat(renderCopyType(&mp.table.classes, &resTy, 0, true)).concat(", which can hold a reference, and a thread's result cannot"));
+                        errs.push("Thread::spawn gives a ".concat(renderCopyType(&mp.table.classes, &resTy, 0, true)).concat(", which can hold a reference, and a thread's result cannot"));
                     };
                 };
             };
@@ -280,7 +225,7 @@ fn programNeedsSpawnCheckInMoves(program: &FullProgram) -> Bool ~ {
     for f in &program.functions {
         for b in &f.blocks {
             for row in &b.lines {
-                if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+                if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                     return true;
                 };
             };
@@ -288,7 +233,7 @@ fn programNeedsSpawnCheckInMoves(program: &FullProgram) -> Bool ~ {
     };
     for b in &program.entry.blocks {
         for row in &b.lines {
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                 return true;
             };
         };
