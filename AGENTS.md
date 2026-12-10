@@ -38,12 +38,12 @@ sh bootstrap/build.sh ./tersus
 ```
 
 ### CLI commands
-Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=dir>`, `--no-prelude`, `--freestanding`, `--freestanding-checked`, `--cache-dir <dir>`, `--repo-root <dir>`.
+Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=dir>`, `--no-prelude`, `--freestanding-checked`, `--cache-dir <dir>`, `--repo-root <dir>`.
 - `./tersus check <file|->`: elaborate, link, validate, and verify ghost erasure.
 - `./tersus run <file|-> [args...]`: validate, compile to native code, audit, and run in a sealed immutable `memfd`.
 - `./tersus build <file|-> -o <output>`: validate, compile, audit, and write a freestanding static ELF executable (or hosted binary when foreign `extern fn` is declared).
 - `./tersus llvm <file|->`: print validated LLVM IR.
-- `./tersus mir [--data|--ghost-data] <file|->`: print validated MIR.
+- `./tersus mir [--ghost-data] <file|->`: print validated MIR.
 - `./tersus owned <file|->`: print ownership-annotated MIR1.
 - `./tersus assumptions <file|->`: list unproved assumptions (`assume`, `axiom`, `extern fn`).
 - `./tersus validate-self`: rebuild the validator from `lib/validation/driver.tersus` and run a fresh uncached 3-side self-check.
