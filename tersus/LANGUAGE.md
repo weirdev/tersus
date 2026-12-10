@@ -463,8 +463,11 @@ return x + y + Addr::free(p, b);    // free gives 0
 | `count(b)` | how many slots are filled |
 | `origin(b)` | the allocation the block is part of |
 | `start(b)`, `extent(origin(b))` | where the block starts in its allocation, and how long that is |
+| `frac(b)`, `full(b)` | the block's positive fractional ownership weight and the full exclusive weight (`1073741824`) |
 
-`affirm whole(b);` says that the block is all of its allocation: it is the two facts `start(b) = 0` and `cap(b) = extent(origin(b))`, and is written as a statement of its own. `filled(b, i)` and `at(b, i)` are elements of two ghost arrays, so what the validator knows of arrays (`forall`, and what `set` keeps) it knows of them.
+`affirm whole(b);` says that the block is all of its allocation with full exclusive ownership: it is the three facts `start(b) = 0`, `cap(b) = extent(origin(b))`, and `frac(b) = full(b)`, written as a statement of its own. `filled(b, i)` and `at(b, i)` are elements of two ghost arrays, so what the validator knows of arrays (`forall`, and what `set` keeps) it knows of them.
+
+**Fractional sharing and cross-thread access.** `Block::share(b, k)` (with `0 < k < frac(b)`) splits a permission into two shares `(r1, r2)` over the same slots with `frac(r1) = k` and `frac(r2) = frac(b) - k`; `Block::unshare(r1, r2)` rejoins shares of the same slice with `frac(return) = frac(r1) + frac(r2)`. `Addr::get` requires only `frac(b) > 0`, whereas `Addr::write`, `Addr::take`, `Addr::dropValue`, `Addr::dropRange`, `Addr::resize`, `Addr::free`, and `Block::cast` require `frac(b) = full(b)`. `ReadSlice<E>` (in `std::thread`) pairs a fractional share with `ScopedThread::spawn` for race-free concurrent OS-thread reads and exact share recovery on `join()` with zero runtime overhead.
 
 **The operations.** `p` is the address the permission is for, and `i` a slot of it (each operation needs `base(b) = p` and `0 <= i < cap(b)`):
 

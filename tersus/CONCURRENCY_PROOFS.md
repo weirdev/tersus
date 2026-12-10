@@ -1,6 +1,6 @@
 # Concurrency proofs (design)
 
-> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Phases 1, 3, and 4 are implemented on `master`; Phase 2 is in PR #398 and Phase 5 is design only (see Status at the end).
+> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Phases 1–4 are implemented; Phase 5 is design only (see Status at the end).
 
 ## Motivation
 
@@ -283,7 +283,7 @@ Phases 1–4 require almost no new solver theory: they reuse `MirMoves` linearit
 
 - **Synchronous concurrency stdlib foundation**: Landed (`std::atomic`, `std::sync::{park,locks,channel}`, `examples/concurrency.tersus`, PRs #370, #373, #375, #379).
 - **Phase 1 (General `ghost` types and ghost functions)**: **Done** — `ghost struct`, `ghost linear struct`, `ghost enum`, `ghost linear enum`, `ghost fn` (top-level and `impl` methods), `ghost` parameters/returns/fields/tuples/locals/expressions, elaborator non-interference & purity checks, `MirMoves` linearity, cross-module interface export, and zero-runtime-cost erasure in `lib/mir/erase/erase.tersus` (`tests/corpus/ghost.tests`).
-- **Phase 2 (Fractional `Block<T>` permissions and cross-thread `Addr<T>` sharing)**: In progress (PR #398).
+- **Phase 2 (Fractional `Block<T>` permissions and cross-thread `Addr<T>` sharing)**: **Done** — `frac(b)`/`full(b)` ghost weights (`full(b) = 1073741824`), `Block::share(b, k)` / `Block::unshare(b1, b2)`, fractional preconditions (`Addr::get` requires `frac(b) > 0`; `Addr::write`/`take`/`dropValue`/`dropRange`/`resize`/`free`/`Block::cast` require `frac(b) = full(b)`), `whole(b)` expanded to include `frac(b) = full(b)`, `lib/mir/erase/` zero-cost erasure of all fractional ops, and `ReadSlice<E>` in `lib/std/thread/thread.tersus` (`tests/corpus/fractional.tests`).
 - **Phase 3 (Lock-ordered `Mutex<T>` / `RwLock<T>` with ghost invariants)**: **Done** — `std::sync::ordered` (`ghost linear struct Held`, `ghost struct LevelTag`, `OrderedMutex<T>`, linear `OrderedMutexGuard<T>`, `OrderedRwLock<T>`, linear `OrderedReadGuard<T>` / `OrderedWriteGuard<T>`) enforcing strictly increasing lock levels, LIFO guard release, and protected struct invariants with zero assumptions and zero runtime cost for `Held`/`LevelTag` (`tests/corpus/lock_order.tests`).
 - **Phase 4 (Linear ghost obligations for channels and condition variables)**: **Done** — `std::sync::obligations` (`ghost linear struct OblDebt`, `ghost linear struct MustSend<T>`, `ghost linear struct MustSignal`, `OblOneshot<T>`, `OblCondVar`) enforcing Chalice wait-order (`self.level > held.maxLevel` / `guard.prev.value` and `debt.pending > 0 => self.level < debt.minLevel`) and linear obligation discharge on every code path with zero assumptions and zero runtime cost for ghost obligations (`tests/corpus/obligations.tests`).
 - **Phase 5**: Design only; not implemented yet.
