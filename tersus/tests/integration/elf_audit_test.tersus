@@ -68,6 +68,59 @@ fn minimalElfHeader() -> List<Byte> ~ {
     return bs;
 };
 
+fn elfWithSymbol(sym: &String, terminate: Bool) -> List<Byte> ~ {
+    // Layout:
+    //   0..64:    ELF64 header (phoff=64, phnum=1, shoff=128, shnum=3)
+    //   64..120:  1 PT_LOAD (R|X, off=0, filesz=64, memsz=64)
+    //   128..320: 3 section headers: [0]=SHT_NULL, [1]=SHT_SYMTAB (link=2), [2]=SHT_STRTAB
+    //   320..368: 2 Elf64_Sym entries ([0]=STN_UNDEF, [1]=st_name=1, st_shndx=1)
+    //   368..:    strtab = [0] + sym.bytes + (if terminate { [0] } else { [] })
+    strLen = 1 + size(&sym.bytes) + (if terminate { 1 } else { 0 });
+    total = 368 + strLen;
+    let bs: List<Byte> = [];
+    for i in 0..total { bs.push(toByte(0)); };
+    bs = put8(bs, 0, 127);
+    bs = put8(bs, 1, 69);
+    bs = put8(bs, 2, 76);
+    bs = put8(bs, 3, 70);
+    bs = put8(bs, 4, 2);
+    bs = put8(bs, 5, 1);
+    bs = put8(bs, 6, 1);
+    bs = put16(bs, 16, 2);      // ET_EXEC
+    bs = put16(bs, 18, 62);     // EM_X86_64
+    bs = put32(bs, 20, 1);
+    bs = put32(bs, 32, 64);     // e_phoff
+    bs = put32(bs, 40, 128);    // e_shoff
+    bs = put16(bs, 52, 64);     // e_ehsize
+    bs = put16(bs, 54, 56);     // e_phentsize
+    bs = put16(bs, 56, 1);      // e_phnum
+    bs = put16(bs, 58, 64);     // e_shentsize
+    bs = put16(bs, 60, 3);      // e_shnum
+    // Program header 0: PT_LOAD R|X
+    bs = put32(bs, 64, 1);
+    bs = put32(bs, 68, 5);
+    bs = put32(bs, 64 + 32, 64);
+    bs = put32(bs, 64 + 40, 64);
+    // Section header 1 (offset 192): SHT_SYMTAB (type=2), off=320, size=48, link=2, entsize=24
+    bs = put32(bs, 192 + 4, 2);
+    bs = put32(bs, 192 + 24, 320);
+    bs = put32(bs, 192 + 32, 48);
+    bs = put32(bs, 192 + 40, 2);
+    bs = put32(bs, 192 + 56, 24);
+    // Section header 2 (offset 256): SHT_STRTAB (type=3), off=368, size=strLen
+    bs = put32(bs, 256 + 4, 3);
+    bs = put32(bs, 256 + 24, 368);
+    bs = put32(bs, 256 + 32, strLen);
+    // Symbol 1 (offset 344): st_name=1, st_shndx=1
+    bs = put32(bs, 344, 1);
+    bs = put16(bs, 344 + 6, 1);
+    // Strtab bytes at 369..
+    for i in 0..size(&sym.bytes) {
+        bs = put8(bs, 369 + i, toInt(get(&sym.bytes, i)));
+    };
+    return bs;
+};
+
 fn testAll() -> Int ~ {
     // 1. Self binary (/proc/self/exe) MUST pass freestanding audit!
     selfRes = auditElfPath("/proc/self/exe");
@@ -132,6 +185,28 @@ fn testAll() -> Int ~ {
     // 10. Host libc binary (/bin/true or /usr/bin/clang) MUST be rejected as non-freestanding
     hostRes = auditElfPath("/usr/bin/clang");
     if hostRes.ok { return fail("dynamically linked /usr/bin/clang passed freestanding audit"); };
+
+    // 11. Minimal valid ELF with >32-byte symbol name (64 bytes, NUL-terminated) MUST pass
+    longName = "tersus_long_symbol_name_exceeding_thirty_two_bytes_audit_check_ok";
+    longOkElf = elfWithSymbol(&longName, true);
+    fd9 = memfdWith(&longOkElf);
+    r9 = auditElfFd(fd9);
+    dc9 = sysClose(fd9);
+    if !r9.ok { return fail("valid >32-byte symbol ELF was rejected: ".concat(&r9.error)); };
+
+    // 12. Same >32-byte symbol name WITHOUT NUL terminator MUST be rejected (code 4)
+    longBadElf = elfWithSymbol(&longName, false);
+    fd10 = memfdWith(&longBadElf);
+    r10 = auditElfFd(fd10);
+    dc10 = sysClose(fd10);
+    if r10.ok || r10.code != 4 { return fail("unterminated >32-byte symbol ELF was not rejected with code 4"); };
+
+    // 13. Forbidden C runtime symbol ("malloc") MUST be rejected (code 8)
+    mallocElf = elfWithSymbol("malloc", true);
+    fd11 = memfdWith(&mallocElf);
+    r11 = auditElfFd(fd11);
+    dc11 = sysClose(fd11);
+    if r11.ok || r11.code != 8 { return fail("forbidden malloc symbol ELF was not rejected with code 8"); };
 
     return 0;
 };

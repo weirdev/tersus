@@ -1950,7 +1950,11 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
 
 fn boundedByClone(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = 12 { return HashSet::contains(&st.impls, catStrings("Clone ", parameterOwner(&x.name))); };
+    if x.kind = 12 {
+        provider = protocolName(st, "Clone");
+        if size(provider.bytes) = 0 { return false; };
+        return HashSet::contains(&st.impls, catStrings(catStrings(provider, " "), parameterOwner(&x.name)));
+    };
     if x.kind = 15 { return false; };
     for a in &x.args { if !boundedByClone(st, a) { return false; }; };
     return true;
@@ -2117,7 +2121,7 @@ fn stableCloneBuiltin(st: &St, b: Int) -> Bool ~ {
 // A copy is made of a type that has the marker (requireMarker)
 fn requireMarker(st: St, marker: String, t: Int) -> St ~ {
     if st.status != 0 { return st; };
-    st = implementsMarker(st, clone(marker), t, 0);
+    st = implementsMarker(st, clone(marker), t);
     if st.ok { return st; };
     st = zonk(st, t);
     st = lackingMarker(st, &marker, st.ty);
@@ -2143,7 +2147,7 @@ fn lackingMarker(st: St, marker: &String, t: Int) -> St ~ {
     x = tyAt(st, t);
     if isListTy(st, t) || isBoxTy(st, t) || x.kind = 6 {
         e = nth(&x.args, 0);
-        st = implementsMarker(st, clone(marker), e, 0);
+        st = implementsMarker(st, clone(marker), e);
         if st.ok { return withTy(st, t); };
         st = zonk(st, e);
         return lackingMarker(st, marker, st.ty);
@@ -2811,15 +2815,19 @@ fn requireClone(st: St, t: Int) -> St ~ {
     return requireMarker(st, "Clone", t);
 };
 
-fn implementsMarker(st: St, marker: String, t0: Int, depth: Int) -> St ~ {
-    if depth > 16 { return St { ok: true, ..st }; };
-    if st.wireVersion && wireOwnershipRole(&marker) { marker = protocolName(&st, &marker); };
+fn implementsMarker(st: St, marker: String, t0: Int) -> St ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return implementsMarkerIn(st, marker, t0, &seen);
+};
+
+fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -> St ~ {
+    if wireOwnershipRole(&marker) { marker = protocolName(&st, &marker); };
     cloning = protocolIs(&st, "Clone", &marker);
     st = zonk(st, t0);
     t = st.ty;
     x = tyAt(st, t);
     if x.kind <= 3 || x.kind = 14 || x.kind = 15 || x.kind = 7 { return St { ok: true, ..st }; };
-    if x.kind = 10 { return implementsMarker(st, marker, nth(&x.args, 0), depth + 1); };
+    if x.kind = 10 { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
     if x.kind = 12 && cloning {
         allClone = parametersClone(&st, t);
         return St { ok: allClone, ..st };
@@ -2828,22 +2836,22 @@ fn implementsMarker(st: St, marker: String, t0: Int, depth: Int) -> St ~ {
         declared = st.defChecking && HashSet::contains(&st.impls, catStrings(catStrings(clone(marker), " "), parameterOwner(&x.name)));
         return St { ok: declared, ..st };
     };
-    if x.kind = 6 { return implementsMarker(st, marker, nth(&x.args, 0), depth + 1); };
+    if x.kind = 6 { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
     if isListTy(st, t) || isBoxTy(st, t) {
-        if cloning { return implementsMarker(st, marker, nth(&x.args, 0), depth + 1); };
+        if cloning { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
         return St { ok: false, ..st };
     };
     if x.kind = 8 { return St { ok: false, ..st }; };
     if x.kind = 9 {
         st = ownsHeap(st, nth(&x.args, 0));
         if st.ok { return St { ok: false, ..st }; };
-        return implementsMarker(st, marker, nth(&x.args, 0), depth + 1);
+        return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
     };
     if x.kind = 4 && x.name = "Self" { return St { ok: cloning, ..st }; };
     if x.kind = 4 && isTuple(&x.name) {
         for a in x.args {
             if !isSize(st, a) {
-                st = implementsMarker(st, clone(marker), a, depth + 1);
+                st = implementsMarkerIn(st, clone(marker), a, seen);
                 if !st.ok { return st; };
             };
         };
@@ -2852,28 +2860,31 @@ fn implementsMarker(st: St, marker: String, t0: Int, depth: Int) -> St ~ {
     if x.kind = 4 {
         st = ensureInstance(st, t);
         if st.status != 0 { return st; };
-        return declaredMarker(st, marker, depth, instanceName(st, t));
+        return declaredMarker(st, marker, seen, instanceName(st, t));
     };
     if x.kind = 5 {
         st = ctorInfo(st, &x.name);
         if st.status != 0 { return st; };
-        return declaredMarker(st, marker, depth, clone(st.ctor.owner));
+        return declaredMarker(st, marker, seen, clone(st.ctor.owner));
     };
     return St { ok: false, ..st };
 };
 
-fn declaredMarker(st: St, marker: String, depth: Int, name: String) -> St ~ {
+fn declaredMarker(st: St, marker: String, seen: &HashSet<String>, name: String) -> St ~ {
     base = baseNameOf(&name);
     if !HashSet::contains(&st.impls, catStrings(catStrings(marker, " "), clone(base))) { return St { ok: false, ..st }; };
     // (a struct with types is Copy for the types that are, and a Clone one is checked where its impl is)
     if protocolIs(&st, "Copy", &marker) && base != name {
+        if HashSet::contains(seen, &name) { return St { ok: true, ..st }; };
+        nextSeen = clone(seen);
+        nextSeen.insert(clone(name));
         st = typeCtors(st, &name);
         if st.status != 0 { return st; };
         for c in clone(st.names) {
             st = ctorInfo(st, &c);
             if st.status != 0 { return st; };
             for t in clone(st.ctor.types) {
-                st = implementsMarker(st, clone(marker), t, depth + 1);
+                st = implementsMarkerIn(st, clone(marker), t, &nextSeen);
                 if st.status != 0 || !st.ok { return st; };
             };
         };
