@@ -1,4 +1,5 @@
-import data::ast::ast { AstField, AstNode, AstStatement, AstTraitFn, AstVariant };
+import data::ast::ast { AstField, AstNode, AstStatement, AstTraitFn, AstValidations, AstVariant };
+import data::arena::arena { remapNode, reorderArena };
 import data::codec::codec { Type };
 import elaborate::records { codecTypeAt, listItems, nameText, namesText, nodeIn };
 import elaborate::rewrite { functValue, statementOf };
@@ -9,16 +10,57 @@ import parser::syntax::syntax as ps;
 struct Ent { pub name: String, pub names: List<String>, pub fields: List<ps::FieldInfo> };
 impl Clone for Ent { };
 
+struct PredSeed { pub name: String, pub params: List<String>, pub nodes: List<AstNode>, pub clauses: List<Int> };
+impl Clone for PredSeed { };
+
 struct Decls {
-    pub ctors: List<Ent>, pub types: List<Ent>, pub generics: List<Ent>, pub fieldTypes: List<Ent>,
+    pub ctors: List<Ent>, pub types: List<Ent>, pub generics: List<Ent>, pub fieldTypes: List<Ent>, pub preds: List<PredSeed>,
     pub selfName: String, pub hasSelf: Bool, pub selfTy: Type, pub hasSelfTy: Bool,
     pub typeParams: List<String>, pub implParams: List<String>, pub ownClone: Bool, pub locate: Bool
 };
 impl Clone for Decls { };
 
 fn emptyDecls() -> Decls ~ {
-    return Decls { ctors: [], types: [], generics: [], fieldTypes: [], selfName: "", hasSelf: false, selfTy: Type::TInt, hasSelfTy: false,
+    return Decls { ctors: [], types: [], generics: [], fieldTypes: [], preds: [], selfName: "", hasSelf: false, selfTy: Type::TInt, hasSelfTy: false,
         typeParams: [], implParams: [], ownClone: false, locate: false };
+};
+
+fn predKey(name: &String, arity: Int) -> String ~ {
+    return clone(name).concat("#").concat(String::fromInt(arity));
+};
+
+fn insertPredSeed(preds: List<PredSeed>, p: PredSeed) -> List<PredSeed> ~ {
+    k = predKey(&p.name, size(&p.params));
+    out = [];
+    placed = false;
+    for x in &preds {
+        if predKey(&x.name, size(&x.params)) = k {
+            out.push(clone(p));
+            placed = true;
+        } else {
+            out.push(clone(x));
+        };
+    };
+    if !placed { out.push(p); };
+    return out;
+};
+
+fn unionPredSeeds(a: &List<PredSeed>, b: &List<PredSeed>) -> List<PredSeed> ~ {
+    out = clone(b);
+    for x in a { out = insertPredSeed(out, clone(x)); };
+    return out;
+};
+
+fn hasPredSeed(preds: &List<PredSeed>, name: &String, arity: Int) -> Bool ~ {
+    k = predKey(name, arity);
+    for x in preds { if predKey(&x.name, size(&x.params)) = k { return true; }; };
+    return false;
+};
+
+fn stepPred(d: Decls, nodes: &List<AstNode>, name: String, params: List<String>, vsId: Int) -> Decls ~ {
+    prog = reorderArena(nodes, vsId, "pred");
+    clauses = listItems(&prog.nodes, prog.root);
+    return Decls { preds: insertPredSeed(d.preds, PredSeed { name: name, params: params, nodes: prog.nodes, clauses: clauses }), ..d };
 };
 
 fn locating(d: Decls) -> Decls ~ { return Decls { locate: true, ..d }; };
@@ -157,7 +199,18 @@ fn toParser(d: &Decls) -> ps::St ~ {
     for e in &d.fieldTypes { fieldsOf.push(ps::FieldsInfo { name: clone(e.name), fields: clone(e.fields) }); };
     st = ps::newSt();
     for e in &d.ctors { st = ps::setCtor(st, &e.name, &e.names); };
-    return ps::St { types: types, generics: generics, fieldsOf: fieldsOf, selfName: clone(d.selfName), hasSelf: d.hasSelf,
+    nodes = clone(st.nodes);
+    preds = [];
+    for p in &d.preds {
+        base = size(&nodes);
+        shiftMap = [];
+        for i in 0..size(&p.nodes) { shiftMap.push(base + i); };
+        for nd in &p.nodes { nodes.push(remapNode(clone(nd), &shiftMap)); };
+        shifted = [];
+        for c in &p.clauses { shifted.push(base + c); };
+        preds.push(ps::PredInfo { name: clone(p.name), params: clone(p.params), clauses: shifted });
+    };
+    return ps::St { nodes: nodes, types: types, generics: generics, fieldsOf: fieldsOf, preds: preds, selfName: clone(d.selfName), hasSelf: d.hasSelf,
         selfTy: clone(d.selfTy), hasSelfTy: d.hasSelfTy, typeParams: clone(d.typeParams), implParams: clone(d.implParams),
         ownClone: d.ownClone, locate: d.locate, ..st };
 };
@@ -192,7 +245,23 @@ fn fromParser(st: &ps::St) -> Decls ~ {
     for i in ps::fileSortedLatest(&keys, &active) {
         if i >= 0 && i < size(st.fieldsOf) { e = get(&st.fieldsOf, i); fieldTypes.push(Ent { name: clone(e.name), names: [], fields: clone(e.fields) }); };
     };
-    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, selfName: clone(st.selfName), hasSelf: st.hasSelf,
+    preds = [];
+    for p in &st.preds {
+        tmpNodes = clone(st.nodes);
+        tail = size(&tmpNodes);
+        tmpNodes.push(AstNode::Validations { value: AstValidations::End });
+        ci = size(&p.clauses) - 1;
+        while ci >= 0 [{ affirm ci < size(p.clauses); }] ~ {
+            headId = get(&p.clauses, ci);
+            nextTail = size(&tmpNodes);
+            tmpNodes.push(AstNode::Validations { value: AstValidations::Cons { head: headId, tail: tail } });
+            tail = nextTail;
+            ci = ci - 1;
+        };
+        prog = reorderArena(&tmpNodes, tail, "pred");
+        preds = insertPredSeed(preds, PredSeed { name: clone(p.name), params: clone(p.params), nodes: prog.nodes, clauses: listItems(&prog.nodes, prog.root) });
+    };
+    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, preds: preds, selfName: clone(st.selfName), hasSelf: st.hasSelf,
         selfTy: clone(st.selfTy), hasSelfTy: st.hasSelfTy, typeParams: clone(st.typeParams), implParams: clone(st.implParams),
         ownClone: st.ownClone, locate: st.locate };
 };
@@ -204,7 +273,8 @@ fn addImported(base: Decls, imported: &Decls) -> Decls ~ {
     types = unionEnts(&imported.types, &base.types);
     generics = unionEnts(&imported.generics, &base.generics);
     fieldTypes = unionEnts(&imported.fieldTypes, &base.fieldTypes);
-    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, ..base };
+    preds = unionPredSeeds(&imported.preds, &base.preds);
+    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, preds: preds, ..base };
 };
 
 // What a parse left, with the imported seeds taken back out: an entry the parse changed or the file declares stays, and
@@ -231,7 +301,14 @@ fn withoutImported(base: &Decls, imported: &Decls, parsed: Decls, own: &Decls) -
     types = restoreEnts(&base.types, &imported.types, &parsed.types, &own.types);
     generics = restoreEnts(&base.generics, &imported.generics, &parsed.generics, &own.generics);
     fieldTypes = restoreEnts(&base.fieldTypes, &imported.fieldTypes, &parsed.fieldTypes, &own.fieldTypes);
-    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, ..parsed };
+    keptPreds = [];
+    for p in &parsed.preds {
+        if hasPredSeed(&own.preds, &p.name, size(&p.params)) || !hasPredSeed(&imported.preds, &p.name, size(&p.params)) {
+            keptPreds = insertPredSeed(keptPreds, clone(p));
+        };
+    };
+    preds = unionPredSeeds(&keptPreds, &base.preds);
+    return Decls { ctors: ctors, types: types, generics: generics, fieldTypes: fieldTypes, preds: preds, ..parsed };
 };
 
 // ---- ParsedFile.declsFromStatements ----
@@ -359,6 +436,11 @@ fn stepStatement(d: Decls, nodes: &List<AstNode>, s: Int) -> Decls ~ {
         node = stmt as AstStatement::TraitDef;
         return stepTrait(d, nameText(nodes, node.n), namesText(nodes, node.ps));
     };
+    if stmt is AstStatement::AttrDef { return stepStatement(d, nodes, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::PredDef {
+        pd = stmt as AstStatement::PredDef;
+        return stepPred(d, nodes, nameText(nodes, pd.n), namesText(nodes, pd.ps), pd.vs);
+    };
     if stmt is AstStatement::BoundedDef { return stepStatement(d, nodes, (stmt as AstStatement::BoundedDef).s); };
     if stmt is AstStatement::Assign {
         node = stmt as AstStatement::Assign;
@@ -411,6 +493,8 @@ fn topDeclarations(out: List<FileDecl>, nodes: &List<AstNode>, s: Int) -> List<F
         if functValue(nodes, node.e) >= 0 { out.push(FileDecl { kind: 3, name: nameText(nodes, node.n), fns: [] }); return out; };
         return out;
     };
+    if stmt is AstStatement::AttrDef { return topDeclarations(out, nodes, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::PredDef { out.push(FileDecl { kind: 6, name: nameText(nodes, (stmt as AstStatement::PredDef).n), fns: [] }); return out; };
     if stmt is AstStatement::BoundedDef { return topDeclarations(out, nodes, (stmt as AstStatement::BoundedDef).s); };
     if stmt is AstStatement::AxiomDef { out.push(FileDecl { kind: 4, name: nameText(nodes, (stmt as AstStatement::AxiomDef).n), fns: [] }); return out; };
     if stmt is AstStatement::ProofDef { out.push(FileDecl { kind: 5, name: nameText(nodes, (stmt as AstStatement::ProofDef).n), fns: [] }); return out; };

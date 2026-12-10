@@ -654,7 +654,7 @@ mid-implementation:
    written into its slots. The bridge treats references stored in slots as
    escaped, but does not discard the permission's own facts on pointee writes.
    Returned permissions cannot carry callee-local loans. Allocation and
-   `Block::assume` start with empty slots; casting into a reference-bearing
+   `Block::assumeRaw` start with empty slots; casting into a reference-bearing
    permission requires empty slots. Foreign calls cannot receive or return
    reference-bearing permissions. `Block::assumeShared` can import fully
    initialized slots containing shared references to scalars, with an explicit

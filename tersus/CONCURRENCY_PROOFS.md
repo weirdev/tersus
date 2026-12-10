@@ -214,7 +214,7 @@ Validate **lock-free algorithms** (atomics/CAS without locks) and **protocol tem
 ### Before
 ```tersus
 // Today: lock-free handoff through an atomic flag cannot transfer ownership of a
-// ghost Block<T> without an unverified `assume` / `Block::assume`.
+// ghost Block<T> without an unverified `assume` / `Block::assumeRaw`.
 ```
 
 ### After Phase 5

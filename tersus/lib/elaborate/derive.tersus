@@ -1,0 +1,739 @@
+import data::ast::ast { AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstSignature, AstStatement, AstTermination, AstValidation, AstValue, AstValues };
+import data::codec::codec { Type, catStrings };
+import elaborate::core { isBoxTy, isListTy, noCtor };
+import elaborate::expr { emitBuiltinValue, emitCtorValue };
+import elaborate::out { emit, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
+import elaborate::records { codecTypeAt, listItems };
+import elaborate::state { BoundInfo, St, Ty, addTy, argAt, indexIn, intText, isSize, isTypeName, noGeneric, nth, resolve, simpleTy, tyAt, wrapTy };
+
+// Typed AST derivation for empty `impl Eq for T {}` and `impl Clone for T {}` directly over resolved struct/enum definitions.
+
+struct DeriveParams { pub typeParams: List<String>, pub sizeParams: List<String> };
+impl Clone for DeriveParams { };
+
+struct DeriveVariant { pub name: String, pub fieldNames: List<String>, pub fieldTypes: List<Int> };
+impl Clone for DeriveVariant { };
+
+struct DeriveShape { pub ok: Bool, pub isStruct: Bool, pub variants: List<DeriveVariant> };
+impl Clone for DeriveShape { };
+
+struct BoundsAdded { pub st: St, pub bounds: List<BoundInfo>, pub boundsNode: Int };
+
+fn collectDeriveParamsGo(st: &St, t: Int, dp: DeriveParams) -> DeriveParams ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = 12 {
+        if isTypeName(&x.name) && indexIn(&dp.typeParams, &x.name) < 0 {
+            dp.typeParams.push(clone(x.name));
+            return dp;
+        };
+        return dp;
+    };
+    if x.kind = 22 {
+        if indexIn(&dp.sizeParams, &x.name) < 0 {
+            dp.sizeParams.push(clone(x.name));
+            return dp;
+        };
+        return dp;
+    };
+    out = dp;
+    for a in &x.args { out = collectDeriveParamsGo(st, a, out); };
+    return out;
+};
+
+fn collectDeriveParams(st: &St, selfInput: Int) -> DeriveParams ~ {
+    return collectDeriveParamsGo(st, selfInput, DeriveParams { typeParams: [], sizeParams: [] });
+};
+
+fn hasTraitBound(bounds: &List<BoundInfo>, p: &String, tname: &String) -> Bool ~ {
+    for b in bounds {
+        if b.p = clone(p) && b.n = clone(tname) { return true; };
+    };
+    return false;
+};
+
+fn deriveAutoBounds(st: St, tname: &String, typeParams: &List<String>, bounds: List<BoundInfo>, boundsNode: Int) -> BoundsAdded ~ {
+    outBounds = bounds;
+    extraIds = [];
+    for p in typeParams {
+        if !hasTraitBound(&outBounds, p, tname) {
+            outBounds.push(BoundInfo { p: clone(p), n: clone(tname), ts: [] });
+            st = emitName(st, clone(p));
+            pn = st.nid;
+            st = emitName(st, clone(tname));
+            tn = st.nid;
+            noTys = [];
+            st = emitTypes(st, &noTys);
+            st = emit(st, AstNode::Bound { value: AstBound { p: pn, n: tn, ts: st.nid } });
+            extraIds.push(st.nid);
+        };
+    };
+    if size(&extraIds) = 0 {
+        return BoundsAdded { st: st, bounds: outBounds, boundsNode: boundsNode };
+    };
+    allIds = listItems(&st.nodes, boundsNode);
+    for id in &extraIds { allIds.push(id); };
+    st = emit(st, AstNode::Bounds { value: AstBounds::End });
+    tail = st.nid;
+    i = size(&allIds) - 1;
+    while i >= 0 [{ affirm i < size(allIds); }] shrinks i + 1 {
+        st = emit(st, AstNode::Bounds { value: AstBounds::Cons { head: get(&allIds, i), tail: tail } });
+        tail = st.nid;
+        i = i - 1;
+    };
+    return BoundsAdded { st: st, bounds: outBounds, boundsNode: tail };
+};
+
+fn substDeriveTy(st: St, params: &List<String>, args: &List<Int>, t: Int) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 12 || x.kind = 22 {
+        i = indexIn(params, &x.name);
+        if i >= 0 && i < size(args) { return St { ty: get(args, i), ..st }; };
+        return St { ty: r, ..st };
+    };
+    if size(&x.args) = 0 { return St { ty: r, ..st }; };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = substDeriveTy(st, params, args, a);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return St { ty: r, ..st }; };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
+struct ShapeRes { pub st: St, pub shape: DeriveShape };
+
+fn resolveDeriveShape(st: St, typeName: &String, selfInput: Int) -> ShapeRes ~ {
+    if HashMap::contains(&st.generics, typeName) {
+        g = HashMap::lookup(&st.generics, typeName, noGeneric());
+        selfArgs = tyAt(&st, resolve(&st, selfInput)).args;
+        if !g.isEnum {
+            fts = [];
+            for ft in &g.types {
+                st = substDeriveTy(st, &g.params, &selfArgs, ft);
+                fts.push(st.ty);
+            };
+            v = DeriveVariant { name: clone(typeName), fieldNames: clone(g.names), fieldTypes: fts };
+            return ShapeRes { st: st, shape: DeriveShape { ok: true, isStruct: true, variants: [v] } };
+        };
+        variants = [];
+        vi = 0;
+        while vi < size(&g.variantNames) [{ affirm vi >= 0; }] shrinks size(g.variantNames) - vi {
+            vname = clone(get(&g.variantNames, vi));
+            fnames = [];
+            if vi < size(&g.variantFieldNames) { fnames = clone(get(&g.variantFieldNames, vi)); };
+            fts = [];
+            if vi < size(&g.variantFieldTypes) {
+                for ft in get(&g.variantFieldTypes, vi) {
+                    st = substDeriveTy(st, &g.params, &selfArgs, ft);
+                    fts.push(st.ty);
+                };
+            };
+            variants.push(DeriveVariant { name: vname, fieldNames: fnames, fieldTypes: fts });
+            vi = vi + 1;
+        };
+        return ShapeRes { st: st, shape: DeriveShape { ok: true, isStruct: false, variants: variants } };
+    };
+    if HashMap::contains(&st.types, typeName) {
+        vs = HashMap::lookup(&st.types, typeName, []);
+        if size(&vs) = 1 && get(&vs, 0) = clone(typeName) {
+            ci = HashMap::lookup(&st.ctors, typeName, noCtor());
+            v = DeriveVariant { name: clone(typeName), fieldNames: clone(ci.names), fieldTypes: clone(ci.types) };
+            return ShapeRes { st: st, shape: DeriveShape { ok: true, isStruct: true, variants: [v] } };
+        };
+        variants = [];
+        for vname in &vs {
+            ci = HashMap::lookup(&st.ctors, vname, noCtor());
+            variants.push(DeriveVariant { name: clone(vname), fieldNames: clone(ci.names), fieldTypes: clone(ci.types) });
+        };
+        return ShapeRes { st: st, shape: DeriveShape { ok: true, isStruct: false, variants: variants } };
+    };
+    return ShapeRes { st: st, shape: DeriveShape { ok: false, isStruct: false, variants: [] } };
+};
+
+fn deriveIsSelfType(st: &St, t: Int, typeName: &String) -> Bool ~ {
+    x = tyAt(st, resolve(st, t));
+    return x.kind = 4 && x.name = clone(typeName);
+};
+
+fn deriveTypeMentionsSelf(st: &St, t: Int, typeName: &String) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 4 && x.name = clone(typeName) { return true; };
+    if isListTy(st, r) || isBoxTy(st, r) || x.kind = 6 {
+        if size(&x.args) > 0 { return deriveTypeMentionsSelf(st, argAt(st, r, 0), typeName); };
+    };
+    return false;
+};
+
+// ---- AST node builders for derived bodies & proofs ----
+
+fn dBoolExpr(st: St, b: Bool) -> St ~ {
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: b } });
+    return emitVal(st, st.nid);
+};
+
+fn dIntExpr(st: St, n: Int) -> St ~ {
+    st = emitName(st, intText(n));
+    st = emit(st, AstNode::Value { value: AstValue::VInt { n: st.nid } });
+    return emitVal(st, st.nid);
+};
+
+fn dEmptyListExpr(st: St) -> St ~ {
+    st = emit(st, AstNode::Values { value: AstValues::End });
+    st = emit(st, AstNode::Value { value: AstValue::VList { xs: st.nid } });
+    return emitVal(st, st.nid);
+};
+
+fn dBuiltinExpr(st: St, b: AstBuiltin, params: &List<String>, args: &List<Int>) -> St ~ {
+    st = emit(st, AstNode::Builtin { value: b });
+    st = emitBuiltinValue(st, st.nid, params);
+    st = emitVal(st, st.nid);
+    return emitCall(st, st.nid, args);
+};
+
+fn dFieldExpr(st: St, base: Int, fname: &String) -> St ~ {
+    st = emit(st, AstNode::OptName { value: AstOptName::NoName });
+    noOwner = st.nid;
+    st = emitName(st, clone(fname));
+    return dBuiltinExpr(st, AstBuiltin::FieldBuiltin { owner: noOwner, n: st.nid }, ["struct"], [base]);
+};
+
+fn dIsExpr(st: St, vname: &String, base: Int) -> St ~ {
+    st = emitName(st, clone(vname));
+    return dBuiltinExpr(st, AstBuiltin::Is { n: st.nid }, ["value"], [base]);
+};
+
+fn dCastExpr(st: St, vname: &String, base: Int) -> St ~ {
+    st = emitName(st, clone(vname));
+    return dBuiltinExpr(st, AstBuiltin::Cast { n: st.nid }, ["value"], [base]);
+};
+
+fn dRelExpr(st: St, r: Int, a: Int, b: Int) -> St ~ {
+    return dBuiltinExpr(st, AstBuiltin::Rel { r: r }, ["a", "b"], [a, b]);
+};
+
+fn dPrimExpr(st: St, name: &String, params: &List<String>, args: &List<Int>) -> St ~ {
+    return dBuiltinExpr(st, AstBuiltin::Primitive { name: clone(name) }, params, args);
+};
+
+fn dCallVar(st: St, fname: &String, args: &List<Int>) -> St ~ {
+    st = emitVar(st, clone(fname));
+    return emitCall(st, st.nid, args);
+};
+
+fn dAssignStmt(st: St, varName: &String, exprId: Int) -> St ~ {
+    st = emitName(st, clone(varName));
+    return emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: exprId } });
+};
+
+fn dReturnStmt(st: St, exprId: Int) -> St ~ {
+    return emit(st, AstNode::Statement { value: AstStatement::Return { e: exprId } });
+};
+
+fn dIfStmt(st: St, cond: Int, yesStmts: &List<Int>, noStmts: &List<Int>) -> St ~ {
+    st = emitStatements(st, yesStmts);
+    yNode = st.nid;
+    st = emitStatements(st, noStmts);
+    return emit(st, AstNode::Statement { value: AstStatement::If { e: cond, a: yNode, b: st.nid } });
+};
+
+// Proof builders
+
+fn dATerm(st: St, name: &String) -> St ~ {
+    st = emitName(st, clone(name));
+    return emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+};
+
+fn dBVar(st: St, name: &String) -> St ~ {
+    st = emitName(st, clone(name));
+    return emit(st, AstNode::Proof { value: AstProof::BVar { n: st.nid } });
+};
+
+fn dIntProof(st: St, n: Int) -> St ~ {
+    st = emitName(st, intText(n));
+    st = emit(st, AstNode::Value { value: AstValue::VInt { n: st.nid } });
+    return emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+};
+
+fn dBuiltinProof(st: St, b: AstBuiltin, params: &List<String>, args: &List<Int>) -> St ~ {
+    st = emit(st, AstNode::Builtin { value: b });
+    st = emitBuiltinValue(st, st.nid, params);
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    fnP = st.nid;
+    st = emitProofs(st, args);
+    return emit(st, AstNode::Proof { value: AstProof::FApp { f: fnP, xs: st.nid } });
+};
+
+fn dRelProof(st: St, r: Int, a: Int, b: Int) -> St ~ {
+    return dBuiltinProof(st, AstBuiltin::Rel { r: r }, ["a", "b"], [a, b]);
+};
+
+fn dPrimProof(st: St, name: &String, params: &List<String>, args: &List<Int>) -> St ~ {
+    return dBuiltinProof(st, AstBuiltin::Primitive { name: clone(name) }, params, args);
+};
+
+fn dFieldProof(st: St, base: Int, fname: &String) -> St ~ {
+    st = emit(st, AstNode::OptName { value: AstOptName::NoName });
+    noOwner = st.nid;
+    st = emitName(st, clone(fname));
+    return dBuiltinProof(st, AstBuiltin::FieldBuiltin { owner: noOwner, n: st.nid }, ["struct"], [base]);
+};
+
+fn dCastProof(st: St, vname: &String, base: Int) -> St ~ {
+    st = emitName(st, clone(vname));
+    return dBuiltinProof(st, AstBuiltin::Cast { n: st.nid }, ["value"], [base]);
+};
+
+fn dProofAssert(st: St, p: Int) -> St ~ {
+    return emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+};
+
+// Build source place expression & proof for `self.field` or `(self as Variant).field`
+fn dPlaceExpr(st: St, rootVar: &String, hasVariant: Bool, vname: &String, fname: &String) -> St ~ {
+    st = emitVar(st, clone(rootVar));
+    base = st.nid;
+    if hasVariant {
+        st = dCastExpr(st, vname, base);
+        base = st.nid;
+    };
+    return dFieldExpr(st, base, fname);
+};
+
+fn dPlaceProof(st: St, rootVar: &String, hasVariant: Bool, vname: &String, fname: &String) -> St ~ {
+    st = dATerm(st, rootVar);
+    base = st.nid;
+    if hasVariant {
+        st = dCastProof(st, vname, base);
+        base = st.nid;
+    };
+    return dFieldProof(st, base, fname);
+};
+
+// ---- Eq derivation ----
+
+struct StmtsRes { st: St, stmts: List<Int> };
+
+fn dDiffersStmt(st: St, a: Int, b: Int) -> St ~ {
+    st = dRelExpr(st, 1, a, b);
+    cond = st.nid;
+    st = dBoolExpr(st, false);
+    st = dReturnStmt(st, st.nid);
+    return dIfStmt(st, cond, [st.nid], []);
+};
+
+fn deriveEqField(st: St, typeName: &String, fi: Int, fname: &String, fty: Int, hasVariant: Bool, vname: &String) -> StmtsRes ~ {
+    r = resolve(&st, fty);
+    rx = tyAt(&st, r);
+    isListSelf = isListTy(&st, r) && size(&rx.args) > 0 && deriveTypeMentionsSelf(&st, argAt(&st, r, 0), typeName);
+    if !isListSelf {
+        st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+        l = st.nid;
+        st = dPlaceExpr(st, "other", hasVariant, vname, fname);
+        st = dDiffersStmt(st, l, st.nid);
+        return StmtsRes { st: st, stmts: [st.nid] };
+    };
+    out = [];
+    ivar = catStrings("i", intText(fi));
+    // if size(l) != size(r) { return false; };
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    szL = st.nid;
+    st = dPlaceExpr(st, "other", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    st = dDiffersStmt(st, szL, st.nid);
+    out.push(st.nid);
+    // i = 0;
+    st = dIntExpr(st, 0);
+    st = dAssignStmt(st, &ivar, st.nid);
+    out.push(st.nid);
+    // while i < size(l) [{ affirm i >= 0; affirm i <= size(l); affirm forall j in 0..i: get(l, j) = get(r, j); }] shrinks size(l) - i { ... }
+    st = emitVar(st, clone(ivar));
+    iCondL = st.nid;
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    st = dRelExpr(st, 2, iCondL, st.nid);
+    cond = st.nid;
+    // Invariant 1: i >= 0
+    st = dATerm(st, &ivar);
+    iP1 = st.nid;
+    st = dIntProof(st, 0);
+    st = dRelProof(st, 5, iP1, st.nid);
+    st = dProofAssert(st, st.nid);
+    inv1 = st.nid;
+    // Invariant 2: i <= size(l)
+    st = dATerm(st, &ivar);
+    iP2 = st.nid;
+    st = dPlaceProof(st, "self", hasVariant, vname, fname);
+    st = dPrimProof(st, "Size", ["list"], [st.nid]);
+    st = dRelProof(st, 4, iP2, st.nid);
+    st = dProofAssert(st, st.nid);
+    inv2 = st.nid;
+    // Invariant 3: forall j in 0..i: get(l, j) = get(r, j)
+    st = dBVar(st, "j");
+    jG1 = st.nid;
+    st = dIntProof(st, 0);
+    st = dRelProof(st, 5, jG1, st.nid);
+    g1 = st.nid;
+    st = dBVar(st, "j");
+    jG2 = st.nid;
+    st = dATerm(st, &ivar);
+    st = dRelProof(st, 2, jG2, st.nid);
+    g2 = st.nid;
+    st = emitProofs(st, [g1, g2]);
+    gsNode = st.nid;
+    st = dPlaceProof(st, "self", hasVariant, vname, fname);
+    lp = st.nid;
+    st = dBVar(st, "j");
+    st = dPrimProof(st, "Get", ["list", "index"], [lp, st.nid]);
+    getL = st.nid;
+    st = dPlaceProof(st, "other", hasVariant, vname, fname);
+    rp = st.nid;
+    st = dBVar(st, "j");
+    st = dPrimProof(st, "Get", ["list", "index"], [rp, st.nid]);
+    st = dRelProof(st, 0, getL, st.nid);
+    bodyP = st.nid;
+    st = emitName(st, "j");
+    st = emit(st, AstNode::Proof { value: AstProof::Forall { n: st.nid, gs: gsNode, b: bodyP } });
+    st = dProofAssert(st, st.nid);
+    inv3 = st.nid;
+    st = emitValidations(st, [inv1, inv2, inv3]);
+    invsNode = st.nid;
+    // Termination: shrinks size(l) - i
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    szTerm = st.nid;
+    st = emitVar(st, clone(ivar));
+    st = dPrimExpr(st, "Minus", ["a", "b"], [szTerm, st.nid]);
+    st = emit(st, AstNode::Termination { value: AstTermination::Shrinks { e: st.nid } });
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } });
+    termNode = st.nid;
+    // Loop body: if get(l, i) != get(r, i) { return false; }; i = i + 1;
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    le = st.nid;
+    st = emitVar(st, clone(ivar));
+    st = dCallVar(st, "get", [le, st.nid]);
+    gl = st.nid;
+    st = dPlaceExpr(st, "other", hasVariant, vname, fname);
+    re = st.nid;
+    st = emitVar(st, clone(ivar));
+    st = dCallVar(st, "get", [re, st.nid]);
+    st = dDiffersStmt(st, gl, st.nid);
+    checkElem = st.nid;
+    st = emitVar(st, clone(ivar));
+    iCur = st.nid;
+    st = dIntExpr(st, 1);
+    st = dPrimExpr(st, "Plus", ["a", "b"], [iCur, st.nid]);
+    st = dAssignStmt(st, &ivar, st.nid);
+    incStmt = st.nid;
+    st = emitStatements(st, [checkElem, incStmt]);
+    st = emit(st, AstNode::Statement { value: AstStatement::While { e: cond, vs: invsNode, t: termNode, xs: st.nid } });
+    out.push(st.nid);
+    return StmtsRes { st: st, stmts: out };
+};
+
+fn buildDerivedFnAssign(st: St, fullName: String, paramNames: &List<String>, paramTys: &List<Int>, retTy: Int, params: &DeriveParams, outAssertProof: Int, bodyStmts: &List<Int>) -> St ~ {
+    allNames = clone(paramNames);
+    allParamTys = clone(paramTys);
+    for sz in &params.sizeParams {
+        allNames.push(clone(sz));
+        st = simpleTy(st, 0);
+        allParamTys.push(st.ty);
+    };
+    st = emitTypes(st, &allParamTys);
+    tsNode = st.nid;
+    st = emitType(st, retTy);
+    retNode = st.nid;
+    st = emitNames(st, &params.sizeParams);
+    ssNode = st.nid;
+    st = emitNames(st, &params.typeParams);
+    psNode = st.nid;
+    noNames = [];
+    st = emitNames(st, &noNames);
+    wsNode = st.nid;
+    st = emitNames(st, &noNames);
+    fsNode = st.nid;
+    st = emit(st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: psNode, ws: wsNode, fs: fsNode } });
+    sigNode = st.nid;
+    st = emitVar(st, "self");
+    st = emit(st, AstNode::Termination { value: AstTermination::Shrinks { e: st.nid } });
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } });
+    termNode = st.nid;
+    st = emitStatements(st, bodyStmts);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: termNode, stmts: st.nid } });
+    bodyNode = st.nid;
+    st = emitNames(st, &allNames);
+    fnParamsNode = st.nid;
+    noVals = [];
+    st = emitValidations(st, &noVals);
+    insNode = st.nid;
+    st = dProofAssert(st, outAssertProof);
+    st = emitValidations(st, [st.nid]);
+    outsNode = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: fnParamsNode, ins: insNode, outs: outsNode, body: bodyNode, exports: st.nid } });
+    st = emitVal(st, st.nid);
+    fnExpr = st.nid;
+    st = emitName(st, fullName);
+    return emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: fnExpr } });
+};
+
+fn deriveEqFn(st: St, fullName: String, typeName: &String, selfInput: Int, shape: &DeriveShape, params: &DeriveParams) -> St ~ {
+    bodyStmts = [];
+    if shape.isStruct && size(&shape.variants) > 0 {
+        v = get(&shape.variants, 0);
+        fi = 0;
+        while fi < size(&v.fieldNames) [{ affirm fi >= 0; }] shrinks size(v.fieldNames) - fi {
+            ft = 0;
+            if fi < size(&v.fieldTypes) { ft = get(&v.fieldTypes, fi); };
+            fr = deriveEqField(st, typeName, fi, get(&v.fieldNames, fi), ft, false, "");
+            st = fr.st;
+            for stmtId in &fr.stmts { bodyStmts.push(stmtId); };
+            fi = fi + 1;
+        };
+        st = dBoolExpr(st, true);
+        st = dReturnStmt(st, st.nid);
+        bodyStmts.push(st.nid);
+    } else {
+        for v in &shape.variants {
+            innerStmts = [];
+            fi = 0;
+            while fi < size(&v.fieldNames) [{ affirm fi >= 0; }] shrinks size(v.fieldNames) - fi {
+                ft = 0;
+                if fi < size(&v.fieldTypes) { ft = get(&v.fieldTypes, fi); };
+                fr = deriveEqField(st, typeName, fi, get(&v.fieldNames, fi), ft, true, &v.name);
+                st = fr.st;
+                for stmtId in &fr.stmts { innerStmts.push(stmtId); };
+                fi = fi + 1;
+            };
+            st = dBoolExpr(st, true);
+            st = dReturnStmt(st, st.nid);
+            innerStmts.push(st.nid);
+            st = emitVar(st, "other");
+            st = dIsExpr(st, &v.name, st.nid);
+            st = dIfStmt(st, st.nid, &innerStmts, []);
+            otherIf = st.nid;
+            st = dBoolExpr(st, false);
+            st = dReturnStmt(st, st.nid);
+            retFalse = st.nid;
+            st = emitVar(st, "self");
+            st = dIsExpr(st, &v.name, st.nid);
+            st = dIfStmt(st, st.nid, [otherIf, retFalse], []);
+            bodyStmts.push(st.nid);
+        };
+        st = dBoolExpr(st, false);
+        st = dReturnStmt(st, st.nid);
+        bodyStmts.push(st.nid);
+    };
+    // Postcondition: return = (self = other)
+    st = dATerm(st, "return");
+    retP = st.nid;
+    st = dATerm(st, "self");
+    selfP = st.nid;
+    st = dATerm(st, "other");
+    st = dRelProof(st, 0, selfP, st.nid);
+    st = dRelProof(st, 0, retP, st.nid);
+    outProof = st.nid;
+    st = wrapTy(st, 10, selfInput);
+    refSelfTy = st.ty;
+    st = simpleTy(st, 2);
+    boolTy = st.ty;
+    pNames = ["self", "other"];
+    pTys = [refSelfTy, refSelfTy];
+    return buildDerivedFnAssign(st, fullName, &pNames, &pTys, boolTy, params, outProof, &bodyStmts);
+};
+
+// ---- Clone derivation ----
+
+struct FieldCloneRes { st: St, pre: List<Int>, expr: Int };
+
+fn deriveCloneField(st: St, typeName: &String, fi: Int, fname: &String, fty: Int, hasVariant: Bool, vname: &String) -> FieldCloneRes ~ {
+    r = resolve(&st, fty);
+    x = tyAt(&st, r);
+    // Box<Self>
+    if isBoxTy(&st, r) && size(&x.args) > 0 && deriveIsSelfType(&st, argAt(&st, r, 0), typeName) {
+        st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+        st = dCallVar(st, "Box::unbox", [st.nid]);
+        st = dCallVar(st, "clone", [st.nid]);
+        st = dCallVar(st, "Box::new", [st.nid]);
+        return FieldCloneRes { st: st, pre: [], expr: st.nid };
+    };
+    isListSelf = isListTy(&st, r) && size(&x.args) > 0 && deriveTypeMentionsSelf(&st, argAt(&st, r, 0), typeName);
+    isArraySelf = x.kind = 6 && size(&x.args) > 0 && deriveTypeMentionsSelf(&st, argAt(&st, r, 0), typeName);
+    if !isListSelf && !isArraySelf {
+        st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+        st = dCallVar(st, "clone", [st.nid]);
+        return FieldCloneRes { st: st, pre: [], expr: st.nid };
+    };
+    // Recursive List or Array field: build cloned list with loop
+    cvar = catStrings("cloneField", intText(fi));
+    ivar = catStrings("cloneIndex", intText(fi));
+    pre = [];
+    st = dEmptyListExpr(st);
+    st = dAssignStmt(st, &cvar, st.nid);
+    pre.push(st.nid);
+    st = dIntExpr(st, 0);
+    st = dAssignStmt(st, &ivar, st.nid);
+    pre.push(st.nid);
+    // Condition: cloneIndex < size(src)
+    st = emitVar(st, clone(ivar));
+    iCond = st.nid;
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    st = dRelExpr(st, 2, iCond, st.nid);
+    cond = st.nid;
+    // Invariant 1: i >= 0
+    st = dATerm(st, &ivar);
+    iP1 = st.nid;
+    st = dIntProof(st, 0);
+    st = dRelProof(st, 5, iP1, st.nid);
+    st = dProofAssert(st, st.nid);
+    inv1 = st.nid;
+    // Invariant 2: i <= size(src)
+    st = dATerm(st, &ivar);
+    iP2 = st.nid;
+    st = dPlaceProof(st, "self", hasVariant, vname, fname);
+    st = dPrimProof(st, "Size", ["list"], [st.nid]);
+    st = dRelProof(st, 4, iP2, st.nid);
+    st = dProofAssert(st, st.nid);
+    inv2 = st.nid;
+    // Invariant 3: size(c) = i
+    st = dATerm(st, &cvar);
+    st = dPrimProof(st, "Size", ["list"], [st.nid]);
+    szC = st.nid;
+    st = dATerm(st, &ivar);
+    st = dRelProof(st, 0, szC, st.nid);
+    st = dProofAssert(st, st.nid);
+    inv3 = st.nid;
+    // Invariant 4: forall j in 0..i: get(c, j) = get(src, j)
+    st = dBVar(st, "j");
+    jG1 = st.nid;
+    st = dIntProof(st, 0);
+    st = dRelProof(st, 5, jG1, st.nid);
+    g1 = st.nid;
+    st = dBVar(st, "j");
+    jG2 = st.nid;
+    st = dATerm(st, &ivar);
+    st = dRelProof(st, 2, jG2, st.nid);
+    g2 = st.nid;
+    st = emitProofs(st, [g1, g2]);
+    gsNode = st.nid;
+    st = dATerm(st, &cvar);
+    cp = st.nid;
+    st = dBVar(st, "j");
+    st = dPrimProof(st, "Get", ["list", "index"], [cp, st.nid]);
+    getC = st.nid;
+    st = dPlaceProof(st, "self", hasVariant, vname, fname);
+    sp = st.nid;
+    st = dBVar(st, "j");
+    st = dPrimProof(st, "Get", ["list", "index"], [sp, st.nid]);
+    st = dRelProof(st, 0, getC, st.nid);
+    bodyP = st.nid;
+    st = emitName(st, "j");
+    st = emit(st, AstNode::Proof { value: AstProof::Forall { n: st.nid, gs: gsNode, b: bodyP } });
+    st = dProofAssert(st, st.nid);
+    inv4 = st.nid;
+    st = emitValidations(st, [inv1, inv2, inv3, inv4]);
+    invsNode = st.nid;
+    // Termination: shrinks size(src) - i
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    st = dCallVar(st, "size", [st.nid]);
+    szTerm = st.nid;
+    st = emitVar(st, clone(ivar));
+    st = dPrimExpr(st, "Minus", ["a", "b"], [szTerm, st.nid]);
+    st = emit(st, AstNode::Termination { value: AstTermination::Shrinks { e: st.nid } });
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } });
+    termNode = st.nid;
+    // Body: push(&mut c, clone(get(src, i))); i = i + 1;
+    st = emitVar(st, clone(cvar));
+    st = dPrimExpr(st, "BorrowMutOf", ["place"], [st.nid]);
+    cArg = st.nid;
+    st = dPlaceExpr(st, "self", hasVariant, vname, fname);
+    sArg = st.nid;
+    st = emitVar(st, clone(ivar));
+    st = dCallVar(st, "get", [sArg, st.nid]);
+    st = dCallVar(st, "clone", [st.nid]);
+    st = dCallVar(st, "push", [cArg, st.nid]);
+    pvar = catStrings("$call ", intText(fi));
+    st = dAssignStmt(st, &pvar, st.nid);
+    pushStmt = st.nid;
+    st = emitVar(st, clone(ivar));
+    iCur = st.nid;
+    st = dIntExpr(st, 1);
+    st = dPrimExpr(st, "Plus", ["a", "b"], [iCur, st.nid]);
+    st = dAssignStmt(st, &ivar, st.nid);
+    incStmt = st.nid;
+    st = emitStatements(st, [pushStmt, incStmt]);
+    st = emit(st, AstNode::Statement { value: AstStatement::While { e: cond, vs: invsNode, t: termNode, xs: st.nid } });
+    pre.push(st.nid);
+    st = emitVar(st, clone(cvar));
+    resExpr = st.nid;
+    if isArraySelf {
+        st = dCallVar(st, "Array::fromList", [resExpr]);
+        resExpr = st.nid;
+    };
+    return FieldCloneRes { st: st, pre: pre, expr: resExpr };
+};
+
+fn deriveCloneVariantStmts(st: St, typeName: &String, selfArgs: &List<Int>, v: &DeriveVariant, hasVariant: Bool) -> StmtsRes ~ {
+    stmts = [];
+    fieldExprs = [];
+    fi = 0;
+    while fi < size(&v.fieldNames) [{ affirm fi >= 0; }] shrinks size(v.fieldNames) - fi {
+        ft = 0;
+        if fi < size(&v.fieldTypes) { ft = get(&v.fieldTypes, fi); };
+        fc = deriveCloneField(st, typeName, fi, get(&v.fieldNames, fi), ft, hasVariant, &v.name);
+        st = fc.st;
+        for s in &fc.pre { stmts.push(s); };
+        fieldExprs.push(fc.expr);
+        fi = fi + 1;
+    };
+    st = emitCtorValue(st, clone(v.name), selfArgs, &v.fieldNames);
+    st = emitVal(st, st.nid);
+    st = emitCall(st, st.nid, &fieldExprs);
+    st = dReturnStmt(st, st.nid);
+    stmts.push(st.nid);
+    return StmtsRes { st: st, stmts: stmts };
+};
+
+fn deriveCloneFn(st: St, fullName: String, typeName: &String, selfInput: Int, shape: &DeriveShape, params: &DeriveParams) -> St ~ {
+    selfArgs = tyAt(&st, resolve(&st, selfInput)).args;
+    bodyStmts = [];
+    if shape.isStruct && size(&shape.variants) > 0 {
+        v = get(&shape.variants, 0);
+        r = deriveCloneVariantStmts(st, typeName, &selfArgs, v, false);
+        st = r.st;
+        bodyStmts = r.stmts;
+    } else {
+        vi = 0;
+        nv = size(&shape.variants);
+        while vi < nv [{ affirm vi >= 0; affirm nv = size(shape.variants); }] shrinks nv - vi {
+            v = get(&shape.variants, vi);
+            r = deriveCloneVariantStmts(st, typeName, &selfArgs, v, true);
+            st = r.st;
+            if vi + 1 < nv {
+                st = emitVar(st, "self");
+                st = dIsExpr(st, &v.name, st.nid);
+                st = dIfStmt(st, st.nid, &r.stmts, []);
+                bodyStmts.push(st.nid);
+            } else {
+                for s in &r.stmts { bodyStmts.push(s); };
+            };
+            vi = vi + 1;
+        };
+    };
+    // Postcondition: return = self
+    st = dATerm(st, "return");
+    retP = st.nid;
+    st = dATerm(st, "self");
+    st = dRelProof(st, 0, retP, st.nid);
+    outProof = st.nid;
+    st = wrapTy(st, 10, selfInput);
+    refSelfTy = st.ty;
+    pNames = ["self"];
+    pTys = [refSelfTy];
+    return buildDerivedFnAssign(st, fullName, &pNames, &pTys, selfInput, params, outProof, &bodyStmts);
+};
