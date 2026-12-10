@@ -1,6 +1,6 @@
 import mir::support::support { Res, Layout, noStrings, showInt, beforeAngle, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
-import data::codec::codec { Size, Type };
-import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageList };
+import data::codec::codec { Size, Region, Type, Parsed, wordAt, typeAt, regionAt };
+import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageBox, isStorageList };
 
 impl String {
     fn then(self: Self, other: &String) -> Self [{ }] [{ }] {
@@ -126,30 +126,78 @@ fn containsName(names: &List<String>, n: &String) -> Bool [{ }] [{ }] {
 fn ownsHeapWord(t: &Type) -> Bool { return t is Type::TBox || t is Type::TBoxedClosure; };
 fn hasDropHelper(t: &Type) -> Bool { return isAggregate(t) || t is Type::TBoxedClosure; };
 
+fn emitStorageRegionKind(t: &Type) -> String ~ {
+    if !(t is Type::TNamed) { return ""; };
+    nm = t as Type::TNamed;
+    if nm.argc != 2 || size(nm.argTokens) <= 2 { return ""; };
+    if get(nm.argTokens, 0).quoted || get(nm.argTokens, 0).text != "type" { return ""; };
+    a = typeAt(nm.argTokens, 1);
+    if a.out is Option::None || a.pos >= size(nm.argTokens) { return ""; };
+    w = wordAt(nm.argTokens, a.pos);
+    if w.out is Option::None || (w.out as Option::Some).value != "region" || w.pos < 0 || w.pos >= size(nm.argTokens) { return ""; };
+    rg = regionAt(nm.argTokens, w.pos);
+    if rg.out is Option::None { return ""; };
+    rv = (rg.out as Option::Some).value;
+    if rv is Region::RKind { return (rv as Region::RKind).name; };
+    return "";
+};
+
+fn emitStorageElemType(t: &Type) -> Parsed<Type> ~ {
+    if t is Type::TNamed {
+        nm = t as Type::TNamed;
+        if (nm.argc = 1 || nm.argc = 2) && size(nm.argTokens) > 1 {
+            if !get(nm.argTokens, 0).quoted && get(nm.argTokens, 0).text = "type" { return typeAt(nm.argTokens, 1); };
+        };
+    };
+    return Parsed<Type> { out: Option::None, pos: 0 };
+};
+
+fn emitNameSeen(seen: &List<String>, s: &String) -> Bool ~ {
+    for x in seen { if x = s { return true; }; };
+    return false;
+};
+
 fn needsDrop(types: &List<TypeDecl>, p: &Program, t: &Type) -> Bool ~ {
+    return needsDropSeen(types, p, t, []);
+};
+
+fn needsDropSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
     if ownsHeapWord(t) { return true; };
-    if t is Type::TArray { return needsDrop(types, p, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TArray { return needsDropSeen(types, p, Box::unbox((t as Type::TArray).elem), seen); };
     n = declaredName(types, t);
     if !n.ok { return false; };
-    // (the struct that a list is made of owns the memory at its address)
+    // (the struct that a list or box is made of owns the memory at its address — unless its allocator is BulkFree, in which case only its elements' drops matter)
     base = beforeAngle(n.text);
-    if isStorageList(p, &base) { return true; };
+    if isStorageList(p, &base) || isStorageBox(p, &base) {
+        rk = emitStorageRegionKind(t);
+        if size(rk.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rk) {
+            held = emitStorageElemType(t);
+            if held.out is Option::Some {
+                hv = (held.out as Option::Some).value;
+                return needsDropSeen(types, p, &hv, seen);
+            };
+            return false;
+        };
+        return true;
+    };
+    if emitNameSeen(&seen, &n.text) { return false; };
     // (a struct or an enum with a drop has something to do when it is freed, whatever its fields are)
     if size(dropOf(p, n.text).bytes) > 0 { return true; };
     i = lookupDecl(types, n.text);
     if i < 0 { return false; };
     d = get(types, i);
+    nextSeen = clone(seen); nextSeen.push(clone(n.text));
     r = false;
     match d {
         TypeDecl::DStruct { name: name, fields: fields } => {
             for f in fields {
-                if needsDrop(types, p, f.ty) { r = true; };
+                if needsDropSeen(types, p, f.ty, clone(nextSeen)) { r = true; };
             };
         },
         TypeDecl::DEnum { name: name, variants: variants } => {
             for v in variants {
                 for f in v.fields {
-                    if needsDrop(types, p, f.ty) { r = true; };
+                    if needsDropSeen(types, p, f.ty, clone(nextSeen)) { r = true; };
                 };
             };
         },
@@ -292,7 +340,7 @@ impl Clone for Storage { };
 
 fn storageOf(p: &Program) -> Storage ~ { return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName) }; };
 
-struct Ctx { pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub names: List<String>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub clones: List<String>, pub cloneTys: List<String> };
+struct Ctx { pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub names: List<String>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub clones: List<String>, pub cloneTys: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>> };
 
 impl Clone for Ctx { };
 
@@ -369,6 +417,263 @@ fn ctorsOf(types: &List<TypeDecl>) -> List<Ctor> ~ {
     return out;
 };
 
+fn hasStringItem(xs: &List<String>, s: &String) -> Bool ~ {
+    for x in xs { if x = s { return true; }; };
+    return false;
+};
+
+fn dropFnRegionKinds(p: &Program, name: &String) -> List<String> ~ {
+    out = noStrings();
+    if size(name.bytes) = 0 { return out; };
+    for f in p.functions {
+        if f.name = name {
+            pi = 1;
+            while pi < size(f.params) [{ affirm pi >= 1; }] shrinks size(f.params) - pi {
+                lt = localTypeOf(f, get(f.params, pi));
+                if lt.ok {
+                    if lt.ty is Type::TNamed { out.push(clone((lt.ty as Type::TNamed).name)); };
+                };
+                pi = pi + 1;
+            };
+            return out;
+        };
+    };
+    return out;
+};
+
+fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &List<String>) -> List<String> ~ {
+    out = noStrings();
+    arr = sizedArray(t);
+    if arr.ok { return dropRegionKindsSeen(types, p, arr.elem, seen); };
+    n = declaredName(types, t);
+    if !n.ok || hasStringItem(seen, &n.text) { return out; };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(n.text));
+    dropFn = dropOf(p, n.text);
+    baseDrop = beforeAngle(n.text);
+    rkDrop = emitStorageRegionKind(t);
+    isBulkFreeStorage = (isStorageList(p, &baseDrop) || isStorageBox(p, &baseDrop)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
+    if size(dropFn.bytes) > 0 && !isBulkFreeStorage {
+        for k in dropFnRegionKinds(p, &dropFn) {
+            out.push(clone(k));
+        };
+    };
+    for v in variantsOf(types, n.text) {
+        for fd in v.fields {
+            if needsDrop(types, p, fd.ty) {
+                for k in dropRegionKindsSeen(types, p, fd.ty, &nextSeen) {
+                    out.push(clone(k));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn dropRegionKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+    empty = noStrings();
+    return dropRegionKindsSeen(types, p, t, &empty);
+};
+
+fn dropKindsIn(cx: &Ctx, t: &Type) -> List<String> ~ {
+    arr = sizedArray(t);
+    if arr.ok { return dropKindsIn(cx, arr.elem); };
+    n = declaredName(&cx.types, t);
+    if !n.ok { return noStrings(); };
+    idx = cx.dropKinds.lookupIndex(&n.text);
+    if idx >= 0 { return clone(*cx.dropKinds.valueRefAt(idx)); };
+    return noStrings();
+};
+
+fn taggedRegionVarsOf(name: &String) -> List<String> ~ {
+    out = noStrings();
+    n = size(name.bytes);
+    first = name.find(toByte(64), 0);
+    if first < 0 || first + 1 >= n { return out; };
+    tilde = name.find(toByte(126), first + 1);
+    stop = if tilde >= 0 { tilde } else { n };
+    start = first + 1;
+    i = start;
+    while i <= stop [{ affirm i >= start; affirm start >= 0; }] shrinks stop + 1 - i {
+        if i = stop || get(name.bytes, i) = toByte(64) {
+            if i > start { out.push(name.slice(start, i)); };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn taggedCloneVarsOf(name: &String) -> List<String> ~ {
+    out = noStrings();
+    n = size(name.bytes);
+    tilde = name.find(toByte(126), 0);
+    if tilde < 0 { return taggedRegionVarsOf(name); };
+    if tilde + 1 >= n { return out; };
+    start = tilde + 1;
+    i = start;
+    while i <= n [{ affirm i >= start; affirm start >= 0; }] shrinks n + 1 - i {
+        if i = n || get(name.bytes, i) = toByte(126) {
+            if i > start { out.push(name.slice(start, i)); };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn resolveAllocPtrWith(f: &Function, l: Int, slotIdx: Int, kindName: &String, forClone: Bool) -> String ~ {
+    if l >= 0 {
+        for d in f.locals {
+            if d.id = l && d.named {
+                rvs = if forClone { taggedCloneVarsOf(&d.name) } else { taggedRegionVarsOf(&d.name) };
+                if size(rvs) > 0 {
+                    ri = if slotIdx >= 0 && slotIdx < size(rvs) { slotIdx } else { 0 };
+                    rv = get(rvs, ri);
+                    for a in f.locals {
+                        if a.named && a.name = rv && a.ty is Type::TNamed && (a.ty as Type::TNamed).name = kindName {
+                            return "%l.".then(showInt(a.id));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    best = 0 - 1;
+    for a in f.locals {
+        if a.ty is Type::TNamed && (a.ty as Type::TNamed).name = kindName {
+            if (l < 0 || a.id < l) && a.id > best { best = a.id; };
+        };
+    };
+    if best >= 0 { return "%l.".then(showInt(best)); };
+    for a in f.locals {
+        if a.ty is Type::TNamed && (a.ty as Type::TNamed).name = kindName {
+            return "%l.".then(showInt(a.id));
+        };
+    };
+    return "null";
+};
+
+fn resolveDropAllocPtr(f: &Function, l: Int, slotIdx: Int, kindName: &String) -> String ~ {
+    return resolveAllocPtrWith(f, l, slotIdx, kindName, false);
+};
+
+fn dropCallExtraArgs(cx: &Ctx, f: &Function, t: &Type, l: Int) -> String ~ {
+    ks = dropKindsIn(cx, t);
+    out = "";
+    ki = 0;
+    while ki < size(ks) [{ affirm ki >= 0; }] shrinks size(ks) - ki {
+        out = out.then(", ptr ").then(resolveAllocPtrWith(f, l, ki, get(ks, ki), false));
+        ki = ki + 1;
+    };
+    return out;
+};
+
+fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &List<String>) -> List<String> ~ {
+    out = noStrings();
+    arr = sizedArray(t);
+    if arr.ok {
+        if !needsDrop(types, p, arr.elem) { return out; };
+        en = declaredName(types, arr.elem);
+        if en.ok {
+            cf = cloneOf(p, en.text);
+            if size(cf.bytes) > 0 { return dropFnRegionKinds(p, &cf); };
+        };
+        return cloneHelperKindsSeen(types, p, arr.elem, seen);
+    };
+    n = declaredName(types, t);
+    if !n.ok || hasStringItem(seen, &n.text) { return out; };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(n.text));
+    variants = variantsOf(types, n.text);
+    base = beforeAngle(n.text);
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isStorageList(p, &base) || isStorageBox(p, &base)) {
+        held = get(get(variants, 0).fields, 0).ty;
+        if held is Type::TAddr {
+            elem = Box::unbox((held as Type::TAddr).inner);
+            want = if isStorageList(p, &base) { needsDrop(types, p, &elem) } else { isAggregate(&elem) };
+            if want {
+                en = declaredName(types, &elem);
+                if en.ok {
+                    cf = cloneOf(p, en.text);
+                    if size(cf.bytes) > 0 { return dropFnRegionKinds(p, &cf); };
+                };
+                return cloneHelperKindsSeen(types, p, &elem, &nextSeen);
+            };
+            return out;
+        };
+    };
+    for v in variants {
+        for fd in v.fields {
+            ct = canonical(types, fd.ty);
+            if isAggregate(&ct) {
+                fnm = declaredName(types, &ct);
+                cf = if fnm.ok { cloneOf(p, fnm.text) } else { "" };
+                if size(cf.bytes) > 0 {
+                    for k in dropFnRegionKinds(p, &cf) { out.push(clone(k)); };
+                } else {
+                    for k in cloneHelperKindsSeen(types, p, &ct, &nextSeen) { out.push(clone(k)); };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn cloneHelperKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+    empty = noStrings();
+    return cloneHelperKindsSeen(types, p, t, &empty);
+};
+
+fn cloneImplKindsIn(cx: &Ctx, implName: &String) -> List<String> ~ {
+    idx = cx.cloneImplKinds.lookupIndex(implName);
+    if idx >= 0 { return clone(*cx.cloneImplKinds.valueRefAt(idx)); };
+    return noStrings();
+};
+
+fn cloneKindsIn(cx: &Ctx, t: &Type) -> List<String> ~ {
+    arr = sizedArray(t);
+    if arr.ok {
+        if !needsDropIn(cx, arr.elem) { return noStrings(); };
+        imp = cloneImplName(cx, arr.elem);
+        if imp.ok { return cloneImplKindsIn(cx, &imp.text); };
+        return cloneKindsIn(cx, arr.elem);
+    };
+    n = declaredName(&cx.types, t);
+    if !n.ok { return noStrings(); };
+    idx = cx.cloneKinds.lookupIndex(&n.text);
+    if idx >= 0 { return clone(*cx.cloneKinds.valueRefAt(idx)); };
+    return noStrings();
+};
+
+fn cloneFieldKindsIn(cx: &Ctx, ct: &Type) -> List<String> ~ {
+    imp = cloneImplName(cx, ct);
+    if imp.ok { return cloneImplKindsIn(cx, &imp.text); };
+    return cloneKindsIn(cx, ct);
+};
+
+fn cloneImplCallExtraArgs(cx: &Ctx, f: &Function, implName: &String, l: Int) -> String ~ {
+    ks = cloneImplKindsIn(cx, implName);
+    out = "";
+    ki = 0;
+    while ki < size(ks) [{ affirm ki >= 0; }] shrinks size(ks) - ki {
+        out = out.then(", ptr ").then(resolveAllocPtrWith(f, l, ki, get(ks, ki), true));
+        ki = ki + 1;
+    };
+    return out;
+};
+
+fn cloneHelperCallExtraArgs(cx: &Ctx, f: &Function, t: &Type, l: Int) -> String ~ {
+    ks = cloneKindsIn(cx, t);
+    out = "";
+    ki = 0;
+    while ki < size(ks) [{ affirm ki >= 0; }] shrinks size(ks) - ki {
+        out = out.then(", ptr ").then(resolveAllocPtrWith(f, l, ki, get(ks, ki), true));
+        ki = ki + 1;
+    };
+    return out;
+};
+
 fn contextOf(program: &Program) -> Ctx ~ {
     fns = functionNames(program);
     sigs = [];
@@ -394,7 +699,23 @@ fn contextOf(program: &Program) -> Ctx ~ {
         owner = Type::TNamed { name: declName(d), base: declName(d), argc: 0, argTokens: [] };
         if size(callee.bytes) > 0 { clones.push(callee); cloneTys.push(renderType(canonical(program.types, &owner))); };
     };
-    return Ctx { storage: storageOf(program), types: clone(program.types), sigs: sigs, names: names, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, clones: clones, cloneTys: cloneTys };
+    let dropKinds: HashMap<String, List<String>> = HashMap::new();
+    let cloneKinds: HashMap<String, List<String>> = HashMap::new();
+    let cloneImplKinds: HashMap<String, List<String>> = HashMap::new();
+    for d in program.types {
+        dn = declName(d);
+        dt = Type::TNamed { name: clone(dn), base: clone(dn), argc: 0, argTokens: [] };
+        ks = dropRegionKinds(program.types, program, &dt);
+        if size(&ks) > 0 { dropKinds.insert(clone(dn), ks); };
+        cks = cloneHelperKinds(program.types, program, &dt);
+        if size(&cks) > 0 { cloneKinds.insert(clone(dn), cks); };
+        cf = cloneOf(program, clone(dn));
+        if size(cf.bytes) > 0 && cloneImplKinds.lookupIndex(&cf) < 0 {
+            iks = dropFnRegionKinds(program, &cf);
+            if size(&iks) > 0 { cloneImplKinds.insert(cf, iks); };
+        };
+    };
+    return Ctx { storage: storageOf(program), types: clone(program.types), sigs: sigs, names: names, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, clones: clones, cloneTys: cloneTys, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
 };
 
 // The index of the declaration of a struct or an enum, or -1 (the same as lookupDecl, without copying the declarations)

@@ -1,9 +1,10 @@
 import std::core::types { Option };
-import data::codec::codec { Token, parseInt, isUpperName };
-import mir::full::full { FullRecord, FullFunction, FullProgram };
+import std::word { toByte };
+import data::codec::codec { Token, parseInt, isUpperName, isRegionParamName };
+import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
 import mir::full as full;
-import mir::mono::tokens { MonoBinding, monoLastColons, monoLookup, monoSubstitute };
-import mir::mono::functions { MonoNamed, monoNamedEmpty, monoNamedTypesInto, monoReturn };
+import mir::mono::tokens { MonoBinding, monoLastColons, monoLookup, monoBind, monoSubstitute, monoInstanceTypeName, monoRenameVariantTokens };
+import mir::mono::functions { MonoNamed, monoNamedEmpty, monoNamedTypesInto, monoReturn, monoLocalKindByName, tokensHaveRlocal, normalizeRlocalTokens, tagLocalRegionVar, monoRenameLine, monoSection, monoLocal, monoMatch, monoSkipTypeRegionHandles };
 
 fn monoRecordIndex(records: &List<FullRecord>, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(records); }] ~ {
     for i in 0..size(records) { if get(records, i).name = name { return i; }; };
@@ -30,7 +31,7 @@ fn monoFieldTokens(fields: &List<MonoBinding>) -> List<Token> [{ }] [{ }] ~ {
 
 fn monoEraseFields(fields: &List<MonoBinding>) -> List<MonoBinding> [{ }] [{ }] ~ {
     out = [];
-    for f in fields { if !full::tokens::wordIs(f.tokens, 0, "block") { out.push(clone(f)); }; };
+    for f in fields { if !full::tokens::wordIs(f.tokens, 0, "block") && !full::tokens::wordIs(f.tokens, 0, "blockr") { out.push(clone(f)); }; };
     return out;
 };
 
@@ -150,12 +151,17 @@ fn monoInstanceDecl(generics: &List<FullRecord>, named: &MonoBinding) -> FullRec
     if n < 0 { return bad; };
     gi = monoRecordIndex(generics, base); g = monoTuple(base);
     if gi >= 0 { g = clone(get(generics, gi)); };
-    if size(g.tokens) = 0 || full::tokens::numberAt(g.tokens, 2) != n { return bad; };
+    gCount = full::tokens::numberAt(g.tokens, 2);
+    if size(g.tokens) = 0 || n > gCount { return bad; };
     sizes = []; types = []; at = 3;
     for i in 0..n {
         name = full::tokens::textAt(g.tokens, 3 + i);
-        if full::tokens::wordIs(named.tokens, at, "size") && !isUpperName(name) {
+        if full::tokens::wordIs(named.tokens, at, "size") && !isUpperName(name) && !isRegionParamName(&name) {
             end = full::tokens::sizeEnd(named.tokens, at + 1);
+            if end < 0 { return bad; };
+            sizes.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
+        } else if full::tokens::wordIs(named.tokens, at, "region") && isRegionParamName(&name) {
+            end = full::tokens::regionEnd(named.tokens, at + 1);
             if end < 0 { return bad; };
             sizes.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
         } else {
@@ -164,7 +170,14 @@ fn monoInstanceDecl(generics: &List<FullRecord>, named: &MonoBinding) -> FullRec
             types.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
         };
     };
-    return monoInstantiateRecord(&g, named, n, &sizes, &types);
+    jFill = n;
+    while jFill < gCount [{ affirm jFill >= 0; }] shrinks gCount - jFill {
+        name = full::tokens::textAt(g.tokens, 3 + jFill);
+        if !isRegionParamName(&name) { return bad; };
+        sizes.push(MonoBinding { name: name, tokens: [full::tokens::word("rsys")] });
+        jFill = jFill + 1;
+    };
+    return monoInstantiateRecord(&g, named, gCount, &sizes, &types);
 };
 
 fn monoEmptyIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
@@ -209,12 +222,17 @@ fn monoInstanceDeclIndexed(generics: &List<FullRecord>, genericMap: &HashMap<Str
     if n < 0 { return bad; };
     gi = HashMap::lookup(genericMap, &base, 0 - 1); g = monoTuple(base);
     if gi >= 0 && gi < size(generics) { g = clone(get(generics, gi)); };
-    if size(g.tokens) = 0 || full::tokens::numberAt(g.tokens, 2) != n { return bad; };
+    gCount = full::tokens::numberAt(g.tokens, 2);
+    if size(g.tokens) = 0 || n > gCount { return bad; };
     sizes = []; types = []; at = 3;
     for i in 0..n {
         name = full::tokens::textAt(g.tokens, 3 + i);
-        if full::tokens::wordIs(named.tokens, at, "size") && !isUpperName(name) {
+        if full::tokens::wordIs(named.tokens, at, "size") && !isUpperName(name) && !isRegionParamName(&name) {
             end = full::tokens::sizeEnd(named.tokens, at + 1);
+            if end < 0 { return bad; };
+            sizes.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
+        } else if full::tokens::wordIs(named.tokens, at, "region") && isRegionParamName(&name) {
+            end = full::tokens::regionEnd(named.tokens, at + 1);
             if end < 0 { return bad; };
             sizes.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
         } else {
@@ -223,7 +241,14 @@ fn monoInstanceDeclIndexed(generics: &List<FullRecord>, genericMap: &HashMap<Str
             types.push(MonoBinding { name: name, tokens: full::tokens::sliceTokens(named.tokens, at + 1, end) }); at = end;
         };
     };
-    return monoInstantiateRecord(&g, named, n, &sizes, &types);
+    jFill = n;
+    while jFill < gCount [{ affirm jFill >= 0; }] shrinks gCount - jFill {
+        name = full::tokens::textAt(g.tokens, 3 + jFill);
+        if !isRegionParamName(&name) { return bad; };
+        sizes.push(MonoBinding { name: name, tokens: [full::tokens::word("rsys")] });
+        jFill = jFill + 1;
+    };
+    return monoInstantiateRecord(&g, named, gCount, &sizes, &types);
 };
 
 fn monoCompleteFromNamed(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>) -> List<FullRecord> ~ {
@@ -268,4 +293,346 @@ fn monoFiltered(program: FullProgram, originalNamed: &List<MonoBinding>) -> Full
     program = monoComplete(program); kept = [];
     for d in program.types { ty = monoLookup(originalNamed, d.name); if !monoSymbolic(ty) { kept.push(clone(d)); }; };
     return FullProgram { types: kept, ..program };
+};
+
+struct MonoDropCtx {
+    pub generics: List<FullRecord>,
+    pub types: List<FullRecord>,
+    pub dropFns: HashMap<String, String>,
+    pub cloneFns: HashMap<String, String>,
+    pub genericFns: List<FullFunction>,
+    pub genericFnIdx: HashMap<String, Int>,
+    pub storageBases: HashSet<String>,
+    pub bulkFree: HashSet<String>,
+};
+
+fn monoBuildDropCtx(
+    generics: &List<FullRecord>,
+    types: &List<FullRecord>,
+    ownership: &List<FullRecord>,
+    genericFns: &List<FullFunction>,
+    genericFnIdx: &HashMap<String, Int>,
+    trailer: &List<List<Token>>
+) -> MonoDropCtx ~ {
+    dropFns = HashMap::new();
+    cloneFns = HashMap::new();
+    for r in ownership {
+        dropFn = full::tokens::textAt(&r.tokens, 4);
+        if size(dropFn.bytes) > 0 {
+            dropFns.insertIfAbsent(clone(r.name), clone(dropFn));
+            lt = r.name.find(toByte(60), 0);
+            if lt > 0 { dropFns.insertIfAbsent(r.name.slice(0, lt), clone(dropFn)); };
+        };
+        cloneFn = full::tokens::textAt(&r.tokens, 6);
+        if size(cloneFn.bytes) > 0 {
+            cloneFns.insertIfAbsent(clone(r.name), clone(cloneFn));
+            lt2 = r.name.find(toByte(60), 0);
+            if lt2 > 0 { cloneFns.insertIfAbsent(r.name.slice(0, lt2), clone(cloneFn)); };
+        };
+    };
+    storageBases = HashSet::new();
+    storageBases.insert("List");
+    storageBases.insert("Box");
+    bulkFree = HashSet::new();
+    for row in trailer {
+        if size(row) >= 3 && full::tokens::wordIs(row, 0, "storage") {
+            storageBases.insert(full::tokens::textAt(row, 1));
+            storageBases.insert(full::tokens::textAt(row, 2));
+        } else if size(row) >= 2 && full::tokens::wordIs(row, 0, "bulkfree") {
+            c = full::tokens::numberAt(row, 1);
+            if c > 0 {
+                for bi in 0..c {
+                    if 2 + bi < size(row) { bulkFree.insert(full::tokens::textAt(row, 2 + bi)); };
+                };
+            };
+        };
+    };
+    return MonoDropCtx {
+        generics: clone(generics),
+        types: clone(types),
+        dropFns: dropFns,
+        cloneFns: cloneFns,
+        genericFns: clone(genericFns),
+        genericFnIdx: clone(genericFnIdx),
+        storageBases: storageBases,
+        bulkFree: bulkFree,
+    };
+};
+
+fn monoEmitImplParamVars(
+    implFn: &FullFunction,
+    implFnName: &String,
+    ty: &List<Token>,
+    fLocals: &List<FullRecord>,
+    out: List<String>
+) -> List<String> ~ {
+    params = monoSection(&implFn.header, "params");
+    if size(&params) = 0 { return out; };
+    selfTy = monoLocal(implFn, get(&params, 0));
+    bs = monoMatch([], &selfTy, ty);
+    for sp in monoSection(&implFn.header, "sizeparams") {
+        if isRegionParamName(&sp) {
+            rt = monoLookup(&bs, &sp);
+            if size(&rt) >= 3 && full::tokens::wordIs(&rt, 0, "rlocal") {
+                vn = full::tokens::textAt(&rt, 2);
+                kn = monoLocalKindByName(fLocals, &vn);
+                if size(kn.bytes) > 0 { out.push(vn); };
+            };
+        };
+    };
+    if !monoSkipTypeRegionHandles(implFnName) {
+        for tp in monoSection(&implFn.header, "typeparams") {
+            bt = monoLookup(&bs, &tp);
+            ti = 0;
+            while ti + 2 < size(&bt) [{ affirm ti >= 0; }] shrinks size(bt) - ti {
+                if full::tokens::wordIs(&bt, ti, "rlocal") {
+                    vn = full::tokens::textAt(&bt, ti + 2);
+                    kn = monoLocalKindByName(fLocals, &vn);
+                    if size(kn.bytes) > 0 { out.push(vn); };
+                    ti = ti + 3;
+                } else {
+                    ti = ti + 1;
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn monoDropSeenHas(seen: &List<String>, s: &String) -> Bool ~ {
+    for x in seen { if x = s { return true; }; };
+    return false;
+};
+
+fn monoDropVarsInto(ty: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDropCtx, seen: &List<String>, out: List<String>) -> List<String> ~ {
+    if size(ty) = 0 { return out; };
+    if full::tokens::wordIs(ty, 0, "array") {
+        e = full::tokens::typeEnd(ty, 1);
+        if e > 1 && e <= size(ty) {
+            elemTy = full::tokens::sliceTokens(ty, 1, e);
+            return monoDropVarsInto(&elemTy, fLocals, ctx, seen, out);
+        };
+        return out;
+    };
+    if !full::tokens::wordIs(ty, 0, "named") { return out; };
+    base = full::tokens::textAt(ty, 1);
+    argc = full::tokens::numberAt(ty, 2);
+    if argc < 0 { return out; };
+    instName = monoInstanceTypeName(ty, 0);
+    if monoDropSeenHas(seen, &instName) { return out; };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(instName));
+    directRegVars = [];
+    directRegKinds = [];
+    at = 3;
+    for ai in 0..argc {
+        ae = full::tokens::argEnd(ty, at);
+        if ae <= at || ae > size(ty) { return out; };
+        if full::tokens::wordIs(ty, at, "region") && at + 3 < ae && full::tokens::wordIs(ty, at + 1, "rlocal") {
+            vn = full::tokens::textAt(ty, at + 3);
+            kn = monoLocalKindByName(fLocals, &vn);
+            if size(kn.bytes) > 0 {
+                directRegVars.push(vn);
+                directRegKinds.push(kn);
+            };
+        };
+        at = ae;
+    };
+    dropFnName = HashMap::lookup(&ctx.dropFns, &instName, "");
+    if size(dropFnName.bytes) = 0 { dropFnName = HashMap::lookup(&ctx.dropFns, &base, ""); };
+    hasDrop = size(dropFnName.bytes) > 0;
+    isBulkFreeStorage = HashSet::contains(&ctx.storageBases, &base)
+        && size(&directRegKinds) > 0
+        && HashSet::contains(&ctx.bulkFree, get(&directRegKinds, size(&directRegKinds) - 1));
+    if hasDrop && !isBulkFreeStorage {
+        fIdx = HashMap::lookup(&ctx.genericFnIdx, &dropFnName, 0 - 1);
+        if fIdx >= 0 && fIdx < size(&ctx.genericFns) {
+            out = monoEmitImplParamVars(get(&ctx.genericFns, fIdx), &dropFnName, ty, fLocals, out);
+        } else {
+            for vn in &directRegVars { out.push(clone(vn)); };
+        };
+    };
+    rec = FullRecord { name: "", tokens: [] };
+    if argc > 0 {
+        nb = MonoBinding { name: clone(instName), tokens: clone(ty) };
+        rec = monoInstanceDecl(&ctx.generics, &nb);
+    };
+    if size(&rec.tokens) = 0 {
+        ti = monoRecordIndex(&ctx.types, &instName);
+        if ti < 0 { ti = monoRecordIndex(&ctx.types, &base); };
+        if ti >= 0 { rec = clone(get(&ctx.types, ti)); };
+    };
+    if size(&rec.tokens) > 0 {
+        if full::tokens::wordIs(&rec.tokens, 0, "struct") {
+            fc = full::tokens::numberAt(&rec.tokens, 2);
+            fields = monoFields(&rec.tokens, 3, fc);
+            for fd in &fields {
+                out = monoDropVarsInto(&fd.tokens, fLocals, ctx, &nextSeen, out);
+            };
+        } else if full::tokens::wordIs(&rec.tokens, 0, "enum") {
+            vc = full::tokens::numberAt(&rec.tokens, 2);
+            vp = 3;
+            if vc > 0 {
+                for vi in 0..vc {
+                    fc = full::tokens::numberAt(&rec.tokens, vp + 1);
+                    fields = monoFields(&rec.tokens, vp + 2, fc);
+                    for fd in &fields {
+                        out = monoDropVarsInto(&fd.tokens, fLocals, ctx, &nextSeen, out);
+                    };
+                    vp = vp + 2;
+                    for fd in &fields { vp = full::tokens::typeEnd(&rec.tokens, vp + 1); };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn monoCloneVarsInto(
+    ty: &List<Token>,
+    fLocals: &List<FullRecord>,
+    ctx: &MonoDropCtx,
+    seen: &List<String>,
+    out: List<String>,
+    skipOwnImpl: Bool
+) -> List<String> ~ {
+    if size(ty) = 0 { return out; };
+    if full::tokens::wordIs(ty, 0, "array") {
+        e = full::tokens::typeEnd(ty, 1);
+        if e > 1 && e <= size(ty) {
+            elemTy = full::tokens::sliceTokens(ty, 1, e);
+            return monoCloneVarsInto(&elemTy, fLocals, ctx, seen, out, false);
+        };
+        return out;
+    };
+    if !full::tokens::wordIs(ty, 0, "named") { return out; };
+    base = full::tokens::textAt(ty, 1);
+    argc = full::tokens::numberAt(ty, 2);
+    if argc < 0 { return out; };
+    instName = monoInstanceTypeName(ty, 0);
+    if monoDropSeenHas(seen, &instName) { return out; };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(instName));
+    cloneFnName = HashMap::lookup(&ctx.cloneFns, &instName, "");
+    if size(cloneFnName.bytes) = 0 { cloneFnName = HashMap::lookup(&ctx.cloneFns, &base, ""); };
+    if !skipOwnImpl && size(cloneFnName.bytes) > 0 {
+        fIdx = HashMap::lookup(&ctx.genericFnIdx, &cloneFnName, 0 - 1);
+        if fIdx >= 0 && fIdx < size(&ctx.genericFns) {
+            return monoEmitImplParamVars(get(&ctx.genericFns, fIdx), &cloneFnName, ty, fLocals, out);
+        };
+        return out;
+    };
+    rec = FullRecord { name: "", tokens: [] };
+    if argc > 0 {
+        nb = MonoBinding { name: clone(instName), tokens: clone(ty) };
+        rec = monoInstanceDecl(&ctx.generics, &nb);
+    };
+    if size(&rec.tokens) = 0 {
+        ti = monoRecordIndex(&ctx.types, &instName);
+        if ti < 0 { ti = monoRecordIndex(&ctx.types, &base); };
+        if ti >= 0 { rec = clone(get(&ctx.types, ti)); };
+    };
+    if size(&rec.tokens) > 0 {
+        if full::tokens::wordIs(&rec.tokens, 0, "struct") {
+            fc = full::tokens::numberAt(&rec.tokens, 2);
+            fields = monoFields(&rec.tokens, 3, fc);
+            if HashSet::contains(&ctx.storageBases, &base) && size(&fields) > 0 {
+                f0 = clone(get(&fields, 0).tokens);
+                if full::tokens::wordIs(&f0, 0, "addr") && size(&f0) > 1 {
+                    elemTy = full::tokens::sliceTokens(&f0, 1, size(&f0));
+                    return monoCloneVarsInto(&elemTy, fLocals, ctx, &nextSeen, out, false);
+                };
+            };
+            for fd in &fields {
+                out = monoCloneVarsInto(&fd.tokens, fLocals, ctx, &nextSeen, out, false);
+            };
+        } else if full::tokens::wordIs(&rec.tokens, 0, "enum") {
+            vc = full::tokens::numberAt(&rec.tokens, 2);
+            vp = 3;
+            if vc > 0 {
+                for vi in 0..vc {
+                    fc = full::tokens::numberAt(&rec.tokens, vp + 1);
+                    fields = monoFields(&rec.tokens, vp + 2, fc);
+                    for fd in &fields {
+                        out = monoCloneVarsInto(&fd.tokens, fLocals, ctx, &nextSeen, out, false);
+                    };
+                    vp = vp + 2;
+                    for fd in &fields { vp = full::tokens::typeEnd(&rec.tokens, vp + 1); };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn monoJoinWith(xs: &List<String>, sep: &String) -> String ~ {
+    out = "";
+    for x in xs {
+        if size(out.bytes) > 0 { out = out.concat(sep).concat(x); }
+        else { out = clone(x); };
+    };
+    return out;
+};
+
+fn monoDropSlotTag(declTokens: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDropCtx, fnName: &String) -> String ~ {
+    tyStart = 3;
+    if full::tokens::wordIs(declTokens, 2, "some") { tyStart = 4; };
+    if tyStart >= size(declTokens) { return ""; };
+    ty = full::tokens::sliceTokens(declTokens, tyStart, size(declTokens));
+    // Unwrap top-level Addr<T> once for Addr::dropValue / Addr::dropRange; never unwrap Addr<T> inside struct fields.
+    dropTy = clone(ty);
+    if full::tokens::wordIs(&dropTy, 0, "addr") && size(&dropTy) > 1 {
+        dropTy = full::tokens::sliceTokens(&dropTy, 1, size(&dropTy));
+    };
+    emptySeen1 = [];
+    dropVars = monoDropVarsInto(&dropTy, fLocals, ctx, &emptySeen1, []);
+    skipOwnClone = false;
+    if full::tokens::wordIs(&ty, 0, "named") {
+        cBase = full::tokens::textAt(&ty, 1);
+        cInst = monoInstanceTypeName(&ty, 0);
+        cf = HashMap::lookup(&ctx.cloneFns, &cInst, "");
+        if size(cf.bytes) = 0 { cf = HashMap::lookup(&ctx.cloneFns, &cBase, ""); };
+        if size(cf.bytes) > 0 && (fnName = cf || fnName.startsWith(clone(cf).concat("<"))) {
+            skipOwnClone = true;
+        };
+    };
+    emptySeen2 = [];
+    cloneVars = monoCloneVarsInto(&ty, fLocals, ctx, &emptySeen2, [], skipOwnClone);
+    dTag = monoJoinWith(&dropVars, "@");
+    cTag = monoJoinWith(&cloneVars, "~");
+    if size(cTag.bytes) = 0 { return dTag; };
+    if size(dTag.bytes) = 0 { return "~".concat(&cTag); };
+    return dTag.concat("~").concat(&cTag);
+};
+
+// Normalize every `rlocal id "ar"` in a function to `rkind "<AllocatorKind>"` while tagging each local with
+// the exact positional drop-helper (`@`) and clone-helper (`~`) allocator variable names.
+fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx) -> FullFunction ~ {
+    hasAny = tokensHaveRlocal(&f.header);
+    if !hasAny { for d in &f.locals { if tokensHaveRlocal(&d.tokens) { hasAny = true; }; }; };
+    if !hasAny { return f; };
+    fnName = full::tokens::textAt(&f.header, 1);
+    namedAcc = monoNamedTypesInto(monoReturn(&f), monoNamedEmpty());
+    for d in &f.locals { namedAcc = monoNamedTypesInto(&d.tokens, namedAcc); };
+    renames = [];
+    for b in &namedAcc.items {
+        nt = normalizeRlocalTokens(&f.locals, &b.tokens);
+        newName = monoInstanceTypeName(&nt, 0);
+        if newName != b.name { renames = monoBind(renames, clone(b.name), [full::tokens::name(newName)]); };
+    };
+    header = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &f.header), &renames);
+    locals = [];
+    for d in &f.locals {
+        rv = monoDropSlotTag(&d.tokens, &f.locals, dropCtx, &fnName);
+        norm = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &d.tokens), &renames);
+        if size(rv.bytes) > 0 { norm = tagLocalRegionVar(&norm, &rv); };
+        locals.push(FullRecord { name: clone(d.name), tokens: norm });
+    };
+    blocks = [];
+    for b in &f.blocks {
+        lines = [];
+        for line in &b.lines { lines.push(monoRenameLine(line, [], &renames)); };
+        blocks.push(FullBlock { id: b.id, lines: lines });
+    };
+    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };

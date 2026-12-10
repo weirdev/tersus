@@ -94,7 +94,7 @@ fn monoTypeName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     if w = "ref" { return "&".concat(inner); }; if w = "mutref" { return "&mut ".concat(inner); };
     if w = "array" { return "Array<".concat(inner).concat(", ").concat(monoSizeName(ts, full::tokens::typeEnd(ts, p + 1))).concat(">"); };
     prefix = "";
-    if w = "list" { prefix = "List"; }; if w = "box" { prefix = "Box"; }; if w = "addr" { prefix = "Addr"; }; if w = "block" { prefix = "Block"; }; if w = "uninit" { prefix = "Uninit"; };
+    if w = "list" { prefix = "List"; }; if w = "box" { prefix = "Box"; }; if w = "addr" { prefix = "Addr"; }; if w = "block" || w = "blockr" { prefix = "Block"; }; if w = "uninit" { prefix = "Uninit"; };
     return prefix.concat("<").concat(inner).concat(">");
 };
 
@@ -120,6 +120,13 @@ fn monoForallName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     return out.concat(">").concat(rendered);
 };
 
+fn monoRegionName(ts: &List<Token>, p: Int) -> String ~ {
+    if full::tokens::wordIs(ts, p, "rsys") { return "System"; };
+    if full::tokens::wordIs(ts, p, "rparam") || full::tokens::wordIs(ts, p, "rkind") { return full::tokens::textAt(ts, p + 1); };
+    if full::tokens::wordIs(ts, p, "rlocal") { return full::tokens::textAt(ts, p + 2).concat("#").concat(full::tokens::textAt(ts, p + 1)); };
+    return "?r".concat(full::tokens::textAt(ts, p + 1));
+};
+
 fn monoNamedName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     base = full::tokens::textAt(ts, p + 1);
     n = full::tokens::numberAt(ts, p + 2);
@@ -127,13 +134,31 @@ fn monoNamedName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     if !forInstance && n = 1 && (base = "List" || base = "Box") && full::tokens::wordIs(ts, p + 3, "type") {
         return base.concat("<").concat(monoTypeName(ts, p + 4, false)).concat(">");
     };
-    out = base.concat("<");
+    // Omit all-System region args so List<Int, System> stays List<Int>
+    hasRegion = false;
+    allSys = true;
+    scan = p + 3;
+    for i in 0..n {
+        if full::tokens::wordIs(ts, scan, "region") {
+            hasRegion = true;
+            if !full::tokens::wordIs(ts, scan + 1, "rsys") { allSys = false; };
+        };
+        scan = full::tokens::argEnd(ts, scan);
+    };
+    hideSys = hasRegion && allSys;
+    parts = [];
     at = p + 3;
     for i in 0..n {
-        if i > 0 { out = out.concat(", "); };
-        if full::tokens::wordIs(ts, at, "type") { out = out.concat(monoTypeName(ts, at + 1, true)); at = full::tokens::typeEnd(ts, at + 1); }
-        else { out = out.concat(monoSizeName(ts, at + 1)); at = full::tokens::sizeEnd(ts, at + 1); };
+        if full::tokens::wordIs(ts, at, "type") { parts.push(monoTypeName(ts, at + 1, true)); at = full::tokens::typeEnd(ts, at + 1); }
+        else if full::tokens::wordIs(ts, at, "region") {
+            if !hideSys { parts.push(monoRegionName(ts, at + 1)); };
+            at = full::tokens::regionEnd(ts, at + 1);
+        }
+        else { parts.push(monoSizeName(ts, at + 1)); at = full::tokens::sizeEnd(ts, at + 1); };
     };
+    if size(parts) = 0 { return base; };
+    out = base.concat("<");
+    for j in 0..size(parts) { if j > 0 { out = out.concat(", "); }; out = out.concat(get(&parts, j)); };
     return out.concat(">");
 };
 
@@ -151,6 +176,65 @@ fn monoFnTypeName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     return out.concat(") -> ").concat(monoTypeName(ts, at, forInstance));
 };
 
+fn monoStripSystemRegions(ts: &List<Token>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
+        if full::tokens::wordIs(ts, i, "blockr") {
+            innerEnd = full::tokens::typeEnd(ts, i + 1);
+            if innerEnd > i + 1 && innerEnd + 1 <= size(ts) && full::tokens::wordIs(ts, innerEnd, "rsys") {
+                out.push(full::tokens::word("block"));
+                out = full::tokens::appendTokens(out, monoStripSystemRegions(full::tokens::sliceTokens(ts, i + 1, innerEnd)));
+                i = innerEnd + 1;
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else if full::tokens::wordIs(ts, i, "named") && i + 2 < size(ts) {
+            n = full::tokens::numberAt(ts, i + 2);
+            if n > 0 {
+                hasReg = false;
+                allSys = true;
+                scan = i + 3;
+                nonReg = 0;
+                for k in 0..n {
+                    if full::tokens::wordIs(ts, scan, "region") {
+                        hasReg = true;
+                        if !full::tokens::wordIs(ts, scan + 1, "rsys") { allSys = false; };
+                    } else {
+                        nonReg = nonReg + 1;
+                    };
+                    scan = full::tokens::argEnd(ts, scan);
+                };
+                if hasReg && allSys && scan > i + 2 && scan <= size(ts) {
+                    out.push(clone(get(ts, i)));
+                    out.push(clone(get(ts, i + 1)));
+                    out.push(full::tokens::word(String::fromInt(nonReg)));
+                    p = i + 3;
+                    for k in 0..n {
+                        end = full::tokens::argEnd(ts, p);
+                        if !full::tokens::wordIs(ts, p, "region") {
+                            out = full::tokens::appendTokens(out, monoStripSystemRegions(full::tokens::sliceTokens(ts, p, end)));
+                        };
+                        p = end;
+                    };
+                    i = scan;
+                } else {
+                    out.push(clone(get(ts, i)));
+                    i = i + 1;
+                };
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
 fn monoSubstitute(ts: &List<Token>, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
     out = [];
     i = 0;
@@ -165,6 +249,12 @@ fn monoSubstitute(ts: &List<Token>, sizes: &List<MonoBinding>, types: &List<Mono
             out = full::tokens::appendTokens(out, monoSubstitute(full::tokens::sliceTokens(ts, i + 2, contract), sizes, types));
             out = full::tokens::appendTokens(out, full::tokens::sliceTokens(ts, contract, end));
             i = end;
+        } else if i + 1 < size(ts) && full::tokens::wordIs(ts, i, "rparam") {
+            rn = full::tokens::textAt(ts, i + 1);
+            replacement = monoLookup(sizes, "@".concat(rn));
+            if size(replacement) = 0 { replacement = monoLookup(sizes, rn); };
+            if size(replacement) > 0 { out = full::tokens::appendTokens(out, replacement); i = i + 2; }
+            else { out.push(clone(get(ts, i))); i = i + 1; };
         } else if i + 1 < size(ts) && (full::tokens::wordIs(ts, i, "param") || full::tokens::wordIs(ts, i, "p")) {
             replacement = monoLookup(types, full::tokens::textAt(ts, i + 1));
             if full::tokens::wordIs(ts, i, "p") { replacement = monoLookup(sizes, full::tokens::textAt(ts, i + 1)); };
@@ -172,7 +262,7 @@ fn monoSubstitute(ts: &List<Token>, sizes: &List<MonoBinding>, types: &List<Mono
             else { out.push(clone(get(ts, i))); i = i + 1; };
         } else { out.push(clone(get(ts, i))); i = i + 1; };
     };
-    return out;
+    return monoStripSystemRegions(&out);
 };
 
 fn monoSubstituteForall(ts: &List<Token>, p: Int, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
@@ -236,7 +326,7 @@ fn monoTypeRank(ts: &List<Token>) -> Int ~ {
     if w = "i8" || w = "i16" || w = "i32" || w = "u16" || w = "u32" { return 3; };
     if w = "array" { return 4; }; if w = "fn" { return 5; }; if w = "named" { return 6; };
     if w = "variant" { return 7; }; if w = "var" { return 8; }; if w = "forall" { return 9; };
-    if w = "param" { return 10; }; if w = "addr" { return 11; }; if w = "block" { return 12; };
+    if w = "param" { return 10; }; if w = "addr" { return 11; }; if w = "block" || w = "blockr" { return 12; };
     if w = "uninit" { return 13; }; if w = "ref" { return 14; }; return 15;
 };
 

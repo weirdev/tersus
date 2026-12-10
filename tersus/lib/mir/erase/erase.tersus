@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import mir::support::support { Layout, showInt, joinWith, beforeAngle, renderSize, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout };
-import data::codec::codec { Token, Size, Type, quoted, parseInt, isWord };
+import data::codec::codec { Token, Size, Region, Type, quoted, parseInt, isWord, isRegionParamName, regionParamBase, typeAt };
 
 // The ghosts of a program, erased by a program in Tersus. The host runs this on every program (MirHousekeeping) after validation and before anything else. It is checked against the erasure it replaced by TestMirErase.
 // It reads the MIR as data before its ghosts are erased (`tersus mir --ghost-data`, version 2 of the data in MirData: the types
@@ -213,8 +213,18 @@ fn textTypeAt(s: &String, pos: Int) -> TextParse ~ {
     };
     if rest.startsWith("Block<") {
         inner = textTypeAt(s, pos + 6);
-        if !inner.ok || inner.pos >= size(s.bytes) { return bad; };
-        return TextParse { ok: true, ty: Type::TBlock { inner: Box::new(inner.ty) }, pos: inner.pos + 1 };
+        if !inner.ok || inner.pos < 0 || inner.pos >= size(s.bytes) { return bad; };
+        ep = inner.pos;
+        if toInt(get(s.bytes, ep)) = 44 {
+            depth = 0;
+            while ep < size(s.bytes) && (depth > 0 || toInt(get(s.bytes, ep)) != 62) [{ affirm ep >= 0; }] shrinks size(s.bytes) - ep {
+                ch = toInt(get(s.bytes, ep));
+                if ch = 60 { depth = depth + 1; } else if ch = 62 { depth = depth - 1; };
+                ep = ep + 1;
+            };
+        };
+        if ep >= size(s.bytes) { return bad; };
+        return TextParse { ok: true, ty: Type::TBlock { inner: Box::new(inner.ty), region: Region::RSystem }, pos: ep + 1 };
     };
     if rest.startsWith("Uninit<") {
         inner = textTypeAt(s, pos + 7);
@@ -545,6 +555,7 @@ fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List
 fn eraseRvalue(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
     if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
+        if lo.op = 103 { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } }; };
         return Rvalue::ListOp { op: lo.op, args: runtimeOperands(locals, &lo.args) };
     };
     if rv is Rvalue::MakeData {
@@ -606,6 +617,15 @@ fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Stat
         };
         return out;
     };
+    if st is Statement::ScopeEnd {
+        se = st as Statement::ScopeEnd;
+        kept = [];
+        for x in &se.locals { if !isGhostLocal(locals, x) { kept.push(x); }; };
+        ng = se.guard;
+        if ng >= 0 && isGhostLocal(locals, ng) { ng = 0 - 1; };
+        if size(kept) > 0 || ng >= 0 { out.push(Statement::ScopeEnd { guard: ng, locals: kept }); };
+        return out;
+    };
     return out;
 };
 
@@ -620,7 +640,138 @@ fn retargetId(oldIds: &List<Int>, newIds: &List<Int>, id: Int) -> Int ~ {
     return id;
 };
 
-fn eraseFunction(meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseLocalDeclTy(f: &Function, lid: Int) -> Option<Type> ~ {
+    for d in &f.locals {
+        if d.id = lid { return Option::Some { value: clone(d.ty) }; };
+    };
+    return Option::None;
+};
+
+fn eraseFindLocalByName(f: &Function, locals: &HashMap<Int, LocalInfo>, varName: &String) -> Int ~ {
+    for d in &f.locals {
+        if d.named && d.name = varName && !isGhostLocal(locals, d.id) { return d.id; };
+    };
+    return 0 - 1;
+};
+
+fn eraseCallerRegionIndex(f: &Function, rpName: &String) -> Int ~ {
+    ri = 0;
+    for sp in &f.sizeParams {
+        if isRegionParamName(sp) {
+            if regionParamBase(sp) = rpName { return ri; };
+            ri = ri + 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fn eraseExtractBlockRegion(pt: &Type, at: &Type, targetRp: &String) -> Option<Region> ~ {
+    if pt is Type::TBlock && at is Type::TBlock {
+        pr = (pt as Type::TBlock).region;
+        if pr is Region::RParam && (pr as Region::RParam).name = targetRp {
+            return Option::Some { value: clone((at as Type::TBlock).region) };
+        };
+    };
+    if pt is Type::TNamed && at is Type::TNamed {
+        pn = pt as Type::TNamed;
+        an = at as Type::TNamed;
+        pts = &pn.argTokens;
+        ats = &an.argTokens;
+        pi = 0;
+        while pi + 2 < size(pts) [{ affirm pi >= 0; }] shrinks size(pts) - pi {
+            if isWord(pts, pi, "region") && isWord(pts, pi + 1, "rparam") && get(pts, pi + 2).text = targetRp {
+                rCount = 0;
+                k = 0;
+                while k < pi [{ affirm k >= 0; }] shrinks pi - k {
+                    if isWord(pts, k, "region") { rCount = rCount + 1; };
+                    k = k + 1;
+                };
+                seen = 0;
+                ai = 0;
+                while ai < size(ats) [{ affirm ai >= 0; }] shrinks size(ats) - ai {
+                    if isWord(ats, ai, "region") {
+                        if seen = rCount {
+                            if ai + 3 < size(ats) && isWord(ats, ai + 1, "rlocal") {
+                                return Option::Some { value: Region::RLocal { id: 0, name: clone(get(ats, ai + 3).text) } };
+                            };
+                            if ai + 2 < size(ats) && isWord(ats, ai + 1, "rparam") {
+                                return Option::Some { value: Region::RParam { name: clone(get(ats, ai + 2).text) } };
+                            };
+                            return Option::Some { value: Region::RSystem };
+                        };
+                        seen = seen + 1;
+                    };
+                    ai = ai + 1;
+                };
+            };
+            pi = pi + 1;
+        };
+    };
+    return Option::None;
+};
+
+fn ghostCallRegionHints(allFns: &List<Function>, f: &Function, locals: &HashMap<Int, LocalInfo>, callee: &Operand, args: &List<Operand>) -> List<Int> ~ {
+    if !(callee is Operand::Const) { return []; };
+    cv = (callee as Operand::Const).value;
+    if !(cv is Constant::CFn) { return []; };
+    cname = (cv as Constant::CFn).name;
+    hasGhostArg = false;
+    for a in args { if ghostOperand(locals, a) { hasGhostArg = true; }; };
+    if !hasGhostArg { return []; };
+    ci = 0 - 1;
+    for fi in 0..size(allFns) {
+        if get(allFns, fi).name = cname { ci = fi; };
+    };
+    if ci < 0 || ci >= size(allFns) { return []; };
+    target = get(allFns, ci);
+    regNames = [];
+    for sp in &target.sizeParams {
+        if isRegionParamName(sp) { regNames.push(regionParamBase(sp)); };
+    };
+    if size(&regNames) = 0 { return []; };
+    hints = [];
+    anyNonEmpty = false;
+    for rp in &regNames {
+        code = 0 - 1;
+        ai = 0;
+        while ai < size(args) && ai < size(&target.params) && code = 0 - 1 [{ affirm ai >= 0; }] shrinks size(args) - ai {
+            argOp = get(args, ai);
+            if ghostOperand(locals, argOp) {
+                alid = 0 - 1;
+                if argOp is Operand::Copy { alid = (argOp as Operand::Copy).local; }
+                else if argOp is Operand::Move { alid = (argOp as Operand::Move).local; };
+                if alid >= 0 {
+                    pt = eraseLocalDeclTy(target, get(&target.params, ai));
+                    at = eraseLocalDeclTy(f, alid);
+                    if pt is Option::Some && at is Option::Some {
+                        ptv = (pt as Option::Some).value;
+                        atv = (at as Option::Some).value;
+                        found = eraseExtractBlockRegion(&ptv, &atv, rp);
+                        if found is Option::Some {
+                            reg = (found as Option::Some).value;
+                            if reg is Region::RLocal {
+                                rl = reg as Region::RLocal;
+                                lid = eraseFindLocalByName(f, locals, &rl.name);
+                                if lid >= 0 { code = lid; };
+                            } else if reg is Region::RParam {
+                                rr = reg as Region::RParam;
+                                rIdx = eraseCallerRegionIndex(f, &rr.name);
+                                if rIdx >= 0 { code = 0 - 100 - rIdx; };
+                            };
+                        };
+                    };
+                };
+            };
+            ai = ai + 1;
+        };
+        if code != 0 - 1 { anyNonEmpty = true; };
+        hints.push(code);
+    };
+    if !anyNonEmpty { return []; };
+    return hints;
+};
+
+fn eraseFunction(allFns: &List<Function>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
     // A new local for each operation or call that gives a permission to a ghost local: it gives 0 there instead
     firstFree = 1;
     for d in f.locals {
@@ -702,6 +853,10 @@ fn eraseFunction(meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Functio
                 };
                 term = Terminator::Goto { block: c.next };
             } else {
+                hints = ghostCallRegionHints(allFns, f, locals, &c.callee, &c.args);
+                if size(&hints) > 0 {
+                    stmts.push(Statement::ScopeEnd { guard: 0 - 2, locals: hints });
+                };
                 term = Terminator::Call { callee: clone(c.callee), args: runtimeOperands(locals, c.args), dest: c.dest, next: c.next };
             };
         };
@@ -844,17 +999,48 @@ fn plainRendered(t: &Type) -> String ~ {
 };
 
 fn plainName(name: &String) -> String ~ {
-    if !name.contains("Uninit") { return clone(name); };
+    if !name.contains("Uninit") && !name.contains("Block<") { return clone(name); };
     return plainRendered(Type::TNamed { name: clone(name), base: clone(name), argc: 0, argTokens: [] });
 };
 
-// The tokens of an instance's arguments with each `uninit` taken out, as plainType takes it out of a type
-fn plainArgTokens(tokens: &List<Token>) -> List<Token> [{ }] [{ }] {
+fn plainRegionSpan(tokens: &List<Token>, p: Int) -> Int [{ affirm p >= 0; affirm p <= size(tokens); }] [{ affirm return >= p; affirm return <= size(tokens); }] {
+    if p >= size(tokens) { return p; };
+    w = get(tokens, p).text;
+    if !get(tokens, p).quoted {
+        if w = "rsys" { return p + 1; };
+        if (w = "rparam" || w = "rkind" || w = "rvar") && p + 2 <= size(tokens) { return p + 2; };
+        if w = "rlocal" && p + 3 <= size(tokens) { return p + 3; };
+    };
+    return p;
+};
+
+// The tokens of an instance's arguments with each `uninit` taken out and each `blockr T R` simplified to `block T`
+fn plainArgTokens(tokens: &List<Token>) -> List<Token> ~ {
     out = [];
     payload = false;
-    for tok in tokens {
-        if tok.quoted || payload || tok.text != "uninit" { out.push(clone(tok)); };
-        payload = !tok.quoted && !payload && tok.text = "w";
+    i = 0;
+    while i < size(tokens) [{ affirm i >= 0; affirm i <= size(tokens); }] shrinks size(tokens) - i {
+        tok = get(tokens, i);
+        if !tok.quoted && !payload && tok.text = "blockr" && i + 1 < size(tokens) {
+            out.push(Token { quoted: false, text: "block" });
+            innerParsed = typeAt(tokens, i + 1);
+            if !(innerParsed.out is Option::None) && innerParsed.pos > i + 1 && innerParsed.pos <= size(tokens) {
+                innerSlice = [];
+                k = i + 1;
+                while k < innerParsed.pos [{ affirm k >= 0; }] shrinks innerParsed.pos - k {
+                    innerSlice.push(clone(get(tokens, k)));
+                    k = k + 1;
+                };
+                for it in plainArgTokens(&innerSlice) { out.push(clone(it)); };
+                i = plainRegionSpan(tokens, innerParsed.pos);
+            } else {
+                i = i + 1;
+            };
+        } else {
+            if tok.quoted || payload || tok.text != "uninit" { out.push(clone(tok)); };
+            payload = !tok.quoted && !payload && tok.text = "w";
+            i = i + 1;
+        };
     };
     return out;
 };
@@ -868,7 +1054,7 @@ fn plainType(t: &Type) -> Type ~ {
         Type::TArray { elem: e, size: s } => { r = Type::TArray { elem: Box::new(plainType(Box::unbox(e))), size: clone(s) }; },
         Type::TBox { inner: e } => { r = Type::TBox { inner: Box::new(plainType(Box::unbox(e))) }; },
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(plainType(Box::unbox(e))) }; },
-        Type::TBlock { inner: e } => { r = Type::TBlock { inner: Box::new(plainType(Box::unbox(e))) }; },
+        Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(plainType(Box::unbox(e))), region: Region::RSystem }; },
         Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(plainType(Box::unbox(e))) }; },
         Type::TMutRef { inner: e } => { r = Type::TMutRef { inner: Box::new(plainType(Box::unbox(e))) }; },
         Type::TFn { args: args, ret: ret } => {
@@ -995,6 +1181,7 @@ fn plainFunction(f: &Function) -> Function ~ {
                 Statement::Drop { local: l } => { },
                 Statement::Ghost { id: id } => { },
                 Statement::Dissolve { local: l } => { },
+                Statement::ScopeEnd { guard: sg, locals: sls } => { },
             };
             stmts.push(ns);
         };
@@ -1024,21 +1211,30 @@ fn plainFunction(f: &Function) -> Function ~ {
 
 fn plainProgram(p: &Program) -> Program ~ {
     types = [];
+    seenTypes = HashSet::new();
     for d in p.types {
         match clone(d) {
             TypeDecl::DStruct { name: name, fields: fields } => {
-                kept = [];
-                for fd in fields { kept.push(Field { name: clone(fd.name), ty: plainType(fd.ty) }); };
-                types.push(TypeDecl::DStruct { name: plainName(name), fields: kept });
+                pn = plainName(name);
+                if !seenTypes.contains(&pn) {
+                    seenTypes.insert(clone(pn));
+                    kept = [];
+                    for fd in fields { kept.push(Field { name: clone(fd.name), ty: plainType(fd.ty) }); };
+                    types.push(TypeDecl::DStruct { name: pn, fields: kept });
+                };
             },
             TypeDecl::DEnum { name: name, variants: variants } => {
-                keptVars = [];
-                for v in variants {
-                    kept = [];
-                    for fd in v.fields { kept.push(Field { name: clone(fd.name), ty: plainType(fd.ty) }); };
-                    keptVars.push(Variant { name: clone(v.name), fields: kept });
+                pn = plainName(name);
+                if !seenTypes.contains(&pn) {
+                    seenTypes.insert(clone(pn));
+                    keptVars = [];
+                    for v in variants {
+                        kept = [];
+                        for fd in v.fields { kept.push(Field { name: clone(fd.name), ty: plainType(fd.ty) }); };
+                        keptVars.push(Variant { name: clone(v.name), fields: kept });
+                    };
+                    types.push(TypeDecl::DEnum { name: pn, variants: keptVars });
                 };
-                types.push(TypeDecl::DEnum { name: plainName(name), variants: keptVars });
             },
         };
     };
@@ -1057,11 +1253,11 @@ fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<Hash
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
         f = get(&p.functions, i);
         if !isGhostFnName(&p.meta, &f.name) {
-            functions.push(eraseFunction(&p.meta, ghostStructs, f, get(indexes, i)));
+            functions.push(eraseFunction(&p.functions, &p.meta, ghostStructs, f, get(indexes, i)));
         };
         i = i + 1;
     };
-    erased = Program { types: types, functions: functions, entry: eraseFunction(&p.meta, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
+    erased = Program { types: types, functions: functions, entry: eraseFunction(&p.functions, &p.meta, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
     return plainProgram(&erased);
 };
 

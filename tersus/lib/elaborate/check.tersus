@@ -1,15 +1,15 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { Type, catStrings };
+import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
-import elaborate::core { checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
+import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
 import elaborate::expr { derefExpr, freshElementType, inferExpected, inferExpr, packIndexFolds };
 import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations };
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
 import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, instanceName, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
-import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, templateOf };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTypeName, isRegion, isSize, isTypeName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, protocolName, rLocal, rParam, rSystem, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
@@ -80,6 +80,20 @@ fn scopeStatement(st: St, s: Int) -> St ~ {
         st = localScopes(st, &body);
         st = St { localNames: outer, ..st };
         return emit(st, AstNode::Statement { value: AstStatement::Block { xs: st.nid } });
+    };
+    if stmt is AstStatement::With {
+        w = stmt as AstStatement::With;
+        tName = nameText(&st.nodes, w.target);
+        targetId = w.target;
+        if tName != "System" {
+            st = scopeName(st, w.target);
+            targetId = st.nid;
+        };
+        outer = clone(st.localNames);
+        body = listItems(&st.nodes, w.xs);
+        st = localScopes(st, &body);
+        st = St { localNames: outer, ..st };
+        return emit(st, AstNode::Statement { value: AstStatement::With { target: targetId, xs: st.nid } });
     };
     if stmt is AstStatement::If {
         a = stmt as AstStatement::If;
@@ -563,6 +577,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::PredDef { n: n, ps: ps, vs: vs } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
         AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig } => { return fail(st, "Type error: an instance record is written by the elaborator, not by a program"); },
         AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return checkStatementPackLoop(st, i, a, p, lo, hi, take, inv, xs); },
+        AstStatement::With { target: target, xs: xs } => { return checkStatementWith(st, target, xs); },
     };
     return st;
 };
@@ -574,6 +589,9 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
         if v >= 0 { return checkFunctionDef(st, top, name, n, v); };
     };
     st = notSize(st, &name);
+    if indexIn(&st.withTargets, &name) >= 0 {
+        return typeError(st, catStrings(clone(name), " is lent by its with block and cannot be assigned inside it"));
+    };
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
     inferred = clone(st.te);
@@ -582,8 +600,23 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     if existing >= 0 {
         st = coerce(st, existing, inferred);
         texpr = clone(st.te);
+        // Check that assigning into an outer variable does not escape a local `with` region
+        for locReg in &st.activeLocals {
+            if locReg >= 0 && locReg < size(st.tys) {
+                locId = get(st.tys, locReg).n;
+                if mentionsLocalRegion(&st, head(&texpr.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
+                    rname = clone(get(st.tys, locReg).name);
+                    return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " is a "), render(&st, existing)), catStrings(", and cannot hold a value in ", rname)), "; clone it"));
+                };
+            };
+        };
+    } else if size(st.withLocals) > 0 {
+        st = recordWithLocal(st, &name);
     };
     st = assignVar(st, &name, head(&texpr.types));
+    st = activeContextRegion(st);
+    ctxReg = st.ty;
+    st = defaultRegions(st, head(&texpr.types), ctxReg);
     st = recordAlias(st, &name, head(&texpr.types), texpr.node);
     st = recordOrigins(st, &name, head(&texpr.types), texpr.node);
     if st.status != 0 { return st; };
@@ -591,6 +624,15 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     return St { te: TE { node: st.nid, types: texpr.types }, ..st };
 };
 
+fn recordWithLocal(st: St, name: &String) -> St ~ {
+    n = size(st.withLocals);
+    if n <= 0 { return st; };
+    topIdx = n - 1;
+    cur = clone(get(&st.withLocals, topIdx));
+    cur.push(clone(name));
+    wl = st.withLocals; wl.set(topIdx, cur);
+    return St { withLocals: wl, ..st };
+};
 fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     st = notSize(st, &name);
@@ -601,6 +643,10 @@ fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
     st = recordOrigins(st, &name, head(&texpr.types), texpr.node);
     if st.status != 0 { return st; };
     st = bindInner(st, &name, head(&texpr.types));
+    st = activeContextRegion(st);
+    ctxReg = st.ty;
+    st = defaultRegions(st, head(&texpr.types), ctxReg);
+    st = recordWithLocal(st, &name);
     st = emit(st, AstNode::Statement { value: AstStatement::Let { n: n, e: texpr.node } });
     return St { te: TE { node: st.nid, types: texpr.types }, ..st };
 };
@@ -620,6 +666,12 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
     if st.ret >= 0 { st = inferExpected(st, "returned value", st.ret, e, true); } else { st = inferExpr(st, e); };
     if st.status != 0 { return st; };
     inferred = clone(st.te);
+    if size(st.activeLocals) > 0 {
+        esc = firstLocalRegionName(&st, head(&inferred.types), 0 - 1);
+        if size(esc.bytes) > 0 {
+            return typeError(st, catStrings(catStrings("a value in ", esc), " cannot be returned from the with block that opened it; clone it into another region first"));
+        };
+    };
     if st.ret >= 0 {
         rty = st.ret;
         texpr = clone(inferred);
@@ -666,19 +718,34 @@ fn checkStatementValidationStatement(st: St, v: Int) -> St ~ {
 fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     params = namesText(&st.nodes, ps);
+    outerDefReg = st.currentRegion;
+    if HashSet::contains(&st.implicitRegions, &name) {
+        hasReg = false;
+        for p in &params { if isRegionParamName(p) { hasReg = true; }; };
+        if !hasReg { params.push("@$r"); };
+        st = rParam(st, "$r");
+        st = St { currentRegion: st.ty, ..st };
+    };
     fieldNamesList = fieldNames(&st.nodes, fs);
     tycs = fieldCodecTypes(&st.nodes, fs); st = fromCodecs(st, &tycs);
     fieldTys = clone(st.te.types);
+    st = St { currentRegion: outerDefReg, ..st };
     if size(params) > 0 {
         st = declareGeneric(st, &name, &params, &fieldNamesList, &fieldTys);
         sizes = [];
         types = [];
-        for p in &params { if isTypeName(p) { types.push(clone(p)); } else { sizes.push(clone(p)); }; };
+        regions = [];
+        for p in &params {
+            if isTypeName(p) { types.push(clone(p)); }
+            else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+            else { sizes.push(clone(p)); };
+        };
         outerSizes = clone(st.sizeScope);
         outerTypes = clone(st.typeScope);
-        st = St { sizeScope: sizes, typeScope: types, ..st };
+        outerRegions = clone(st.regionScope);
+        st = St { sizeScope: sizes, typeScope: types, regionScope: regions, ..st };
         st = checkInvariant(st, &fieldNamesList, &fieldTys, vs);
-        st = St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
+        st = St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, ..st };
     } else {
         st = declareTypeWith(st, &name, [clone(name)]);
         for t in &fieldTys { st = checkFieldType(st, t); };
@@ -697,6 +764,29 @@ fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
 
 fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
     name = nameText(&st.nodes, n);
+    if HashSet::contains(&st.implicitRegions, &name) {
+        outerDefReg = st.currentRegion;
+        st = rParam(st, "$r");
+        st = St { currentRegion: st.ty, ..st };
+        variantNames = [];
+        variantFieldNames = [];
+        variantFieldTypes = [];
+        for v in listItems(&st.nodes, vs) {
+            vn = nodeIn(&st.nodes, v);
+            if vn is AstNode::Variant {
+                variant = (vn as AstNode::Variant).value;
+                variantNames.push(nameText(&st.nodes, variant.n));
+                variantFieldNames.push(fieldNames(&st.nodes, variant.fs));
+                tycs = fieldCodecTypes(&st.nodes, variant.fs); st = fromCodecs(st, &tycs);
+                variantFieldTypes.push(clone(st.te.types));
+            };
+        };
+        st = St { currentRegion: outerDefReg, ..st };
+        implParams = ["@$r"];
+        st = declareGenericEnum(st, &name, &implParams, &variantNames, &variantFieldNames, &variantFieldTypes);
+        if st.status != 0 { return st; };
+        return St { nid: s, te: TE { node: s, types: [] }, ..st };
+    };
     variantNames = [];
     variantFieldNames = [];
     variantFieldTypes = [];
@@ -721,6 +811,14 @@ fn checkStatementEnumDef(st: St, s: Int, n: Int, vs: Int) -> St ~ {
 fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     params = namesText(&st.nodes, ps);
+    outerDefReg = st.currentRegion;
+    if HashSet::contains(&st.implicitRegions, &name) {
+        hasReg = false;
+        for p in &params { if isRegionParamName(p) { hasReg = true; }; };
+        if !hasReg { params.push("@$r"); };
+        st = rParam(st, "$r");
+        st = St { currentRegion: st.ty, ..st };
+    };
     variantNames = [];
     variantFieldNames = [];
     variantFieldTypes = [];
@@ -734,9 +832,101 @@ fn checkStatementGenericEnumDef(st: St, s: Int, n: Int, ps: Int, vs: Int) -> St 
             variantFieldTypes.push(clone(st.te.types));
         };
     };
+    st = St { currentRegion: outerDefReg, ..st };
     st = declareGenericEnum(st, &name, &params, &variantNames, &variantFieldNames, &variantFieldTypes);
     if st.status != 0 { return st; };
     return St { nid: s, te: TE { node: s, types: [] }, ..st };
+};
+
+fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
+    name = nameText(&st.nodes, target);
+    outerRegion = st.currentRegion;
+    if name = "System" {
+        st = rSystem(st);
+        sysReg = st.ty;
+        st = St { currentRegion: sysReg, ..st };
+        st = pushScope(st);
+        blockStmts = listItems(&st.nodes, xs);
+        st = checkStatements(st, false, &blockStmts);
+        st = popScope(st);
+        st = St { currentRegion: outerRegion, ..st };
+        if st.status != 0 { return st; };
+        types = clone(st.te.types);
+        st = emit(st, AstNode::Statement { value: AstStatement::With { target: target, xs: st.te.node } });
+        return St { te: TE { node: st.nid, types: types }, ..st };
+    };
+    st = lookupVar(st, &name);
+    if st.status != 0 { return st; };
+    st = zonk(st, st.ty);
+    allocTy = st.ty;
+    allocTrait = protocolName(&st, "Allocator");
+    if size(allocTrait.bytes) = 0 {
+        if HashSet::contains(&st.traits, "std$core$ownership$Allocator") { allocTrait = "std$core$ownership$Allocator"; }
+        else { allocTrait = "Allocator"; };
+    };
+    instName = instanceName(&st, allocTy);
+    owner = baseNameOf(&instName);
+    if !HashSet::contains(&st.impls, pairKey(&allocTrait, &owner)) {
+        return typeError(st, catStrings(catStrings(catStrings(clone(name), " has type "), render(&st, allocTy)), ", which does not implement Allocator"));
+    };
+    // Reject cyclic allocator kinds (an allocator carrying a region parameter of its own)
+    ax = tyAt(&st, allocTy);
+    for aa in &ax.args {
+        if isRegion(&st, aa) {
+            return typeError(st, catStrings(catStrings("allocator ", clone(name)), " carries a region of its own, which is not permitted"));
+        };
+    };
+    regId = st.next;
+    st = St { next: regId + 1, ..st };
+    st = rLocal(st, regId, clone(name), allocTy);
+    locReg = st.ty;
+    outerReadOnly = clone(st.readOnly);
+    outerActive = clone(st.activeLocals);
+    outerTargets = clone(st.withTargets);
+    outerWithLocals = clone(st.withLocals);
+    ro = clone(st.readOnly); ro.push(clone(name));
+    al = clone(st.activeLocals); al.push(locReg);
+    wt = clone(st.withTargets); wt.push(clone(name));
+    wls = clone(st.withLocals); wls.push([]);
+    st = St {
+        currentRegion: locReg,
+        readOnly: ro,
+        activeLocals: al,
+        withTargets: wt,
+        withLocals: wls,
+        ..st
+    };
+    st = pushScope(st);
+    blockStmts = listItems(&st.nodes, xs);
+    st = checkStatements(st, false, &blockStmts);
+    if st.status != 0 {
+        return St { currentRegion: outerRegion, readOnly: outerReadOnly, activeLocals: outerActive, withTargets: outerTargets, withLocals: outerWithLocals, ..st };
+    };
+    // Record locals declared inside this `with` block whose type mentions `locReg` so post-block uses report a clear escape message
+    escaped = clone(st.escapedLocals);
+    wls = clone(st.withLocals);
+    if size(wls) > 0 {
+        myLocals = get(&wls, size(wls) - 1);
+        for vn in &myLocals {
+            vt = scopeLookup(&st, vn);
+            if vt >= 0 && mentionsLocalRegion(&st, vt, regId) {
+                escaped.insert(clone(vn), clone(name));
+            };
+        };
+    };
+    st = popScope(st);
+    st = St {
+        currentRegion: outerRegion,
+        readOnly: outerReadOnly,
+        activeLocals: outerActive,
+        withTargets: outerTargets,
+        withLocals: outerWithLocals,
+        escapedLocals: escaped,
+        ..st
+    };
+    types = clone(st.te.types);
+    st = emit(st, AstNode::Statement { value: AstStatement::With { target: target, xs: st.te.node } });
+    return St { te: TE { node: st.nid, types: types }, ..st };
 };
 
 fn checkStatementBlock(st: St, xs: Int) -> St ~ {
@@ -827,6 +1017,9 @@ fn stmtsHaveDecl(st: &St, stmts: &List<Int>) -> Bool ~ {
         } else if stmt is AstStatement::Block {
             bodyS = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
             if stmtsHaveDecl(st, &bodyS) { return true; };
+        } else if stmt is AstStatement::With {
+            bodyS = listItems(&st.nodes, (stmt as AstStatement::With).xs);
+            if stmtsHaveDecl(st, &bodyS) { return true; };
         } else if !(stmt is AstStatement::AssignDeref) && !(stmt is AstStatement::Return) && !(stmt is AstStatement::ValidationStatement) && !(stmt is AstStatement::Let) && !(stmt is AstStatement::Dissolve) && !(stmt is AstStatement::Mark) {
             return true;
         };
@@ -909,6 +1102,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         savedTraits = HashSet::new();
         savedTraitFns = HashMap::new();
         savedTraitParams = HashMap::new();
+        savedTraitSupers = HashMap::new();
         savedAssoc = HashMap::new();
         savedImpls = HashSet::new();
         savedImplArgs = HashMap::new();
@@ -925,6 +1119,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             savedTraits = st.traits;
             savedTraitFns = st.traitFns;
             savedTraitParams = st.traitParams;
+            savedTraitSupers = st.traitSupers;
             savedAssoc = st.assoc;
             savedImpls = st.impls;
             savedImplArgs = st.implArgs;
@@ -933,7 +1128,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             st = St {
                 types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(),
                 linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(),
-                traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(),
+                traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(),
                 assoc: HashMap::new(), impls: HashSet::new(), implArgs: HashMap::new(),
                 templates: HashMap::new(), fns: HashMap::new(),
                 ..st
@@ -956,7 +1151,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             working = St {
                 types: savedTypes, ctors: savedCtors, generics: savedGenerics,
                 linearTypes: savedLinearTypes, ghostTypes: savedGhostTypes, ghostFns: savedGhostFns, drops: savedDrops,
-                traits: savedTraits, traitFns: savedTraitFns, traitParams: savedTraitParams,
+                traits: savedTraits, traitFns: savedTraitFns, traitParams: savedTraitParams, traitSupers: savedTraitSupers,
                 assoc: savedAssoc, impls: savedImpls, implArgs: savedImplArgs,
                 templates: savedTemplates, fns: savedFns,
                 ..working
@@ -991,7 +1186,7 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             st = St {
                 types: removeKeysTypes(working.types, &tTypes), ctors: removeKeysCtors(working.ctors, &tCtors),
                 generics: working.generics, linearTypes: working.linearTypes, ghostTypes: working.ghostTypes, ghostFns: working.ghostFns, drops: working.drops,
-                traits: working.traits, traitFns: working.traitFns, traitParams: working.traitParams,
+                traits: working.traits, traitFns: working.traitFns, traitParams: working.traitParams, traitSupers: working.traitSupers,
                 assoc: working.assoc, impls: working.impls, implArgs: working.implArgs,
                 templates: working.templates, fns: working.fns,
                 ..st
@@ -1112,10 +1307,23 @@ fn fnTypeOf(st: St, fs: &FnSig) -> St ~ {
 // The parameters and signature of a function value, with its types made in the arena
 fn fnSigOf(st: St, ps: Int, sigNode: Int) -> St ~ {
     sig = signatureOf(&st.nodes, sigNode);
+    sizes = namesText(&st.nodes, sig.ss);
+    lp = protocolName(&st, "List");
+    addCtx = !st.inTrait && genericHasTrailingRegion(&st, &lp);
+    outerSigReg = st.currentRegion;
+    if addCtx {
+        st = rParam(st, "ctx");
+        st = St { currentRegion: st.ty, ..st };
+        hasCtx = false;
+        for s in &sizes { if s = "@ctx" { hasCtx = true; }; };
+        if !hasCtx { sizes.push("@ctx"); };
+    };
     tycs = codecTypesAt(&st.nodes, sig.ts); st = fromCodecs(st, &tycs);
     ptys = clone(st.te.types);
     tyc = codecTypeAt(&st.nodes, sig.ret); st = fromCodec(st, &tyc);
-    fs = FnSig { params: namesText(&st.nodes, ps), ptys: ptys, rty: st.ty, sizes: namesText(&st.nodes, sig.ss), types: namesText(&st.nodes, sig.ps), writes: namesText(&st.nodes, sig.ws), froms: namesText(&st.nodes, sig.fs) };
+    retTy = st.ty;
+    st = St { currentRegion: outerSigReg, ..st };
+    fs = FnSig { params: namesText(&st.nodes, ps), ptys: ptys, rty: retTy, sizes: sizes, types: namesText(&st.nodes, sig.ps), writes: namesText(&st.nodes, sig.ws), froms: namesText(&st.nodes, sig.fs) };
     return St { fnSig: fs, ..st };
 };
 
@@ -1238,20 +1446,37 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     rty = fs.rty;
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerRegion = st.currentRegion;
+    outerActive = clone(st.activeLocals);
+    outerWithTargets = clone(st.withTargets);
+    outerWithLocals = clone(st.withLocals);
+    outerEscaped = clone(st.escapedLocals);
     outerCurrent = clone(st.current);
     bodyStart = size(st.tys);
-    st = St { sizeScope: clone(sizes), typeScope: clone(types), current: clone(name), ..st };
+    realSizes = [];
+    realRegions = ["ctx"];
+    for s in &sizes {
+        if isRegionParamName(s) { realRegions.push(regionParamBase(s)); }
+        else { realSizes.push(clone(s)); };
+    };
+    st = St { sizeScope: clone(realSizes), typeScope: clone(types), regionScope: realRegions, activeLocals: [], withTargets: [], withLocals: [], escapedLocals: HashMap::new(), current: clone(name), ..st };
+    lpBody = protocolName(&st, "List");
+    if genericHasTrailingRegion(&st, &lpBody) {
+        st = rParam(st, "ctx");
+        st = St { currentRegion: st.ty, ..st };
+    };
     distinct = true;
     i = 0;
-    while i < size(sizes) [{ affirm i >= 0; }] shrinks size(sizes) - i {
+    while i < size(realSizes) [{ affirm i >= 0; }] shrinks size(realSizes) - i {
         j = 0;
-        while j < size(sizes) [{ affirm j >= 0; }] shrinks size(sizes) - j {
-            if i != j && get(sizes, i) = get(sizes, j) { distinct = false; };
+        while j < size(realSizes) [{ affirm j >= 0; }] shrinks size(realSizes) - j {
+            if i != j && get(realSizes, i) = get(realSizes, j) { distinct = false; };
             j = j + 1;
         };
         k = 0;
-        while k < size(params) - size(sizes) && k < size(params) [{ affirm k >= 0; }] shrinks size(params) - k {
-            if get(params, k) = get(sizes, i) { distinct = false; };
+        while k < size(params) - size(realSizes) && k < size(params) [{ affirm k >= 0; }] shrinks size(params) - k {
+            if get(params, k) = get(realSizes, i) { distinct = false; };
             k = k + 1;
         };
         i = i + 1;
@@ -1394,7 +1619,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(sizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st = St { sizeScope: outerSizes, typeScope: outerTypes, current: outerCurrent, ret: outerRet, scopes: outerScopes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, currentRegion: outerRegion, activeLocals: outerActive, withTargets: outerWithTargets, withLocals: outerWithLocals, escapedLocals: outerEscaped, current: outerCurrent, ret: outerRet, scopes: outerScopes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
     return St { outs: [insNode, outsNode, termNode, bodyTE.node], te: bodyTE, names: from, ..st };
 };
 
@@ -1586,12 +1811,18 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     };
     sizes = [];
     typeNames = [];
-    for p in params { if isTypeName(p) { typeNames.push(clone(p)); } else { sizes.push(clone(p)); }; };
+    regions = [];
+    for p in params {
+        if isTypeName(p) { typeNames.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else { sizes.push(clone(p)); };
+    };
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
-    st = St { sizeScope: sizes, typeScope: typeNames, ..st };
+    outerRegions = clone(st.regionScope);
+    st = St { sizeScope: sizes, typeScope: typeNames, regionScope: regions, ..st };
     for t in types { st = checkFieldType(st, t); };
-    st = St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, ..st };
     variantTypes = [clone(types)];
     return checkFinite(st, name, &variantTypes);
 };
@@ -1629,12 +1860,18 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
     };
     sizes = [];
     typeNames = [];
-    for p in params { if isTypeName(p) { typeNames.push(clone(p)); } else { sizes.push(clone(p)); }; };
+    regions = [];
+    for p in params {
+        if isTypeName(p) { typeNames.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else { sizes.push(clone(p)); };
+    };
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
-    st = St { sizeScope: sizes, typeScope: typeNames, ..st };
+    outerRegions = clone(st.regionScope);
+    st = St { sizeScope: sizes, typeScope: typeNames, regionScope: regions, ..st };
     for tys in variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
-    st = St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, ..st };
     return checkFinite(st, name, variantFieldTypes);
 };
 
@@ -1645,10 +1882,10 @@ fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
     if x.kind = 4 {
         if x.name = clone(name) {
             for a in x.args {
-                if !isSize(st, a) && kindOf(st, a) != 12 && mentionsParameter(st, a) { return true; };
+                if !isSize(st, a) && !isRegion(st, a) && kindOf(st, a) != 12 && mentionsParameter(st, a) { return true; };
             };
         };
-        for a in x.args { if !isSize(st, a) && selfExpands(st, name, a) { return true; }; };
+        for a in x.args { if !isSize(st, a) && !isRegion(st, a) && selfExpands(st, name, a) { return true; }; };
         return false;
     };
     if x.kind = 6 || (x.kind >= 7 && x.kind <= 10) { return selfExpands(st, name, nth(&x.args, 0)); };
@@ -1896,13 +2133,14 @@ fn isBlockResultKey(k: &String) -> Bool ~ {
         || k = "BlockJoin" || k = "BlockShareLo" || k = "BlockShareHi" || k = "BlockUnshare"
         || k = "BlockFrac" || k = "BlockFull" || k = "SharePair" || k = "SplitPair"
         || k = "AtomicGhostDeposit" || k = "AtomicGhostSwap" || k = "AtomicGhostRead"
-        || k = "BlockAssume" || k = "BlockAssumeShared" || k = "BlockCast";
+        || k = "BlockAssume" || k = "BlockAssumeShared" || k = "BlockCast"
+        || k = "BlockAllocator" || k = "BlockFresh";
 };
 
 fn isAddrPermKey(k: &String) -> Bool ~ {
     return k = "AddrGet" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange"
         || k = "AddrResize" || k = "AddrFree" || k = "AddrAlloc" || k = "AllocPair" || k = "TakePair"
-        || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy";
+        || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy" || k = "BlockRetire";
 };
 
 struct GhostRes { pub err: String, pub isGhost: Bool, pub gVars: HashSet<String>, pub rVars: HashSet<String> };

@@ -6,7 +6,7 @@ import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common { blockPosMap, safeSetBool, safeSetInt, stmtReadLocals, termReadLocals };
 import data::codec::codec { Type };
-import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Statement, Rvalue, swapRefRoot };
+import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Program, Statement, Rvalue, swapRefRoot };
 
 fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
     for b in &f.blocks {
@@ -504,11 +504,25 @@ fn externDeclaration(f: &Function) -> FnOut ~ {
     p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: "", lines: p4t0, types: noTypes() };
 };
 
+fn isAllocatorRefType(cx: &Ctx, t: &Type) -> Bool ~ {
+    inner = clone(t);
+    if inner is Type::TRef || inner is Type::TMutRef { inner = refTargetOf(inner); };
+    if inner is Type::TNamed {
+        nm = (inner as Type::TNamed).name;
+        base = (inner as Type::TNamed).base;
+        lt = nm.find(toByte(60), 0);
+        stem = if lt >= 0 && lt <= size(nm.bytes) { nm.slice(0, lt) } else { clone(nm) };
+        return HashSet::contains(&cx.allocators, &nm) || HashSet::contains(&cx.allocators, &base) || HashSet::contains(&cx.allocators, &stem);
+    };
+    return false;
+};
+
 fn ptrParamAttrs(cx: &Ctx, t: &Type, extra: &String) -> String ~ {
     target = clone(t);
     if target is Type::TRef || target is Type::TMutRef { target = refTargetOf(target); };
     l = layoutIn(cx, target);
-    base = "ptr ".then(extra).then(" nonnull");
+    base = "ptr nonnull";
+    if size(extra.bytes) > 0 { base = "ptr ".then(extra).then(" nonnull"); };
     if l.size > 0 && l.align > 0 {
         return base.then(" dereferenceable(").then(showInt(l.size)).then(") align ").then(showInt(l.align));
     };
@@ -524,6 +538,7 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
         lt = localTypeOf(f, p);
         if lt.ok {
             if lt.ty is Type::TMutRef { return 0; };
+            if (lt.ty is Type::TRef || hasInt(f.borrowed, p)) && isAllocatorRefType(cx, &lt.ty) { return 0; };
             if lt.ty is Type::TRef || (isAggregate(lt.ty) && !isRegAggregate(cx, lt.ty)) { reads = true; };
         };
     };
@@ -555,7 +570,7 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
                 };
                 if rv is Rvalue::ListOp {
                     op = (rv as Rvalue::ListOp).op;
-                    if (op >= 10 && op <= 19) || op = 27 || (op >= 29 && op <= 34) || (op >= 60 && op <= 66) || op = 69 || op = 71 || op = 72 {
+                    if (op >= 10 && op <= 19) || op = 27 || (op >= 29 && op <= 34) || (op >= 60 && op <= 66) || op = 69 || op = 71 || op = 72 || op = 87 || (op >= 88 && op <= 91) || op = 102 {
                         return 0;
                     };
                     if op = 28 || op = 67 || op = 68 || op = 70 { reads = true; };
@@ -568,6 +583,21 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
 };
 
 // The IR of a function: `entry` is for main, which also keeps whether the return slot was assigned
+fn fnUsesRefAddr(f: &Function) -> Bool ~ {
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign {
+                rv = (st as Statement::Assign).rv;
+                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 102 { return true; };
+            } else if st is Statement::Peek {
+                rv = (st as Statement::Peek).rv;
+                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 102 { return true; };
+            };
+        };
+    };
+    return false;
+};
+
 fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~ {
     prefix = "In ".then(f.name).then(": ");
     ptexts = noStrings();
@@ -611,6 +641,7 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
         sretAttrs = ptrParamAttrs(cx, f.returns, "noalias writeonly");
         if directRet { params.push(sretAttrs.then(" %l.0")); } else { params.push(sretAttrs.then(" %ret")); };
     };
+    usesRefAddr = fnUsesRefAddr(f);
     i = 0;
     while i < size(f.params) && i < size(ptexts) [{ affirm i >= 0; affirm i <= size(f.params); affirm i <= size(ptexts); }] ~ {
         p = get(f.params, i);
@@ -619,7 +650,10 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
             if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "noalias").then(" ").then(slot(p))); }
             else { params.push("ptr noalias nonnull ".then(slot(p))); };
         } else if hasInt(f.borrowed, p) {
-            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "readonly").then(" ").then(slot(p))); }
+            noReadonly = usesRefAddr || (lt.ok && isAllocatorRefType(cx, &lt.ty));
+            extra = if noReadonly { "" } else { "readonly" };
+            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, extra).then(" ").then(slot(p))); }
+            else if noReadonly { params.push("ptr nonnull ".then(slot(p))); }
             else { params.push("ptr readonly nonnull ".then(slot(p))); };
         } else {
             if lt.ok && isRegAggregate(cx, lt.ty) {
@@ -627,7 +661,7 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
             } else if lt.ok && isAggregate(lt.ty) {
                 params.push(ptrParamAttrs(cx, lt.ty, "readonly").then(" %p.").then(showInt(p)));
             } else if lt.ok && (lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
-                extra = if lt.ty is Type::TMutRef { "noalias" } else { "readonly" };
+                extra = if lt.ty is Type::TMutRef { "noalias" } else if usesRefAddr || isAllocatorRefType(cx, &lt.ty) { "" } else { "readonly" };
                 params.push(ptrParamAttrs(cx, lt.ty, extra).then(" %p.").then(showInt(p)));
             } else {
                 params.push(clone(get(ptexts, i)).then(" noundef %p.").then(showInt(p)));

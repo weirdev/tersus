@@ -1,4 +1,4 @@
-import data::codec::codec { Token };
+import data::codec::codec { Token, isRegionParamName, regionParamBase };
 import mir::full::full { FullRecord, FullBlock, FullFunction };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoBind, monoTypeName, monoInstanceTypeName, monoSubstitute, monoCompareText, monoCompareNames, monoCompareTypeLists , monoArgumentName };
@@ -59,31 +59,52 @@ fn monoFunctionIndex(fs: &List<FullFunction>, name: &String) -> Int [{ }] [{ aff
 };
 
 fn monoMatch(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
+    return monoMatchWith(bs, pat, actual, false);
+};
+
+fn monoMatchWith(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>, ignoreReg: Bool) -> List<MonoBinding> ~ {
     if size(pat) = 0 || size(actual) = 0 { return bs; };
     if full::tokens::wordIs(pat, 0, "param") { return monoBind(bs, full::tokens::textAt(pat, 1), clone(actual)); };
-    if full::tokens::wordIs(pat, 0, "ref") || full::tokens::wordIs(pat, 0, "mutref") { return monoMatch(bs, full::tokens::sliceTokens(pat, 1, size(pat)), actual); };
-    if full::tokens::wordIs(actual, 0, "ref") || full::tokens::wordIs(actual, 0, "mutref") { return monoMatch(bs, pat, full::tokens::sliceTokens(actual, 1, size(actual))); };
+    if full::tokens::wordIs(pat, 0, "ref") { return monoMatchWith(bs, full::tokens::sliceTokens(pat, 1, size(pat)), actual, true); };
+    if full::tokens::wordIs(pat, 0, "mutref") { return monoMatchWith(bs, full::tokens::sliceTokens(pat, 1, size(pat)), actual, ignoreReg); };
+    if full::tokens::wordIs(actual, 0, "ref") || full::tokens::wordIs(actual, 0, "mutref") { return monoMatchWith(bs, pat, full::tokens::sliceTokens(actual, 1, size(actual)), ignoreReg); };
     pw = full::tokens::textAt(pat, 0);
     aw = full::tokens::textAt(actual, 0);
     if pw != aw { return bs; };
-    if pw = "box" || pw = "list" || pw = "addr" || pw = "block" || pw = "uninit" || pw = "array" || pw = "closure" || pw = "closuremut" {
-        return monoMatch(bs, full::tokens::sliceTokens(pat, 1, full::tokens::typeEnd(pat, 1)), full::tokens::sliceTokens(actual, 1, full::tokens::typeEnd(actual, 1)));
+    if pw = "box" || pw = "list" || pw = "addr" || pw = "block" || pw = "blockr" || pw = "uninit" || pw = "array" || pw = "closure" || pw = "closuremut" {
+        return monoMatchWith(bs, full::tokens::sliceTokens(pat, 1, full::tokens::typeEnd(pat, 1)), full::tokens::sliceTokens(actual, 1, full::tokens::typeEnd(actual, 1)), ignoreReg);
     };
-    if pw = "named" { return monoMatchNamed(bs, pat, actual); };
+    if pw = "named" { return monoMatchNamedWith(bs, pat, actual, ignoreReg); };
     if pw = "fn" || pw = "fnc" { return monoMatchFn(bs, pat, actual); };
     return bs;
 };
 
+fn monoRealSizeCount(snames: &List<String>) -> Int ~ {
+    n = 0;
+    for s in snames { if !isRegionParamName(s) { n = n + 1; }; };
+    return n;
+};
+
 fn monoMatchNamed(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
+    return monoMatchNamedWith(bs, pat, actual, false);
+};
+
+fn monoMatchNamedWith(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>, ignoreReg: Bool) -> List<MonoBinding> ~ {
     n = full::tokens::numberAt(pat, 2);
     if n < 0 || full::tokens::textAt(pat, 1) != full::tokens::textAt(actual, 1) || n != full::tokens::numberAt(actual, 2) { return bs; };
     p = 3; a = 3;
     for i in 0..n {
         pe = full::tokens::sizeEnd(pat, p + 1); ae = full::tokens::sizeEnd(actual, a + 1);
-        if full::tokens::wordIs(pat, p, "type") { pe = full::tokens::typeEnd(pat, p + 1); };
-        if full::tokens::wordIs(actual, a, "type") { ae = full::tokens::typeEnd(actual, a + 1); };
+        if full::tokens::wordIs(pat, p, "type") { pe = full::tokens::typeEnd(pat, p + 1); }
+        else if full::tokens::wordIs(pat, p, "region") { pe = full::tokens::regionEnd(pat, p + 1); };
+        if full::tokens::wordIs(actual, a, "type") { ae = full::tokens::typeEnd(actual, a + 1); }
+        else if full::tokens::wordIs(actual, a, "region") { ae = full::tokens::regionEnd(actual, a + 1); };
         if pe < 0 || ae < 0 { return bs; };
-        if full::tokens::wordIs(pat, p, "type") && full::tokens::wordIs(actual, a, "type") { bs = monoMatch(bs, full::tokens::sliceTokens(pat, p + 1, pe), full::tokens::sliceTokens(actual, a + 1, ae)); };
+        if full::tokens::wordIs(pat, p, "type") && full::tokens::wordIs(actual, a, "type") {
+            bs = monoMatchWith(bs, full::tokens::sliceTokens(pat, p + 1, pe), full::tokens::sliceTokens(actual, a + 1, ae), ignoreReg);
+        } else if !ignoreReg && full::tokens::wordIs(pat, p, "region") && full::tokens::wordIs(actual, a, "region") && full::tokens::wordIs(pat, p + 1, "rparam") {
+            bs = monoBind(bs, "@".concat(full::tokens::textAt(pat, p + 2)), full::tokens::sliceTokens(actual, a + 1, ae));
+        };
         p = pe; a = ae;
     };
     return bs;
@@ -132,20 +153,225 @@ fn monoArgumentType(function: &FullFunction, arg: &List<Token>) -> List<Token> ~
     return monoArgumentTypeIn(&function.locals, arg);
 };
 
-fn monoCallTypesIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+// Look up a local's type name by its source variable name (e.g. `ar` -> `std$alloc$alloc$Arena`)
+fn monoLocalKindByName(locals: &List<FullRecord>, varName: &String) -> String ~ {
+    for d in locals {
+        if full::tokens::wordIs(&d.tokens, 2, "some") && full::tokens::textAt(&d.tokens, 3) = varName {
+            tyStart = 4;
+            if full::tokens::wordIs(&d.tokens, tyStart, "ref") || full::tokens::wordIs(&d.tokens, tyStart, "mutref") { tyStart = tyStart + 1; };
+            if full::tokens::wordIs(&d.tokens, tyStart, "named") { return monoInstanceTypeName(&d.tokens, tyStart); };
+        };
+    };
+    return "";
+};
+
+// Find a caller local holding an allocator handle: either a `with` guard (`ref named "<K>"`) or a hidden borrowed handle param (`local id none named "<K>"`)
+fn monoFindHandleLocal(locals: &List<FullRecord>, kindName: &String) -> String ~ {
+    i = size(locals) - 1;
+    while i >= 0 [{ affirm i < size(locals); }] shrinks i + 1 {
+        d = get(locals, i);
+        tyStart = 3;
+        if full::tokens::wordIs(&d.tokens, 2, "some") { tyStart = 4; };
+        if full::tokens::wordIs(&d.tokens, tyStart, "ref") && full::tokens::wordIs(&d.tokens, tyStart + 1, "named") {
+            if monoInstanceTypeName(&d.tokens, tyStart + 1) = kindName {
+                return full::tokens::textAt(&d.tokens, 1);
+            };
+        };
+        i = i - 1;
+    };
+    j = size(locals) - 1;
+    while j >= 0 [{ affirm j < size(locals); }] shrinks j + 1 {
+        d = get(locals, j);
+        if full::tokens::wordIs(&d.tokens, 2, "some") && full::tokens::textAt(&d.tokens, 3).startsWith("$reg_") && full::tokens::wordIs(&d.tokens, 4, "named") {
+            if monoInstanceTypeName(&d.tokens, 4) = kindName {
+                return full::tokens::textAt(&d.tokens, 1);
+            };
+        } else if full::tokens::wordIs(&d.tokens, 2, "none") && full::tokens::wordIs(&d.tokens, 3, "named") {
+            if monoInstanceTypeName(&d.tokens, 3) = kindName {
+                return full::tokens::textAt(&d.tokens, 1);
+            };
+        };
+        j = j - 1;
+    };
+    return "";
+};
+
+fn tokensHaveRlocal(ts: &List<Token>) -> Bool ~ {
+    for t in ts { if !t.quoted && t.text = "rlocal" { return true; }; };
+    return false;
+};
+
+fn normalizeRlocalTokens(locals: &List<FullRecord>, ts: &List<Token>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
+        if i + 2 < size(ts) && full::tokens::wordIs(ts, i, "rlocal") {
+            vname = full::tokens::textAt(ts, i + 2);
+            kname = monoLocalKindByName(locals, &vname);
+            if size(kname.bytes) > 0 {
+                out.push(full::tokens::word("rkind")); out.push(full::tokens::name(kname));
+            } else {
+                out.push(full::tokens::word("rsys"));
+            };
+            i = i + 3;
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn allRlocalVarNames(ts: &List<Token>) -> String ~ {
+    out = "";
+    i = 0;
+    while i + 2 < size(ts) [{ affirm i >= 0; }] shrinks size(ts) - i {
+        if full::tokens::wordIs(ts, i, "rlocal") {
+            vn = full::tokens::textAt(ts, i + 2);
+            if size(out.bytes) > 0 { out = out.concat("@").concat(&vn); }
+            else { out = vn; };
+            i = i + 3;
+        } else {
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn tagLocalRegionVar(ts: &List<Token>, varTag: &String) -> List<Token> ~ {
+    if size(varTag.bytes) = 0 || size(ts) < 3 { return clone(ts); };
+    if full::tokens::wordIs(ts, 0, "local") {
+        if full::tokens::wordIs(ts, 2, "some") && size(ts) >= 4 {
+            orig = full::tokens::textAt(ts, 3);
+            if !orig.contains("@") {
+                out = [];
+                k = 0;
+                while k < size(ts) [{ affirm k >= 0; }] shrinks size(ts) - k {
+                    if k = 3 { out.push(full::tokens::name(clone(orig).concat("@").concat(varTag))); }
+                    else { out.push(clone(get(ts, k))); };
+                    k = k + 1;
+                };
+                return out;
+            };
+        } else if full::tokens::wordIs(ts, 2, "none") {
+            out = [clone(get(ts, 0)), clone(get(ts, 1)), full::tokens::word("some"), full::tokens::name("$@".concat(varTag))];
+            k = 3;
+            while k < size(ts) [{ affirm k >= 3; }] shrinks size(ts) - k {
+                out.push(clone(get(ts, k)));
+                k = k + 1;
+            };
+            return out;
+        };
+    };
+    return clone(ts);
+};
+
+// Normalize every `rlocal id "ar"` in a function to `rkind "<AllocatorKind>"` (monomorphization by kind!)
+fn monoNormalizeLocalRegions(f: FullFunction) -> FullFunction ~ {
+    hasAny = tokensHaveRlocal(&f.header);
+    if !hasAny { for d in &f.locals { if tokensHaveRlocal(&d.tokens) { hasAny = true; }; }; };
+    if !hasAny { return f; };
+    namedAcc = monoNamedTypesInto(monoReturn(&f), monoNamedEmpty());
+    for d in &f.locals { namedAcc = monoNamedTypesInto(&d.tokens, namedAcc); };
+    renames = [];
+    for b in &namedAcc.items {
+        nt = normalizeRlocalTokens(&f.locals, &b.tokens);
+        newName = monoInstanceTypeName(&nt, 0);
+        if newName != b.name { renames = monoBind(renames, clone(b.name), [full::tokens::name(newName)]); };
+    };
+    header = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &f.header), &renames);
+    locals = [];
+    for d in &f.locals {
+        rv = allRlocalVarNames(&d.tokens);
+        norm = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &d.tokens), &renames);
+        if size(rv.bytes) > 0 { norm = tagLocalRegionVar(&norm, &rv); };
+        locals.push(FullRecord { name: clone(d.name), tokens: norm });
+    };
+    blocks = [];
+    for b in &f.blocks {
+        lines = [];
+        for line in &b.lines { lines.push(monoRenameLine(line, [], &renames)); };
+        blocks.push(FullBlock { id: b.id, lines: lines });
+    };
+    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
+};
+
+// Normalize a matched region token list to allocator kind name ("" for System)
+fn monoNormalizeRegionKind(callerLocals: &List<FullRecord>, regToks: &List<Token>) -> String ~ {
+    if size(regToks) = 0 || full::tokens::wordIs(regToks, 0, "rsys") { return ""; };
+    if full::tokens::wordIs(regToks, 0, "rkind") { return full::tokens::textAt(regToks, 1); };
+    if full::tokens::wordIs(regToks, 0, "rlocal") {
+        vname = full::tokens::textAt(regToks, 2);
+        return monoLocalKindByName(callerLocals, &vname);
+    };
+    return "";
+};
+
+// Look up a local's source variable name by its numeric id
+fn monoLocalVarName(locals: &List<FullRecord>, localId: &String) -> String ~ {
+    for d in locals {
+        if full::tokens::textAt(&d.tokens, 1) = localId && full::tokens::wordIs(&d.tokens, 2, "some") {
+            return full::tokens::textAt(&d.tokens, 3);
+        };
+    };
+    return "";
+};
+
+// Look up a local's numeric id by its exact source variable name (e.g. "$reg_a")
+fn monoLocalIdByVarName(locals: &List<FullRecord>, varName: &String) -> String ~ {
+    for d in locals {
+        if full::tokens::wordIs(&d.tokens, 2, "some") && full::tokens::textAt(&d.tokens, 3) = varName {
+            return full::tokens::textAt(&d.tokens, 1);
+        };
+    };
+    return "";
+};
+
+struct CallMatchOut { types: List<List<Token>>, regionKinds: List<String>, regionVars: List<String> };
+impl Clone for CallMatchOut { };
+
+fn monoInList(xs: &List<String>, v: &String) -> Bool ~ {
+    for x in xs { if x = v { return true; }; };
+    return false;
+};
+
+fn monoCallMatchIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> CallMatchOut ~ {
     bs = [];
     params = monoSection(target.header, "params");
+    borr = monoSection(target.header, "borrowed");
+    mBorr = monoSection(target.header, "mutborrowed");
+    targetName = full::tokens::textAt(&target.header, 1);
+    preserveReg = targetName.endsWith("::clone") && targetName.contains("Clone");
     for i in 0..size(params) {
-        if i < size(args) { bs = monoMatch(bs, monoLocal(target, get(params, i)), monoArgumentTypeIn(callerLocals, get(args, i))); };
+        if i < size(args) {
+            pid = get(params, i);
+            immBorrow = !preserveReg && monoInList(&borr, &pid) && !monoInList(&mBorr, &pid);
+            bs = monoMatchWith(bs, monoLocal(target, &pid), monoArgumentTypeIn(callerLocals, get(args, i)), immBorrow);
+        };
     };
-    bs = monoMatch(bs, monoReturn(target), monoLocalIn(callerLocals, dest));
+    bs = monoMatchWith(bs, monoReturn(target), monoLocalIn(callerLocals, dest), false);
     out = [];
     for name in monoSection(target.header, "typeparams") {
         ty = monoLookup(bs, name);
         if size(ty) = 0 { ty.push(full::tokens::word("int")); };
         out.push(ty);
     };
-    return out;
+    rks = [];
+    rvs = [];
+    for sn in monoSection(target.header, "sizeparams") {
+        if isRegionParamName(&sn) {
+            rt = monoLookup(bs, &sn);
+            rks.push(monoNormalizeRegionKind(callerLocals, &rt));
+            rv = "";
+            if size(&rt) >= 3 && full::tokens::wordIs(&rt, 0, "rlocal") { rv = full::tokens::textAt(&rt, 2); };
+            rvs.push(rv);
+        };
+    };
+    return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs };
+};
+
+fn monoCallTypesIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+    return monoCallMatchIn(callerLocals, target, args, dest).types;
 };
 
 fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
@@ -153,10 +379,11 @@ fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<
 };
 
 fn monoInstanceName(key: &MonoKey) -> String ~ {
-    out = clone(key.name).concat("<");
     parts = [];
     for ty in key.types { parts.push(monoArgumentName(ty)); };
     for s in key.sizes { parts.push(clone(s)); };
+    if size(parts) = 0 { return clone(key.name); };
+    out = clone(key.name).concat("<");
     for i in 0..size(parts) { if i > 0 { out = out.concat(", "); }; out = out.concat(get(parts, i)); };
     return out.concat(">");
 };
@@ -209,13 +436,97 @@ fn monoRedirectStorage(callerLocals: &List<FullRecord>, target: &FullFunction, l
     return MonoCall { line: out, needs: [key] };
 };
 
-fn monoRedirectCallAt(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+fn monoRefLocalKind(locals: &List<FullRecord>, localId: &String) -> String ~ {
+    for d in locals {
+        if full::tokens::textAt(&d.tokens, 1) = localId {
+            tyStart = 3;
+            if full::tokens::wordIs(&d.tokens, 2, "some") { tyStart = 4; };
+            if full::tokens::wordIs(&d.tokens, tyStart, "ref") && full::tokens::wordIs(&d.tokens, tyStart + 1, "named") {
+                return monoInstanceTypeName(&d.tokens, tyStart + 1);
+            };
+        };
+    };
+    return "";
+};
+
+fn monoStackLookupHandle(stack: &List<MonoBinding>, kindName: &String) -> String ~ {
+    i = size(stack) - 1;
+    while i >= 0 [{ affirm i < size(stack); }] shrinks i + 1 {
+        b = get(stack, i);
+        if b.name = kindName && size(b.tokens) > 0 { return full::tokens::textAt(&b.tokens, 0); };
+        i = i - 1;
+    };
+    return "";
+};
+
+fn monoStackPopGuard(items: List<MonoBinding>, guardId: &String) -> List<MonoBinding> ~ {
+    keepIdx = 0 - 1;
+    for k in 0..size(&items) {
+        b = get(&items, k);
+        if size(&b.tokens) > 0 && full::tokens::textAt(&b.tokens, 0) = guardId { keepIdx = k; };
+    };
+    out = [];
+    for k in 0..size(&items) {
+        if k != keepIdx { out.push(clone(get(&items, k))); };
+    };
+    return out;
+};
+
+fn monoRewriteHintLine(line: &List<Token>, regionSnames: &List<String>, regionHandles: &List<MonoBinding>) -> List<Token> ~ {
+    if !full::tokens::wordIs(line, 0, "scopeend") || full::tokens::textAt(line, 1) != "-2" || size(line) < 3 { return clone(line); };
+    out = [clone(get(line, 0)), clone(get(line, 1)), clone(get(line, 2))];
+    i = 3;
+    while i < size(line) [{ affirm i >= 3; }] shrinks size(line) - i {
+        v = full::tokens::integerAt(line, i).unwrapOr(0 - 1);
+        if v <= 0 - 100 {
+            rIdx = 0 - 100 - v;
+            if rIdx >= 0 && rIdx < size(regionSnames) {
+                rkey = get(regionSnames, rIdx);
+                ht = monoLookup(regionHandles, rkey);
+                if size(&ht) > 0 { out.push(full::tokens::word(full::tokens::textAt(&ht, 0))); }
+                else { out.push(full::tokens::word("-1")); };
+            } else {
+                out.push(full::tokens::word("-1"));
+            };
+        } else {
+            out.push(clone(get(line, i)));
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn monoSkipTypeRegionHandles(name: &String) -> Bool ~ {
+    return name.contains("Deref>::deref") || name.startsWith("std$core$storage$");
+};
+
+fn monoResolveCallerHandle(
+    callerLocals: &List<FullRecord>,
+    varStack: &List<MonoBinding>,
+    handleStack: &List<MonoBinding>,
+    rv: &String,
+    rk: &String
+) -> String ~ {
+    hl = "";
+    if size(rv.bytes) > 0 {
+        hl = monoStackLookupHandle(varStack, rv);
+        if size(hl.bytes) = 0 {
+            hl = monoLocalIdByVarName(callerLocals, rv);
+        };
+    };
+    if size(hl.bytes) = 0 { hl = monoStackLookupHandle(handleStack, rk); };
+    if size(hl.bytes) = 0 { hl = monoFindHandleLocal(callerLocals, rk); };
+    return hl;
+};
+
+fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
     callee = monoStorageCalleeAt(line);
     if callee >= 0 { return monoRedirectStorage(callerLocals, target, line, callee); };
     if size(line) < 5 { return MonoCall { line: clone(line), needs: [] }; };
     count = full::tokens::numberAt(line, 4);
     if count < 0 { return MonoCall { line: clone(line), needs: [] }; };
-    ns = size(monoSection(target.header, "sizeparams"));
+    snames = monoSection(target.header, "sizeparams");
+    ns = monoRealSizeCount(&snames);
     kept = count - ns; if kept < 0 { kept = 0; };
     args = []; sizes = []; at = 5;
     for i in 0..count {
@@ -226,40 +537,155 @@ fn monoRedirectCallAt(callerLocals: &List<FullRecord>, target: &FullFunction, li
         at = end;
     };
     name = full::tokens::textAt(line, 3);
-    key = MonoKey { name: name, types: monoCallTypesIn(callerLocals, target, args, full::tokens::textAt(line, at)), sizes: sizes };
-    out = [full::tokens::word("call")]; out.push(full::tokens::word("const")); out.push(full::tokens::word("fn"));
-    out.push(full::tokens::name(monoInstanceName(key))); out.push(full::tokens::word(String::fromInt(kept)));
+    matched = monoCallMatchIn(callerLocals, target, &args, full::tokens::textAt(line, at));
+    effKinds = [];
+    effVars = [];
+    for ri in 0..size(&matched.regionKinds) {
+        rk = clone(get(&matched.regionKinds, ri));
+        rv = if ri < size(&matched.regionVars) { clone(get(&matched.regionVars, ri)) } else { "" };
+        if size(rk.bytes) = 0 && ri < size(pendingHints) {
+            hlId = get(pendingHints, ri);
+            if size(hlId.bytes) > 0 && !hlId.startsWith("-") {
+                hVar = monoLocalVarName(callerLocals, hlId);
+                if size(hVar.bytes) > 0 {
+                    hKind = monoLocalKindByName(callerLocals, &hVar);
+                    if size(hKind.bytes) > 0 {
+                        rk = hKind;
+                        rv = hVar;
+                    };
+                };
+            };
+        };
+        effKinds.push(rk);
+        effVars.push(rv);
+    };
+    allSizes = clone(sizes);
+    hasNonSysReg = false;
+    for rk in &effKinds { if size(rk.bytes) > 0 { hasNonSysReg = true; }; };
+    extraHandleArgs = [];
+    if hasNonSysReg {
+        for ri in 0..size(&effKinds) {
+            rk = get(&effKinds, ri);
+            rv = if ri < size(&effVars) { clone(get(&effVars, ri)) } else { "" };
+            if size(rk.bytes) = 0 {
+                allSizes.push("@System");
+            } else {
+                allSizes.push("@".concat(rk));
+                hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, &rv, rk);
+                if size(hl.bytes) > 0 {
+                    extraHandleArgs.push([full::tokens::word("copy"), full::tokens::word(hl)]);
+                };
+            };
+        };
+    };
+    normTypes = [];
+    for rawTy in &matched.types {
+        if !monoSkipTypeRegionHandles(&name) {
+            ti = 0;
+            while ti < size(rawTy) [{ affirm ti >= 0; affirm ti <= size(rawTy); }] ~ {
+                if ti + 2 < size(rawTy) && full::tokens::wordIs(rawTy, ti, "rlocal") {
+                    rv = full::tokens::textAt(rawTy, ti + 2);
+                    rk = monoLocalKindByName(callerLocals, &rv);
+                    if size(rk.bytes) > 0 {
+                        hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, &rv, &rk);
+                        if size(hl.bytes) > 0 {
+                            extraHandleArgs.push([full::tokens::word("copy"), full::tokens::word(hl)]);
+                        };
+                    };
+                    ti = ti + 3;
+                } else if ti + 1 < size(rawTy) && full::tokens::wordIs(rawTy, ti, "rkind") {
+                    rk = full::tokens::textAt(rawTy, ti + 1);
+                    if size(rk.bytes) > 0 {
+                        noVar = "";
+                        hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, &noVar, &rk);
+                        if size(hl.bytes) > 0 {
+                            extraHandleArgs.push([full::tokens::word("copy"), full::tokens::word(hl)]);
+                        };
+                    };
+                    ti = ti + 2;
+                } else {
+                    ti = ti + 1;
+                };
+            };
+        };
+        normTypes.push(normalizeRlocalTokens(callerLocals, rawTy));
+    };
+    key = MonoKey { name: name, types: normTypes, sizes: allSizes };
+    totalKept = kept + size(extraHandleArgs);
+    out = [full::tokens::word("call"), full::tokens::word("const"), full::tokens::word("fn"), full::tokens::name(monoInstanceName(key)), full::tokens::word(String::fromInt(totalKept))];
     for arg in args { out = full::tokens::appendTokens(out, arg); };
+    for harg in extraHandleArgs { out = full::tokens::appendTokens(out, harg); };
     out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
     return MonoCall { line: out, needs: [key] };
 };
 
+fn blockHasRegionHint(b: &FullBlock) -> Bool ~ {
+    for line in &b.lines {
+        if full::tokens::wordIs(line, 0, "scopeend") && full::tokens::textAt(line, 1) = "-2" { return true; };
+    };
+    return false;
+};
+
 fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
     hasAny = false;
-    for b in &function.blocks { if blockHasGenericCall(b, genericIdx) { hasAny = true; }; };
+    for b in &function.blocks { if blockHasGenericCall(b, genericIdx) || blockHasRegionHint(b) { hasAny = true; }; };
     if !hasAny { return MonoRedirect { function: function, needs: [] }; };
     locals = function.locals;
     blocks = function.blocks;
     needs = [];
-    for bi in 0..size(blocks) {
-        if blockHasGenericCall(get(&blocks, bi), genericIdx) {
-            b = get(&blocks, bi);
-            bId = b.id;
-            lines = [];
-            for line in &b.lines {
-                idx = monoCallTarget(line, genericIdx);
-                if idx >= 0 && idx < size(genericsOnly) {
-                    result = monoRedirectCallAt(&locals, get(genericsOnly, idx), line);
-                    for key in result.needs { needs.push(clone(key)); };
-                    lines.push(result.line);
-                } else {
-                    lines.push(clone(line));
+    varStack = [];
+    handleStack = [];
+    newBlocks = [];
+    for b in &blocks {
+        hasCall = blockHasGenericCall(b, genericIdx) || blockHasRegionHint(b);
+        lines = [];
+        pendingHints = [];
+        for line in &b.lines {
+            isHint = full::tokens::wordIs(line, 0, "scopeend") && full::tokens::textAt(line, 1) = "-2";
+            if isHint {
+                pendingHints = [];
+                hi = 3;
+                while hi < size(line) [{ affirm hi >= 3; }] shrinks size(line) - hi {
+                    pendingHints.push(full::tokens::textAt(line, hi));
+                    hi = hi + 1;
                 };
+            } else {
+                if full::tokens::wordIs(line, 0, "assign") && full::tokens::wordIs(line, 2, "borrow") {
+                    gid = full::tokens::textAt(line, 1);
+                    gk = monoRefLocalKind(&locals, &gid);
+                    if size(gk.bytes) > 0 {
+                        handleStack.push(MonoBinding { name: gk, tokens: [full::tokens::word(clone(gid))] });
+                        srcId = full::tokens::textAt(line, 3);
+                        srcVar = monoLocalVarName(&locals, &srcId);
+                        if size(srcVar.bytes) > 0 {
+                            varStack.push(MonoBinding { name: srcVar, tokens: [full::tokens::word(gid)] });
+                        };
+                    };
+                } else if full::tokens::wordIs(line, 0, "scopeend") {
+                    gid = full::tokens::textAt(line, 1);
+                    handleStack = monoStackPopGuard(handleStack, &gid);
+                    varStack = monoStackPopGuard(varStack, &gid);
+                };
+                if hasCall {
+                    idx = monoCallTarget(line, genericIdx);
+                    if idx >= 0 && idx < size(genericsOnly) {
+                        result = monoRedirectCallAt(&locals, &varStack, &handleStack, &pendingHints, get(genericsOnly, idx), line);
+                        for key in result.needs { needs.push(clone(key)); };
+                        lines.push(result.line);
+                    } else {
+                        lines.push(clone(line));
+                    };
+                };
+                pendingHints = [];
             };
-            blocks.set(bi, FullBlock { id: bId, lines: lines });
+        };
+        if hasCall {
+            newBlocks.push(FullBlock { id: b.id, lines: lines });
+        } else {
+            newBlocks.push(clone(b));
         };
     };
-    return MonoRedirect { function: FullFunction { locals: locals, blocks: blocks, ..function }, needs: needs };
+    return MonoRedirect { function: FullFunction { locals: locals, blocks: newBlocks, ..function }, needs: needs };
 };
 
 fn monoRedirect(function: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
@@ -287,7 +713,8 @@ fn monoRedirectCall(function: &FullFunction, originals: &List<FullFunction>, lin
     if !monoGeneric(target) { return unchanged; };
     count = full::tokens::numberAt(line, 4);
     if count < 0 { return unchanged; };
-    ns = size(monoSection(target.header, "sizeparams"));
+    snames = monoSection(target.header, "sizeparams");
+    ns = monoRealSizeCount(&snames);
     kept = count - ns; if kept < 0 { kept = 0; };
     args = []; sizes = []; at = 5;
     for i in 0..count {
@@ -320,7 +747,8 @@ fn monoKept(values: &List<String>, removed: &List<String>) -> List<String> [{ }]
 fn monoInstantiateHeader(function: &FullFunction, key: &MonoKey, removed: &List<String>, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
     out = [full::tokens::word(full::tokens::textAt(function.header, 0))]; out.push(full::tokens::name(monoInstanceName(key)));
     params = monoSection(function.header, "params"); kept = [];
-    n = size(params) - size(monoSection(function.header, "sizeparams"));
+    hsnames = monoSection(function.header, "sizeparams");
+    n = size(params) - monoRealSizeCount(&hsnames);
     for i in 0..size(params) { if i < n { kept.push(clone(get(params, i))); }; };
     out = full::tokens::appendTokens(out, monoSectionTokens("params", kept, false)); out.push(full::tokens::word("returns"));
     ret = monoReturn(function);
@@ -400,17 +828,288 @@ fn monoRenameLine(ts: &List<Token>, values: &List<MonoBinding>, renames: &List<M
     return out;
 };
 
+struct RewrittenRegLines { lines: List<List<Token>>, extraLocals: List<FullRecord>, nextLid: Int };
+
+fn monoEraseSystemAllocCall(
+    rest: &String,
+    ops: &List<List<Token>>,
+    destStr: String,
+    nextStr: String,
+    locals: &List<FullRecord>,
+    nextLid: Int,
+    unchanged: RewrittenRegLines
+) -> RewrittenRegLines ~ {
+    if size(ops) = 0 { return unchanged; };
+    isAlloc = rest.endsWith("::alloc");
+    isResize = rest.endsWith("::resize");
+    isFree = rest.endsWith("::free");
+    if isFree && size(ops) <= 2 {
+        fLine = full::tokens::appendTokens([full::tokens::word("assign"), full::tokens::word(destStr), full::tokens::word("listop"), full::tokens::word("addrFree"), full::tokens::word(String::fromInt(size(ops)))], get(ops, 0));
+        if size(ops) >= 2 { fLine = full::tokens::appendTokens(fLine, get(ops, 1)); };
+        gLine = [full::tokens::word("goto"), full::tokens::word(nextStr)];
+        return RewrittenRegLines { lines: [fLine, gLine], extraLocals: [], nextLid: nextLid };
+    };
+    if !((isAlloc && size(ops) = 1) || (isResize && size(ops) >= 2 && size(ops) <= 3)) { return unchanged; };
+    destTy = [];
+    for dl in locals {
+        if full::tokens::textAt(&dl.tokens, 1) = destStr {
+            ts = 3;
+            if full::tokens::wordIs(&dl.tokens, 2, "some") { ts = 4; };
+            destTy = full::tokens::sliceTokens(&dl.tokens, ts, size(&dl.tokens));
+        };
+    };
+    elemTy = [full::tokens::word("int")];
+    if full::tokens::wordIs(&destTy, 0, "named") && full::tokens::wordIs(&destTy, 3, "type") && full::tokens::wordIs(&destTy, 4, "addr") {
+        ee = full::tokens::typeEnd(&destTy, 5);
+        if ee > 5 && ee <= size(&destTy) { elemTy = full::tokens::sliceTokens(&destTy, 5, ee); };
+    };
+    tAddrStr = String::fromInt(nextLid);
+    locA = FullRecord { name: clone(tAddrStr), tokens: full::tokens::appendTokens([full::tokens::word("local"), full::tokens::word(clone(tAddrStr)), full::tokens::word("none"), full::tokens::word("addr")], &elemTy) };
+    tupleName = monoInstanceTypeName(&destTy, 0);
+    outLines = [];
+    if isAlloc && size(ops) >= 1 {
+        outLines.push(full::tokens::appendTokens([full::tokens::word("assign"), full::tokens::word(clone(tAddrStr)), full::tokens::word("listop"), full::tokens::word("addrAlloc"), full::tokens::word("1")], get(ops, 0)));
+    } else if isResize && size(ops) >= 2 {
+        outLines.push(full::tokens::appendTokens(full::tokens::appendTokens([full::tokens::word("assign"), full::tokens::word(clone(tAddrStr)), full::tokens::word("listop"), full::tokens::word("addrResize"), full::tokens::word("2")], get(ops, 0)), get(ops, 1)));
+    };
+    outLines.push([full::tokens::word("assign"), full::tokens::word(destStr), full::tokens::word("makedata"), full::tokens::name(tupleName), full::tokens::word("1"), full::tokens::name("0"), full::tokens::word("copy"), full::tokens::word(tAddrStr)]);
+    outLines.push([full::tokens::word("goto"), full::tokens::word(nextStr)]);
+    return RewrittenRegLines { lines: outLines, extraLocals: [locA], nextLid: nextLid + 1 };
+};
+
+fn monoIsDigits(s: &String) -> Bool ~ {
+    n = size(s.bytes);
+    if n = 0 { return false; };
+    i = 0;
+    while i < n [{ affirm i >= 0; }] shrinks n - i {
+        c = toInt(get(s.bytes, i));
+        if c < 48 || c > 57 { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn monoTrimSpaces(s: &String) -> String ~ {
+    n = size(s.bytes);
+    lo = 0;
+    while lo < n && toInt(get(s.bytes, lo)) = 32 [{ affirm lo >= 0; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && toInt(get(s.bytes, hi - 1)) = 32 [{ affirm hi >= lo; }] shrinks hi - lo { hi = hi - 1; };
+    return s.slice(lo, hi);
+};
+
+fn monoExtractSizeArgsFromKind(argsStr: &String) -> List<String> ~ {
+    out = [];
+    n = size(argsStr.bytes);
+    start = 0;
+    depth = 0;
+    i = 0;
+    while i <= n [{ affirm i >= 0; affirm start >= 0; affirm start <= i; }] shrinks n + 1 - i {
+        atEnd = i = n;
+        isComma = !atEnd && depth = 0 && toInt(get(argsStr.bytes, i)) = 44;
+        if atEnd || isComma {
+            rawPart = argsStr.slice(start, i);
+            part = monoTrimSpaces(&rawPart);
+            if monoIsDigits(&part) { out.push(part); };
+            start = i + 1;
+        } else {
+            ch = toInt(get(argsStr.bytes, i));
+            if ch = 60 { depth = depth + 1; }
+            else if ch = 62 && depth > 0 { depth = depth - 1; };
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn monoRewriteRegionCallLines(
+    line: &List<Token>,
+    regionKinds: &List<MonoBinding>,
+    regionHandles: &List<MonoBinding>,
+    locals: &List<FullRecord>,
+    nextLid: Int
+) -> RewrittenRegLines ~ {
+    unchanged = RewrittenRegLines { lines: [clone(line)], extraLocals: [], nextLid: nextLid };
+    if !full::tokens::wordIs(line, 0, "call") || !full::tokens::wordIs(line, 1, "const") || !full::tokens::wordIs(line, 2, "fn") { return unchanged; };
+    callee = full::tokens::textAt(line, 3);
+    n = size(callee.bytes);
+    if n < 6 || get(callee.bytes, 0) != toByte(60) || get(callee.bytes, 1) != toByte(64) { return unchanged; };
+    sp = 2;
+    while sp + 4 <= n && callee.slice(sp, sp + 4) != " as " [{ affirm sp >= 2; }] shrinks n - sp { sp = sp + 1; };
+    if sp + 4 > n { return unchanged; };
+    rparamKey = "@".concat(callee.slice(2, sp));
+    rest = callee.slice(sp, n);
+    kindToks = monoLookup(regionKinds, &rparamKey);
+    count = full::tokens::numberAt(line, 4);
+    if count < 0 { return unchanged; };
+    if size(kindToks) = 0 || full::tokens::wordIs(&kindToks, 0, "rsys") {
+        ops = [];
+        at = 5;
+        for k in 0..count {
+            e = full::tokens::operandEnd(line, at);
+            if e <= at || e > size(line) { return unchanged; };
+            ops.push(full::tokens::sliceTokens(line, at, e));
+            at = e;
+        };
+        if at + 2 != size(line) { return unchanged; };
+        return monoEraseSystemAllocCall(&rest, &ops, full::tokens::textAt(line, at), full::tokens::textAt(line, at + 1), locals, nextLid, unchanged);
+    };
+    kindName = full::tokens::textAt(&kindToks, 1);
+    handleToks = monoLookup(regionHandles, &rparamKey);
+    if size(handleToks) = 0 { return unchanged; };
+    handleLocal = full::tokens::textAt(&handleToks, 0);
+    // If `kindName` is a generic allocator like `Fixed<64>`, `Pool<8, 16>`, or `TypedPool<Int, 64>`,
+    // strip `<...>` from the callee base and append only its integer size arguments as trailing `const int` operands.
+    lt = kindName.find(toByte(60), 0);
+    if lt >= 0 && lt + 2 < size(kindName.bytes) && get(kindName.bytes, size(kindName.bytes) - 1) = toByte(62) {
+        baseKind = kindName.slice(0, lt);
+        argsStr = kindName.slice(lt + 1, size(kindName.bytes) - 1);
+        sizeArgs = monoExtractSizeArgsFromKind(&argsStr);
+        newCallee = "<".concat(&baseKind).concat(&rest);
+        at = 5;
+        ops = [];
+        for k in 0..count {
+            e = full::tokens::operandEnd(line, at);
+            if e <= at || e > size(line) { return unchanged; };
+            ops.push(full::tokens::sliceTokens(line, at, e));
+            at = e;
+        };
+        out = [full::tokens::word("call"), full::tokens::word("const"), full::tokens::word("fn"), full::tokens::name(newCallee), full::tokens::word(String::fromInt(count + 1 + size(&sizeArgs))), full::tokens::word("copy"), full::tokens::word(handleLocal)];
+        for op in &ops { out = full::tokens::appendTokens(out, op); };
+        for sa in &sizeArgs {
+            out.push(full::tokens::word("const")); out.push(full::tokens::word("int")); out.push(full::tokens::word(clone(sa)));
+        };
+        out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
+        return RewrittenRegLines { lines: [out], extraLocals: [], nextLid: nextLid };
+    };
+    newCallee = "<".concat(&kindName).concat(&rest);
+    out = [full::tokens::word("call"), full::tokens::word("const"), full::tokens::word("fn"), full::tokens::name(newCallee), full::tokens::word(String::fromInt(count + 1))];
+    out.push(full::tokens::word("copy")); out.push(full::tokens::word(handleLocal));
+    return RewrittenRegLines { lines: [full::tokens::appendTokens(out, full::tokens::sliceTokens(line, 5, size(line)))], extraLocals: [], nextLid: nextLid };
+};
+
+fn monoInstantiateHeaderWithHandles(function: &FullFunction, key: &MonoKey, removed: &List<String>, extraParams: &List<String>, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
+    out = [full::tokens::word(full::tokens::textAt(function.header, 0))]; out.push(full::tokens::name(monoInstanceName(key)));
+    params = monoSection(function.header, "params"); kept = [];
+    hsnames = monoSection(function.header, "sizeparams");
+    n = size(params) - monoRealSizeCount(&hsnames);
+    for i in 0..size(params) { if i < n { kept.push(clone(get(params, i))); }; };
+    for ep in extraParams { kept.push(clone(ep)); };
+    out = full::tokens::appendTokens(out, monoSectionTokens("params", kept, false)); out.push(full::tokens::word("returns"));
+    ret = monoReturn(function);
+    if size(ret) = 0 { out.push(full::tokens::word("none")); }
+    else { out.push(full::tokens::word("some")); out = full::tokens::appendTokens(out, monoSubstitute(ret, sizes, types)); };
+    out = full::tokens::appendTokens(out, monoSectionTokens("sizeparams", [], true)); out = full::tokens::appendTokens(out, monoSectionTokens("typeparams", [], true));
+    borr = monoKept(monoSection(function.header, "borrowed"), removed);
+    for ep in extraParams { borr.push(clone(ep)); };
+    out = full::tokens::appendTokens(out, monoSectionTokens("borrowed", borr, false));
+    mutBorrowed = monoKept(monoSection(function.header, "mutborrowed"), removed); origins = monoKept(monoSection(function.header, "from"), removed);
+    if size(mutBorrowed) > 0 || size(origins) > 0 { out = full::tokens::appendTokens(out, monoSectionTokens("mutborrowed", mutBorrowed, false)); out = full::tokens::appendTokens(out, monoSectionTokens("from", origins, false)); };
+    return out;
+};
+
+fn monoNextLocalId(locals: &List<FullRecord>) -> Int ~ {
+    mx = 0;
+    for d in locals {
+        id = full::tokens::integerAt(&d.tokens, 1).unwrapOr(0 - 1);
+        if id >= mx { mx = id + 1; };
+    };
+    return mx;
+};
+
 fn monoInstantiate(function: FullFunction, key: &MonoKey) -> FullFunction ~ {
     types = []; sizes = []; values = []; removed = [];
     names = monoSection(function.header, "typeparams");
     for i in 0..size(names) { if i < size(key.types) { p4v1 = MonoBinding { name: clone(get(names, i)), tokens: clone(get(key.types, i)) }; types.push(p4v1); }; };
     params = monoSection(function.header, "params"); snames = monoSection(function.header, "sizeparams");
-    kept = size(params) - size(snames); if kept < 0 { kept = 0; };
+    realSnames = [];
+    regionSnames = [];
+    for sn in &snames {
+        if isRegionParamName(sn) { regionSnames.push(clone(sn)); }
+        else { realSnames.push(clone(sn)); };
+    };
+    kept = size(params) - size(realSnames); if kept < 0 { kept = 0; };
     for i in 0..size(params) { if i >= kept { removed.push(clone(get(params, i))); }; };
-    for i in 0..size(key.sizes) {
+    sizeIdx = 0;
+    regIdx = 0;
+    regionKinds = [];
+    regionHandles = [];
+    extraParams = [];
+    extraLocalRecs = [];
+    nextLid = monoNextLocalId(&function.locals);
+    for i in 0..size(key.sizes) [{ affirm regIdx >= 0; affirm sizeIdx >= 0; }] {
         s = get(key.sizes, i);
-        if i < size(snames) { sizes.push(MonoBinding { name: clone(get(snames, i)), tokens: [full::tokens::word("c"), full::tokens::word(clone(s))] }); };
-        if i < size(removed) { value = [full::tokens::word("const"), full::tokens::word("int"), full::tokens::word(clone(s))]; values.push(MonoBinding { name: clone(get(removed, i)), tokens: value }); };
+        if isRegionParamName(&s) {
+            if regIdx < size(regionSnames) {
+                rkey = clone(get(regionSnames, regIdx));
+                kname = regionParamBase(&s);
+                if kname = "System" {
+                    rtoks = [full::tokens::word("rsys")];
+                    sizes.push(MonoBinding { name: clone(rkey), tokens: clone(rtoks) });
+                    regionKinds.push(MonoBinding { name: rkey, tokens: rtoks });
+                } else {
+                    rtoks = [full::tokens::word("rkind"), full::tokens::name(clone(kname))];
+                    hidStr = String::fromInt(nextLid);
+                    nextLid = nextLid + 1;
+                    regVarName = "$reg_".concat(regionParamBase(&rkey));
+                    rlocalToks = [full::tokens::word("rlocal"), full::tokens::word(clone(hidStr)), full::tokens::name(clone(regVarName))];
+                    sizes.push(MonoBinding { name: clone(rkey), tokens: rlocalToks });
+                    regionKinds.push(MonoBinding { name: clone(rkey), tokens: rtoks });
+                    extraParams.push(clone(hidStr));
+                    regionHandles.push(MonoBinding { name: rkey, tokens: [full::tokens::word(clone(hidStr))] });
+                    ltoks = [full::tokens::word("local"), full::tokens::word(clone(hidStr)), full::tokens::word("some"), full::tokens::name(regVarName), full::tokens::word("named"), full::tokens::name(kname), full::tokens::word("0")];
+                    extraLocalRecs.push(FullRecord { name: hidStr, tokens: ltoks });
+                };
+            };
+            regIdx = regIdx + 1;
+        } else {
+            if sizeIdx < size(realSnames) { sizes.push(MonoBinding { name: clone(get(realSnames, sizeIdx)), tokens: [full::tokens::word("c"), full::tokens::word(clone(s))] }); };
+            if sizeIdx < size(removed) { value = [full::tokens::word("const"), full::tokens::word("int"), full::tokens::word(clone(s))]; values.push(MonoBinding { name: clone(get(removed, sizeIdx)), tokens: value }); };
+            sizeIdx = sizeIdx + 1;
+        };
+    };
+    // Any remaining regionSnames default to System
+    while regIdx < size(regionSnames) [{ affirm regIdx >= 0; }] shrinks size(regionSnames) - regIdx {
+        rkey = clone(get(regionSnames, regIdx));
+        rtoks = [full::tokens::word("rsys")];
+        sizes.push(MonoBinding { name: clone(rkey), tokens: clone(rtoks) });
+        regionKinds.push(MonoBinding { name: rkey, tokens: rtoks });
+        regIdx = regIdx + 1;
+    };
+    // Thread hidden allocator handles for any non-System `rkind` nested inside `key.types` (e.g. `dup<T: Clone>` on `Slab<Checked>`).
+    if !monoSkipTypeRegionHandles(&key.name) {
+        tregIdx = 0;
+        rewrittenTypes = [];
+        for tb in &types {
+            ntoks = [];
+            ti = 0;
+            while ti < size(&tb.tokens) [{ affirm ti >= 0; affirm ti <= size(tb.tokens); }] ~ {
+                if ti + 1 < size(&tb.tokens) && full::tokens::wordIs(&tb.tokens, ti, "rkind") {
+                    kname = full::tokens::textAt(&tb.tokens, ti + 1);
+                    if size(kname.bytes) > 0 {
+                        hidStr = String::fromInt(nextLid);
+                        nextLid = nextLid + 1;
+                        regVarName = "$treg_".concat(String::fromInt(tregIdx));
+                        tregIdx = tregIdx + 1;
+                        extraParams.push(clone(hidStr));
+                        ltoks = [full::tokens::word("local"), full::tokens::word(clone(hidStr)), full::tokens::word("some"), full::tokens::name(clone(regVarName)), full::tokens::word("named"), full::tokens::name(kname), full::tokens::word("0")];
+                        extraLocalRecs.push(FullRecord { name: clone(hidStr), tokens: ltoks });
+                        ntoks.push(full::tokens::word("rlocal"));
+                        ntoks.push(full::tokens::word(hidStr));
+                        ntoks.push(full::tokens::name(regVarName));
+                    } else {
+                        ntoks.push(clone(get(&tb.tokens, ti)));
+                        ntoks.push(clone(get(&tb.tokens, ti + 1)));
+                    };
+                    ti = ti + 2;
+                } else {
+                    ntoks.push(clone(get(&tb.tokens, ti)));
+                    ti = ti + 1;
+                };
+            };
+            rewrittenTypes.push(MonoBinding { name: clone(tb.name), tokens: ntoks });
+        };
+        types = rewrittenTypes;
     };
     namedAcc = monoNamedTypesInto(monoReturn(function), monoNamedEmpty());
     for d in function.locals { namedAcc = monoNamedTypesInto(d.tokens, namedAcc); };
@@ -423,7 +1122,25 @@ fn monoInstantiate(function: FullFunction, key: &MonoKey) -> FullFunction ~ {
         for r in removed { if r = id { keptLocal = false; }; };
         if keptLocal { locals.push(FullRecord { name: clone(d.name), tokens: monoRenameVariantTokens(monoSubstitute(d.tokens, sizes, types), &renames) }); };
     };
+    for el in &extraLocalRecs { locals.push(clone(el)); };
     blocks = [];
-    for b in function.blocks { lines = []; for line in b.lines { if !full::tokens::wordIs(line, 0, "ghost") { lines.push(monoRenameLine(line, values, renames)); }; }; blocks.push(FullBlock { lines: lines, ..b }); };
-    return FullFunction { header: monoRenameVariantTokens(monoInstantiateHeader(function, key, removed, sizes, types), &renames), locals: locals, blocks: blocks, ..function };
+    for b in function.blocks {
+        lines = [];
+        for line in b.lines {
+            if !full::tokens::wordIs(line, 0, "ghost") {
+                l1 = monoRenameLine(line, values, renames);
+                if size(regionSnames) > 0 { l1 = monoRewriteHintLine(&l1, &regionSnames, &regionHandles); };
+                if size(regionKinds) > 0 {
+                    rw = monoRewriteRegionCallLines(&l1, &regionKinds, &regionHandles, &locals, nextLid);
+                    nextLid = rw.nextLid;
+                    for nl in &rw.extraLocals { locals.push(clone(nl)); };
+                    for rl in &rw.lines { lines.push(clone(rl)); };
+                } else {
+                    lines.push(l1);
+                };
+            };
+        };
+        blocks.push(FullBlock { lines: lines, ..b });
+    };
+    return FullFunction { header: monoRenameVariantTokens(monoInstantiateHeaderWithHandles(function, key, removed, &extraParams, sizes, types), &renames), locals: locals, blocks: blocks, ..function };
 };

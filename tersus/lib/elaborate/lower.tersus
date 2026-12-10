@@ -1,9 +1,9 @@
 import data::ast::ast { AstArg, AstExpression, AstNode, AstStatement };
 import data::codec::codec { Size };
 import elaborate::loweriface { stubFunction };
-import elaborate::records { codecSizeAt, codecTypeAt, listItems, nameText, nativeFn, nodeIn, signatureOf };
+import elaborate::records { codecRegionAt, codecSizeAt, codecTypeAt, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::state { intText };
-import elaborate::lowerstate { PackLoopRec, simpleType, lwMalformed, Swapped, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Rv, Stmt, TDecl, Term, argOf, claim, defaultTy, forNameOf, fromCodecTy, functionType, hasInt, hasText, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, lwBaseName, lwSort, lwTextAt, newBuilder, quote, renderTy, lwSizeTokens, lwSp, tyOf, tyText, typeNameOf, unrefTy, Sig };
+import elaborate::lowerstate { PackLoopRec, simpleType, lwMalformed, Swapped, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Rv, Stmt, TDecl, Term, argOf, claim, defaultTy, forNameOf, fromCodecTy, functionType, hasInt, hasText, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, lwBaseName, lwRegionTokens, lwSort, lwTextAt, newBuilder, quote, renderTy, lwSizeTokens, lwSp, tyOf, tyText, typeNameOf, unrefTy, wrapType, Sig };
 import elaborate::lowerbuild { binaryRv, copyOp, listRv, opText, packReadMark, tempLocal, validationReadsPack, assignStmt, bindName, bodyOf, borrowRv, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, fnConst, ghostHere, ghostStmt, gotoTerm, isFunct, isVarExpr, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, openBlock, positionStmt, returnTerm, rvText, setDecl, setGlobal, stepsText, stmtAt, terminate, terminationPayload, textRv, uniqueName, unreachableTerm, useRv, valOf, validationsPayload, varNameOf, visibleEnv };
 import elaborate::lowerexpr { finishInto, lentNames, lowerCondition, lowerLast, lowerOperand, lwLastColons, materializeFunction, rvPend };
 import elaborate::lowerplace { lowerDerefPlace };
@@ -48,6 +48,7 @@ fn skipStatement(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
 
 fn skipCompound(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
     if stmt is AstStatement::Block { return skipStatements(ls, src, listItems(src, (stmt as AstStatement::Block).xs)); };
+    if stmt is AstStatement::With { return skipStatements(ls, src, listItems(src, (stmt as AstStatement::With).xs)); };
     if stmt is AstStatement::If {
         x = stmt as AstStatement::If;
         ls = skipExpr(ls, src, x.e);
@@ -326,6 +327,45 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         ls = enterScope(ls);
         ls = lowerStatements(ls, src, listItems(src, (stmt as AstStatement::Block).xs));
         return leaveScope(ls);
+    };
+    if stmt is AstStatement::With {
+        w = stmt as AstStatement::With;
+        tName = nameText(src, w.target);
+        guardLocal = 0 - 1;
+        if tName != "System" {
+            fb = lookupBinding(&ls, &tName);
+            if fb.found && fb.b.isLocal {
+                if tName.startsWith("$local ") && fb.b.local >= 0 && fb.b.local < size(ls.bLocals) {
+                    origDecl = get(&ls.bLocals, fb.b.local);
+                    ls = LowSt { bLocals: setDecl(ls.bLocals, fb.b.local, LDecl { present: origDecl.present, ty: origDecl.ty, hasName: true, name: clone(tName) }), ..ls };
+                };
+                ls = wrapType(ls, 10, fb.b.ty);
+                guardTy = ls.ty;
+                ls = tempLocal(ls, guardTy);
+                guardLocal = ls.root;
+                bLine = lwSp(lwSp(lwSp(lwSp("assign", intText(guardLocal)), "borrow"), intText(fb.b.local)), "0");
+                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: bLine });
+            };
+        };
+        localMark = ls.bNextLocal;
+        ls = enterScope(ls);
+        ls = lowerStatements(ls, src, listItems(src, w.xs));
+        ls = leaveScope(ls);
+        if ls.bHasOpen {
+            revCount = 0;
+            revLine = "";
+            idx = ls.bNextLocal - 1;
+            while idx >= localMark [{ affirm idx < ls.bNextLocal; }] shrinks idx - localMark + 1 {
+                revLine = lwSp(revLine, intText(idx));
+                revCount = revCount + 1;
+                idx = idx - 1;
+            };
+            if revCount > 0 || guardLocal >= 0 {
+                seLine = lwSp(lwSp(lwSp("scopeend", intText(guardLocal)), intText(revCount)), revLine);
+                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: seLine });
+            };
+        };
+        return ls;
     };
     if stmt is AstStatement::If {
         x = stmt as AstStatement::If;
@@ -924,6 +964,9 @@ fn argsTokens(ls: LowSt, src: &List<AstNode>, args: Int) -> LowSt ~ {
             if arg is AstArg::ArgSize {
                 sz = codecSizeAt(src, (arg as AstArg::ArgSize).s);
                 text = lwSp(lwSp(text, "size"), lwSizeTokens(&sz));
+            } else if arg is AstArg::ArgRegion {
+                rg = codecRegionAt(src, (arg as AstArg::ArgRegion).r);
+                text = lwSp(lwSp(text, "region"), lwRegionTokens(&rg));
             } else {
                 tyc = codecTypeAt(src, (arg as AstArg::ArgType).t);
                 ls = fromCodecTy(ls, &tyc);

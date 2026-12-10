@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, Held, LT, bytesIn, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbol, global, isArray, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbol, global, isArray, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate };
 import data::codec::codec { Type, parseInt };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
@@ -92,14 +92,15 @@ fn descriptor(g: Gen, cx: &Ctx, t: &Type) -> Gen ~ {
 // makes itself, which is its `Clone` impl when it has one (which is assumed to be a value that is made of
 // copies of its parts, as the impl the language makes for `impl Clone for T { };` is) and the made function
 // of the type when it does not
-fn cloneValue(g: Gen, cx: &Ctx, current: &String, t: &Type, to: &String, from: &String) -> Gen ~ {
+fn cloneValue(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int) -> Gen ~ {
     if t is Type::TBoxedClosure { return failG(g, "a boxed closure cannot be cloned"); };
     g1 = descriptor(g, cx, t);
     implName = cloneImplName(cx, t);
     // (a copy inside the `Clone` impl of the type itself is the copy the impl is made of, not the impl called
     // again: the impl of a Box copies the Box it makes, and the impl of a list the list it holds)
-    if implName.ok && implName.text = current { implName = Res { ok: false, text: "" }; };
+    if implName.ok && implName.text = f.name { implName = Res { ok: false, text: "" }; };
     if implName.ok {
+        extra = cloneImplCallExtraArgs(cx, f, &implName.text, destLocal);
         if isRegAggregate(cx, t) {
             rt = regAggregateText(cx, t);
             argText = "ptr ".then(clone(from));
@@ -108,20 +109,21 @@ fn cloneValue(g: Gen, cx: &Ctx, current: &String, t: &Type, to: &String, from: &
                 g2 = ins(g2, "ca", "load ".then(rt).then(", ptr ").then(clone(from)));
                 argText = clone(rt).then(" ").then(clone(g2.last));
             };
-            g3 = ins(g2, "cv", "call ".then(rt).then(" ").then(functionSymbol(implName.text)).then("(").then(argText).then(")"));
+            g3 = ins(g2, "cv", "call ".then(rt).then(" ").then(functionSymbol(implName.text)).then("(").then(argText).then(&extra).then(")"));
             cv = clone(g3.last);
             return emit(g3, "store ".then(rt).then(" ").then(cv).then(", ptr ").then(clone(to)));
         };
-        return emit(g1, "call void ".then(functionSymbol(implName.text)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(")"));
+        return emit(g1, "call void ".then(functionSymbol(implName.text)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(&extra).then(")"));
     };
     if structuralCloneCopiesBoxedOwner(cx, t, [], false, true) { return failG(g1, "an implicit Clone of a boxed-closure holder needs a matching shared receiver"); };
-    return emit(g1, "call void ".then(cloneSymbol(&cx.types, t)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(")"));
+    hExtra = cloneHelperCallExtraArgs(cx, f, t, destLocal);
+    return emit(g1, "call void ".then(cloneSymbol(&cx.types, t)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(&hExtra).then(")"));
 };
 
 // Frees what the value a local holds owns (nothing, if it holds none)
-fn dropSlot(g: Gen, cx: &Ctx, t: &Type, l: Int) -> Gen ~ {
+fn dropSlot(g: Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) -> Gen ~ {
     g1 = descriptor(g, cx, t);
-    return emit(g1, "call void ".then(dropSymbol(&cx.types, t)).then("(ptr ").then(slot(l)).then(")"));
+    return emit(g1, "call void ".then(dropSymbol(&cx.types, t)).then("(ptr ").then(slot(l)).then(dropCallExtraArgs(cx, f, t, l)).then(")"));
 };
 
 fn memcpyText(to: &String, from: &String, bytes: Int) -> String [{ }] [{ }] {
@@ -429,13 +431,13 @@ fn elementValue(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -
 };
 
 // Frees what an element owns, before another is written over it
-fn dropElement(g: Gen, cx: &Ctx, elementTy: &Type, base: &String, index: &String) -> Gen ~ {
+fn dropElement(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, base: &String, index: &String, holderLocal: Int) -> Gen ~ {
     if !ownsIn(cx, elementTy) { return g; };
     bytes = bytesIn(cx, elementTy);
     g1 = elementAddress(g, base, index, bytes);
     p = clone(g1.last);
     g2 = descriptor(g1, cx, elementTy);
-    return emit(g2, "call void ".then(dropSymbol(&cx.types, elementTy)).then("(ptr ").then(p).then(")"));
+    return emit(g2, "call void ".then(dropSymbol(&cx.types, elementTy)).then("(ptr ").then(p).then(dropCallExtraArgs(cx, f, elementTy, holderLocal)).then(")"));
 };
 
 fn writeElement(g: Gen, cx: &Ctx, elementTy: &Type, base: &String, index: &String, value: &String) -> Gen ~ {

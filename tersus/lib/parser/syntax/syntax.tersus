@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Parsed, Size, Type, FnContract, sizeAt, typeAt, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderTypeForName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
+import data::codec::codec { Token, Parsed, Size, Region, Type, FnContract, sizeAt, regionAt, typeAt, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderTypeForName, renderRegionForName, isRegionParamName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstName, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstProof, AstRule, AstStatement, AstSignature, AstTraitFn, AstBound, AstField, AstVariant, AstValueField, AstArg, AstOptName, AstOptTermination, AstBuiltin, AstNames, AstValues, AstStatements, AstExpressions, AstValidations, AstProofs, AstFields, AstVariants, AstValueFields, AstTypes, AstArgs, AstTraitFns, AstBounds, AstElaborated, AstNode, AstProgram, printBool, printAst, relationWords };
 import data::arena::arena { reorderArena, nodeChildren };
 import data::unicode::unicode { parserUnicodeAlphaNum, parserUnicodeLower };
@@ -21,7 +21,7 @@ struct TypeInfo { pub name: String, pub variants: List<String>, pub active: Bool
 impl Clone for TypeInfo { };
 struct GenInfo { pub name: String, pub params: List<String>, pub active: Bool };
 impl Clone for GenInfo { };
-struct ArgV { pub isSize: Bool, pub size: Size, pub ty: Type };
+struct ArgV { pub isSize: Bool, pub isRegion: Bool, pub size: Size, pub region: Region, pub ty: Type };
 impl Clone for ArgV { };
 
 fn newInput(text: String) -> lex::LexedSource ~ {
@@ -723,12 +723,21 @@ fn valueFieldsListGo(st: St, rev: &List<Int>, i: Int, tail: Int) -> Res<Int> [{ 
     return ok( state, result);
 };
 
+fn putRegionNode(st: St, r: Region) -> Res<Int> ~ {
+    return emit(st, AstNode::Region { value: r });
+};
+
 fn putArgNode(st: St, a: ArgV) -> Res<Int> ~ {
     if a.isSize {
         s = putSizeNode( st, a.size); Res { st: resultPartssState, out: resultPartssOk } = s;
         if resultPartssOk is Option::None { return Res<Int> { st: resultPartssState, out: resultPartssOk }; };
         resultPartssValue = (resultPartssOk as Option::Some).value;
         return emit( resultPartssState, AstNode::Arg { value: AstArg::ArgSize { s: resultPartssValue } });
+    };
+    if a.isRegion {
+        r = putRegionNode(st, a.region); Res { st: rState, out: rOk } = r;
+        if rOk is Option::None { return Res<Int> { st: rState, out: rOk }; };
+        return emit(rState, AstNode::Arg { value: AstArg::ArgRegion { r: (rOk as Option::Some).value } });
     };
     t = putTypeNode( st, a.ty); Res { st: resultPartstState, out: resultPartstOk } = t;
     if resultPartstOk is Option::None { return Res<Int> { st: resultPartstState, out: resultPartstOk }; };
@@ -813,7 +822,7 @@ fn primParams(name: &String) -> List<String> ~ {
     if name = "BlockResized" { return ["b", "q", "n"]; };
     if name = "BlockJoin" { return ["lo", "hi"]; };
     if name = "BlockCast" { return ["b"]; };
-    if name = "BlockBase" || name = "BlockCap" || name = "BlockFilled" || name = "BlockContents" || name = "BlockOrigin" || name = "BlockStart" || name = "BlockExtent" || name = "BlockCount" { return ["a1"]; };
+    if name = "BlockBase" || name = "BlockCap" || name = "BlockFilled" || name = "BlockContents" || name = "BlockOrigin" || name = "BlockStart" || name = "BlockExtent" || name = "BlockCount" || name = "BlockAllocator" || name = "BlockFresh" { return ["a1"]; };
     if name = "UninitNew" { return ["x"]; };
     if name = "UninitGet" || name = "UninitTake" || name = "UninitDiscard" || name = "UninitFilled" || name = "UninitAt" { return ["u"]; };
     return [];
@@ -920,8 +929,19 @@ fn sizeTokensOf(s: Size) -> List<Token> ~ {
     };
 };
 
+fn regionTokensOf(r: Region) -> List<Token> ~ {
+    match r {
+        Region::RSystem => { return [wordTok("rsys")]; },
+        Region::RParam { name: name } => { return [wordTok("rparam"), nameTok(name)]; },
+        Region::RLocal { id: id, name: name } => { return [wordTok("rlocal"), wordTok(String::fromInt(id)), nameTok(name)]; },
+        Region::RVar { n: n } => { return [wordTok("rvar"), wordTok(String::fromInt(n))]; },
+        Region::RKind { name: name } => { return [wordTok("rkind"), nameTok(name)]; },
+    };
+};
+
 fn argTokensOf(a: ArgV) -> List<Token> ~ {
     if a.isSize { out = [wordTok("size")]; for t in sizeTokensOf(a.size) { out.push(clone(t)); }; return out; };
+    if a.isRegion { out = [wordTok("region")]; for t in regionTokensOf(a.region) { out.push(clone(t)); }; return out; };
     out = [wordTok("type")];
     for t in typeTokensOf(a.ty) { out.push(clone(t)); };
     return out;
@@ -945,7 +965,16 @@ fn typeTokensOf(t: Type) -> List<Token> ~ {
         Type::TArray { elem: e, size: s } => { out = [wordTok("array")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; for x in sizeTokensOf(s) { out.push(clone(x)); }; },
         Type::TBox { inner: e } => { out = [wordTok("named"), nameTok("Box"), wordTok("1"), wordTok("type")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
         Type::TAddr { inner: e } => { out = [wordTok("addr")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
-        Type::TBlock { inner: e } => { out = [wordTok("block")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem {
+                out = [wordTok("block")];
+                for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); };
+            } else {
+                out = [wordTok("blockr")];
+                for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); };
+                for x in regionTokensOf(rg) { out.push(clone(x)); };
+            };
+        },
         Type::TUninit { inner: e } => { out = [wordTok("uninit")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
         Type::TRef { inner: e } => { out = [wordTok("ref")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
         Type::TMutRef { inner: e } => { out = [wordTok("mutref")]; for x in typeTokensOf(Box::unbox(e)) { out.push(clone(x)); }; },
@@ -1019,7 +1048,10 @@ fn renderTypeName(t: Type) -> String ~ {
         Type::TList { elem: e } => { r = cat3("List<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TBox { inner: e } => { r = cat3("Box<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TAddr { inner: e } => { r = cat3("Addr<", renderTypeName(Box::unbox(e)), ">"); },
-        Type::TBlock { inner: e } => { r = cat3("Block<", renderTypeName(Box::unbox(e)), ">"); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { r = cat3("Block<", renderTypeName(Box::unbox(e)), ">"); }
+            else { r = catStrings(cat3("Block<", renderTypeName(Box::unbox(e)), ", "), catStrings(renderRegionForName(&rg), ">")); };
+        },
         Type::TUninit { inner: e } => { r = cat3("Uninit<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TRef { inner: e } => { r = catStrings("&", renderTypeName(Box::unbox(e))); },
         Type::TMutRef { inner: e } => { r = catStrings("&mut ", renderTypeName(Box::unbox(e))); },
@@ -1058,6 +1090,7 @@ fn renderTypeName(t: Type) -> String ~ {
 
 fn renderArgName(a: ArgV) -> String ~ {
     if a.isSize { return renderSizeName(a.size); };
+    if a.isRegion { return renderRegionForName(&a.region); };
     return renderTypeName(a.ty);
 };
 
@@ -1198,13 +1231,19 @@ fn selfTypeArgs(t: &Type) -> List<ArgV> ~ {
             if pos + 1 >= size(nt.argTokens) { return out; };
             p = typeAt(&nt.argTokens, pos + 1);
             if p.out is Option::None { return out; };
-            out.push(ArgV { isSize: false, size: Size::SAny, ty: (p.out as Option::Some).value });
+            out.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: (p.out as Option::Some).value });
             pos = p.pos;
         } else if !tok.quoted && tok.text = "size" {
             if pos + 1 >= size(nt.argTokens) { return out; };
             p = sizeAt(&nt.argTokens, pos + 1);
             if p.out is Option::None { return out; };
-            out.push(ArgV { isSize: true, size: (p.out as Option::Some).value, ty: Type::TInt });
+            out.push(ArgV { isSize: true, isRegion: false, size: (p.out as Option::Some).value, region: Region::RSystem, ty: Type::TInt });
+            pos = p.pos;
+        } else if !tok.quoted && tok.text = "region" {
+            if pos + 1 >= size(nt.argTokens) { return out; };
+            p = regionAt(&nt.argTokens, pos + 1);
+            if p.out is Option::None { return out; };
+            out.push(ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (p.out as Option::Some).value, ty: Type::TInt });
             pos = p.pos;
         } else { return out; };
         k = k + 1;
@@ -1621,31 +1660,72 @@ fn parseDigitsText(st: St, text: &String) -> Res<Int> ~ {
 
 fn noArgs() -> List<ArgV> ~ { return []; };
 
+fn regionArgument(sourceText: &lex::LexedSource, st: St) -> Res<Region> ~ {
+    if atKind(sourceText, st, lex::TokenKind::KwSelf) {
+        return ok(St { pos: st.pos + 1, ..st }, Region::RParam { name: "Self" });
+    };
+    v = parseVariable(sourceText, st); Res { st: vState, out: vOk } = v;
+    if vOk is Option::None { return Res<Region> { st: vState, out: Option::None }; };
+    w = (vOk as Option::Some).value;
+    if w = "System" { return ok(vState, Region::RSystem); };
+    if !isTypeParamName(&w) { return ok(vState, Region::RParam { name: w }); };
+    return fail(vState, "expected a region name (System, Self, or a lowercase region name)");
+};
+
 fn genericArguments(sourceText: &lex::LexedSource, st: St, params: &List<String>) -> Res<List<ArgV>> ~ {
     // at '<'
     s = st;
     s = St { pos: s.pos + 1, ..s };
     args = noArgs();
     i = 0;
+    stoppedEarly = false;
     for p in &params {
-        if i > 0 {
-            if !atKind(sourceText, s, lex::TokenKind::Comma) { return fail(s, "expected ,"); };
-            s = St { pos: s.pos + 1, ..s };
-        };
-        if isTypeParamName(p) {
-            t = typeAnnotation(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
-            if resultPartstOk is Option::None { return Res<List<ArgV>> { st: resultPartstState, out: Option::None }; };
-            resultPartstValue = (resultPartstOk as Option::Some).value;
-            s = resultPartstState;
-            args.push(ArgV { isSize: false, size: Size::SAny, ty: resultPartstValue });
-        } else {
-            z = sizeArgument(sourceText, s); Res { st: resultPartszState, out: resultPartszOk } = z;
-            if resultPartszOk is Option::None { return Res<List<ArgV>> { st: resultPartszState, out: Option::None }; };
-            resultPartszValue = (resultPartszOk as Option::Some).value;
-            s = resultPartszState;
-            args.push(ArgV { isSize: true, size: resultPartszValue, ty: Type::TInt });
+        if !stoppedEarly {
+            if isRegionParamName(p) && atKind(sourceText, s, lex::TokenKind::Gt) {
+                stoppedEarly = true;
+            } else {
+                if i > 0 {
+                    if isRegionParamName(p) && !atKind(sourceText, s, lex::TokenKind::Comma) {
+                        stoppedEarly = true;
+                    } else {
+                        if !atKind(sourceText, s, lex::TokenKind::Comma) { return fail(s, "expected ,"); };
+                        s = St { pos: s.pos + 1, ..s };
+                    };
+                };
+                if !stoppedEarly {
+                    if isTypeParamName(p) {
+                        t = typeAnnotation(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
+                        if resultPartstOk is Option::None { return Res<List<ArgV>> { st: resultPartstState, out: Option::None }; };
+                        resultPartstValue = (resultPartstOk as Option::Some).value;
+                        s = resultPartstState;
+                        args.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: resultPartstValue });
+                    } else if isRegionParamName(p) {
+                        rg = regionArgument(sourceText, s); Res { st: rgState, out: rgOk } = rg;
+                        if rgOk is Option::None { return Res<List<ArgV>> { st: rgState, out: Option::None }; };
+                        s = rgState;
+                        args.push(ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (rgOk as Option::Some).value, ty: Type::TInt });
+                    } else {
+                        z = sizeArgument(sourceText, s); Res { st: resultPartszState, out: resultPartszOk } = z;
+                        if resultPartszOk is Option::None { return Res<List<ArgV>> { st: resultPartszState, out: Option::None }; };
+                        resultPartszValue = (resultPartszOk as Option::Some).value;
+                        s = resultPartszState;
+                        args.push(ArgV { isSize: true, isRegion: false, size: resultPartszValue, region: Region::RSystem, ty: Type::TInt });
+                    };
+                };
+            };
         };
         i = i + 1;
+    };
+    if !stoppedEarly && atKind(sourceText, s, lex::TokenKind::Comma) {
+        saveExtra = checkpoint(s);
+        sExtra = St { pos: s.pos + 1, ..s };
+        rg = regionArgument(sourceText, sExtra); Res { st: rgState, out: rgOk } = rg;
+        if rgOk is Option::Some && atKind(sourceText, rgState, lex::TokenKind::Gt) {
+            args.push(ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (rgOk as Option::Some).value, ty: Type::TInt });
+            s = rgState;
+        } else {
+            s = restore(rgState, saveExtra);
+        };
     };
     if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, "expected >"); };
     s = St { pos: s.pos + 1, ..s };
@@ -1754,7 +1834,7 @@ fn nonRefTypeAnnotation(sourceText: &lex::LexedSource, st: St, allowContract: Bo
         if size(parts) = 1 && !trailing { return ok(s2, typeAtOr(&parts, 0)); };
         if size(parts) > 32 { return fail(s2, "a tuple type has at most 32 parts"); };
         args = [];
-        for p in parts { args.push(ArgV { isSize: false, size: Size::SAny, ty: clone(p) }); };
+        for p in parts { args.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: clone(p) }); };
         return ok( s2, namedTypeOf(catStrings("Tuple", String::fromInt(size(parts))), args));
     };
     return namedOrFunctionType(sourceText, s, allowContract);
@@ -1776,7 +1856,7 @@ fn tuplePartType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
 fn ghostTypeOf(t: Type) -> Bool ~ {
     okGhost = false;
     match t {
-        Type::TBlock { inner: e } => { okGhost = true; },
+        Type::TBlock { inner: e, region: rg } => { okGhost = true; },
         Type::TRef { inner: e } => { okGhost = ghostTypeOf(Box::unbox(e)); },
         Type::TMutRef { inner: e } => { okGhost = false; },
         Type::TInt => { okGhost = false; },
@@ -1907,7 +1987,7 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
                     Type::TRef { inner: e } => { return ok( s, selfTyCopy); },
                     Type::TMutRef { inner: e } => { return ok( s, selfTyCopy); },
                     Type::TAddr { inner: e } => { return ok( s, selfTyCopy); },
-                    Type::TBlock { inner: e } => { return ok( s, selfTyCopy); },
+                    Type::TBlock { inner: e, region: rg } => { return ok( s, selfTyCopy); },
                     Type::TUninit { inner: e } => { return ok( s, selfTyCopy); },
                     Type::TWord { signed: a, bits: b } => { return ok( s, selfTyCopy); },
                 };
@@ -1961,20 +2041,40 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
     if name = "Bool" { return ok( s2, Type::TBool); };
     if isWordTypeName(name) { return ok( s2, wordTypeOf(name)); };
     if name = "List" || name = "Box" || name = "Addr" || name = "Block" || name = "Uninit" || name = "Closure" || name = "ClosureMut" {
-        s2 = s2;
         if !atKind(sourceText, s2, lex::TokenKind::Lt) { return fail(s2, "expected <"); };
         s2 = St { pos: s2.pos + 1, ..s2 };
-        s2 = s2;
         e = typeAnnotation(sourceText, s2); Res { st: resultPartseState, out: resultPartseOk } = e;
         if resultPartseOk is Option::None { return Res<Type> { st: resultPartseState, out: resultPartseOk }; };
         resultPartseValue = (resultPartseOk as Option::Some).value;
         s2 = resultPartseState;
+        reg = Region::RSystem;
+        hasReg = false;
+        if (name = "Block" || name = "List" || name = "Box") && atKind(sourceText, s2, lex::TokenKind::Comma) {
+            s2 = St { pos: s2.pos + 1, ..s2 };
+            rg = regionArgument(sourceText, s2); Res { st: rgState, out: rgOk } = rg;
+            if rgOk is Option::None { return Res<Type> { st: rgState, out: Option::None }; };
+            reg = (rgOk as Option::Some).value;
+            hasReg = true;
+            s2 = rgState;
+        };
         if !atKind(sourceText, s2, lex::TokenKind::Gt) { return fail(s2, "expected >"); };
         s2 = St { pos: s2.pos + 1, ..s2 };
-        if name = "List" { return ok( s2, Type::TList { elem: Box::new(resultPartseValue) }); };
-        if name = "Box" { return ok( s2, Type::TBox { inner: Box::new(resultPartseValue) }); };
+        if name = "List" {
+            if hasReg {
+                largs = [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: resultPartseValue }, ArgV { isSize: false, isRegion: true, size: Size::SAny, region: reg, ty: Type::TInt }];
+                return ok(s2, namedTypeOf("List", &largs));
+            };
+            return ok( s2, Type::TList { elem: Box::new(resultPartseValue) });
+        };
+        if name = "Box" {
+            if hasReg {
+                bargs = [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: resultPartseValue }, ArgV { isSize: false, isRegion: true, size: Size::SAny, region: reg, ty: Type::TInt }];
+                return ok(s2, namedTypeOf("Box", &bargs));
+            };
+            return ok( s2, Type::TBox { inner: Box::new(resultPartseValue) });
+        };
         if name = "Addr" { return ok( s2, Type::TAddr { inner: Box::new(resultPartseValue) }); };
-        if name = "Block" { return ok( s2, Type::TBlock { inner: Box::new(resultPartseValue) }); };
+        if name = "Block" { return ok( s2, Type::TBlock { inner: Box::new(resultPartseValue), region: reg }); };
         if name = "Closure" || name = "ClosureMut" {
             if !(resultPartseValue is Type::TFn) && !(resultPartseValue is Type::TFnContract) { return fail(s2, "expected a boxed closure function signature"); };
             mutable = name = "ClosureMut";
@@ -2038,6 +2138,24 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
             s2 = resultPartsgState;
         };
         return ok( s2, namedTypeOf(name, []));
+    };
+    if atKind(sourceText, s2, lex::TokenKind::Lt) {
+        saveReg = checkpoint(s2);
+        sReg = St { pos: s2.pos + 1, ..s2 };
+        rg = regionArgument(sourceText, sReg); Res { st: rgState, out: rgOk } = rg;
+        if rgOk is Option::Some && atKind(sourceText, rgState, lex::TokenKind::Gt) {
+            sg = St { pos: rgState.pos + 1, ..rgState };
+            rargs = [ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (rgOk as Option::Some).value, ty: Type::TInt }];
+            if atKind(sourceText, &sg, lex::TokenKind::ColonColon) {
+                saveVar = checkpoint(&sg);
+                sg2 = St { pos: sg.pos + 1, ..sg };
+                w = parseVariable(sourceText, sg2); Res { st: rwState, out: rwOk } = w;
+                if rwOk is Option::Some { return ok(rwState, Type::TVariant { name: cat3(instanceNameOf(name, &rargs), "::", (rwOk as Option::Some).value) }); };
+                sg = restore(rwState, saveVar);
+            };
+            return ok(sg, namedTypeOf(name, &rargs));
+        };
+        s2 = restore(rgState, saveReg);
     };
     return ok( s2, namedTypeOf(name, []));
 };
@@ -4651,8 +4769,9 @@ fn argsListValues(st: &St, id: Int) -> List<ArgV> ~ {
                     if hn is AstNode::Arg {
                         hv = (hn as AstNode::Arg).value;
                         match hv {
-                            AstArg::ArgSize { s: s } => { sn = nodeAt( st, s); if sn is AstNode::Size { out.push(ArgV { isSize: true, size: (sn as AstNode::Size).value, ty: Type::TInt }); }; },
-                            AstArg::ArgType { t: t } => { tn = nodeAt( st, t); if tn is AstNode::Type { out.push(ArgV { isSize: false, size: Size::SAny, ty: (tn as AstNode::Type).value }); }; },
+                            AstArg::ArgSize { s: s } => { sn = nodeAt( st, s); if sn is AstNode::Size { out.push(ArgV { isSize: true, isRegion: false, size: (sn as AstNode::Size).value, region: Region::RSystem, ty: Type::TInt }); }; },
+                            AstArg::ArgType { t: t } => { tn = nodeAt( st, t); if tn is AstNode::Type { out.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: (tn as AstNode::Type).value }); }; },
+                            AstArg::ArgRegion { r: r } => { rn = nodeAt( st, r); if rn is AstNode::Region { out.push(ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (rn as AstNode::Region).value, ty: Type::TInt }); }; },
                         };
                     };
                     cur = t;
@@ -6137,6 +6256,7 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::Dissolve { n: a } => { isStruct = false; },
             AstStatement::AttrDef { attrs: a, s: b } => { isStruct = false; },
             AstStatement::PredDef { n: a, ps: b, vs: c } => { isStruct = false; },
+            AstStatement::With { target: a, xs: b } => { isStruct = false; },
         };
     };
     if !isStruct { return fail(s, "linear is written before a struct or an enum"); };
@@ -6219,7 +6339,7 @@ fn cWordType(t: Type) -> Bool ~ {
         Type::TByte => { out = true; },
         Type::TBool => { out = true; },
         Type::TAddr { inner: e } => { out = true; },
-        Type::TBlock { inner: e } => { out = true; },
+        Type::TBlock { inner: e, region: rg } => { out = true; },
         Type::TRef { inner: e } => { out = matchRefBlock(Box::unbox(e)); },
         Type::TList { elem: e } => { out = false; },
         Type::TArray { elem: e, size: s } => { out = false; },
@@ -6242,7 +6362,7 @@ fn cWordType(t: Type) -> Bool ~ {
 fn matchRefBlock(inner: Type) -> Bool ~ {
     out = false;
     match inner {
-        Type::TBlock { inner: x } => { out = true; },
+        Type::TBlock { inner: x, region: rg } => { out = true; },
         Type::TInt => { out = false; },
         Type::TByte => { out = false; },
         Type::TBool => { out = false; },
@@ -6465,6 +6585,9 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if atKind(sourceText, s, lex::TokenKind::KwTrait) { return traitStatement(sourceText, s); };
     if atKind(sourceText, s, lex::TokenKind::KwImpl) { return implStatement(sourceText, s); };
     if atKind(sourceText, s, lex::TokenKind::KwFn) { return functStatement(sourceText, s); };
+    ws = tryWithStatement(sourceText, s); Res { st: wsState, out: wsOk } = ws;
+    if wsOk is Option::Some { return Res<Int> { st: wsState, out: wsOk }; };
+    s = wsState;
     if atKind(sourceText, s, lex::TokenKind::LBrace) {
         inner = curlyBlock(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
         if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: Option::None }; };
@@ -6525,6 +6648,23 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         };
     };
     return fail(s, "a statement that is a call, or an assignment");
+};
+
+fn tryWithStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    save = checkpoint(st);
+    w = parseVariable(sourceText, st); Res { st: wState, out: wOk } = w;
+    if wOk is Option::None || (wOk as Option::Some).value != "with" { return Res<Int> { st: restore(wState, save), out: Option::None }; };
+    s = wState;
+    t = parseVariable(sourceText, s); Res { st: tState, out: tOk } = t;
+    if tOk is Option::None || !atKind(sourceText, tState, lex::TokenKind::LBrace) { return Res<Int> { st: restore(tState, save), out: Option::None }; };
+    target = (tOk as Option::Some).value;
+    inner = curlyBlock(sourceText, tState); Res { st: inState, out: inOk } = inner;
+    if inOk is Option::None { return Res<Int> { st: inState, out: Option::None }; };
+    tn = putName(inState, target); Res { st: tnState, out: tnOk } = tn;
+    if tnOk is Option::None { return Res<Int> { st: tnState, out: Option::None }; };
+    xs = statementsList(tnState, (inOk as Option::Some).value); Res { st: xsState, out: xsOk } = xs;
+    if xsOk is Option::None { return Res<Int> { st: xsState, out: Option::None }; };
+    return stmtNode(xsState, AstStatement::With { target: (tnOk as Option::Some).value, xs: (xsOk as Option::Some).value });
 };
 
 fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
@@ -7823,8 +7963,18 @@ fn structStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             else {
                 resultPartswValue = (resultPartswOk as Option::Some).value;
                 s = resultPartswState;
-                params.push(resultPartswValue);
-                if atKind(sourceText, s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+                if atKind(sourceText, s, lex::TokenKind::Colon) {
+                    s = St { pos: s.pos + 1, ..s };
+                    ak = parseVariable(sourceText, s); Res { st: akState, out: akOk } = ak;
+                    if akOk is Option::Some && (akOk as Option::Some).value = "Alloc" {
+                        s = akState;
+                        resultPartswValue = catStrings("@", resultPartswValue);
+                    } else { okParams = false; s = akState; loop = false; };
+                };
+                if okParams {
+                    params.push(resultPartswValue);
+                    if atKind(sourceText, s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+                };
             };
         };
         if okParams && atKind(sourceText, s, lex::TokenKind::Gt) { s = St { pos: s.pos + 1, ..s }; } else { s = restore(s, save); params = []; };
@@ -8002,8 +8152,18 @@ fn enumStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             else {
                 pwValue = (pwOk as Option::Some).value;
                 s = pwState;
-                params.push(pwValue);
-                if atKind(sourceText, &s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { ploop = false; };
+                if atKind(sourceText, &s, lex::TokenKind::Colon) {
+                    s = St { pos: s.pos + 1, ..s };
+                    ak = parseVariable(sourceText, s); Res { st: akState, out: akOk } = ak;
+                    if akOk is Option::Some && (akOk as Option::Some).value = "Alloc" {
+                        s = akState;
+                        pwValue = catStrings("@", pwValue);
+                    } else { okParams = false; s = akState; ploop = false; };
+                };
+                if okParams {
+                    params.push(pwValue);
+                    if atKind(sourceText, &s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { ploop = false; };
+                };
             };
         };
         if okParams && atKind(sourceText, &s, lex::TokenKind::Gt) { s = St { pos: s.pos + 1, ..s }; } else { s = restore(s, save); params = []; };
@@ -8143,6 +8303,19 @@ fn traitStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = shadowCtors( s, name);
     s = removeTypeInfo( s, name);
     if size(params) > 0 { s = setGenerics( s, name, params); } else { s = removeGenerics( s, name); };
+    // optional supertraits: `: Super1 + Super2`
+    supers = [];
+    if atKind(sourceText, s, lex::TokenKind::Colon) {
+        s = St { pos: s.pos + 1, ..s };
+        sloop = true;
+        while sloop ~ {
+            sv = qualifiedName(sourceText, s); Res { st: svState, out: svOk } = sv;
+            if svOk is Option::None { return Res<Int> { st: svState, out: Option::None }; };
+            supers.push(catStrings(":", (svOk as Option::Some).value));
+            s = svState;
+            if atKind(sourceText, s, lex::TokenKind::Plus) { s = St { pos: s.pos + 1, ..s }; } else { sloop = false; };
+        };
+    };
     if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, "expected {"); };
     s = St { pos: s.pos + 1, ..s };
     fns = [];
@@ -8167,7 +8340,9 @@ fn traitStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
     resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
     s = resultPartsnnState;
-    ps = namesList( s, params); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    allTraitNames = clone(params);
+    for sp in &supers { allTraitNames.push(clone(sp)); };
+    ps = namesList( s, allTraitNames); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
     if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
     resultPartspsValue = (resultPartspsOk as Option::Some).value;
     s = resultPartspsState;
@@ -8196,14 +8371,41 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     resultPartsvValue = (resultPartsvOk as Option::Some).value;
     fname = resultPartsvValue;
     s = resultPartsvState;
+    // optional generic type parameters on trait method, e.g. `fn alloc<T>(...)`
+    methodTps = [];
+    outerTps = clone(s.typeParams);
+    if atKind(sourceText, s, lex::TokenKind::Lt) {
+        saveTp = checkpoint(s);
+        sTp = St { pos: s.pos + 1, ..s };
+        tloop = true;
+        okTp = true;
+        while tloop ~ {
+            tw = parseVariable(sourceText, sTp); Res { st: twState, out: twOk } = tw;
+            if twOk is Option::None { okTp = false; sTp = twState; tloop = false; }
+            else {
+                methodTps.push((twOk as Option::Some).value);
+                sTp = twState;
+                if atKind(sourceText, sTp, lex::TokenKind::Comma) { sTp = St { pos: sTp.pos + 1, ..sTp }; } else { tloop = false; };
+            };
+        };
+        if okTp && atKind(sourceText, sTp, lex::TokenKind::Gt) {
+            s = St { pos: sTp.pos + 1, ..sTp };
+            newTps = clone(outerTps);
+            for tp in &methodTps { newTps.push(clone(tp)); };
+            s = St { typeParams: newTps, ..s };
+        } else {
+            s = restore(sTp, saveTp);
+            methodTps = [];
+        };
+    };
     h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
-    if resultPartshOk is Option::None { return Res<Int> { st: resultPartshState, out: Option::None }; };
+    if resultPartshOk is Option::None { return Res<Int> { st: St { typeParams: outerTps, ..resultPartshState }, out: Option::None }; };
     resultPartshValue = (resultPartshOk as Option::Some).value;
-    s = resultPartshState;
+    s = St { typeParams: outerTps, ..resultPartshState };
     hnames = resultPartshValue.names;
     hins = resultPartshValue.ins;
     houts = resultPartshValue.outs;
-    sig = signatureNode( s, &resultPartshValue.types, resultPartshValue.ret, [], [], &resultPartshValue.writes, &resultPartshValue.froms); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
+    sig = signatureNode( s, &resultPartshValue.types, resultPartshValue.ret, [], &methodTps, &resultPartshValue.writes, &resultPartshValue.froms); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
     if resultPartssigOk is Option::None { return Res<Int> { st: resultPartssigState, out: resultPartssigOk }; };
     resultPartssigValue = (resultPartssigOk as Option::Some).value;
     s = resultPartssigState;
@@ -8321,7 +8523,7 @@ fn collectTypeParams(t: Type, acc: List<String>) -> List<String> ~ {
         Type::TRef { inner: e } => { out = collectTypeParams(Box::unbox(e), out); },
         Type::TMutRef { inner: e } => { out = collectTypeParams(Box::unbox(e), out); },
         Type::TAddr { inner: e } => { out = collectTypeParams(Box::unbox(e), out); },
-        Type::TBlock { inner: e } => { out = collectTypeParams(Box::unbox(e), out); },
+        Type::TBlock { inner: e, region: rg } => { out = collectTypeParams(Box::unbox(e), out); },
         Type::TUninit { inner: e } => { out = collectTypeParams(Box::unbox(e), out); },
         Type::TArray { elem: e, size: s } => { out = collectTypeParams(Box::unbox(e), out); },
         Type::TFn { args: a, ret: r } => { for x in a { out = collectTypeParams(clone(x), out); }; out = collectTypeParams(Box::unbox(r), out); },
@@ -8495,6 +8697,16 @@ fn oneGenericParam(sourceText: &lex::LexedSource, st: St) -> Res<GenParam> ~ {
     argss = [];
     shapes = [];
     if atKind(sourceText, s, lex::TokenKind::Colon) {
+        // Region parameter `a: Alloc`
+        if !dots && !isTypeParamName(&resultPartsvValue) {
+            saveReg = checkpoint(s);
+            sReg = St { pos: s.pos + 1, ..s };
+            ak = parseVariable(sourceText, sReg); Res { st: akState, out: akOk } = ak;
+            if akOk is Option::Some && (akOk as Option::Some).value = "Alloc" {
+                return ok(akState, GenParam { name: catStrings("@", resultPartsvValue), boundTraits: [], boundArgs: [], boundShapes: [] });
+            };
+            s = restore(akState, saveReg);
+        };
         s = St { pos: s.pos + 1, ..s };
         loop = true;
         while loop ~ {
@@ -8655,7 +8867,7 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = St { typeParams: outerParams, pack: outerPack, ..s };
     allNames = clone(resultPartshValue.names);
     allTypesList = clone(resultPartshValue.types);
-    for sz in allSizes { allNames.push(clone(sz)); allTypesList.push(Type::TInt); };
+    for sz in allSizes { if !isRegionParamName(&sz) { allNames.push(clone(sz)); allTypesList.push(Type::TInt); }; };
     header2 = HeaderOut { names: allNames, types: allTypesList, ret: resultPartshValue.ret, ins: resultPartshValue.ins, outs: resultPartshValue.outs, writes: resultPartshValue.writes, froms: resultPartshValue.froms };
     assign = functAssignFull( s, var, header2, resultPartstermValue, resultPartsbodyValue, allSizes, allTypes); Res { st: resultPartsassignState, out: resultPartsassignOk } = assign;
     if resultPartsassignOk is Option::None { return Res<Int> { st: resultPartsassignState, out: resultPartsassignOk }; };
@@ -8939,7 +9151,7 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         resultPartsshValue = (resultPartsshOk as Option::Some).value;
         s = resultPartsshState;
         fnTraitName = clone(resultPartsshValue.canonical);
-        for tp in &resultPartsshValue.traitParams { firstArgs.push(ArgV { isSize: false, size: Size::SAny, ty: Type::TParam { name: clone(tp) } }); };
+        for tp in &resultPartsshValue.traitParams { firstArgs.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: Type::TParam { name: clone(tp) } }); };
         if size(firstArgs) > 0 { hasFirstArgs = true; };
         m = mintFnTrait( s, &resultPartsshValue); Res { st: resultPartsmState, out: resultPartsmOk } = m;
         if resultPartsmOk is Option::None { return Res<Int> { st: resultPartsmState, out: Option::None }; };
@@ -8989,7 +9201,7 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             if size(parts) = 1 && !trailing { return fail(s, "a 1-tuple impl target is written (T,)"); };
             if size(parts) > 32 { return fail(s, "a tuple type has at most 32 parts"); };
             typeName = catStrings("Tuple", String::fromInt(size(parts)));
-            for pt in parts { typeArgs.push(ArgV { isSize: false, size: Size::SAny, ty: clone(pt) }); };
+            for pt in parts { typeArgs.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: clone(pt) }); };
             hasTypeArgs = size(parts) > 0;
         } else {
         t = qualifiedName(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
@@ -9006,9 +9218,16 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 if resultPartstyOk is Option::None { return Res<Int> { st: resultPartstyState, out: Option::None }; };
                 resultPartstyValue = (resultPartstyOk as Option::Some).value;
                 s = resultPartstyState;
+                typeArgs = [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: resultPartstyValue }];
+                if atKind(sourceText, s, lex::TokenKind::Comma) {
+                    s = St { pos: s.pos + 1, ..s };
+                    rg = regionArgument(sourceText, s); Res { st: rgState, out: rgOk } = rg;
+                    if rgOk is Option::None { return Res<Int> { st: rgState, out: Option::None }; };
+                    typeArgs.push(ArgV { isSize: false, isRegion: true, size: Size::SAny, region: (rgOk as Option::Some).value, ty: Type::TInt });
+                    s = rgState;
+                };
                 if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, "expected >"); };
                 s = St { pos: s.pos + 1, ..s };
-                typeArgs = [ArgV { isSize: false, size: Size::SAny, ty: resultPartstyValue }];
                 hasTypeArgs = true;
             } else { s = s2; };
         } else {
@@ -9032,7 +9251,7 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                     };
                     if !atKind(sourceText, s, lex::TokenKind::Gt) { return fail(s, "expected >"); };
                     s = St { pos: s.pos + 1, ..s };
-                    typeArgs = [ArgV { isSize: false, size: Size::SAny, ty: resultPartstyValue }, ArgV { isSize: true, size: size, ty: Type::TInt }];
+                    typeArgs = [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: resultPartstyValue }, ArgV { isSize: true, isRegion: false, size: size, region: Region::RSystem, ty: Type::TInt }];
                     hasTypeArgs = true;
                 } else { s = s2; };
             } else {
@@ -9265,6 +9484,7 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::Dissolve { n: a } => { out = []; },
             AstStatement::AttrDef { attrs: a, s: b } => { out = []; },
             AstStatement::PredDef { n: a, ps: b, vs: c } => { out = []; },
+            AstStatement::With { target: a, xs: b } => { out = []; },
         };
         return out;
     };
@@ -9595,7 +9815,10 @@ fn fileRenderTypeForName(t: &Type, fuel: Int) -> String [{ affirm fuel >= 0; }] 
         Type::TRef { inner: e } => { r = fileCatStrings("&", fileRenderTypeForName(Box::unbox(e), fuel - 1)); },
         Type::TMutRef { inner: e } => { r = fileCatStrings("&mut ", fileRenderTypeForName(Box::unbox(e), fuel - 1)); },
         Type::TAddr { inner: e } => { r = fileCatStrings(fileCatStrings("Addr<", fileRenderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
-        Type::TBlock { inner: e } => { r = fileCatStrings(fileCatStrings("Block<", fileRenderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { r = fileCatStrings(fileCatStrings("Block<", fileRenderTypeForName(Box::unbox(e), fuel - 1)), ">"); }
+            else { r = fileCatStrings(fileCatStrings(fileCatStrings(fileCatStrings("Block<", fileRenderTypeForName(Box::unbox(e), fuel - 1)), ", "), renderRegionForName(&rg)), ">"); };
+        },
         Type::TUninit { inner: e } => { r = fileCatStrings(fileCatStrings("Uninit<", fileRenderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
         Type::TWord { signed: signed, bits: bits } => {
             if signed { r = fileCatStrings("I", String::fromInt(bits)); } else { r = fileCatStrings("U", String::fromInt(bits)); };
@@ -9644,7 +9867,7 @@ fn fileTypeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; af
         if kw = "list" { return fileDone(Type::TList { elem: Box::new((e.out as Option::Some).value) }, e.pos); };
         if kw = "box" { return fileDone(Type::TBox { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
         if kw = "mutref" { return fileDone(Type::TMutRef { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
-        if kw = "block" { return fileDone(Type::TBlock { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
+        if kw = "block" { return fileDone(Type::TBlock { inner: Box::new((e.out as Option::Some).value), region: Region::RSystem }, e.pos); };
         if kw = "uninit" { return fileDone(Type::TUninit { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
         return fileDone(Type::TRef { inner: Box::new((e.out as Option::Some).value) }, e.pos);
     };

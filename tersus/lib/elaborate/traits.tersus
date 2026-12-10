@@ -1,5 +1,5 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValue, AstValueField, AstValueFields, AstValues };
-import data::codec::codec { Size, Type, catStrings, wireOwnershipRole };
+import data::codec::codec { Size, Type, catStrings, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
@@ -8,11 +8,11 @@ import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInf
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
-import elaborate::records { NativeFn, childRefs, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName };
+import elaborate::records { NativeFn, childRefs, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName };
 import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
-import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
+import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rParam, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
@@ -156,13 +156,24 @@ fn rawSame(st: &St, a: Int, b: Int) -> Bool ~ {
     return true;
 };
 
-// trait Name<params> { functions }: the functions' types and contracts are checked with Self a type that has no
+// trait Name<params>[: Super1 + Super2] { functions }: the functions' types and contracts are checked with Self a type that has no
 // constructors, and with no function of the program in sight (checkTrait)
-fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St ~ {
+fn checkTrait(st: St, name: String, rawParams: List<String>, fns: List<Int>) -> St ~ {
+    params = [];
+    supers = [];
+    for rp in &rawParams {
+        if isSuperTraitName(rp) { supers.push(superTraitBase(rp)); }
+        else { params.push(clone(rp)); };
+    };
     if isFnTraitName(&name) && HashSet::contains(&st.traits, &name) && size(HashMap::lookup(&st.traitParams, &name, [])) = size(params) { return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st }; };
     wasPredeclared = HashSet::contains(&st.predeclared, &name);
     if wasPredeclared { st.predeclared.remove(&name); };
     if HashMap::contains(&st.types, &name) || (HashSet::contains(&st.traits, &name) && !wasPredeclared) { return typeError(st, catStrings(clone(name), " is already defined")); };
+    for sup in &supers {
+        if !HashSet::contains(&st.traits, sup) {
+            return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": unknown supertrait "), clone(sup)));
+        };
+    };
     selfFns = clone(fns);
     keys = [];
     for e in HashMap::entries(&st.traitFns) { keys.push(clone(e.key)); };
@@ -174,7 +185,8 @@ fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St 
     outerScopes = clone(st.scopes);
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
-    st = St { fns: HashMap::new(), traitSelf: selfFns, inTrait: true, sizeScope: [], typeScope: clone(params), ..st }; st.types.insert("Self", []);
+    outerRegions = clone(st.regionScope);
+    st = St { fns: HashMap::new(), traitSelf: selfFns, inTrait: true, sizeScope: [], typeScope: clone(params), regionScope: ["Self"], ..st }; st.types.insert("Self", []);
     outerReadOnly = clone(st.readOnly);
     outerMut = clone(st.mutParams);
     outerWrites = clone(st.writes);
@@ -186,6 +198,15 @@ fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St 
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
         fname = catStrings(catStrings(clone(name), "::"), traitFnName(st, f));
+        mTypeScope = clone(params);
+        for mt in &fs.types { mTypeScope.push(clone(mt)); };
+        mSizeScope = [];
+        mRegScope = ["Self"];
+        for ms in &fs.sizes {
+            if isRegionParamName(ms) { mRegScope.push(regionParamBase(ms)); }
+            else { mSizeScope.push(clone(ms)); };
+        };
+        st = St { typeScope: mTypeScope, sizeScope: mSizeScope, regionScope: mRegScope, ..st };
         st = checkType(st, fs.rty);
         for p in &fs.ptys { st = checkType(st, p); };
         if st.status != 0 { return st; };
@@ -222,7 +243,7 @@ fn checkTrait(st: St, name: String, params: List<String>, fns: List<Int>) -> St 
     };
     stubFns = clone(fns);
     stubParams = clone(params);
-    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, traitSelf: [], inTrait: false, ..st }; st.types.remove("Self"); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params);
+    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, traitSelf: [], inTrait: false, ..st }; st.types.remove("Self"); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
         st = putRefResult(st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
@@ -398,6 +419,7 @@ fn argListOf(st: St, id: Int) -> St ~ {
             match arg {
                 AstArg::ArgSize { s: s } => { sz = codecSizeAt(&st.nodes, s); st = codecSize(st, &sz); out.push(st.ty); },
                 AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); st = fromCodec(st, &tyc); out.push(st.ty); },
+                AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); st = codecRegion(st, &rg); out.push(st.ty); },
             };
         };
     };
@@ -467,7 +489,14 @@ fn repeatedName(names: &List<String>) -> String ~ {
 fn checkTemplateSignature(st: St, name: &String, fs: &FnSig, bounds: &List<BoundInfo>) -> St ~ {
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
-    st = St { sizeScope: clone(fs.sizes), typeScope: clone(fs.types), ..st };
+    outerRegions = clone(st.regionScope);
+    realSizes = [];
+    realRegions = ["ctx", "Self"];
+    for s in &fs.sizes {
+        if isRegionParamName(s) { realRegions.push(regionParamBase(s)); }
+        else { realSizes.push(clone(s)); };
+    };
+    st = St { sizeScope: realSizes, typeScope: clone(fs.types), regionScope: realRegions, ..st };
     if size(fs.params) != size(fs.ptys) {
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings("function ", clone(name)), " has "), intText(size(fs.params))), " parameters but "), catStrings(intText(size(fs.ptys)), " types")));
     };
@@ -478,7 +507,7 @@ fn checkTemplateSignature(st: St, name: &String, fs: &FnSig, bounds: &List<Bound
     st = checkWriteTargets(st, name, &fs.params, &fs.ptys, &fs.writes);
     if st.status != 0 { return st; };
     st = refResultFrom(st, name, &fs.params, &fs.ptys, fs.rty, &fs.froms);
-    return St { sizeScope: outerSizes, typeScope: outerTypes, ..st };
+    return St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, ..st };
 };
 
 // A template of a function value record, with its signature as types (rewritten by the caller when an impl's Self is in it)
@@ -2627,12 +2656,14 @@ fn templateSizeArguments(st: St, name: &String, tm: &Template, sizeVars: &List<I
     sizeArgs = [];
     i = 0;
     while i < size(tm.sizes) && i < size(sizeVars) [{ affirm i >= 0; }] ~ {
-        sz = resolve(st, get(sizeVars, i));
         sizeName = clone(get(tm.sizes, i));
-        st = sizeArgument(st, name, &sizeName, sz);
-        if st.status != 0 { return st; };
-        st = simpleTy(st, 0);
-        sizeArgs.push(TE { node: st.nid, types: [st.ty] });
+        if !isRegionParamName(&sizeName) {
+            sz = resolve(st, get(sizeVars, i));
+            st = sizeArgument(st, name, &sizeName, sz);
+            if st.status != 0 { return st; };
+            st = simpleTy(st, 0);
+            sizeArgs.push(TE { node: st.nid, types: [st.ty] });
+        };
         i = i + 1;
     };
     return St { tes: sizeArgs, ..st };
@@ -3054,6 +3085,7 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
         p = get(selfArgs, i);
         a = get(args, i);
         if isSize(st, p) != isSize(st, a) { return St { ok: false, ..st }; };
+        if isRegion(st, p) != isRegion(st, a) { return St { ok: false, ..st }; };
         if isSize(st, p) {
             px = tyAt(st, p);
             if px.kind = 22 {
@@ -3061,6 +3093,14 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
                 sizeVals = concatInts([a], sizeVals);
             } else {
                 if px.kind != 21 && !rawSame(st, p, a) { return St { ok: false, ..st }; };
+            };
+        } else if isRegion(st, p) {
+            px = tyAt(st, p);
+            if px.kind = 31 {
+                sizeNames = concatFront([catStrings("@", clone(px.name))], sizeNames);
+                sizeVals = concatInts([a], sizeVals);
+            } else if !rawSame(st, p, a) {
+                return St { ok: false, ..st };
             };
         } else {
             m = matchTypes(st, p, a);
@@ -3276,8 +3316,14 @@ fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int,
         if HashSet::contains(&st.linearTypes, &typeName) { return typeError(st, catStrings(catStrings(catStrings(catStrings("impl Clone for ", clone(typeName)), ": "), clone(typeName)), " is linear, so a value of it is used exactly once and is never copied")); };
     };
     tyc = codecTypeAt(&st.nodes, tyNode);
+    outerImplReg = st.currentRegion;
+    if HashSet::contains(&st.implicitRegions, &typeName) || genericHasTrailingRegion(&st, &typeName) {
+        st = rParam(st, "$r");
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = fromCodec(st, &tyc);
     selfInput = st.ty;
+    st = St { currentRegion: outerImplReg, ..st };
     st = argListOf(st, argsNode);
     traitArgs = clone(st.te.types);
     st = boundsOf(st, boundsNode);
@@ -3360,6 +3406,12 @@ fn checkTraitEffects(st: St, here: &String, fname: &String, fs: &FnSig, d: &Defi
 
 // The functions an impl defines are what its trait declares, with the types the trait gives them; st.n is -1 for none
 // missing, and st.names the wrappers' parameter lists are made from
+fn realSizeCount(ss: &List<String>) -> Int ~ {
+    n = 0;
+    for s in ss { if !isRegionParamName(s) { n = n + 1; }; };
+    return n;
+};
+
 fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List<Int>, traitParams: &List<String>, required: &List<Int>, defined: &List<Defined>, selfName: &String, selfType: Int) -> St ~ {
     here = catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName));
     definedNames = [];
@@ -3387,6 +3439,30 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
         at = indexIn(&definedNames, &fname);
         if at < 0 || at >= size(defined) { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), fname)); };
         d = get(defined, at);
+        // If trait method declares its own type parameters (e.g. `fn alloc<T>`), map them to the impl method's type parameters
+        if size(fs.types) > 0 && d.sigNode >= 0 {
+            dSig = signatureOf(&st.nodes, d.sigNode);
+            dTypes = namesText(&st.nodes, dSig.ps);
+            if size(dTypes) >= size(fs.types) {
+                mSubstVals = [];
+                mi = 0;
+                while mi < size(fs.types) [{ affirm mi >= 0; }] shrinks size(fs.types) - mi {
+                    st = addTy(st, Ty { kind: 12, name: clone(get(&dTypes, mi)), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    mSubstVals.push(st.ty);
+                    mi = mi + 1;
+                };
+                noSN = [];
+                noSV = [];
+                newExpected = [];
+                for ep in &expected {
+                    st = substitute(st, ep, &noSN, &noSV, &fs.types, &mSubstVals);
+                    newExpected.push(st.ty);
+                };
+                expected = newExpected;
+                st = substitute(st, expectedRet, &noSN, &noSV, &fs.types, &mSubstVals);
+                expectedRet = st.ty;
+            };
+        };
         actual = [];
         i = 0;
         while i < size(d.ptys) - d.sizes && i < size(d.ptys) [{ affirm i >= 0; }] ~ {
@@ -3472,6 +3548,11 @@ fn registerImpl(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String
     params = HashMap::lookup(&st.traitParams, tname, []);
     if size(params) != size(traitArgs) { return wrongTraitArity(st, tname, &params, typeName, size(traitArgs)); };
     if HashSet::contains(&st.impls, pairKey(tname, typeName)) { return typeError(st, catStrings(catStrings(clone(typeName), " already implements "), clone(tname))); };
+    for sup in HashMap::lookup(&st.traitSupers, tname, []) {
+        if !HashSet::contains(&st.impls, pairKey(&sup, typeName)) {
+            return typeError(st, catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": ", clone(typeName)), catStrings(" must implement ", sup))));
+        };
+    };
     if wordEq(&st, tname, typeName) { return typeError(st, catStrings(clone(typeName), " implements Eq by the language: its values are compared as words")); };
     key = pairKey(tname, typeName);
     args = ImplArgs { ty: selfInput, args: clone(traitArgs), tyNode: tyNode, argsNode: argsNode };
@@ -3550,7 +3631,7 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 native = nativeFn(&st.nodes, v);
                 st = checkFunctionWith(st, true, clone(name), a.n, v, clone(fs), rewritten);
                 if st.status != 0 { return st; };
-                defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: size(fs.sizes), term: native.term, sigNode: st.sigNode });
+                defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: st.sigNode });
             };
         };
         if v < 0 && !bounded { st = checkStatement(st, true, curS); };
@@ -3642,7 +3723,7 @@ fn boundedImplSignatures(st: St, selfName: &String, selfType: Int, functions: &L
                 native = nativeFn(&st.nodes, v);
                 // (the wrapper is given the impl function's signature, rewritten)
                 st = rewrittenSignature(st, native.sig, &fs);
-                defined = Defined { name: implFunctionPart(&name), params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: size(fs.sizes), term: native.term, sigNode: st.nid };
+                defined = Defined { name: implFunctionPart(&name), params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: st.nid };
                 parts.names.push(name); parts.values.push(v); parts.sigs.push(fs); parts.defined.push(defined);
             };
         };
@@ -3715,6 +3796,11 @@ fn registerBoundedImpl(st: St, tname: &String, traitArgs: &List<Int>, typeName: 
     here = catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName));
     if size(traitParams) != size(traitArgs) { return wrongTraitArity(st, tname, &traitParams, typeName, size(traitArgs)); };
     if HashSet::contains(&st.impls, pairKey(tname, typeName)) { return typeError(st, catStrings(catStrings(clone(typeName), " already implements "), clone(tname))); };
+    for sup in HashMap::lookup(&st.traitSupers, tname, []) {
+        if !HashSet::contains(&st.impls, pairKey(&sup, typeName)) {
+            return typeError(st, catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": ", clone(typeName)), catStrings(" must implement ", sup))));
+        };
+    };
     if size(required) = 0 { return typeError(st, catStrings(catStrings(catStrings(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
     if protocolIs(&st, "Drop", tname) { return typeError(st, catStrings(here, " has bounds: a Drop impl cannot have bounds on its type parameters")); };
     key = pairKey(tname, typeName);

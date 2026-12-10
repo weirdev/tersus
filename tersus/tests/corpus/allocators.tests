@@ -1,0 +1,1333 @@
+# Custom allocators, regions, with blocks, Allocator/BulkFree traits, and std::alloc
+CASE allocators/stdlib all four allocators
+KIND run-eq
+EXPECT 7
+652050
+
+SOURCE 1832
+import std::alloc { Arena, Checked, Fixed };
+fn runArena() -> Int ~ {
+    ar = Arena::new(4096);
+    s1 = 0;
+    with ar {
+        (p1, b1) = ar.alloc(2);
+        b1 = Addr::write(p1, 0, 10, b1);
+        b1 = Addr::write(p1, 1, 20, b1);
+        (p1, b1) = ar.resize(p1, 4, b1);
+        b1 = Addr::write(p1, 2, 30, b1);
+        s1 = Addr::get(p1, 0, b1) + Addr::get(p1, 1, b1) + Addr::get(p1, 2, b1);
+        b1 = Addr::dropRange(p1, 0, 3, b1);
+        d1 = ar.free(p1, b1);
+    };
+    dr = ar.reset();
+    with ar {
+        (p1b, b1b) = ar.alloc(2);
+        b1b = Addr::write(p1b, 0, 5, b1b);
+        s1 = s1 + Addr::get(p1b, 0, b1b);
+        b1b = Addr::dropValue(p1b, 0, b1b);
+        d1b = ar.free(p1b, b1b);
+    };
+    return s1;
+};
+fn runChecked() -> Int ~ {
+    ck = Checked::new();
+    s2 = 0;
+    lc = 0;
+    with ck {
+        (p2, b2) = ck.alloc(2);
+        b2 = Addr::write(p2, 0, 7, b2);
+        b2 = Addr::write(p2, 1, 13, b2);
+        lc = ck.liveCount();
+        s2 = Addr::get(p2, 0, b2) + Addr::get(p2, 1, b2);
+        b2 = Addr::dropRange(p2, 0, 2, b2);
+        d2 = ck.free(p2, b2);
+    };
+    return s2 * 10 + lc;
+};
+fn runFixedAndSystem() -> Int ~ {
+    fx = Fixed::fromArray(array(64, 0));
+    s3 = 0;
+    with fx {
+        (p3, b3) = fx.alloc(3);
+        b3 = Addr::write(p3, 0, 11, b3);
+        b3 = Addr::write(p3, 1, 19, b3);
+        s3 = Addr::get(p3, 0, b3) + Addr::get(p3, 1, b3);
+        b3 = Addr::dropRange(p3, 0, 2, b3);
+        d3 = fx.free(p3, b3);
+    };
+    fr = fx.reset();
+    (p4, b4) = System.alloc(2);
+    b4 = Addr::write(p4, 0, 4, b4);
+    b4 = Addr::write(p4, 1, 6, b4);
+    s4 = Addr::get(p4, 0, b4) + Addr::get(p4, 1, b4);
+    b4 = Addr::dropRange(p4, 0, 2, b4);
+    d4 = System.free(p4, b4);
+    return s3 + s4;
+};
+return runArena() * 10000 + runChecked() * 10 + runFixedAndSystem();
+
+END
+CASE allocators/region polymorphic struct and functions
+KIND run-eq
+EXPECT 4
+157
+
+SOURCE 2408
+import std::alloc { Arena, Checked, Fixed };
+struct Slab<T, a: Alloc> {
+    addr: Addr<T>,
+    len: Int,
+    cap: Int,
+    ghost blk: Block<T, a>,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = cap;
+    affirm count(blk) = len;
+    affirm len >= 0;
+    affirm len <= cap;
+    affirm forall j in 0..len: filled(blk, j) = true;
+    affirm forall j in len..cap: filled(blk, j) = false;
+}];
+fn makeSlab<a: Alloc>(v0: Int, v1: Int) -> Slab<Int, a> [{ }] [{ affirm return.len = 2; affirm return.cap = 2; }] ~ {
+    (p, b) = a.alloc(2);
+    b = Addr::write(p, 0, v0, b);
+    b = Addr::write(p, 1, v1, b);
+    return Slab<Int, a> { addr: p, len: 2, cap: 2, blk: b };
+};
+fn pushSlab<a: Alloc>(s: Slab<Int, a>, x: Int) -> Slab<Int, a> [{ affirm s.cap < 1000000; }] [{ affirm return.len = s.len + 1; affirm return.cap <= s.cap + 4; }] ~ {
+    Slab { addr: p, len: n, cap: c, blk: b } = s;
+    if n = c {
+        newCap = c + 4;
+        (q, b2) = a.resize(p, newCap, b);
+        return Slab<Int, a> { addr: q, len: n + 1, cap: newCap, blk: Addr::write(q, n, x, b2) };
+    };
+    return Slab<Int, a> { addr: p, len: n + 1, cap: c, blk: Addr::write(p, n, x, b) };
+};
+fn sumSlab<a: Alloc>(s: &Slab<Int, a>) -> Int [{ }] [{ }] {
+    total = 0;
+    i = 0;
+    while i < s.len [{ affirm i >= 0; affirm i <= s.len; }] shrinks s.len - i {
+        total = total + Addr::get(s.addr, i, s.blk);
+        i = i + 1;
+    };
+    return total;
+};
+fn freeSlab<a: Alloc>(s: Slab<Int, a>) -> Int ~ {
+    Slab { addr: p, len: n, cap: c, blk: b } = s;
+    b2 = Addr::dropRange(p, 0, n, b);
+    return a.free(p, b2);
+};
+fn go() -> Int ~ {
+    ar = Arena::new(65536);
+    aSum = 0;
+    with ar {
+        let s: Slab<Int, ar> = makeSlab(10, 20);
+        s = pushSlab(s, 30);
+        s = pushSlab(s, 40);
+        aSum = sumSlab(&s);
+        d = freeSlab(s);
+    };
+    ck = Checked::new();
+    cSum = 0;
+    with ck {
+        let s: Slab<Int, ck> = makeSlab(5, 7);
+        s = pushSlab(s, 8);
+        cSum = sumSlab(&s);
+        d = freeSlab(s);
+    };
+    fx = Fixed::fromArray(array(64, 0));
+    fSum = 0;
+    with fx {
+        let s: Slab<Int, fx> = makeSlab(11, 19);
+        fSum = sumSlab(&s);
+        d = freeSlab(s);
+    };
+    let sysSlab: Slab<Int, System> = makeSlab(3, 4);
+    sysSum = sumSlab(&sysSlab);
+    dSys = freeSlab(sysSlab);
+    return aSum + cSum + fSum + sysSum;
+};
+return go();
+
+END
+CASE allocators/arena unbounded chunk growth
+KIND run-eq
+EXPECT 4
+110
+
+SOURCE 741
+import std::alloc { Arena };
+fn growChunks() -> Int ~ {
+    ar = Arena::unbounded();
+    ans = 0;
+    with ar {
+        (p1, b1) = ar.alloc(5000);
+        b1 = Addr::write(p1, 0, 11, b1);
+        b1 = Addr::write(p1, 4999, 22, b1);
+        (p2, b2) = ar.alloc(5000);
+        b2 = Addr::write(p2, 0, 33, b2);
+        b2 = Addr::write(p2, 4999, 44, b2);
+        ans = Addr::get(p1, 0, b1) + Addr::get(p1, 4999, b1) + Addr::get(p2, 0, b2) + Addr::get(p2, 4999, b2);
+        b1 = Addr::dropValue(p1, 0, b1);
+        b1 = Addr::dropValue(p1, 4999, b1);
+        d1 = ar.free(p1, b1);
+        b2 = Addr::dropValue(p2, 0, b2);
+        b2 = Addr::dropValue(p2, 4999, b2);
+        d2 = ar.free(p2, b2);
+    };
+    return ans;
+};
+return growChunks();
+
+END
+CASE allocators/recursive with block compiles once per kind
+KIND run-eq
+EXPECT 3
+60
+
+SOURCE 989
+import std::alloc { Arena };
+struct Pair<a: Alloc> {
+    addr: Addr<Int>,
+    ghost blk: Block<Int, a>,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = 2;
+    affirm count(blk) = 2;
+    affirm filled(blk, 0) = true;
+    affirm filled(blk, 1) = true;
+}];
+fn makePair<a: Alloc>(x: Int, y: Int) -> Pair<a> ~ {
+    (p, b) = a.alloc(2);
+    b = Addr::write(p, 0, x, b);
+    b = Addr::write(p, 1, y, b);
+    return Pair<a> { addr: p, blk: b };
+};
+fn freePair<a: Alloc>(v: Pair<a>) -> Int ~ {
+    Pair { addr: p, blk: b } = v;
+    b2 = Addr::dropRange(p, 0, 2, b);
+    return a.free(p, b2);
+};
+fn rec(depth: Int) -> Int [{ affirm depth >= 0; }] ~ {
+    if depth = 0 { return 0; };
+    ar = Arena::new(4096);
+    here = 0;
+    with ar {
+        let pr: Pair<ar> = makePair(depth, depth * 3);
+        here = Addr::get(pr.addr, 0, pr.blk) + Addr::get(pr.addr, 1, pr.blk);
+        d = freePair(pr);
+    };
+    return here + rec(depth - 1);
+};
+return rec(5);
+
+END
+CASE allocators/nested with blocks and with System
+KIND run-eq
+EXPECT 3
+60
+
+SOURCE 838
+import std::alloc { Arena, Checked };
+fn nested() -> Int ~ {
+    ar = Arena::new(4096);
+    ck = Checked::new();
+    total = 0;
+    with ar {
+        (p1, b1) = ar.alloc(1);
+        b1 = Addr::write(p1, 0, 10, b1);
+        with ck {
+            (p2, b2) = ck.alloc(1);
+            b2 = Addr::write(p2, 0, 20, b2);
+            with System {
+                (p3, b3) = System.alloc(1);
+                b3 = Addr::write(p3, 0, 30, b3);
+                total = Addr::get(p1, 0, b1) + Addr::get(p2, 0, b2) + Addr::get(p3, 0, b3);
+                b3 = Addr::dropValue(p3, 0, b3);
+                d3 = System.free(p3, b3);
+            };
+            b2 = Addr::dropValue(p2, 0, b2);
+            d2 = ck.free(p2, b2);
+        };
+        b1 = Addr::dropValue(p1, 0, b1);
+        d1 = ar.free(p1, b1);
+    };
+    return total;
+};
+return nested();
+
+END
+CASE allocators/user defined Allocator and BulkFree
+KIND run-eq
+EXPECT 3
+86
+
+SOURCE 1801
+struct TinyAlloc { tag: Int };
+impl Allocator for TinyAlloc {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        (p, b) = Addr::alloc(n);
+        d = Block::retire(b);
+        return (p, Block::assumeRaw(p, n));
+    };
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j in n..cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        q = Addr::fromInt(Addr::toInt(p));
+        return (q, Block::assumeResized(b, q, n));
+    };
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        d = Block::retire(b);
+        return 0;
+    };
+};
+impl BulkFree for TinyAlloc { };
+fn runUser() -> Int ~ {
+    t = TinyAlloc { tag: 9 };
+    v = 0;
+    with t {
+        (p, b) = t.alloc(1);
+        b = Addr::write(p, 0, 77, b);
+        v = Addr::get(p, 0, b);
+        b = Addr::dropValue(p, 0, b);
+        d = t.free(p, b);
+    };
+    return v + t.tag;
+};
+return runUser();
+
+END
+CASE allocators/checked detects leak on drop
+KIND run-fail
+EXPECT 44
+Memory check failed: 1 values were not freed
+SOURCE 191
+import std::alloc { Checked };
+fn leak() -> Int ~ {
+    ck = Checked::new();
+    with ck {
+        (p, b) = ck.alloc(2);
+        d = Block::retire(b);
+    };
+    return 0;
+};
+return leak();
+
+END
+CASE allocators/rejected escape by return from with
+KIND check-fail
+EXPECT 37
+expected Slab<Int>, got Slab<Int, ar>
+SOURCE 273
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> { addr: Addr<T>, ghost blk: Block<T, a> };
+fn bad() -> Slab<Int, System> ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        return Slab<Int, ar> { addr: p, blk: b };
+    };
+};
+return 0;
+
+END
+CASE allocators/rejected use local after with block
+KIND check-fail
+EXPECT 50
+cannot be used after the with block that opened it
+SOURCE 292
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> { addr: Addr<T>, ghost blk: Block<T, a> };
+fn bad() -> Int ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        s = Slab<Int, ar> { addr: p, blk: b };
+    };
+    return Addr::toInt(s.addr);
+};
+return bad();
+
+END
+CASE allocators/rejected assign to lent allocator in with
+KIND check-fail
+EXPECT 35
+is borrowed (&), so it is only read
+SOURCE 160
+import std::alloc { Arena };
+fn bad() -> Int ~ {
+    ar = Arena::new(4096);
+    with ar {
+        ar = Arena::new(4096);
+    };
+    return 0;
+};
+return bad();
+
+END
+CASE allocators/rejected cross allocator free
+KIND check-fail
+EXPECT 41
+expected Block<?, ar2>, got Block<?, ar1>
+SOURCE 252
+import std::alloc { Arena };
+fn bad() -> Int ~ {
+    ar1 = Arena::new(4096);
+    ar2 = Arena::new(4096);
+    with ar1 {
+        (p, b) = ar1.alloc(1);
+        with ar2 {
+            d = ar2.free(p, b);
+        };
+    };
+    return 0;
+};
+return bad();
+
+END
+CASE allocators/rejected addr free on arena block
+KIND check-fail
+EXPECT 35
+expected Block<?>, got Block<?, ar>
+SOURCE 189
+import std::alloc { Arena };
+fn bad() -> Int ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        d = Addr::free(p, b);
+    };
+    return 0;
+};
+return bad();
+
+END
+CASE allocators/rejected BulkFree without Allocator
+KIND check-fail
+EXPECT 43
+must implement std$core$ownership$Allocator
+SOURCE 71
+struct NotAlloc { x: Int };
+impl BulkFree for NotAlloc { };
+return 0;
+
+END
+CASE allocators/rejected with non allocator
+KIND check-fail
+EXPECT 28
+does not implement Allocator
+SOURCE 97
+fn bad() -> Int {
+    x = 42;
+    with x {
+        y = 1;
+    };
+    return 0;
+};
+return bad();
+
+END
+CASE allocators/nested same-kind with preserves outer handle
+KIND run-eq
+EXPECT 4
+103
+
+SOURCE 2599
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> {
+    addr: Addr<T>,
+    len: Int,
+    cap: Int,
+    ghost blk: Block<T, a>,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = cap;
+    affirm count(blk) = len;
+    affirm len >= 0;
+    affirm len <= cap;
+    affirm forall j in 0..len: filled(blk, j) = true;
+    affirm forall j in len..cap: filled(blk, j) = false;
+}];
+fn makeSlab<a: Alloc>(v0: Int, v1: Int) -> Slab<Int, a> [{ }] [{ affirm return.len = 2; affirm return.cap = 2; }] ~ {
+    (p, b) = a.alloc(2);
+    b = Addr::write(p, 0, v0, b);
+    b = Addr::write(p, 1, v1, b);
+    return Slab<Int, a> { addr: p, len: 2, cap: 2, blk: b };
+};
+fn pushSlab<a: Alloc>(s: Slab<Int, a>, x: Int) -> Slab<Int, a> [{ affirm s.cap < 1000000; }] [{ affirm return.len = s.len + 1; affirm return.cap <= s.cap + 4; }] ~ {
+    Slab { addr: p, len: n, cap: c, blk: b } = s;
+    if n = c {
+        newCap = c + 4;
+        (q, b2) = a.resize(p, newCap, b);
+        return Slab<Int, a> { addr: q, len: n + 1, cap: newCap, blk: Addr::write(q, n, x, b2) };
+    };
+    return Slab<Int, a> { addr: p, len: n + 1, cap: c, blk: Addr::write(p, n, x, b) };
+};
+fn sumSlab<a: Alloc>(s: &Slab<Int, a>) -> Int [{ }] [{ }] {
+    total = 0;
+    i = 0;
+    while i < s.len [{ affirm i >= 0; affirm i <= s.len; }] shrinks s.len - i {
+        total = total + Addr::get(s.addr, i, s.blk);
+        i = i + 1;
+    };
+    return total;
+};
+fn freeSlab<a: Alloc>(s: Slab<Int, a>) -> Int ~ {
+    Slab { addr: p, len: n, cap: c, blk: b } = s;
+    b2 = Addr::dropRange(p, 0, n, b);
+    return a.free(p, b2);
+};
+fn runNestedSameKind() -> Int ~ {
+    outer = Arena::new(65536);
+    ans = 0;
+    with outer {
+        let sOuter: Slab<Int, outer> = makeSlab(10, 20);
+        // Allocate another block in outer so sOuter's resize must relocate rather than grow in place
+        let blocker: Slab<Int, outer> = makeSlab(1, 2);
+        {
+            inner = Arena::new(65536);
+            with inner {
+                let sInner: Slab<Int, inner> = makeSlab(5, 6);
+                // Must route resize to `outer`, NOT `inner`!
+                sOuter = pushSlab(sOuter, 30);
+                sOuter = pushSlab(sOuter, 40);
+                dIn = freeSlab(sInner);
+            };
+            // `inner` is dropped and munmap'd right here!
+        };
+        // Reading `sOuter` after `inner` is unmapped proves relocation went to `outer`!
+        ans = sumSlab(&sOuter) + sumSlab(&blocker);
+        d1 = freeSlab(sOuter);
+        d2 = freeSlab(blocker);
+    };
+    return ans;
+};
+return runNestedSameKind();
+
+END
+CASE allocators/checked liveBytes on resize and free
+KIND run-eq
+EXPECT 6
+83200
+
+SOURCE 470
+import std::alloc { Checked };
+fn runCheckedBytes() -> Int ~ {
+    ck = Checked::new();
+    b1 = 0;
+    b2 = 0;
+    b3 = 0;
+    with ck {
+        (p, blk) = ck.alloc(1);
+        b1 = ck.liveBytes();
+        (p, blk) = ck.resize(p, 4, blk);
+        b2 = ck.liveBytes();
+        d = ck.free(p, blk);
+        b3 = ck.liveBytes();
+    };
+    // b1 = 8, b2 = 32, b3 = 0 -> 8 * 10000 + 32 * 100 + 0 = 83200
+    return b1 * 10000 + b2 * 100 + b3;
+};
+return runCheckedBytes();
+
+END
+CASE allocators/rejected unscoped local allocator alloc
+KIND check-fail
+EXPECT 48
+requires an active with block for that allocator
+SOURCE 157
+import std::alloc { Arena };
+fn bad() -> Int ~ {
+    ar = Arena::new(4096);
+    (p, b) = ar.alloc(1);
+    d = ar.free(p, b);
+    return 0;
+};
+return bad();
+
+END
+CASE allocators/copy from arena into System via borrowed region
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 1283
+import std::alloc { Arena };
+struct Cell<T, a: Alloc> {
+    addr: Addr<T>,
+    ghost blk: Block<T, a>,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+}];
+fn makeCell<a: Alloc>(v: Int) -> Cell<Int, a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Cell<Int, a> { addr: p, blk: b };
+};
+fn copyCell<a: Alloc>(c: &Cell<Int, a>) -> Cell<Int, a> ~ {
+    v = Addr::get(c.addr, 0, c.blk);
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Cell<Int, a> { addr: p, blk: b };
+};
+fn freeCell<a: Alloc>(c: Cell<Int, a>) -> Int ~ {
+    Cell { addr: p, blk: b } = c;
+    b2 = Addr::dropValue(p, 0, b);
+    return a.free(p, b2);
+};
+fn runCopyOut() -> Int ~ {
+    let kept: Cell<Int, System> = makeCell(0);
+    {
+        ar = Arena::new(65536);
+        with ar {
+            let tmp: Cell<Int, ar> = makeCell(42);
+            with System {
+                let out: Cell<Int, System> = copyCell(&tmp);
+                dOld = freeCell(kept);
+                kept = out;
+            };
+            dTmp = freeCell(tmp);
+        };
+    };
+    ans = Addr::get(kept.addr, 0, kept.blk);
+    dKept = freeCell(kept);
+    return ans;
+};
+return runCopyOut();
+
+END
+CASE allocators/conditional move inside with block drops owned path
+KIND run-eq
+EXPECT 5
+4243
+
+SOURCE 381
+import std::alloc { Arena };
+fn consumeBox(x: Box<Int>) -> Int {
+    return Box::unbox(x);
+};
+fn runCond(take: Bool) -> Int ~ {
+    ar = Arena::new(4096);
+    ans = 0;
+    with ar {
+        b = Box::new(42);
+        if take {
+            ans = consumeBox(b);
+        } else {
+            ans = 43;
+        };
+    };
+    return ans;
+};
+return runCond(true) * 100 + runCond(false);
+
+END
+CASE allocators/ghost-only region helper frees with arena and checked
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 1172
+import std::alloc { Arena, Checked };
+fn release<a: Alloc>(p: Addr<Int>, ghost b: Block<Int, a>) -> Int [{
+    affirm base(b) = p;
+    affirm whole(b);
+    affirm count(b) = 0;
+}] [{ }] ~ {
+    return a.free(p, b);
+};
+fn releaseVia<r: Alloc>(p: Addr<Int>, ghost b: Block<Int, r>) -> Int [{
+    affirm base(b) = p;
+    affirm whole(b);
+    affirm count(b) = 0;
+}] [{ }] ~ {
+    return release(p, b);
+};
+fn runGhostRegionFree() -> Int ~ {
+    ck = Checked::new();
+    cVal = 0;
+    with ck {
+        (p1, b1) = ck.alloc(1);
+        b1 = Addr::write(p1, 0, 17, b1);
+        cVal = Addr::get(p1, 0, b1);
+        b1 = Addr::dropValue(p1, 0, b1);
+        d1 = release(p1, b1);
+        (p2, b2) = ck.alloc(1);
+        b2 = Addr::write(p2, 0, 25, b2);
+        cVal = cVal + Addr::get(p2, 0, b2);
+        b2 = Addr::dropValue(p2, 0, b2);
+        d2 = releaseVia(p2, b2);
+    };
+    ar = Arena::new(4096);
+    aVal = 0;
+    with ar {
+        (p3, b3) = ar.alloc(1);
+        b3 = Addr::write(p3, 0, 58, b3);
+        aVal = Addr::get(p3, 0, b3);
+        b3 = Addr::dropValue(p3, 0, b3);
+        d3 = releaseVia(p3, b3);
+    };
+    return cVal + aVal;
+};
+return runGhostRegionFree();
+
+END
+CASE allocators/unboxed closure capturing arena slab cannot escape with block
+KIND check-fail
+EXPECT 38
+cannot be returned from the with block
+SOURCE 657
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> { ptr: Addr<T>, cap: Int, ghost mem: Block<T, a> }
+    invariant [{ affirm cap >= 0; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); }];
+impl<T, a: Alloc> Drop for Slab<T, a> {
+    fn drop(self: Slab<T, a>) -> Int ~ {
+        Slab { ptr: p, cap: c, mem: b } = self;
+        b2 = Addr::dropRange(p, 0, c, b);
+        return a.free(p, b2);
+    };
+};
+ar = Arena::new(4096);
+with ar {
+    (p, b) = ar.alloc(1);
+    b = Addr::write(p, 0, 7, b);
+    s = Slab<Int, ar> { ptr: p, cap: 1, mem: b };
+    f = move fn() -> Int ~ { return Addr::get(s.ptr, 0, s.mem); };
+    return f;
+};
+return 0;
+
+END
+CASE allocators/boxed closure cannot capture arena slab
+KIND check-fail
+EXPECT 49
+a boxed closure capture cannot contain a value in
+SOURCE 780
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> { ptr: Addr<T>, cap: Int, ghost mem: Block<T, a> }
+    invariant [{ affirm cap >= 0; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); }];
+impl<T, a: Alloc> Drop for Slab<T, a> {
+    fn drop(self: Slab<T, a>) -> Int ~ {
+        Slab { ptr: p, cap: c, mem: b } = self;
+        b2 = Addr::dropRange(p, 0, c, b);
+        return a.free(p, b2);
+    };
+};
+fn boxEscape() -> Closure<fn() -> Int> ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        b = Addr::write(p, 0, 7, b);
+        s = Slab<Int, ar> { ptr: p, cap: 1, mem: b };
+        let f: Closure<fn() -> Int> = move fn() -> Int ~ { return Addr::get(s.ptr, 0, s.mem); };
+        return f;
+    };
+};
+f = boxEscape();
+return f();
+
+END
+CASE allocators/implicit Drop on Checked Slab forwards allocator handle
+KIND run-eq
+EXPECT 3
+66
+
+SOURCE 1100
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+struct Wrap<a: Alloc> { item: Slab<a> };
+fn makeSlab<a: Alloc>(v: Int) -> Slab<a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Slab<a> { ptr: p, cap: 1, mem: b };
+};
+fn consumeSlab<a: Alloc>(s: Slab<a>) -> Int ~ {
+    return Addr::get(s.ptr, 0, s.mem);
+};
+fn runImplicitDrops() -> Int ~ {
+    ck = Checked::new();
+    total = 0;
+    with ck {
+        s1 = makeSlab(11);
+        total = total + Addr::get(s1.ptr, 0, s1.mem);
+        s2 = makeSlab(22);
+        total = total + consumeSlab(s2);
+        w = Wrap<ck> { item: makeSlab(33) };
+        total = total + Addr::get(w.item.ptr, 0, w.item.mem);
+    };
+    return total;
+};
+return runImplicitDrops();
+
+END
+CASE allocators/implicit Drop on nested same-kind Checked allocators forwards distinct handles
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 1019
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+fn runNestedCheckedDrops() -> Int ~ {
+    outer = Checked::new();
+    total = 0;
+    with outer {
+        (po, bo) = outer.alloc(1);
+        bo = Addr::write(po, 0, 40, bo);
+        sOuter = Slab<outer> { ptr: po, cap: 1, mem: bo };
+        inner = Checked::new();
+        with inner {
+            (pi, bi) = inner.alloc(1);
+            bi = Addr::write(pi, 0, 60, bi);
+            sInner = Slab<inner> { ptr: pi, cap: 1, mem: bi };
+            total = Addr::get(sOuter.ptr, 0, sOuter.mem) + Addr::get(sInner.ptr, 0, sInner.mem);
+        };
+    };
+    return total;
+};
+return runNestedCheckedDrops();
+
+END
+CASE allocators/implicit Drop on Pair<a, b> with two same-kind Checked allocators forwards distinct handles
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 2063
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+struct Pair<a: Alloc, b: Alloc> { first: Slab<a>, second: Slab<b> };
+fn makeSlab<a: Alloc>(v: Int) -> Slab<a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Slab<a> { ptr: p, cap: 1, mem: b };
+};
+fn consumePair<a: Alloc, b: Alloc>(p: Pair<a, b>) -> Int ~ {
+    return Addr::get(p.first.ptr, 0, p.first.mem) + Addr::get(p.second.ptr, 0, p.second.mem);
+};
+fn runPairCheckedDrops() -> Int ~ {
+    outer = Checked::new();
+    total = 0;
+    with outer {
+        inner = Checked::new();
+        with inner {
+            // 1. Concrete Pair<outer, inner> dropped implicitly at end of `with inner`
+            (p1, b1) = outer.alloc(1);
+            b1 = Addr::write(p1, 0, 12, b1);
+            (p2, b2) = inner.alloc(1);
+            b2 = Addr::write(p2, 0, 34, b2);
+            pr = Pair<outer, inner> {
+                first: Slab<outer> { ptr: p1, cap: 1, mem: b1 },
+                second: Slab<inner> { ptr: p2, cap: 1, mem: b2 },
+            };
+            total = total + Addr::get(pr.first.ptr, 0, pr.first.mem) + Addr::get(pr.second.ptr, 0, pr.second.mem);
+            // 2. Generic consumePair<outer, inner> dropping Pair<a, b> implicitly on return
+            (p3, b3) = outer.alloc(1);
+            b3 = Addr::write(p3, 0, 20, b3);
+            (p4, b4) = inner.alloc(1);
+            b4 = Addr::write(p4, 0, 34, b4);
+            pr2 = Pair<outer, inner> {
+                first: Slab<outer> { ptr: p3, cap: 1, mem: b3 },
+                second: Slab<inner> { ptr: p4, cap: 1, mem: b4 },
+            };
+            total = total + consumePair(pr2);
+        };
+    };
+    return total;
+};
+return runPairCheckedDrops();
+
+END
+CASE allocators/multi-size-parameter custom allocator dispatches through region-polymorphic helper
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 2183
+struct MultiPool<cap1, cap2> { limit: Int };
+impl<cap1, cap2> Allocator for MultiPool<cap1, cap2> {
+    fn alloc<T>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm count >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = count;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..count: filled(return.1, j) = false;
+    }] ~ {
+        (p, b) = Addr::alloc(count);
+        d = Block::retire(b);
+        return (p, Block::assumeRaw(p, count));
+    };
+    fn resize<T>(self: &Self, p: Addr<T>, count: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count >= 0;
+        affirm forall j where j >= count, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = count;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < count: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..count: filled(return.1, j) = false;
+    }] ~ {
+        (q, b2) = Addr::alloc(count);
+        d = Block::retire(b2);
+        return (q, Block::assumeResized(b, q, count));
+    };
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p; affirm whole(b); affirm count(b) = 0;
+    }] [{ }] ~ {
+        d = Addr::free(p, Block::assumeRaw(p, 0));
+        d2 = Block::retire(b);
+        return cap1 + cap2;
+    };
+};
+fn freeViaPool<a: Alloc>(p: Addr<Int>, ghost b: Block<Int, a>) -> Int [{
+    affirm base(b) = p; affirm whole(b); affirm count(b) = 0;
+}] [{ }] ~ {
+    return a.free(p, b);
+};
+fn runMulti() -> Int ~ {
+    mp = MultiPool<8, 16> { limit: 24 };
+    res = 0;
+    with mp {
+        (p, b) = mp.alloc(1);
+        b = Addr::write(p, 0, 76, b);
+        got = Addr::get(p, 0, b);
+        b = Addr::dropValue(p, 0, b);
+        bonus = freeViaPool(p, b);
+        res = got + bonus;
+    };
+    return res;
+};
+return runMulti();
+
+END
+CASE allocators/let-scoped and shadowed allocators preserve scoped region identity
+KIND run-eq
+EXPECT 3
+42
+SOURCE 956
+import std::alloc { Checked };
+fn release<a: Alloc>(p: Addr<Int>, ghost b: Block<Int, a>) -> Int [{
+    affirm base(b) = p;
+    affirm whole(b);
+    affirm cap(b) = 1;
+    affirm count(b) = 0;
+}] [{ }] ~ {
+    return a.free(p, b);
+};
+fn runScoped() -> Int ~ {
+    total = 0;
+    {
+        let ar = Checked::new();
+        with ar {
+            (p1, b1) = ar.alloc(1);
+            b1 = Addr::write(p1, 0, 17, b1);
+            total = total + Addr::get(p1, 0, b1);
+            b1 = Addr::dropValue(p1, 0, b1);
+            release(p1, b1);
+            {
+                let ar = Checked::new();
+                with ar {
+                    (p2, b2) = ar.alloc(1);
+                    b2 = Addr::write(p2, 0, 25, b2);
+                    total = total + Addr::get(p2, 0, b2);
+                    b2 = Addr::dropValue(p2, 0, b2);
+                    release(p2, b2);
+                };
+            };
+        };
+    };
+    return total;
+};
+return runScoped();
+END
+CASE allocators/Addr::dropValue and dropRange preserve element region inside nested same-kind with
+KIND run-eq
+EXPECT 3
+99
+SOURCE 1658
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+fn makeSlab<a: Alloc>(v: Int) -> Slab<a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Slab<a> { ptr: p, cap: 1, mem: b };
+};
+fn runDropValue() -> Int ~ {
+    total = 0;
+    outer = Checked::new();
+    with outer {
+        (buf1, bb1) = Addr::alloc(1);
+        affirm cap(bb1) = extent(origin(bb1));
+        bb1 = Addr::write(buf1, 0, makeSlab(11), bb1);
+        inner = Checked::new();
+        with inner {
+            si = makeSlab(33);
+            total = total + Addr::get(si.ptr, 0, si.mem);
+            bb1 = Addr::dropValue(buf1, 0, bb1);
+        };
+        d1 = Addr::free(buf1, bb1);
+    };
+    return total;
+};
+fn runDropRange() -> Int ~ {
+    total = 0;
+    outer = Checked::new();
+    with outer {
+        (buf2, bb2) = Addr::alloc(2);
+        affirm cap(bb2) = extent(origin(bb2));
+        bb2 = Addr::write(buf2, 0, makeSlab(22), bb2);
+        bb2 = Addr::write(buf2, 1, makeSlab(44), bb2);
+        inner = Checked::new();
+        with inner {
+            si = makeSlab(66);
+            total = total + Addr::get(si.ptr, 0, si.mem);
+            bb2 = Addr::dropRange(buf2, 0, 2, bb2);
+        };
+        d2 = Addr::free(buf2, bb2);
+    };
+    return total;
+};
+return runDropValue() + runDropRange();
+END
+CASE allocators/refused Thread::spawn capturing local-region value
+KIND check-fail
+EXPECT 65
+Thread::spawn cannot capture a value in a custom allocator region
+SOURCE 727
+import std::alloc { Arena };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+fn badSpawn() -> Thread<Int> ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        b = Addr::write(p, 0, 42, b);
+        s = Slab<ar> { ptr: p, cap: 1, mem: b };
+        return Thread::spawn(move fn() -> Int => Addr::get(s.ptr, 0, s.mem));
+    };
+};
+t = badSpawn();
+return t.join();
+END
+CASE allocators/refused generic wrapper around Thread::spawn capturing local-region value
+KIND check-fail
+EXPECT 65
+Thread::spawn cannot capture a value in a custom allocator region
+SOURCE 826
+import std::alloc { Arena };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+fn wrapSpawn<T, F: FnOnce() -> T>(f: F) -> Thread<T> ~ {
+    return Thread::spawn(f);
+};
+fn badWrappedSpawn() -> Thread<Int> ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        b = Addr::write(p, 0, 42, b);
+        s = Slab<ar> { ptr: p, cap: 1, mem: b };
+        return wrapSpawn(move fn() -> Int => Addr::get(s.ptr, 0, s.mem));
+    };
+};
+t = badWrappedSpawn();
+return t.join();
+END
+CASE allocators/implicit Drop maps repeated and reordered field regions accurately
+KIND run-eq
+EXPECT 4
+106
+SOURCE 1973
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+struct Trio<a: Alloc, b: Alloc> { first: Slab<a>, second: Slab<b>, third: Slab<b> };
+struct Flip<a: Alloc, b: Alloc> { first: Slab<b>, second: Slab<a> };
+fn makeSlab<a: Alloc>(v: Int) -> Slab<a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Slab<a> { ptr: p, cap: 1, mem: b };
+};
+fn consumeTrio<a: Alloc, b: Alloc>(t: Trio<a, b>) -> Int ~ {
+    return Addr::get(t.first.ptr, 0, t.first.mem) + Addr::get(t.second.ptr, 0, t.second.mem) + Addr::get(t.third.ptr, 0, t.third.mem);
+};
+fn runRepeatedAndReordered() -> Int ~ {
+    total = 0;
+    outer = Checked::new();
+    with outer {
+        o1 = makeSlab(10);
+        o2 = makeSlab(25);
+        o3 = makeSlab(1);
+        inner = Checked::new();
+        with inner {
+            t1 = Trio<outer, inner> {
+                first: o1,
+                second: makeSlab(20),
+                third: makeSlab(30),
+            };
+            total = total + Addr::get(t1.first.ptr, 0, t1.first.mem) + Addr::get(t1.second.ptr, 0, t1.second.mem) + Addr::get(t1.third.ptr, 0, t1.third.mem);
+            f1 = Flip<outer, inner> {
+                first: makeSlab(15),
+                second: o2,
+            };
+            total = total + Addr::get(f1.first.ptr, 0, f1.first.mem) + Addr::get(f1.second.ptr, 0, f1.second.mem);
+            t2 = Trio<outer, inner> {
+                first: o3,
+                second: makeSlab(2),
+                third: makeSlab(3),
+            };
+            total = total + consumeTrio(t2);
+        };
+    };
+    return total;
+};
+return runRepeatedAndReordered();
+END
+CASE allocators/Drop impl with reordered region params <b, a> forwards exact Checked handles
+KIND run-eq
+EXPECT 3
+60
+SOURCE 1678
+import std::alloc { Checked };
+struct DualSlab<a: Alloc, b: Alloc> {
+    p1: Addr<Int>, ghost m1: Block<Int, a>,
+    p2: Addr<Int>, ghost m2: Block<Int, a>,
+    q1: Addr<Int>, ghost n1: Block<Int, b>,
+} invariant [{
+    affirm base(m1) = p1; affirm whole(m1); affirm cap(m1) = 1; affirm count(m1) = 1; affirm filled(m1, 0) = true;
+    affirm base(m2) = p2; affirm whole(m2); affirm cap(m2) = 1; affirm count(m2) = 1; affirm filled(m2, 0) = true;
+    affirm base(n1) = q1; affirm whole(n1); affirm cap(n1) = 1; affirm count(n1) = 1; affirm filled(n1, 0) = true;
+}];
+// Note: region parameters declared in REVERSED order <b, a> vs struct <a, b>, with asymmetric allocation counts (2 in a, 1 in b)
+impl<b: Alloc, a: Alloc> Drop for DualSlab<a, b> {
+    fn drop(self: Self) -> Int ~ {
+        d1 = a.free(self.p1, Addr::dropValue(self.p1, 0, self.m1));
+        d2 = a.free(self.p2, Addr::dropValue(self.p2, 0, self.m2));
+        d3 = b.free(self.q1, Addr::dropValue(self.q1, 0, self.n1));
+        return d1 + d2 + d3;
+    };
+};
+fn runReorderedDropImpl() -> Int ~ {
+    total = 0;
+    outer = Checked::new();
+    with outer {
+        (p1, m1) = outer.alloc(1);
+        m1 = Addr::write(p1, 0, 10, m1);
+        (p2, m2) = outer.alloc(1);
+        m2 = Addr::write(p2, 0, 20, m2);
+        inner = Checked::new();
+        with inner {
+            (q1, n1) = inner.alloc(1);
+            n1 = Addr::write(q1, 0, 30, n1);
+            ds = DualSlab<outer, inner> { p1: p1, m1: m1, p2: p2, m2: m2, q1: q1, n1: n1 };
+            total = Addr::get(ds.p1, 0, ds.m1) + Addr::get(ds.p2, 0, ds.m2) + Addr::get(ds.q1, 0, ds.n1);
+        };
+    };
+    return total;
+};
+return runReorderedDropImpl();
+END
+CASE allocators/implicit Clone forwards allocator handles through direct, generic dup<T: Clone>, and structural helpers
+KIND run-eq
+EXPECT 5
+4280
+SOURCE 3032
+struct CountAlloc { id: Int, calls: Int };
+impl Allocator for CountAlloc {
+    fn alloc<T>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm count >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = count;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..count: filled(return.1, j) = false;
+    }] {
+        base = intrinsic::refAddr(self);
+        cp = Addr::fromInt(base + 8);
+        cb = Block::assumeRaw(cp, 1);
+        cur = Addr::get(cp, 0, cb);
+        cb = Addr::write(cp, 0, cur + 1, cb);
+        d0 = Block::retire(cb);
+        (p, b) = Addr::alloc(count);
+        d = Block::retire(b);
+        return (p, Block::assumeRaw(p, count));
+    };
+    fn resize<T>(self: &Self, p: Addr<T>, count: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count >= 0;
+        affirm forall j where j >= count, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = count;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < count: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..count: filled(return.1, j) = false;
+    }] {
+        (q, b2) = Addr::alloc(count);
+        d1 = Block::retire(b2);
+        return (q, Block::assumeResized(b, q, count));
+    };
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] {
+        d0 = Block::retire(b);
+        return Addr::free(p, Block::assumeRaw(p, 0));
+    };
+};
+struct Tracked<a: Alloc> { val: Int };
+impl<a: Alloc> Clone for Tracked<a> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        (p, b) = a.alloc(1);
+        b = Addr::write(p, 0, self.val, b);
+        v = Addr::get(p, 0, b);
+        b = Addr::dropValue(p, 0, b);
+        d = a.free(p, b);
+        return Tracked<a> { val: v };
+    };
+};
+struct Pair<a: Alloc, b: Alloc> { first: Tracked<a>, second: Tracked<b> };
+impl<a: Alloc, b: Alloc> Clone for Pair<a, b> { };
+fn dup<T: Clone>(x: &T) -> T ~ { return clone(x); };
+fn runCloneCounts() -> Int ~ {
+    outer = CountAlloc { id: 1, calls: 0 };
+    inner = CountAlloc { id: 2, calls: 0 };
+    sum = 0;
+    with outer {
+        t1 = Tracked<outer> { val: 10 };
+        t2 = clone(t1);
+        t3 = dup(&t1);
+        sum = sum + t2.val + t3.val;
+        with inner {
+            pr = Pair<outer, inner> { first: t1, second: Tracked<inner> { val: 20 } };
+            pr2 = clone(pr);
+            pr3 = dup(&pr);
+            sum = sum + pr2.first.val + pr2.second.val + pr3.first.val + pr3.second.val;
+        };
+    };
+    return outer.calls * 1000 + inner.calls * 100 + sum;
+};
+return runCloneCounts();
+END
+CASE allocators/partial move preserves per-field allocator tags on partial-drop temporaries
+KIND run-eq
+EXPECT 3
+24
+SOURCE 1793
+import std::alloc { Checked };
+struct Slab<a: Alloc> { ptr: Addr<Int>, cap: Int, ghost mem: Block<Int, a> }
+    invariant [{ affirm cap >= 1; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); affirm count(mem) = 1; affirm filled(mem, 0) = true; }];
+impl<a: Alloc> Drop for Slab<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.mem));
+    };
+};
+struct Pair<a: Alloc, b: Alloc> { first: Slab<a>, second: Slab<b> };
+struct Trio<a: Alloc, b: Alloc> { first: Slab<a>, second: Slab<b>, third: Slab<b> };
+fn makeSlab<a: Alloc>(v: Int) -> Slab<a> ~ {
+    (p, b) = a.alloc(1);
+    b = Addr::write(p, 0, v, b);
+    return Slab<a> { ptr: p, cap: 1, mem: b };
+};
+fn consumeSlab<a: Alloc>(s: Slab<a>) -> Int ~ {
+    return Addr::get(s.ptr, 0, s.mem);
+};
+fn runPartialDrops() -> Int ~ {
+    total = 0;
+    outer = Checked::new();
+    with outer {
+        o1 = makeSlab(10);
+        o2 = makeSlab(20);
+        o3 = makeSlab(30);
+        inner = Checked::new();
+        with inner {
+            // Partial move 1: move inner field out, leaving outer field to partial-drop temp!
+            pr1 = Pair<outer, inner> { first: o1, second: makeSlab(1) };
+            total = total + consumeSlab(pr1.second);
+
+            // Partial move 2: move outer field out, leaving inner field to partial-drop temp!
+            pr2 = Pair<outer, inner> { first: o2, second: makeSlab(2) };
+            total = total + consumeSlab(pr2.first);
+
+            // Partial move 3: move middle field out of Trio, leaving first (outer) + third (inner)!
+            tr = Trio<outer, inner> { first: o3, second: makeSlab(3), third: makeSlab(4) };
+            total = total + consumeSlab(tr.second);
+        };
+    };
+    return total;
+};
+return runPartialDrops();
+END

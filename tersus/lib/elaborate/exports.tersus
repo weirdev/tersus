@@ -1,14 +1,177 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstStatement };
-import data::codec::codec { Type, catStrings };
+import data::codec::codec { Region, Type, catStrings, isRegionParamName, isSuperTraitName, superTraitBase, typeAt, wordAt, sizeAt, regionAt };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitValidations };
 import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn };
-import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, allTrueFlags, enumGeneric, firstText, indexIn, isTypeName, joinWith, notModelled, nth, structGeneric, structGenericWith, typeError , protocolIs };
+import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, isTypeName, joinWith, noGeneric, notModelled, nth, protocolName, rParam, structGeneric, structGenericWith, typeError, protocolIs };
 import elaborate::traits { optName, sortTexts, textBefore };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
 // type or trait declared after it (predeclareOwn), and none of its types holding itself by value (checkOwnFinite)
+
+fn hasRegionParam(ps: &List<String>) -> Bool ~ {
+    for p in ps { if isRegionParamName(p) { return true; }; };
+    return false;
+};
+
+// Whether a field's codec type omits an allocator region (so its enclosing struct/enum gets an implicit region param)
+fn codecTypeOmitsRegion(st: &St, t: &Type) -> Bool ~ {
+    if t is Type::TList {
+        lp = protocolName(st, "List");
+        return genericHasTrailingRegion(st, &lp);
+    };
+    if t is Type::TBox {
+        bp = protocolName(st, "Box");
+        return genericHasTrailingRegion(st, &bp);
+    };
+    if t is Type::TBlock {
+        rg = (t as Type::TBlock).region;
+        if rg is Region::RParam && size((rg as Region::RParam).name.bytes) = 0 { return true; };
+        return false;
+    };
+    if t is Type::TArray {
+        inner = Box::unbox(clone((t as Type::TArray).elem));
+        return codecTypeOmitsRegion(st, &inner);
+    };
+    if t is Type::TNamed {
+        nm = t as Type::TNamed;
+        if HashSet::contains(&st.implicitRegions, &nm.base) && nm.argc = 0 { return true; };
+        if genericHasTrailingRegion(st, &nm.base) {
+            g = HashMap::lookup(&st.generics, &nm.base, noGeneric());
+            if nm.argc < size(&g.params) { return true; };
+        };
+        p = 0;
+        while p < size(&nm.argTokens) [{ affirm p >= 0; }] ~ {
+            w = wordAt(&nm.argTokens, p);
+            if w.out is Option::None || w.pos >= size(&nm.argTokens) { return false; };
+            wv = (w.out as Option::Some).value;
+            if wv = "size" {
+                s = sizeAt(&nm.argTokens, w.pos);
+                if s.out is Option::None { return false; };
+                p = s.pos;
+            } else if wv = "region" {
+                rg = regionAt(&nm.argTokens, w.pos);
+                if rg.out is Option::None { return false; };
+                p = rg.pos;
+            } else {
+                a = typeAt(&nm.argTokens, w.pos);
+                if a.out is Option::None { return false; };
+                av = (a.out as Option::Some).value;
+                if codecTypeOmitsRegion(st, &av) { return true; };
+                p = a.pos;
+            };
+        };
+    };
+    return false;
+};
+
+fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
+    lp = protocolName(&st, "List");
+    if !genericHasTrailingRegion(&st, &lp) { return st; };
+    changed = true;
+    rounds = 0;
+    while changed && rounds <= size(stmts) + 1 [{ affirm rounds >= 0; }] ~ {
+        changed = false;
+        for s in stmts {
+            stmt = stmtOf(&st, s);
+            if stmt is AstStatement::StructDef {
+                sd = stmt as AstStatement::StructDef;
+                name = nameText(&st.nodes, sd.n);
+                params = namesText(&st.nodes, sd.ps);
+                if !HashSet::contains(&st.implicitRegions, &name) && !hasRegionParam(&params) {
+                    tycs = fieldCodecTypes(&st.nodes, sd.fs);
+                    omits = false;
+                    for tc in &tycs { if codecTypeOmitsRegion(&st, tc) { omits = true; }; };
+                    if omits {
+                        st.implicitRegions.insert(clone(name));
+                        outerReg = st.currentRegion;
+                        st = rParam(st, "$r");
+                        st = St { currentRegion: st.ty, ..st };
+                        st = fromCodecs(st, &tycs);
+                        ftys = clone(st.te.types);
+                        st = St { currentRegion: outerReg, ..st };
+                        fnames = fieldNames(&st.nodes, sd.fs);
+                        ps2 = clone(params); ps2.push("@$r");
+                        st = St { storeCache: HashMap::new(), ..st };
+                        st.generics.insert(clone(name), structGeneric(ps2, fnames, ftys));
+                        changed = true;
+                    };
+                };
+            };
+            if stmt is AstStatement::EnumDef {
+                ed = stmt as AstStatement::EnumDef;
+                name = nameText(&st.nodes, ed.n);
+                if !HashSet::contains(&st.implicitRegions, &name) {
+                    omits = false;
+                    vNames = [];
+                    vFNames = [];
+                    vFTycs = [];
+                    for v in listItems(&st.nodes, ed.vs) {
+                        vn = nodeIn(&st.nodes, v);
+                        if vn is AstNode::Variant {
+                            vv = (vn as AstNode::Variant).value;
+                            vNames.push(nameText(&st.nodes, vv.n));
+                            vFNames.push(fieldNames(&st.nodes, vv.fs));
+                            tycs = fieldCodecTypes(&st.nodes, vv.fs);
+                            for tc in &tycs { if codecTypeOmitsRegion(&st, tc) { omits = true; }; };
+                            vFTycs.push(tycs);
+                        };
+                    };
+                    if omits {
+                        st.implicitRegions.insert(clone(name));
+                        outerReg = st.currentRegion;
+                        st = rParam(st, "$r");
+                        st = St { currentRegion: st.ty, ..st };
+                        vFTys = [];
+                        for tycs in &vFTycs { st = fromCodecs(st, tycs); vFTys.push(clone(st.te.types)); };
+                        st = St { currentRegion: outerReg, ..st };
+                        st = St { storeCache: HashMap::new(), ..st };
+                        st.generics.insert(clone(name), enumGeneric(["@$r"], vNames, vFNames, vFTys));
+                        changed = true;
+                    };
+                };
+            };
+            if stmt is AstStatement::GenericEnumDef {
+                ged = stmt as AstStatement::GenericEnumDef;
+                name = nameText(&st.nodes, ged.n);
+                params = namesText(&st.nodes, ged.ps);
+                if !HashSet::contains(&st.implicitRegions, &name) && !hasRegionParam(&params) {
+                    omits = false;
+                    vNames = [];
+                    vFNames = [];
+                    vFTycs = [];
+                    for v in listItems(&st.nodes, ged.vs) {
+                        vn = nodeIn(&st.nodes, v);
+                        if vn is AstNode::Variant {
+                            vv = (vn as AstNode::Variant).value;
+                            vNames.push(nameText(&st.nodes, vv.n));
+                            vFNames.push(fieldNames(&st.nodes, vv.fs));
+                            tycs = fieldCodecTypes(&st.nodes, vv.fs);
+                            for tc in &tycs { if codecTypeOmitsRegion(&st, tc) { omits = true; }; };
+                            vFTycs.push(tycs);
+                        };
+                    };
+                    if omits {
+                        st.implicitRegions.insert(clone(name));
+                        outerReg = st.currentRegion;
+                        st = rParam(st, "$r");
+                        st = St { currentRegion: st.ty, ..st };
+                        vFTys = [];
+                        for tycs in &vFTycs { st = fromCodecs(st, tycs); vFTys.push(clone(st.te.types)); };
+                        st = St { currentRegion: outerReg, ..st };
+                        st = St { storeCache: HashMap::new(), ..st };
+                        ps2 = clone(params); ps2.push("@$r");
+                        st.generics.insert(clone(name), enumGeneric(ps2, vNames, vFNames, vFTys));
+                        changed = true;
+                    };
+                };
+            };
+        };
+        rounds = rounds + 1;
+    };
+    return st;
+};
 
 // The declarations predeclared, the first of a name winning (predeclareOwn)
 fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
@@ -86,12 +249,18 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                 n = td.n; ps = td.ps; fs = td.fs;
                 name = nameText(&st.nodes, n);
                 traitFnIds = listItems(&st.nodes, fs);
-                traitParamNames = namesText(&st.nodes, ps);
-                st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.predeclared.insert(name);
+                rawNames = namesText(&st.nodes, ps);
+                traitParamNames = [];
+                traitSuperNames = [];
+                for rn in &rawNames {
+                    if isSuperTraitName(rn) { traitSuperNames.push(superTraitBase(rn)); }
+                    else { traitParamNames.push(clone(rn)); };
+                };
+                st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperNames); st.predeclared.insert(name);
         };
         i = i - 1;
     };
-    return st;
+    return computeImplicitRegions(st, stmts);
 };
 
 // The types a field holds by value, by the names of their declarations (checkOwnFinite's heldBase)

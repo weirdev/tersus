@@ -1589,6 +1589,20 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         for w in resultWhy(d, &resTy) { out.push(clone(w)); };
         return out;
     };
+    if op = 100 || op = 101 {
+        if n != 1 { return one(wordOf(listWords(), op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        ot = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !ot.ok || !(ot.ty is Type::TAddr) { return one(wordOf(listWords(), op).concat(" requires an address operand")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op = 102 {
+        if n != 1 { return one(wordOf(listWords(), op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op = 103 {
+        if n != 0 && n != 1 { return one(wordOf(listWords(), op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
     return one(wordOf(listWords(), op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands"));
 };
 
@@ -1963,7 +1977,7 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TMutRef { inner: e } => { r = Type::TMutRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
-        Type::TBlock { inner: e } => { r = Type::TBlock { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
+        Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)), region: clone(rg) }; },
         Type::TUninit { inner: e } => { r = Type::TUninit { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TFn { args: args, ret: ret } => {
             na = [];
@@ -2028,12 +2042,39 @@ fn fnTypeAfterSizes(p: &Program, f: &Function, locals: &HashMap<Int, Int>, t: &T
     return TyRes { ok: true, ty: clone(t) };
 };
 
+fn verifyTypeStem(name: &String) -> String ~ {
+    lt = name.find(toByte(60), 0);
+    if lt >= 0 && lt <= size(name.bytes) { return name.slice(0, lt); };
+    return clone(name);
+};
+
+fn sameErasedNamedLayout(p: &Program, a: &Type, b: &Type) -> Bool ~ {
+    if !(a is Type::TNamed) || !(b is Type::TNamed) { return false; };
+    an = (a as Type::TNamed).name;
+    bn = (b as Type::TNamed).name;
+    if verifyTypeStem(&an) != verifyTypeStem(&bn) { return false; };
+    af = ctorFields(p, &an);
+    bf = ctorFields(p, &bn);
+    if size(&af) != size(&bf) || size(&af) = 0 { return false; };
+    for i in 0..size(&af) {
+        fa = get(&af, i);
+        fb = get(&bf, i);
+        if fa.name != fb.name || !typeEq(fa.ty, fb.ty) { return false; };
+    };
+    return true;
+};
+
 fn callArgFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, wanted: &Type, o: &Operand) -> Bool ~ {
     actual = operandTy(p, funcs, f, locals, o);
     if wanted is Type::TMutRef { return actual.ok && actual.ty is Type::TMutRef && subType(p, wanted, actual.ty, true); };
     if wanted is Type::TBlock { return actual.ok && actual.ty is Type::TBlock && subType(p, wanted, actual.ty, true); };
-    if wanted is Type::TRef && actual.ok && actual.ty is Type::TMutRef {
-        return subType(p, Box::unbox((wanted as Type::TRef).inner), Box::unbox((actual.ty as Type::TMutRef).inner), true);
+    if wanted is Type::TRef && actual.ok {
+        wInner = Box::unbox((wanted as Type::TRef).inner);
+        aInner = clone(actual.ty);
+        if aInner is Type::TRef { aInner = Box::unbox((aInner as Type::TRef).inner); }
+        else if aInner is Type::TMutRef { aInner = Box::unbox((aInner as Type::TMutRef).inner); };
+        if sameErasedNamedLayout(p, &wInner, &aInner) { return true; };
+        if actual.ty is Type::TMutRef { return subType(p, &wInner, &aInner, true); };
     };
     return fits(p, funcs, f, locals, wanted, o);
 };
@@ -2086,6 +2127,11 @@ fn statementLocals(st: &Statement) -> List<Int> [{ }] [{ }] {
         Statement::Drop { local: l } => { out = single(l); },
         Statement::Ghost => { },
         Statement::Dissolve { local: l } => { out = single(l); },
+        Statement::ScopeEnd { guard: g, locals: ls } => {
+            out = [];
+            if g >= 0 { out.push(g); };
+            for l in ls { if l >= 0 { out.push(l); }; };
+        },
         Statement::AssignRef { local: l, steps: steps, rv: rv } => {
             out = single(l);
             for o in rvalueOperands(rv) { for x in operandLocals(o) { out.push(x); }; };
@@ -2163,6 +2209,7 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
                 Statement::Drop { local: dl } => { },
                 Statement::Ghost => { },
                 Statement::Dissolve { local: dl } => { },
+                Statement::ScopeEnd { guard: sg, locals: sls } => { },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => { rvOps = rvalueOperands(rv); },
             };
             for o in rvOps { for n in operandFunctions(o) { fnames.push(clone(n)); }; };
@@ -2201,6 +2248,7 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
                 Statement::Drop { local: dl } => { },
                 Statement::Ghost => { },
                 Statement::Dissolve { local: dl } => { },
+                Statement::ScopeEnd { guard: sg, locals: sls } => { },
             };
         };
         match b.term {

@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
-import data::codec::codec { Size, Token, Type, sizeAt, typeAt, wordAt, tokenize, boxedClosureKey };
+import data::codec::codec { Size, Region, Token, Type, sizeAt, regionAt, typeAt, wordAt, tokenize, boxedClosureKey, renderRegionForName };
 import elaborate::out { quotedName };
 import parser::syntax::syntax as ps;
 import elaborate::state { fnContractSuffix, fnNameWithContract, intText };
@@ -394,10 +394,26 @@ fn lwInstanceArgName(ls: &LowSt, t: Int) -> String ~ {
     return forNameOf(ls, t);
 };
 
+fn lwRegionTokens(r: &Region) -> String ~ {
+    match r {
+        Region::RSystem => { return "rsys"; },
+        Region::RParam { name: name } => { return lwSp("rparam", quote(name)); },
+        Region::RLocal { id: id, name: name } => { return lwSp(lwSp("rlocal", intText(id)), quote(name)); },
+        Region::RVar { n: n } => { return lwSp("rvar", intText(n)); },
+        Region::RKind { name: name } => { return lwSp("rkind", quote(name)); },
+    };
+};
+
+fn lwRegionArg(ls: LowSt, r: Region) -> LowSt ~ {
+    t = lwBlank(21, lwSp("region", lwRegionTokens(&r)), renderRegionForName(&r));
+    return intern(ls, t);
+};
+
 fn namedType(ls: LowSt, base: String, args: List<Int>) -> LowSt ~ {
     text = lwCat3(lwCat("named ", quote(&base)), " ", intText(size(args)));
     for a in &args {
-        if lwKind(&ls, a) = 20 { text = lwSp(text, tyText(&ls, a)); } else { text = lwSp(lwCat(text, " type"), tyText(&ls, a)); };
+        ak = lwKind(&ls, a);
+        if ak = 20 || ak = 21 { text = lwSp(text, tyText(&ls, a)); } else { text = lwSp(lwCat(text, " type"), tyText(&ls, a)); };
     };
     forName = lwInstanceText(&ls, &base, &args);
     if size(args) = 0 && ps::isBareLower(&base) { forName = lwCat("`", &base); };
@@ -506,7 +522,16 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
         Type::TRef { inner: e } => { return fromCodecWrap(ls, 10, e); },
         Type::TMutRef { inner: e } => { return fromCodecWrap(ls, 11, e); },
         Type::TAddr { inner: e } => { return fromCodecWrap(ls, 7, e); },
-        Type::TBlock { inner: e } => { return fromCodecWrap(ls, 8, e); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { return fromCodecWrap(ls, 8, e); };
+            inner = Box::unbox(clone(e));
+            ls = fromCodecTy(ls, &inner);
+            elem = ls.ty;
+            rtok = lwRegionTokens(rg);
+            rrend = renderRegionForName(rg);
+            bt = lwBlank(8, lwSp(lwSp("blockr", tyText(&ls, elem)), &rtok), lwCat3("Block<", lwCat3(forNameOf(&ls, elem), ", ", &rrend), ">"));
+            return intern(ls, LTy { name: rtok, args: [elem], ..bt });
+        },
         Type::TUninit { inner: e } => { return fromCodecWrap(ls, 9, e); },
     };
     return ls;
@@ -538,6 +563,12 @@ fn fromCodecNamed(ls: LowSt, base: &String, argTokens: &List<Token>) -> LowSt ~ 
             ls = lwSizeArg(ls, (s.out as Option::Some).value);
             args.push(ls.ty);
             p = s.pos;
+        } else if (w.out as Option::Some).value = "region" {
+            rg = regionAt(argTokens, w.pos);
+            if rg.out is Option::None { return lfail(ls, "Lowering: a region the data does not give whole"); };
+            ls = lwRegionArg(ls, (rg.out as Option::Some).value);
+            args.push(ls.ty);
+            p = rg.pos;
         } else {
             a = typeAt(argTokens, w.pos);
             if a.out is Option::None { return lfail(ls, "Lowering: a type the data does not give whole"); };
@@ -691,6 +722,18 @@ fn defaultTy(ls: LowSt, t: Int) -> LowSt ~ {
     return LowSt { ty: result, ..ls };
 };
 
+fn blockRegionSuffix(forName: &String) -> String ~ {
+    n = size(forName.bytes);
+    i = n - 1;
+    while i >= 1 [{ affirm i < n; }] shrinks i {
+        if get(forName.bytes, i - 1) = toByte(44) && get(forName.bytes, i) = toByte(32) {
+            return forName.slice(i - 1, n);
+        };
+        i = i - 1;
+    };
+    return ">";
+};
+
 fn defaultTyOnce(ls: LowSt, t: Int) -> LowSt ~ {
     x = tyOf(&ls, t);
     k = x.kind;
@@ -699,6 +742,14 @@ fn defaultTyOnce(ls: LowSt, t: Int) -> LowSt ~ {
     if k = 6 {
         ls = defaultTy(ls, intAt(&x.args, 0));
         return arrayType(ls, ls.ty, clone(x.size));
+    };
+    if k = 8 && size(x.name.bytes) > 0 {
+        ls = defaultTy(ls, intAt(&x.args, 0));
+        elem = ls.ty;
+        if elem = intAt(&x.args, 0) { return LowSt { ty: t, ..ls }; };
+        suf = blockRegionSuffix(&x.forName);
+        bt = lwBlank(8, lwSp(lwSp("blockr", tyText(&ls, elem)), &x.name), lwCat3("Block<", forNameOf(&ls, elem), &suf));
+        return intern(ls, LTy { name: clone(x.name), args: [elem], ..bt });
     };
     if k = 7 || k = 8 || k = 9 || k = 10 {
         ls = defaultTy(ls, intAt(&x.args, 0));
