@@ -2,14 +2,14 @@ import std::set::set { HashSet };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { keyOrder };
-import mir::full::tokens { textAt, wordIs };
+import mir::full::tokens { integerAt, sliceTokens, textAt, wordIs };
 import mir::instances::complete { completeInstances, completeInstancesWith };
 import mir::instances::names { InstanceNameClasses, instanceNameAt, renderCopyType };
 import mir::encode::wire { FnInfo, parseFnInfo, parseNameList };
 import mir::encode::types { listHasString };
 import mir::moves::base {
     MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
-    parameterCopy, mayHoldReference, localTypeOf
+    parameterCopy, mayHoldReference, mayHoldUpdate, localTypeOf
 };
 import mir::moves::engine { checkFunction };
 
@@ -173,36 +173,121 @@ fn describeSpawnParam(mp: &MoveProgram, ty: &List<Token>) -> String ~ {
     return "a ".concat(renderCopyType(&mp.table.classes, ty, 0, true)).concat(", which can hold a reference");
 };
 
-fn checkSpawns(library: &HashSet<String>, program: FullProgram) -> MoveCheckResult ~ {
-    spawn = "<std$thread$thread$Thread>::spawn";
-    if !HashSet::contains(library, &spawn) {
-        return MoveCheckResult { ok: true, program: program, error: "" };
+fn spawnResultType(destTy: &List<Token>) -> List<Token> ~ {
+    // destTy is `named "Tuple2" 2 type int type addr <T>`
+    if size(destTy) > 7 && wordIs(destTy, 0, "named") && wordIs(destTy, 6, "addr") {
+        return sliceTokens(destTy, 7, size(destTy));
     };
+    return [];
+};
+
+fn isThreadHandleName(name: &String) -> Bool ~ {
+    return name = "std$thread$thread$Thread"
+        || name.startsWith("std$thread$thread$Thread<")
+        || name.startsWith("std$thread$thread$Thread[")
+        || name = "std$thread$thread$ScopedThread"
+        || name.startsWith("std$thread$thread$ScopedThread<")
+        || name.startsWith("std$thread$thread$ScopedThread[")
+        || name = "std$sync$thread$OsThread";
+};
+
+fn mayHoldThreadHandle(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = push([], clone(startTy));
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "box") || wordIs(&ty, 0, "uninit") {
+                queue = push(queue, sliceTokens(&ty, 1, size(&ty)));
+            } else if wordIs(&ty, 0, "array") {
+                queue = push(queue, sliceTokens(&ty, 1, size(&ty)));
+            } else if wordIs(&ty, 0, "named") {
+                inst = instanceNameAt(&mp.table.classes, &ty, 0);
+                if isThreadHandleName(&inst) { return true; };
+                if !HashSet::contains(&seen, &inst) {
+                    seen.insert(clone(inst));
+                    if mp.table.decls.contains(&inst) {
+                        d = mp.table.decls.lookupRef(&inst);
+                        if (*d).isStruct {
+                            fs = clone((*d).structFields);
+                            for f in &fs { queue = push(queue, clone(f.ty)); };
+                        } else {
+                            vs = clone((*d).enumVariants);
+                            for v in &vs {
+                                for f in &v.fields { queue = push(queue, clone(f.ty)); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> List<String> ~ {
+    hasSpawn = false;
+    for b in &f.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+                hasSpawn = true;
+            };
+        };
+    };
+    if !hasSpawn { return errs; };
+    fnInfo = parseFnInfo(f);
+    for b in &f.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+                scoped = wordIs(row, 3, "spawnScoped");
+                dest = integerAt(row, 1).unwrapOr(0 - 1);
+                argLocal = 0 - 1;
+                if size(row) >= 10 && (wordIs(row, 8, "copy") || wordIs(row, 8, "move")) {
+                    argLocal = integerAt(row, 9).unwrapOr(0 - 1);
+                };
+                if argLocal >= 0 && fnInfo.locals.contains(&argLocal) {
+                    argTy = localTypeOf(&fnInfo, argLocal);
+                    if scoped {
+                        fTy = if wordIs(&argTy, 0, "ref") { sliceTokens(&argTy, 1, size(&argTy)) } else { clone(argTy) };
+                        if mayHoldUpdate(mp, &fTy) {
+                            errs = push(errs, "ScopedThread::spawn is lent ".concat(describeSpawnParam(mp, &fTy)).concat(" for updating: a scoped thread only reads what it borrows"));
+                        };
+                    } else {
+                        if mayHoldReference(mp, &argTy) {
+                            errs = push(errs, "Thread::spawn is given ".concat(describeSpawnParam(mp, &argTy)).concat(": a thread cannot hold a reference (capture by value with move fn)"));
+                        };
+                    };
+                };
+                if dest >= 0 && fnInfo.locals.contains(&dest) {
+                    destTy = localTypeOf(&fnInfo, dest);
+                    resTy = spawnResultType(&destTy);
+                    if size(&resTy) > 0 && mayHoldReference(mp, &resTy) {
+                        who = if scoped { "ScopedThread::spawn" } else { "Thread::spawn" };
+                        errs = push(errs, who.concat(" gives a ").concat(renderCopyType(&mp.table.classes, &resTy, 0, true)).concat(", which can hold a reference, and a thread's result cannot"));
+                    };
+                };
+            };
+        };
+    };
+    return errs;
+};
+
+fn checkSpawns(library: &HashSet<String>, program: FullProgram) -> MoveCheckResult ~ {
     mp = buildMoveProgram(&program);
-    prefix = spawn.concat("[");
     names = [];
     for f in &program.functions { names = push(names, textAt(&f.header, 1)); };
     errs = [];
     for idx in keyOrder(&names, false) {
         if idx >= 0 && idx < size(&program.functions) {
-            f = get(&program.functions, idx);
-            fname = textAt(&f.header, 1);
-            if fname.startsWith(&prefix) {
-                fnInfo = parseFnInfo(f);
-                if size(&fnInfo.params) = 1 {
-                    p = get(&fnInfo.params, 0);
-                    if fnInfo.locals.contains(&p) {
-                        ty = localTypeOf(&fnInfo, p);
-                        if mayHoldReference(&mp, &ty) {
-                            errs = push(errs, "Thread::spawn is given ".concat(describeSpawnParam(&mp, &ty)).concat(": a thread cannot hold a reference (capture by value with move fn)"));
-                        };
-                    };
-                };
-                if fnInfo.hasReturn && mayHoldReference(&mp, &fnInfo.retType) {
-                    errs = push(errs, "Thread::spawn gives a ".concat(renderCopyType(&mp.table.classes, &fnInfo.retType, 0, true)).concat(", which can hold a reference, and a thread's result cannot"));
-                };
-            };
+            errs = checkSpawnsInFn(&mp, get(&program.functions, idx), errs);
         };
+    };
+    errs = checkSpawnsInFn(&mp, &program.entry, errs);
+    entryInfo = parseFnInfo(&program.entry);
+    if entryInfo.hasReturn && mayHoldThreadHandle(&mp, &entryInfo.retType) {
+        errs = push(errs, "The program cannot return a live thread handle; join it before returning");
     };
     if size(&errs) = 0 {
         return MoveCheckResult { ok: true, program: program, error: "" };
