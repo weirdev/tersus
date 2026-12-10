@@ -1709,18 +1709,21 @@ fn typeInner(sourceText: &lex::LexedSource, st: St, allowContract: Bool) -> Res<
     // borrowed
     if atKind(sourceText, s, lex::TokenKind::Amp) && atKindAt(sourceText, s, 1, lex::TokenKind::KwMut) {
         s2 = St { pos: s.pos + 2, ..s };
-        inner = namedOrFunctionType(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        inner = nonRefTypeAnnotation(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
         if resultPartsinnerOk is Option::Some { return ok( resultPartsinnerState, Type::TMutRef { inner: Box::new((resultPartsinnerOk as Option::Some).value) }); };
         return Res<Type> { st: resultPartsinnerState, out: Option::None };
     };
     if atKind(sourceText, s, lex::TokenKind::Amp) {
-        s2 = s;
-        s2 = St { pos: s2.pos + 1, ..s2 };
-        s2 = s2;
-        inner = namedOrFunctionType(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        s2 = St { pos: s.pos + 1, ..s };
+        inner = nonRefTypeAnnotation(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
         if resultPartsinnerOk is Option::Some { return ok( resultPartsinnerState, Type::TRef { inner: Box::new((resultPartsinnerOk as Option::Some).value) }); };
         return Res<Type> { st: resultPartsinnerState, out: Option::None };
     };
+    return nonRefTypeAnnotation(sourceText, s, allowContract);
+};
+
+fn nonRefTypeAnnotation(sourceText: &lex::LexedSource, st: St, allowContract: Bool) -> Res<Type> ~ {
+    s = st;
     if atKind(sourceText, s, lex::TokenKind::LParen) {
         // A parenthesized contract type can take a suffix that belongs to the enclosing header otherwise.
         s2 = s;
@@ -8442,17 +8445,43 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     resultPartsfkValue = (resultPartsfkOk as Option::Some).value;
     if resultPartsfkValue {
         s = resultPartsfkState;
-        t = qualifiedName(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
-        if resultPartstOk is Option::None { return Res<Int> { st: resultPartstState, out: Option::None }; };
-        resultPartstValue = (resultPartstOk as Option::Some).value;
         trt = resultPartsfirstValue;
         if size(fnTraitName.bytes) > 0 { trt = clone(fnTraitName); };
         hasTrait = true;
         traitArgs = firstArgs;
-        typeName = resultPartstValue;
-        s = resultPartstState;
         typeArgs = [];
         hasTypeArgs = false;
+        if atKind(sourceText, s, lex::TokenKind::LParen) {
+            s2 = St { pos: s.pos + 1, ..s };
+            parts = [];
+            trailing = false;
+            if !atKind(sourceText, s2, lex::TokenKind::RParen) {
+                loop = true;
+                while loop [{ }] ~ {
+                    pt = typeAnnotation(sourceText, s2); Res { st: ptState, out: ptOk } = pt;
+                    if ptOk is Option::None { return Res<Int> { st: ptState, out: Option::None }; };
+                    parts.push((ptOk as Option::Some).value);
+                    s2 = ptState;
+                    if atKind(sourceText, s2, lex::TokenKind::Comma) {
+                        s2 = St { pos: s2.pos + 1, ..s2 };
+                        trailing = true;
+                        if atKind(sourceText, s2, lex::TokenKind::RParen) { loop = false; };
+                    } else { loop = false; };
+                };
+            };
+            if !atKind(sourceText, s2, lex::TokenKind::RParen) { return fail(s2, "expected )"); };
+            s = St { pos: s2.pos + 1, ..s2 };
+            if size(parts) = 1 && !trailing { return fail(s, "a 1-tuple impl target is written (T,)"); };
+            if size(parts) > 32 { return fail(s, "a tuple type has at most 32 parts"); };
+            typeName = catStrings("Tuple", String::fromInt(size(parts)));
+            for pt in parts { typeArgs.push(ArgV { isSize: false, size: Size::SAny, ty: clone(pt) }); };
+            hasTypeArgs = size(parts) > 0;
+        } else {
+        t = qualifiedName(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
+        if resultPartstOk is Option::None { return Res<Int> { st: resultPartstState, out: Option::None }; };
+        resultPartstValue = (resultPartstOk as Option::Some).value;
+        typeName = resultPartstValue;
+        s = resultPartstState;
         if typeName = "List" || typeName = "Box" {
             s2 = s;
             if atKind(sourceText, s2, lex::TokenKind::Lt) {
@@ -8499,9 +8528,10 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                 };
             };
         };
+        };
     } else { s = resultPartsfkState; };
     s = St { typeParams: outerParams, ..s };
-    isBuiltinType = typeName = "List" || typeName = "Box" || typeName = "Array" || typeName = "Int" || typeName = "Byte" || typeName = "Bool" || typeName = "I8" || typeName = "I16" || typeName = "I32" || typeName = "U16" || typeName = "U32";
+    isBuiltinType = typeName = "List" || typeName = "Box" || typeName = "Array" || typeName = "Int" || typeName = "Byte" || typeName = "Bool" || typeName = "I8" || typeName = "I16" || typeName = "I32" || typeName = "U16" || typeName = "U32" || isTupleBase(&typeName);
     if !isBuiltinType && !containsText(typeName, "::") && !hasTypeNamed( s, typeName) { return fail(s, cat3(cat3("impl for ", typeName, ", which is not a struct or enum declared before"), "", "")); };
     // trait parameter checks
     if hasTrait && size(fnTraitName.bytes) = 0 {
@@ -8515,7 +8545,7 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     // self name and type
     selfName = clone(typeName);
     selfTy = namedTypeOf(typeName, typeArgs);
-    if typeName = "List" || typeName = "Box" || typeName = "Array" {
+    if typeName = "List" || typeName = "Box" || typeName = "Array" || (isTupleBase(&typeName) && hasTypeArgs) {
         if !hasTypeArgs && typeName = "List" { return fail(s, "impl for List names its types, so it is written impl<T> Trait<T> for List<T>"); };
         selfName = instanceNameOf(typeName, typeArgs);
         selfTy = namedTypeOf(typeName, typeArgs);

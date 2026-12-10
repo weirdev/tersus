@@ -1,4 +1,7 @@
 import std::core::types { Option };
+import std::bitset::bitset { BitSet };
+import std::interner::interner { Interner };
+import std::multimap::multimap { MultiMap };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, utf8Point, parseInt };
@@ -339,7 +342,7 @@ fn scanLocalLiveness(block: &LocalLiveBlock, out: HashSet<Int>) -> LocalLiveScan
 };
 
 struct DenseLocals { pub ids: List<Int>, pub index: HashMap<Int, Int> };
-struct BlockGenKill { pub gen: List<Bool>, pub kill: List<Bool> };
+struct BlockGenKill { pub gen: BitSet, pub kill: BitSet };
 
 fn makeBoolList(n: Int, val: Bool) -> List<Bool> ~ {
     out = [];
@@ -403,145 +406,137 @@ fn boolListToSet(bits: &List<Bool>, allIds: &List<Int>) -> HashSet<Int> ~ {
     return out;
 };
 
-fn applyLiveTransferGenKill(transfer: &LocalLiveTransfer, localIdx: &HashMap<Int, Int>, gk: BlockGenKill) -> BlockGenKill ~ {
+fn bitSetToIdSet(bits: &BitSet, allIds: &List<Int>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    m = size(allIds);
+    for li in bits.toList() {
+        if li >= 0 && li < m { out.insert(get(allIds, li)); };
+    };
+    return out;
+};
+
+fn applyLiveTransferGenKill(transfer: &LocalLiveTransfer, locals: &Interner<Int>, gk: BlockGenKill) -> BlockGenKill ~ {
     gen = gk.gen;
     kill = gk.kill;
-    if (transfer.def is Option::Some) && localIdx.contains((transfer.def as Option::Some).value) {
-        di = localIdx.lookup((transfer.def as Option::Some).value, 0 - 1);
-        gen = setBoolAt(gen, di, false);
-        kill = setBoolAt(kill, di, true);
+    if transfer.def is Option::Some {
+        di = locals.lookup((transfer.def as Option::Some).value);
+        if di >= 0 {
+            gen.remove(di);
+            kill.insert(di);
+        };
     };
     for u in &transfer.uses {
-        p5i36 = localIdx.lookupIndex(&u);
-        if p5i36 >= 0 {
-            ui = clone(*localIdx.valueRefAt(p5i36));
-            gen = setBoolAt(gen, ui, true);
-        };
+        ui = locals.lookup(&u);
+        if ui >= 0 { gen.insert(ui); };
     };
     return BlockGenKill { gen: gen, kill: kill };
 };
 
-fn blockGenKill(block: &LocalLiveBlock, localIdx: &HashMap<Int, Int>, lCount: Int) -> BlockGenKill ~ {
-    gk = BlockGenKill { gen: makeBoolList(lCount, false), kill: makeBoolList(lCount, false) };
-    gk = applyLiveTransferGenKill(&block.terminator, localIdx, gk);
+fn blockGenKill(block: &LocalLiveBlock, locals: &Interner<Int>, lCount: Int) -> BlockGenKill [{ affirm lCount >= 0; }] [{ }] ~ {
+    gk = BlockGenKill { gen: BitSet::withCapacity(lCount), kill: BitSet::withCapacity(lCount) };
+    gk = applyLiveTransferGenKill(&block.terminator, locals, gk);
     i = size(&block.statements);
     while i > 0 [{ affirm i >= 0; affirm i <= size(block.statements); }] ~ {
         i = i - 1;
-        gk = applyLiveTransferGenKill(get(&block.statements, i), localIdx, gk);
+        gk = applyLiveTransferGenKill(get(&block.statements, i), locals, gk);
     };
     return gk;
 };
 
-fn computeLiveOutBits(nLocals: Int, succs: &List<Int>, liveIns: &List<List<Bool>>) -> List<Bool> ~ {
-    out = makeBoolList(nLocals, false);
+fn computeLiveOutBits(nLocals: Int, succs: &List<Int>, liveIns: &List<BitSet>) -> BitSet [{ affirm nLocals >= 0; }] [{ }] ~ {
+    out = BitSet::withCapacity(nLocals);
     nBlocks = size(liveIns);
-    n = size(&out);
     for si in succs {
         if si >= 0 && si < nBlocks {
-            sIn = get(liveIns, si);
-            for k in 0..n {
-                if k < size(&out) && k < size(sIn) && !get(&out, k) && get(sIn, k) {
-                    out.set(k, true);
-                };
-            };
+            out.unionWith(get(liveIns, si));
         };
     };
     return out;
 };
 
-fn nextLiveInBits(nLocals: Int, succs: &List<Int>, gen: &List<Bool>, kill: &List<Bool>, liveIns: &List<List<Bool>>) -> List<Bool> ~ {
+fn nextLiveInBits(nLocals: Int, succs: &List<Int>, gen: &BitSet, kill: &BitSet, liveIns: &List<BitSet>) -> BitSet [{ affirm nLocals >= 0; }] [{ }] ~ {
     if size(succs) = 0 { return clone(gen); };
     out = computeLiveOutBits(nLocals, succs, liveIns);
-    n = size(gen);
-    res = [];
-    for k in 0..n {
-        v = get(gen, k) || (k < size(&out) && get(&out, k) && (k >= size(kill) || !get(kill, k)));
-        res.push(v);
-    };
-    return res;
+    out.differenceWith(kill);
+    out.unionWith(gen);
+    return out;
 };
 
 // Validation observations can extend the statement transfers before solving.
 fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
     bCount = size(blocks);
     if bCount = 0 { return HashMap::new(); };
-    let blockIdx: HashMap<Int, Int> = HashMap::new();
+    let blockIdx: HashMap<Int, Int> = HashMap::withCapacity(bCount);
     ids = [];
     for i in 0..bCount {
         blk = get(blocks, i);
         ids.push(blk.id);
         blockIdx.insert(blk.id, i);
     };
-    locals = DenseLocals { ids: [], index: HashMap::new() };
+    locals = Interner::new();
     for i in 0..bCount {
         blk = get(blocks, i);
         for st in &blk.statements {
-            if (st.def is Option::Some) { locals = addDenseLocal((st.def as Option::Some).value, locals); };
-            for u in &st.uses { locals = addDenseLocal(u, locals); };
+            if st.def is Option::Some { locals.intern((st.def as Option::Some).value); };
+            for u in &st.uses { locals.intern(u); };
         };
-        if (blk.terminator.def is Option::Some) { locals = addDenseLocal((blk.terminator.def as Option::Some).value, locals); };
-        for u in &blk.terminator.uses { locals = addDenseLocal(u, locals); };
+        if blk.terminator.def is Option::Some { locals.intern((blk.terminator.def as Option::Some).value); };
+        for u in &blk.terminator.uses { locals.intern(u); };
     };
-    allIds = locals.ids;
-    localIdx = locals.index;
-    lCount = size(&allIds);
+    lCount = locals.size();
 
     denseSuccs = [];
-    densePreds = [];
-    for i in 0..bCount { densePreds.push(emptyIntList()); };
+    densePreds = MultiMap::withCapacity(bCount);
     for i in 0..bCount {
         blk = get(blocks, i);
         sList = [];
         for succ in &blk.successors {
             p5i37 = blockIdx.lookupIndex(&succ);
             if p5i37 >= 0 {
-                si = clone(*blockIdx.valueRefAt(p5i37));
+                si = *blockIdx.valueRefAt(p5i37);
                 if si >= 0 && si < bCount {
                     sList.push(si);
-                    if si < size(&densePreds) {
-                        ps = clone(get(&densePreds, si));
-                        p4t1 = ps; p4t1.push(i); densePreds.set(si, p4t1);
-                    };
+                    densePreds.insert(si, i);
                 };
             };
         };
         denseSuccs.push(sList);
     };
 
-    emptyBits = makeBoolList(lCount, false);
     blockGen = [];
     blockKill = [];
     liveIns = [];
     for i in 0..bCount {
-        gk = blockGenKill(get(blocks, i), &localIdx, lCount);
+        gk = blockGenKill(get(blocks, i), &locals, lCount);
         blockGen.push(gk.gen);
         blockKill.push(gk.kill);
-        liveIns.push(clone(emptyBits));
+        liveIns.push(BitSet::withCapacity(lCount));
     };
 
-    inQueue = makeBoolList(bCount, true);
+    inQueue = BitSet::withCapacity(bCount);
+    for i in 0..bCount { inQueue.insert(i); };
     pending = sortedOrder(&ids);
     while size(&pending) > 0 ~ {
         i = intAt(&pending, size(&pending) - 1);
         pending.pop();
-        inQueue = setBoolAt(inQueue, i, false);
+        inQueue.remove(i);
         if i >= 0 && i < bCount && i < size(&denseSuccs) && i < size(&blockGen) && i < size(&blockKill) && i < size(&liveIns) {
             newIn = nextLiveInBits(lCount, get(&denseSuccs, i), get(&blockGen, i), get(&blockKill, i), &liveIns);
-            if boolListsDiffer(&newIn, get(&liveIns, i)) {
+            if !newIn.sameBits(get(&liveIns, i)) {
                 liveIns.set(i, newIn);
-                if i < size(&densePreds) {
-                    for predId in get(&densePreds, i) {
-                        if predId >= 0 && predId < size(&inQueue) && !get(&inQueue, predId) {
-                            inQueue.set(predId, true);
-                            pending.push(predId);
-                        };
+                pcur = densePreds.headIndex(&i);
+                while pcur >= 0 && pcur < size(densePreds.valueList()) && pcur < size(densePreds.nextList()) ~ {
+                    predId = *densePreds.valueRefAt(pcur);
+                    if predId >= 0 && predId < bCount && inQueue.insert(predId) {
+                        pending.push(predId);
                     };
+                    pcur = densePreds.nextIndex(pcur);
                 };
             };
         };
     };
 
-    let results: HashMap<Int, LocalBlockLiveness> = HashMap::new();
+    let results: HashMap<Int, LocalBlockLiveness> = HashMap::withCapacity(bCount);
     for i in 0..bCount {
         blk = get(blocks, i);
         let outSet: HashSet<Int> = HashSet::new();
@@ -549,7 +544,7 @@ fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockL
             succs = get(&denseSuccs, i);
             if size(succs) > 0 {
                 outBits = computeLiveOutBits(lCount, succs, &liveIns);
-                outSet = boolListToSet(&outBits, &allIds);
+                outSet = bitSetToIdSet(&outBits, locals.itemList());
             };
         };
         scan = scanLocalLiveness(blk, outSet);
