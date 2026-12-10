@@ -1,0 +1,203 @@
+# tersus behavioural corpus: Phase 4 linear ghost obligations for channels and condition variables
+CASE obligations / concurrent OS-thread OblOneshot producer-consumer with MustSend
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 836
+import std::sync::ordered { Held, OrderedMutex };
+import std::sync::obligations { OblDebt, MustSend, OblOneshot };
+
+fn produce(ch: &OblOneshot<Int>, x: Int, ghost obl: MustSend<Int>) -> Int
+    [{ affirm obl.chId = Addr::toInt(ch.data); affirm obl.level = ch.level; }]
+    [{ }]
+{
+    if x < 0 {
+        return ch.send(0, ghost obl);
+    };
+    return ch.send(x * 2, ghost obl);
+};
+
+fn consume(ch: &OblOneshot<Int>) -> Int [{ }] [{ }] ~ {
+    if ch.level <= 0 { return 0; };
+    ghost h0 = Held::empty();
+    ghost d0 = OblDebt::empty();
+    (val, ghost h1, ghost d1) = ch.recv(ghost h0, ghost d0);
+    ghost dh = h1.finish();
+    ghost dd = d1.finish();
+    return val;
+};
+
+(ch, ghost obl) = OblOneshot::new(0, 2);
+f = fn() -> Int ~ => consume(&ch);
+t = ScopedThread::spawn(&f);
+ds = produce(&ch, 21, ghost obl);
+return t.join() + ds;
+
+END
+CASE obligations / concurrent OS-thread OblCondVar wait and signal with MustSignal
+KIND run-eq
+EXPECT 3
+99
+
+SOURCE 1609
+import std::sync::ordered { Held, OrderedMutex };
+import std::sync::obligations { OblDebt, MustSignal, OblCondVar };
+
+struct SharedWait {
+    m: OrderedMutex<Int>,
+    cv: OblCondVar,
+};
+
+fn waiter(sw: &SharedWait) -> Int [{ }] [{ }] ~ {
+    if !(sw.m.level > 0 && sw.cv.level > 0) { return 0; };
+    ghost h0 = Held::empty();
+    ghost d0 = OblDebt::empty();
+    (gm, ghost h1) = sw.m.lock(ghost h0);
+    v = sw.m.get(&gm);
+    while v = 0 [{
+        affirm gm.lockAddr = sw.m.data;
+        affirm gm.level = sw.m.level;
+        affirm gm.prev.value = 0;
+        affirm h1.maxLevel = sw.m.level;
+        affirm d0.pending = 0;
+    }] ~ {
+        (gm2, ghost h1b, ghost d0b) = sw.cv.wait(gm, ghost h1, ghost d0);
+        gm = gm2;
+        ghost h1 = h1b;
+        ghost d0 = d0b;
+        v = sw.m.get(&gm);
+    };
+    ghost h0b = sw.m.unlock(gm, ghost h1);
+    ghost dh = h0b.finish();
+    ghost dd = d0.finish();
+    return v;
+};
+
+fn notifyReady(sw: &SharedWait, val: Int, ghost obl: MustSignal) -> Int
+    [{ affirm sw.m.level > 0; affirm obl.cvId = Addr::toInt(sw.cv.cv.seq.addr); affirm obl.level = sw.cv.level; }]
+    [{ }] ~
+{
+    ghost h0 = Held::empty();
+    (gm, ghost h1) = sw.m.lock(ghost h0);
+    d1 = sw.m.set(&gm, val);
+    ghost h0b = sw.m.unlock(gm, ghost h1);
+    d2 = sw.cv.signalOne(ghost obl);
+    ghost dh = h0b.finish();
+    return d1 + d2;
+};
+
+sw = SharedWait {
+    m: OrderedMutex::new(0, 1),
+    cv: OblCondVar::new(2),
+};
+ghost sigObl = sw.cv.reserve();
+f = fn() -> Int ~ => waiter(&sw);
+t = ScopedThread::spawn(&f);
+dn = notifyReady(&sw, 99, ghost sigObl);
+return t.join() + dn * 0;
+
+END
+CASE obligations / valid Chalice wait-order chain (waiting on level 5 while owing level 10)
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 695
+import std::sync::ordered { Held };
+import std::sync::obligations { OblDebt, MustSend, OblOneshot };
+
+// Valid Chalice wait order: thread owing MustSend on ch2 (level 10) may wait on ch1 (level 5 < 10)
+// and then discharge MustSend on ch2!
+(ch1, ghost obl1) = OblOneshot::new(0, 5);
+(ch2, ghost obl2) = OblOneshot::new(0, 10);
+d1 = ch1.send(17, ghost obl1);
+
+ghost h0 = Held::empty();
+ghost debt10 = OblDebt::single(10);
+(v1, ghost h1, ghost debt10b) = ch1.recv(ghost h0, ghost debt10);
+d2 = ch2.send(v1 + 25, ghost obl2);
+ghost debt0 = debt10b.clearOne();
+(v2, ghost h2, ghost debt0b) = ch2.recv(ghost h1, ghost debt0);
+ghost dh = h2.finish();
+ghost dd = debt0b.finish();
+return v2 + d1 + d2;
+
+END
+CASE obligations / forgotten MustSend on early return branch is refused
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 337
+import std::sync::obligations { MustSend, OblOneshot }; fn bad(ch: &OblOneshot<Int>, x: Int, ghost obl: MustSend<Int>) -> Int [{ affirm obl.chId = Addr::toInt(ch.data); affirm obl.level = ch.level; }] [{ }] { if x < 0 { return 0; }; return ch.send(x, ghost obl); }; (ch, ghost obl) = OblOneshot::new(0, 1); return bad(&ch, 1, ghost obl);
+END
+CASE obligations / forgotten MustSignal on early return branch is refused
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 350
+import std::sync::obligations { MustSignal, OblCondVar }; fn bad(cv: &OblCondVar, x: Int, ghost obl: MustSignal) -> Int [{ affirm obl.cvId = Addr::toInt(cv.cv.seq.addr); affirm obl.level = cv.level; }] [{ }] { if x < 0 { return 0; }; return cv.signalOne(ghost obl); }; cv = OblCondVar::new(1); ghost obl = cv.reserve(); return bad(&cv, 1, ghost obl);
+END
+CASE obligations / self-deadlock waiting on channel while owing its MustSend is refused
+KIND check-fail
+EXPECT 26
+self.level < debt.minLevel
+SOURCE 341
+import std::sync::ordered { Held }; import std::sync::obligations { OblDebt, OblOneshot }; (ch, ghost obl) = OblOneshot::new(0, 5); ghost h0 = Held::empty(); ghost d = OblDebt::single(5); (v, ghost h1, ghost d1) = ch.recv(ghost h0, ghost d); s = ch.send(1, ghost obl); ghost dh = h1.finish(); ghost dd = d1.clearOne().finish(); return v + s;
+END
+CASE obligations / cross-channel wait cycle (waiting on level 20 while owing level 10) is refused
+KIND check-fail
+EXPECT 26
+self.level < debt.minLevel
+SOURCE 429
+import std::sync::ordered { Held }; import std::sync::obligations { OblDebt, OblOneshot }; (ch1, ghost obl1) = OblOneshot::new(0, 10); (ch2, ghost obl2) = OblOneshot::new(0, 20); ghost h0 = Held::empty(); ghost d = OblDebt::single(10); (v, ghost h1, ghost d1) = ch2.recv(ghost h0, ghost d); s1 = ch1.send(1, ghost obl1); s2 = ch2.send(2, ghost obl2); ghost dh = h1.finish(); ghost dd = d1.clearOne().finish(); return v + s1 + s2;
+END
+CASE obligations / lock-vs-channel level inversion on recv is refused
+KIND check-fail
+EXPECT 26
+self.level > held.maxLevel
+SOURCE 447
+import std::sync::ordered { Held, OrderedMutex }; import std::sync::obligations { OblDebt, OblOneshot }; m = OrderedMutex::new(0, 5); (ch, ghost obl) = OblOneshot::new(0, 3); s = ch.send(1, ghost obl); ghost h0 = Held::empty(); ghost d0 = OblDebt::empty(); (gm, ghost h1) = m.lock(ghost h0); (v, ghost h1b, ghost d1) = ch.recv(ghost h1, ghost d0); ghost h0b = m.unlock(gm, ghost h1b); ghost dh = h0b.finish(); ghost dd = d1.finish(); return v + s;
+END
+CASE obligations / condvar wait while holding outer lock at >= cv.level is refused
+KIND check-fail
+EXPECT 29
+self.level > guard.prev.value
+SOURCE 533
+import std::sync::ordered { Held, OrderedMutex }; import std::sync::obligations { OblDebt, OblCondVar }; outer = OrderedMutex::new(0, 5); inner = OrderedMutex::new(0, 10); cv = OblCondVar::new(3); ghost h0 = Held::empty(); ghost d0 = OblDebt::empty(); (go, ghost h1) = outer.lock(ghost h0); (gi, ghost h2) = inner.lock(ghost h1); (gi2, ghost h2b, ghost d1) = cv.wait(gi, ghost h2, ghost d0); ghost h1b = inner.unlock(gi2, ghost h2b); ghost h0b = outer.unlock(go, ghost h1b); ghost dh = h0b.finish(); ghost dd = d1.finish(); return 0;
+END
+CASE obligations / condvar self-deadlock waiting while owing MustSignal at <= cv.level is refused
+KIND check-fail
+EXPECT 26
+self.level < debt.minLevel
+SOURCE 475
+import std::sync::ordered { Held, OrderedMutex }; import std::sync::obligations { OblDebt, OblCondVar }; m = OrderedMutex::new(0, 1); cv = OblCondVar::new(5); ghost sig = cv.reserve(); ghost h0 = Held::empty(); ghost d = OblDebt::single(5); (gm, ghost h1) = m.lock(ghost h0); (gm2, ghost h1b, ghost d1) = cv.wait(gm, ghost h1, ghost d); ghost h0b = m.unlock(gm2, ghost h1b); ds = cv.signalOne(ghost sig); ghost dh = h0b.finish(); ghost dd = d1.clearOne().finish(); return ds;
+END
+CASE obligations / discharging ch1 MustSend on ch2 is refused
+KIND check-fail
+EXPECT 33
+obl.chId = Addr::toInt(self.data)
+SOURCE 207
+import std::sync::obligations { OblOneshot }; (ch1, ghost obl1) = OblOneshot::new(0, 1); (ch2, ghost obl2) = OblOneshot::new(0, 1); d1 = ch2.send(1, ghost obl1); d2 = ch1.send(2, ghost obl2); return d1 + d2;
+END
+CASE obligations / discharging cv1 MustSignal on cv2 is refused
+KIND check-fail
+EXPECT 40
+obl.cvId = Addr::toInt(self.cv.seq.addr)
+SOURCE 225
+import std::sync::obligations { OblCondVar }; cv1 = OblCondVar::new(1); cv2 = OblCondVar::new(1); ghost o1 = cv1.reserve(); ghost o2 = cv2.reserve(); d1 = cv2.signalOne(ghost o1); d2 = cv1.signalOne(ghost o2); return d1 + d2;
+END
+CASE obligations / OblDebt::finish while still owing obligation is refused
+KIND check-fail
+EXPECT 16
+self.pending = 0
+SOURCE 107
+import std::sync::obligations { OblDebt }; ghost d = OblDebt::single(5); ghost done = d.finish(); return 0;
+END
+CASE obligations / non-positive OblOneshot wait level is refused
+KIND check-fail
+EXPECT 9
+level > 0
+SOURCE 116
+import std::sync::obligations { OblOneshot }; (ch, ghost obl) = OblOneshot::new(0, 0); return ch.send(1, ghost obl);
+END
