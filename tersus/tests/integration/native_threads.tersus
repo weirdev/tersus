@@ -1,6 +1,6 @@
-// Integration test for high-level Thread::spawn and ScopedThread::spawn:
+// Integration test for unified Thread::spawn:
 // proves real concurrent OS execution (rendezvous fails if sequential), read-only
-// borrows across ScopedThread with post-join mutation, heap aggregate moves/returns
+// borrows across Thread with post-join mutation, reusable &w closures, heap aggregate moves/returns
 // with zero leaks under --freestanding-checked, and recursive fork-join.
 import std::atomic::atomic { AtomicInt, Ordering, spinHint };
 import std::sys::alloc { rtAllocBytes, rtFreePtr };
@@ -55,6 +55,10 @@ fn incWork(addr: Int) -> Int [{ }] [{ }] {
     return 250;
 };
 
+fn startHelper(n: Int) -> Thread<Int> [{ }] [{ }] {
+    return Thread::spawn(move fn() -> Int => n * 3 + 1);
+};
+
 fn testAll() -> Int ~ {
     // 1. Thread::spawn real OS concurrency rendezvous (fails if sequential)
     mem = rtAllocBytes(24);
@@ -85,7 +89,8 @@ fn testAll() -> Int ~ {
     if size(&outList) != 6 || get(&outList, 5) != 60 { return fail("Thread::spawn List round-trip failed"); };
     if outStr != "hello-thread" { return fail("Thread::spawn String return failed"); };
 
-    // 3. ScopedThread::spawn concurrent overlap with shared read-only borrow of List<Int>
+    // 3. Unified Thread::spawn concurrent overlap with shared read-only borrow of List<Int>
+    //    AND reusable closure via `&w` (&F implements FnOnce for F: Fn)
     let data: List<Int> = [];
     i = 0;
     while i < 100 [{ affirm i >= 0; affirm i <= 100; }] shrinks 100 - i {
@@ -106,18 +111,28 @@ fn testAll() -> Int ~ {
         if size(&data) < 100 { return 0 - 3; };
         return sumSlice(&data, 50, 100);
     };
-    st1 = ScopedThread::spawn(&wLeft);
-    st2 = ScopedThread::spawn(&wRight);
+    st1 = Thread::spawn(&wLeft);
+    st2 = Thread::spawn(&wRight);
+    st3 = Thread::spawn(&wRight);
     sw = waitNonZero(smem);
     s3 = intrinsic::atomicStore64(smem + 8, 1, 2);
     leftSum = st1.join();
     rightSum = st2.join();
+    rightSum2 = st3.join();
     sack = intrinsic::atomicLoad64(smem + 16, 1);
     sf = rtFreePtr(smem);
-    if sack != 99 || leftSum != 1275 || rightSum != 3775 || leftSum + rightSum != 5050 {
-        return fail("ScopedThread concurrent borrow sum mismatch");
+    if sack != 99 || leftSum != 1275 || rightSum != 3775 || rightSum2 != 3775 || leftSum + rightSum != 5050 {
+        return fail("Thread::spawn concurrent borrow sum mismatch");
     };
-    // After both ScopedThreads join, `data` is mutable/movable again!
+    // Direct inline borrowing closure (no `&w` needed) + reusable wRight still callable!
+    st4 = Thread::spawn(fn() -> Int { if size(&data) < 10 { return 0; }; return sumSlice(&data, 0, 10); });
+    if st4.join() != 55 || wRight() != 3775 {
+        return fail("inline borrowing Thread::spawn or reusable wRight failed");
+    };
+    // Returning a non-borrowing Thread<Int> from a helper function
+    th = startHelper(14);
+    if th.join() != 43 { return fail("returning non-borrowing Thread from helper failed"); };
+    // After all borrowing Threads join, `data` is mutable/movable again!
     data.push(101);
     if size(&data) != 101 || get(&data, 100) != 101 {
         return fail("post-join mutation of borrowed data failed");
