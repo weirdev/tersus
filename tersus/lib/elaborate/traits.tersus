@@ -2,7 +2,8 @@ import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuilti
 import data::codec::codec { Size, Type, catStrings, wireOwnershipRole };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
-import elaborate::check { bindOldParams, checkFunction, checkFunctionDef, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::derive { collectDeriveParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
@@ -629,7 +630,7 @@ fn wrapperValue(st: St, wrapperName: &String, wrapperTy: Int, expected: Int, cap
     return St { ok: true, te: value, ..st };
 };
 
-struct ClosureCap { pub name: String, pub ty: Int, pub field: Int, pub updated: Bool, pub moved: Bool, pub linear: Bool };
+struct ClosureCap { pub name: String, pub ty: Int, pub field: Int, pub updated: Bool, pub moved: Bool, pub isLinear: Bool };
 
 fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> St ~ {
     st = zonk(st, expected);
@@ -747,7 +748,7 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
         st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
         term = st.nid;
     };
-    target = ClosureCap { name: "$target", ty: innerTy, field: refTy, updated: false, moved: false, linear: false };
+    target = ClosureCap { name: "$target", ty: innerTy, field: refTy, updated: false, moved: false, isLinear: false };
     st = closureCaptureExpr(st, &target, false);
     recvNode = st.nid;
     callArgs = [recvNode];
@@ -929,7 +930,7 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
             term = st.nid;
             ins = tf.ins;
             outs = tf.outs;
-            target = ClosureCap { name: "$target", ty: valueTy, field: valueTy, updated: false, moved: false, linear: false };
+            target = ClosureCap { name: "$target", ty: valueTy, field: valueTy, updated: false, moved: false, isLinear: false };
             st = closureCaptureExpr(st, &target, true);
         };
         callFunct = st.nid;
@@ -1404,7 +1405,7 @@ fn closureRewrite(st: St, roots: &List<Int>, caps: &List<ClosureCap>, structName
 };
 
 fn nthCap(caps: &List<ClosureCap>, i: Int) -> ClosureCap ~ {
-    if i < 0 || i >= size(caps) { return ClosureCap { name: "", ty: 0 - 1, field: 0 - 1, updated: false, moved: false, linear: false }; };
+    if i < 0 || i >= size(caps) { return ClosureCap { name: "", ty: 0 - 1, field: 0 - 1, updated: false, moved: false, isLinear: false }; };
     return clone(get(caps, i));
 };
 
@@ -1887,7 +1888,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
         if lin && field = capTy && ck != 10 { anyLinear = true; };
         if updated { anyUpdated = true; if size(reason.bytes) = 0 { reason = catStrings("updates ", clone(nm)); }; };
         if moved && field = capTy && !isCopy && size(reason.bytes) = 0 { reason = catStrings("moves ", catStrings(clone(nm), " out")); };
-        caps.push(ClosureCap { name: clone(nm), ty: capTy, field: field, updated: updated, moved: moved, linear: lin });
+        caps.push(ClosureCap { name: clone(nm), ty: capTy, field: field, updated: updated, moved: moved, isLinear: lin });
     };
     rank = 0;
     if anyLinear { rank = 2; };
@@ -3282,6 +3283,32 @@ fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int,
     st = boundsOf(st, boundsNode);
     bounds = clone(st.boundsOut);
     functions = listItems(&st.nodes, fnsNode);
+    isBuiltinTarget = typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || typeName = "Array" || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
+    if size(&functions) = 0 && !isBuiltinTarget && size(tname.bytes) > 0 && size(HashMap::lookup(&st.traitFns, &tname, [])) > 0 {
+        isDerivedEq = protocolIs(&st, "Eq", &tname);
+        isDerivedClone = protocolIs(&st, "Clone", &tname);
+        if isDerivedEq || isDerivedClone {
+            dp = collectDeriveParams(&st, selfInput);
+            ba = deriveAutoBounds(st, &tname, &dp.typeParams, bounds, boundsNode);
+            st = ba.st;
+            bounds = ba.bounds;
+            boundsNode = ba.boundsNode;
+            sr = resolveDeriveShape(st, &typeName, selfInput);
+            st = sr.st;
+            if sr.shape.ok {
+                methodName = "clone";
+                if isDerivedEq { methodName = "eq"; };
+                fullName = implFunctionName(&typeName, &tname, &methodName);
+                if isDerivedEq {
+                    st = deriveEqFn(st, clone(fullName), &typeName, selfInput, &sr.shape, &dp);
+                } else {
+                    st = deriveCloneFn(st, clone(fullName), &typeName, selfInput, &sr.shape, &dp);
+                };
+                functions = [st.nid];
+                st.derivedFns.push(fullName);
+            };
+        };
+    };
     if size(bounds) > 0 { return checkBoundedImpl(st, tname, traitArgs, typeName, selfInput, bounds, functions, tyNode, argsNode, boundsNode); };
     return checkImpl(st, tname, traitArgs, typeName, nameNode, selfInput, functions, tyNode, argsNode);
 };
@@ -3496,10 +3523,20 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
     defined = [];
     noBounds = [];
     for s in functions {
-        stmt = stmtOf(st, s);
+        curS = s;
+        stmt = stmtOf(st, curS);
+        methodAttrs = 0 - 1;
+        if stmt is AstStatement::AttrDef {
+            ad = stmt as AstStatement::AttrDef;
+            methodAttrs = ad.attrs;
+            mTarget = attrTargetName(&st.nodes, ad.s);
+            st = recordDeclAttrs(st, ad.attrs, &mTarget);
+            curS = ad.s;
+            stmt = stmtOf(st, curS);
+        };
         v = 0 - 1;
         bounded = stmt is AstStatement::BoundedDef;
-        if bounded { st = boundedMethod(st, tname, typeName, selfName, selfType, s, &noBounds, 0 - 1); };
+        if bounded { st = boundedMethod(st, tname, typeName, selfName, selfType, curS, &noBounds, 0 - 1); };
         if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             name = nameText(&st.nodes, a.n);
@@ -3516,10 +3553,12 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: size(fs.sizes), term: native.term, sigNode: st.sigNode });
             };
         };
-        if v < 0 && !bounded { st = checkStatement(st, true, s); };
+        if v < 0 && !bounded { st = checkStatement(st, true, curS); };
         if st.status != 0 { return st; };
         if !bounded {
-            checked.push(st.nid);
+            emittedId = st.nid;
+            if methodAttrs >= 0 { st = emit(st, AstNode::Statement { value: AstStatement::AttrDef { attrs: methodAttrs, s: emittedId } }); emittedId = st.nid; };
+            checked.push(emittedId);
             for t in &st.te.types { types.push(t); };
         };
     };
@@ -3564,7 +3603,9 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
     };
     if size(tname.bytes) > 0 {
         for s in &functions {
-            if stmtOf(st, s) is AstStatement::BoundedDef { return boundedMethod(st, &tname, &typeName, &selfName, selfType, s, &bounds, boundsNode); };
+            ms = s;
+            if stmtOf(st, ms) is AstStatement::AttrDef { ms = (stmtOf(st, ms) as AstStatement::AttrDef).s; };
+            if stmtOf(st, ms) is AstStatement::BoundedDef { return boundedMethod(st, &tname, &typeName, &selfName, selfType, ms, &bounds, boundsNode); };
         };
     };
     st = boundedImplSignatures(st, &selfName, selfType, &functions);
@@ -3582,7 +3623,15 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
 fn boundedImplSignatures(st: St, selfName: &String, selfType: Int, functions: &List<Int>) -> St ~ {
     parts = noBoundedParts();
     for s in functions {
-        stmt = stmtOf(st, s);
+        curS = s;
+        stmt = stmtOf(st, curS);
+        if stmt is AstStatement::AttrDef {
+            ad = stmt as AstStatement::AttrDef;
+            mTarget = attrTargetName(&st.nodes, ad.s);
+            st = recordDeclAttrs(st, ad.attrs, &mTarget);
+            curS = ad.s;
+            stmt = stmtOf(st, curS);
+        };
         if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             v = functionValue(st, a.e);
@@ -3694,11 +3743,11 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
     parts = clone(st.boundedParts);
     i = 0;
     for s in functions {
-        stmt = stmtOf(st, s);
+        curS = s; stmt = stmtOf(st, curS); if stmt is AstStatement::AttrDef { curS = (stmt as AstStatement::AttrDef).s; stmt = stmtOf(st, curS); };
         isFunction = false;
         if stmt is AstStatement::Assign { isFunction = functionValue(st, (stmt as AstStatement::Assign).e) >= 0; };
         if stmt is AstStatement::BoundedDef {
-            st = boundedMethod(st, tname, typeName, selfName, selfType, s, bounds, boundsNode);
+            st = boundedMethod(st, tname, typeName, selfName, selfType, curS, bounds, boundsNode);
             if st.status != 0 { return st; };
         } else {
             if !isFunction { return fail(st, "Type error: an impl with bounds can only hold functions"); };

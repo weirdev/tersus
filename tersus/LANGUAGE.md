@@ -22,6 +22,42 @@ affirm y = 4;
 
 Whitespace can be spaces, tabs, or newlines. Identifiers start with a Unicode letter and continue with Unicode letters or ASCII digits (`Data.Char.isLetter` and `isDigit` in the serving oracle). Accented and CJK names are valid; emoji, combining marks and underscores are not identifier characters. Uppercase type parameters use that oracle's `isUpper` predicate. The parser's native comparisons are generated from the same Unicode version.
 
+## Reserved Keywords
+
+The lexer reserves the following 37 keywords, which cannot be used as variable, parameter, field, function, or type names:
+
+```
+fn  let  if  else  match  while  for  in  return
+struct  enum  trait  impl  import  as  is  true  false  Self
+move  mut  ghost  linear  extern  builtin  axiom  proof
+affirm  assume  rewrite  define  forall  invariant  shrinks
+pub  pred  where
+```
+
+- `Self` is valid as a type/constructor path head inside `impl` and `trait` blocks; `return` is valid in postconditions; lowercase keywords may still appear as logical module path segments in `import` declarations.
+- Clause words `from`, `writes`, and `old` remain contextual identifiers so they can continue to be used as ordinary names outside their clause positions.
+
+## Declaration Attributes
+
+Any top-level declaration (`struct`, `enum`, `trait`, `impl`, `fn`, `extern fn`, `builtin fn`, `ghost` declarations, `linear` declarations, `axiom`, `proof`, `pred`, with optional `pub`) or method inside an `impl` block may be preceded by one or more stacked attributes:
+
+```tersus
+@cold
+@lang("point")
+@tag(custom)
+struct Point { x: Int, y: Int };
+
+@noinline
+fn compute(p: &Point) -> Int { return p.x; };
+```
+
+Each attribute has one of three forms:
+- `@name` — bare attribute with no argument
+- `@name("string")` — attribute with a string literal argument
+- `@name(ident)` — attribute with an identifier argument
+
+Attributes are rejected on non-declaration statements (such as assignments or `return`) and are preserved through the AST and exported module interfaces.
+
 ## Comments
 
 `//` starts a comment that runs to the end of the line. Comments are treated as whitespace, so they can appear anywhere whitespace can, including inside contracts and lists.
@@ -465,7 +501,7 @@ return x + y + Addr::free(p, b);    // free gives 0
 | `start(b)`, `extent(origin(b))` | where the block starts in its allocation, and how long that is |
 | `frac(b)`, `full(b)` | the block's positive fractional ownership weight and the full exclusive weight (`1073741824`) |
 
-`affirm whole(b);` says that the block is all of its allocation with full exclusive ownership: it is the three facts `start(b) = 0`, `cap(b) = extent(origin(b))`, and `frac(b) = full(b)`, written as a statement of its own. `filled(b, i)` and `at(b, i)` are elements of two ghost arrays, so what the validator knows of arrays (`forall`, and what `set` keeps) it knows of them.
+`affirm whole(b);` (and `assume whole(b);`) expands the prelude proof predicate `pred whole(b)` exported from `std::core::types`: it asserts the three facts `start(b) = 0`, `cap(b) = extent(origin(b))`, and `frac(b) = full(b)`. User-defined `pred` declarations are likewise exported across modules and imported by name. `filled(b, i)` and `at(b, i)` are elements of two ghost arrays, so what the validator knows of arrays (`forall`, and what `set` keeps) it knows of them.
 
 **Fractional sharing and cross-thread access.** `Block::share(b, k)` (with `0 < k < frac(b)`) splits a permission into two shares `(r1, r2)` over the same slots with `frac(r1) = k` and `frac(r2) = frac(b) - k`; `Block::unshare(r1, r2)` rejoins shares of the same slice with `frac(return) = frac(r1) + frac(r2)`. `Addr::get` requires only `frac(b) > 0`, whereas `Addr::write`, `Addr::take`, `Addr::dropValue`, `Addr::dropRange`, `Addr::resize`, `Addr::free`, and `Block::cast` require `frac(b) = full(b)`. `ReadSlice<E>` (in `std::thread`) pairs a fractional share with `ScopedThread::spawn` for race-free concurrent OS-thread reads and exact share recovery on `join()` with zero runtime overhead.
 
@@ -567,26 +603,26 @@ What the validator cannot prove, a program says explicitly:
 | Form | What is taken on trust |
 |---|---|
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
-| `Block::assume(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate |
+| `Block::assumeRaw(p, n)` | the permission to `n` empty slots at `p`, a whole allocation of its own, for memory the program did not allocate |
 | `Block::assumeShared(p, n)` | the permission to `n` initialized shared-reference slots in an exclusively owned allocation at `p`; each is non-null and aligned, and points to a valid immutable scalar in Tersus’s native layout, separate from the buffer and live for the whole program |
 | `extern fn` | the contract of a function of C, which has no body: `extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];` |
 | `axiom` | a rule of proof (see Axioms And Proof Rules) |
 
-An `extern fn` takes and gives words that C has too (an `Int`, a `Byte`, a `Bool`, an address) and permissions, which are ghost and are not given to it. Native code declares the C function of its name and calls it (the program is linked with the C library, so `malloc`, `free` and the like are there); `eval` cannot run one, and says so. A call of one checks its input contract and assumes its output contract, as for any function. The memory that a C function gives is reached with `Block::assume`:
+An `extern fn` takes and gives words that C has too (an `Int`, a `Byte`, a `Bool`, an address) and permissions, which are ghost and are not given to it. Native code declares the C function of its name and calls it (the program is linked with the C library, so `malloc`, `free` and the like are there); `eval` cannot run one, and says so. A call of one checks its input contract and assumes its output contract, as for any function. The memory that a C function gives is reached with `Block::assumeRaw`:
 
 ```tersus
 extern fn malloc(bytes: Int) -> Addr<Int> [{ affirm bytes > 0; }] [{ }];
 extern fn free(p: Addr<Int>, ghost b: Block<Int>) -> Int [{ affirm count(b) = 0; }] [{ }];
 
 p = malloc(16);
-b = Block::assume(p, 2);
+b = Block::assumeRaw(p, 2);
 b = Addr::write(p, 0, 7, b);
 (x, b) = Addr::take(p, 0, b);
 done = free(p, b);
 return x;
 ```
 
-`tersus assumptions <file>` prints each of them in the program and the libraries imported for it, with its line: that list is everything the program's proofs rest on, besides the builtins. Memory the program did not allocate (from C, or the system) is reached with `Block::assume`, and a structure spread over many blocks (a linked list of nodes allocated one by one) needs one too, until the language has ghost collections of permissions.
+`tersus assumptions <file>` prints each of them in the program and the libraries imported for it, with its line: that list is everything the program's proofs rest on, besides the builtins. Memory the program did not allocate (from C, or the system) is reached with `Block::assumeRaw`, and a structure spread over many blocks (a linked list of nodes allocated one by one) needs one too, until the language has ghost collections of permissions.
 
 ## Traits And Impls
 
