@@ -450,24 +450,23 @@ module dependencies and applies its own Eq filter. A module with effective
 `noPrelude` contributes no implicit libraries. The failed-library diagnostic's
 separate graph request is unchanged.
 
-## Versioned ownership transport migration
+## Versioned ownership transport
 
-The compatibility prerequisite keeps `tersus-elaborate 1` and `tersus-ast 1`
-for ordinary clients. An explicit `rqProtocols = Just ...` selects request
-version 2: after `extract`, it requires `protocols N` and ascending
+All elaboration requests use `tersus-elaborate 2`, and all AST documents use
+`tersus-ast 2` (the legacy version-1 request and AST formats are retired). After
+`extract`, a module request requires `protocols N` and ascending
 `protocol "ROLE" COUNT "PROVIDER"...` records, followed by the existing
-builtin table, interfaces, defining contexts, library
-catalog, package and syntax. A load request selects it the same way
-(`lrProtocols = Just ...`): `tersus-elaborate 2`, then the `load` line and the
-same `protocols` records before the snapshot; every unit the load elaborates
-(the modules of a package, a program, the compiler libraries) is then checked
-and answered as version 2, so the interfaces the units give one another carry
-the transport too. Unknown versions, missing records, repeated keys and
-incomplete provider/callee pairs are refused.
+builtin table, interfaces, defining contexts, library catalog, package and
+syntax. A load request carries the same `protocols` records after the `load`
+line before the snapshot; every unit the load elaborates (the modules of a
+package, a program, the compiler libraries) is checked and answered as version
+2, so the interfaces the units give one another carry the transport too.
+Unknown versions, missing records, repeated keys and incomplete provider/callee
+pairs are refused.
 
-AST version 2 is restricted to checked ownership facts and interfaces. Its roots
-are `OwnershipFacts PROTOCOLS OWNERSHIP`, which an accepted version-2 response
-gives after its `mir` section as `ownership`, `data N` and the N lines, and
+Checked ownership facts and interfaces are carried in `tersus-ast 2` via
+`OwnershipFacts PROTOCOLS OWNERSHIP` (emitted after the `mir` section as
+`ownership`, `data N` and the N lines) and
 `OwnershipInterface INTERFACE PROTOCOLS OWNERSHIP`; `INTERFACE` refers to the
 existing interface record. The two metadata references point to ascending
 `NamesEntry` maps. Ownership entries carry seven names: Copy provider, then
