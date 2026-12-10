@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { Parsed, Size, Token, Type, catStrings, renderSizeForName, renderTypeForName, sizeAt, tokenize, typeAt, wordAt };
+import data::codec::codec { Parsed, Size, Region, Token, Type, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, sizeAt, regionAt, tokenize, typeAt, wordAt, isSuperTraitName, superTraitBase };
 import elaborate::core { baseNameOf };
 import elaborate::out { quotedName };
 import elaborate::records { listItems, nameText, nodeIn };
@@ -207,6 +207,16 @@ fn storageBound(t: &Type, list: &String, box: &String) -> Parsed<Type> ~ {
     return parsed;
 };
 
+fn regionTokens(r: &Region) -> String ~ {
+    match r {
+        Region::RSystem => { return " rsys"; },
+        Region::RParam { name: name } => { return catStrings(" rparam ", quotedName(name)); },
+        Region::RLocal { id: id, name: name } => { return catStrings(catStrings(catStrings(" rlocal ", intText(id)), " "), quotedName(name)); },
+        Region::RVar { n: n } => { return catStrings(" rvar ", intText(n)); },
+        Region::RKind { name: name } => { return catStrings(" rkind ", quotedName(name)); },
+    };
+};
+
 fn typeText(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> Txt ~ {
     match t {
         Type::TInt => { return txt(" int", false); },
@@ -221,7 +231,13 @@ fn typeText(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> Txt ~ {
         Type::TRef { inner: e } => { return wrapText(" ref", typeText(m, cn, params, &*e)); },
         Type::TMutRef { inner: e } => { return wrapText(" mutref", typeText(m, cn, params, &*e)); },
         Type::TAddr { inner: e } => { return wrapText(" addr", typeText(m, cn, params, &*e)); },
-        Type::TBlock { inner: e } => { return wrapText(" block", typeText(m, cn, params, &*e)); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { return wrapText(" block", typeText(m, cn, params, &*e)); };
+            x = wrapText(" blockr", typeText(m, cn, params, &*e));
+            if !x.ok { return x; };
+            rt = regionTokens(rg);
+            return Txt { text: catStrings(&x.text, &rt), ..x };
+        },
         Type::TUninit { inner: e } => { return wrapText(" uninit", typeText(m, cn, params, &*e)); },
         Type::TArray { elem: e, size: s } => {
             x = wrapText(" array", typeText(m, cn, params, &*e));
@@ -296,6 +312,13 @@ fn namedText(m: &Maps, cn: &Canon, params: &HashSet<String>, base: &String, argc
             sz = sizeTokens(&sv);
             out = catStrings(catStrings(out, " size"), &sz);
             p = s.pos;
+        } else if (w.out as Option::Some).value = "region" {
+            rg = regionAt(argTokens, w.pos);
+            if rg.out is Option::None { return txtFail("a region the data does not give whole"); };
+            rgv = (rg.out as Option::Some).value;
+            rt = regionTokens(&rgv);
+            out = catStrings(catStrings(out, " region"), &rt);
+            p = rg.pos;
         } else {
             a = typeAt(argTokens, w.pos);
             if a.out is Option::None { return txtFail("a type the data does not give whole"); };
@@ -530,7 +553,7 @@ fn rwStatement(rw: Rw, s: Int) -> Rw ~ {
     if stmt is AstStatement::PredDef { return rw; };
     if stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef || stmt is AstStatement::TraitDef || stmt is AstStatement::ImplDef { return rwDeclaration(rw, &stmt); };
     if stmt is AstStatement::BoundedDef || stmt is AstStatement::AxiomDef || stmt is AstStatement::ProofDef || stmt is AstStatement::Assign { return rwDefinition(rw, &stmt); };
-    if stmt is AstStatement::Block || stmt is AstStatement::If || stmt is AstStatement::While || stmt is AstStatement::PackLoop { return rwControl(rw, &stmt); };
+    if stmt is AstStatement::Block || stmt is AstStatement::If || stmt is AstStatement::While || stmt is AstStatement::PackLoop || stmt is AstStatement::With { return rwControl(rw, &stmt); };
     if stmt is AstStatement::AssignDeref { a = stmt as AstStatement::AssignDeref; rw = rwExpr(rw, a.a); return rwExpr(rw, a.b); };
     if stmt is AstStatement::Let { a = stmt as AstStatement::Let; rw = rwExpr(rw, a.e); return bind(rw, nameText(&rw.nodes, a.n)); };
     if stmt is AstStatement::Return { return rwExpr(rw, (stmt as AstStatement::Return).e); };
@@ -626,8 +649,18 @@ fn rwDeclaration(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     };
     if stmt is AstStatement::TraitDef {
         a = stmt as AstStatement::TraitDef;
+        // Rewrite any supertrait names (stored as ":SuperName" in a.ps) to their canonical module names
+        for pid in listItems(&rw.nodes, a.ps) {
+            pname = nameText(&rw.nodes, pid);
+            if isSuperTraitName(&pname) {
+                sup = superTraitBase(&pname);
+                rw = setNameAt(rw, pid, catStrings(":", traitTarget(&rw.m, &sup)));
+            };
+        };
         names = namesAt(&rw.nodes, a.ps);
-        rw = withParams(rw, &names);
+        realNames = [];
+        for n in &names { if !isSuperTraitName(n) { realNames.push(clone(n)); }; };
+        rw = withParams(rw, &realNames);
         for f in listItems(&rw.nodes, a.fs) { rw = rwTraitFn(rw, f); };
     };
     if stmt is AstStatement::ImplDef { rw = rwImpl(rw, stmt); };
@@ -639,13 +672,23 @@ fn rwTraitFn(rw: Rw, f: Int) -> Rw ~ {
     node = nodeIn(&rw.nodes, f);
     if !(node is AstNode::TraitFn) { return rw; };
     v = (node as AstNode::TraitFn).value;
+    savedParams = clone(rw.params);
+    sigNode = nodeIn(&rw.nodes, v.sig);
+    if sigNode is AstNode::Signature {
+        s = (sigNode as AstNode::Signature).value;
+        mTypes = namesAt(&rw.nodes, s.ps);
+        mSizes = namesAt(&rw.nodes, s.ss);
+        rw = withParams(rw, &mTypes);
+        rw = withParams(rw, &mSizes);
+    };
     rw = rwSignatureAt(rw, v.sig);
     rw = Rw { bound: HashSet::new(), ..rw };
     rw = bindNames(rw, v.ps);
     fnBound = clone(rw.bound);
     rw = rwValidations(rw, v.ins);
     rw = Rw { bound: fnBound, ..rw };
-    return rwValidations(rw, v.outs);
+    rw = rwValidations(rw, v.outs);
+    return Rw { params: savedParams, ..rw };
 };
 
 fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
@@ -704,6 +747,7 @@ fn rwDefinition(rw: Rw, stmt: &AstStatement) -> Rw ~ {
 
 fn rwControl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     if stmt is AstStatement::Block { return rwScoped(rw, (stmt as AstStatement::Block).xs); };
+    if stmt is AstStatement::With { return rwScoped(rw, (stmt as AstStatement::With).xs); };
     if stmt is AstStatement::If {
         a = stmt as AstStatement::If;
         rw = rwExpr(rw, a.e);
@@ -836,6 +880,10 @@ fn rwCtorBuiltin(rw: Rw, b: Int) -> Rw ~ {
         if arg is AstNode::Arg && (arg as AstNode::Arg).value is AstArg::ArgSize {
             s = nodeIn(&rw.nodes, ((arg as AstNode::Arg).value as AstArg::ArgSize).s);
             if s is AstNode::Size { sz = (s as AstNode::Size).value; parts.push(renderSizeForName(&sz)); };
+        };
+        if arg is AstNode::Arg && (arg as AstNode::Arg).value is AstArg::ArgRegion {
+            r = nodeIn(&rw.nodes, ((arg as AstNode::Arg).value as AstArg::ArgRegion).r);
+            if r is AstNode::Region { rg = (r as AstNode::Region).value; parts.push(renderRegionForName(&rg)); };
         };
     };
     full = clone(x.text);

@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import data::codec::codec { Type, Size, Token, Parsed, typeAt, wordAt, sizeAt };
+import data::codec::codec { Type, Size, Region, Token, Parsed, typeAt, wordAt, sizeAt, regionAt };
 import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, isStorageBox, isStorageList, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
 import mir::support::support { ownerOf, lookupDecl, variantsOf, beforeAngle, declName };
 
@@ -454,6 +454,10 @@ fn typeArguments(t: &Type) -> List<Type> ~ {
             sz = sizeAt(ts, w.pos);
             if sz.out is Option::None { return out; };
             pos = sz.pos;
+        } else if (w.out as Option::Some).value = "region" {
+            rg = regionAt(ts, w.pos);
+            if rg.out is Option::None { return out; };
+            pos = rg.pos;
         } else {
             a = typeAt(ts, w.pos);
             if a.out is Option::None { return out; };
@@ -539,34 +543,79 @@ fn dissolvedLocal(st: &Statement) -> Int ~ {
     };
     return 0 - 1;
 };
-// The type argument of a `named "B" 1 type T` (a List or a Box as the data writes them)
+// The type argument of a `named "B" 1 type T` or `named "B" 2 type T region ...` (a List or a Box as the data writes them)
 fn soleTypeArgument(t: &Type) -> Parsed<Type> ~ {
     if t is Type::TNamed {
         n = t as Type::TNamed;
-        if n.argc = 1 && size(n.argTokens) > 1 { if !get(n.argTokens, 0).quoted && get(n.argTokens, 0).text = "type" { return typeAt(n.argTokens, 1); }; };
+        if (n.argc = 1 || n.argc = 2) && size(n.argTokens) > 1 {
+            if !get(n.argTokens, 0).quoted && get(n.argTokens, 0).text = "type" { return typeAt(n.argTokens, 1); };
+        };
     };
     return Parsed<Type> { out: Option::None, pos: 0 };
 };
+
+// The allocator kind name of a 2-arg `named "List" 2 type T region rkind "K"` (or "" if System / none)
+fn storageRegionKind(t: &Type) -> String ~ {
+    if !(t is Type::TNamed) { return ""; };
+    n = t as Type::TNamed;
+    if n.argc != 2 || size(n.argTokens) <= 2 { return ""; };
+    if get(n.argTokens, 0).quoted || get(n.argTokens, 0).text != "type" { return ""; };
+    a = typeAt(n.argTokens, 1);
+    if a.out is Option::None || a.pos >= size(n.argTokens) { return ""; };
+    w = wordAt(n.argTokens, a.pos);
+    if w.out is Option::None || (w.out as Option::Some).value != "region" || w.pos < 0 || w.pos >= size(n.argTokens) { return ""; };
+    rg = regionAt(n.argTokens, w.pos);
+    if rg.out is Option::None { return ""; };
+    rv = (rg.out as Option::Some).value;
+    if rv is Region::RKind { return (rv as Region::RKind).name; };
+    return "";
+};
+
+fn stringInList(xs: &List<String>, s: &String) -> Bool ~ {
+    for x in xs { if x = s { return true; }; };
+    return false;
+};
+
 fn needsDrop(p: &Program, t: &Type) -> Bool ~ {
+    return needsDropSeen(p, t, []);
+};
+
+fn needsDropSeen(p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
     if t is Type::TBox || t is Type::TBoxedClosure { return true; };
     if t is Type::TList { return true; };
-    if t is Type::TArray { return needsDrop(p, Box::unbox((t as Type::TArray).elem)); };
-    // (the data writes a Box as `named "Box" 1 type T`)
-    if t is Type::TNamed { boxBase = (t as Type::TNamed).base; if isStorageBox(p, &boxBase) && (t as Type::TNamed).argc = 1 { return true; }; };
+    if t is Type::TArray { return needsDropSeen(p, Box::unbox((t as Type::TArray).elem), seen); };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        boxBase = n.base;
+        if isStorageBox(p, &boxBase) || isStorageList(p, &boxBase) {
+            rk = storageRegionKind(t);
+            if size(rk.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rk) {
+                held = soleTypeArgument(t);
+                if held.out is Option::Some {
+                    hv = (held.out as Option::Some).value;
+                    return needsDropSeen(p, &hv, seen);
+                };
+                return false;
+            };
+            return true;
+        };
+    };
     name = ""; found = false;
     if t is Type::TNamed { name = clone((t as Type::TNamed).name); found = true; };
     if t is Type::TVariant { owner = ownerOf(p.types, (t as Type::TVariant).name); name = owner.text; found = owner.ok; };
     if !found { return false; };
+    if stringInList(&seen, &name) { return false; };
     base = beforeAngle(name);
     if isStorageList(p, &base) || hasDrop(p, name) { return true; };
     at = declIndex(p, &name);
     if at < 0 { return false; };
-    return fieldsNeedDrop(p, get(p.types, at));
+    seen2 = clone(seen); seen2.push(clone(name));
+    return fieldsNeedDropSeen(p, get(p.types, at), seen2);
 };
 // (read where they are, not copied out as variantsOf would)
-fn fieldsNeedDrop(p: &Program, d: &TypeDecl) -> Bool ~ {
-    if d is TypeDecl::DStruct { for f in (d as TypeDecl::DStruct).fields { if needsDrop(p, f.ty) { return true; }; }; return false; };
-    for v in (d as TypeDecl::DEnum).variants { for f in v.fields { if needsDrop(p, f.ty) { return true; }; }; };
+fn fieldsNeedDropSeen(p: &Program, d: &TypeDecl, seen: List<String>) -> Bool ~ {
+    if d is TypeDecl::DStruct { for f in (d as TypeDecl::DStruct).fields { if needsDropSeen(p, f.ty, clone(seen)) { return true; }; }; return false; };
+    for v in (d as TypeDecl::DEnum).variants { for f in v.fields { if needsDropSeen(p, f.ty, clone(seen)) { return true; }; }; };
     return false;
 };
 fn fieldsOf(p: &Program, ctor: &String) -> List<Field> ~ {

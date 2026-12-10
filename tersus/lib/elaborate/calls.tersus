@@ -1,12 +1,12 @@
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue };
-import data::codec::codec { catStrings };
+import data::codec::codec { catStrings, isRegionParamName };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinSchemeType, schemeType, substitute };
 import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, isBoxTy, isListTy, splitVariantName, unrefOf };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
 import elaborate::traits { boxedNamedThunk, implFunctionName, isFnTraitName };
-import elaborate::records { codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData };
-import elaborate::state { GenericCall, Scopes, St, TE, Ty, addTy, argAt, expect, fail, fnTy, freshSize, freshVar, intText, kindOf, listTy, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, zonk };
+import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData };
+import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, zonk };
 
 // Variables: the scopes innermost first, then the functions every body sees, then the standard library (lookupVar)
 fn scopeLookup(st: &St, name: &String) -> Int ~ {
@@ -31,6 +31,10 @@ fn lookupVar(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
     t = scopeLookup(st, name);
     if t >= 0 { return withTy(st, t); };
+    if HashMap::contains(&st.escapedLocals, name) {
+        rname = HashMap::lookup(&st.escapedLocals, name, "");
+        return typeError(st, catStrings(catStrings(catStrings(clone(name), " is in "), rname), ", and cannot be used after the with block that opened it; clone it into another region first"));
+    };
     if HashMap::contains(&st.fns, name) { return withTy(st, HashMap::lookup(&st.fns, name, 0 - 1)); };
     if HashMap::contains(&st.stdNames, name) { return builtinIndexType(st, HashMap::lookup(&st.stdNames, name, 0 - 1)); };
     return fail(st, catStrings("Undefined variable: ", clone(name)));
@@ -191,6 +195,10 @@ fn ctorArgTypes(st: St, args: Int) -> St ~ {
                     if sz is AstNode::Size { szv = (sz as AstNode::Size).value; st = codecSize(st, &szv); ids.push(st.ty); };
                 },
                 AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); st = fromCodec(st, &tyc); ids.push(st.ty); },
+                AstArg::ArgRegion { r: r } => {
+                    rg = nodeIn(&st.nodes, r);
+                    if rg is AstNode::Region { rgv = (rg as AstNode::Region).value; st = codecRegion(st, &rgv); ids.push(st.ty); };
+                },
             };
         };
     };
@@ -222,7 +230,8 @@ fn valueType(st: St, v: Int) -> St ~ {
                 types.push(st.ty);
             };
             for t in types { st = expect(st, "list element", element, t); };
-            return listTy(st, element);
+            st = freshRegion(st);
+            return listTyIn(st, element, st.ty);
         },
         AstValue::VFnRef { n: n } => {
             fnName = nameText(&st.nodes, n);
@@ -287,6 +296,12 @@ fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
         while i < size(pts) [{ affirm i >= 0; affirm size(pts) = size(ats); }] ~ {
             st = checkArgument(st, name, i + 1, get(pts, i), get(ats, i));
             if st.status != 0 { return st; };
+            if name = "Thread::spawn" || name.endsWith("$Thread::spawn") {
+                esc = firstLocalRegionName(&st, get(ats, i), 0 - 1);
+                if size(esc.bytes) > 0 {
+                    return typeError(st, catStrings(catStrings("Thread::spawn cannot capture a value in ", esc), "; clone it into another region first"));
+                };
+            };
             i = i + 1;
         };
         return withTy(st, nth(&x.args, size(x.args) - 1));
@@ -322,7 +337,13 @@ fn checkArgument(st: St, name: &String, i: Int, pt: Int, at: Int) -> St ~ {
     atz = st.ty;
     pk = kindOf(st, ptz);
     ak = kindOf(st, atz);
-    if pk = 10 && (ak = 10 || ak = 11) { return expect(st, argContext(name, i), argAt(st, ptz, 0), argAt(st, atz, 0)); };
+    if pk = 10 && (ak = 10 || ak = 11) {
+        prev = st.ignoreRegions;
+        p0 = argAt(st, ptz, 0);
+        a0 = argAt(st, atz, 0);
+        st = expect(St { ignoreRegions: true, ..st }, argContext(name, i), p0, a0);
+        return St { ignoreRegions: prev, ..st };
+    };
     if pk = 11 && ak = 11 { return expect(st, argContext(name, i), argAt(st, ptz, 0), argAt(st, atz, 0)); };
     if pk = 11 && ak = 10 {
         return typeError(st, catStrings(argContext(name, i), " is a read reference (&T), and an update reference (&mut T) is wanted"));
@@ -331,13 +352,22 @@ fn checkArgument(st: St, name: &String, i: Int, pt: Int, at: Int) -> St ~ {
         st = expect(st, argContext(name, i), argAt(st, ptz, 0), atz);
         return typeError(st, catStrings(argContext(name, i), " is lent for updating (&mut), so the call writes it with &mut: write &mut and the place, as in &mut x"));
     };
+    if pk = 10 {
+        prev = st.ignoreRegions;
+        pu = unrefOf(st, ptz);
+        st = expect(St { ignoreRegions: true, ..st }, argContext(name, i), pu, atz);
+        return St { ignoreRegions: prev, ..st };
+    };
     return expect(st, argContext(name, i), unrefOf(st, ptz), atz);
 };
 
-// A function with size and type parameters, each a new unknown (instantiateGenerics); st.te.types are the sizes and then the types
+// A function with size, region and type parameters, each a new unknown (instantiateGenerics); st.te.types are the sizes/regions and then the types
 fn instantiateGenerics(st: St, sizeNames: &List<String>, typeNames: &List<String>, t: Int) -> St ~ {
     sizes = [];
-    for n in sizeNames { st = freshSize(st); sizes.push(st.ty); };
+    for n in sizeNames {
+        if isRegionParamName(n) { st = freshRegion(st); } else { st = freshSize(st); };
+        sizes.push(st.ty);
+    };
     types = [];
     for n in typeNames { st = freshVar(st); types.push(st.ty); };
     st = substitute(st, t, sizeNames, &sizes, typeNames, &types);
@@ -407,6 +437,7 @@ fn statementTypesCount(st: &St, xs: Int) -> Int ~ {
             if a is AstStatement::Let { count = count + expressionTypeCount(st, (a as AstStatement::Let).e); };
             if a is AstStatement::Return { count = count + expressionTypeCount(st, (a as AstStatement::Return).e); };
             if a is AstStatement::Block { count = count + statementTypesCount(st, (a as AstStatement::Block).xs); };
+            if a is AstStatement::With { count = count + statementTypesCount(st, (a as AstStatement::With).xs); };
             if a is AstStatement::If {
                 b = a as AstStatement::If;
                 count = count + expressionTypeCount(st, b.e) + statementTypesCount(st, b.a) + statementTypesCount(st, b.b);
@@ -548,8 +579,9 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
             if !HashMap::contains(&st.fns, &name) || (inScope(st, &name) && size(st.current.bytes) > 0) { return typeError(st, "boxing a function value requires a named function"); };
             st = boxedNamedThunk(st, &name, wx.flag);
             if st.status != 0 { return st; };
-            if size(st.names) = 0 { return typeError(st, "boxing a named function did not produce a thunk"); };
-            thunk = clone(get(st.names, 0));
+            names0 = clone(st.names);
+            if size(names0) = 0 { return typeError(st, "boxing a named function did not produce a thunk"); };
+            thunk = clone(get(&names0, 0));
             st = simpleTy(st, 0);
             captureTy = st.ty;
             st = emitIntValue(st, 0);
@@ -562,6 +594,8 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
             if st.ok { return typeError(st, "a boxed closure capture cannot contain references"); };
             st = noGhostIn(st, "a boxed closure", a);
             if st.status != 0 { return st; };
+            esc = firstLocalRegionName(&st, a, 0 - 1);
+            if size(esc.bytes) > 0 { return typeError(st, catStrings(catStrings("a boxed closure capture cannot contain a value in ", esc), "; clone it into another region first")); };
             thunk = catStrings(clone(ax.name), "$body");
             if !HashMap::contains(&st.fns, &thunk) {
                 thunk = "";

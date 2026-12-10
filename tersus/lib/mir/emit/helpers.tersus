@@ -1,7 +1,8 @@
-import mir::emit::types { Ctx, Storage, cloneImplName, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, fieldsLayout, functionSymbol, hasDropHelper, hasInt, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, regAggregateText, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, fieldsLayout, functionSymbol, hasDropHelper, hasInt, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, regAggregateText, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, beforeAngle, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout };
 import data::codec::codec { Type };
-import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf };
+import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf, isStorageBox, isStorageList };
+import mir::emit::types { emitStorageRegionKind, dropFnRegionKinds, dropRegionKinds };
 
 fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
     for f in &p.functions {
@@ -14,7 +15,7 @@ fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
     return true;
 };
 
-fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &String, tag: &String) -> List<String> ~ {
+fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &String, tag: &String, extraArgs: &String) -> List<String> ~ {
     out = noStrings();
     if isRegAggregate(cx, t) {
         rt = regAggregateText(cx, t);
@@ -25,26 +26,60 @@ fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &
             argText = clone(rt).then(" ").then(av);
         };
         rv = clone(tag).then("v");
-        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(functionSymbol(implName)).then("(").then(argText).then(")"));
+        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(functionSymbol(implName)).then("(").then(argText).then(extraArgs).then(")"));
         out.push("    store ".then(rt).then(" ").then(rv).then(", ptr ").then(to));
         return out;
     };
-    out.push("    call void ".then(functionSymbol(implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(")"));
+    out.push("    call void ".then(functionSymbol(implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(extraArgs).then(")"));
     return out;
 };
 
+fn dropRegParamDecl(kinds: &List<String>) -> String ~ {
+    out = "";
+    i = 0;
+    while i < size(kinds) [{ affirm i >= 0; }] shrinks size(kinds) - i {
+        out = out.then(", ptr %reg.").then(showInt(i));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
+    out = "";
+    i = 0;
+    while i < count [{ affirm i >= 0; }] shrinks count - i {
+        out = out.then(", ptr %reg.").then(showInt(baseIdx + i));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, fields: &List<Field>) -> Int ~ {
+    total = 0;
+    for f in fields {
+        if needsDrop(types, p, f.ty) {
+            fks = dropRegionKinds(types, p, f.ty);
+            total = total + size(&fks);
+        };
+    };
+    return total;
+};
+
 // The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
-fn dropFieldLines(types: &List<TypeDecl>, p: &Program, variantIndex: Int, fields: &List<Field>, start: Int) -> List<String> ~ {
+fn dropFieldLines(types: &List<TypeDecl>, p: &Program, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
     out = noStrings();
     offset = 0;
     i = 0;
+    curReg = regOffset;
     for f in fields {
         l = layoutOf(types, f.ty);
         offset = roundUp(offset, l.align);
         if needsDrop(types, p, f.ty) {
             reg = "%df".then(showInt(variantIndex)).then(".").then(showInt(i));
             out.push("    ".then(reg).then(" = getelementptr i8, ptr %slot, i64 ").then(showInt(start + offset)));
-            out.push("    call void ".then(dropSymbol(types, f.ty)).then("(ptr ").then(reg).then(")"));
+            fks = dropRegionKinds(types, p, f.ty);
+            out.push("    call void ".then(dropSymbol(types, f.ty)).then("(ptr ").then(reg).then(dropRegSliceArgs(curReg, size(&fks))).then(")"));
+            curReg = curReg + size(&fks);
         };
         offset = offset + l.size;
         i = i + 1;
@@ -56,7 +91,8 @@ fn dropFieldLines(types: &List<TypeDecl>, p: &Program, variantIndex: Int, fields
 // or its elements own. It is called only on a value that is whole: the ownership pass drops nothing that was moved out
 fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
     out = noStrings();
-    out.push("define internal void ".then(dropSymbol(types, t)).then("(ptr %slot) nounwind {"));
+    kinds = dropRegionKinds(types, p, t);
+    out.push("define internal void ".then(dropSymbol(types, t)).then("(ptr %slot").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     arr = sizedArray(t);
     if t is Type::TBoxedClosure {
@@ -89,7 +125,8 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
         out.push("abody:");
         out.push("    %aoff = mul i64 %ai, ".then(showInt(step)));
         out.push("    %ap = getelementptr i8, ptr %slot, i64 %aoff");
-        out.push("    call void ".then(dropSymbol(types, arr.elem)).then("(ptr %ap)"));
+        ek = dropRegionKinds(types, p, arr.elem);
+        out.push("    call void ".then(dropSymbol(types, arr.elem)).then("(ptr %ap").then(dropRegSliceArgs(0, size(&ek))).then(")"));
         out.push("    %anext = add i64 %ai, 1");
         out.push("    br label %ahead");
         out.push("done:");
@@ -109,8 +146,15 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
     dropFn = dropOf(p, n.text);
-    if size(dropFn.bytes) > 0 {
+    baseDrop = beforeAngle(n.text);
+    rkDrop = emitStorageRegionKind(t);
+    isBulkFreeStorage = (isStorageList(p, &baseDrop) || isStorageBox(p, &baseDrop)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
+    selfRegCount = 0;
+    if size(dropFn.bytes) > 0 && !isBulkFreeStorage {
         dl = layoutOf(types, t);
+        dfks = dropFnRegionKinds(p, &dropFn);
+        selfRegCount = size(&dfks);
+        dfExtra = dropRegSliceArgs(0, selfRegCount);
         if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
             slots = dl.size / 8;
             rt = "[".then(showInt(slots)).then(" x i64]");
@@ -120,9 +164,9 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
                 rt = "{ ptr }";
             };
             out.push("    %dv = load ".then(rt).then(", ptr %slot"));
-            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(").then(rt).then(" %dv)"));
+            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
         } else {
-            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(ptr %slot)"));
+            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(ptr %slot").then(dfExtra).then(")"));
         };
     };
     if isEnumKind {
@@ -135,9 +179,11 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
         };
         out.push("    switch i32 %tag, label %done [".then(cases).then(" ]"));
         j = 0;
+        varOff = selfRegCount;
         for v in variants {
             out.push("v".then(showInt(j)).then(":"));
-            for l in dropFieldLines(types, p, j, v.fields, start) { out.push(clone(l)); };
+            for l in dropFieldLines(types, p, j, v.fields, start, varOff) { out.push(clone(l)); };
+            varOff = varOff + variantDropKindCount(types, p, v.fields);
             out.push("    br label %done");
             j = j + 1;
         };
@@ -147,7 +193,7 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
         return out;
     };
     if size(variants) > 0 {
-        for l in dropFieldLines(types, p, 0, get(variants, 0).fields, start) { out.push(clone(l)); };
+        for l in dropFieldLines(types, p, 0, get(variants, 0).fields, start, selfRegCount) { out.push(clone(l)); };
     };
     out.push("    ret void");
     out.push("}");
@@ -158,7 +204,8 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
 fn dropRangeFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
     out = noStrings();
     step = layoutOf(types, t).size;
-    out.push("define internal void ".then(dropRangeSymbol(types, t)).then("(ptr %basep, i64 %count) nounwind {"));
+    kinds = dropRegionKinds(types, p, t);
+    out.push("define internal void ".then(dropRangeSymbol(types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     out.push("    br label %rhead");
     out.push("rhead:");
@@ -168,7 +215,7 @@ fn dropRangeFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List
     out.push("rbody:");
     out.push("    %roff = mul i64 %ri, ".then(showInt(step)));
     out.push("    %rp = getelementptr i8, ptr %basep, i64 %roff");
-    out.push("    call void ".then(dropSymbol(types, t)).then("(ptr %rp)"));
+    out.push("    call void ".then(dropSymbol(types, t)).then("(ptr %rp").then(dropRegSliceArgs(0, size(&kinds))).then(")"));
     out.push("    %rnext = add i64 %ri, 1");
     out.push("    br label %rhead");
     out.push("done:");
@@ -215,11 +262,24 @@ fn dropRangeFunctions(types: &List<TypeDecl>, p: &Program, closed: &List<Type>) 
 // The lines that copy one field of a value at %from into %to, where the field is a value held inline (a word is
 // already copied by the copy of the whole value): a copy the field's type makes itself, which is its `Clone`
 // impl when it has one and the made function of its type when it does not
-fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int) -> List<String> ~ {
+fn variantCloneKindCount(cx: &Ctx, fields: &List<Field>) -> Int ~ {
+    types = &cx.types;
+    total = 0;
+    for f in fields {
+        ct = canonical(types, f.ty);
+        if isAggregate(&ct) {
+            total = total + size(cloneFieldKindsIn(cx, &ct));
+        };
+    };
+    return total;
+};
+
+fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int, regBase: Int) -> List<String> ~ {
     types = &cx.types;
     out = noStrings();
     offset = 0;
     i = 0;
+    regCursor = regBase;
     for f in fields {
         l = layoutOf(types, &f.ty);
         offset = roundUp(offset, l.align);
@@ -228,11 +288,14 @@ fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int
             reg = "%cf".then(showInt(variantIndex)).then(".").then(showInt(i));
             out.push("    ".then(reg).then("f = getelementptr i8, ptr %from, i64 ").then(showInt(start + offset)));
             out.push("    ".then(reg).then("t = getelementptr i8, ptr %to, i64 ").then(showInt(start + offset)));
+            fCount = size(cloneFieldKindsIn(cx, &ct));
+            fExtra = dropRegSliceArgs(regCursor, fCount);
+            regCursor = regCursor + fCount;
             implName = cloneImplName(cx, ct);
             if implName.ok {
-                for cl in emitCloneImplCall(cx, &ct, &implName.text, clone(reg).then("t"), clone(reg).then("f"), &reg) { out.push(clone(cl)); };
+                for cl in emitCloneImplCall(cx, &ct, &implName.text, clone(reg).then("t"), clone(reg).then("f"), &reg, &fExtra) { out.push(clone(cl)); };
             } else {
-                out.push("    call void ".then(cloneSymbol(types, ct)).then("(ptr ").then(reg).then("t, ptr ").then(reg).then("f)"));
+                out.push("    call void ".then(cloneSymbol(types, ct)).then("(ptr ").then(reg).then("t, ptr ").then(reg).then("f").then(&fExtra).then(")"));
             };
         };
         offset = offset + l.size;
@@ -248,7 +311,8 @@ fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int
 fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     types = &cx.types;
     out = noStrings();
-    out.push("define internal void ".then(cloneSymbol(types, t)).then("(ptr noalias writeonly %to, ptr readonly %from) nounwind {"));
+    ckinds = cloneKindsIn(cx, t);
+    out.push("define internal void ".then(cloneSymbol(types, t)).then("(ptr noalias writeonly %to, ptr readonly %from").then(dropRegParamDecl(&ckinds)).then(") nounwind {"));
     out.push("entry:");
     arr = sizedArray(t);
     deepArray = arr.ok && needsDropIn(cx, arr.elem);
@@ -259,6 +323,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     if arr.ok {
         if deepArray {
             step = layoutOf(types, arr.elem).size;
+            aExtra = dropRegSliceArgs(0, size(cloneFieldKindsIn(cx, arr.elem)));
             out.push("    br label %chead");
             out.push("chead:");
             out.push("    %ci = phi i64 [0, %entry], [%cnext, %cbody]");
@@ -270,9 +335,9 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out.push("    %ctp = getelementptr i8, ptr %to, i64 %coff");
             implName = cloneImplName(cx, arr.elem);
             if implName.ok {
-                for cl in emitCloneImplCall(cx, &arr.elem, &implName.text, "%ctp", "%cfp", "%ca") { out.push(clone(cl)); };
+                for cl in emitCloneImplCall(cx, &arr.elem, &implName.text, "%ctp", "%cfp", "%ca", &aExtra) { out.push(clone(cl)); };
             } else {
-                out.push("    call void ".then(cloneSymbol(types, arr.elem)).then("(ptr %ctp, ptr %cfp)"));
+                out.push("    call void ".then(cloneSymbol(types, arr.elem)).then("(ptr %ctp, ptr %cfp").then(&aExtra).then(")"));
             };
             out.push("    %cnext = add i64 %ci, 1");
             out.push("    br label %chead");
@@ -337,11 +402,12 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                     out.push("    %loff = mul i64 %li, ".then(showInt(step)));
                     out.push("    %lfp = getelementptr i8, ptr %base, i64 %loff");
                     out.push("    %ltp = getelementptr i8, ptr %copy, i64 %loff");
+                    lExtra = dropRegSliceArgs(0, size(cloneFieldKindsIn(cx, &elem)));
                     implName = cloneImplName(cx, elem);
                     if implName.ok {
-                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%ltp", "%lfp", "%cl") { out.push(clone(cl)); };
+                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%ltp", "%lfp", "%cl", &lExtra) { out.push(clone(cl)); };
                     } else {
-                        out.push("    call void ".then(cloneSymbol(types, elem)).then("(ptr %ltp, ptr %lfp)"));
+                        out.push("    call void ".then(cloneSymbol(types, elem)).then("(ptr %ltp, ptr %lfp").then(&lExtra).then(")"));
                     };
                     out.push("    %lnext = add i64 %li, 1");
                     out.push("    br label %lhead");
@@ -361,11 +427,12 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 out.push("balloc:");
                 out.push("    %copy = call ptr @tersus_box_new(i64 ".then(showInt(esize)).then(")"));
                 if isAggregate(elem) {
+                    bExtra = dropRegSliceArgs(0, size(cloneFieldKindsIn(cx, &elem)));
                     implName = cloneImplName(cx, elem);
                     if implName.ok {
-                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%copy", "%base", "%cb") { out.push(clone(cl)); };
+                        for cl in emitCloneImplCall(cx, &elem, &implName.text, "%copy", "%base", "%cb", &bExtra) { out.push(clone(cl)); };
                     } else {
-                        out.push("    call void ".then(cloneSymbol(types, elem)).then("(ptr %copy, ptr %base)"));
+                        out.push("    call void ".then(cloneSymbol(types, elem)).then("(ptr %copy, ptr %base").then(&bExtra).then(")"));
                     };
                 } else {
                     if esize > 0 {
@@ -392,9 +459,11 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         };
         out.push("    switch i32 %tag, label %done [".then(cases).then(" ]"));
         j = 0;
+        regCursor = 0;
         for v in variants {
             out.push("v".then(showInt(j)).then(":"));
-            for l in cloneFieldLines(cx, j, v.fields, start) { out.push(clone(l)); };
+            for l in cloneFieldLines(cx, j, v.fields, start, regCursor) { out.push(clone(l)); };
+            regCursor = regCursor + variantCloneKindCount(cx, v.fields);
             out.push("    br label %done");
             j = j + 1;
         };
@@ -404,7 +473,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         return out;
     };
     if size(variants) > 0 {
-        for l in cloneFieldLines(cx, 0, get(variants, 0).fields, start) { out.push(clone(l)); };
+        for l in cloneFieldLines(cx, 0, get(variants, 0).fields, start, 0) { out.push(clone(l)); };
     };
     out.push("    ret void");
     out.push("}");

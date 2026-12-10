@@ -1,13 +1,13 @@
 import std::core::types { Option };
 import data::arena::arena { remapNode };
 import data::ast::ast { AstBuiltin, AstNode };
-import data::codec::codec { Token };
+import data::codec::codec { Token, isRegionParamName };
 import data::reader::reader { nameValue, nodeRefs };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::environments { baseIndex, replaceEnvBase };
 import mir::full::read { fieldsEnd };
 import mir::full::records { EnvEntry, entryAt, envEntries, envStart, orderEntries, payloadSlots };
-import mir::full::tokens { appendTokens, decimalText, intToken, integerAt, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, decimalText, intToken, integerAt, name, namesEnd, numberAt, operandEnd, regionEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { sortFunctions };
 import mir::instances::complete { completeInstancesWith, namedInLocals };
 import mir::instances::names { InstanceNameClasses, instanceNameAt };
@@ -36,9 +36,16 @@ fn headerTail(header: &List<Token>) -> List<Token> ~ {
     return sliceTokens(header, at, size(header));
 };
 
+fn valRealSizeCount(snames: &List<String>) -> Int ~ {
+    n = 0;
+    for s in snames { if !isRegionParamName(s) { n = n + 1; }; };
+    return n;
+};
+
 fn generic(f: &FullFunction) -> Bool ~ {
     tail = headerTail(&f.header);
-    return size(monoSection(&tail, "sizeparams")) != 0 || size(monoSection(&tail, "typeparams")) != 0;
+    sp = monoSection(&tail, "sizeparams");
+    return valRealSizeCount(&sp) != 0 || size(monoSection(&tail, "typeparams")) != 0;
 };
 
 fn localType(row: &List<Token>) -> List<Token> ~ {
@@ -106,7 +113,9 @@ fn redirectCall(classes: &InstanceNameClasses, caller: &FullFunction, originals:
     callee = textAt(line, 3); idx = monoFunctionIndex(originals, &callee);
     if idx < 0 || idx >= size(originals) { return unchanged; };
     target = get(originals, idx); tail = headerTail(&target.header);
-    typeParams = monoSection(&tail, "typeparams"); ns = size(monoSection(&tail, "sizeparams"));
+    typeParams = monoSection(&tail, "typeparams");
+    spAll = monoSection(&tail, "sizeparams");
+    ns = valRealSizeCount(&spAll);
     if ns = 0 && size(typeParams) = 0 { return unchanged; };
     count = numberAt(line, 4);
     if count < 0 { return unchanged; };
@@ -312,8 +321,14 @@ fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, names: &List<MonoBi
 
 fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, arena: List<AstNode>) -> InstResult ~ {
     tail = headerTail(&f.header);
-    params = monoSection(&f.header, "params"); typeParams = monoSection(&tail, "typeparams"); sizeParams = monoSection(&tail, "sizeparams");
+    params = monoSection(&f.header, "params"); typeParams = monoSection(&tail, "typeparams"); sizeParamsAll = monoSection(&tail, "sizeparams");
+    sizeParams = []; regionParams = [];
+    for sp in &sizeParamsAll {
+        if isRegionParamName(sp) { regionParams.push(clone(sp)); }
+        else { sizeParams.push(clone(sp)); };
+    };
     kept = []; removed = []; types = []; sizes = []; values = [];
+    for rp in &regionParams { sizes.push(MonoBinding { name: clone(rp), tokens: [word("rsys")] }); };
     for i in 0..size(params) {
         if i < size(params) - size(sizeParams) { kept.push(clone(get(&params, i))); }
         else { removed.push(clone(get(&params, i))); };
@@ -414,8 +429,10 @@ fn roleKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, owned: 
     };
     sizes = [];
     for s in monoSection(&tail, "sizeparams") {
-        k = monoLookup(&sizeBindings, s); if size(k) = 0 { return []; };
-        sizes.push(textAt(&k, 0));
+        if !isRegionParamName(&s) {
+            k = monoLookup(&sizeBindings, s); if size(k) = 0 { return []; };
+            sizes.push(textAt(&k, 0));
+        };
     };
     return [MonoKey { name: fname, types: types, sizes: sizes }];
 };
@@ -465,7 +482,227 @@ fn completed(classes: &InstanceNameClasses, p: FullProgram, named: &HashMap<Stri
     return FullProgram { types: types, ..p };
 };
 
+fn tokensHaveRegionOrAllocCall(ts: &List<Token>) -> Bool ~ {
+    for t in ts {
+        if !t.quoted && (t.text = "region" || t.text = "blockr") { return true; };
+        if t.quoted && (t.text.startsWith("@") || (t.text.startsWith("<@") && t.text.contains("Allocator>::"))) { return true; };
+    };
+    return false;
+};
+
+fn fnHasRegionOrAllocCall(f: &FullFunction) -> Bool ~ {
+    if tokensHaveRegionOrAllocCall(&f.header) { return true; };
+    for l in &f.locals { if tokensHaveRegionOrAllocCall(&l.tokens) { return true; }; };
+    for b in &f.blocks { for ln in &b.lines { if tokensHaveRegionOrAllocCall(ln) { return true; }; }; };
+    return false;
+};
+
+fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
+        if wordIs(ts, i, "blockr") {
+            innerEnd = typeEnd(ts, i + 1);
+            regEnd = regionEnd(ts, innerEnd);
+            if innerEnd > i + 1 && regEnd > innerEnd && regEnd <= size(ts) {
+                out.push(word("block"));
+                out = appendTokens(out, eraseRegionTokens(sliceTokens(ts, i + 1, innerEnd)));
+                i = regEnd;
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else if wordIs(ts, i, "named") && i + 2 < size(ts) {
+            n = numberAt(ts, i + 2);
+            if n > 0 {
+                scan = i + 3;
+                hasReg = false;
+                nonReg = 0;
+                for k in 0..n {
+                    if wordIs(ts, scan, "region") { hasReg = true; } else { nonReg = nonReg + 1; };
+                    scan = argEnd(ts, scan);
+                };
+                if hasReg && scan > i + 2 && scan <= size(ts) {
+                    out.push(clone(get(ts, i)));
+                    out.push(clone(get(ts, i + 1)));
+                    out.push(intToken(nonReg));
+                    p = i + 3;
+                    for k in 0..n {
+                        end = argEnd(ts, p);
+                        if !wordIs(ts, p, "region") && end > p && end <= size(ts) {
+                            out = appendTokens(out, eraseRegionTokens(sliceTokens(ts, p, end)));
+                        };
+                        p = end;
+                    };
+                    i = scan;
+                } else {
+                    out.push(clone(get(ts, i)));
+                    i = i + 1;
+                };
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else if wordIs(ts, i, "sizeparams") && i + 1 < size(ts) {
+            c = numberAt(ts, i + 1);
+            if c >= 0 && i + 2 + c <= size(ts) {
+                kept = [];
+                for k in 0..c {
+                    sn = textAt(ts, i + 2 + k);
+                    if !isRegionParamName(&sn) { kept.push(clone(get(ts, i + 2 + k))); };
+                };
+                out.push(word("sizeparams")); out.push(intToken(size(kept)));
+                for kt in &kept { out.push(clone(kt)); };
+                i = i + 2 + c;
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn valNextLocalId(locals: &List<FullRecord>) -> Int ~ {
+    mx = 1;
+    for d in locals {
+        id = integerAt(&d.tokens, 1).unwrapOr(0 - 1);
+        if id >= mx { mx = id + 1; };
+    };
+    return mx;
+};
+
+fn eraseRegionCallsInFn(classes: &InstanceNameClasses, f: FullFunction) -> FullFunction ~ {
+    // Strip region tokens from header & locals and collect type-name renames (e.g. Slab<Int, a> -> Slab<Int>)
+    named = namedTypes(classes, monoReturn(&f), 0, collectLocals(classes, &f, []));
+    renames = [];
+    for b in &named {
+        er = eraseRegionTokens(&b.tokens);
+        newName = instanceNameAt(classes, &er, 0);
+        if newName != b.name { renames = monoBind(renames, clone(b.name), [name(newName)]); };
+    };
+    header = monoRenameVariantTokens(eraseRegionTokens(&f.header), &renames);
+    locals = [];
+    for d in &f.locals {
+        locals.push(FullRecord { name: clone(d.name), tokens: monoRenameVariantTokens(eraseRegionTokens(&d.tokens), &renames) });
+    };
+    nextLid = valNextLocalId(&locals);
+    blocks = [];
+    for b in &f.blocks {
+        newLines = [];
+        for line in &b.lines {
+            l = monoRenameLine(line, [], &renames);
+            handled = false;
+            if wordIs(&l, 0, "call") && wordIs(&l, 1, "const") && wordIs(&l, 2, "fn") {
+                callee = textAt(&l, 3);
+                if callee.startsWith("<@") && callee.contains("Allocator>::") {
+                    argc = numberAt(&l, 4);
+                    if argc >= 1 {
+                        ops = [];
+                        at = 5;
+                        okOps = true;
+                        for k in 0..argc {
+                            e = operandEnd(&l, at);
+                            if e <= at || e > size(&l) { okOps = false; }
+                            else { ops.push(sliceTokens(&l, at, e)); at = e; };
+                        };
+                        if okOps && at + 2 = size(&l) {
+                            destStr = textAt(&l, at);
+                            nextStr = textAt(&l, at + 1);
+                            isAlloc = callee.endsWith("::alloc");
+                            isResize = callee.endsWith("::resize");
+                            isFree = callee.endsWith("::free");
+                            if isFree && size(&ops) = 2 {
+                                freeLine = appendTokens(appendTokens([word("assign"), word(destStr), word("listop"), word("addrFree"), intToken(2)], get(&ops, 0)), get(&ops, 1));
+                                newLines.push(freeLine);
+                                newLines.push([word("goto"), word(nextStr)]);
+                                handled = true;
+                            } else if (isAlloc && size(&ops) = 1) || (isResize && size(&ops) = 3) {
+                                // Dest local has type `named "Tuple2" 2 type addr T type block T`
+                                destTy = [];
+                                for dl in &locals { if textAt(&dl.tokens, 1) = destStr { destTy = localType(&dl.tokens); }; };
+                                elemTy = [word("int")];
+                                if wordIs(&destTy, 0, "named") && wordIs(&destTy, 3, "type") && wordIs(&destTy, 4, "addr") {
+                                    ee = typeEnd(&destTy, 5);
+                                    if ee > 5 && ee <= size(&destTy) { elemTy = sliceTokens(&destTy, 5, ee); };
+                                };
+                                tAddrId = nextLid; tBlkId = nextLid + 1; nextLid = nextLid + 2;
+                                tAddrStr = String::fromInt(tAddrId); tBlkStr = String::fromInt(tBlkId);
+                                locals.push(FullRecord { name: clone(tAddrStr), tokens: appendTokens([word("local"), intToken(tAddrId), word("none"), word("addr")], &elemTy) });
+                                locals.push(FullRecord { name: clone(tBlkStr), tokens: appendTokens([word("local"), intToken(tBlkId), word("none"), word("block")], &elemTy) });
+                                tupleName = instanceNameAt(classes, &destTy, 0);
+                                if isAlloc && size(&ops) = 1 {
+                                    aLine = appendTokens([word("assign"), intToken(tAddrId), word("listop"), word("addrAlloc"), intToken(1)], get(&ops, 0));
+                                    bLine = appendTokens([word("assign"), intToken(tBlkId), word("listop"), word("blockNew"), intToken(2), word("copy"), intToken(tAddrId)], get(&ops, 0));
+                                    newLines.push(aLine);
+                                    newLines.push(bLine);
+                                } else if isResize && size(&ops) = 3 {
+                                    aLine = appendTokens(appendTokens(appendTokens([word("assign"), intToken(tAddrId), word("listop"), word("addrResize"), intToken(3)], get(&ops, 0)), get(&ops, 1)), get(&ops, 2));
+                                    bLine = appendTokens(appendTokens([word("assign"), intToken(tBlkId), word("listop"), word("blockResized"), intToken(3)], get(&ops, 2)), appendTokens([word("copy"), intToken(tAddrId)], get(&ops, 1)));
+                                    newLines.push(aLine);
+                                    newLines.push(bLine);
+                                };
+                                mkLine = [word("assign"), word(destStr), word("makedata"), name(tupleName), intToken(2), name("0"), word("copy"), intToken(tAddrId), name("1"), word("copy"), intToken(tBlkId)];
+                                newLines.push(mkLine);
+                                newLines.push([word("goto"), word(nextStr)]);
+                                handled = true;
+                            };
+                        };
+                    };
+                };
+            };
+            if !handled { newLines.push(l); };
+        };
+        blocks.push(FullBlock { id: b.id, lines: newLines });
+    };
+    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
+};
+
+fn eraseRegionsForValidation(classes: &InstanceNameClasses, p: FullProgram) -> FullProgram ~ {
+    any = fnHasRegionOrAllocCall(&p.entry);
+    if !any { for f in &p.functions { if fnHasRegionOrAllocCall(f) { any = true; }; }; };
+    if !any { for d in &p.types { if tokensHaveRegionOrAllocCall(&d.tokens) { any = true; }; }; };
+    if !any { for g in &p.generics { if tokensHaveRegionOrAllocCall(&g.tokens) { any = true; }; }; };
+    if !any { return p; };
+    entry = eraseRegionCallsInFn(classes, clone(p.entry));
+    fs = [];
+    for f in &p.functions { fs.push(eraseRegionCallsInFn(classes, clone(f))); };
+    tys = [];
+    for d in &p.types {
+        et = eraseRegionTokens(&d.tokens);
+        tys.push(FullRecord { name: clone(d.name), tokens: et });
+    };
+    gens = [];
+    for g in &p.generics {
+        // Erase `@r` params from genericstruct/genericenum headers and field types
+        ts = &g.tokens;
+        if (wordIs(ts, 0, "genericstruct") || wordIs(ts, 0, "genericenum")) && size(ts) >= 3 {
+            gc = numberAt(ts, 2);
+            if gc > 0 && 3 + gc <= size(ts) {
+                keptPs = [];
+                for k in 0..gc {
+                    pn = textAt(ts, 3 + k);
+                    if !isRegionParamName(&pn) { keptPs.push(clone(get(ts, 3 + k))); };
+                };
+                head = [clone(get(ts, 0)), clone(get(ts, 1)), intToken(size(keptPs))];
+                for kp in &keptPs { head.push(clone(kp)); };
+                tail = eraseRegionTokens(sliceTokens(ts, 3 + gc, size(ts)));
+                gens.push(FullRecord { name: clone(g.name), tokens: appendTokens(head, &tail) });
+            } else {
+                gens.push(FullRecord { name: clone(g.name), tokens: eraseRegionTokens(ts) });
+            };
+        } else {
+            gens.push(FullRecord { name: clone(g.name), tokens: eraseRegionTokens(ts) });
+        };
+    };
+    return completeInstancesWith(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ..p }, classes);
+};
+
 fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> FullProgram ~ {
+    p = eraseRegionsForValidation(classes, p);
     anyGeneric = false;
     for f in &p.functions { if generic(f) { anyGeneric = true; }; };
     if !anyGeneric { return p; };

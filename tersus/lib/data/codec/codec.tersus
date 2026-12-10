@@ -2,11 +2,11 @@ import std::core::types { Option };
 import data::unicode::unicode { parserUnicodeAlphaNum, parserUnicodeLower, parserUnicodeUpper };
 
 fn wireRoles() -> List<String> {
-    return ["Box", "Clone", "Copy", "Deref", "Drop", "Eq", "List"];
+    return ["Allocator", "Box", "BulkFree", "Clone", "Copy", "Deref", "Drop", "Eq", "List"];
 };
 
 fn wireOwnershipRole(role: &String) -> Bool ~ {
-    return indexOf(wireRoles(), clone(role)) >= 0 && role != "List" && role != "Box";
+    return indexOf(wireRoles(), clone(role)) >= 0 && role != "List" && role != "Box" && role != "Allocator" && role != "BulkFree";
 };
 
 struct Token { pub quoted: Bool, pub text: String };
@@ -22,6 +22,35 @@ enum Size { SConst { n: Int }, SAny, SParam { name: String }, SVar { n: Int } };
 
 impl Clone for Size { };
 impl Eq for Size { };
+
+enum Region {
+    RSystem,
+    RParam { name: String },
+    RLocal { id: Int, name: String },
+    RVar { n: Int },
+    RKind { name: String },
+};
+
+impl Clone for Region { };
+impl Eq for Region { };
+
+fn isRegionParamName(name: &String) -> Bool [{ }] [{ }] {
+    return size(name.bytes) > 1 && get(name.bytes, 0) = toByte(64);
+};
+
+fn regionParamBase(name: &String) -> String [{ }] [{ }] {
+    if size(name.bytes) > 1 && get(name.bytes, 0) = toByte(64) { return name.slice(1, size(name.bytes)); };
+    return clone(name);
+};
+
+fn isSuperTraitName(name: &String) -> Bool [{ }] [{ }] {
+    return size(name.bytes) > 1 && get(name.bytes, 0) = toByte(58);
+};
+
+fn superTraitBase(name: &String) -> String [{ }] [{ }] {
+    if size(name.bytes) > 1 && get(name.bytes, 0) = toByte(58) { return name.slice(1, size(name.bytes)); };
+    return clone(name);
+};
 
 struct FnContract { pub names: List<String>, pub requires: List<List<Token>>, pub ensures: List<List<Token>> };
 
@@ -44,7 +73,7 @@ enum Type {
     TRef { inner: Box<Type> },
     TMutRef { inner: Box<Type> },
     TAddr { inner: Box<Type> },
-    TBlock { inner: Box<Type> },
+    TBlock { inner: Box<Type>, region: Region },
     TUninit { inner: Box<Type> },
     TWord { signed: Bool, bits: Int },
     TFnContract { args: List<Type>, ret: Box<Type>, contract: Box<FnContract> },
@@ -220,6 +249,48 @@ fn sizeAt(ts: &List<Token>, pos: Int) -> Parsed<Size> [{ affirm pos >= 0; affirm
     return failed(ts);
 };
 
+fn regionAt(ts: &List<Token>, pos: Int) -> Parsed<Region> [{ affirm pos >= 0; affirm pos < size(ts); }] [{ affirm return.pos > pos; affirm return.pos <= size(ts); }] {
+    w = wordAt(ts, pos);
+    if w.out is Option::None { return failed(ts); };
+    next = w.pos;
+    wv = (w.out as Option::Some).value;
+    if wv = "rsys" { return done(Region::RSystem, next); };
+    if next >= size(ts) { return failed(ts); };
+    if wv = "rparam" {
+        s = nameAt(ts, next);
+        if s.out is Option::None { return failed(ts); };
+        return done(Region::RParam { name: (s.out as Option::Some).value }, s.pos);
+    };
+    if wv = "rkind" {
+        s = nameAt(ts, next);
+        if s.out is Option::None { return failed(ts); };
+        return done(Region::RKind { name: (s.out as Option::Some).value }, s.pos);
+    };
+    if wv = "rvar" {
+        n = intAt(ts, next);
+        if n.out is Option::None { return failed(ts); };
+        return done(Region::RVar { n: (n.out as Option::Some).value }, n.pos);
+    };
+    if wv = "rlocal" {
+        id = intAt(ts, next);
+        if id.out is Option::None || id.pos >= size(ts) { return failed(ts); };
+        s = nameAt(ts, id.pos);
+        if s.out is Option::None { return failed(ts); };
+        return done(Region::RLocal { id: (id.out as Option::Some).value, name: (s.out as Option::Some).value }, s.pos);
+    };
+    return failed(ts);
+};
+
+fn renderRegionForName(r: &Region) -> String [{ }] [{ }] {
+    match r {
+        Region::RSystem => { return "System"; },
+        Region::RParam { name: name } => { return clone(name); },
+        Region::RLocal { id: id, name: name } => { return catStrings(catStrings(clone(name), "#"), String::fromInt(id)); },
+        Region::RVar { n: n } => { return catStrings("?r", String::fromInt(n)); },
+        Region::RKind { name: name } => { return clone(name); },
+    };
+};
+
 fn fnClauseAt(ts: &List<Token>, pos: Int) -> Parsed<List<Token>> [{ affirm pos >= 0; affirm pos <= size(ts); }] [{ affirm return.pos >= pos; affirm return.pos <= size(ts); }] {
     if pos >= size(ts) { return failed(ts); };
     c = countAt(ts, pos);
@@ -367,7 +438,10 @@ fn renderTypeForName(t: &Type, fuel: Int) -> String [{ affirm fuel >= 0; }] [{ }
         Type::TRef { inner: e } => { r = catStrings("&", renderTypeForName(Box::unbox(e), fuel - 1)); },
         Type::TMutRef { inner: e } => { r = catStrings("&mut ", renderTypeForName(Box::unbox(e), fuel - 1)); },
         Type::TAddr { inner: e } => { r = catStrings(catStrings("Addr<", renderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
-        Type::TBlock { inner: e } => { r = catStrings(catStrings("Block<", renderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { r = catStrings(catStrings("Block<", renderTypeForName(Box::unbox(e), fuel - 1)), ">"); }
+            else { r = catStrings(catStrings(catStrings(catStrings("Block<", renderTypeForName(Box::unbox(e), fuel - 1)), ", "), renderRegionForName(rg)), ">"); };
+        },
         Type::TUninit { inner: e } => { r = catStrings(catStrings("Uninit<", renderTypeForName(Box::unbox(e), fuel - 1)), ">"); },
         Type::TWord { signed: signed, bits: bits } => {
             if signed { r = catStrings("I", String::fromInt(bits)); } else { r = catStrings("U", String::fromInt(bits)); };
@@ -430,9 +504,16 @@ fn typeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; affirm
         if kw = "list" { return done(Type::TList { elem: Box::new(ev) }, e.pos); };
         if kw = "box" { return done(Type::TBox { inner: Box::new(ev) }, e.pos); };
         if kw = "mutref" { return done(Type::TMutRef { inner: Box::new(ev) }, e.pos); };
-        if kw = "block" { return done(Type::TBlock { inner: Box::new(ev) }, e.pos); };
+        if kw = "block" { return done(Type::TBlock { inner: Box::new(ev), region: Region::RSystem }, e.pos); };
         if kw = "uninit" { return done(Type::TUninit { inner: Box::new(ev) }, e.pos); };
         return done(Type::TRef { inner: Box::new(ev) }, e.pos);
+    };
+    if kw = "blockr" {
+        e = typeAt(ts, next);
+        if e.out is Option::None || e.pos >= size(ts) { return failed(ts); };
+        rg = regionAt(ts, e.pos);
+        if rg.out is Option::None { return failed(ts); };
+        return done(Type::TBlock { inner: Box::new((e.out as Option::Some).value), region: (rg.out as Option::Some).value }, rg.pos);
     };
     if kw = "array" {
         e = typeAt(ts, next);
@@ -465,6 +546,11 @@ fn typeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; affirm
                 if sz.out is Option::None { return failed(ts); };
                 parts.push(renderSizeForName((sz.out as Option::Some).value));
                 p = sz.pos;
+            } else if w2v = "region" {
+                rg = regionAt(ts, w2.pos);
+                if rg.out is Option::None { return failed(ts); };
+                parts.push(renderRegionForName((rg.out as Option::Some).value));
+                p = rg.pos;
             } else {
                 if w2v != "type" { return failed(ts); };
                 a = typeAt(ts, w2.pos);
@@ -715,6 +801,16 @@ fn printSize(s: &Size) -> Int [{ }] [{ }] {
     };
 };
 
+fn printRegion(r: &Region) -> Int [{ }] [{ }] {
+    match r {
+        Region::RSystem => { return " rsys".print(); },
+        Region::RParam { name: name } => { return " rparam".print() + printName(name); },
+        Region::RLocal { id: id, name: name } => { return " rlocal".print() + printInt(id) + printName(name); },
+        Region::RVar { n: n } => { return " rvar".print() + printInt(n); },
+        Region::RKind { name: name } => { return " rkind".print() + printName(name); },
+    };
+};
+
 fn printFnClauses(clauses: &List<List<Token>>) -> Int [{ }] [{ }] {
     n = printInt(size(clauses));
     for clause in &clauses {
@@ -792,7 +888,10 @@ fn printTypeWith(t: &Type, listTokens: Bool) -> Int ~ {
         Type::TRef { inner: e } => { n = " ref".print() + printTypeWith(Box::unbox(e), listTokens); },
         Type::TMutRef { inner: e } => { n = " mutref".print() + printTypeWith(Box::unbox(e), listTokens); },
         Type::TAddr { inner: e } => { n = " addr".print() + printTypeWith(Box::unbox(e), listTokens); },
-        Type::TBlock { inner: e } => { n = " block".print() + printTypeWith(Box::unbox(e), listTokens); },
+        Type::TBlock { inner: e, region: rg } => {
+            if rg is Region::RSystem { n = " block".print() + printTypeWith(Box::unbox(e), listTokens); }
+            else { n = " blockr".print() + printTypeWith(Box::unbox(e), listTokens) + printRegion(rg); };
+        },
         Type::TUninit { inner: e } => { n = " uninit".print() + printTypeWith(Box::unbox(e), listTokens); },
         Type::TWord { signed: signed, bits: bits } => {
             w = " u32";

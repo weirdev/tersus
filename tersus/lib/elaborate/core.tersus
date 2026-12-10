@@ -1,6 +1,6 @@
-import data::codec::codec { catStrings };
+import data::codec::codec { catStrings, isRegionParamName, regionParamBase };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // TupleN for N from 0 to 32 is a struct with parameters T0..T(N-1) and fields 0..N-1; -1 for any other name
 fn tupleArity(base: &String) -> Int ~ {
@@ -53,11 +53,14 @@ fn instanceFields(st: St, params: &List<String>, args: &List<Int>, types: &List<
     while i < size(params) [{ affirm i >= 0; affirm size(params) = size(args); }] shrinks size(params) - i {
         p = get(params, i);
         a = get(args, i);
-        if isSize(st, a) && !isTypeName(p) {
+        if isSize(st, a) && !isTypeName(p) && !isRegionParamName(p) {
+            sizeNames.push(clone(p));
+            sizes.push(a);
+        } else if isRegion(st, a) && isRegionParamName(p) {
             sizeNames.push(clone(p));
             sizes.push(a);
         } else {
-            if !isSize(st, a) && isTypeName(p) {
+            if !isSize(st, a) && !isRegion(st, a) && isTypeName(p) {
                 typeNames.push(clone(p));
                 given.push(a);
             } else {
@@ -196,10 +199,25 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
     return St { storeCache: HashMap::new(), ..st };
 };
 
+fn regionInScope(st: St, r: Int) -> St ~ {
+    rr = resolve(st, r);
+    x = tyAt(st, rr);
+    if x.kind != 31 { return st; };
+    if x.name = "ctx" || x.name = "Self" || x.name = "$r" || indexIn(&st.regionScope, &x.name) >= 0 { return st; };
+    // Check if an active `with` local has this name
+    for locTy in &st.activeLocals {
+        if locTy >= 0 && locTy < size(st.tys) && get(st.tys, locTy).name = x.name { return st; };
+    };
+    return typeError(st, catStrings(catStrings(clone(x.name), " is not a region in scope: declare "), catStrings(clone(x.name), ": Alloc or open it with `with`")));
+};
+
 fn argKnown(st: St, p: &String, a: Int, name: &String) -> St ~ {
     if isSize(st, a) {
         if kindOf(st, a) = 22 { return sizeInScope(st, a); };
         return st;
+    };
+    if isRegion(st, a) {
+        return regionInScope(st, a);
     };
     st = zonk(st, a);
     t = st.ty;
@@ -424,6 +442,10 @@ fn instanceTypeWithFields(st: St, base: &String, params: &List<String>, fieldTys
             st = freshVar(st);
             typeNames.push(clone(p));
             types.push(st.ty);
+        } else if isRegionParamName(p) {
+            st = freshRegion(st);
+            sizeNames.push(clone(p));
+            sizes.push(st.ty);
         } else {
             st = freshSize(st);
             sizeNames.push(clone(p));
@@ -644,22 +666,34 @@ fn hasFunction(st: &St, t: Int) -> Bool ~ {
 
 fn isListTy(st: &St, t: Int) -> Bool ~ {
     if t < 0 || t >= size(st.tys) { return false; };
-    return get(st.tys, t).kind = 4 && size(get(st.tys, t).args) = 1 && isProtocolName(st, "List", &get(st.tys, t).name) && !isSize(st, get(&get(st.tys, t).args, 0));
+    x = get(st.tys, t);
+    if x.kind != 4 || !isProtocolName(st, "List", &x.name) { return false; };
+    n = size(&x.args);
+    if n = 1 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)); };
+    if n = 2 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)) && isRegion(st, get(&x.args, 1)); };
+    return false;
 };
 
 fn isBoxTy(st: &St, t: Int) -> Bool ~ {
     if t < 0 || t >= size(st.tys) { return false; };
-    return get(st.tys, t).kind = 4 && size(get(st.tys, t).args) = 1 && isProtocolName(st, "Box", &get(st.tys, t).name) && !isSize(st, get(&get(st.tys, t).args, 0));
+    x = get(st.tys, t);
+    if x.kind != 4 || !isProtocolName(st, "Box", &x.name) { return false; };
+    n = size(&x.args);
+    if n = 1 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)); };
+    if n = 2 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)) && isRegion(st, get(&x.args, 1)); };
+    return false;
 };
 
 fn checkType(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
     if isListTy(st, t) {
+        if size(x.args) >= 2 { st = regionInScope(st, nth(&x.args, 1)); if st.status != 0 { return st; }; };
         st = noGhostIn(st, "a list", nth(&x.args, 0));
         return checkType(st, nth(&x.args, 0));
     };
     if isBoxTy(st, t) {
+        if size(x.args) >= 2 { st = regionInScope(st, nth(&x.args, 1)); if st.status != 0 { return st; }; };
         inner = tyAt(st, nth(&x.args, 0));
         if inner.kind = 6 && kindOf(st, nth(&inner.args, 1)) = 21 {
             st = checkType(st, nth(&inner.args, 0));
@@ -674,7 +708,11 @@ fn checkType(st: St, t: Int) -> St ~ {
         return typeCtors(st, &name);
     };
     if x.kind = 5 { return ctorInfo(st, &x.name); };
-    if x.kind = 7 || x.kind = 8 { return addressable(st, nth(&x.args, 0)); };
+    if x.kind = 7 { return addressable(st, nth(&x.args, 0)); };
+    if x.kind = 8 {
+        if size(x.args) >= 2 { st = regionInScope(st, nth(&x.args, 1)); if st.status != 0 { return st; }; };
+        return addressable(st, nth(&x.args, 0));
+    };
     if x.kind = 9 {
         st = noGhostIn(st, "an Uninit", nth(&x.args, 0));
         return checkType(st, nth(&x.args, 0));

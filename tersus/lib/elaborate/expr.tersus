@@ -1,13 +1,13 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstStatement, AstValue };
-import data::codec::codec { catStrings, wireOwnershipRole };
+import data::codec::codec { catStrings, wireOwnershipRole, isRegionParamName };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin };
 import elaborate::calls { scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
 import elaborate::check { checkStatements, fnSigOf, mentionsParameter };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, fieldOf, hasColons, hasFunction, holdsGhost, holdsRef, isBoxTy, isListTy, isTuple, literalOk, mayHoldRef, ownsHeap, readField, splitVariantName, tupleType, typeCtors, unrefOf };
-import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitSize, emitType, emitVal, emitValidations, emitVar };
+import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, addTy, argAt, arrayTy, beginTry, boxTy, builtinKindAt, builtinValueAt, endTry, expect, fail, firstText, fnTy, freshSize, freshVar, indexIn, instanceName, intText, isSize, joinWith, kindOf, listTy, maxInt, namedTy, notModelled, nth, ownedParameter, parameterOwner, parametersClone, productFits, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
+import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, instanceName, intText, isRegion, isSize, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, parameterOwner, parametersClone, productFits, rLocal, rParam, rSystem, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
 import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, implFunctionName, isClosureExpr, isClosureValue, ownerOfValue, pairKey, ownerThroughTrait, primitiveTraitCall, resolveAssociated, synthesizeClosure, templateCall, traitArguments, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
@@ -378,13 +378,25 @@ fn branchType(st: St, a: Int, b: Int) -> St ~ {
         if size(xt.args) < 1 || size(yt.args) < 1 { return typeError(st, "a List type has no element type"); };
         st = branchType(st, get(xt.args, 0), get(yt.args, 0));
         if st.status != 0 { return st; };
-        return listTy(st, st.ty);
+        elemT = st.ty;
+        if size(xt.args) >= 2 && size(yt.args) >= 2 {
+            st = expect(st, "branch result", get(xt.args, 1), get(yt.args, 1));
+            if st.status != 0 { return st; };
+            return listTyIn(st, elemT, get(xt.args, 1));
+        };
+        return listTy(st, elemT);
     };
     if isBoxTy(st, x) && isBoxTy(st, y) {
         if size(xt.args) < 1 || size(yt.args) < 1 { return typeError(st, "a Box type has no element type"); };
         st = branchType(st, get(xt.args, 0), get(yt.args, 0));
         if st.status != 0 { return st; };
-        return boxTy(st, st.ty);
+        innerT = st.ty;
+        if size(xt.args) >= 2 && size(yt.args) >= 2 {
+            st = expect(st, "branch result", get(xt.args, 1), get(yt.args, 1));
+            if st.status != 0 { return st; };
+            return boxTyIn(st, innerT, get(xt.args, 1));
+        };
+        return boxTy(st, innerT);
     };
     st = expect(st, "branch result", x, y);
     return withTy(st, x);
@@ -911,7 +923,8 @@ fn inferBoxNew(st: St, args: &List<Int>) -> St ~ {
     st = inferExpr(st, nth(args, 0));
     if st.status != 0 { return st; };
     x = clone(st.te);
-    st = boxTy(st, head(&x.types));
+    st = freshRegion(st);
+    st = boxTyIn(st, head(&x.types), st.ty);
     t = st.ty;
     callArgs = [x.node];
     st = emitBuiltinCall(st, "NewBox", &callArgs);
@@ -946,7 +959,9 @@ fn inferEmptyArray(st: St, args: &List<Int>) -> St ~ {
     elem = st.ty;
     st = simpleTy(st, 21);
     st = arrayTy(st, elem, st.ty);
-    st = boxTy(st, st.ty);
+    arrTy = st.ty;
+    st = freshRegion(st);
+    st = boxTyIn(st, arrTy, st.ty);
     t = st.ty;
     callArgs = [];
     st = emitBuiltinCall(st, "NewEmptyArray", &callArgs);
@@ -1067,7 +1082,7 @@ fn permissionType(st: St, key: &String, t0: Int) -> St ~ {
 };
 
 fn takesNoPermission(key: &String) -> Bool ~ {
-    return isAddressKey(key) || key = "BlockExtent";
+    return isAddressKey(key) || key = "BlockExtent" || key = "BlockAllocator" || key = "BlockFresh";
 };
 
 // What is known of a permission, in an expression of the validator (a define); in code it is not a value there is
@@ -1144,6 +1159,10 @@ fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
     arg0 = get(inferred0, 0);
     st = zonk(st, head(&arg0.types));
     argTy = st.ty;
+    esc = firstLocalRegionName(&st, argTy, 0 - 1);
+    if size(esc.bytes) > 0 {
+        return typeError(st, catStrings(catStrings("Thread::spawn cannot capture a value in ", esc), "; clone it into another region first"));
+    };
     x = tyAt(st, argTy);
     owner = "";
     if x.kind = 12 {
@@ -1548,7 +1567,190 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     return typed(st, st.nid, t, &inferred);
 };
 
+fn isLocalAllocatorOp(name: &String) -> Bool ~ {
+    return name.contains("Allocator>::") && !name.startsWith("<std$core$ownership$System as ") && (name.endsWith("::alloc") || name.endsWith("::resize") || name.endsWith("::free"));
+};
+
+fn allocatorArgVarName(st: &St, nid: Int) -> String ~ {
+    if nid < 0 { return ""; };
+    if isVar(st, nid) { return varName(st, nid); };
+    e = exprOf(st, nid);
+    if e is AstExpression::F {
+        fe = e as AstExpression::F;
+        hb = headBuiltin(st, fe.f);
+        if hb is AstBuiltin::Primitive && (hb as AstBuiltin::Primitive).name = "Borrow" {
+            xs = listItems(&st.nodes, fe.xs);
+            if size(&xs) = 1 && isVar(st, nth(&xs, 0)) {
+                return varName(st, nth(&xs, 0));
+            };
+        };
+    };
+    return "";
+};
+
+fn callLocalAllocatorScoped(st: St, name: String, rawArg0: Int, inferred: &List<TE>) -> St ~ {
+    rname = allocatorArgVarName(&st, rawArg0);
+    if size(rname.bytes) = 0 {
+        return fail(st, "Type error: allocator operations on a local allocator require an active with block for that allocator");
+    };
+    locReg = activeLocalRegionFor(&st, &rname);
+    if locReg < 0 {
+        return fail(st, catStrings(catStrings("Type error: allocator operation on ", rname), " requires an active with block for that allocator"));
+    };
+    if !HashMap::contains(&st.fns, &name) {
+        return callResolved(st, name, inferred);
+    };
+    savedFnTy = HashMap::lookup(&st.fns, &name, 0 - 1);
+    st = rebrandSelfRegion(st, savedFnTy, locReg);
+    rebrandedFnTy = st.ty;
+    st.fns.insert(clone(name), rebrandedFnTy);
+    st = callResolved(st, clone(name), inferred);
+    st.fns.insert(name, savedFnTy);
+    return st;
+};
+
+fn activeLocalRegionFor(st: &St, name: &String) -> Int ~ {
+    i = size(st.activeLocals) - 1;
+    while i >= 0 [{ affirm i < size(st.activeLocals); }] shrinks i + 1 {
+        locTy = get(st.activeLocals, i);
+        if locTy >= 0 && locTy < size(st.tys) && get(st.tys, locTy).name = clone(name) { return locTy; };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+
+fn rebrandSelfRegion(st: St, t: Int, reg: Int) -> St ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 31 && x.name = "Self" { return withTy(st, reg); };
+    if size(x.args) = 0 { return withTy(st, r); };
+    args = [];
+    changed = false;
+    for a in x.args {
+        if isSize(st, a) {
+            args.push(a);
+        } else {
+            st = rebrandSelfRegion(st, a, reg);
+            if st.ty != a { changed = true; };
+            args.push(st.ty);
+        };
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: args, ..x });
+};
+
+fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> St ~ {
+    allocTrait = protocolName(&st, "Allocator");
+    if size(allocTrait.bytes) = 0 {
+        if HashSet::contains(&st.traits, "std$core$ownership$Allocator") { allocTrait = "std$core$ownership$Allocator"; }
+        else { allocTrait = "Allocator"; };
+    };
+    if rname = "System" {
+        sysType = protocolName(&st, "System");
+        if size(sysType.bytes) = 0 {
+            if HashMap::contains(&st.types, "std$core$ownership$System") { sysType = "std$core$ownership$System"; }
+            else { sysType = "System"; };
+        };
+        noArgs = [];
+        noFields = [];
+        st = emitCtorValue(st, clone(sysType), &noArgs, &noFields);
+        st = emitVal(st, st.nid);
+        ctorF = st.nid;
+        emptyXs = [];
+        st = emitCall(st, ctorF, &emptyXs);
+        ctorCall = st.nid;
+        st = namedTy(st, clone(sysType), []);
+        sysReceiver = TE { node: ctorCall, types: [st.ty] };
+        st = inferDotArgs(st, sysReceiver, args);
+        if st.status != 0 { return st; };
+        inferred = clone(st.tes);
+        sysFnName = implFunctionName(&sysType, &allocTrait, &method);
+        savedSysTy = 0 - 1;
+        didSysRebrand = false;
+        if HashMap::contains(&st.fns, &sysFnName) {
+            savedSysTy = HashMap::lookup(&st.fns, &sysFnName, 0 - 1);
+            st = rSystem(st);
+            sysReg = st.ty;
+            st = rebrandSelfRegion(st, savedSysTy, sysReg);
+            rebrandedSys = st.ty;
+            st.fns.insert(clone(sysFnName), rebrandedSys);
+            didSysRebrand = true;
+        };
+        st = callResolved(st, clone(sysFnName), &inferred);
+        if didSysRebrand {
+            st.fns.insert(sysFnName, savedSysTy);
+        };
+        return st;
+    };
+    // Region parameter `a.alloc(...)` / `a.resize(...)` / `a.free(...)`
+    tfns = HashMap::lookup(&st.traitFns, &allocTrait, []);
+    tfid = traitFnNamed(&st, &tfns, &method);
+    if tfid < 0 {
+        return typeError(st, catStrings(catStrings(catStrings("region ", clone(rname)), " has no Allocator method "), clone(method)));
+    };
+    tf = traitFnOf(&st, tfid);
+    st = fnSigOf(st, tf.ps, tf.sig);
+    fs = clone(st.fnSig);
+    inferred = [];
+    i = 1;
+    while i < size(args) [{ affirm i >= 0; }] ~ {
+        st = inferExpr(st, get(args, i));
+        if st.status != 0 { return st; };
+        inferred.push(clone(st.te));
+        i = i + 1;
+    };
+    // Instantiate method type params (e.g. T in fn alloc<T>) and bind Self -> RParam(rname)
+    if size(fs.ptys) - 1 != size(inferred) {
+        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(rname), "."), clone(method)), catStrings(" takes ", intText(size(fs.ptys) - 1))), catStrings(" arguments, got ", intText(size(inferred)))));
+    };
+    mTypes = clone(fs.types);
+    mSizes = clone(fs.sizes);
+    paramList = [];
+    k = 1;
+    while k < size(fs.ptys) [{ affirm k >= 1; }] ~ {
+        paramList.push(get(fs.ptys, k));
+        k = k + 1;
+    };
+    st = fnTy(st, paramList, fs.rty);
+    rawFnTy = st.ty;
+    st = instantiateGenerics(st, &mSizes, &mTypes, rawFnTy);
+    instTy = st.ty;
+    st = rParam(st, clone(rname));
+    regTy = st.ty;
+    st = rebrandSelfRegion(st, instTy, regTy);
+    instTy2 = st.ty;
+    x = tyAt(&st, instTy2);
+    pts = argsOfFn(&x);
+    checkedArgs = [];
+    j = 0;
+    while j < size(inferred) && j < size(pts) [{ affirm j >= 0; }] ~ {
+        st = coerce(st, get(pts, j), clone(get(inferred, j)));
+        if st.status != 0 { return st; };
+        arg = clone(st.te);
+        st = expect(st, argContext(&method, j + 1), get(pts, j), head(&arg.types));
+        if st.status != 0 { return st; };
+        checkedArgs.push(arg);
+        j = j + 1;
+    };
+    retTy = nth(&x.args, size(x.args) - 1);
+    st = zonk(st, retTy);
+    retZ = st.ty;
+    calleeName = catStrings(catStrings(catStrings("<@", clone(rname)), catStrings(" as ", clone(allocTrait))), catStrings(">::", clone(method)));
+    st = emitVar(st, calleeName);
+    calleeNode = st.nid;
+    argNodes = [];
+    for ca in &checkedArgs { argNodes.push(ca.node); };
+    st = emitCall(st, calleeNode, &argNodes);
+    return typed(st, st.nid, retZ, &checkedArgs);
+};
+
 fn methodCall(st: St, funct: Int, method: String, args: &List<Int>) -> St ~ {
+    if size(args) > 0 && isVar(&st, nth(args, 0)) {
+        rname = varName(&st, nth(args, 0));
+        if (rname = "System" || indexIn(&st.regionScope, &rname) >= 0) && (method = "alloc" || method = "resize" || method = "free") && scopeLookup(&st, &rname) < 0 {
+            return regionMethodCall(st, rname, method, args);
+        };
+    };
     st = inferExpr(st, nth(args, 0));
     if st.status != 0 { return st; };
     receiver = clone(st.te);
@@ -1608,7 +1810,11 @@ fn methodCall(st: St, funct: Int, method: String, args: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
     inferred = clone(st.tes);
     if size(ownedParameter(&owner).bytes) > 0 { st = throughTrait(st, funct, &owner, &method); };
-    return callResolved(st, name, &inferred);
+    if isLocalAllocatorOp(&name) {
+        raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
+        return callLocalAllocatorScoped(st, name, raw0, &inferred);
+    };
+    return callResolved(st, clone(name), &inferred);
 };
 
 fn inferDotArgs(st: St, receiver: TE, args: &List<Int>) -> St ~ {
@@ -1815,7 +2021,12 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         st = ownerThroughTrait(st, &path, &fns, &function, &ats);
         if st.status != 0 { return st; };
         owner = firstText(&st.names);
-        return callResolved(st, implFunctionName(&owner, &path, &function), &inferred);
+        implFn = implFunctionName(&owner, &path, &function);
+        if isLocalAllocatorOp(&implFn) {
+            raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
+            return callLocalAllocatorScoped(st, implFn, raw0, &inferred);
+        };
+        return callResolved(st, implFn, &inferred);
     };
     if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
         st = inferAll(st, args);
@@ -1823,7 +2034,12 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         inferred = clone(st.tes);
         st = resolveAssociated(st, &path, &function);
         if st.status != 0 { return st; };
-        return callResolved(st, firstText(&st.names), &inferred);
+        assocFn = firstText(&st.names);
+        if isLocalAllocatorOp(&assocFn) {
+            raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
+            return callLocalAllocatorScoped(st, assocFn, raw0, &inferred);
+        };
+        return callResolved(st, assocFn, &inferred);
     };
     if funct < 0 {
         st = emitVar(st, catStrings(catStrings(path, "::"), function));
@@ -2168,6 +2384,9 @@ fn emitCtorValue(st: St, name: String, args: &List<Int>, fields: &List<String>) 
         if isSize(&st, a) {
             st = emitSize(st, a);
             st = emit(st, AstNode::Arg { value: AstArg::ArgSize { s: st.nid } });
+        } else if isRegion(&st, a) {
+            st = emitRegion(st, a);
+            st = emit(st, AstNode::Arg { value: AstArg::ArgRegion { r: st.nid } });
         } else {
             st = emitType(st, a);
             st = emit(st, AstNode::Arg { value: AstArg::ArgType { t: st.nid } });
@@ -2682,8 +2901,10 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
     x = tyAt(st, instantiated);
     if x.kind != 14 { return typeError(st, catStrings(name, " is not a function")); };
     pts = argsOfFn(&x);
-    if size(pts) - size(names) != size(inferred) {
-        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - size(names))), " arguments, got "), intText(size(inferred))));
+    realSizeCount = 0;
+    for nm in names { if !isRegionParamName(nm) { realSizeCount = realSizeCount + 1; }; };
+    if size(pts) - realSizeCount != size(inferred) {
+        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - realSizeCount)), " arguments, got "), intText(size(inferred))));
     };
     out = [];
     i = 0;
@@ -2697,7 +2918,18 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         atz = st.ty;
         pk = kindOf(st, ptz);
         ak = kindOf(st, atz);
-        if (pk = 10 && (ak = 10 || ak = 11)) || (pk = 11 && ak = 11) {
+        preserveRefReg = HashSet::contains(&st.traitWrappers, &st.current) || (name.endsWith("::clone") && name.contains("Clone"));
+        if pk = 10 && (ak = 10 || ak = 11) {
+            if !preserveRefReg {
+                prevIg = st.ignoreRegions;
+                p0 = argAt(st, ptz, 0);
+                a0 = argAt(st, atz, 0);
+                st = expect(St { ignoreRegions: true, ..st }, argContext(&name, i + 1), p0, a0);
+                st = St { ignoreRegions: prevIg, ..st };
+            } else {
+                st = expect(st, argContext(&name, i + 1), argAt(st, ptz, 0), argAt(st, atz, 0));
+            };
+        } else if pk = 11 && ak = 11 {
             st = expect(st, argContext(&name, i + 1), argAt(st, ptz, 0), argAt(st, atz, 0));
             if pk = 11 { st = checkCallWrites(st, arg.node); };
         } else {
@@ -2720,6 +2952,11 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
                 st = typed(st, st.nid, ptz, &children);
                 st = copyExpressionOrigins(st, sourceNode, st.te.node);
                 arg = clone(st.te);
+            } else if pk = 10 && !preserveRefReg {
+                prevIg = st.ignoreRegions;
+                pu = unrefOf(st, ptz);
+                st = expect(St { ignoreRegions: true, ..st }, argContext(&name, i + 1), pu, atz);
+                st = St { ignoreRegions: prevIg, ..st };
             } else {
                 st = expect(st, argContext(&name, i + 1), unrefOf(st, ptz), atz);
             };
@@ -2731,10 +2968,19 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
     given = [];
     j = 0;
     while j < size(names) && j < size(vars) [{ affirm j >= 0; }] ~ {
-        st = zonk(st, get(vars, j));
-        st = sizeArgument(st, &name, &get(names, j), st.ty);
-        if st.status != 0 { return st; };
-        given.push(st.nid);
+        if isRegionParamName(&get(names, j)) {
+            st = zonk(st, get(vars, j));
+            if kindOf(st, st.ty) = 33 {
+                st = activeContextRegion(st);
+                ctxReg = st.ty;
+                st = defaultRegions(st, get(vars, j), ctxReg);
+            };
+        } else {
+            st = zonk(st, get(vars, j));
+            st = sizeArgument(st, &name, &get(names, j), st.ty);
+            if st.status != 0 { return st; };
+            given.push(st.nid);
+        };
         j = j + 1;
     };
     k = 0;

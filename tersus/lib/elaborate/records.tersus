@@ -1,8 +1,8 @@
 import std::core::types { Option };
 import data::ast::ast { AstBody, AstExpression, AstName, AstNode, AstProof, AstSignature, AstValue };
-import data::codec::codec { Size, Type, sizeAt, typeAt, wordAt };
+import data::codec::codec { Size, Region, Type, sizeAt, regionAt, typeAt, wordAt, isRegionParamName };
 import data::reader::reader { nameValue, nodeKind, nodeRefs };
-import elaborate::state { St, TE, Ty, addTy, arrayTy, boxTy, fnContractSuffix, fnTy, fnTyWithContract, listTy, namedTy, notModelled, nth, simpleTy, sizeConst, wordTy, wrapTy };
+import elaborate::state { St, TE, Ty, addTy, activeContextRegion, arrayTy, boxTy, fnContractSuffix, fnTy, fnTyWithContract, listTy, namedTy, noGeneric, notModelled, nth, rKind, rLocal, rParam, rSystem, simpleTy, sizeConst, wordTy, wrapTy };
 
 // The elements of a list record of an arena, in order
 fn listItems(nodes: &List<AstNode>, start: Int) -> List<Int> ~ {
@@ -47,6 +47,42 @@ fn codecSizeAt(nodes: &List<AstNode>, id: Int) -> Size ~ {
     node = nodeIn(nodes, id);
     if node is AstNode::Size { return clone((node as AstNode::Size).value); };
     return Size::SAny;
+};
+
+fn codecRegionAt(nodes: &List<AstNode>, id: Int) -> Region ~ {
+    node = nodeIn(nodes, id);
+    if node is AstNode::Region { return clone((node as AstNode::Region).value); };
+    return Region::RSystem;
+};
+
+fn codecRegion(st: St, r: &Region) -> St ~ {
+    match r {
+        Region::RSystem => { return rSystem(st); },
+        Region::RParam { name: name } => {
+            if size(name.bytes) = 0 { return activeContextRegion(st); };
+            // If `name` matches an active `with` local region in scope, resolve to its rigid RLocal brand!
+            i = size(st.activeLocals) - 1;
+            while i >= 0 [{ affirm i < size(st.activeLocals); }] shrinks i + 1 {
+                locTy = get(st.activeLocals, i);
+                if locTy >= 0 && locTy < size(st.tys) && get(st.tys, locTy).name = clone(name) {
+                    return St { ty: locTy, ..st };
+                };
+                i = i - 1;
+            };
+            return rParam(st, clone(name));
+        },
+        Region::RLocal { id: id, name: name } => {
+            i = size(st.activeLocals) - 1;
+            while i >= 0 [{ affirm i < size(st.activeLocals); }] shrinks i + 1 {
+                locTy = get(st.activeLocals, i);
+                if locTy >= 0 && locTy < size(st.tys) && get(st.tys, locTy).n = id { return St { ty: locTy, ..st }; };
+                i = i - 1;
+            };
+            return rLocal(st, id, clone(name), 0);
+        },
+        Region::RVar { n: n } => { return addTy(st, Ty { kind: 33, name: "", args: [], n: n, flag: false, sizes: [], types: [] }); },
+        Region::RKind { name: name } => { return rKind(st, clone(name)); },
+    };
 };
 
 fn codecSize(st: St, s: &Size) -> St ~ {
@@ -102,6 +138,13 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
                     st = codecSize(st, &sv);
                     args.push(st.ty);
                     p = s.pos;
+                } else if (w.out as Option::Some).value = "region" {
+                    rg = regionAt(argTokens, w.pos);
+                    if rg.out is Option::None { return notModelled(st, "a region the data does not give whole"); };
+                    rgv = (rg.out as Option::Some).value;
+                    st = codecRegion(st, &rgv);
+                    args.push(st.ty);
+                    p = rg.pos;
                 } else {
                     a = typeAt(argTokens, w.pos);
                     if a.out is Option::None { return notModelled(st, "a type the data does not give whole"); };
@@ -109,6 +152,26 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
                     st = fromCodec(st, &av);
                     args.push(st.ty);
                     p = a.pos;
+                };
+            };
+            // Fill any omitted trailing region parameter(s) from the active context region
+            if HashMap::contains(&st.generics, base) {
+                gParams = HashMap::lookup(&st.generics, base, noGeneric()).params;
+                if size(args) < size(gParams) {
+                    allTrailingRegions = true;
+                    idx = size(args);
+                    while idx < size(gParams) [{ affirm idx >= 0; }] shrinks size(gParams) - idx {
+                        if !isRegionParamName(get(&gParams, idx)) { allTrailingRegions = false; };
+                        idx = idx + 1;
+                    };
+                    if allTrailingRegions {
+                        idx2 = size(args);
+                        while idx2 < size(gParams) [{ affirm idx2 >= 0; }] shrinks size(gParams) - idx2 {
+                            st = activeContextRegion(st);
+                            args.push(st.ty);
+                            idx2 = idx2 + 1;
+                        };
+                    };
                 };
             };
             return namedTy(st, clone(base), args);
@@ -123,7 +186,12 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
         Type::TRef { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 10, st.ty); },
         Type::TMutRef { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 11, st.ty); },
         Type::TAddr { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 7, st.ty); },
-        Type::TBlock { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 8, st.ty); },
+        Type::TBlock { inner: e, region: rg } => {
+            st = fromCodec(st, &*e);
+            elem = st.ty;
+            st = codecRegion(st, rg);
+            return addTy(st, Ty { kind: 8, name: "", args: [elem, st.ty], n: 0, flag: false, sizes: [], types: [] });
+        },
         Type::TUninit { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 9, st.ty); },
     };
     return st;

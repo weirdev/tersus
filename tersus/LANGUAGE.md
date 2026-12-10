@@ -2497,6 +2497,19 @@ return a;                             // [[1], [2, 3], [1]]
 - **Frame limit.** The 8192 words an array held in a frame can have are counted in words of the elements (`Array<P, 3000>` for a struct of 3 words takes 9000).
 - **On the heap.** `Array::boxed(n, x)` and a `Box<Array<T>>` hold elements of any of these types too; the Box frees them when it is freed.
 
+## Custom Allocators And Regions
+
+Custom allocators and region types let code parameterize allocation by a region (`a: Alloc`) and scope local allocators with `with` blocks (`ALLOCATORS.md`).
+
+- **Traits and standard allocators**: `Allocator`, `BulkFree: Allocator`, and `System` are in the prelude (`lib/std/core/ownership.tersus`). `import std::alloc { Arena, Checked, Fixed };` provides:
+  - `Arena`: bump allocator over OS pages (`Arena::new(bytes)`, `Arena::unbounded()`, `ar.reset()` via `&mut Self`, `ar.used()`), implementing `Allocator`, `BulkFree`, and `Drop`.
+  - `Checked`: per-allocation checking allocator (`Checked::new()`, `ck.liveCount()`, `ck.liveBytes()`), implementing `Allocator` and `Drop` (fails on drop if allocations remain live).
+  - `Fixed<cap>`: zero-syscall bump allocator over an inline `Array<Int, cap>` (`Fixed::fromArray(array(64, 0))`, `fx.used()`, `fx.remaining()`, `fx.reset()`), implementing `Allocator` and `BulkFree`.
+  - `System`: zero-sized global allocator; erased to direct `Addr::alloc`/`Addr::resize`/`Addr::free` during monomorphization.
+- **Region parameters**: types and functions declare region parameters with `a: Alloc` (e.g. `struct Slab<T, a: Alloc> { addr: Addr<T>, ghost blk: Block<T, a> }`, `fn makeSlab<a: Alloc>(...) -> Slab<Int, a>`). Omitting a region defaults to `System`. Borrows (`&T`) accept any region of `T`; `&mut T` preserves region identity. Inside a region-polymorphic function, `a.alloc(n)`, `a.resize(p, n, b)`, and `a.free(p, b)` dispatch to the specialized allocator kind (`&K` handle threaded automatically by `MirMono`; erased for `System`).
+- **The `with` block**: `with ar { ... }` lends `ar` immutably for the block and introduces a fresh scoped region named `ar`. Values whose type mentions `ar` (including `Block<T, ar>`) cannot escape via `return`, assignment to an outer variable, or use after the block, and are dropped on every exit. `with System { ... }` switches the context back to `System`.
+- **Permission helpers & CLI**: `Block::assumeResized(b, q, n)` and `Block::retire(b)` support custom `Allocator` implementations; `tersus sig <file> <function>` prints a function's elaborated signature including its region parameters.
+
 ## Current Limitations
 
 - Variadic functions (see Variadic functions): a contract or a validation statement cannot forward the pack (`forwarding args in a contract or a validation statement is not supported yet`), a growth of a fixed type is refused even in a recursion whose pack shrinks, and a function with a pack is not a value.

@@ -73,7 +73,7 @@ enum Rvalue {
 
 impl Clone for Rvalue { };
 
-enum Statement { Assign { local: Int, rv: Rvalue }, Peek { local: Int, rv: Rvalue }, Drop { local: Int }, Ghost { id: Int }, Dissolve { local: Int }, AssignRef { local: Int, steps: List<RefStep>, rv: Rvalue } };
+enum Statement { Assign { local: Int, rv: Rvalue }, Peek { local: Int, rv: Rvalue }, Drop { local: Int }, Ghost { id: Int }, Dissolve { local: Int }, AssignRef { local: Int, steps: List<RefStep>, rv: Rvalue }, ScopeEnd { guard: Int, locals: List<Int> } };
 
 impl Clone for Statement { };
 
@@ -130,6 +130,8 @@ struct ProgramMeta {
     pub boxName: String,
     pub ghostTypes: HashSet<String>,
     pub ghostFns: HashSet<String>,
+    pub allocators: HashSet<String>,
+    pub bulkFree: HashSet<String>,
 };
 
 impl Clone for ProgramMeta { };
@@ -149,6 +151,8 @@ fn noMeta() -> ProgramMeta [{ }] [{ }] {
         boxName: "Box",
         ghostTypes: HashSet::new(),
         ghostFns: HashSet::new(),
+        allocators: HashSet::new(),
+        bulkFree: HashSet::new(),
     };
 };
 
@@ -234,7 +238,7 @@ fn binaryWords() -> List<String> [{ }] [{ affirm size(return) = 16; }] {
     return w;
 };
 
-fn listWords() -> List<String> [{ }] [{ affirm size(return) = 100; }] {
+fn listWords() -> List<String> [{ }] [{ affirm size(return) = 104; }] {
     w = ["length"];
     w.push("first");
     w.push("last");
@@ -335,6 +339,10 @@ fn listWords() -> List<String> [{ }] [{ affirm size(return) = 100; }] {
     w.push("atomicGhostDeposit");
     w.push("atomicGhostSwap");
     w.push("atomicGhostRead");
+    w.push("slotSize");
+    w.push("slotAlign");
+    w.push("refAddr");
+    w.push("blockRetire");
     return w;
 };
 
@@ -735,6 +743,17 @@ fn lineAt(ts: &List<Token>, pos: Int, ghosts: Bool) -> Parsed<Line> [{ affirm po
         if l.out is Option::None { return failed(ts); };
         return done(Line::LStatement { s: Statement::Dissolve { local: (l.out as Option::Some).value } }, l.pos);
     };
+    if kw = "scopeend" {
+        g = intAt(ts, next);
+        if g.out is Option::None || g.pos >= size(ts) { return failed(ts); };
+        c = countAt(ts, g.pos);
+        if c.out is Option::None || c.pos > size(ts) { return failed(ts); };
+        cv = (c.out as Option::Some).value;
+        if cv < 0 { return failed(ts); };
+        ls = intsAt(ts, c.pos, cv);
+        if ls.out is Option::None { return failed(ts); };
+        return done(Line::LStatement { s: Statement::ScopeEnd { guard: (g.out as Option::Some).value, locals: (ls.out as Option::Some).value } }, ls.pos);
+    };
     if kw = "goto" {
         b = intAt(ts, next);
         if b.out is Option::None { return failed(ts); };
@@ -1083,6 +1102,34 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         };
         meta = ProgramMeta { ghostTypes: gTypes, ghostFns: gFns, ..meta };
     };
+    if j < size(lines) && functionKeyword(lines, j) = "allocators" {
+        ts = get(lines, j);
+        if size(ts) < 2 { return bad; };
+        c = countAt(ts, 1);
+        if c.out is Option::None || c.pos > size(ts) { return bad; };
+        cv = (c.out as Option::Some).value;
+        if cv < 0 { return bad; };
+        ns = namesAt(ts, c.pos, cv);
+        if ns.out is Option::None || ns.pos != size(ts) { return bad; };
+        als = meta.allocators;
+        for an in (ns.out as Option::Some).value { als.insert(clone(an)); };
+        meta = ProgramMeta { allocators: als, ..meta };
+        j = j + 1;
+    };
+    if j < size(lines) && functionKeyword(lines, j) = "bulkfree" {
+        ts = get(lines, j);
+        if size(ts) < 2 { return bad; };
+        c = countAt(ts, 1);
+        if c.out is Option::None || c.pos > size(ts) { return bad; };
+        cv = (c.out as Option::Some).value;
+        if cv < 0 { return bad; };
+        ns = namesAt(ts, c.pos, cv);
+        if ns.out is Option::None || ns.pos != size(ts) { return bad; };
+        bfs = meta.bulkFree;
+        for bn in (ns.out as Option::Some).value { bfs.insert(clone(bn)); };
+        meta = ProgramMeta { bulkFree: bfs, ..meta };
+        j = j + 1;
+    };
     functions = [];
     while j < size(lines) && functionKeyword(lines, j) = "function" [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
         f = functionAt(lines, j, ghosts);
@@ -1093,6 +1140,32 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
     if j >= size(lines) || functionKeyword(lines, j) != "main" { return bad; };
     m = functionAt(lines, j, ghosts);
     if m.out is Option::None || m.pos != size(lines) { return bad; };
+    // Auto-detect allocator types from `<K as ...Allocator>::alloc` and BulkFree from `<K as ...BulkFree>::` (and std BulkFree allocators)
+    detectedAllocs = meta.allocators;
+    detectedBulk = meta.bulkFree;
+    for f in &functions {
+        nlen = size(f.name.bytes);
+        if nlen > 17 && get(f.name.bytes, 0) = toByte(60) && f.name.contains("Allocator>::alloc") {
+            sp = 1;
+            while sp + 4 <= nlen && f.name.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
+            if sp + 4 <= nlen {
+                kName = f.name.slice(1, sp);
+                detectedAllocs.insert(clone(kName));
+                if kName = "std$alloc$alloc$Arena" || kName.startsWith("std$alloc$alloc$Fixed") {
+                    detectedBulk.insert(kName);
+                };
+            };
+        };
+        if nlen > 12 && get(f.name.bytes, 0) = toByte(60) {
+            sp = 1;
+            while sp + 4 <= nlen && f.name.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
+            if sp + 4 <= nlen {
+                rest = f.name.slice(sp + 4, nlen);
+                if rest.contains("BulkFree>::") { detectedBulk.insert(f.name.slice(1, sp)); };
+            };
+        };
+    };
+    meta = ProgramMeta { allocators: detectedAllocs, bulkFree: detectedBulk, ..meta };
     program = Program { types: types, functions: functions, entry: (m.out as Option::Some).value, meta: meta };
     if !ownershipComplete(&program) { return bad; };
     return done(program, m.pos);

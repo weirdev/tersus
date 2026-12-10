@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
-import data::codec::codec { FnContract, Token, catStrings, countAt, fnClausesAt, namesAt, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan };
+import data::codec::codec { FnContract, Token, Region, catStrings, countAt, fnClausesAt, namesAt, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isRegionParamName, regionParamBase };
 import elaborate::out { typeTokenText };
 import elaborate::calls { teHead };
 
@@ -147,6 +147,7 @@ struct St {
     pub tys: List<Ty>,
     pub subst: HashMap<Int, Int>,
     pub sizeSubst: HashMap<Int, Int>,
+    pub regionSubst: HashMap<Int, Int>,
     pub next: Int,
     pub unitKey: String,
     pub wireProtocols: HashMap<String, List<String>>,
@@ -173,6 +174,7 @@ struct St {
     pub traits: HashSet<String>,
     pub traitFns: HashMap<String, List<Int>>,
     pub traitParams: HashMap<String, List<String>>,
+    pub traitSupers: HashMap<String, List<String>>,
     pub traitSelf: List<Int>,
     pub traitWrappers: HashSet<String>,
     pub declAttrs: HashMap<String, List<DeclAttr>>,
@@ -192,6 +194,7 @@ struct St {
     pub big: List<Int>,
     pub undo: List<Int>,
     pub sizeUndo: List<Int>,
+    pub regionUndo: List<Int>,
     pub templates: HashMap<String, Template>,
     pub references: HashMap<String, Int>,
     pub referenceList: List<Reference>,
@@ -206,6 +209,14 @@ struct St {
     pub programReturn: Int,
     pub sizeScope: List<String>,
     pub typeScope: List<String>,
+    pub regionScope: List<String>,
+    pub currentRegion: Int,
+    pub activeLocals: List<Int>,
+    pub withTargets: List<String>,
+    pub withLocals: List<List<String>>,
+    pub escapedLocals: HashMap<String, String>,
+    pub implicitRegions: HashSet<String>,
+    pub ignoreRegions: Bool,
     pub readOnly: List<String>,
     pub mutParams: List<String>,
     pub writes: List<String>,
@@ -276,6 +287,7 @@ fn copyState(st: &St) -> St ~ {
         tys: clone(st.tys),
         subst: clone(st.subst),
         sizeSubst: clone(st.sizeSubst),
+        regionSubst: clone(st.regionSubst),
         next: clone(st.next),
         unitKey: clone(st.unitKey),
         wireProtocols: clone(st.wireProtocols),
@@ -302,6 +314,7 @@ fn copyState(st: &St) -> St ~ {
         traits: clone(st.traits),
         traitFns: clone(st.traitFns),
         traitParams: clone(st.traitParams),
+        traitSupers: clone(st.traitSupers),
         traitSelf: clone(st.traitSelf),
         traitWrappers: clone(st.traitWrappers),
         declAttrs: clone(st.declAttrs),
@@ -321,6 +334,7 @@ fn copyState(st: &St) -> St ~ {
         big: clone(st.big),
         undo: clone(st.undo),
         sizeUndo: clone(st.sizeUndo),
+        regionUndo: clone(st.regionUndo),
         templates: clone(st.templates),
         references: clone(st.references),
         referenceList: clone(st.referenceList),
@@ -335,6 +349,14 @@ fn copyState(st: &St) -> St ~ {
         programReturn: clone(st.programReturn),
         sizeScope: clone(st.sizeScope),
         typeScope: clone(st.typeScope),
+        regionScope: clone(st.regionScope),
+        currentRegion: st.currentRegion,
+        activeLocals: clone(st.activeLocals),
+        withTargets: clone(st.withTargets),
+        withLocals: clone(st.withLocals),
+        escapedLocals: clone(st.escapedLocals),
+        implicitRegions: clone(st.implicitRegions),
+        ignoreRegions: st.ignoreRegions,
         readOnly: clone(st.readOnly),
         mutParams: clone(st.mutParams),
         writes: clone(st.writes),
@@ -557,15 +579,44 @@ fn protocolIs(st: &St, role: &String, provider: &String) -> Bool ~ {
     return size(name.bytes) > 0 && name = clone(provider);
 };
 
+fn genericHasTrailingRegion(st: &St, base: &String) -> Bool ~ {
+    if !HashMap::contains(&st.generics, base) { return false; };
+    g = HashMap::lookup(&st.generics, base, noGeneric());
+    n = size(&g.params);
+    return n > 0 && isRegionParamName(get(&g.params, n - 1));
+};
+
+fn listTyIn(st: St, elem: Int, reg: Int) -> St ~ {
+    provider = protocolName(&st, "List");
+    if size(provider.bytes) = 0 { return typeError(st, "List syntax requires its checked provider"); };
+    if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [elem, reg]); };
+    return namedTy(st, provider, [elem]);
+};
+
+fn boxTyIn(st: St, inner: Int, reg: Int) -> St ~ {
+    provider = protocolName(&st, "Box");
+    if size(provider.bytes) = 0 { return typeError(st, "Box syntax requires its checked provider"); };
+    if genericHasTrailingRegion(&st, &provider) { return namedTy(st, provider, [inner, reg]); };
+    return namedTy(st, provider, [inner]);
+};
+
 fn listTy(st: St, elem: Int) -> St ~ {
     provider = protocolName(&st, "List");
     if size(provider.bytes) = 0 { return typeError(st, "List syntax requires its checked provider"); };
+    if genericHasTrailingRegion(&st, &provider) {
+        st = activeContextRegion(st);
+        return namedTy(st, provider, [elem, st.ty]);
+    };
     return namedTy(st, provider, [elem]);
 };
 
 fn boxTy(st: St, inner: Int) -> St ~ {
     provider = protocolName(&st, "Box");
     if size(provider.bytes) = 0 { return typeError(st, "Box syntax requires its checked provider"); };
+    if genericHasTrailingRegion(&st, &provider) {
+        st = activeContextRegion(st);
+        return namedTy(st, provider, [inner, st.ty]);
+    };
     return namedTy(st, provider, [inner]);
 };
 
@@ -629,9 +680,169 @@ fn isSize(st: &St, t: Int) -> Bool ~ {
     return k >= 20 && k <= 23;
 };
 
-// What an unknown or an unknown size has come to, followed to the end
+fn isRegion(st: &St, t: Int) -> Bool ~ {
+    k = kindOf(st, t);
+    return k >= 30 && k <= 34;
+};
+
+fn rSystem(st: St) -> St ~ {
+    return addTy(st, Ty { kind: 30, name: "System", args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn rParam(st: St, name: String) -> St ~ {
+    return addTy(st, Ty { kind: 31, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn rLocal(st: St, id: Int, name: String, kindTy: Int) -> St ~ {
+    return addTy(st, Ty { kind: 32, name: name, args: [kindTy], n: id, flag: false, sizes: [], types: [] });
+};
+
+fn freshRegion(st: St) -> St ~ {
+    n = st.next;
+    st = St { next: n + 1, ..st };
+    return addTy(st, Ty { kind: 33, name: "", args: [], n: n, flag: false, sizes: [], types: [] });
+};
+
+fn rKind(st: St, name: String) -> St ~ {
+    return addTy(st, Ty { kind: 34, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn activeContextRegion(st: St) -> St ~ {
+    if st.currentRegion >= 0 { return withTy(st, st.currentRegion); };
+    return rSystem(st);
+};
+
+// Replace every region inside a type with a fresh region variable (used when borrowing via `&T` binds a generic `?T`)
+fn freshenRegions(st: St, t: Int) -> St ~ {
+    r = resolve(st, t);
+    if isRegion(st, r) { return freshRegion(st); };
+    x = tyAt(st, r);
+    if size(x.args) = 0 { return withTy(st, r); };
+    args = [];
+    changed = false;
+    i = 0;
+    while i < size(x.args) [{ affirm i >= 0; }] ~ {
+        a = get(x.args, i);
+        if isSize(st, a) {
+            args.push(a);
+        } else {
+            st = freshenRegions(st, a);
+            if st.ty != a { changed = true; };
+            args.push(st.ty);
+        };
+        i = i + 1;
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: args, ..x });
+};
+
+// Bind any still-unresolved RVar inside a type to `fallback` (the caller's active context region)
+fn defaultRegions(st: St, t: Int, fallback: Int) -> St ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 33 {
+        nx = x.n;
+        if st.logging { st.regionUndo.push(nx); };
+        st = St { storeCache: HashMap::new(), ty: fallback, ..st };
+        st.regionSubst.insert(nx, fallback);
+        return st;
+    };
+    if size(x.args) = 0 { return withTy(st, r); };
+    for a in x.args {
+        if !isSize(st, a) { st = defaultRegions(st, a, fallback); };
+    };
+    return withTy(st, r);
+};
+
+// Whether a resolved type mentions a specific RLocal scope id (or any RLocal when targetId < 0)
+fn mentionsLocalRegion(st: &St, t: Int, targetId: Int) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 32 { return targetId < 0 || x.n = targetId; };
+    if x.kind = 10 { return false; };
+    for a in &x.args {
+        if !isSize(st, a) && mentionsLocalRegion(st, a, targetId) { return true; };
+    };
+    return false;
+};
+
+// First RLocal region name mentioned by a type or its named struct/closure fields, or ""
+fn firstLocalRegionNameSeen(st: &St, t: Int, targetId: Int, seen: &List<String>) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 32 && (targetId < 0 || x.n = targetId) { return clone(x.name); };
+    if x.kind = 10 { return ""; };
+    for a in &x.args {
+        if !isSize(st, a) {
+            found = firstLocalRegionNameSeen(st, a, targetId, seen);
+            if size(found.bytes) > 0 { return found; };
+        };
+    };
+    if x.kind = 4 {
+        nm = if size(x.args) = 0 { clone(x.name) } else { instanceName(st, r) };
+        if indexIn(seen, &nm) < 0 {
+            ti = st.types.lookupIndex(&nm);
+            if ti >= 0 {
+                seen2 = clone(seen);
+                seen2.push(clone(nm));
+                ctors = clone(*st.types.valueRefAt(ti));
+                for c in &ctors {
+                    ci = st.ctors.lookupIndex(c);
+                    if ci >= 0 {
+                        fts = clone((*st.ctors.valueRefAt(ci)).types);
+                        for ft in &fts {
+                            found = firstLocalRegionNameSeen(st, ft, targetId, &seen2);
+                            if size(found.bytes) > 0 { return found; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return "";
+};
+
+fn firstLocalRegionName(st: &St, t: Int, targetId: Int) -> String ~ {
+    empty = [];
+    return firstLocalRegionNameSeen(st, t, targetId, &empty);
+};
+
+// First region name (of any kind) on a type, or ""
+fn typeRegionLabel(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if isRegion(st, r) { return regionText(st, r, true); };
+    if x.kind = 4 {
+        for a in &x.args {
+            if isRegion(st, a) { return regionText(st, a, true); };
+        };
+    };
+    if x.kind = 8 && size(x.args) >= 2 { return regionText(st, get(x.args, 1), true); };
+    return "";
+};
+
+fn regionText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    x = tyAt(st, r);
+    if x.kind = 30 { return "System"; };
+    if x.kind = 31 || x.kind = 32 || x.kind = 34 { return clone(x.name); };
+    return catStrings("?r", intText(x.n));
+};
+
+fn regionKeyText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    x = tyAt(st, r);
+    if x.kind = 30 { return "System"; };
+    if x.kind = 32 { return catStrings(catStrings(clone(x.name), "#"), intText(x.n)); };
+    if x.kind = 31 || x.kind = 34 { return clone(x.name); };
+    return catStrings("?r", intText(x.n));
+};
+
+// What an unknown or an unknown size or region has come to, followed to the end
 fn resolve(st: &St, t: Int) -> Int ~ {
-    if st.subst.size() = 0 && st.sizeSubst.size() = 0 { return t; };
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 { return t; };
     r = t;
     going = true;
     while going [{ }] ~ {
@@ -640,13 +851,14 @@ fn resolve(st: &St, t: Int) -> Int ~ {
         if k = 15 && st.subst.size() > 0 {
             next = HashMap::lookup(&st.subst, get(st.tys, r).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
+        } else if k = 23 && st.sizeSubst.size() > 0 {
+            next = HashMap::lookup(&st.sizeSubst, get(st.tys, r).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
+        } else if k = 33 && st.regionSubst.size() > 0 {
+            next = HashMap::lookup(&st.regionSubst, get(st.tys, r).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
         } else {
-            if k = 23 && st.sizeSubst.size() > 0 {
-                next = HashMap::lookup(&st.sizeSubst, get(st.tys, r).n, 0 - 1);
-                if next >= 0 { r = next; } else { going = false; };
-            } else {
-                going = false;
-            };
+            going = false;
         };
     };
     return r;
@@ -655,7 +867,7 @@ fn resolve(st: &St, t: Int) -> Int ~ {
 // Whether zonk would give another type than t (most types it is given are already resolved, and finding that out
 // needs no new state)
 fn zonkChanges(st: &St, t: Int) -> Bool ~ {
-    if st.subst.size() = 0 && st.sizeSubst.size() = 0 { return false; };
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 { return false; };
     if resolve(st, t) != t { return true; };
     if t < 0 || t >= size(st.tys) { return false; };
     i = 0;
@@ -744,11 +956,41 @@ fn unifySize(st: St, a: Int, b: Int) -> St ~ {
     return St { ok: same, ..st };
 };
 
+fn unifyRegion(st: St, a: Int, b: Int) -> St ~ {
+    if st.ignoreRegions { return St { ok: true, ..st }; };
+    x = resolve(st, a);
+    y = resolve(st, b);
+    kx = kindOf(st, x);
+    ky = kindOf(st, y);
+    if kx = 33 && ky = 33 && numberOf(st, x) = numberOf(st, y) { return St { ok: true, ..st }; };
+    if kx = 33 {
+        nx = numberOf(st, x);
+        if st.logging { st.regionUndo.push(nx); };
+        st = St { storeCache: HashMap::new(), ok: true, ..st };
+        st.regionSubst.insert(nx, y);
+        return st;
+    };
+    if ky = 33 {
+        ny = numberOf(st, y);
+        if st.logging { st.regionUndo.push(ny); };
+        st = St { storeCache: HashMap::new(), ok: true, ..st };
+        st.regionSubst.insert(ny, x);
+        return st;
+    };
+    if kx != ky { return St { ok: false, ..st }; };
+    if kx = 30 { return St { ok: true, ..st }; };
+    if kx = 32 { return St { ok: numberOf(st, x) = numberOf(st, y), ..st }; };
+    return St { ok: nameOf(st, x) = nameOf(st, y), ..st };
+};
+
 fn unifyArg(st: St, a: Int, b: Int) -> St ~ {
     sa = isSize(st, a);
     sb = isSize(st, b);
     if sa && sb { return unifySize(st, a, b); };
-    if !sa && !sb { return unify(st, a, b); };
+    ra = isRegion(st, a);
+    rb = isRegion(st, b);
+    if ra && rb { return unifyRegion(st, a, b); };
+    if !sa && !sb && !ra && !rb { return unify(st, a, b); };
     return St { ok: false, ..st };
 };
 
@@ -770,8 +1012,12 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
     kx = kindOf(st, x);
     ky = kindOf(st, y);
     if kx = 15 && ky = 15 && numberOf(st, x) = numberOf(st, y) { return St { ok: true, ..st }; };
-    if kx = 15 && !occurs(st, numberOf(st, x), y) { return bindVar(st, numberOf(st, x), y); };
-    if ky = 15 && !occurs(st, numberOf(st, y), x) { return bindVar(st, numberOf(st, y), x); };
+    if kx = 15 && !occurs(st, numberOf(st, x), y) {
+        return bindVar(st, numberOf(st, x), y);
+    };
+    if ky = 15 && !occurs(st, numberOf(st, y), x) {
+        return bindVar(st, numberOf(st, y), x);
+    };
     if (kx = 12 || ky = 12) && st.inTrait {
         if kx = 12 && ky = 12 {
             sameParam = nameOf(st, x) = nameOf(st, y);
@@ -782,7 +1028,20 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
     if kx = 4 && ky = 4 {
         xs = argsOf(st, x);
         ys = argsOf(st, y);
-        if nameOf(st, x) = nameOf(st, y) && size(xs) = size(ys) { return unifyAll(st, &xs, &ys, true); };
+        if nameOf(st, x) = nameOf(st, y) {
+            if size(xs) = size(ys) { return unifyAll(st, &xs, &ys, true); };
+            // Allow matching an omitted-region System type (N args) with an explicit System region (N+1 args)
+            if size(xs) + 1 = size(ys) && isRegion(st, nth(&ys, size(ys) - 1)) {
+                st = rSystem(st);
+                xs2 = clone(xs); xs2.push(st.ty);
+                return unifyAll(st, &xs2, &ys, true);
+            };
+            if size(ys) + 1 = size(xs) && isRegion(st, nth(&xs, size(xs) - 1)) {
+                st = rSystem(st);
+                ys2 = clone(ys); ys2.push(st.ty);
+                return unifyAll(st, &xs, &ys2, true);
+            };
+        };
         return St { ok: false, ..st };
     };
     if kx = 4 && ky = 5 {
@@ -792,8 +1051,14 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         return St { ok: indexIn(&variants, &variant) >= 0, ..st };
     };
     if kx != ky {
-        // (&mut T and &T unify as their referents do)
-        if (kx = 10 || kx = 11) && (ky = 10 || ky = 11) { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
+        // (&mut T and &T unify as their referents do; immutable borrow erases regions)
+        if (kx = 10 || kx = 11) && (ky = 10 || ky = 11) {
+            prev = st.ignoreRegions;
+            ax0 = argAt(st, x, 0);
+            ay0 = argAt(st, y, 0);
+            st = unify(St { ignoreRegions: true, ..st }, ax0, ay0);
+            return St { ignoreRegions: prev, ..st };
+        };
         return St { ok: false, ..st };
     };
     if kx <= 2 { return St { ok: true, ..st }; };
@@ -810,7 +1075,24 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         if !st.ok { return st; };
         return unify(st, argAt(st, x, 0), argAt(st, y, 0));
     };
-    if kx >= 7 && kx <= 11 { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
+    if kx = 8 {
+        st = unify(st, argAt(st, x, 0), argAt(st, y, 0));
+        if !st.ok { return st; };
+        ax = argsOf(st, x);
+        ay = argsOf(st, y);
+        if size(ax) >= 2 && size(ay) >= 2 { return unifyRegion(st, get(ax, 1), get(ay, 1)); };
+        if size(ax) >= 2 { st = rSystem(st); return unifyRegion(st, get(ax, 1), st.ty); };
+        if size(ay) >= 2 { st = rSystem(st); return unifyRegion(st, st.ty, get(ay, 1)); };
+        return St { ok: true, ..st };
+    };
+    if kx = 10 {
+        prev = st.ignoreRegions;
+        ax0 = argAt(st, x, 0);
+        ay0 = argAt(st, y, 0);
+        st = unify(St { ignoreRegions: true, ..st }, ax0, ay0);
+        return St { ignoreRegions: prev, ..st };
+    };
+    if kx = 7 || kx = 9 || kx = 11 { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
     if kx = 16 {
         same = sameTy(&st, x, y);
         return St { ok: same, ..st };
@@ -944,30 +1226,72 @@ fn isTypeName(name: &String) -> Bool ~ {
 
 // The rendered name of an instance (Types.instanceName)
 fn instanceName(st: &St, t: Int) -> String ~ {
-    return instanceText(st, t, true);
+    return instanceTextWith(st, t, true, true);
 };
 
 // The name of an instance as the type is, its unknowns not looked up (as Haskell names one it has not zonked)
 fn rawInstanceName(st: &St, t: Int) -> String ~ {
-    return instanceText(st, t, false);
+    return instanceTextWith(st, t, false, true);
+};
+
+fn allRegionsSystem(st: &St, args: &List<Int>, deep: Bool) -> Bool ~ {
+    hasAny = false;
+    for a in args {
+        if isRegion(st, a) {
+            hasAny = true;
+            ra = a;
+            if deep { ra = resolve(st, a); };
+            if kindOf(st, ra) != 30 { return false; };
+        };
+    };
+    return hasAny;
 };
 
 fn instanceText(st: &St, t: Int, deep: Bool) -> String ~ {
+    return instanceTextWith(st, t, deep, true);
+};
+
+fn instanceTextWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
     if size(x.args) = 0 { return clone(x.name); };
+    hideSys = allRegionsSystem(st, &x.args, deep);
     parts = [];
     for a in x.args {
-        if isSize(st, a) { parts.push(sizeText(st, a, deep)); } else { parts.push(instanceArgName(st, a, deep)); };
+        if isSize(st, a) { parts.push(sizeText(st, a, deep)); }
+        else if isRegion(st, a) {
+            if !hideSys {
+                if includeLocalId { parts.push(regionKeyText(st, a, deep)); }
+                else { parts.push(regionText(st, a, deep)); };
+            };
+        }
+        else { parts.push(instanceArgNameWith(st, a, deep, includeLocalId)); };
     };
+    if size(parts) = 0 { return clone(x.name); };
     return catStrings(catStrings(catStrings(x.name, "<"), joinWith(&parts, ", ")), ">");
 };
 
 fn instanceArgName(st: &St, t: Int, deep: Bool) -> String ~ {
+    return instanceArgNameWith(st, t, deep, true);
+};
+
+fn instanceArgNameWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String ~ {
     if hasBoxedType(st, t, deep) {
         tokens = tokenize(typeTokenText(st, t));
         if tokens.out is Option::Some { tv = (tokens.out as Option::Some).value; if boxedClosureInSpan(&tv, 0, size(&tv)) { return boxedClosureKey(&tv, 0, size(&tv)); }; };
+    };
+    if !includeLocalId {
+        r = t;
+        if deep { r = resolve(st, t); };
+        x = tyAt(st, r);
+        if x.kind = 4 { return instanceTextWith(st, r, deep, false); };
+        if x.kind = 8 && size(x.args) >= 2 {
+            rg = resolve(st, nth(&x.args, 1));
+            if kindOf(st, rg) != 30 {
+                return wrapped("Block<", catStrings(catStrings(instanceArgNameWith(st, nth(&x.args, 0), deep, false), ", "), regionText(st, rg, deep)), ">");
+            };
+        };
     };
     return typeNameText(st, t, deep);
 };
@@ -1036,7 +1360,16 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
     if k = 5 { return clone(x.name); };
     if k = 6 { return wrapped("Array<", catStrings(catStrings(typeNameText(st, nth(&x.args, 0), deep), ", "), sizeText(st, nth(&x.args, 1), deep)), ">"); };
     if k = 7 { return wrapped("Addr<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
-    if k = 8 { return wrapped("Block<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
+    if k = 8 {
+        if size(x.args) >= 2 {
+            rg = nth(&x.args, 1);
+            if deep { rg = resolve(st, rg); };
+            if kindOf(st, rg) != 30 {
+                return wrapped("Block<", catStrings(catStrings(typeNameText(st, nth(&x.args, 0), deep), ", "), regionKeyText(st, rg, deep)), ">");
+            };
+        };
+        return wrapped("Block<", typeNameText(st, nth(&x.args, 0), deep), ">");
+    };
     if k = 9 { return wrapped("Uninit<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
     if k = 10 { return catStrings("&", typeNameText(st, nth(&x.args, 0), deep)); };
     if k = 11 { return catStrings("&mut ", typeNameText(st, nth(&x.args, 0), deep)); };
@@ -1071,13 +1404,29 @@ fn render(st: &St, t: Int) -> String ~ {
     if k = 3 { return wordName(x.flag, x.n); };
     if k = 4 {
         if x.name = protocolName(st, "List") && size(x.args) = 1 && !isSize(st, nth(&x.args, 0)) { return wrapped("List<", render(st, nth(&x.args, 0)), ">"); };
+        if x.name = protocolName(st, "List") && size(x.args) = 2 && isRegion(st, nth(&x.args, 1)) {
+            rg = resolve(st, nth(&x.args, 1));
+            if kindOf(st, rg) = 30 { return wrapped("List<", render(st, nth(&x.args, 0)), ">"); };
+            return wrapped("List<", catStrings(catStrings(render(st, nth(&x.args, 0)), ", "), regionText(st, rg, true)), ">");
+        };
         if x.name = protocolName(st, "Box") && size(x.args) = 1 && !isSize(st, nth(&x.args, 0)) { return wrapped("Box<", render(st, nth(&x.args, 0)), ">"); };
-        return instanceName(st, r);
+        if x.name = protocolName(st, "Box") && size(x.args) = 2 && isRegion(st, nth(&x.args, 1)) {
+            rg = resolve(st, nth(&x.args, 1));
+            if kindOf(st, rg) = 30 { return wrapped("Box<", render(st, nth(&x.args, 0)), ">"); };
+            return wrapped("Box<", catStrings(catStrings(render(st, nth(&x.args, 0)), ", "), regionText(st, rg, true)), ">");
+        };
+        return instanceTextWith(st, r, true, false);
     };
     if k = 5 { return clone(x.name); };
     if k = 6 { return wrapped("Array<", catStrings(catStrings(render(st, nth(&x.args, 0)), ", "), renderSize(st, nth(&x.args, 1))), ">"); };
     if k = 7 { return wrapped("Addr<", render(st, nth(&x.args, 0)), ">"); };
-    if k = 8 { return wrapped("Block<", render(st, nth(&x.args, 0)), ">"); };
+    if k = 8 {
+        if size(x.args) >= 2 {
+            rg = resolve(st, nth(&x.args, 1));
+            if kindOf(st, rg) != 30 { return wrapped("Block<", catStrings(catStrings(render(st, nth(&x.args, 0)), ", "), regionText(st, rg, true)), ">"); };
+        };
+        return wrapped("Block<", render(st, nth(&x.args, 0)), ">");
+    };
     if k = 9 { return wrapped("Uninit<", render(st, nth(&x.args, 0)), ">"); };
     if k = 10 { return catStrings("&", render(st, nth(&x.args, 0))); };
     if k = 11 { return catStrings("&mut ", render(st, nth(&x.args, 0))); };
@@ -1128,7 +1477,7 @@ fn expect(st: St, context: String, expected: Int, actual: Int) -> St ~ {
 };
 
 // A try (tryTc): what follows is undone if it fails. The bindings it makes are logged, so they can be taken back.
-fn beginTry(st: St) -> St ~ { return St { logging: true, undo: [], sizeUndo: [], ..st }; };
+fn beginTry(st: St) -> St ~ { return St { logging: true, undo: [], sizeUndo: [], regionUndo: [], ..st }; };
 
 // The try failed: its bindings and fresh variables are taken back, and its failure forgotten
 fn undoTry(st: St, next: Int) -> St ~ {
@@ -1136,11 +1485,13 @@ fn undoTry(st: St, next: Int) -> St ~ {
     for n in &undo { st.subst.remove(n); };
     sizeUndo = mem::replace(&mut st.sizeUndo, []);
     for n in &sizeUndo { st.sizeSubst.remove(n); };
+    regionUndo = mem::replace(&mut st.regionUndo, []);
+    for n in &regionUndo { st.regionSubst.remove(n); };
     st.storeCache.clear();
     return St { next: next, status: 0, msg: "", logging: false, ..st };
 };
 
-fn endTry(st: St) -> St ~ { return St { logging: false, undo: [], sizeUndo: [], ..st }; };
+fn endTry(st: St) -> St ~ { return St { logging: false, undo: [], sizeUndo: [], regionUndo: [], ..st }; };
 
 fn indexOfByteIn(text: &String, b: Int) -> Int ~ {
     i = 0;
