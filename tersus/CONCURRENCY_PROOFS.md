@@ -1,6 +1,6 @@
 # Concurrency proofs (design)
 
-> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Phase 1 is implemented; Phases 2–5 are design only (see Status at the end).
+> This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). Phases 1 and 3 are implemented on `master`; Phases 2, 4, and 5 are in progress or design only (see Status at the end).
 
 ## Motivation
 
@@ -283,4 +283,6 @@ Phases 1–4 require almost no new solver theory: they reuse `MirMoves` linearit
 
 - **Synchronous concurrency stdlib foundation**: Landed (`std::atomic`, `std::sync::{park,locks,channel}`, `examples/concurrency.tersus`, PRs #370, #373, #375, #379).
 - **Phase 1 (General `ghost` types and ghost functions)**: **Done** — `ghost struct`, `ghost linear struct`, `ghost enum`, `ghost linear enum`, `ghost fn` (top-level and `impl` methods), `ghost` parameters/returns/fields/tuples/locals/expressions, elaborator non-interference & purity checks, `MirMoves` linearity, cross-module interface export, and zero-runtime-cost erasure in `lib/mir/erase/erase.tersus` (`tests/corpus/ghost.tests`).
-- **Phases 2–5**: Design only; not implemented yet.
+- **Phase 2 (Fractional `Block<T>` permissions and cross-thread `Addr<T>` sharing)**: In progress (PR #398).
+- **Phase 3 (Lock-ordered `Mutex<T>` / `RwLock<T>` with ghost invariants)**: **Done** — `std::sync::ordered` (`ghost linear struct Held`, `ghost struct LevelTag`, `OrderedMutex<T>`, linear `OrderedMutexGuard<T>`, `OrderedRwLock<T>`, linear `OrderedReadGuard<T>` / `OrderedWriteGuard<T>`) enforcing strictly increasing lock levels, LIFO guard release, and protected struct invariants with zero assumptions and zero runtime cost for `Held`/`LevelTag` (`tests/corpus/lock_order.tests`).
+- **Phases 4–5**: Design only; not implemented yet.
