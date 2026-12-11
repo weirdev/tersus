@@ -1,0 +1,867 @@
+// Async synchronization primitives over std::task/std::future and shared page-backed
+// RawWaitQueue:
+//   - AsyncMutex<T>    : clonable refcounted handle, FIFO fair lock future, Drop guard
+//   - AsyncRwLock<T>   : clonable refcounted handle, writer-fair FIFO read/write futures & Drop guards
+//   - AsyncNotify      : clonable refcounted handle, stored-permit notifyOne & generation notifyAll
+//   - AsyncOnceCell<T> : clonable refcounted handle, async one-time initialization & wait future
+//
+// All futures and Drop guards are reference-free (`base: Int`), cancel cleanly on Drop
+// with baton-passing so dropped futures never stall other waiters, never invoke Waker::wake
+// while holding an internal spinlock, and verify with zero assumptions.
+
+import std::core::types { Option };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::mem { memCopy };
+import std::sys::linux { pageAlloc, pageFree };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future };
+import std::async::waiter {
+    rawSpinLock, rawSpinUnlock, rawWqAlloc, rawWqFree, rawWqFrontKind,
+    rawWqRegister, rawWqRegisterKind, rawWqCancel, rawWqPopOne,
+    rawWqPopLeadingKind, rawWqDrainAll, wakeOption, wakeAllWakers
+};
+
+// ---- Shared raw Copy-value storage helpers (zero assumptions) ----
+
+fn rawWriteCopy<T: Copy>(dstAddr: Int, value: T) -> Int [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, value, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(dstAddr, Addr::toInt(tmp), sz);
+    };
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    return Addr::free(tmp, tb);
+};
+
+fn rawReadCopy<T: Copy>(srcAddr: Int, seed: T) -> T [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, seed, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(Addr::toInt(tmp), srcAddr, sz);
+    };
+    val = Addr::get(tmp, 0, tb);
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    d1 = Addr::free(tmp, tb);
+    return val;
+};
+
+fn rawWriteOpt<T: Copy>(dstAddr: Int, value: Option<T>) -> Int [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, value, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(dstAddr, Addr::toInt(tmp), sz);
+    };
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    return Addr::free(tmp, tb);
+};
+
+fn rawReadOpt<T: Copy>(srcAddr: Int, empty: Option<T>) -> Option<T> [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, empty, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(Addr::toInt(tmp), srcAddr, sz);
+    };
+    val = Addr::get(tmp, 0, tb);
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    d1 = Addr::free(tmp, tb);
+    return val;
+};
+
+// ---- AsyncMutex<T> ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock protecting `locked` and `wq`
+//   offset  8: 64-bit atomic refcount (handles + active futures + active guard)
+//   offset 16: locked (0 = unlocked, 1 = locked)
+//   offset 24: wqBase (dedicated RawWaitQueue page)
+//   offset 64+: Copy value storage for T
+
+fn asyncMutexRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncMutexRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+struct AsyncMutexGuard<T> {
+    base: Int,
+    seed: T,
+};
+
+impl<T> Drop for AsyncMutexGuard<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        d1 = store64Ord(base + 16, 0, Ordering::Release);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        nextW = rawWqPopOne(wq);
+        d2 = rawSpinUnlock(base);
+        d3 = wakeOption(nextW);
+        return asyncMutexRefDec(base);
+    };
+};
+
+impl<T> AsyncMutexGuard<T> {
+    fn unlock(self: Self) -> Int [{ }] [{ }] ~ {
+        return 0;
+    };
+};
+
+impl<T: Copy> AsyncMutexGuard<T> {
+    fn get(self: &Self) -> T [{ }] [{ }] {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn set(self: &mut Self, value: T) -> Int [{ }] [{ }] {
+        return rawWriteCopy((*self).base + 64, value);
+    };
+
+    fn withRef<R, F: FnOnce(&T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        v = rawReadCopy(self.base + 64, self.seed);
+        return f(&v);
+    };
+
+    fn withMut<R, F: FnOnce(&mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] {
+        v = rawReadCopy((*self).base + 64, (*self).seed);
+        out = f(&mut v);
+        d = rawWriteCopy((*self).base + 64, v);
+        return out;
+    };
+};
+
+struct AsyncMutexLockFut<T> {
+    base: Int,
+    seed: T,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncMutexLockFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 24, Ordering::Relaxed);
+            removed = rawWqCancel(wq, self.waiterId);
+            // If we were already popped by an unlocker (removed == false) and the lock is free,
+            // pass the baton to the next queued waiter so cancellation never stalls the queue.
+            let baton: Option<Waker> = Option::None;
+            if !removed && load64Ord(base + 16, Ordering::Relaxed) = 0 {
+                baton = rawWqPopOne(wq);
+            };
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(baton);
+        };
+        return asyncMutexRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<AsyncMutexGuard<V>> for AsyncMutexLockFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<AsyncMutexGuard<V>> [{ }] [{ }] ~ {
+        if (*self).done {
+            return Poll::Pending;
+        };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 16, Ordering::Relaxed) = 0 {
+            d1 = store64Ord(base + 16, 1, Ordering::Acquire);
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d2 = rawSpinUnlock(base);
+            (*self).done = true;
+            d3 = asyncMutexRefInc(base);
+            return Poll::Ready { value: AsyncMutexGuard<V> { base: base, seed: (*self).seed } };
+        };
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        wid = rawWqRegister(wq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d3 = rawSpinUnlock(base);
+        if wid = 0 {
+            d4 = cx.wakeByRef();
+        };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncMutex<T> {
+    base: Int,
+    seed: T,
+};
+
+impl<T: Copy> Clone for AsyncMutex<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncMutexRefInc(self.base);
+        return Self { base: self.base, seed: self.seed };
+    };
+};
+
+impl<T> Drop for AsyncMutex<T> {
+    fn drop(self: Self) -> Int {
+        return asyncMutexRefDec(self.base);
+    };
+};
+
+impl<T: Copy> AsyncMutex<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, wq, Ordering::Relaxed);
+        d4 = rawWriteCopy(base + 64, value);
+        return Self { base: base, seed: value };
+    };
+
+    fn tryLock(self: &Self) -> Option<AsyncMutexGuard<T>> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 16, Ordering::Relaxed) = 0 {
+            d1 = store64Ord(base + 16, 1, Ordering::Acquire);
+            d2 = rawSpinUnlock(base);
+            d3 = asyncMutexRefInc(base);
+            return Option::Some { value: AsyncMutexGuard<T> { base: base, seed: self.seed } };
+        };
+        d2 = rawSpinUnlock(base);
+        return Option::None;
+    };
+
+    fn lock(self: &Self) -> AsyncMutexLockFut<T> [{ }] [{ }] {
+        d = asyncMutexRefInc(self.base);
+        return AsyncMutexLockFut<T> {
+            base: self.base,
+            seed: self.seed,
+            waiterId: 0,
+            done: false,
+        };
+    };
+};
+
+// ---- AsyncRwLock<T> (writer-fair FIFO) ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount
+//   offset 16: readers (active reader count >= 0)
+//   offset 24: writer  (0 = unlocked, 1 = write-locked)
+//   offset 32: wqBase  (RawWaitQueue with kind 1 = reader, kind 2 = writer)
+//   offset 64+: Copy value storage for T
+
+fn asyncRwRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncRwRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+// Pop the next eligible waiters while caller holds `base` spinlock, then wake outside lock.
+fn asyncRwWakeEligible(base: Int) -> Int [{ }] [{ }] ~ {
+    d0 = rawSpinLock(base);
+    readers = load64Ord(base + 16, Ordering::Relaxed);
+    writer = load64Ord(base + 24, Ordering::Relaxed);
+    wq = load64Ord(base + 32, Ordering::Relaxed);
+    front = rawWqFrontKind(wq);
+    if writer = 0 && readers = 0 && front = 2 {
+        w = rawWqPopOne(wq);
+        d1 = rawSpinUnlock(base);
+        return wakeOption(w);
+    };
+    if writer = 0 && front = 1 {
+        ws = rawWqPopLeadingKind(wq, 1);
+        d1 = rawSpinUnlock(base);
+        return wakeAllWakers(ws);
+    };
+    d1 = rawSpinUnlock(base);
+    return 0;
+};
+
+struct AsyncRwReadGuard<T> {
+    base: Int,
+    seed: T,
+};
+
+impl<T> Drop for AsyncRwReadGuard<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        r = load64Ord(base + 16, Ordering::Relaxed);
+        d1 = store64Ord(base + 16, r - 1, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        let nextW: Option<Waker> = Option::None;
+        if r - 1 = 0 && rawWqFrontKind(wq) = 2 {
+            nextW = rawWqPopOne(wq);
+        };
+        d2 = rawSpinUnlock(base);
+        d3 = wakeOption(nextW);
+        return asyncRwRefDec(base);
+    };
+};
+
+impl<T> AsyncRwReadGuard<T> {
+    fn unlock(self: Self) -> Int [{ }] [{ }] ~ {
+        return 0;
+    };
+};
+
+impl<T: Copy> AsyncRwReadGuard<T> {
+    fn get(self: &Self) -> T [{ }] [{ }] {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn withRef<R, F: FnOnce(&T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        v = rawReadCopy(self.base + 64, self.seed);
+        return f(&v);
+    };
+};
+
+struct AsyncRwWriteGuard<T> {
+    base: Int,
+    seed: T,
+};
+
+impl<T> Drop for AsyncRwWriteGuard<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        d1 = store64Ord(base + 24, 0, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        front = rawWqFrontKind(wq);
+        if front = 2 {
+            nextW = rawWqPopOne(wq);
+            d2 = rawSpinUnlock(base);
+            d3 = wakeOption(nextW);
+        } else if front = 1 {
+            readers = rawWqPopLeadingKind(wq, 1);
+            d2 = rawSpinUnlock(base);
+            d3 = wakeAllWakers(readers);
+        } else {
+            d2 = rawSpinUnlock(base);
+        };
+        return asyncRwRefDec(base);
+    };
+};
+
+impl<T> AsyncRwWriteGuard<T> {
+    fn unlock(self: Self) -> Int [{ }] [{ }] ~ {
+        return 0;
+    };
+};
+
+impl<T: Copy> AsyncRwWriteGuard<T> {
+    fn get(self: &Self) -> T [{ }] [{ }] {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn set(self: &mut Self, value: T) -> Int [{ }] [{ }] {
+        return rawWriteCopy((*self).base + 64, value);
+    };
+
+    fn withRef<R, F: FnOnce(&T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        v = rawReadCopy(self.base + 64, self.seed);
+        return f(&v);
+    };
+
+    fn withMut<R, F: FnOnce(&mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] {
+        v = rawReadCopy((*self).base + 64, (*self).seed);
+        out = f(&mut v);
+        d = rawWriteCopy((*self).base + 64, v);
+        return out;
+    };
+};
+
+struct AsyncRwReadFut<T> {
+    base: Int,
+    seed: T,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncRwReadFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 32, Ordering::Relaxed);
+            removed = rawWqCancel(wq, self.waiterId);
+            d1 = rawSpinUnlock(base);
+            if !removed {
+                d2 = asyncRwWakeEligible(base);
+            };
+        };
+        return asyncRwRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<AsyncRwReadGuard<V>> for AsyncRwReadFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<AsyncRwReadGuard<V>> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        writer = load64Ord(base + 24, Ordering::Relaxed);
+        front = rawWqFrontKind(wq);
+        // Writer-fair: acquire only if no active writer and no writer queued at the head
+        // (unless we were already woken/popped previously, or queue head is not a writer).
+        if writer = 0 && front != 2 {
+            r = load64Ord(base + 16, Ordering::Relaxed);
+            d1 = store64Ord(base + 16, r + 1, Ordering::Acquire);
+            if (*self).waiterId > 0 {
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d2 = rawSpinUnlock(base);
+            (*self).done = true;
+            d3 = asyncRwRefInc(base);
+            return Poll::Ready { value: AsyncRwReadGuard<V> { base: base, seed: (*self).seed } };
+        };
+        wid = rawWqRegisterKind(wq, (*self).waiterId, 1, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d3 = rawSpinUnlock(base);
+        if wid = 0 { d4 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncRwWriteFut<T> {
+    base: Int,
+    seed: T,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncRwWriteFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 32, Ordering::Relaxed);
+            removed = rawWqCancel(wq, self.waiterId);
+            d1 = rawSpinUnlock(base);
+            // Cancelling a head writer may unblock queued readers behind it!
+            d2 = asyncRwWakeEligible(base);
+        };
+        return asyncRwRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<AsyncRwWriteGuard<V>> for AsyncRwWriteFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<AsyncRwWriteGuard<V>> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        readers = load64Ord(base + 16, Ordering::Relaxed);
+        writer = load64Ord(base + 24, Ordering::Relaxed);
+        if writer = 0 && readers = 0 {
+            d1 = store64Ord(base + 24, 1, Ordering::Acquire);
+            if (*self).waiterId > 0 {
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d2 = rawSpinUnlock(base);
+            (*self).done = true;
+            d3 = asyncRwRefInc(base);
+            return Poll::Ready { value: AsyncRwWriteGuard<V> { base: base, seed: (*self).seed } };
+        };
+        wid = rawWqRegisterKind(wq, (*self).waiterId, 2, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d3 = rawSpinUnlock(base);
+        if wid = 0 { d4 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncRwLock<T> {
+    base: Int,
+    seed: T,
+};
+
+impl<T: Copy> Clone for AsyncRwLock<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncRwRefInc(self.base);
+        return Self { base: self.base, seed: self.seed };
+    };
+};
+
+impl<T> Drop for AsyncRwLock<T> {
+    fn drop(self: Self) -> Int {
+        return asyncRwRefDec(self.base);
+    };
+};
+
+impl<T: Copy> AsyncRwLock<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, 0, Ordering::Relaxed);
+        d4 = store64Ord(base + 32, wq, Ordering::Relaxed);
+        d5 = rawWriteCopy(base + 64, value);
+        return Self { base: base, seed: value };
+    };
+
+    fn tryRead(self: &Self) -> Option<AsyncRwReadGuard<T>> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        if load64Ord(base + 24, Ordering::Relaxed) = 0 && rawWqFrontKind(wq) != 2 {
+            r = load64Ord(base + 16, Ordering::Relaxed);
+            d1 = store64Ord(base + 16, r + 1, Ordering::Acquire);
+            d2 = rawSpinUnlock(base);
+            d3 = asyncRwRefInc(base);
+            return Option::Some { value: AsyncRwReadGuard<T> { base: base, seed: self.seed } };
+        };
+        d2 = rawSpinUnlock(base);
+        return Option::None;
+    };
+
+    fn tryWrite(self: &Self) -> Option<AsyncRwWriteGuard<T>> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 24, Ordering::Relaxed) = 0 && load64Ord(base + 16, Ordering::Relaxed) = 0 {
+            d1 = store64Ord(base + 24, 1, Ordering::Acquire);
+            d2 = rawSpinUnlock(base);
+            d3 = asyncRwRefInc(base);
+            return Option::Some { value: AsyncRwWriteGuard<T> { base: base, seed: self.seed } };
+        };
+        d2 = rawSpinUnlock(base);
+        return Option::None;
+    };
+
+    fn read(self: &Self) -> AsyncRwReadFut<T> [{ }] [{ }] {
+        d = asyncRwRefInc(self.base);
+        return AsyncRwReadFut<T> { base: self.base, seed: self.seed, waiterId: 0, done: false };
+    };
+
+    fn write(self: &Self) -> AsyncRwWriteFut<T> [{ }] [{ }] {
+        d = asyncRwRefInc(self.base);
+        return AsyncRwWriteFut<T> { base: self.base, seed: self.seed, waiterId: 0, done: false };
+    };
+};
+
+// ---- AsyncNotify (stored-permit notifyOne + broadcast notifyAll) ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount
+//   offset 16: permits (0 or 1; stored by notifyOne when no waiter is queued)
+//   offset 24: gen     (broadcast generation bumped by notifyAll)
+//   offset 32: wqBase  (RawWaitQueue)
+
+fn asyncNotifyRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncNotifyRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+struct AsyncNotifiedFut {
+    base: Int,
+    startGen: Int,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl Drop for AsyncNotifiedFut {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 32, Ordering::Relaxed);
+            removed = rawWqCancel(wq, self.waiterId);
+            // If notifyOne already popped us and no broadcast happened, pass the permit on!
+            let baton: Option<Waker> = Option::None;
+            if !removed && load64Ord(base + 24, Ordering::Relaxed) = self.startGen {
+                baton = rawWqPopOne(wq);
+                if baton is Option::None {
+                    dP = store64Ord(base + 16, 1, Ordering::Release);
+                };
+            };
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(baton);
+        };
+        return asyncNotifyRefDec(base);
+    };
+};
+
+impl Future<Int> for AsyncNotifiedFut {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        curGen = load64Ord(base + 24, Ordering::Relaxed);
+        if curGen != (*self).startGen {
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 32, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return Poll::Ready { value: 0 };
+        };
+        // Consume a stored permit (either from notifyOne before notified() or from being woken)
+        if load64Ord(base + 16, Ordering::Relaxed) > 0 {
+            dP = store64Ord(base + 16, 0, Ordering::Acquire);
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 32, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return Poll::Ready { value: 0 };
+        };
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        wid = rawWqRegister(wq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d2 = rawSpinUnlock(base);
+        if wid = 0 { d3 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncNotify {
+    base: Int,
+};
+
+impl Clone for AsyncNotify {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncNotifyRefInc(self.base);
+        return Self { base: self.base };
+    };
+};
+
+impl Drop for AsyncNotify {
+    fn drop(self: Self) -> Int {
+        return asyncNotifyRefDec(self.base);
+    };
+};
+
+impl AsyncNotify {
+    fn new() -> Self [{ }] [{ }] {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, 0, Ordering::Relaxed);
+        d4 = store64Ord(base + 32, wq, Ordering::Relaxed);
+        return Self { base: base };
+    };
+
+    // Stores a permit (1) and wakes the oldest queued waiter (if any) outside the spinlock.
+    fn notifyOne(self: &Self) -> Int [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        dP = store64Ord(base + 16, 1, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        w = rawWqPopOne(wq);
+        d1 = rawSpinUnlock(base);
+        return wakeOption(w);
+    };
+
+    // Broadcasts to all currently-registered waiters by advancing the generation and draining.
+    fn notifyAll(self: &Self) -> Int [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        g = load64Ord(base + 24, Ordering::Relaxed);
+        dG = store64Ord(base + 24, g + 1, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        ws = rawWqDrainAll(wq);
+        d1 = rawSpinUnlock(base);
+        return wakeAllWakers(ws);
+    };
+
+    fn notified(self: &Self) -> AsyncNotifiedFut [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        g = load64Ord(base + 24, Ordering::Relaxed);
+        d1 = rawSpinUnlock(base);
+        d2 = asyncNotifyRefInc(base);
+        return AsyncNotifiedFut { base: base, startGen: g, waiterId: 0, done: false };
+    };
+};
+
+// ---- AsyncOnceCell<T> ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount
+//   offset 16: initialized (0 = empty, 1 = initialized)
+//   offset 24: wqBase (RawWaitQueue)
+//   offset 64+: Option<T> value storage
+
+fn asyncOnceRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncOnceRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+struct AsyncOnceWaitFut<T> {
+    base: Int,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncOnceWaitFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 24, Ordering::Relaxed);
+            dRem = rawWqCancel(wq, self.waiterId);
+            d1 = rawSpinUnlock(base);
+        };
+        return asyncOnceRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<V> for AsyncOnceWaitFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<V> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 16, Ordering::Acquire) = 1 {
+            let emptyV: Option<V> = Option::None;
+            opt = rawReadOpt(base + 64, emptyV);
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            return match opt {
+                Option::Some { value: v } => {
+                    (*self).done = true;
+                    Poll::Ready { value: v }
+                },
+                Option::None => Poll::Pending,
+            };
+        };
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        wid = rawWqRegister(wq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d2 = rawSpinUnlock(base);
+        if wid = 0 { d3 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncOnceCell<T> {
+    base: Int,
+};
+
+impl<T> Clone for AsyncOnceCell<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncOnceRefInc(self.base);
+        return Self { base: self.base };
+    };
+};
+
+impl<T> Drop for AsyncOnceCell<T> {
+    fn drop(self: Self) -> Int {
+        return asyncOnceRefDec(self.base);
+    };
+};
+
+impl<T> AsyncOnceCell<T> {
+    fn new() -> Self [{ }] [{ }] {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, wq, Ordering::Relaxed);
+        return Self { base: base };
+    };
+
+    fn isInitialized(self: &Self) -> Bool [{ }] [{ }] {
+        return load64Ord(self.base + 16, Ordering::Acquire) = 1;
+    };
+
+    fn wait(self: &Self) -> AsyncOnceWaitFut<T> [{ }] [{ }] {
+        d = asyncOnceRefInc(self.base);
+        return AsyncOnceWaitFut<T> { base: self.base, waiterId: 0, done: false };
+    };
+};
+
+impl<T: Copy> AsyncOnceCell<T> {
+    fn tryGet(self: &Self) -> Option<T> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 16, Ordering::Acquire) = 1 {
+            let emptyT: Option<T> = Option::None;
+            opt = rawReadOpt(base + 64, emptyT);
+            d1 = rawSpinUnlock(base);
+            return opt;
+        };
+        d1 = rawSpinUnlock(base);
+        return Option::None;
+    };
+
+    // Sets the value if still uninitialized and wakes all waiting tasks outside the lock.
+    // Returns true if this call initialized the cell, false if already initialized.
+    fn set(self: &Self, value: T) -> Bool [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 16, Ordering::Relaxed) = 1 {
+            d1 = rawSpinUnlock(base);
+            return false;
+        };
+        d2 = rawWriteOpt(base + 64, Option::Some { value: value });
+        d3 = store64Ord(base + 16, 1, Ordering::Release);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        ws = rawWqDrainAll(wq);
+        d4 = rawSpinUnlock(base);
+        d5 = wakeAllWakers(ws);
+        return true;
+    };
+};

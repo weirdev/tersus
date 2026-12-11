@@ -3,8 +3,9 @@
 // wake-reentrancy deadlocks.
 
 import std::core::types { Option };
-import std::core::ownership { Clone, Drop };
-import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, store64Ord, rmw64Add, rmw64Sub };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, load64Ord, store64Ord, rmw64Add, rmw64Sub, spinHint };
+import std::sys::mem { memCopy };
 import std::sys::linux { pageAlloc, pageFree };
 import std::sync::park { waitWord, wakeOne };
 import std::sync::locks { Mutex };
@@ -258,4 +259,263 @@ impl AsyncParker {
         d = store32Ord(base, 0, Ordering::Relaxed);
         return 0;
     };
+};
+
+// ---- Shared page-backed FIFO RawWaitQueue (zero-assumption, refcount-friendly) ----
+//
+// Used inside refcounted std::async primitives (AsyncMutex, AsyncRwLock, AsyncNotify,
+// AsyncOnceCell, AsyncOneshot, AsyncChannel, AsyncOrdered*, AsyncObl*) so handles,
+// futures, and Drop guards stay completely reference-free (`base: Int`).
+//
+// Page layout (4096 bytes):
+//   offset  0: nextId    (Int, starts at 1)
+//   offset  8: count     (Int, 0..maxSlots)
+//   offset 16: slotBytes (Int, sizeof(RawWaitSlot))
+//   offset 24: maxSlots  (Int, (4096 - 64) / slotBytes)
+//   offset 64+: contiguous FIFO array of RawWaitSlot
+
+struct RawWaitSlot {
+    pub id: Int,
+    pub kind: Int,
+    pub raw: RawWaker,
+};
+impl Clone for RawWaitSlot { };
+impl Copy for RawWaitSlot { };
+
+// Short-hold adaptive spinlock over a 32-bit atomic word at `lockAddr`.
+// Callers must never invoke Waker::wake while holding this lock.
+fn rawSpinLock(lockAddr: Int) -> Int [{ }] [{ }] ~ {
+    while cmpxchg32Raw(lockAddr, 0, 1, Ordering::Acquire, Ordering::Relaxed) != 0 [{ }] ~ {
+        d = spinHint();
+    };
+    return 0;
+};
+
+fn rawSpinUnlock(lockAddr: Int) -> Int [{ }] [{ }] {
+    return store32Ord(lockAddr, 0, Ordering::Release);
+};
+
+fn rawSlotSize() -> Int [{ }] [{ affirm return > 0; }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, RawWaitSlot { id: 0, kind: 0, raw: rawNoopRawWaker() }, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    d = Addr::free(tmp, tb);
+    if sz > 0 { return sz; };
+    return 64;
+};
+
+fn rawReadSlot(slotAddr: Int, fallbackRaw: RawWaker) -> RawWaitSlot [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, RawWaitSlot { id: 0, kind: 0, raw: fallbackRaw }, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(Addr::toInt(tmp), slotAddr, sz);
+    };
+    val = Addr::get(tmp, 0, tb);
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    d1 = Addr::free(tmp, tb);
+    return val;
+};
+
+fn rawWriteSlot(slotAddr: Int, slot: RawWaitSlot) -> Int [{ }] [{ }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, slot, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    if sz > 0 {
+        d0 = memCopy(slotAddr, Addr::toInt(tmp), sz);
+    };
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    return Addr::free(tmp, tb);
+};
+
+fn rawNoopRawWaker() -> RawWaker [{ }] [{ }] {
+    return Waker::noop().intoRaw();
+};
+
+fn rawWqAlloc() -> Int [{ }] [{ }] {
+    base = pageAlloc(4096);
+    sz = rawSlotSize();
+    maxS = (4096 - 64) / sz;
+    d0 = store64Ord(base, 1, Ordering::Relaxed);
+    d1 = store64Ord(base + 8, 0, Ordering::Relaxed);
+    d2 = store64Ord(base + 16, sz, Ordering::Relaxed);
+    d3 = store64Ord(base + 24, maxS, Ordering::Relaxed);
+    return base;
+};
+
+fn rawWqCount(base: Int) -> Int [{ }] [{ }] {
+    return load64Ord(base + 8, Ordering::Relaxed);
+};
+
+// Returns the `kind` of the FIFO front waiter, or 0 if the queue is empty.
+fn rawWqFrontKind(base: Int) -> Int [{ }] [{ }] {
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    if cnt <= 0 { return 0; };
+    s = rawReadSlot(base + 64, rawNoopRawWaker());
+    return s.kind;
+};
+
+// Register or refresh a waiter under `kind` (caller holds the owning spinlock).
+// Returns the positive waiter ID, or 0 if the queue is full (caller should self-wake).
+fn rawWqRegisterKind(base: Int, id: Int, kind: Int, waker: Waker) -> Int [{ }] [{ }] {
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    sz = load64Ord(base + 16, Ordering::Relaxed);
+    maxS = load64Ord(base + 24, Ordering::Relaxed);
+    if cnt < 0 || sz <= 0 || maxS <= 0 {
+        return 0;
+    };
+    fb = rawNoopRawWaker();
+    if id > 0 {
+        i = 0;
+        while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
+            addr = base + 64 + i * sz;
+            cur = rawReadSlot(addr, fb);
+            if cur.id = id {
+                oldW = Waker::fromRaw(cur.raw);
+                if oldW.willWake(&waker) {
+                    // Keep oldW in the slot without changing refcount
+                    dRaw = oldW.intoRaw();
+                    return id;
+                };
+                // Replace with new waker; oldW drops cleanly at end of scope
+                dW = rawWriteSlot(addr, RawWaitSlot { id: id, kind: kind, raw: waker.intoRaw() });
+                return id;
+            };
+            i = i + 1;
+        };
+    };
+    if cnt >= maxS {
+        // Queue full: wake immediately outside? Caller sees 0 and calls cx.wakeByRef().
+        return 0;
+    };
+    wid = id;
+    if wid <= 0 {
+        wid = load64Ord(base, Ordering::Relaxed);
+        dNext = store64Ord(base, wid + 1, Ordering::Relaxed);
+    };
+    addr2 = base + 64 + cnt * sz;
+    dW2 = rawWriteSlot(addr2, RawWaitSlot { id: wid, kind: kind, raw: waker.intoRaw() });
+    dCnt = store64Ord(base + 8, cnt + 1, Ordering::Relaxed);
+    return wid;
+};
+
+fn rawWqRegister(base: Int, id: Int, waker: Waker) -> Int [{ }] [{ }] {
+    return rawWqRegisterKind(base, id, 1, waker);
+};
+
+// Cancel waiter `id` (caller holds the owning spinlock).
+// Returns true if removed while still queued, false if already popped (baton-pass signal).
+fn rawWqCancel(base: Int, id: Int) -> Bool [{ }] [{ }] {
+    if id <= 0 { return false; };
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    sz = load64Ord(base + 16, Ordering::Relaxed);
+    if cnt <= 0 || sz <= 0 { return false; };
+    fb = rawNoopRawWaker();
+    foundIdx = 0 - 1;
+    i = 0;
+    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
+        if foundIdx < 0 {
+            cur = rawReadSlot(base + 64 + i * sz, fb);
+            if cur.id = id {
+                foundIdx = i;
+                // Reconstruct and drop the cancelled Waker cleanly
+                cancelledW = Waker::fromRaw(cur.raw);
+            };
+        };
+        i = i + 1;
+    };
+    if foundIdx < 0 { return false; };
+    j = foundIdx;
+    while j + 1 < cnt [{ affirm j >= 0; affirm j <= cnt; }] shrinks cnt - j {
+        nxt = rawReadSlot(base + 64 + (j + 1) * sz, fb);
+        dW = rawWriteSlot(base + 64 + j * sz, nxt);
+        j = j + 1;
+    };
+    dCnt = store64Ord(base + 8, cnt - 1, Ordering::Relaxed);
+    return true;
+};
+
+// Pop the FIFO head waker (caller holds spinlock; wake the returned Waker OUTSIDE the lock).
+fn rawWqPopOne(base: Int) -> Option<Waker> [{ }] [{ }] {
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    sz = load64Ord(base + 16, Ordering::Relaxed);
+    if cnt <= 0 || sz <= 0 { return Option::None; };
+    fb = rawNoopRawWaker();
+    head = rawReadSlot(base + 64, fb);
+    j = 0;
+    while j + 1 < cnt [{ affirm j >= 0; affirm j <= cnt; }] shrinks cnt - j {
+        nxt = rawReadSlot(base + 64 + (j + 1) * sz, fb);
+        dW = rawWriteSlot(base + 64 + j * sz, nxt);
+        j = j + 1;
+    };
+    dCnt = store64Ord(base + 8, cnt - 1, Ordering::Relaxed);
+    return Option::Some { value: Waker::fromRaw(head.raw) };
+};
+
+// Pop all contiguous leading waiters whose `kind == wantKind` (e.g. leading readers for AsyncRwLock).
+fn rawWqPopLeadingKind(base: Int, wantKind: Int) -> List<Waker> [{ }] [{ }] {
+    let out: List<Waker> = [];
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    sz = load64Ord(base + 16, Ordering::Relaxed);
+    if cnt <= 0 || sz <= 0 { return out; };
+    fb = rawNoopRawWaker();
+    taken = 0;
+    keepGoing = true;
+    idx = 0;
+    while idx < cnt [{ affirm idx >= 0; affirm idx <= cnt; affirm taken >= 0; affirm taken <= idx; }] shrinks cnt - idx {
+        if keepGoing {
+            cur = rawReadSlot(base + 64 + idx * sz, fb);
+            if cur.kind = wantKind {
+                out.push(Waker::fromRaw(cur.raw));
+                taken = taken + 1;
+            } else {
+                keepGoing = false;
+            };
+        };
+        idx = idx + 1;
+    };
+    if taken = 0 { return out; };
+    rem = cnt - taken;
+    j = 0;
+    while j < rem [{ affirm j >= 0; affirm j <= rem; }] shrinks rem - j {
+        nxt = rawReadSlot(base + 64 + (j + taken) * sz, fb);
+        dW = rawWriteSlot(base + 64 + j * sz, nxt);
+        j = j + 1;
+    };
+    dCnt = store64Ord(base + 8, rem, Ordering::Relaxed);
+    return out;
+};
+
+// Drain all queued wakers in FIFO order (caller holds spinlock; wake outside lock).
+fn rawWqDrainAll(base: Int) -> List<Waker> [{ }] [{ }] {
+    let out: List<Waker> = [];
+    cnt = load64Ord(base + 8, Ordering::Relaxed);
+    sz = load64Ord(base + 16, Ordering::Relaxed);
+    if cnt <= 0 || sz <= 0 { return out; };
+    fb = rawNoopRawWaker();
+    i = 0;
+    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
+        cur = rawReadSlot(base + 64 + i * sz, fb);
+        out.push(Waker::fromRaw(cur.raw));
+        i = i + 1;
+    };
+    dCnt = store64Ord(base + 8, 0, Ordering::Relaxed);
+    return out;
+};
+
+fn wakeAllWakers(wakers: List<Waker>) -> Int [{ }] [{ affirm return >= 0; }] {
+    n = size(&wakers);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        d = get(&wakers, i).wakeByRef();
+        i = i + 1;
+    };
+    return n;
+};
+
+// Drop any remaining queued wakers and free the RawWaitQueue page.
+fn rawWqFree(base: Int) -> Int [{ }] [{ }] {
+    leftover = rawWqDrainAll(base);
+    return pageFree(base, 4096);
 };
