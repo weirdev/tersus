@@ -861,27 +861,50 @@ fn isGhostOp(op: &String) -> Bool ~ {
         || op = "blockSplitHi" || op = "blockJoin" || op = "blockAssume" || op = "blockAssumeShared" || op = "blockCast";
 };
 
-fn isGhostTypeAt(types: &List<FullRecord>, row: &List<Token>, pos: Int, depth: Int) -> Bool ~ {
-    if depth > 16 || pos < 0 || pos >= size(row) { return false; };
+fn isGhostTokenType(ghostStructs: &HashSet<String>, row: &List<Token>, pos: Int) -> Bool ~ {
+    if pos < 0 || pos >= size(row) { return false; };
     if wordIs(row, pos, "block") { return true; };
     if wordIs(row, pos, "named") && quotedAt(row, pos + 1) {
         tname = textAt(row, pos + 1);
-        for tr in types {
-            if tr.name = tname && wordIs(&tr.tokens, 0, "struct") {
-                fCount = numberAt(&tr.tokens, 2);
-                if fCount <= 0 { return false; };
-                p = 3;
-                for fi in 0..fCount {
-                    if p + 1 >= size(&tr.tokens) { return false; };
-                    if !isGhostTypeAt(types, &tr.tokens, p + 1, depth + 1) { return false; };
-                    p = typeEnd(&tr.tokens, p + 1);
-                    if p < 0 { return false; };
-                };
-                return true;
-            };
-        };
+        return ghostStructs.contains(&tname);
     };
     return false;
+};
+
+fn buildGhostStructNames(types: &List<FullRecord>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    changed = true;
+    round = 0;
+    while changed && round < 16 [{ affirm round >= 0; affirm round <= 16; }] shrinks 16 - round {
+        changed = false;
+        for tr in types {
+            if wordIs(&tr.tokens, 0, "struct") && !out.contains(&tr.name) {
+                fCount = numberAt(&tr.tokens, 2);
+                if fCount > 0 {
+                    allGhost = true;
+                    p = 3;
+                    for fi in 0..fCount {
+                        if allGhost {
+                            if p + 1 >= size(&tr.tokens) {
+                                allGhost = false;
+                            } else if !isGhostTokenType(&out, &tr.tokens, p + 1) {
+                                allGhost = false;
+                            } else {
+                                p = typeEnd(&tr.tokens, p + 1);
+                                if p < 0 { allGhost = false; };
+                            };
+                        };
+                    };
+                    if allGhost {
+                        out.insert(clone(tr.name));
+                        changed = true;
+                    };
+                };
+            };
+        };
+        round = round + 1;
+    };
+    return out;
 };
 
 fn scrubEnvEntries(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> List<EnvEntry> ~ {
@@ -967,12 +990,12 @@ fn lookupBlockById(blocks: &List<FullBlock>, bid: Int) -> Int ~ {
     return 0 - 1;
 };
 
-fn mergeFnErased(origTypes: &List<FullRecord>, origShared: &List<List<Token>>, sharedOpaque: &List<Bool>, origFn: &FullFunction, erasedFn: &FullFunction) -> FullFunction ~ {
+fn mergeFnErased(ghostStructs: &HashSet<String>, origShared: &List<List<Token>>, sharedOpaque: &List<Bool>, origFn: &FullFunction, erasedFn: &FullFunction) -> FullFunction ~ {
     let ghostLocals: HashSet<Int> = HashSet::new();
     for lr in &origFn.locals {
         lid = integerAt(&lr.tokens, 1);
         ts = localTypeStart(&lr.tokens);
-        if lid is Option::Some && ts >= 0 && isGhostTypeAt(origTypes, &lr.tokens, ts, 0) {
+        if lid is Option::Some && ts >= 0 && isGhostTokenType(ghostStructs, &lr.tokens, ts) {
             ghostLocals.insert((lid as Option::Some).value);
         };
     };
@@ -981,9 +1004,14 @@ fn mergeFnErased(origTypes: &List<FullRecord>, origShared: &List<List<Token>>, s
     for lp in &origFn.loops {
         scrubbedLoops.push(FullRecord { name: clone(lp.name), tokens: scrubEnvInRow(&lp.tokens, origShared, sharedOpaque, &ghostLocals) });
     };
+    let origBlockIndex: HashMap<Int, Int> = HashMap::new();
+    for bi in 0..size(&origFn.blocks) {
+        bid = get(&origFn.blocks, bi).id;
+        if !origBlockIndex.contains(&bid) { origBlockIndex.insert(bid, bi); };
+    };
     let mergedBlocks: List<FullBlock> = [];
     for eb in &erasedFn.blocks {
-        oi = lookupBlockById(&origFn.blocks, eb.id);
+        oi = origBlockIndex.lookup(&eb.id, 0 - 1);
         if oi < 0 || oi >= size(&origFn.blocks) {
             mergedBlocks.push(clone(eb));
         } else {
@@ -1059,7 +1087,7 @@ fn lookupFnByName(fns: &List<FullFunction>, fname: &String) -> Int ~ {
 
 // Mirrors MirHousekeeping.mergeErased `scrubGeneric`: preserves generic parameter list and
 // drops only fields whose type is a ghost/permission type according to original declarations.
-fn scrubGenericRecord(origTypes: &List<FullRecord>, rec: &FullRecord) -> FullRecord ~ {
+fn scrubGenericRecord(ghostStructs: &HashSet<String>, rec: &FullRecord) -> FullRecord ~ {
     ts = &rec.tokens;
     pCount = numberAt(ts, 2);
     if pCount < 0 { return clone(rec); };
@@ -1074,7 +1102,7 @@ fn scrubGenericRecord(origTypes: &List<FullRecord>, rec: &FullRecord) -> FullRec
         if p + 1 < size(ts) {
             tyEnd = typeEnd(ts, p + 1);
             if tyEnd > p + 1 && tyEnd <= size(ts) {
-                if !isGhostTypeAt(origTypes, ts, p + 1, 0) {
+                if !isGhostTokenType(ghostStructs, ts, p + 1) {
                     keptFieldToks.push(clone(get(ts, p)));
                     for j in (p + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
                         keptFieldToks.push(clone(get(ts, j)));
@@ -1134,11 +1162,18 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
         ents = envEntries(tbl, 0);
         sharedOpaque.push(envEntriesNeedScrub(&ents, &emptyGhosts));
     };
+    ghostStructs = buildGhostStructNames(&orig.types);
+    let origFnIndex: HashMap<String, Int> = HashMap::new();
+    for fi in 0..size(&orig.functions) {
+        of = get(&orig.functions, fi);
+        oname = textAt(&of.header, 1);
+        if !origFnIndex.contains(&oname) { origFnIndex.insert(oname, fi); };
+    };
     let usedOrig: HashSet<Int> = HashSet::new();
     let fnsOut: List<FullFunction> = [];
     for ef in &erased.functions {
         fname = textAt(&ef.header, 1);
-        oi = lookupFnByName(&orig.functions, &fname);
+        oi = origFnIndex.lookup(&fname, 0 - 1);
         if oi < 0 || oi >= size(&orig.functions) {
             return backendErr("the eraser returned a function the original does not declare");
         };
@@ -1146,13 +1181,13 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
             return backendErr("the eraser returned one original function twice");
         };
         usedOrig.insert(oi);
-        fnsOut.push(mergeFnErased(&orig.types, &orig.shared, &sharedOpaque, get(&orig.functions, oi), ef));
+        fnsOut.push(mergeFnErased(&ghostStructs, &orig.shared, &sharedOpaque, get(&orig.functions, oi), ef));
     };
-    mainOut = mergeFnErased(&orig.types, &orig.shared, &sharedOpaque, &orig.entry, &erased.entry);
+    mainOut = mergeFnErased(&ghostStructs, &orig.shared, &sharedOpaque, &orig.entry, &erased.entry);
     let scrubbedGenerics: List<FullRecord> = [];
     for g in &orig.generics {
         if !isGhostNameIn(&gTypeSet, &g.name) {
-            scrubbedGenerics.push(scrubGenericRecord(&orig.types, g));
+            scrubbedGenerics.push(scrubGenericRecord(&ghostStructs, g));
         };
     };
     merged = FullProgram {

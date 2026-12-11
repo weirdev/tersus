@@ -1,6 +1,6 @@
-import std::sys::linux { oRdonly, sysClose, sysGetPid, sysOpenAt };
+import std::sys::linux { nrFork, oRdonly, sysClose, sysExit, sysGetPid, sysOpenAt };
 import compiler::elf { AuditResult, auditElfFd, auditElfPath };
-import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, getExePath, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, writeFdString, writeFileAtomic, writeFileMode };
+import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, getExePath, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, waitPidExit, writeFdString, writeFileAtomic, writeFileMode };
 
 struct Toolchain {
     ok: Bool,
@@ -341,19 +341,255 @@ fn linkFreestandingObjects(clangPath: &String, objs: &List<String>, outPath: &St
     return statusOk(clone(outPath));
 };
 
+fn clangSupportsLld(clangPath: &String) -> Bool ~ {
+    let args: List<String> = ["-fuse-ld=lld", "-Wl,--version"];
+    res = execMemfd(clangPath, &args, 0 - 1, false);
+    return res.ok && res.code = 0;
+};
+
+fn compileIrToObjectWithFlag(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String) -> StatusOut ~ {
+    if isFile(objPath) { return statusOk(clone(objPath)); };
+    if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concat(tmpDir)); };
+    parent = dirName(objPath);
+    if !ensureDir(&parent) { return statusErr("could not create object dir: ".concat(&parent)); };
+    tag = makeTag();
+    irName = "ir-".concat(&tag).concat(".ll");
+    irTmp = joinPath(tmpDir, &irName);
+    objTmp = clone(objPath).concat(".tmp.").concat(&tag);
+    if !writeFileMode(&irTmp, ir, 384) {
+        return statusErr("could not stage IR file: ".concat(&irTmp));
+    };
+    let args: List<String> = [];
+    args.push(optLevel.clone());
+    if size(&extraFlag.bytes) > 0 { args.push(extraFlag.clone()); };
+    args.push("-ffreestanding");
+    args.push("-fno-builtin");
+    args.push("-Wno-override-module");
+    args.push("-c");
+    args.push("-o");
+    args.push(clone(objTmp));
+    args.push(clone(irTmp));
+    res = execMemfd(clangPath, &args, 0 - 1, false);
+    d0 = unlinkPath(&irTmp);
+    if !res.ok || res.code != 0 {
+        d1 = unlinkPath(&objTmp);
+        return statusErr("clang object compile failed: ".concat(&res.stderr));
+    };
+    if !renamePath(&objTmp, objPath) {
+        d2 = unlinkPath(&objTmp);
+        if !isFile(objPath) { return statusErr("could not publish object: ".concat(objPath)); };
+    };
+    return statusOk(clone(objPath));
+};
+
+fn linkFreestandingObjectsWithLto(clangPath: &String, objs: &List<String>, outPath: &String, hosted: Bool, useThinLto: Bool, tmpDir: &String) -> StatusOut ~ {
+    parent = dirName(outPath);
+    if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr("could not create output dir"); };
+    tag = makeTag();
+    exeTmp = clone(outPath).concat(".tmp.").concat(&tag);
+    let args: List<String> = [];
+    if useThinLto {
+        args.push("-fuse-ld=lld");
+        args.push("-flto=thin");
+        args.push("-Wl,--thinlto-jobs=8");
+    };
+    if !hosted {
+        args.push("-nostdlib");
+        args.push("-static");
+    } else {
+        args.push("-pthread");
+    };
+    args.push("-o");
+    args.push(clone(exeTmp));
+    for o in objs { args.push(o.clone()); };
+    res = execMemfd(clangPath, &args, 0 - 1, false);
+    if !res.ok || res.code != 0 {
+        d0 = unlinkPath(&exeTmp);
+        return statusErr("clang link failed: ".concat(&res.stderr));
+    };
+    if !hosted {
+        aud = auditElfPath(&exeTmp);
+        if !aud.ok {
+            d1 = unlinkPath(&exeTmp);
+            return statusErr("freestanding ELF audit failed: ".concat(&aud.error));
+        };
+    };
+    if !renamePath(&exeTmp, outPath) {
+        d2 = unlinkPath(&exeTmp);
+        return statusErr("could not move linked executable to ".concat(outPath));
+    };
+    return statusOk(clone(outPath));
+};
+
+fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
+    lines = splitLines(ir);
+    let hdr: List<Byte> = [];
+    let fnDecls: List<String> = [];
+    let fnBodies: List<String> = [];
+    let fnLineCounts: List<Int> = [];
+    let pending: List<Byte> = [];
+    let curBody: List<Byte> = [];
+    inFn = false;
+    curLines = 0;
+
+    for line in &lines {
+        if !inFn {
+            if line.startsWith("declare ") || line.startsWith("@tersus_rt_state =") {
+                hdr = appendBytes(hdr, line);
+                hdr.push(toByte(10));
+            } else if line.startsWith("@") {
+                pending = appendBytes(pending, line);
+                pending.push(toByte(10));
+            } else if line.startsWith("define ") {
+                inFn = true;
+                defLine = line.clone();
+                if line.startsWith("define internal ") {
+                    defRest = strSlice(line, 16, size(&line.bytes));
+                    defLine = "define hidden ".concat(&defRest);
+                };
+                sigEnd = size(&defLine.bytes);
+                while sigEnd > 0 && toInt(get(&defLine.bytes, sigEnd - 1)) != 123 [{ affirm sigEnd >= 0; affirm sigEnd <= size(defLine.bytes); }] shrinks sigEnd {
+                    sigEnd = sigEnd - 1;
+                };
+                if sigEnd > 0 { sigEnd = sigEnd - 1; };
+                while sigEnd > 0 && toInt(get(&defLine.bytes, sigEnd - 1)) = 32 [{ affirm sigEnd >= 0; affirm sigEnd <= size(defLine.bytes); }] shrinks sigEnd {
+                    sigEnd = sigEnd - 1;
+                };
+                sigPart = strSlice(&defLine, 7, sigEnd);
+                declSig = "declare ".concat(&sigPart);
+                fnDecls.push(declSig);
+                curBody = pending;
+                pending = [];
+                curBody = appendBytes(curBody, &defLine);
+                curBody.push(toByte(10));
+                curLines = 1;
+            };
+        } else {
+            curBody = appendBytes(curBody, line);
+            curBody.push(toByte(10));
+            curLines = curLines + 1;
+            if line = "}" {
+                inFn = false;
+                fnBodies.push(String::fromBytes(curBody));
+                fnLineCounts.push(curLines);
+                curBody = [];
+                curLines = 0;
+            };
+        };
+    };
+
+    nFns = size(&fnBodies);
+    if nFns < nChunks || nChunks <= 1 {
+        return [ir.clone()];
+    };
+    let chunkLines: List<Int> = [];
+    ci0 = 0;
+    while ci0 < nChunks [{ affirm ci0 >= 0; affirm ci0 <= nChunks; affirm size(chunkLines) = ci0; }] shrinks nChunks - ci0 {
+        chunkLines.push(0);
+        ci0 = ci0 + 1;
+    };
+    let fnChunk: List<Int> = [];
+    for i in 0..nFns [{ affirm size(chunkLines) = nChunks; affirm nChunks > 1; }] {
+        best = 0;
+        bestL = get(&chunkLines, 0);
+        c = 1;
+        while c < nChunks [{ affirm c >= 1; affirm c <= nChunks; affirm size(chunkLines) = nChunks; affirm best >= 0; affirm best < nChunks; }] shrinks nChunks - c {
+            cl = get(&chunkLines, c);
+            if cl < bestL { best = c; bestL = cl; };
+            c = c + 1;
+        };
+        fnChunk.push(best);
+        lc = if i < size(&fnLineCounts) { get(&fnLineCounts, i) } else { 1 };
+        chunkLines.set(best, bestL + lc);
+    };
+
+    hdrStr = String::fromBytes(hdr);
+    let out: List<String> = [];
+    for c in 0..nChunks {
+        let buf: List<Byte> = [];
+        buf = appendBytes(buf, &hdrStr);
+        buf.push(toByte(10));
+        for i in 0..nFns {
+            if i < size(&fnChunk) && i < size(&fnDecls) && get(&fnChunk, i) != c {
+                buf = appendBytes(buf, get(&fnDecls, i));
+                buf.push(toByte(10));
+            };
+        };
+        buf.push(toByte(10));
+        for i in 0..nFns {
+            if i < size(&fnChunk) && get(&fnChunk, i) = c {
+                buf = appendBytes(buf, get(&fnBodies, i));
+                buf.push(toByte(10));
+            };
+        };
+        out.push(String::fromBytes(buf));
+    };
+    return out;
+};
+
 fn materializeExecutable(tc: &Toolchain, ir: &String, outPath: &String, checked: Bool, optLevel: &String) -> StatusOut ~ {
     tmpDir = joinPath(&tc.cacheDir, "tmp");
     hosted = irUsesForeignExtern(ir);
-    tag = makeTag();
-    progName = "prog-".concat(&tag).concat(".o");
-    progObj = joinPath(&tmpDir, &progName);
-    cRes = compileIrToObject(&tc.clangPath, ir, &progObj, optLevel, &tmpDir);
-    if !cRes.ok { return cRes; };
     entryObj = if hosted {
         if checked { tc.hostedCheckedObj.clone() } else { tc.hostedFastObj.clone() }
     } else {
         if checked { tc.entryCheckedObj.clone() } else { tc.entryFastObj.clone() }
     };
+
+    // Large IR (> 2 MiB) at -O2: split into 8 chunks and compile in parallel with clang.
+    if size(&ir.bytes) > 2097152 && optLevel != "-O0" {
+        chunks = splitIrIntoChunks(ir, 8);
+        nCh = size(&chunks);
+        if nCh > 1 {
+            useThinLto = clangSupportsLld(&tc.clangPath);
+            ltoFlag = if useThinLto { "-flto=thin" } else { "" };
+            tag = makeTag();
+            let objPaths: List<String> = [];
+            let pids: List<Int> = [];
+            for ci in 0..nCh {
+                ciStr = String::fromInt(ci);
+                cName = "prog-".concat(&tag).concat("-").concat(&ciStr).concat(".o");
+                cObj = joinPath(&tmpDir, &cName);
+                objPaths.push(cObj.clone());
+                pid = intrinsic::syscall0(nrFork());
+                if pid = 0 {
+                    cRes = compileIrToObjectWithFlag(&tc.clangPath, get(&chunks, ci), &cObj, optLevel, &ltoFlag, &tmpDir);
+                    dX = sysExit(if cRes.ok { 0 } else { 1 });
+                } else if pid > 0 {
+                    pids.push(pid);
+                } else {
+                    cRes = compileIrToObjectWithFlag(&tc.clangPath, get(&chunks, ci), &cObj, optLevel, &ltoFlag, &tmpDir);
+                    if !cRes.ok {
+                        for p in &pids { dW = waitPidExit(p); };
+                        for o in &objPaths { dU = unlinkPath(o); };
+                        return cRes;
+                    };
+                };
+            };
+            compileOk = true;
+            for p in &pids {
+                rc = waitPidExit(p);
+                if rc != 0 { compileOk = false; };
+            };
+            if !compileOk {
+                for o in &objPaths { dU = unlinkPath(o); };
+                return statusErr("parallel clang chunk compile failed");
+            };
+            let objs: List<String> = [];
+            for o in &objPaths { objs.push(o.clone()); };
+            objs.push(tc.runtimeObj.clone());
+            objs.push(entryObj);
+            lRes = linkFreestandingObjectsWithLto(&tc.clangPath, &objs, outPath, hosted, useThinLto, &tmpDir);
+            for o in &objPaths { dU = unlinkPath(o); };
+            return lRes;
+        };
+    };
+
+    tag = makeTag();
+    progName = "prog-".concat(&tag).concat(".o");
+    progObj = joinPath(&tmpDir, &progName);
+    cRes = compileIrToObject(&tc.clangPath, ir, &progObj, optLevel, &tmpDir);
+    if !cRes.ok { return cRes; };
     let objs: List<String> = [clone(progObj), tc.runtimeObj.clone(), entryObj];
     lRes = linkFreestandingObjects(&tc.clangPath, &objs, outPath, hosted, &tmpDir);
     d0 = unlinkPath(&progObj);
