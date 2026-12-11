@@ -1,0 +1,96 @@
+// Async foundations (`std::task` and `std::future`, step 28a):
+//   - Poll<T>     : Ready / Pending, statically checked unwrap, unwrapOr, and pollMap
+//   - Waker       : sealed, clonable, droppable wakeup handle (`Waker::noop`, `willWake`)
+//   - Context     : owns its Waker so `&mut Context` forwards cleanly through combinators
+//   - Future<T>   : leaf futures (`ready`, `pending`, `pollFn`), a hand-written multi-step
+//                   state machine (`Countdown`), and a generic `MapFut` combinator
+//   - pollOnce    : single terminating poll step
+//   - blockOn     : single-task parking executor over `std::sync::park` and `std::atomic`
+
+import std::task::task { Poll, Waker, Context, pollMap };
+import std::future::future { Future, Pending, ready, pending, pollFn, pollOnce, blockOn };
+
+// A multi-step state-machine future that yields `rem` times (self-waking through `cx`)
+// and accumulates `step` on each poll before resolving to `acc`.
+struct Countdown {
+    rem: Int,
+    step: Int,
+    acc: Int,
+};
+
+impl Future<Int> for Countdown {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if (*self).rem > 0 {
+            (*self).rem = (*self).rem - 1;
+            (*self).acc = (*self).acc + (*self).step;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: (*self).acc };
+    };
+};
+
+// A generic combinator that transforms the output of any `Future<A>` with an `FnOnce(A) -> B`.
+struct MapFut<A, B, F, G> {
+    inner: F,
+    mapper: Option<G>,
+};
+
+fn mapFut<A, B, F: Future<A>, G: FnOnce(A) -> B>(inner: F, mapper: G) -> MapFut<A, B, F, G> [{ }] [{ }] {
+    return MapFut<A, B, F, G> { inner: inner, mapper: Option::Some { value: mapper } };
+};
+
+impl<A, B, F: Future<A>, G: FnOnce(A) -> B> Future<B> for MapFut<A, B, F, G> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<B> [{ }] [{ }] {
+        r = &mut (*self).inner;
+        return match r.poll(&mut *cx) {
+            Poll::Ready { value: v } => {
+                mOpt = mem::replace(&mut (*self).mapper, Option::None);
+                match mOpt {
+                    Option::Some { value: g } => Poll::Ready { value: g(v) },
+                    Option::None => Poll::Pending,
+                }
+            },
+            Poll::Pending => Poll::Pending,
+        };
+    };
+};
+
+// 1. Poll<T>: checked unwrap, unwrapOr, and pollMap.
+pReady = pollMap(Poll::Ready { value: 10 }, fn(x: Int) -> Int => x + 5);
+let pPend: Poll<Int> = Poll::Pending;
+a = if pReady is Poll::Ready { pReady.unwrap() } else { 0 }; // 15
+b = pPend.unwrapOr(5);                                       // 5
+
+// 2. Single non-blocking poll via pollOnce + Context::fromWaker(Waker::noop()).
+w0 = Waker::noop();
+w1 = w0.clone();
+sameWaker = if w0.willWake(&w1) { 1 } else { 0 };        // 1
+d0 = w1.wake();
+cx = Context::fromWaker(w0);
+rf = ready(20);
+p1 = pollOnce(&mut rf, &mut cx);                         // Ready(20)
+p2 = pollOnce(&mut rf, &mut cx);                         // Pending (already consumed)
+let pf: Pending<Int> = pending();
+p3 = pollOnce(&mut pf, &mut cx);                         // Pending
+c = p1.unwrapOr(0) + (if p2.isPending() && p3.isPending() { 0 } else { 1000 }); // 20
+
+// 3. Stateful `pollFn` closure self-waking via `cx.wakeByRef()` inside `blockOn`.
+ticks = 0;
+ticker = move fn(c2: &mut Context) -> Poll<Int> {
+    ticks = ticks + 1;
+    if ticks < 3 {
+        d = c2.wakeByRef();
+        return Poll::Pending;
+    };
+    return Poll::Ready { value: ticks * 100 };
+};
+d = blockOn(pollFn(ticker));                             // 300
+
+// 4. Multi-step `Countdown` composed with generic `MapFut`, plus a heap-owning `Box<Int>` future.
+mapped = mapFut(Countdown { rem: 4, step: 10, acc: 0 }, fn(v: Int) -> Int => v * 10 + 7);
+e = blockOn(mapped);                                     // 407
+boxed = blockOn(ready(Box::new(1000)));                  // 1000
+
+// 15 + 5 + 1 + 20 + 300 + 407 + 1000 = 1748
+return a + b + sameWaker + c + d + e + Box::unbox(boxed);
