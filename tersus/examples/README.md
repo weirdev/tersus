@@ -26,6 +26,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `higher_order.tersus` | Higher-order library functions: `map`/`filter`/`fold`/`any`/`all`/`find`/`sortBy` over lists, the `mapArray`/`sortArrayBy`/`foldArray` array forms, and the `hashMap`/`hashSet` `ForEach`/`Fold`/`RetainIf` free functions with closures | returns `187971457` |
 | `threads.tersus` | Threads: a sum split across four threads, each part a closure started with `Thread::spawn` and joined | returns `499500` |
 | `concurrency.tersus` | Synchronous concurrency primitives alongside linear `Thread`s: `OnceCell`, bounded `Channel`, `AtomicInt`, `Mutex`, `RwLock`, and `Oneshot` with linear `OneshotTx` | returns `106499` |
+| `futures.tersus` | Async foundations (`std::task` and `std::future`): `Poll<T>` (`pollMap`, checked `unwrap`, `unwrapOr`), sealed `Waker` + `Context`, `ready`/`pending`/`pollFn`, a multi-step `Countdown` state machine, a generic `MapFut` combinator, `pollOnce`, and parking `blockOn` | returns `1748` |
 | `booleans.tersus` | `true`/`false` literals and relations such as `x < 6` producing booleans | returns `true` |
 | `proofs.tersus` | `affirm`, `define`, and the `eval`, `eqToGtZero`, and `eqToLtPlus1` rewrites | validates |
 | `rewrites.tersus` | The primitive `refl` and `evalAll` rewrites | validates |
