@@ -17,8 +17,8 @@ import mir::writer::writer { printProgramWithGhosts };
 
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os { DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Worker, absPath, captureStdoutBegin, captureStdoutEnd, closeWorker, countNewlines, dirName, ensureDir, execMemfd, getCwd, getEnv, getExePath, isDir, isFile, joinPath, listDirectory, monotonicMs, readFdAll, readFileAll, removeTree, renamePath, sha256File, sha256String, spawnAsync, splitLines, startWorker, strSlice, stringToMemfd, trimAscii, unlinkPath, waitPidExit, writeFileAtomic, writeFileMode, callF0Worker, callE0Worker };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, captureFileEntry, captureSourceText, captureStdin, quoteWire };
-import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
+import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractDataRows, extractNativeStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView, prepareProofViewWithStorage };
 import compiler::backend { BackendResult, ParsedMir12, StoragePlanOut, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, planStorageLowering, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
@@ -428,13 +428,366 @@ fn finishUnitsParallel(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnits
     return FinishUnitsOut { ok: true, error: "", mirs: out };
 };
 
-fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool) -> LinkOut ~ {
+struct CachedStdUnit {
+    pub modu: String,
+    pub key: String,
+    pub deps: List<String>,
+    pub loaded: Bool,
+    pub mirText: String,
+    pub mirLines: Int,
+    pub program: FullProgram
+};
+impl Clone for CachedStdUnit { };
+
+struct StdLibCache {
+    pub ready: Bool,
+    pub stdAbs: String,
+    pub cacheDir: String,
+    pub catalogPut: String,
+    pub catalogUse: String,
+    pub units: List<CachedStdUnit>,
+    pub byMod: HashMap<String, Int>
+};
+
+struct WorkerCacheState {
+    pub f0StdLoaded: HashSet<String>,
+    pub e0UnitKeys: HashSet<String>
+};
+
+fn emptyStdCache() -> StdLibCache ~ {
+    return StdLibCache {
+        ready: false,
+        stdAbs: "",
+        cacheDir: "",
+        catalogPut: "",
+        catalogUse: "",
+        units: [],
+        byMod: HashMap::new()
+    };
+};
+
+fn emptyWorkerCache() -> WorkerCacheState ~ {
+    return WorkerCacheState { f0StdLoaded: HashSet::new(), e0UnitKeys: HashSet::new() };
+};
+
+fn stdCacheDisabled() -> Bool ~ {
+    ev = getEnv("TERSUS_NO_STD_CACHE");
+    return ev.ok && (ev.value = "1" || ev.value = "true");
+};
+
+fn splitCommaList(s: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    n = size(&s.bytes);
+    if n = 0 { return out; };
+    start = 0;
+    i = 0;
+    while i <= n [{ affirm start >= 0; affirm start <= n + 1; affirm i >= start; affirm i <= n + 1; }] ~ {
+        atEnd = i = n;
+        isComma = if atEnd { false } else { toInt(get(&s.bytes, i)) = 44 };
+        if atEnd || isComma {
+            if i > start { out.push(strSlice(s, start, i)); };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn joinCommaList(xs: &List<String>) -> String ~ {
+    out = "";
+    for i in 0..size(xs) {
+        if i > 0 { out = out.concat(","); };
+        out = out.concat(get(xs, i));
+    };
+    return out;
+};
+
+fn splitTabFields(s: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    n = size(&s.bytes);
+    start = 0;
+    i = 0;
+    while i <= n [{ affirm start >= 0; affirm start <= n + 1; affirm i >= start; affirm i <= n + 1; }] ~ {
+        atEnd = i = n;
+        isTab = if atEnd { false } else { toInt(get(&s.bytes, i)) = 9 };
+        if atEnd || isTab {
+            out.push(strSlice(s, start, i));
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn dirHasTersusFile(dir: &String) -> Bool ~ {
+    listing = listDirectory(dir);
+    if !listing.ok { return false; };
+    for f in &listing.files {
+        if f.endsWith(".tersus") { return true; };
+    };
+    return false;
+};
+
+fn ensureStdUnitLoaded(sc: &mut StdLibCache, idx: Int) -> Bool ~ {
+    if idx < 0 || idx >= size(&sc.units) { return false; };
+    if get(&sc.units, idx).loaded { return true; };
+    cur = get(&sc.units, idx).clone();
+    mirSubDir = joinPath(&sc.cacheDir, "mir");
+    mirFile = cur.modu.clone().concat(".mir");
+    mirPath = joinPath(&mirSubDir, &mirFile);
+    rd = readFileAll(&mirPath);
+    if !rd.ok { return false; };
+    fp = parseFullText(&rd.value);
+    if !fp.ok { return false; };
+    lc = countNewlines(&rd.value);
+    sc.units.set(idx, CachedStdUnit {
+        modu: cur.modu,
+        key: cur.key,
+        deps: cur.deps,
+        loaded: true,
+        mirText: rd.value,
+        mirLines: lc,
+        program: fp.program
+    });
+    return true;
+};
+
+fn loadStdCacheFromDisk(stdAbs: &String, cacheDir: &String) -> StdLibCache ~ {
+    readyPath = joinPath(cacheDir, "READY");
+    if !isFile(&readyPath) { return emptyStdCache(); };
+    catPutPath = joinPath(cacheDir, "catalog-put.txt");
+    catUsePath = joinPath(cacheDir, "catalog-use.txt");
+    manPath = joinPath(cacheDir, "manifest.txt");
+    catPutRd = readFileAll(&catPutPath);
+    catUseRd = readFileAll(&catUsePath);
+    manRd = readFileAll(&manPath);
+    if !catPutRd.ok || !catUseRd.ok || !manRd.ok { return emptyStdCache(); };
+
+    let units: List<CachedStdUnit> = [];
+    let byMod: HashMap<String, Int> = HashMap::new();
+    manLines = splitLines(&manRd.value);
+    for ml in &manLines {
+        if size(&ml.bytes) > 0 {
+            fields = splitTabFields(ml);
+            if size(&fields) < 2 { return emptyStdCache(); };
+            modu = get(&fields, 0).clone();
+            key = get(&fields, 1).clone();
+            let deps: List<String> = if size(&fields) >= 3 { splitCommaList(get(&fields, 2)) } else { [] };
+            byMod.insert(modu.clone(), size(&units));
+            units.push(CachedStdUnit {
+                modu: modu,
+                key: key,
+                deps: deps,
+                loaded: false,
+                mirText: "",
+                mirLines: 0,
+                program: noFull()
+            });
+        };
+    };
+    if size(&units) = 0 { return emptyStdCache(); };
+    return StdLibCache {
+        ready: true,
+        stdAbs: stdAbs.clone(),
+        cacheDir: cacheDir.clone(),
+        catalogPut: catPutRd.value,
+        catalogUse: catUseRd.value,
+        units: units,
+        byMod: byMod
+    };
+};
+
+fn buildStdCacheOnDisk(tc: &Toolchain, stdAbs: &String, cacheDir: &String, f0: &Worker, e0: &Worker) -> StdLibCache ~ {
+    listing = listDirectory(stdAbs);
+    if !listing.ok { return emptyStdCache(); };
+    driver = "";
+    nMods = 0;
+    for d in &listing.dirs {
+        if !d.startsWith(".") {
+            subDir = joinPath(stdAbs, d);
+            if dirHasTersusFile(&subDir) {
+                driver = driver.concat("import std::").concat(d).concat(";\n");
+                nMods = nMods + 1;
+            };
+        };
+    };
+    if nMods = 0 { return emptyStdCache(); };
+    driver = driver.concat("x = 0;\n");
+
+    let noRoots: List<PkgRoot> = [];
+    opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: "" };
+    cap = captureSourceText(&opts, &driver);
+    if !cap.ok { return emptyStdCache(); };
+    f0Res = callF0Worker(f0, &cap.request);
+    if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
+    replyLines = splitLines(&f0Res.stdout);
+    parsed = parsePackageReplyWithIface(&replyLines, true);
+    if !parsed.ok { return emptyStdCache(); };
+
+    let stdUnits: List<ElaboratedUnit> = [];
+    for u in &parsed.units {
+        if u.pkg = "std" && u.hasSub && size(&u.ifaceLines) >= 2 {
+            stdUnits.push(clone(u));
+        };
+    };
+    nStd = size(&stdUnits);
+    if nStd = 0 { return emptyStdCache(); };
+
+    finAll = finishUnitsParallel(e0, &stdUnits);
+    if !finAll.ok || size(&finAll.mirs) != nStd { return emptyStdCache(); };
+
+    mirDir = joinPath(cacheDir, "mir");
+    if !ensureDir(cacheDir) || !ensureDir(&mirDir) { return emptyStdCache(); };
+
+    nStdStr = String::fromInt(nStd);
+    let putBytes: List<Byte> = [];
+    let useBytes: List<Byte> = [];
+    hdr = "libraries ".concat(&nStdStr).concat("\n");
+    for b in &hdr.bytes { putBytes.push(b); useBytes.push(b); };
+
+    manifest = "";
+    let units: List<CachedStdUnit> = [];
+    let byMod: HashMap<String, Int> = HashMap::new();
+    for idx in 0..nStd {
+        if idx < size(&stdUnits) && idx < size(&finAll.mirs) {
+            u = get(&stdUnits, idx);
+            finMir = get(&finAll.mirs, idx);
+            fp = parseFullText(finMir);
+            if !fp.ok { return emptyStdCache(); };
+
+            let ifaceBytes: List<Byte> = [];
+            for il in &u.ifaceLines {
+                for b in &il.bytes { ifaceBytes.push(b); };
+                ifaceBytes.push(toByte(10));
+            };
+            ifaceBody = String::fromBytes(ifaceBytes);
+            ifaceSha = sha256String(&ifaceBody);
+            keyHash = strSlice(&ifaceSha, 0, 16);
+            key = "std_".concat(&u.sub).concat("_").concat(&keyHash);
+            cntStr = String::fromInt(size(&u.ifaceLines));
+
+            libLine = "library \"".concat(&u.sub).concat("\" 0\n");
+            for b in &libLine.bytes { putBytes.push(b); useBytes.push(b); };
+            dpLine = "data-put ".concat(&key).concat(" ").concat(&cntStr).concat("\n");
+            for b in &dpLine.bytes { putBytes.push(b); };
+            for b in &ifaceBody.bytes { putBytes.push(b); };
+            duLine = "data-use ".concat(&key).concat("\n");
+            for b in &duLine.bytes { useBytes.push(b); };
+
+            mirFileName = u.sub.clone().concat(".mir");
+            mirPath = joinPath(&mirDir, &mirFileName);
+            if !writeFileAtomic(&mirPath, finMir, 420) { return emptyStdCache(); };
+
+            depCsv = joinCommaList(&u.loweringStd);
+            manifest = manifest.concat(&u.sub).concat("\t").concat(&key).concat("\t").concat(&depCsv).concat("\n");
+
+            byMod.insert(u.sub.clone(), size(&units));
+            units.push(CachedStdUnit {
+                modu: u.sub.clone(),
+                key: key,
+                deps: clone(u.loweringStd),
+                loaded: true,
+                mirText: finMir.clone(),
+                mirLines: countNewlines(finMir),
+                program: fp.program
+            });
+        };
+    };
+
+    catPut = String::fromBytes(putBytes);
+    catUse = String::fromBytes(useBytes);
+    cpPath = joinPath(cacheDir, "catalog-put.txt");
+    cuPath = joinPath(cacheDir, "catalog-use.txt");
+    mnPath = joinPath(cacheDir, "manifest.txt");
+    rdPath = joinPath(cacheDir, "READY");
+    if !writeFileAtomic(&cpPath, &catPut, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&cuPath, &catUse, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&mnPath, &manifest, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&rdPath, "ok\n", 420) { return emptyStdCache(); };
+
+    return StdLibCache {
+        ready: true,
+        stdAbs: stdAbs.clone(),
+        cacheDir: cacheDir.clone(),
+        catalogPut: catPut,
+        catalogUse: catUse,
+        units: units,
+        byMod: byMod
+    };
+};
+
+fn ensureStdCache(tc: &Toolchain, toolBin: &String, f0: &Worker, e0: &Worker, skipCache: Bool) -> StdLibCache ~ {
+    if skipCache || stdCacheDisabled() { return emptyStdCache(); };
+    stdAbs = absPath(&tc.stdRoot);
+    if !isDir(&stdAbs) { return emptyStdCache(); };
+    stdHash = hashDirTree(&stdAbs, 4);
+    binHash = sha256File(toolBin);
+    if !binHash.ok || size(&stdHash.bytes) = 0 { return emptyStdCache(); };
+    comb = stdHash.concat(":").concat(&binHash.value);
+    combSha = sha256String(&comb);
+    key16 = strSlice(&combSha, 0, 16);
+    cName = "std-cache-".concat(&key16);
+    cacheDir = joinPath(&tc.cacheDir, &cName);
+    disk = loadStdCacheFromDisk(&stdAbs, &cacheDir);
+    if disk.ready { return disk; };
+    return buildStdCacheOnDisk(tc, &stdAbs, &cacheDir, f0, e0);
+};
+
+fn prewarmStdCache(tc: &Toolchain, toolBin: &String) -> Int ~ {
+    if stdCacheDisabled() { return 0; };
+    stdAbs = absPath(&tc.stdRoot);
+    if !isDir(&stdAbs) { return 0; };
+    stdHash = hashDirTree(&stdAbs, 4);
+    binHash = sha256File(toolBin);
+    if !binHash.ok || size(&stdHash.bytes) = 0 { return 0; };
+    comb = stdHash.concat(":").concat(&binHash.value);
+    combSha = sha256String(&comb);
+    key16 = strSlice(&combSha, 0, 16);
+    cName = "std-cache-".concat(&key16);
+    cacheDir = joinPath(&tc.cacheDir, &cName);
+    rdy = joinPath(&cacheDir, "READY");
+    if isFile(&rdy) { return 0; };
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return 0; };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { d0 = closeWorker(fW); return 0; };
+    dBuilt = buildStdCacheOnDisk(tc, &stdAbs, &cacheDir, &fW, &eW);
+    d1 = closeWorker(fW);
+    d2 = closeWorker(eW);
+    return 0;
+};
+
+fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, targetPath: &String) -> String ~ {
+    if !sc.ready || noPrelude { return ""; };
+    if size(&targetPath.bytes) > 0 && targetPath != "-" {
+        tAbs = absPath(targetPath);
+        stdPrefix = sc.stdAbs.clone().concat("/");
+        if tAbs = sc.stdAbs || tAbs.startsWith(&stdPrefix) {
+            return "";
+        };
+    };
+    if HashSet::contains(&ws.f0StdLoaded, "ok") { return sc.catalogUse.clone(); };
+    return sc.catalogPut.clone();
+};
+
+fn elaborateAndLinkCached(
+    f0: &Worker,
+    e0: &Worker,
+    req: &String,
+    hasCompilerStd: Bool,
+    sc: &mut StdLibCache,
+    ws: &mut WorkerCacheState,
+    usedCatalog: Bool
+) -> LinkOut ~ {
     prof = profEnabled();
     bad = LinkOut { ok: false, error: "", linkedMir: "", linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: "" };
     t0 = monotonicMs();
     f0Res = callF0Worker(f0, req);
     dp0 = profLog(prof, "f0_call", t0);
     if !f0Res.ok { return LinkOut { error: "elaborator worker crashed or closed", ..bad }; };
+    if usedCatalog && hasCompilerStd && sc.ready {
+        ws.f0StdLoaded.insert("ok");
+    };
     if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
         msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { "elaborator exited nonzero" };
         return LinkOut { error: msg, ..bad };
@@ -444,11 +797,12 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
     parsed = parsePackageReply(&replyLines);
     dp1 = profLog(prof, "f0_parse", t1);
     if !parsed.ok { return LinkOut { error: parsed.error, ..bad }; };
-    nUnits = size(&parsed.units);
-    if nUnits = 0 { return LinkOut { error: "elaborator returned zero units", ..bad }; };
+    nParsed = size(&parsed.units);
+    if nParsed = 0 { return LinkOut { error: "elaborator returned zero units", ..bad }; };
 
     let libUnits: List<LinkUnit> = [];
     let libMirs: List<String> = [];
+    let libKeys: List<String> = [];
     let userUnits: List<LinkUnit> = [];
     let userMirs: List<String> = [];
     hasCore = false;
@@ -460,10 +814,14 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
     dp2b = profLog(prof, "finish_lowered_e0", tFin);
     if !finAll.ok { return LinkOut { error: finAll.error, ..bad }; };
 
+    let returnedStd: HashSet<String> = HashSet::new();
+    let neededStd: HashSet<String> = HashSet::new();
+
     tFinParse = monotonicMs();
-    for idx in 0..nUnits {
+    for idx in 0..nParsed {
         if idx < size(&parsed.units) && idx < size(&finAll.mirs) {
             u = get(&parsed.units, idx);
+            for sm in &u.loweringStd { neededStd.insert(sm.clone()); };
             finMir = get(&finAll.mirs, idx);
             fp = parseFullText(finMir);
             if !fp.ok { return LinkOut { error: fp.error, ..bad }; };
@@ -474,13 +832,69 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
             };
             lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp.program };
             if hasCompilerStd && u.pkg = "std" {
+                if u.hasSub { returnedStd.insert(u.sub.clone()); };
                 libUnits.push(lu);
                 libMirs.push(finMir.clone());
+                libKeys.push("");
             } else {
                 userUnits.push(lu);
                 userMirs.push(finMir.clone());
             };
         };
+    };
+
+    if usedCatalog && hasCompilerStd && sc.ready {
+        // Close neededStd transitively over cached std module dependencies.
+        changed = true;
+        while changed [{ }] ~ {
+            changed = false;
+            for ui in 0..size(&sc.units) {
+                su = get(&sc.units, ui);
+                if HashSet::contains(&neededStd, &su.modu) {
+                    for dep in &su.deps {
+                        if !HashSet::contains(&neededStd, dep) {
+                            neededStd.insert(dep.clone());
+                            changed = true;
+                        };
+                    };
+                };
+            };
+        };
+        // Prepend cached std units in exact F0 topological order.
+        let cachedLibUnits: List<LinkUnit> = [];
+        let cachedLibMirs: List<String> = [];
+        let cachedLibKeys: List<String> = [];
+        for ui in 0..size(&sc.units) {
+            if ui < size(&sc.units) {
+                modu = get(&sc.units, ui).modu.clone();
+                if HashSet::contains(&neededStd, &modu) && !HashSet::contains(&returnedStd, &modu) {
+                    if !ensureStdUnitLoaded(sc, ui) {
+                        return LinkOut { error: "could not load cached std module: ".concat(&modu), ..bad };
+                    };
+                    if ui < size(&sc.units) {
+                        su = get(&sc.units, ui);
+                        if su.modu = "core" {
+                            hasCore = true;
+                            coreProg = clone(su.program);
+                            coreMir = su.mirText.clone();
+                        };
+                        cachedLibUnits.push(LinkUnit { pkg: "std", hasSub: true, sub: su.modu.clone(), program: clone(su.program) });
+                        cachedLibMirs.push(su.mirText.clone());
+                        cachedLibKeys.push(su.key.clone());
+                    };
+                };
+            };
+        };
+        for i in 0..size(&libUnits) {
+            if i < size(&libMirs) && i < size(&libKeys) {
+                cachedLibUnits.push(clone(get(&libUnits, i)));
+                cachedLibMirs.push(get(&libMirs, i).clone());
+                cachedLibKeys.push(get(&libKeys, i).clone());
+            };
+        };
+        libUnits = cachedLibUnits;
+        libMirs = cachedLibMirs;
+        libKeys = cachedLibKeys;
     };
     dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
 
@@ -488,29 +902,67 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
     libCount = size(&libUnits);
     let linkUnits: List<LinkUnit> = [];
     let finMirs: List<String> = [];
-    for lu in &libUnits { linkUnits.push(clone(lu)); };
-    for fm in &libMirs { finMirs.push(fm.clone()); };
-    for lu in &userUnits { linkUnits.push(clone(lu)); };
-    for fm in &userMirs { finMirs.push(fm.clone()); };
+    let finKeys: List<String> = [];
+    for i in 0..size(&libUnits) {
+        if i < size(&libMirs) && i < size(&libKeys) {
+            linkUnits.push(clone(get(&libUnits, i)));
+            finMirs.push(get(&libMirs, i).clone());
+            finKeys.push(get(&libKeys, i).clone());
+        };
+    };
+    for i in 0..size(&userUnits) {
+        if i < size(&userMirs) {
+            linkUnits.push(clone(get(&userUnits, i)));
+            finMirs.push(get(&userMirs, i).clone());
+            finKeys.push("");
+        };
+    };
+    nUnits = size(&linkUnits);
 
     // Build pass link merge-copies request (library units first, counted by libCount)
     nStr = String::fromInt(nUnits);
     libStr = String::fromInt(libCount);
     linkReq = "pass link\nmerge-copies ".concat(&nStr).concat(" ").concat(&libStr).concat(" record\n");
     for i in 0..nUnits {
-        if i < size(&linkUnits) && i < size(&finMirs) {
+        if i < size(&linkUnits) && i < size(&finMirs) && i < size(&finKeys) {
             lu = get(&linkUnits, i);
             fm = get(&finMirs, i);
-            lc = countNewlines(fm);
-            lcStr = String::fromInt(lc);
-            uhdr = [word("unit"), name(lu.pkg.clone())];
-            if lu.hasSub {
-                uhdr.push(word("some")); uhdr.push(name(lu.sub.clone()));
+            fk = get(&finKeys, i);
+            if size(&fk.bytes) > 0 {
+                if HashSet::contains(&ws.e0UnitKeys, fk) {
+                    uhdr = [word("unit-use"), name(fk.clone()), name(lu.pkg.clone())];
+                    if lu.hasSub {
+                        uhdr.push(word("some")); uhdr.push(name(lu.sub.clone()));
+                    } else {
+                        uhdr.push(word("none"));
+                    };
+                    uLine = tokenLine(&uhdr).concat("\n");
+                    linkReq = linkReq.concat(&uLine);
+                } else {
+                    lc = countNewlines(fm);
+                    lcStr = String::fromInt(lc);
+                    uhdr = [word("unit-put"), name(fk.clone()), name(lu.pkg.clone())];
+                    if lu.hasSub {
+                        uhdr.push(word("some")); uhdr.push(name(lu.sub.clone()));
+                    } else {
+                        uhdr.push(word("none"));
+                    };
+                    uLine = tokenLine(&uhdr).concat(" ").concat(&lcStr).concat("\n");
+                    linkReq = linkReq.concat(&uLine).concat(fm);
+                    ws.e0UnitKeys.insert(fk.clone());
+                };
             } else {
-                uhdr.push(word("none"));
+                lc = countNewlines(fm);
+                lcStr = String::fromInt(lc);
+                uhdr = [word("unit"), name(lu.pkg.clone())];
+                if lu.hasSub {
+                    uhdr.push(word("some")); uhdr.push(name(lu.sub.clone()));
+                } else {
+                    uhdr.push(word("none"));
+                };
+                uLine = tokenLine(&uhdr).concat(" ").concat(&lcStr).concat("\n");
+                linkReq = linkReq.concat(&uLine).concat(fm);
             };
-            uLine = tokenLine(&uhdr).concat(" ").concat(&lcStr).concat("\n");
-            linkReq = linkReq.concat(&uLine).concat(fm);
         };
     };
     dp3 = profLog(prof, "link_req_build", t2);
@@ -545,6 +997,12 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
         coreProg: coreProg,
         coreMir: coreMir
     };
+};
+
+fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool) -> LinkOut ~ {
+    sc = emptyStdCache();
+    ws = emptyWorkerCache();
+    return elaborateAndLinkCached(f0, e0, req, hasCompilerStd, &mut sc, &mut ws, false);
 };
 
 fn verdictMarkerPath(cacheDir: &String, valHash16: &String, frameSha: &String) -> String ~ {
@@ -1384,14 +1842,27 @@ fn matchExpectedFail(c: &TestCase, err: &String) -> StatusOut ~ {
     return statusOk("");
 };
 
-fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool) -> StatusOut ~ {
+fn runOneTestCase(
+    tc: &Toolchain,
+    f0: &Worker,
+    e0: &Worker,
+    val: &ValInfo,
+    c: &TestCase,
+    caseIdx: Int,
+    checked: Bool,
+    stdSnap: &StdSnapshot,
+    sc: &mut StdLibCache,
+    ws: &mut WorkerCacheState
+) -> StatusOut ~ {
     isPkg = c.kind.startsWith("pkg-");
     let noRoots: List<PkgRoot> = [];
+    catStr = selectCatalogForF0(sc, ws, c.noPrelude, "");
+    usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
         noPrelude: c.noPrelude,
         stdRoot: tc.stdRoot.clone(),
         pkgRoots: noRoots,
-        catalog: ""
+        catalog: catStr
     };
 
     tmpPkgDir = "";
@@ -1417,15 +1888,15 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
         if !isFile(&entryPath) {
             entryPath = joinPath(&tmpPkgDir, "main.tersus");
         };
-        cap = captureFileEntry(&opts, &entryPath);
+        cap = captureFileEntryWithStd(&opts, stdSnap, &entryPath);
         dRm = removeTree(&tmpPkgDir, 8);
     } else {
-        cap = captureSourceText(&opts, &c.source);
+        cap = captureSourceTextWithStd(&opts, stdSnap, &c.source);
     };
 
     if c.kind = "check-fail" || c.kind = "pkg-check-fail" {
         if !cap.ok { return matchExpectedFail(c, &cap.error); };
-        linked = elaborateAndLink(f0, e0, &cap.request, cap.hasStd);
+        linked = elaborateAndLinkCached(f0, e0, &cap.request, cap.hasStd, sc, ws, usedCat);
         if !linked.ok { return matchExpectedFail(c, &linked.error); };
         proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
         if !proved.ok { return matchExpectedFail(c, &proved.error); };
@@ -1436,7 +1907,7 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
 
     if c.kind = "run-fail" {
         if !cap.ok { return matchExpectedFail(c, &cap.error); };
-        linked = elaborateAndLink(f0, e0, &cap.request, cap.hasStd);
+        linked = elaborateAndLinkCached(f0, e0, &cap.request, cap.hasStd, sc, ws, usedCat);
         if !linked.ok { return matchExpectedFail(c, &linked.error); };
         proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
         if !proved.ok { return matchExpectedFail(c, &proved.error); };
@@ -1449,7 +1920,7 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
     };
 
     if !cap.ok { return statusErr("capture failed: ".concat(&cap.error)); };
-    linked = elaborateAndLink(f0, e0, &cap.request, cap.hasStd);
+    linked = elaborateAndLinkCached(f0, e0, &cap.request, cap.hasStd, sc, ws, usedCat);
     if !linked.ok { return statusErr("elaborate/link failed: ".concat(&linked.error)); };
 
     if c.kind = "assumptions-eq" {
@@ -1570,6 +2041,9 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
     };
 
     if shardTotal <= 0 { shardTotal = 1; };
+    stdSnap = buildStdSnapshot(&tc.stdRoot);
+    sc = ensureStdCache(tc, &tc.e0Path, f0, e0, false);
+    ws = emptyWorkerCache();
     passed = 0;
     failed = 0;
     globalIdx = 0;
@@ -1589,7 +2063,7 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
                     inShard = (globalIdx % shardTotal) = shardIdx;
                     matchesFilter = size(&filterSub.bytes) = 0 || c.name.contains(&filterSub);
                     if inShard && matchesFilter {
-                        res = runOneTestCase(tc, f0, e0, val, c, globalIdx, cli.checked);
+                        res = runOneTestCase(tc, f0, e0, val, c, globalIdx, cli.checked, &stdSnap, &mut sc, &mut ws);
                         if res.ok {
                             gPass = gPass + 1;
                             passed = passed + 1;
@@ -1695,11 +2169,36 @@ fn compileEntryToIrIsolated(
 ) -> StatusOut ~ {
     prof = profEnabled();
     tAll = monotonicMs();
+    fW = startWorker(toolBin, true);
+    if !fW.ok { return statusErr("could not start frontend worker"); };
+    eW = startWorker(toolBin, false);
+    if !eW.ok { d0 = closeWorker(fW); return statusErr("could not start emitter worker"); };
+    sc = ensureStdCache(tc, toolBin, &fW, &eW, skipCache);
+    ws = emptyWorkerCache();
+    catStr = selectCatalogForF0(&sc, &ws, opts.noPrelude, target);
+    usedCat = size(&catStr.bytes) > 0;
+    effOpts = CaptureOpts {
+        noPrelude: opts.noPrelude,
+        stdRoot: opts.stdRoot.clone(),
+        pkgRoots: clone(opts.pkgRoots),
+        catalog: catStr
+    };
     tCap = monotonicMs();
-    cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
+    cap = if target = "-" { captureStdin(&effOpts) } else { captureFileEntry(&effOpts, target) };
     dpCap = profLog(prof, "capture", tCap);
-    if !cap.ok { return statusErr(cap.error); };
-    ir = compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
+    if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return statusErr(cap.error); };
+    linked = elaborateAndLinkCached(&fW, &eW, &cap.request, cap.hasStd, &mut sc, &mut ws, usedCat);
+    // Close frontend worker immediately after elaboration to free its heap before validation/emission.
+    dF = closeWorker(fW);
+    if !linked.ok { dE = closeWorker(eW); return statusErr(linked.error); };
+    proved = validateLinkedProgram(&eW, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
+    // Recycle emitter worker after validation so link/validation-encode pooled heap is released before erase/emit.
+    dE1 = closeWorker(eW);
+    if !proved.ok { return statusErr(proved.error); };
+    eW2 = startWorker(toolBin, false);
+    if !eW2.ok { return statusErr("could not restart emitter worker"); };
+    ir = lowerAndEmitFused(&eW2, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    dE2 = closeWorker(eW2);
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
 };
@@ -1839,6 +2338,7 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
         bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concat(&pidStr));
         dMk = ensureDir(&bootTmp);
         t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(emitSeedOut) } else { joinPath(&bootTmp, "T1.ll") };
+        dPre1 = prewarmStdCache(tc, &tc.e0Path);
         s1 = emitBootstrapStageParallel(tc, &tc.e0Path, val, &compOpts, &compEntry, &elabOpts, &elabEntry, &emitOpts, &emitEntry, "s1", &t1Out);
         if !s1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
         t1Sha = s1.value;
@@ -1858,6 +2358,7 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
         mT1 = materializeExecutable(tc, &t1Rd.value, &t1Bin, false, "-O2");
         if !mT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
         t2Out = joinPath(&bootTmp, "T2.ll");
+        dPre2 = prewarmStdCache(tc, &t1Bin);
         s2 = emitBootstrapStageParallel(tc, &t1Bin, val, &compOpts, &compEntry, &elabOpts, &elabEntry, &emitOpts, &emitEntry, "s2", &t2Out);
         if !s2.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
         r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
@@ -2395,11 +2896,15 @@ fn runMain() -> Int ~ {
         return rc;
     };
 
+    sc = ensureStdCache(&tc, &tc.e0Path, &f0, &e0, false);
+    ws = emptyWorkerCache();
+    catStr = selectCatalogForF0(&sc, &ws, cli.noPrelude, &cli.target);
+    usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
         noPrelude: cli.noPrelude,
         stdRoot: stdRoot,
         pkgRoots: cli.pkgRoots,
-        catalog: ""
+        catalog: catStr
     };
 
     cap = if cli.target = "-" { captureStdin(&opts) } else { captureFileEntry(&opts, &cli.target) };
@@ -2409,7 +2914,7 @@ fn runMain() -> Int ~ {
         return 1;
     };
 
-    linked = elaborateAndLink(&f0, &e0, &cap.request, cap.hasStd);
+    linked = elaborateAndLinkCached(&f0, &e0, &cap.request, cap.hasStd, &mut sc, &mut ws, usedCat);
     // F0 is no longer needed for single-file commands; close it now to free its heap before validation/emission.
     dcF0 = closeWorker(f0);
     if !linked.ok {
