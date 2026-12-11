@@ -8,7 +8,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
 import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, Place, St, TE, Ty, addTy, enumGeneric, instanceName, isPackTypeName, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Ty, addTy, enumGeneric, instanceName, isPackTupleTy, isPackTypeName, isWholePackName, packTupleNodeLo, packTupleVarLo, recordPackTupleVarLo, resolve, argAt, copyState, expect, fail, fnTy, indexIn, intText, isSize, isTypeName, joinWith, kindOf, noGeneric, nth, oneScope, render, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
 import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, templateOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -584,6 +584,11 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
         texpr = clone(st.te);
     };
     st = assignVar(st, &name, head(&texpr.types));
+    if isPackTupleTy(&st, head(&texpr.types)) {
+        vLo = packTupleNodeLo(&st, texpr.node);
+        if size(vLo.bytes) = 0 && isVar(&st, texpr.node) { vvn = varName(&st, texpr.node); vLo = packTupleVarLo(&st, &vvn); };
+        if size(vLo.bytes) > 0 { st = recordPackTupleVarLo(st, clone(name), vLo); };
+    };
     st = recordAlias(st, &name, head(&texpr.types), texpr.node);
     st = recordOrigins(st, &name, head(&texpr.types), texpr.node);
     if st.status != 0 { return st; };
@@ -642,6 +647,13 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
                     if size(functionName.bytes) = 0 { functionName = "function"; };
                     return typeError(st, catStrings(catStrings(catStrings("the value returned is not a reference from ", joinWith(&st.resultFrom, ", ")), ", which the signature names: return a reference to a place of one of them"), catStrings(catStrings(" (in ", functionName), ")")));
                 };
+            };
+        };
+        if isPackTupleTy(&st, rty) {
+            retLo = packTupleNodeLo(&st, texpr.node);
+            if size(retLo.bytes) = 0 && isVar(&st, texpr.node) { rvn = varName(&st, texpr.node); retLo = packTupleVarLo(&st, &rvn); };
+            if size(retLo.bytes) > 0 && retLo != "0" && retLo != "$empty" {
+                return typeError(st, catStrings("returned pack tuple starts at index ", catStrings(retLo, " instead of 0")));
             };
         };
         st = emit(st, AstNode::Statement { value: AstStatement::Return { e: texpr.node } });
@@ -1281,6 +1293,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerPack = clone(st.pack);
     outerPackType = clone(st.packType);
     outerPackLent = st.packLent;
+    outerPackTuples = clone(st.packTuples);
     outerPackIndexNames = clone(st.packIndexNames);
     outerPackIndexTypes = clone(st.packIndexTypes);
     outerPackElements = clone(st.packElements);
@@ -1296,7 +1309,11 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         if px.kind = 12 && isPackTypeName(&px.name) { packName = clone(get(params, i)); packType = clone(px.name); packLent = lent; };
         i = i + 1;
     };
-    st = St { pack: packName, packType: packType, packLent: packLent, packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], ..st };
+    packResults = [];
+    for tp in &types {
+        if isWholePackName(tp) && tp != packType { packResults.push(clone(tp)); };
+    };
+    st = St { pack: packName, packType: packType, packLent: packLent, packTuples: PackTupleInfo { results: packResults, varNames: [], varLos: [], nodeIds: [], nodeLos: [] }, packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], ..st };
     outerReadOnly = clone(st.readOnly);
     outerMut = clone(st.mutParams);
     outerWrites = clone(st.writes);
@@ -1394,7 +1411,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(sizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st = St { sizeScope: outerSizes, typeScope: outerTypes, current: outerCurrent, ret: outerRet, scopes: outerScopes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, current: outerCurrent, ret: outerRet, scopes: outerScopes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packTuples: outerPackTuples, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
     return St { outs: [insNode, outsNode, termNode, bodyTE.node], te: bodyTE, names: from, ..st };
 };
 
