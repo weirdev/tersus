@@ -38,7 +38,8 @@ import mir::encode::references {
     finishCallEffects, reassignedParamsWith, returnContractEnv
 };
 import mir::encode::sequence { applyStep };
-import mir::encode::types { ProgramEnv, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, splitEnvHas };
+import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, splitEnvHas };
+import mir::instances::names { instanceNameAt };
 import mir::encode::variants { variantFamily };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, FnInfo, FnTable, LoopInfo, ProofRule, RefResult, SplitEnv, StepsResult, StorageInfo, WireVal,
@@ -227,7 +228,122 @@ fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ 
     return ArenaStepsResult { ok: res.ok, extra: extra, steps: res.steps, state: res.state };
 };
 
-fn scalarListOp(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argc: Int, extra: List<AstNode>, acc: StepsResult) -> ArenaStepsResult ~ {
+fn atomicGhostCtxField(dest: Int, srcRef: &WireVal, fiName: &String, acc: StepsResult) -> StepsResult ~ {
+    fiKey = "field:".concat(fiName);
+    fiFn = namedFunction(&fiKey, acc.state);
+    dAlloc = fresh(fiFn.state);
+    dLoc = -1 - dAlloc.id;
+    sAlloc = fresh(dAlloc.state);
+    sLoc = -1 - sAlloc.id;
+    acc.steps.push(applyStep(dLoc, fiFn.id, [localRef(dest)]));
+    acc.steps.push(applyStep(sLoc, fiFn.id, [clone(srcRef)]));
+    acc.steps.push(assumeStep(0, localRef(dLoc), localRef(sLoc)));
+    p5t2 = mem::replace(&mut acc.steps, []);
+    return StepsResult { ok: acc.ok, steps: p5t2, state: sAlloc.state };
+};
+
+fn atomicGhostStateSteps(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    dest: Int,
+    srcRef: WireVal,
+    stateRef: WireVal,
+    hasMin: Bool,
+    minRef: WireVal,
+    ctxCount: Int,
+    extra: List<AstNode>,
+    acc: StepsResult
+) -> ArenaStepsResult ~ {
+    lt = localTypeOf(fnInfo, dest);
+    if lt is Option::None { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
+    ty = (lt as Option::Some).value;
+    if !wordIs(&ty, 0, "named") { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
+    base = textAt(&ty, 1);
+    inst = instanceNameAt(&penv.table.classes, &ty, 0);
+    hasDecl = false;
+    decl = TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
+    if penv.table.decls.contains(&inst) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&inst, decl);
+    } else if penv.table.decls.contains(&base) {
+        hasDecl = true;
+        decl = penv.table.decls.lookup(&base, decl);
+    };
+    if !hasDecl || !decl.isStruct || size(&decl.structFields) = 0 {
+        return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+    };
+    acc.steps.push(step("Havoc", [wInt(dest)])); p5t0 = mem::replace(&mut acc.steps, []); steps = p5t0;
+    st = acc.state;
+    if hasMin {
+        steps.push(assumeStep(3, minRef, clone(stateRef)));
+    };
+    f0Name = get(&decl.structFields, 0).name;
+    f0Key = "field:".concat(&f0Name);
+    f0Fn = namedFunction(&f0Key, st);
+    f0Alloc = fresh(f0Fn.state);
+    f0Loc = -1 - f0Alloc.id;
+    steps.push(applyStep(f0Loc, f0Fn.id, [localRef(dest)]));
+    steps.push(assumeStep(0, localRef(f0Loc), stateRef));
+    curAcc = StepsResult { ok: true, steps: steps, state: f0Alloc.state };
+    limit = 1 + ctxCount;
+    if limit > size(&decl.structFields) { limit = size(&decl.structFields); };
+    if limit < 1 { limit = 1; };
+    i = 1;
+    while i < limit [{ affirm i >= 1; affirm i <= limit; affirm limit <= size(decl.structFields); }] ~ {
+        fiName = get(&decl.structFields, i).name;
+        curAcc = atomicGhostCtxField(dest, &srcRef, &fiName, curAcc);
+        i = i + 1;
+    };
+    return ArenaStepsResult { ok: true, extra: extra, steps: curAcc.steps, state: curAcc.state };
+};
+
+fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, extra: List<AstNode>, acc: StepsResult) -> ArenaStepsResult ~ {
+    if op = "atomicGhostDeposit" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+        };
+        val = operandAt(row, 5, size(row), acc.state);
+        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
+        zero = literalInt(0, val.state);
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
+        acc.steps.push(step("Assign", [wInt(dest), termRef(zero.id)])); p5t1 = mem::replace(&mut acc.steps, []);
+        return ArenaStepsResult { ok: true, extra: extra, steps: p5t1, state: zero.state };
+    };
+    if op = "atomicGhostSwap" {
+        if argc != 3 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
+        e1 = operandEnd(row, 5);
+        e2 = operandEnd(row, e1);
+        e3 = operandEnd(row, e2);
+        if e3 != size(row) || !validOperand(row, 5, e1) || !validOperand(row, e1, e2) || !validOperand(row, e2, e3) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+        };
+        src = operandAt(row, 5, e1, acc.state);
+        if !src.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: src.state }; };
+        expVal = operandAt(row, e1, e2, src.state);
+        if !expVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
+        ck = constIntOperand(row, e2, e3);
+        if !ck.ok || ck.value < 0 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
+        return atomicGhostStateSteps(penv, fnInfo, dest, src.refVal, expVal.refVal, false, wInt(0), ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: expVal.state });
+    };
+    if op = "atomicGhostRead" {
+        if argc != 4 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
+        e1 = operandEnd(row, 5);
+        e2 = operandEnd(row, e1);
+        e3 = operandEnd(row, e2);
+        e4 = operandEnd(row, e3);
+        if e4 != size(row) || !validOperand(row, 5, e1) || !validOperand(row, e1, e2) || !validOperand(row, e2, e3) || !validOperand(row, e3, e4) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+        };
+        ctxVal = operandAt(row, 5, e1, acc.state);
+        if !ctxVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: ctxVal.state }; };
+        curVal = operandAt(row, e1, e2, ctxVal.state);
+        if !curVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: curVal.state }; };
+        minVal = operandAt(row, e2, e3, curVal.state);
+        if !minVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minVal.state }; };
+        ck = constIntOperand(row, e3, e4);
+        if !ck.ok || ck.value < 0 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minVal.state }; };
+        return atomicGhostStateSteps(penv, fnInfo, dest, ctxVal.refVal, curVal.refVal, true, minVal.refVal, ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: minVal.state });
+    };
     if op = "bitAnd" || op = "bitOr" || op = "bitXor" {
         return withArenaSteps(extra, scalarBitwiseOp(op, dest, row, argc, acc));
     };
@@ -433,7 +549,7 @@ fn scalarAssignment(
         op = textAt(row, 3);
         count = integerAt(row, 4);
         if count is Option::None || (count as Option::Some).value < 0 { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: comp.state, conditions: acc.conditions }; };
-        result = scalarListOp(penv, &op, destId, row, (count as Option::Some).value, comp.extra, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
+        result = scalarListOp(penv, fnInfo, &op, destId, row, (count as Option::Some).value, comp.extra, StepsResult { ok: comp.ok, steps: comp.steps, state: comp.state });
         conds = acc.conditions; conds.remove(&destId);
         return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, result.extra, StepsResult { ok: result.ok, steps: result.steps, state: result.state }, conds);
     };
