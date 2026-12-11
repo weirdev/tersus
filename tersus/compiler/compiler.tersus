@@ -263,6 +263,165 @@ fn buildCheckSpawnsReq(libFns: &List<String>, mir: &String) -> String ~ {
     return hdr.concat("\n").concat(mir);
 };
 
+fn lptUnitOrder(units: &List<ElaboratedUnit>) -> List<Int> ~ {
+    total = size(units);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for i in 0..total {
+        order.push(i);
+        u = get(units, i);
+        sizes.push(size(&u.program.functions));
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+fn finishWorkersCount(nUnits: Int) -> Int ~ {
+    workers = 4;
+    wEnv = getEnv("TERSUS_FINISH_WORKERS");
+    if wEnv.ok && size(&wEnv.value.bytes) > 0 {
+        wp = parseNonNegInt(&wEnv.value);
+        if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
+    };
+    if workers > nUnits { return nUnits; };
+    return workers;
+};
+
+struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String> };
+
+fn finishUnitsParallel(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+    nUnits = size(units);
+    let empty: List<String> = [];
+    workers = finishWorkersCount(nUnits);
+    if nUnits < 4 || workers <= 1 || size(&e0.exePath.bytes) = 0 {
+        let out: List<String> = [];
+        for u in units {
+            uMir = captureFullMir(&u.program);
+            if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty }; };
+            uLines = String::fromInt(countNewlines(&uMir.value));
+            finReq = "pass finish-lowered\nprogram ".concat(&uLines).concat("\n").concat(&uMir.value);
+            fin = runE0(e0, &finReq, "finish-lowered");
+            if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concat(&fin.error), mirs: empty }; };
+            out.push(fin.value);
+        };
+        return FinishUnitsOut { ok: true, error: "", mirs: out };
+    };
+
+    tmpBase = "/tmp";
+    tEnv = getEnv("TMPDIR");
+    if tEnv.ok && size(&tEnv.value.bytes) > 0 { tmpBase = tEnv.value; };
+    pidStr = String::fromInt(sysGetPid());
+    msStr = String::fromInt(monotonicMs());
+    finDir = joinPath(&tmpBase, "tersus-fin-".concat(&pidStr).concat("-").concat(&msStr));
+    if !ensureDir(&finDir) {
+        return FinishUnitsOut { ok: false, error: "could not create finish-lowered temp dir", mirs: empty };
+    };
+
+    order = lptUnitOrder(units);
+    let pids: List<Int> = [];
+    let workerIds: List<Int> = [];
+    for w in 0..workers {
+        pid = intrinsic::syscall0(nrFork());
+        if pid = 0 {
+            wStr = String::fromInt(w);
+            errFile = joinPath(&finDir, "err-".concat(&wStr).concat(".txt"));
+            cw = startWorker(&e0.exePath, false);
+            if !cw.ok {
+                dW = writeFileMode(&errFile, "could not start finish-lowered worker", 384);
+                dX = sysExit(1);
+            };
+            hadErr = false;
+            for pos in 0..nUnits {
+                if !hadErr && (pos % workers) = w && pos < size(&order) {
+                    idx = get(&order, pos);
+                    if idx >= 0 && idx < nUnits {
+                        u = get(units, idx);
+                        uMir = captureFullMir(&u.program);
+                        if !uMir.ok {
+                            dW = writeFileMode(&errFile, &uMir.error, 384);
+                            hadErr = true;
+                        } else {
+                            uLines = String::fromInt(countNewlines(&uMir.value));
+                            finReq = "pass finish-lowered\nprogram ".concat(&uLines).concat("\n").concat(&uMir.value);
+                            fin = runE0(&cw, &finReq, "finish-lowered");
+                            if !fin.ok {
+                                msg = "Lowering failed: ".concat(&fin.error);
+                                dW = writeFileMode(&errFile, &msg, 384);
+                                hadErr = true;
+                            } else {
+                                idxStr = String::fromInt(idx);
+                                outPath = joinPath(&finDir, "u-".concat(&idxStr).concat(".mir"));
+                                if !writeFileMode(&outPath, &fin.value, 384) {
+                                    dW = writeFileMode(&errFile, "could not write finished unit MIR", 384);
+                                    hadErr = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            dC = closeWorker(cw);
+            dX0 = sysExit(if hadErr { 1 } else { 0 });
+        } else if pid > 0 {
+            pids.push(pid);
+            workerIds.push(w);
+        } else {
+            for p in &pids { dW = waitPidExit(p); };
+            dRm = removeTree(&finDir, 4);
+            return FinishUnitsOut { ok: false, error: "could not fork finish-lowered worker", mirs: empty };
+        };
+    };
+
+    failedW = 0 - 1;
+    for pi in 0..size(&pids) {
+        rc = waitPidExit(get(&pids, pi));
+        if rc != 0 && failedW < 0 && pi < size(&workerIds) {
+            failedW = get(&workerIds, pi);
+        };
+    };
+    if failedW >= 0 {
+        fwStr = String::fromInt(failedW);
+        errFile = joinPath(&finDir, "err-".concat(&fwStr).concat(".txt"));
+        rdErr = readFileAll(&errFile);
+        errMsg = if rdErr.ok && size(&rdErr.value.bytes) > 0 { rdErr.value } else { "finish-lowered worker failed" };
+        dRm = removeTree(&finDir, 4);
+        return FinishUnitsOut { ok: false, error: errMsg, mirs: empty };
+    };
+
+    let out: List<String> = [];
+    for idx in 0..nUnits {
+        idxStr = String::fromInt(idx);
+        outPath = joinPath(&finDir, "u-".concat(&idxStr).concat(".mir"));
+        rd = readFileAll(&outPath);
+        if !rd.ok {
+            dRm = removeTree(&finDir, 4);
+            return FinishUnitsOut { ok: false, error: "could not read finished unit MIR", mirs: empty };
+        };
+        out.push(rd.value);
+    };
+    dRm = removeTree(&finDir, 4);
+    return FinishUnitsOut { ok: true, error: "", mirs: out };
+};
+
 fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool) -> LinkOut ~ {
     prof = profEnabled();
     bad = LinkOut { ok: false, error: "", linkedMir: "", linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: "" };
@@ -289,42 +448,35 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
     hasCore = false;
     coreProg = noFull();
     coreMir = "";
-    finSerMs = 0;
-    finE0Ms = 0;
-    finParseMs = 0;
 
-    for u in &parsed.units {
-        ts0 = monotonicMs();
-        uMir = captureFullMir(&u.program);
-        finSerMs = finSerMs + (monotonicMs() - ts0);
-        if !uMir.ok { return LinkOut { error: uMir.error, ..bad }; };
-        ts1 = monotonicMs();
-        uLines = String::fromInt(countNewlines(&uMir.value));
-        finReq = "pass finish-lowered\nprogram ".concat(&uLines).concat("\n").concat(&uMir.value);
-        fin = runE0(e0, &finReq, "finish-lowered");
-        finE0Ms = finE0Ms + (monotonicMs() - ts1);
-        if !fin.ok { return LinkOut { error: "Lowering failed: ".concat(&fin.error), ..bad }; };
-        ts2 = monotonicMs();
-        fp = parseFullText(&fin.value);
-        finParseMs = finParseMs + (monotonicMs() - ts2);
-        if !fp.ok { return LinkOut { error: fp.error, ..bad }; };
-        if hasCompilerStd && u.pkg = "std" && u.hasSub && u.sub = "core" {
-            hasCore = true;
-            coreProg = clone(fp.program);
-            coreMir = fin.value.clone();
-        };
-        lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp.program };
-        if hasCompilerStd && u.pkg = "std" {
-            libUnits.push(lu);
-            libMirs.push(fin.value);
-        } else {
-            userUnits.push(lu);
-            userMirs.push(fin.value);
+    tFin = monotonicMs();
+    finAll = finishUnitsParallel(e0, &parsed.units);
+    dp2b = profLog(prof, "finish_lowered_e0", tFin);
+    if !finAll.ok { return LinkOut { error: finAll.error, ..bad }; };
+
+    tFinParse = monotonicMs();
+    for idx in 0..nUnits {
+        if idx < size(&parsed.units) && idx < size(&finAll.mirs) {
+            u = get(&parsed.units, idx);
+            finMir = get(&finAll.mirs, idx);
+            fp = parseFullText(finMir);
+            if !fp.ok { return LinkOut { error: fp.error, ..bad }; };
+            if hasCompilerStd && u.pkg = "std" && u.hasSub && u.sub = "core" {
+                hasCore = true;
+                coreProg = clone(fp.program);
+                coreMir = finMir.clone();
+            };
+            lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp.program };
+            if hasCompilerStd && u.pkg = "std" {
+                libUnits.push(lu);
+                libMirs.push(finMir.clone());
+            } else {
+                userUnits.push(lu);
+                userMirs.push(finMir.clone());
+            };
         };
     };
-    dp2a = profLogDur(prof, "finish_lowered_ser", finSerMs);
-    dp2b = profLogDur(prof, "finish_lowered_e0", finE0Ms);
-    dp2c = profLogDur(prof, "finish_lowered_parse", finParseMs);
+    dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
 
     t2 = monotonicMs();
     libCount = size(&libUnits);
