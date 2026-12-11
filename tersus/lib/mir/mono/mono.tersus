@@ -1,10 +1,12 @@
 import std::core::types { Option };
 import data::codec::codec { Token, isRegionParamName };
+import data::meta::meta { FnMeta };
+import data::defs::defs { defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind };
 import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiate, monoInstanceName, monoNamedTypes, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind };
-import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoFilterTypes };
+import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoCompleteWithDefs, monoFilterTypes };
 
 struct MonoInstance { pub key: MonoKey, pub function: FullFunction };
 impl Clone for MonoInstance { };
@@ -178,7 +180,7 @@ fn monoRetarget(ownership: &List<FullRecord>, owners: &List<MonoRole>) -> List<F
             at = 4 + 2 * o.role;
             if at >= 0 && at < size(row) { row.set(at, full::tokens::name(monoInstanceName(o.key))); };
         };
-        out.push(FullRecord { name: clone(r.name), tokens: row });
+        out.push(FullRecord { name: clone(r.name), defId: r.defId, tokens: row });
     };
     return out;
 };
@@ -368,8 +370,8 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
                         hidStr = String::fromInt(nextLid);
                         nextLid = nextLid + 1;
                         extraParams.push(clone(hidStr));
-                        ltoks = [full::tokens::word("local"), full::tokens::word(clone(hidStr)), full::tokens::word("some"), full::tokens::name(clone(vn)), full::tokens::word("named"), full::tokens::name(clone(kn)), full::tokens::word("0")];
-                        newLocals.push(FullRecord { name: hidStr, tokens: ltoks });
+                        ltoks = [full::tokens::word("local"), full::tokens::word(clone(hidStr)), full::tokens::word("user"), full::tokens::word("some"), full::tokens::name(clone(vn)), full::tokens::word("named"), full::tokens::name(clone(kn)), full::tokens::word("0")];
+                        newLocals.push(FullRecord { name: hidStr, defId: 0 - 1, tokens: ltoks });
                     };
                 };
                 newHeader = monoAppendHeaderParams(&f.header, &extraParams);
@@ -481,16 +483,25 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
         };
     };
     rewritten = FullProgram { ownership: monoRetarget(&ownership, &owners), ..rewritten };
-    finalFns = monoFinalFunctions(plain, &done.items);
+    defs = clone(rewritten.defs);
+    fnDefIdx = defFnIndexMap(&defs);
+    let monoItems: List<MonoInstance> = [];
+    for inst in &done.items {
+        instName = full::tokens::textAt(&inst.function.header, 1);
+        did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &instName, &inst.key.name, defKindFromFnKind(inst.function.meta.kind));
+        fm = FnMeta { defId: did, isMono: true, ..clone(inst.function.meta) };
+        monoItems.push(MonoInstance { key: clone(inst.key), function: FullFunction { defId: did, meta: fm, ..clone(inst.function) } });
+    };
+    finalFns = monoFinalFunctions(plain, &monoItems);
     finalAcc = monoNamedAddFnLocals(&rewritten.entry, monoNamedEmpty());
     for f in &finalFns { finalAcc = monoNamedAddFnLocals(f, finalAcc); };
     finalAcc = monoNamedAddFnReturn(&rewritten.entry, finalAcc);
     for f in &finalFns { finalAcc = monoNamedAddFnReturn(f, finalAcc); };
     finalAcc = monoNamedAddTypes(&rewritten.types, finalAcc);
-    finalCompleted = monoCompleteFromNamed(finalAcc, &erasedGenerics, &genericMap, &erasedTypes);
-    finalTypes = monoFilterTypes(&finalCompleted, &origNamedMap);
+    finalCompleted = monoCompleteWithDefs(finalAcc, &erasedGenerics, &genericMap, &erasedTypes, defs);
+    finalTypes = monoFilterTypes(&finalCompleted.types, &origNamedMap);
     finalOwnership = monoEnsureRegionOwnership(rewritten.ownership, &finalTypes);
-    return FullProgram { functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten };
+    return FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten };
 };
 
 fn monoBaseOf(name: &String) -> String ~ {
@@ -515,14 +526,14 @@ fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecor
             tmpl = HashMap::lookup(&byBase, &b, []);
             if size(tmpl) >= 2 {
                 row = clone(tmpl); row.set(1, full::tokens::name(clone(d.name)));
-                out.push(FullRecord { name: clone(d.name), tokens: row });
+                out.push(FullRecord { name: clone(d.name), defId: 0 - 1, tokens: row });
             } else {
                 row = [
                     full::tokens::word("owned"), full::tokens::name(clone(d.name)),
                     full::tokens::name(""), full::tokens::name(""), full::tokens::name(""),
                     full::tokens::name(""), full::tokens::name(""), full::tokens::name(""), full::tokens::name("")
                 ];
-                out.push(FullRecord { name: clone(d.name), tokens: row });
+                out.push(FullRecord { name: clone(d.name), defId: 0 - 1, tokens: row });
             };
         };
     };

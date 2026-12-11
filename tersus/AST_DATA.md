@@ -37,8 +37,11 @@ Tersus (`lib/data/reader/reader.tersus`, read by the entry of the
 `ast_reader` package, `lib/ast_reader/ast_reader.tersus`):
 
 The reader imports `data::codec::codec` for the shared token, integer, escaping
-and size/type wire codec, and `data::ast::ast` for the AST arena schema and
-writer. The native parser imports those same modules but not the reader, which
+and size/type wire codec, `data::intrinsics::intrinsics` for the canonical
+`AstPrim` primitive enum and wire codec (shared with the parser, elaborator,
+and MIR passes alongside `MirBinOp` and `MirIntrinsic`), and `data::ast::ast`
+for the AST arena schema and writer. The native parser imports those same
+modules but not the reader, which
 is a module of its own (`data::reader`) with the strict record, reference and
 UTF-8 checks, so that anything written in Tersus that reads the data reads it
 the same way. MIR records remain in the MIR package. The

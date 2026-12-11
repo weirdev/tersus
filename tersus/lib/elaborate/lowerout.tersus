@@ -1,9 +1,13 @@
 import data::arena::arena { reorderArena };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { FnMeta, Span, fnMetaLine, localKindWord };
+import data::defs::defs { DefKind, DefEntry, defKindTag, defKindFromFnKind, defKindIsType, defKindIsFn, defLine, splitDefPath };
 import data::ast::ast { AstArg, AstAttr, AstAttrArg, AstAttrs, AstArgs, AstBody, AstBounds, AstBuiltin, AstElaborated, AstEntries, AstEntry, AstExpression, AstExpressions, AstFields, AstInterface, AstName, AstNames, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProgram, AstProof, AstProofs, AstRule, AstScheme, AstStatement, AstStatements, AstTermination, AstTraitFns, AstTypes, AstValidation, AstValidations, AstValue, AstValueFields, AstValues, AstVariants };
 import data::reader::reader { entriesAre, entriesAscending, namesAscending, nodeKind, nodeRefs };
 import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::state { intText };
-import elaborate::lowerstate { BoundedRec, PackLoopRec, GenericRec, EnvRec, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, fromCodecTy, intAt, lwCat, lwSort, newLowSt, quote, setTexts, lwSp, tyText };
+import elaborate::traits { isFnTraitName };
+import elaborate::lowerstate { BoundedRec, PackLoopRec, GenericRec, EnvRec, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, UnitMeta, fromCodecTy, intAt, lwCat, lwSort, lwTextLess, newLowSt, quote, setTexts, lwSp, tyText };
 import elaborate::lowerbuild { addNode, biOf, bodyOf, builtinOfExpr, definedFunction, exprAt, isFunct, isPrim, statementsList, stmtAt, valOf };
 import elaborate::lower { functionNames, lowerProgram };
 import elaborate::lowerplace { noDecl };
@@ -17,7 +21,7 @@ fn noMir(msg: String) -> MirOut ~ { return MirOut { ok: false, msg: msg, lines: 
 
 // The lowering of an accepted module (its elaborated program, out) against the interfaces it is lowered with, in their
 // order
-fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>) -> MirOut ~ {
+fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> MirOut ~ {
     problem = arenasProblem(out, ifaces, table);
     if size(problem.bytes) > 0 { return noMir(lwCat("Lowering: ", &problem)); };
     src = joinArena(out, ifaces, table);
@@ -26,6 +30,7 @@ fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, st
     e = (root as AstNode::Elaborated).value;
     stmts = listItems(&src.nodes, e.statements);
     ls = newLowSt(size(src.nodes), clone(unitKey));
+    ls = LowSt { unitMeta: clone(unitMeta), ..ls };
     if size(storage) = 3 { ls = LowSt { listName: clone(get(storage, 0)), boxName: clone(get(storage, 1)), copyName: clone(get(storage, 2)), ..ls }; };
     elab = [];
     for t in listItems(&src.nodes, e.types) {
@@ -96,6 +101,8 @@ fn interfaceHolds(iface: &AstProgram) -> Bool ~ {
     if v.ghostTypes >= 0 { ghostsOk = ghostsOk && namesAscending(&iface.nodes, v.ghostTypes); };
     if v.ghostFns >= 0 { ghostsOk = ghostsOk && namesAscending(&iface.nodes, v.ghostFns); };
     if v.attrs >= 0 { ghostsOk = ghostsOk && entriesAre(&iface.nodes, v.attrs, 14) && entriesAscending(&iface.nodes, v.attrs); };
+    if v.spans >= 0 { ghostsOk = ghostsOk && entriesAre(&iface.nodes, v.spans, 15) && entriesAscending(&iface.nodes, v.spans); };
+    if v.defs >= 0 { ghostsOk = ghostsOk && entriesAre(&iface.nodes, v.defs, 16); };
     return ghostsOk && namesAscending(&iface.nodes, v.copies) && namesAscending(&iface.nodes, v.linearTypes) && namesAscending(&iface.nodes, v.drops) && namesAscending(&iface.nodes, v.externs);
 };
 
@@ -189,6 +196,7 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstProof::CTerm { v: v } => { refs.push(4); },
                 AstProof::Forall { n: n, gs: gs, b: b } => { refs.push(1); refs.push(27); refs.push(9); },
                 AstProof::BVar { n: n } => { refs.push(1); },
+                AstProof::OldTerm { n: n } => { refs.push(1); },
             };
         },
         AstNode::Rule { value: v } => {
@@ -222,12 +230,12 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstStatement::Mark { line: line, col: col } => {  },
                 AstStatement::CopyDef { n: n } => { refs.push(1); },
                 AstStatement::LinearDef { n: n } => { refs.push(1); },
-                AstStatement::ExternDef { n: n } => { refs.push(1); },
+                AstStatement::ExternDef { n: n, line: line, col: col } => { refs.push(1); },
                 AstStatement::DropDef { n: n } => { refs.push(1); },
                 AstStatement::GhostDef { n: n } => { refs.push(1); },
                 AstStatement::GhostFnDef { n: n } => { refs.push(1); },
                 AstStatement::Dissolve { n: n } => { refs.push(1); },
-                AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig } => { refs.push(1); refs.push(1); refs.push(32); refs.push(22); refs.push(12); },
+                AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { refs.push(1); refs.push(1); refs.push(32); refs.push(22); refs.push(12); },
                 AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { refs.push(1); refs.push(1); refs.push(1); refs.push(6); refs.push(6); refs.push(26); refs.push(24); },
                 AstStatement::AttrDef { attrs: attrs, s: s } => { refs.push(45); refs.push(11); },
                 AstStatement::PredDef { n: n, ps: ps, vs: vs } => { refs.push(1); refs.push(22); refs.push(26); },
@@ -269,7 +277,7 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstBuiltin::ToWord { signed: signed, bits: bits } => {  },
                 AstBuiltin::FromWord { signed: signed, bits: bits } => {  },
                 AstBuiltin::Rel { r: r } => {  },
-                AstBuiltin::Primitive { name: n } => { },
+                AstBuiltin::Primitive { op: op } => { },
             };
         },
         AstNode::Names { value: v } => { match v { AstNames::End => { }, AstNames::Cons { head: h, tail: t } => { refs.push(1); refs.push(22); }, }; },
@@ -338,6 +346,10 @@ fn lwEntryKinds(e: &AstEntry) -> List<Int> ~ {
         AstEntry::SurfaceEntry { space: space, n: n } => { refs.push(1); },
         AstEntry::BuiltinEntry { b: b, surface: surface, scheme: scheme, value: value } => { refs.push(21); refs.push(37); refs.push(41); refs.push(4); },
         AstEntry::AttrsEntry { n: n, attrs: attrs } => { refs.push(1); refs.push(45); },
+        AstEntry::SpanEntry { n: n, line: line, col: col } => { refs.push(1); },
+        AstEntry::DefEntryNode { id: id, kind: kind, canonical: canonical, display: display, pkg: pkg, modu: modu, fileStem: fileStem, line: line, col: col, owner: owner, traitDef: traitDef, targetDef: targetDef, externSym: externSym, attrs: attrs, flags: flags } => {
+            refs.push(1); refs.push(1); refs.push(1); refs.push(1); refs.push(1); refs.push(1); refs.push(45);
+        },
     };
     return refs;
 };
@@ -351,6 +363,8 @@ fn lwInterfaceKinds(v: &AstInterface) -> List<Int> ~ {
     if v.ghostTypes >= 0 { refs.push(22); };
     if v.ghostFns >= 0 { refs.push(22); };
     if v.attrs >= 0 { refs.push(37); };
+    if v.spans >= 0 { refs.push(37); };
+    if v.defs >= 0 { refs.push(37); };
     return refs;
 };
 
@@ -464,7 +478,7 @@ fn isBlockAssume(src: &List<AstNode>, f: Int) -> Bool ~ {
     b = builtinOfExpr(src, f);
     if b >= 0 {
         bi = biOf(src, b);
-        return isPrim(&bi, "BlockAssume") || isPrim(&bi, "BlockAssumeShared");
+        return isPrim(&bi, AstPrim::BlockAssume) || isPrim(&bi, AstPrim::BlockAssumeShared);
     };
     x = exprAt(src, f);
     if !(x is AstExpression::Var) { return false; };
@@ -552,11 +566,229 @@ fn noteFunction(shared: SharedEnvs, ls: &LowSt, f: &LFn) -> SharedEnvs ~ {
     return shared;
 };
 
+struct UnitDefDraft {
+    pub entry: DefEntry,
+    pub ownerName: String,
+    pub traitName: String,
+    pub targetName: String,
+};
+impl Clone for UnitDefDraft { };
+
+struct UnitDefs {
+    pub defs: List<DefEntry>,
+    pub fnDefIds: HashMap<String, Int>,
+};
+impl Clone for UnitDefs { };
+
+fn unitDraftLess(a: &UnitDefDraft, b: &UnitDefDraft) -> Bool ~ {
+    if a.entry.canonicalName != b.entry.canonicalName { return lwTextLess(&a.entry.canonicalName, &b.entry.canonicalName); };
+    return defKindTag(a.entry.kind) < defKindTag(b.entry.kind);
+};
+
+fn sortUnitDrafts(xs: List<UnitDefDraft>) -> List<UnitDefDraft> ~ {
+    if size(&xs) <= 1 { return xs; };
+    half = size(&xs) / 2;
+    let left: List<UnitDefDraft> = [];
+    let right: List<UnitDefDraft> = [];
+    i = 0;
+    for x in &xs {
+        if i < half { left.push(clone(x)); } else { right.push(clone(x)); };
+        i = i + 1;
+    };
+    return mergeUnitDrafts(sortUnitDrafts(left), sortUnitDrafts(right));
+};
+
+fn mergeUnitDrafts(a: List<UnitDefDraft>, b: List<UnitDefDraft>) -> List<UnitDefDraft> ~ {
+    let out: List<UnitDefDraft> = [];
+    i = 0;
+    j = 0;
+    while i < size(&a) && j < size(&b) [{ affirm i >= 0; affirm j >= 0; }] shrinks (size(a) - i) + (size(b) - j) {
+        if unitDraftLess(get(&a, i), get(&b, j)) {
+            out.push(clone(get(&a, i)));
+            i = i + 1;
+        } else {
+            out.push(clone(get(&b, j)));
+            j = j + 1;
+        };
+    };
+    while i < size(&a) [{ affirm i >= 0; }] shrinks size(a) - i { out.push(clone(get(&a, i))); i = i + 1; };
+    while j < size(&b) [{ affirm j >= 0; }] shrinks size(b) - j { out.push(clone(get(&b, j))); j = j + 1; };
+    return out;
+};
+
+fn addUnitDraft(drafts: &mut List<UnitDefDraft>, seen: &mut HashSet<String>, d: UnitDefDraft) -> Int ~ {
+    key = lwCat(lwCat(clone(d.entry.canonicalName), "#"), intText(defKindTag(d.entry.kind)));
+    if HashSet::contains(seen, &key) { return 0; };
+    seen.insert(key);
+    drafts.push(d);
+    return 1;
+};
+
+fn ensureImportedRef(drafts: &mut List<UnitDefDraft>, seen: &mut HashSet<String>, knownNames: &mut HashSet<String>, imported: &HashMap<String, DefEntry>, name: &String) -> Int ~ {
+    if size(name.bytes) = 0 { return 0; };
+    if !HashMap::contains(imported, name) { return 0; };
+    imp = HashMap::lookupRef(imported, name);
+    knownNames.insert(clone(name));
+    return addUnitDraft(drafts, seen, UnitDefDraft { entry: clone(*imp), ownerName: "", traitName: "", targetName: "" });
+};
+
+fn ensureOwnerRef(drafts: &mut List<UnitDefDraft>, seen: &mut HashSet<String>, knownNames: &mut HashSet<String>, imported: &HashMap<String, DefEntry>, name: &String) -> Int ~ {
+    if size(name.bytes) = 0 { return 0; };
+    if HashSet::contains(knownNames, name) { return 0; };
+    if HashMap::contains(imported, name) {
+        return ensureImportedRef(drafts, seen, knownNames, imported, name);
+    };
+    knownNames.insert(clone(name));
+    return addUnitDraft(drafts, seen, UnitDefDraft {
+        entry: DefEntry { id: 0 - 1, kind: DefKind::Other, canonicalName: clone(name), displayName: clone(name), pkg: "", modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+        ownerName: "", traitName: "", targetName: "",
+    });
+};
+
+fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>) -> UnitDefs ~ {
+    let drafts: List<UnitDefDraft> = [];
+    let seen: HashSet<String> = HashSet::new();
+    let knownNames: HashSet<String> = HashSet::new();
+    pkg = &ls.unitMeta.pkg;
+    modu = &ls.unitMeta.modu;
+    for n in lwSort(keysOf(&ls.types)) {
+        td = HashMap::lookup(&ls.types, &n, noDecl());
+        kind = if td.isStruct {
+            if HashSet::contains(&ls.unitMeta.closureStructs, &n) { DefKind::ClosureStruct } else { DefKind::Struct }
+        } else {
+            DefKind::Enum
+        };
+        p = splitDefPath(&n, pkg, modu, "");
+        sp = HashMap::lookup(&ls.unitMeta.declSpans, &n, Span { line: 0, col: 0 });
+        attrs = HashMap::lookup(&ls.unitMeta.declAttrs, &n, []);
+        isGh = HashSet::contains(&ls.ghostTypes, &n);
+        knownNames.insert(clone(n));
+        d0 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: false, isCovered: false },
+            ownerName: "", traitName: "", targetName: "",
+        });
+        if !td.isStruct {
+            for vn in &td.variants {
+                vp = splitDefPath(vn, pkg, modu, "");
+                d1 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+                    entry: DefEntry { id: 0 - 1, kind: DefKind::Variant, canonicalName: clone(vn), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: isGh, isGeneric: false, isCovered: false },
+                    ownerName: clone(n), traitName: "", targetName: "",
+                });
+            };
+        };
+    };
+    for n in lwSort(genericKeys(ls)) {
+        g = HashMap::lookup(&ls.generics, &n, GenericRec { line: "" });
+        kind = if g.line.startsWith("genericenum ") { DefKind::Enum } else { DefKind::Struct };
+        p = splitDefPath(&n, pkg, modu, "");
+        sp = HashMap::lookup(&ls.unitMeta.declSpans, &n, Span { line: 0, col: 0 });
+        attrs = HashMap::lookup(&ls.unitMeta.declAttrs, &n, []);
+        isGh = HashSet::contains(&ls.ghostTypes, &n);
+        knownNames.insert(clone(n));
+        d2 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: true, isCovered: false },
+            ownerName: "", traitName: "", targetName: "",
+        });
+    };
+    for tn in lwSort(clone(ls.unitMeta.traits)) {
+        tkind = if isFnTraitName(&tn) { DefKind::FnTrait } else { DefKind::Trait };
+        p = splitDefPath(&tn, pkg, modu, "");
+        sp = HashMap::lookup(&ls.unitMeta.declSpans, &tn, Span { line: 0, col: 0 });
+        attrs = HashMap::lookup(&ls.unitMeta.declAttrs, &tn, []);
+        knownNames.insert(clone(tn));
+        d3 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+            entry: DefEntry { id: 0 - 1, kind: tkind, canonicalName: clone(tn), displayName: p.displayName, pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: false, isGeneric: false, isCovered: false },
+            ownerName: "", traitName: "", targetName: "",
+        });
+        for mn in lwSort(HashMap::lookup(&ls.unitMeta.traitMethods, &tn, [])) {
+            mcan = lwCat(lwCat(clone(tn), "::"), &mn);
+            d4 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+                entry: DefEntry { id: 0 - 1, kind: DefKind::TraitMethod, canonicalName: mcan, displayName: clone(mn), pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+                ownerName: "", traitName: clone(tn), targetName: "",
+            });
+        };
+    };
+    allFnKeys = clone(fnNames);
+    allFnKeys.push("");
+    for fk in &allFnKeys {
+        if HashMap::contains(&ls.functions, fk) {
+            f = HashMap::lookupRef(&ls.functions, fk);
+            fkind = defKindFromFnKind((*f).meta.kind);
+            p = splitDefPath(&(*f).name, pkg, modu, "");
+            extSym = if (*f).meta.hasExtern { clone((*f).meta.externSymbol) } else { "" };
+            isGh = HashSet::contains(&ls.ghostFns, &(*f).name);
+            isGen = (*f).meta.isGeneric || size(&(*f).sizes) > 0 || size(&(*f).typeParams) > 0;
+            ownerN = HashMap::lookup(&ls.unitMeta.fnOwnerName, &(*f).name, "");
+            traitN = HashMap::lookup(&ls.unitMeta.fnTraitName, &(*f).name, "");
+            targetN = HashMap::lookup(&ls.unitMeta.fnTargetName, &(*f).name, "");
+            r0 = ensureOwnerRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &ownerN);
+            r1 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &traitN);
+            r2 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &targetN);
+            d5 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+                entry: DefEntry { id: 0 - 1, kind: fkind, canonicalName: clone((*f).name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: Span { line: (*f).meta.spanLine, col: (*f).meta.spanCol }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: extSym, attrs: clone((*f).meta.attrs), isGhost: isGh, isGeneric: isGen, isCovered: (*f).meta.isCovered },
+                ownerName: ownerN, traitName: traitN, targetName: targetN,
+            });
+        };
+    };
+    for bk in lwSort(ls.unitMeta.boundCalls.keys()) {
+        if HashMap::contains(&ls.unitMeta.boundCalls, &bk) {
+            bc = HashMap::lookupRef(&ls.unitMeta.boundCalls, &bk);
+            r3 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &(*bc).traitName);
+            r4 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &(*bc).stubName);
+            d6 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
+                entry: DefEntry { id: 0 - 1, kind: DefKind::BoundCall, canonicalName: clone(bk), displayName: clone((*bc).method), pkg: clone((*bc).param), modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+                ownerName: "", traitName: clone((*bc).traitName), targetName: clone((*bc).stubName),
+            });
+        };
+    };
+    sorted = sortUnitDrafts(drafts);
+    let typeOrTraitIdx: HashMap<String, Int> = HashMap::new();
+    let fnIdx: HashMap<String, Int> = HashMap::new();
+    let allIdx: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(&sorted) {
+        d = get(&sorted, i);
+        k = d.entry.kind;
+        if defKindIsType(k) || k = DefKind::Trait || k = DefKind::FnTrait {
+            typeOrTraitIdx.insertIfAbsent(clone(d.entry.canonicalName), i);
+        };
+        if defKindIsFn(k) || k = DefKind::TraitMethod {
+            fnIdx.insertIfAbsent(clone(d.entry.canonicalName), i);
+        };
+        allIdx.insertIfAbsent(clone(d.entry.canonicalName), i);
+    };
+    let defs: List<DefEntry> = [];
+    for i in 0..size(&sorted) {
+        d = get(&sorted, i);
+        ownerId = 0 - 1;
+        if size(&d.ownerName.bytes) > 0 {
+            ownerId = HashMap::lookup(&typeOrTraitIdx, &d.ownerName, 0 - 1);
+            if ownerId < 0 { ownerId = HashMap::lookup(&allIdx, &d.ownerName, 0 - 1); };
+        };
+        traitId = 0 - 1;
+        if size(&d.traitName.bytes) > 0 {
+            traitId = HashMap::lookup(&typeOrTraitIdx, &d.traitName, 0 - 1);
+            if traitId < 0 { traitId = HashMap::lookup(&allIdx, &d.traitName, 0 - 1); };
+        };
+        targetId = 0 - 1;
+        if size(&d.targetName.bytes) > 0 {
+            targetId = HashMap::lookup(&fnIdx, &d.targetName, 0 - 1);
+            if targetId < 0 { targetId = HashMap::lookup(&allIdx, &d.targetName, 0 - 1); };
+        };
+        defs.push(DefEntry { id: i, owner: ownerId, traitDef: traitId, targetDef: targetId, ..clone(d.entry) });
+    };
+    return UnitDefs { defs: defs, fnDefIds: fnIdx };
+};
+
 fn writeLowered(ls: LowSt, src: &Src, declared: List<String>, nested: List<String>, assumes: List<Int>, templateFacts: &List<String>) -> MirOut ~ {
     names = functionNames(&ls);
     all = clone(names); all.push("");
     shared = sharedOf(&ls, &all);
+    ud = buildUnitDefs(&ls, &names);
     o = Out { lines: ["tersus-mir 3"], payloads: [], bad: false };
+    if size(&ud.defs) > 0 {
+        o = outLine(o, lwSp("defs", intText(size(&ud.defs))));
+        for d in &ud.defs { o = outLine(o, defLine(d)); };
+    };
     for n in lwSort(keysOf(&ls.types)) { o = outLine(o, typeLine(&ls, &n)); };
     for n in lwSort(genericKeys(&ls)) { o = outLine(o, genericLine(&ls, &n)); };
     for n in lwSort(invariantKeys(&ls)) {
@@ -586,9 +818,19 @@ fn writeLowered(ls: LowSt, src: &Src, declared: List<String>, nested: List<Strin
     for n in lwSort(setTexts(&ls.ghostTypes)) { o = outLine(o, lwSp("ghosttype", quote(&n))); };
     for n in lwSort(setTexts(&ls.ghostFns)) { o = outLine(o, lwSp("ghostfn", quote(&n))); };
     for c in &shared.order { o = outLine(o, sharedLine(&ls, c)); };
-    for name in &names { if HashMap::contains(&ls.functions, name) { o = functionLines(o, &ls, &shared, "function", HashMap::lookupRef(&ls.functions, name)); }; };
+    for name in &names {
+        if HashMap::contains(&ls.functions, name) {
+            fref = HashMap::lookupRef(&ls.functions, name);
+            fd = HashMap::lookup(&ud.fnDefIds, &(*fref).name, 0 - 1);
+            o = functionLines(o, &ls, &shared, "function", fref, fd);
+        };
+    };
     mainKey = "";
-    if HashMap::contains(&ls.functions, &mainKey) { o = functionLines(o, &ls, &shared, "main", HashMap::lookupRef(&ls.functions, &mainKey)); };
+    if HashMap::contains(&ls.functions, &mainKey) {
+        mref = HashMap::lookupRef(&ls.functions, &mainKey);
+        md = HashMap::lookup(&ud.fnDefIds, &(*mref).name, 0 - 1);
+        o = functionLines(o, &ls, &shared, "main", mref, md);
+    };
     o = outLine(o, namesLine("copies", setTexts(&ls.copies)));
     o = outLine(o, namesLine("linear", setTexts(&ls.linears)));
     o = outLine(o, namesLine("drops", setTexts(&ls.drops)));
@@ -685,8 +927,10 @@ fn headerText(kind: String, f: &LFn, ls: &LowSt) -> String ~ {
     return text;
 };
 
-fn functionLines(o: Out, ls: &LowSt, shared: &SharedEnvs, kind: String, f: &LFn) -> Out ~ {
+fn functionLines(o: Out, ls: &LowSt, shared: &SharedEnvs, kind: String, f: &LFn, defId: Int) -> Out ~ {
     o = outLine(o, headerText(kind, f, ls));
+    fm = FnMeta { defId: defId, ..clone(f.meta) };
+    o = outLine(o, fnMetaLine(&fm));
     requires = nextPayload(&o);
     o = payloadRef(o, f.requires);
     ensures = nextPayload(&o);
@@ -699,7 +943,7 @@ fn functionLines(o: Out, ls: &LowSt, shared: &SharedEnvs, kind: String, f: &LFn)
     i = 0;
     for d in &f.locals {
         if d.present {
-            text = lwCat("local ", intText(i));
+            text = lwSp(lwCat("local ", intText(i)), localKindWord(d.kind));
             if d.hasName { text = lwSp(lwCat(text, " some"), quote(&d.name)); } else { text = lwCat(text, " none"); };
             o = outLine(o, lwSp(text, tyText(ls, d.ty)));
         };
@@ -734,6 +978,7 @@ fn ghostWord(kind: Int) -> String ~ {
     if kind = 2 { return "proof"; };
     if kind = 3 { return "function"; };
     if kind = 4 { return "position"; };
+    if kind = 6 { return "packread"; };
     return "dissolve";
 };
 

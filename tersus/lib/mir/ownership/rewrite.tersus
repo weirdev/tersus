@@ -1,5 +1,7 @@
 import data::codec::codec { Type };
-import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, isListMutation, swapRefRoot };
+import data::intrinsics::intrinsics { isListMutationIntrinsic };
+import data::meta::meta { LocalKind };
+import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
 import mir::ownership::common {
     Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
     buildOwnIndex, buildLocalInfo, boolAt, intAtDef, makeBools, makeInts,
@@ -254,13 +256,13 @@ fn withOperands(rv: &Rvalue, os: &List<Operand>) -> Rvalue ~ {
     if rv is Rvalue::ListOp { return Rvalue::ListOp { op: (rv as Rvalue::ListOp).op, args: clone(os) }; };
     if rv is Rvalue::MakeList { return Rvalue::MakeList { items: clone(os) }; };
     if rv is Rvalue::MakeBox && n = 1 { return Rvalue::MakeBox { o: clone(get(os, 0)) }; };
-    if rv is Rvalue::PackClosure && n = 1 { return Rvalue::PackClosure { env: clone(get(os, 0)), thunk: clone((rv as Rvalue::PackClosure).thunk) }; };
+    if rv is Rvalue::PackClosure && n = 1 { pc = rv as Rvalue::PackClosure; return Rvalue::PackClosure { env: clone(get(os, 0)), defId: pc.defId, thunk: clone(pc.thunk) }; };
     if rv is Rvalue::Unbox && n = 1 { return Rvalue::Unbox { o: clone(get(os, 0)) }; };
     if rv is Rvalue::Unsize && n = 1 { return Rvalue::Unsize { o: clone(get(os, 0)) }; };
-    if rv is Rvalue::MakeData { r = rv as Rvalue::MakeData; return Rvalue::MakeData { name: clone(r.name), fields: clone(r.fields), values: clone(os) }; };
-    if rv is Rvalue::ReadField && n = 1 { r = rv as Rvalue::ReadField; return Rvalue::ReadField { o: clone(get(os, 0)), name: clone(r.name), field: clone(r.field) }; };
-    if rv is Rvalue::IsVariant && n = 1 { return Rvalue::IsVariant { o: clone(get(os, 0)), name: clone((rv as Rvalue::IsVariant).name) }; };
-    if rv is Rvalue::AsVariant && n = 1 { return Rvalue::AsVariant { o: clone(get(os, 0)), name: clone((rv as Rvalue::AsVariant).name) }; };
+    if rv is Rvalue::MakeData { r = rv as Rvalue::MakeData; return Rvalue::MakeData { defId: r.defId, name: clone(r.name), fields: clone(r.fields), values: clone(os) }; };
+    if rv is Rvalue::ReadField && n = 1 { r = rv as Rvalue::ReadField; return Rvalue::ReadField { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name), field: clone(r.field) }; };
+    if rv is Rvalue::IsVariant && n = 1 { r = rv as Rvalue::IsVariant; return Rvalue::IsVariant { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name) }; };
+    if rv is Rvalue::AsVariant && n = 1 { r = rv as Rvalue::AsVariant; return Rvalue::AsVariant { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name) }; };
     if rv is Rvalue::Copy && n = 1 { return Rvalue::Copy { o: clone(get(os, 0)) }; };
     if rv is Rvalue::Deref && n = 1 { return Rvalue::Deref { o: clone(get(os, 0)) }; };
     if rv is Rvalue::Borrow && n > 0 && get(os, 0) is Operand::Copy {
@@ -313,7 +315,7 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
     };
     if isProjection(rv) && boolAt(&cx.info.needsDrop, d) {
         if rv is Rvalue::ReadField && (rv as Rvalue::ReadField).o is Operand::Copy && takesAt(cx, block, index) {
-            f = rv as Rvalue::ReadField; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeField { local: operandLocal(&f.o), name: clone(f.name), field: clone(f.field) } });
+            f = rv as Rvalue::ReadField; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeField { local: operandLocal(&f.o), defId: f.defId, name: clone(f.name), field: clone(f.field) } });
         };
         source = projectionSource(rv);
         sourceIsCopy = false;
@@ -401,7 +403,7 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
         a = st as Statement::AssignRef;
         ops = rewriteOperands(cx, after, roles(&a.rv), &mut *r);
         stmts = ops.before;
-        if !(a.rv is Rvalue::ListOp && isListMutation((a.rv as Rvalue::ListOp).op)) {
+        if !(a.rv is Rvalue::ListOp && isListMutationIntrinsic((a.rv as Rvalue::ListOp).op)) {
             stmts = concatStatements(stmts, releaseReferent(p, ix, cx, a.local, &a.steps, &mut *r));
         };
         p4t3 = stmts; p4t3.push(Statement::AssignRef { local: a.local, steps: clone(a.steps), rv: withOperands(&a.rv, &ops.operands) }); return concatStatements(p4t3, &ops.after);
@@ -412,7 +414,7 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
             dpos = intAtDef(&cx.info.pos, a.local, 0 - 1);
             if dpos >= 0 && dpos < size(cx.function.locals) {
                 decl = get(&cx.function.locals, dpos);
-                if decl.named && size(decl.name.bytes) >= 6 && decl.name.slice(0, 6) = "$list " {
+                if decl.kind = LocalKind::ForLoopSource {
                     listSource = 0 - 1;
                     if a.rv is Rvalue::Use { listSource = operandLocal((a.rv as Rvalue::Use).o); };
                     if a.rv is Rvalue::ReadField { listSource = operandLocal((a.rv as Rvalue::ReadField).o); };
@@ -761,5 +763,5 @@ fn insertOwnership(p: &Program) -> OwnedProgram ~ {
     };
     entry = ownFunction(p, &ix, &p.entry);
     for e in entry.errors { errors.push(clone(e)); };
-    return OwnedProgram { program: Program { functions: functions, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: errors };
+    return OwnedProgram { program: Program { defs: clone(p.defs), functions: functions, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: errors };
 };

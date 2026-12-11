@@ -1,10 +1,11 @@
 import data::ast::ast { AstArg, AstExpression, AstNode, AstStatement };
-import data::codec::codec { Size };
+import data::codec::codec { Size, isRegionParamName, isUpperName };
+import data::meta::meta { LocalKind, FnKind, FnMeta, Span, defaultFnMeta, localExternSymbol };
 import elaborate::loweriface { stubFunction };
 import elaborate::records { codecRegionAt, codecSizeAt, codecTypeAt, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::state { intText };
 import elaborate::lowerstate { PackLoopRec, simpleType, lwMalformed, Swapped, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Rv, Stmt, TDecl, Term, argOf, claim, defaultTy, forNameOf, fromCodecTy, functionType, hasInt, hasText, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, lwBaseName, lwRegionTokens, lwSort, lwTextAt, newBuilder, quote, renderTy, lwSizeTokens, lwSp, tyOf, tyText, typeNameOf, unrefTy, wrapType, Sig };
-import elaborate::lowerbuild { binaryRv, copyOp, listRv, opText, packReadMark, tempLocal, validationReadsPack, assignStmt, bindName, bodyOf, borrowRv, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, fnConst, ghostHere, ghostStmt, gotoTerm, isFunct, isVarExpr, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, openBlock, positionStmt, returnTerm, rvText, setDecl, setGlobal, stepsText, stmtAt, terminate, terminationPayload, textRv, uniqueName, unreachableTerm, useRv, valOf, validationsPayload, varNameOf, visibleEnv };
+import elaborate::lowerbuild { binaryRv, copyOp, listRv, opText, packReadMark, tempLocal, validationReadsPack, assignStmt, bindName, bodyOf, borrowRv, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, fnConst, ghostHere, ghostStmt, gotoTerm, isFunct, isVarExpr, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, newLocalWithKind, openBlock, positionStmt, returnTerm, rvText, setDecl, setGlobal, stepsText, stmtAt, terminate, terminationPayload, textRv, uniqueName, unreachableTerm, useRv, valOf, validationsPayload, varNameOf, visibleEnv };
 import elaborate::lowerexpr { finishInto, lentNames, lowerCondition, lowerLast, lowerOperand, lwLastColons, materializeFunction, rvPend };
 import elaborate::lowerplace { lowerDerefPlace };
 
@@ -131,7 +132,7 @@ fn lowerAssignment(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt 
         ls = lowerDerefPlace(ls, src, d.a);
         if !ls.ok { return ls; };
         text = lwSp(lwSp(lwCat3(lwCat("assignref ", intText(ls.root)), " ", stepsText(&ls.steps)), "use"), opText(&value));
-        return emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text });
+        return emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text, readsPack: false, packLocal: 0 - 1 });
     };
     if stmt is AstStatement::Let {
         l = stmt as AstStatement::Let;
@@ -200,7 +201,10 @@ fn lowerMarker(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         return ls;
     };
     if !(stmt is AstStatement::ExternDef) { return ls; };
-    ls.externs.insert(nameText(src, (stmt as AstStatement::ExternDef).n));
+    ed = stmt as AstStatement::ExternDef;
+    ename = nameText(src, ed.n);
+    ls.externs.insert(clone(ename));
+    if ed.line > 0 { ls.externSpans.insert(ename, Span { line: ed.line, col: ed.col }); };
     return ls;
 };
 
@@ -248,7 +252,11 @@ fn lowerTypeDef(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         params = namesOf(src, ge.ps);
         variants = listItems(src, ge.vs);
         line = lwSp(lwCat("genericenum ", quote(&name)), intText(size(params)));
-        for p in &params { line = lwSp(line, quote(p)); };
+        for p in &params {
+            pk = "size";
+            if isUpperName(p) { pk = "type"; } else if isRegionParamName(p) { pk = "region"; };
+            line = lwSp(lwSp(line, quote(p)), &pk);
+        };
         line = lwSp(line, intText(size(variants)));
         allTys = [];
         for v in &variants {
@@ -274,7 +282,11 @@ fn lowerTypeDef(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
     ls = structFieldTypes(ls, &name, size(sizes) > 0);
     if size(sizes) > 0 {
         line = lwSp(lwCat("generic ", quote(&name)), intText(size(sizes)));
-        for s in &sizes { line = lwSp(line, quote(s)); };
+        for s in &sizes {
+            sk = "size";
+            if isUpperName(s) { sk = "type"; } else if isRegionParamName(s) { sk = "region"; };
+            line = lwSp(lwSp(line, quote(s)), &sk);
+        };
         ls.generics.insert(clone(name), GenericRec { line: lwSp(line, &fields) });
     } else {
         ls = addType(ls, clone(name), TDecl { isStruct: true, fieldNames: [], fieldTypes: [], variants: [], line: lwSp(lwSp("struct", quote(&name)), &fields) });
@@ -337,14 +349,14 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
             if fb.found && fb.b.isLocal {
                 if tName.startsWith("$local ") && fb.b.local >= 0 && fb.b.local < size(ls.bLocals) {
                     origDecl = get(&ls.bLocals, fb.b.local);
-                    ls = LowSt { bLocals: setDecl(ls.bLocals, fb.b.local, LDecl { present: origDecl.present, ty: origDecl.ty, hasName: true, name: clone(tName) }), ..ls };
+                    ls = LowSt { bLocals: setDecl(ls.bLocals, fb.b.local, LDecl { present: origDecl.present, kind: origDecl.kind, ty: origDecl.ty, hasName: true, name: clone(tName) }), ..ls };
                 };
                 ls = wrapType(ls, 10, fb.b.ty);
                 guardTy = ls.ty;
                 ls = tempLocal(ls, guardTy);
                 guardLocal = ls.root;
                 bLine = lwSp(lwSp(lwSp(lwSp("assign", intText(guardLocal)), "borrow"), intText(fb.b.local)), "0");
-                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: bLine });
+                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: bLine, readsPack: false, packLocal: 0 - 1 });
             };
         };
         localMark = ls.bNextLocal;
@@ -362,7 +374,7 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
             };
             if revCount > 0 || guardLocal >= 0 {
                 seLine = lwSp(lwSp(lwSp("scopeend", intText(guardLocal)), intText(revCount)), revLine);
-                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: seLine });
+                ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: seLine, readsPack: false, packLocal: 0 - 1 });
             };
         };
         return ls;
@@ -396,7 +408,7 @@ fn lowerReturn(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
     t = ls.ty;
     if !ls.bHasReturns {
         // (the program has no declared type: the first return decides it)
-        locals = setDecl(ls.bLocals, 0, LDecl { present: true, ty: t, hasName: false, name: "" });
+        locals = setDecl(ls.bLocals, 0, LDecl { present: true, kind: LocalKind::Return, ty: t, hasName: false, name: "" });
         ls = LowSt { bHasReturns: true, bReturns: t, bLocals: locals, ..ls };
     };
     ls = finishInto(ls, 0, pend);
@@ -467,11 +479,11 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
     hiOp = clone(ls.op);
     ls = simpleType(ls, 0);
     intTy = ls.ty;
-    ls = tempLocal(ls, intTy);
+    ls = newLocalWithKind(ls, LocalKind::ForLoopBound, false, "", intTy);
     loLocal = ls.root;
     loRv = useRv(loOp);
     ls = emitAssign(ls, loLocal, &loRv);
-    ls = tempLocal(ls, intTy);
+    ls = newLocalWithKind(ls, LocalKind::ForLoopBound, false, "", intTy);
     hiLocal = ls.root;
     hiRv = useRv(hiOp);
     ls = emitAssign(ls, hiLocal, &hiRv);
@@ -521,7 +533,7 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
     ls = openBlock(ls, bodyB);
     blocksBefore = ls.bNextBlock;
     ls = enterScope(ls);
-    ls = newLocal(ls, true, clone(elementName), elementTy);
+    ls = newLocalWithKind(ls, LocalKind::PackElement, true, clone(elementName), elementTy);
     elementLocal = ls.root;
     ls = bindName(ls, clone(elementName), localBinding(elementLocal, elementTy));
     // (a range loop names no element: its body may run past the pack, and reads it only at the indices it says)
@@ -603,9 +615,8 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
     atTop = ls.bIsMain && size(ls.bScopeMarks) = 1;
     ls = functionType(ls, clone(sig.sizes), clone(sig.types), clone(sig.ptys), sig.rty);
     fnType0 = ls.ty;
-    // (an extern function is named `extern f`, which no program can write)
+    isExt = HashSet::contains(&ls.externs, &var);
     base = clone(var);
-    if HashSet::contains(&ls.externs, &var) { base = lwCat("extern ", &var); };
     name = "";
     if atTop {
         pre = HashMap::lookup(&ls.prereg, &var, []);
@@ -623,6 +634,35 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
         ls = uniqueName(ls, lwCat3(clone(ls.bName), "::", &var));
         name = clone(ls.name);
     };
+    fnKind = FnKind::Fn;
+    extSym = "";
+    if isExt {
+        fnKind = FnKind::ExternFn;
+        extSym = localExternSymbol(&var);
+    } else if HashSet::contains(&ls.unitMeta.traitStubs, &var) {
+        fnKind = FnKind::TraitStub;
+    } else if HashSet::contains(&ls.unitMeta.traitWrappers, &var) {
+        fnKind = FnKind::TraitCheck;
+    } else if HashSet::contains(&ls.unitMeta.traitImplFns, &var) {
+        fnKind = FnKind::TraitImpl;
+    } else if HashSet::contains(&ls.unitMeta.closureThunks, &var) {
+        fnKind = FnKind::ClosureThunk;
+    };
+    sp = Span { line: 0, col: 0 };
+    if isExt {
+        sp = HashMap::lookup(&ls.externSpans, &var, sp);
+    };
+    if sp.line <= 0 {
+        sp = HashMap::lookup(&ls.unitMeta.declSpans, &var, sp);
+    };
+    if sp.line <= 0 && ls.bHasPlace {
+        sp = Span { line: ls.bLine, col: ls.bCol };
+    };
+    fnAttrs = HashMap::lookup(&ls.unitMeta.declAttrs, &var, []);
+    if size(&fnAttrs) = 0 && name != var {
+        fnAttrs = HashMap::lookup(&ls.unitMeta.declAttrs, &name, []);
+    };
+    fnMeta = FnMeta { kind: fnKind, spanLine: sp.line, spanCol: sp.col, hasExtern: isExt, externSymbol: extSym, attrs: fnAttrs, ..defaultFnMeta(fnKind) };
     // (a function with sizes is called by name: it has no value to put in a local)
     assigned = functionAssigned(&ls, v) && size(sig.sizes) = 0;
     if atTop {
@@ -643,7 +683,7 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
     };
     Swapped { ls: inner, b: outer } = swapBuilder(ls, newBuilder(clone(name), false, true, sig.rty));
     ls = inner;
-    ls = LowSt { bSizes: clone(sig.sizes), bTypeParams: clone(sig.types), bLent: lentNames(src, listItems(src, parts.stmts)), ..ls };
+    ls = LowSt { bMeta: fnMeta, bSizes: clone(sig.sizes), bTypeParams: clone(sig.types), bLent: lentNames(src, listItems(src, parts.stmts)), ..ls };
     ls = lowerParams(ls, namesOf(src, parts.params), &sig);
     ls = visibleEnv(ls);
     env = ls.id;
@@ -737,7 +777,7 @@ fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int,
     key = clone(ls.bName);
     if ls.bIsMain { key = ""; };
     f = LFn {
-        name: clone(ls.bName), params: clone(ls.bParams), hasReturns: ls.bHasReturns, returns: ls.bReturns, locals: clone(ls.bLocals),
+        name: clone(ls.bName), meta: clone(ls.bMeta), params: clone(ls.bParams), hasReturns: ls.bHasReturns, returns: ls.bReturns, locals: clone(ls.bLocals),
         sizes: clone(ls.bSizes), typeParams: clone(ls.bTypeParams), borrowed: clone(ls.bBorrowed), mutBorrowed: clone(ls.bMutBorrowed),
         from: fnFrom, blocks: blocks, requires: requires, ensures: ensures, term: termPay, loops: loops, env: env,
         writes: writes, mutParams: mutParams, specFrom: specFrom
@@ -896,7 +936,10 @@ fn registerTopLevel(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>) -> LowSt 
     for s in stmts {
         stmt = stmtAt(src, s);
         if stmt is AstStatement::ExternDef {
-            ls.externs.insert(nameText(src, (stmt as AstStatement::ExternDef).n));
+            ed = stmt as AstStatement::ExternDef;
+            ename = nameText(src, ed.n);
+            ls.externs.insert(clone(ename));
+            if ed.line > 0 { ls.externSpans.insert(ename, Span { line: ed.line, col: ed.col }); };
         };
     };
     for s in stmts { ls = registerOne(ls, src, s); };
@@ -917,7 +960,6 @@ fn registerOne(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     sizes = namesOf(src, signatureOf(src, parts.sig).ss);
     assigned = functionAssigned(&ls, f) && size(sizes) = 0;
     base = clone(var);
-    if HashSet::contains(&ls.externs, &var) { base = lwCat("extern ", &var); };
     ls = uniqueName(ls, base);
     name = clone(ls.name);
     names = HashMap::lookup(&ls.prereg, &var, []); names.push(clone(name));
@@ -938,13 +980,19 @@ fn registerInstance(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt
     inst = stmt as AstStatement::Instance;
     name = nameText(src, inst.n);
     if HashSet::contains(&ls.names, &name) { return ls; };
-    ls = stubFunction(ls, src, clone(name), inst.ps, inst.sig, 0 - 1, 0 - 1, 0 - 1);
+    stubKind = FnKind::Fn;
+    if inst.isBuiltin { stubKind = FnKind::BuiltinWrapper; };
+    ls = stubFunction(ls, src, clone(name), defaultFnMeta(stubKind), inst.ps, inst.sig, 0 - 1, 0 - 1, 0 - 1);
     ls.names.insert(clone(name));
     ls.stubs.insert(clone(name));
     ls = setGlobal(ls, clone(name), clone(name));
     ls = sigType(ls, src, inst.sig);
     globalFnType = ls.ty;
     ls = setGlobalTy(ls, clone(name), globalFnType);
+    if inst.isBuiltin {
+        ls.instances.insert(name, "builtin");
+        return ls;
+    };
     generic = nameText(src, inst.f);
     if size(generic.bytes) = 0 { return ls; };
     ls = argsTokens(ls, src, inst.args);
@@ -1157,7 +1205,7 @@ fn resolveFunction(ls: LowSt, key: String) -> LowSt ~ {
                 s = clone(get(ls.stmts, id));
                 ls = resolveStmt(ls, &s, &locals, &oldNamed);
                 text = clone(ls.name);
-                if id < size(ls.stmts) { ls.stmts.set(id, Stmt { k: 0, a: s.a, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text }); };
+                if id < size(ls.stmts) { ls.stmts.set(id, Stmt { k: 0, a: s.a, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text, readsPack: false, packLocal: 0 - 1 }); };
             };
         };
     };
@@ -1214,6 +1262,6 @@ fn resolveStmt(ls: LowSt, s: &Stmt, locals: &List<LDecl>, oldNamed: &HashMap<Str
 fn withText(ls: LowSt, text: String) -> LowSt ~ { return LowSt { name: text, ..ls }; };
 
 fn emptyFn() -> LFn ~ {
-    return LFn { name: "", params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], blocks: [],
+    return LFn { name: "", meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], blocks: [],
         requires: 0 - 1, ensures: 0 - 1, term: 0 - 1, loops: [], env: 0 - 1, writes: [], mutParams: [], specFrom: [] };
 };

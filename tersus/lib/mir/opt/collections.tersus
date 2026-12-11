@@ -1,9 +1,11 @@
-import data::codec::codec { Type };
+import data::codec::codec { Type, typeNamedKey };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic };
+import data::meta::meta { LocalKind };
+import data::defs::defs { DefKind, defAt, defTrait, defHasPath };
 import mir::reader::reader {
     Program, TypeDecl, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, isStorageList, dropOf
+    Operand, Constant, Rvalue, isStorageListType, dropOf
 };
-import mir::support::support { beforeAngle };
 import mir::ownership::common { needsDropFast, intAtDef, localSpan, successors, nextLocal, nextBlock, sortBlocks };
 import mir::opt::common { OptIndex, localPosMap };
 
@@ -28,7 +30,7 @@ fn hasCapZeroCheck(f: &Function) -> Bool ~ {
             for st in &b.stmts {
                 if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::BinaryOp {
                     bo = (st as Statement::Assign).rv as Rvalue::BinaryOp;
-                    if bo.op = 5 && bo.b is Operand::Const && (bo.b as Operand::Const).value is Constant::CInt {
+                    if bo.op is MirBinOp::Eq && bo.b is Operand::Const && (bo.b as Operand::Const).value is Constant::CInt {
                         if ((bo.b as Operand::Const).value as Constant::CInt).n = 0 { return true; };
                     };
                 };
@@ -48,10 +50,10 @@ fn rewriteListNewFn(f: Function) -> Function ~ {
                 a = st as Statement::Assign;
                 if a.rv is Rvalue::ListOp {
                     lo = a.rv as Rvalue::ListOp;
-                    if lo.op = 27 && size(lo.args) = 1 && get(&lo.args, 0) is Operand::Const {
+                    if lo.op is MirIntrinsic::AddrAlloc && size(lo.args) = 1 && get(&lo.args, 0) is Operand::Const {
                         cv = (get(&lo.args, 0) as Operand::Const).value;
                         if cv is Constant::CInt && (cv as Constant::CInt).n = 0 {
-                            stmts.push(Statement::Assign { local: a.local, rv: Rvalue::ListOp { op: 22, args: [] } });
+                            stmts.push(Statement::Assign { local: a.local, rv: Rvalue::ListOp { op: MirIntrinsic::AddrNull, args: [] } });
                             rewrote = true;
                         };
                     };
@@ -75,18 +77,19 @@ fn rewriteListDropFn(f: Function) -> Function ~ {
     if sp < 0 || sp >= size(f.locals) { return f; };
     selfTy = get(&f.locals, sp).ty;
     if !(selfTy is Type::TNamed) { return f; };
-    listTy = clone((selfTy as Type::TNamed).name);
+    listDefId = (selfTy as Type::TNamed).defId;
+    listTy = typeNamedKey(selfTy);
 
     nl = nextLocal(&f.locals);
     capL = nl;
     condL = nl + 1;
     locals = clone(f.locals);
-    locals.push(LocalDecl { id: capL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: capL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
 
     guardStmts = [];
-    guardStmts.push(Statement::Assign { local: capL, rv: Rvalue::ReadField { o: Operand::Copy { local: selfId }, name: clone(listTy), field: "cap" } });
-    guardStmts.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 9, a: Operand::Copy { local: capL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    guardStmts.push(Statement::Assign { local: capL, rv: Rvalue::ReadField { o: Operand::Copy { local: selfId }, defId: listDefId, name: clone(listTy), field: "cap" } });
+    guardStmts.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Gt, a: Operand::Copy { local: capL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     guardBlk = MirBlock { id: 0, stmts: guardStmts, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 1, no: 2 } };
     dropBlk = MirBlock { id: 1, stmts: clone(b0.stmts), term: clone(b0.term) };
     skipStmts = [Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } }];
@@ -111,8 +114,8 @@ fn rewriteListPushByteFn(f: Function) -> Function ~ {
                 a = st as Statement::Assign;
                 if a.rv is Rvalue::BinaryOp {
                     bo = a.rv as Rvalue::BinaryOp;
-                    if bo.op = 5 && !(bo.a is Operand::Const) && !(bo.b is Operand::Const) {
-                        stmts.push(Statement::Assign { local: a.local, rv: Rvalue::BinaryOp { op: 10, a: clone(bo.a), b: clone(bo.b) } });
+                    if bo.op is MirBinOp::Eq && !(bo.a is Operand::Const) && !(bo.b is Operand::Const) {
+                        stmts.push(Statement::Assign { local: a.local, rv: Rvalue::BinaryOp { op: MirBinOp::GtEq, a: clone(bo.a), b: clone(bo.b) } });
                         rewrote = true;
                     };
                 };
@@ -132,7 +135,8 @@ fn rewriteListPushGrowByteFn(f: Function) -> Function ~ {
     cL = get(&f.params, 2);
     xL = get(&f.params, 3);
     if !(f.returns is Type::TNamed) { return f; };
-    listTy = clone((f.returns as Type::TNamed).name);
+    listDefId = (f.returns as Type::TNamed).defId;
+    listTy = typeNamedKey(&f.returns);
 
     nl = nextLocal(&f.locals);
     isStaticL = nl;
@@ -148,16 +152,16 @@ fn rewriteListPushGrowByteFn(f: Function) -> Function ~ {
 
     locals = clone(f.locals);
     addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
-    locals.push(LocalDecl { id: isStaticL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: dblL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: smallL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: newCapL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: naL, named: false, name: "", ty: addrByteTy });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: n1L, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: isStaticL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: dblL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: smallL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: newCapL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: naL, kind: LocalKind::Temp, named: false, name: "", ty: addrByteTy });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: byteL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TByte });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: n1L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
 
     nb = nextBlock(&f.blocks);
     oldEntry = nb;
@@ -168,24 +172,24 @@ fn rewriteListPushGrowByteFn(f: Function) -> Function ~ {
     loopBodyB = nb + 5;
     loopDoneB = nb + 6;
 
-    s0 = [Statement::Assign { local: isStaticL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s0 = [Statement::Assign { local: isStaticL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     bEntry = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isStaticL }, yes: cowGrowB, no: oldEntry } };
 
     sGrow = [];
-    sGrow.push(Statement::Assign { local: dblL, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: nL }, b: Operand::Copy { local: nL } } });
+    sGrow.push(Statement::Assign { local: dblL, rv: Rvalue::BinaryOp { op: MirBinOp::Add, a: Operand::Copy { local: nL }, b: Operand::Copy { local: nL } } });
     sGrow.push(Statement::Assign { local: newCapL, rv: Rvalue::Use { o: Operand::Copy { local: dblL } } });
-    sGrow.push(Statement::Assign { local: smallL, rv: Rvalue::BinaryOp { op: 7, a: Operand::Copy { local: dblL }, b: Operand::Const { value: Constant::CInt { n: 4 } } } });
+    sGrow.push(Statement::Assign { local: smallL, rv: Rvalue::BinaryOp { op: MirBinOp::Lt, a: Operand::Copy { local: dblL }, b: Operand::Const { value: Constant::CInt { n: 4 } } } });
     bGrow = MirBlock { id: cowGrowB, stmts: sGrow, term: Terminator::Switch { cond: Operand::Copy { local: smallL }, yes: setMinCapB, no: allocB } };
 
     sMin = [Statement::Assign { local: newCapL, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 4 } } } }];
     bMin = MirBlock { id: setMinCapB, stmts: sMin, term: Terminator::Goto { block: allocB } };
 
     sAlloc = [];
-    sAlloc.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: newCapL }] } });
+    sAlloc.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: newCapL }] } });
     sAlloc.push(Statement::Assign { local: kL, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
     bAlloc = MirBlock { id: allocB, stmts: sAlloc, term: Terminator::Goto { block: loopHdrB } };
 
-    sHdr = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 7, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
+    sHdr = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Lt, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
     bHdr = MirBlock { id: loopHdrB, stmts: sHdr, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: loopBodyB, no: loopDoneB } };
 
     getArgs = [];
@@ -196,9 +200,9 @@ fn rewriteListPushGrowByteFn(f: Function) -> Function ~ {
     wrArgs.push(Operand::Copy { local: kL });
     wrArgs.push(Operand::Copy { local: byteL });
     sBody = [];
-    sBody.push(Statement::Assign { local: byteL, rv: Rvalue::ListOp { op: 28, args: getArgs } });
-    sBody.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrArgs } });
-    sBody.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
+    sBody.push(Statement::Assign { local: byteL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrGet, args: getArgs } });
+    sBody.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrWrite, args: wrArgs } });
+    sBody.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: MirBinOp::Add, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
     bBody = MirBlock { id: loopBodyB, stmts: sBody, term: Terminator::Goto { block: loopHdrB } };
 
     wrLast = [];
@@ -214,9 +218,9 @@ fn rewriteListPushGrowByteFn(f: Function) -> Function ~ {
     mdVals.push(Operand::Copy { local: n1L });
     mdVals.push(Operand::Copy { local: newCapL });
     sDone = [];
-    sDone.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrLast } });
-    sDone.push(Statement::Assign { local: n1L, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
-    sDone.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: mdVals } });
+    sDone.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrWrite, args: wrLast } });
+    sDone.push(Statement::Assign { local: n1L, rv: Rvalue::BinaryOp { op: MirBinOp::Add, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
+    sDone.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: mdVals } });
     bDone = MirBlock { id: loopDoneB, stmts: sDone, term: Terminator::Return };
 
     blocks = [];
@@ -240,7 +244,8 @@ fn rewriteListFilledFn(f: Function) -> Function ~ {
     nL = get(&f.params, 0);
     xL = get(&f.params, 1);
     if !(f.returns is Type::TNamed) { return f; };
-    listTy = clone((f.returns as Type::TNamed).name);
+    listDefId = (f.returns as Type::TNamed).defId;
+    listTy = typeNamedKey(&f.returns);
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     xp = intAtDef(&lpos, xL, 0 - 1);
@@ -251,14 +256,14 @@ fn rewriteListFilledFn(f: Function) -> Function ~ {
     isZeroL = nl;
     nullAddrL = nl + 1;
     locals = clone(f.locals);
-    locals.push(LocalDecl { id: isZeroL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: nullAddrL, named: false, name: "", ty: Type::TAddr { inner: Box::new(elemTy) } });
+    locals.push(LocalDecl { id: isZeroL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: nullAddrL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TAddr { inner: Box::new(elemTy) } });
 
     nb = nextBlock(&f.blocks);
     oldEntry = nb;
     emptyBlkId = nb + 1;
 
-    s0 = [Statement::Assign { local: isZeroL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s0 = [Statement::Assign { local: isZeroL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     bEntry = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isZeroL }, yes: emptyBlkId, no: oldEntry } };
 
     mdFields = [];
@@ -270,8 +275,8 @@ fn rewriteListFilledFn(f: Function) -> Function ~ {
     mdVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     mdVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     sEmpty = [];
-    sEmpty.push(Statement::Assign { local: nullAddrL, rv: Rvalue::ListOp { op: 22, args: [] } });
-    sEmpty.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: mdVals } });
+    sEmpty.push(Statement::Assign { local: nullAddrL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrNull, args: [] } });
+    sEmpty.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: mdVals } });
     bEmpty = MirBlock { id: emptyBlkId, stmts: sEmpty, term: Terminator::Return };
 
     blocks = [];
@@ -293,9 +298,8 @@ fn isStorageListDropFn(p: &Program, f: &Function) -> Bool ~ {
     if sp < 0 || sp >= size(f.locals) { return false; };
     selfTy = get(&f.locals, sp).ty;
     if !(selfTy is Type::TNamed) { return false; };
-    listTy = (selfTy as Type::TNamed).name;
-    base = beforeAngle(&listTy);
-    if !isStorageList(p, &base) { return false; };
+    if !isStorageListType(p, &selfTy) { return false; };
+    listTy = typeNamedKey(selfTy);
     return dropOf(p, &listTy) = f.name;
 };
 
@@ -312,7 +316,8 @@ fn rewriteListSetByteFn(f: Function) -> Function ~ {
     if sp < 0 || sp >= size(f.locals) { return f; };
     selfTy = get(&f.locals, sp).ty;
     if !(selfTy is Type::TNamed) { return f; };
-    listTy = clone((selfTy as Type::TNamed).name);
+    listDefId = (selfTy as Type::TNamed).defId;
+    listTy = typeNamedKey(selfTy);
 
     nl = nextLocal(&f.locals);
     pL = nl;
@@ -327,30 +332,30 @@ fn rewriteListSetByteFn(f: Function) -> Function ~ {
 
     locals = clone(f.locals);
     addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
-    locals.push(LocalDecl { id: pL, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: nL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: cL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: isStaticL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: naL, named: false, name: "", ty: addrByteTy });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: pL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: nL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: cL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: isStaticL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: naL, kind: LocalKind::Temp, named: false, name: "", ty: addrByteTy });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: byteL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TByte });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
 
     s0 = [];
-    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "addr" } });
-    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "len" } });
-    s0.push(Statement::Assign { local: cL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "cap" } });
-    s0.push(Statement::Assign { local: isStaticL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "addr" } });
+    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "len" } });
+    s0.push(Statement::Assign { local: cL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "cap" } });
+    s0.push(Statement::Assign { local: isStaticL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     bEntry = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isStaticL }, yes: 2, no: 1 } };
     bOrig = MirBlock { id: 1, stmts: clone(b0.stmts), term: clone(b0.term) };
 
     sAlloc = [];
-    sAlloc.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: nL }] } });
+    sAlloc.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: nL }] } });
     sAlloc.push(Statement::Assign { local: kL, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
     bAlloc = MirBlock { id: 2, stmts: sAlloc, term: Terminator::Goto { block: 3 } };
 
-    sHdr = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 7, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
+    sHdr = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Lt, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
     bHdr = MirBlock { id: 3, stmts: sHdr, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 4, no: 5 } };
 
     getArgs = [];
@@ -361,9 +366,9 @@ fn rewriteListSetByteFn(f: Function) -> Function ~ {
     wrArgs.push(Operand::Copy { local: kL });
     wrArgs.push(Operand::Copy { local: byteL });
     sBody = [];
-    sBody.push(Statement::Assign { local: byteL, rv: Rvalue::ListOp { op: 28, args: getArgs } });
-    sBody.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrArgs } });
-    sBody.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
+    sBody.push(Statement::Assign { local: byteL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrGet, args: getArgs } });
+    sBody.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrWrite, args: wrArgs } });
+    sBody.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: MirBinOp::Add, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
     bBody = MirBlock { id: 4, stmts: sBody, term: Terminator::Goto { block: 3 } };
 
     wrIdx = [];
@@ -379,8 +384,8 @@ fn rewriteListSetByteFn(f: Function) -> Function ~ {
     mdVals.push(Operand::Copy { local: nL });
     mdVals.push(Operand::Copy { local: nL });
     sDone = [];
-    sDone.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrIdx } });
-    sDone.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: mdVals } });
+    sDone.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrWrite, args: wrIdx } });
+    sDone.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: mdVals } });
     bDone = MirBlock { id: 5, stmts: sDone, term: Terminator::Return };
 
     blocks = [];
@@ -406,7 +411,8 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
     if pp < 0 || pp >= size(f.locals) { return f; };
     pTy = get(&f.locals, pp).ty;
     if !(pTy is Type::TNamed) { return f; };
-    listTy = clone((pTy as Type::TNamed).name);
+    listDefId = (pTy as Type::TNamed).defId;
+    listTy = typeNamedKey(pTy);
 
     nl = span;
     pL = nl;
@@ -423,17 +429,17 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
 
     locals = clone(f.locals);
     addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
-    locals.push(LocalDecl { id: pL, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: nL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: cL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: isZeroCapL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: isEmptyL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: nullL, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: naL, named: false, name: "", ty: addrByteTy });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: pL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: nL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: cL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: isZeroCapL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: isEmptyL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: nullL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: naL, kind: LocalKind::Temp, named: false, name: "", ty: addrByteTy });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: byteL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TByte });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
 
     mdFields = [];
     mdFields.push("addr");
@@ -442,10 +448,10 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
 
     // bb0: read addr, len, cap; if cap == 0 -> bb1 (O(1) static/empty return) else bb2
     s0 = [];
-    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "addr" } });
-    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "len" } });
-    s0.push(Statement::Assign { local: cL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "cap" } });
-    s0.push(Statement::Assign { local: isZeroCapL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "addr" } });
+    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "len" } });
+    s0.push(Statement::Assign { local: cL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "cap" } });
+    s0.push(Statement::Assign { local: isZeroCapL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: cL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     b0 = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isZeroCapL }, yes: 1, no: 2 } };
 
     // bb1: return { pL, nL, 0 } (immutable static string or empty list, zero allocation)
@@ -453,11 +459,11 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
     staticVals.push(Operand::Copy { local: pL });
     staticVals.push(Operand::Copy { local: nL });
     staticVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
-    s1 = [Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(listTy), fields: clone(mdFields), values: staticVals } }];
+    s1 = [Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTy), fields: clone(mdFields), values: staticVals } }];
     b1 = MirBlock { id: 1, stmts: s1, term: Terminator::Return };
 
     // bb2: if nL == 0 -> bb3 (return empty { AddrNull, 0, 0 }) else bb4 (single AddrAlloc(nL) + copy)
-    s2 = [Statement::Assign { local: isEmptyL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s2 = [Statement::Assign { local: isEmptyL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Switch { cond: Operand::Copy { local: isEmptyL }, yes: 3, no: 4 } };
 
     // bb3: return { AddrNull, 0, 0 }
@@ -466,8 +472,8 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
     emptyVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     emptyVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     s3 = [];
-    s3.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: 22, args: [] } });
-    s3.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(listTy), fields: clone(mdFields), values: emptyVals } });
+    s3.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrNull, args: [] } });
+    s3.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTy), fields: clone(mdFields), values: emptyVals } });
     b3 = MirBlock { id: 3, stmts: s3, term: Terminator::Return };
 
     // bb4: naL = AddrAlloc(nL); addrCopy(naL, 0, pL, 0, nL); return { naL, nL, nL }
@@ -482,9 +488,9 @@ fn rewriteListCloneByteFn(f: Function) -> Function ~ {
     heapVals.push(Operand::Copy { local: nL });
     heapVals.push(Operand::Copy { local: nL });
     s4 = [];
-    s4.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: nL }] } });
-    s4.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 72, args: cpArgs } });
-    s4.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: heapVals } });
+    s4.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: nL }] } });
+    s4.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrCopy, args: cpArgs } });
+    s4.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: heapVals } });
     b4 = MirBlock { id: 4, stmts: s4, term: Terminator::Return };
 
     blocks = [];
@@ -503,13 +509,13 @@ fn listElemTypeOf(p: &Program, listTyName: &String) -> LocalDecl ~ {
             if ds.name = listTyName {
                 for fld in &ds.fields {
                     if fld.name = "addr" && fld.ty is Type::TAddr {
-                        return LocalDecl { id: 1, named: true, name: "", ty: clone(Box::unbox((fld.ty as Type::TAddr).inner)) };
+                        return LocalDecl { id: 1, kind: LocalKind::Temp, named: true, name: "", ty: clone(Box::unbox((fld.ty as Type::TAddr).inner)) };
                     };
                 };
             };
         };
     };
-    return LocalDecl { id: 0, named: false, name: "", ty: Type::TInt };
+    return LocalDecl { id: 0, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt };
 };
 
 fn structFieldTypeOf(p: &Program, structName: &String, fieldName: &String) -> LocalDecl ~ {
@@ -519,13 +525,13 @@ fn structFieldTypeOf(p: &Program, structName: &String, fieldName: &String) -> Lo
             if ds.name = structName {
                 for fld in &ds.fields {
                     if fld.name = fieldName {
-                        return LocalDecl { id: 1, named: true, name: "", ty: clone(fld.ty) };
+                        return LocalDecl { id: 1, kind: LocalKind::Temp, named: true, name: "", ty: clone(fld.ty) };
                     };
                 };
             };
         };
     };
-    return LocalDecl { id: 0, named: false, name: "", ty: Type::TInt };
+    return LocalDecl { id: 0, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt };
 };
 
 fn hasNamedType(p: &Program, name: &String) -> Bool ~ {
@@ -549,7 +555,8 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     if pp < 0 || pp >= size(f.locals) { return f; };
     pTy = get(&f.locals, pp).ty;
     if !(pTy is Type::TNamed) { return f; };
-    listTy = clone((pTy as Type::TNamed).name);
+    listDefId = (pTy as Type::TNamed).defId;
+    listTy = typeNamedKey(pTy);
     ef = listElemTypeOf(p, &listTy);
     if !ef.named { return f; };
     elemTy = ef.ty;
@@ -570,16 +577,16 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
     locals = clone(f.locals);
     addrElemTy = Type::TAddr { inner: Box::new(clone(elemTy)) };
-    locals.push(LocalDecl { id: pL, named: false, name: "", ty: clone(addrElemTy) });
-    locals.push(LocalDecl { id: nL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: isEmptyL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: nullL, named: false, name: "", ty: clone(addrElemTy) });
-    locals.push(LocalDecl { id: naL, named: false, name: "", ty: addrElemTy });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: elemL, named: false, name: "", ty: clone(elemTy) });
-    locals.push(LocalDecl { id: clonedL, named: false, name: "", ty: elemTy });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: pL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrElemTy) });
+    locals.push(LocalDecl { id: nL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: isEmptyL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: nullL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrElemTy) });
+    locals.push(LocalDecl { id: naL, kind: LocalKind::Temp, named: false, name: "", ty: addrElemTy });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: elemL, kind: LocalKind::Temp, named: false, name: "", ty: clone(elemTy) });
+    locals.push(LocalDecl { id: clonedL, kind: LocalKind::Temp, named: false, name: "", ty: elemTy });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
 
     mdFields = [];
     mdFields.push("addr");
@@ -588,9 +595,9 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
     // bb0: read addr, len; if len == 0 -> bb1 else bb2
     s0 = [];
-    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "addr" } });
-    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(listTy), field: "len" } });
-    s0.push(Statement::Assign { local: isEmptyL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    s0.push(Statement::Assign { local: pL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "addr" } });
+    s0.push(Statement::Assign { local: nL, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: listDefId, name: clone(listTy), field: "len" } });
+    s0.push(Statement::Assign { local: isEmptyL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: nL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     b0 = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: isEmptyL }, yes: 1, no: 2 } };
 
     // bb1: return { AddrNull, 0, 0 }
@@ -599,8 +606,8 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     emptyVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     emptyVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     s1 = [];
-    s1.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: 22, args: [] } });
-    s1.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(listTy), fields: clone(mdFields), values: emptyVals } });
+    s1.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrNull, args: [] } });
+    s1.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTy), fields: clone(mdFields), values: emptyVals } });
     b1 = MirBlock { id: 1, stmts: s1, term: Terminator::Return };
 
     if !elemNeedsDrop {
@@ -616,9 +623,9 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
         heapVals.push(Operand::Copy { local: nL });
         heapVals.push(Operand::Copy { local: nL });
         s2 = [];
-        s2.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: nL }] } });
-        s2.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 72, args: cpArgs } });
-        s2.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: heapVals } });
+        s2.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: nL }] } });
+        s2.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrCopy, args: cpArgs } });
+        s2.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: heapVals } });
         b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Return };
         blocks = [];
         blocks.push(b0);
@@ -629,12 +636,12 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
     // bb2: naL = AddrAlloc(nL); kL = 0; goto bb3
     s2 = [];
-    s2.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: nL }] } });
+    s2.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: nL }] } });
     s2.push(Statement::Assign { local: kL, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
     b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Goto { block: 3 } };
 
     // bb3: if kL < nL -> bb4 else bb5
-    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 7, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
+    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Lt, a: Operand::Copy { local: kL }, b: Operand::Copy { local: nL } } }];
     b3 = MirBlock { id: 3, stmts: s3, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 4, no: 5 } };
 
     // bb4: clone owning element kL into naL[kL]; kL = kL +_nsw 1
@@ -646,10 +653,10 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     wrArgs.push(Operand::Copy { local: kL });
     wrArgs.push(Operand::Move { local: clonedL });
     s4 = [];
-    s4.push(Statement::Peek { local: elemL, rv: Rvalue::ListOp { op: 28, args: getArgs } });
+    s4.push(Statement::Peek { local: elemL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrGet, args: getArgs } });
     s4.push(Statement::Assign { local: clonedL, rv: Rvalue::Copy { o: Operand::Copy { local: elemL } } });
-    s4.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 29, args: wrArgs } });
-    s4.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: 11, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
+    s4.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrWrite, args: wrArgs } });
+    s4.push(Statement::Assign { local: kL, rv: Rvalue::BinaryOp { op: MirBinOp::AddNsw, a: Operand::Copy { local: kL }, b: Operand::Const { value: Constant::CInt { n: 1 } } } });
     b4 = MirBlock { id: 4, stmts: s4, term: Terminator::Goto { block: 3 } };
 
     // bb5: return { naL, nL, nL }
@@ -657,7 +664,7 @@ fn rewriteListCloneFn(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     heapVals.push(Operand::Copy { local: naL });
     heapVals.push(Operand::Copy { local: nL });
     heapVals.push(Operand::Copy { local: nL });
-    s5 = [Statement::Assign { local: 0, rv: Rvalue::MakeData { name: listTy, fields: mdFields, values: heapVals } }];
+    s5 = [Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: listDefId, name: listTy, fields: mdFields, values: heapVals } }];
     b5 = MirBlock { id: 5, stmts: s5, term: Terminator::Return };
 
     blocks = [];
@@ -681,7 +688,8 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     lbFound = structFieldTypeOf(p, &strTyName, "bytes");
     if !lbFound.named || !(lbFound.ty is Type::TNamed) { return f; };
     listByteTy = lbFound.ty;
-    listTyName = clone((listByteTy as Type::TNamed).name);
+    listDefId = (listByteTy as Type::TNamed).defId;
+    listTyName = typeNamedKey(&listByteTy);
     if !hasNamedType(p, &listTyName) { return f; };
     p0 = get(&f.params, 0);
     p1 = get(&f.params, 1);
@@ -692,8 +700,9 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     if pp0 < 0 || pp1 < 0 || pp0 >= size(f.locals) || pp1 >= size(f.locals) { return f; };
     t0 = get(&f.locals, pp0).ty;
     t1 = get(&f.locals, pp1).ty;
-    if !(t0 is Type::TNamed) || (t0 as Type::TNamed).name != strTyName { return f; };
-    if !(t1 is Type::TNamed) || (t1 as Type::TNamed).name != strTyName { return f; };
+    if !(t0 is Type::TNamed) || typeNamedKey(&t0) != strTyName { return f; };
+    if !(t1 is Type::TNamed) || typeNamedKey(&t1) != strTyName { return f; };
+    strDefId = (t0 as Type::TNamed).defId;
 
     nl = span;
     b1L = nl;
@@ -717,24 +726,24 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
 
     addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
     locals = clone(f.locals);
-    locals.push(LocalDecl { id: b1L, named: false, name: "", ty: clone(listByteTy) });
-    locals.push(LocalDecl { id: b2L, named: false, name: "", ty: clone(listByteTy) });
-    locals.push(LocalDecl { id: a1L, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: n1L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: c1L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: a2L, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: n2L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: c2L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: newLenL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: dblL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: dstL, named: false, name: "", ty: addrByteTy });
-    locals.push(LocalDecl { id: dstCapL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: offL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: resListL, named: false, name: "", ty: listByteTy });
+    locals.push(LocalDecl { id: b1L, kind: LocalKind::Temp, named: false, name: "", ty: clone(listByteTy) });
+    locals.push(LocalDecl { id: b2L, kind: LocalKind::Temp, named: false, name: "", ty: clone(listByteTy) });
+    locals.push(LocalDecl { id: a1L, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: n1L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: c1L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: a2L, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: n2L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: c2L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: newLenL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: dblL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: dstL, kind: LocalKind::Temp, named: false, name: "", ty: addrByteTy });
+    locals.push(LocalDecl { id: dstCapL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: offL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: byteL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TByte });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: resListL, kind: LocalKind::Temp, named: false, name: "", ty: listByteTy });
 
     mdFields = [];
     mdFields.push("addr");
@@ -744,15 +753,15 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
 
     // bb0: read both String headers; if n2 == 0 -> bb1 else bb2
     s0 = [];
-    s0.push(Statement::Peek { local: b1L, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(strTyName), field: "bytes" } });
-    s0.push(Statement::Peek { local: b2L, rv: Rvalue::ReadField { o: Operand::Copy { local: p1 }, name: clone(strTyName), field: "bytes" } });
-    s0.push(Statement::Assign { local: a1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, name: clone(listTyName), field: "addr" } });
-    s0.push(Statement::Assign { local: n1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, name: clone(listTyName), field: "len" } });
-    s0.push(Statement::Assign { local: c1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, name: clone(listTyName), field: "cap" } });
-    s0.push(Statement::Assign { local: a2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, name: clone(listTyName), field: "addr" } });
-    s0.push(Statement::Assign { local: n2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, name: clone(listTyName), field: "len" } });
-    s0.push(Statement::Assign { local: c2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, name: clone(listTyName), field: "cap" } });
-    s0.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: n2L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    s0.push(Statement::Peek { local: b1L, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: strDefId, name: clone(strTyName), field: "bytes" } });
+    s0.push(Statement::Peek { local: b2L, rv: Rvalue::ReadField { o: Operand::Copy { local: p1 }, defId: strDefId, name: clone(strTyName), field: "bytes" } });
+    s0.push(Statement::Assign { local: a1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, defId: listDefId, name: clone(listTyName), field: "addr" } });
+    s0.push(Statement::Assign { local: n1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, defId: listDefId, name: clone(listTyName), field: "len" } });
+    s0.push(Statement::Assign { local: c1L, rv: Rvalue::ReadField { o: Operand::Copy { local: b1L }, defId: listDefId, name: clone(listTyName), field: "cap" } });
+    s0.push(Statement::Assign { local: a2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, defId: listDefId, name: clone(listTyName), field: "addr" } });
+    s0.push(Statement::Assign { local: n2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, defId: listDefId, name: clone(listTyName), field: "len" } });
+    s0.push(Statement::Assign { local: c2L, rv: Rvalue::ReadField { o: Operand::Copy { local: b2L }, defId: listDefId, name: clone(listTyName), field: "cap" } });
+    s0.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: n2L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     b0 = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 1, no: 2 } };
 
     // bb1: n2 == 0 -> return self
@@ -760,15 +769,15 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     b1 = MirBlock { id: 1, stmts: s1, term: Terminator::Return };
 
     // bb2: if n1 == 0 -> bb3 else bb6
-    s2 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: n1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s2 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: n1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 3, no: 6 } };
 
     // bb3: if c1 == 0 -> bb4 else bb6
-    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b3 = MirBlock { id: 3, stmts: s3, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 4, no: 6 } };
 
     // bb4: if c2 == 0 -> bb5 else bb6
-    s4 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: c2L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s4 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: c2L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b4 = MirBlock { id: 4, stmts: s4, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 5, no: 6 } };
 
     // bb5: "".concat(static) -> return String { List { a2L, n2L, 0 } }
@@ -777,14 +786,14 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     statVals.push(Operand::Copy { local: n2L });
     statVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     s5 = [];
-    s5.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { name: clone(listTyName), fields: clone(mdFields), values: statVals } });
-    s5.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
+    s5.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTyName), fields: clone(mdFields), values: statVals } });
+    s5.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: strDefId, name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
     b5 = MirBlock { id: 5, stmts: s5, term: Terminator::Return };
 
     // bb6: newLen = n1 + n2; if c1 >= newLen -> bb7 else bb8
     s6 = [];
-    s6.push(Statement::Assign { local: newLenL, rv: Rvalue::BinaryOp { op: 0, a: Operand::Copy { local: n1L }, b: Operand::Copy { local: n2L } } });
-    s6.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 10, a: Operand::Copy { local: c1L }, b: Operand::Copy { local: newLenL } } });
+    s6.push(Statement::Assign { local: newLenL, rv: Rvalue::BinaryOp { op: MirBinOp::Add, a: Operand::Copy { local: n1L }, b: Operand::Copy { local: n2L } } });
+    s6.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::GtEq, a: Operand::Copy { local: c1L }, b: Operand::Copy { local: newLenL } } });
     b6 = MirBlock { id: 6, stmts: s6, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 7, no: 8 } };
 
     // bb7: in-place append
@@ -795,8 +804,8 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
 
     // bb8: grow: dbl = c1 * 2; if dbl > newLen -> bb9 else bb10
     s8 = [];
-    s8.push(Statement::Assign { local: dblL, rv: Rvalue::BinaryOp { op: 2, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 2 } } } });
-    s8.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 9, a: Operand::Copy { local: dblL }, b: Operand::Copy { local: newLenL } } });
+    s8.push(Statement::Assign { local: dblL, rv: Rvalue::BinaryOp { op: MirBinOp::Mul, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 2 } } } });
+    s8.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Gt, a: Operand::Copy { local: dblL }, b: Operand::Copy { local: newLenL } } });
     b8 = MirBlock { id: 8, stmts: s8, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 9, no: 10 } };
 
     s9 = [Statement::Assign { local: dstCapL, rv: Rvalue::Use { o: Operand::Copy { local: dblL } } }];
@@ -806,7 +815,7 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     b10 = MirBlock { id: 10, stmts: s10, term: Terminator::Goto { block: 11 } };
 
     // bb11: if c1 == 0 -> bb12 (fresh alloc + bulk copy self) else bb13 (AddrResize)
-    s11 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s11 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: c1L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b11 = MirBlock { id: 11, stmts: s11, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 12, no: 13 } };
 
     // bb12: dstL = AddrAlloc(dstCapL); addrCopy(dstL, 0, a1L, 0, n1L); goto bb14
@@ -817,15 +826,15 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     cp1Args.push(Operand::Const { value: Constant::CInt { n: 0 } });
     cp1Args.push(Operand::Copy { local: n1L });
     s12 = [];
-    s12.push(Statement::Assign { local: dstL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: dstCapL }] } });
-    s12.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 72, args: cp1Args } });
+    s12.push(Statement::Assign { local: dstL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: dstCapL }] } });
+    s12.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrCopy, args: cp1Args } });
     b12 = MirBlock { id: 12, stmts: s12, term: Terminator::Goto { block: 14 } };
 
     // bb13: dstL = AddrResize(a1L, dstCapL); goto bb14
     rsArgs = [];
     rsArgs.push(Operand::Copy { local: a1L });
     rsArgs.push(Operand::Copy { local: dstCapL });
-    s13 = [Statement::Assign { local: dstL, rv: Rvalue::ListOp { op: 33, args: rsArgs } }];
+    s13 = [Statement::Assign { local: dstL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrResize, args: rsArgs } }];
     b13 = MirBlock { id: 13, stmts: s13, term: Terminator::Goto { block: 14 } };
 
     // bb14: bulk copy other[0..n2] -> dstL[n1..newLen] and return String { List { dstL, newLenL, dstCapL } }
@@ -840,9 +849,9 @@ fn rewriteStringConcatFn(p: &Program, f: Function) -> Function ~ {
     outVals.push(Operand::Copy { local: newLenL });
     outVals.push(Operand::Copy { local: dstCapL });
     s14 = [];
-    s14.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 72, args: cp2Args } });
-    s14.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { name: listTyName, fields: mdFields, values: outVals } });
-    s14.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: strTyName, fields: strFields, values: [Operand::Move { local: resListL }] } });
+    s14.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrCopy, args: cp2Args } });
+    s14.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { defId: listDefId, name: listTyName, fields: mdFields, values: outVals } });
+    s14.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: strDefId, name: strTyName, fields: strFields, values: [Operand::Move { local: resListL }] } });
     b14 = MirBlock { id: 14, stmts: s14, term: Terminator::Return };
 
     blocks = [];
@@ -871,7 +880,8 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
     lbFound = structFieldTypeOf(p, &strTyName, "bytes");
     if !lbFound.named || !(lbFound.ty is Type::TNamed) { return f; };
     listByteTy = lbFound.ty;
-    listTyName = clone((listByteTy as Type::TNamed).name);
+    listDefId = (listByteTy as Type::TNamed).defId;
+    listTyName = typeNamedKey(&listByteTy);
     if !hasNamedType(p, &listTyName) { return f; };
     p0 = get(&f.params, 0);
     pFrom = get(&f.params, 1);
@@ -881,7 +891,8 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
     pp0 = intAtDef(&lpos, p0, 0 - 1);
     if pp0 < 0 || pp0 >= size(f.locals) { return f; };
     t0 = get(&f.locals, pp0).ty;
-    if !(t0 is Type::TNamed) || (t0 as Type::TNamed).name != strTyName { return f; };
+    if !(t0 is Type::TNamed) || typeNamedKey(&t0) != strTyName { return f; };
+    strDefId = (t0 as Type::TNamed).defId;
 
     nl = span;
     b0L = nl;
@@ -900,19 +911,19 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
 
     addrByteTy = Type::TAddr { inner: Box::new(Type::TByte) };
     locals = clone(f.locals);
-    locals.push(LocalDecl { id: b0L, named: false, name: "", ty: clone(listByteTy) });
-    locals.push(LocalDecl { id: a0L, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: n0L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: c0L, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: lenL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: condL, named: false, name: "", ty: Type::TBool });
-    locals.push(LocalDecl { id: nullL, named: false, name: "", ty: clone(addrByteTy) });
-    locals.push(LocalDecl { id: naL, named: false, name: "", ty: addrByteTy });
-    locals.push(LocalDecl { id: kL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: srcIdxL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: byteL, named: false, name: "", ty: Type::TByte });
-    locals.push(LocalDecl { id: tmpL, named: false, name: "", ty: Type::TInt });
-    locals.push(LocalDecl { id: resListL, named: false, name: "", ty: listByteTy });
+    locals.push(LocalDecl { id: b0L, kind: LocalKind::Temp, named: false, name: "", ty: clone(listByteTy) });
+    locals.push(LocalDecl { id: a0L, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: n0L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: c0L, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: lenL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: condL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
+    locals.push(LocalDecl { id: nullL, kind: LocalKind::Temp, named: false, name: "", ty: clone(addrByteTy) });
+    locals.push(LocalDecl { id: naL, kind: LocalKind::Temp, named: false, name: "", ty: addrByteTy });
+    locals.push(LocalDecl { id: kL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: srcIdxL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: byteL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TByte });
+    locals.push(LocalDecl { id: tmpL, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt });
+    locals.push(LocalDecl { id: resListL, kind: LocalKind::Temp, named: false, name: "", ty: listByteTy });
 
     mdFields = [];
     mdFields.push("addr");
@@ -922,12 +933,12 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
 
     // bb0: len = to - from; if len == 0 -> bb1 else bb2
     s0 = [];
-    s0.push(Statement::Peek { local: b0L, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, name: clone(strTyName), field: "bytes" } });
-    s0.push(Statement::Assign { local: a0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, name: clone(listTyName), field: "addr" } });
-    s0.push(Statement::Assign { local: n0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, name: clone(listTyName), field: "len" } });
-    s0.push(Statement::Assign { local: c0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, name: clone(listTyName), field: "cap" } });
-    s0.push(Statement::Assign { local: lenL, rv: Rvalue::BinaryOp { op: 1, a: Operand::Copy { local: pTo }, b: Operand::Copy { local: pFrom } } });
-    s0.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: lenL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
+    s0.push(Statement::Peek { local: b0L, rv: Rvalue::ReadField { o: Operand::Copy { local: p0 }, defId: strDefId, name: clone(strTyName), field: "bytes" } });
+    s0.push(Statement::Assign { local: a0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, defId: listDefId, name: clone(listTyName), field: "addr" } });
+    s0.push(Statement::Assign { local: n0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, defId: listDefId, name: clone(listTyName), field: "len" } });
+    s0.push(Statement::Assign { local: c0L, rv: Rvalue::ReadField { o: Operand::Copy { local: b0L }, defId: listDefId, name: clone(listTyName), field: "cap" } });
+    s0.push(Statement::Assign { local: lenL, rv: Rvalue::BinaryOp { op: MirBinOp::Sub, a: Operand::Copy { local: pTo }, b: Operand::Copy { local: pFrom } } });
+    s0.push(Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: lenL }, b: Operand::Const { value: Constant::CInt { n: 0 } } } });
     b0 = MirBlock { id: 0, stmts: s0, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 1, no: 2 } };
 
     // bb1: empty slice -> { AddrNull, 0, 0 }
@@ -936,21 +947,21 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
     eVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     eVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     s1 = [];
-    s1.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: 22, args: [] } });
-    s1.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { name: clone(listTyName), fields: clone(mdFields), values: eVals } });
-    s1.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
+    s1.push(Statement::Assign { local: nullL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrNull, args: [] } });
+    s1.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTyName), fields: clone(mdFields), values: eVals } });
+    s1.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: strDefId, name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
     b1 = MirBlock { id: 1, stmts: s1, term: Terminator::Return };
 
     // bb2: if c0 == 0 -> bb3 else bb6
-    s2 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: c0L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s2 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: c0L }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b2 = MirBlock { id: 2, stmts: s2, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 3, no: 6 } };
 
     // bb3: if pFrom == 0 -> bb4 else bb6
-    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: pFrom }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
+    s3 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: pFrom }, b: Operand::Const { value: Constant::CInt { n: 0 } } } }];
     b3 = MirBlock { id: 3, stmts: s3, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 4, no: 6 } };
 
     // bb4: if pTo == n0 -> bb5 else bb6
-    s4 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: 5, a: Operand::Copy { local: pTo }, b: Operand::Copy { local: n0L } } }];
+    s4 = [Statement::Assign { local: condL, rv: Rvalue::BinaryOp { op: MirBinOp::Eq, a: Operand::Copy { local: pTo }, b: Operand::Copy { local: n0L } } }];
     b4 = MirBlock { id: 4, stmts: s4, term: Terminator::Switch { cond: Operand::Copy { local: condL }, yes: 5, no: 6 } };
 
     // bb5: full slice of static string -> return { a0L, n0L, 0 }
@@ -959,8 +970,8 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
     stVals.push(Operand::Copy { local: n0L });
     stVals.push(Operand::Const { value: Constant::CInt { n: 0 } });
     s5 = [];
-    s5.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { name: clone(listTyName), fields: clone(mdFields), values: stVals } });
-    s5.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
+    s5.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { defId: listDefId, name: clone(listTyName), fields: clone(mdFields), values: stVals } });
+    s5.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: strDefId, name: clone(strTyName), fields: clone(strFields), values: [Operand::Move { local: resListL }] } });
     b5 = MirBlock { id: 5, stmts: s5, term: Terminator::Return };
 
     // bb6: naL = AddrAlloc(lenL); addrCopy(naL, 0, a0L, pFrom, lenL); return String { List { naL, lenL, lenL } }
@@ -975,10 +986,10 @@ fn rewriteStringSliceFn(p: &Program, f: Function) -> Function ~ {
     hVals.push(Operand::Copy { local: lenL });
     hVals.push(Operand::Copy { local: lenL });
     s6 = [];
-    s6.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: 27, args: [Operand::Copy { local: lenL }] } });
-    s6.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: 72, args: cpArgs } });
-    s6.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { name: listTyName, fields: mdFields, values: hVals } });
-    s6.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { name: strTyName, fields: strFields, values: [Operand::Move { local: resListL }] } });
+    s6.push(Statement::Assign { local: naL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrAlloc, args: [Operand::Copy { local: lenL }] } });
+    s6.push(Statement::Assign { local: tmpL, rv: Rvalue::ListOp { op: MirIntrinsic::AddrCopy, args: cpArgs } });
+    s6.push(Statement::Assign { local: resListL, rv: Rvalue::MakeData { defId: listDefId, name: listTyName, fields: mdFields, values: hVals } });
+    s6.push(Statement::Assign { local: 0, rv: Rvalue::MakeData { defId: strDefId, name: strTyName, fields: strFields, values: [Operand::Move { local: resListL }] } });
     b6 = MirBlock { id: 6, stmts: s6, term: Terminator::Return };
 
     blocks = [];
@@ -1000,27 +1011,26 @@ fn isStorageListCloneFn(p: &Program, f: &Function) -> Bool ~ {
     pp = intAtDef(&lpos, p0, 0 - 1);
     if pp < 0 || pp >= size(f.locals) { return false; };
     pTy = get(&f.locals, pp).ty;
-    if !(pTy is Type::TNamed) { return false; };
-    listTy = (pTy as Type::TNamed).name;
-    base = beforeAngle(&listTy);
-    if !isStorageList(p, &base) { return false; };
-    return f.name.startsWith("<".concat(&base).concat(" as std$core$ownership$Clone>::clone["));
+    if !isStorageListType(p, &pTy) { return false; };
+    if !f.meta.isCopy { return false; };
+    d = defAt(&p.defs, f.defId);
+    return d.kind = DefKind::TraitImpl && defHasPath(&p.defs, defTrait(&p.defs, f.defId), "std", "core", "Clone");
 };
 
 fn rewriteEmptyListsAndStaticStrings(p: Program, ix: &OptIndex) -> Program ~ {
     functions = [];
     for f in &p.functions {
-        if f.name.startsWith("std$core$storage$listNew") {
+        if defHasPath(&p.defs, f.defId, "std", "core", "listNew") {
             functions.push(rewriteListNewFn(clone(f)));
-        } else if f.name.startsWith("std$core$storage$listFilled") {
+        } else if defHasPath(&p.defs, f.defId, "std", "core", "listFilled") {
             functions.push(rewriteListFilledFn(clone(f)));
         } else if isStorageListDropFn(&p, f) {
             functions.push(rewriteListDropFn(clone(f)));
-        } else if f.name = "std$core$storage$listPush<Byte>" {
+        } else if defHasPath(&p.defs, f.defId, "std", "core", "listPush") && f.name = "std$core$storage$listPush<Byte>" {
             functions.push(rewriteListPushByteFn(clone(f)));
-        } else if f.name = "std$core$storage$listPushGrow<Byte>" {
+        } else if defHasPath(&p.defs, f.defId, "std", "core", "listPushGrow") && f.name = "std$core$storage$listPushGrow<Byte>" {
             functions.push(rewriteListPushGrowByteFn(clone(f)));
-        } else if f.name = "std$core$storage$listSet<Byte>" {
+        } else if defHasPath(&p.defs, f.defId, "std", "core", "listSet") && f.name = "std$core$storage$listSet<Byte>" {
             functions.push(rewriteListSetByteFn(clone(f)));
         } else if isStorageListCloneFn(&p, f) {
             functions.push(rewriteListCloneFn(&p, ix, clone(f)));

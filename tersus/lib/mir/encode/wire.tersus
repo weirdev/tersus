@@ -3,12 +3,13 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, parseInt, isWord, catStrings };
 import data::ast::ast { AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
+import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromTokens };
 import mir::full::environments { baseIndex };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
 import mir::full::records { EnvEntry, entryAt, envEntries, envStart };
 import mir::full::tokens { appendTokens, intToken, textAt, quotedAt, word, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, operandEnd, rvalueEnd };
 import mir::pack::proofs { PackTerm };
-import mir::copies::keys { copyFind, parseImplCheckName };
+import mir::copies::keys { copyFind };
 
 // Wire-format value matching ValidatorNative.serializeValue byte-for-byte.
 // Field names are omitted on the wire; only field order matters.
@@ -124,23 +125,18 @@ fn serializeFunction(entry: Int, initial: &WireVal, blocks: &WireVal) -> String 
 };
 
 // The function symbol the validator sees for a name: a check function `Tr for O::g`
-// maps to its impl function `<O as Tr>::g`.
-fn validatorSymbol(name: &String) -> String ~ {
-    parsed = parseImplCheckName(name);
-    if parsed is Option::Some {
-        pv = (parsed as Option::Some).value;
-        return "<".concat(&pv.owner).concat(" as ").concat(&pv.traitName).concat(">::").concat(&pv.method);
+// maps to its impl function `<O as Tr>::g` via DefTable's TraitCheck.targetDef.
+fn validatorSymbol(checkToImpl: &HashMap<String, String>, name: &String) -> String ~ {
+    if HashMap::contains(checkToImpl, name) {
+        return HashMap::lookup(checkToImpl, name, clone(name));
     };
     return clone(name);
 };
 
-fn isCopyName(name: &String) -> Bool ~ {
-    return copyFind(name, "[", 0) >= 0 && parseImplCheckName(name) is Option::None;
-};
-
-fn isStubName(name: &String) -> Bool ~ {
-    parsed = parseImplCheckName(name);
-    return parsed is Option::Some && (parsed as Option::Some).value.owner = "$Self";
+fn isStubInTable(fns: &FnTable, name: &String) -> Bool ~ {
+    fi = fnTableIndex(fns, name);
+    if fi >= 0 && fi < size(&fns.items) { return get(fns.items, fi).meta.kind = FnKind::TraitStub; };
+    return false;
 };
 
 struct ProofRule {
@@ -295,6 +291,7 @@ fn splitTermView(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> PackTe
         match (node as AstNode::Proof).value {
             AstProof::ATerm { n: n } => { return PackTerm::Atom { n: n }; },
             AstProof::BVar { n: n } => { return PackTerm::Bound { n: n }; },
+            AstProof::OldTerm { n: n } => { return PackTerm::Old { n: n }; },
             AstProof::CTerm { v: v } => { return PackTerm::Constant { v: v }; },
             AstProof::FApp { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
             AstProof::Forall { n: n, gs: gs, b: b } => { return PackTerm::Quantifier { n: n, gs: gs, b: b }; },
@@ -348,24 +345,27 @@ fn splitTermItems(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> Lis
     return out;
 };
 
-struct SplitEnv { pub own: List<EnvEntry>, pub sharedIdx: Int, pub onlyFnShared: Bool };
+struct OldBinding { pub name: String, pub local: Int };
+impl Clone for OldBinding { };
+
+struct SplitEnv { pub own: List<EnvEntry>, pub oldOwn: List<OldBinding>, pub sharedIdx: Int, pub onlyFnShared: Bool };
 impl Clone for SplitEnv { };
 
 struct EnvLookup { pub found: Bool, pub value: List<Token> };
 
 fn emptySplitEnv() -> SplitEnv ~ {
-    return SplitEnv { own: [], sharedIdx: 0 - 1, onlyFnShared: false };
+    return SplitEnv { own: [], oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
 fn ownSplitEnv(own: List<EnvEntry>) -> SplitEnv ~ {
-    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+    return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
 fn splitEnvOf(row: &List<Token>) -> SplitEnv ~ {
     at = envStart(row);
     own = envEntries(row, at);
     id = baseIndex(row);
-    return SplitEnv { own: own, sharedIdx: id, onlyFnShared: false };
+    return SplitEnv { own: own, oldOwn: [], sharedIdx: id, onlyFnShared: false };
 };
 
 fn splitLoopEnvAt(ts: &List<Token>, start: Int) -> SplitEnv ~ {
@@ -373,7 +373,7 @@ fn splitLoopEnvAt(ts: &List<Token>, start: Int) -> SplitEnv ~ {
     id = integerAt(ts, start);
     sharedIdx = 0 - 1;
     if id is Option::Some && (id as Option::Some).value >= 0 { sharedIdx = (id as Option::Some).value; };
-    return SplitEnv { own: own, sharedIdx: sharedIdx, onlyFnShared: false };
+    return SplitEnv { own: own, oldOwn: [], sharedIdx: sharedIdx, onlyFnShared: false };
 };
 
 fn bindSplitEnv(env: SplitEnv, name: String, value: List<Token>) -> SplitEnv ~ {
@@ -381,19 +381,38 @@ fn bindSplitEnv(env: SplitEnv, name: String, value: List<Token>) -> SplitEnv ~ {
     at = entryAt(&own, &name);
     binding = EnvEntry { name: name, value: value };
     if at >= 0 && at < size(&own) {
-        p4t1 = own; p4t1.set(at, binding); return SplitEnv { own: p4t1, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+        p4t1 = own; p4t1.set(at, binding); return SplitEnv { own: p4t1, oldOwn: env.oldOwn, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
     };
-    p4t2 = own; p4t2.push(binding); return SplitEnv { own: p4t2, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+    p4t2 = own; p4t2.push(binding); return SplitEnv { own: p4t2, oldOwn: env.oldOwn, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
 };
 
 fn bindSplitLocal(env: SplitEnv, name: String, local: Int) -> SplitEnv ~ {
     return bindSplitEnv(env, name, [word("copy"), intToken(local)]);
 };
 
+fn bindSplitOldLocal(env: SplitEnv, name: String, local: Int) -> SplitEnv ~ {
+    oldOwn = env.oldOwn;
+    for i in 0..size(&oldOwn) {
+        if get(&oldOwn, i).name = name {
+            oldOwn.set(i, OldBinding { name: name, local: local });
+            return SplitEnv { oldOwn: oldOwn, ..env };
+        };
+    };
+    oldOwn.push(OldBinding { name: name, local: local });
+    return SplitEnv { oldOwn: oldOwn, ..env };
+};
+
+fn lookupSplitOldLocal(env: &SplitEnv, name: &String) -> Option<Int> ~ {
+    for b in &env.oldOwn {
+        if b.name = *name { return Option::Some { value: b.local }; };
+    };
+    return Option::None;
+};
+
 fn prependSplitEnv(env: &SplitEnv, name: String, value: List<Token>) -> SplitEnv ~ {
     own = [EnvEntry { name: name, value: value }];
     for e in &env.own { own.push(clone(e)); };
-    return SplitEnv { own: own, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+    return SplitEnv { own: own, oldOwn: clone(env.oldOwn), sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
 };
 
 fn isFnConstTokens(val: &List<Token>) -> Bool ~ {
@@ -767,7 +786,7 @@ fn contextWithApps(b: &BuildState, apps: List<WireVal>) -> WireVal ~ {
 };
 
 // Structured representation of a parsed MIR3 function header, locals, and spec metadata.
-struct LocalInfo { pub id: Int, pub hasName: Bool, pub name: String, pub ty: List<Token> };
+struct LocalInfo { pub id: Int, pub kind: LocalKind, pub hasName: Bool, pub name: String, pub ty: List<Token> };
 impl Clone for LocalInfo { };
 
 struct LoopInfo { pub header: Int, pub body: Int, pub invariantNode: Int, pub hasTerm: Bool, pub termNode: Int, pub env: SplitEnv };
@@ -776,6 +795,7 @@ impl Clone for LoopInfo { };
 struct FnInfo {
     pub name: String,
     pub isMain: Bool,
+    pub meta: FnMeta,
     pub params: List<Int>,
     pub hasReturn: Bool,
     pub retType: List<Token>,
@@ -856,7 +876,7 @@ fn fnTableIndex(ft: &FnTable, name: &String) -> Int ~ {
 
 fn emptyFnInfo() -> FnInfo ~ {
     return FnInfo {
-        name: "", isMain: false, params: [], hasReturn: false, retType: [],
+        name: "", isMain: false, meta: defaultFnMeta(FnKind::Fn), params: [], hasReturn: false, retType: [],
         sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], fromLocals: [],
         requiresNode: 0 - 1, ensuresNode: 0 - 1, hasTerm: false, termNode: 0 - 1,
         specWrites: [], specMutParams: [], specFrom: [], env: emptySplitEnv(),
@@ -977,17 +997,18 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
     for rec in &f.locals {
         ts = &rec.tokens;
         lid = integerAt(ts, 1).unwrapOr(0);
+        lkind = localKindFromTokens(ts);
         hasN = false;
         lname = "";
-        tyStart = 3;
-        if wordIs(ts, 2, "some") {
+        tyStart = 4;
+        if wordIs(ts, 3, "some") {
             hasN = true;
-            lname = textAt(ts, 3);
-            tyStart = 4;
+            lname = textAt(ts, 4);
+            tyStart = 5;
         };
         lty = sliceTokens(ts, tyStart, size(ts));
         localIds.push(lid);
-        locals.insert(lid, LocalInfo { id: lid, hasName: hasN, name: lname, ty: lty });
+        locals.insert(lid, LocalInfo { id: lid, kind: lkind, hasName: hasN, name: lname, ty: lty });
     };
 
     // Parse loops: loop B body B invariant P termination T env ...
@@ -1015,6 +1036,7 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
     return FnInfo {
         name: fname,
         isMain: isMain,
+        meta: clone(f.meta),
         params: params,
         hasReturn: hasRet,
         retType: retType,

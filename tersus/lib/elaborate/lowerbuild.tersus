@@ -1,7 +1,9 @@
 import std::core::types { Option };
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstName, AstNames, AstNode, AstOptName, AstOptTermination, AstProof, AstProofs, AstStatement, AstStatements, AstValidation, AstValidations, AstValue };
+import data::intrinsics::intrinsics { AstPrim, astPrimWord, sameAstPrim };
+import data::meta::meta { LocalKind, classifyLocalName };
 import parser::syntax::syntax as ps;
-import data::codec::codec { FnContract, Size, Token, Type, sizeAt, typeAt, wordAt };
+import data::codec::codec { FnContract, GenericArg, ParamKind, Region, Size, Token, Type, renderRegionForName };
 import elaborate::records { codecSizeAt, codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::state { intText };
 import elaborate::exports { breakOn, startsWith };
@@ -74,11 +76,11 @@ fn bodyOf(src: &List<AstNode>, v: Int) -> List<Int> ~ {
     return listItems(src, (b as AstBody::NativeFunct).stmts);
 };
 
-// A builtin record, read: kind 0 a primitive (name), 1 a constructor (name, fields), 2 a field (owner when hasOwner,
+// A builtin record, read: kind 0 a primitive (prim/name), 1 a constructor (name, fields), 2 a field (owner when hasOwner,
 // field), 3 is (name), 4 a projection (name, field), 5 a cast (name), 6 a word (signed, bits), 7 a relation (rel), -1 none
-struct Bi { pub kind: Int, pub name: String, pub field: String, pub hasOwner: Bool, pub owner: String, pub fields: List<String>, pub signed: Bool, pub bits: Int, pub rel: Int, pub ctorArgs: String };
+struct Bi { pub kind: Int, pub prim: AstPrim, pub name: String, pub field: String, pub hasOwner: Bool, pub owner: String, pub fields: List<String>, pub signed: Bool, pub bits: Int, pub rel: Int, pub ctorArgs: String };
 
-fn noBi() -> Bi ~ { return Bi { kind: 0 - 1, name: "", field: "", hasOwner: false, owner: "", fields: [], signed: false, bits: 0, rel: 0, ctorArgs: "[]" }; };
+fn noBi() -> Bi ~ { return Bi { kind: 0 - 1, prim: AstPrim::Size, name: "", field: "", hasOwner: false, owner: "", fields: [], signed: false, bits: 0, rel: 0, ctorArgs: "[]" }; };
 
 fn biOf(src: &List<AstNode>, b: Int) -> Bi ~ {
     node = nodeIn(src, b);
@@ -86,7 +88,7 @@ fn biOf(src: &List<AstNode>, b: Int) -> Bi ~ {
     v = (node as AstNode::Builtin).value;
     none = noBi();
     return match v {
-        AstBuiltin::Primitive { name: n } => Bi { kind: 0, name: clone(n), ..none },
+        AstBuiltin::Primitive { op: op } => Bi { kind: 0, prim: op, name: astPrimWord(op), ..none },
         AstBuiltin::Ctor { n: n, args: args, fs: fs } => Bi { kind: 1, name: nameText(src, n), fields: namesOf(src, fs), ctorArgs: hsShowArgs(src, args), ..none },
         AstBuiltin::FieldBuiltin { owner: o, n: n } => fieldBi(src, o, n),
         AstBuiltin::Is { n: n } => Bi { kind: 3, name: nameText(src, n), ..none },
@@ -114,7 +116,7 @@ fn namesOf(src: &List<AstNode>, xs: Int) -> List<String> ~ {
     return out;
 };
 
-fn isPrim(bi: &Bi, name: &String) -> Bool ~ { return bi.kind = 0 && bi.name = clone(name); };
+fn isPrim(bi: &Bi, op: AstPrim) -> Bool ~ { return bi.kind = 0 && sameAstPrim(bi.prim, op); };
 
 // The connective an expression applies (And, Or, Not), or ""
 fn connectiveOf(src: &List<AstNode>, e: Int) -> String ~ {
@@ -123,7 +125,7 @@ fn connectiveOf(src: &List<AstNode>, e: Int) -> String ~ {
     b = builtinOfExpr(src, (x as AstExpression::F).f);
     if b < 0 { return ""; };
     bi = biOf(src, b);
-    if isPrim(&bi, "And") || isPrim(&bi, "Or") || isPrim(&bi, "Not") { return clone(bi.name); };
+    if isPrim(&bi, AstPrim::And) || isPrim(&bi, AstPrim::Or) || isPrim(&bi, AstPrim::Not) { return clone(bi.name); };
     return "";
 };
 
@@ -173,11 +175,19 @@ fn stepsText(steps: &List<Step>) -> String ~ {
     return out;
 };
 
-fn textRv(text: String) -> Rv ~ { return Rv { k: 0, text: text, name: "", field: "", op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false }; };
+fn textRv(text: String) -> Rv ~ { return Rv { k: 0, text: text, name: "", field: "", op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 }; };
 
-fn useRv(o: Op) -> Rv ~ { return Rv { k: 4, text: "", name: "", field: "", op: o, root: 0 - 1, steps: [], mutable: false }; };
+fn useRv(o: Op) -> Rv ~ { return Rv { k: 4, text: "", name: "", field: "", op: o, root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 }; };
 
-fn listRv(word: &String, ops: &List<Op>) -> Rv ~ { return textRv(lwSp(lwSp("listop", word), opsText(ops))); };
+fn listRv(word: &String, ops: &List<Op>) -> Rv ~ {
+    rp = false;
+    pl = 0 - 1;
+    if word = "get" && size(ops) >= 1 && get(ops, 0).k = 0 {
+        rp = true;
+        pl = get(ops, 0).l;
+    };
+    return Rv { readsPack: rp, packLocal: pl, ..textRv(lwSp(lwSp("listop", word), opsText(ops))) };
+};
 
 fn binaryRv(word: &String, a: &Op, b: &Op) -> Rv ~ { return textRv(lwSp(lwSp(lwSp("binary", word), opText(a)), opText(b))); };
 
@@ -193,7 +203,7 @@ fn makeDataRv(name: String, names: &List<String>, ops: &List<Op>) -> Rv ~ {
         text = lwSp(lwSp(text, quote(&get(names, i))), opText(&get(ops, i)));
         i = i + 1;
     };
-    return Rv { k: 1, text: text, name: name, field: "", op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false };
+    return Rv { k: 1, text: text, name: name, field: "", op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 };
 };
 
 fn pairRvOf(name: String, x: Int, y: Int) -> Rv ~ {
@@ -203,11 +213,17 @@ fn pairRvOf(name: String, x: Int, y: Int) -> Rv ~ {
 };
 
 fn readFieldRv(o: Op, name: String, field: String) -> Rv ~ {
-    return Rv { k: 2, text: "", name: name, field: field, op: o, root: 0 - 1, steps: [], mutable: false };
+    rp = o.k = 0 && name = "$pack";
+    pl = 0 - 1;
+    if rp { pl = o.l; };
+    return Rv { k: 2, text: "", name: name, field: field, op: o, root: 0 - 1, steps: [], mutable: false, readsPack: rp, packLocal: pl };
 };
 
 fn borrowRv(root: Int, steps: List<Step>, mutable: Bool) -> Rv ~ {
-    return Rv { k: 3, text: "", name: "", field: "", op: copyOp(0 - 1), root: root, steps: steps, mutable: mutable };
+    rp = size(&steps) > 0 && ((get(&steps, 0).isField && get(&steps, 0).ctor = "$pack") || !get(&steps, 0).isField);
+    pl = 0 - 1;
+    if rp { pl = root; };
+    return Rv { k: 3, text: "", name: "", field: "", op: copyOp(0 - 1), root: root, steps: steps, mutable: mutable, readsPack: rp, packLocal: pl };
 };
 
 fn rvText(rv: &Rv) -> String ~ {
@@ -223,17 +239,17 @@ fn rvText(rv: &Rv) -> String ~ {
 };
 
 fn assignStmt(dest: Int, rv: &Rv) -> Stmt ~ {
-    if rv.k = 1 { return Stmt { k: 1, a: dest, c: 0 - 1, pay: 0 - 1, name: clone(rv.name), field: "", text: clone(rv.text) }; };
+    if rv.k = 1 { return Stmt { k: 1, a: dest, c: 0 - 1, pay: 0 - 1, name: clone(rv.name), field: "", text: clone(rv.text), readsPack: false, packLocal: 0 - 1 }; };
     if rv.k = 2 {
         read = 0 - 1;
         if rv.op.k = 0 || rv.op.k = 1 { read = rv.op.l; };
-        return Stmt { k: 2, a: dest, c: read, pay: 0 - 1, name: clone(rv.name), field: clone(rv.field), text: opText(&rv.op) };
+        return Stmt { k: 2, a: dest, c: read, pay: 0 - 1, name: clone(rv.name), field: clone(rv.field), text: opText(&rv.op), readsPack: rv.readsPack, packLocal: rv.packLocal };
     };
-    return Stmt { k: 0, a: dest, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: lwSp(lwSp("assign", intText(dest)), rvText(rv)) };
+    return Stmt { k: 0, a: dest, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: lwSp(lwSp("assign", intText(dest)), rvText(rv)), readsPack: rv.readsPack, packLocal: rv.packLocal };
 };
 
 fn ghostStmt(kind: Int, env: Int, pay: Int, text: String) -> Stmt ~ {
-    return Stmt { k: 3, a: kind, c: env, pay: pay, name: "", field: "", text: text };
+    return Stmt { k: 3, a: kind, c: env, pay: pay, name: "", field: "", text: text, readsPack: false, packLocal: 0 - 1 };
 };
 
 // Haskell's show of a String (showLitChar), for the words of a refusal: a name is its code points
@@ -351,11 +367,11 @@ fn hsShowType(t: Type, d: Int) -> String ~ {
         Type::TFn { args: args, ret: r } => hsParen(d, lwCat3(lwCat("TFn ", hsShowTypes(&args)), " ", hsShowType(Box::unbox(r), 11))),
         Type::TBoxedClosure { mutable: mutable, signature: signature } => hsParen(d, lwSp(lwCat("TBoxedClosure ", hsBool(mutable)), hsShowType(Box::unbox(signature), 11))),
         Type::TFnContract { args: args, ret: r, contract: contract } => hsParen(d, lwSp(lwSp(lwCat("TFnContract ", hsShowTypes(&args)), hsShowType(Box::unbox(r), 11)), hsShowFnContract(Box::unbox(contract)))),
-        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => hsParen(d, lwCat3(lwCat("TNamed ", lwShow(&base)), " ", hsShowArgTokens(&argTokens))),
+        Type::TNamed { base: base, args: args } => hsParen(d, lwCat3(lwCat("TNamed ", lwShow(&base)), " ", hsShowGenericArgs(&args))),
         Type::TVariant { name: name } => hsParen(d, lwCat("TVariant ", lwShow(&name))),
         Type::TVar { n: n } => hsParen(d, lwCat("TVar ", hsInt(n, 11))),
         Type::TForall { sizes: sizes, types: types, body: body } => hsParen(d, lwCat3(lwCat3(lwCat("TForall ", hsShowStrings(&sizes)), " ", hsShowStrings(&types)), " ", hsShowType(Box::unbox(body), 11))),
-        Type::TParam { name: name } => hsParen(d, lwCat("TParam ", lwShow(&name))),
+        Type::TParam { name: name, kind: kind } => hsParen(d, lwCat("TParam ", lwShow(&name))),
         Type::TRef { inner: e } => hsParen(d, lwCat("TRef ", hsShowType(Box::unbox(e), 11))),
         Type::TMutRef { inner: e } => hsParen(d, lwCat("TMutRef ", hsShowType(Box::unbox(e), 11))),
         Type::TAddr { inner: e } => hsParen(d, lwCat("TAddr ", hsShowType(Box::unbox(e), 11))),
@@ -407,34 +423,25 @@ fn hsShowTypes(ts: &List<Type>) -> String ~ {
     return lwCat(out, "]");
 };
 
-// The arguments of a named type, as the data's tokens give them
-fn hsShowArgTokens(ts: &List<Token>) -> String ~ {
+fn hsShowGenericArgs(args: &List<GenericArg<Type>>) -> String ~ {
     out = "[";
-    p = 0;
     first = true;
-    while p < size(ts) [{ affirm p >= 0; }] shrinks size(ts) - p {
-        w = wordAt(ts, p);
-        if w.out is Option::None || w.pos <= p || w.pos >= size(ts) { p = size(ts); } else {
-            text = "";
-            next = size(ts);
-            if (w.out as Option::Some).value = "size" {
-                sz = sizeAt(ts, w.pos);
-                if sz.out is Option::Some { szv = (sz.out as Option::Some).value; text = lwCat("ArgSize ", hsShowSize(&szv, 11)); next = sz.pos; };
-            } else {
-                ty = typeAt(ts, w.pos);
-                if ty.out is Option::Some { next = ty.pos; text = lwCat("ArgType ", hsShowType((ty.out as Option::Some).value, 11)); };
-            };
-            if !first { out = lwCat(out, ","); };
-            out = lwCat(out, &text);
-            first = false;
-            if next <= p { p = size(ts); } else { p = next; };
+    for arg in args {
+        text = "";
+        match arg {
+            GenericArg::SizeArg { sz: szv } => { text = lwCat("ArgSize ", hsShowSize(szv, 11)); },
+            GenericArg::RegionArg { rg: rgv } => { rn = renderRegionForName(rgv); text = lwCat("ArgRegion ", lwShow(&rn)); },
+            GenericArg::TypeArg { ty: ty } => { text = lwCat("ArgType ", hsShowType(clone(ty), 11)); },
         };
+        if !first { out = lwCat(out, ","); };
+        out = lwCat(out, &text);
+        first = false;
     };
     return lwCat(out, "]");
 };
 
 fn setDecl(locals: List<LDecl>, l: Int, d: LDecl) -> List<LDecl> ~ {
-    while size(locals) <= l ~ { locals.push(LDecl { present: false, ty: 0 - 1, hasName: false, name: "" }); };
+    while size(locals) <= l ~ { locals.push(LDecl { present: false, kind: LocalKind::Temp, ty: 0 - 1, hasName: false, name: "" }); };
     if l < 0 { return locals; };
     locals.set(l, d); return locals;
 };
@@ -445,10 +452,15 @@ fn setBlock(blocks: List<LBlock>, i: Int, blk: LBlock) -> List<LBlock> ~ {
     blocks.set(i, blk); return blocks;
 };
 
-fn newLocal(ls: LowSt, hasName: Bool, name: String, ty: Int) -> LowSt ~ {
+fn newLocalWithKind(ls: LowSt, kind: LocalKind, hasName: Bool, name: String, ty: Int) -> LowSt ~ {
     l = ls.bNextLocal;
-    locals = setDecl(ls.bLocals, l, LDecl { present: true, ty: ty, hasName: hasName, name: lwSourceName(name) });
+    locals = setDecl(ls.bLocals, l, LDecl { present: true, kind: kind, ty: ty, hasName: hasName, name: lwSourceName(name) });
     return LowSt { bNextLocal: l + 1, bLocals: locals, root: l, ..ls };
+};
+
+fn newLocal(ls: LowSt, hasName: Bool, name: String, ty: Int) -> LowSt ~ {
+    kind = classifyLocalName(hasName, &name);
+    return newLocalWithKind(ls, kind, hasName, name, ty);
 };
 
 // The name the program wrote for a local that a scoped declaration renamed ($local N name)
@@ -505,9 +517,7 @@ fn packLocalOf(ls: &LowSt) -> Int ~ {
 fn isPackTy(ls: &LowSt, t: Int) -> Bool ~ {
     if t < 0 || t >= size(ls.tys) { return false; };
     x = get(ls.tys, t);
-    if x.kind != 12 || size(x.name.bytes) < 2 || get(x.name.bytes, 0) != toByte(46) || get(x.name.bytes, 1) != toByte(46) { return false; };
-    for c in &x.name.bytes { if c = toByte(35) || c = toByte(64) { return false; }; };
-    return true;
+    return x.kind = 12 && x.paramKind is ParamKind::PackParam;
 };
 
 // The name of the pack parameter, as a proof names it
@@ -516,39 +526,6 @@ fn packParamName(ls: &LowSt, pack: Int) -> String ~ {
     d = get(ls.bLocals, pack);
     if !d.hasName { return ""; };
     return clone(d.name);
-};
-
-// Whether a statement reads the pack: a field of it at a number, an element at an index, or a borrow
-// of either
-fn readsPack(s: &Stmt, pack: Int) -> Bool ~ {
-    if s.k = 2 { return s.c = pack && s.name = "$pack" && s.text = lwCat("copy ", intText(pack)); };
-    if s.k != 0 { return false; };
-    w = firstWords(&s.text, 7);
-    if size(w) < 7 || get(w, 0) != "assign" { return false; };
-    p = intText(pack);
-    if get(w, 2) = "listop" { return get(w, 3) = "get" && get(w, 5) = "copy" && get(w, 6) = p; };
-    if get(w, 2) = "borrow" || get(w, 2) = "borrowmut" {
-        if get(w, 3) != p || get(w, 4) = "0" { return false; };
-        owner = "$pack";
-        return (get(w, 5) = "field" && get(w, 6) = quote(&owner)) || get(w, 5) = "index";
-    };
-    return false;
-};
-
-// The first n words of a text split at spaces (fewer when it has fewer)
-fn firstWords(text: &String, n: Int) -> List<String> ~ {
-    out = [];
-    start = 0;
-    i = 0;
-    while i < size(text.bytes) && size(out) < n [{ affirm i >= 0; affirm start >= 0; affirm start <= i; }] shrinks size(text.bytes) - i {
-        if get(text.bytes, i) = toByte(32) {
-            out.push(text.slice(start, i));
-            start = i + 1;
-        };
-        i = i + 1;
-    };
-    if size(out) < n && start < size(text.bytes) { out.push(text.slice(start, size(text.bytes))); };
-    return out;
 };
 
 // Whether a validation statement of the program names the pack
@@ -573,6 +550,7 @@ fn proofNames(src: &List<AstNode>, p: Int, name: &String) -> Bool ~ {
     if !(node is AstNode::Proof) { return false; };
     pr = (node as AstNode::Proof).value;
     if pr is AstProof::ATerm { return nameText(src, (pr as AstProof::ATerm).n) = clone(name); };
+    if pr is AstProof::OldTerm { return nameText(src, (pr as AstProof::OldTerm).n) = clone(name); };
     if pr is AstProof::FApp {
         if proofNames(src, (pr as AstProof::FApp).f, name) { return true; };
         for a in listItems(src, (pr as AstProof::FApp).xs) { if proofNames(src, a, name) { return true; }; };
@@ -598,32 +576,17 @@ fn exprNames(src: &List<AstNode>, e: Int, name: &String) -> Bool ~ {
     return false;
 };
 
-// `define $pack read at LINE:COL = 0` where the statement being lowered is (MirPacks reads it for the line of an index out
-// of range)
+// Structured `ghost packread <env> <line> <col>` mark for pack element reads
 fn packReadMark(ls: LowSt) -> LowSt ~ {
-    text = lwCat3(lwCat("$pack read at ", intText(ls.bLine)), ":", intText(ls.bCol));
-    ls = addName(ls, &text);
-    n = ls.id;
-    zero = "0";
-    ls = addName(ls, &zero);
-    digits = ls.id;
-    ls = addNode(ls, AstNode::Value { value: AstValue::VInt { n: digits } });
-    value = ls.id;
-    ls = addNode(ls, AstNode::Expression { value: AstExpression::Val { v: value } });
-    e = ls.id;
-    ls = addNode(ls, AstNode::Validation { value: AstValidation::AssignProofVar { n: n, e: e } });
-    v = ls.id;
-    ls = addNode(ls, AstNode::Statement { value: AstStatement::ValidationStatement { v: v } });
-    pay = ls.id;
-    return emitPlain(ls, ghostStmt(0, 0 - 1, pay, ""));
+    return emitPlain(ls, ghostStmt(6, 0 - 1, 0 - 1, lwSp(intText(ls.bLine), intText(ls.bCol))));
 };
 
 // (does nothing after a return, where nothing can run; a read of the pack of a variadic function is marked first)
 fn emitStmt(ls: LowSt, s: Stmt) -> LowSt ~ {
     if !ls.bHasOpen { return ls; };
-    if ls.bHasPlace && s.k != 3 {
+    if ls.bHasPlace && s.k != 3 && s.readsPack {
         pack = packLocalOf(&ls);
-        if pack >= 0 && readsPack(&s, pack) { ls = packReadMark(ls); };
+        if pack >= 0 && s.packLocal = pack { ls = packReadMark(ls); };
     };
     return emitPlain(ls, s);
 };
@@ -665,8 +628,8 @@ fn leaveScope(ls: LowSt) -> LowSt ~ {
     n = size(ls.bScopeMarks);
     if n <= 1 { return ls; };
     mark = intAt(&ls.bScopeMarks, n - 1);
-    while size(ls.bScopeNames) > mark && size(ls.bScopeNames) > 0 shrinks size(ls.bScopeNames) { ls.bScopeNames.pop(); };
-    while size(ls.bScopeBinds) > mark && size(ls.bScopeBinds) > 0 shrinks size(ls.bScopeBinds) { ls.bScopeBinds.pop(); };
+    while size(ls.bScopeNames) > mark && size(ls.bScopeNames) > 0 ~ { ls.bScopeNames.pop(); };
+    while size(ls.bScopeBinds) > mark && size(ls.bScopeBinds) > 0 ~ { ls.bScopeBinds.pop(); };
     low = ls.visLow;
     if size(ls.bScopeNames) < low { low = size(ls.bScopeNames); };
     if size(ls.bScopeMarks) > 0 { ls.bScopeMarks.pop(); };

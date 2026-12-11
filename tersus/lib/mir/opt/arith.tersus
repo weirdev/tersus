@@ -1,15 +1,16 @@
 import data::codec::codec { Type };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpTag };
+import data::defs::defs { defAt };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, isStorageList, swapRefRoot
+    Operand, Constant, Rvalue, isStorageListDef, swapRefRoot
 };
-import mir::support::support { beforeAngle };
 import mir::ownership::common {
     intAtDef, makeInts, makeBools, boolAt, localSpan
 };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
-    OptIndex, localPosMap, blockPosMap, safeSetInt, safeSetBool, isExternName
+    OptIndex, localPosMap, blockPosMap, safeSetInt, safeSetBool, isExternFn
 };
 import mir::opt::cfg { simplifyFunctionCfg };
 
@@ -207,7 +208,7 @@ fn fnHasIntBinOp(f: &Function) -> Bool [{ }] [{ }] {
                 sa = st as Statement::Assign;
                 if sa.rv is Rvalue::BinaryOp {
                     op = (sa.rv as Rvalue::BinaryOp).op;
-                    if op <= 10 { return true; };
+                    if mirBinOpTag(op) <= 10 { return true; };
                 };
             };
         };
@@ -257,8 +258,7 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
     if rv is Rvalue::ReadField {
         rf = rv as Rvalue::ReadField;
         if rf.field = "len" || rf.field = "cap" {
-            baseNm = beforeAngle(&rf.name);
-            if isStorageList(p, &baseNm) { return nonNegRange(); };
+            if isStorageListDef(p, rf.defId, &rf.name) { return nonNegRange(); };
         };
         return topRange();
     };
@@ -266,10 +266,10 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
         bo = rv as Rvalue::BinaryOp;
         ra = opRange(imap, lo, hi, &bo.a);
         rb = opRange(imap, lo, hi, &bo.b);
-        if bo.op = 0 || bo.op = 11 { return addRange(ra, rb); };
-        if bo.op = 1 || bo.op = 12 { return subRange(ra, rb); };
-        if bo.op = 2 || bo.op = 13 { return mulRange(ra, rb); };
-        if bo.op = 3 || bo.op = 14 {
+        if bo.op is MirBinOp::Add || bo.op is MirBinOp::AddNsw { return addRange(ra, rb); };
+        if bo.op is MirBinOp::Sub || bo.op is MirBinOp::SubNsw { return subRange(ra, rb); };
+        if bo.op is MirBinOp::Mul || bo.op is MirBinOp::MulNsw { return mulRange(ra, rb); };
+        if bo.op is MirBinOp::Div || bo.op is MirBinOp::UDiv {
             if ra.lo >= 0 && rb.lo >= 1 {
                 hiQ = ra.hi;
                 if rb.lo > 1 { hiQ = ra.hi / rb.lo; };
@@ -277,7 +277,7 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
             };
             return topRange();
         };
-        if bo.op = 4 || bo.op = 15 {
+        if bo.op is MirBinOp::Mod || bo.op is MirBinOp::URem {
             if rb.lo >= 1 {
                 hiR = iMaxVal();
                 if rb.hi > 0 { hiR = rb.hi - 1; };
@@ -292,10 +292,10 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
         loOp = rv as Rvalue::ListOp;
         op = loOp.op;
         args = &loOp.args;
-        if op = 0 || op = 13 { return nonNegRange(); };
-        if op = 12 || op = 14 || op = 17 { return Range { lo: 0 - 1, hi: 255 }; };
-        if op = 21 { return Range { lo: 0, hi: 255 }; };
-        if op = 55 && size(args) = 2 {
+        if op is MirIntrinsic::Length || op is MirIntrinsic::ArgCount { return nonNegRange(); };
+        if op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgByte || op is MirIntrinsic::FileByte { return Range { lo: 0 - 1, hi: 255 }; };
+        if op is MirIntrinsic::FromByte { return Range { lo: 0, hi: 255 }; };
+        if op is MirIntrinsic::BitAnd && size(args) = 2 {
             ra = opRange(imap, lo, hi, &get(args, 0));
             rb = opRange(imap, lo, hi, &get(args, 1));
             if ra.lo >= 0 && rb.lo >= 0 { return Range { lo: 0, hi: minInt(ra.hi, rb.hi) }; };
@@ -303,7 +303,7 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
             if ra.lo >= 0 { return Range { lo: 0, hi: ra.hi }; };
             return topRange();
         };
-        if op = 59 && size(args) = 2 {
+        if op is MirIntrinsic::Lshr && size(args) = 2 {
             rb = opRange(imap, lo, hi, &get(args, 1));
             if rb.lo >= 1 && rb.lo = rb.hi { return Range { lo: 0, hi: lshrHi(rb.lo) }; };
             if rb.lo >= 1 { return nonNegRange(); };
@@ -314,14 +314,18 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
     return topRange();
 };
 
-fn negateCmp(op: Int) -> Int [{ }] [{ }] {
-    if op = 5 { return 6; };
-    if op = 6 { return 5; };
-    if op = 7 { return 10; };
-    if op = 8 { return 9; };
-    if op = 9 { return 8; };
-    if op = 10 { return 7; };
-    return 0;
+fn isCmpBinOp(op: MirBinOp) -> Bool [{ }] [{ }] {
+    return op is MirBinOp::Eq || op is MirBinOp::NotEq || op is MirBinOp::Lt || op is MirBinOp::LtEq || op is MirBinOp::Gt || op is MirBinOp::GtEq;
+};
+
+fn negateCmp(op: MirBinOp) -> MirBinOp [{ }] [{ }] {
+    if op is MirBinOp::Eq { return MirBinOp::NotEq; };
+    if op is MirBinOp::NotEq { return MirBinOp::Eq; };
+    if op is MirBinOp::Lt { return MirBinOp::GtEq; };
+    if op is MirBinOp::LtEq { return MirBinOp::Gt; };
+    if op is MirBinOp::Gt { return MirBinOp::LtEq; };
+    if op is MirBinOp::GtEq { return MirBinOp::Lt; };
+    return MirBinOp::Add;
 };
 
 fn refineSlot(env: BlockEnv, slot: Int, r: Range) -> BlockEnv [{ }] [{ }] {
@@ -331,7 +335,7 @@ fn refineSlot(env: BlockEnv, slot: Int, r: Range) -> BlockEnv [{ }] [{ }] {
     return BlockEnv { lo: safeSetInt(env.lo, slot, m.lo), hi: safeSetInt(env.hi, slot, m.hi) };
 };
 
-fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: Int, a: &Operand, b: &Operand, addDest: Int, addBase: Int, addK: Int) -> BlockEnv ~ {
+fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &Operand, addDest: Int, addBase: Int, addK: Int) -> BlockEnv ~ {
     ra = opRange(imap, &env.lo, &env.hi, a);
     rb = opRange(imap, &env.lo, &env.hi, b);
     la = opLocalId(a);
@@ -339,22 +343,22 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: Int, a: &Operand, b: &Operan
     sa = intAtDef(imap, la, 0 - 1);
     sb = intAtDef(imap, lb, 0 - 1);
     e = env;
-    if op = 5 {
+    if op is MirBinOp::Eq {
         e = refineSlot(e, sa, rb);
         e = refineSlot(e, sb, ra);
         return e;
     };
-    if op = 6 {
+    if op is MirBinOp::NotEq {
         if rb.lo = 0 && rb.hi = 0 && ra.lo >= 0 { e = refineSlot(e, sa, Range { lo: 1, hi: iMaxVal() }); };
         if ra.lo = 0 && ra.hi = 0 && rb.lo >= 0 { e = refineSlot(e, sb, Range { lo: 1, hi: iMaxVal() }); };
         return e;
     };
-    if op = 7 {
+    if op is MirBinOp::Lt {
         if rb.hi > iMinVal() { e = refineSlot(e, sa, Range { lo: iMinVal(), hi: rb.hi - 1 }); };
         if ra.lo < iMaxVal() { e = refineSlot(e, sb, Range { lo: ra.lo + 1, hi: iMaxVal() }); };
         return e;
     };
-    if op = 8 {
+    if op is MirBinOp::LtEq {
         e = refineSlot(e, sa, Range { lo: iMinVal(), hi: rb.hi });
         e = refineSlot(e, sb, Range { lo: ra.lo, hi: iMaxVal() });
         if la >= 0 && la = addDest && addK > 0 && rb.hi >= iMinVal() + addK {
@@ -363,12 +367,12 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: Int, a: &Operand, b: &Operan
         };
         return e;
     };
-    if op = 9 {
+    if op is MirBinOp::Gt {
         if ra.hi > iMinVal() { e = refineSlot(e, sb, Range { lo: iMinVal(), hi: ra.hi - 1 }); };
         if rb.lo < iMaxVal() { e = refineSlot(e, sa, Range { lo: rb.lo + 1, hi: iMaxVal() }); };
         return e;
     };
-    if op = 10 {
+    if op is MirBinOp::GtEq {
         e = refineSlot(e, sb, Range { lo: iMinVal(), hi: ra.hi });
         e = refineSlot(e, sa, Range { lo: rb.lo, hi: iMaxVal() });
         return e;
@@ -509,7 +513,7 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
 
             cur = clone(get(&envs, bi));
             cmpLocal = 0 - 1;
-            cmpOp = 0;
+            cmpOp = MirBinOp::Add;
             cmpA = Operand::Const { value: Constant::CInt { n: 0 } };
             cmpB = Operand::Const { value: Constant::CInt { n: 0 } };
             addDest = 0 - 1;
@@ -526,7 +530,7 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                         cur = setSlotRange(cur, slot, r);
                         if sa.rv is Rvalue::BinaryOp {
                             bo = sa.rv as Rvalue::BinaryOp;
-                            if (bo.op = 0 || bo.op = 11) && bo.b is Operand::Const {
+                            if (bo.op is MirBinOp::Add || bo.op is MirBinOp::AddNsw) && bo.b is Operand::Const {
                                 c = (bo.b as Operand::Const).value;
                                 if c is Constant::CInt && (c as Constant::CInt).n > 0 {
                                     addDest = sa.local;
@@ -537,7 +541,7 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                         };
                     } else if sa.rv is Rvalue::BinaryOp {
                         bo = sa.rv as Rvalue::BinaryOp;
-                        if bo.op >= 5 && bo.op <= 10 && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
+                        if isCmpBinOp(bo.op) && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
                             cmpLocal = sa.local;
                             cmpOp = bo.op;
                             cmpA = clone(bo.a);
@@ -877,18 +881,18 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                         bo = sa.rv as Rvalue::BinaryOp;
                         ra = opRange(&ii.map, &cur.lo, &cur.hi, &bo.a);
                         rb = opRange(&ii.map, &cur.lo, &cur.hi, &bo.b);
-                        if bo.op = 0 && safeAdd(&ra, &rb) {
-                            newRv = Rvalue::BinaryOp { op: 11, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op = 1 && safeSub(&ra, &rb) {
-                            newRv = Rvalue::BinaryOp { op: 12, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op = 2 && safeMul(&ra, &rb) {
-                            newRv = Rvalue::BinaryOp { op: 13, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op = 3 && ra.lo >= 0 && rb.lo >= 1 {
-                            newRv = Rvalue::BinaryOp { op: 14, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op = 4 && ra.lo >= 0 && rb.lo >= 1 {
-                            newRv = Rvalue::BinaryOp { op: 15, a: clone(bo.a), b: clone(bo.b) };
-                        } else if bo.op >= 5 && bo.op <= 10 && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
-                            if bo.op = 5 {
+                        if bo.op is MirBinOp::Add && safeAdd(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: MirBinOp::AddNsw, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op is MirBinOp::Sub && safeSub(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: MirBinOp::SubNsw, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op is MirBinOp::Mul && safeMul(&ra, &rb) {
+                            newRv = Rvalue::BinaryOp { op: MirBinOp::MulNsw, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op is MirBinOp::Div && ra.lo >= 0 && rb.lo >= 1 {
+                            newRv = Rvalue::BinaryOp { op: MirBinOp::UDiv, a: clone(bo.a), b: clone(bo.b) };
+                        } else if bo.op is MirBinOp::Mod && ra.lo >= 0 && rb.lo >= 1 {
+                            newRv = Rvalue::BinaryOp { op: MirBinOp::URem, a: clone(bo.a), b: clone(bo.b) };
+                        } else if isCmpBinOp(bo.op) && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
+                            if bo.op is MirBinOp::Eq {
                                 if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
@@ -896,7 +900,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
                                     folded = true;
                                 };
-                            } else if bo.op = 6 {
+                            } else if bo.op is MirBinOp::NotEq {
                                 if ra.lo = ra.hi && rb.lo = rb.hi && ra.lo = rb.lo {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
                                     folded = true;
@@ -904,7 +908,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
                                 };
-                            } else if bo.op = 7 {
+                            } else if bo.op is MirBinOp::Lt {
                                 if ra.hi < rb.lo {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
@@ -912,7 +916,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
                                     folded = true;
                                 };
-                            } else if bo.op = 8 {
+                            } else if bo.op is MirBinOp::LtEq {
                                 if ra.hi <= rb.lo {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
@@ -920,7 +924,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
                                     folded = true;
                                 };
-                            } else if bo.op = 9 {
+                            } else if bo.op is MirBinOp::Gt {
                                 if ra.lo > rb.hi {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
@@ -928,7 +932,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: false } } };
                                     folded = true;
                                 };
-                            } else if bo.op = 10 {
+                            } else if bo.op is MirBinOp::GtEq {
                                 if ra.lo >= rb.hi {
                                     newRv = Rvalue::Use { o: Operand::Const { value: Constant::CBool { b: true } } };
                                     folded = true;
@@ -977,7 +981,9 @@ fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
     addrTaken = HashSet::new();
     addrTaken = collectAddrTakenFn(&p.entry, addrTaken);
     for f in &p.functions {
-        if f.name.startsWith("std$sys$runtime$rt") || isExternName(&f.name) {
+        fd = defAt(&p.defs, f.defId);
+        isRuntimeEntry = fd.id >= 0 && fd.pkg = "std" && fd.modu = "sys" && fd.fileStem = "runtime" && fd.displayName.startsWith("rt");
+        if isRuntimeEntry || isExternFn(f) {
             addrTaken.insert(clone(f.name));
         };
         addrTaken = collectAddrTakenFn(f, addrTaken);

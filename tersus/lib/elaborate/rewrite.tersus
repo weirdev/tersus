@@ -1,13 +1,12 @@
 import std::core::types { Option };
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { Parsed, Size, Region, Token, Type, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, sizeAt, regionAt, tokenize, typeAt, wordAt, isSuperTraitName, superTraitBase };
+import data::codec::codec { GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, isSuperTraitName, superTraitBase };
 import elaborate::core { baseNameOf };
-import elaborate::out { quotedName };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::check { indexOfByte };
-import elaborate::resolve { Maps, PFile, Pkg, TypeTarget, colonsAt, implParts, mapsFor, noMaps, startsWithByte };
-import elaborate::state { fnContractSuffix, indexIn, intText, joinWith };
-import elaborate::traits { implFunctionName, isFnTraitName };
+import elaborate::resolve { Maps, PFile, Pkg, TypeTarget, colonsAt, mapsFor, noMaps, startsWithByte };
+import elaborate::state { indexIn, intText, joinWith };
+import elaborate::traits { implFunctionName, implFunctionPart, isFnTraitName };
 
 // bound: the variables in scope; params: the type parameters in scope
 
@@ -165,173 +164,187 @@ fn variantTarget(m: &Maps, cn: &Canon, params: &HashSet<String>, name: &String) 
     return lookupTypeTarget(m, params, name);
 };
 
-fn sizeTokens(s: &Size) -> String ~ {
-    return match s {
-        Size::SConst { n: n } => catStrings(" c ", intText(n)),
-        Size::SAny => " any",
-        Size::SParam { name: name } => catStrings(" p ", quotedName(name)),
-        Size::SVar { n: n } => catStrings(" v ", intText(n)),
-    };
-};
+struct RwTy { pub ok: Bool, pub changed: Bool, pub ty: Type, pub msg: String };
+impl Clone for RwTy { };
 
-fn wrapText(word: &String, inner: Txt) -> Txt ~ {
-    if !inner.ok { return inner; };
-    return Txt { text: catStrings(word, &inner.text), ..inner };
-};
+fn rwTyOk(ty: Type, changed: Bool) -> RwTy ~ { return RwTy { ok: true, changed: changed, ty: ty, msg: "" }; };
+fn rwTyFail(msg: String) -> RwTy ~ { return RwTy { ok: false, changed: false, ty: Type::TInt, msg: msg }; };
 
-// A type with the language's list and Box (`list T`, `box T`) as the named types of the build's checked providers of
-// List and Box, the declarations they are; the words are the type keywords of the data, whose names are quoted
-fn storageBound(t: &Type, list: &String, box: &String) -> Parsed<Type> ~ {
-    // (written as it is: a canonical pass with no locals of its own looks no name up and renames none)
-    m = noMaps();
-    cn = Canon { on: true, locals: HashSet::new(), prefix: "" };
-    params = HashSet::new();
-    unbound = Parsed<Type> { out: Option::None, pos: 0 };
-    x = typeText(&m, &cn, &params, t);
-    if !x.ok { return unbound; };
-    tokens = tokenize(&x.text);
-    if tokens.out is Option::None { return unbound; };
-    tv = (tokens.out as Option::Some).value;
-    bound = [];
-    for tok in &tv {
-        provider = "";
-        if !tok.quoted && tok.text = "list" { provider = clone(list); };
-        if !tok.quoted && tok.text = "box" { provider = clone(box); };
-        if size(provider.bytes) > 0 {
-            bound.push(Token { quoted: false, text: "named" }); bound.push(Token { quoted: true, text: provider }); bound.push(Token { quoted: false, text: "1" }); bound.push(Token { quoted: false, text: "type" });
-        } else { bound.push(clone(tok)); };
-    };
-    if size(bound) = 0 { return unbound; };
-    parsed = typeAt(&bound, 0);
-    if parsed.out is Option::None || parsed.pos != size(bound) { return unbound; };
-    return parsed;
-};
-
-fn regionTokens(r: &Region) -> String ~ {
-    match r {
-        Region::RSystem => { return " rsys"; },
-        Region::RParam { name: name } => { return catStrings(" rparam ", quotedName(name)); },
-        Region::RLocal { id: id, name: name } => { return catStrings(catStrings(catStrings(" rlocal ", intText(id)), " "), quotedName(name)); },
-        Region::RVar { n: n } => { return catStrings(" rvar ", intText(n)); },
-        Region::RKind { name: name } => { return catStrings(" rkind ", quotedName(name)); },
-    };
-};
-
-fn typeText(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> Txt ~ {
+fn bindStorageType(t: &Type, list: &String, box: &String) -> Type ~ {
     match t {
-        Type::TInt => { return txt(" int", false); },
-        Type::TByte => { return txt(" byte", false); },
-        Type::TBool => { return txt(" bool", false); },
-        Type::TWord { signed: signed, bits: bits } => {
-            if signed { return txt(catStrings(" i", intText(bits)), false); };
-            return txt(catStrings(" u", intText(bits)), false);
+        Type::TInt => { return Type::TInt; },
+        Type::TByte => { return Type::TByte; },
+        Type::TBool => { return Type::TBool; },
+        Type::TWord { signed: signed, bits: bits } => { return Type::TWord { signed: signed, bits: bits }; },
+        Type::TList { elem: e } => {
+            inner = bindStorageType(&*e, list, box);
+            return Type::TNamed { defId: 0 - 1, base: clone(list), args: [GenericArg::TypeArg { ty: inner }] };
         },
-        Type::TList { elem: e } => { return wrapText(" list", typeText(m, cn, params, &*e)); },
-        Type::TBox { inner: e } => { return wrapText(" box", typeText(m, cn, params, &*e)); },
-        Type::TRef { inner: e } => { return wrapText(" ref", typeText(m, cn, params, &*e)); },
-        Type::TMutRef { inner: e } => { return wrapText(" mutref", typeText(m, cn, params, &*e)); },
-        Type::TAddr { inner: e } => { return wrapText(" addr", typeText(m, cn, params, &*e)); },
-        Type::TBlock { inner: e, region: rg } => {
-            if rg is Region::RSystem { return wrapText(" block", typeText(m, cn, params, &*e)); };
-            x = wrapText(" blockr", typeText(m, cn, params, &*e));
-            if !x.ok { return x; };
-            rt = regionTokens(rg);
-            return Txt { text: catStrings(&x.text, &rt), ..x };
+        Type::TBox { inner: e } => {
+            inner = bindStorageType(&*e, list, box);
+            return Type::TNamed { defId: 0 - 1, base: clone(box), args: [GenericArg::TypeArg { ty: inner }] };
         },
-        Type::TUninit { inner: e } => { return wrapText(" uninit", typeText(m, cn, params, &*e)); },
-        Type::TArray { elem: e, size: s } => {
-            x = wrapText(" array", typeText(m, cn, params, &*e));
-            if !x.ok { return x; };
-            sz = sizeTokens(s);
-            return Txt { text: catStrings(&x.text, &sz), ..x };
-        },
-        Type::TFn { args: args, ret: r } => { return fnText(m, cn, params, args, &*r, ""); },
-        Type::TBoxedClosure { mutable: mutable, signature: signature } => {
-            tag = " closure";
-            if mutable { tag = " closuremut"; };
-            return wrapText(tag, typeText(m, cn, params, &*signature));
+        Type::TRef { inner: e } => { return Type::TRef { inner: Box::new(bindStorageType(&*e, list, box)) }; },
+        Type::TMutRef { inner: e } => { return Type::TMutRef { inner: Box::new(bindStorageType(&*e, list, box)) }; },
+        Type::TAddr { inner: e } => { return Type::TAddr { inner: Box::new(bindStorageType(&*e, list, box)) }; },
+        Type::TBlock { inner: e, region: rg } => { return Type::TBlock { inner: Box::new(bindStorageType(&*e, list, box)), region: clone(rg) }; },
+        Type::TUninit { inner: e } => { return Type::TUninit { inner: Box::new(bindStorageType(&*e, list, box)) }; },
+        Type::TArray { elem: e, size: s } => { return Type::TArray { elem: Box::new(bindStorageType(&*e, list, box)), size: clone(s) }; },
+        Type::TFn { args: args, ret: r } => {
+            outArgs = [];
+            for a in args { outArgs.push(bindStorageType(a, list, box)); };
+            return Type::TFn { args: outArgs, ret: Box::new(bindStorageType(&*r, list, box)) };
         },
         Type::TFnContract { args: args, ret: r, contract: contract } => {
-            return fnText(m, cn, params, args, &*r, fnContractSuffix(&*contract));
+            outArgs = [];
+            for a in args { outArgs.push(bindStorageType(a, list, box)); };
+            return Type::TFnContract { args: outArgs, ret: Box::new(bindStorageType(&*r, list, box)), contract: clone(contract) };
         },
-        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => { return namedText(m, cn, params, base, argc, argTokens); },
+        Type::TBoxedClosure { mutable: mutable, signature: signature, key: key } => {
+            sig = bindStorageType(&*signature, list, box);
+            res = Type::TBoxedClosure { mutable: mutable, signature: Box::new(sig), key: "" };
+            return Type::TBoxedClosure { key: boxedClosureKeyOfType(&res), ..res };
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            outArgs = [];
+            for arg in args {
+                match arg {
+                    GenericArg::SizeArg { sz: sz } => { outArgs.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { outArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                    GenericArg::TypeArg { ty: ty } => { outArgs.push(GenericArg::TypeArg { ty: bindStorageType(ty, list, box) }); },
+                };
+            };
+            return Type::TNamed { defId: defId, base: clone(base), args: outArgs };
+        },
+        Type::TVariant { name: name } => { return Type::TVariant { name: clone(name) }; },
+        Type::TVar { n: n } => { return Type::TVar { n: n }; },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            return Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(bindStorageType(&*body, list, box)) };
+        },
+        Type::TParam { name: name, kind: kind } => { return Type::TParam { name: clone(name), kind: kind }; },
+    };
+};
+
+fn storageBound(t: &Type, list: &String, box: &String) -> Parsed<Type> ~ {
+    return Parsed<Type> { out: Option::Some { value: bindStorageType(t, list, box) }, pos: 0 };
+};
+
+fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
+    match t {
+        Type::TInt => { return rwTyOk(Type::TInt, false); },
+        Type::TByte => { return rwTyOk(Type::TByte, false); },
+        Type::TBool => { return rwTyOk(Type::TBool, false); },
+        Type::TWord { signed: signed, bits: bits } => { return rwTyOk(Type::TWord { signed: signed, bits: bits }, false); },
+        Type::TList { elem: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TList { elem: Box::new(x.ty) }, x.changed);
+        },
+        Type::TBox { inner: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TBox { inner: Box::new(x.ty) }, x.changed);
+        },
+        Type::TRef { inner: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TRef { inner: Box::new(x.ty) }, x.changed);
+        },
+        Type::TMutRef { inner: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TMutRef { inner: Box::new(x.ty) }, x.changed);
+        },
+        Type::TAddr { inner: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TAddr { inner: Box::new(x.ty) }, x.changed);
+        },
+        Type::TBlock { inner: e, region: rg } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TBlock { inner: Box::new(x.ty), region: clone(rg) }, x.changed);
+        },
+        Type::TUninit { inner: e } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TUninit { inner: Box::new(x.ty) }, x.changed);
+        },
+        Type::TArray { elem: e, size: s } => {
+            x = rwType(m, cn, params, &*e);
+            if !x.ok { return x; };
+            return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: clone(s) }, x.changed);
+        },
+        Type::TFn { args: args, ret: r } => {
+            outArgs = [];
+            changed = false;
+            for a in args {
+                x = rwType(m, cn, params, a);
+                if !x.ok { return x; };
+                changed = changed || x.changed;
+                outArgs.push(x.ty);
+            };
+            xr = rwType(m, cn, params, &*r);
+            if !xr.ok { return xr; };
+            return rwTyOk(Type::TFn { args: outArgs, ret: Box::new(xr.ty) }, changed || xr.changed);
+        },
+        Type::TBoxedClosure { mutable: mutable, signature: signature, key: key } => {
+            x = rwType(m, cn, params, &*signature);
+            if !x.ok { return x; };
+            if !x.changed { return rwTyOk(clone(t), false); };
+            res = Type::TBoxedClosure { mutable: mutable, signature: Box::new(x.ty), key: "" };
+            return rwTyOk(Type::TBoxedClosure { key: boxedClosureKeyOfType(&res), ..res }, true);
+        },
+        Type::TFnContract { args: args, ret: r, contract: contract } => {
+            outArgs = [];
+            changed = false;
+            for a in args {
+                x = rwType(m, cn, params, a);
+                if !x.ok { return x; };
+                changed = changed || x.changed;
+                outArgs.push(x.ty);
+            };
+            xr = rwType(m, cn, params, &*r);
+            if !xr.ok { return xr; };
+            return rwTyOk(Type::TFnContract { args: outArgs, ret: Box::new(xr.ty), contract: clone(contract) }, changed || xr.changed);
+        },
+        Type::TNamed { base: base, args: args } => {
+            target = namedTarget(m, cn, params, base);
+            if !target.ok { return rwTyFail(target.msg); };
+            changed = target.variant || target.name != clone(base);
+            outArgs = [];
+            for arg in args {
+                match arg {
+                    GenericArg::SizeArg { sz: sz } => { outArgs.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { outArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                    GenericArg::TypeArg { ty: ty } => {
+                        x = rwType(m, cn, params, ty);
+                        if !x.ok { return x; };
+                        changed = changed || x.changed;
+                        outArgs.push(GenericArg::TypeArg { ty: x.ty });
+                    },
+                };
+            };
+            if target.variant { return rwTyOk(Type::TVariant { name: target.name }, changed); };
+            return rwTyOk(Type::TNamed { defId: 0 - 1, base: target.name, args: outArgs }, changed);
+        },
         Type::TVariant { name: name } => {
             target = variantTarget(m, cn, params, name);
-            if !target.ok { return txtFail(target.msg); };
-            if target.variant { return txt(catStrings(" variant ", quotedName(&target.name)), target.name != clone(name)); };
-            return txt(catStrings(catStrings(" named ", quotedName(&target.name)), " 0"), true);
+            if !target.ok { return rwTyFail(target.msg); };
+            changed = target.name != clone(name);
+            if target.variant { return rwTyOk(Type::TVariant { name: target.name }, changed); };
+            return rwTyOk(Type::TNamed { defId: 0 - 1, base: target.name, args: [] }, true);
         },
-        Type::TVar { n: n } => { return txt(catStrings(" var ", intText(n)), false); },
-        Type::TForall { sizes: sizes, types: types, body: body } => { return forallText(m, cn, params, sizes, types, &*body); },
-        Type::TParam { name: name } => { return txt(catStrings(" param ", quotedName(name)), false); },
-    };
-    return txt(" int", false);
-};
-
-fn fnText(m: &Maps, cn: &Canon, params: &HashSet<String>, args: &List<Type>, ret: &Type, suffix: &String) -> Txt ~ {
-    tag = " fn ";
-    if size(suffix.bytes) > 0 { tag = " fnc "; };
-    out = catStrings(tag, intText(size(args)));
-    changed = false;
-    for a in args {
-        x = typeText(m, cn, params, a);
-        if !x.ok { return x; };
-        changed = changed || x.changed;
-        out = catStrings(out, &x.text);
-    };
-    x = typeText(m, cn, params, ret);
-    if !x.ok { return x; };
-    return txt(catStrings(catStrings(out, &x.text), suffix), changed || x.changed);
-};
-
-fn forallText(m: &Maps, cn: &Canon, params: &HashSet<String>, sizes: &List<String>, types: &List<String>, body: &Type) -> Txt ~ {
-    inner = clone(params);
-    for t in types { inner.insert(clone(t)); };
-    out = catStrings(" forall ", intText(size(sizes)));
-    for s in sizes { out = catStrings(catStrings(out, " "), quotedName(s)); };
-    out = catStrings(catStrings(out, " "), intText(size(types)));
-    for s in types { out = catStrings(catStrings(out, " "), quotedName(s)); };
-    x = typeText(m, cn, &inner, body);
-    if !x.ok { return x; };
-    return Txt { text: catStrings(out, &x.text), ..x };
-};
-
-fn namedText(m: &Maps, cn: &Canon, params: &HashSet<String>, base: &String, argc: Int, argTokens: &List<Token>) -> Txt ~ {
-    target = namedTarget(m, cn, params, base);
-    if !target.ok { return txtFail(target.msg); };
-    out = "";
-    changed = target.variant || target.name != clone(base);
-    p = 0;
-    while p < size(argTokens) [{ affirm p >= 0; }] ~ {
-        w = wordAt(argTokens, p);
-        if w.out is Option::None || w.pos >= size(argTokens) { return txtFail("a named type the data does not give whole"); };
-        if (w.out as Option::Some).value = "size" {
-            s = sizeAt(argTokens, w.pos);
-            if s.out is Option::None { return txtFail("a size the data does not give whole"); };
-            sv = (s.out as Option::Some).value;
-            sz = sizeTokens(&sv);
-            out = catStrings(catStrings(out, " size"), &sz);
-            p = s.pos;
-        } else if (w.out as Option::Some).value = "region" {
-            rg = regionAt(argTokens, w.pos);
-            if rg.out is Option::None { return txtFail("a region the data does not give whole"); };
-            rgv = (rg.out as Option::Some).value;
-            rt = regionTokens(&rgv);
-            out = catStrings(catStrings(out, " region"), &rt);
-            p = rg.pos;
-        } else {
-            a = typeAt(argTokens, w.pos);
-            if a.out is Option::None { return txtFail("a type the data does not give whole"); };
-            av = (a.out as Option::Some).value;
-            x = typeText(m, cn, params, &av);
+        Type::TVar { n: n } => { return rwTyOk(Type::TVar { n: n }, false); },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            inner = clone(params);
+            for tp in types { inner.insert(clone(tp)); };
+            x = rwType(m, cn, &inner, &*body);
             if !x.ok { return x; };
-            changed = changed || x.changed;
-            out = catStrings(catStrings(out, " type"), &x.text);
-            p = a.pos;
-        };
+            return rwTyOk(Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(x.ty) }, x.changed);
+        },
+        Type::TParam { name: name, kind: kind } => { return rwTyOk(Type::TParam { name: clone(name), kind: kind }, false); },
     };
-    if target.variant { return txt(catStrings(" variant ", quotedName(&target.name)), changed); };
-    return txt(catStrings(catStrings(catStrings(catStrings(" named ", quotedName(&target.name)), " "), intText(argc)), out), changed);
 };
 
 fn rwTypeAt(rw: Rw, id: Int) -> Rw ~ {
@@ -339,16 +352,10 @@ fn rwTypeAt(rw: Rw, id: Int) -> Rw ~ {
     node = nodeIn(&rw.nodes, id);
     if !(node is AstNode::Type) { return rw; };
     t = (node as AstNode::Type).value;
-    x = typeText(&rw.m, &rw.cn, &rw.params, &t);
-    if !x.ok { return rwFail(rw, x.text); };
+    x = rwType(&rw.m, &rw.cn, &rw.params, &t);
+    if !x.ok { return rwFail(rw, x.msg); };
     if !x.changed { return rw; };
-    tokens = tokenize(&x.text);
-    if tokens.out is Option::None { return rwFail(rw, "a type the data cannot write"); };
-    tv = (tokens.out as Option::Some).value;
-    if size(&tv) = 0 { return rwFail(rw, "a type the data cannot write"); };
-    parsed = typeAt(&tv, 0);
-    if parsed.out is Option::None { return rwFail(rw, "a type the data cannot write"); };
-    rw.nodes.set(id, AstNode::Type { value: (parsed.out as Option::Some).value }); return rw;
+    rw.nodes.set(id, AstNode::Type { value: x.ty }); return rw;
 };
 
 fn rwTypesAt(rw: Rw, list: Int) -> Rw ~ {
@@ -448,13 +455,6 @@ fn canonStatement(rw: Rw, s: Int) -> Rw ~ {
 fn canonGhostFnName(rw: Rw, n: Int) -> Rw ~ {
     name = nameText(&rw.nodes, n);
     renamed = canonName(&rw.cn, &name);
-    if indexOfByte(&name, 60) >= 0 {
-        parts = implParts(&name);
-        traitName = "";
-        if parts.hasTrait { traitName = canonName(&rw.cn, &parts.traitName); };
-        owner = renameNamed(&rw.cn, &parts.owner);
-        renamed = implFunctionName(&owner, &traitName, &parts.function);
-    };
     return setNameAt(rw, n, renamed);
 };
 
@@ -484,15 +484,7 @@ fn canonFunction(rw: Rw, s: Int) -> Rw ~ {
     if v < 0 { return rw; };
     name = nameText(&rw.nodes, a.n);
     renamed = clone(name);
-    if HashSet::contains(&rw.cn.locals, &name) { renamed = canonName(&rw.cn, &name); } else {
-        if indexOfByte(&name, 60) >= 0 {
-            parts = implParts(&name);
-            traitName = "";
-            if parts.hasTrait { traitName = canonName(&rw.cn, &parts.traitName); };
-            owner = renameNamed(&rw.cn, &parts.owner);
-            renamed = implFunctionName(&owner, &traitName, &parts.function);
-        };
-    };
+    if HashSet::contains(&rw.cn.locals, &name) { renamed = canonName(&rw.cn, &name); };
     rw = setNameAt(rw, a.n, renamed);
     body = functBody(&rw.nodes, v);
     node = nodeIn(&rw.nodes, body);
@@ -508,15 +500,44 @@ fn functBody(nodes: &List<AstNode>, v: Int) -> Int ~ {
     return 0 - 1;
 };
 
+fn canonImplMethod(rw: Rw, s: Int, canonOwner: &String, canonTrait: &String) -> Rw ~ {
+    stmt = statementOf(&rw.nodes, s);
+    if stmt is AstStatement::BoundedDef {
+        b = stmt as AstStatement::BoundedDef;
+        rw = rwBoundsAt(rw, b.bs);
+        return canonImplMethod(rw, b.s, canonOwner, canonTrait);
+    };
+    if !(stmt is AstStatement::Assign) { return rw; };
+    a = stmt as AstStatement::Assign;
+    v = functValue(&rw.nodes, a.e);
+    if v < 0 { return rw; };
+    name = nameText(&rw.nodes, a.n);
+    methodPart = implFunctionPart(&name);
+    renamed = implFunctionName(canonOwner, canonTrait, &methodPart);
+    rw = setNameAt(rw, a.n, renamed);
+    body = functBody(&rw.nodes, v);
+    node = nodeIn(&rw.nodes, body);
+    if node is AstNode::Body && (node as AstNode::Body).value is AstBody::NativeFunct {
+        rw = rwSignatureAt(rw, ((node as AstNode::Body).value as AstBody::NativeFunct).sig);
+    };
+    return rw;
+};
+
 fn canonImpl(rw: Rw, s: Int) -> Rw ~ {
     stmt = statementOf(&rw.nodes, s);
     if !(stmt is AstStatement::ImplDef) { return rw; };
     a = stmt as AstStatement::ImplDef;
+    canonTrait = "";
     t = nodeIn(&rw.nodes, a.traitName);
-    if t is AstNode::OptName && (t as AstNode::OptName).value is AstOptName::SomeName { rw = canonAt(rw, ((t as AstNode::OptName).value as AstOptName::SomeName).n); };
+    if t is AstNode::OptName && (t as AstNode::OptName).value is AstOptName::SomeName {
+        tn = ((t as AstNode::OptName).value as AstOptName::SomeName).n;
+        rw = canonAt(rw, tn);
+        canonTrait = nameText(&rw.nodes, tn);
+    };
     rw = rwArgsAt(rw, a.args);
     owner = nameText(&rw.nodes, a.n);
-    rw = setNameAt(rw, a.n, renameNamed(&rw.cn, &owner));
+    canonOwner = renameNamed(&rw.cn, &owner);
+    rw = setNameAt(rw, a.n, clone(canonOwner));
     rw = rwTypeAt(rw, a.ty);
     rw = rwBoundsAt(rw, a.bs);
     for f in listItems(&rw.nodes, a.xs) {
@@ -527,9 +548,12 @@ fn canonImpl(rw: Rw, s: Int) -> Rw ~ {
             fs = statementOf(&rw.nodes, targetF);
         };
         if fs is AstStatement::GhostFnDef {
-            rw = canonGhostFnName(rw, (fs as AstStatement::GhostFnDef).n);
+            gn = (fs as AstStatement::GhostFnDef).n;
+            gname = nameText(&rw.nodes, gn);
+            gpart = implFunctionPart(&gname);
+            rw = setNameAt(rw, gn, implFunctionName(&canonOwner, &canonTrait, &gpart));
         } else {
-            rw = canonFunction(rw, targetF);
+            rw = canonImplMethod(rw, targetF, &canonOwner, &canonTrait);
         };
     };
     return rw;
@@ -691,20 +715,57 @@ fn rwTraitFn(rw: Rw, f: Int) -> Rw ~ {
     return Rw { params: savedParams, ..rw };
 };
 
+fn rwImplMethod(rw: Rw, s: Int, rwOwner: &String, rwTrait: &String) -> Rw ~ {
+    if !rw.ok { return rw; };
+    stmt = statementOf(&rw.nodes, s);
+    if stmt is AstStatement::AttrDef { return rwImplMethod(rw, (stmt as AstStatement::AttrDef).s, rwOwner, rwTrait); };
+    if stmt is AstStatement::BoundedDef {
+        a = stmt as AstStatement::BoundedDef;
+        rw = rwBoundsAt(rw, a.bs);
+        return rwImplMethod(rw, a.s, rwOwner, rwTrait);
+    };
+    if stmt is AstStatement::Assign {
+        a = stmt as AstStatement::Assign;
+        v = functValue(&rw.nodes, a.e);
+        name = nameText(&rw.nodes, a.n);
+        if v >= 0 {
+            part = implFunctionPart(&name);
+            full = implFunctionName(rwOwner, rwTrait, &part);
+            rw = setNameAt(rw, a.n, clone(full));
+            rw = rwFunct(rw, v);
+            return bind(rw, full);
+        };
+    };
+    if stmt is AstStatement::GhostFnDef {
+        gn = (stmt as AstStatement::GhostFnDef).n;
+        gname = nameText(&rw.nodes, gn);
+        if startsWithByte(&gname, 60) {
+            part = implFunctionPart(&gname);
+            return setNameAt(rw, gn, implFunctionName(rwOwner, rwTrait, &part));
+        };
+        return rwStatement(rw, s);
+    };
+    return rwStatement(rw, s);
+};
+
 fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     if !(stmt is AstStatement::ImplDef) { return rw; };
     a = stmt as AstStatement::ImplDef;
+    rwTrait = "";
     t = nodeIn(&rw.nodes, a.traitName);
     if t is AstNode::OptName && (t as AstNode::OptName).value is AstOptName::SomeName {
         n = ((t as AstNode::OptName).value as AstOptName::SomeName).n;
         traitName = nameText(&rw.nodes, n);
-        rw = setNameAt(rw, n, traitTarget(&rw.m, &traitName));
+        rwTrait = traitTarget(&rw.m, &traitName);
+        rw = setNameAt(rw, n, clone(rwTrait));
     };
     rw = rwArgsAt(rw, a.args);
     rw = rwNamedAt(rw, a.n);
+    rwOwner = nameText(&rw.nodes, a.n);
     rw = rwTypeAt(rw, a.ty);
     rw = rwBoundsAt(rw, a.bs);
-    return rwStatements(rw, a.xs);
+    for s in listItems(&rw.nodes, a.xs) { rw = rwImplMethod(rw, s, &rwOwner, &rwTrait); };
+    return rw;
 };
 
 fn rwDefinition(rw: Rw, stmt: &AstStatement) -> Rw ~ {
@@ -943,6 +1004,7 @@ fn rwProof(rw: Rw, p: Int) -> Rw ~ {
     if !(node is AstNode::Proof) { return rw; };
     x = (node as AstNode::Proof).value;
     if x is AstProof::ATerm { return rwProofName(rw, (x as AstProof::ATerm).n); };
+    if x is AstProof::OldTerm { return rw; };
     if x is AstProof::CTerm { return rwValue(rw, (x as AstProof::CTerm).v); };
     if x is AstProof::FApp {
         a = x as AstProof::FApp;
@@ -1019,15 +1081,30 @@ fn functionTarget(m: &Maps, bound: &HashSet<String>, name: &String) -> Txt ~ {
     return txt(clone(name), false);
 };
 
+// Rewrite user-written UFCS path syntax `<Owner>::f` or `<Owner as Trait>::f` in expressions.
+fn ufcsSep(s: &String) -> Int ~ {
+    n = size(s.bytes);
+    i = 0;
+    while i + 4 <= n [{ affirm i >= 0; affirm n = size(s.bytes); }] shrinks n - i {
+        if get(s.bytes, i) = toByte(32) && get(s.bytes, i + 1) = toByte(97) && get(s.bytes, i + 2) = toByte(115) && get(s.bytes, i + 3) = toByte(32) { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
 fn implFull(m: &Maps, name: &String) -> Txt ~ {
-    if !startsWithByte(name, 60) { return txt(clone(name), false); };
-    parts = implParts(name);
+    if size(name.bytes) < 1 || !startsWithByte(name, 60) { return txt(clone(name), false); };
+    close = indexOfByte(name, 62);
+    inside = if close >= 1 && close <= size(name.bytes) { name.slice(1, close) } else { name.slice(1, size(name.bytes)) };
+    method = if close >= 0 && close + 3 <= size(name.bytes) { name.slice(close + 3, size(name.bytes)) } else { "" };
+    sep = ufcsSep(&inside);
+    rawOwner = if sep >= 0 && sep + 4 <= size(inside.bytes) { inside.slice(0, sep) } else { clone(inside) };
+    rawTrait = if sep >= 0 && sep + 4 <= size(inside.bytes) { inside.slice(sep + 4, size(inside.bytes)) } else { "" };
     none = HashSet::new();
-    owner = namedString(m, &none, &parts.owner);
+    owner = namedString(m, &none, &rawOwner);
     if !owner.ok { return owner; };
-    traitName = "";
-    if parts.hasTrait { traitName = traitTarget(m, &parts.traitName); };
-    full = implFunctionName(&owner.text, &traitName, &parts.function);
+    traitName = if size(&rawTrait.bytes) > 0 { traitTarget(m, &rawTrait) } else { "" };
+    full = implFunctionName(&owner.text, &traitName, &method);
     return txt(clone(full), full != clone(name));
 };
 
