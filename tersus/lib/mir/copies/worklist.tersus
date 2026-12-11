@@ -4,10 +4,10 @@ import data::codec::codec { Token, parseInt, utf8Point };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, rowIndex };
 import mir::full::environments { baseIndex, functionEntry };
 import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, integerAt, intToken, intsEnd, name, namesEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstancesWith };
 import mir::instances::names { InstanceNameClasses, instanceNameAt };
-import mir::pack::body { movesClosureCaptures };
+import mir::pack::body { PackSpread, movesClosureCaptures, operandLocal };
 import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
 import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, boundCallParts, companionOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, nameOf, renderCopyType, typeBigness };
@@ -282,13 +282,236 @@ fn copyUsedAfter(program: &FullProgram, library: &HashSet<String>, made: &List<C
     };
     return used;
 };
-fn spreadCopyRecord(pack: &String, spread: &String, instance: &CopyInstance, lo: Int, hi: Int) -> FullRecord ~ {
+fn stringListHas(xs: &List<String>, x: &String) -> Bool ~ {
+    for s in xs { if s = x { return true; }; };
+    return false;
+};
+
+fn isPackTupleTyTok(ty: &List<Token>) -> Option<String> ~ {
+    if size(ty) >= 6 && wordIs(ty, 0, "named") && textAt(ty, 1) = "$packtuple" && wordIs(ty, 2, "1") && wordIs(ty, 3, "type") && wordIs(ty, 4, "param") {
+        return Option::Some { value: textAt(ty, 5) };
+    };
+    return Option::None;
+};
+
+fn packTupleConcreteTy(rp: &String, lo: Int, hi: Int) -> List<Token> ~ {
+    n = hi - lo;
+    if n < 0 { n = 0; };
+    out = [word("named"), name("Tuple".concat(String::fromInt(n))), intToken(n)];
+    if lo < hi {
+        for k in lo..hi {
+            out.push(word("type"));
+            out.push(word("param"));
+            out.push(name(clone(rp).concat("#").concat(String::fromInt(k))));
+        };
+    };
+    return out;
+};
+
+fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if size(ty) < 3 || !wordIs(ty, 0, "named") { return out; };
+    n = numberAt(ty, 2);
+    if n <= 0 { return out; };
+    at = 3;
+    for i in 0..n {
+        if at >= size(ty) { return out; };
+        end = argEnd(ty, at);
+        if end <= at + 1 { return out; };
+        out.push(sliceTokens(ty, at + 1, end));
+        at = end;
+    };
+    return out;
+};
+
+fn expandPackTuples(classes: &InstanceNameClasses, bindings: &List<CopyBinding>, fun: FullFunction, spreads: &HashMap<String, PackSpread>, count: Int) -> FullFunction ~ {
+    hasAny = false;
+    header = clone(fun.header);
+    retAt = intsEnd(&header, 3) + 1;
+    let resolved: HashMap<Int, List<Token>> = HashMap::new();
+    if wordIs(&header, retAt, "some") {
+        retEnd = typeEnd(&header, retAt + 1);
+        retTy = sliceTokens(&header, retAt + 1, retEnd);
+        rpRet = isPackTupleTyTok(&retTy);
+        if rpRet is Option::Some {
+            hasAny = true;
+            rpv = (rpRet as Option::Some).value;
+            newRet = packTupleConcreteTy(&rpv, 0, count);
+            header = appendTokens(appendTokens(sliceTokens(&header, 0, retAt + 1), &newRet), sliceTokens(&header, retEnd, size(&header)));
+            resolved.insert(0, newRet);
+        };
+    };
+    let localTypes: HashMap<Int, List<Token>> = HashMap::new();
+    let packTupleLocals: HashMap<Int, String> = HashMap::new();
+    nextLocal = 1;
+    for l in &fun.locals {
+        id = integerAt(&l.tokens, 1).unwrapOr(0);
+        if id >= nextLocal { nextLocal = id + 1; };
+        ltAt = if wordIs(&l.tokens, 2, "some") { 4 } else { 3 };
+        lty = sliceTokens(&l.tokens, ltAt, size(&l.tokens));
+        localTypes.insert(id, clone(lty));
+        rp = isPackTupleTyTok(&lty);
+        if rp is Option::Some {
+            hasAny = true;
+            packTupleLocals.insert(id, (rp as Option::Some).value);
+        };
+    };
+    if !hasAny { return fun; };
+
+    // Fixed-point propagation of concrete TupleN types for every $packtuple local
+    changed = true;
+    iter = 0;
+    while changed && iter < 64 [{ affirm iter >= 0; }] ~ {
+        changed = false;
+        iter = iter + 1;
+        for b in &fun.blocks {
+            for row in &b.lines {
+                if wordIs(row, 0, "assign") && wordIs(row, 2, "use") && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) {
+                    d = integerAt(row, 1).unwrapOr(0);
+                    src = integerAt(row, 4).unwrapOr(0);
+                    if resolved.contains(&src) && !resolved.contains(&d) && packTupleLocals.contains(&d) {
+                        srcTy = clone(*resolved.lookupRef(&src));
+                        resolved.insert(d, srcTy);
+                        changed = true;
+                    };
+                } else if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
+                    callee = textAt(row, 3);
+                    if callee = "<$tuple empty>" && size(row) >= 7 {
+                        d = integerAt(row, 5).unwrapOr(0);
+                        if !resolved.contains(&d) {
+                            resolved.insert(d, [word("named"), name("Tuple0"), intToken(0)]);
+                            changed = true;
+                        };
+                    } else if callee = "<$tuple cons>" && size(row) >= 8 {
+                        hEnd = operandEnd(row, 5);
+                        tEnd = operandEnd(row, hEnd);
+                        d = integerAt(row, tEnd).unwrapOr(0);
+                        hLoc = operandLocal(row, 5);
+                        tLoc = operandLocal(row, hEnd);
+                        if !resolved.contains(&d) && (hLoc is Option::Some) && (tLoc is Option::Some) {
+                            hl = (hLoc as Option::Some).value;
+                            tl = (tLoc as Option::Some).value;
+                            if localTypes.contains(&hl) && resolved.contains(&tl) {
+                                headTy = clone(*localTypes.lookupRef(&hl));
+                                tailTy = clone(*resolved.lookupRef(&tl));
+                                k = numberAt(&tailTy, 2);
+                                if k >= 0 {
+                                    newTy = [word("named"), name("Tuple".concat(String::fromInt(k + 1))), intToken(k + 1), word("type")];
+                                    newTy = appendTokens(newTy, &headTy);
+                                    newTy = appendTokens(newTy, sliceTokens(&tailTy, 3, size(&tailTy)));
+                                    resolved.insert(d, newTy);
+                                    changed = true;
+                                };
+                            };
+                        };
+                    } else if spreads.contains(&callee) {
+                        nArgs = numberAt(row, 4);
+                        pos = 5;
+                        if nArgs > 0 {
+                            for ai in 0..nArgs { pos = operandEnd(row, pos); };
+                        };
+                        d = integerAt(row, pos).unwrapOr(0);
+                        if !resolved.contains(&d) && packTupleLocals.contains(&d) {
+                            sp = spreads.lookupRef(&callee);
+                            rp = packTupleLocals.lookupRef(&d);
+                            resolved.insert(d, packTupleConcreteTy(rp, (*sp).lo, (*sp).hi));
+                            changed = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    // Rewrite blocks: lower <$tuple empty> and <$tuple cons> into concrete Tuple0..Tuple32 makedata
+    extraLocals = [];
+    blocks = [];
+    for b in &fun.blocks {
+        nLines = size(&b.lines);
+        if nLines = 0 { blocks.push(clone(b)); } else {
+            last = get(&b.lines, nLines - 1);
+            if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textAt(last, 3) = "<$tuple empty>" && size(last) >= 7 {
+                d = integerAt(last, 5).unwrapOr(0);
+                nxt = integerAt(last, 6).unwrapOr(0);
+                rows = [];
+                for i in 0..nLines - 1 { rows.push(clone(get(&b.lines, i))); };
+                rows.push([word("assign"), intToken(d), word("makedata"), name("Tuple0"), intToken(0)]);
+                rows.push([word("goto"), intToken(nxt)]);
+                blocks.push(FullBlock { id: b.id, lines: rows });
+            } else if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textAt(last, 3) = "<$tuple cons>" && size(last) >= 8 {
+                hEnd = operandEnd(last, 5);
+                tEnd = operandEnd(last, hEnd);
+                d = integerAt(last, tEnd).unwrapOr(0);
+                nxt = integerAt(last, tEnd + 1).unwrapOr(0);
+                headOp = sliceTokens(last, 5, hEnd);
+                tLoc = operandLocal(last, hEnd);
+                rows = [];
+                for i in 0..nLines - 1 { rows.push(clone(get(&b.lines, i))); };
+                if (tLoc is Option::Some) && resolved.contains((tLoc as Option::Some).value) {
+                    tl = (tLoc as Option::Some).value;
+                    tailTy = clone(*resolved.lookupRef(&tl));
+                    elems = tupleElemTypes(&tailTy);
+                    k = size(&elems);
+                    concTailTy = substituteType(&tailTy, [], bindings);
+                    tailTupleName = instanceNameAt(classes, &concTailTy, 0);
+                    newTupleName = "Tuple".concat(String::fromInt(k + 1));
+                    if resolved.contains(&d) {
+                        destTy = clone(*resolved.lookupRef(&d));
+                        concDestTy = substituteType(&destTy, [], bindings);
+                        newTupleName = instanceNameAt(classes, &concDestTy, 0);
+                    };
+                    fieldLocals = [];
+                    for i in 0..k {
+                        fid = nextLocal;
+                        nextLocal = nextLocal + 1;
+                        fieldLocals.push(fid);
+                        extraLocals.push(FullRecord { name: String::fromInt(fid), tokens: appendTokens([word("local"), intToken(fid), word("none")], get(&elems, i)) });
+                        rows.push([word("assign"), intToken(fid), word("readfield"), word("copy"), intToken(tl), name(clone(tailTupleName)), name(String::fromInt(i))]);
+                    };
+                    mk = [word("assign"), intToken(d), word("makedata"), name(newTupleName), intToken(k + 1), name("0")];
+                    mk = appendTokens(mk, &headOp);
+                    for i in 0..size(&fieldLocals) {
+                        mk.push(name(String::fromInt(i + 1)));
+                        mk.push(word("copy"));
+                        mk.push(intToken(get(&fieldLocals, i)));
+                    };
+                    rows.push(mk);
+                    rows.push([word("goto"), intToken(nxt)]);
+                    blocks.push(FullBlock { id: b.id, lines: rows });
+                } else {
+                    blocks.push(clone(b));
+                };
+            } else {
+                blocks.push(clone(b));
+            };
+        };
+    };
+
+    // Update local declarations for resolved $packtuple locals + append fresh field temporaries
+    locals = [];
+    for l in &fun.locals {
+        id = integerAt(&l.tokens, 1).unwrapOr(0);
+        if resolved.contains(&id) {
+            ltAt = if wordIs(&l.tokens, 2, "some") { 4 } else { 3 };
+            row = appendTokens(sliceTokens(&l.tokens, 0, ltAt), resolved.lookupRef(&id));
+            locals.push(FullRecord { name: clone(l.name), tokens: row });
+        } else {
+            locals.push(clone(l));
+        };
+    };
+    for el in &extraLocals { locals.push(clone(el)); };
+    return FullFunction { header: header, locals: locals, blocks: blocks, ..fun };
+};
+
+fn spreadCopyRecord(packs: &List<String>, spread: &String, instance: &CopyInstance, lo: Int, hi: Int) -> FullRecord ~ {
     args = []; count = 0;
     for arg in &instance.args {
-        if size(arg) = 3 && wordIs(arg, 0, "type") && wordIs(arg, 1, "param") && textAt(arg, 2) = pack {
+        pCand = if size(arg) = 3 && wordIs(arg, 0, "type") && wordIs(arg, 1, "param") { textAt(arg, 2) } else { "" };
+        if size(pCand.bytes) > 0 && stringListHas(packs, &pCand) {
+            pName = pCand;
             if lo <= hi {
                 for k in lo..hi {
-                    param = clone(pack).concat("#").concat(String::fromInt(k));
+                    param = clone(pName).concat("#").concat(String::fromInt(k));
                     args.push(word("type")); args.push(word("param")); args.push(name(param)); count = count + 1;
                 };
             };
@@ -297,8 +520,9 @@ fn spreadCopyRecord(pack: &String, spread: &String, instance: &CopyInstance, lo:
     header = [word("instance"), name(clone(spread)), name(clone(instance.function)), intToken(count)];
     return FullRecord { name: clone(spread), tokens: appendTokens(header, &args) };
 };
-fn bindPackIndexes(indexes: &HashMap<Int, HashMap<String, String>>, types: &List<List<Token>>, fixed: Int) -> HashMap<Int, List<CopyBinding>> [{ affirm fixed >= 0; }] [{ }] ~ {
+fn bindPackIndexes(indexes: &HashMap<Int, HashMap<String, String>>, types: &List<List<Token>>, fixed: Int, packs: &List<String>, count: Int) -> HashMap<Int, List<CopyBinding>> [{ affirm fixed >= 0; }] [{ }] ~ {
     out = HashMap::new();
+    p0 = if size(packs) > 0 { clone(get(packs, 0)) } else { "" };
     for e in indexes.entries() {
         entries = e.value.entries();
         keys = []; for p in &entries { keys.push(clone(p.key)); };
@@ -307,8 +531,21 @@ fn bindPackIndexes(indexes: &HashMap<Int, HashMap<String, String>>, types: &List
             if i >= 0 && i < size(entries) {
                 p = get(&entries, i);
                 k = decimalFits(&p.value);
-                if k.out is Option::Some && (k.out as Option::Some).value >= 0 && (k.out as Option::Some).value < size(types) - fixed {
-                    binds.push(CopyBinding { name: clone(p.key), tokens: clone(get(types, fixed + (k.out as Option::Some).value)) });
+                if k.out is Option::Some && (k.out as Option::Some).value >= 0 && (k.out as Option::Some).value < count {
+                    kv = (k.out as Option::Some).value;
+                    if fixed + kv < size(types) {
+                        binds.push(CopyBinding { name: clone(p.key), tokens: clone(get(types, fixed + kv)) });
+                    };
+                    if size(p0.bytes) > 0 && size(p0.bytes) <= size(p.key.bytes) && p.key.startsWith(&p0) && size(packs) > 1 {
+                        suf = p.key.slice(size(p0.bytes), size(p.key.bytes));
+                        for j in 1..size(packs) {
+                            tIdx = fixed + j * count + kv;
+                            if tIdx >= 0 && tIdx < size(types) {
+                                rpKey = clone(get(packs, j)).concat(&suf);
+                                binds.push(CopyBinding { name: rpKey, tokens: clone(get(types, tIdx)) });
+                            };
+                        };
+                    };
                 };
             };
         };
@@ -323,8 +560,11 @@ fn plainCopyBody(fun: FullFunction, params: &List<String>, key: &CopyKey, arena:
     };
     return CopyBody { fun: fun, arena: arena, types: bindings, blocks: HashMap::new(), locals: HashMap::new(), spreads: [], error: "" };
 };
-fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, fixed: &List<String>, pack: &String, key: &CopyKey, arena: List<AstNode>) -> CopyBody ~ {
-    count = size(key.types) - size(fixed);
+fn packCopyBody(classes: &InstanceNameClasses, program: &FullProgram, bounded: &FullRecord, fun: FullFunction, fixed: &List<String>, packs: &List<String>, key: &CopyKey, arena: List<AstNode>) -> CopyBody ~ {
+    m = size(packs);
+    if m = 0 { return plainCopyBody(fun, fixed, key, arena); };
+    pack = get(packs, 0);
+    count = (size(key.types) - size(fixed)) / m;
     expanded = expandPack(bounded, pack, count, fun, arena);
     body = plainCopyBody(expanded.fun, fixed, key, expanded.arena);
     if expanded.error != "" { return CopyBody { error: expanded.error, ..body }; };
@@ -338,17 +578,24 @@ fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, 
             original = instanceAt(program, callee);
             if original is Option::None { return CopyBody { error: "internal compiler error: a call forwards a pack to ".concat(callee).concat(", which names no copy"), ..body }; };
             ov = (original as Option::Some).value;
-            spreads.push(spreadCopyRecord(pack, &spread.key, &ov, spread.value.lo, spread.value.hi));
+            spreads.push(spreadCopyRecord(packs, &spread.key, &ov, spread.value.lo, spread.value.hi));
         };
     };
     bindings = body.types;
     if count >= 0 {
-        for k in 0..count {
-            n = clone(pack).concat("#").concat(String::fromInt(k));
-            bindings.push(CopyBinding { name: n, tokens: clone(get(&key.types, size(fixed) + k)) });
+        for j in 0..m {
+            pName = get(packs, j);
+            for k in 0..count {
+                idx = size(fixed) + j * count + k;
+                if idx >= 0 && idx < size(key.types) {
+                    n = clone(pName).concat("#").concat(String::fromInt(k));
+                    bindings.push(CopyBinding { name: n, tokens: clone(get(&key.types, idx)) });
+                };
+            };
         };
     };
-    return CopyBody { types: bindings, spreads: spreads, blocks: bindPackIndexes(&expanded.blocks, &key.types, size(fixed)), locals: bindPackIndexes(&expanded.locals, &key.types, size(fixed)), ..body };
+    tupleFun = expandPackTuples(classes, &bindings, body.fun, &expanded.spreads, count);
+    return CopyBody { fun: tupleFun, types: bindings, spreads: spreads, blocks: bindPackIndexes(&expanded.blocks, &key.types, size(fixed), packs, count), locals: bindPackIndexes(&expanded.locals, &key.types, size(fixed), packs, count), ..body };
 };
 fn withPackInstances(program: &FullProgram, spreads: List<FullRecord>) -> FullProgram ~ {
     names = HashSet::new(); for r in &spreads { names.insert(clone(r.name)); };
@@ -391,17 +638,33 @@ fn copyOne(classes: &InstanceNameClasses, program: &FullProgram, sources: &CopyS
     bigness = 0; for t in &key.types { bigness = bigness + typeBigness(t); };
     error = copyGrowthError(classes, &key, &need.chain, bigness);
     if error != "" { return failedCopyStep(program, error); };
-    params = copyTypeParams(generic); packs = []; fixed = [];
+    params = copyTypeParams(generic); rawPacks = []; fixed = [];
     for p in &params {
-        if p.startsWith("..") { packs.push(clone(p)); } else { fixed.push(clone(p)); };
+        if p.startsWith("..") { rawPacks.push(clone(p)); } else { fixed.push(clone(p)); };
+    };
+    packs = [];
+    if size(rawPacks) > 0 {
+        paramPack = clone(get(&rawPacks, 0));
+        for l in &generic.locals {
+            ltAt = if wordIs(&l.tokens, 2, "some") { 4 } else { 3 };
+            if wordIs(&l.tokens, ltAt, "param") {
+                p1 = textAt(&l.tokens, ltAt + 1);
+                if stringListHas(&rawPacks, &p1) { paramPack = p1; };
+            } else if wordIs(&l.tokens, ltAt, "ref") && wordIs(&l.tokens, ltAt + 1, "param") {
+                p2 = textAt(&l.tokens, ltAt + 2);
+                if stringListHas(&rawPacks, &p2) { paramPack = p2; };
+            };
+        };
+        packs.push(clone(paramPack));
+        for p in &rawPacks { if p != paramPack { packs.push(clone(p)); }; };
     };
     sizes = copyNamesAt(&bounded.tokens, 2);
     nt = size(key.types); ns = size(key.sizes);
-    if (size(packs) = 0 && nt != size(params)) || (size(packs) != 0 && nt < size(fixed)) || ns != size(sizes) {
+    if (size(packs) = 0 && nt != size(params)) || (size(packs) != 0 && (nt < size(fixed) || (nt - size(fixed)) % size(packs) != 0)) || ns != size(sizes) {
         return failedCopyStep(program, "internal compiler error: ".concat(&copy).concat(" gives ").concat(f).concat(" ").concat(String::fromInt(nt)).concat(" types and ").concat(String::fromInt(ns)).concat(" sizes, and it has ").concat(String::fromInt(size(params))).concat(" and ").concat(String::fromInt(size(sizes))));
     };
-    body = if size(packs) = 1 {
-        packCopyBody(program, bounded, clone(generic), &fixed, get(&packs, 0), &key, arena)
+    body = if size(packs) >= 1 {
+        packCopyBody(classes, program, bounded, clone(generic), &fixed, &packs, &key, arena)
     } else {
         plainCopyBody(clone(generic), &params, &key, arena)
     };
