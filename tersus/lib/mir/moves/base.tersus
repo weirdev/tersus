@@ -452,6 +452,8 @@ struct MoveProgram {
     pub storage: StorageInfo,
     pub table: TypeTable,
     pub sortedTypeOrder: List<String>,
+    pub variantOwner: HashMap<String, String>,
+    pub fieldTypes: HashMap<String, List<Token>>,
     pub generics: List<FullRecord>,
     pub fns: FnTable,
     pub instances: HashMap<String, InstanceInfo>,
@@ -585,10 +587,47 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
             sortedTypeOrder.push(clone(get(&table.order, idx)));
         };
     };
+    let variantOwner: HashMap<String, String> = HashMap::new();
+    for key in &sortedTypeOrder {
+        pvo = table.decls.lookupIndex(key);
+        if pvo >= 0 {
+            d = table.decls.valueRefAt(pvo);
+            if !(*d).isStruct {
+                loopListvr = clone((*d).enumVariants);
+                for vr in &loopListvr {
+                    variantOwner.insertIfAbsent(clone(vr.name), clone(key));
+                };
+            };
+        };
+    };
+    let fieldTypes: HashMap<String, List<Token>> = HashMap::new();
+    for key in &table.order {
+        pft = table.decls.lookupIndex(key);
+        if pft >= 0 {
+            d = table.decls.valueRefAt(pft);
+            if (*d).isStruct {
+                loopListf = clone((*d).structFields);
+                for f in &loopListf {
+                    fk = clone(key).concat("\n").concat(&f.name);
+                    fieldTypes.insertIfAbsent(fk, clone(f.ty));
+                };
+            } else {
+                loopListvr = clone((*d).enumVariants);
+                for vr in &loopListvr {
+                    for f in &vr.fields {
+                        fk = clone(vr.name).concat("\n").concat(&f.name);
+                        fieldTypes.insertIfAbsent(fk, clone(f.ty));
+                    };
+                };
+            };
+        };
+    };
     return MoveProgram {
         storage: storage,
         table: table,
         sortedTypeOrder: sortedTypeOrder,
+        variantOwner: variantOwner,
+        fieldTypes: fieldTypes,
         generics: clone(program.generics),
         fns: fns,
         instances: instances,
@@ -607,18 +646,8 @@ fn ownerOf(mp: &MoveProgram, v: &String) -> String ~ {
         d = mp.table.decls.valueRefAt(p5i92);
         if (*d).isStruct { return clone(v); };
     };
-    // sortedTypeOrder is always in ascending owner name order (matching Haskell Map.toList).
-    for key in &mp.sortedTypeOrder {
-        p5i93 = mp.table.decls.lookupIndex(key);
-        if p5i93 >= 0 {
-            d = mp.table.decls.valueRefAt(p5i93);
-            if !(*d).isStruct {
-                loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
-                    if &vr.name = v { return clone(key); };
-                };
-            };
-        };
-    };
+    pvo = mp.variantOwner.lookupIndex(v);
+    if pvo >= 0 { return clone(*mp.variantOwner.valueRefAt(pvo)); };
     return "";
 };
 
@@ -1042,8 +1071,10 @@ fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
     if tag = "variant" {
         v = textAt(ty, 1);
         out = [];
-        for key in &mp.table.order {
-            p5i102 = mp.table.decls.lookupIndex(key);
+        pvo = mp.variantOwner.lookupIndex(&v);
+        if pvo >= 0 {
+            own = mp.variantOwner.valueRefAt(pvo);
+            p5i102 = mp.table.decls.lookupIndex(own);
             if p5i102 >= 0 {
                 d = mp.table.decls.valueRefAt(p5i102);
                 if !(*d).isStruct {
@@ -1328,7 +1359,8 @@ struct MoveCache {
     pub linearParts: HashMap<String, List<List<Step>>>,
     pub refContents: HashMap<String, Bool>,
     pub refFieldNames: HashMap<String, List<String>>,
-    pub copy: HashMap<String, Bool>
+    pub copy: HashMap<String, Bool>,
+    pub holdsDrop: HashMap<String, Bool>
 };
 
 fn buildMoveCache(
@@ -1344,6 +1376,7 @@ fn buildMoveCache(
     let rc: HashMap<String, Bool> = HashMap::new();
     let rfn: HashMap<String, List<String>> = HashMap::new();
     let cp: HashMap<String, Bool> = HashMap::new();
+    let hd: HashMap<String, Bool> = HashMap::new();
     for info in checkedFns {
         for lid in &info.localIds {
             p5i104 = info.locals.lookupIndex(lid);
@@ -1356,7 +1389,8 @@ fn buildMoveCache(
                     lp.insert(clone(k), linearParts(mp, linear, drops, &(*d).ty));
                     rc.insert(clone(k), referenceContentsBy(false, mp, &(*d).ty));
                     rfn.insert(clone(k), refFieldNamesUncached(mp, &(*d).ty));
-                    cp.insert(k, isCopyType(copies, mp, &(*d).ty));
+                    cp.insert(clone(k), isCopyType(copies, mp, &(*d).ty));
+                    hd.insert(k, holdsDrop(mp, drops, &(*d).ty));
                 };
             };
         };
@@ -1366,8 +1400,16 @@ fn buildMoveCache(
         linearParts: lp,
         refContents: rc,
         refFieldNames: rfn,
-        copy: cp
+        copy: cp,
+        holdsDrop: hd
     };
+};
+
+fn cachedHoldsDrop(mp: &MoveProgram, cache: &MoveCache, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    k = typeKey(ty);
+    phd = cache.holdsDrop.lookupIndex(&k);
+    if phd >= 0 { return clone(*cache.holdsDrop.valueRefAt(phd)); };
+    return holdsDrop(mp, drops, ty);
 };
 
 fn cachedMayHoldRef(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
@@ -1410,31 +1452,9 @@ fn foreignBlockType(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bo
 };
 
 fn lookupFieldInType(mp: &MoveProgram, ownerName: &String, fieldName: &String) -> Option<List<Token>> ~ {
-    p5i109 = mp.table.decls.lookupIndex(ownerName);
-    if p5i109 >= 0 {
-        d = mp.table.decls.valueRefAt(p5i109);
-        if (*d).isStruct {
-            loopListf = clone((*d).structFields); for f in &loopListf {
-                if &f.name = fieldName { return Option::Some { value: clone(f.ty) }; };
-            };
-            return Option::None;
-        };
-    };
-    for key in &mp.table.order {
-        p5i110 = mp.table.decls.lookupIndex(key);
-        if p5i110 >= 0 {
-            d = mp.table.decls.valueRefAt(p5i110);
-            if !(*d).isStruct {
-                loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
-                    if &vr.name = ownerName {
-                        for f in &vr.fields {
-                            if &f.name = fieldName { return Option::Some { value: clone(f.ty) }; };
-                        };
-                    };
-                };
-            };
-        };
-    };
+    fk = clone(ownerName).concat("\n").concat(fieldName);
+    pft = mp.fieldTypes.lookupIndex(&fk);
+    if pft >= 0 { return Option::Some { value: clone(*mp.fieldTypes.valueRefAt(pft)) }; };
     return Option::None;
 };
 
