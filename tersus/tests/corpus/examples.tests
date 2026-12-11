@@ -293,6 +293,404 @@ if answer is RecvResult::Value {
 return 0;
 
 END
+CASE examples/verified_ledger.tersus
+KIND run-eq
+EXPECT 7
+700903
+
+SOURCE 14542
+// Showcase of Tersus verified concurrency (CONCURRENCY_PROOFS.md Phases 1-5) with zero
+// unverified assumptions (`tersus assumptions` reports `No assumptions`) and zero runtime
+// overhead for ghost proofs.
+//
+// Models a multi-threaded payment settlement pipeline end to end:
+//   - Phase 1 (ghost types & ghost fn)     : zero-cost linear proof tokens (`StageToken`, `OwnedBlk`)
+//   - Phase 2 (fractional Block<T>)        : `Block::share` / `ReadSlice<Int>` / `Block::unshare`
+//                                            for race-free read sharing of a raw fee-tier table
+//   - Phase 3 (lock-ordered Mutex/RwLock)  : `OrderedMutex<Account>` (levels 1, 2) +
+//                                            `OrderedRwLock<FeeConfig>` (level 3) with `Held`
+//                                            proving no overdrafts (`balance >= 0`) and no AB/BA deadlocks
+//                                            across concurrent OS threads
+//   - Phase 4 (linear ghost obligations)   : `OblOneshot<Int>` + `MustSend<Int>` + `OblDebt`
+//                                            proving receipt delivery on every path and Chalice wait-order
+//   - Phase 5 (atomic_invariant protocols) : lock-free `AuditHandoff` transferring exclusive `Block<Int>`
+//                                            ownership across OS threads with rely-stable `observe`/`loadAfter`,
+//                                            plus monotonic `BatchEpoch` proving bounded progress via `shrinks`
+
+import std::sync::ordered { Held, OrderedMutex, OrderedRwLock };
+import std::sync::obligations { OblDebt, MustSend, OblOneshot };
+
+// ---- Phase 1: Custom zero-cost linear ghost workflow token ----
+
+ghost linear struct StageToken {
+    pub step: Int,
+};
+
+impl StageToken {
+    ghost fn begin() -> Self [{ }] [{ affirm return.step = 0; }] {
+        return Self { step: 0 };
+    };
+
+    ghost fn advance(self: Self) -> Self
+        [{ affirm self.step >= 0; affirm self.step < 4; }]
+        [{ affirm return.step = self.step + 1; }]
+    {
+        StageToken { step: s } = self;
+        return Self { step: s + 1 };
+    };
+
+    ghost fn complete(self: Self) -> Int [{ affirm self.step = 4; }] [{ }] {
+        StageToken { step: ignored } = self;
+        return 0;
+    };
+};
+
+// ---- Phase 2: Fractional Block<Int> read-sharing over a raw heap fee-tier table ----
+
+fn sumTiers(s: &ReadSlice<Int>) -> Int [{ }] [{ }] {
+    acc = 0;
+    i = 0;
+    while i < s.len [{ affirm i >= 0; affirm i <= s.len; }] shrinks s.len - i {
+        acc = acc + s.get(i);
+        i = i + 1;
+    };
+    return acc;
+};
+
+fn peakTier(s: &ReadSlice<Int>) -> Int [{ }] [{ }] {
+    if s.len = 0 { return 0; };
+    hi = s.get(0);
+    i = 1;
+    while i < s.len [{ affirm i >= 1; affirm i <= s.len; }] shrinks s.len - i {
+        v = s.get(i);
+        if v > hi { hi = v; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+fn allocFeeTiers() -> (Addr<Int>, ghost Block<Int>)
+    [{ }]
+    [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = 4;
+        affirm count(return.1) = 4;
+        affirm forall j in 0..4: filled(return.1, j) = true;
+    }]
+{
+    (p, ghost blk) = Addr::alloc(4);
+    i = 0;
+    while i < 4 [{
+        affirm i >= 0; affirm i <= 4;
+        affirm base(blk) = p; affirm whole(blk); affirm cap(blk) = 4; affirm count(blk) = i;
+        affirm forall j in 0..i: filled(blk, j) = true;
+        affirm forall j in i..4: filled(blk, j) = false;
+    }] shrinks 4 - i {
+        ghost blk = Addr::write(p, i, (i + 1) * 5, blk);
+        i = i + 1;
+    };
+    return (p, ghost blk);
+};
+
+fn inspectFeeSchedule(ghost tok: StageToken) -> (Int, ghost StageToken)
+    [{ affirm tok.step = 0; }]
+    [{ affirm return.1.step = 1; }]
+{
+    (p, ghost blk) = allocFeeTiers();
+    // Split full permission into two read-only 1/2 shares; neither reader can mutate p.
+    (ghost r1, ghost r2) = Block::share(blk, full(blk) / 2);
+    s1 = ReadSlice<Int> { addr: p, len: 4, blk: r1 };
+    s2 = ReadSlice<Int> { addr: p, len: 4, blk: r2 };
+    total = sumTiers(&s1);
+    peak = peakTier(&s2);
+    ReadSlice { addr: dA1, len: dL1, blk: r1Back } = s1;
+    ReadSlice { addr: dA2, len: dL2, blk: r2Back } = s2;
+    // Rejoin both halves to recover exclusive full permission before freeing.
+    ghost fullBlk = Block::unshare(r1Back, r2Back);
+    ghost fullBlk = Addr::dropRange(p, 0, 4, fullBlk);
+    d = Addr::free(p, fullBlk);
+    return (total + peak + d, ghost tok.advance());
+};
+
+// ---- Phase 3: Lock-ordered concurrent settlement across real OS threads ----
+
+struct Account {
+    pub balance: Int,
+} invariant [{ affirm balance >= 0; }];
+
+impl Clone for Account { };
+impl Copy for Account { };
+
+struct FeeConfig {
+    pub feePerTx: Int,
+} invariant [{ affirm feePerTx > 0; }];
+
+impl Clone for FeeConfig { };
+impl Copy for FeeConfig { };
+
+struct Ledger {
+    pub escrow: OrderedMutex<Account>,     // lock level 1
+    pub merchant: OrderedMutex<Account>,   // lock level 2
+    pub config: OrderedRwLock<FeeConfig>,  // lock level 3
+};
+
+// Strictly ascending lock acquisition (1 -> 2 -> 3) and LIFO unlock (3 -> 2 -> 1).
+fn settleOne(ledger: &Ledger, amount: Int, ghost held: Held) -> ghost Held
+    [{
+        affirm amount > 0;
+        affirm held.maxLevel = 0;
+        affirm ledger.escrow.level > 0;
+        affirm ledger.merchant.level > ledger.escrow.level;
+        affirm ledger.config.level > ledger.merchant.level;
+    }]
+    [{ affirm return.maxLevel = 0; }] ~
+{
+    (gEsc, ghost h1) = ledger.escrow.lock(ghost held);
+    (gMer, ghost h2) = ledger.merchant.lock(ghost h1);
+    (gCfg, ghost h3) = ledger.config.readLock(ghost h2);
+    esc = ledger.escrow.get(&gEsc);
+    mer = ledger.merchant.get(&gMer);
+    fee = ledger.config.readGet(&gCfg).feePerTx;
+    if esc.balance >= amount && amount > fee {
+        d1 = ledger.escrow.set(&gEsc, Account { balance: esc.balance - amount });
+        d2 = ledger.merchant.set(&gMer, Account { balance: mer.balance + (amount - fee) });
+    };
+    ghost h2b = ledger.config.readUnlock(gCfg, ghost h3);
+    ghost h1b = ledger.merchant.unlock(gMer, ghost h2b);
+    return ledger.escrow.unlock(gEsc, ghost h1b);
+};
+
+fn settleBatch(ledger: &Ledger, count: Int, amount: Int) -> Int
+    [{ affirm count >= 0; affirm amount > 0; }]
+    [{ }] ~
+{
+    if !(ledger.escrow.level > 0 && ledger.merchant.level > ledger.escrow.level && ledger.config.level > ledger.merchant.level) {
+        return 0;
+    };
+    ghost h = Held::empty();
+    i = 0;
+    while i < count [{ affirm i >= 0; affirm i <= count; affirm h.maxLevel = 0; }] shrinks count - i {
+        ghost h = settleOne(ledger, amount, ghost h);
+        i = i + 1;
+    };
+    ghost done = h.finish();
+    return count;
+};
+
+fn runSettlement(ghost tok: StageToken) -> (Int, Int, ghost StageToken)
+    [{ affirm tok.step = 1; }]
+    [{ affirm return.2.step = 2; }] ~
+{
+    ledger = Ledger {
+        escrow: OrderedMutex::new(Account { balance: 1000 }, 1),
+        merchant: OrderedMutex::new(Account { balance: 100 }, 2),
+        config: OrderedRwLock::new(FeeConfig { feePerTx: 2 }, 3),
+    };
+    // Run 60 settlements on a spawned OS thread concurrently with 40 on the main thread
+    // (100 transfers of 10 each with fee 2 -> escrow = 0, merchant = 100 + 100 * 8 = 900).
+    f = fn() -> Int ~ => settleBatch(&ledger, 60, 10);
+    t = Thread::spawn(&f);
+    cMain = settleBatch(&ledger, 40, 10);
+    cWorker = t.join();
+
+    ghost h0 = Held::empty();
+    (gEsc, ghost h1) = ledger.escrow.lock(ghost h0);
+    (gMer, ghost h2) = ledger.merchant.lock(ghost h1);
+    escBal = ledger.escrow.get(&gEsc).balance;
+    merBal = ledger.merchant.get(&gMer).balance;
+    ghost h1b = ledger.merchant.unlock(gMer, ghost h2);
+    ghost h0b = ledger.escrow.unlock(gEsc, ghost h1b);
+    ghost done = h0b.finish();
+    return (escBal, merBal + (cMain + cWorker - 100), ghost tok.advance());
+};
+
+// ---- Phase 4: Obligation-tracked receipt delivery across OS threads ----
+
+// Terminating (no `~`): MustSend<Int> linearity forces delivery on every code path.
+fn emitReceipt(ch: &OblOneshot<Int>, settledAmount: Int, ghost obl: MustSend<Int>) -> Int
+    [{ affirm obl.chId = Addr::toInt(ch.data); affirm obl.level = ch.level; }]
+    [{ }]
+{
+    if settledAmount < 0 {
+        return ch.send(0, ghost obl);
+    };
+    return ch.send(settledAmount, ghost obl);
+};
+
+fn awaitReceipt(ch: &OblOneshot<Int>) -> Int [{ }] [{ }] ~ {
+    if ch.level <= 0 { return 0; };
+    ghost h0 = Held::empty();
+    ghost d0 = OblDebt::empty();
+    (val, ghost h1, ghost d1) = ch.recv(ghost h0, ghost d0);
+    ghost dh = h1.finish();
+    ghost dd = d1.finish();
+    return val;
+};
+
+fn deliverReceipt(settledAmount: Int, ghost tok: StageToken) -> (Int, ghost StageToken)
+    [{ affirm tok.step = 2; }]
+    [{ affirm return.1.step = 3; }] ~
+{
+    (receiptCh, ghost mustSend) = OblOneshot::new(0, 10);
+    f = fn() -> Int ~ => awaitReceipt(&receiptCh);
+    t = Thread::spawn(&f);
+    ds = emitReceipt(&receiptCh, settledAmount, ghost mustSend);
+    got = t.join();
+    return (got + ds, ghost tok.advance());
+};
+
+// ---- Phase 5: Lock-free audit snapshot handoff & monotonic batch epoch ----
+
+ghost linear struct OwnedBlk {
+    pub blk: Block<Int>,
+};
+
+pred auditStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 2;
+    affirm old = 0 => new <= 1;
+}];
+
+atomic_invariant AuditHandoff(state: Int, p: Addr<Int>, e0: Addr<Int>, e2: Addr<Int>, ghost slot: OwnedBlk) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm start(slot.blk) = 0;
+        affirm cap(slot.blk) = extent(origin(slot.blk));
+        affirm frac(slot.blk) = full(slot.blk);
+        affirm state = 0 => base(slot.blk) = e0;
+        affirm state = 0 => cap(slot.blk) = 0;
+        affirm state = 0 => count(slot.blk) = 0;
+        affirm state = 2 => base(slot.blk) = e2;
+        affirm state = 2 => cap(slot.blk) = 0;
+        affirm state = 2 => count(slot.blk) = 0;
+        affirm state = 1 => base(slot.blk) = p;
+        affirm state = 1 => cap(slot.blk) = 1;
+        affirm state = 1 => count(slot.blk) = 1;
+        affirm state = 1 => filled(slot.blk, 0) = true;
+    }];
+    monotonic step [{ affirm auditStep(old, new); }];
+};
+
+pred epochStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 3;
+}];
+
+atomic_invariant BatchEpoch(state: Int) {
+    invariant [{ affirm state >= 0; affirm state <= 3; }];
+    monotonic step [{ affirm epochStep(old, new); }];
+};
+
+fn publishAudit(h: &AuditHandoff, total: Int, ghost blk: Block<Int>) -> Int
+    [{ affirm base(blk) = h.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }]
+    [{ }]
+{
+    ghost blk = Addr::write(h.p, 0, total, blk);
+    ghost dep = AuditHandoffState { state: 1, p: h.p, e0: h.e0, e2: h.e2, slot: OwnedBlk { blk: blk } };
+    (ok, cur, ghost prev) = atomic(h) { h.cas(0, 1, dep) };
+    AuditHandoffState { state: ps, p: pp, e0: pe0, e2: pe2, slot: back } = prev;
+    OwnedBlk { blk: b } = back;
+    if ok { return Addr::free(h.e0, b); };
+    ghost b = Addr::dropValue(h.p, 0, b);
+    return Addr::free(h.p, b);
+};
+
+fn archiveAudit(h: &AuditHandoff, ghost eb2: Block<Int>) -> Int
+    [{ affirm base(eb2) = h.e2; affirm whole(eb2); affirm cap(eb2) = 0; affirm count(eb2) = 0; }]
+    [{ }]
+{
+    ghost dep = AuditHandoffState { state: 2, p: h.p, e0: h.e0, e2: h.e2, slot: OwnedBlk { blk: eb2 } };
+    (ok, cur, ghost prev) = atomic(h) { h.cas(1, 2, dep) };
+    AuditHandoffState { state: ps, p: pp, e0: pe0, e2: pe2, slot: got } = prev;
+    OwnedBlk { blk: blk } = got;
+    if ok {
+        val = Addr::get(h.p, 0, blk);
+        ghost blk = Addr::dropValue(h.p, 0, blk);
+        d = Addr::free(h.p, blk);
+        return val + d;
+    };
+    d = Addr::free(h.e2, blk);
+    return 0 - 1 + d;
+};
+
+fn waitAuditPublished(h: &AuditHandoff) -> Int [{ }] [{ affirm return >= 1; affirm return <= 2; }] ~ {
+    cur = atomic(h) { h.load() };
+    while cur < 1 [{ affirm cur >= 0; affirm cur <= 2; }] ~ {
+        d = intrinsic::spinHint();
+        cur = atomic(h) { h.load() };
+    };
+    return cur;
+};
+
+fn cleanupAudit(h: AuditHandoff) -> Int [{ }] [{ }] {
+    p = h.p;
+    e0 = h.e0;
+    e2 = h.e2;
+    (fs, ghost fst) = h.intoInner();
+    AuditHandoffState { state: s, p: sp, e0: se0, e2: se2, slot: fslot } = fst;
+    OwnedBlk { blk: fblk } = fslot;
+    if fs = 2 { return Addr::free(e2, fblk); };
+    if fs = 0 { return Addr::free(e0, fblk); };
+    ghost fblk = Addr::dropValue(p, 0, fblk);
+    return Addr::free(p, fblk);
+};
+
+// Bounded progress (◇ state = 3) proved via shrinks 3 - cur.
+fn closeBatchEpoch(ep: &BatchEpoch) -> Int [{ }] [{ affirm return = 3; }] {
+    (cur, ghost obs) = atomic(ep) { ep.observe() };
+    while cur < 3 [{ affirm cur >= 0; affirm cur <= 3; }] shrinks 3 - cur {
+        (ok, prev) = atomic(ep) { ep.cas(cur, cur + 1) };
+        if ok {
+            cur = cur + 1;
+        } else {
+            next = atomic(ep) { ep.loadAfter(&obs) };
+            if next > cur { cur = next; } else { cur = cur + 1; };
+        };
+    };
+    return cur;
+};
+
+fn runAuditAndClose(auditAmount: Int, ghost tok: StageToken) -> (Int, ghost StageToken)
+    [{ affirm tok.step = 3; }]
+    [{ affirm return.1.step = 4; }] ~
+{
+    (p, ghost blk) = Addr::alloc(1);
+    (e0, ghost eb0) = Addr::alloc(0);
+    (e2, ghost eb2) = Addr::alloc(0);
+    ghost init = AuditHandoffState { state: 0, p: p, e0: e0, e2: e2, slot: OwnedBlk { blk: eb0 } };
+    handoff = AuditHandoff::new(0, p, e0, e2, init);
+    (s0, ghost obs0) = atomic(handoff) { handoff.observe() };
+
+    f = fn() -> Int ~ => waitAuditPublished(&handoff);
+    t = Thread::spawn(&f);
+    dp = publishAudit(&handoff, auditAmount, blk);
+    seen = t.join();
+    archived = archiveAudit(&handoff, eb2);
+    sEnd = atomic(handoff) { handoff.loadAfter(&obs0) };
+    affirm sEnd >= s0;
+    affirm sEnd <= 2;
+    df = cleanupAudit(handoff);
+
+    ep = BatchEpoch::new(0);
+    finalEpoch = closeBatchEpoch(&ep);
+    return (archived + finalEpoch + dp + df + (seen - 1) + (sEnd - 2), ghost tok.advance());
+};
+
+// ---- End-to-end verified settlement pipeline ----
+
+ghost tok = StageToken::begin();
+(feeMetric, ghost tok) = inspectFeeSchedule(ghost tok);       // 50 + 20 = 70
+(escBal, merBal, ghost tok) = runSettlement(ghost tok);       // escBal = 0, merBal = 900
+(receiptVal, ghost tok) = deliverReceipt(merBal, ghost tok);  // 900
+(auditOut, ghost tok) = runAuditAndClose(receiptVal, ghost tok); // 900 + 3 = 903
+ghost done = tok.complete();
+
+// 70 * 10000 + 0 * 1000 + 903 = 700903
+return feeMetric * 10000 + escBal * 1000 + auditOut;
+
+END
 CASE examples/futures.tersus
 KIND run-eq
 EXPECT 5
