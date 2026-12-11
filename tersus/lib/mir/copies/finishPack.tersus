@@ -16,6 +16,45 @@ struct PackCfg { pub blocks: List<FullBlock>, pub locals: List<FullRecord>, pub 
 struct PackRows { pub arena: List<AstNode>, pub rows: List<List<Token>>, pub hasChecks: Bool };
 fn packSliceName() -> String ~ { return "<$packslice>"; };
 fn packConsName() -> String ~ { return "<$packcons>"; };
+fn tupleEmptyName() -> String ~ { return "<$tuple empty>"; };
+fn tupleConsName() -> String ~ { return "<$tuple cons>"; };
+
+fn isPackTupleTokens(ty: &List<Token>) -> Option<String> ~ {
+    if size(ty) >= 6 && wordIs(ty, 0, "named") && textAt(ty, 1) = "$packtuple" && wordIs(ty, 2, "1") && wordIs(ty, 3, "type") && wordIs(ty, 4, "param") {
+        return Option::Some { value: textAt(ty, 5) };
+    };
+    return Option::None;
+};
+
+fn replacePackTupleType(list: &String, ty: &List<Token>) -> List<Token> ~ {
+    rp = isPackTupleTokens(ty);
+    if rp is Option::Some {
+        rpv = (rp as Option::Some).value;
+        return listType(list, &rpv);
+    };
+    return clone(ty);
+};
+
+fn rewritePackTupleRow(row: &List<Token>) -> List<Token> ~ {
+    if size(row) > 3 && wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") && textAt(row, 3) = tupleConsName() {
+        out = clone(row);
+        out.set(3, name(packConsName()));
+        return out;
+    };
+    return clone(row);
+};
+
+fn tupleEmpty(list: &String, arena: List<AstNode>) -> PackStub ~ {
+    t = stubTerms(arena);
+    req = addValidationBlock(clone(t.arena), []);
+    sz = sizeTerm(req.arena, t.ret, true);
+    eq0 = relation(sz.arena, 0, sz.id, t.zero);
+    ens = addValidationBlock(eq0.arena, [eq0.id]);
+    ty = listType(list, "..S");
+    locals = [localDecl(0, false, "", &ty)];
+    fun = makePackStub(tupleEmptyName(), &ty, [], ["..S"], [], req.id, ens.id, [], locals);
+    return PackStub { fun: fun, arena: ens.arena };
+};
 fn idsTokens(xs: &List<Int>) -> List<Token> ~ {
     out = [intToken(size(xs))]; for x in xs { out.push(intToken(x)); }; return out;
 };
@@ -325,17 +364,39 @@ fn packGeneric(list: &String, fun: FullFunction, arena: List<AstNode>, bounded: 
         return packContract(list, fun, arena, result);
     };
     loops = packLoops(&bounded.tokens); locals = []; blocks = []; nextLocal = 1; nextBlock = 1;
+    header = clone(fun.header);
+    returnsPackTuple = false;
+    retAt = intsEnd(&header, 3) + 1;
+    if wordIs(&header, retAt, "some") {
+        retEnd = typeEnd(&header, retAt + 1);
+        retTy = sliceTokens(&header, retAt + 1, retEnd);
+        rpRet = isPackTupleTokens(&retTy);
+        if rpRet is Option::Some {
+            returnsPackTuple = true;
+            rpv = (rpRet as Option::Some).value;
+            newRet = listType(list, &rpv);
+            header = appendTokens(appendTokens(sliceTokens(&header, 0, retAt + 1), &newRet), sliceTokens(&header, retEnd, size(&header)));
+        };
+    };
     for l in &fun.locals {
         id = integerAt(&l.tokens, 1).unwrapOr(0); if id >= nextLocal { nextLocal = id + 1; };
+        ltAt = localTypeAt(&l.tokens);
         if id = pack.id {
-            row = appendTokens(sliceTokens(&l.tokens, 0, localTypeAt(&l.tokens)), &pack.listType);
+            row = appendTokens(sliceTokens(&l.tokens, 0, ltAt), &pack.listType);
             locals.push(FullRecord { name: clone(l.name), tokens: row });
-        } else { locals.push(clone(l)); };
+        } else {
+            lty = sliceTokens(&l.tokens, ltAt, size(&l.tokens));
+            nlty = replacePackTupleType(list, &lty);
+            row = appendTokens(sliceTokens(&l.tokens, 0, ltAt), &nlty);
+            locals.push(FullRecord { name: clone(l.name), tokens: row });
+        };
     };
     for b in &fun.blocks { if b.id >= nextBlock { nextBlock = b.id + 1; }; };
     cfg = PackCfg { blocks: blocks, locals: locals, nextLocal: nextLocal, nextBlock: nextBlock, tops: HashMap::new() };
     for b in &fun.blocks {
-        r = packGhosts(arena, &pack, &loops, &b.lines); arena = r.arena;
+        rwLines = [];
+        for ln in &b.lines { rwLines.push(rewritePackTupleRow(ln)); };
+        r = packGhosts(arena, &pack, &loops, &rwLines); arena = r.arena;
         cfg = forwardPack(cfg, FullBlock { id: b.id, lines: r.rows }, &pack, originals, fnIndex);
     };
     for lp in &loops { cfg = topOf(cfg, lp); };
@@ -375,7 +436,20 @@ fn packGeneric(list: &String, fun: FullFunction, arena: List<AstNode>, bounded: 
             spec.set(at, intToken(r.id)); arena = r.arena;
         };
     };
-    fun = FullFunction { spec: spec, blocks: orderBlocks(cfg.blocks), locals: cfg.locals, loops: ordered, ..fun };
+    if returnsPackTuple && size(spec) > 4 {
+        ensId = integerAt(&spec, 4).unwrapOr(0);
+        ensItems = validationBlockItems(&arena, ensId);
+        retAtom = addAtom(arena, "return", true);
+        retSz = sizeTerm(retAtom.arena, retAtom.id, true);
+        pkAtom = addAtom(retSz.arena, clone(pack.packName), true);
+        pkSz = sizeTerm(pkAtom.arena, pkAtom.id, true);
+        eqLen = relation(pkSz.arena, 0, retSz.id, pkSz.id);
+        ensItems.push(eqLen.id);
+        newEns = addValidationBlock(eqLen.arena, &ensItems);
+        spec.set(4, intToken(newEns.id));
+        arena = newEns.arena;
+    };
+    fun = FullFunction { header: header, spec: spec, blocks: orderBlocks(cfg.blocks), locals: cfg.locals, loops: ordered, ..fun };
     return packContract(list, fun, arena, cfg.nextLocal);
 };
 
