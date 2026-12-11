@@ -1,10 +1,10 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValue, AstValueField, AstValueFields, AstValues };
 import data::codec::codec { Size, Type, catStrings, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
-import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
+import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::derive { collectDeriveParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
-import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, typeCtors, unrefOf };
+import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, tupleType, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
@@ -12,7 +12,7 @@ import elaborate::records { NativeFn, childRefs, codecRegion, codecRegionAt, cod
 import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
-import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rParam, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
+import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rParam, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
@@ -1015,7 +1015,7 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
 fn wrapFnArgs(st: St, tm: &Template, pts: &List<Int>, inferred: &List<TE>) -> St ~ {
     args = clone(inferred);
     for b in &tm.bounds {
-        if isFnTraitName(&b.n) && !isPackTypeName(&b.p) {
+        if isFnTraitName(&b.n) && !isWholePackName(&b.p) {
             found = 0 - 1;
             i = 0;
             while i < size(tm.ptys) && i < size(args) [{ affirm i >= 0; affirm i <= size(tm.ptys); affirm i <= size(args); }] shrinks size(tm.ptys) - i {
@@ -2213,7 +2213,8 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
         if size(inferred) < fixed {
             return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes at least "), intText(fixed)), " arguments, got "), intText(size(inferred))));
         };
-        PackedTemplate { st: packedSt, tm: packedTm } = packTemplate(st, &tm, packAt, size(inferred) - fixed);
+        PackedTemplate { st: packedSt, tm: packedTm } = packTemplate(st, &tm, packAt, size(inferred) - fixed, forwardAt >= 0);
+        if packedSt.status != 0 { return packedSt; };
         st = packedSt;
         tm = packedTm;
     };
@@ -2262,11 +2263,29 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
         // (the copy a forward names has the caller's pack in place of the element standing for it, given as the pack and the
         // bounds of the part forwarded: `g[K, '..T]` with the parameters `rest`, `rest lo` and `rest hi`)
         packTy = scopeLookup(&st, &st.pack);
+        repSuffix = "";
+        rHash = indexOfByteIn(&st.forwardRep, 35);
+        rAt = indexOfByteIn(&st.forwardRep, 64);
+        if rHash >= 0 && rHash < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rHash, size(st.forwardRep.bytes)); }
+        else if rAt >= 0 && rAt < size(st.forwardRep.bytes) { repSuffix = st.forwardRep.slice(rAt, size(st.forwardRep.bytes)); };
         refTypes = [];
         for c in &concrete {
             st = zonk(st, c);
             cz = st.ty;
-            if kindOf(&st, cz) = 12 && tyAt(&st, cz).name = st.forwardRep { refTypes.push(packTy); } else { refTypes.push(cz); };
+            cx = tyAt(&st, cz);
+            if cx.kind = 12 && cx.name = st.forwardRep {
+                refTypes.push(packTy);
+            } else if cx.kind = 12 && size(repSuffix.bytes) > 0 && size(repSuffix.bytes) <= size(cx.name.bytes) && cx.name.endsWith(&repSuffix) {
+                baseRp = cx.name.slice(0, size(cx.name.bytes) - size(repSuffix.bytes));
+                if indexIn(&st.packTuples.results, &baseRp) >= 0 {
+                    st = addTy(st, Ty { kind: 12, name: baseRp, args: [], n: 0, flag: false, sizes: [], types: [] });
+                    refTypes.push(st.ty);
+                } else {
+                    refTypes.push(cz);
+                };
+            } else {
+                refTypes.push(cz);
+            };
         };
         st = simpleTy(st, 0);
         intTy = st.ty;
@@ -2298,6 +2317,31 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
     sizeArgs = clone(st.tes);
     st = zonk(st, result);
     resultTy = st.ty;
+    fwdLoStr = "";
+    if forwardAt >= 0 && isPackTupleTy(&st, resultTy) {
+        rInner = resolve(&st, argAt(&st, resultTy, 0));
+        rIx = tyAt(&st, rInner);
+        rHash2 = indexOfByteIn(&st.forwardRep, 35);
+        rAt2 = indexOfByteIn(&st.forwardRep, 64);
+        repSuf2 = "";
+        if rHash2 >= 0 && rHash2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rHash2, size(st.forwardRep.bytes)); }
+        else if rAt2 >= 0 && rAt2 < size(st.forwardRep.bytes) { repSuf2 = st.forwardRep.slice(rAt2, size(st.forwardRep.bytes)); };
+        if rIx.kind = 12 && size(repSuf2.bytes) > 0 && size(repSuf2.bytes) <= size(rIx.name.bytes) && rIx.name.endsWith(&repSuf2) {
+            baseRp2 = rIx.name.slice(0, size(rIx.name.bytes) - size(repSuf2.bytes));
+            if indexIn(&st.packTuples.results, &baseRp2) >= 0 {
+                st = addTy(st, Ty { kind: 12, name: baseRp2, args: [], n: 0, flag: false, sizes: [], types: [] });
+                rpTyId = st.ty;
+                st = namedTy(st, "$packtuple", [rpTyId]);
+                resultTy = st.ty;
+            };
+        };
+        if st.forwardLo < 0 {
+            fwdLoStr = "0";
+        } else {
+            litLo = intLiteral(&st, st.forwardLo);
+            if litLo.ok { fwdLoStr = intText(litLo.value); };
+        };
+    };
     all = clone(args);
     if forwardAt >= 0 {
         // (the pack, then the bounds of the part of it forwarded: 0 and size(args) for all of it)
@@ -2335,7 +2379,9 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
     functNode = st.nid;
     argNodes = nodesOf(&all);
     st = emitCall(st, functNode, &argNodes);
-    return typed(st, st.nid, resultTy, &all);
+    callNodeId = st.nid;
+    if size(fwdLoStr.bytes) > 0 { st = recordPackTupleNodeLo(st, callNodeId, fwdLoStr); };
+    return typed(st, callNodeId, resultTy, &all);
 };
 
 // The parameter of a function with bounds whose type is a pack of types (`args: ..T` or `args: &..T`), or -1
@@ -2350,18 +2396,88 @@ fn packParameter(st: &St, tm: &Template) -> Int ~ {
     return 0 - 1;
 };
 
+fn mentionsPackTuple(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 4 && x.name = "$packtuple" { return true; };
+    for a in &x.args { if mentionsPackTuple(st, a) { return true; }; };
+    return false;
+};
+
+fn substPackBoundArg(st: St, t: Int, resultPacks: &List<String>, k: Int) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 12 && indexIn(resultPacks, &x.name) >= 0 {
+        return addTy(st, Ty { kind: 12, name: catStrings(catStrings(clone(x.name), "#"), intText(k)), args: [], n: 0, flag: false, sizes: [], types: [] });
+    };
+    if size(x.args) = 0 { return withTy(st, r); };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = substPackBoundArg(st, a, resultPacks, k);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
+fn expandPackReturnTy(st: St, t: Int, resultPacks: &List<String>, n: Int, forwarding: Bool) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 4 && x.name = "$packtuple" && size(x.args) = 1 {
+        inner = tyAt(&st, resolve(&st, nth(&x.args, 0)));
+        if inner.kind = 12 && indexIn(resultPacks, &inner.name) >= 0 {
+            if forwarding {
+                st = addTy(st, Ty { kind: 12, name: catStrings(clone(inner.name), "#0"), args: [], n: 0, flag: false, sizes: [], types: [] });
+                rp0 = st.ty;
+                return namedTy(st, "$packtuple", [rp0]);
+            };
+            parts = [];
+            k = 0;
+            while k < n [{ affirm k >= 0; }] ~ {
+                st = addTy(st, Ty { kind: 12, name: catStrings(catStrings(clone(inner.name), "#"), intText(k)), args: [], n: 0, flag: false, sizes: [], types: [] });
+                parts.push(st.ty);
+                k = k + 1;
+            };
+            return tupleType(st, &parts);
+        };
+    };
+    if size(x.args) = 0 { return withTy(st, r); };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = expandPackReturnTy(st, a, resultPacks, n, forwarding);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
 // A variadic function as a call with n arguments in its pack sees it: the pack's parameter is n parameters `args 0` ... of the
 // element types `..T#0` ..., each with the bounds of the pack, which a call meets for each argument (with the others' types
-// worked out with them: `..S: Sequence<E>` gives every argument one E)
-fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int) -> PackedTemplate ~ {
+// worked out with them: `..S: Sequence<E>` gives every argument one E; `..F: FnOnce() -> ..R` pairs `..F#k` with `..R#k`)
+fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int, forwarding: Bool) -> PackedTemplate ~ {
     if packAt < 0 || packAt >= size(tm.ptys) || packAt >= size(tm.params) { return PackedTemplate { st: st, tm: clone(tm) }; };
+    if !forwarding && n > 32 && mentionsPackTuple(&st, tm.rty) {
+        return PackedTemplate { st: typeError(st, "a pack tuple has at most 32 parts"), tm: clone(tm) };
+    };
     packTy = tyAt(&st, get(tm.ptys, packAt));
     lent = packTy.kind = 10;
     if lent { packTy = tyAt(&st, nth(&packTy.args, 0)); };
     packName = clone(packTy.name);
     packParam = clone(get(tm.params, packAt));
+    resultPacks = [];
     types = [];
-    for t in &tm.types { if t != packName { types.push(clone(t)); }; };
+    for t in &tm.types {
+        if t = packName {
+        } else if isWholePackName(t) {
+            resultPacks.push(clone(t));
+        } else {
+            types.push(clone(t));
+        };
+    };
     elementParams = [];
     elementTypes = [];
     k = 0;
@@ -2373,6 +2489,13 @@ fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int) -> PackedTemplate ~ 
         elementTypes.push(st.ty);
         elementParams.push(catStrings(catStrings(clone(packParam), " "), intText(k)));
         k = k + 1;
+    };
+    for rp in &resultPacks {
+        k = 0;
+        while k < n [{ affirm k >= 0; }] ~ {
+            types.push(catStrings(catStrings(clone(rp), "#"), intText(k)));
+            k = k + 1;
+        };
     };
     params = [];
     ptys = [];
@@ -2388,16 +2511,31 @@ fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int) -> PackedTemplate ~ 
         i = i + 1;
     };
     bounds = [];
-    for b in &tm.bounds { if b.p != packName { bounds.push(clone(b)); }; };
+    for b in &tm.bounds { if b.p != packName && indexIn(&resultPacks, &b.p) < 0 { bounds.push(clone(b)); }; };
     k = 0;
     while k < n [{ affirm k >= 0; }] ~ {
         for b in &tm.bounds {
-            if b.p = packName { bounds.push(BoundInfo { p: catStrings(catStrings(clone(packName), "#"), intText(k)), n: clone(b.n), ts: clone(b.ts) }); };
+            if b.p = packName || indexIn(&resultPacks, &b.p) >= 0 {
+                bts = clone(b.ts);
+                if size(&resultPacks) > 0 {
+                    bts = [];
+                    for arg in &b.ts {
+                        st = substPackBoundArg(st, arg, &resultPacks, k);
+                        bts.push(st.ty);
+                    };
+                };
+                bounds.push(BoundInfo { p: catStrings(catStrings(clone(b.p), "#"), intText(k)), n: clone(b.n), ts: bts });
+            };
         };
         k = k + 1;
     };
+    rty = tm.rty;
+    if size(&resultPacks) > 0 && mentionsPackTuple(&st, rty) {
+        st = expandPackReturnTy(st, rty, &resultPacks, n, forwarding);
+        rty = st.ty;
+    };
     base = clone(tm);
-    return PackedTemplate { st: st, tm: Template { bounds: bounds, params: params, ptys: ptys, types: types, ..base } };
+    return PackedTemplate { st: st, tm: Template { bounds: bounds, params: params, ptys: ptys, rty: rty, types: types, ..base } };
 };
 
 // How a bound's type parameter is named in a message: an element of a pack by the argument it is (`T (argument 2, Point)`)

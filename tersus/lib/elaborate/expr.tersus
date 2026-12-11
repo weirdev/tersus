@@ -7,7 +7,7 @@ import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInf
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, instanceName, intText, isRegion, isSize, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, parameterOwner, parametersClone, productFits, rLocal, rParam, rSystem, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
+import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
 import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, implFunctionName, isClosureExpr, isClosureValue, ownerOfValue, pairKey, ownerThroughTrait, primitiveTraitCall, resolveAssociated, synthesizeClosure, templateCall, traitArguments, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
@@ -150,6 +150,17 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         return inferBlock(st, a.xs, a.e, wanted, returning, context, 0 - 1);
     };
     c = callOf(st, e);
+    if isPackTupleTy(&st, wanted) && c.ok && c.key = "Ctor" && size(c.args) = 0 {
+        rec = builtinRecord(st, builtinHead(st, c.head));
+        if rec is AstBuiltin::Ctor && nameText(&st.nodes, (rec as AstBuiltin::Ctor).n) = "Tuple0" {
+            st = emitVar(st, "<$tuple empty>");
+            noArgs = [];
+            st = emitCall(st, st.nid, &noArgs);
+            st = recordPackTupleNodeLo(st, st.nid, "$empty");
+            noTes = [];
+            return typed(st, st.nid, wanted, &noTes);
+        };
+    };
     if isListTy(st, wanted) && c.ok && headKey(st, c.head) = "ListPush" && size(c.args) = 2 && listBuilt(&st, get(c.args, 0)) {
         st = inferExpected(st, "argument 1 of push", wanted, get(c.args, 0), false);
         if st.status != 0 { return st; };
@@ -502,13 +513,64 @@ fn packIndexFolds(st: &St, e: Int) -> Bool ~ {
 // The type of an element of the pack (`..T#k` for get(args, k), `..T@n` for any other): a type parameter with the pack's bounds
 fn elementTypeNamed(st: St, name: String) -> St ~ { return elementTypeNamedAs(st, name, ""); };
 
+fn packElementSuffix(name: &String) -> String ~ {
+    h = indexOfByteIn(name, 35);
+    if h >= 0 && h < size(name.bytes) { return name.slice(h, size(name.bytes)); };
+    a = indexOfByteIn(name, 64);
+    if a >= 0 && a < size(name.bytes) { return name.slice(a, size(name.bytes)); };
+    return "";
+};
+
+fn substResultPackTy(st: St, t: Int, results: &List<String>, suffix: &String) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 12 && indexIn(results, &x.name) >= 0 {
+        elemRp = catStrings(clone(x.name), clone(suffix));
+        st = addTy(st, Ty { kind: 12, name: clone(elemRp), args: [], n: 0, flag: false, sizes: [], types: [] });
+        elemTy = st.ty;
+        if indexIn(&st.packElements, &elemRp) < 0 {
+            st.packElements.push(clone(elemRp));
+            st.packElementTexts.push("");
+            bounds = clone(st.packBounds);
+            for b in &bounds {
+                if b.p = x.name { st = boundAsImpl(st, &elemRp, elemTy, &b.n, &b.ts); };
+            };
+        };
+        return withTy(st, elemTy);
+    };
+    if size(x.args) = 0 { return withTy(st, r); };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = substResultPackTy(st, a, results, suffix);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
 fn elementTypeNamedAs(st: St, name: String, text: String) -> St ~ {
     st = addTy(st, Ty { kind: 12, name: clone(name), args: [], n: 0, flag: false, sizes: [], types: [] });
     t = st.ty;
     if indexIn(&st.packElements, &name) >= 0 { return withTy(st, t); };
     st.packElements.push(clone(name)); st.packElementTexts.push(text);
     bounds = clone(st.packBounds);
-    for b in &bounds { st = boundAsImpl(st, &name, t, &b.n, &b.ts); };
+    results = clone(st.packTuples.results);
+    suffix = packElementSuffix(&name);
+    for b in &bounds {
+        if b.p = st.packType {
+            bts = clone(b.ts);
+            if size(&results) > 0 && size(suffix.bytes) > 0 {
+                bts = [];
+                for arg in &b.ts {
+                    st = substResultPackTy(st, arg, &results, &suffix);
+                    bts.push(st.ty);
+                };
+            };
+            st = boundAsImpl(st, &name, t, &b.n, &bts);
+        };
+    };
     return withTy(st, t);
 };
 
@@ -824,7 +886,64 @@ fn inferPlaceCall(st: St, e: Int, c: Call) -> St ~ {
     return inferNamedCall(st, e, c.head, &c.args, &c.callee, &c.key);
 };
 
+fn inferTupleCons(st: St, args: &List<Int>) -> St ~ {
+    if size(args) != 2 { return typeError(st, "pack tuple spread (e, ..t) expects a head and a tail"); };
+    if size(st.pack.bytes) = 0 { return typeError(st, "(e, ..t) can only be used inside a variadic function"); };
+    st = inferExpr(st, nth(args, 0));
+    if st.status != 0 { return st; };
+    headTE = clone(st.te);
+    st = inferExpr(st, nth(args, 1));
+    if st.status != 0 { return st; };
+    tailTE = clone(st.te);
+    st = zonk(st, teHead(&tailTE));
+    tailTy = st.ty;
+    if !isPackTupleTy(&st, tailTy) {
+        return typeError(st, "..t in (e, ..t) must be a pack tuple (..R)");
+    };
+    rpTy = tyAt(&st, resolve(&st, argAt(&st, tailTy, 0)));
+    rpName = clone(rpTy.name);
+    st = zonk(st, teHead(&headTE));
+    headTy = st.ty;
+    hx = tyAt(&st, headTy);
+    hashPrefix = catStrings(clone(rpName), "#");
+    if hx.kind != 12 || !hx.name.startsWith(&hashPrefix) || size(hashPrefix.bytes) > size(hx.name.bytes) {
+        return typeError(st, catStrings("the leading element of (e, ..t) must come from a fixed numeric index of ", rpName));
+    };
+    tailLo = packTupleNodeLo(&st, tailTE.node);
+    if size(tailLo.bytes) = 0 && isVar(&st, tailTE.node) { tvn = varName(&st, tailTE.node); tailLo = packTupleVarLo(&st, &tvn); };
+    if size(tailLo.bytes) = 0 {
+        return typeError(st, "the tail ..t of (e, ..t) must come from () or a slice with a fixed starting index");
+    };
+    headIdxStr = hx.name.slice(size(hashPrefix.bytes), size(hx.name.bytes));
+    headLo = clone(headIdxStr);
+    if tailLo != "$empty" {
+        // Check exact numeric alignment: head index k must immediately precede tail start k + 1
+        kv = 0;
+        allDig = size(headIdxStr.bytes) > 0;
+        for b in &headIdxStr.bytes {
+            c = toInt(b);
+            if c < 48 || c > 57 { allDig = false; } else { kv = kv * 10 + (c - 48); };
+        };
+        if !allDig {
+            return typeError(st, catStrings("the leading element of (e, ..t) must come from a fixed numeric index of ", rpName));
+        };
+        wantLo = intText(kv + 1);
+        if tailLo != wantLo {
+            return typeError(st, catStrings(catStrings("misaligned pack tuple (e, ..t): element #", headIdxStr), catStrings(" cannot be prepended onto a slice starting at ", tailLo)));
+        };
+    };
+    st = emitVar(st, "<$tuple cons>");
+    calleeNode = st.nid;
+    callArgs = [headTE.node, tailTE.node];
+    st = emitCall(st, calleeNode, &callArgs);
+    resNode = st.nid;
+    if size(headLo.bytes) > 0 { st = recordPackTupleNodeLo(st, resNode, headLo); };
+    parts = [headTE, tailTE];
+    return typed(st, resNode, tailTy, &parts);
+};
+
 fn inferNamedCall(st: St, e: Int, funct: Int, args: &List<Int>, fname: &String, key: &String) -> St ~ {
+    if fname = "$tupleCons" { return inferTupleCons(st, args); };
     if fname = "Box::new" { return inferBoxNew(st, args); };
     if fname = "Box::unbox" { return inferUnbox(st, args); };
     if fname = "Array::empty" { return inferEmptyArray(st, args); };
