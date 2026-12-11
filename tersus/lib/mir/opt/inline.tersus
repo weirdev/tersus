@@ -1,4 +1,5 @@
 import data::codec::codec { Type };
+import data::meta::meta { LocalKind };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
     Operand, Constant, Rvalue, RefStep, swapRefRoot
@@ -12,7 +13,7 @@ import mir::ownership::common {
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
     OptIndex, typePureDropFast, stmtReadLocals, termReadLocals,
-    localPosMap, blockPosMap, isExternName, emptyIntList, emptyBoolList,
+    localPosMap, blockPosMap, isExternFn, emptyIntList, emptyBoolList,
     safeSetIntList
 };
 import mir::opt::copies { analyzeLocalFlags, sameType };
@@ -108,7 +109,7 @@ fn collectAddressTaken(p: &Program) -> HashSet<String> ~ {
 
 // Rewrite callers of newly-borrowed parameters: Move arg -> Copy arg + Drop arg after call if owning
 fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &HashMap<String, List<Bool>>) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     hasAny = false;
     for b in &f.blocks {
         if b.term is Terminator::Call {
@@ -204,7 +205,7 @@ fn inferBorrowedRound(p: Program, ix: &OptIndex, addrTaken: &HashSet<String>) ->
     newFns = [];
 
     for f in &p.functions {
-        if isExternName(&f.name) || size(f.blocks) = 0 || HashSet::contains(addrTaken, &f.name)
+        if isExternFn(f) || size(f.blocks) = 0 || HashSet::contains(addrTaken, &f.name)
             || isDropFunction(&p, &f.name) || HashMap::contains(&ix.cloneFns, &f.name) {
             newFns.push(clone(f));
         } else {
@@ -289,7 +290,7 @@ fn containsText(hay: &String, needle: &String) -> Bool ~ {
 };
 
 fn isInlineCandidate(p: &Program, ix: &OptIndex, f: &Function) -> Bool ~ {
-    if isExternName(&f.name) || !f.hasReturn || size(f.blocks) = 0 { return false; };
+    if isExternFn(f) || !f.hasReturn || size(f.blocks) = 0 { return false; };
     if size(f.mutBorrowed) > 0 || size(f.from) > 0 { return false; };
     if isDropFunction(p, &f.name) || HashMap::contains(&ix.cloneFns, &f.name) { return false; };
     isWrapper = containsText(&f.name, " for ");
@@ -356,15 +357,15 @@ fn shiftRvalue(rv: &Rvalue, loff: Int) -> Rvalue ~ {
         Rvalue::ListOp { op: op, args: args } => { return Rvalue::ListOp { op: op, args: shiftOperands(args, loff) }; },
         Rvalue::MakeList { items: items } => { return Rvalue::MakeList { items: shiftOperands(items, loff) }; },
         Rvalue::MakeBox { o: o } => { return Rvalue::MakeBox { o: shiftOperand(o, loff) }; },
-        Rvalue::PackClosure { env: env, thunk: thunk } => { return Rvalue::PackClosure { env: shiftOperand(env, loff), thunk: clone(thunk) }; },
+        Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => { return Rvalue::PackClosure { env: shiftOperand(env, loff), defId: defId, thunk: clone(thunk) }; },
         Rvalue::Unbox { o: o } => { return Rvalue::Unbox { o: shiftOperand(o, loff) }; },
         Rvalue::Unsize { o: o } => { return Rvalue::Unsize { o: shiftOperand(o, loff) }; },
-        Rvalue::MakeData { name: n, fields: fs, values: vs } => { return Rvalue::MakeData { name: clone(n), fields: clone(fs), values: shiftOperands(vs, loff) }; },
-        Rvalue::ReadField { o: o, name: n, field: f } => { return Rvalue::ReadField { o: shiftOperand(o, loff), name: clone(n), field: clone(f) }; },
-        Rvalue::IsVariant { o: o, name: n } => { return Rvalue::IsVariant { o: shiftOperand(o, loff), name: clone(n) }; },
-        Rvalue::AsVariant { o: o, name: n } => { return Rvalue::AsVariant { o: shiftOperand(o, loff), name: clone(n) }; },
+        Rvalue::MakeData { defId: defId, name: n, fields: fs, values: vs } => { return Rvalue::MakeData { defId: defId, name: clone(n), fields: clone(fs), values: shiftOperands(vs, loff) }; },
+        Rvalue::ReadField { o: o, defId: defId, name: n, field: f } => { return Rvalue::ReadField { o: shiftOperand(o, loff), defId: defId, name: clone(n), field: clone(f) }; },
+        Rvalue::IsVariant { o: o, defId: defId, name: n } => { return Rvalue::IsVariant { o: shiftOperand(o, loff), defId: defId, name: clone(n) }; },
+        Rvalue::AsVariant { o: o, defId: defId, name: n } => { return Rvalue::AsVariant { o: shiftOperand(o, loff), defId: defId, name: clone(n) }; },
         Rvalue::Copy { o: o } => { return Rvalue::Copy { o: shiftOperand(o, loff) }; },
-        Rvalue::TakeField { local: l, name: n, field: f } => { return Rvalue::TakeField { local: l + loff, name: clone(n), field: clone(f) }; },
+        Rvalue::TakeField { local: l, defId: defId, name: n, field: f } => { return Rvalue::TakeField { local: l + loff, defId: defId, name: clone(n), field: clone(f) }; },
         Rvalue::Borrow { root: r, steps: steps, mutable: m } => { return Rvalue::Borrow { root: r + loff, steps: shiftSteps(steps, loff), mutable: m }; },
         Rvalue::Deref { o: o } => { return Rvalue::Deref { o: shiftOperand(o, loff) }; },
     };
@@ -415,7 +416,7 @@ fn canInlineCallSite(caller: &Function, callerLpos: &List<Int>, callee: &Functio
 };
 
 fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: &HashMap<String, Int>) -> Function ~ {
-    if isExternName(&caller.name) || size(caller.blocks) = 0 { return caller; };
+    if isExternFn(&caller) || size(caller.blocks) = 0 { return caller; };
     span = localSpan(&caller.locals);
     callerLpos = localPosMap(&caller.locals, span);
     nLocal = nextLocal(&caller.locals);
@@ -443,7 +444,7 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
 
                         // Add shifted callee locals (unnamed so early-drop can clean them too!)
                         for d in &(*callee).locals {
-                            locals.push(LocalDecl { id: d.id + loff, named: false, name: "", ty: clone(d.ty) });
+                            locals.push(LocalDecl { id: d.id + loff, kind: LocalKind::Temp, named: false, name: "", ty: clone(d.ty) });
                         };
 
                         // Bind arguments at end of caller block and jump to callee entry (boff + 0)

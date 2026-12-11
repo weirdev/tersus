@@ -2,8 +2,10 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromWord, isListMutationIntrinsic };
+import data::meta::meta { LocalKind, FnKind };
 import mir::full::full { FullBlock };
-import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd };
+import mir::full::tokens { isPackParamAt, textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd };
 import mir::encode::wire { FnInfo, fnTableIndex };
 import mir::encode::types { baseNameOf, referenceType, isMutRef, boxContent, listHasString };
 import mir::encode::analysis {
@@ -18,7 +20,7 @@ import mir::moves::base {
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
     isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle,
-    foreignSharedBlock, foreignBlockType, implOwner, ownerOf,
+    foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
     localTypeOf, placeTypeOf, projectedPlaceType
 };
@@ -35,7 +37,7 @@ import mir::moves::domain {
     SourceArg, resultSourcePlaces, HeldMutationEntry, heldMutationPlaces,
     returnedArgumentLoans, genericCallee, storingCallee, BoundaryHolder, boundaryHolders,
     callersPlace, exactCandidate,
-    localNameOf, localSource, describeLocal, describePlace,
+    localKindOf, localNameOf, localSource, describeLocal, describePlace,
     describeHeld, describeHolder, describeStoreRoot, formatAtPos,
     message, sharedPathError, unmodelledLoan, unusedText, lostErrors, viewsDisturbed
 };
@@ -209,46 +211,51 @@ fn isProjection(line: &List<Token>, rvPos: Int) -> Bool ~ {
     tag = textAt(line, rvPos);
     if tag = "readfield" || tag = "deref" { return true; };
     if tag = "listop" {
-        op = textAt(line, rvPos + 1);
-        return op = "first" || op = "last" || op = "get" || op = "addrGet" || op = "uninitGet";
+        opWord = textAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        if opOpt is Option::Some {
+            op = (opOpt as Option::Some).value;
+            return op is MirIntrinsic::First || op is MirIntrinsic::Last || op is MirIntrinsic::Get || op is MirIntrinsic::AddrGet || op is MirIntrinsic::UninitGet;
+        };
+        return false;
     };
     return false;
 };
 
-fn listOpRoles(op: &String, ops: &List<List<Token>>) -> List<OpRole> ~ {
+fn listOpRoles(op: MirIntrinsic, ops: &List<List<Token>>) -> List<OpRole> ~ {
     n = size(ops);
-    if op = "pushMut" && n = 1 {
+    if op is MirIntrinsic::PushMut && n = 1 {
         return [OpRole { op: clone(get(ops, 0)), consume: true }];
     };
-    if op = "setMut" && n = 2 {
+    if op is MirIntrinsic::SetMut && n = 2 {
         return [OpRole { op: clone(get(ops, 0)), consume: false }, OpRole { op: clone(get(ops, 1)), consume: true }];
     };
-    if op = "push" && n = 2 {
+    if op is MirIntrinsic::Push && n = 2 {
         return [OpRole { op: clone(get(ops, 0)), consume: true }, OpRole { op: clone(get(ops, 1)), consume: true }];
     };
-    if (op = "pop" || op = "fromList" || op = "uninitNew" || op = "uninitTake" || op = "uninitDiscard") && n = 1 {
+    if (op is MirIntrinsic::Pop || op is MirIntrinsic::FromList || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitTake || op is MirIntrinsic::UninitDiscard) && n = 1 {
         return [OpRole { op: clone(get(ops, 0)), consume: true }];
     };
-    if (op = "set" || op = "replace") && n = 3 {
+    if (op is MirIntrinsic::Set || op is MirIntrinsic::Replace) && n = 3 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: true },
             OpRole { op: clone(get(ops, 1)), consume: false },
             OpRole { op: clone(get(ops, 2)), consume: true }
         ];
     };
-    if op = "swapRef" && n = 2 {
+    if op is MirIntrinsic::SwapRef && n = 2 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: true }
         ];
     };
-    if op = "spawnTask" && n = 2 {
+    if op is MirIntrinsic::SpawnTask && n = 2 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: true }
         ];
     };
-    if op = "addrWrite" && n >= 3 {
+    if op is MirIntrinsic::AddrWrite && n >= 3 {
         out = [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: false },
@@ -257,14 +264,14 @@ fn listOpRoles(op: &String, ops: &List<List<Token>>) -> List<OpRole> ~ {
         for i in 3..n { out.push(OpRole { op: clone(get(ops, i)), consume: true }); };
         return out;
     };
-    if op = "addrDropValue" && n = 3 {
+    if op is MirIntrinsic::AddrDropValue && n = 3 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: false },
             OpRole { op: clone(get(ops, 2)), consume: true }
         ];
     };
-    if op = "addrDropRange" && n = 4 {
+    if op is MirIntrinsic::AddrDropRange && n = 4 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: false },
@@ -272,23 +279,23 @@ fn listOpRoles(op: &String, ops: &List<List<Token>>) -> List<OpRole> ~ {
             OpRole { op: clone(get(ops, 3)), consume: true }
         ];
     };
-    if op = "addrFree" && n = 2 {
+    if op is MirIntrinsic::AddrFree && n = 2 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: false },
             OpRole { op: clone(get(ops, 1)), consume: true }
         ];
     };
-    if (op = "blockTaken" || op = "blockResized" || op = "blockSplitHi" || op = "blockShareHi" || op = "blockCast") && n >= 1 {
+    if (op is MirIntrinsic::BlockTaken || op is MirIntrinsic::BlockResized || op is MirIntrinsic::BlockSplitHi || op is MirIntrinsic::BlockShareHi || op is MirIntrinsic::BlockCast) && n >= 1 {
         out = [OpRole { op: clone(get(ops, 0)), consume: true }];
         for i in 1..n { out.push(OpRole { op: clone(get(ops, i)), consume: false }); };
         return out;
     };
-    if op = "blockJoin" || op = "blockUnshare" {
+    if op is MirIntrinsic::BlockJoin || op is MirIntrinsic::BlockUnshare {
         out = [];
         for o in ops { out.push(OpRole { op: clone(o), consume: true }); };
         return out;
     };
-    if (op = "atomicGhostDeposit" || op = "atomicGhostSwap") && n >= 1 {
+    if (op is MirIntrinsic::AtomicGhostDeposit || op is MirIntrinsic::AtomicGhostSwap) && n >= 1 {
         out = [OpRole { op: clone(get(ops, 0)), consume: true }];
         for i in 1..n { out.push(OpRole { op: clone(get(ops, i)), consume: false }); };
         return out;
@@ -322,8 +329,12 @@ fn rvalueRoles(line: &List<Token>, rvPos: Int) -> List<OpRole> ~ {
         return out;
     };
     if tag = "listop" {
-        op = textAt(line, rvPos + 1);
-        return listOpRoles(&op, &ops);
+        opWord = textAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        if opOpt is Option::Some { return listOpRoles((opOpt as Option::Some).value, &ops); };
+        out = [];
+        for o in &ops { out.push(OpRole { op: clone(o), consume: false }); };
+        return out;
     };
     return [];
 };
@@ -521,8 +532,7 @@ fn dropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Op
 };
 
 fn takenApartLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
-    nm = localNameOf(fnInfo, local);
-    return nm is Option::Some && (nm as Option::Some).value.startsWith("$struct ");
+    return localKindOf(fnInfo, local) = LocalKind::Destructure;
 };
 
 struct DroppedOwner { pub found: Bool, pub name: String, pub owner: Place };
@@ -993,14 +1003,12 @@ fn externValues(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, pos: &Pos,
     for op in ops {
         if wordIs(op, 0, "const") && wordIs(op, 1, "fn") {
             fname = textAt(op, 2);
-            if fname.startsWith("extern ") && size(fname.bytes) >= 7 {
-                shortName = fname.slice(7, size(fname.bytes));
-                refusal = message(fnInfo, pos, clone(shortName).concat(" is an extern fn that gives a value that can hold a reference, so it cannot be used as a value"));
-                fi = fnTableIndex(&mp.fns, &fname);
-                if fi < 0 || fi >= size(&mp.fns.items) {
-                    out.push(refusal);
-                } else {
-                    f = &get(mp.fns.items, fi);
+            fi = fnTableIndex(&mp.fns, &fname);
+            if fi >= 0 && fi < size(&mp.fns.items) {
+                f = &get(mp.fns.items, fi);
+                if (*f).meta.kind = FnKind::ExternFn {
+                    shortName = clone((*f).meta.externSymbol);
+                    refusal = message(fnInfo, pos, clone(shortName).concat(" is an extern fn that gives a value that can hold a reference, so it cannot be used as a value"));
                     if !(*f).hasReturn || cachedMayHoldRef(mp, cache, &(*f).retType) {
                         out.push(refusal);
                     } else {
@@ -1765,7 +1773,7 @@ fn assignTakenApart(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, st1: MoveState
     ownedBase = "";
     if wordIs(&lty, 0, "named") { ownedBase = textAt(&lty, 1); }
     else if wordIs(&lty, 0, "variant") { ownedBase = ownerOf(mp, textAt(&lty, 1)); };
-    if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) || implOwner(&fnInfo.name) != ownedBase {
+    if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) || implOwnerOf(mp, fnInfo.meta.defId) != ownedBase {
         return st1;
     };
     lps = placesOf(&st1, (ol as Option::Some).value);
@@ -1804,25 +1812,17 @@ fn assignStmt(
             ol = operandLocalTok(get(&ops, 0));
             if (ol is Option::Some) {
                 lty = localTypeOf(fnInfo, (ol as Option::Some).value);
-                if wordIs(&lty, 0, "param") && textAt(&lty, 1).startsWith("..") { packSize = true; };
+                if isPackParamAt(&lty, 0) { packSize = true; };
             };
         };
     };
-    dName = localNameOf(fnInfo, d);
-    forLoopList = false;
-    if dName is Option::Some {
-        dv = (dName as Option::Some).value;
-        forLoopList = dv.startsWith("$list ") || dv = "$match";
-    };
+    dKind = localKindOf(fnInfo, d);
+    forLoopList = dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee;
     tuplePart = false;
     if tag = "readfield" {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) {
-            srcNm = localNameOf(fnInfo, (ol as Option::Some).value);
-            if srcNm is Option::Some {
-                sv = (srcNm as Option::Some).value;
-                if sv.startsWith("$tuple ") || sv.startsWith("$struct ") { tuplePart = true; };
-            };
+            if localKindOf(fnInfo, (ol as Option::Some).value) = LocalKind::Destructure { tuplePart = true; };
         };
     };
 
@@ -2111,9 +2111,10 @@ fn updatePlaceErrors(
     };
 
     if tag != "use" && tag != "clone" {
-        op = textAt(line, rvPos + 1);
-        listMut = tag = "listop" && (op = "pushMut" || op = "setMut" || op = "popMut");
-        mutation = listMut || (tag = "listop" && op = "swapRef");
+        opWord = textAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        listMut = tag = "listop" && opOpt is Option::Some && isListMutationIntrinsic((opOpt as Option::Some).value);
+        mutation = listMut || (tag = "listop" && opOpt is Option::Some && (opOpt as Option::Some).value is MirIntrinsic::SwapRef);
         anyHolds = false;
         for t in targets {
             if listMut && size(t.steps) = 0 && !intListContains(&fnInfo.mutBorrowed, t.root) && !intListContains(&fnInfo.borrowed, t.root) && !wordIs(localTypeOf(fnInfo, t.root), 0, "mutref") && !wordIs(localTypeOf(fnInfo, t.root), 0, "ref") {
@@ -2190,8 +2191,9 @@ fn updatePlace(
     rvAcc = rvalueAccesses(line, rvPos);
     rvConsumed = [];
     for a in &rvAcc { if a.consume { rvConsumed.push(a.local); }; };
-    op = textAt(line, rvPos + 1);
-    mutation = wordIs(line, rvPos, "listop") && (op = "pushMut" || op = "setMut" || op = "popMut");
+    opWord = textAt(line, rvPos + 1);
+    opOpt = mirIntrinsicFromWord(&opWord);
+    mutation = wordIs(line, rvPos, "listop") && opOpt is Option::Some && isListMutationIntrinsic((opOpt as Option::Some).value);
     same = [];
     if mutation && collectErrs {
         same = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, "borrowed for this list mutation", assignRefTargets(fnInfo, &st0, root, &mappedSteps), &rvConsumed, false, []));
@@ -2581,8 +2583,9 @@ fn callPostErrors(
     foreignBlock = [];
     if callName is Option::Some {
         cn = (callName as Option::Some).value;
-        if cn.startsWith("extern ") && size(cn.bytes) >= 7 {
-            shortName = cn.slice(7, size(cn.bytes));
+        cfi = fnTableIndex(&mp.fns, &cn);
+        if cfi >= 0 && cfi < size(&mp.fns.items) && get(&mp.fns.items, cfi).meta.kind = FnKind::ExternFn {
+            shortName = clone(get(&mp.fns.items, cfi).meta.externSymbol);
             if cachedMayHoldRef(mp, cache, resultType) {
                 foreignCall = [message(fnInfo, pos, clone(shortName).concat(" is an extern fn and gives a value that can hold a reference"))];
             };

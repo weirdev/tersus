@@ -6,7 +6,7 @@ import data::codec::codec { Token };
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { EnvEntry, entryAt, envEntries };
 import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
-import mir::instances::names { InstanceNameClasses, InstanceNameRange, instanceNameAt };
+import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, noStorage, protocolStorageOf, sourceSuffix };
 
@@ -30,7 +30,6 @@ impl Clone for TypeDeclInfo { };
 struct TypeTable {
     pub decls: HashMap<String, TypeDeclInfo>,
     pub order: List<String>,
-    pub classes: InstanceNameClasses,
     pub cacheStorage: StorageInfo,
     pub declHoldsMutRef: HashMap<String, Bool>,
     pub declHoldsRef: HashMap<String, Bool>,
@@ -42,7 +41,6 @@ fn emptyTypeTable() -> TypeTable ~ {
     return TypeTable {
         decls: HashMap::new(),
         order: [],
-        classes: InstanceNameClasses { ranges: [], pinned: true },
         cacheStorage: noStorage(),
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
@@ -60,8 +58,7 @@ struct SharedEnvData {
     pub fnMap: HashMap<String, List<Token>>,
     pub suffixFns: HashMap<String, List<SuffixFnEntry>>,
     pub hasCopy: Bool,
-    pub hasNonConst: Bool,
-    pub hasDispatch: Bool
+    pub hasNonConst: Bool
 };
 
 fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
@@ -71,7 +68,6 @@ fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
     let suffixFns: HashMap<String, List<SuffixFnEntry>> = HashMap::new();
     hasCopy = false;
     hasNonConst = false;
-    hasDispatch = false;
     for e in &entries {
         if !map.contains(&e.name) {
             map.insert(clone(e.name), clone(e.value));
@@ -87,9 +83,6 @@ fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
             if !wordIs(&e.value, 0, "const") {
                 hasNonConst = true;
             };
-            if e.name = "$dispatch" || e.name.startsWith("$dispatch ") {
-                hasDispatch = true;
-            };
         };
     };
     return SharedEnvData {
@@ -98,8 +91,7 @@ fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
         fnMap: fnMap,
         suffixFns: suffixFns,
         hasCopy: hasCopy,
-        hasNonConst: hasNonConst,
-        hasDispatch: hasDispatch
+        hasNonConst: hasNonConst
     };
 };
 
@@ -161,7 +153,8 @@ struct ProgramEnv {
     pub inputReaders: HashSet<String>,
     pub storage: StorageInfo,
     pub table: TypeTable,
-    pub invariants: HashMap<String, List<Int>>
+    pub invariants: HashMap<String, List<Int>>,
+    pub checkToImpl: HashMap<String, String>
 };
 
 fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -> ProgramEnv ~ {
@@ -176,7 +169,8 @@ fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -
         inputReaders: HashSet::new(),
         storage: noStorage(),
         table: emptyTypeTable(),
-        invariants: HashMap::new()
+        invariants: HashMap::new(),
+        checkToImpl: HashMap::new()
     };
 };
 
@@ -230,7 +224,6 @@ fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
     baseTable = TypeTable {
         decls: decls,
         order: order,
-        classes: InstanceNameClasses { ranges: [], pinned: true },
         cacheStorage: clone(storage),
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
@@ -325,7 +318,7 @@ fn matchVariantFieldsInDecl(key: &String, vname: &String, d: &TypeDeclInfo, acc:
 
 fn fieldsOf(table: &TypeTable, ty: &List<Token>) -> FieldsResult ~ {
     if wordIs(ty, 0, "named") {
-        inst = instanceNameAt(&table.classes, ty, 0);
+        inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
         p5i78 = table.decls.lookupIndex(&inst);
         if p5i78 >= 0 {
@@ -401,7 +394,7 @@ fn mayBeVariant(table: &TypeTable, v: &String, other: &List<Token>) -> Bool ~ {
         return sameStringList(enumsOfVariant(table, v), enumsOfVariant(table, &w));
     };
     if wordIs(other, 0, "named") {
-        inst = instanceNameAt(&table.classes, other, 0);
+        inst = instanceNameAt(other, 0);
         base = baseNameOf(textAt(other, 1));
         enums = enumsOfVariant(table, v);
         if listHasString(&enums, &inst) { return true; };
@@ -537,7 +530,7 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     be = boxContent(storage, ty);
     if be is Option::Some { bv = (be as Option::Some).value; seen.insert(k); return fieldPathsSealed(storage, throughRefs, table, target, seen, &bv); };
     if tag = "named" {
-        inst = instanceNameAt(&table.classes, ty, 0);
+        inst = instanceNameAt(ty, 0);
         if !table.decls.contains(&inst) { return FieldPathsResult { ok: false, paths: [] }; };
         nextSeen = seen; nextSeen.insert(k);
         return fieldPathsNamedDecl(storage, throughRefs, table, target, &nextSeen, &inst, table.decls.lookupRef(&inst));
@@ -646,7 +639,7 @@ fn holdsWhereWork(
                 if le is Option::Some { elem = (le as Option::Some).value; }
                 else if be is Option::Some { elem = (be as Option::Some).value; };
                 work.push(elem);
-                inst = instanceNameAt(&table.classes, &t, 0);
+                inst = instanceNameAt(&t, 0);
                 base = textAt(&t, 1);
                 if table.decls.contains(&inst) {
                     hit = 0 - 1;
@@ -666,7 +659,7 @@ fn holdsWhereWork(
                     };
                 };
             } else {
-                inst = instanceNameAt(&table.classes, &t, 0);
+                inst = instanceNameAt(&t, 0);
                 base = textAt(&t, 1);
                 if table.decls.contains(&inst) {
                     hit = 0 - 1;
@@ -765,7 +758,7 @@ fn typeContainsRefsWork(
                 } else if tag = "array" {
                     work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
                 } else if tag = "named" {
-                    inst = instanceNameAt(&table.classes, &t, 0);
+                    inst = instanceNameAt(&t, 0);
                     base = textAt(&t, 1);
                     if table.decls.contains(&inst) {
                         if useCache && table.declContainsRefs.contains(&inst) {
@@ -849,7 +842,6 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
     midTable = TypeTable {
         decls: baseTable.decls,
         order: baseTable.order,
-        classes: baseTable.classes,
         cacheStorage: baseTable.cacheStorage,
         declHoldsMutRef: mutRefCache,
         declHoldsRef: refCache,
@@ -871,7 +863,6 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
     return TypeTable {
         decls: midTable.decls,
         order: midTable.order,
-        classes: midTable.classes,
         cacheStorage: midTable.cacheStorage,
         declHoldsMutRef: midTable.declHoldsMutRef,
         declHoldsRef: midTable.declHoldsRef,

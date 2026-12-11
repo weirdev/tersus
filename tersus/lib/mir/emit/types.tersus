@@ -1,6 +1,8 @@
-import mir::support::support { Res, Layout, noStrings, showInt, beforeAngle, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
-import data::codec::codec { Size, Type };
-import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageList };
+import mir::support::support { Res, Layout, noStrings, showInt, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
+import data::codec::codec { Size, Type, typeNamedKey };
+import data::meta::meta { FnKind };
+import data::defs::defs { DefEntry, DefKind, defFnIndexMap, defTypeIndexMap, defHasPath, defOrigin, defBaseName };
+import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
 
 impl String {
     fn then(self: Self, other: &String) -> Self [{ }] [{ }] {
@@ -46,7 +48,7 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
     r = wordLayout();
     d = &get(types, i);
     match *d {
-        TypeDecl::DStruct { name: name, fields: fields } => {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
             align = 1;
             end = 0;
             for f in fields {
@@ -56,7 +58,7 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
             };
             r = Layout { size: roundUp(end, align), align: align };
         },
-        TypeDecl::DEnum { name: name, variants: variants } => {
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
             payload = 1;
             widest = 0;
             for v in variants {
@@ -93,7 +95,7 @@ fn fieldsLayout(types: &List<TypeDecl>, fields: &List<Field>) -> Layout ~ {
 
 // The layout of a declared struct or enum
 fn declLayout(types: &List<TypeDecl>, d: &TypeDecl) -> Layout ~ {
-    return layoutOf(types, Type::TNamed { name: declName(d), base: declName(d), argc: 0, argTokens: [] });
+    return layoutOf(types, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] });
 };
 
 // The 8-byte words of room a value held inline takes in a frame (Mir.slotsOf)
@@ -101,15 +103,71 @@ fn slotsOf(types: &List<TypeDecl>, t: &Type) -> Int ~ {
     return (layoutOf(types, t).size + 7) / 8;
 };
 
-// An extern function (`extern fn`, named `extern f` in the MIR) is the C function f
-fn isExtern(name: &String) -> Bool [{ }] [{ }] {
-    return name.startsWith("extern ");
+// One-way LLVM symbol mangling driven by DefTable (preserving @"fn."/@"drop."/@"print."/@"clone."/@"droprange."/@"type."
+// prefixes for combineUnifiedSeed until Phase 8).
+fn mangleDef(defs: &List<DefEntry>, defId: Int, prefix: &String, fallbackName: &String) -> String [{ }] [{ }] {
+    if defId >= 0 && defId < size(defs) {
+        d = get(defs, defId);
+        if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 && prefix = "fn." {
+            return "@\"".then(escaped(&d.externSymbol)).then("\"");
+        };
+        if size(&d.canonicalName.bytes) > 0 && (size(fallbackName.bytes) = 0 || d.canonicalName = fallbackName) {
+            return global(prefix, &d.canonicalName);
+        };
+    };
+    return global(prefix, fallbackName);
 };
 
-// The symbol of a function of the program. Quoted, since a lifted function is named outer::inner. An extern function is the C function of its name.
-fn functionSymbol(name: &String) -> String [{ }] [{ }] {
-    if isExtern(name) && size(name.bytes) >= 7 { return "@\"".then(escaped(name.slice(7, size(name.bytes)))).then("\""); };
+fn mangleFnSymbol(defs: &List<DefEntry>, f: &Function) -> String [{ }] [{ }] {
+    if f.meta.kind = FnKind::ExternFn {
+        if f.defId >= 0 && f.defId < size(defs) && size(&get(defs, f.defId).externSymbol.bytes) > 0 {
+            return mangleDef(defs, f.defId, "fn.", &f.name);
+        };
+        return externSymbolOf(f);
+    };
+    return mangleDef(defs, f.defId, "fn.", &f.name);
+};
+
+fn mangleTypeSymbol(defs: &List<DefEntry>, td: &TypeDecl, prefix: &String) -> String [{ }] [{ }] {
+    if td is TypeDecl::DStruct {
+        s = td as TypeDecl::DStruct;
+        return mangleDef(defs, s.defId, prefix, &s.name);
+    };
+    e = td as TypeDecl::DEnum;
+    return mangleDef(defs, e.defId, prefix, &e.name);
+};
+
+// The symbol of an internal Tersus function of the program. Quoted, since a lifted function is named outer::inner.
+fn internalFunctionSymbol(name: &String) -> String [{ }] [{ }] {
     return global("fn.", name);
+};
+
+// The C symbol of an extern function (`f.meta.kind == FnKind::ExternFn`).
+fn externSymbolOf(f: &Function) -> String [{ }] [{ }] {
+    return "@\"".then(escaped(&f.meta.externSymbol)).then("\"");
+};
+
+fn externSymIn(cx: &Ctx, name: &String) -> Res [{ }] [{ }] {
+    i = 0;
+    while i < size(cx.externNames) && i < size(cx.externSyms) [{ affirm i >= 0; affirm i <= size(cx.externNames); affirm i <= size(cx.externSyms); }] shrinks size(cx.externNames) - i {
+        if get(cx.externNames, i) = name { return Res { ok: true, text: clone(get(cx.externSyms, i)) }; };
+        i = i + 1;
+    };
+    return Res { ok: false, text: "" };
+};
+
+fn isExternIn(cx: &Ctx, name: &String) -> Bool [{ }] [{ }] {
+    return externSymIn(cx, name).ok;
+};
+
+fn functionSymbolIn(cx: &Ctx, name: &String) -> String [{ }] [{ }] {
+    did = HashMap::lookup(&cx.fnDefIds, name, 0 - 1);
+    if did >= 0 && did < size(&cx.defs) {
+        return mangleDef(&cx.defs, did, "fn.", name);
+    };
+    ext = externSymIn(cx, name);
+    if ext.ok { return "@\"".then(escaped(&ext.text)).then("\""); };
+    return mangleDef(&cx.defs, 0 - 1, "fn.", name);
 };
 
 fn threadTrampolineSymbol(callee: &String) -> String [{ }] [{ }] {
@@ -132,21 +190,21 @@ fn needsDrop(types: &List<TypeDecl>, p: &Program, t: &Type) -> Bool ~ {
     n = declaredName(types, t);
     if !n.ok { return false; };
     // (the struct that a list is made of owns the memory at its address)
-    base = beforeAngle(n.text);
-    if isStorageList(p, &base) { return true; };
+    i = lookupDecl(types, n.text);
+    did = if i >= 0 && i < size(types) { typeDeclDefId(get(types, i)) } else { 0 - 1 };
+    if isStorageListDef(p, did, &n.text) { return true; };
     // (a struct or an enum with a drop has something to do when it is freed, whatever its fields are)
     if size(dropOf(p, n.text).bytes) > 0 { return true; };
-    i = lookupDecl(types, n.text);
     if i < 0 { return false; };
     d = get(types, i);
     r = false;
     match d {
-        TypeDecl::DStruct { name: name, fields: fields } => {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
             for f in fields {
                 if needsDrop(types, p, f.ty) { r = true; };
             };
         },
-        TypeDecl::DEnum { name: name, variants: variants } => {
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
             for v in variants {
                 for f in v.fields {
                     if needsDrop(types, p, f.ty) { r = true; };
@@ -212,7 +270,7 @@ fn parts(types: &List<TypeDecl>, t: &Type) -> List<Type> ~ {
         return out;
     };
     if t is Type::TNamed {
-        for v in variantsOf(types, (t as Type::TNamed).name) {
+        for v in variantsOf(types, typeNamedKey(t)) {
             for f in v.fields { out.push(canonical(types, f.ty)); };
         };
     };
@@ -274,7 +332,7 @@ fn resultStruct(t: &String) -> String [{ }] [{ }] {
 
 // What a call needs to know of a function of the program: the types of its parameters and of its result. (Looking a function up in the program itself copies it, and all
 // its blocks, so they are taken once.)
-struct Sig { pub name: String, pub params: List<Type>, pub ptrs: List<Bool>, pub sharedReceiver: Bool, pub paramsOk: Bool, pub hasReturn: Bool, pub returns: Type };
+struct Sig { pub defId: Int, pub name: String, pub params: List<Type>, pub ptrs: List<Bool>, pub sharedReceiver: Bool, pub paramsOk: Bool, pub hasReturn: Bool, pub returns: Type };
 
 impl Clone for Sig { };
 
@@ -286,13 +344,56 @@ impl Clone for Ctor { };
 // The types of the program and the signatures of its functions, and for each type what is asked of it again and again, worked out once: the names, to look one up without
 // copying the declarations, whether a value of it owns something and the words it takes, and the constructors
 // The List and Box declarations native storage is (the host's `storage` record; MIR.md, "Ownership and storage")
-struct Storage { pub listName: String, pub boxName: String };
+struct Storage {
+    pub listName: String,
+    pub boxName: String,
+    pub listTypes: HashSet<String>,
+    pub boxTypes: HashSet<String>,
+    pub stringTypes: HashSet<String>,
+    pub printBases: HashMap<String, String>,
+};
 
 impl Clone for Storage { };
 
-fn storageOf(p: &Program) -> Storage ~ { return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName) }; };
+fn storageOf(p: &Program) -> Storage ~ {
+    listTypes = HashSet::new();
+    boxTypes = HashSet::new();
+    stringTypes = HashSet::new();
+    printBases = HashMap::new();
+    for d in &p.types {
+        dn = declName(d);
+        did = typeDeclDefId(d);
+        if isStorageListDef(p, did, &dn) { listTypes.insert(clone(dn)); };
+        if isStorageBoxDef(p, did, &dn) { boxTypes.insert(clone(dn)); };
+        if did >= 0 && defHasPath(&p.defs, did, "std", "string", "String") { stringTypes.insert(clone(dn)); };
+        if did >= 0 && defOrigin(&p.defs, did) >= 0 {
+            bn = defBaseName(&p.defs, did);
+            if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
+        };
+    };
+    return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName), listTypes: listTypes, boxTypes: boxTypes, stringTypes: stringTypes, printBases: printBases };
+};
 
-struct Ctx { pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub names: List<String>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub clones: List<String>, pub cloneTys: List<String> };
+fn isListDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.listTypes, name) || (size(&st.listName.bytes) > 0 && name = st.listName);
+};
+
+fn isBoxDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.boxTypes, name) || (size(&st.boxName.bytes) > 0 && name = st.boxName);
+};
+
+fn isStringDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.stringTypes, name);
+};
+
+fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String [{ }] [{ }] {
+    if HashMap::contains(&st.printBases, ownerName) {
+        return HashMap::lookup(&st.printBases, ownerName, clone(vName));
+    };
+    return clone(vName);
+};
+
+struct Ctx { pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub names: List<String>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String> };
 
 impl Clone for Ctx { };
 
@@ -336,7 +437,7 @@ fn sigOf(f: &Function) -> Sig [{ }] [{ }] {
     if size(f.params) = 1 && size(f.borrowed) = 1 && size(f.mutBorrowed) = 0 {
         sharedReceiver = hasInt(f.borrowed, get(f.params, 0));
     };
-    return Sig { name: clone(f.name), params: params, ptrs: ptrs, sharedReceiver: sharedReceiver, paramsOk: ok, hasReturn: f.hasReturn, returns: clone(f.returns) };
+    return Sig { defId: f.defId, name: clone(f.name), params: params, ptrs: ptrs, sharedReceiver: sharedReceiver, paramsOk: ok, hasReturn: f.hasReturn, returns: clone(f.returns) };
 };
 
 fn noCtors() -> List<Ctor> [{ }] [{ }] {
@@ -379,7 +480,7 @@ fn contextOf(program: &Program) -> Ctx ~ {
     aligns = noInts2();
     for d in program.types {
         names.push(declName(d));
-        drops.push(needsDrop(program.types, program, Type::TNamed { name: declName(d), base: declName(d), argc: 0, argTokens: [] }));
+        drops.push(needsDrop(program.types, program, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] }));
         l = declLayout(program.types, d);
         sizes.push(l.size);
         aligns.push(l.align);
@@ -391,10 +492,18 @@ fn contextOf(program: &Program) -> Ctx ~ {
     cloneTys = noStrings();
     for d in program.types {
         callee = cloneOf(program, declName(d));
-        owner = Type::TNamed { name: declName(d), base: declName(d), argc: 0, argTokens: [] };
+        owner = Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] };
         if size(callee.bytes) > 0 { clones.push(callee); cloneTys.push(renderType(canonical(program.types, &owner))); };
     };
-    return Ctx { storage: storageOf(program), types: clone(program.types), sigs: sigs, names: names, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, clones: clones, cloneTys: cloneTys };
+    externNames = noStrings();
+    externSyms = noStrings();
+    for f in program.functions {
+        if f.meta.kind = FnKind::ExternFn {
+            externNames.push(clone(f.name));
+            externSyms.push(clone(f.meta.externSymbol));
+        };
+    };
+    return Ctx { defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, names: names, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms };
 };
 
 // The index of the declaration of a struct or an enum, or -1 (the same as lookupDecl, without copying the declarations)
@@ -448,7 +557,7 @@ fn cloneCandidate(cx: &Ctx, t: &Type, sharedOnly: Bool) -> Res ~ {
 };
 
 fn sharedCloneReceiver(cx: &Ctx, owner: &Type, name: &String) -> Bool ~ {
-    if !isAggregate(owner) || isExtern(name) { return false; };
+    if !isAggregate(owner) || isExternIn(cx, name) { return false; };
     i = sigIndex(cx, name);
     if i < 0 || i >= size(cx.sigs) { return false; };
     sig = &get(cx.sigs, i);
@@ -468,7 +577,7 @@ fn ctorIndex(cx: &Ctx, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; af
 
 // The struct or enum that a type is a value of: a struct or an enum itself, or a variant (whose enum is looked up)
 fn declaredIn(cx: &Ctx, t: &Type) -> Res [{ }] [{ }] {
-    if t is Type::TNamed { return Res { ok: true, text: clone((t as Type::TNamed).name) }; };
+    if t is Type::TNamed { return Res { ok: true, text: typeNamedKey(t) }; };
     if t is Type::TVariant {
         i = ctorIndex(cx, (t as Type::TVariant).name);
         if i >= 0 && i < size(cx.ctors) { return Res { ok: true, text: clone(get(cx.ctors, i).owner) }; };
@@ -526,7 +635,7 @@ fn isRegAggregate(cx: &Ctx, t: &Type) -> Bool ~ {
 
 fn regAggregateText(cx: &Ctx, t: &Type) -> String ~ {
     slots = slotsIn(cx, t);
-    if slots = 3 && (isListStruct(&cx.storage, t) || (t is Type::TNamed && (t as Type::TNamed).name = "std$string$string$String")) {
+    if slots = 3 && (isListStruct(&cx.storage, t) || (t is Type::TNamed && isStringDeclName(&cx.storage, typeNamedKey(t)))) {
         return "{ ptr, i64, i64 }";
     };
     if slots = 1 && isBoxStruct(&cx.storage, t) {
@@ -557,8 +666,7 @@ fn structuralCloneCopiesBoxedOwner(cx: &Ctx, t: &Type, seen: &List<String>, memb
     };
     n = declaredIn(cx, t);
     if !n.ok || containsName(seen, n.text) { return false; };
-    base = beforeAngle(n.text);
-    storage = base = cx.storage.listName || base = cx.storage.boxName;
+    storage = isListDeclName(&cx.storage, &n.text) || isBoxDeclName(&cx.storage, &n.text);
     next = clone(seen); next.push(clone(n.text));
     for v in variantsOf(cx.types, n.text) {
         for f in v.fields {
@@ -574,7 +682,7 @@ fn constructedType(cx: &Ctx, name: &String) -> Type [{ }] [{ }] {
     i = declIndex(cx, name);
     if i >= 0 && i < size(&cx.types) {
         d = get(&cx.types, i);
-        if d is TypeDecl::DStruct { return Type::TNamed { name: clone(name), base: clone(name), argc: 0, argTokens: [] }; };
+        if d is TypeDecl::DStruct { return Type::TNamed { defId: typeDeclDefId(d), base: clone(name), args: [] }; };
     };
     return Type::TVariant { name: clone(name) };
 };
@@ -587,14 +695,17 @@ fn isArray(t: &Type) -> Bool [{ }] [{ }] {
 // A list of native code: the struct List of lib/std/core/types.tersus (operated by lib/std/core/storage.tersus), whose first field is the address of the elements, so that an element is read from the address that the struct
 // starts with
 fn isListStruct(st: &Storage, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed { return beforeAngle((t as Type::TNamed).name) = st.listName; };
+    if t is Type::TNamed {
+        k = typeNamedKey(t);
+        return isListDeclName(st, &k) || isListDeclName(st, (t as Type::TNamed).base);
+    };
     return false;
 };
 
 // The type of the elements of a list of native code: what the address that is its first field is of
 fn listElement(cx: &Ctx, t: &Type) -> Held ~ {
     if !(t is Type::TNamed) { return Held { ok: false, ty: Type::TInt }; };
-    i = lookupDecl(&cx.types, (t as Type::TNamed).name);
+    i = lookupDecl(&cx.types, typeNamedKey(t));
     if i < 0 || i >= size(&cx.types) { return Held { ok: false, ty: Type::TInt }; };
     d = get(&cx.types, i);
     if d is TypeDecl::DStruct {
@@ -609,7 +720,10 @@ fn listElement(cx: &Ctx, t: &Type) -> Held ~ {
 
 // A Box of native code: the struct Box of lib/std/core/types.tersus (operated by lib/std/core/storage.tersus), whose one word is the address of what it holds, as a Box's is
 fn isBoxStruct(st: &Storage, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed { return beforeAngle((t as Type::TNamed).name) = st.boxName; };
+    if t is Type::TNamed {
+        k = typeNamedKey(t);
+        return isBoxDeclName(st, &k) || isBoxDeclName(st, (t as Type::TNamed).base);
+    };
     return false;
 };
 
@@ -717,13 +831,13 @@ fn fieldOffset(cx: &Ctx, c: &Ctor, i: Int) -> Int ~ {
         if k >= 0 {
             d = &get(types, k);
             match *d {
-                TypeDecl::DEnum { name: name, variants: variants } => {
+                TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
                     for v in variants {
                         l = fieldsLayout(types, &v.fields);
                         if l.align > payload { payload = l.align; };
                     };
                 },
-                TypeDecl::DStruct { name: name, fields: fields } => { },
+                TypeDecl::DStruct { defId: defId, name: name, fields: fields } => { },
             };
         };
         start = roundUp(4, payload);

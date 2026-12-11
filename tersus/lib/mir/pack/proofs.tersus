@@ -1,6 +1,8 @@
 import std::core::types { Option };
 import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstOptName, AstOptTermination, AstProof, AstProofs, AstRule, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue };
+import data::intrinsics::intrinsics { astPrimWord };
 import data::codec::codec { Parsed, Token };
+import data::defs::defs { DefEntry, DefKind, defCanonicalName };
 import data::reader::reader { nameValue, validDecimal };
 import mir::full::full { FullBlock, FullFunction, FullRecord };
 import mir::full::records { EnvEntry, envStart, envEnd, envEntries, envTokens, keyOrder, listItems, mergeEntries, nodeAt, orderEntries, replaceEnv, statementAt };
@@ -11,14 +13,18 @@ struct PackPayload { pub arena: List<AstNode>, pub id: Int };
 struct PackGhosts { pub arena: List<AstNode>, pub rows: List<List<Token>> };
 struct PackProofResult { pub fun: FullFunction, pub arena: List<AstNode>, pub error: String };
 
+struct PackBound { pub traitName: String, pub method: String };
+impl Clone for PackBound { };
+
 struct ProofContext {
     pub packName: String, pub packType: String, pub count: Int, pub countText: String,
-    pub names: HashMap<String, String>, pub defines: HashMap<String, String>, pub place: String
+    pub names: HashMap<String, String>, pub defines: HashMap<String, String>, pub place: String,
+    pub packBounds: HashMap<String, PackBound>
 };
 impl Clone for ProofContext { };
 
 enum PackTerm {
-    Atom { n: Int }, Bound { n: Int }, Constant { v: Int }, Call { f: Int, xs: Int },
+    Atom { n: Int }, Bound { n: Int }, Old { n: Int }, Constant { v: Int }, Call { f: Int, xs: Int },
     Quantifier { n: Int, gs: Int, b: Int }, Other
 };
 
@@ -71,6 +77,7 @@ fn termView(arena: &List<AstNode>, id: Int) -> PackTerm ~ {
         match (node as AstNode::Proof).value {
             AstProof::ATerm { n: n } => { return PackTerm::Atom { n: n }; },
             AstProof::BVar { n: n } => { return PackTerm::Bound { n: n }; },
+            AstProof::OldTerm { n: n } => { return PackTerm::Old { n: n }; },
             AstProof::CTerm { v: v } => { return PackTerm::Constant { v: v }; },
             AstProof::FApp { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
             AstProof::Forall { n: n, gs: gs, b: b } => { return PackTerm::Quantifier { n: n, gs: gs, b: b }; },
@@ -152,7 +159,7 @@ fn primitiveAt(arena: &List<AstNode>, id: Int) -> String ~ {
     node = nodeAt(arena, builtinId(arena, id));
     if node is AstNode::Builtin {
         b = (node as AstNode::Builtin).value;
-        if b is AstBuiltin::Primitive { return (b as AstBuiltin::Primitive).name; };
+        if b is AstBuiltin::Primitive { return astPrimWord((b as AstBuiltin::Primitive).op); };
     };
     return "";
 };
@@ -425,18 +432,21 @@ fn renameTerminationPayload(arena: List<AstNode>, id: Int, uses: &HashMap<String
     return addPayload(r.arena, AstNode::Statement { value: AstStatement::While { e: w.e, vs: w.vs, t: r.id, xs: w.xs } });
 };
 
-fn boundName(x: &ProofContext, old: &String, k: &String) -> String ~ {
-    prefix = "<$param ".concat(&x.packType).concat("@");
-    start = size(prefix.bytes); end = size(old.bytes);
-    if start > end || !old.startsWith(&prefix) { return ""; };
-    at = start;
-    while at < end && toInt(get(old.bytes, at)) >= 48 && toInt(get(old.bytes, at)) <= 57 [{ affirm 0 <= at; affirm at <= end; }] ~ {
-        at = at + 1;
+fn buildPackBounds(defs: &List<DefEntry>, packType: &String) -> HashMap<String, PackBound> ~ {
+    prefix = clone(packType).concat("@");
+    out = HashMap::new();
+    for d in defs {
+        if d.kind = DefKind::BoundCall && d.pkg.startsWith(&prefix) && d.traitDef >= 0 {
+            out.insert(clone(d.canonicalName), PackBound { traitName: defCanonicalName(defs, d.traitDef), method: clone(d.displayName) });
+        };
     };
-    if at = start { return ""; };
-    rest = old.slice(at, end);
-    if !rest.startsWith(" as ") { return ""; };
-    return "<$param ".concat(&x.packType).concat("#").concat(k).concat(&rest);
+    return out;
+};
+
+fn boundName(x: &ProofContext, old: &String, k: &String) -> String ~ {
+    if !HashMap::contains(&x.packBounds, old) { return ""; };
+    pb = HashMap::lookupRef(&x.packBounds, old);
+    return "<$param ".concat(&x.packType).concat("#").concat(k).concat(" as ").concat(&(*pb).traitName).concat(">::").concat(&(*pb).method);
 };
 fn boundCallee(x: &ProofContext, arena: &List<AstNode>, f: Int, xs: &List<Int>, inProof: Bool) -> Parsed<String> ~ {
     t = termView(arena, f);
@@ -877,16 +887,14 @@ fn globalDefines(x: ProofContext, arena: List<AstNode>, blocks: &List<FullBlock>
             if v is AstValidation::AssignProofVar {
                 d = v as AstValidation::AssignProofVar;
                 n = nameValue(&arena, d.n);
-                if !n.startsWith("$pack read at ") {
-                    if HashSet::contains(&seen, &n) { defines.remove(&n); }
-                    else {
-                        x = ProofContext { names: namesIn(row, known), ..x };
-                        r = defineIndex(&x, arena, d.e);
-                        if r.error = decimalInvariantError() { return PackDefines { arena: r.arena, defines: defines, error: r.error }; };
-                        if r.outside != "" { defines.insert(clone(n), r.outside); };
-                        arena = r.arena;
-                        seen.insert(n);
-                    };
+                if HashSet::contains(&seen, &n) { defines.remove(&n); }
+                else {
+                    x = ProofContext { names: namesIn(row, known), ..x };
+                    r = defineIndex(&x, arena, d.e);
+                    if r.error = decimalInvariantError() { return PackDefines { arena: r.arena, defines: defines, error: r.error }; };
+                    if r.outside != "" { defines.insert(clone(n), r.outside); };
+                    arena = r.arena;
+                    seen.insert(n);
                 };
             };
         };
@@ -897,26 +905,22 @@ fn globalDefines(x: ProofContext, arena: List<AstNode>, blocks: &List<FullBlock>
 struct PackProofBlock { pub arena: List<AstNode>, pub lines: List<List<Token>>, pub error: String };
 
 fn walkProofBlock(x: ProofContext, arena: List<AstNode>, lines: &List<List<Token>>, known: &HashMap<Int, List<Token>>) -> PackProofBlock ~ {
-    out = []; place = ""; prefix = "$pack read at "; from = size(prefix.bytes);
+    out = []; place = "";
     for row in lines {
-        id = ghostValidationAt(row);
-        if id < 0 { out.push(clone(row)); }
-        else {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "packread") {
             at = envEnd(row, 2);
-            if at < 0 || at >= size(row) {
-                return PackProofBlock { arena: arena, lines: [], error: "internal compiler error: a pack copy has an invalid validation row" };
+            if at >= 0 && at + 1 < size(row) {
+                place = " at line ".concat(textAt(row, at)).concat(":").concat(textAt(row, at + 1));
             };
-            n = proofDefineName(&arena, row);
-            isMark = false;
-            if n.out is Option::Some {
-                nv = (n.out as Option::Some).value;
-                to = size(nv.bytes);
-                if from <= to && nv.startsWith(&prefix) {
-                    place = " at line ".concat(nv.slice(from, to));
-                    isMark = true;
+        } else {
+            id = ghostValidationAt(row);
+            if id < 0 { out.push(clone(row)); }
+            else {
+                at = envEnd(row, 2);
+                if at < 0 || at >= size(row) {
+                    return PackProofBlock { arena: arena, lines: [], error: "internal compiler error: a pack copy has an invalid validation row" };
                 };
-            };
-            if !isMark {
+                n = proofDefineName(&arena, row);
                 x = ProofContext { names: namesIn(row, known), place: clone(place), ..x };
                 w = rewriteValidation(&x, arena, id);
                 if w.error != "" { return PackProofBlock { arena: w.arena, lines: [], error: w.error }; };
@@ -933,7 +937,7 @@ fn walkProofBlock(x: ProofContext, arena: List<AstNode>, lines: &List<List<Token
                         arena = r.arena;
                         defines = x.defines;
                         nv = (n.out as Option::Some).value;
-if r.outside = "" { defines.remove(&nv); }
+                        if r.outside = "" { defines.remove(&nv); }
                         else { defines.insert((n.out as Option::Some).value, r.outside); };
                         x = ProofContext { defines: defines, ..x };
                     };
@@ -943,12 +947,12 @@ if r.outside = "" { defines.remove(&nv); }
     };
     return PackProofBlock { arena: arena, lines: out, error: "" };
 };
-fn packProofs(fun: FullFunction, arena: List<AstNode>, known: &HashMap<Int, List<Token>>, packName: &String, packType: &String, count: Int) -> PackProofResult ~ {
+fn packProofs(defs: &List<DefEntry>, fun: FullFunction, arena: List<AstNode>, known: &HashMap<Int, List<Token>>, packName: &String, packType: &String, count: Int) -> PackProofResult ~ {
     if size(fun.spec) <= 4 {
         return PackProofResult { fun: fun, arena: arena, error: "internal compiler error: a pack copy has an incomplete function specification" };
     };
     x = ProofContext { packName: clone(packName), packType: clone(packType), count: count, countText: String::fromInt(count),
-        names: HashMap::new(), defines: HashMap::new(), place: " in a contract" };
+        names: HashMap::new(), defines: HashMap::new(), place: " in a contract", packBounds: buildPackBounds(defs, packType) };
     requires = validationBlock(&x, arena, integerAt(&fun.spec, 2).unwrapOr(0));
     if requires.error != "" { return PackProofResult { fun: fun, arena: requires.arena, error: requires.error }; };
     ensures = validationBlock(&x, requires.arena, integerAt(&fun.spec, 4).unwrapOr(0));
@@ -974,7 +978,7 @@ fn packProofs(fun: FullFunction, arena: List<AstNode>, known: &HashMap<Int, List
         r = validationBlock(&context, clone(arena), integerAt(&l.tokens, 5).unwrapOr(0));
         if r.error != "" { return PackProofResult { fun: fun, arena: r.arena, error: r.error }; };
         row = clone(l.tokens); row.set(5, intToken(r.id));
-        loops.push(FullRecord { name: clone(l.name), tokens: replaceProofEnv(&row, &r.entries, false) });
+        loops.push(FullRecord { name: clone(l.name), defId: 0 - 1, tokens: replaceProofEnv(&row, &r.entries, false) });
         arena = r.arena;
     };
     blockKeys = []; for b in &fun.blocks { blockKeys.push(String::fromInt(b.id)); };

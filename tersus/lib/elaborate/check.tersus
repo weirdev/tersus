@@ -1,5 +1,6 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
 import data::codec::codec { Type, catStrings };
+import data::meta::meta { Span };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
 import elaborate::core { checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
@@ -275,6 +276,10 @@ fn scopeProof(st: St, p: Int) -> St ~ {
         st = scopeName(st, (a as AstProof::ATerm).n);
         return emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
     };
+    if a is AstProof::OldTerm {
+        st = scopeName(st, (a as AstProof::OldTerm).n);
+        return emit(st, AstNode::Proof { value: AstProof::OldTerm { n: st.nid } });
+    };
     if a is AstProof::FApp {
         x = a as AstProof::FApp;
         st = scopeProof(st, x.f);
@@ -513,7 +518,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         },
         AstStatement::AxiomDef { n: n, ps: ps, ins: ins, outs: outs } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
         AstStatement::ProofDef { n: n, ps: ps, ins: ins, outs: outs, body: body } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
-        AstStatement::Mark { line: line, col: col } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
+        AstStatement::Mark { line: line, col: col } => { return St { nid: s, te: TE { node: s, types: [] }, curLine: line, curCol: col, ..st }; },
         AstStatement::Dissolve { n: n } => {
             name = nameText(&st.nodes, n);
             st = lookupVar(st, &name);
@@ -538,7 +543,11 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         },
         AstStatement::CopyDef { n: n } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
         AstStatement::DropDef { n: n } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
-        AstStatement::ExternDef { n: n } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
+        AstStatement::ExternDef { n: n, line: line, col: col } => {
+            ename = nameText(&st.nodes, n);
+            if line > 0 { st.declSpans.insert(ename, Span { line: line, col: col }); };
+            return St { nid: s, te: TE { node: s, types: [] }, ..st };
+        },
         AstStatement::LinearDef { n: n } => {
             linearName = nameText(&st.nodes, n);
             st.linearTypes.insert(linearName);
@@ -561,7 +570,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::BoundedDef { bs: bs, s: inner } => { return fail(st, "Type error: a function with bounds on its types cannot be written in a block"); },
         AstStatement::AttrDef { attrs: attrs, s: inner } => { return fail(st, "Type error: attributes can only be written on top-level declarations"); },
         AstStatement::PredDef { n: n, ps: ps, vs: vs } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
-        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig } => { return fail(st, "Type error: an instance record is written by the elaborator, not by a program"); },
+        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { return fail(st, "Type error: an instance record is written by the elaborator, not by a program"); },
         AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return checkStatementPackLoop(st, i, a, p, lo, hi, take, inv, xs); },
     };
     return st;
@@ -605,17 +614,6 @@ fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
     return St { te: TE { node: st.nid, types: texpr.types }, ..st };
 };
 
-// Whether a function is a trait's stub, `Tr for $Self::f` (traitStub)
-fn isTraitStub(name: &String) -> Bool ~ {
-    marker = " for $Self::";
-    i = 0;
-    while i + size(marker.bytes) <= size(name.bytes) [{ affirm i >= 0; }] ~ {
-        if name.slice(i, i + size(marker.bytes)) = marker { return true; };
-        i = i + 1;
-    };
-    return false;
-};
-
 fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
     if st.ret >= 0 { st = inferExpected(st, "returned value", st.ret, e, true); } else { st = inferExpr(st, e); };
     if st.status != 0 { return st; };
@@ -626,7 +624,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
         st = expect(st, "returned value", rty, head(&texpr.types));
         if st.status != 0 { return st; };
         // (a trait's stub, traitStub, returns what the call through its bound does, and is never run)
-        if size(st.resultFrom) > 0 && !isTraitStub(&st.current) {
+        if size(st.resultFrom) > 0 && !HashSet::contains(&st.defState.traitStubs, &st.current) {
             own = ownParameterSources(st, &texpr);
             if size(own) > 0 { return typeError(st, "a reference to a by-value parameter's own storage cannot escape the function"); };
             st = holdsRef(st, rty);
@@ -1216,19 +1214,22 @@ fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<I
 };
 
 fn bindOldParams(st: St, params: &List<String>, ptys: &List<Int>) -> St ~ {
+    oldMap = HashMap::new();
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
         if kindOf(st, get(ptys, i)) = 11 {
-            oldName = catStrings("$old ", get(params, i));
-            st = bindInner(st, &oldName, unrefOf(st, get(ptys, i)));
+            oldMap.insert(clone(get(params, i)), unrefOf(st, get(ptys, i)));
         };
         i = i + 1;
     };
-    return st;
+    return St { oldParams: oldMap, ..st };
 };
 
 // The body sees its parameters and the functions known at the top, itself among them (checkFunction)
 fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: Int, body: Int) -> St ~ {
+    if st.curLine > 0 { st.declSpans.insertIfAbsent(clone(name), Span { line: st.curLine, col: st.curCol }); };
+    outerOldParams = clone(st.oldParams);
+    st = St { oldParams: HashMap::new(), ..st };
     params = clone(fs.params);
     sizes = clone(fs.sizes);
     types = clone(fs.types);
@@ -1346,9 +1347,9 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st = checkValidations(st, outsOld);
     if st.status != 0 { return st; };
     outsNode = st.nid;
-    st = St { scopes: paramScope, ..st };
+    st = St { scopes: paramScope, oldParams: HashMap::new(), ..st };
     // Generated trait forwarding bodies have already had their write effects checked against the trait.
-    if size(writes) > 0 && HashSet::contains(&st.traitWrappers, name) { st = St { writes: [], ..st }; };
+    if size(writes) > 0 && HashSet::contains(&st.defState.traitWrappers, name) { st = St { writes: [], ..st }; };
     st = pushScope(st);
     bodyStmts = listItems(&st.nodes, body);
     st = checkStatements(st, false, &bodyStmts);
@@ -1394,7 +1395,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(sizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st = St { sizeScope: outerSizes, typeScope: outerTypes, current: outerCurrent, ret: outerRet, scopes: outerScopes, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
+    st = St { sizeScope: outerSizes, typeScope: outerTypes, current: outerCurrent, ret: outerRet, scopes: outerScopes, oldParams: outerOldParams, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, aliasNames: outerAliasNames, aliasPlaces: outerAliasPlaces, resultFrom: outerResultFrom, params: outerParams, originNames: outerOriginNames, originRoots: outerOriginRoots, pack: outerPack, packType: outerPackType, packLent: outerPackLent, packIndexNames: outerPackIndexNames, packIndexTypes: outerPackIndexTypes, packElements: outerPackElements, packElementTexts: outerPackElementTexts, ..st };
     return St { outs: [insNode, outsNode, termNode, bodyTE.node], te: bodyTE, names: from, ..st };
 };
 

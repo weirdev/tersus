@@ -2,25 +2,29 @@ import data::codec::codec { Token };
 import mir::copies::keys { copyStorageName };
 import std::core::types { Option };
 import data::ast::ast { AstNode };
+import data::meta::meta { FnKind, FnMeta };
+import data::defs::defs { DefEntry, DefKind, defIsTraitStub, defIsTraitCheck, defOwner, defCanonicalName, defBoundCallMap, defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
 import mir::full::read { noFunction };
 import mir::full::full { FullProgram, FullFunction, FullBlock, FullRecord };
 import mir::full::environments { functionEntry, replaceEnvBase };
 import mir::full::records { EnvEntry, envStart, envEnd, envEntries, envTokens, keyOrder, mergeEntries, replaceEnv };
 import mir::full::tokens { appendTokens, constantEnd, intToken, name, namesEnd, numberAt, runtimeRefs, sliceTokens, textAt, word, wordIs };
-import mir::instances::names { InstanceNameClasses };
 import mir::instances::complete { tupleArity };
 import mir::pack::body { RowKind, rowSites };
 import mir::pack::expand { headerTypes };
 import mir::copies::keys { CopyMade, DispatchEdge };
-import mir::copies::keys { instanceAt, concreteKey, nameOf, companionOf, boundCallParts, parseImplCheckName };
+import mir::copies::keys { instanceAt, concreteKey, nameOf, boundCallOf };
 import mir::copies::finishProofs { NameMode, payloadNames, namedPayload, proofTargets };
 import mir::copies::finishPack { isVariadic, packGeneric, packSlice, packCons };
 
 fn functionName(fun: &FullFunction) -> String ~ { return textAt(&fun.header, 1); };
 fn stubName(traitName: &String, method: &String) -> String ~ { return clone(traitName).concat(" for $Self::").concat(method); };
-fn isStubName(n: &String) -> Bool ~ {
-    parsed = parseImplCheckName(n);
-    if parsed is Option::Some { return (parsed as Option::Some).value.owner = "$Self"; };
+fn isStubFn(program: &FullProgram, ix: &FinishIndex, n: &String) -> Bool ~ {
+    i = HashMap::lookup(&ix.functions, n, 0 - 1);
+    if i >= 0 && i < size(program.functions) {
+        f = get(&program.functions, i);
+        return defIsTraitStub(&program.defs, f.defId) || f.meta.kind = FnKind::TraitStub;
+    };
     return false;
 };
 fn fnOperand(n: String) -> List<Token> ~ { return [word("const"), word("fn"), name(n)]; };
@@ -81,7 +85,7 @@ fn usedNames(fun: &FullFunction, arena: &List<AstNode>) -> List<String> ~ {
     return orderedNames(&out.resolved);
 };
 
-struct FinishIndex { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub lifted: HashSet<String> };
+struct FinishIndex { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub lifted: HashSet<String>, pub boundCalls: HashMap<String, Int>, pub fnDefs: HashMap<String, Int> };
 fn liftedNames(row: &List<Token>) -> List<String> ~ {
     at = namesEnd(row, namesEnd(row, 2)); count = numberAt(row, at);
     out = []; if count < 0 { return out; };
@@ -96,17 +100,21 @@ fn finishIndex(program: &FullProgram) -> FinishIndex ~ {
         bounded.insert(clone(b.name), i);
         for n in liftedNames(&b.tokens) { lifted.insert(clone(n)); };
     };
-    return FinishIndex { functions: functions, bounded: bounded, lifted: lifted };
+    return FinishIndex { functions: functions, bounded: bounded, lifted: lifted, boundCalls: defBoundCallMap(&program.defs), fnDefs: defFnIndexMap(&program.defs) };
 };
 fn refusedRef(program: &FullProgram, ix: &FinishIndex, kept: &HashSet<String>, n: &String) -> Bool ~ {
-    bound = boundCallParts(n);
-    if bound is Option::Some { bv = (bound as Option::Some).value; return !HashMap::contains(&ix.functions, stubName(&bv.traitName, &bv.method)); };
+    bound = boundCallOf(&program.defs, &ix.boundCalls, n);
+    if bound is Option::Some {
+        bv = (bound as Option::Some).value;
+        sn = if bv.stubDef >= 0 { defCanonicalName(&program.defs, bv.stubDef) } else { stubName(&bv.traitName, &bv.method) };
+        return !HashMap::contains(&ix.functions, &sn);
+    };
     inst = instanceAt(program, n);
     if inst is Option::None { return false; };
     iv = (inst as Option::Some).value;
-    if concreteKey(&iv) is Option::Some { return false; };
+    if concreteKey(&ix.fnDefs, &iv) is Option::Some { return false; };
     g = &iv.function;
-    return !isStubName(g) && HashMap::contains(&ix.bounded, g) && !HashSet::contains(kept, g);
+    return !isStubFn(program, ix, g) && HashMap::contains(&ix.bounded, g) && !HashSet::contains(kept, g);
 };
 fn bodyNames(program: &FullProgram, ix: &FinishIndex, f: &FullRecord) -> List<String> ~ {
     slots = [clone(f.name)];
@@ -127,7 +135,7 @@ fn refusedBody(program: &FullProgram, ix: &FinishIndex, kept: &HashSet<String>, 
 fn retained(program: &FullProgram, ix: &FinishIndex, used: &HashSet<String>) -> HashSet<String> ~ {
     pool = []; refs = []; kept = HashSet::new();
     for b in &program.bounded {
-        if HashSet::contains(used, &b.name) && !isStubName(&b.name) && !HashSet::contains(&ix.lifted, &b.name) && HashMap::contains(&ix.functions, &b.name) {
+        if HashSet::contains(used, &b.name) && !isStubFn(program, ix, &b.name) && !HashSet::contains(&ix.lifted, &b.name) && HashMap::contains(&ix.functions, &b.name) {
             pool.push(clone(b.name)); refs.push(bodyNames(program, ix, b)); kept.insert(clone(b.name));
         };
     };
@@ -144,20 +152,24 @@ fn retained(program: &FullProgram, ix: &FinishIndex, used: &HashSet<String>) -> 
     };
     return kept;
 };
-fn renameTarget(classes: &InstanceNameClasses, program: &FullProgram, named: &HashMap<String, String>, n: &String) -> String ~ {
-    bound = boundCallParts(n);
-    if bound is Option::Some { bv = (bound as Option::Some).value; return stubName(&bv.traitName, &bv.method); };
+fn renameTarget(program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>, n: &String) -> String ~ {
+    bound = boundCallOf(&program.defs, &ix.boundCalls, n);
+    if bound is Option::Some {
+        bv = (bound as Option::Some).value;
+        if bv.stubDef >= 0 { return defCanonicalName(&program.defs, bv.stubDef); };
+        return stubName(&bv.traitName, &bv.method);
+    };
     inst = instanceAt(program, n);
     if inst is Option::None { return clone(n); };
     iv = (inst as Option::Some).value;
-    key = concreteKey(&iv);
-    if key is Option::Some { kv = (key as Option::Some).value; return nameOf(classes, named, &kv); };
+    key = concreteKey(&ix.fnDefs, &iv);
+    if key is Option::Some { kv = (key as Option::Some).value; return nameOf(named, &kv); };
     return clone(iv.function);
 };
-fn renameConstant(classes: &InstanceNameClasses, value: List<Token>, at: Int, program: &FullProgram, named: &HashMap<String, String>) -> List<Token> ~ {
+fn renameConstant(value: List<Token>, at: Int, program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>) -> List<Token> ~ {
     if wordIs(&value, at, "fn") {
         next = at + 1;
-        if next >= 0 && next < size(value) { p4v0 = name(renameTarget(classes, program, named, textAt(&value, next))); value.set(next, p4v0); return value; };
+        if next >= 0 && next < size(value) { p4v0 = name(renameTarget(program, ix, named, textAt(&value, next))); value.set(next, p4v0); return value; };
         return value;
     };
     data = wordIs(&value, at, "data");
@@ -168,15 +180,15 @@ fn renameConstant(classes: &InstanceNameClasses, value: List<Token>, at: Int, pr
     for i in 0..count {
         if data { p = p + 1; };
         end = constantEnd(&value, p); if end < 0 { return value; };
-        value = renameConstant(classes, value, p, program, named); p = end;
+        value = renameConstant(value, p, program, ix, named); p = end;
     };
     return value;
 };
-fn renameRow(classes: &InstanceNameClasses, row: List<Token>, program: &FullProgram, named: &HashMap<String, String>) -> List<Token> ~ {
+fn renameRow(row: List<Token>, program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>) -> List<Token> ~ {
     for site in rowSites(&row, true, false) {
         if site.kind is RowKind::Operand && wordIs(&row, site.at, "const") {
             if (wordIs(&row, 0, "assign") || wordIs(&row, 0, "peek")) && (wordIs(&row, 2, "borrow") || wordIs(&row, 2, "borrowmut")) { return row; };
-            row = renameConstant(classes, row, site.at + 1, program, named);
+            row = renameConstant(row, site.at + 1, program, ix, named);
         };
     };
     return row;
@@ -195,29 +207,32 @@ fn rowHasConst(row: &List<Token>) -> Bool ~ {
     };
     return false;
 };
-fn renameBlock(classes: &InstanceNameClasses, b: &FullBlock, program: &FullProgram, named: &HashMap<String, String>) -> FullBlock ~ {
+fn renameBlock(b: &FullBlock, program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>) -> FullBlock ~ {
     rows = [];
     for row in &b.lines {
-        if rowHasConst(row) { rows.push(renameRow(classes, clone(row), program, named)); } else { rows.push(clone(row)); };
+        if rowHasConst(row) { rows.push(renameRow(clone(row), program, ix, named)); } else { rows.push(clone(row)); };
     };
     return FullBlock { id: b.id, lines: rows };
 };
-fn renameFunction(classes: &InstanceNameClasses, fun: FullFunction, program: &FullProgram, named: &HashMap<String, String>) -> FullFunction ~ {
-    env = renameRow(classes, fun.env, program, named); loops = [];
-    for l in &fun.loops { loops.push(FullRecord { name: clone(l.name), tokens: renameRow(classes, clone(l.tokens), program, named) }); };
+fn renameFunction(fun: FullFunction, program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>) -> FullFunction ~ {
+    env = renameRow(fun.env, program, ix, named); loops = [];
+    for l in &fun.loops { loops.push(FullRecord { name: clone(l.name), defId: 0 - 1, tokens: renameRow(clone(l.tokens), program, ix, named) }); };
     blocks = fun.blocks;
     for i in 0..size(blocks) {
         if blockHasConst(get(&blocks, i)) {
-            updated = renameBlock(classes, get(&blocks, i), program, named);
+            updated = renameBlock(get(&blocks, i), program, ix, named);
             blocks.set(i, updated);
         };
     };
     return FullFunction { env: env, loops: loops, blocks: blocks, ..fun };
 };
-fn markFunction(fun: FullFunction, key: String) -> FullFunction ~ {
-    mark = EnvEntry { name: key, value: [word("const"), word("int"), intToken(0)] };
-    env = replaceEnv(&fun.env, mergeEntries([mark], envEntries(&fun.env, 1)));
-    return FullFunction { env: env, ..fun };
+fn markGeneric(fun: FullFunction) -> FullFunction ~ {
+    m = FnMeta { isGeneric: true, ..fun.meta };
+    return FullFunction { meta: m, ..fun };
+};
+fn markCovered(fun: FullFunction) -> FullFunction ~ {
+    m = FnMeta { isCovered: true, ..fun.meta };
+    return FullFunction { meta: m, ..fun };
 };
 fn unionTypeParams(fun: FullFunction, body: &FullFunction) -> FullFunction ~ {
     header = &fun.header;
@@ -261,31 +276,37 @@ fn isDerived(generics: &HashSet<String>, n: &String) -> Bool ~ {
     return HashSet::contains(generics, &base) || tupleArity(&base) >= 0;
 };
 
-struct FinishEnv { pub alive: HashSet<String>, pub instances: HashSet<String>, pub checkTargets: HashMap<String, ImplBinding>, pub checkOverlays: HashMap<String, List<EnvEntry>>, pub mainName: String };
+struct FinishEnv { pub alive: HashSet<String>, pub instances: HashSet<String>, pub boundCalls: HashSet<String>, pub checkTargets: HashMap<String, ImplBinding>, pub checkOverlays: HashMap<String, List<EnvEntry>>, pub mainName: String };
 struct ImplBinding { pub owner: String, pub check: String };
 impl Clone for ImplBinding { };
 fn emptyCheckTargets() -> HashMap<String, ImplBinding> ~ { return HashMap::new(); };
 fn emptyCheckOverlays() -> HashMap<String, List<EnvEntry>> ~ { return HashMap::new(); };
-fn buildFinishEnv(alive: HashSet<String>, instances: HashSet<String>, mainName: String) -> FinishEnv ~ {
-    targets = emptyCheckTargets(); overlays = emptyCheckOverlays();
-    for n in orderedNames(&alive) {
-        c = companionOf(n);
-        if c is Option::Some {
-            cv = (c as Option::Some).value;
-            if HashSet::contains(&alive, &cv) {
-                parsed = parseImplCheckName(&cv);
-                if parsed is Option::Some {
-                    owner = clone((parsed as Option::Some).value.owner);
-                    targets.insert(clone(n), ImplBinding { owner: clone(owner), check: clone(cv) });
-                    if n != mainName {
-                        entries = HashMap::lookup(&overlays, &owner, []);
-                        p4t2 = entries; p4t2.push(EnvEntry { name: clone(n), value: fnOperand(cv) }); overlays.insert(owner, p4t2);
-                    };
-                };
+fn buildFinishEnv(defs: &List<DefEntry>, alive: HashSet<String>, instances: HashSet<String>, mainName: String) -> FinishEnv ~ {
+    defChecks = emptyCheckTargets();
+    boundCalls = HashSet::new();
+    for d in defs {
+        if d.kind = DefKind::BoundCall { boundCalls.insert(clone(d.canonicalName)); };
+        if d.kind = DefKind::TraitCheck && d.owner >= 0 && d.targetDef >= 0 && HashSet::contains(&alive, &d.canonicalName) {
+            implName = defCanonicalName(defs, d.targetDef);
+            ownerName = defCanonicalName(defs, d.owner);
+            if size(&implName.bytes) > 0 && size(&ownerName.bytes) > 0 && HashSet::contains(&alive, &implName) && !HashMap::contains(&defChecks, &implName) {
+                defChecks.insert(implName, ImplBinding { owner: ownerName, check: clone(d.canonicalName) });
             };
         };
     };
-    return FinishEnv { alive: alive, instances: instances, checkTargets: targets, checkOverlays: overlays, mainName: mainName };
+    targets = emptyCheckTargets(); overlays = emptyCheckOverlays();
+    // Iterate in sorted order so each overlays[owner] list stays strictly ascending for mergeEntries.
+    for n in orderedNames(&alive) {
+        if HashMap::contains(&defChecks, n) {
+            b = HashMap::lookup(&defChecks, n, ImplBinding { owner: "", check: "" });
+            targets.insert(clone(n), clone(b));
+            if n != mainName {
+                entries = HashMap::lookup(&overlays, &b.owner, []);
+                p4t1 = entries; p4t1.push(EnvEntry { name: clone(n), value: fnOperand(clone(b.check)) }); overlays.insert(clone(b.owner), p4t1);
+            };
+        };
+    };
+    return FinishEnv { alive: alive, instances: instances, boundCalls: boundCalls, checkTargets: targets, checkOverlays: overlays, mainName: mainName };
 };
 fn checkOperand(ctx: &FinishEnv, owner: &String, callee: &String, value: &List<Token>) -> List<Token> ~ {
     if owner != "" {
@@ -297,7 +318,7 @@ fn checkOperand(ctx: &FinishEnv, owner: &String, callee: &String, value: &List<T
 fn scrubEntries(entries: &List<EnvEntry>, ctx: &FinishEnv, generic: Bool, renameOwner: &String) -> List<EnvEntry> ~ {
     kept = [];
     for e in entries {
-        if !HashSet::contains(&ctx.instances, &e.name) && !(generic && boundCallParts(&e.name) is Option::Some) {
+        if !HashSet::contains(&ctx.instances, &e.name) && !(generic && HashSet::contains(&ctx.boundCalls, &e.name)) {
             if functionEntry(e) {
                 callee = textAt(&e.value, 2);
                 if HashSet::contains(&ctx.alive, &callee) && (e.name != callee || e.name = ctx.mainName) {
@@ -322,7 +343,7 @@ fn blockHasEnv(b: &FullBlock) -> Bool ~ {
 };
 fn loopHasEnv(l: &FullRecord) -> Bool ~ { return envStart(&l.tokens) >= 0; };
 fn scrubLoop(l: &FullRecord, ctx: &FinishEnv, generic: Bool) -> FullRecord ~ {
-    return FullRecord { name: clone(l.name), tokens: scrubEnv(&l.tokens, ctx, generic, "") };
+    return FullRecord { name: clone(l.name), defId: 0 - 1, tokens: scrubEnv(&l.tokens, ctx, generic, "") };
 };
 fn scrubBlock(b: &FullBlock, ctx: &FinishEnv, generic: Bool) -> FullBlock ~ {
     lines = [];
@@ -331,11 +352,13 @@ fn scrubBlock(b: &FullBlock, ctx: &FinishEnv, generic: Bool) -> FullBlock ~ {
     };
     return FullBlock { id: b.id, lines: lines };
 };
-fn completeEnvs(fun: FullFunction, ctx: &FinishEnv, generic: Bool, contracts: Bool) -> FullFunction ~ {
+fn completeEnvs(defs: &List<DefEntry>, fun: FullFunction, ctx: &FinishEnv, generic: Bool, contracts: Bool) -> FullFunction ~ {
     owner = "";
-    if contracts {
-        c = parseImplCheckName(functionName(&fun));
-        if c is Option::Some { cv = (c as Option::Some).value; if cv.owner != "$Self" { owner = clone(cv.owner); }; };
+    if contracts && !defIsTraitStub(defs, fun.defId) && fun.meta.kind != FnKind::TraitStub {
+        if defIsTraitCheck(defs, fun.defId) {
+            oid = defOwner(defs, fun.defId);
+            if oid >= 0 { owner = defCanonicalName(defs, oid); };
+        };
     };
     env = scrubEnv(&fun.env, ctx, generic, &owner);
     loops = fun.loops;
@@ -391,10 +414,10 @@ fn completeEntry(entry: FullFunction, ix: &FinishIndex, markers: &HashSet<String
     return FullFunction { env: env, loops: loops, blocks: blocks, ..entry };
 };
 struct FinishProofRow { pub arena: List<AstNode>, pub row: List<Token>, pub env: List<Token> };
-fn nameProofRow(arena: List<AstNode>, row: List<Token>, env: List<Token>, instances: &HashSet<String>) -> FinishProofRow ~ {
+fn nameProofRow(arena: List<AstNode>, row: List<Token>, env: List<Token>, instances: &HashSet<String>, boundCalls: &HashSet<String>) -> FinishProofRow ~ {
     entries = envEntries(&env, envStart(&env)); picked = HashSet::new();
     for e in &entries {
-        if HashSet::contains(instances, &e.name) || boundCallParts(&e.name) is Option::Some { picked.insert(clone(e.name)); };
+        if HashSet::contains(instances, &e.name) || HashSet::contains(boundCalls, &e.name) { picked.insert(clone(e.name)); };
     };
     uses = proofTargets(&row, &arena, &entries, &picked);
     if HashMap::size(&uses) = 0 { return FinishProofRow { arena: arena, row: row, env: env }; };
@@ -404,9 +427,9 @@ fn nameProofRow(arena: List<AstNode>, row: List<Token>, env: List<Token>, instan
     return FinishProofRow { arena: r.arena, row: r.row, env: replaceEnv(&env, mergeEntries(&entries, &aliases)) };
 };
 struct FinishedFunction { pub arena: List<AstNode>, pub fun: FullFunction };
-fn proofsNamed(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<String>) -> FinishedFunction ~ {
-    r = nameProofRow(arena, fun.spec, fun.env, instances);
-    return nameProofsInBody(r.arena, FullFunction { spec: r.row, env: r.env, ..fun }, instances);
+fn proofsNamed(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<String>, boundCalls: &HashSet<String>) -> FinishedFunction ~ {
+    r = nameProofRow(arena, fun.spec, fun.env, instances, boundCalls);
+    return nameProofsInBody(r.arena, FullFunction { spec: r.row, env: r.env, ..fun }, instances, boundCalls);
 };
 struct NamedProofBlock { pub arena: List<AstNode>, pub block: FullBlock };
 fn blockHasGhostValidation(b: &FullBlock) -> Bool ~ {
@@ -415,28 +438,28 @@ fn blockHasGhostValidation(b: &FullBlock) -> Bool ~ {
     };
     return false;
 };
-fn nameProofBlock(arena: List<AstNode>, b: &FullBlock, instances: &HashSet<String>) -> NamedProofBlock ~ {
+fn nameProofBlock(arena: List<AstNode>, b: &FullBlock, instances: &HashSet<String>, boundCalls: &HashSet<String>) -> NamedProofBlock ~ {
     lines = [];
     for row in &b.lines {
         if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
-            p = nameProofRow(arena, clone(row), clone(row), instances);
+            p = nameProofRow(arena, clone(row), clone(row), instances, boundCalls);
             lines.push(replaceEnv(&p.row, envEntries(&p.env, 2))); arena = p.arena;
         } else { lines.push(clone(row)); };
     };
     return NamedProofBlock { arena: arena, block: FullBlock { id: b.id, lines: lines } };
 };
-fn nameProofsInBody(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<String>) -> FinishedFunction ~ {
+fn nameProofsInBody(arena: List<AstNode>, fun: FullFunction, instances: &HashSet<String>, boundCalls: &HashSet<String>) -> FinishedFunction ~ {
     loops = [];
     for l in &fun.loops {
-        p = nameProofRow(arena, clone(l.tokens), clone(l.tokens), instances);
+        p = nameProofRow(arena, clone(l.tokens), clone(l.tokens), instances, boundCalls);
         entries = envEntries(&p.env, 9);
-        loops.push(FullRecord { name: clone(l.name), tokens: replaceEnv(&p.row, &entries) });
+        loops.push(FullRecord { name: clone(l.name), defId: 0 - 1, tokens: replaceEnv(&p.row, &entries) });
         arena = p.arena;
     };
     blocks = fun.blocks;
     for i in 0..size(blocks) {
         if blockHasGhostValidation(get(&blocks, i)) {
-            nb = nameProofBlock(arena, get(&blocks, i), instances);
+            nb = nameProofBlock(arena, get(&blocks, i), instances, boundCalls);
             arena = nb.arena;
             blocks.set(i, nb.block);
         };
@@ -444,22 +467,22 @@ fn nameProofsInBody(arena: List<AstNode>, fun: FullFunction, instances: &HashSet
     return FinishedFunction { arena: arena, fun: FullFunction { loops: loops, blocks: blocks, ..fun } };
 };
 struct GenericBodies { pub funs: List<FullFunction>, pub arena: List<AstNode>, pub variadic: Bool };
-fn genericBodies(classes: &InstanceNameClasses, program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>, kept: &HashSet<String>, arena: List<AstNode>) -> GenericBodies ~ {
+fn genericBodies(program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>, kept: &HashSet<String>, arena: List<AstNode>) -> GenericBodies ~ {
     funs = []; variadic = false;
     for n in orderedNames(kept) {
         i = HashMap::lookup(&ix.functions, n, -1); j = HashMap::lookup(&ix.bounded, n, -1);
         if i >= 0 && i < size(program.functions) && j >= 0 && j < size(program.bounded) {
             body = get(&program.functions, i); bounded = get(&program.bounded, j);
             variadic = variadic || isVariadic(body);
-            packed = packGeneric(copyStorageName(program, "List"), renameFunction(classes, clone(body), program, named), arena, bounded, &program.functions, &ix.functions);
+            packed = packGeneric(copyStorageName(program, "List"), renameFunction(clone(body), program, ix, named), arena, bounded, &program.functions, &ix.functions);
             arena = packed.arena;
-            funs.push(markFunction(packed.fun, "$generic"));
-            if size(packed.contract.header) > 0 { funs.push(markFunction(packed.contract, "$generic")); };
+            funs.push(markGeneric(packed.fun));
+            if size(packed.contract.header) > 0 { funs.push(markGeneric(packed.contract)); };
             for l in liftedNames(&bounded.tokens) {
                 k = HashMap::lookup(&ix.functions, &l, -1);
                 if k >= 0 && k < size(program.functions) {
-                    f = renameFunction(classes, clone(get(&program.functions, k)), program, named);
-                    funs.push(markFunction(unionTypeParams(f, body), "$generic"));
+                    f = renameFunction(clone(get(&program.functions, k)), program, ix, named);
+                    funs.push(markGeneric(unionTypeParams(f, body)));
                 };
             };
         };
@@ -479,26 +502,21 @@ fn dispatchIndex(edges: &List<DispatchEdge>) -> HashMap<String, HashSet<String>>
     return index;
 };
 fn closeStubDispatch(fun: FullFunction, index: &HashMap<String, HashSet<String>>) -> FullFunction ~ {
+    if fun.meta.kind != FnKind::TraitStub { return fun; };
     n = functionName(&fun);
-    if !isStubName(&n) { return fun; };
     targets = HashMap::lookup(index, &n, emptyDispatchTargets());
-    mark = EnvEntry { name: "$dispatch", value: [word("const"), word("int"), intToken(0)] };
-    entries = [mark];
-    for target in orderedNames(&targets) {
-        entries.push(EnvEntry { name: "$dispatch ".concat(target), value: fnOperand(clone(target)) });
-    };
-    env = mergeEntries(&entries, envEntries(&fun.env, 1));
-    return FullFunction { env: replaceEnvBase(&fun.env, intToken(0), &env), ..fun };
+    m = FnMeta { hasDispatch: true, dispatchTargets: orderedNames(&targets), ..fun.meta };
+    return FullFunction { meta: m, ..fun };
 };
-fn finishCopies(classes: &InstanceNameClasses, program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
+fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
     ix = finishIndex(&program); kept = retained(&program, &ix, used); stubs = emptyFinishFunctions();
     for b in &program.bounded {
-        if isStubName(&b.name) {
+        if isStubFn(&program, &ix, &b.name) {
             i = HashMap::lookup(&ix.functions, &b.name, -1);
-            if i >= 0 && i < size(program.functions) { stubs.insert(clone(b.name), renameFunction(classes, clone(get(&program.functions, i)), &program, named)); };
+            if i >= 0 && i < size(program.functions) { stubs.insert(clone(b.name), renameFunction(clone(get(&program.functions, i)), &program, &ix, named)); };
         };
     };
-    generated = genericBodies(classes, &program, &ix, named, &kept, clone(program.arena));
+    generated = genericBodies(&program, &ix, named, &kept, clone(program.arena));
     generic = emptyFinishFunctions();
     usedStubs = stubClosure(&generated.funs, &stubs, &generated.arena);
     for f in generated.funs { generic.insert(functionName(f), clone(f)); };
@@ -512,17 +530,38 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
         generic.insert(functionName(&slice.fun), slice.fun);
         generic.insert(functionName(&cons.fun), cons.fun);
     };
+    defs = clone(program.defs);
+    fnDefIdx = defFnIndexMap(&defs);
     functions = emptyFinishFunctions(); markers = HashSet::new(); names = HashSet::new(); keptCopies = HashSet::new();
     for f in roots { n = functionName(f); functions.insert(clone(n), clone(f)); names.insert(n); };
     for m in made {
         n = functionName(&m.fun); markers.insert(clone(n)); names.insert(clone(n));
         covered = HashSet::contains(kept, &m.generic);
         if covered { keptCopies.insert(clone(n)); };
-        functions.insert(n, clone(m.fun));
-        for l in &m.lifted {
-            n = functionName(l); names.insert(clone(n));
-            if covered { keptCopies.insert(clone(n)); };
-            functions.insert(n, clone(l));
+        did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &n, &m.generic, defKindFromFnKind(m.fun.meta.kind));
+        mfMeta = FnMeta { defId: did, isCopy: true, ..clone(m.fun.meta) };
+        mf = FullFunction { defId: did, meta: mfMeta, ..clone(m.fun) };
+        functions.insert(n, mf);
+        for li in 0..size(&m.lifted) {
+            l = get(&m.lifted, li);
+            ln = functionName(l); names.insert(clone(ln));
+            if covered { keptCopies.insert(clone(ln)); };
+            lOrig = if li < size(&m.liftedOrigNames) { clone(get(&m.liftedOrigNames, li)) } else { clone(m.generic) };
+            ldid = registerMonoFnDef(&mut defs, &mut fnDefIdx, &ln, &lOrig, defKindFromFnKind(l.meta.kind));
+            lm = FnMeta { defId: ldid, isCopy: true, ..clone(l.meta) };
+            functions.insert(ln, FullFunction { defId: ldid, meta: lm, ..clone(l) });
+        };
+    };
+    // Wire TraitCheck copy DefEntries to their corresponding TraitImpl copy DefEntries.
+    for m in made {
+        if size(&m.implCopyName.bytes) > 0 {
+            checkName = functionName(&m.fun);
+            checkId = HashMap::lookup(&fnDefIdx, &checkName, 0 - 1);
+            implId = HashMap::lookup(&fnDefIdx, &m.implCopyName, 0 - 1);
+            if checkId >= 0 && checkId < size(&defs) && implId >= 0 && implId < size(&defs) {
+                cur = clone(get(&defs, checkId));
+                defs.set(checkId, DefEntry { targetDef: implId, ..cur });
+            };
         };
     };
     for e in HashMap::entries(&generic) {
@@ -537,23 +576,23 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
     };
     instanceKeys = HashSet::new(); for r in &program.instances { instanceKeys.insert(clone(r.name)); };
     shared = [envTokens(&globals)];
-    ctx = buildFinishEnv(names, instanceKeys, mainName);
+    ctx = buildFinishEnv(&defs, names, instanceKeys, mainName);
     out = [];
     for n in orderedNames(&ctx.alive) {
         if HashMap::contains(&functions, n) {
             f = HashMap::lookup(&functions, n, noFunction());
-            if HashSet::contains(&keptCopies, n) { f = markFunction(f, "$covered"); };
-            out.push(completeEnvs(f, &ctx, false, true));
+            if HashSet::contains(&keptCopies, n) { f = markCovered(f); };
+            out.push(completeEnvs(&defs, f, &ctx, false, true));
         } else {
             if HashMap::contains(&generic, n) {
-                namedProofs = proofsNamed(arena, HashMap::lookup(&generic, n, noFunction()), &ctx.instances);
+                namedProofs = proofsNamed(arena, HashMap::lookup(&generic, n, noFunction()), &ctx.instances, &ctx.boundCalls);
                 arena = namedProofs.arena;
-                out.push(closeStubDispatch(completeEnvs(namedProofs.fun, &ctx, true, true), &dispatch));
+                out.push(closeStubDispatch(completeEnvs(&defs, namedProofs.fun, &ctx, true, true), &dispatch));
             };
         };
     };
     newEntry = completeEntry(entry, ix, &markers, &markerEnv, &ctx);
     generics = HashSet::new(); for g in &program.generics { generics.insert(clone(g.name)); };
     types = []; for t in &program.types { if !isDerived(&generics, &t.name) { types.push(clone(t)); }; };
-    return FullProgram { types: types, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };
+    return FullProgram { defs: defs, types: types, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };
 };

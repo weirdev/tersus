@@ -1,14 +1,14 @@
 import data::codec::codec { Token };
 import data::ast::ast { AstNode };
+import data::meta::meta { FnMeta };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
-import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsEnd, name, namesEnd, numberAt, operandEnd, sliceTokens, stepsEnd, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsEnd, name, namesEnd, numberAt, operandEnd, paramEnd, sliceTokens, stepsEnd, textAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
-import mir::instances::names { InstanceNameClasses };
 import mir::instances::complete { tupleArity };
 import std::core::types { Option };
-import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallParts, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
+import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
 import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, target, unref, unsizedBoxed };
 import mir::copies::proofs { rewriteCopyPayload };
@@ -45,8 +45,8 @@ fn extraBlockTypes(cx: &CopyCx, id: Int) -> CopyCx ~ {
     return copyTypeContext(cx, extra);
 };
 fn localStart(row: &List<Token>) -> Int ~ {
-    if wordIs(row, 2, "some") { return 4; };
-    return 3;
+    if wordIs(row, 3, "some") { return 5; };
+    return 4;
 };
 fn localTypeOf(fun: &FullFunction, id: Int) -> List<Token> ~ {
     for d in &fun.locals {
@@ -105,7 +105,9 @@ fn namedUnary(ty: &List<Token>, at: Int, base: &String) -> Bool ~ {
 };
 fn opaqueType(program: &FullProgram, cx: &CopyCx, ty: &List<Token>, at: Int) -> Bool ~ {
     if wordIs(ty, at, "param") {
-        original = sliceTokens(ty, at, at + 2);
+        end = paramEnd(ty, at);
+        if end <= at { end = at + 2; };
+        original = sliceTokens(ty, at, end);
         return substituteType(&original, &cx.sizes, &cx.types) != original;
     };
     if wordIs(ty, at, "ref") || wordIs(ty, at, "mutref") || wordIs(ty, at, "box") { return opaqueType(program, cx, ty, at + 1); };
@@ -126,8 +128,8 @@ fn operandWith(constants: &HashMap<Int,String>, value: &List<Token>) -> List<Tok
 fn freshCopyLocal(st: &mut CopyWalk, ty: &List<Token>) -> Int ~ {
     id = (*st).nextLocal;
     (*st).nextLocal = id + 1;
-    row = appendTokens([word("local"), intToken(id), word("none")], ty);
-    p4t0 = clone((*st).locals); p4t0.push(FullRecord { name: String::fromInt(id), tokens: row }); (*st).locals = p4t0;
+    row = appendTokens([word("local"), intToken(id), word("temp"), word("none")], ty);
+    p4t0 = clone((*st).locals); p4t0.push(FullRecord { name: String::fromInt(id), defId: 0 - 1, tokens: row }); (*st).locals = p4t0;
     return id;
 };
 fn freshCopyBlock(st: &mut CopyWalk) -> Int ~ {
@@ -142,7 +144,7 @@ fn appendRows(rows: List<List<Token>>, more: &List<List<Token>>) -> List<List<To
 fn failedCopy(fun: FullFunction, arena: List<AstNode>, st: CopyWalk) -> CopiedFunction ~ {
     return CopiedFunction { fun: fun, needs: [], dispatch: [], arena: arena, error: st.error };
 };
-fn transformFunction(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
+fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     originalName = textAt(&fun.header, 1);
     if HashMap::contains(&cx.lifted, &originalName) {
         returns = intsEnd(&fun.header, 3);
@@ -151,26 +153,26 @@ fn transformFunction(classes: &InstanceNameClasses, program: &FullProgram, cx: &
         sizesAt = end + 1;
         typesAt = namesEnd(&fun.header, sizesAt) + 1;
         own = CopyCx { types: shadowBindings(&cx.types, &fun.header, typesAt), sizes: shadowBindings(&cx.sizes, &fun.header, sizesAt), blockTypes: HashMap::new(), localTypes: HashMap::new(), ..clone(cx) };
-        return transformFunctionWith(classes, program, &own, fun, arena);
+        return transformFunctionWith(program, &own, fun, arena);
     };
-    return transformFunctionWith(classes, program, cx, fun, arena);
+    return transformFunctionWith(program, cx, fun, arena);
 };
-fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, own: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
+fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     returns = intsEnd(&fun.header, 3);
     end = returns + 2;
     if wordIs(&fun.header, returns + 1, "some") { end = typeEnd(&fun.header, end); };
     sizesAt = end + 1;
     typesAt = namesEnd(&fun.header, sizesAt) + 1;
     constants = functionConstants(own, &fun.header, sizesAt);
-    renames = renamesOf(classes, own, &fun);
-    locals = []; maxLocal = 0; maxBlock = 0; opaque = [];
+    renames = renamesOf(own, &fun);
+    locals = []; maxLocal = 0; maxBlock = 0; opaqueIds = [];
     for d in &fun.locals {
         id = integerAt(&d.tokens, 1).unwrapOr(0);
         if id > maxLocal { maxLocal = id; };
         start = localStart(&d.tokens);
         ty = sliceTokens(&d.tokens, start, size(d.tokens));
         if own.copy != "" && opaqueType(program, own, &ty, 0) {
-            p4v1 = EnvEntry { name: "$opaque ".concat(String::fromInt(id)), value: copyOperand(id) }; opaque.push(p4v1);
+            opaqueIds.push(id);
         };
         extra = HashMap::lookup(&own.localTypes, id, []);
         if size(extra) > 0 {
@@ -191,18 +193,18 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
             b = get(&fun.blocks, i);
             extra = HashMap::lookup(&own.blockTypes, b.id, []);
             if size(extra) = 0 {
-                result = transformBlock(classes, program, own, &renames, &constants, &fun, &body, b, blocks, arena, &mut st);
+                result = transformBlock(program, own, &renames, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             } else {
                 bc = copyTypeContext(own, extra);
-                br = renamesOf(classes, &bc, &fun);
-                result = transformBlock(classes, program, &bc, &br, &constants, &fun, &body, b, blocks, arena, &mut st);
+                br = renamesOf(&bc, &fun);
+                result = transformBlock(program, &bc, &br, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             };
             if st.error != "" { return failedCopy(fun, arena, st); };
         };
     };
-    payloads = transformPayloads(classes, program, own, &renames, clone(fun.spec), arena, &mut st);
+    payloads = transformPayloads(program, own, &renames, clone(fun.spec), arena, &mut st);
     spec = payloads.row; arena = payloads.arena;
     if st.error != "" { return failedCopy(fun, arena, st); };
     loops = []; keys = []; for l in &fun.loops { keys.push(clone(l.name)); };
@@ -211,37 +213,53 @@ fn transformFunctionWith(classes: &InstanceNameClasses, program: &FullProgram, o
             loop = get(&fun.loops, i);
             extra = HashMap::lookup(&own.blockTypes, integerAt(&loop.tokens, 1).unwrapOr(0), []);
             if size(extra) = 0 {
-                payloads = transformPayloads(classes, program, own, &renames, clone(loop.tokens), arena, &mut st);
+                payloads = transformPayloads(program, own, &renames, clone(loop.tokens), arena, &mut st);
                 arena = payloads.arena;
                 if st.error != "" { return failedCopy(fun, arena, st); };
-                row = transformEnv(classes, program, own, &constants, &payloads.row, []);
+                row = transformEnv(program, own, &constants, &payloads.row, []);
                 loops.push(FullRecord { tokens: row, ..clone(loop) });
             } else {
                 lc = copyTypeContext(own, extra);
-                lr = renamesOf(classes, &lc, &fun);
-                payloads = transformPayloads(classes, program, &lc, &lr, clone(loop.tokens), arena, &mut st);
+                lr = renamesOf(&lc, &fun);
+                payloads = transformPayloads(program, &lc, &lr, clone(loop.tokens), arena, &mut st);
                 arena = payloads.arena;
                 if st.error != "" { return failedCopy(fun, arena, st); };
-                row = transformEnv(classes, program, &lc, &constants, &payloads.row, []);
+                row = transformEnv(program, &lc, &constants, &payloads.row, []);
                 loops.push(FullRecord { tokens: row, ..clone(loop) });
             };
         };
     };
-    opaque = orderEntries(opaque);
-    env = transformEnv(classes, program, own, &constants, &fun.env, &opaque);
+    env = transformEnv(program, own, &constants, &fun.env, []);
     locals = body.locals;
     for d in &st.locals { locals.push(clone(d)); };
     header = renameVariantTokens(copiedHeader(&fun, own, returns, sizesAt, typesAt, true), &renames);
-    out = FullFunction { header: header, blocks: mergeInlined(&fun.loops, blocks), spec: spec, env: env, locals: locals, loops: loops };
+    baseMeta = clone(fun.meta);
+    outMeta = FnMeta {
+        defId: 0 - 1,
+        kind: baseMeta.kind,
+        spanLine: baseMeta.spanLine,
+        spanCol: baseMeta.spanCol,
+        hasExtern: baseMeta.hasExtern,
+        externSymbol: baseMeta.externSymbol,
+        isGeneric: false,
+        isCovered: false,
+        isCopy: false,
+        isMono: false,
+        attrs: baseMeta.attrs,
+        opaqueLocals: opaqueIds,
+        hasDispatch: false,
+        dispatchTargets: []
+    };
+    out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: loops, blocks: mergeInlined(&fun.loops, blocks) };
     return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: "" };
 };
 struct ProofRow { pub row: List<Token>, pub arena: List<AstNode> };
-fn transformPayloads(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
+fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
     slots = payloadSlots(&row);
     for at in &slots {
         id = integerAt(&row, at);
         if id is Option::Some && at >= 0 && at < size(row) {
-            result = rewriteCopyPayload(classes, program, cx, renames, (id as Option::Some).value, arena);
+            result = rewriteCopyPayload(program, cx, renames, (id as Option::Some).value, arena);
             arena = result.arena;
             if result.error != "" { (*st).error = result.error; return ProofRow { row: row, arena: arena }; };
             needs = clone((*st).needs);
@@ -298,7 +316,7 @@ fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<Fu
     for i in &order { if i >= 0 && i < size(blocks) && !HashSet::contains(&removed, i) { out.push(clone(get(&blocks, i).block)); }; };
     return out;
 };
-fn transformEnv(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,String>, row: &List<Token>, opaque: &List<EnvEntry>) -> List<Token> ~ {
+fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,String>, row: &List<Token>, opaque: &List<EnvEntry>) -> List<Token> ~ {
     entries = [];
     for e in resolveEnv(row, &program.shared) {
         value = &e.value;
@@ -308,21 +326,21 @@ fn transformEnv(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyC
             if p5i35 >= 0 {
                 entries.push(EnvEntry { name: clone(e.name), value: functionOperand(clone(*cx.lifted.valueRefAt(p5i35))) });
             } else {
-                if boundCallParts(&n) is Option::None {
+                if boundCallOf(&program.defs, &cx.boundCalls, &n) is Option::None {
                     found = instanceAtIndexed(program, &cx.instances, &n);
                     if found is Option::Some {
                         fv = (found as Option::Some).value;
                         key = if size(cx.sizes) = 0 && size(cx.types) = 0 {
-                            concreteKey(&fv)
+                            concreteKey(&cx.fnDefs, &fv)
                         } else {
                             args = [];
                             for arg in &fv.args { args.push(substituteArg(arg, &cx.sizes, &cx.types)); };
-                            inst = CopyInstance { function: clone(fv.function), args: args };
-                            concreteKey(&inst)
+                            inst = CopyInstance { function: clone(fv.function), isBuiltin: fv.isBuiltin, args: args };
+                            concreteKey(&cx.fnDefs, &inst)
                         };
                         if key is Option::Some {
                             kv = (key as Option::Some).value;
-                            entries.push(EnvEntry { name: clone(e.name), value: functionOperand(nameOf(classes, &cx.named, &kv)) });
+                            entries.push(EnvEntry { name: clone(e.name), value: functionOperand(nameOf(&cx.named, &kv)) });
                         };
                     } else { entries.push(clone(e)); };
                 };
@@ -335,7 +353,7 @@ fn copyContextName(cx: &CopyCx) -> String ~ { return clone(cx.copy); };
 fn liftedCopyName(cx: &CopyCx, n: &String) -> String ~ { return HashMap::lookup(&cx.lifted, n, ""); };
 fn contextType(cx: &CopyCx, n: &String) -> List<Token> ~ { return copyLookup(&cx.types, n); };
 
-struct CopyRowCx { pub classes: &InstanceNameClasses, pub fun: &FullFunction, pub bindings: &CopyCx, pub renames: &HashMap<String,String>, pub constants: &HashMap<Int,String> };
+struct CopyRowCx { pub fun: &FullFunction, pub bindings: &CopyCx, pub renames: &HashMap<String,String>, pub constants: &HashMap<Int,String> };
 fn recordDispatch(st: &mut CopyWalk, edges: &List<DispatchEdge>) -> Int ~ {
     for edge in edges {
         if !containsDispatch(&(*st).dispatch, edge) {
@@ -363,7 +381,7 @@ fn transformConstant(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>, a
     if wordIs(row, at, "fn") {
         n = textAt(row, at + 1);
         args = emptyCopyArgs();
-        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::None), &mut *st);
+        t = collectCall(target(program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::None), &mut *st);
         if (*st).error != "" { return []; };
         if t is CopyTarget::Named { return [word("fn"), name((t as CopyTarget::Named).name)]; };
         (*st).error = "internal compiler error: ".concat(&n).concat(" is used as a value in ").concat(copyContextName(cx.bindings)).concat(", and it is not a function there");
@@ -423,7 +441,7 @@ fn rewriteSites(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, st: &mu
     return appendTokens(out, sliceTokens(&row, start, size(row)));
 };
 fn transformGhost(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
-    row = transformEnv(cx.classes, program, cx.bindings, cx.constants, &row, []);
+    row = transformEnv(program, cx.bindings, cx.constants, &row, []);
     if wordIs(&row, 1, "function") {
         at = envEnd(&row, 2);
         if at >= 0 && at < size(row) {
@@ -433,7 +451,7 @@ fn transformGhost(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, arena
         };
         return ProofRow { row: row, arena: arena };
     };
-    return transformPayloads(cx.classes, program, cx.bindings, cx.renames, row, arena, &mut *st);
+    return transformPayloads(program, cx.bindings, cx.renames, row, arena, &mut *st);
 };
 fn transformStatement(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, st: &mut CopyWalk) -> List<Token> ~ {
     if wordIs(&row, 0, "drop") { return row; };
@@ -443,7 +461,7 @@ fn transformStatement(program: &FullProgram, cx: &CopyRowCx, row: List<Token>, s
         rawArg1 = sliceTokens(&row, 8, arg1End);
         arg1 = operandWith(cx.constants, &rawArg1);
         argList = [clone(arg1)];
-        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &argList, Option::None), &mut *st);
+        t = collectCall(target(program, cx.bindings, cx.constants, cx.fun, &n, &argList, Option::None), &mut *st);
         if (*st).error != "" { return []; };
         if !(t is CopyTarget::Named) {
             (*st).error = "internal compiler error: thread spawn callable did not resolve to a named function";
@@ -497,12 +515,12 @@ fn assignRow(dest: Int, rv: &List<Token>) -> List<Token> ~ {
 fn gotoRow(next: Int) -> List<Token> ~ { return [word("goto"), intToken(next)]; };
 fn transformTerminator(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>, before: List<List<Token>>, st: &mut CopyWalk) -> List<List<Token>> ~ {
     if !wordIs(row, 0, "call") { before.push(rewriteSites(program, cx, clone(row), &mut *st)); return before; };
-    materialized = materializeBoundClone(cx.classes, program, cx, parseCopyCall(row), before, &mut *st);
+    materialized = materializeBoundClone(program, cx, parseCopyCall(row), before, &mut *st);
     call = materialized.call; before = materialized.before;
     if wordIs(&call.callee, 0, "const") && wordIs(&call.callee, 1, "fn") {
         n = textAt(&call.callee, 2);
         args = []; for a in &call.args { args.push(operandWith(cx.constants, a)); };
-        t = collectCall(target(cx.classes, program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::Some { value: call.dest }), &mut *st);
+        t = collectCall(target(program, cx.bindings, cx.constants, cx.fun, &n, &args, Option::Some { value: call.dest }), &mut *st);
         if (*st).error != "" { return before; };
         if t is CopyTarget::Named {
             named = t as CopyTarget::Named;
@@ -528,8 +546,8 @@ fn transformTerminator(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>,
     before.push(callRow(&callee, &args, [], call.dest, call.next)); return before;
 };
 struct WrittenBody { pub blocks: List<WrittenBlock>, pub arena: List<AstNode> };
-fn transformBlock(classes: &InstanceNameClasses, program: &FullProgram, bindings: &CopyCx, renames: &HashMap<String,String>, constants: &HashMap<Int,String>, generic: &FullFunction, fun: &FullFunction, block: &FullBlock, blocks: List<WrittenBlock>, arena: List<AstNode>, st: &mut CopyWalk) -> WrittenBody ~ {
-    cx = CopyRowCx { classes: &*classes, fun: &*fun, bindings: &*bindings, renames: &*renames, constants: &*constants };
+fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<String,String>, constants: &HashMap<Int,String>, generic: &FullFunction, fun: &FullFunction, block: &FullBlock, blocks: List<WrittenBlock>, arena: List<AstNode>, st: &mut CopyWalk) -> WrittenBody ~ {
+    cx = CopyRowCx { fun: &*fun, bindings: &*bindings, renames: &*renames, constants: &*constants };
     at = block.id; before = [];
     n = size(block.lines);
     if n = 0 { p4t4 = blocks; p4t4.push(WrittenBlock { block: clone(block), inlined: false }); return WrittenBody { blocks: p4t4, arena: arena }; };
@@ -545,7 +563,7 @@ fn transformBlock(classes: &InstanceNameClasses, program: &FullProgram, bindings
                     a = operandWith(constants, sliceTokens(row, 3, size(row)));
                     concrete = substituteType(&ty, &bindings.sizes, &bindings.types);
                     args = [clone(a)];
-                    t = collectCall(cloneTarget(classes, program, bindings, constants, fun, &concrete, &args, Option::Some { value: dest }), &mut *st);
+                    t = collectCall(cloneTarget(program, bindings, constants, fun, &concrete, &args, Option::Some { value: dest }), &mut *st);
                     if (*st).error != "" { return WrittenBody { blocks: blocks, arena: arena }; };
                     if t is CopyTarget::Named {
                         named = t as CopyTarget::Named;
@@ -615,11 +633,11 @@ fn inlineCall(cx: &CopyRowCx, t: &CopyTarget, args: &List<List<Token>>, st: &mut
     return InlineInput { before: before, value: head };
 };
 struct MaterializedClone { pub call: CopyCallRow, pub before: List<List<Token>> };
-fn cloneByValue(classes: &InstanceNameClasses, program: &FullProgram, ty: &List<Token>) -> Bool ~ {
+fn cloneByValue(program: &FullProgram, ty: &List<Token>) -> Bool ~ {
     base = unref(ty);
     if unsizedBoxed(program, &base) is Option::Some { return false; };
     if wordIs(&base, 0, "named") && tupleArity(textAt(&base, 1)) >= 0 { return true; };
-    return inlineClone(&base) && checkedClone(classes, program, &base) = "";
+    return inlineClone(&base) && checkedClone(program, &base) = "";
 };
 fn boxPayload(program: &FullProgram, ty: &List<Token>) -> List<Token> ~ {
     if namedUnary(ty, 0, copyStorageName(program, "Box")) && textAt(ty, 1) != "" { return sliceTokens(ty, 4, size(ty)); };
@@ -678,11 +696,11 @@ fn placeRead(program: &FullProgram, root: Int, rootTy: &List<Token>, borrow: &Li
     };
     return InlineInput { before: before, value: value };
 };
-fn materializeBoundClone(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyRowCx, call: CopyCallRow, before: List<List<Token>>, st: &mut CopyWalk) -> MaterializedClone ~ {
+fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRow, before: List<List<Token>>, st: &mut CopyWalk) -> MaterializedClone ~ {
     if wordIs(&call.callee, 0, "const") && wordIs(&call.callee, 1, "fn") && size(call.args) = 1 {
         arg = get(&call.args, 0);
         if wordIs(arg, 0, "copy") {
-            bound = boundCallParts(textAt(&call.callee, 2));
+            bound = boundCallInCx(&program.defs, cx.bindings, textAt(&call.callee, 2));
             if bound is Option::Some {
                 bv = (bound as Option::Some).value;
                 if copyRoleIs(program, "Clone", &bv.traitName) && bv.method = "clone" {
@@ -695,7 +713,7 @@ fn materializeBoundClone(classes: &InstanceNameClasses, program: &FullProgram, c
                         if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0) = local && (wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut")) {
                             root = integerAt(row, 3).unwrapOr(0);
                             rootTy = localTypeOf(cx.fun, root);
-                            if size(rootTy) > 0 && (cloneByValue(classes, program, &ty) || (numberAt(row, 4) = 0 && size(boxedArray(program, &rootTy)) > 0)) {
+                            if size(rootTy) > 0 && (cloneByValue(program, &ty) || (numberAt(row, 4) = 0 && size(boxedArray(program, &rootTy)) > 0)) {
                                 read = placeRead(program, root, &rootTy, row, &mut *st);
                                 if size(read.value) > 0 {
                                     rows = []; for j in 0..at { rows.push(clone(get(&before, j))); };
@@ -760,7 +778,7 @@ fn cloneInput(cx: &CopyRowCx, before: &List<List<Token>>, value: &List<Token>, s
     return InlineInput { before: [], value: clone(value) };
 };
 fn localIsTemporary(fun: &FullFunction, id: Int) -> Bool ~ {
-    for d in &fun.locals { if integerAt(&d.tokens, 1).unwrapOr(0) = id { return wordIs(&d.tokens, 2, "none"); }; };
+    for d in &fun.locals { if integerAt(&d.tokens, 1).unwrapOr(0) = id { return wordIs(&d.tokens, 3, "none"); }; };
     return false;
 };
 fn localUses(fun: &FullFunction, id: Int) -> Int ~ {

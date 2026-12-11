@@ -2,7 +2,7 @@ import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuilti
 import data::codec::codec { Size, Type, catStrings, wireOwnershipRole };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
-import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, isTraitStub, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::derive { collectDeriveParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
@@ -12,6 +12,7 @@ import elaborate::records { NativeFn, childRefs, codecSize, codecSizeAt, codecTy
 import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
+import elaborate::calls { BoundCallInfo };
 import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
@@ -371,7 +372,12 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
     stubSig = FnSig { params: clone(fs.params), ptys: ptys, rty: rty, sizes: clone(fs.sizes), types: types, writes: clone(fs.writes), froms: clone(fs.froms) };
     tm = templateOf(&st, valueNode, &bounds, boundsNode, &stubSig, tf.sig);
     stubName = catStrings(catStrings(catStrings(clone(tname), " for $Self::"), ""), fname);
-    st.traitWrappers.insert(clone(stubName));
+    selfCallName = implFunctionName(&selfOwner, tname, &fname);
+    st.defState.boundCalls.insert(selfCallName, BoundCallInfo { param: "Self", traitName: clone(tname), method: clone(fname), stubName: clone(stubName) });
+    st.defState.traitWrappers.insert(clone(stubName));
+    st.defState.traitStubs.insert(clone(stubName));
+    st.defState.fnTraitName.insert(clone(stubName), clone(tname));
+    st.defState.fnTargetName.insert(clone(stubName), catStrings(catStrings(clone(tname), "::"), clone(fname)));
     return declareTemplate(st, stubName, bounds, tm);
 };
 
@@ -1460,6 +1466,8 @@ fn boxedNamedThunk(st: St, name: &String, mutable: Bool) -> St ~ {
     st = emitVal(st, st.nid);
     expr = st.nid;
     thunk = catStrings(catStrings(catStrings("$boxed$", &st.unitKey), "$"), intText(st.next));
+    st.defState.closureThunks.insert(clone(thunk));
+    st.defState.fnTargetName.insert(clone(thunk), clone(name));
     st = St { next: st.next + 1, ..st };
     st = emitName(st, clone(thunk));
     st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: expr } });
@@ -1851,7 +1859,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     capNames = [];
     for id in ids {
         nm = closureNodeName(&st, id);
-        if size(nm.bytes) > 0 && indexIn(&boundNames, &nm) < 0 && indexIn(&capNames, &nm) < 0 && scopeLookup(&st, &nm) >= 0 && !namesTopFunction(&st, &nm) && nm != "return" && !nm.startsWith("$old ") { capNames.push(nm); };
+        if size(nm.bytes) > 0 && indexIn(&boundNames, &nm) < 0 && indexIn(&capNames, &nm) < 0 && scopeLookup(&st, &nm) >= 0 && !namesTopFunction(&st, &nm) && nm != "return" { capNames.push(nm); };
     };
     // an assignment to an enclosing local is a capture too, though no variable expression reads it first
     for id in ids {
@@ -1906,6 +1914,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     };
     // the closure struct, generic over the enclosing parameters its captures and signature use
     structName = catStrings("$closure$", intText(v));
+    st.defState.closureStructs.insert(clone(structName));
     usedTys = clone(ptys);
     usedTys.push(rty);
     for c in caps { usedTys.push(c.field); };
@@ -2554,7 +2563,7 @@ fn emitInstances(st: St) -> St ~ {
         at = HashMap::lookup(&st.references, &n, 0 - 1);
         if at >= 0 && at < size(st.referenceList) {
             r = clone(get(st.referenceList, at));
-            st = emitInstance(st, &n, &r.f, &r.types, &r.sizes, &r.sig);
+            st = emitInstance(st, &n, &r.f, &r.types, &r.sizes, &r.sig, false);
             out.push(st.nid);
         };
     };
@@ -2565,16 +2574,16 @@ fn emitInstances(st: St) -> St ~ {
         if at >= 0 && at < size(st.boundStubSigs) {
             sig = clone(get(st.boundStubSigs, at));
             noTypes = [];
-            mark = "";
-            if HashSet::contains(&st.builtinStubs, &n) { mark = "$builtin"; };
-            st = emitInstance(st, &n, &mark, &noTypes, &noTypes, &sig);
+            emptyFn = "";
+            isB = HashSet::contains(&st.builtinStubs, &n);
+            st = emitInstance(st, &n, &emptyFn, &noTypes, &noTypes, &sig, isB);
             out.push(st.nid);
         };
     };
     return St { outs: out, ..st };
 };
 
-fn emitInstance(st: St, n: &String, f: &String, types: &List<Int>, sizes: &List<Int>, sig: &FnSig) -> St ~ {
+fn emitInstance(st: St, n: &String, f: &String, types: &List<Int>, sizes: &List<Int>, sig: &FnSig, isBuiltin: Bool) -> St ~ {
     st = emitName(st, clone(n));
     nNode = st.nid;
     st = emitName(st, clone(f));
@@ -2603,7 +2612,7 @@ fn emitInstance(st: St, n: &String, f: &String, types: &List<Int>, sizes: &List<
     st = emitNames(st, &sig.params);
     psNode = st.nid;
     st = emitSignature(st, sig);
-    return emit(st, AstNode::Statement { value: AstStatement::Instance { n: nNode, f: fNode, args: argsNode, ps: psNode, sig: st.nid } });
+    return emit(st, AstNode::Statement { value: AstStatement::Instance { n: nNode, f: fNode, args: argsNode, ps: psNode, sig: st.nid, isBuiltin: isBuiltin } });
 };
 
 fn emitSignature(st: St, sig: &FnSig) -> St ~ {
@@ -3263,7 +3272,10 @@ fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, pa
     valueNode = st.nid;
     wrapperName = catStrings(catStrings(catStrings(catStrings(clone(tname), " for "), clone(owner)), "::"), fname);
     st = emitName(st, clone(wrapperName));
-    st.traitWrappers.insert(wrapperName);
+    st.defState.traitWrappers.insert(clone(wrapperName));
+    st.defState.fnOwnerName.insert(clone(wrapperName), clone(owner));
+    st.defState.fnTraitName.insert(clone(wrapperName), clone(tname));
+    st.defState.fnTargetName.insert(clone(wrapperName), implFunctionName(owner, tname, &fname));
     return St { n: st.nid, nid: valueNode, ..st };
 };
 
@@ -3544,6 +3556,12 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
             st = addAssoc(st, typeName, &part, tname);
             v = functionValue(st, a.e);
             if v >= 0 {
+                st.defState.fnOwnerName.insert(clone(name), clone(typeName));
+                if size(tname.bytes) > 0 {
+                    st.defState.traitImplFns.insert(clone(name));
+                    st.defState.fnTraitName.insert(clone(name), clone(tname));
+                    st.defState.fnTargetName.insert(clone(name), catStrings(catStrings(clone(tname), "::"), clone(part)));
+                };
                 st = implFnSig(st, v, selfName, selfType);
                 fs = clone(st.fnSig);
                 rewritten = st.ok;
@@ -3691,6 +3709,12 @@ fn boundedMethod(st: St, tname: &String, typeName: &String, selfName: &String, s
     st = declareTemplate(st, clone(name), bounds, tm);
     if st.status != 0 { return st; };
     part = implFunctionPart(&name);
+    st.defState.fnOwnerName.insert(clone(name), clone(typeName));
+    if size(tname.bytes) > 0 {
+        st.defState.traitImplFns.insert(clone(name));
+        st.defState.fnTraitName.insert(clone(name), clone(tname));
+        st.defState.fnTargetName.insert(clone(name), catStrings(catStrings(clone(tname), "::"), clone(part)));
+    };
     return addAssoc(st, typeName, &part, tname);
 };
 
@@ -3764,6 +3788,12 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
             if st.status != 0 { return st; };
             tm = templateOf(st, get(parts.values, i), bounds, boundsNode, &fs, get(parts.defined, i).sigNode);
             part = implFunctionPart(&name);
+            st.defState.fnOwnerName.insert(clone(name), clone(typeName));
+            if size(tname.bytes) > 0 {
+                st.defState.traitImplFns.insert(clone(name));
+                st.defState.fnTraitName.insert(clone(name), clone(tname));
+                st.defState.fnTargetName.insert(clone(name), catStrings(catStrings(clone(tname), "::"), clone(part)));
+            };
             st = addAssoc(st, typeName, &part, tname);
             if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
             st.templates.insert(clone(name), tm);
@@ -3846,7 +3876,7 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     writes = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
     fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: writes, froms: clone(tm.from) };
     // (a trait's stub is checked as the trait's functions are, whose contracts may be over the trait's type parameters)
-    stub = isTraitStub(name);
+    stub = HashSet::contains(&st.defState.traitStubs, name);
     if stub { st = St { inTrait: true, ..st }; };
     st = checkFunction(st, name, clone(fs), tm.ins, tm.outs, tm.term, tm.body);
     if stub { st = St { inTrait: false, ..st }; };
@@ -3897,6 +3927,8 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         st = fnTypeOf(st, &boundSig);
         fty = st.ty;
         bname = implFunctionName(&owner, tname, &fname);
+        stubN = catStrings(catStrings(clone(tname), " for $Self::"), clone(fname));
+        st.defState.boundCalls.insert(clone(bname), BoundCallInfo { param: clone(p), traitName: clone(tname), method: clone(fname), stubName: stubN });
         st = addAssoc(st, &owner, &fname, tname);
         if !HashMap::contains(&st.boundStubs, &bname) { st.boundStubs.insert(clone(bname), size(st.boundStubSigs)); st.boundStubSigs.push(clone(boundSig)); };
         // (a sequence function of the library's Sequence or Growable is the builtin for a list, an array and a Box of an

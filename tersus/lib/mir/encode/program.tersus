@@ -4,7 +4,8 @@ import std::set::set { HashSet };
 import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysClose, sysExit, sysRead, sysWriteAll };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token, quoteName };
-import mir::copies::keys { parseImplCheckName };
+import data::meta::meta { FnKind };
+import data::defs::defs { defImplNameForCheckNameMap };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd };
 import mir::full::tokens { argEnd, intToken, integerAt, namesEnd, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
@@ -19,7 +20,7 @@ import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
 import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, buildSharedEnvData, buildTypeTable, holdsRefStored, ruleProgramEnv, splitEnvHas };
 import mir::encode::wire {
     BuildState, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, WireVal, contextOf, emptyBuild,
-    buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isStubName, ownSplitEnv,
+    buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, ownSplitEnv,
     parseFnInfo, protocolStorageOf, serializeFunction, wData, wInt, wList
 };
 
@@ -180,36 +181,10 @@ fn isStdLibBuiltinName(name: &String) -> Bool ~ {
     return name = "=" || name = "!=" || name = "<" || name = ">" || name = "<=" || name = ">=";
 };
 
-fn balancedAngleSuffix(name: &String, start: Int) -> Bool ~ {
-    n = size(name.bytes);
-    if start < 0 || start > n { return false; };
-    depth = 0;
-    for i in start..n {
-        b = get(name.bytes, i);
-        if b = toByte(60) {
-            depth = depth + 1;
-        } else if b = toByte(62) {
-            if depth <= 0 { return false; };
-            depth = depth - 1;
-        };
-    };
-    return depth = 0;
-};
-
-fn isInstanceName(name: &String) -> Bool ~ {
-    n = size(name.bytes);
-    for i in 0..n {
-        if get(name.bytes, i) = toByte(60) {
-            if balancedAngleSuffix(name, i) { return true; };
-        };
-    };
-    return false;
-};
-
-fn isValidatedFunction(sharedData: &List<SharedEnvData>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
-    if isStubName(&fnInfo.name) { return false; };
-    if splitEnvHas(sharedData, &fnInfo.env, "$covered") { return false; };
-    return physical || size(&fnInfo.typeParams) = 0 || parseImplCheckName(&fnInfo.name) is Option::Some || splitEnvHas(sharedData, &fnInfo.env, "$generic");
+fn isValidatedFunction(physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+    if fnInfo.meta.kind = FnKind::TraitStub { return false; };
+    if fnInfo.meta.isCovered { return false; };
+    return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
 
 struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<WireVal>, pub state: BuildState };
@@ -316,7 +291,7 @@ fn maybeEncodeFunction(
     acc: EncodeEntriesAcc
 ) -> EncodeEntriesAcc ~ {
     if !acc.ok { return acc; };
-    if fnInfo.name.startsWith("extern ") || fnInfo.name.startsWith("builtin::") || !isValidatedFunction(&penv.sharedData, physical, fnInfo) {
+    if fnInfo.meta.kind = FnKind::ExternFn || fnInfo.meta.kind = FnKind::BuiltinWrapper || !isValidatedFunction(physical, fnInfo) {
         return acc;
     };
     return encodeOneFunction(prog, penv, physical, keepNotes, fnInfo, acc);
@@ -850,7 +825,10 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     // 9. function with no definition
     for name in &sortedFnNames {
-        if !name.startsWith("builtin::") && !HashSet::contains(&targetSet, name) && !isInstanceName(name) {
+        fi = fnTableIndex(&allFns, name);
+        isBuiltinFn = fi >= 0 && fi < size(&allFns.items) && get(allFns.items, fi).meta.kind = FnKind::BuiltinWrapper;
+        isMonoFn = fi >= 0 && fi < size(&allFns.items) && get(allFns.items, fi).meta.isMono;
+        if !isBuiltinFn && !isMonoFn && !HashSet::contains(&targetSet, name) {
             return coreError("a function with no definition");
         };
     };
@@ -928,8 +906,8 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     // 13. Encode validated functions, conversion witnesses, main, and proof rules
     sharedData = buildSharedEnvData(&prog.shared);
-    worldReaders = worldReadersByMap(&sharedData, &allFns, &sortedFnNames, true);
-    inputReaders = worldReadersByMap(&sharedData, &allFns, &sortedFnNames, false);
+    worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, true);
+    inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, false);
     callGraph = buildCallGraph(&allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);
@@ -946,7 +924,8 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         inputReaders: inputReaders,
         storage: storage,
         table: table,
-        invariants: invs.clauses
+        invariants: invs.clauses,
+        checkToImpl: defImplNameForCheckNameMap(&prog.defs)
     };
 
     let workIdxs: List<Int> = [];
@@ -954,7 +933,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < size(&penv.functions.items) {
             fnInfo = &get(penv.functions.items, fi);
-            if !(*fnInfo).name.startsWith("extern ") && !(*fnInfo).name.startsWith("builtin::") && isValidatedFunction(&penv.sharedData, physical, fnInfo) {
+            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(physical, fnInfo) {
                 workIdxs.push(fi);
             };
         };
