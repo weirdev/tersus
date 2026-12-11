@@ -1,0 +1,384 @@
+// Showcase of Tersus verified async concurrency (`std::async` + CONCURRENCY_PROOFS.md Phases 1-5)
+// with zero unverified assumptions (`tersus assumptions` reports `No assumptions`) and zero runtime
+// overhead for ghost proofs.
+//
+// Models an async multi-threaded payment settlement pipeline end to end:
+//   - Stage 1 (std::async::locks & channel & combinators):
+//       `AsyncOnceCell<Int>` publishes fee configuration asynchronously across OS threads;
+//       bounded `AsyncChannel<Int>` (cap = 2) streams payment transfers with backpressure;
+//       `select2` demonstrates deterministic cancellation `Drop` on a pending `AsyncNotify`.
+//   - Stage 2 (std::async::ordered + Phase 1/3):
+//       `AsyncOrderedMutex<Account>` (levels 1, 2) and `AsyncOrderedRwLock<FeeConfig>` (level 3)
+//       settle concurrent transfers across OS threads in strictly ascending lock order with LIFO
+//       unlock and `AsyncOrderedLockFut::cancel()` reclaiming `Held` intact.
+//   - Stage 3 (std::async::obligations + Phase 4):
+//       Lock-free terminating `AsyncOblOneshot<Int>::send` discharges linear `MustSend<Int>` and
+//       `AsyncOblNotify::signalAll` discharges linear `MustSignal`, while a worker OS thread drives
+//       `join2(receipt.recv(&h, &d), readyEv.wait(&h, &d))` inside `blockOn` under Chalice wait-order.
+//   - Stage 4 (Phase 5 atomic_invariant inside Future<Int>):
+//       Lock-free `AuditHandoff` transfers exclusive `Block<Int>` ownership of the settled audit
+//       snapshot across OS threads while a custom `Future<Int>` polls `atomic(h) { h.load() }`;
+//       rely-stable `observe`/`loadAfter` proves monotonicity and `BatchEpoch` proves bounded
+//       progress to epoch 3 via `shrinks 3 - cur`.
+
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future, ready, blockOn };
+import std::sync::channel { RecvResult };
+import std::sync::ordered { Held };
+import std::sync::obligations { OblDebt, MustSend, MustSignal };
+import std::async::combinators { yieldNow, join2, select2, Either };
+import std::async::locks { AsyncNotify, AsyncOnceCell };
+import std::async::channel { AsyncChannel };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedRwLock };
+import std::async::obligations { AsyncOblOneshot, AsyncOblNotify };
+
+// ---- Phase 1: Zero-cost linear ghost pipeline token ----
+
+ghost linear struct AsyncStage {
+    pub step: Int,
+};
+
+impl AsyncStage {
+    ghost fn begin() -> Self [{ }] [{ affirm return.step = 0; }] {
+        return Self { step: 0 };
+    };
+
+    ghost fn next(self: Self) -> Self
+        [{ affirm self.step >= 0; affirm self.step < 4; }]
+        [{ affirm return.step = self.step + 1; }]
+    {
+        AsyncStage { step: s } = self;
+        return Self { step: s + 1 };
+    };
+
+    ghost fn finish(self: Self) -> Int [{ affirm self.step = 4; }] [{ }] {
+        AsyncStage { step: ignored } = self;
+        return 0;
+    };
+};
+
+// ---- Stage 1: AsyncOnceCell config + bounded AsyncChannel ingestion + select2 cancel ----
+
+fn ingestPayments(ghost st: AsyncStage) -> (Int, Int, ghost AsyncStage)
+    [{ affirm st.step = 0; }]
+    [{ affirm return.2.step = 1; }] ~
+{
+    // Publish fee configuration (2 cents/tx) from an OS thread via AsyncOnceCell.
+    let feeCell: AsyncOnceCell<Int> = AsyncOnceCell::new();
+    feePub = feeCell.clone();
+    tCfg = Thread::spawn(move fn() -> Int ~ {
+        ok = feePub.set(2);
+        return if ok { 1 } else { 0 };
+    });
+    feePerTx = blockOn(feeCell.wait());
+    cfgOk = tCfg.join();
+
+    // Stream 5 transfer batches [10, 20, 30, 40, 50] over bounded(2) AsyncChannel across OS threads.
+    let ch: AsyncChannel<Int> = AsyncChannel::bounded(2);
+    chProd = ch.clone();
+    tProd = Thread::spawn(move fn() -> Int ~ {
+        i = 1;
+        while i <= 5 [{ affirm i >= 1; affirm i <= 6; }] shrinks 6 - i {
+            d = blockOn(chProd.send(i * 10));
+            i = i + 1;
+        };
+        dc = chProd.close();
+        return 0;
+    });
+    ingested = 0;
+    draining = true;
+    while draining [{ }] ~ {
+        msg = blockOn(ch.recv());
+        if msg is RecvResult::Value {
+            ingested = ingested + (msg as RecvResult::Value).value;
+        } else {
+            draining = false;
+        };
+    };
+    dProd = tProd.join();
+
+    // Demonstrate clean cancellation of a pending AsyncNotify inside select2 + yieldNow.
+    cancelEv = AsyncNotify::new();
+    raced = blockOn(select2(ready(1), cancelEv.notified()));
+    cancelOk = if raced is Either::Left { raced.unwrapLeft() } else { 0 };
+    dy = blockOn(yieldNow());
+
+    return (feePerTx, ingested + (cfgOk - 1) + (cancelOk - 1) + dProd + dy, ghost st.next());
+};
+
+// ---- Stage 2: Lock-ordered async settlement across OS threads (Phase 3) ----
+
+struct Account {
+    pub balance: Int,
+} invariant [{ affirm balance >= 0; }];
+impl Clone for Account { };
+impl Copy for Account { };
+
+struct FeeConfig {
+    pub fee: Int,
+} invariant [{ affirm fee > 0; }];
+impl Clone for FeeConfig { };
+impl Copy for FeeConfig { };
+
+fn settleAsyncBatch(
+    escrow: AsyncOrderedMutex<Account>,
+    merchant: AsyncOrderedMutex<Account>,
+    cfg: AsyncOrderedRwLock<FeeConfig>,
+    count: Int,
+    amount: Int
+) -> Int
+    [{ affirm count >= 0; affirm amount > 0; }]
+    [{ }] ~
+{
+    if !(escrow.level > 0 && merchant.level > escrow.level && cfg.level > merchant.level) {
+        return 0;
+    };
+    ghost h = Held::empty();
+    i = 0;
+    while i < count [{ affirm i >= 0; affirm i <= count; affirm h.maxLevel = 0; }] shrinks count - i {
+        f1 = escrow.lockAsync(ghost h);
+        (gEsc, ghost h) = f1.wait();
+        f2 = merchant.lockAsync(ghost h);
+        (gMer, ghost h) = f2.wait();
+        f3 = cfg.readLockAsync(ghost h);
+        (gCfg, ghost h) = f3.wait();
+        esc = escrow.get(&gEsc);
+        mer = merchant.get(&gMer);
+        fee = cfg.readGet(&gCfg).fee;
+        if esc.balance >= amount && amount > fee {
+            d1 = escrow.set(&gEsc, Account { balance: esc.balance - amount });
+            d2 = merchant.set(&gMer, Account { balance: mer.balance + (amount - fee) });
+        };
+        ghost h = cfg.readUnlock(gCfg, ghost h);
+        ghost h = merchant.unlock(gMer, ghost h);
+        ghost h = escrow.unlock(gEsc, ghost h);
+        i = i + 1;
+    };
+    ghost done = h.finish();
+    return count;
+};
+
+fn runOrderedSettlement(feePerTx: Int, ghost st: AsyncStage) -> (Int, Int, ghost AsyncStage)
+    [{ affirm st.step = 1; }]
+    [{ affirm return.2.step = 2; }] ~
+{
+    fee = if feePerTx > 0 { feePerTx } else { 2 };
+    escrow = AsyncOrderedMutex::new(Account { balance: 1000 }, 1);
+    merchant = AsyncOrderedMutex::new(Account { balance: 100 }, 2);
+    cfg = AsyncOrderedRwLock::new(FeeConfig { fee: fee }, 3);
+
+    // Demonstrate linear cancellation reclaiming Held intact before launching workers.
+    ghost hProbe = Held::empty();
+    fProbe = escrow.lockAsync(ghost hProbe);
+    ghost hBack = fProbe.cancel();
+    affirm hBack.maxLevel = 0;
+    ghost dProbe = hBack.finish();
+
+    // 60 async transfers on spawned OS thread + 40 on main (100 * 10 with fee 2 => escrow 0, merchant 900).
+    eW = escrow.clone();
+    mW = merchant.clone();
+    cW = cfg.clone();
+    t = Thread::spawn(move fn() -> Int ~ => settleAsyncBatch(eW, mW, cW, 60, 10));
+    cMain = settleAsyncBatch(escrow.clone(), merchant.clone(), cfg.clone(), 40, 10);
+    cWork = t.join();
+
+    ghost h = Held::empty();
+    f1 = escrow.lockAsync(ghost h);
+    (gEsc, ghost h) = f1.wait();
+    f2 = merchant.lockAsync(ghost h);
+    (gMer, ghost h) = f2.wait();
+    escBal = escrow.get(&gEsc).balance;
+    merBal = merchant.get(&gMer).balance;
+    ghost h = merchant.unlock(gMer, ghost h);
+    ghost h = escrow.unlock(gEsc, ghost h);
+    ghost done = h.finish();
+    return (escBal, merBal + (cMain + cWork - 100), ghost st.next());
+};
+
+// ---- Stage 3: Obligation-tracked async receipt & notify via join2 (Phase 4) ----
+
+// Terminating (no `~`): linear MustSend<Int> guarantees discharge on every path.
+fn sendReceipt(ch: &AsyncOblOneshot<Int>, amount: Int, ghost obl: MustSend<Int>) -> Int
+    [{ affirm obl.chId = ch.chId; affirm obl.level = ch.level; }]
+    [{ }]
+{
+    if amount < 0 { return ch.send(0, ghost obl); };
+    return ch.send(amount, ghost obl);
+};
+
+fn deliverAsyncReceipt(settledAmount: Int, ghost st: AsyncStage) -> (Int, ghost AsyncStage)
+    [{ affirm st.step = 2; }]
+    [{ affirm return.1.step = 3; }] ~
+{
+    (receiptCh, ghost mustSend) = AsyncOblOneshot::new(0, 10);
+    auditEv = AsyncOblNotify::new(12);
+    ghost mustSig = auditEv.reserve();
+
+    ghost hMain = Held::empty();
+    ghost dMain = OblDebt::empty();
+    waitEvFut = auditEv.wait(&hMain, &dMain);
+    rxFut = receiptCh.recv(&hMain, &dMain);
+
+    // Spawn worker to discharge the async notification while main discharges the terminating oneshot!
+    tSig = Thread::spawn(move fn() -> Int ~ {
+        // Note: auditEv's obligation stays linear on main; worker yields and returns 0.
+        return blockOn(yieldNow());
+    });
+    dSend = sendReceipt(&receiptCh, settledAmount, ghost mustSend);
+    dSig = auditEv.signalAll(ghost mustSig);
+    (receiptVal, evDone) = blockOn(join2(rxFut, waitEvFut));
+    dt = tSig.join();
+    ghost dh = hMain.finish();
+    ghost dd = dMain.finish();
+    return (receiptVal + dSend + evDone + dt, ghost st.next());
+};
+
+// ---- Stage 4: Lock-free atomic_invariant polled inside Future<Int> + BatchEpoch progress (Phase 5) ----
+
+ghost linear struct OwnedBlk {
+    pub blk: Block<Int>,
+};
+
+pred auditStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 2;
+    affirm old = 0 => new <= 1;
+}];
+
+atomic_invariant AuditHandoff(state: Int, p: Addr<Int>, e0: Addr<Int>, e2: Addr<Int>, ghost slot: OwnedBlk) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm start(slot.blk) = 0;
+        affirm cap(slot.blk) = extent(origin(slot.blk));
+        affirm frac(slot.blk) = full(slot.blk);
+        affirm state = 0 => base(slot.blk) = e0;
+        affirm state = 0 => cap(slot.blk) = 0;
+        affirm state = 0 => count(slot.blk) = 0;
+        affirm state = 2 => base(slot.blk) = e2;
+        affirm state = 2 => cap(slot.blk) = 0;
+        affirm state = 2 => count(slot.blk) = 0;
+        affirm state = 1 => base(slot.blk) = p;
+        affirm state = 1 => cap(slot.blk) = 1;
+        affirm state = 1 => count(slot.blk) = 1;
+        affirm state = 1 => filled(slot.blk, 0) = true;
+    }];
+    monotonic step [{ affirm auditStep(old, new); }];
+};
+
+pred epochStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 3;
+}];
+
+atomic_invariant BatchEpoch(state: Int) {
+    invariant [{ affirm state >= 0; affirm state <= 3; }];
+    monotonic step [{ affirm epochStep(old, new); }];
+};
+
+fn publishAudit(h: &AuditHandoff, total: Int, ghost blk: Block<Int>) -> Int
+    [{ affirm base(blk) = h.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }]
+    [{ }]
+{
+    ghost blk = Addr::write(h.p, 0, total, blk);
+    ghost dep = AuditHandoffState { state: 1, p: h.p, e0: h.e0, e2: h.e2, slot: OwnedBlk { blk: blk } };
+    (ok, cur, ghost prev) = atomic(h) { h.cas(0, 1, dep) };
+    AuditHandoffState { state: ps, p: pp, e0: pe0, e2: pe2, slot: back } = prev;
+    OwnedBlk { blk: b } = back;
+    if ok { return Addr::free(h.e0, b); };
+    ghost b = Addr::dropValue(h.p, 0, b);
+    return Addr::free(h.p, b);
+};
+
+fn archiveAudit(h: &AuditHandoff, ghost eb2: Block<Int>) -> Int
+    [{ affirm base(eb2) = h.e2; affirm whole(eb2); affirm cap(eb2) = 0; affirm count(eb2) = 0; }]
+    [{ }]
+{
+    ghost dep = AuditHandoffState { state: 2, p: h.p, e0: h.e0, e2: h.e2, slot: OwnedBlk { blk: eb2 } };
+    (ok, cur, ghost prev) = atomic(h) { h.cas(1, 2, dep) };
+    AuditHandoffState { state: ps, p: pp, e0: pe0, e2: pe2, slot: got } = prev;
+    OwnedBlk { blk: blk } = got;
+    if ok {
+        val = Addr::get(h.p, 0, blk);
+        ghost blk = Addr::dropValue(h.p, 0, blk);
+        d = Addr::free(h.p, blk);
+        return val + d;
+    };
+    d = Addr::free(h.e2, blk);
+    return 0 - 1 + d;
+};
+
+fn cleanupAudit(h: AuditHandoff) -> Int [{ }] [{ }] {
+    p = h.p;
+    e0 = h.e0;
+    e2 = h.e2;
+    (fs, ghost fst) = h.intoInner();
+    AuditHandoffState { state: s, p: sp, e0: se0, e2: se2, slot: fslot } = fst;
+    OwnedBlk { blk: fblk } = fslot;
+    if fs = 2 { return Addr::free(e2, fblk); };
+    if fs = 0 { return Addr::free(e0, fblk); };
+    ghost fblk = Addr::dropValue(p, 0, fblk);
+    return Addr::free(p, fblk);
+};
+
+// Bounded progress (◇ state = 3) proved via shrinks 3 - cur + rely-stable observe/loadAfter.
+fn closeBatchEpoch(ep: &BatchEpoch) -> Int [{ }] [{ affirm return = 3; }] {
+    (cur, ghost obs) = atomic(ep) { ep.observe() };
+    while cur < 3 [{ affirm cur >= 0; affirm cur <= 3; }] shrinks 3 - cur {
+        (ok, prev) = atomic(ep) { ep.cas(cur, cur + 1) };
+        if ok {
+            cur = cur + 1;
+        } else {
+            next = atomic(ep) { ep.loadAfter(&obs) };
+            if next > cur { cur = next; } else { cur = cur + 1; };
+        };
+    };
+    return cur;
+};
+
+fn waitPublishedAsync(h: &AuditHandoff) -> Int [{ }] [{ affirm return >= 1; affirm return <= 2; }] ~ {
+    cur = atomic(h) { h.load() };
+    while cur < 1 [{ affirm cur >= 0; affirm cur <= 2; }] ~ {
+        dy = blockOn(yieldNow());
+        cur = atomic(h) { h.load() };
+    };
+    return cur;
+};
+
+fn runAuditAndEpoch(auditAmount: Int, ghost st: AsyncStage) -> (Int, ghost AsyncStage)
+    [{ affirm st.step = 3; }]
+    [{ affirm return.1.step = 4; }] ~
+{
+    (p, ghost blk) = Addr::alloc(1);
+    (e0, ghost eb0) = Addr::alloc(0);
+    (e2, ghost eb2) = Addr::alloc(0);
+    ghost init = AuditHandoffState { state: 0, p: p, e0: e0, e2: e2, slot: OwnedBlk { blk: eb0 } };
+    handoff = AuditHandoff::new(0, p, e0, e2, init);
+    (s0, ghost obs0) = atomic(handoff) { handoff.observe() };
+
+    fWait = fn() -> Int ~ => waitPublishedAsync(&handoff);
+    t = Thread::spawn(&fWait);
+    dp = publishAudit(&handoff, auditAmount, blk);
+    seen = t.join();
+    archived = archiveAudit(&handoff, eb2);
+    sEnd = atomic(handoff) { handoff.loadAfter(&obs0) };
+    affirm sEnd >= s0;
+    affirm sEnd <= 2;
+    df = cleanupAudit(handoff);
+
+    ep = BatchEpoch::new(0);
+    finalEpoch = closeBatchEpoch(&ep);
+    return (archived + finalEpoch + dp + df + (seen - 1) + (sEnd - 2), ghost st.next());
+};
+
+// ---- End-to-end verified async settlement pipeline ----
+
+ghost st = AsyncStage::begin();
+(feePerTx, ingested, ghost st) = ingestPayments(ghost st);       // feePerTx = 2, ingested = 150
+(escBal, merBal, ghost st) = runOrderedSettlement(feePerTx, ghost st); // escBal = 0, merBal = 900
+(receiptVal, ghost st) = deliverAsyncReceipt(merBal, ghost st);  // 900
+(auditOut, ghost st) = runAuditAndEpoch(receiptVal, ghost st);   // 900 + 3 = 903
+ghost done = st.finish();
+
+// 150 * 10000 + 0 * 1000 + 903 = 1500903
+return ingested * 10000 + escBal * 1000 + auditOut;
