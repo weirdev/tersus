@@ -1,6 +1,6 @@
 # Async and await foundations (design)
 
-> **Status: Step 28a implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), and `tests/corpus/future.tests` are built on top of generic enums, non-`Block` `Drop`, `Option<T>`/`Result<T, E>`, generic `mem::replace`, private-by-default struct fields (`pub` opt-in), `std::atomic`, and `std::sync::park`. Step 28b–e (`async fn` / `.await` syntax and `MirCoroutine` lowering) remains future work.
+> **Status: Step 28a + `std::async` concurrency stdlib implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (`lib/std/async/*.tersus`), `examples/futures.tersus`, `examples/async_verified_ledger.tersus`, and `tests/corpus/{future,async_core,async_locks,async_channel,async_proofs}.tests` are implemented with zero assumptions. Step 28b–e (`async fn` / `.await` syntax and `MirCoroutine` lowering) remains future work.
 
 ## The idea
 
@@ -263,8 +263,13 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 1. **Generic enums** (PR #358) & **`Option`/`Result`** (PR #369) — **Merged**.
 2. **Non-`Block` `Drop` impls** (PR #378) — **Merged**.
 3. **Move-based `replace` and generic `mem::replace(&mut T, T) -> T`** (PR #376) — **Merged**.
-4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future<T>`, `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, and parking `blockOn` (3-state atomically refcounted page-allocated `Parker` over `std::sync::park` + `std::atomic` + `std::sys::linux::{pageAlloc, pageFree}`).
-5. **Follow-ups (step 28b–e)**:
+4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `fromRaw`, `intoRaw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future<T>`, `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, and parking `blockOn` (3-state atomically refcounted page-allocated `Parker` over `std::sync::park` + `std::atomic` + `std::sys::linux::{pageAlloc, pageFree}`).
+5. **`std::async` concurrency stdlib** — **Implemented** (PRs #414, #417, #418, #419, and `examples/async_verified_ledger.tersus`):
+   - `std::async::waiter` (`WaitQueue`, `WaitList`, `AsyncParker`, page-backed FIFO `RawWaitQueue`) and `std::async::combinators` (`yieldNow`, `join2`, `select2`, `Either`) — `tests/corpus/async_core.tests`.
+   - `std::async::locks` (refcounted `AsyncMutex<T>`, writer-fair `AsyncRwLock<T>`, stored-permit/broadcast `AsyncNotify`, `AsyncOnceCell<T>` with reference-free futures, `Drop` guards, and cancellation baton-passing) — `tests/corpus/async_locks.tests`.
+   - `std::async::channel` (`AsyncOneshot<T>` with linear `AsyncOneshotTx<T>` + `AsyncOneshotRx<T>: Future<RecvResult<T>>`, bounded MPMC `AsyncChannel<T>`) — `tests/corpus/async_channel.tests`.
+   - `std::async::ordered` (`AsyncOrderedMutex<T>`, `AsyncOrderedRwLock<T>` with concrete linear futures `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`/`LevelTag`) and `std::async::obligations` (`AsyncOblOneshot<T>` with lock-free terminating `send` + `Future<T>` `recv(&held, &debt)`, `AsyncOblNotify`, `AsyncOblCondVar` reusing `OblDebt`/`MustSend`/`MustSignal`) — `tests/corpus/async_proofs.tests`.
+6. **Follow-ups (step 28b–e)**:
    - Protocol bindings (`Future`, `Poll`, `Context`) in `lib/std/package.tersus` and prelude wiring.
    - `async fn` / `.await` syntax and `MirCoroutine` MIR state-machine lowering (liveness across `.await`, boxing self-borrowed locals, cancellation drop semantics, proof framing across suspensions, and `~` termination rules).
    - Freestanding Linux I/O reactor (`epoll` / `io_uring`) over `std::sys::linux`.
