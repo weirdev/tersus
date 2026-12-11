@@ -1,0 +1,225 @@
+// Cooperative async combinators: yieldNow, join2, and select2.
+
+import std::core::types { Option };
+import std::core::ownership { Clone, Copy };
+import std::eq::eq { Eq };
+import std::task::task { Poll, Context };
+import std::future::future { Future };
+
+// ---- YieldNow ----
+
+// Yields execution once back to the executor, immediately re-scheduling the current task.
+struct YieldNow {
+    yielded: Bool,
+};
+
+fn yieldNow() -> YieldNow [{ }] [{ }] {
+    return YieldNow { yielded: false };
+};
+
+impl Future<Int> for YieldNow {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> [{ }] [{ }] {
+        if !(*self).yielded {
+            (*self).yielded = true;
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        return Poll::Ready { value: 0 };
+    };
+};
+
+// ---- Join2 ----
+
+// Drives two futures concurrently on the same task until both resolve, dropping each
+// inner future as soon as it finishes so held resources release promptly.
+struct Join2<A, B, FA, FB> {
+    futA: Option<FA>,
+    futB: Option<FB>,
+    outA: Option<A>,
+    outB: Option<B>,
+    turn: Int,
+};
+
+fn join2<A, B, FA: Future<A>, FB: Future<B>>(a: FA, b: FB) -> Join2<A, B, FA, FB> [{ }] [{ }] {
+    return Join2<A, B, FA, FB> {
+        futA: Option::Some { value: a },
+        futB: Option::Some { value: b },
+        outA: Option::None,
+        outB: Option::None,
+        turn: 0,
+    };
+};
+
+fn pollJoinArmA<A, B, FA: Future<A>, FB: Future<B>>(st: &mut Join2<A, B, FA, FB>, cx: &mut Context) -> Int [{ }] [{ }] {
+    aOpt = mem::replace(&mut (*st).futA, Option::None);
+    match aOpt {
+        Option::Some { value: fa } => {
+            f = fa;
+            rf = &mut f;
+            match rf.poll(&mut *cx) {
+                Poll::Ready { value: v } => {
+                    (*st).outA = Option::Some { value: v };
+                },
+                Poll::Pending => {
+                    (*st).futA = Option::Some { value: f };
+                },
+            };
+        },
+        Option::None => { },
+    };
+    return 0;
+};
+
+fn pollJoinArmB<A, B, FA: Future<A>, FB: Future<B>>(st: &mut Join2<A, B, FA, FB>, cx: &mut Context) -> Int [{ }] [{ }] {
+    bOpt = mem::replace(&mut (*st).futB, Option::None);
+    match bOpt {
+        Option::Some { value: fb } => {
+            f = fb;
+            rf = &mut f;
+            match rf.poll(&mut *cx) {
+                Poll::Ready { value: v } => {
+                    (*st).outB = Option::Some { value: v };
+                },
+                Poll::Pending => {
+                    (*st).futB = Option::Some { value: f };
+                },
+            };
+        },
+        Option::None => { },
+    };
+    return 0;
+};
+
+impl<A, B, FA: Future<A>, FB: Future<B>> Future<(A, B)> for Join2<A, B, FA, FB> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<(A, B)> [{ }] [{ }] {
+        firstA = (*self).turn % 2 = 0;
+        (*self).turn = (*self).turn + 1;
+        if firstA {
+            d1 = pollJoinArmA(&mut *self, &mut *cx);
+            d2 = pollJoinArmB(&mut *self, &mut *cx);
+        } else {
+            d1 = pollJoinArmB(&mut *self, &mut *cx);
+            d2 = pollJoinArmA(&mut *self, &mut *cx);
+        };
+        if (*self).outA is Option::Some && (*self).outB is Option::Some {
+            aVal = mem::replace(&mut (*self).outA, Option::None);
+            bVal = mem::replace(&mut (*self).outB, Option::None);
+            return match aVal {
+                Option::Some { value: va } => match bVal {
+                    Option::Some { value: vb } => Poll::Ready { value: (va, vb) },
+                    Option::None => Poll::Pending,
+                },
+                Option::None => Poll::Pending,
+            };
+        };
+        return Poll::Pending;
+    };
+};
+
+// ---- Either & Select2 ----
+
+enum Either<A, B> {
+    Left { value: A },
+    Right { value: B },
+};
+
+impl<A, B> Clone for Either<A, B> { };
+impl<A, B> Copy for Either<A, B> { };
+impl<A: Eq, B: Eq> Eq for Either<A, B> { };
+
+impl<A, B> Either<A, B> {
+    fn isLeft(self: &Self) -> Bool [{ }] [{ affirm return = (self is Self::Left); }] {
+        return self is Self::Left;
+    };
+
+    fn isRight(self: &Self) -> Bool [{ }] [{ affirm return = (self is Self::Right); }] {
+        return self is Self::Right;
+    };
+
+    fn unwrapLeft(self: Self) -> A
+        [{ affirm self is Self::Left; }]
+        [{ affirm return = (self as Self::Left).value; }]
+    {
+        return (self as Self::Left).value;
+    };
+
+    fn unwrapRight(self: Self) -> B
+        [{ affirm self is Self::Right; }]
+        [{ affirm return = (self as Self::Right).value; }]
+    {
+        return (self as Self::Right).value;
+    };
+};
+
+// Races two futures fairly on the same task; as soon as one resolves, the losing future is
+// dropped immediately (triggering its cancellation Drop before Ready is returned).
+struct Select2<A, B, FA, FB> {
+    futA: Option<FA>,
+    futB: Option<FB>,
+    turn: Int,
+};
+
+fn select2<A, B, FA: Future<A>, FB: Future<B>>(a: FA, b: FB) -> Select2<A, B, FA, FB> [{ }] [{ }] {
+    return Select2<A, B, FA, FB> {
+        futA: Option::Some { value: a },
+        futB: Option::Some { value: b },
+        turn: 0,
+    };
+};
+
+fn pollSelectArmA<A, B, FA: Future<A>, FB: Future<B>>(st: &mut Select2<A, B, FA, FB>, cx: &mut Context) -> Poll<Either<A, B>> [{ }] [{ }] {
+    aOpt = mem::replace(&mut (*st).futA, Option::None);
+    return match aOpt {
+        Option::Some { value: fa } => {
+            f = fa;
+            rf = &mut f;
+            match rf.poll(&mut *cx) {
+                Poll::Ready { value: v } => {
+                    (*st).futB = Option::None;
+                    Poll::Ready { value: Either::Left { value: v } }
+                },
+                Poll::Pending => {
+                    (*st).futA = Option::Some { value: f };
+                    Poll::Pending
+                },
+            }
+        },
+        Option::None => Poll::Pending,
+    };
+};
+
+fn pollSelectArmB<A, B, FA: Future<A>, FB: Future<B>>(st: &mut Select2<A, B, FA, FB>, cx: &mut Context) -> Poll<Either<A, B>> [{ }] [{ }] {
+    bOpt = mem::replace(&mut (*st).futB, Option::None);
+    return match bOpt {
+        Option::Some { value: fb } => {
+            f = fb;
+            rf = &mut f;
+            match rf.poll(&mut *cx) {
+                Poll::Ready { value: v } => {
+                    (*st).futA = Option::None;
+                    Poll::Ready { value: Either::Right { value: v } }
+                },
+                Poll::Pending => {
+                    (*st).futB = Option::Some { value: f };
+                    Poll::Pending
+                },
+            }
+        },
+        Option::None => Poll::Pending,
+    };
+};
+
+impl<A, B, FA: Future<A>, FB: Future<B>> Future<Either<A, B>> for Select2<A, B, FA, FB> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Either<A, B>> [{ }] [{ }] {
+        firstA = (*self).turn % 2 = 0;
+        (*self).turn = (*self).turn + 1;
+        if firstA {
+            rA = pollSelectArmA(&mut *self, &mut *cx);
+            if rA is Poll::Ready { return rA; };
+            return pollSelectArmB(&mut *self, &mut *cx);
+        };
+        rB = pollSelectArmB(&mut *self, &mut *cx);
+        if rB is Poll::Ready { return rB; };
+        return pollSelectArmA(&mut *self, &mut *cx);
+    };
+};
