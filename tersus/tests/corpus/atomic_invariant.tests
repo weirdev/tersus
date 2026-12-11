@@ -1,0 +1,341 @@
+# tersus behavioural corpus: Phase 5 atomic_invariant, monotonic step, rely-stability, and atomic(...) opening
+CASE atomic_invariant / lock-free one-shot Block<Int> handoff across OS threads with rely-stable observe/loadAfter
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 3823
+ghost linear struct OwnedBlk {
+    pub blk: Block<Int>,
+};
+
+pred handoffStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 2;
+    affirm old = 0 => new <= 1;
+}];
+
+atomic_invariant HandoffInv(state: Int, p: Addr<Int>, e0: Addr<Int>, e2: Addr<Int>, ghost slot: OwnedBlk) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm start(slot.blk) = 0;
+        affirm cap(slot.blk) = extent(origin(slot.blk));
+        affirm frac(slot.blk) = full(slot.blk);
+        affirm state = 0 => base(slot.blk) = e0;
+        affirm state = 0 => cap(slot.blk) = 0;
+        affirm state = 0 => count(slot.blk) = 0;
+        affirm state = 2 => base(slot.blk) = e2;
+        affirm state = 2 => cap(slot.blk) = 0;
+        affirm state = 2 => count(slot.blk) = 0;
+        affirm state = 1 => base(slot.blk) = p;
+        affirm state = 1 => cap(slot.blk) = 1;
+        affirm state = 1 => count(slot.blk) = 1;
+        affirm state = 1 => filled(slot.blk, 0) = true;
+    }];
+    monotonic step [{ affirm handoffStep(old, new); }];
+};
+
+fn publish(flag: &HandoffInv, val: Int, ghost blk: Block<Int>) -> Int
+    [{ affirm base(blk) = flag.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }]
+    [{ }]
+{
+    ghost blk = Addr::write(flag.p, 0, val, blk);
+    ghost dep = HandoffInvState { state: 1, p: flag.p, e0: flag.e0, e2: flag.e2, slot: OwnedBlk { blk: blk } };
+    (ok, cur, ghost prev) = atomic(flag) {
+        flag.cas(0, 1, dep)
+    };
+    HandoffInvState { state: ps, p: pp, e0: pe0, e2: pe2, slot: back } = prev;
+    OwnedBlk { blk: b } = back;
+    if ok {
+        return Addr::free(flag.e0, b);
+    };
+    ghost b = Addr::dropValue(flag.p, 0, b);
+    return Addr::free(flag.p, b);
+};
+
+fn tryTake(flag: &HandoffInv, ghost eb2: Block<Int>) -> Int
+    [{ affirm base(eb2) = flag.e2; affirm whole(eb2); affirm cap(eb2) = 0; affirm count(eb2) = 0; }]
+    [{ }]
+{
+    ghost dep = HandoffInvState { state: 2, p: flag.p, e0: flag.e0, e2: flag.e2, slot: OwnedBlk { blk: eb2 } };
+    (ok, cur, ghost prev) = atomic(flag) {
+        flag.cas(1, 2, dep)
+    };
+    HandoffInvState { state: ps, p: pp, e0: pe0, e2: pe2, slot: got } = prev;
+    OwnedBlk { blk: blk } = got;
+    if ok {
+        x = Addr::get(flag.p, 0, blk);
+        ghost blk = Addr::dropValue(flag.p, 0, blk);
+        d = Addr::free(flag.p, blk);
+        return x + d;
+    };
+    d = Addr::free(flag.e2, blk);
+    return 0 - 1 + d;
+};
+
+fn waitPublished(flag: &HandoffInv) -> Int [{ }] [{ affirm return >= 1; affirm return <= 2; }] ~ {
+    cur = atomic(flag) { flag.load() };
+    while cur < 1 [{ affirm cur >= 0; affirm cur <= 2; }] ~ {
+        d = intrinsic::spinHint();
+        cur = atomic(flag) { flag.load() };
+    };
+    return cur;
+};
+
+fn cleanup(flag: HandoffInv) -> Int [{ }] [{ }] {
+    p = flag.p;
+    e0 = flag.e0;
+    e2 = flag.e2;
+    (finalState, ghost finalSt) = flag.intoInner();
+    HandoffInvState { state: fs, p: fp, e0: fe0, e2: fe2, slot: finalSlot } = finalSt;
+    OwnedBlk { blk: fblk } = finalSlot;
+    if finalState = 2 { return Addr::free(e2, fblk); };
+    if finalState = 0 { return Addr::free(e0, fblk); };
+    ghost fblk = Addr::dropValue(p, 0, fblk);
+    return Addr::free(p, fblk);
+};
+
+(p, ghost blk) = Addr::alloc(1);
+(e0, ghost eb0) = Addr::alloc(0);
+(e2, ghost eb2) = Addr::alloc(0);
+ghost init = HandoffInvState { state: 0, p: p, e0: e0, e2: e2, slot: OwnedBlk { blk: eb0 } };
+flag = HandoffInv::new(0, p, e0, e2, init);
+(s0, ghost obs0) = atomic(flag) { flag.observe() };
+f = fn() -> Int ~ => waitPublished(&flag);
+t = Thread::spawn(&f);
+dp = publish(&flag, 42, blk);
+seen = t.join();
+got = tryTake(&flag, eb2);
+sEnd = atomic(flag) { flag.loadAfter(&obs0) };
+affirm sEnd >= s0;
+affirm sEnd <= 2;
+df = cleanup(flag);
+return got + dp + df + (seen - 1) + (sEnd - 2);
+
+END
+CASE atomic_invariant / monotonic EpochInv with rely-stable loadAfter and bounded progress shrinks
+KIND run-eq
+EXPECT 2
+5
+
+SOURCE 1093
+pred epochStep(old, new) [{
+    affirm old <= new;
+    affirm new <= 5;
+}];
+
+atomic_invariant EpochInv(state: Int) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 5;
+    }];
+    monotonic step [{ affirm epochStep(old, new); }];
+};
+
+// Bounded progress (◇ state = 5) proved via shrinks 5 - cur, plus rely-stable observe/loadAfter
+fn advanceToGoal(ep: &EpochInv) -> Int [{ }] [{ affirm return = 5; }] {
+    (cur, ghost obs) = atomic(ep) { ep.observe() };
+    while cur < 5 [{ affirm cur >= 0; affirm cur <= 5; }] shrinks 5 - cur {
+        (ok, prev) = atomic(ep) { ep.cas(cur, cur + 1) };
+        if ok {
+            cur = cur + 1;
+        } else {
+            next = atomic(ep) { ep.loadAfter(&obs) };
+            if next > cur { cur = next; } else { cur = cur + 1; };
+        };
+    };
+    finalV = atomic(ep) { ep.loadAfter(&obs) };
+    affirm finalV >= obs.minState;
+    return cur;
+};
+
+ep = EpochInv::new(0);
+(s0, ghost obs0) = atomic(ep) { ep.observe() };
+goal = advanceToGoal(&ep);
+s1 = atomic(ep) { ep.loadAfter(&obs0) };
+affirm s1 >= s0;
+return goal + (s1 - 5);
+
+END
+CASE atomic_invariant / non-monotonic SpinInv lock-free acquire-update-release ownership transfer
+KIND run-eq
+EXPECT 3
+77
+
+SOURCE 3534
+ghost linear struct OwnedBlk {
+    pub blk: Block<Int>,
+};
+
+atomic_invariant SpinInv(state: Int, p: Addr<Int>, e: Addr<Int>, ghost slot: OwnedBlk) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 1;
+        affirm start(slot.blk) = 0;
+        affirm cap(slot.blk) = extent(origin(slot.blk));
+        affirm frac(slot.blk) = full(slot.blk);
+        affirm state = 0 => base(slot.blk) = p;
+        affirm state = 0 => cap(slot.blk) = 1;
+        affirm state = 0 => count(slot.blk) = 1;
+        affirm state = 0 => filled(slot.blk, 0) = true;
+        affirm state = 1 => base(slot.blk) = e;
+        affirm state = 1 => cap(slot.blk) = 0;
+        affirm state = 1 => count(slot.blk) = 0;
+    }];
+    step [{
+        affirm new >= 0;
+        affirm new <= 1;
+        affirm old != new;
+    }];
+};
+
+fn tryAcquire(lk: &SpinInv, ghost eb: Block<Int>) -> (Bool, ghost Block<Int>)
+    [{ affirm base(eb) = lk.e; affirm whole(eb); affirm cap(eb) = 0; affirm count(eb) = 0; }]
+    [{
+        affirm whole(return.1);
+        affirm return.0 = true => base(return.1) = lk.p;
+        affirm return.0 = true => cap(return.1) = 1;
+        affirm return.0 = true => count(return.1) = 1;
+        affirm return.0 = true => filled(return.1, 0) = true;
+        affirm return.0 = false => base(return.1) = lk.e;
+        affirm return.0 = false => cap(return.1) = 0;
+        affirm return.0 = false => count(return.1) = 0;
+    }]
+{
+    ghost lockDep = SpinInvState { state: 1, p: lk.p, e: lk.e, slot: OwnedBlk { blk: eb } };
+    (ok, cur, ghost prev) = atomic(lk) { lk.cas(0, 1, lockDep) };
+    SpinInvState { state: ps, p: pp, e: pe, slot: s } = prev;
+    OwnedBlk { blk: b } = s;
+    return (ok, ghost b);
+};
+
+fn bumpSlot(p: Addr<Int>, ghost b: Block<Int>, delta: Int) -> ghost Block<Int>
+    [{ affirm base(b) = p; affirm whole(b); affirm cap(b) = 1; affirm count(b) = 1; affirm filled(b, 0) = true; }]
+    [{ affirm base(return) = p; affirm whole(return); affirm cap(return) = 1; affirm count(return) = 1; affirm filled(return, 0) = true; }]
+{
+    oldV = Addr::get(p, 0, b);
+    ghost b = Addr::dropValue(p, 0, b);
+    return Addr::write(p, 0, oldV + delta, b);
+};
+
+fn release(lk: &SpinInv, ghost b: Block<Int>) -> Int
+    [{ affirm base(b) = lk.p; affirm whole(b); affirm cap(b) = 1; affirm count(b) = 1; affirm filled(b, 0) = true; }]
+    [{ }]
+{
+    ghost relDep = SpinInvState { state: 0, p: lk.p, e: lk.e, slot: OwnedBlk { blk: b } };
+    (ok, cur, ghost prev) = atomic(lk) { lk.cas(1, 0, relDep) };
+    SpinInvState { state: ps, p: pp, e: pe, slot: s } = prev;
+    OwnedBlk { blk: b2 } = s;
+    if ok { return Addr::free(lk.e, b2); };
+    ghost b2 = Addr::dropValue(lk.p, 0, b2);
+    return Addr::free(lk.p, b2);
+};
+
+fn readAndFree(lk: SpinInv) -> Int [{ }] [{ }] {
+    p = lk.p;
+    e = lk.e;
+    (fs, ghost fst) = lk.intoInner();
+    SpinInvState { state: sfs, p: sfpp, e: sfee, slot: sfs0 } = fst;
+    OwnedBlk { blk: fblk } = sfs0;
+    if fs = 0 {
+        ans = Addr::get(p, 0, fblk);
+        ghost fblk = Addr::dropValue(p, 0, fblk);
+        return ans + Addr::free(p, fblk);
+    };
+    return Addr::free(e, fblk);
+};
+
+(p, ghost blk) = Addr::alloc(1);
+ghost blk = Addr::write(p, 0, 30, blk);
+(e, ghost eb) = Addr::alloc(0);
+ghost init = SpinInvState { state: 0, p: p, e: e, slot: OwnedBlk { blk: blk } };
+lk = SpinInv::new(0, p, e, init);
+(ok, ghost b) = tryAcquire(&lk, eb);
+d1 = 0;
+if ok {
+    ghost b2 = bumpSlot(p, b, 47);
+    d1 = release(&lk, b2);
+} else {
+    d1 = Addr::free(e, b);
+};
+return readAndFree(lk) + d1;
+
+END
+CASE atomic_invariant / illegal state transition 0 -> 2 is refused
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 290
+pred hStep(old, new) [{ affirm old <= new; affirm new <= 2; affirm old = 0 => new <= 1; }]; atomic_invariant H(state: Int) { invariant [{ affirm state >= 0; affirm state <= 2; }]; monotonic step [{ affirm hStep(old, new); }]; }; h = H::new(0); (ok, v) = atomic(h) { h.cas(0, 2) }; return v;
+END
+CASE atomic_invariant / illegal backward transition 2 -> 0 is refused
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 210
+atomic_invariant H(state: Int) { invariant [{ affirm state >= 0; affirm state <= 2; }]; monotonic step [{ affirm old <= new; affirm new <= 2; }]; }; h = H::new(2); (ok, v) = atomic(h) { h.cas(2, 0) }; return v;
+END
+CASE atomic_invariant / depositing unfilled Block<Int> into state 1 is refused
+KIND check-fail
+EXPECT 26
+filled(slot.blk, 0) = true
+SOURCE 484
+ghost linear struct OB { pub blk: Block<Int> }; atomic_invariant H(state: Int, p: Addr<Int>, ghost slot: OB) { invariant [{ affirm state >= 0; affirm state <= 1; affirm state = 1 => base(slot.blk) = p; affirm state = 1 => cap(slot.blk) = 1; affirm state = 1 => filled(slot.blk, 0) = true; }]; monotonic step [{ affirm old <= new; affirm new <= 1; }]; }; (p, ghost b) = Addr::alloc(1); ghost bad = HState { state: 1, p: p, slot: OB { blk: b } }; h = H::new(1, p, bad); return h.load();
+END
+CASE atomic_invariant / depositing fractional Block<Int> into exclusive invariant is refused
+KIND check-fail
+EXPECT 31
+frac(slot.blk) = full(slot.blk)
+SOURCE 524
+ghost linear struct OB { pub blk: Block<Int> }; atomic_invariant H(state: Int, p: Addr<Int>, ghost slot: OB) { invariant [{ affirm state >= 0; affirm state <= 1; affirm state = 1 => base(slot.blk) = p; affirm state = 1 => frac(slot.blk) = full(slot.blk); }]; monotonic step [{ affirm old <= new; affirm new <= 1; }]; }; (p, ghost b) = Addr::alloc(1); (ghost r1, ghost r2) = Block::share(b, full(b) / 2); ghost bad = HState { state: 1, p: p, slot: OB { blk: r1 } }; h = H::new(1, p, bad); return h.load() + Addr::free(p, r2);
+END
+CASE atomic_invariant / initial state violating invariant is refused
+KIND check-fail
+EXPECT 10
+state <= 2
+SOURCE 180
+atomic_invariant H(state: Int) { invariant [{ affirm state >= 0; affirm state <= 2; }]; monotonic step [{ affirm old <= new; affirm new <= 2; }]; }; h = H::new(5); return h.load();
+END
+CASE atomic_invariant / false monotonic claim on non-monotonic step is refused
+KIND check-fail
+EXPECT 10
+old <= new
+SOURCE 146
+atomic_invariant Bad(state: Int) { invariant [{ affirm state >= 0; }]; monotonic step [{ affirm new >= 0; }]; }; b = Bad::new(0); return b.load();
+END
+CASE atomic_invariant / non-monotonic protocol does not allow observe
+KIND check-fail
+EXPECT 7
+observe
+SOURCE 195
+atomic_invariant Flip(state: Int) { invariant [{ affirm state >= 0; affirm state <= 1; }]; step [{ affirm new >= 0; affirm new <= 1; }]; }; f = Flip::new(0); (v, ghost o) = f.observe(); return v;
+END
+CASE atomic_invariant / leaking withdrawn ghost state from cas is refused
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 487
+ghost linear struct OB { pub blk: Block<Int> }; atomic_invariant H(state: Int, p: Addr<Int>, ghost slot: OB) { invariant [{ affirm state >= 0; affirm state <= 1; }]; monotonic step [{ affirm old <= new; affirm new <= 1; }]; }; (p, ghost b1) = Addr::alloc(1); (q, ghost b2) = Addr::alloc(1); ghost i0 = HState { state: 0, p: p, slot: OB { blk: b1 } }; h = H::new(0, p, i0); ghost d1 = HState { state: 1, p: p, slot: OB { blk: b2 } }; (ok, cur, ghost leaked) = h.cas(0, 1, d1); return cur;
+END
+CASE atomic_invariant / mismatched newSt.state != desired in cas is refused
+KIND check-fail
+EXPECT 21
+newSt.state = desired
+SOURCE 576
+ghost linear struct OB { pub blk: Block<Int> }; atomic_invariant H(state: Int, p: Addr<Int>, ghost slot: OB) { invariant [{ affirm state >= 0; affirm state <= 1; }]; monotonic step [{ affirm old <= new; affirm new <= 1; }]; }; (p, ghost b1) = Addr::alloc(1); (q, ghost b2) = Addr::alloc(1); ghost i0 = HState { state: 0, p: p, slot: OB { blk: b1 } }; h = H::new(0, p, i0); ghost wrong = HState { state: 0, p: p, slot: OB { blk: b2 } }; (ok, cur, ghost prev) = h.cas(0, 1, wrong); HState { state: ps, p: pp, slot: s } = prev; OB { blk: bo } = s; return cur + Addr::free(p, bo);
+END
+CASE atomic_invariant / multiple statements inside atomic(...) block are refused
+KIND check-fail
+EXPECT 23
+single atomic operation
+SOURCE 175
+atomic_invariant H(state: Int) { invariant [{ affirm state >= 0; }]; monotonic step [{ affirm old <= new; }]; }; h = H::new(0); x = atomic(h) { h.load(); h.load() }; return x;
+END
+CASE atomic_invariant / direct call to internal __atomic_ghost_deposit is refused
+KIND check-fail
+EXPECT 25
+cannot be called directly
+SOURCE 37
+return internalAtomicGhostDeposit(0);
+END
