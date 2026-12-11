@@ -1,5 +1,8 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Parsed, Type, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf };
+import data::codec::codec { Token, Parsed, Type, GenericArg, FnContract, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf, namedTypeName };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpFromWord, mirIntrinsicFromWord };
+import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromWord, fnMetaAt };
+import data::defs::defs { DefEntry, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName };
 
 // The MIR as data: its types, tokenizer and parsers, shared by the programs
 // that read it. This is a declarations-only module of the mir package; the
@@ -16,8 +19,8 @@ import data::codec::codec { Token, Parsed, Type, failed, done, noNames, quoted, 
 // `programAt` reads version 1 of the data, as `tersus mir --data` writes
 // it. `ghostProgramAt` reads version 2, as `tersus mir --ghost-data` writes
 // it: the same records with `ghost` and `dissolve` statements. The binary
-// and list operations are numbers in the order of `binaryWords` and
-// `listWords`; they are words in the data.
+// and list operations are typed `MirBinOp` and `MirIntrinsic` values from
+// `data::intrinsics::intrinsics`; they are words in the data.
 
 
 struct Field { pub name: String, pub ty: Type };
@@ -28,7 +31,7 @@ struct Variant { pub name: String, pub fields: List<Field> };
 
 impl Clone for Variant { };
 
-enum TypeDecl { DStruct { name: String, fields: List<Field> }, DEnum { name: String, variants: List<Variant> } };
+enum TypeDecl { DStruct { defId: Int, name: String, fields: List<Field> }, DEnum { defId: Int, name: String, variants: List<Variant> } };
 
 impl Clone for TypeDecl { };
 
@@ -37,8 +40,8 @@ enum Constant {
     CBool { b: Bool },
     CList { items: List<Constant> },
     CArray { items: List<Constant> },
-    CData { name: String, fields: List<String>, values: List<Constant> },
-    CFn { name: String },
+    CData { defId: Int, name: String, fields: List<String>, values: List<Constant> },
+    CFn { defId: Int, name: String },
 };
 
 impl Clone for Constant { };
@@ -48,25 +51,25 @@ enum Operand { Copy { local: Int }, Move { local: Int }, Const { value: Constant
 impl Clone for Operand { };
 
 // A step from the root of a borrowed place to the place itself: a field of a struct or variant, or an element at an index
-enum RefStep { Field { ctor: String, field: String }, Index { o: Operand } };
+enum RefStep { Field { defId: Int, ctor: String, field: String }, Index { o: Operand } };
 
 impl Clone for RefStep { };
 
 enum Rvalue {
     Use { o: Operand },
-    BinaryOp { op: Int, a: Operand, b: Operand },
-    ListOp { op: Int, args: List<Operand> },
+    BinaryOp { op: MirBinOp, a: Operand, b: Operand },
+    ListOp { op: MirIntrinsic, args: List<Operand> },
     MakeList { items: List<Operand> },
     MakeBox { o: Operand },
-    PackClosure { env: Operand, thunk: String },
+    PackClosure { env: Operand, defId: Int, thunk: String },
     Unbox { o: Operand },
     Unsize { o: Operand },
-    MakeData { name: String, fields: List<String>, values: List<Operand> },
-    ReadField { o: Operand, name: String, field: String },
-    IsVariant { o: Operand, name: String },
-    AsVariant { o: Operand, name: String },
+    MakeData { defId: Int, name: String, fields: List<String>, values: List<Operand> },
+    ReadField { o: Operand, defId: Int, name: String, field: String },
+    IsVariant { o: Operand, defId: Int, name: String },
+    AsVariant { o: Operand, defId: Int, name: String },
     Copy { o: Operand },
-    TakeField { local: Int, name: String, field: String },
+    TakeField { local: Int, defId: Int, name: String, field: String },
     Borrow { root: Int, steps: List<RefStep>, mutable: Bool },
     Deref { o: Operand },
 };
@@ -91,12 +94,14 @@ struct MirBlock { pub id: Int, pub stmts: List<Statement>, pub term: Terminator 
 
 impl Clone for MirBlock { };
 
-struct LocalDecl { pub id: Int, pub named: Bool, pub name: String, pub ty: Type };
+struct LocalDecl { pub id: Int, pub kind: LocalKind, pub named: Bool, pub name: String, pub ty: Type };
 
 impl Clone for LocalDecl { };
 
 struct Function {
+    pub defId: Int,
     pub name: String,
+    pub meta: FnMeta,
     pub params: List<Int>,
     pub hasReturn: Bool,
     pub returns: Type,
@@ -128,6 +133,8 @@ struct ProgramMeta {
     pub typeIndex: HashMap<String, Int>,
     pub listName: String,
     pub boxName: String,
+    pub listDefId: Int,
+    pub boxDefId: Int,
     pub ghostTypes: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub allocators: HashSet<String>,
@@ -149,6 +156,8 @@ fn noMeta() -> ProgramMeta [{ }] [{ }] {
         typeIndex: emptyNameIndex(),
         listName: "List",
         boxName: "Box",
+        listDefId: 0 - 1,
+        boxDefId: 0 - 1,
         ghostTypes: HashSet::new(),
         ghostFns: HashSet::new(),
         allocators: HashSet::new(),
@@ -156,7 +165,7 @@ fn noMeta() -> ProgramMeta [{ }] [{ }] {
     };
 };
 
-struct Program { pub types: List<TypeDecl>, pub functions: List<Function>, pub entry: Function, pub meta: ProgramMeta };
+struct Program { pub defs: List<DefEntry>, pub types: List<TypeDecl>, pub functions: List<Function>, pub entry: Function, pub meta: ProgramMeta };
 
 impl Clone for Program { };
 
@@ -213,166 +222,59 @@ fn cloneOf(p: &Program, owner: &String) -> String ~ {
 };
 
 // Whether a declaration's name, before its arguments, is that of native storage's List or Box
-fn isStorageList(p: &Program, base: &String) -> Bool ~ { return base = p.meta.listName; };
+fn isStorageList(p: &Program, base: &String) -> Bool [{ }] [{ }] { return base = p.meta.listName; };
 
-fn isStorageBox(p: &Program, base: &String) -> Bool ~ { return base = p.meta.boxName; };
+fn isStorageBox(p: &Program, base: &String) -> Bool [{ }] [{ }] { return base = p.meta.boxName; };
 
-// The words of the binary operations and of the list operations, whose index is the operation
-fn binaryWords() -> List<String> [{ }] [{ affirm size(return) = 16; }] {
-    w = ["add"];
-    w.push("sub");
-    w.push("mul");
-    w.push("div");
-    w.push("mod");
-    w.push("eq");
-    w.push("noteq");
-    w.push("lt");
-    w.push("lteq");
-    w.push("gt");
-    w.push("gteq");
-    w.push("add_nsw");
-    w.push("sub_nsw");
-    w.push("mul_nsw");
-    w.push("udiv");
-    w.push("urem");
-    return w;
+fn typeDeclDefId(d: &TypeDecl) -> Int [{ }] [{ }] {
+    if d is TypeDecl::DStruct { return (d as TypeDecl::DStruct).defId; };
+    return (d as TypeDecl::DEnum).defId;
 };
 
-fn listWords() -> List<String> [{ }] [{ affirm size(return) = 104; }] {
-    w = ["length"];
-    w.push("first");
-    w.push("last");
-    w.push("get");
-    w.push("push");
-    w.push("pop");
-    w.push("set");
-    w.push("newArray");
-    w.push("newBoxed");
-    w.push("newEmptyBoxed");
-    w.push("writeByte");
-    w.push("writeError");
-    w.push("readByte");
-    w.push("argCount");
-    w.push("argByte");
-    w.push("pathByte");
-    w.push("fileLoad");
-    w.push("fileByte");
-    w.push("storeByte");
-    w.push("fileStore");
-    w.push("toByte");
-    w.push("fromByte");
-    w.push("addrNull");
-    w.push("addrOffset");
-    w.push("addrCast");
-    w.push("addrToInt");
-    w.push("addrFromInt");
-    w.push("addrAlloc");
-    w.push("addrGet");
-    w.push("addrWrite");
-    w.push("addrTake");
-    w.push("addrDropValue");
-    w.push("addrDropRange");
-    w.push("addrResize");
-    w.push("addrFree");
-    w.push("uninitEmpty");
-    w.push("uninitNew");
-    w.push("uninitGet");
-    w.push("uninitTake");
-    w.push("uninitDiscard");
-    w.push("narrowI8");
-    w.push("narrowI16");
-    w.push("narrowI32");
-    w.push("narrowU16");
-    w.push("narrowU32");
-    w.push("fromList");
-    w.push("blockNew");
-    w.push("blockTaken");
-    w.push("blockResized");
-    w.push("blockSplitLo");
-    w.push("blockSplitHi");
-    w.push("blockJoin");
-    w.push("blockAssume");
-    w.push("blockCast");
-    w.push("blockAssumeShared");
-    w.push("bitAnd");
-    w.push("bitOr");
-    w.push("bitXor");
-    w.push("shl");
-    w.push("lshr");
-    w.push("syscall0");
-    w.push("syscall1");
-    w.push("syscall2");
-    w.push("syscall3");
-    w.push("syscall4");
-    w.push("syscall5");
-    w.push("syscall6");
-    w.push("runtimeState");
-    w.push("rawLoadInt");
-    w.push("rawStoreInt");
-    w.push("rawLoadByte");
-    w.push("rawStoreByte");
-    w.push("addrCopy");
-    w.push("pushMut");
-    w.push("setMut");
-    w.push("popMut");
-    w.push("atomicLoad32");
-    w.push("atomicStore32");
-    w.push("atomicRmw32");
-    w.push("atomicCmpXchg32");
-    w.push("atomicLoad64");
-    w.push("atomicStore64");
-    w.push("atomicRmw64");
-    w.push("atomicCmpXchg64");
-    w.push("atomicFence");
-    w.push("spinHint");
-    w.push("replace");
-    w.push("swapRef");
-    w.push("threadSpawn");
-    w.push("threadJoin");
-    w.push("spawnTask");
-    w.push("joinTask");
-    w.push("blockShareLo");
-    w.push("blockShareHi");
-    w.push("blockUnshare");
-    w.push("blockFrac");
-    w.push("blockFull");
-    w.push("atomicGhostDeposit");
-    w.push("atomicGhostSwap");
-    w.push("atomicGhostRead");
-    w.push("slotSize");
-    w.push("slotAlign");
-    w.push("refAddr");
-    w.push("blockRetire");
-    return w;
+fn isStorageListDef(p: &Program, defId: Int, fallbackName: &String) -> Bool [{ }] [{ }] {
+    if p.meta.listDefId >= 0 && defId >= 0 { return defBaseDef(&p.defs, defId) = p.meta.listDefId; };
+    if defId >= 0 {
+        bn = defBaseName(&p.defs, defId);
+        if size(&bn.bytes) > 0 { return bn = p.meta.listName; };
+    };
+    return fallbackName = p.meta.listName;
+};
+
+fn isStorageBoxDef(p: &Program, defId: Int, fallbackName: &String) -> Bool [{ }] [{ }] {
+    if p.meta.boxDefId >= 0 && defId >= 0 { return defBaseDef(&p.defs, defId) = p.meta.boxDefId; };
+    if defId >= 0 {
+        bn = defBaseName(&p.defs, defId);
+        if size(&bn.bytes) > 0 { return bn = p.meta.boxName; };
+    };
+    return fallbackName = p.meta.boxName;
+};
+
+fn isStorageListType(p: &Program, t: &Type) -> Bool [{ }] [{ }] {
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        return isStorageListDef(p, nt.defId, &nt.base);
+    };
+    return false;
+};
+
+fn isStorageBoxType(p: &Program, t: &Type) -> Bool [{ }] [{ }] {
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        return isStorageBoxDef(p, nt.defId, &nt.base);
+    };
+    return false;
 };
 
 fn swapRefRoot(st: &Statement) -> Int ~ {
     if st is Statement::Assign {
         rv = (st as Statement::Assign).rv;
-        if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 87 && size((rv as Rvalue::ListOp).args) = 2 {
+        if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef && size((rv as Rvalue::ListOp).args) = 2 {
             a0 = get((rv as Rvalue::ListOp).args, 0);
             if a0 is Operand::Copy { return (a0 as Operand::Copy).local; };
             if a0 is Operand::Move { return (a0 as Operand::Move).local; };
         };
     };
     return 0 - 1;
-};
-
-fn isListMutation(op: Int) -> Bool [{ }] [{ }] {
-    return 73 <= op && op <= 75;
-};
-
-fn listMutationHelper(op: Int) -> String [{ }] [{ }] {
-    if op = 73 { return "std$core$storage$listPush"; };
-    if op = 74 { return "std$core$storage$listSet"; };
-    if op = 75 { return "std$core$storage$listPop"; };
-    return "";
-};
-
-fn listMutationArity(op: Int) -> Int [{ }] [{ affirm return >= 0; affirm return <= 2; }] {
-    if op = 73 { return 1; };
-    if op = 74 { return 2; };
-    return 0;
 };
 
 // The index of a word in a table, or -1
@@ -451,7 +353,7 @@ fn constantAt(ts: &List<Token>, pos: Int) -> Parsed<Constant> [{ affirm pos >= 0
     if kw = "fn" {
         s = nameAt(ts, next);
         if s.out is Option::None { return failed(ts); };
-        return done(Constant::CFn { name: (s.out as Option::Some).value }, s.pos);
+        return done(Constant::CFn { defId: 0 - 1, name: (s.out as Option::Some).value }, s.pos);
     };
     if kw = "list" || kw = "array" {
         c = countAt(ts, next);
@@ -490,7 +392,7 @@ fn constantAt(ts: &List<Token>, pos: Int) -> Parsed<Constant> [{ affirm pos >= 0
             values.push((v.out as Option::Some).value);
             p = v.pos;
         };
-        return done(Constant::CData { name: (s.out as Option::Some).value, fields: names, values: values }, p);
+        return done(Constant::CData { defId: 0 - 1, name: (s.out as Option::Some).value, fields: names, values: values }, p);
     };
     return failed(ts);
 };
@@ -543,7 +445,7 @@ fn refStepAt(ts: &List<Token>, pos: Int) -> Parsed<RefStep> [{ affirm pos >= 0; 
         if s.out is Option::None || s.pos >= size(ts) { return failed(ts); };
         f = nameAt(ts, s.pos);
         if f.out is Option::None { return failed(ts); };
-        return done(RefStep::Field { ctor: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
+        return done(RefStep::Field { defId: 0 - 1, ctor: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
     };
     return failed(ts);
 };
@@ -575,7 +477,7 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
         if target.out is Option::None || !((target.out as Option::Some).value is Operand::Const) { return failed(ts); };
         c = ((target.out as Option::Some).value as Operand::Const).value;
         if !(c is Constant::CFn) { return failed(ts); };
-        return done(Rvalue::PackClosure { env: (env.out as Option::Some).value, thunk: clone((c as Constant::CFn).name) }, target.pos);
+        return done(Rvalue::PackClosure { env: (env.out as Option::Some).value, defId: 0 - 1, thunk: clone((c as Constant::CFn).name) }, target.pos);
     };
     if kw = "use" || kw = "makebox" || kw = "unbox" || kw = "unsize" || kw = "clone" {
         o = operandAt(ts, next);
@@ -589,24 +491,26 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
     if kw = "binary" {
         op = wordAt(ts, next);
         if op.out is Option::None || op.pos >= size(ts) { return failed(ts); };
-        code = indexOf(binaryWords(), (op.out as Option::Some).value);
+        opWord = (op.out as Option::Some).value;
+        code = mirBinOpFromWord(&opWord);
         a = operandAt(ts, op.pos);
-        if code < 0 || a.out is Option::None || a.pos >= size(ts) { return failed(ts); };
+        if code is Option::None || a.out is Option::None || a.pos >= size(ts) { return failed(ts); };
         b = operandAt(ts, a.pos);
         if b.out is Option::None { return failed(ts); };
-        return done(Rvalue::BinaryOp { op: code, a: (a.out as Option::Some).value, b: (b.out as Option::Some).value }, b.pos);
+        return done(Rvalue::BinaryOp { op: (code as Option::Some).value, a: (a.out as Option::Some).value, b: (b.out as Option::Some).value }, b.pos);
     };
     if kw = "listop" {
         op = wordAt(ts, next);
         if op.out is Option::None || op.pos >= size(ts) { return failed(ts); };
-        code = indexOf(listWords(), (op.out as Option::Some).value);
+        opWord = (op.out as Option::Some).value;
+        code = mirIntrinsicFromWord(&opWord);
         c = countAt(ts, op.pos);
-        if code < 0 || c.out is Option::None { return failed(ts); };
+        if code is Option::None || c.out is Option::None { return failed(ts); };
         cn = (c.out as Option::Some).value;
         if cn < 0 { return failed(ts); };
         args = operandsAt(ts, c.pos, cn);
         if args.out is Option::None { return failed(ts); };
-        return done(Rvalue::ListOp { op: code, args: (args.out as Option::Some).value }, args.pos);
+        return done(Rvalue::ListOp { op: (code as Option::Some).value, args: (args.out as Option::Some).value }, args.pos);
     };
     if kw = "makelist" {
         c = countAt(ts, next);
@@ -637,7 +541,7 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
             values.push((v.out as Option::Some).value);
             p = v.pos;
         };
-        return done(Rvalue::MakeData { name: (s.out as Option::Some).value, fields: names, values: values }, p);
+        return done(Rvalue::MakeData { defId: 0 - 1, name: (s.out as Option::Some).value, fields: names, values: values }, p);
     };
     if kw = "readfield" {
         o = operandAt(ts, next);
@@ -646,15 +550,15 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
         if s.out is Option::None || s.pos >= size(ts) { return failed(ts); };
         f = nameAt(ts, s.pos);
         if f.out is Option::None { return failed(ts); };
-        return done(Rvalue::ReadField { o: (o.out as Option::Some).value, name: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
+        return done(Rvalue::ReadField { o: (o.out as Option::Some).value, defId: 0 - 1, name: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
     };
     if kw = "isvariant" || kw = "asvariant" {
         o = operandAt(ts, next);
         if o.out is Option::None || o.pos >= size(ts) { return failed(ts); };
         s = nameAt(ts, o.pos);
         if s.out is Option::None { return failed(ts); };
-        if kw = "isvariant" { return done(Rvalue::IsVariant { o: (o.out as Option::Some).value, name: (s.out as Option::Some).value }, s.pos); };
-        return done(Rvalue::AsVariant { o: (o.out as Option::Some).value, name: (s.out as Option::Some).value }, s.pos);
+        if kw = "isvariant" { return done(Rvalue::IsVariant { o: (o.out as Option::Some).value, defId: 0 - 1, name: (s.out as Option::Some).value }, s.pos); };
+        return done(Rvalue::AsVariant { o: (o.out as Option::Some).value, defId: 0 - 1, name: (s.out as Option::Some).value }, s.pos);
     };
     if kw = "takefield" {
         l = intAt(ts, next);
@@ -663,7 +567,7 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
         if s.out is Option::None || s.pos >= size(ts) { return failed(ts); };
         f = nameAt(ts, s.pos);
         if f.out is Option::None { return failed(ts); };
-        return done(Rvalue::TakeField { local: (l.out as Option::Some).value, name: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
+        return done(Rvalue::TakeField { local: (l.out as Option::Some).value, defId: 0 - 1, name: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
     };
     if kw = "borrow" || kw = "borrowmut" {
         l = intAt(ts, next);
@@ -818,7 +722,7 @@ fn fieldsAt(ts: &List<Token>, pos: Int, n: Int) -> Parsed<List<Field>> [{ affirm
 };
 
 fn noDecl() -> TypeDecl [{ }] [{ }] {
-    return TypeDecl::DStruct { name: "", fields: [] };
+    return TypeDecl::DStruct { defId: 0 - 1, name: "", fields: [] };
 };
 
 // A struct or an enum, from a whole line
@@ -833,7 +737,7 @@ fn declAt(ts: &List<Token>) -> Parsed<TypeDecl> [{ }] [{ }] {
     if isWord(ts, 0, "struct") {
         fields = fieldsAt(ts, 3, cn);
         if fields.out is Option::None || fields.pos != size(ts) { return failed(ts); };
-        return done(TypeDecl::DStruct { name: (name.out as Option::Some).value, fields: (fields.out as Option::Some).value }, fields.pos);
+        return done(TypeDecl::DStruct { defId: 0 - 1, name: (name.out as Option::Some).value, fields: (fields.out as Option::Some).value }, fields.pos);
     };
     if isWord(ts, 0, "enum") {
         variants = [];
@@ -852,13 +756,13 @@ fn declAt(ts: &List<Token>) -> Parsed<TypeDecl> [{ }] [{ }] {
             p = fields.pos;
         };
         if p != size(ts) { return failed(ts); };
-        return done(TypeDecl::DEnum { name: (name.out as Option::Some).value, variants: variants }, p);
+        return done(TypeDecl::DEnum { defId: 0 - 1, name: (name.out as Option::Some).value, variants: variants }, p);
     };
     return failed(ts);
 };
 
 fn noFunction() -> Function [{ }] [{ }] {
-    return Function { name: "", params: [], hasReturn: false, returns: Type::TInt, sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], locals: [], blocks: [] };
+    return Function { defId: 0 - 1, name: "", meta: defaultFnMeta(FnKind::Fn), params: [], hasReturn: false, returns: Type::TInt, sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], locals: [], blocks: [] };
 };
 
 // The header of a function, from a whole line (the locals and the blocks are filled in by the caller)
@@ -905,7 +809,9 @@ fn headerAt(ts: &List<Token>) -> Parsed<Function> [{ }] [{ }] {
     if nbCount < 0 { return failed(ts); };
     borrowed = intsAt(ts, nb.pos, nbCount);
     if borrowed.out is Option::None { return failed(ts); };
-    if borrowed.pos = size(ts) { return done(Function { name: (name.out as Option::Some).value, params: (params.out as Option::Some).value, hasReturn: hasReturn, returns: returns, sizeParams: (sizeParams.out as Option::Some).value, typeParams: (typeParams.out as Option::Some).value, borrowed: (borrowed.out as Option::Some).value, mutBorrowed: [], from: [], locals: [], blocks: [] }, borrowed.pos); };
+    defaultKind = FnKind::Fn;
+    if isWord(ts, 0, "main") { defaultKind = FnKind::Entry; };
+    if borrowed.pos = size(ts) { return done(Function { defId: 0 - 1, name: (name.out as Option::Some).value, meta: defaultFnMeta(defaultKind), params: (params.out as Option::Some).value, hasReturn: hasReturn, returns: returns, sizeParams: (sizeParams.out as Option::Some).value, typeParams: (typeParams.out as Option::Some).value, borrowed: (borrowed.out as Option::Some).value, mutBorrowed: [], from: [], locals: [], blocks: [] }, borrowed.pos); };
     if !isWord(ts, borrowed.pos, "mutborrowed") || borrowed.pos + 1 >= size(ts) { return failed(ts); };
     nm = countAt(ts, borrowed.pos + 1);
     if nm.out is Option::None { return failed(ts); };
@@ -919,24 +825,28 @@ fn headerAt(ts: &List<Token>) -> Parsed<Function> [{ }] [{ }] {
     if nfCount < 0 { return failed(ts); };
     fromList = intsAt(ts, nf.pos, nfCount);
     if fromList.out is Option::None || fromList.pos != size(ts) { return failed(ts); };
-    return done(Function { name: (name.out as Option::Some).value, params: (params.out as Option::Some).value, hasReturn: hasReturn, returns: returns, sizeParams: (sizeParams.out as Option::Some).value, typeParams: (typeParams.out as Option::Some).value, borrowed: (borrowed.out as Option::Some).value, mutBorrowed: (mutBorrowed.out as Option::Some).value, from: (fromList.out as Option::Some).value, locals: [], blocks: [] }, fromList.pos);
+    return done(Function { defId: 0 - 1, name: (name.out as Option::Some).value, meta: defaultFnMeta(defaultKind), params: (params.out as Option::Some).value, hasReturn: hasReturn, returns: returns, sizeParams: (sizeParams.out as Option::Some).value, typeParams: (typeParams.out as Option::Some).value, borrowed: (borrowed.out as Option::Some).value, mutBorrowed: (mutBorrowed.out as Option::Some).value, from: (fromList.out as Option::Some).value, locals: [], blocks: [] }, fromList.pos);
 };
 
 fn noLocalDecl() -> LocalDecl [{ }] [{ }] {
-    return LocalDecl { id: 0, named: false, name: "", ty: Type::TInt };
+    return LocalDecl { id: 0, kind: LocalKind::Temp, named: false, name: "", ty: Type::TInt };
 };
 
-// `local L none T` or `local L some "n" T`, from a whole line
+// `local L <kindWord> none T` or `local L <kindWord> some "n" T`, from a whole line
 fn localDeclAt(ts: &List<Token>) -> Parsed<LocalDecl> [{ }] [{ }] {
-    if size(ts) < 4 { return failed(ts); };
+    if size(ts) < 5 { return failed(ts); };
     l = intAt(ts, 1);
-    w = wordAt(ts, 2);
-    if l.out is Option::None || w.out is Option::None { return failed(ts); };
+    kw = wordAt(ts, 2);
+    w = wordAt(ts, 3);
+    if l.out is Option::None || kw.out is Option::None || w.out is Option::None { return failed(ts); };
+    kwVal = (kw.out as Option::Some).value;
+    kOpt = localKindFromWord(&kwVal);
+    if kOpt is Option::None { return failed(ts); };
     named = (w.out as Option::Some).value = "some";
     name = "";
-    p = 3;
+    p = 4;
     if named {
-        n = nameAt(ts, 3);
+        n = nameAt(ts, 4);
         if n.out is Option::None || n.pos >= size(ts) { return failed(ts); };
         name = (n.out as Option::Some).value;
         p = n.pos;
@@ -949,7 +859,7 @@ fn localDeclAt(ts: &List<Token>) -> Parsed<LocalDecl> [{ }] [{ }] {
     };
     t = typeAt(ts, p);
     if t.out is Option::None || t.pos != size(ts) { return failed(ts); };
-    return done(LocalDecl { id: (l.out as Option::Some).value, named: named, name: name, ty: (t.out as Option::Some).value }, t.pos);
+    return done(LocalDecl { id: (l.out as Option::Some).value, kind: (kOpt as Option::Some).value, named: named, name: name, ty: (t.out as Option::Some).value }, t.pos);
 };
 
 fn noBlock() -> MirBlock [{ }] [{ }] {
@@ -993,35 +903,272 @@ fn functionAt(lines: &List<List<Token>>, li: Int, ghosts: Bool) -> Parsed<Functi
     bad = Parsed<Function> { out: Option::None, pos: size(lines) };
     h = headerAt(get(lines, li));
     if h.out is Option::None { return bad; };
+    baseFn = (h.out as Option::Some).value;
     j = li + 1;
+    if j >= size(lines) || functionKeyword(lines, j) != "fnmeta" { return bad; };
+    fm = fnMetaAt(get(lines, j));
+    if fm.out is Option::None { return bad; };
+    j = j + 1;
     locals = [];
-    while j < size(lines) && functionKeyword(lines, j) = "local" [{ affirm j >= li + 1; affirm j <= size(lines); }] shrinks size(lines) - j {
+    while j < size(lines) && functionKeyword(lines, j) = "local" [{ affirm j >= li + 2; affirm j <= size(lines); }] shrinks size(lines) - j {
         d = localDeclAt(get(lines, j));
         if d.out is Option::None { return bad; };
         locals.push((d.out as Option::Some).value);
         j = j + 1;
     };
     blocks = [];
-    while j < size(lines) && functionKeyword(lines, j) = "block" [{ affirm j >= li + 1; affirm j <= size(lines); }] shrinks size(lines) - j {
+    while j < size(lines) && functionKeyword(lines, j) = "block" [{ affirm j >= li + 2; affirm j <= size(lines); }] shrinks size(lines) - j {
         b = blockAt(lines, j, ghosts);
         if b.out is Option::None { return bad; };
         blocks.push((b.out as Option::Some).value);
         j = b.pos;
     };
     if j >= size(lines) || functionKeyword(lines, j) != "end" || size(get(lines, j)) != 1 { return bad; };
-    return done(Function { locals: locals, blocks: blocks, ..(h.out as Option::Some).value }, j + 1);
+    fmeta = (fm.out as Option::Some).value;
+    return done(Function { defId: fmeta.defId, meta: fmeta, locals: locals, blocks: blocks, ..baseFn }, j + 1);
 };
 
 fn noProgram() -> Program [{ }] [{ }] {
-    return Program { types: [], functions: [], entry: noFunction(), meta: noMeta() };
+    return Program { defs: [], types: [], functions: [], entry: noFunction(), meta: noMeta() };
 };
 
-// The program in the lines of a file: `tersus-mir 1`, the types, the functions and `main`
+// The program in the lines of a file: `tersus-mir 1`, optional `defs`, the types, the functions and `main`
 fn programAt(lines: &List<List<Token>>) -> Parsed<Program> [{ }] [{ }] {
     return programFor(lines, false, "1");
 };
 
-// The program before its ghosts are erased: `tersus-mir 2`, with the `ghost` and `dissolve` statements
+fn lookupDefId2(primary: &HashMap<String, Int>, fallback: &HashMap<String, Int>, key: &String) -> Int [{ }] [{ }] {
+    id = HashMap::lookup(primary, key, 0 - 1);
+    if id >= 0 { return id; };
+    return HashMap::lookup(fallback, key, 0 - 1);
+};
+
+fn resolveTypeDefIds(t: Type, typeIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>, fuel: Int) -> Type [{ affirm fuel >= 0; }] [{ }] shrinks fuel {
+    if fuel <= 0 { return t; };
+    match t {
+        Type::TList { elem: e } => { return Type::TList { elem: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TArray { elem: e, size: s } => { return Type::TArray { elem: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)), size: s }; },
+        Type::TBox { inner: e } => { return Type::TBox { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TRef { inner: e } => { return Type::TRef { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TMutRef { inner: e } => { return Type::TMutRef { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TAddr { inner: e } => { return Type::TAddr { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TBlock { inner: e, region: rg } => { return Type::TBlock { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)), region: rg }; },
+        Type::TUninit { inner: e } => { return Type::TUninit { inner: Box::new(resolveTypeDefIds(Box::unbox(e), typeIdx, allIdx, fuel - 1)) }; },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            return Type::TForall { sizes: sizes, types: types, body: Box::new(resolveTypeDefIds(Box::unbox(body), typeIdx, allIdx, fuel - 1)) };
+        },
+        Type::TFn { args: args, ret: ret } => {
+            let out: List<Type> = [];
+            for a in &args { out.push(resolveTypeDefIds(clone(a), typeIdx, allIdx, fuel - 1)); };
+            return Type::TFn { args: out, ret: Box::new(resolveTypeDefIds(Box::unbox(ret), typeIdx, allIdx, fuel - 1)) };
+        },
+        Type::TFnContract { args: args, ret: ret, contract: contract } => {
+            let out: List<Type> = [];
+            for a in &args { out.push(resolveTypeDefIds(clone(a), typeIdx, allIdx, fuel - 1)); };
+            return Type::TFnContract { args: out, ret: Box::new(resolveTypeDefIds(Box::unbox(ret), typeIdx, allIdx, fuel - 1)), contract: contract };
+        },
+        Type::TBoxedClosure { mutable: mutable, signature: signature, key: key } => {
+            return Type::TBoxedClosure { mutable: mutable, signature: Box::new(resolveTypeDefIds(Box::unbox(signature), typeIdx, allIdx, fuel - 1)), key: key };
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            let rArgs: List<GenericArg<Type>> = [];
+            for arg in &args {
+                if arg is GenericArg::TypeArg {
+                    rArgs.push(GenericArg::TypeArg { ty: resolveTypeDefIds(clone((arg as GenericArg::TypeArg).ty), typeIdx, allIdx, fuel - 1) });
+                } else {
+                    rArgs.push(clone(arg));
+                };
+            };
+            full = namedTypeName(&base, &rArgs);
+            did = lookupDefId2(typeIdx, allIdx, &full);
+            if did < 0 { did = lookupDefId2(typeIdx, allIdx, &base); };
+            return Type::TNamed { defId: did, base: base, args: rArgs };
+        },
+        Type::TInt => { return Type::TInt; },
+        Type::TByte => { return Type::TByte; },
+        Type::TBool => { return Type::TBool; },
+        Type::TWord { signed: signed, bits: bits } => { return Type::TWord { signed: signed, bits: bits }; },
+        Type::TVariant { name: name } => { return Type::TVariant { name: name }; },
+        Type::TVar { n: n } => { return Type::TVar { n: n }; },
+        Type::TParam { name: name, kind: kind } => { return Type::TParam { name: name, kind: kind }; },
+    };
+};
+
+fn resolveConstantDefIds(c: Constant, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>, fuel: Int) -> Constant [{ affirm fuel >= 0; }] [{ }] shrinks fuel {
+    if fuel <= 0 { return c; };
+    match c {
+        Constant::CFn { defId: defId, name: name } => {
+            did = lookupDefId2(fnIdx, allIdx, &name);
+            return Constant::CFn { defId: did, name: name };
+        },
+        Constant::CData { defId: defId, name: name, fields: fields, values: values } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            let out: List<Constant> = [];
+            for v in &values { out.push(resolveConstantDefIds(clone(v), typeIdx, fnIdx, allIdx, fuel - 1)); };
+            return Constant::CData { defId: did, name: name, fields: fields, values: out };
+        },
+        Constant::CList { items: items } => {
+            let out: List<Constant> = [];
+            for v in &items { out.push(resolveConstantDefIds(clone(v), typeIdx, fnIdx, allIdx, fuel - 1)); };
+            return Constant::CList { items: out };
+        },
+        Constant::CArray { items: items } => {
+            let out: List<Constant> = [];
+            for v in &items { out.push(resolveConstantDefIds(clone(v), typeIdx, fnIdx, allIdx, fuel - 1)); };
+            return Constant::CArray { items: out };
+        },
+        Constant::CInt { n: n } => { return Constant::CInt { n: n }; },
+        Constant::CBool { b: b } => { return Constant::CBool { b: b }; },
+    };
+};
+
+fn resolveOperandDefIds(o: Operand, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> Operand [{ }] [{ }] {
+    match o {
+        Operand::Const { value: c } => { return Operand::Const { value: resolveConstantDefIds(c, typeIdx, fnIdx, allIdx, 64) }; },
+        Operand::Copy { local: l } => { return Operand::Copy { local: l }; },
+        Operand::Move { local: l } => { return Operand::Move { local: l }; },
+    };
+};
+
+fn resolveOperandsDefIds(os: List<Operand>, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> List<Operand> [{ }] [{ }] {
+    let out: List<Operand> = [];
+    for o in &os { out.push(resolveOperandDefIds(clone(o), typeIdx, fnIdx, allIdx)); };
+    return out;
+};
+
+fn resolveRefStepsDefIds(steps: List<RefStep>, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> List<RefStep> [{ }] [{ }] {
+    let out: List<RefStep> = [];
+    for step in &steps {
+        match clone(step) {
+            RefStep::Field { defId: defId, ctor: ctor, field: field } => {
+                did = lookupDefId2(typeIdx, allIdx, &ctor);
+                out.push(RefStep::Field { defId: did, ctor: ctor, field: field });
+            },
+            RefStep::Index { o: o } => {
+                out.push(RefStep::Index { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) });
+            },
+        };
+    };
+    return out;
+};
+
+fn resolveRvalueDefIds(rv: Rvalue, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> Rvalue [{ }] [{ }] {
+    match rv {
+        Rvalue::Use { o: o } => { return Rvalue::Use { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => { return Rvalue::BinaryOp { op: op, a: resolveOperandDefIds(a, typeIdx, fnIdx, allIdx), b: resolveOperandDefIds(b, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::ListOp { op: op, args: args } => { return Rvalue::ListOp { op: op, args: resolveOperandsDefIds(args, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::MakeList { items: items } => { return Rvalue::MakeList { items: resolveOperandsDefIds(items, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::MakeBox { o: o } => { return Rvalue::MakeBox { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => {
+            did = lookupDefId2(fnIdx, allIdx, &thunk);
+            return Rvalue::PackClosure { env: resolveOperandDefIds(env, typeIdx, fnIdx, allIdx), defId: did, thunk: thunk };
+        },
+        Rvalue::Unbox { o: o } => { return Rvalue::Unbox { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::Unsize { o: o } => { return Rvalue::Unsize { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::MakeData { defId: defId, name: name, fields: fields, values: values } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            return Rvalue::MakeData { defId: did, name: name, fields: fields, values: resolveOperandsDefIds(values, typeIdx, fnIdx, allIdx) };
+        },
+        Rvalue::ReadField { o: o, defId: defId, name: name, field: field } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            return Rvalue::ReadField { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx), defId: did, name: name, field: field };
+        },
+        Rvalue::IsVariant { o: o, defId: defId, name: name } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            return Rvalue::IsVariant { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx), defId: did, name: name };
+        },
+        Rvalue::AsVariant { o: o, defId: defId, name: name } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            return Rvalue::AsVariant { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx), defId: did, name: name };
+        },
+        Rvalue::Copy { o: o } => { return Rvalue::Copy { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::TakeField { local: local, defId: defId, name: name, field: field } => {
+            did = lookupDefId2(typeIdx, allIdx, &name);
+            return Rvalue::TakeField { local: local, defId: did, name: name, field: field };
+        },
+        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => {
+            return Rvalue::Borrow { root: root, steps: resolveRefStepsDefIds(steps, typeIdx, fnIdx, allIdx), mutable: mutable };
+        },
+        Rvalue::Deref { o: o } => { return Rvalue::Deref { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
+    };
+};
+
+fn resolveFunctionDefIds(f: Function, typeIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> Function [{ }] [{ }] {
+    retTy = resolveTypeDefIds(f.returns, typeIdx, allIdx, 64);
+    let locals: List<LocalDecl> = [];
+    for ld in &f.locals {
+        ldc = clone(ld);
+        locals.push(LocalDecl { ty: resolveTypeDefIds(ldc.ty, typeIdx, allIdx, 64), ..ldc });
+    };
+    let blocks: List<MirBlock> = [];
+    for blk in &f.blocks {
+        let stmts: List<Statement> = [];
+        for st in &blk.stmts {
+            match clone(st) {
+                Statement::Assign { local: l, rv: rv } => { stmts.push(Statement::Assign { local: l, rv: resolveRvalueDefIds(rv, typeIdx, fnIdx, allIdx) }); },
+                Statement::Peek { local: l, rv: rv } => { stmts.push(Statement::Peek { local: l, rv: resolveRvalueDefIds(rv, typeIdx, fnIdx, allIdx) }); },
+                Statement::AssignRef { local: l, steps: steps, rv: rv } => {
+                    stmts.push(Statement::AssignRef { local: l, steps: resolveRefStepsDefIds(steps, typeIdx, fnIdx, allIdx), rv: resolveRvalueDefIds(rv, typeIdx, fnIdx, allIdx) });
+                },
+                Statement::Drop { local: l } => { stmts.push(Statement::Drop { local: l }); },
+                Statement::Ghost { id: id } => { stmts.push(Statement::Ghost { id: id }); },
+                Statement::Dissolve { local: l } => { stmts.push(Statement::Dissolve { local: l }); },
+                Statement::ScopeEnd { guard: g, locals: ls } => { stmts.push(Statement::ScopeEnd { guard: g, locals: ls }); },
+            };
+        };
+        term = match clone(blk.term) {
+            Terminator::Switch { cond: c, yes: y, no: n } => Terminator::Switch { cond: resolveOperandDefIds(c, typeIdx, fnIdx, allIdx), yes: y, no: n },
+            Terminator::Call { callee: c, args: args, dest: d, next: nx } => Terminator::Call { callee: resolveOperandDefIds(c, typeIdx, fnIdx, allIdx), args: resolveOperandsDefIds(args, typeIdx, fnIdx, allIdx), dest: d, next: nx },
+            Terminator::Goto { block: b } => Terminator::Goto { block: b },
+            Terminator::Return => Terminator::Return,
+            Terminator::Unreachable => Terminator::Unreachable,
+        };
+        blocks.push(MirBlock { id: blk.id, stmts: stmts, term: term });
+    };
+    return Function { returns: retTy, locals: locals, blocks: blocks, ..f };
+};
+
+fn resolveFieldsDefIds(fields: List<Field>, typeIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> List<Field> [{ }] [{ }] {
+    let out: List<Field> = [];
+    for fld in &fields { out.push(Field { name: clone(fld.name), ty: resolveTypeDefIds(clone(fld.ty), typeIdx, allIdx, 64) }); };
+    return out;
+};
+
+fn resolveDeclDefIds(d: TypeDecl, typeIdx: &HashMap<String, Int>, allIdx: &HashMap<String, Int>) -> TypeDecl [{ }] [{ }] {
+    match d {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+            return TypeDecl::DStruct { defId: defId, name: name, fields: resolveFieldsDefIds(fields, typeIdx, allIdx) };
+        },
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+            let out: List<Variant> = [];
+            for v in &variants { out.push(Variant { name: clone(v.name), fields: resolveFieldsDefIds(clone(v.fields), typeIdx, allIdx) }); };
+            return TypeDecl::DEnum { defId: defId, name: name, variants: out };
+        },
+    };
+};
+
+fn resolveDeclsDefIds(defs: &List<DefEntry>, decls: List<TypeDecl>) -> List<TypeDecl> [{ }] [{ }] {
+    if size(defs) = 0 { return decls; };
+    typeIdx = defTypeIndexMap(defs);
+    allIdx = defAllIndexMap(defs);
+    let out: List<TypeDecl> = [];
+    for d in &decls {
+        dc = clone(d);
+        curId = typeDeclDefId(&dc);
+        withId = match dc {
+            TypeDecl::DStruct { defId: ignored, name: name, fields: fields } => {
+                did = if curId >= 0 { curId } else { lookupDefId2(&typeIdx, &allIdx, &name) };
+                TypeDecl::DStruct { defId: did, name: name, fields: fields }
+            },
+            TypeDecl::DEnum { defId: ignored, name: name, variants: variants } => {
+                did = if curId >= 0 { curId } else { lookupDefId2(&typeIdx, &allIdx, &name) };
+                TypeDecl::DEnum { defId: did, name: name, variants: variants }
+            },
+        };
+        out.push(resolveDeclDefIds(withId, &typeIdx, &allIdx));
+    };
+    return out;
+};
 fn ghostProgramAt(lines: &List<List<Token>>) -> Parsed<Program> [{ }] [{ }] {
     return programFor(lines, true, "2");
 };
@@ -1032,16 +1179,52 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
     first = get(lines, 0);
     if size(first) != 2 || !isWord(first, 0, "tersus-mir") || !isWord(first, 1, version) { return bad; };
     j = 1;
+    let defs: List<DefEntry> = [];
+    if j < size(lines) && functionKeyword(lines, j) = "defs" {
+        ts = get(lines, j);
+        if size(ts) != 2 { return bad; };
+        nd = intAt(ts, 1);
+        if nd.out is Option::None || (nd.out as Option::Some).value < 0 || (nd.out as Option::Some).value > size(lines) { return bad; };
+        ndVal = (nd.out as Option::Some).value;
+        j = j + 1;
+        dk = 0;
+        while dk < ndVal [{ affirm dk >= 0; affirm j >= 1; affirm j <= size(lines); }] shrinks ndVal - dk {
+            if j >= size(lines) { return bad; };
+            dp = defRecordAt(get(lines, j));
+            if dp.out is Option::None { return bad; };
+            dv = (dp.out as Option::Some).value;
+            if dv.id != dk { return bad; };
+            defs.push(dv);
+            j = j + 1;
+            dk = dk + 1;
+        };
+    };
+    defTypeIdx = defTypeIndexMap(&defs);
+    defFnIdx = defFnIndexMap(&defs);
+    defAllIdx = defAllIndexMap(&defs);
+    hasDefs = size(&defs) > 0;
     types = [];
     typeIndex = emptyNameIndex();
     while j < size(lines) && (functionKeyword(lines, j) = "struct" || functionKeyword(lines, j) = "enum") [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
         d = declAt(get(lines, j));
         if d.out is Option::None { return bad; };
+        dv = (d.out as Option::Some).value;
         dname = "";
-        if (d.out as Option::Some).value is TypeDecl::DStruct { dname = clone(((d.out as Option::Some).value as TypeDecl::DStruct).name); };
-        if (d.out as Option::Some).value is TypeDecl::DEnum { dname = clone(((d.out as Option::Some).value as TypeDecl::DEnum).name); };
+        if dv is TypeDecl::DStruct { dname = clone((dv as TypeDecl::DStruct).name); };
+        if dv is TypeDecl::DEnum { dname = clone((dv as TypeDecl::DEnum).name); };
+        tdId = HashMap::lookup(&defTypeIdx, &dname, 0 - 1);
+        if tdId >= 0 {
+            if dv is TypeDecl::DStruct {
+                ds = dv as TypeDecl::DStruct;
+                dv = TypeDecl::DStruct { defId: tdId, name: ds.name, fields: ds.fields };
+            } else if dv is TypeDecl::DEnum {
+                de = dv as TypeDecl::DEnum;
+                dv = TypeDecl::DEnum { defId: tdId, name: de.name, variants: de.variants };
+            };
+        };
+        if hasDefs { dv = resolveDeclDefIds(dv, &defTypeIdx, &defAllIdx); };
         typeIndex.insertIfAbsent(dname, size(types));
-        types.push((d.out as Option::Some).value);
+        types.push(dv);
         j = j + 1;
     };
     meta = ProgramMeta { typeIndex: typeIndex, ..noMeta() };
@@ -1052,10 +1235,12 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         b = nameAt(ts, 2);
         if l.out is Option::None || b.out is Option::None { return bad; };
         lv = (l.out as Option::Some).value;
-    bv = (b.out as Option::Some).value;
-    problem = storageProblem(&types, &lv, &bv);
+        bv = (b.out as Option::Some).value;
+        problem = storageProblem(&types, &lv, &bv);
         if size(problem.bytes) > 0 { return bad; };
-        meta = ProgramMeta { listName: (l.out as Option::Some).value, boxName: (b.out as Option::Some).value, ..meta };
+        ldid = HashMap::lookup(&defTypeIdx, &lv, 0 - 1);
+        bdid = HashMap::lookup(&defTypeIdx, &bv, 0 - 1);
+        meta = ProgramMeta { listName: lv, boxName: bv, listDefId: ldid, boxDefId: bdid, ..meta };
         j = j + 1;
     };
     if j < size(lines) && functionKeyword(lines, j) = "ownership" {
@@ -1134,12 +1319,30 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
     while j < size(lines) && functionKeyword(lines, j) = "function" [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
         f = functionAt(lines, j, ghosts);
         if f.out is Option::None { return bad; };
-        functions.push((f.out as Option::Some).value);
+        fv = (f.out as Option::Some).value;
+        if fv.defId < 0 {
+            fd = HashMap::lookup(&defFnIdx, &fv.name, 0 - 1);
+            if fd >= 0 {
+                fm = FnMeta { defId: fd, ..fv.meta };
+                fv = Function { defId: fd, meta: fm, ..fv };
+            };
+        };
+        if hasDefs { fv = resolveFunctionDefIds(fv, &defTypeIdx, &defFnIdx, &defAllIdx); };
+        functions.push(fv);
         j = f.pos;
     };
     if j >= size(lines) || functionKeyword(lines, j) != "main" { return bad; };
     m = functionAt(lines, j, ghosts);
     if m.out is Option::None || m.pos != size(lines) { return bad; };
+    mv = (m.out as Option::Some).value;
+    if mv.defId < 0 {
+        md = HashMap::lookup(&defFnIdx, &mv.name, 0 - 1);
+        if md >= 0 {
+            mm = FnMeta { defId: md, ..mv.meta };
+            mv = Function { defId: md, meta: mm, ..mv };
+        };
+    };
+    if hasDefs { mv = resolveFunctionDefIds(mv, &defTypeIdx, &defFnIdx, &defAllIdx); };
     // Auto-detect allocator types from `<K as ...Allocator>::alloc` and BulkFree from `<K as ...BulkFree>::` (and std BulkFree allocators)
     detectedAllocs = meta.allocators;
     detectedBulk = meta.bulkFree;
@@ -1166,7 +1369,7 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         };
     };
     meta = ProgramMeta { allocators: detectedAllocs, bulkFree: detectedBulk, ..meta };
-    program = Program { types: types, functions: functions, entry: (m.out as Option::Some).value, meta: meta };
+    program = Program { defs: defs, types: types, functions: functions, entry: mv, meta: meta };
     if !ownershipComplete(&program) { return bad; };
     return done(program, m.pos);
 };
@@ -1199,6 +1402,12 @@ fn storageProblemIn(lines: &List<List<Token>>) -> String ~ {
     if size(lines) < 1 { return ""; };
     types = [];
     j = 1;
+    if j < size(lines) && functionKeyword(lines, j) = "defs" {
+        j = j + 1;
+        while j < size(lines) && functionKeyword(lines, j) = "def" [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
+            j = j + 1;
+        };
+    };
     while j < size(lines) && (functionKeyword(lines, j) = "struct" || functionKeyword(lines, j) = "enum") [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
         d = declAt(get(lines, j));
         if d.out is Option::None { return ""; };

@@ -1,11 +1,13 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstStatement };
-import data::codec::codec { Region, Type, catStrings, isRegionParamName, isSuperTraitName, superTraitBase, typeAt, wordAt, sizeAt, regionAt };
+import data::codec::codec { GenericArg, Region, Type, catStrings, isRegionParamName, isSuperTraitName, superTraitBase };
+import data::meta::meta { Span, localExternSymbol };
+import data::defs::defs { DefKind, DefEntry, defKindTag, defFlagsPack, splitDefPath };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitValidations };
 import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn };
 import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, isTypeName, joinWith, noGeneric, notModelled, nth, protocolName, rParam, structGeneric, structGenericWith, typeError, protocolIs };
-import elaborate::traits { optName, sortTexts, textBefore };
+import elaborate::traits { isFnTraitName, optName, sortTexts, textBefore };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
 // type or trait declared after it (predeclareOwn), and none of its types holding itself by value (checkOwnFinite)
@@ -36,30 +38,15 @@ fn codecTypeOmitsRegion(st: &St, t: &Type) -> Bool ~ {
     };
     if t is Type::TNamed {
         nm = t as Type::TNamed;
-        if HashSet::contains(&st.implicitRegions, &nm.base) && nm.argc = 0 { return true; };
+        if HashSet::contains(&st.implicitRegions, &nm.base) && size(&nm.args) = 0 { return true; };
         if genericHasTrailingRegion(st, &nm.base) {
             g = HashMap::lookup(&st.generics, &nm.base, noGeneric());
-            if nm.argc < size(&g.params) { return true; };
+            if size(&nm.args) < size(&g.params) { return true; };
         };
-        p = 0;
-        while p < size(&nm.argTokens) [{ affirm p >= 0; }] ~ {
-            w = wordAt(&nm.argTokens, p);
-            if w.out is Option::None || w.pos >= size(&nm.argTokens) { return false; };
-            wv = (w.out as Option::Some).value;
-            if wv = "size" {
-                s = sizeAt(&nm.argTokens, w.pos);
-                if s.out is Option::None { return false; };
-                p = s.pos;
-            } else if wv = "region" {
-                rg = regionAt(&nm.argTokens, w.pos);
-                if rg.out is Option::None { return false; };
-                p = rg.pos;
-            } else {
-                a = typeAt(&nm.argTokens, w.pos);
-                if a.out is Option::None { return false; };
-                av = (a.out as Option::Some).value;
-                if codecTypeOmitsRegion(st, &av) { return true; };
-                p = a.pos;
+        for arg in &nm.args {
+            if arg is GenericArg::TypeArg {
+                at = (arg as GenericArg::TypeArg).ty;
+                if codecTypeOmitsRegion(st, &at) { return true; };
             };
         };
     };
@@ -496,7 +483,11 @@ fn extractInterface(st: St, storageProvider: Bool, pkg: String, modu: String, ha
     third = clone(st.outs);
     st = attrsSection(st, &sc);
     attrsNode = st.nid;
-    return emit(st, AstNode::Interface { value: AstInterface { pkg: nth(&first, 0), modu: nth(&first, 1), types: nth(&first, 2), ctors: nth(&first, 3), generics: nth(&first, 4), invariants: nth(&first, 5), traits: nth(&first, 6), traitParams: nth(&first, 7), functions: nth(&second, 0), impls: nth(&second, 1), assoc: nth(&second, 2), implArgs: nth(&second, 3), implBounds: nth(&second, 4), copies: nth(&second, 5), linearTypes: nth(&third, 0), drops: nth(&third, 1), axioms: nth(&third, 2), proofs: nth(&third, 3), externs: nth(&third, 4), templates: nth(&third, 5), companions: nth(&third, 6), ghostTypes: nth(&third, 7), ghostFns: nth(&third, 8), attrs: attrsNode } });
+    st = spansSection(st, &sc);
+    spansNode = st.nid;
+    st = defsSection(st, &sc, &pkg, &modu, hasModule, original, elaborated);
+    defsNode = st.nid;
+    return emit(st, AstNode::Interface { value: AstInterface { pkg: nth(&first, 0), modu: nth(&first, 1), types: nth(&first, 2), ctors: nth(&first, 3), generics: nth(&first, 4), invariants: nth(&first, 5), traits: nth(&first, 6), traitParams: nth(&first, 7), functions: nth(&second, 0), impls: nth(&second, 1), assoc: nth(&second, 2), implArgs: nth(&second, 3), implBounds: nth(&second, 4), copies: nth(&second, 5), linearTypes: nth(&third, 0), drops: nth(&third, 1), axioms: nth(&third, 2), proofs: nth(&third, 3), externs: nth(&third, 4), templates: nth(&third, 5), companions: nth(&third, 6), ghostTypes: nth(&third, 7), ghostFns: nth(&third, 8), attrs: attrsNode, spans: spansNode, defs: defsNode } });
 };
 
 // The module's name and what it declares: st.outs the nodes of its package, module, types, constructors, generics,
@@ -1037,6 +1028,230 @@ fn attrsSection(st: St, sc: &Scope) -> St ~ {
             entries = replaceKeyed(entries, Keyed { a: clone(e.key), b: "", node: st.nid });
         };
     };
-    if size(&entries) = 0 { return St { nid: 0 - 1, ..st }; };
     return emitEntries(st, &entries);
+};
+
+fn spansSection(st: St, sc: &Scope) -> St ~ {
+    entries = [];
+    for e in HashMap::entries(&st.declSpans) {
+        if (inModule(sc, &e.key) || indexIn(&sc.ownNames, &e.key) >= 0 || indexIn(&sc.declaredFns, &e.key) >= 0) && e.value.line > 0 {
+            st = emitName(st, clone(e.key));
+            st = emit(st, AstNode::Entry { value: AstEntry::SpanEntry { n: st.nid, line: e.value.line, col: e.value.col } });
+            entries = replaceKeyed(entries, Keyed { a: clone(e.key), b: "", node: st.nid });
+        };
+    };
+    return emitEntries(st, &entries);
+};
+
+struct IfaceDefDraft {
+    pub kind: DefKind,
+    pub canonicalName: String,
+    pub displayName: String,
+    pub pkg: String,
+    pub modu: String,
+    pub fileStem: String,
+    pub span: Span,
+    pub ownerName: String,
+    pub traitName: String,
+    pub targetName: String,
+    pub externSymbol: String,
+    pub isGhost: Bool,
+    pub isGeneric: Bool,
+};
+impl Clone for IfaceDefDraft { };
+
+fn draftBefore(a: &IfaceDefDraft, b: &IfaceDefDraft) -> Bool ~ {
+    if a.canonicalName != b.canonicalName { return textBefore(&a.canonicalName, &b.canonicalName); };
+    return defKindTag(a.kind) < defKindTag(b.kind);
+};
+
+fn sortDrafts(xs: List<IfaceDefDraft>) -> List<IfaceDefDraft> ~ {
+    if size(&xs) <= 1 { return xs; };
+    half = size(&xs) / 2;
+    let left: List<IfaceDefDraft> = [];
+    let right: List<IfaceDefDraft> = [];
+    i = 0;
+    for x in &xs {
+        if i < half { left.push(clone(x)); } else { right.push(clone(x)); };
+        i = i + 1;
+    };
+    return mergeDrafts(sortDrafts(left), sortDrafts(right));
+};
+
+fn mergeDrafts(a: List<IfaceDefDraft>, b: List<IfaceDefDraft>) -> List<IfaceDefDraft> ~ {
+    let out: List<IfaceDefDraft> = [];
+    i = 0;
+    j = 0;
+    while i < size(&a) && j < size(&b) [{ affirm i >= 0; affirm j >= 0; }] shrinks (size(a) - i) + (size(b) - j) {
+        if draftBefore(get(&a, i), get(&b, j)) {
+            out.push(clone(get(&a, i)));
+            i = i + 1;
+        } else {
+            out.push(clone(get(&b, j)));
+            j = j + 1;
+        };
+    };
+    while i < size(&a) [{ affirm i >= 0; }] shrinks size(a) - i { out.push(clone(get(&a, i))); i = i + 1; };
+    while j < size(&b) [{ affirm j >= 0; }] shrinks size(b) - j { out.push(clone(get(&b, j))); j = j + 1; };
+    return out;
+};
+
+fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool, original: &List<Int>, elaborated: &List<Int>) -> St ~ {
+    modStr = if hasModule { clone(modu) } else { "" };
+    let externSet: HashSet<String> = HashSet::new();
+    for s in elaborated {
+        curS = s;
+        stmt = stmtOf(&st, curS);
+        if stmt is AstStatement::AttrDef { curS = (stmt as AstStatement::AttrDef).s; stmt = stmtOf(&st, curS); };
+        if stmt is AstStatement::ExternDef { externSet.insert(nameText(&st.nodes, (stmt as AstStatement::ExternDef).n)); };
+    };
+    let drafts: List<IfaceDefDraft> = [];
+    let seen: HashSet<String> = HashSet::new();
+    // Structs, enums, variants from elaborated
+    for s in elaborated {
+        stmt = stmtOf(&st, s);
+        if stmt is AstStatement::AttrDef { stmt = stmtOf(&st, (stmt as AstStatement::AttrDef).s); };
+        if stmt is AstStatement::StructDef {
+            sd = stmt as AstStatement::StructDef;
+            name = nameText(&st.nodes, sd.n);
+            isGen = size(namesText(&st.nodes, sd.ps)) > 0;
+            kind = if HashSet::contains(&st.defState.closureStructs, &name) { DefKind::ClosureStruct } else { DefKind::Struct };
+            key = catStrings(clone(name), catStrings("#", String::fromInt(defKindTag(kind))));
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                p = splitDefPath(&name, pkg, &modStr, "");
+                sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
+                drafts.push(IfaceDefDraft { kind: kind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: isGen });
+            };
+        };
+        if stmt is AstStatement::EnumDef {
+            ed = stmt as AstStatement::EnumDef;
+            name = nameText(&st.nodes, ed.n);
+            key = catStrings(clone(name), "#5");
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                p = splitDefPath(&name, pkg, &modStr, "");
+                sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
+                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false });
+            };
+            for v in listItems(&st.nodes, ed.vs) {
+                vnode = nodeIn(&st.nodes, v);
+                if vnode is AstNode::Variant {
+                    vname = nameText(&st.nodes, (vnode as AstNode::Variant).value.n);
+                    vkey = catStrings(clone(vname), "#6");
+                    if !HashSet::contains(&seen, &vkey) {
+                        seen.insert(vkey);
+                        vp = splitDefPath(&vname, pkg, &modStr, "");
+                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false });
+                    };
+                };
+            };
+        };
+        if stmt is AstStatement::GenericEnumDef {
+            ged = stmt as AstStatement::GenericEnumDef;
+            name = nameText(&st.nodes, ged.n);
+            key = catStrings(clone(name), "#5");
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                p = splitDefPath(&name, pkg, &modStr, "");
+                sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
+                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true });
+            };
+            for v in listItems(&st.nodes, ged.vs) {
+                vnode = nodeIn(&st.nodes, v);
+                if vnode is AstNode::Variant {
+                    vname = nameText(&st.nodes, (vnode as AstNode::Variant).value.n);
+                    vkey = catStrings(clone(vname), "#6");
+                    if !HashSet::contains(&seen, &vkey) {
+                        seen.insert(vkey);
+                        vp = splitDefPath(&vname, pkg, &modStr, "");
+                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true });
+                    };
+                };
+            };
+        };
+    };
+    // Traits and trait methods from original
+    for s in original {
+        stmt = stmtOf(&st, s);
+        if stmt is AstStatement::AttrDef { stmt = stmtOf(&st, (stmt as AstStatement::AttrDef).s); };
+        if stmt is AstStatement::TraitDef {
+            td = stmt as AstStatement::TraitDef;
+            name = nameText(&st.nodes, td.n);
+            tkind = if isFnTraitName(&name) { DefKind::FnTrait } else { DefKind::Trait };
+            tkey = catStrings(clone(name), catStrings("#", String::fromInt(defKindTag(tkind))));
+            if !HashSet::contains(&seen, &tkey) {
+                seen.insert(tkey);
+                p = splitDefPath(&name, pkg, &modStr, "");
+                sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
+                drafts.push(IfaceDefDraft { kind: tkind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: false, isGeneric: size(namesText(&st.nodes, td.ps)) > 0 });
+            };
+            for f in listItems(&st.nodes, td.fs) {
+                fnode = nodeIn(&st.nodes, f);
+                if fnode is AstNode::TraitFn {
+                    mname = nameText(&st.nodes, (fnode as AstNode::TraitFn).value.n);
+                    mcan = catStrings(catStrings(clone(name), "::"), clone(mname));
+                    mkey = catStrings(clone(mcan), "#8");
+                    if !HashSet::contains(&seen, &mkey) {
+                        seen.insert(mkey);
+                        drafts.push(IfaceDefDraft { kind: DefKind::TraitMethod, canonicalName: mcan, displayName: mname, pkg: clone(pkg), modu: clone(modStr), fileStem: "", span: Span { line: 0, col: 0 }, ownerName: "", traitName: clone(name), targetName: "", externSymbol: "", isGhost: false, isGeneric: false });
+                    };
+                };
+            };
+        };
+    };
+    // Functions and templates declared by this module
+    for fname in &sc.declaredFns {
+        isExt = HashSet::contains(&externSet, fname);
+        fkind = DefKind::Fn;
+        extSym = "";
+        if isExt { fkind = DefKind::ExternFn; extSym = localExternSymbol(fname); }
+        else if HashSet::contains(&st.defState.traitStubs, fname) { fkind = DefKind::TraitStub; }
+        else if HashSet::contains(&st.defState.traitWrappers, fname) { fkind = DefKind::TraitCheck; }
+        else if HashSet::contains(&st.defState.traitImplFns, fname) { fkind = DefKind::TraitImpl; }
+        else if HashSet::contains(&st.defState.closureThunks, fname) { fkind = DefKind::ClosureThunk; };
+        fkey = catStrings(clone(fname), catStrings("#", String::fromInt(defKindTag(fkind))));
+        if !HashSet::contains(&seen, &fkey) {
+            seen.insert(fkey);
+            p = splitDefPath(fname, pkg, &modStr, "");
+            sp = HashMap::lookup(&st.declSpans, fname, Span { line: 0, col: 0 });
+            ownerN = HashMap::lookup(&st.defState.fnOwnerName, fname, "");
+            traitN = HashMap::lookup(&st.defState.fnTraitName, fname, "");
+            targetN = HashMap::lookup(&st.defState.fnTargetName, fname, "");
+            isGen = HashMap::contains(&st.templates, fname);
+            drafts.push(IfaceDefDraft { kind: fkind, canonicalName: clone(fname), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: ownerN, traitName: traitN, targetName: targetN, externSymbol: extSym, isGhost: HashSet::contains(&st.ghostFns, fname), isGeneric: isGen });
+        };
+    };
+    sorted = sortDrafts(drafts);
+    let idxMap: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(&sorted) {
+        idxMap.insertIfAbsent(clone(get(&sorted, i).canonicalName), i);
+    };
+    let nodes: List<Int> = [];
+    for i in 0..size(&sorted) {
+        d = get(&sorted, i);
+        ownerId = if size(&d.ownerName.bytes) > 0 { HashMap::lookup(&idxMap, &d.ownerName, 0 - 1) } else { 0 - 1 };
+        traitId = if size(&d.traitName.bytes) > 0 { HashMap::lookup(&idxMap, &d.traitName, 0 - 1) } else { 0 - 1 };
+        targetId = if size(&d.targetName.bytes) > 0 { HashMap::lookup(&idxMap, &d.targetName, 0 - 1) } else { 0 - 1 };
+        st = emitName(st, clone(d.canonicalName)); canN = st.nid;
+        st = emitName(st, clone(d.displayName)); dispN = st.nid;
+        st = emitName(st, clone(d.pkg)); pkgN = st.nid;
+        st = emitName(st, clone(d.modu)); moduN = st.nid;
+        st = emitName(st, clone(d.fileStem)); stemN = st.nid;
+        st = emitName(st, clone(d.externSymbol)); extN = st.nid;
+        dattrs = HashMap::lookup(&st.declAttrs, &d.canonicalName, []);
+        st = emitDeclAttrList(st, &dattrs); attrN = st.nid;
+        flags = defFlagsPack(d.isGhost, d.isGeneric, false);
+        st = emit(st, AstNode::Entry { value: AstEntry::DefEntryNode { id: i, kind: defKindTag(d.kind), canonical: canN, display: dispN, pkg: pkgN, modu: moduN, fileStem: stemN, line: d.span.line, col: d.span.col, owner: ownerId, traitDef: traitId, targetDef: targetId, externSym: extN, attrs: attrN, flags: flags } });
+        nodes.push(st.nid);
+    };
+    st = emit(st, AstNode::Entries { value: AstEntries::End });
+    tail = st.nid;
+    k = size(&nodes) - 1;
+    while k >= 0 [{ affirm k < size(nodes); }] shrinks k + 1 {
+        st = emit(st, AstNode::Entries { value: AstEntries::Cons { head: get(&nodes, k), tail: tail } });
+        tail = st.nid;
+        k = k - 1;
+    };
+    return St { nid: tail, ..st };
 };

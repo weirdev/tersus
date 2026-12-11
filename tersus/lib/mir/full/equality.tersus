@@ -1,8 +1,9 @@
 import std::core::types { Option };
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstNode, AstName, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstProof, AstRule, AstStatement, AstSignature, AstTraitFn, AstBound, AstField, AstVariant, AstValueField, AstArg, AstOptName, AstOptTermination, AstBuiltin, AstNames, AstValues, AstStatements, AstExpressions, AstValidations, AstProofs, AstFields, AstVariants, AstValueFields, AstTypes, AstArgs, AstTraitFns, AstBounds, AstElaborated, AstEntry, AstEntries, AstOptNames, AstOptType, AstInterface, AstScheme };
+import data::intrinsics::intrinsics { sameAstPrim };
 import data::reader::reader { nodeKind, nodeRefs, nameValue };
 import data::arena::arena { remapNode };
-import data::codec::codec { Type, Size, Region, Token, Parsed, typeAt, sizeAt, regionAt, catStrings };
+import data::codec::codec { GenericArg, Type, Size, Region, Token, Parsed, catStrings };
 import mir::full::tokens { textAt, wordIs, decimalText };
 import mir::full::records { nodeAt };
 
@@ -107,6 +108,7 @@ fn shapeProof(v: &AstProof) -> Int ~ {
     if v is AstProof::CTerm { return 2; };
     if v is AstProof::Forall { return 3; };
     if v is AstProof::BVar { return 4; };
+    if v is AstProof::OldTerm { return 5; };
     return 0 - 1;
 };
 fn shapeRule(v: &AstRule) -> Int ~ {
@@ -266,6 +268,9 @@ fn shapeEntry(v: &AstEntry) -> Int ~ {
     if v is AstEntry::TypeEntry { return 11; };
     if v is AstEntry::SurfaceEntry { return 12; };
     if v is AstEntry::BuiltinEntry { return 13; };
+    if v is AstEntry::AttrsEntry { return 15; };
+    if v is AstEntry::SpanEntry { return 16; };
+    if v is AstEntry::DefEntryNode { return 17; };
     return 0 - 1;
 };
 fn shapeEntries(v: &AstEntries) -> Int ~ {
@@ -321,17 +326,23 @@ fn sameScalar(a: &AstNode, b: &AstNode) -> Bool ~ {
         x = (a as AstNode::Statement).value; y = (b as AstNode::Statement).value;
         if x is AstStatement::Mark && y is AstStatement::Mark { return (x as AstStatement::Mark).line = (y as AstStatement::Mark).line && (x as AstStatement::Mark).col = (y as AstStatement::Mark).col; };
         if x is AstStatement::PackLoop && y is AstStatement::PackLoop { return (x as AstStatement::PackLoop).take = (y as AstStatement::PackLoop).take; };
+        if x is AstStatement::Instance && y is AstStatement::Instance { return (x as AstStatement::Instance).isBuiltin = (y as AstStatement::Instance).isBuiltin; };
     };
     if a is AstNode::Builtin && b is AstNode::Builtin {
         x = (a as AstNode::Builtin).value; y = (b as AstNode::Builtin).value;
         if x is AstBuiltin::ToWord && y is AstBuiltin::ToWord { return (x as AstBuiltin::ToWord).signed = (y as AstBuiltin::ToWord).signed && (x as AstBuiltin::ToWord).bits = (y as AstBuiltin::ToWord).bits; };
         if x is AstBuiltin::FromWord && y is AstBuiltin::FromWord { return (x as AstBuiltin::FromWord).signed = (y as AstBuiltin::FromWord).signed && (x as AstBuiltin::FromWord).bits = (y as AstBuiltin::FromWord).bits; };
         if x is AstBuiltin::Rel && y is AstBuiltin::Rel { return (x as AstBuiltin::Rel).r = (y as AstBuiltin::Rel).r; };
-        if x is AstBuiltin::Primitive && y is AstBuiltin::Primitive { return (x as AstBuiltin::Primitive).name = (y as AstBuiltin::Primitive).name; };
+        if x is AstBuiltin::Primitive && y is AstBuiltin::Primitive { return sameAstPrim((x as AstBuiltin::Primitive).op, (y as AstBuiltin::Primitive).op); };
     };
     if a is AstNode::Entry && b is AstNode::Entry {
         x = (a as AstNode::Entry).value; y = (b as AstNode::Entry).value;
         if x is AstEntry::SurfaceEntry && y is AstEntry::SurfaceEntry { return (x as AstEntry::SurfaceEntry).space = (y as AstEntry::SurfaceEntry).space; };
+        if x is AstEntry::SpanEntry && y is AstEntry::SpanEntry { return (x as AstEntry::SpanEntry).line = (y as AstEntry::SpanEntry).line && (x as AstEntry::SpanEntry).col = (y as AstEntry::SpanEntry).col; };
+        if x is AstEntry::DefEntryNode && y is AstEntry::DefEntryNode {
+            dx = x as AstEntry::DefEntryNode; dy = y as AstEntry::DefEntryNode;
+            return dx.id = dy.id && dx.kind = dy.kind && dx.line = dy.line && dx.col = dy.col && dx.owner = dy.owner && dx.traitDef = dy.traitDef && dx.targetDef = dy.targetDef && dx.flags = dy.flags;
+        };
     };
     return true;
 };
@@ -341,28 +352,25 @@ fn aliasInner(t: &Type, box: Bool) -> Parsed<Type> ~ {
     if box && t is Type::TBox { return Parsed<Type> { out: Option::Some { value: clone(Box::unbox((t as Type::TBox).inner)) }, pos: 0 }; };
     if !(t is Type::TNamed) { return bad; };
     v = t as Type::TNamed; n = "List"; if box { n = "Box"; };
-    if v.base != n || v.argc != 1 || !wordIs(&v.argTokens, 0, "type") || size(v.argTokens) < 2 { return bad; };
-    return typeAt(&v.argTokens, 1);
+    if v.base != n || size(v.args) != 1 || !(get(&v.args, 0) is GenericArg::TypeArg) { return bad; };
+    return Parsed<Type> { out: Option::Some { value: clone((get(&v.args, 0) as GenericArg::TypeArg).ty) }, pos: 0 };
 };
-fn sameArgs(a: &List<Token>, b: &List<Token>, n: Int) -> Bool ~ {
-    i = 0; j = 0; if n < 0 || n > size(a) || n > size(b) { return false; };
-    for k in 0..n {
-        if i < 0 || j < 0 || i + 1 >= size(a) || j + 1 >= size(b) { return false; };
-        if wordIs(a, i, "type") && wordIs(b, j, "type") {
-            x = typeAt(a, i + 1); y = typeAt(b, j + 1);
-            if x.out is Option::None || y.out is Option::None { return false; };
-xv = (x.out as Option::Some).value; yv = (y.out as Option::Some).value;
-if !sameType(&xv, &yv) { return false; }; i = x.pos; j = y.pos;
-        } else if wordIs(a, i, "region") && wordIs(b, j, "region") {
-            x = regionAt(a, i + 1); y = regionAt(b, j + 1);
-            if x.out is Option::None || y.out is Option::None || (x.out as Option::Some).value != (y.out as Option::Some).value { return false; }; i = x.pos; j = y.pos;
+fn sameArgs(a: &List<GenericArg<Type>>, b: &List<GenericArg<Type>>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for k in 0..size(a) {
+        la = get(a, k); ra = get(b, k);
+        if la is GenericArg::TypeArg && ra is GenericArg::TypeArg {
+            lt = (la as GenericArg::TypeArg).ty;
+            rt = (ra as GenericArg::TypeArg).ty;
+            if !sameType(&lt, &rt) { return false; };
+        } else if la is GenericArg::RegionArg && ra is GenericArg::RegionArg {
+            if (la as GenericArg::RegionArg).rg != (ra as GenericArg::RegionArg).rg { return false; };
         } else {
-            if !wordIs(a, i, "size") || !wordIs(b, j, "size") { return false; };
-            x = sizeAt(a, i + 1); y = sizeAt(b, j + 1);
-            if x.out is Option::None || y.out is Option::None || (x.out as Option::Some).value != (y.out as Option::Some).value { return false; }; i = x.pos; j = y.pos;
+            if !(la is GenericArg::SizeArg) || !(ra is GenericArg::SizeArg) { return false; };
+            if (la as GenericArg::SizeArg).sz != (ra as GenericArg::SizeArg).sz { return false; };
         };
     };
-    return i = size(a) && j = size(b);
+    return true;
 };
 fn sameType(a: &Type, b: &Type) -> Bool ~ {
     x = aliasInner(a, false); y = aliasInner(b, false);
@@ -371,7 +379,7 @@ fn sameType(a: &Type, b: &Type) -> Bool ~ {
     if x.out is Option::Some && y.out is Option::Some { xv = (x.out as Option::Some).value; yv = (y.out as Option::Some).value; return sameType(&xv, &yv); };
     if a is Type::TNamed && b is Type::TNamed {
         l = a as Type::TNamed; r = b as Type::TNamed;
-        return l.base = r.base && l.argc = r.argc && sameArgs(&l.argTokens, &r.argTokens, l.argc);
+        return l.base = r.base && sameArgs(&l.args, &r.args);
     };
     if a is Type::TArray && b is Type::TArray { l = a as Type::TArray; r = b as Type::TArray; return l.size = r.size && sameType(Box::unbox(l.elem), Box::unbox(r.elem)); };
     if a is Type::TFn && b is Type::TFn {

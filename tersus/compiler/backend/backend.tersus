@@ -1,6 +1,8 @@
 import data::codec::codec { Token };
 import data::reader::reader { tokenizeMir };
-import mir::erase::erase { eraseDecls, plainProgram, plainRendered };
+import data::meta::meta { FnKind, FnMeta, defaultFnMeta, fnMetaAt, fnMetaTokens };
+import data::defs::defs { DefEntry, defRecordAt, printDefs, defTypeIndexMap, defFnIndexMap, defIsTraitStub };
+import mir::erase::erase { eraseDecls, plainProgram, plainType, typeText };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, keyOrder, orderEntries };
@@ -8,12 +10,12 @@ import mir::full::tokens { boxedClosureInFullRows, intToken, integerAt, intsEnd,
 import mir::full::write { FullOutput, emitFull, outputFull, sortFunctions, sortRecords };
 import mir::instances::complete { completeInstances, tupleArity };
 import mir::ownership::mono { checkedMeta, ownershipRows };
-import mir::reader::reader { Field, Program, ProgramMeta, TypeDecl, declAt, noProgram };
+import mir::reader::reader { Field, Program, ProgramMeta, TypeDecl, declAt, noProgram, resolveDeclsDefIds };
 
 struct BackendResult { pub ok: Bool, pub error: String, pub program: FullProgram };
 impl Clone for BackendResult { };
 
-struct ParsedMir12 { pub ok: Bool, pub error: String, pub hasStorage: Bool, pub storageList: String, pub storageBox: String, pub hasOwnership: Bool, pub ownedRows: List<FullRecord>, pub types: List<FullRecord>, pub functions: List<FullFunction>, pub entry: FullFunction };
+struct ParsedMir12 { pub ok: Bool, pub error: String, pub defs: List<DefEntry>, pub hasStorage: Bool, pub storageList: String, pub storageBox: String, pub hasOwnership: Bool, pub ownedRows: List<FullRecord>, pub types: List<FullRecord>, pub functions: List<FullFunction>, pub entry: FullFunction };
 impl Clone for ParsedMir12 { };
 
 struct DeclList { pub ok: Bool, pub decls: List<TypeDecl> };
@@ -35,7 +37,9 @@ fn sameFieldList(a: &List<Field>, b: &List<Field>) -> Bool ~ {
         fa = get(a, i);
         fb = get(b, i);
         if fa.name != fb.name { return false; };
-        if plainRendered(&fa.ty) != plainRendered(&fb.ty) { return false; };
+        pta = plainType(&fa.ty);
+        ptb = plainType(&fb.ty);
+        if typeText(&pta) != typeText(&ptb) { return false; };
     };
     return true;
 };
@@ -74,14 +78,15 @@ fn isGhostNameIn(set: &HashSet<String>, name: &String) -> Bool ~ {
 
 // Reuse the shared eraser's own declaration projection (`eraseDecls` + `plainProgram`) from
 // `erased-types-check` as the sole authority for licensed type changes in an erased reply.
-fn licensedTypes(origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> String ~ {
+fn licensedTypes(origDefs: &List<DefEntry>, origTypes: &List<FullRecord>, origGhostTypes: &List<FullRecord>, replyTypes: &List<FullRecord>) -> String ~ {
     origDecls = declsOfRecords(origTypes);
     if !origDecls.ok { return "split backend: unreadable original type declarations"; };
     replyDecls = declsOfRecords(replyTypes);
     if !replyDecls.ok { return "split backend: unreadable erased type declarations"; };
     empty = noProgram();
     meta = ProgramMeta { ghostTypes: ghostRecordSet(origGhostTypes), ..empty.meta };
-    staged = Program { types: eraseDecls(&meta, &origDecls.decls), functions: [], entry: empty.entry, meta: meta };
+    resolvedOrig = resolveDeclsDefIds(origDefs, origDecls.decls);
+    staged = Program { defs: clone(origDefs), types: eraseDecls(origDefs, &meta, &resolvedOrig), functions: [], entry: empty.entry, meta: meta };
     expected = plainProgram(&staged).types;
     if size(&expected) != size(&replyDecls.decls) {
         return "the eraser changed the type declarations";
@@ -144,16 +149,6 @@ fn findSubstr(hay: &String, needle: String) -> Int ~ {
     return 0 - 1;
 };
 
-fn isStubName(name: &String) -> Bool ~ {
-    fPos = findSubstr(name, " for ");
-    if fPos < 0 || fPos + 5 > size(&name.bytes) { return false; };
-    rest = name.slice(fPos + 5, size(&name.bytes));
-    cPos = findSubstr(&rest, "::");
-    if cPos < 0 || cPos > size(&rest.bytes) { return false; };
-    owner = rest.slice(0, cPos);
-    return owner = "$Self";
-};
-
 fn baseNameOf(name: &String) -> String ~ {
     let out: List<Byte> = [];
     for b in &name.bytes {
@@ -163,30 +158,15 @@ fn baseNameOf(name: &String) -> String ~ {
     return String { bytes: out };
 };
 
-fn envHasKey(row: &List<Token>, shared: &List<List<Token>>, target: String) -> Bool ~ {
-    es = envStart(row);
-    if es < 0 || es > size(row) { return false; };
-    for entry in envEntries(row, es) {
-        if entry.name = target { return true; };
-    };
-    if !wordIs(row, es, "none") {
-        sid = integerAt(row, es);
-        if sid is Option::Some {
-            sidv = (sid as Option::Some).value;
-            if sidv >= 0 && sidv < size(shared) {
-                for be in envEntries(get(shared, sidv), 0) {
-                    if be.name = target { return true; };
-                };
-            };
-        };
-    };
+fn isValidatorOnlyFnWithDefs(defs: &List<DefEntry>, fun: &FullFunction) -> Bool ~ {
+    fname = textAt(&fun.header, 1);
+    if defIsTraitStub(defs, fun.defId) || fun.meta.kind = FnKind::TraitStub || fun.meta.isGeneric || fname = "<$packslice>" || fname = "<$packcons>" { return true; };
     return false;
 };
 
 fn isValidatorOnlyFnWithShared(fun: &FullFunction, shared: &List<List<Token>>) -> Bool ~ {
-    fname = textAt(&fun.header, 1);
-    if isStubName(&fname) || fname = "<$packslice>" || fname = "<$packcons>" { return true; };
-    return envHasKey(&fun.env, shared, "$generic");
+    let emptyDefs: List<DefEntry> = [];
+    return isValidatorOnlyFnWithDefs(&emptyDefs, fun);
 };
 
 fn isValidatorOnlyFn(fun: &FullFunction) -> Bool ~ {
@@ -195,7 +175,6 @@ fn isValidatorOnlyFn(fun: &FullFunction) -> Bool ~ {
 };
 
 fn envEntryIsGone(e: &EnvEntry, goneNames: &HashSet<String>) -> Bool ~ {
-    if e.name = "$covered" { return true; };
     if size(&e.value) = 3 && wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") {
         callee = textAt(&e.value, 2);
         if goneNames.contains(&callee) { return true; };
@@ -251,7 +230,7 @@ fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneName
     newEnv = envRowStripForWg(&fun.env, strippedShared, goneNames);
     let newLoops: List<FullRecord> = [];
     for lp in &fun.loops {
-        newLoops.push(FullRecord { name: clone(lp.name), tokens: envRowStripForWg(&lp.tokens, strippedShared, goneNames) });
+        newLoops.push(FullRecord { name: clone(lp.name), defId: lp.defId, tokens: envRowStripForWg(&lp.tokens, strippedShared, goneNames) });
     };
     let newBlocks: List<FullBlock> = [];
     for b in &fun.blocks {
@@ -276,7 +255,8 @@ fn stripFnForWg(fun: &FullFunction, strippedShared: &List<List<Token>>, goneName
         newBlocks.push(FullBlock { id: b.id, lines: newLines });
     };
     return FullFunction {
-        header: clone(fun.header), spec: clone(fun.spec), env: newEnv,
+        defId: fun.defId,
+        header: clone(fun.header), meta: FnMeta { isCovered: false, ..clone(fun.meta) }, spec: clone(fun.spec), env: newEnv,
         locals: clone(fun.locals), loops: newLoops, blocks: newBlocks
     };
 };
@@ -348,7 +328,7 @@ fn eraseFncRow(row: &List<Token>) -> List<Token> ~ {
 fn eraseFncRecs(recs: &List<FullRecord>) -> List<FullRecord> ~ {
     let out: List<FullRecord> = [];
     for r in recs {
-        out.push(FullRecord { name: clone(r.name), tokens: eraseFncRow(&r.tokens) });
+        out.push(FullRecord { name: clone(r.name), defId: r.defId, tokens: eraseFncRow(&r.tokens) });
     };
     return out;
 };
@@ -361,7 +341,9 @@ fn eraseFncFn(fun: &FullFunction) -> FullFunction ~ {
         newBlocks.push(FullBlock { id: b.id, lines: newLines });
     };
     return FullFunction {
+        defId: fun.defId,
         header: eraseFncRow(&fun.header),
+        meta: clone(fun.meta),
         spec: clone(fun.spec),
         env: clone(fun.env),
         locals: eraseFncRecs(&fun.locals),
@@ -391,7 +373,7 @@ fn withoutGenericProgram(p: FullProgram) -> BackendResult ~ {
 
     let goneNames: HashSet<String> = HashSet::new();
     for f in &p.functions {
-        if isValidatorOnlyFnWithShared(f, &p.shared) {
+        if isValidatorOnlyFnWithDefs(&p.defs, f) {
             goneNames.insert(textAt(&f.header, 1));
         };
     };
@@ -484,7 +466,7 @@ fn checkSplitScope(p: &FullProgram) -> String ~ {
     annotRows.push(clone(p.entry.header));
     for r in &p.entry.locals { annotRows.push(clone(r.tokens)); };
     for f in &p.functions {
-        if functionIsGeneric(f) || isValidatorOnlyFnWithShared(f, &p.shared) {
+        if functionIsGeneric(f) || isValidatorOnlyFnWithDefs(&p.defs, f) {
             return "split backend: generic or validator-only function requires withoutGeneric/monomorphize";
         };
         annotRows.push(clone(f.header));
@@ -509,8 +491,8 @@ fn checkSplitScope(p: &FullProgram) -> String ~ {
 };
 
 fn localTypeStart(row: &List<Token>) -> Int ~ {
-    if wordIs(row, 2, "none") { return 3; };
-    if wordIs(row, 2, "some") { return 4; };
+    if wordIs(row, 3, "none") { return 4; };
+    if wordIs(row, 3, "some") { return 5; };
     return 0 - 1;
 };
 
@@ -578,6 +560,8 @@ fn printFnMir(fun: &FullFunction, isMain: Bool, mode: Int) -> Int ~ {
         if isMain { hdr.set(0, word("main")); } else { hdr.set(0, word("function")); };
     };
     n = printRow(&hdr);
+    mRow = fnMetaTokens(&fun.meta);
+    n = n + printRow(&mRow);
     for l in sortLocalsNumeric(&fun.locals) {
         n = n + printRow(&l.tokens);
     };
@@ -635,7 +619,7 @@ fn checkEraseScope(p: &FullProgram) -> String ~ {
         if rowHasUnsizedRef(&r.tokens) { return "a reference to an unsized value (&Array<T>) is not in native code yet: run it with eval, or check it"; };
     };
     for f in &p.functions {
-        if isValidatorOnlyFnWithShared(f, &p.shared) {
+        if isValidatorOnlyFnWithDefs(&p.defs, f) {
             return "split erase: validator-only function requires withoutGeneric first";
         };
         if rowHasUnsizedRef(&f.header) { return "a reference to an unsized value (&Array<T>) is not in native code yet: run it with eval, or check it"; };
@@ -648,6 +632,7 @@ fn checkEraseScope(p: &FullProgram) -> String ~ {
 
 fn emitMirForErase(p: &FullProgram) -> Bool ~ {
     "pass erase\ntersus-mir 2\n".print();
+    d0 = printDefs(&p.defs);
     for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
     listProv = protocolProviderOf(p, "List");
     boxProv = protocolProviderOf(p, "Box");
@@ -664,6 +649,7 @@ fn emitMirForErase(p: &FullProgram) -> Bool ~ {
 
 fn emitMirForVerify(p: &FullProgram) -> Bool ~ {
     "pass verify\ntersus-mir 1\n".print();
+    d0 = printDefs(&p.defs);
     for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
     listProv = protocolProviderOf(p, "List");
     boxProv = protocolProviderOf(p, "Box");
@@ -700,6 +686,7 @@ fn emitOwnedMir1ForEmitter(p: &FullProgram) -> String ~ {
         metaRows = m.rows;
     };
     "tersus-mir 1\n".print();
+    d0 = printDefs(&p.defs);
     for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
     for mRow in &metaRows { d = printRow(mRow); };
     for f in sortFunctions(clone(p.functions)) { d = printFnMir(&f, false, 0); };
@@ -737,7 +724,7 @@ fn validOwnedRowTokens(row: &List<Token>) -> Bool ~ {
 
 // Parse MIR v1 (from pass erase) or MIR v2 (from pass ownership / pass mono-ownership) into FullRecord/FullFunction structures.
 fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) -> ParsedMir12 ~ {
-    bad = ParsedMir12 { ok: false, error: "split backend: unreadable MIR v1/v2", hasStorage: false, storageList: "", storageBox: "", hasOwnership: false, ownedRows: [], types: [], functions: [], entry: noFunction() };
+    bad = ParsedMir12 { ok: false, error: "split backend: unreadable MIR v1/v2", defs: [], hasStorage: false, storageList: "", storageBox: "", hasOwnership: false, ownedRows: [], types: [], functions: [], entry: noFunction() };
     if start < 0 || count <= 0 || start + count > size(lines) { return bad; };
     let rows: List<List<Token>> = [];
     for i in 0..count [{ affirm start >= 0; affirm start + count <= size(lines); }] {
@@ -749,10 +736,12 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
     h0 = get(&rows, 0);
     if size(h0) != 2 || !wordIs(h0, 0, "tersus-mir") || !wordIs(h0, 1, expectVer) { return bad; };
 
+    let defs: List<DefEntry> = [];
     let types: List<FullRecord> = [];
     let functions: List<FullFunction> = [];
     let ownedRows: List<FullRecord> = [];
     let seenFns: HashSet<String> = HashSet::new();
+    hasDefs = false;
     hasStorage = false;
     storageList = "";
     storageBox = "";
@@ -760,10 +749,33 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
     entry = noFunction();
     hasMain = false;
     at = 1;
+    if at < size(&rows) && wordIs(get(&rows, at), 0, "defs") {
+        drow = get(&rows, at);
+        if size(drow) != 2 { return bad; };
+        dc = integerAt(drow, 1);
+        if dc is Option::None { return bad; };
+        dcv = (dc as Option::Some).value;
+        if dcv < 0 || at + 1 + dcv > size(&rows) { return bad; };
+        hasDefs = true;
+        at = at + 1;
+        for di in 0..dcv [{ affirm at >= 1; }] {
+            if at >= size(&rows) { return bad; };
+            dp = defRecordAt(get(&rows, at));
+            if dp.out is Option::None { return bad; };
+            dv = (dp.out as Option::Some).value;
+            if dv.id != di { return bad; };
+            defs.push(dv);
+            at = at + 1;
+        };
+    };
+    defTypeIdx = defTypeIndexMap(&defs);
+    defFnIdx = defFnIndexMap(&defs);
     while at < size(&rows) [{ affirm at >= 1; }] ~ {
         row = get(&rows, at);
         if wordIs(row, 0, "struct") || wordIs(row, 0, "enum") {
-            types.push(FullRecord { name: textAt(row, 1), tokens: clone(row) });
+            tname = textAt(row, 1);
+            tdid = HashMap::lookup(&defTypeIdx, &tname, 0 - 1);
+            types.push(FullRecord { name: tname, defId: tdid, tokens: clone(row) });
             at = at + 1;
         } else if wordIs(row, 0, "storage") {
             if hasStorage || size(row) != 3 {
@@ -795,7 +807,7 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
                 if !validOwnedRowTokens(orow) {
                     return ParsedMir12 { error: "split backend: malformed owned row in reply", ..bad };
                 };
-                ownedRows.push(FullRecord { name: textAt(orow, 1), tokens: clone(orow) });
+                ownedRows.push(FullRecord { name: textAt(orow, 1), defId: 0 - 1, tokens: clone(orow) });
                 at = at + 1;
             };
         } else if wordIs(row, 0, "owned") {
@@ -817,10 +829,20 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
             };
             header = clone(row);
             at = at + 1;
+            if at >= size(&rows) || !wordIs(get(&rows, at), 0, "fnmeta") { return bad; };
+            fmP = fnMetaAt(get(&rows, at));
+            if fmP.out is Option::None { return bad; };
+            fnMeta = (fmP.out as Option::Some).value;
+            fdid = fnMeta.defId;
+            if fdid < 0 {
+                fdid = HashMap::lookup(&defFnIdx, &fname, 0 - 1);
+                if fdid >= 0 { fnMeta = FnMeta { defId: fdid, ..fnMeta }; };
+            };
+            at = at + 1;
             let locals: List<FullRecord> = [];
             while at < size(&rows) && wordIs(get(&rows, at), 0, "local") [{ affirm at >= 1; }] ~ {
                 lr = get(&rows, at);
-                locals.push(FullRecord { name: textAt(lr, 1), tokens: clone(lr) });
+                locals.push(FullRecord { name: textAt(lr, 1), defId: 0 - 1, tokens: clone(lr) });
                 at = at + 1;
             };
             let blocks: List<FullBlock> = [];
@@ -837,7 +859,7 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
             };
             if at >= size(&rows) || !wordIs(get(&rows, at), 0, "end") { return bad; };
             at = at + 1;
-            fnVal = FullFunction { header: header, spec: [], env: [], locals: locals, loops: [], blocks: blocks };
+            fnVal = FullFunction { defId: fdid, header: header, meta: fnMeta, spec: [], env: [], locals: locals, loops: [], blocks: blocks };
             if isMain {
                 entry = fnVal;
                 hasMain = true;
@@ -849,7 +871,7 @@ fn parseMir12(lines: &List<String>, start: Int, count: Int, expectVer: &String) 
         };
     };
     if !hasMain { return bad; };
-    return ParsedMir12 { ok: true, error: "", hasStorage: hasStorage, storageList: storageList, storageBox: storageBox, hasOwnership: hasOwnership, ownedRows: ownedRows, types: types, functions: functions, entry: entry };
+    return ParsedMir12 { ok: true, error: "", defs: defs, hasStorage: hasStorage, storageList: storageList, storageBox: storageBox, hasOwnership: hasOwnership, ownedRows: ownedRows, types: types, functions: functions, entry: entry };
 };
 
 fn isGhostOp(op: &String) -> Bool ~ {
@@ -908,8 +930,8 @@ fn buildGhostStructNames(types: &List<FullRecord>) -> HashSet<String> ~ {
 fn scrubEnvEntries(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> List<EnvEntry> ~ {
     let out: List<EnvEntry> = [];
     for e in entries {
-        drop = e.name.startsWith("$opaque ");
-        if !drop && size(&e.value) >= 2 && (wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move")) {
+        drop = false;
+        if size(&e.value) >= 2 && (wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move")) {
             lid = integerAt(&e.value, 1);
             if lid is Option::Some {
                 lv = (lid as Option::Some).value;
@@ -923,7 +945,6 @@ fn scrubEnvEntries(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> List
 
 fn envEntriesNeedScrub(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> Bool ~ {
     for e in entries {
-        if e.name.startsWith("$opaque ") { return true; };
         if ghostLocals.size() > 0 && size(&e.value) >= 2 && (wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move")) {
             lid = integerAt(&e.value, 1);
             if lid is Option::Some {
@@ -1000,7 +1021,7 @@ fn mergeFnErased(ghostStructs: &HashSet<String>, origShared: &List<List<Token>>,
     scrubbedEnv = scrubEnvInRow(&origFn.env, origShared, sharedOpaque, &ghostLocals);
     let scrubbedLoops: List<FullRecord> = [];
     for lp in &origFn.loops {
-        scrubbedLoops.push(FullRecord { name: clone(lp.name), tokens: scrubEnvInRow(&lp.tokens, origShared, sharedOpaque, &ghostLocals) });
+        scrubbedLoops.push(FullRecord { name: clone(lp.name), defId: lp.defId, tokens: scrubEnvInRow(&lp.tokens, origShared, sharedOpaque, &ghostLocals) });
     };
     let origBlockIndex: HashMap<Int, Int> = HashMap::new();
     for bi in 0..size(&origFn.blocks) {
@@ -1070,7 +1091,8 @@ fn mergeFnErased(ghostStructs: &HashSet<String>, origShared: &List<List<Token>>,
         };
     };
     return FullFunction {
-        header: clone(erasedFn.header), spec: clone(origFn.spec), env: scrubbedEnv,
+        defId: origFn.defId,
+        header: clone(erasedFn.header), meta: FnMeta { opaqueLocals: [], ..clone(origFn.meta) }, spec: clone(origFn.spec), env: scrubbedEnv,
         locals: clone(erasedFn.locals), loops: scrubbedLoops, blocks: mergedBlocks
     };
 };
@@ -1089,7 +1111,7 @@ fn scrubGenericRecord(ghostStructs: &HashSet<String>, rec: &FullRecord) -> FullR
     ts = &rec.tokens;
     pCount = numberAt(ts, 2);
     if pCount < 0 { return clone(rec); };
-    fCountAt = 3 + pCount;
+    fCountAt = 3 + 2 * pCount;
     if fCountAt >= size(ts) { return clone(rec); };
     fCount = numberAt(ts, fCountAt);
     if fCount < 0 { return clone(rec); };
@@ -1117,7 +1139,7 @@ fn scrubGenericRecord(ghostStructs: &HashSet<String>, rec: &FullRecord) -> FullR
     };
     outToks.push(intToken(keptCount));
     for t in &keptFieldToks { outToks.push(clone(t)); };
-    return FullRecord { name: clone(rec.name), tokens: outToks };
+    return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: outToks };
 };
 
 fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult ~ {
@@ -1137,7 +1159,7 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
     };
     // Hardening from erased-types-check: only eraser-projected type changes are licensed.
     sortedOrigTypes = sortRecords(clone(orig.types));
-    whyTypes = licensedTypes(&sortedOrigTypes, &orig.ghostTypes, &erased.types);
+    whyTypes = licensedTypes(&orig.defs, &sortedOrigTypes, &orig.ghostTypes, &erased.types);
     if size(&whyTypes.bytes) > 0 { return backendErr(whyTypes); };
 
     // Storage metadata agreement: if original declares List/Box storage, reply must echo it verbatim.
@@ -1189,6 +1211,7 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
         };
     };
     merged = FullProgram {
+        defs: orig.defs,
         types: clone(erased.types), generics: scrubbedGenerics, invariants: [], bounded: [], boundedFacts: [], instances: [],
         ghostTypes: [], ghostFns: [],
         protocols: orig.protocols, ownership: orig.ownership, checked: orig.checked,
@@ -1278,7 +1301,8 @@ fn restoreOneFn(orig: &FullFunction, owned: &FullFunction, startId: Int) -> Rest
         return RestoreFnOut { ok: false, error: "the ownership tool returned missing or unrecognized ghost IDs", fun: badFn, nextId: nextId };
     };
     restored = FullFunction {
-        header: clone(owned.header), spec: clone(orig.spec), env: clone(orig.env),
+        defId: orig.defId,
+        header: clone(owned.header), meta: clone(orig.meta), spec: clone(orig.spec), env: clone(orig.env),
         locals: clone(owned.locals), loops: clone(orig.loops), blocks: restoredBlocks
     };
     return RestoreFnOut { ok: true, error: "", fun: restored, nextId: nextId };
@@ -1613,6 +1637,7 @@ fn planStorageLowering(written: FullProgram, preEraseStorage: &FullProgram, eras
         if keepH || keepD { coreFns.push(clone(f)); };
     };
     coreUnit = FullProgram {
+        defs: clone(erasedStorage.defs),
         types: coreTypes, generics: coreGenerics, invariants: coreInvariants,
         bounded: [], boundedFacts: [], instances: [],
         ghostTypes: [], ghostFns: [],
@@ -1659,7 +1684,7 @@ fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
         if size(ts) >= 2 { out.push(clone(get(ts, 0))); out.push(clone(get(ts, 1))); };
         out.push(intToken(keptCount));
         for t in &keptToks { out.push(clone(t)); };
-        return FullRecord { name: clone(rec.name), tokens: out };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
     };
     if wordIs(ts, 0, "enum") {
         vCount = numberAt(ts, 2);
@@ -1696,12 +1721,12 @@ fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
                 p = fp;
             };
         };
-        return FullRecord { name: clone(rec.name), tokens: out };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
     };
     if wordIs(ts, 0, "generic") {
         pCount = numberAt(ts, 2);
         if pCount < 0 { return clone(rec); };
-        fCountAt = 3 + pCount;
+        fCountAt = 3 + 2 * pCount;
         if fCountAt >= size(ts) { return clone(rec); };
         fCount = numberAt(ts, fCountAt);
         if fCount < 0 { return clone(rec); };
@@ -1729,7 +1754,7 @@ fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
         };
         out.push(intToken(keptCount));
         for t in &keptToks { out.push(clone(t)); };
-        return FullRecord { name: clone(rec.name), tokens: out };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
     };
     return clone(rec);
 };
@@ -1953,6 +1978,7 @@ fn restoreOwnershipProgram(orig: FullProgram, owned: &ParsedMir12) -> BackendRes
     mainRes = restoreOneFn(&orig.entry, &owned.entry, curId);
     if !mainRes.ok { return backendErr(mainRes.error); };
     updated = FullProgram {
+        defs: orig.defs,
         types: orig.types, generics: orig.generics, invariants: orig.invariants,
         bounded: orig.bounded, boundedFacts: orig.boundedFacts, instances: orig.instances,
         ghostTypes: orig.ghostTypes, ghostFns: orig.ghostFns,

@@ -1,5 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstValidation };
+import data::intrinsics::intrinsics { AstPrim, astPrimWord };
 import data::codec::codec { Token };
 import mir::full::records { EnvEntry };
 import mir::full::tokens { word, intToken, appendTokens, textAt };
@@ -18,7 +19,7 @@ import mir::encode::variants { variantPredicate, variantRequirement };
 import mir::encode::wire {
     WireVal, ArenaStepsResult, BuildState, CtorFieldId, LambdaInfo, SplitEnv, StepsResult,
     wBool, wInt, wList, step, localRef, termRef, literalInt, checkStep, fresh, isFnConstTokens, operandAt, namedFunction,
-    arraySizeSteps, fieldKey, ownSplitEnv, prependCtorFields, prependSplitEnv,
+    arraySizeSteps, fieldKey, lookupSplitOldLocal, ownSplitEnv, prependCtorFields, prependSplitEnv,
     splitNameValue, splitNodeAt, splitTermItems, splitTermView, splitTransportNames, validatorSymbol
 };
 
@@ -104,6 +105,12 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
     p = splitTermView(&penv.baseArena, &extra, id);
     if p is PackTerm::Atom { return atomOperand(penv, extra, env, (p as PackTerm::Atom).n, state); };
     if p is PackTerm::Bound { return atomOperand(penv, extra, env, (p as PackTerm::Bound).n, state); };
+    if p is PackTerm::Old {
+        oldName = splitNameValue(&penv.baseArena, &extra, (p as PackTerm::Old).n);
+        oldLoc = lookupSplitOldLocal(env, &oldName);
+        if oldLoc is Option::Some { return ProofResult { ok: true, extra: extra, steps: [], value: localRef((oldLoc as Option::Some).value), state: state }; };
+        return unmodeledProof(extra, state);
+    };
     if p is PackTerm::Constant { return constantOperand(&penv.baseArena, extra, (p as PackTerm::Constant).v, state); };
     if !(p is PackTerm::Call) { return unmodeledProof(extra, state); };
     call = p as PackTerm::Call;
@@ -198,34 +205,35 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
     fnId = 0;
     if symbol.value is AstBuiltin::Rel { fnId = relationId((symbol.value as AstBuiltin::Rel).r); }
     else if symbol.value is AstBuiltin::Primitive {
-        primitive = symbol.value as AstBuiltin::Primitive;
-        if primitive.name = "BytesFrom" || primitive.name = "DerefOf" {
+        op = (symbol.value as AstBuiltin::Primitive).op;
+        if op is AstPrim::BytesFrom || op is AstPrim::DerefOf {
             if size(&args) != 1 { return unmodeledProof(extra, state); };
             return proofOperand(penv, extra, env, get(&args, 0), state);
         };
-        if primitive.name = "Size" { return sizeOperand(penv, extra, env, &args, state); };
-        if primitive.name = "Get" { return binaryOperand(penv, extra, env, -14, &args, state); };
-        accessor = proofAccessorSymbol(&primitive.name);
+        if op is AstPrim::Size { return sizeOperand(penv, extra, env, &args, state); };
+        if op is AstPrim::Get { return binaryOperand(penv, extra, env, -14, &args, state); };
+        pname = astPrimWord(op);
+        accessor = proofAccessorSymbol(&pname);
         if accessor != "" {
-            sized = primitive.name = "BlockFilled" || primitive.name = "BlockContents";
+            sized = op is AstPrim::BlockFilled || op is AstPrim::BlockContents;
             return proofAccessor(penv, extra, env, &accessor, sized, &args, state);
         };
-        pointerSym = pointerFunctSymbol(&primitive.name);
+        pointerSym = pointerFunctSymbol(&pname);
         if pointerSym != "" {
-            return proofPointerFunct(penv, extra, env, &primitive.name, &pointerSym, &args, state);
+            return proofPointerFunct(penv, extra, env, &pname, &pointerSym, &args, state);
         };
-        if primitive.name = "ArrayFrom" {
+        if op is AstPrim::ArrayFrom {
             if size(&args) != 1 { return unmodeledProof(extra, state); };
             return arrayLiteralOperand(&penv.baseArena, extra, get(&args, 0), state);
         };
-        primOp = clone(primitive.name);
-        if primOp = "ListPush" { primOp = "Push"; };
-        if primOp = "ListPop" { primOp = "Pop"; };
-        if primOp = "ListSet" { primOp = "Set"; };
+        primOp = clone(pname);
+        if op is AstPrim::ListPush { primOp = "Push"; };
+        if op is AstPrim::ListPop { primOp = "Pop"; };
+        if op is AstPrim::ListSet { primOp = "Set"; };
         if sequenceArity(&primOp) > 0 {
             return sequenceOperand(penv, extra, env, &primOp, &args, state);
         };
-        fnId = arithmeticId(&primitive.name);
+        fnId = arithmeticId(&pname);
     };
     if fnId = 0 { return unmodeledProof(extra, state); };
     return binaryOperand(penv, extra, env, fnId, &args, state);
@@ -268,7 +276,7 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
         args = proofArg(penv, env, id, args);
         if !args.ok { return unmodeledProof(args.extra, args.state); };
     };
-    sym = "call:".concat(validatorSymbol(&callee));
+    sym = "call:".concat(validatorSymbol(&penv.checkToImpl, &callee));
     called = namedFunction(&sym, args.state);
     allocated = fresh(called.state);
     local = -1 - allocated.id;

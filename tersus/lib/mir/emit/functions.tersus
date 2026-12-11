@@ -1,11 +1,12 @@
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, functionSymbol, hasInt, isRegAggregate, layoutIn, llvmType, localTypeOf, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, externSymbolOf, functionSymbolIn, hasInt, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
 import mir::emit::values { Gen, blockLabel, constructorG, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common { blockPosMap, safeSetBool, safeSetInt, stmtReadLocals, termReadLocals };
-import data::codec::codec { Type };
+import data::codec::codec { Type, typeNamedKey };
+import data::intrinsics::intrinsics { MirIntrinsic, syscallArity };
 import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Program, Statement, Rvalue, swapRefRoot };
 
 fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
@@ -194,7 +195,7 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
                 target = get(cx.sigs, i);
                 if !target.paramsOk { return failG(g, "Undeclared local of ".then(name)); };
                 if !target.hasReturn { return failG(g, "Function without a result: ".then(name)); };
-                return call(g, cx, entry, f, functionSymbol(name), target.params, target.ptrs, target.returns, args, dest, next, "");
+                return call(g, cx, entry, f, functionSymbolIn(cx, name), target.params, target.ptrs, target.returns, args, dest, next, "");
             };
         };
         // a function value: the address of a function, with the types its type says
@@ -485,7 +486,7 @@ fn lentInline(f: &Function, l: Int) -> Bool ~ {
 };
 
 // The declaration of a C function: its parameters and its result are words
-fn externDeclaration(f: &Function) -> FnOut ~ {
+fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
     ptexts = noStrings();
     for p in f.params {
         lt = localTypeOf(f, p);
@@ -500,7 +501,7 @@ fn externDeclaration(f: &Function) -> FnOut ~ {
         if !r.ok { return failedFn(r.text); };
         ret = r.text;
     };
-    line = "declare ".then(ret).then(" ").then(functionSymbol(f.name)).then("(").then(joinWith(", ", ptexts)).then(")");
+    line = "declare ".then(ret).then(" ").then(mangleFnSymbol(&cx.defs, f)).then("(").then(joinWith(", ", ptexts)).then(")");
     p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: "", lines: p4t0, types: noTypes() };
 };
 
@@ -508,7 +509,7 @@ fn isAllocatorRefType(cx: &Ctx, t: &Type) -> Bool ~ {
     inner = clone(t);
     if inner is Type::TRef || inner is Type::TMutRef { inner = refTargetOf(inner); };
     if inner is Type::TNamed {
-        nm = (inner as Type::TNamed).name;
+        nm = typeNamedKey(&inner);
         base = (inner as Type::TNamed).base;
         lt = nm.find(toByte(60), 0);
         stem = if lt >= 0 && lt <= size(nm.bytes) { nm.slice(0, lt) } else { clone(nm) };
@@ -570,10 +571,13 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
                 };
                 if rv is Rvalue::ListOp {
                     op = (rv as Rvalue::ListOp).op;
-                    if (op >= 10 && op <= 19) || op = 27 || (op >= 29 && op <= 34) || (op >= 60 && op <= 66) || op = 69 || op = 71 || op = 72 || op = 87 || (op >= 88 && op <= 91) || op = 102 {
+                    if op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::ArgByte || op is MirIntrinsic::PathByte || op is MirIntrinsic::FileLoad || op is MirIntrinsic::FileByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::FileStore
+                        || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy
+                        || syscallArity(op) > 0 || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawStoreByte
+                        || op is MirIntrinsic::SwapRef || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SpawnTask || op is MirIntrinsic::JoinTask || op is MirIntrinsic::RefAddr {
                         return 0;
                     };
-                    if op = 28 || op = 67 || op = 68 || op = 70 { reads = true; };
+                    if op is MirIntrinsic::AddrGet || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawLoadByte { reads = true; };
                 };
             };
         };
@@ -588,10 +592,10 @@ fn fnUsesRefAddr(f: &Function) -> Bool ~ {
         for st in &blk.stmts {
             if st is Statement::Assign {
                 rv = (st as Statement::Assign).rv;
-                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 102 { return true; };
+                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::RefAddr { return true; };
             } else if st is Statement::Peek {
                 rv = (st as Statement::Peek).rv;
-                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 102 { return true; };
+                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::RefAddr { return true; };
             };
         };
     };
@@ -670,13 +674,32 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
         i = i + 1;
     };
     fnAttrs = "nounwind";
+    hasNoInline = false;
+    hasCold = false;
+    hasInline = false;
+    hasAlwaysInline = false;
+    for a in &f.meta.attrs {
+        if a.name = "noinline" { hasNoInline = true; };
+        if a.name = "cold" { hasCold = true; };
+        if a.name = "inline" {
+            if a.hasArg && a.arg = "always" { hasAlwaysInline = true; }
+            else if a.hasArg && a.arg = "never" { hasNoInline = true; }
+            else { hasInline = true; };
+        };
+    };
     if f.name = "std$core$storage$listPushGrow<Byte>" {
         fnAttrs = "noinline cold nounwind";
+        hasNoInline = false;
+        hasCold = false;
     } else if !entry && !body.hasOverflow && !returnsSret {
         pur = leafPurity(cx, f);
         if pur = 2 { fnAttrs = "nounwind memory(none)"; }
         else if pur = 1 { fnAttrs = "nounwind memory(read)"; };
     };
+    if hasCold { fnAttrs = "cold ".then(fnAttrs); };
+    if hasNoInline { fnAttrs = "noinline ".then(fnAttrs); }
+    else if hasAlwaysInline { fnAttrs = "alwaysinline ".then(fnAttrs); }
+    else if hasInline { fnAttrs = "inlinehint ".then(fnAttrs); };
     header = "define internal ".then(returnType).then(" ").then(symbol).then("(").then(joinWith(", ", params)).then(") ").then(fnAttrs).then(" {");
     lines = noStrings();
     for l in body.globals { lines.push(clone(l)); };

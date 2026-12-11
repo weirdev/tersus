@@ -1,28 +1,30 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token };
+import data::defs::defs { DefEntry, DefKind, defCanonicalName, defBoundCallMap, defCheckNameForImplNameMap, defFnIndexMap };
+import data::meta::meta { Span };
 import mir::full::full { FullFunction, FullProgram };
-import mir::full::tokens { argEnd, decimalText, name, normalizeType, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
-import mir::instances::names { InstanceNameClasses };
+import mir::full::tokens { argEnd, decimalText, isPackParamAt, name, normalizeType, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances as instances;
 import mir::mono::tokens { monoForallBody };
 
 struct CopyBinding { pub name: String, pub tokens: List<Token> };
 impl Clone for CopyBinding { };
-struct CopyKey { pub function: String, pub types: List<List<Token>>, pub sizes: List<String> };
+struct CopyKey { pub defId: Int, pub function: String, pub types: List<List<Token>>, pub sizes: List<String> };
 impl Clone for CopyKey { };
 struct NamedCopy { pub key: CopyKey, pub name: String };
 impl Clone for NamedCopy { };
-struct CopyInstance { pub function: String, pub args: List<List<Token>> };
+struct CopyInstance { pub function: String, pub isBuiltin: Bool, pub args: List<List<Token>> };
 impl Clone for CopyInstance { };
-struct BoundCall { pub param: String, pub traitName: String, pub method: String };
-struct ImplCheck { pub traitName: String, pub owner: String, pub method: String };
+struct BoundCall { pub defId: Int, pub traitDef: Int, pub stubDef: Int, pub param: String, pub traitName: String, pub method: String };
 
 struct CopyAncestor { pub function: String, pub bigness: Int };
 impl Clone for CopyAncestor { };
 
 struct CopyCx {
-    pub named: HashMap<String, String>, pub instances: HashMap<String, Int>, pub types: List<CopyBinding>, pub sizes: List<CopyBinding>,
+    pub named: HashMap<String, String>, pub instances: HashMap<String, Int>, pub boundCalls: HashMap<String, Int>,
+    pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, Int>,
+    pub types: List<CopyBinding>, pub sizes: List<CopyBinding>,
     pub lifted: HashMap<String, String>, pub copy: String, pub chain: List<CopyAncestor>,
     pub blockTypes: HashMap<Int, List<CopyBinding>>, pub localTypes: HashMap<Int, List<CopyBinding>>
 };
@@ -31,7 +33,7 @@ impl Clone for CopyCx { };
 struct CopyNeed { pub key: CopyKey, pub chain: List<CopyAncestor> };
 impl Clone for CopyNeed { };
 
-struct CopyMade { pub generic: String, pub fun: FullFunction, pub lifted: List<FullFunction> };
+struct CopyMade { pub generic: String, pub implCopyName: String, pub fun: FullFunction, pub lifted: List<FullFunction>, pub liftedOrigNames: List<String> };
 impl Clone for CopyMade { };
 
 struct DispatchEdge { pub stub: String, pub callee: String };
@@ -75,6 +77,7 @@ fn instanceIndexMap(program: &FullProgram) -> HashMap<String, Int> ~ {
 fn instanceAtIndex(program: &FullProgram, i: Int) -> Option<CopyInstance> ~ {
     if i < 0 || i >= size(program.instances) { return Option::None; };
     record = get(program.instances, i); ts = &record.tokens;
+    if wordIs(ts, 2, "builtin") { return Option::Some { value: CopyInstance { function: "", isBuiltin: true, args: [] } }; };
     n = numberAt(ts, 3); at = 4; args = [];
     if n < 0 { return Option::None; };
     for j in 0..n {
@@ -82,7 +85,7 @@ fn instanceAtIndex(program: &FullProgram, i: Int) -> Option<CopyInstance> ~ {
         if end <= at { return Option::None; };
         args.push(sliceTokens(ts, at, end)); at = end;
     };
-    return Option::Some { value: CopyInstance { function: textAt(ts, 2), args: args } };
+    return Option::Some { value: CopyInstance { function: textAt(ts, 2), isBuiltin: false, args: args } };
 };
 
 fn instanceAt(program: &FullProgram, key: &String) -> Option<CopyInstance> ~ {
@@ -93,7 +96,7 @@ fn instanceAtIndexed(program: &FullProgram, index: &HashMap<String, Int>, key: &
     return instanceAtIndex(program, HashMap::lookup(index, key, 0 - 1));
 };
 
-fn concreteKey(instance: &CopyInstance) -> Option<CopyKey> ~ {
+fn concreteKey(fnDefs: &HashMap<String, Int>, instance: &CopyInstance) -> Option<CopyKey> ~ {
     types = []; sizes = [];
     for arg in &instance.args {
         if wordIs(arg, 0, "type") {
@@ -105,7 +108,8 @@ fn concreteKey(instance: &CopyInstance) -> Option<CopyKey> ~ {
             sizes.push(decimalText(textAt(arg, 2)));
         };
     };
-    return Option::Some { value: CopyKey { function: clone(instance.function), types: types, sizes: sizes } };
+    did = HashMap::lookup(fnDefs, &instance.function, 0 - 1);
+    return Option::Some { value: CopyKey { defId: did, function: clone(instance.function), types: types, sizes: sizes } };
 };
 
 fn sameTokens(a: &List<Token>, b: &List<Token>) -> Bool ~ {
@@ -144,17 +148,17 @@ fn copyKeyId(key: &CopyKey) -> String ~ {
     };
     return out;
 };
-fn copyName(classes: &InstanceNameClasses, key: &CopyKey) -> String ~ {
+fn copyName(key: &CopyKey) -> String ~ {
     out = clone(key.function).concat("["); sep = "";
-    for ty in &key.types { out = out.concat(&sep).concat(instances::names::renderCopyType(classes, ty, 0, true)); sep = ", "; };
+    for ty in &key.types { out = out.concat(&sep).concat(instances::names::renderCopyType(ty, 0, true)); sep = ", "; };
     for s in &key.sizes { out = out.concat(&sep).concat(decimalText(s)); sep = ", "; };
     return out.concat("]");
 };
-fn renderCopyType(classes: &InstanceNameClasses, ty: &List<Token>) -> String ~ { return instances::names::renderCopyType(classes, ty, 0, false); };
-fn nameOf(classes: &InstanceNameClasses, named: &HashMap<String, String>, key: &CopyKey) -> String ~ {
+fn renderCopyType(ty: &List<Token>) -> String ~ { return instances::names::renderCopyType(ty, 0, false); };
+fn nameOf(named: &HashMap<String, String>, key: &CopyKey) -> String ~ {
     id = copyKeyId(key);
     if HashMap::contains(named, &id) { return HashMap::lookup(named, &id, ""); };
-    return copyName(classes, key);
+    return copyName(key);
 };
 
 fn mentionsParam(ty: &List<Token>) -> Bool ~ { return paramAt(ty, 0); };
@@ -212,26 +216,71 @@ fn copyFind(text: &String, needle: &String, start: Int) -> Int ~ {
     };
     return -1;
 };
-fn boundCallParts(n: &String) -> Option<BoundCall> ~ {
-    if !n.startsWith("<$param ") { return Option::None; };
-    p = copyFind(n, " as ", 8); if p <= 8 { return Option::None; };
-    q = copyFind(n, ">::", p + 4); if q <= p + 4 || q + 3 >= size(n.bytes) { return Option::None; };
-    return Option::Some { value: BoundCall { param: n.slice(8, p), traitName: n.slice(p + 4, q), method: n.slice(q + 3, size(n.bytes)) } };
+fn boundCallOf(defs: &List<DefEntry>, boundCalls: &HashMap<String, Int>, n: &String) -> Option<BoundCall> ~ {
+    id = HashMap::lookup(boundCalls, n, 0 - 1);
+    if id < 0 || id >= size(defs) { return Option::None; };
+    d = get(defs, id);
+    if d.kind != DefKind::BoundCall { return Option::None; };
+    return Option::Some { value: BoundCall {
+        defId: id,
+        traitDef: d.traitDef,
+        stubDef: d.targetDef,
+        param: clone(d.pkg),
+        traitName: defCanonicalName(defs, d.traitDef),
+        method: clone(d.displayName)
+    } };
 };
-fn companionOf(n: &String) -> Option<String> ~ {
-    if !n.startsWith("<") { return Option::None; };
-    p = copyFind(n, " ", 1); if p <= 1 || copyFind(n, " as ", 1) != p { return Option::None; };
-    q = copyFind(n, ">", p + 4);
-    if q <= p + 4 || q + 3 >= size(n.bytes) || copyFind(n, ">::", q) != q { return Option::None; };
-    owner = n.slice(1, p);
-    if copyFind(&owner, "<", 0) >= 0 { return Option::None; };
-    return Option::Some { value: n.slice(p + 4, q).concat(" for ").concat(&owner).concat("::").concat(n.slice(q + 3, size(n.bytes))) };
+
+fn boundCallInCx(defs: &List<DefEntry>, cx: &CopyCx, n: &String) -> Option<BoundCall> ~ {
+    return boundCallOf(defs, &cx.boundCalls, n);
 };
-fn parseImplCheckName(n: &String) -> Option<ImplCheck> ~ {
-    p = copyFind(n, " for ", 0); if p < 0 { return Option::None; };
-    q = copyFind(n, "::", p + 5);
-    if q < p + 5 || q + 2 > size(n.bytes) { return Option::None; };
-    return Option::Some { value: ImplCheck { traitName: n.slice(0, p), owner: n.slice(p + 5, q), method: n.slice(q + 2, size(n.bytes)) } };
+
+fn companionCheckOf(checkForImpl: &HashMap<String, String>, n: &String) -> Option<String> ~ {
+    if !HashMap::contains(checkForImpl, n) { return Option::None; };
+    return Option::Some { value: HashMap::lookup(checkForImpl, n, "") };
+};
+
+fn withPackBoundCallDefs(defs: &List<DefEntry>, pack: &String, count: Int) -> List<DefEntry> ~ {
+    out = clone(defs);
+    prefix = clone(pack).concat("@");
+    seen = defBoundCallMap(&out);
+    if count <= 0 { return out; };
+    n = size(defs);
+    for i in 0..n {
+        d = get(defs, i);
+        if d.kind = DefKind::BoundCall && d.pkg.startsWith(&prefix) && d.traitDef >= 0 {
+            traitName = defCanonicalName(defs, d.traitDef);
+            for k in 0..count {
+                kStr = String::fromInt(k);
+                pName = clone(pack).concat("#").concat(&kStr);
+                cName = "<$param ".concat(&pName).concat(" as ").concat(&traitName).concat(">::").concat(&d.displayName);
+                if !HashMap::contains(&seen, &cName) {
+                    newId = size(&out);
+                    seen.insert(clone(cName), newId);
+                    out.push(DefEntry {
+                        id: newId,
+                        kind: DefKind::BoundCall,
+                        canonicalName: cName,
+                        displayName: clone(d.displayName),
+                        pkg: pName,
+                        modu: "",
+                        fileStem: "",
+                        span: Span { line: 0, col: 0 },
+                        owner: 0 - 1,
+                        traitDef: d.traitDef,
+                        targetDef: d.targetDef,
+                        originDef: i,
+                        externSymbol: "",
+                        attrs: [],
+                        isGhost: false,
+                        isGeneric: false,
+                        isCovered: false,
+                    });
+                };
+            };
+        };
+    };
+    return out;
 };
 
 fn copyProvider(program: &FullProgram, role: &String) -> String ~ {
@@ -245,7 +294,7 @@ fn copyGround(ty: &List<Token>) -> Bool ~ { return !symbolicAt(ty, 0, false); };
 fn copyMentionsPack(ty: &List<Token>) -> Bool ~ { return symbolicAt(ty, 0, true); };
 fn symbolicAt(ty: &List<Token>, at: Int, packOnly: Bool) -> Bool ~ {
     tag = textAt(ty, at);
-    if tag = "param" { return !packOnly || textAt(ty, at + 1).startsWith(".."); };
+    if tag = "param" { return !packOnly || isPackParamAt(ty, at); };
     if tag = "var" { return !packOnly; };
     if tag = "forall" { return !packOnly || symbolicAt(ty, monoForallBody(ty, at), true); };
     if tag = "named" {

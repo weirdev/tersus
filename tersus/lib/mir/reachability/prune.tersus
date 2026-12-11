@@ -1,5 +1,6 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Type, catStrings, typeAt };
+import data::codec::codec { Token, Type, catStrings, typeAt, typeNamedKey };
+import data::defs::defs { DefKind, defAt, defCanonicalName, defBaseName };
 import data::ast::ast { AstNode, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeKind, nodeRefs, nameValue };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex };
@@ -110,6 +111,7 @@ struct ReachIndex {
     pub invariants: HashMap<String, Int>,
     pub ownership: HashMap<String, Int>,
     pub ownerByCtor: HashMap<String, String>,
+    pub baseOfType: HashMap<String, String>,
     pub exactImpls: HashMap<String, List<String>>,
     pub baseImpls: HashMap<String, List<String>>,
     pub listRole: String,
@@ -122,26 +124,30 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
         if size(f.header) > 1 {
             n = textAt(&f.header, 1);
             fns.insertIfAbsent(clone(n), i);
-            if size(n.bytes) > 0 && get(n.bytes, 0) = toByte(60) {
-                pos = textFrom(&n, " as ", 1);
-                if pos >= 1 && pos <= size(n.bytes) {
-                    owner = n.slice(1, pos);
-                    prev = HashMap::lookup(&exactImpls, &owner, []);
-                    p4t0 = prev; p4t0.push(clone(n)); exactImpls.insert(clone(owner), p4t0);
-                    if !copyName(&n) {
-                        prevBase = HashMap::lookup(&baseImpls, &owner, []);
-                        p4t1 = prevBase; p4t1.push(clone(n)); baseImpls.insert(clone(owner), p4t1);
+            if f.defId >= 0 && f.defId < size(&p.defs) {
+                d = defAt(&p.defs, f.defId);
+                if d.kind = DefKind::TraitImpl && d.owner >= 0 {
+                    owner = defCanonicalName(&p.defs, d.owner);
+                    if size(&owner.bytes) > 0 {
+                        prev = HashMap::lookup(&exactImpls, &owner, []);
+                        p4t0 = prev; p4t0.push(clone(n)); exactImpls.insert(clone(owner), p4t0);
+                        if !f.meta.isCopy {
+                            prevBase = HashMap::lookup(&baseImpls, &owner, []);
+                            p4t1 = prevBase; p4t1.push(clone(n)); baseImpls.insert(clone(owner), p4t1);
+                        };
                     };
                 };
             };
         };
         i = i + 1;
     };
-    types = emptyIndexMap(); ownerByCtor = emptyTextMap();
+    types = emptyIndexMap(); ownerByCtor = emptyTextMap(); baseOfType = emptyTextMap();
     i = 0;
     for r in &p.types {
         if !HashMap::contains(&types, &r.name) { types.insert(clone(r.name), i); };
         if !HashMap::contains(&ownerByCtor, &r.name) { ownerByCtor.insert(clone(r.name), clone(r.name)); };
+        bn = if r.defId >= 0 { defBaseName(&p.defs, r.defId) } else { clone(r.name) };
+        if size(&bn.bytes) > 0 { baseOfType.insertIfAbsent(clone(r.name), bn); };
         i = i + 1;
     };
     for r in &p.types {
@@ -162,7 +168,7 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
     for r in &p.ownership { if !HashMap::contains(&ownership, &r.name) { ownership.insert(clone(r.name), i); }; i = i + 1; };
     return ReachIndex {
         fns: fns, types: types, invariants: invariants, ownership: ownership,
-        ownerByCtor: ownerByCtor, exactImpls: exactImpls, baseImpls: baseImpls,
+        ownerByCtor: ownerByCtor, baseOfType: baseOfType, exactImpls: exactImpls, baseImpls: baseImpls,
         listRole: storageRole(p, "List"), boxRole: storageRole(p, "Box")
     };
 };
@@ -219,7 +225,7 @@ fn typeNames(ts: &List<Token>, pos: Int) -> List<String> ~ {
         out.push(textAt(ts, at + 1));
         if wordIs(ts, at, "named") && numberAt(ts, at + 2) > 0 && at >= 0 && at < size(ts) {
             parsed = typeAt(ts, at);
-            if parsed.out is Option::Some && (parsed.out as Option::Some).value is Type::TNamed { p4v2 = ((parsed.out as Option::Some).value as Type::TNamed).name; out.push(p4v2); };
+            if parsed.out is Option::Some { pv = (parsed.out as Option::Some).value; if pv is Type::TNamed { out.push(typeNamedKey(&pv)); }; };
         };
     };
     return out;
@@ -248,7 +254,7 @@ fn stepOwnersWith(idx: &ReachIndex, row: &List<Token>, start: Int) -> List<Strin
 };
 fn reachableFunctionTypesWith(idx: &ReachIndex, f: &FullFunction) -> List<String> ~ {
     out = [];
-    for r in &f.locals { at = 3; if wordIs(&r.tokens, 2, "some") { at = 4; }; out = addTexts(out, typeNames(&r.tokens, at)); };
+    for r in &f.locals { at = 4; if wordIs(&r.tokens, 3, "some") { at = 5; }; out = addTexts(out, typeNames(&r.tokens, at)); };
     end = intsEnd(&f.header, 3); if wordIs(&f.header, end + 1, "some") { out = addTexts(out, typeNames(&f.header, end + 2)); };
     for b in &f.blocks { for row in &b.lines {
         rv = 0 - 1;
@@ -272,34 +278,12 @@ fn declarationTypes(r: &FullRecord) -> List<String> ~ {
     for at in fieldTypeStarts(&r.tokens) { out = addTexts(out, typeNames(&r.tokens, at)); };
     return out;
 };
-fn baseName(n: &String) -> String ~ {
-    i = 0;
-    while i < size(n.bytes) && get(n.bytes, i) != toByte(60) [{ affirm i >= 0; }] ~ { i = i + 1; };
-    if i > size(n.bytes) { return clone(n); };
-    return n.slice(0, i);
-};
 fn addNames(set: HashSet<String>, ns: &List<String>) -> HashSet<String> ~ { for n in ns { set.insert(clone(n)); }; return set; };
-// Whether the text has the pattern at or after a position
-fn textFrom(n: &String, pattern: &String, from: Int) -> Int ~ {
-    if from < 0 { return 0 - 1; };
-    i = from;
-    while i + size(pattern.bytes) <= size(n.bytes) [{ affirm i >= 0; }] shrinks size(n.bytes) - i {
-        if n.slice(i, i + size(pattern.bytes)) = *pattern { return i; };
-        i = i + 1;
-    };
-    return 0 - 1;
-};
-// A copy of a function with bounds (`f[T]`), not the check of an impl (`Trait for Type::f`)
-fn copyName(n: &String) -> Bool ~ {
-    forAt = textFrom(n, " for ", 0);
-    implCheck = forAt >= 0 && textFrom(n, "::", forAt + 5) >= 0;
-    return textFrom(n, "[", 0) >= 0 && !implCheck;
-};
 // A kept type keeps its impls and its base's impls that are not copies: a copy of a base's impl for another instance is
 // kept by what calls it, or by that instance's facts
 fn implRefsWith(idx: &ReachIndex, ty: &String) -> List<String> ~ {
     out = HashMap::lookup(&idx.exactImpls, ty, []);
-    base = baseName(ty);
+    base = HashMap::lookup(&idx.baseOfType, ty, clone(ty));
     more = HashMap::lookup(&idx.baseImpls, &base, []);
     return addTexts(out, &more);
 };
@@ -320,7 +304,7 @@ fn scrubEnv(row: List<Token>, kept: &HashSet<String>) -> List<Token> ~ {
 };
 fn scrubFunction(f: FullFunction, kept: &HashSet<String>) -> FullFunction ~ {
     loops = []; blocks = [];
-    for r in &f.loops { loops.push(FullRecord { name: clone(r.name), tokens: scrubEnv(clone(r.tokens), kept) }); };
+    for r in &f.loops { loops.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: scrubEnv(clone(r.tokens), kept) }); };
     for b in &f.blocks { rows = []; for row in &b.lines {
         keep = true; if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") { keep = HashSet::contains(kept, textAt(row, envEnd(row, 2))); };
         if keep { rows.push(scrubEnv(clone(row), kept)); };
@@ -349,16 +333,6 @@ fn sizeText(ts: &List<Token>, p: Int) -> TypeText ~ {
     if wordIs(ts, p, "any") { return TypeText { text: "?", end: end }; };
     if wordIs(ts, p, "v") { return TypeText { text: catStrings("_", textAt(ts, p + 1)), end: end }; };
     return TypeText { text: textAt(ts, p + 1), end: end };
-};
-fn bareLower(n: &String) -> Bool ~ {
-    if size(n.bytes) = 0 { return false; };
-    c = toInt(get(n.bytes, 0));
-    if c < 97 || c > 122 { return false; };
-    for i in 1..size(n.bytes) {
-        b = toInt(get(n.bytes, i));
-        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false; };
-    };
-    return true;
 };
 // A type as the rendered name of an instance writes it (Types.renderTypeForName)
 fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
@@ -394,7 +368,7 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
 // The rendered name of the instance a named type at p is (Types.instanceName), its base for one with no arguments
 fn instanceText(ts: &List<Token>, p: Int) -> String ~ {
     base = textAt(ts, p + 1); n = numberAt(ts, p + 2);
-    if n <= 0 { if bareLower(&base) { return catStrings("`", base); }; return base; };
+    if n <= 0 { return base; };
     out = catStrings(base, "<"); at = p + 3;
     for i in 0..n {
         if i > 0 { out = catStrings(out, ", "); };
@@ -465,7 +439,7 @@ fn fieldTypeStarts(ts: &List<Token>) -> List<Int> ~ {
 fn declarationImagesWith(idx: &ReachIndex, r: &FullRecord) -> List<String> ~ {
     out = []; for at in fieldTypeStarts(&r.tokens) { out = addTexts(out, storageImagesWith(idx, &r.tokens, at)); }; return out;
 };
-fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 2, "some") { return 4; }; return 3; };
+fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 3, "some") { return 5; }; return 4; };
 fn functionImagesWith(idx: &ReachIndex, f: &FullFunction) -> List<String> ~ {
     out = [];
     for r in &f.locals { out = addTexts(out, storageImagesWith(idx, &r.tokens, localTypeStart(&r.tokens))); };
@@ -666,11 +640,12 @@ fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
     return liveRootsWith(p, &idx);
 };
 fn pruneProgram(p: FullProgram) -> FullProgram ~ {
-    live = liveRoots(&p); fns = live.functions; types = live.types;
+    idx = buildReachIndex(&p);
+    live = liveRootsWith(&p, &idx); fns = live.functions; types = live.types;
     functions = keptFunctions(&p.functions, &fns); decls = []; invariants = [];
     for r in &p.types { if HashSet::contains(&types, &r.name) { decls.push(clone(r)); }; };
     baseTypes = HashSet::new();
-    for ty in types.elements() { baseTypes.insert(baseName(ty)); };
+    for ty in types.elements() { baseTypes.insert(HashMap::lookup(&idx.baseOfType, ty, clone(ty))); };
     for r in &p.invariants { if HashSet::contains(&types, &r.name) || HashSet::contains(&baseTypes, &r.name) { invariants.push(clone(r)); }; };
     shared = [];
     for table in &p.shared {

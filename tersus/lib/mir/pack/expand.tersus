@@ -3,8 +3,9 @@ import std::bitset::bitset { BitSet };
 import std::multimap::multimap { MultiMap };
 import data::codec::codec { Token, Parsed, indexOf };
 import data::ast::ast { AstNode };
+import data::defs::defs { DefEntry };
 import mir::full::full { FullBlock, FullFunction, FullRecord };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, name, namesEnd, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, name, namesEnd, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, orderEntries, replaceEnv };
 import mir::pack::numbers { decimalAdd, decimalCmp, decimalFits, decimalInvariantError };
 import mir::pack::body { PackBinding, PackSpread, constantsOf, movesClosureCaptures, operandConstant, renameRow, resolveElements, rowLocals, spreadForwards, targets, usesPack };
@@ -77,11 +78,11 @@ fn expandHeader(row: &List<Token>, pack: Int, packType: &String, elements: &List
     out = appendTokens(out, spreadIDs(row, borrowed, pack, elements));
     return appendTokens(out, sliceTokens(row, intsEnd(row, borrowed), size(row)));
 };
-fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 2, "some") { return 4; }; return 3; };
+fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 3, "some") { return 5; }; return 4; };
 fn freshElement(id: Int, k: Int, packName: &String, packType: &String) -> FullRecord ~ {
     idText = String::fromInt(id); index = String::fromInt(k);
-    row = [word("local"), intToken(id), word("some"), name(clone(packName).concat(" ").concat(&index)), word("param"), name(clone(packType).concat("#").concat(&index))];
-    return FullRecord { name: idText, tokens: row };
+    row = [word("local"), intToken(id), word("pack_elem"), word("some"), name(clone(packName).concat(" ").concat(&index)), word("param"), name(clone(packType).concat("#").concat(&index)), word("packidx"), intToken(k)];
+    return FullRecord { name: idText, defId: 0 - 1, tokens: row };
 };
 fn orderedBlocks(blocks: List<FullBlock>) -> List<FullBlock> ~ {
     keys = []; for b in &blocks { keys.push(String::fromInt(b.id)); };
@@ -197,7 +198,7 @@ fn forgetEnv(row: List<Token>, gone: &HashSet<Int>) -> List<Token> ~ {
 };
 fn transformEnvs(fun: FullFunction, pack: Int, packName: &String, elements: &List<Int>, gone: &HashSet<Int>, spread: Bool) -> FullFunction ~ {
     env = expEnv(fun.env, pack, packName, elements, gone, spread);
-    specs = []; for r in fun.loops { specs.push(FullRecord { name: clone(r.name), tokens: expEnv(clone(r.tokens), pack, packName, elements, gone, spread) }); };
+    specs = []; for r in fun.loops { specs.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: expEnv(clone(r.tokens), pack, packName, elements, gone, spread) }); };
     bs = [];
     for b in fun.blocks {
         rows = []; for row in b.lines { rows.push(expEnv(clone(row), pack, packName, elements, gone, spread)); };
@@ -245,13 +246,13 @@ fn mentionedParams(row: &List<Token>, at: Int) -> List<String> ~ {
 fn packFailure(fun: FullFunction, arena: List<AstNode>, error: String) -> PackExpansion ~ {
     return PackExpansion { fun: fun, arena: arena, blocks: HashMap::new(), locals: HashMap::new(), spreads: HashMap::new(), error: error };
 };
-fn expandPack(bounded: &FullRecord, packType: &String, count: Int, fun: FullFunction, arena: List<AstNode>) -> PackExpansion ~ {
+fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, count: Int, fun: FullFunction, arena: List<AstNode>) -> PackExpansion ~ {
     funName = textAt(&fun.header, 1); ice = "internal compiler error: ";
     params = packLoopIntList(&fun.header, 3); matches = 0; pack = 0; packName = "args"; nextLocal = 0; nextBlock = 0;
     for r in &fun.locals {
         id = packInt(&r.tokens, 1); at = localTypeStart(&r.tokens);
         if id > nextLocal { nextLocal = id; };
-        if wordIs(&r.tokens, at, "param") && textAt(&r.tokens, at + 1) = packType {
+        if wordIs(&r.tokens, at, "param") && isRootPackParamAt(&r.tokens, at) && textAt(&r.tokens, at + 1) = packType {
             for p in &params { if p = id { matches = matches + 1; pack = id; if at = 4 { packName = textAt(&r.tokens, 3); }; }; };
         };
     };
@@ -284,7 +285,7 @@ fn expandPack(bounded: &FullRecord, packType: &String, count: Int, fun: FullFunc
     fun = prune(orderedFunction(fw.fun), false);
     constants = constantsOf(&fun, pack, count);
     if constants.error != "" { return packFailure(fun, fw.arena, constants.error); };
-    pr = packProofs(fun, fw.arena, &constants.values, &packName, packType, count);
+    pr = packProofs(defs, fun, fw.arena, &constants.values, &packName, packType, count);
     if pr.error != "" { return packFailure(pr.fun, pr.arena, pr.error); };
     fun = dropUnused(transformEnvs(pr.fun, pack, &packName, &es, HashSet::new(), true));
     if usesPack(&fun, pack) { return packFailure(fun, pr.arena, ice.concat("the pack ").concat(&packName).concat(" of ").concat(&funName).concat(" is used as a value in a copy")); };
@@ -426,7 +427,7 @@ fn loopProofNames(loop: &PackLoop, table: &HashMap<Int, FullBlock>, arena: &List
             while i < size(lines) [{ affirm i >= 0; }] shrinks size(lines) - i {
                 row = &get(lines, i);
                 def = proofDefineName(arena, row);
-                if def.out is Option::Some && !(def.out as Option::Some).value.startsWith("$pack read at ") { names.insert(clone((def.out as Option::Some).value)); ds.push(LoopDefine { name: (def.out as Option::Some).value, position: i }); };
+                if def.out is Option::Some { names.insert(clone((def.out as Option::Some).value)); ds.push(LoopDefine { name: (def.out as Option::Some).value, position: i }); };
                 i = i + 1;
             };
         };
@@ -485,10 +486,10 @@ fn freshSpec(r: &FullRecord, arena: List<AstNode>, loop: &PackLoop, bm: &HashMap
         term = renameTerminationPayload(clone(arena), packInt(&row, 7), uses);
         arena = term.arena; row.set(7, intToken(term.id));
     };
-    return ClonedSpec { arena: arena, spec: FullRecord { name: String::fromInt(mapped), tokens: row }, ok: true };
+    return ClonedSpec { arena: arena, spec: FullRecord { name: String::fromInt(mapped), defId: 0 - 1, tokens: row }, ok: true };
 };
 fn freshLocal(r: &FullRecord, id: Int) -> FullRecord [{ affirm size(r.tokens) > 1; }] [{ }] ~ {
-    p4t4 = clone(r.tokens); p4t4.set(1, intToken(id)); return FullRecord { name: String::fromInt(id), tokens: p4t4 };
+    p4t4 = clone(r.tokens); p4t4.set(1, intToken(id)); return FullRecord { name: String::fromInt(id), defId: 0 - 1, tokens: p4t4 };
 };
 fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int>) -> ExpansionState ~ {
     count = size(elements);

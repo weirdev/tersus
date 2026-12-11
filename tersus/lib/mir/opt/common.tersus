@@ -1,10 +1,12 @@
 import data::codec::codec { Type };
+import data::intrinsics::intrinsics { isPureBinOp, isPureIntrinsic, isClonePureIntrinsic };
+import data::meta::meta { FnKind };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
     Operand, Constant, Rvalue, RefStep, TypeDecl, Field, Variant,
-    declIndex, dropOf, cloneOf, isDropOf, isStorageList, isStorageBox
+    declIndex, dropOf, cloneOf, isDropOf, isStorageList, isStorageBox, isStorageListDef, isStorageBoxDef, typeDeclDefId
 };
-import mir::support::support { beforeAngle, declName, isAggregate, declaredName, sizedArray };
+import mir::support::support { declName, isAggregate, declaredName, sizedArray };
 import mir::ownership::common {
     OwnIndex, buildOwnIndex, needsDropFast, boolAt, intAtDef, makeBools, makeInts,
     localSpan, intSetHas, intSetAdd, intSetInsert, operandLocal, successors
@@ -17,20 +19,10 @@ struct OptIndex {
     pub cloneFns: HashMap<String, String>,
 };
 
-fn isPureListOp(op: Int) -> Bool [{ }] [{ }] {
-    if op = 0 || op = 1 || op = 2 || op = 3 { return true; };
-    if op = 20 || op = 21 { return true; };
-    if op >= 22 && op <= 26 { return true; };
-    if op >= 35 && op <= 44 { return true; };
-    if op >= 55 && op <= 59 { return true; };
-    if op = 67 { return true; };
-    return false;
-};
-
 fn rvalueIsPure(rv: &Rvalue) -> Bool [{ }] [{ }] {
     if rv is Rvalue::Use { return true; };
-    if rv is Rvalue::BinaryOp { return (rv as Rvalue::BinaryOp).op >= 5; };
-    if rv is Rvalue::ListOp { return isPureListOp((rv as Rvalue::ListOp).op); };
+    if rv is Rvalue::BinaryOp { return isPureBinOp((rv as Rvalue::BinaryOp).op); };
+    if rv is Rvalue::ListOp { return isPureIntrinsic((rv as Rvalue::ListOp).op); };
     if rv is Rvalue::MakeData { return true; };
     if rv is Rvalue::ReadField { return true; };
     if rv is Rvalue::IsVariant { return true; };
@@ -176,12 +168,12 @@ fn typePureDropRec(p: &Program, t: &Type, seen: &List<Int>) -> Bool ~ {
     di = declIndex(p, &n.text);
     if di < 0 || di >= size(p.types) { return false; };
     if intSetHas(seen, di) { return true; };
-    base = beforeAngle(&n.text);
-    isStorage = isStorageList(p, &base) || isStorageBox(p, &base);
+    d = &get(p.types, di);
+    did = typeDeclDefId(d);
+    isStorage = isStorageListDef(p, did, &n.text) || isStorageBoxDef(p, did, &n.text);
     dropFn = dropOf(p, &n.text);
     if size(dropFn.bytes) > 0 && !isStorage { return false; };
     nextSeen = intSetAdd(seen, di);
-    d = &get(p.types, di);
     if (*d) is TypeDecl::DStruct {
         ds = (*d) as TypeDecl::DStruct;
         for f in &ds.fields {
@@ -223,29 +215,21 @@ fn endsWithText(s: &String, suffix: &String) -> Bool [{ }] [{ }] {
     return s.slice(n - m, n) = *suffix;
 };
 
-fn isClonePureListOp(op: Int) -> Bool [{ }] [{ }] {
-    if isPureListOp(op) { return true; };
-    if op >= 4 && op <= 9 { return true; };
-    if op >= 27 && op <= 34 { return true; };
-    if op = 45 || op = 72 { return true; };
-    return false;
-};
-
-fn fnLocallyPure(p: &Program, pureDrop: &List<Bool>, f: &Function) -> Bool ~ {
-    if isExternName(&f.name) { return false; };
+fn fnLocallyPure(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>, f: &Function) -> Bool ~ {
+    if isExternFn(f) { return false; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     for b in &f.blocks {
         for st in &b.stmts {
             if st is Statement::Assign {
                 rv = (st as Statement::Assign).rv;
-                if rv is Rvalue::ListOp && !isClonePureListOp((rv as Rvalue::ListOp).op) { return false; };
+                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
             } else if st is Statement::Peek {
                 rv = (st as Statement::Peek).rv;
-                if rv is Rvalue::ListOp && !isClonePureListOp((rv as Rvalue::ListOp).op) { return false; };
+                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
             } else if st is Statement::AssignRef {
                 rv = (st as Statement::AssignRef).rv;
-                if rv is Rvalue::ListOp && !isClonePureListOp((rv as Rvalue::ListOp).op) { return false; };
+                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
             } else if st is Statement::Drop {
                 dl = (st as Statement::Drop).local;
                 dp = intAtDef(&lpos, dl, 0 - 1);
@@ -258,7 +242,8 @@ fn fnLocallyPure(p: &Program, pureDrop: &List<Bool>, f: &Function) -> Bool ~ {
             c = b.term as Terminator::Call;
             if !(c.callee is Operand::Const) || !((c.callee as Operand::Const).value is Constant::CFn) { return false; };
             cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
-            if isExternName(&cn) { return false; };
+            ci = HashMap::lookup(&own.fnIdx, &cn, 0 - 1);
+            if ci >= 0 && ci < size(p.functions) && isExternFn(get(&p.functions, ci)) { return false; };
         };
     };
     return true;
@@ -267,7 +252,7 @@ fn fnLocallyPure(p: &Program, pureDrop: &List<Bool>, f: &Function) -> Bool ~ {
 fn computePureFunctions(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>) -> List<Bool> ~ {
     n = size(p.functions);
     pure = [];
-    for i in 0..n { pure.push(fnLocallyPure(p, pureDrop, &get(p.functions, i))); };
+    for i in 0..n { pure.push(fnLocallyPure(p, own, pureDrop, &get(p.functions, i))); };
     changed = true;
     round = 0;
     while changed && round < 32 [{ affirm round >= 0; affirm size(pure) = n; }] ~ {
@@ -299,7 +284,7 @@ fn buildOptIndex(p: &Program) -> OptIndex ~ {
     pureDrop = [];
     for d in &p.types {
         nm = declName(d);
-        ty = Type::TNamed { name: clone(nm), base: clone(nm), argc: 0, argTokens: [] };
+        ty = Type::TNamed { defId: typeDeclDefId(d), base: clone(nm), args: [] };
         pureDrop.push(typePureDropRec(p, &ty, []));
     };
     pureFns = computePureFunctions(p, &own, &pureDrop);
@@ -356,17 +341,17 @@ fn replaceRvalueLocal(rv: &Rvalue, from: Int, to: Int) -> Rvalue ~ {
         Rvalue::ListOp { op: op, args: args } => { return Rvalue::ListOp { op: op, args: replaceOperandsLocal(args, from, to) }; },
         Rvalue::MakeList { items: items } => { return Rvalue::MakeList { items: replaceOperandsLocal(items, from, to) }; },
         Rvalue::MakeBox { o: o } => { return Rvalue::MakeBox { o: replaceOperandLocal(o, from, to) }; },
-        Rvalue::PackClosure { env: env, thunk: thunk } => { return Rvalue::PackClosure { env: replaceOperandLocal(env, from, to), thunk: clone(thunk) }; },
+        Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => { return Rvalue::PackClosure { env: replaceOperandLocal(env, from, to), defId: defId, thunk: clone(thunk) }; },
         Rvalue::Unbox { o: o } => { return Rvalue::Unbox { o: replaceOperandLocal(o, from, to) }; },
         Rvalue::Unsize { o: o } => { return Rvalue::Unsize { o: replaceOperandLocal(o, from, to) }; },
-        Rvalue::MakeData { name: name, fields: fields, values: values } => { return Rvalue::MakeData { name: clone(name), fields: clone(fields), values: replaceOperandsLocal(values, from, to) }; },
-        Rvalue::ReadField { o: o, name: name, field: field } => { return Rvalue::ReadField { o: replaceOperandLocal(o, from, to), name: clone(name), field: clone(field) }; },
-        Rvalue::IsVariant { o: o, name: name } => { return Rvalue::IsVariant { o: replaceOperandLocal(o, from, to), name: clone(name) }; },
-        Rvalue::AsVariant { o: o, name: name } => { return Rvalue::AsVariant { o: replaceOperandLocal(o, from, to), name: clone(name) }; },
+        Rvalue::MakeData { defId: defId, name: name, fields: fields, values: values } => { return Rvalue::MakeData { defId: defId, name: clone(name), fields: clone(fields), values: replaceOperandsLocal(values, from, to) }; },
+        Rvalue::ReadField { o: o, defId: defId, name: name, field: field } => { return Rvalue::ReadField { o: replaceOperandLocal(o, from, to), defId: defId, name: clone(name), field: clone(field) }; },
+        Rvalue::IsVariant { o: o, defId: defId, name: name } => { return Rvalue::IsVariant { o: replaceOperandLocal(o, from, to), defId: defId, name: clone(name) }; },
+        Rvalue::AsVariant { o: o, defId: defId, name: name } => { return Rvalue::AsVariant { o: replaceOperandLocal(o, from, to), defId: defId, name: clone(name) }; },
         Rvalue::Copy { o: o } => { return Rvalue::Copy { o: replaceOperandLocal(o, from, to) }; },
-        Rvalue::TakeField { local: l, name: name, field: field } => {
+        Rvalue::TakeField { local: l, defId: defId, name: name, field: field } => {
             nl = l; if nl = from { nl = to; };
-            return Rvalue::TakeField { local: nl, name: clone(name), field: clone(field) };
+            return Rvalue::TakeField { local: nl, defId: defId, name: clone(name), field: clone(field) };
         },
         Rvalue::Borrow { root: root, steps: steps, mutable: m } => {
             nr = root; if nr = from { nr = to; };
@@ -420,8 +405,8 @@ fn remapTermTargets(term: &Terminator, targetOf: &List<Int>) -> Terminator ~ {
     };
 };
 
-fn isExternName(name: &String) -> Bool [{ }] [{ }] {
-    return name.startsWith("extern ");
+fn isExternFn(f: &Function) -> Bool [{ }] [{ }] {
+    return f.meta.kind = FnKind::ExternFn;
 };
 
 fn emptyIntList() -> List<Int> [{ }] [{ }] { return []; };

@@ -3,9 +3,10 @@ import mir::full::full { FullProgram, FullFunction };
 import mir::full::read { fieldsEnd };
 import mir::full::tokens { argEnd, integerAt, intToken, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import std::core::types { Option };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallParts, instanceAtIndexed, concreteKey, nameOf, companionOf, renderCopyType, copyLookup, copyProvider, copyStorageName };
+import data::defs::defs { defCanonicalName };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName };
 import mir::copies::types { substituteArg };
-import mir::instances::names { InstanceNameClasses, instanceNameAt };
+import mir::instances::names { instanceNameAt };
 import mir::instances::complete { tupleArity };
 
 enum CopyTarget {
@@ -26,28 +27,28 @@ fn callError(message: String) -> CopyCall ~ {
     return CopyCall { target: CopyTarget::Named { name: "", extras: [] }, error: message, needs: [], dispatch: [] };
 };
 
-fn namedCopy(classes: &InstanceNameClasses, cx: &CopyCx, key: CopyKey, extras: List<List<Token>>) -> CopyCall ~ {
+fn namedCopy(cx: &CopyCx, key: CopyKey, extras: List<List<Token>>) -> CopyCall ~ {
     return CopyCall {
-        target: CopyTarget::Named { name: nameOf(classes, &cx.named, &key), extras: extras },
+        target: CopyTarget::Named { name: nameOf(&cx.named, &key), extras: extras },
         error: "",
         needs: [CopyNeed { key: key, chain: clone(cx.chain) }],
         dispatch: []
     };
 };
 
-fn target(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+fn target(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     lifted = HashMap::lookup(&cx.lifted, callee, "");
     if lifted != "" { return resolved(CopyTarget::Named { name: lifted, extras: [] }); };
     shown = clone(cx.copy);
     if shown = "" { shown = textAt(&caller.header, 1); };
-    bound = boundCallParts(callee);
+    bound = boundCallOf(&program.defs, &cx.boundCalls, callee);
     if bound is Option::Some {
         bv = (bound as Option::Some).value;
         ty = copyLookup(&cx.types, &bv.param);
         if size(ty) > 0 {
-            resolved = resolveBound(classes, program, cx, constants, caller, libraryBuiltin(program, cx, callee), &bv.traitName, &bv.method, &ty, args, dest);
+            resolved = resolveBound(program, cx, constants, caller, libraryBuiltin(program, cx, callee), &bv.traitName, &bv.method, &ty, args, dest);
             if resolved.error = "" && resolved.target is CopyTarget::Named {
-                stub = bv.traitName.concat(" for $Self::").concat(&bv.method);
+                stub = if bv.stubDef >= 0 { defCanonicalName(&program.defs, bv.stubDef) } else { bv.traitName.concat(" for $Self::").concat(&bv.method) };
                 edge = DispatchEdge { stub: stub, callee: clone((resolved.target as CopyTarget::Named).name) };
                 return CopyCall { dispatch: [edge], ..resolved };
             };
@@ -60,9 +61,9 @@ fn target(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, con
         iv = (instance as Option::Some).value;
         applied = [];
         for arg in &iv.args { applied.push(substituteArg(arg, &cx.sizes, &cx.types)); };
-        inst = CopyInstance { function: clone(iv.function), args: applied };
-        key = concreteKey(&inst);
-        if key is Option::Some { return namedCopy(classes, cx, (key as Option::Some).value, []); };
+        inst = CopyInstance { function: clone(iv.function), isBuiltin: iv.isBuiltin, args: applied };
+        key = concreteKey(&cx.fnDefs, &inst);
+        if key is Option::Some { return namedCopy(cx, (key as Option::Some).value, []); };
         return callError("Type error: the size in a bound of ".concat(&iv.function).concat(" cannot be worked out from its arguments, in ").concat(shown));
     };
     return resolved(CopyTarget::Named { name: clone(callee), extras: [] });
@@ -72,7 +73,7 @@ fn libraryBuiltin(program: &FullProgram, cx: &CopyCx, callee: &String) -> Bool ~
     instance = instanceAtIndexed(program, &cx.instances, callee);
     if instance is Option::Some {
         iv = (instance as Option::Some).value;
-        return iv.function = "$builtin" && size(iv.args) = 0;
+        return iv.isBuiltin;
     };
     return false;
 };
@@ -120,9 +121,9 @@ fn copyRoleHelper(program: &FullProgram, role: &String, local: &String) -> Strin
     };
     return found;
 };
-fn checkedClone(classes: &InstanceNameClasses, program: &FullProgram, ty: &List<Token>) -> String ~ {
+fn checkedClone(program: &FullProgram, ty: &List<Token>) -> String ~ {
     owner = "";
-    if wordIs(ty, 0, "named") { owner = instanceNameAt(classes, ty, 0); };
+    if wordIs(ty, 0, "named") { owner = instanceNameAt(ty, 0); };
     if wordIs(ty, 0, "variant") { owner = variantOwner(program, textAt(ty, 1)); };
     for row in &program.ownership { if row.name = owner { return textAt(&row.tokens, 6); }; };
     return "";
@@ -130,14 +131,14 @@ fn checkedClone(classes: &InstanceNameClasses, program: &FullProgram, ty: &List<
 fn inlineClone(ty: &List<Token>) -> Bool ~ {
     return wordType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") || isReference(ty);
 };
-fn resolveBound(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, library: Bool, traitName: &String, method: &String, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
-    if copyRoleIs(program, "Clone", traitName) && method = "clone" { return traitClone(classes, program, cx, constants, caller, ty, args, dest); };
+fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, library: Bool, traitName: &String, method: &String, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    if copyRoleIs(program, "Clone", traitName) && method = "clone" { return traitClone(program, cx, constants, caller, ty, args, dest); };
     base = unref(ty);
     if copyRoleIs(program, "Eq", traitName) && method = "eq" {
         if wordType(&base) { return resolved(CopyTarget::InlineEq); };
         elem = unsizedBoxed(program, ty); helper = copyRoleHelper(program, "Eq", "eqBoxedArrays");
         if elem is Option::Some && helper != "" && boundedIndex(program, &helper) >= 0 {
-            return namedCopy(classes, cx, CopyKey { function: helper, types: [(elem as Option::Some).value], sizes: [] }, []);
+            return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, &helper, 0 - 1), function: helper, types: [(elem as Option::Some).value], sizes: [] }, []);
         };
     };
     inline = sequenceBuiltin(program, method, ty);
@@ -149,7 +150,7 @@ fn resolveBound(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyC
             if helper != "" && wordIs(&inner, elemEnd, "c") {
                 elemTy = sliceTokens(&inner, 1, elemEnd);
                 sizeArg = [word("const"), word("int"), intToken(numberAt(&inner, elemEnd + 1))];
-                return namedCopy(classes, cx, CopyKey { function: helper, types: [elemTy], sizes: [] }, [sizeArg]);
+                return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, &helper, 0 - 1), function: helper, types: [elemTy], sizes: [] }, [sizeArg]);
             };
         };
         if inline is Option::Some { return resolved((inline as Option::Some).value); };
@@ -160,43 +161,43 @@ fn resolveBound(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyC
         if functionIndex(program, &callee) >= 0 {
             witness = Option::Some { value: clone(ty) };
             if library && (method = "size" || method = "get") && sequenceType(program, ty) {
-                return calling(classes, program, cx, constants, caller, witness, &callee, args, dest);
+                return calling(program, cx, constants, caller, witness, &callee, args, dest);
             };
-            return callingCheck(classes, program, cx, constants, caller, witness, &callee, args, dest);
+            return callingCheck(program, cx, constants, caller, witness, &callee, args, dest);
         };
     };
-    return callError("internal compiler error: ".concat(traitName).concat("::").concat(method).concat(" is called on a ").concat(renderCopyType(classes, ty)).concat(" in ").concat(&cx.copy).concat(", which has no impl of it"));
+    return callError("internal compiler error: ".concat(traitName).concat("::").concat(method).concat(" is called on a ").concat(renderCopyType(ty)).concat(" in ").concat(&cx.copy).concat(", which has no impl of it"));
 };
 
-fn cloneTarget(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+fn cloneTarget(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     base = unref(ty);
     if inlineClone(&base) { return resolved(CopyTarget::InlineCopy); };
-    return traitClone(classes, program, cx, constants, caller, ty, args, dest);
+    return traitClone(program, cx, constants, caller, ty, args, dest);
 };
 
-fn traitClone(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     base = unref(ty);
     elem = unsizedBoxed(program, &base); helper = copyRoleHelper(program, "Clone", "cloneBoxedArray");
     if elem is Option::Some && helper != "" && boundedIndex(program, &helper) >= 0 {
-        return namedCopy(classes, cx, CopyKey { function: helper, types: [(elem as Option::Some).value], sizes: [] }, []);
+        return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, &helper, 0 - 1), function: helper, types: [(elem as Option::Some).value], sizes: [] }, []);
     };
     if wordIs(&base, 0, "named") && tupleArity(textAt(&base, 1)) >= 0 { return resolved(CopyTarget::InlineCopy); };
     if inlineClone(&base) { return resolved(CopyTarget::InlineCopy); };
-    callee = checkedClone(classes, program, &base);
+    callee = checkedClone(program, &base);
     provider = copyProvider(program, "Clone");
     if wordIs(&base, 0, "array") && provider != "" { callee = "<Array as ".concat(&provider).concat(">::clone"); };
-    if callee != "" && instanceAtIndexed(program, &cx.instances, &callee) is Option::Some { return target(classes, program, cx, constants, caller, &callee, args, dest); };
+    if callee != "" && instanceAtIndexed(program, &cx.instances, &callee) is Option::Some { return target(program, cx, constants, caller, &callee, args, dest); };
     if callee != "" && functionIndex(program, &callee) >= 0 {
-        return callingCheck(classes, program, cx, constants, caller, Option::Some { value: clone(*ty) }, &callee, args, dest);
+        return callingCheck(program, cx, constants, caller, Option::Some { value: clone(*ty) }, &callee, args, dest);
     };
-    return callError("internal compiler error: a copy of ".concat(&cx.copy).concat(" clones a ").concat(renderCopyType(classes, &base)).concat(", which has no checked Clone"));
+    return callError("internal compiler error: a copy of ".concat(&cx.copy).concat(" clones a ").concat(renderCopyType(&base)).concat(", which has no checked Clone"));
 };
 
-fn callingCheck(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
-    check = companionOf(callee);
+fn callingCheck(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    check = companionCheckOf(&cx.checkForImpl, callee);
     if check is Option::Some {
         cv = (check as Option::Some).value;
-        if functionIndex(program, &cv) >= 0 { return calling(classes, program, cx, constants, caller, witness, &cv, args, dest); };
+        if functionIndex(program, &cv) >= 0 { return calling(program, cx, constants, caller, witness, &cv, args, dest); };
     };
     return callError("internal compiler error: ".concat(callee).concat(" has no check function, which a call through a bound in ").concat(&cx.copy).concat(" calls"));
 };
@@ -327,8 +328,8 @@ fn returnType(fun: &FullFunction) -> List<Token> ~ {
 fn localType(fun: &FullFunction, id: &String) -> List<Token> ~ {
     for local in &fun.locals {
         if textAt(&local.tokens, 1) = id {
-            start = 3;
-            if wordIs(&local.tokens, 2, "some") { start = 4; };
+            start = 4;
+            if wordIs(&local.tokens, 3, "some") { start = 5; };
             return sliceTokens(&local.tokens, start, size(local.tokens));
         };
     };
@@ -397,7 +398,7 @@ fn missingArg(cx: &CopyCx, callee: &String, kind: &String, variable: &String) ->
     return callError("internal compiler error: the ".concat(kind).concat(" ").concat(variable).concat(" of ").concat(callee).concat(" is not known from a call of it in ").concat(&cx.copy));
 };
 
-fn calling(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+fn calling(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     idx = functionIndex(program, callee);
     if idx < 0 || idx >= size(program.functions) {
         return callError("internal compiler error: ".concat(callee).concat(", which a copy of ").concat(&cx.copy).concat(" calls, is not a function of the program"));
@@ -435,7 +436,7 @@ fn calling(classes: &InstanceNameClasses, program: &FullProgram, cx: &CopyCx, co
             boundSizes.push(textAt(&value, 1));
         };
     };
-    return namedCopy(classes, cx, CopyKey { function: clone(callee), types: tys, sizes: boundSizes }, extras);
+    return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, callee, 0 - 1), function: clone(callee), types: tys, sizes: boundSizes }, extras);
 };
 
 fn matchTy(pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ { return matchBindings([], pat, actual, false); };
