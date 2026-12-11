@@ -1,6 +1,7 @@
 import std::core::types { Option };
 import std::word { toByte };
-import data::codec::codec { Type };
+import data::codec::codec { GenericArg, Region, Type, typeNamedKey };
+import data::meta::meta { LocalKind };
 import mir::reader::reader { declIndex, dropOf, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, TypeDecl, Variant, Field, isStorageBox, isStorageList };
 import mir::support::support { variantsOf, declName };
 import mir::ownership::common {
@@ -362,14 +363,12 @@ fn dropFnAllocParamCount(p: &Program, fnName: &String) -> Int ~ {
 
 fn dropStorageRegionKind(t: &Type) -> String ~ {
     if !(t is Type::TNamed) { return ""; };
-    ts = (t as Type::TNamed).argTokens;
-    i = 0;
-    while i + 2 < size(&ts) [{ affirm i >= 0; }] shrinks size(ts) - i {
-        t0 = get(&ts, i);
-        t1 = get(&ts, i + 1);
-        t2 = get(&ts, i + 2);
-        if !t0.quoted && t0.text = "region" && !t1.quoted && t1.text = "rkind" { return clone(t2.text); };
-        i = i + 1;
+    nt = t as Type::TNamed;
+    for arg in &nt.args {
+        if arg is GenericArg::RegionArg {
+            rv = (arg as GenericArg::RegionArg).rg;
+            if rv is Region::RKind { return clone((rv as Region::RKind).name); };
+        };
     };
     return "";
 };
@@ -377,7 +376,8 @@ fn dropStorageRegionKind(t: &Type) -> String ~ {
 fn dropOwnSlotCount(p: &Program, t: &Type) -> Int ~ {
     if !(t is Type::TNamed) { return 0; };
     nt = t as Type::TNamed;
-    df = dropOf(p, &nt.name);
+    nkey = typeNamedKey(t);
+    df = dropOf(p, &nkey);
     if size(df.bytes) = 0 { return 0; };
     rk = dropStorageRegionKind(t);
     isBf = (isStorageList(p, &nt.base) || isStorageBox(p, &nt.base)) && size(rk.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rk);
@@ -397,12 +397,12 @@ fn dropTypeSlotCount(ix: &OwnIndex, p: &Program, t: &Type, seen: &List<String>) 
         return dropTypeSlotCount(ix, p, &elem, seen);
     };
     if !(t is Type::TNamed) { return 0; };
-    nt = t as Type::TNamed;
-    if dropHasSeenStr(seen, &nt.name) { return 0; };
+    nkey = typeNamedKey(t);
+    if dropHasSeenStr(seen, &nkey) { return 0; };
     nextSeen = clone(seen);
-    nextSeen.push(clone(nt.name));
+    nextSeen.push(clone(nkey));
     total = dropOwnSlotCount(p, t);
-    di = declIndex(p, &nt.name);
+    di = declIndex(p, &nkey);
     if di >= 0 && di < size(&p.types) {
         d = get(&p.types, di);
         if d is TypeDecl::DStruct {
@@ -466,16 +466,19 @@ fn dropShapeFast(ix: &OwnIndex, p: &Program, locals: &List<LocalDecl>, localPos:
     if ty is Type::TNamed {
         base = (ty as Type::TNamed).base;
         held = soleTypeArgument(&ty);
-        if isStorageBox(p, base) && held.out is Option::Some && (held.out as Option::Some).value is Type::TNamed {
-            di = declIndex(p, ((held.out as Option::Some).value as Type::TNamed).name);
-            if di >= 0 {
-                ty = (held.out as Option::Some).value;
-                boxed = true;
+        if isStorageBox(p, base) && held.out is Option::Some {
+            hv = (held.out as Option::Some).value;
+            if hv is Type::TNamed {
+                di = declIndex(p, typeNamedKey(&hv));
+                if di >= 0 {
+                    ty = hv;
+                    boxed = true;
+                };
             };
         };
     };
     if ty is Type::TNamed {
-        name = (ty as Type::TNamed).name;
+        name = typeNamedKey(&ty);
         custom = hasDrop(p, name);
         if custom { return DropShape { variants: [], hasDrop: true, boxed: boxed, fieldTags: dropEmptyFieldTags() }; };
         di = declIndex(p, name);
@@ -658,12 +661,12 @@ fn dropWithStatementFlags(names: &List<FieldName>, flags: &List<DropFlag>, st: &
 // The build is passed by value, so that adding a block moves the list rather than copying it through a reference
 fn dropWithLocal(acc: DropBuild, ty: Type) -> DropBuild ~ {
     local = acc.nextLocal;
-    acc.decls.push(LocalDecl { id: local, named: false, name: "", ty: ty }); return DropBuild { nextLocal: local + 1, ..acc };
+    acc.decls.push(LocalDecl { id: local, kind: LocalKind::Temp, named: false, name: "", ty: ty }); return DropBuild { nextLocal: local + 1, ..acc };
 };
 fn dropWithTaggedLocal(acc: DropBuild, ty: Type, tag: String) -> DropBuild ~ {
     local = acc.nextLocal;
     hasTag = size(tag.bytes) > 0;
-    acc.decls.push(LocalDecl { id: local, named: hasTag, name: tag, ty: ty });
+    acc.decls.push(LocalDecl { id: local, kind: LocalKind::Temp, named: hasTag, name: tag, ty: ty });
     return DropBuild { nextLocal: local + 1, ..acc };
 };
 fn dropWithBlock(acc: DropBuild) -> DropBuild ~ {
@@ -692,7 +695,7 @@ fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, p
             tag = acc.nextLocal;
             acc = dropWithLocal(acc, Type::TBool);
             tags.push(tag);
-            tests.push(Statement::Assign { local: tag, rv: Rvalue::IsVariant { o: Operand::Copy { local: local }, name: clone(v.name) } });
+            tests.push(Statement::Assign { local: tag, rv: Rvalue::IsVariant { o: Operand::Copy { local: local }, defId: 0 - 1, name: clone(v.name) } });
         };
         out.push(DropAct::Act { conditional: false, key: whole(local), stmts: tests });
     };
@@ -706,7 +709,7 @@ fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, p
         if boxed && !v.held {
             source = acc.nextLocal;
             acc = dropWithLocal(acc, Type::TVariant { name: clone(v.name) });
-            unboxed = Statement::Assign { local: source, rv: Rvalue::AsVariant { o: Operand::Move { local: local }, name: clone(v.name) } };
+            unboxed = Statement::Assign { local: source, rv: Rvalue::AsVariant { o: Operand::Move { local: local }, defId: 0 - 1, name: clone(v.name) } };
             facts.push(DropAct::Act { conditional: false, key: whole(local), stmts: singleton(unboxed) });
         };
         if !boxed || !v.held {
@@ -721,7 +724,7 @@ fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, p
                 acc = dropWithTaggedLocal(acc, clone(f.ty), ftag);
                 key = fieldKey(names, local, &v.name, &f.name);
                 conditional = ownFieldStateOf(isTracked, parts, &key) = OwnState::MaybeOwned;
-                stmts = pair(Statement::Assign { local: temp, rv: Rvalue::TakeField { local: source, name: clone(v.name), field: clone(f.name) } }, Statement::Drop { local: temp });
+                stmts = pair(Statement::Assign { local: temp, rv: Rvalue::TakeField { local: source, defId: 0 - 1, name: clone(v.name), field: clone(f.name) } }, Statement::Drop { local: temp });
                 facts.push(DropAct::Act { conditional: conditional, key: key, stmts: stmts });
             };
         };
@@ -779,7 +782,7 @@ fn dropBuildActs(acts: &List<DropAct>, index: Int, cont: Int, flags: &List<DropF
     acc = dropWithLocal(acc, Type::TBool);
     test = acc.nextBlock;
     acc = dropWithBlock(acc);
-    stmts = singleton(Statement::Assign { local: temp, rv: Rvalue::IsVariant { o: Operand::Copy { local: variant.local }, name: clone(variant.ctor) } });
+    stmts = singleton(Statement::Assign { local: temp, rv: Rvalue::IsVariant { o: Operand::Copy { local: variant.local }, defId: 0 - 1, name: clone(variant.ctor) } });
     return dropAddBlock(acc, test, stmts, Terminator::Switch { cond: Operand::Copy { local: temp }, yes: sub, no: rest });
 };
 fn dropRootsContain(aliases: &List<Loan>, operand: &Operand, dest: Int) -> Bool ~ {
@@ -1023,7 +1026,7 @@ fn elaborateDrops(ix: &OwnIndex, p: &Program, func: &Function, tracked: &List<In
     flags = []; next = nextLocal; allLocals = clone(locals);
     for key in &discovered.keys {
         flags.push(DropFlag { key: clone(key), local: next });
-        allLocals.push(LocalDecl { id: next, named: false, name: "", ty: Type::TBool });
+        allLocals.push(LocalDecl { id: next, kind: LocalKind::Temp, named: false, name: "", ty: Type::TBool });
         next = next + 1;
     };
     info = LocalInfo { span: span, pos: localPos, isRef: [], isMutRef: [], needsDrop: [], isRefType: [], holdsOwnDrop: [], isBorrowed: [], isMutBorrowed: [] };

@@ -2,6 +2,8 @@ import std::core::types { Option };
 import data::codec::codec { Token, Parsed, catStrings };
 import data::ast::ast { AstNode };
 import data::arena::arena { remapNode };
+import data::meta::meta { FnKind, FnMeta, sameFnMeta };
+import data::defs::defs { DefEntry, DefKind, defKindTag, defFnIndexMap, defTypeIndexMap, defAllIndexMap };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex, fnIndex };
 import mir::full::tokens { appendTokens, integerAt, intToken, name, namesEnd, intsEnd, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::full::records { EnvEntry, entryAt, envEnd, envEntries, envTokens, envStart, mapPayloadLine, payloadSlots, replaceEnv, mergeEntries, orderEntries, emptyEntries };
@@ -39,7 +41,7 @@ fn sameRecordsWithEnvs(a: &List<FullRecord>, an: &List<AstNode>, b: &List<FullRe
     return true;
 };
 fn sameFunction(a: &FullFunction, an: &List<AstNode>, b: &FullFunction, bn: &List<AstNode>, ashared: &List<List<Token>>, bshared: &List<List<Token>>, common: Bool) -> Bool ~ {
-    if a.header != b.header || !sameRowWithEnvs(&a.env, an, &b.env, bn, ashared, bshared, common) || !sameRow(&a.spec, an, &b.spec, bn) || !sameRecords(&a.locals, an, &b.locals, bn) || !sameRecordsWithEnvs(&a.loops, an, &b.loops, bn, ashared, bshared, common) || size(a.blocks) != size(b.blocks) { return false; };
+    if a.header != b.header || !sameFnMeta(&a.meta, &b.meta) || !sameRowWithEnvs(&a.env, an, &b.env, bn, ashared, bshared, common) || !sameRow(&a.spec, an, &b.spec, bn) || !sameRecords(&a.locals, an, &b.locals, bn) || !sameRecordsWithEnvs(&a.loops, an, &b.loops, bn, ashared, bshared, common) || size(a.blocks) != size(b.blocks) { return false; };
     for i in 0..size(a.blocks) {
         x = get(a.blocks, i); y = get(b.blocks, i);
         if x.id != y.id || size(x.lines) != size(y.lines) { return false; };
@@ -69,13 +71,6 @@ fn sameProgram(a: &FullProgram, b: &FullProgram) -> Bool ~ {
     for f in &a.functions { i = fnIndex(&b.functions, textAt(&f.header, 1)); if i < 0 || i >= size(b.functions) || !sameFunction(f, &a.arena, &get(b.functions, i), &b.arena, &a.shared, &b.shared, common) { return false; }; };
     return sameFunction(&a.entry, &a.arena, &b.entry, &b.arena, &a.shared, &b.shared, common);
 };
-fn externName(n: &String) -> String ~ {
-    if !n.startsWith("extern ") || size(n.bytes) < 7 { return clone(n); };
-    at = 7;
-    for i in 7..size(n.bytes) { if get(n.bytes, i) = toByte(36) { at = i + 1; }; };
-    if at < 7 || at > size(n.bytes) { return clone(n); };
-    return catStrings("extern ", n.slice(at, size(n.bytes)));
-};
 fn renameTokens(ts: List<Token>, renames: &List<EnvEntry>) -> List<Token> ~ {
     i = 0;
     while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
@@ -95,22 +90,9 @@ fn renameFunction(fun: FullFunction, renames: &List<EnvEntry>) -> FullFunction ~
     header = clone(fun.header); id = entryAt(renames, textAt(&header, 1));
     if size(header) > 1 && id >= 0 && id < size(renames) { header.set(1, name(textAt(&get(renames, id).value, 0))); };
     loops = []; blocks = [];
-    for row in &fun.loops { loops.push(FullRecord { name: clone(row.name), tokens: renameTokens(clone(row.tokens), renames) }); };
+    for row in &fun.loops { loops.push(FullRecord { name: clone(row.name), defId: row.defId, tokens: renameTokens(clone(row.tokens), renames) }); };
     for b in &fun.blocks { rows = []; for row in &b.lines { rows.push(renameTokens(clone(row), renames)); }; blocks.push(FullBlock { lines: rows, ..b }); };
     return FullFunction { header: header, env: renameTokens(fun.env, renames), loops: loops, blocks: blocks, ..fun };
-};
-fn normalizeExterns(p: FullProgram) -> FullProgram ~ {
-    renames = [];
-    for fun in &p.functions { old = textAt(&fun.header, 1); new = externName(&old); if old != new { renames.push(EnvEntry { name: old, value: [name(new)] }); }; };
-    if size(renames) = 0 { return p; };
-    functions = [];
-    index = emptyMergeIdx();
-    for fun in sortFunctions(clone(p.functions)) {
-        f = renameFunction(clone(fun), &renames); key = textAt(&f.header, 1); id = HashMap::lookup(&index, &key, 0 - 1);
-        if id >= 0 && id < size(functions) { functions.set(id, f); } else { index.insert(key, size(functions)); functions.push(f); };
-    };
-    shared = []; for table in &p.shared { shared.push(renameTokens(clone(table), &renames)); };
-    return FullProgram { shared: shared, functions: sortFunctions(functions), entry: renameFunction(p.entry, &renames), ..p };
 };
 fn completeFunction(fun: FullFunction, mapping: &List<Int>, default: Int, main: Bool) -> FullFunction ~ {
     return mapFunctionEnvRefs(fun, mapping, default, main);
@@ -180,7 +162,7 @@ fn paramTypes(fun: &FullFunction) -> List<List<Token>> ~ {
     out = []; end = intsEnd(&fun.header, 3);
     if end < 4 { return out; };
     for i in 4..end { key = textAt(&fun.header, i); at = rowIndex(&fun.locals, &key); t = [];
-        if at >= 0 && at < size(fun.locals) { row = get(fun.locals, at).tokens; p = 3; if wordIs(&row, 2, "some") { p = 4; }; t = sliceTokens(&row, p, size(row)); };
+        if at >= 0 && at < size(fun.locals) { row = get(fun.locals, at).tokens; p = 4; if wordIs(&row, 3, "some") { p = 5; }; t = sliceTokens(&row, p, size(row)); };
         out.push(t);
     };
     return out;
@@ -190,7 +172,13 @@ fn externSpec(fun: &FullFunction) -> List<Token> ~ {
     out = sliceTokens(&fun.spec, 0, 8); out.push(intToken(0));
     return appendTokens(out, sliceTokens(&fun.spec, at, size(fun.spec)));
 };
-fn sameExtern(a: &FullFunction, b: &FullFunction, nodes: &List<AstNode>) -> Bool ~ { return paramTypes(a) = paramTypes(b) && signatureHeader(a) = signatureHeader(b) && sameRow(externSpec(a), nodes, externSpec(b), nodes); };
+fn sameExtern(a: &FullFunction, b: &FullFunction, nodes: &List<AstNode>) -> Bool ~ {
+    return a.meta.kind = FnKind::ExternFn && b.meta.kind = FnKind::ExternFn
+        && a.meta.externSymbol = b.meta.externSymbol
+        && paramTypes(a) = paramTypes(b)
+        && signatureHeader(a) = signatureHeader(b)
+        && sameRow(externSpec(a), nodes, externSpec(b), nodes);
+};
 // The facts under its bounds of each function with bounds, from the unit that defines it first: another unit that
 // defines it has the same rows, as it has the same bounded record (mergeRows)
 fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
@@ -212,29 +200,56 @@ fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
                 seenIdx.insert(clone(b.name), size(origins));
                 origins.push(unitName(unit));
                 keptGroups.push(clone(rows));
-                for t in rows { out.rows.push(FullRecord { name: clone(b.name), tokens: clone(t) }); };
+                for t in rows { out.rows.push(FullRecord { name: clone(b.name), defId: 0 - 1, tokens: clone(t) }); };
             };
         };
     };
     return out;
 };
-struct MergeFns { pub ok: Bool, pub message: String, pub functions: List<FullFunction> };
+struct MergeFns { pub ok: Bool, pub message: String, pub functions: List<FullFunction>, pub renames: List<EnvEntry> };
 impl Clone for MergeFns { };
 fn mergeFunctions(units: &List<LinkUnit>, mapping: &List<Int>, default: Int, arena: &List<AstNode>, shared: &List<List<Token>>) -> MergeFns ~ {
-    out = MergeFns { ok: true, message: "", functions: [] }; origins = [];
+    out = MergeFns { ok: true, message: "", functions: [], renames: [] }; origins = [];
     index = emptyMergeIdx();
+    externIndex = emptyMergeIdx();
     for unit in units { for f in &unit.program.functions {
-        fun = completeFunction(clone(f), mapping, default, false); n = textAt(&fun.header, 1); i = HashMap::lookup(&index, &n, 0 - 1);
-        if i >= 0 && i < size(out.functions) && i < size(origins) {
-            existing = get(&out.functions, i); same = sameFunction(&existing, arena, &fun, arena, shared, shared, true);
-            if n.startsWith("extern ") { same = sameExtern(&existing, &fun, arena); };
-            if !same {
-                display = clone(n); if n.startsWith("extern ") && size(n.bytes) >= 7 { display = catStrings("extern fn ", n.slice(7, size(n.bytes))); };
-                return MergeFns { ok: false, message: collision("function", &display, &get(origins, i), unitName(unit)), ..out };
+        fun = completeFunction(clone(f), mapping, default, false); n = textAt(&fun.header, 1);
+        if fun.meta.kind = FnKind::ExternFn {
+            sym = clone(fun.meta.externSymbol);
+            ei = HashMap::lookup(&externIndex, &sym, 0 - 1);
+            if ei >= 0 && ei < size(out.functions) && ei < size(origins) {
+                existing = get(&out.functions, ei);
+                if !sameExtern(&existing, &fun, arena) {
+                    display = catStrings("extern fn ", &sym);
+                    return MergeFns { ok: false, message: collision("function", &display, &get(origins, ei), unitName(unit)), ..out };
+                };
+                existingName = textAt(&existing.header, 1);
+                if n != existingName {
+                    out.renames.push(EnvEntry { name: clone(n), value: [name(existingName)] });
+                };
+            } else {
+                i = HashMap::lookup(&index, &n, 0 - 1);
+                if i >= 0 && i < size(out.functions) && i < size(origins) {
+                    display = catStrings("extern fn ", &sym);
+                    return MergeFns { ok: false, message: collision("function", &display, &get(origins, i), unitName(unit)), ..out };
+                };
+                idx = size(out.functions);
+                index.insert(clone(n), idx);
+                externIndex.insert(sym, idx);
+                origins.push(unitName(unit)); out.functions.push(fun);
             };
         } else {
-            index.insert(clone(n), size(out.functions));
-            origins.push(unitName(unit)); out.functions.push(fun);
+            i = HashMap::lookup(&index, &n, 0 - 1);
+            if i >= 0 && i < size(out.functions) && i < size(origins) {
+                existing = get(&out.functions, i);
+                same = existing.meta.kind != FnKind::ExternFn && sameFunction(&existing, arena, &fun, arena, shared, shared, true);
+                if !same {
+                    return MergeFns { ok: false, message: collision("function", &n, &get(origins, i), unitName(unit)), ..out };
+                };
+            } else {
+                index.insert(clone(n), size(out.functions));
+                origins.push(unitName(unit)); out.functions.push(fun);
+            };
         };
     }; };
     return out;
@@ -254,7 +269,7 @@ fn linkPrograms(input: &List<LinkUnit>) -> Linked ~ {
     if anyChecked && anyUnchecked { return failedLink("link error: some modules have checked ownership facts and others do not"); };
     units = [];
     for unit in input {
-        u = LinkUnit { pkg: clone(unit.pkg), modu: clone(unit.modu), hasModule: unit.hasModule, program: normalizeExterns(clone(unit.program)) }; found = false;
+        u = LinkUnit { pkg: clone(unit.pkg), modu: clone(unit.modu), hasModule: unit.hasModule, program: clone(unit.program) }; found = false;
         for old in &units { if sameId(&u, old) { found = true; if !sameProgram(&u.program, &old.program) { return failedLink(catStrings(catStrings("link error: module ", unitName(&u)), " has inconsistent units")); }; }; };
         if !found { units.push(u); };
     };
@@ -272,10 +287,133 @@ fn linkPrograms(input: &List<LinkUnit>) -> Linked ~ {
     };
     return linkNormalized(&globalUnits, nodes, shared);
 };
+fn remapDefRef(unitMap: &List<Int>, oldId: Int) -> Int ~ {
+    if oldId < 0 || oldId >= size(unitMap) { return 0 - 1; };
+    return get(unitMap, oldId);
+};
+
+fn mergeDefTables(units: &List<LinkUnit>) -> List<DefEntry> ~ {
+    let defs: List<DefEntry> = [];
+    let unitMaps: List<List<Int>> = [];
+    let externBySym: HashMap<String, Int> = HashMap::new();
+    let byKey: HashMap<String, Int> = HashMap::new();
+    rootIdx = size(units) - 1;
+    // Pass 1: assign dense whole-program DefIds in deterministic (unitOrder, defIdx) order.
+    for u in 0..size(units) {
+        unit = get(units, u);
+        let umap: List<Int> = [];
+        for d in &unit.program.defs {
+            gid = 0 - 1;
+            if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 {
+                gid = HashMap::lookup(&externBySym, &d.externSymbol, 0 - 1);
+            };
+            key = catStrings(clone(d.canonicalName), catStrings("#", String::fromInt(defKindTag(d.kind))));
+            if gid < 0 {
+                gid = HashMap::lookup(&byKey, &key, 0 - 1);
+            };
+            if gid >= 0 && gid < size(&defs) {
+                cur = clone(get(&defs, gid));
+                // Prefer the root unit's Entry metadata, or a definition with a real span/attrs over a stub.
+                preferNew = (d.kind = DefKind::Entry && u = rootIdx)
+                    || (cur.span.line <= 0 && d.span.line > 0);
+                if preferNew {
+                    defs.set(gid, DefEntry {
+                        id: gid,
+                        owner: cur.owner,
+                        traitDef: cur.traitDef,
+                        targetDef: cur.targetDef,
+                        originDef: cur.originDef,
+                        isGhost: cur.isGhost || d.isGhost,
+                        isGeneric: cur.isGeneric || d.isGeneric,
+                        isCovered: cur.isCovered || d.isCovered,
+                        ..clone(d)
+                    });
+                } else {
+                    newAttrs = if size(&cur.attrs) = 0 && size(&d.attrs) > 0 { clone(d.attrs) } else { cur.attrs };
+                    defs.set(gid, DefEntry {
+                        attrs: newAttrs,
+                        isGhost: cur.isGhost || d.isGhost,
+                        isGeneric: cur.isGeneric || d.isGeneric,
+                        isCovered: cur.isCovered || d.isCovered,
+                        ..cur
+                    });
+                };
+                umap.push(gid);
+            } else {
+                gid = size(&defs);
+                defs.push(DefEntry { id: gid, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, ..clone(d) });
+                byKey.insert(key, gid);
+                if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 {
+                    externBySym.insert(clone(d.externSymbol), gid);
+                };
+                umap.push(gid);
+            };
+        };
+        unitMaps.push(umap);
+    };
+    // Pass 2: remap owner / traitDef / targetDef / originDef across all merged entries into dense 0..M-1.
+    for u in 0..size(units) {
+        if u < size(&unitMaps) {
+            unit = get(units, u);
+            umap = get(&unitMaps, u);
+            for j in 0..size(&unit.program.defs) {
+                if j < size(umap) {
+                    d = get(&unit.program.defs, j);
+                    gid = get(umap, j);
+                    if gid >= 0 && gid < size(&defs) {
+                        cur = clone(get(&defs, gid));
+                        newOwner = if cur.owner >= 0 { cur.owner } else { remapDefRef(umap, d.owner) };
+                        newTrait = if cur.traitDef >= 0 { cur.traitDef } else { remapDefRef(umap, d.traitDef) };
+                        newTarget = if cur.targetDef >= 0 { cur.targetDef } else { remapDefRef(umap, d.targetDef) };
+                        newOrigin = if cur.originDef >= 0 { cur.originDef } else { remapDefRef(umap, d.originDef) };
+                        if newOwner != cur.owner || newTrait != cur.traitDef || newTarget != cur.targetDef || newOrigin != cur.originDef {
+                            defs.set(gid, DefEntry { owner: newOwner, traitDef: newTrait, targetDef: newTarget, originDef: newOrigin, ..cur });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return defs;
+};
+
+fn tagRecordsWithDefs(rows: List<FullRecord>, idx: &HashMap<String, Int>, fallback: &HashMap<String, Int>) -> List<FullRecord> ~ {
+    let out: List<FullRecord> = [];
+    for r in &rows {
+        did = HashMap::lookup(idx, &r.name, 0 - 1);
+        if did < 0 { did = HashMap::lookup(fallback, &r.name, 0 - 1); };
+        out.push(FullRecord { defId: did, ..clone(r) });
+    };
+    return out;
+};
+
+fn tagFunctionWithDefs(fun: FullFunction, fnIdx: &HashMap<String, Int>) -> FullFunction ~ {
+    fname = textAt(&fun.header, 1);
+    did = HashMap::lookup(fnIdx, &fname, 0 - 1);
+    m = FnMeta { defId: did, ..fun.meta };
+    return FullFunction { defId: did, meta: m, ..fun };
+};
+
 fn linkNormalized(units: &List<LinkUnit>, nodes: List<AstNode>, shared: List<List<Token>>) -> Linked ~ {
+    mergedDefs = mergeDefTables(units);
+    defTypeIdx = defTypeIndexMap(&mergedDefs);
+    defFnIdx = defFnIndexMap(&mergedDefs);
+    defAllIdx = defAllIndexMap(&mergedDefs);
     types = mergeRows("type", units, &nodes, 0); if !types.ok { return failedLink(types.message); };
     globals = globalsOf(units); completion = completeShared(shared, &globals);
     functions = mergeFunctions(units, &completion.mapping, completion.empty, &nodes, &completion.tables); if !functions.ok { return failedLink(functions.message); };
+    mergedFns = functions.functions;
+    mergedShared = completion.tables;
+    if size(&functions.renames) > 0 {
+        renamedFns = [];
+        for mf in &mergedFns { renamedFns.push(renameFunction(clone(mf), &functions.renames)); };
+        mergedFns = renamedFns;
+        renamedShared = [];
+        for st in &mergedShared { renamedShared.push(renameTokens(clone(st), &functions.renames)); };
+        mergedShared = renamedShared;
+    };
+    let taggedFns: List<FullFunction> = [];
+    for mf in &mergedFns { taggedFns.push(tagFunctionWithDefs(clone(mf), &defFnIdx)); };
     generics = mergeRows("generic struct", units, &nodes, 1); if !generics.ok { return failedLink(generics.message); };
     invariants = mergeRows("invariant", units, &nodes, 2); if !invariants.ok { return failedLink(invariants.message); };
     bounded = mergeRows("function with bounds", units, &nodes, 3); if !bounded.ok { return failedLink(bounded.message); };
@@ -288,5 +426,7 @@ fn linkNormalized(units: &List<LinkUnit>, nodes: List<AstNode>, shared: List<Lis
     if size(units) = 0 { return failedLink("link error: no modules to link"); };
     root = &get(units, size(units) - 1).program;
     entry = completeFunction(prependGhosts(clone((*root).entry), units), &completion.mapping, completion.empty, true);
-    return Linked { ok: true, message: "", program: FullProgram { types: types.rows, functions: functions.functions, entry: entry, generics: generics.rows, invariants: invariants.rows, bounded: bounded.rows, boundedFacts: boundedFacts.rows, instances: instances.rows, ghostTypes: ghostTypes.rows, ghostFns: ghostFns.rows, protocols: protocols.rows, ownership: ownership.rows, checked: (*root).checked, trailer: clone((*root).trailer), arena: nodes, shared: completion.tables } };
+    if size(&functions.renames) > 0 { entry = renameFunction(entry, &functions.renames); };
+    entry = tagFunctionWithDefs(entry, &defFnIdx);
+    return Linked { ok: true, message: "", program: FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), protocols: protocols.rows, ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: clone((*root).trailer), arena: nodes, shared: mergedShared } };
 };

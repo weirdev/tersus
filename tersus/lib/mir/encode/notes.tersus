@@ -1,6 +1,7 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Size, Type, FnContract, isWord, sizeAt, typeAt, renderSizeForName, renderTypeForName };
+import data::codec::codec { GenericArg, Token, Size, Type, FnContract, namedTypeName, renderRegionForName, renderSizeForName, renderTypeForName };
 import data::ast::ast { AstNode, AstValue, AstValues, AstValueField, AstValueFields, AstBody, AstExpression, AstProof, AstBuiltin, AstNames };
+import data::intrinsics::intrinsics { AstPrim, astPrimWord, sameAstPrim };
 import mir::full::tokens { decimalText };
 import mir::encode::wire { WireVal, wInt, wBool, wList, wData, splitNameValue, splitNodeAt, splitTermItems };
 
@@ -94,12 +95,12 @@ fn relName(r: Int) -> String ~ {
 fn infixOp(b: &AstBuiltin) -> InfixOp ~ {
     match b {
         AstBuiltin::Rel { r: r } => { return InfixOp { found: true, op: relName(r), level: 0 }; },
-        AstBuiltin::Primitive { name: name } => {
-            if name = "Plus" { return InfixOp { found: true, op: "+", level: 1 }; };
-            if name = "Minus" { return InfixOp { found: true, op: "-", level: 1 }; };
-            if name = "Times" { return InfixOp { found: true, op: "*", level: 2 }; };
-            if name = "Div" { return InfixOp { found: true, op: "/", level: 2 }; };
-            if name = "Mod" { return InfixOp { found: true, op: "%", level: 2 }; };
+        AstBuiltin::Primitive { op: op } => {
+            if op is AstPrim::Plus { return InfixOp { found: true, op: "+", level: 1 }; };
+            if op is AstPrim::Minus { return InfixOp { found: true, op: "-", level: 1 }; };
+            if op is AstPrim::Times { return InfixOp { found: true, op: "*", level: 2 }; };
+            if op is AstPrim::Div { return InfixOp { found: true, op: "/", level: 2 }; };
+            if op is AstPrim::Mod { return InfixOp { found: true, op: "%", level: 2 }; };
             return InfixOp { found: false, op: "", level: 0 };
         },
         AstBuiltin::Ctor { n: n, args: args, fs: fs } => { return InfixOp { found: false, op: "", level: 0 }; },
@@ -254,7 +255,7 @@ fn builtinName(base: &List<AstNode>, extra: &List<AstNode>, b: &AstBuiltin) -> S
         AstBuiltin::ToWord { signed: signed, bits: bits } => { return "intrinsic::narrow".concat(wordName(signed, bits)); },
         AstBuiltin::FromWord { signed: signed, bits: bits } => { return "intrinsic::widen".concat(wordName(signed, bits)); },
         AstBuiltin::Rel { r: r } => { return relName(r); },
-        AstBuiltin::Primitive { name: name } => { return primitiveBuiltinName(name); },
+        AstBuiltin::Primitive { op: op } => { pname = astPrimWord(op); return primitiveBuiltinName(&pname); },
     };
 };
 
@@ -318,23 +319,11 @@ fn renderSize(s: &Size) -> String ~ {
     };
 };
 
-fn argTokensHaveBoxedClosure(argc: Int, argTokens: &List<Token>) -> Bool ~ {
-    if argc <= 0 { return false; };
-    p = 0;
-    for i in 0..argc {
-        if p < 0 || p >= size(argTokens) { return false; };
-        if isWord(argTokens, p, "size") {
-            if p + 1 >= size(argTokens) { return false; };
-            sz = sizeAt(argTokens, p + 1);
-            if sz.out is Option::None { return false; };
-            p = sz.pos;
-        } else {
-            if !isWord(argTokens, p, "type") || p + 1 >= size(argTokens) { return false; };
-            a = typeAt(argTokens, p + 1);
-            if a.out is Option::None { return false; };
-            av = (a.out as Option::Some).value;
-if containsBoxedClosure(&av) { return true; };
-            p = a.pos;
+fn argsHaveBoxedClosure(args: &List<GenericArg<Type>>) -> Bool ~ {
+    for arg in args {
+        if arg is GenericArg::TypeArg {
+            at = (arg as GenericArg::TypeArg).ty;
+            if containsBoxedClosure(&at) { return true; };
         };
     };
     return false;
@@ -357,8 +346,8 @@ fn containsBoxedClosure(t: &Type) -> Bool ~ {
             };
             return false;
         },
-        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => {
-            return argTokensHaveBoxedClosure(argc, argTokens);
+        Type::TNamed { base: base, args: args } => {
+            return argsHaveBoxedClosure(args);
         },
         Type::TList { elem: e } => { return containsBoxedClosure(Box::unbox(e)); },
         Type::TBox { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
@@ -374,38 +363,24 @@ fn containsBoxedClosure(t: &Type) -> Bool ~ {
         Type::TBool => { return false; },
         Type::TWord { signed: signed, bits: bits } => { return false; },
         Type::TVariant { name: name } => { return false; },
-        Type::TParam { name: name } => { return false; },
+        Type::TParam { name: name, kind: kind } => { return false; },
         Type::TVar { n: n } => { return false; },
     };
 };
 
-fn renderNamedWithBoxedClosure(base: &String, argc: Int, argTokens: &List<Token>) -> String ~ {
+fn renderNamedWithBoxedClosure(base: &String, args: &List<GenericArg<Type>>) -> String ~ {
     parts = [];
-    p = 0;
-    fuel = size(argTokens) + 16;
-    if argc > 0 {
-        for i in 0..argc {
-            if p >= 0 && p < size(argTokens) {
-                if isWord(argTokens, p, "size") && p + 1 < size(argTokens) {
-                    sz = sizeAt(argTokens, p + 1);
-                    if sz.out is Option::Some {
-                        szv = (sz.out as Option::Some).value;
-parts.push(renderSizeForName(&szv));
-                        p = sz.pos;
-                    };
-                } else if isWord(argTokens, p, "type") && p + 1 < size(argTokens) {
-                    a = typeAt(argTokens, p + 1);
-                    if a.out is Option::Some {
-                        av = (a.out as Option::Some).value;
-                        if containsBoxedClosure(&av) {
-                        parts.push(renderType(&av));
-                        } else {
-                        parts.push(renderTypeForName(&av, fuel));
-                        };
-                        p = a.pos;
-                    };
+    for arg in args {
+        match arg {
+            GenericArg::SizeArg { sz: szv } => { parts.push(renderSizeForName(szv)); },
+            GenericArg::RegionArg { rg: rgv } => { parts.push(renderRegionForName(rgv)); },
+            GenericArg::TypeArg { ty: av } => {
+                if containsBoxedClosure(av) {
+                    parts.push(renderType(av));
+                } else {
+                    parts.push(renderTypeForName(av, 64));
                 };
-            };
+            },
         };
     };
     return clone(base).concat("<").concat(joinWith(&parts, ", ")).concat(">");
@@ -427,7 +402,7 @@ fn renderType(t: &Type) -> String ~ {
         },
         Type::TRef { inner: e } => { return "&".concat(renderType(Box::unbox(e))); },
         Type::TMutRef { inner: e } => { return "&mut ".concat(renderType(Box::unbox(e))); },
-        Type::TParam { name: name } => { return clone(name); },
+        Type::TParam { name: name, kind: kind } => { return clone(name); },
         Type::TForall { sizes: sizes, types: types, body: body } => {
             parts = [];
             for i in 0..size(types) { parts.push(clone(get(types, i))); };
@@ -454,18 +429,15 @@ fn renderType(t: &Type) -> String ~ {
             };
             return "fn(".concat(joinWith(&parts, ", ")).concat(") -> ").concat(renderType(Box::unbox(ret)));
         },
-        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => {
-            if (base = "List" || base = "Box") && argc = 1 && size(argTokens) > 1 && isWord(argTokens, 0, "type") {
-                elem = typeAt(argTokens, 1);
-                if elem.out is Option::Some && elem.pos = size(argTokens) {
-                    ev = (elem.out as Option::Some).value;
-return clone(base).concat("<").concat(renderType(&ev)).concat(">");
-                };
+        Type::TNamed { base: base, args: args } => {
+            if (base = "List" || base = "Box") && size(args) = 1 && get(args, 0) is GenericArg::TypeArg {
+                ev = clone((get(args, 0) as GenericArg::TypeArg).ty);
+                return clone(base).concat("<").concat(renderType(&ev)).concat(">");
             };
-            if argc > 0 && argTokensHaveBoxedClosure(argc, argTokens) {
-                return renderNamedWithBoxedClosure(base, argc, argTokens);
+            if size(args) > 0 && argsHaveBoxedClosure(args) {
+                return renderNamedWithBoxedClosure(base, args);
             };
-            return clone(name);
+            return namedTypeName(base, args);
         },
         Type::TVariant { name: name } => { return clone(name); },
         Type::TVar { n: n } => { return "?"; },
@@ -543,7 +515,7 @@ fn unwrapAscription(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int
 };
 
 fn valueBuiltinAt(base: &List<AstNode>, extra: &List<AstNode>, valueId: Int) -> ProofBuiltinLookup ~ {
-    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { name: "" } };
+    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { op: AstPrim::Size } };
     node = splitNodeAt(base, extra, valueId);
     if !(node is AstNode::Value) { return bad; };
     v = (node as AstNode::Value).value;
@@ -558,7 +530,7 @@ fn valueBuiltinAt(base: &List<AstNode>, extra: &List<AstNode>, valueId: Int) -> 
 };
 
 fn proofBuiltinAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> ProofBuiltinLookup ~ {
-    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { name: "" } };
+    bad = ProofBuiltinLookup { found: false, value: AstBuiltin::Primitive { op: AstPrim::Size } };
     cur = unwrapAscription(base, extra, id);
     node = splitNodeAt(base, extra, cur);
     if node is AstNode::Proof {
@@ -597,7 +569,7 @@ fn isBinaryOr(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
     args = splitTermItems(base, extra, xs);
     if size(&args) != 2 { return false; };
     bi = proofBuiltinAt(base, extra, f);
-    return bi.found && bi.value is AstBuiltin::Primitive && (bi.value as AstBuiltin::Primitive).name = "Or";
+    return bi.found && bi.value is AstBuiltin::Primitive && (bi.value as AstBuiltin::Primitive).op is AstPrim::Or;
 };
 
 fn renderAndOperand(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
@@ -608,7 +580,7 @@ fn renderAndOperand(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Str
 
 struct BlockSlotLookup { pub found: Bool, pub arg: Int };
 
-fn unaryPrimitiveArg(base: &List<AstNode>, extra: &List<AstNode>, id: Int, expected: &String) -> BlockSlotLookup ~ {
+fn unaryPrimitiveArg(base: &List<AstNode>, extra: &List<AstNode>, id: Int, expected: AstPrim) -> BlockSlotLookup ~ {
     bad = BlockSlotLookup { found: false, arg: 0 - 1 };
     cur = unwrapAscription(base, extra, id);
     node = splitNodeAt(base, extra, cur);
@@ -632,7 +604,7 @@ fn unaryPrimitiveArg(base: &List<AstNode>, extra: &List<AstNode>, id: Int, expec
     args = splitTermItems(base, extra, xs);
     if size(&args) != 1 { return bad; };
     bi = proofBuiltinAt(base, extra, f);
-    if bi.found && bi.value is AstBuiltin::Primitive && (bi.value as AstBuiltin::Primitive).name = expected {
+    if bi.found && bi.value is AstBuiltin::Primitive && sameAstPrim((bi.value as AstBuiltin::Primitive).op, expected) {
         return BlockSlotLookup { found: true, arg: get(&args, 0) };
     };
     return bad;
@@ -712,29 +684,29 @@ fn renderBuiltinSpecial(base: &List<AstNode>, extra: &List<AstNode>, b: &AstBuil
         return NoteResult { found: true, text: text };
     };
     match b {
-        AstBuiltin::Primitive { name: pname } => {
-            if pname = "And" && size(args) = 2 {
+        AstBuiltin::Primitive { op: op } => {
+            if op is AstPrim::And && size(args) = 2 {
                 text = renderAndOperand(base, extra, get(args, 0)).concat(" && ").concat(renderAndOperand(base, extra, get(args, 1)));
                 if prec > 0 { text = "(".concat(text).concat(")"); };
                 return NoteResult { found: true, text: text };
             };
-            if pname = "Or" && size(args) = 2 {
+            if op is AstPrim::Or && size(args) = 2 {
                 text = renderProofAt(base, extra, get(args, 0), 0).concat(" || ").concat(renderProofAt(base, extra, get(args, 1), 0));
                 if prec > 0 { text = "(".concat(text).concat(")"); };
                 return NoteResult { found: true, text: text };
             };
-            if pname = "Not" && size(args) = 1 {
+            if op is AstPrim::Not && size(args) = 1 {
                 return NoteResult { found: true, text: "!".concat(renderProofAt(base, extra, get(args, 0), 3)) };
             };
-            if pname = "BytesFrom" && size(args) = 1 {
+            if op is AstPrim::BytesFrom && size(args) = 1 {
                 return NoteResult { found: true, text: renderProofAt(base, extra, get(args, 0), 0) };
             };
-            if pname = "Get" && size(args) = 2 {
-                filled = unaryPrimitiveArg(base, extra, get(args, 0), "BlockFilled");
+            if op is AstPrim::Get && size(args) = 2 {
+                filled = unaryPrimitiveArg(base, extra, get(args, 0), AstPrim::BlockFilled);
                 if filled.found {
                     return NoteResult { found: true, text: "filled(".concat(renderProofAt(base, extra, filled.arg, 0)).concat(", ").concat(renderProofAt(base, extra, get(args, 1), 0)).concat(")") };
                 };
-                contents = unaryPrimitiveArg(base, extra, get(args, 0), "BlockContents");
+                contents = unaryPrimitiveArg(base, extra, get(args, 0), AstPrim::BlockContents);
                 if contents.found {
                     return NoteResult { found: true, text: "at(".concat(renderProofAt(base, extra, contents.arg, 0)).concat(", ").concat(renderProofAt(base, extra, get(args, 1), 0)).concat(")") };
                 };
@@ -811,6 +783,10 @@ fn renderProofAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, prec: Int
                 return sourceName(&raw);
             },
             AstProof::BVar { n: n } => { return splitNameValue(base, extra, n); },
+            AstProof::OldTerm { n: n } => {
+                raw = splitNameValue(base, extra, n);
+                return "$old ".concat(sourceName(&raw));
+            },
             AstProof::CTerm { v: v } => { return renderValue(base, extra, v); },
             AstProof::FApp { f: f, xs: xs } => { return renderApp(base, extra, f, xs, prec); },
             AstProof::Forall { n: n, gs: gs, b: b } => {

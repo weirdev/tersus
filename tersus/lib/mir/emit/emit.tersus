@@ -1,10 +1,12 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbol, storageOf, isExtern, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbolIn, internalFunctionSymbol, mangleFnSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import data::meta::meta { FnKind };
 import mir::emit::values { Gen, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::support::support { noStrings, showInt, renderType, isAggregate, sizedArray };
 import data::codec::codec { Type, Token, Parsed, tokenize, isWord };
+import data::intrinsics::intrinsics { MirIntrinsic };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
 import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue, programAt, readLines, storageProblemIn };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
@@ -75,7 +77,7 @@ fn fnUsesRuntimeState(f: &Function) -> Bool [{ }] [{ }] {
         for st in b.stmts {
             if st is Statement::Assign {
                 rv = (st as Statement::Assign).rv;
-                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 67 { return true; };
+                if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::RuntimeState { return true; };
             };
         };
     };
@@ -246,7 +248,7 @@ fn dropRangeRoots(program: &Program) -> List<Type> ~ {
             for st in &b.stmts {
                 if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
                     lo = (st as Statement::Assign).rv as Rvalue::ListOp;
-                    if lo.op = 32 && size(lo.args) > 0 {
+                    if lo.op is MirIntrinsic::AddrDropRange && size(lo.args) > 0 {
                         lt = operandLocalType(f, get(&lo.args, 0));
                         if lt.ok && lt.ty is Type::TAddr { out.push(clone(Box::unbox((lt.ty as Type::TAddr).inner))); };
                     };
@@ -258,7 +260,7 @@ fn dropRangeRoots(program: &Program) -> List<Type> ~ {
         for st in &b.stmts {
             if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
                 lo = (st as Statement::Assign).rv as Rvalue::ListOp;
-                if lo.op = 32 && size(lo.args) > 0 {
+                if lo.op is MirIntrinsic::AddrDropRange && size(lo.args) > 0 {
                     lt = operandLocalType(&program.entry, get(&lo.args, 0));
                     if lt.ok && lt.ty is Type::TAddr { out.push(clone(Box::unbox((lt.ty as Type::TAddr).inner))); };
                 };
@@ -278,7 +280,7 @@ fn cloneRoots(program: &Program) -> List<Type> ~ {
                     if a.rv is Rvalue::Copy {
                         lt = localTypeOf(f, a.local);
                         if lt.ok { out.push(lt.ty); };
-                    } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op = 7 {
+                    } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op is MirIntrinsic::NewArray {
                         lt = localTypeOf(f, a.local);
                         if lt.ok {
                             arr = sizedArray(&lt.ty);
@@ -296,7 +298,7 @@ fn cloneRoots(program: &Program) -> List<Type> ~ {
                 if a.rv is Rvalue::Copy {
                     lt = localTypeOf(&program.entry, a.local);
                     if lt.ok { out.push(lt.ty); };
-                } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op = 7 {
+                } else if a.rv is Rvalue::ListOp && (a.rv as Rvalue::ListOp).op is MirIntrinsic::NewArray {
                     lt = localTypeOf(&program.entry, a.local);
                     if lt.ok {
                         arr = sizedArray(&lt.ty);
@@ -322,7 +324,7 @@ fn collectTrampCalleesFn(f: &Function, acc: List<String>) -> List<String> ~ {
         for st in &b.stmts {
             if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ListOp {
                 lo = (st as Statement::Assign).rv as Rvalue::ListOp;
-                if lo.op = 90 && size(lo.args) = 2 {
+                if lo.op is MirIntrinsic::SpawnTask && size(lo.args) = 2 {
                     a0 = get(&lo.args, 0);
                     if a0 is Operand::Const && (a0 as Operand::Const).value is Constant::CFn {
                         cname = clone(((a0 as Operand::Const).value as Constant::CFn).name);
@@ -341,7 +343,7 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     idx = sigIndex(cx, callee);
     if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
     sig = get(cx.sigs, idx);
-    target = functionSymbol(callee);
+    target = functionSymbolIn(cx, callee);
     tramp = threadTrampolineSymbol(callee);
     out = noStrings();
     out.push("define internal i64 ".then(tramp).then("(i64 %job_i64) nounwind {"));
@@ -422,7 +424,7 @@ fn ir(programIn: &Program) -> EmitResult ~ {
     roots = noTypes();
     for f in &opt.functions {
         r = failedFn("");
-        if isExtern(f.name) { r = externDeclaration(f); } else { r = emitFunction(cx, false, functionSymbol(f.name), f); };
+        if f.meta.kind = FnKind::ExternFn { r = externDeclaration(&cx, f); } else { r = emitFunction(cx, false, mangleFnSymbol(&opt.defs, f), f); };
         if !r.ok { return failedEntry(r.error); };
         for l in &r.lines { lines.push(clone(l)); };
         lines.push("");

@@ -1,8 +1,8 @@
-import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, fieldsLayout, functionSymbol, hasDropHelper, hasInt, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, regAggregateText, structuralCloneCopiesBoxedOwner };
-import mir::support::support { noStrings, showInt, beforeAngle, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, emitStorageRegionKind, dropFnRegionKinds, dropRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isBoxDeclName, isListDeclName, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, printVariantLabel, regAggregateText, structuralCloneCopiesBoxedOwner };
+import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
 import data::codec::codec { Type };
-import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf, isStorageBox, isStorageList };
-import mir::emit::types { emitStorageRegionKind, dropFnRegionKinds, dropRegionKinds };
+import data::defs::defs { defHasPath };
+import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
 
 fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
     for f in &p.functions {
@@ -26,11 +26,11 @@ fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &
             argText = clone(rt).then(" ").then(av);
         };
         rv = clone(tag).then("v");
-        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(functionSymbol(implName)).then("(").then(argText).then(extraArgs).then(")"));
+        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(internalFunctionSymbol(implName)).then("(").then(argText).then(extraArgs).then(")"));
         out.push("    store ".then(rt).then(" ").then(rv).then(", ptr ").then(to));
         return out;
     };
-    out.push("    call void ".then(functionSymbol(implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(extraArgs).then(")"));
+    out.push("    call void ".then(internalFunctionSymbol(implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(extraArgs).then(")"));
     return out;
 };
 
@@ -146,9 +146,10 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
     dropFn = dropOf(p, n.text);
-    baseDrop = beforeAngle(n.text);
+    diDrop = lookupDecl(types, n.text);
+    didDrop = if diDrop >= 0 && diDrop < size(types) { typeDeclDefId(get(types, diDrop)) } else { 0 - 1 };
     rkDrop = emitStorageRegionKind(t);
-    isBulkFreeStorage = (isStorageList(p, &baseDrop) || isStorageBox(p, &baseDrop)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
+    isBulkFreeStorage = (isStorageListDef(p, didDrop, &n.text) || isStorageBoxDef(p, didDrop, &n.text)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
     selfRegCount = 0;
     if size(dropFn.bytes) > 0 && !isBulkFreeStorage {
         dl = layoutOf(types, t);
@@ -158,15 +159,17 @@ fn dropFunctionLines(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<Stri
         if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
             slots = dl.size / 8;
             rt = "[".then(showInt(slots)).then(" x i64]");
-            if slots = 3 && (beforeAngle(n.text) = p.meta.listName || n.text = "std$string$string$String") {
+            di = lookupDecl(types, n.text);
+            did = if di >= 0 && di < size(types) { typeDeclDefId(get(types, di)) } else { 0 - 1 };
+            if slots = 3 && (isStorageListDef(p, did, &n.text) || defHasPath(&p.defs, did, "std", "string", "String")) {
                 rt = "{ ptr, i64, i64 }";
-            } else if slots = 1 && beforeAngle(n.text) = p.meta.boxName {
+            } else if slots = 1 && isStorageBoxDef(p, did, &n.text) {
                 rt = "{ ptr }";
             };
             out.push("    %dv = load ".then(rt).then(", ptr %slot"));
-            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
+            out.push("    %dr = call i64 ".then(internalFunctionSymbol(dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
         } else {
-            out.push("    %dr = call i64 ".then(functionSymbol(dropFn)).then("(ptr %slot").then(dfExtra).then(")"));
+            out.push("    %dr = call i64 ".then(internalFunctionSymbol(dropFn)).then("(ptr %slot").then(dfExtra).then(")"));
         };
     };
     if isEnumKind {
@@ -362,7 +365,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
-    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (beforeAngle(n.text) = cx.storage.listName || beforeAngle(n.text) = cx.storage.boxName) {
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isListDeclName(&cx.storage, &n.text) || isBoxDeclName(&cx.storage, &n.text)) {
         fields = get(variants, 0).fields;
         offset0 = 0;
         lenOffset = 0;
@@ -384,7 +387,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out.push("    %addrp = getelementptr i8, ptr %from, i64 ".then(showInt(offset0)));
             out.push("    %base = load ptr, ptr %addrp");
             out.push("    %has = icmp ne ptr %base, null");
-            if beforeAngle(n.text) = cx.storage.listName {
+            if isListDeclName(&cx.storage, &n.text) {
                 step = layoutOf(types, elem).size;
                 out.push("    br i1 %has, label %lalloc, label %done");
                 out.push("lalloc:");
@@ -704,7 +707,7 @@ fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<St
     enumKind = isEnum(types, n.text);
     start = printFieldStart(types, variants, enumKind);
     out.push("    %slot = inttoptr i64 %w to ptr");
-    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (beforeAngle(n.text) = st.listName || beforeAngle(n.text) = st.boxName) {
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isListDeclName(st, &n.text) || isBoxDeclName(st, &n.text)) {
         fields = get(variants, 0).fields;
         offset0 = 0;
         lenOffset = 0;
@@ -722,7 +725,7 @@ fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<St
         if held is Type::TAddr {
             elem = Box::unbox((held as Type::TAddr).inner);
             out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".then(showInt(offset0)));
-            if beforeAngle(n.text) = st.listName {
+            if isListDeclName(st, &n.text) {
                 out.push("    %base = load ptr, ptr %addrp");
                 out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".then(showInt(lenOffset)));
                 out.push("    %count = load i64, ptr %lenp");
@@ -749,7 +752,7 @@ fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<St
     j = 0;
     for v in variants {
         if enumKind { out.push("v".then(showInt(j)).then(":")); };
-        for l in printTextLines("n".then(showInt(j)), beforeAngle(v.name)) { out.push(clone(l)); };
+        for l in printTextLines("n".then(showInt(j)), printVariantLabel(st, &n.text, &v.name)) { out.push(clone(l)); };
         if size(v.fields) > 0 {
             for l in printTextLines("o".then(showInt(j)), " { ") { out.push(clone(l)); };
             offset = 0;
@@ -760,7 +763,7 @@ fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<St
                 if i > 0 {
                     for l2 in printTextLines("s".then(showInt(j)).then(".").then(showInt(i)), ", ") { out.push(clone(l2)); };
                 };
-                for l2 in printTextLines("f".then(showInt(j)).then(".").then(showInt(i)), beforeAngle(f.name).then(": ")) { out.push(clone(l2)); };
+                for l2 in printTextLines("f".then(showInt(j)).then(".").then(showInt(i)), clone(f.name).then(": ")) { out.push(clone(l2)); };
                 tag = "x".then(showInt(j)).then(".").then(showInt(i));
                 out.push("    %".then(tag).then("p = getelementptr i8, ptr %slot, i64 ").then(showInt(start + offset)));
                 for l2 in printCallLines(types, tag, f.ty) { out.push(clone(l2)); };
