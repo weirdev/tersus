@@ -238,6 +238,50 @@ fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructP
     };
 };
 
+fn structTypeFactsForDecl(
+    penv: &ProgramEnv,
+    inst: &String,
+    clauses: &List<Int>,
+    decl: &TypeDeclInfo,
+    local: Int,
+    acc: TypedSteps
+) -> TypedSteps ~ {
+    if !decl.isStruct {
+        if size(clauses) = 0 { return acc; };
+        return TypedSteps { ok: false, ..acc };
+    };
+    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
+    for f in &decl.structFields {
+        proj = projectStructField(local, &f.name, proj);
+    };
+    ctorKey = "ctor:".concat(inst);
+    ctor = namedFunction(&ctorKey, proj.state);
+    alloc = fresh(ctor.state);
+    clocal = -1 - alloc.id;
+    argRefs = [];
+    for f in &decl.structFields {
+        idx = entryAt(&proj.env, &f.name);
+        if idx >= 0 && idx < size(&proj.env) {
+            loc = integerAt(&get(proj.env, idx).value, 1);
+            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
+        };
+    };
+    proj.steps.push(applyStep(clocal, ctor.id, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
+    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
+    added = [];
+    for i in 0..size(&proj.fieldIds) {
+        added.push(CtorFieldId { ctor: ctor.id, field: get(&proj.fieldIds, i), index: i });
+    };
+    st = alloc.state;
+    nextCtorFields = prependCtorFields(&added, &st.ctorFields);
+    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
+    if size(clauses) = 0 {
+        return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
+    };
+    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: ownSplitEnv(proj.env), nextLocal: 0 });
+    return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+};
+
 fn structTypeFacts(
     penv: &ProgramEnv,
     ty: &List<Token>,
@@ -248,46 +292,13 @@ fn structTypeFacts(
     base = textAt(ty, 1);
     inst = instanceNameAt(&penv.table.classes, ty, 0);
     clauses = penv.invariants.lookup(&base, []);
-    hasDecl = false;
-    decl = TypeDeclInfo { name: "", isStruct: false, structFields: [], enumVariants: [] };
-    if penv.table.decls.contains(&inst) {
-        hasDecl = true;
-        decl = penv.table.decls.lookup(&inst, decl);
-    } else if penv.table.decls.contains(&base) {
-        hasDecl = true;
-        decl = penv.table.decls.lookup(&base, decl);
+    di1 = penv.table.decls.lookupIndex(&inst);
+    if di1 >= 0 {
+        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, acc);
     };
-    if hasDecl && decl.isStruct {
-        proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
-        for f in &decl.structFields {
-            proj = projectStructField(local, &f.name, proj);
-        };
-        ctorKey = "ctor:".concat(&inst);
-        ctor = namedFunction(&ctorKey, proj.state);
-        alloc = fresh(ctor.state);
-        clocal = -1 - alloc.id;
-        argRefs = [];
-        for f in &decl.structFields {
-            idx = entryAt(&proj.env, &f.name);
-            if idx >= 0 && idx < size(&proj.env) {
-                loc = integerAt(&get(proj.env, idx).value, 1);
-                if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
-            };
-        };
-        proj.steps.push(applyStep(clocal, ctor.id, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
-        steps.push(assumeStep(0, localRef(local), localRef(clocal)));
-        added = [];
-        for i in 0..size(&proj.fieldIds) {
-            added.push(CtorFieldId { ctor: ctor.id, field: get(&proj.fieldIds, i), index: i });
-        };
-        st = alloc.state;
-        nextCtorFields = prependCtorFields(&added, &st.ctorFields);
-        b5 = BuildState { ctorFields: nextCtorFields, ..st };
-        if size(&clauses) = 0 {
-            return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: b5 };
-        };
-        rs = contractSteps(penv, true, &clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: b5, env: ownSplitEnv(proj.env), nextLocal: 0 });
-        return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
+    di2 = penv.table.decls.lookupIndex(&base);
+    if di2 >= 0 {
+        return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di2), local, acc);
     };
     if size(&clauses) = 0 { return acc; };
     return TypedSteps { ok: false, ..acc };
@@ -615,9 +626,9 @@ fn encodeMakeData(
     projCtorFields = proj.ctorFields;
     st = proj.state;
     nextCtorFields = prependCtorFields(&projCtorFields, &st.ctorFields);
-    b4 = BuildState { ctorFields: nextCtorFields, ..st };
+    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
     steps = appendSteps(curSteps, &snapSteps); steps.push(create);
-    varStep = maybeAssumeMakeDataVariant(&parsed.name, dest, steps, b4);
+    varStep = maybeAssumeMakeDataVariant(&parsed.name, dest, steps, st);
     finalSteps = appendSteps(varStep.steps, &projSteps);
     return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: curExtra, steps: finalSteps, state: varStep.state });
 };
@@ -787,12 +798,13 @@ fn encodeSequenceListOp(
         proj0 = projectMakeDataField(dest, ctor.id, "0", localRef(updLocal), 0, MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state });
         proj = projectMakeDataField(dest, ctor.id, "1", localRef(oldLocal), 1, proj0);
         nextCtorFields = prependCtorFields(&proj.ctorFields, &proj.state.ctorFields);
-        b4 = BuildState { ctorFields: nextCtorFields, ..proj.state };
+        st = proj.state;
+        dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
         steps = appendSteps(acc.steps, &gRes.steps);
         steps = appendSteps(steps, &sRes.steps);
         steps.push(create);
         steps = appendSteps(steps, &proj.steps);
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: b4 });
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st });
     };
     if op = "first" {
         if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
@@ -1049,12 +1061,12 @@ fn readConstructedField(object: &WireVal, ctorId: Int, index: Int, field: &Strin
     st = alloc.state;
     entry = [CtorFieldId { ctor: ctorId, field: fnRes.id, index: index }];
     nextCtorFields = prependCtorFields(&entry, &st.ctorFields);
-    b3 = BuildState { ctorFields: nextCtorFields, ..st };
+    dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
     readStep = applyStep(local, fnRes.id, [clone(object)]);
     acc.steps.push(readStep); p4t19 = mem::replace(&mut acc.steps, []); acc.refs.push(localRef(local)); p4t20 = mem::replace(&mut acc.refs, []); return ConstructedAcc {
         steps: p4t19,
         refs: p4t20,
-        state: b3
+        state: st
     };
 };
 
