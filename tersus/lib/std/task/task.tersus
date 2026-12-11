@@ -1,0 +1,162 @@
+import std::core::ownership { Clone, Copy, Drop };
+import std::eq::eq { Eq };
+
+// Result of polling a Future once.
+enum Poll<T> {
+    Ready { value: T },
+    Pending,
+};
+
+impl<T> Clone for Poll<T> { };
+impl<T> Copy for Poll<T> { };
+impl<T: Eq> Eq for Poll<T> { };
+
+impl<T> Poll<T> {
+    fn isReady(self: &Self) -> Bool [{ }] [{ affirm return = (self is Self::Ready); }] {
+        return self is Self::Ready;
+    };
+
+    fn isPending(self: &Self) -> Bool [{ }] [{ affirm return = (self is Self::Pending); }] {
+        return self is Self::Pending;
+    };
+
+    // Statically checked unwrap: callers prove `self is Poll::Ready`, so no panic exists.
+    fn unwrap(self: Self) -> T
+        [{ affirm self is Self::Ready; }]
+        [{ affirm return = (self as Self::Ready).value; }]
+    {
+        return (self as Self::Ready).value;
+    };
+
+    fn unwrapOr(self: Self, fallback: T) -> T [{ }] [{ }] {
+        return match self {
+            Self::Ready { value: v } => v,
+            Self::Pending => fallback,
+        };
+    };
+};
+
+// Free function so closure arguments infer parameter types from the bound.
+fn pollMap<T, U, F: FnOnce(T) -> U>(p: Poll<T>, f: F) -> Poll<U> [{ }] [{ }] {
+    return match p {
+        Poll::Ready { value: v } => Poll::Ready { value: f(v) },
+        Poll::Pending => Poll::Pending,
+    };
+};
+
+// Runtime-agnostic wakeup vtable over thin fn pointers and an untyped address word.
+// `cloneFn` registers another handle (for example, increments a refcount) while
+// preserving the same `data` address. `tag` identifies the vtable for `Waker::willWake`.
+struct RawWakerVTable {
+    pub tag: Int,
+    pub cloneFn: fn(Addr<Byte>) -> Int,
+    pub wakeFn: fn(Addr<Byte>) -> Int,
+    pub wakeByRefFn: fn(Addr<Byte>) -> Int,
+    pub dropFn: fn(Addr<Byte>) -> Int,
+};
+impl Clone for RawWakerVTable { };
+impl Copy for RawWakerVTable { };
+
+// Inline vtable (Copy) avoids needing `&'static` references.
+struct RawWaker {
+    pub data: Addr<Byte>,
+    pub vtable: RawWakerVTable,
+};
+impl Clone for RawWaker { };
+impl Copy for RawWaker { };
+
+// Type-erased, clonable, droppable handle that notifies an executor to re-poll a task.
+// `raw` is module-private so external code cannot copy the handle without calling `cloneFn`
+// or dissolve it without running `dropFn`.
+struct Waker {
+    raw: RawWaker,
+};
+
+fn noopWakerOp(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    return 0;
+};
+
+impl Waker {
+    // Explicit trust boundary for custom runtimes (analogous to Rust's unsafe Waker::from_raw).
+    fn fromRaw(raw: RawWaker) -> Self [{ }] [{ }] {
+        return Self { raw: raw };
+    };
+
+    // Zero-allocation, assumption-free waker usable in unit tests and immediate polling.
+    fn noop() -> Self [{ }] [{ }] {
+        return Self {
+            raw: RawWaker {
+                data: Addr::null(),
+                vtable: RawWakerVTable {
+                    tag: 0,
+                    cloneFn: noopWakerOp,
+                    wakeFn: noopWakerOp,
+                    wakeByRefFn: noopWakerOp,
+                    dropFn: noopWakerOp,
+                },
+            },
+        };
+    };
+
+    // Consumes the waker and notifies the task without also running `dropFn`.
+    fn wake(self: Self) -> Int [{ }] [{ }] {
+        Waker { raw: r } = self;
+        f = r.vtable.wakeFn;
+        return f(r.data);
+    };
+
+    // Notifies the task without consuming the waker.
+    fn wakeByRef(self: &Self) -> Int [{ }] [{ }] {
+        f = self.raw.vtable.wakeByRefFn;
+        return f(self.raw.data);
+    };
+
+    // True when two wakers share the same task data pointer and vtable tag.
+    fn willWake(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        return Addr::toInt(self.raw.data) = Addr::toInt(other.raw.data)
+            && self.raw.vtable.tag = other.raw.vtable.tag;
+    };
+};
+
+impl Clone for Waker {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        f = self.raw.vtable.cloneFn;
+        d = f(self.raw.data);
+        return Self { raw: self.raw };
+    };
+};
+
+impl Drop for Waker {
+    fn drop(self: Self) -> Int {
+        f = self.raw.vtable.dropFn;
+        return f(self.raw.data);
+    };
+};
+
+// Task polling context. Owns its `Waker` (rather than holding `&Waker`) so `Context`
+// carries no references and `&mut Context` forwards cleanly through generic combinators.
+struct Context {
+    waker: Waker,
+};
+
+impl Context {
+    fn fromWaker(waker: Waker) -> Self [{ }] [{ }] {
+        return Self { waker: waker };
+    };
+
+    fn waker(self: &Self) -> &Waker from self [{ }] [{ }] {
+        return &self.waker;
+    };
+
+    fn cloneWaker(self: &Self) -> Waker [{ }] [{ }] {
+        return self.waker.clone();
+    };
+
+    fn wakeByRef(self: &Self) -> Int [{ }] [{ }] {
+        return self.waker.wakeByRef();
+    };
+
+    fn intoWaker(self: Self) -> Waker [{ }] [{ }] {
+        return self.waker;
+    };
+};

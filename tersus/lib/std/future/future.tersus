@@ -1,0 +1,160 @@
+import std::core::ownership { Drop };
+import std::core::types { Option };
+import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, store64Ord, rmw64Add, rmw64Sub };
+import std::sync::park { waitWord, wakeOne };
+import std::sys::linux { pageAlloc, pageFree };
+import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
+
+// Asynchronous computation that resolves to a value of type `T`.
+// Movable futures take `self: &mut Self` directly without `Pin`.
+trait Future<T> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> [{ }] [{ }];
+};
+
+// Leaf future that resolves immediately on its first poll and returns `Pending` thereafter.
+struct Ready<T> {
+    value: Option<T>,
+};
+
+fn ready<T>(value: T) -> Ready<T> [{ }] [{ }] {
+    return Ready<T> { value: Option::Some { value: value } };
+};
+
+impl<T> Future<T> for Ready<T> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self) [{ }] [{ }] {
+        taken = mem::replace(&mut (*self).value, Option::None);
+        return match taken {
+            Option::Some { value: v } => Poll::Ready { value: v },
+            Option::None => Poll::Pending,
+        };
+    };
+};
+
+// Leaf future that never resolves.
+struct Pending<T> { };
+
+fn pending<T>() -> Pending<T> [{ }] [{ }] {
+    return Pending<T> { };
+};
+
+impl<T> Future<T> for Pending<T> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> writes(self) [{ }] [{ }] {
+        return Poll::Pending;
+    };
+};
+
+// Leaf future backed by a stateful `FnMut(&mut Context) -> Poll<T>` closure.
+struct PollFn<T, F> {
+    f: F,
+};
+
+fn pollFn<T, F: FnMut(&mut Context) -> Poll<T>>(f: F) -> PollFn<T, F> [{ }] [{ }] {
+    return PollFn<T, F> { f: f };
+};
+
+impl<T, F: FnMut(&mut Context) -> Poll<T>> Future<T> for PollFn<T, F> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> [{ }] [{ }] {
+        r = &mut (*self).f;
+        return r.call(&mut *cx);
+    };
+};
+
+// Single non-blocking poll step (terminating).
+fn pollOnce<T, F: Future<T>>(f: &mut F, cx: &mut Context) -> Poll<T> [{ }] [{ }] {
+    return f.poll(&mut *cx);
+};
+
+// ---- Single-task parking executor (`blockOn`) ----
+//
+// Parker layout (anonymous page via `pageAlloc(4096)` / `pageFree(base, 4096)` so `dropFn`
+// is terminating, lock-free, thread-safe, and independent of the caller's allocator region):
+//   offset 0: 32-bit atomic state: 0 = EMPTY, 1 = NOTIFIED, 2 = WAITING
+//   offset 8: 64-bit atomic refcount (starts at 2: 1 for `ParkerGuard`, 1 for `Context`'s `Waker`)
+
+fn parkerCloneFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    base = Addr::toInt(data);
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn parkerWakeByRefFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    base = Addr::toInt(data);
+    prev = rmw32Xchg(base, 1, Ordering::Release);
+    if prev = 2 {
+        d = wakeOne(base);
+    };
+    return 0;
+};
+
+fn parkerDropFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    base = Addr::toInt(data);
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d1 = fence(Ordering::Acquire);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+fn parkerWakeFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    d1 = parkerWakeByRefFn(data);
+    d2 = parkerDropFn(data);
+    return 0;
+};
+
+fn parkerPark(base: Int) -> Int [{ }] [{ }] ~ {
+    // Fast path: consume an already-posted notification (including self-wake during poll).
+    c1 = cmpxchg32Raw(base, 1, 0, Ordering::Acquire, Ordering::Relaxed);
+    if c1 = 1 { return 0; };
+    // Transition EMPTY (0) -> WAITING (2); if a concurrent wake set NOTIFIED (1), consume it.
+    c2 = cmpxchg32Raw(base, 0, 2, Ordering::Acquire, Ordering::Relaxed);
+    if c2 = 1 {
+        d = store32Ord(base, 0, Ordering::Relaxed);
+        return 0;
+    };
+    while load32Ord(base, Ordering::Acquire) = 2 [{ }] ~ {
+        d = waitWord(base, 2);
+    };
+    d = store32Ord(base, 0, Ordering::Relaxed);
+    return 0;
+};
+
+struct ParkerGuard {
+    base: Int,
+};
+
+impl Drop for ParkerGuard {
+    fn drop(self: Self) -> Int {
+        return parkerDropFn(Addr::fromInt(self.base));
+    };
+};
+
+// Drive a future to completion on the current thread, parking via `std::sync::park`
+// whenever `poll` returns `Poll::Pending`.
+fn blockOn<T, F: Future<T>>(f: F) -> T [{ }] [{ }] ~ {
+    base = pageAlloc(4096);
+    d1 = store32Ord(base, 0, Ordering::Relaxed);
+    d2 = store64Ord(base + 8, 2, Ordering::Relaxed);
+    guard = ParkerGuard { base: base };
+    waker = Waker::fromRaw(RawWaker {
+        data: Addr::fromInt(base),
+        vtable: RawWakerVTable {
+            tag: 1,
+            cloneFn: parkerCloneFn,
+            wakeFn: parkerWakeFn,
+            wakeByRefFn: parkerWakeByRefFn,
+            dropFn: parkerDropFn,
+        },
+    });
+    cx = Context::fromWaker(waker);
+    fut = f;
+    while true [{ }] ~ {
+        res = fut.poll(&mut cx);
+        match res {
+            Poll::Ready { value: v } => { return v; },
+            Poll::Pending => { d = parkerPark(base); },
+        };
+    };
+    res2 = fut.poll(&mut cx);
+    return (res2 as Poll::Ready).value;
+};
