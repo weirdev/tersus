@@ -7,7 +7,12 @@ import mir::full::full { FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, quotedAt, textAt, tokenLine, word, wordIs };
 import mir::full::write { emitFull, outputFull };
+import mir::lists::request { lowerStorage };
+import mir::ownership::mono { ownershipRows, protocolOf };
+import mir::ownership::refwrites { expandRefWrites };
 import mir::reachability::prune { pruneProgram };
+import mir::reader::reader { ghostProgramAt };
+import mir::writer::writer { printProgramWithGhosts };
 
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os { DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Worker, absPath, captureStdoutBegin, captureStdoutEnd, closeWorker, countNewlines, dirName, ensureDir, execMemfd, getCwd, getEnv, getExePath, isDir, isFile, joinPath, listDirectory, monotonicMs, readFdAll, readFileAll, removeTree, renamePath, sha256File, sha256String, spawnAsync, splitLines, startWorker, strSlice, stringToMemfd, trimAscii, unlinkPath, waitPidExit, writeFileAtomic, writeFileMode, callF0Worker, callE0Worker };
@@ -1016,6 +1021,37 @@ fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     return ParsedFull { ok: true, error: "", program: merged.program };
 };
 
+fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
+    bad = ParsedFull { ok: false, error: "", program: noFull() };
+    lProv = protocolOf(&prog, "List");
+    bProv = protocolOf(&prog, "Box");
+    let meta: List<List<Token>> = if size(&lProv.bytes) = 0 && size(&bProv.bytes) = 0 {
+        []
+    } else {
+        [[word("storage"), name(lProv), name(bProv)]]
+    };
+    receipt = outputFull(&prog);
+    runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
+    if runtime.out is Option::None {
+        return ParsedFull { error: "the ownership input is not the MIR as data", ..bad };
+    };
+    expandedProg = expandRefWrites((runtime.out as Option::Some).value);
+    cap = captureStdoutBegin();
+    if !cap.ok { return ParsedFull { error: "could not capture expanded MIR12", ..bad }; };
+    dPr = printProgramWithGhosts(&expandedProg);
+    fd = captureStdoutEnd(cap);
+    if fd < 0 { return ParsedFull { error: "could not finalize captured expanded MIR12", ..bad }; };
+    rd = readFdAll(fd, 536870912);
+    dc = sysClose(fd);
+    if !rd.ok { return ParsedFull { error: "could not read captured expanded MIR12", ..bad }; };
+    expLines = splitLines(&rd.value);
+    parsedExp = parseMir12(&expLines, 0, size(&expLines), "2");
+    if !parsedExp.ok { return ParsedFull { error: parsedExp.error, ..bad }; };
+    rest = restoreOwnershipProgram(prog, &parsedExp);
+    if !rest.ok { return ParsedFull { error: rest.error, ..bad }; };
+    return ParsedFull { ok: true, error: "", program: rest.program };
+};
+
 fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
     prof = profEnabled();
     bad = ParsedFull { ok: false, error: "", program: noFull() };
@@ -1033,24 +1069,20 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageP
         t2 = monotonicMs();
         cur = pruneProgram(er.program);
         dp2 = profLog(prof, "lower_prune1", t2);
+    } else {
+        t2 = monotonicMs();
+        cur = pruneProgram(cur);
+        dp2 = profLog(prof, "lower_prune1", t2);
     };
 
-    // Expandable writes / pre-storage prune
+    // Expandable writes (in-process: cur is already pruned above)
     t3 = monotonicMs();
     why1 = checkEraseScope(&cur);
     if size(&why1.bytes) > 0 { return ParsedFull { error: why1, ..bad }; };
     if hasExpandableWrites(&cur) {
-        m = captureFullMir(&cur);
-        if !m.ok { return ParsedFull { error: m.error, ..bad }; };
-        req = "pass prune-expand\n".concat(&m.value);
-        pe = runE0(e0, &req, "prune-expand");
-        if !pe.ok { return ParsedFull { error: pe.error, ..bad }; };
-        peLines = splitLines(&pe.value);
-        rest = restorePruneExpandStream(&peLines, 0);
-        if !rest.ok { return ParsedFull { error: rest.error, ..bad }; };
-        cur = rest.program;
-    } else {
-        cur = pruneProgram(cur);
+        exp = expandRefWritesInProc(cur);
+        if !exp.ok { return ParsedFull { error: exp.error, ..bad }; };
+        cur = exp.program;
     };
     dp3 = profLog(prof, "lower_prune_expand", t3);
 
@@ -1062,14 +1094,8 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageP
         plan = planStorageLowering(cur.clone(), storageProg, &erSt.program);
         if !plan.ok { return ParsedFull { error: plan.error, ..bad }; };
         if plan.needed {
-            preMir = captureFullMir(&plan.preRewrite);
-            if !preMir.ok { return ParsedFull { error: preMir.error, ..bad }; };
-            llReq = "pass lower-lists\n".concat(&preMir.value);
-            ll = runE0(e0, &llReq, "lower-lists");
-            if !ll.ok { return ParsedFull { error: ll.error, ..bad }; };
-            llProg = parseFullText(&ll.value);
-            if !llProg.ok { return ParsedFull { error: llProg.error, ..bad }; };
-            comp1 = completeErasedInstancesProgram(llProg.program);
+            llProg = lowerStorage(plan.preRewrite);
+            comp1 = completeErasedInstancesProgram(llProg);
             comp1Mir = captureFullMir(&comp1);
             if !comp1Mir.ok { return ParsedFull { error: comp1Mir.error, ..bad }; };
             coreMir = captureFullMir(&plan.coreUnit);

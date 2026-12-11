@@ -1,6 +1,7 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
+import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysClose, sysExit, sysRead, sysWriteAll };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token, quoteName };
 import mir::copies::keys { parseImplCheckName };
@@ -433,6 +434,333 @@ fn hasMissingDirectCallee(allFns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
     return false;
 };
 
+fn encStoreCString(buf: Int, s: &String, cap: Int) -> Bool [{ affirm cap >= 1; }] [{ }] ~ {
+    n = size(&s.bytes);
+    if n + 1 > cap { return false; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(s.bytes); }] shrinks n - i {
+        d0 = intrinsic::rawStoreByte(buf + i, get(&s.bytes, i));
+        i = i + 1;
+    };
+    d1 = intrinsic::rawStoreByte(buf + n, toByte(0));
+    return true;
+};
+
+fn encCreateMemfd() -> Int ~ {
+    pBuf = pageAlloc(4096);
+    if pBuf = 0 { return 0 - 1; };
+    if !encStoreCString(pBuf, "tersus-enc", 4096) {
+        d0 = pageFree(pBuf, 4096);
+        return 0 - 1;
+    };
+    // Linux x86-64: memfd_create = 319, MFD_CLOEXEC = 1 (inherited across fork, closed on exec)
+    fd = intrinsic::syscall2(319, pBuf, 1);
+    d1 = pageFree(pBuf, 4096);
+    return fd;
+};
+
+fn encWriteFd(fd: Int, buf: Int, data: &String) -> Bool ~ {
+    n = size(&data.bytes);
+    off = 0;
+    while off < n [{ affirm off >= 0; affirm off <= n; affirm n = size(data.bytes); }] ~ {
+        rem = n - off;
+        chunk = if rem > 65536 { 65536 } else { rem };
+        if chunk > 0 && off + chunk <= n {
+            j = 0;
+            while j < chunk [{ affirm j >= 0; affirm j <= chunk; affirm off + chunk <= size(data.bytes); }] shrinks chunk - j {
+                d3 = intrinsic::rawStoreByte(buf + j, get(&data.bytes, off + j));
+                j = j + 1;
+            };
+            if sysWriteAll(fd, buf, chunk) != 0 { return false; };
+            off = off + chunk;
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn encReadFd(fd: Int) -> Option<String> ~ {
+    // Linux x86-64: lseek = 8 (SEEK_SET = 0)
+    if intrinsic::syscall3(8, fd, 0, 0) != 0 { return Option::None; };
+    buf = pageAlloc(65536);
+    if buf = 0 { return Option::None; };
+    let out: List<Byte> = [];
+    reading = true;
+    ok = true;
+    while reading [{ }] ~ {
+        r = sysRead(fd, buf, 65536);
+        if r = errIntr() {
+            // retry
+        } else if r < 0 {
+            ok = false;
+            reading = false;
+        } else if r = 0 {
+            reading = false;
+        } else {
+            j = 0;
+            while j < r [{ affirm j >= 0; affirm j <= r; }] shrinks r - j {
+                out.push(intrinsic::rawLoadByte(buf + j));
+                j = j + 1;
+            };
+        };
+    };
+    d3 = pageFree(buf, 65536);
+    if !ok { return Option::None; };
+    return Option::Some { value: String::fromBytes(out) };
+};
+
+fn encWaitPid(pid: Int) -> Int ~ {
+    buf = pageAlloc(4096);
+    if buf = 0 { return 0 - 1; };
+    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    while w = errIntr() [{ }] ~ {
+        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    };
+    if w != pid {
+        d0 = pageFree(buf, 4096);
+        return 0 - 1;
+    };
+    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
+    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
+    st = lo + hi * 65536;
+    d1 = pageFree(buf, 4096);
+    sig = st % 128;
+    if sig != 0 { return 128 + sig; };
+    return (st / 256) % 256;
+};
+
+struct EncParsedInt { ok: Bool, value: Int, next: Int };
+
+fn encParseNatUntil(data: &String, pos: Int, stopByte: Int) -> EncParsedInt ~ {
+    n = size(&data.bytes);
+    if pos < 0 || pos >= n { return EncParsedInt { ok: false, value: 0, next: pos }; };
+    val = 0;
+    digits = 0;
+    i = pos;
+    going = true;
+    while i < n && going [{ affirm i >= pos; affirm i <= n; affirm n = size(data.bytes); }] ~ {
+        b = toInt(get(&data.bytes, i));
+        if b = stopByte {
+            going = false;
+        } else if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48);
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            return EncParsedInt { ok: false, value: 0, next: i };
+        };
+    };
+    if digits = 0 || i >= n || toInt(get(&data.bytes, i)) != stopByte {
+        return EncParsedInt { ok: false, value: 0, next: i };
+    };
+    return EncParsedInt { ok: true, value: val, next: i + 1 };
+};
+
+fn lptEncodeOrder(fns: &List<FnInfo>, workIdxs: &List<Int>) -> List<Int> ~ {
+    total = size(workIdxs);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for wi in 0..total {
+        order.push(wi);
+        fi = get(workIdxs, wi);
+        sz = if fi >= 0 && fi < size(fns) { size(&get(fns, fi).blocks) } else { 0 };
+        sizes.push(sz);
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+fn encodeFunctionsParallel(
+    prog: &FullProgram,
+    penv: &ProgramEnv,
+    physical: Bool,
+    workIdxs: &List<Int>
+) -> EncodeEntriesAcc ~ {
+    nWork = size(workIdxs);
+    // Keep worker count at 2 so forked children + parent stay comfortably within 16 GB CI runners.
+    workers = 2;
+    order = lptEncodeOrder(&penv.functions.items, workIdxs);
+    let pids: List<Int> = [];
+    let wFds: List<Int> = [];
+    setupFailed = false;
+    for w in 0..workers {
+        fd = encCreateMemfd();
+        if fd < 0 { setupFailed = true; };
+        wFds.push(fd);
+    };
+    for w in 0..workers {
+        if !setupFailed && w < size(&wFds) {
+            wFd = get(&wFds, w);
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                // Close other workers' memfds in this child.
+                for ow in 0..size(&wFds) {
+                    if ow != w {
+                        ofd = get(&wFds, ow);
+                        if ofd >= 0 { dCl = sysClose(ofd); };
+                    };
+                };
+                ioBuf = pageAlloc(65536);
+                if ioBuf = 0 { dX2 = sysExit(2); };
+                if !encWriteFd(wFd, ioBuf, "OK\n") { dX2 = sysExit(2); };
+                hadErr = false;
+                errMsg = "";
+                for pos in 0..nWork {
+                    if !hadErr && (pos % workers) = w && pos < size(&order) {
+                        wi = get(&order, pos);
+                        if wi >= 0 && wi < nWork {
+                            fi = get(workIdxs, wi);
+                            if fi >= 0 && fi < size(&penv.functions.items) {
+                                fnInfo = &get(penv.functions.items, fi);
+                                enc = encodeFunctionWire(prog, penv, [], physical, false, fnInfo);
+                                if !enc.ok {
+                                    hadErr = true;
+                                    errMsg = "an operation in ".concat(&(*fnInfo).name);
+                                } else {
+                                    encEntry = enc.entry;
+                                    encInit = enc.initial;
+                                    encBlocks = enc.blocks;
+                                    entry = makeCoreEntry(clone((*fnInfo).name), false, encEntry, &encInit, encBlocks);
+                                    wiStr = String::fromInt(wi);
+                                    nLenStr = String::fromInt(size(&entry.name.bytes));
+                                    tLenStr = String::fromInt(size(&entry.text.bytes));
+                                    hdr = wiStr.concat(" ").concat(&nLenStr).concat(" ").concat(&tLenStr).concat("\n");
+                                    if !encWriteFd(wFd, ioBuf, &hdr) || !encWriteFd(wFd, ioBuf, &entry.name) || !encWriteFd(wFd, ioBuf, &entry.text) {
+                                        dX2 = sysExit(2);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                if hadErr {
+                    // Truncate and rewind memfd to report only the error message.
+                    dTr = intrinsic::syscall2(77, wFd, 0);
+                    dSk = intrinsic::syscall3(8, wFd, 0, 0);
+                    errOut = "ERR\n".concat(&errMsg);
+                    dW = encWriteFd(wFd, ioBuf, &errOut);
+                    dX1 = sysExit(1);
+                };
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                setupFailed = true;
+            };
+        };
+    };
+
+    allRcOk = !setupFailed;
+    for p in &pids {
+        rc = encWaitPid(p);
+        if rc != 0 { allRcOk = false; };
+    };
+
+    let slotNames: List<String> = [];
+    let slotTexts: List<String> = [];
+    let slotHas: List<Bool> = [];
+    for wi in 0..nWork {
+        slotNames.push("");
+        slotTexts.push("");
+        slotHas.push(false);
+    };
+
+    firstErr = "";
+    parseOk = !setupFailed;
+    for w in 0..size(&wFds) {
+        wFd = get(&wFds, w);
+        if wFd < 0 {
+            parseOk = false;
+        } else {
+            rd = encReadFd(wFd);
+            dCl = sysClose(wFd);
+            if rd is Option::None {
+                parseOk = false;
+            } else {
+                raw = (rd as Option::Some).value;
+                if raw.startsWith("ERR\n") {
+                    if size(&firstErr.bytes) = 0 && size(&raw.bytes) >= 4 {
+                        firstErr = raw.slice(4, size(&raw.bytes));
+                    };
+                    parseOk = false;
+                } else if raw.startsWith("OK\n") && size(&raw.bytes) >= 3 {
+                    pos = 3;
+                    rawLen = size(&raw.bytes);
+                    while pos < rawLen && parseOk [{ affirm pos >= 0; affirm pos <= rawLen; affirm rawLen = size(raw.bytes); }] ~ {
+                        pWi = encParseNatUntil(&raw, pos, 32);
+                        if !pWi.ok { parseOk = false; } else {
+                            pNl = encParseNatUntil(&raw, pWi.next, 32);
+                            if !pNl.ok { parseOk = false; } else {
+                                pTl = encParseNatUntil(&raw, pNl.next, 10);
+                                if !pTl.ok { parseOk = false; } else {
+                                    nStart = pTl.next;
+                                    nEnd = nStart + pNl.value;
+                                    tEnd = nEnd + pTl.value;
+                                    if nStart >= 0 && nEnd >= nStart && tEnd >= nEnd && tEnd <= rawLen && pWi.value >= 0 && pWi.value < size(&slotNames) && pWi.value < size(&slotTexts) && pWi.value < size(&slotHas) {
+                                        eName = raw.slice(nStart, nEnd);
+                                        eText = raw.slice(nEnd, tEnd);
+                                        slotNames.set(pWi.value, eName);
+                                        slotTexts.set(pWi.value, eText);
+                                        slotHas.set(pWi.value, true);
+                                        pos = tEnd;
+                                    } else {
+                                        parseOk = false;
+                                    };
+                                };
+                            };
+                        };
+                    };
+                } else {
+                    parseOk = false;
+                };
+            };
+        };
+    };
+
+    if size(&firstErr.bytes) > 0 {
+        return EncodeEntriesAcc { ok: false, error: firstErr, entries: [] };
+    };
+    if !allRcOk || !parseOk {
+        // Fallback to serial encoding if fork/IPC failed unexpectedly.
+        acc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+        for wi in 0..nWork {
+            fi = get(workIdxs, wi);
+            if fi >= 0 && fi < size(&penv.functions.items) {
+                acc = encodeOneFunction(prog, penv, physical, false, &get(penv.functions.items, fi), acc);
+            };
+        };
+        return acc;
+    };
+
+    let entries: List<CoreEntry> = [];
+    for wi in 0..nWork {
+        if wi < size(&slotHas) && wi < size(&slotNames) && wi < size(&slotTexts) && get(&slotHas, wi) {
+            entries.push(CoreEntry { name: clone(get(&slotNames, wi)), text: clone(get(&slotTexts, wi)), blocks: wInt(0) });
+        };
+    };
+    return EncodeEntriesAcc { ok: true, error: "", entries: entries };
+};
+
 fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding ~ {
     storage = protocolStorageOf(prog);
     table = buildTypeTable(prog);
@@ -621,12 +949,26 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         invariants: invs.clauses
     };
 
-    acc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+    let workIdxs: List<Int> = [];
     for name in &penv.functionNames {
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < size(&penv.functions.items) {
-            acc = maybeEncodeFunction(prog, &penv, physical, keepNotes, &get(penv.functions.items, fi), acc);
+            fnInfo = &get(penv.functions.items, fi);
+            if !(*fnInfo).name.startsWith("extern ") && !(*fnInfo).name.startsWith("builtin::") && isValidatedFunction(&penv.sharedData, physical, fnInfo) {
+                workIdxs.push(fi);
+            };
         };
+    };
+    acc = if !keepNotes && size(&workIdxs) >= 40 {
+        encodeFunctionsParallel(prog, &penv, physical, &workIdxs)
+    } else {
+        sAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+        for fi in &workIdxs {
+            if fi >= 0 && fi < size(&penv.functions.items) {
+                sAcc = encodeOneFunction(prog, &penv, physical, keepNotes, &get(penv.functions.items, fi), sAcc);
+            };
+        };
+        sAcc
     };
     if !acc.ok { return coreError(acc.error); };
 
