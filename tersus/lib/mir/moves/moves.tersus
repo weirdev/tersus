@@ -1,4 +1,5 @@
 import std::set::set { HashSet };
+import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysExit };
 import data::codec::codec { Token };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { keyOrder };
@@ -45,6 +46,76 @@ fn copiesInFunction(mp: &MoveProgram, baseCopies: &HashSet<String>, fnInfo: &FnI
     return out;
 };
 
+fn moveWaitPidExit(pid: Int) -> Int ~ {
+    buf = pageAlloc(4096);
+    if buf = 0 { return 0 - 1; };
+    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    while w = errIntr() [{ }] ~ {
+        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    };
+    if w != pid {
+        d0 = pageFree(buf, 4096);
+        return 0 - 1;
+    };
+    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
+    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
+    st = lo + hi * 65536;
+    d1 = pageFree(buf, 4096);
+    sig = st % 128;
+    if sig != 0 { return 128 + sig; };
+    return (st / 256) % 256;
+};
+
+fn lptMoveFnOrder(fns: &List<FnInfo>) -> List<Int> ~ {
+    total = size(fns);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for i in 0..total {
+        order.push(i);
+        sizes.push(size(&get(fns, i).blocks));
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+fn checkMovesSerial(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    copies: &HashSet<String>,
+    linear: &HashSet<String>,
+    drops: &HashSet<String>,
+    fns: &List<FnInfo>
+) -> List<String> ~ {
+    allErrs = [];
+    for fnInfo in fns {
+        cs = copiesInFunction(mp, copies, fnInfo);
+        isBase = cs.size() = copies.size();
+        for e in checkFunction(mp, cache, &cs, isBase, linear, drops, fnInfo) {
+            allErrs.push(clone(e));
+        };
+    };
+    return allErrs;
+};
+
 fn checkMovesExcluding(
     copies: &HashSet<String>,
     linear: &HashSet<String>,
@@ -58,8 +129,8 @@ fn checkMovesExcluding(
     fns = [];
     for idx in keyOrder(&names, false) {
         if idx >= 0 && idx < size(&program.functions) {
-            f = get(&program.functions, idx);
-            fname = textAt(&f.header, 1);
+            f = &get(program.functions, idx);
+            fname = textAt(&(*f).header, 1);
             if !HashSet::contains(excluded, &fname) {
                 fns.push(parseFnInfo(f));
             };
@@ -68,15 +139,46 @@ fn checkMovesExcluding(
     fns.push(parseFnInfo(&program.entry));
     cache = buildMoveCache(&mp, copies, linear, drops, &fns);
 
-    allErrs = [];
-    for fnInfo in &fns {
-        cs = copiesInFunction(&mp, copies, fnInfo);
-        isBase = cs.size() = copies.size();
-        for e in checkFunction(&mp, &cache, &cs, isBase, linear, drops, fnInfo) {
-            allErrs.push(clone(e));
+    nFns = size(&fns);
+    if nFns < 40 {
+        return checkMovesSerial(&mp, &cache, copies, linear, drops, &fns);
+    };
+
+    workers = 4;
+    order = lptMoveFnOrder(&fns);
+    let pids: List<Int> = [];
+    forkFailed = false;
+    for w in 0..workers {
+        if !forkFailed {
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                for pos in 0..nFns {
+                    if (pos % workers) = w && pos < size(&order) {
+                        idx = get(&order, pos);
+                        if idx >= 0 && idx < nFns {
+                            fnInfo = &get(fns, idx);
+                            cs = copiesInFunction(&mp, copies, fnInfo);
+                            isBase = cs.size() = copies.size();
+                            errs = checkFunction(&mp, &cache, &cs, isBase, linear, drops, fnInfo);
+                            if size(&errs) > 0 { dX1 = sysExit(1); };
+                        };
+                    };
+                };
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                forkFailed = true;
+            };
         };
     };
-    return allErrs;
+    anyErr = forkFailed;
+    for p in &pids {
+        rc = moveWaitPidExit(p);
+        if rc != 0 { anyErr = true; };
+    };
+    if !anyErr { return []; };
+    return checkMovesSerial(&mp, &cache, copies, linear, drops, &fns);
 };
 
 fn blockHasPosition(b: &FullBlock) -> Bool ~ {
