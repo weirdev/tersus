@@ -1,0 +1,526 @@
+import std::core::types { Option };
+import data::codec::codec { Token, Parsed, failed, done, wordAt, nameAt, intAt, countAt, isWord, printInt, printWord, printName, quoteName, newLine };
+
+// Structured metadata for MIR locals and functions.
+
+enum LocalKind {
+    User,
+    Return,
+    Temp,
+    ForLoopSource,
+    ForLoopIndex,
+    ForLoopBound,
+    MatchScrutinee,
+    Destructure,
+    PackElement,
+    OldSnapshot,
+    Ghost,
+};
+impl Clone for LocalKind { };
+impl Copy for LocalKind { };
+impl Eq for LocalKind { };
+
+fn localKindWord(k: LocalKind) -> String [{ }] [{ }] {
+    match k {
+        LocalKind::User => { return "user"; },
+        LocalKind::Return => { return "return"; },
+        LocalKind::Temp => { return "temp"; },
+        LocalKind::ForLoopSource => { return "for_source"; },
+        LocalKind::ForLoopIndex => { return "for_index"; },
+        LocalKind::ForLoopBound => { return "for_bound"; },
+        LocalKind::MatchScrutinee => { return "match"; },
+        LocalKind::Destructure => { return "destructure"; },
+        LocalKind::PackElement => { return "pack_elem"; },
+        LocalKind::OldSnapshot => { return "old"; },
+        LocalKind::Ghost => { return "ghost"; },
+    };
+};
+
+fn localKindFromWord(w: &String) -> Option<LocalKind> [{ }] [{ }] {
+    if w = "user" { return Option::Some { value: LocalKind::User }; };
+    if w = "return" { return Option::Some { value: LocalKind::Return }; };
+    if w = "temp" { return Option::Some { value: LocalKind::Temp }; };
+    if w = "for_source" { return Option::Some { value: LocalKind::ForLoopSource }; };
+    if w = "for_index" { return Option::Some { value: LocalKind::ForLoopIndex }; };
+    if w = "for_bound" { return Option::Some { value: LocalKind::ForLoopBound }; };
+    if w = "match" { return Option::Some { value: LocalKind::MatchScrutinee }; };
+    if w = "destructure" { return Option::Some { value: LocalKind::Destructure }; };
+    if w = "pack_elem" { return Option::Some { value: LocalKind::PackElement }; };
+    if w = "old" { return Option::Some { value: LocalKind::OldSnapshot }; };
+    if w = "ghost" { return Option::Some { value: LocalKind::Ghost }; };
+    return Option::None;
+};
+
+fn stripLocalPrefix(name: &String) -> String ~ {
+    cur = clone(name);
+    active = true;
+    while active ~ {
+        if cur.startsWith("$local ") && size(cur.bytes) >= 7 {
+            n = size(cur.bytes);
+            sp = cur.find(toByte(32), 7);
+            if sp >= 7 && sp + 1 <= n {
+                cur = cur.slice(sp + 1, n);
+            } else {
+                active = false;
+            };
+        } else {
+            active = false;
+        };
+    };
+    return cur;
+};
+
+fn classifyLocalName(hasName: Bool, raw: &String) -> LocalKind ~ {
+    if !hasName { return LocalKind::Temp; };
+    n = stripLocalPrefix(raw);
+    if n = "$match" { return LocalKind::MatchScrutinee; };
+    if n.startsWith("$list ") { return LocalKind::ForLoopSource; };
+    if n.startsWith("$index ") { return LocalKind::ForLoopIndex; };
+    if n.startsWith("$lo ") || n.startsWith("$hi ") { return LocalKind::ForLoopBound; };
+    if n.startsWith("$tuple ") || n.startsWith("$struct ") { return LocalKind::Destructure; };
+    if n.startsWith("$element ") { return LocalKind::PackElement; };
+    if n.startsWith("$old ") { return LocalKind::OldSnapshot; };
+    return LocalKind::User;
+};
+
+enum FnKind {
+    Entry,
+    Fn,
+    ExternFn,
+    BuiltinWrapper,
+    TraitImpl,
+    TraitCheck,
+    TraitStub,
+    ClosureThunk,
+    PackContract,
+};
+impl Clone for FnKind { };
+impl Copy for FnKind { };
+impl Eq for FnKind { };
+
+fn fnKindWord(k: FnKind) -> String [{ }] [{ }] {
+    match k {
+        FnKind::Entry => { return "entry"; },
+        FnKind::Fn => { return "fn"; },
+        FnKind::ExternFn => { return "extern"; },
+        FnKind::BuiltinWrapper => { return "builtin"; },
+        FnKind::TraitImpl => { return "trait_impl"; },
+        FnKind::TraitCheck => { return "trait_check"; },
+        FnKind::TraitStub => { return "trait_stub"; },
+        FnKind::ClosureThunk => { return "closure_thunk"; },
+        FnKind::PackContract => { return "pack_contract"; },
+    };
+};
+
+fn fnKindFromWord(w: &String) -> Option<FnKind> [{ }] [{ }] {
+    if w = "entry" { return Option::Some { value: FnKind::Entry }; };
+    if w = "fn" { return Option::Some { value: FnKind::Fn }; };
+    if w = "extern" { return Option::Some { value: FnKind::ExternFn }; };
+    if w = "builtin" { return Option::Some { value: FnKind::BuiltinWrapper }; };
+    if w = "trait_impl" { return Option::Some { value: FnKind::TraitImpl }; };
+    if w = "trait_check" { return Option::Some { value: FnKind::TraitCheck }; };
+    if w = "trait_stub" { return Option::Some { value: FnKind::TraitStub }; };
+    if w = "closure_thunk" { return Option::Some { value: FnKind::ClosureThunk }; };
+    if w = "pack_contract" { return Option::Some { value: FnKind::PackContract }; };
+    return Option::None;
+};
+
+struct Span { pub line: Int, pub col: Int };
+impl Clone for Span { };
+impl Copy for Span { };
+impl Eq for Span { };
+
+struct MirAttr {
+    pub name: String,
+    pub hasArg: Bool,
+    pub arg: String,
+    pub isStr: Bool,
+};
+impl Clone for MirAttr { };
+impl Eq for MirAttr { };
+
+struct FnMeta {
+    pub defId: Int,
+    pub kind: FnKind,
+    pub spanLine: Int,
+    pub spanCol: Int,
+    pub hasExtern: Bool,
+    pub externSymbol: String,
+    pub isGeneric: Bool,
+    pub isCovered: Bool,
+    pub isCopy: Bool,
+    pub isMono: Bool,
+    pub attrs: List<MirAttr>,
+    pub opaqueLocals: List<Int>,
+    pub hasDispatch: Bool,
+    pub dispatchTargets: List<String>,
+};
+impl Clone for FnMeta { };
+
+fn defaultFnMeta(kind: FnKind) -> FnMeta [{ }] [{ }] {
+    return FnMeta {
+        defId: 0 - 1,
+        kind: kind,
+        spanLine: 0,
+        spanCol: 0,
+        hasExtern: false,
+        externSymbol: "",
+        isGeneric: false,
+        isCovered: false,
+        isCopy: false,
+        isMono: false,
+        attrs: [],
+        opaqueLocals: [],
+        hasDispatch: false,
+        dispatchTargets: [],
+    };
+};
+
+fn sameMirAttrs(a: &List<MirAttr>, b: &List<MirAttr>) -> Bool [{ }] [{ }] {
+    if size(a) != size(b) { return false; };
+    i = 0;
+    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); affirm size(a) = size(b); }] shrinks size(a) - i {
+        if get(a, i) != get(b, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn sameIntListMeta(a: &List<Int>, b: &List<Int>) -> Bool [{ }] [{ }] {
+    if size(a) != size(b) { return false; };
+    i = 0;
+    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); affirm size(a) = size(b); }] shrinks size(a) - i {
+        if get(a, i) != get(b, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn sameStrListMeta(a: &List<String>, b: &List<String>) -> Bool [{ }] [{ }] {
+    if size(a) != size(b) { return false; };
+    i = 0;
+    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); affirm size(a) = size(b); }] shrinks size(a) - i {
+        if get(a, i) != get(b, i) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn sameFnMeta(a: &FnMeta, b: &FnMeta) -> Bool [{ }] [{ }] {
+    return a.kind = b.kind
+        && a.spanLine = b.spanLine
+        && a.spanCol = b.spanCol
+        && a.hasExtern = b.hasExtern
+        && a.externSymbol = b.externSymbol
+        && a.isGeneric = b.isGeneric
+        && a.isCovered = b.isCovered
+        && a.isCopy = b.isCopy
+        && a.isMono = b.isMono
+        && sameMirAttrs(&a.attrs, &b.attrs)
+        && sameIntListMeta(&a.opaqueLocals, &b.opaqueLocals)
+        && a.hasDispatch = b.hasDispatch
+        && sameStrListMeta(&a.dispatchTargets, &b.dispatchTargets);
+};
+
+// Unqualified C symbol name for an extern fn whose canonical MIR name may carry package$module$file$ prefix.
+fn localExternSymbol(name: &String) -> String [{ }] [{ }] {
+    n = size(name.bytes);
+    at = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm at >= 0; affirm at <= n; }] shrinks n - i {
+        if get(name.bytes, i) = toByte(36) { at = i + 1; };
+        i = i + 1;
+    };
+    if at = 0 || at > n { return clone(name); };
+    return name.slice(at, n);
+};
+
+fn fnMetaFlagInt(b: Bool) -> Int [{ }] [{ }] {
+    if b { return 1; };
+    return 0;
+};
+
+fn fnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> [{ }] [{ }] {
+    if size(ts) < 12 || !isWord(ts, 0, "fnmeta") || !isWord(ts, 1, "kind") { return failed(ts); };
+    kw = wordAt(ts, 2);
+    if kw.out is Option::None { return failed(ts); };
+    kwVal = (kw.out as Option::Some).value;
+    kindOpt = fnKindFromWord(&kwVal);
+    if kindOpt is Option::None { return failed(ts); };
+    kind = (kindOpt as Option::Some).value;
+    if !isWord(ts, 3, "span") { return failed(ts); };
+    lineP = intAt(ts, 4);
+    colP = intAt(ts, 5);
+    if lineP.out is Option::None || colP.out is Option::None { return failed(ts); };
+    spanLine = (lineP.out as Option::Some).value;
+    spanCol = (colP.out as Option::Some).value;
+    if !isWord(ts, 6, "extern") { return failed(ts); };
+    hasExtern = false;
+    externSymbol = "";
+    p = 8;
+    if isWord(ts, 7, "none") {
+        p = 8;
+    } else if isWord(ts, 7, "some") {
+        if 8 >= size(ts) { return failed(ts); };
+        sn = nameAt(ts, 8);
+        if sn.out is Option::None { return failed(ts); };
+        hasExtern = true;
+        externSymbol = (sn.out as Option::Some).value;
+        p = sn.pos;
+    } else {
+        return failed(ts);
+    };
+    if p + 4 >= size(ts) || !isWord(ts, p, "flags") { return failed(ts); };
+    gFlag = intAt(ts, p + 1);
+    cFlag = intAt(ts, p + 2);
+    if gFlag.out is Option::None || cFlag.out is Option::None { return failed(ts); };
+    gv = (gFlag.out as Option::Some).value;
+    cv = (cFlag.out as Option::Some).value;
+    if (gv != 0 && gv != 1) || (cv != 0 && cv != 1) { return failed(ts); };
+    isGeneric = gv = 1;
+    isCovered = cv = 1;
+    p = p + 3;
+    if p + 1 >= size(ts) || !isWord(ts, p, "attrs") { return failed(ts); };
+    na = countAt(ts, p + 1);
+    if na.out is Option::None { return failed(ts); };
+    naCount = (na.out as Option::Some).value;
+    if naCount < 0 { return failed(ts); };
+    p = na.pos;
+    attrs = [];
+    i = 0;
+    while i < naCount [{ affirm i >= 0; affirm i <= naCount; affirm p >= 0; }] shrinks naCount - i {
+        if p + 1 >= size(ts) { return failed(ts); };
+        an = nameAt(ts, p);
+        if an.out is Option::None || an.pos >= size(ts) { return failed(ts); };
+        ak = wordAt(ts, an.pos);
+        if ak.out is Option::None { return failed(ts); };
+        akw = (ak.out as Option::Some).value;
+        if akw = "none" {
+            attrs.push(MirAttr { name: (an.out as Option::Some).value, hasArg: false, arg: "", isStr: false });
+            p = ak.pos;
+        } else if akw = "str" || akw = "ident" {
+            if ak.pos >= size(ts) { return failed(ts); };
+            av = nameAt(ts, ak.pos);
+            if av.out is Option::None { return failed(ts); };
+            attrs.push(MirAttr { name: (an.out as Option::Some).value, hasArg: true, arg: (av.out as Option::Some).value, isStr: akw = "str" });
+            p = av.pos;
+        } else {
+            return failed(ts);
+        };
+        i = i + 1;
+    };
+    opaqueLocals = [];
+    if p < size(ts) && isWord(ts, p, "opaque") {
+        if p + 1 >= size(ts) { return failed(ts); };
+        no = countAt(ts, p + 1);
+        if no.out is Option::None { return failed(ts); };
+        noCount = (no.out as Option::Some).value;
+        if noCount < 0 { return failed(ts); };
+        p = no.pos;
+        j = 0;
+        while j < noCount [{ affirm j >= 0; affirm j <= noCount; affirm p >= 0; }] shrinks noCount - j {
+            if p >= size(ts) { return failed(ts); };
+            lv = intAt(ts, p);
+            if lv.out is Option::None { return failed(ts); };
+            opaqueLocals.push((lv.out as Option::Some).value);
+            p = lv.pos;
+            j = j + 1;
+        };
+    };
+    hasDispatch = false;
+    dispatchTargets = [];
+    if p < size(ts) && isWord(ts, p, "dispatch") {
+        if p + 1 >= size(ts) { return failed(ts); };
+        nd = countAt(ts, p + 1);
+        if nd.out is Option::None { return failed(ts); };
+        ndCount = (nd.out as Option::Some).value;
+        if ndCount < 0 { return failed(ts); };
+        hasDispatch = true;
+        p = nd.pos;
+        k = 0;
+        while k < ndCount [{ affirm k >= 0; affirm k <= ndCount; affirm p >= 0; }] shrinks ndCount - k {
+            if p >= size(ts) { return failed(ts); };
+            dn = nameAt(ts, p);
+            if dn.out is Option::None { return failed(ts); };
+            dispatchTargets.push((dn.out as Option::Some).value);
+            p = dn.pos;
+            k = k + 1;
+        };
+    };
+    isCopy = false;
+    if p < size(ts) && isWord(ts, p, "copy") {
+        isCopy = true;
+        p = p + 1;
+    };
+    isMono = false;
+    if p < size(ts) && isWord(ts, p, "mono") {
+        isMono = true;
+        p = p + 1;
+    };
+    defId = 0 - 1;
+    if p < size(ts) && isWord(ts, p, "def") {
+        if p + 1 >= size(ts) { return failed(ts); };
+        dp = intAt(ts, p + 1);
+        if dp.out is Option::None { return failed(ts); };
+        defId = (dp.out as Option::Some).value;
+        p = dp.pos;
+    };
+    if p != size(ts) { return failed(ts); };
+    return done(FnMeta {
+        defId: defId,
+        kind: kind,
+        spanLine: spanLine,
+        spanCol: spanCol,
+        hasExtern: hasExtern,
+        externSymbol: externSymbol,
+        isGeneric: isGeneric,
+        isCovered: isCovered,
+        isCopy: isCopy,
+        isMono: isMono,
+        attrs: attrs,
+        opaqueLocals: opaqueLocals,
+        hasDispatch: hasDispatch,
+        dispatchTargets: dispatchTargets,
+    }, p);
+};
+
+fn fnMetaTokens(m: &FnMeta) -> List<Token> [{ }] [{ }] {
+    out = [
+        Token { quoted: false, text: "fnmeta" },
+        Token { quoted: false, text: "kind" },
+        Token { quoted: false, text: fnKindWord(m.kind) },
+        Token { quoted: false, text: "span" },
+        Token { quoted: false, text: String::fromInt(m.spanLine) },
+        Token { quoted: false, text: String::fromInt(m.spanCol) },
+        Token { quoted: false, text: "extern" },
+    ];
+    if m.hasExtern {
+        out.push(Token { quoted: false, text: "some" });
+        out.push(Token { quoted: true, text: clone(m.externSymbol) });
+    } else {
+        out.push(Token { quoted: false, text: "none" });
+    };
+    out.push(Token { quoted: false, text: "flags" });
+    out.push(Token { quoted: false, text: String::fromInt(fnMetaFlagInt(m.isGeneric)) });
+    out.push(Token { quoted: false, text: String::fromInt(fnMetaFlagInt(m.isCovered)) });
+    out.push(Token { quoted: false, text: "attrs" });
+    out.push(Token { quoted: false, text: String::fromInt(size(&m.attrs)) });
+    for a in &m.attrs {
+        out.push(Token { quoted: true, text: clone(a.name) });
+        if !a.hasArg {
+            out.push(Token { quoted: false, text: "none" });
+        } else if a.isStr {
+            out.push(Token { quoted: false, text: "str" });
+            out.push(Token { quoted: true, text: clone(a.arg) });
+        } else {
+            out.push(Token { quoted: false, text: "ident" });
+            out.push(Token { quoted: true, text: clone(a.arg) });
+        };
+    };
+    if size(&m.opaqueLocals) > 0 {
+        out.push(Token { quoted: false, text: "opaque" });
+        out.push(Token { quoted: false, text: String::fromInt(size(&m.opaqueLocals)) });
+        for l in &m.opaqueLocals {
+            out.push(Token { quoted: false, text: String::fromInt(l) });
+        };
+    };
+    if m.hasDispatch {
+        out.push(Token { quoted: false, text: "dispatch" });
+        out.push(Token { quoted: false, text: String::fromInt(size(&m.dispatchTargets)) });
+        for t in &m.dispatchTargets {
+            out.push(Token { quoted: true, text: clone(t) });
+        };
+    };
+    if m.isCopy {
+        out.push(Token { quoted: false, text: "copy" });
+    };
+    if m.isMono {
+        out.push(Token { quoted: false, text: "mono" });
+    };
+    if m.defId >= 0 {
+        out.push(Token { quoted: false, text: "def" });
+        out.push(Token { quoted: false, text: String::fromInt(m.defId) });
+    };
+    return out;
+};
+
+fn printFnMeta(m: &FnMeta) -> Int [{ }] [{ }] {
+    n = "fnmeta kind".print() + printWord(fnKindWord(m.kind)) + " span".print() + printInt(m.spanLine) + printInt(m.spanCol) + " extern".print();
+    if m.hasExtern { n = n + " some".print() + printName(&m.externSymbol); } else { n = n + " none".print(); };
+    n = n + " flags".print() + printInt(fnMetaFlagInt(m.isGeneric)) + printInt(fnMetaFlagInt(m.isCovered)) + " attrs".print() + printInt(size(&m.attrs));
+    for a in &m.attrs {
+        n = n + printName(&a.name);
+        if !a.hasArg {
+            n = n + " none".print();
+        } else if a.isStr {
+            n = n + " str".print() + printName(&a.arg);
+        } else {
+            n = n + " ident".print() + printName(&a.arg);
+        };
+    };
+    if size(&m.opaqueLocals) > 0 {
+        n = n + " opaque".print() + printInt(size(&m.opaqueLocals));
+        for l in &m.opaqueLocals { n = n + printInt(l); };
+    };
+    if m.hasDispatch {
+        n = n + " dispatch".print() + printInt(size(&m.dispatchTargets));
+        for t in &m.dispatchTargets { n = n + printName(t); };
+    };
+    if m.isCopy { n = n + " copy".print(); };
+    if m.isMono { n = n + " mono".print(); };
+    if m.defId >= 0 {
+        n = n + " def".print() + printInt(m.defId);
+    };
+    return n + newLine();
+};
+
+fn fnMetaLine(m: &FnMeta) -> String ~ {
+    out = "fnmeta kind ".concat(fnKindWord(m.kind))
+        .concat(" span ").concat(String::fromInt(m.spanLine))
+        .concat(" ").concat(String::fromInt(m.spanCol))
+        .concat(" extern");
+    if m.hasExtern {
+        out = out.concat(" some ").concat(quoteName(&m.externSymbol));
+    } else {
+        out = out.concat(" none");
+    };
+    out = out.concat(" flags ")
+        .concat(String::fromInt(fnMetaFlagInt(m.isGeneric)))
+        .concat(" ").concat(String::fromInt(fnMetaFlagInt(m.isCovered)))
+        .concat(" attrs ").concat(String::fromInt(size(&m.attrs)));
+    for a in &m.attrs {
+        out = out.concat(" ").concat(quoteName(&a.name));
+        if !a.hasArg {
+            out = out.concat(" none");
+        } else if a.isStr {
+            out = out.concat(" str ").concat(quoteName(&a.arg));
+        } else {
+            out = out.concat(" ident ").concat(quoteName(&a.arg));
+        };
+    };
+    if size(&m.opaqueLocals) > 0 {
+        out = out.concat(" opaque ").concat(String::fromInt(size(&m.opaqueLocals)));
+        for l in &m.opaqueLocals {
+            out = out.concat(" ").concat(String::fromInt(l));
+        };
+    };
+    if m.hasDispatch {
+        out = out.concat(" dispatch ").concat(String::fromInt(size(&m.dispatchTargets)));
+        for t in &m.dispatchTargets {
+            out = out.concat(" ").concat(quoteName(t));
+        };
+    };
+    if m.isCopy { out = out.concat(" copy"); };
+    if m.isMono { out = out.concat(" mono"); };
+    if m.defId >= 0 {
+        out = out.concat(" def ").concat(String::fromInt(m.defId));
+    };
+    return out;
+};
+
+fn localKindFromTokens(ts: &List<Token>) -> LocalKind [{ }] [{ }] {
+    if size(ts) < 3 || get(ts, 2).quoted { return LocalKind::Temp; };
+    k = localKindFromWord(&get(ts, 2).text);
+    if k is Option::Some { return (k as Option::Some).value; };
+    return LocalKind::Temp;
+};

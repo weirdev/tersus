@@ -1,9 +1,10 @@
-import data::codec::codec { Type };
+import data::codec::codec { Type, typeNamedKey };
+import data::intrinsics::intrinsics { MirIntrinsic };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, isStorageList, dropOf, swapRefRoot
+    Operand, Constant, Rvalue, isStorageListType, dropOf, swapRefRoot
 };
-import mir::support::support { beforeAngle, declaredName, runtimeTypeKey };
+import mir::support::support { declaredName, runtimeTypeKey };
 import mir::ownership::common {
     needsDropFast, boolAt, intAtDef, makeBools, makeInts,
     localSpan, intSetHas, operandLocal, successors, stmtDef, termDef,
@@ -12,7 +13,7 @@ import mir::ownership::common {
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
     OptIndex, typePureDropFast, stmtReadLocals, termReadLocals, rvalueHasMove,
-    localPosMap, blockPosMap, replaceStmtReadLocal, replaceTermReadLocal, isExternName,
+    localPosMap, blockPosMap, replaceStmtReadLocal, replaceTermReadLocal, isExternFn,
     safeSetBool, safeSetInt
 };
 
@@ -117,7 +118,7 @@ fn markConsumingRvalue(rv: &Rvalue, span: Int, readOnly: List<Bool>) -> List<Boo
         if l >= 0 && l < span { out.set(l, false); };
     } else if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
-        if lo.op = 4 || lo.op = 5 || lo.op = 6 || lo.op = 7 || lo.op = 8 || lo.op = 29 || lo.op = 33 || lo.op = 34 || lo.op = 36 || lo.op = 45 || lo.op = 86 || lo.op = 87 || lo.op = 90 {
+        if lo.op is MirIntrinsic::Push || lo.op is MirIntrinsic::Pop || lo.op is MirIntrinsic::Set || lo.op is MirIntrinsic::NewArray || lo.op is MirIntrinsic::NewBoxed || lo.op is MirIntrinsic::AddrWrite || lo.op is MirIntrinsic::AddrResize || lo.op is MirIntrinsic::AddrFree || lo.op is MirIntrinsic::UninitNew || lo.op is MirIntrinsic::FromList || lo.op is MirIntrinsic::Replace || lo.op is MirIntrinsic::SwapRef || lo.op is MirIntrinsic::SpawnTask {
             for o in &lo.args [{ affirm size(out) = span; }] {
                 l = operandLocal(o);
                 if l >= 0 && l < span { out.set(l, false); };
@@ -345,7 +346,7 @@ fn termModifiesOrMovesLocal(p: &Program, ix: &OptIndex, f: &Function, lpos: &Lis
 // Pass 1a (Win #5A): Forward `Peek t (Use (Copy src))` directly to `src` when `src` is undisturbed
 // (eliminates %l->%l copies created by inlining borrowed parameters and clone-to-peek).
 fn forwardPeekAliases(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
@@ -530,7 +531,7 @@ fn forwardPeekAliases(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
 // Pass 1b (Win #5B): Non-adjacent move/def coalescing + Call-temp-to-dest fusion
 fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
@@ -740,7 +741,7 @@ fn forwardMoveChains(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 // Pass 2 (Win #6A/B/C): Liveness-based Clone-to-Move (same-block non-adjacent Drop,
 // Call-continuation non-adjacent Drop, and same-block-as-def single-read cross-block Drop)
 fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
@@ -885,7 +886,7 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
 
 // Pass 3 (Win #6D): Cross-block (globally undisturbed) AND same-block live-range Clone-to-Peek
 fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
@@ -1064,13 +1065,11 @@ fn isConstListMakeBox(p: &Program, f: &Function, lpos: &List<Int>, dest: Int, rv
     dp = intAtDef(lpos, dest, 0 - 1);
     if dp < 0 || dp >= size(f.locals) { return false; };
     ty = get(&f.locals, dp).ty;
-    if !(ty is Type::TNamed) { return false; };
-    base = beforeAngle((ty as Type::TNamed).name);
-    return isStorageList(p, &base);
+    return isStorageListType(p, &ty);
 };
 
 fn elideReadOnlyLiterals(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
-    if isExternName(&f.name) || size(f.blocks) = 0 { return f; };
+    if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     span = localSpan(&f.locals);
     lpos = localPosMap(&f.locals, span);
     lf = analyzeLocalFlags(p, ix, &f, span, &lpos);
@@ -1118,7 +1117,7 @@ fn elideReadOnlyLiterals(p: &Program, ix: &OptIndex, f: Function) -> Function ~ 
                                             out.push(Statement::Peek { local: buf, rv: clone(a.rv) });
                                             out.push(Statement::Peek {
                                                 local: str,
-                                                rv: Rvalue::MakeData { name: clone(md.name), fields: clone(md.fields), values: [Operand::Copy { local: buf }] }
+                                                rv: Rvalue::MakeData { defId: md.defId, name: clone(md.name), fields: clone(md.fields), values: [Operand::Copy { local: buf }] }
                                             });
                                             dropRemoved = safeSetBool(dropRemoved, buf, true);
                                             dropRemoved = safeSetBool(dropRemoved, str, true);

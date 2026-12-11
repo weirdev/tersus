@@ -1,8 +1,9 @@
-import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbol, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol };
+import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
-import data::codec::codec { Size, Type };
-import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, isListMutation, listMutationArity, noOperand };
+import data::codec::codec { Size, Type, typeNamedKey };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity };
+import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 
 // Goes to the overflow block when the flag is set, and carries on in a new block otherwise
 fn stopOn(g: Gen, flag: &String) -> Gen [{ }] [{ }] {
@@ -35,13 +36,12 @@ fn roundsTheOtherWay(g: Gen, r: &String, divisor: &String) -> Gen [{ }] [{ }] {
     return ins(g3, "c", "and i1 ".then(nonZero).then(", ").then(differ));
 };
 
-// The comparison of a relation: 5 eq, 6 noteq, 7 lt, 8 lteq, 9 gt, 10 gteq
-fn predicate(op: Int) -> String [{ }] [{ }] {
-    if op = 5 { return "eq"; };
-    if op = 6 { return "ne"; };
-    if op = 7 { return "slt"; };
-    if op = 9 { return "sgt"; };
-    if op = 8 { return "sle"; };
+fn predicate(op: MirBinOp) -> String [{ }] [{ }] {
+    if op is MirBinOp::Eq { return "eq"; };
+    if op is MirBinOp::NotEq { return "ne"; };
+    if op is MirBinOp::Lt { return "slt"; };
+    if op is MirBinOp::Gt { return "sgt"; };
+    if op is MirBinOp::LtEq { return "sle"; };
     return "sge";
 };
 
@@ -56,18 +56,16 @@ fn toWord(g: Gen, t: &Type, value: &String) -> Gen [{ }] [{ }] {
     return ins(g, "w", "ptrtoint ptr ".then(value).then(" to i64"));
 };
 
-// The binary operations: 0 add, 1 sub, 2 mul, 3 div, 4 mod, 5..10 relations,
-// 11 add_nsw, 12 sub_nsw, 13 mul_nsw, 14 udiv, 15 urem; the value is in `last`
-fn binary(g: Gen, cx: &Ctx, op: Int, ty: &Type, x: &String, y: &String) -> Gen ~ {
-    if op = 0 { return checked(g, "sadd", x, y); };
-    if op = 1 { return checked(g, "ssub", x, y); };
-    if op = 2 { return checked(g, "smul", x, y); };
-    if op = 11 { return ins(g, "r", "add nsw i64 ".then(x).then(", ").then(y)); };
-    if op = 12 { return ins(g, "r", "sub nsw i64 ".then(x).then(", ").then(y)); };
-    if op = 13 { return ins(g, "r", "mul nsw i64 ".then(x).then(", ").then(y)); };
-    if op = 14 { return ins(g, "q", "udiv i64 ".then(x).then(", ").then(y)); };
-    if op = 15 { return ins(g, "r", "urem i64 ".then(x).then(", ").then(y)); };
-    if op = 3 {
+fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> Gen ~ {
+    if op is MirBinOp::Add { return checked(g, "sadd", x, y); };
+    if op is MirBinOp::Sub { return checked(g, "ssub", x, y); };
+    if op is MirBinOp::Mul { return checked(g, "smul", x, y); };
+    if op is MirBinOp::AddNsw { return ins(g, "r", "add nsw i64 ".then(x).then(", ").then(y)); };
+    if op is MirBinOp::SubNsw { return ins(g, "r", "sub nsw i64 ".then(x).then(", ").then(y)); };
+    if op is MirBinOp::MulNsw { return ins(g, "r", "mul nsw i64 ".then(x).then(", ").then(y)); };
+    if op is MirBinOp::UDiv { return ins(g, "q", "udiv i64 ".then(x).then(", ").then(y)); };
+    if op is MirBinOp::URem { return ins(g, "r", "urem i64 ".then(x).then(", ").then(y)); };
+    if op is MirBinOp::Div {
         // the one quotient that does not fit, which sdiv does not define
         g1 = ins(g, "c", "icmp eq i64 ".then(x).then(", ").then(intMin()));
         isMin = clone(g1.last);
@@ -87,7 +85,7 @@ fn binary(g: Gen, cx: &Ctx, op: Int, ty: &Type, x: &String, y: &String) -> Gen ~
         lower = clone(g8.last);
         return ins(g8, "q", "select i1 ".then(adjust).then(", i64 ").then(lower).then(", i64 ").then(q));
     };
-    if op = 4 {
+    if op is MirBinOp::Mod {
         // x % -1 is 0, and srem does not define it for the smallest Int
         g1 = ins(g, "c", "icmp eq i64 ".then(y).then(", -1"));
         isMinusOne = clone(g1.last);
@@ -108,16 +106,15 @@ fn binary(g: Gen, cx: &Ctx, op: Int, ty: &Type, x: &String, y: &String) -> Gen ~
 };
 
 // An element of an array that is a word, or its length
-fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, os: &List<Operand>) -> Gen ~ {
+fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, os: &List<Operand>) -> Gen ~ {
     n = size(os);
-    // 0 length, 1 first, 2 last, 3 get, 6 set
-    if op = 0 && n = 1 { return arrayLength(g, f, get(os, 0)); };
-    if op = 1 && n = 1 {
+    if op is MirIntrinsic::Length && n = 1 { return arrayLength(g, f, get(os, 0)); };
+    if op is MirIntrinsic::First && n = 1 {
         g1 = arrayPtr(g, cx, f, destType, get(os, 0));
         base = clone(g1.last);
         return loadAt(g1, destType, base);
     };
-    if op = 2 && n = 1 {
+    if op is MirIntrinsic::Last && n = 1 {
         g1 = arrayLength(g, f, get(os, 0));
         length = clone(g1.last);
         g2 = lastIndex(g1, length);
@@ -128,7 +125,7 @@ fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, os: &List
         p = clone(g4.last);
         return loadAt(g4, destType, p);
     };
-    if op = 3 && n = 2 {
+    if op is MirIntrinsic::Get && n = 2 {
         g1 = arrayPtr(g, cx, f, destType, get(os, 0));
         base = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(os, 1));
@@ -169,35 +166,33 @@ fn slotAddress(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen 
 
 // The operations on addresses (POINTERS.md), whose permissions are erased: an address is an LLVM ptr,
 // the memory of an allocation is slots of the bytes of a value of the type one after another, and the runtime allocates, resizes and frees.
-fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &List<Operand>) -> Gen ~ {
+fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = size(args);
-    // 22 addrNull, 23 addrOffset, 24 addrCast, 25 addrToInt, 26 addrFromInt, 27 addrAlloc, 28 addrGet, 29 addrWrite, 30 addrTake, 31 addrDropValue, 32 addrDropRange,
-    // 33 addrResize, 34 addrFree, 72 addrCopy
-    if op = 22 && n = 0 { return giving(g, "null"); };
-    if op = 23 && n = 2 { return slotAddress(g, cx, f, get(args, 0), get(args, 1)); };
-    if op = 24 && n = 1 {
+    if op is MirIntrinsic::AddrNull && n = 0 { return giving(g, "null"); };
+    if op is MirIntrinsic::AddrOffset && n = 2 { return slotAddress(g, cx, f, get(args, 0), get(args, 1)); };
+    if op is MirIntrinsic::AddrCast && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { clone(destType) };
         return operandValue(g, cx, f, srcTy, get(args, 0));
     };
-    if op = 25 && n = 1 {
+    if op is MirIntrinsic::AddrToInt && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
         g1 = operandValue(g, cx, f, srcTy, get(args, 0));
         return ins(g1, "ai", "ptrtoint ptr ".then(clone(g1.last)).then(" to i64"));
     };
-    if op = 26 && n = 1 {
+    if op is MirIntrinsic::AddrFromInt && n = 1 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         return ins(g1, "ap", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
     };
-    if op = 27 && n = 1 {
+    if op is MirIntrinsic::AddrAlloc && n = 1 {
         if !(destType is Type::TAddr) { return failG(g, "Addr::alloc gives an address"); };
         bytes = bytesIn(cx, Box::unbox((destType as Type::TAddr).inner));
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         x = clone(g1.last);
         return ins(g1, "m", "call ptr @tersus_addr_alloc(i64 ".then(x).then(", i64 ").then(showInt(bytes)).then(")"));
     };
-    if op = 33 && n = 2 {
+    if op is MirIntrinsic::AddrResize && n = 2 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
         bytes = bytesIn(cx, e.ty);
@@ -208,14 +203,14 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &Li
         x = clone(g2.last);
         return ins(g2, "m", "call ptr @tersus_addr_resize(ptr ".then(a).then(", i64 ").then(x).then(", i64 ").then(showInt(bytes)).then(")"));
     };
-    if op = 34 && n = 1 {
+    if op is MirIntrinsic::AddrFree && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
         g1 = operandValue(g, cx, f, srcTy, get(args, 0));
         a = clone(g1.last);
         return giving(emit(g1, "call void @tersus_addr_free(ptr ".then(a).then(")")), "0");
     };
-    if op = 72 && n = 5 {
+    if op is MirIntrinsic::AddrCopy && n = 5 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
         bytes = bytesIn(cx, e.ty);
@@ -233,12 +228,12 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &Li
         nb = clone(g4.last);
         return giving(emit(g4, "call void @llvm.memcpy.p0.p0.i64(ptr ".then(dstP).then(", ptr ").then(srcP).then(", i64 ").then(nb).then(", i1 false)")), "0");
     };
-    if (op = 28 || op = 30) && n = 2 {
+    if (op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrTake) && n = 2 {
         g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
         p = clone(g1.last);
         return loadAt(g1, destType, p);
     };
-    if op = 29 && n = 3 {
+    if op is MirIntrinsic::AddrWrite && n = 3 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
         g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
@@ -249,7 +244,7 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &Li
         if isAggregate(e.ty) { return giving(copyWords(g2, at, value, bytes), "0"); };
         return giving(storeAt(g2, e.ty, at, value), "0");
     };
-    if op = 31 && n = 2 {
+    if op is MirIntrinsic::AddrDropValue && n = 2 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
             if !ownsIn(cx, e.ty) { return giving(g, "0"); };
@@ -258,7 +253,7 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: Int, args: &Li
         g2 = descriptor(g1, cx, e.ty);
         return giving(emit(g2, "call void ".then(dropSymbol(&cx.types, e.ty)).then("(ptr ").then(at).then(")")), "0");
     };
-    if op = 32 && n = 3 {
+    if op is MirIntrinsic::AddrDropRange && n = 3 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, "Not an address"); };
             if !ownsIn(cx, e.ty) { return giving(g, "0"); };
@@ -338,16 +333,16 @@ fn fenceOrdText(k: Int) -> String [{ }] [{ }] {
     return "seq_cst";
 };
 
-fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operand>) -> Gen ~ {
+fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = size(args);
-    if op = 76 && n = 2 {
+    if op is MirIntrinsic::AtomicLoad32 && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         ord = loadOrdText(constIntOr(get(args, 1), 4));
         g2 = ins(g1, "ap", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
         g3 = ins(g2, "al", "load atomic i32, ptr ".then(clone(g2.last)).then(" ").then(ord).then(", align 4"));
         return ins(g3, "az", "zext i32 ".then(clone(g3.last)).then(" to i64"));
     };
-    if op = 77 && n = 3 {
+    if op is MirIntrinsic::AtomicStore32 && n = 3 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -358,7 +353,7 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g4 = ins(g3, "at", "trunc i64 ".then(v).then(" to i32"));
         return giving(emit(g4, "store atomic i32 ".then(clone(g4.last)).then(", ptr ").then(p).then(" ").then(ord).then(", align 4")), "0");
     };
-    if op = 78 && n = 4 {
+    if op is MirIntrinsic::AtomicRmw32 && n = 4 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         opName = rmwOpText(constIntOr(get(args, 1), 0));
@@ -371,7 +366,7 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g5 = ins(g4, "ar", "atomicrmw ".then(opName).then(" ptr ").then(p).then(", i32 ").then(clone(g4.last)).then(" ").then(ord).then(", align 4"));
         return ins(g5, "az", "zext i32 ".then(clone(g5.last)).then(" to i64"));
     };
-    if op = 79 && n = 5 {
+    if op is MirIntrinsic::AtomicCmpXchg32 && n = 5 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -392,13 +387,13 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g8 = ins(g7, "co", "extractvalue { i32, i1 } ".then(clone(g7.last)).then(", 0"));
         return ins(g8, "az", "zext i32 ".then(clone(g8.last)).then(" to i64"));
     };
-    if op = 80 && n = 2 {
+    if op is MirIntrinsic::AtomicLoad64 && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         ord = loadOrdText(constIntOr(get(args, 1), 4));
         g2 = ins(g1, "ap", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
         return ins(g2, "al", "load atomic i64, ptr ".then(clone(g2.last)).then(" ").then(ord).then(", align 8"));
     };
-    if op = 81 && n = 3 {
+    if op is MirIntrinsic::AtomicStore64 && n = 3 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -407,7 +402,7 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g3 = ins(g2, "ap", "inttoptr i64 ".then(a).then(" to ptr"));
         return giving(emit(g3, "store atomic i64 ".then(v).then(", ptr ").then(clone(g3.last)).then(" ").then(ord).then(", align 8")), "0");
     };
-    if op = 82 && n = 4 {
+    if op is MirIntrinsic::AtomicRmw64 && n = 4 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         opName = rmwOpText(constIntOr(get(args, 1), 0));
@@ -417,7 +412,7 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g3 = ins(g2, "ap", "inttoptr i64 ".then(a).then(" to ptr"));
         return ins(g3, "ar", "atomicrmw ".then(opName).then(" ptr ").then(clone(g3.last)).then(", i64 ").then(v).then(" ").then(ord).then(", align 8"));
     };
-    if op = 83 && n = 5 {
+    if op is MirIntrinsic::AtomicCmpXchg64 && n = 5 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -432,33 +427,36 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operan
         g5 = ins(g4, "cx", "cmpxchg ptr ".then(clone(g4.last)).then(", i64 ").then(e).then(", i64 ").then(d).then(" ").then(okOrd).then(" ").then(failOrd).then(", align 8"));
         return ins(g5, "co", "extractvalue { i64, i1 } ".then(clone(g5.last)).then(", 0"));
     };
-    if op = 84 && n = 1 {
+    if op is MirIntrinsic::AtomicFence && n = 1 {
         k = constIntOr(get(args, 0), 4);
         if k = 0 { return giving(g, "0"); };
         return giving(emit(g, "fence ".then(fenceOrdText(k))), "0");
     };
-    if op = 85 && n = 0 {
+    if op is MirIntrinsic::SpinHint && n = 0 {
         return giving(emit(g, "call void asm sideeffect \"\", \"~{memory}\"()"), "0");
     };
     return failG(g, "Native code does not support this atomic intrinsic");
 };
 
-fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Operand>) -> Gen ~ {
-    if op >= 76 && op <= 85 { return atomicIntrinsicOp(g, cx, f, op, args); };
+fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+    if op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint {
+        return atomicIntrinsicOp(g, cx, f, op, args);
+    };
     n = size(args);
-    if op >= 55 && op <= 59 && n = 2 {
+    if (op is MirIntrinsic::BitAnd || op is MirIntrinsic::BitOr || op is MirIntrinsic::BitXor || op is MirIntrinsic::Shl || op is MirIntrinsic::Lshr) && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         x = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
         y = clone(g2.last);
         instr = "and";
-        if op = 56 { instr = "or"; };
-        if op = 57 { instr = "xor"; };
-        if op = 58 { instr = "shl"; };
-        if op = 59 { instr = "lshr"; };
+        if op is MirIntrinsic::BitOr { instr = "or"; };
+        if op is MirIntrinsic::BitXor { instr = "xor"; };
+        if op is MirIntrinsic::Shl { instr = "shl"; };
+        if op is MirIntrinsic::Lshr { instr = "lshr"; };
         return ins(g2, "bw", instr.then(" i64 ").then(x).then(", ").then(y));
     };
-    if op >= 60 && op <= 66 && n = op - 59 {
+    scArity = syscallArity(op);
+    if scArity > 0 && n = scArity {
         cur = g;
         argList = "";
         i = 0;
@@ -471,15 +469,15 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Opera
         };
         return ins(cur, "sc", "call i64 asm sideeffect \"syscall\", \"".then(syscallConstraints(n)).then("\"(").then(argList).then(")"));
     };
-    if op = 67 && n = 0 {
+    if op is MirIntrinsic::RuntimeState && n = 0 {
         return ins(g, "rt", "ptrtoint ptr @tersus_rt_state to i64");
     };
-    if op = 68 && n = 1 {
+    if op is MirIntrinsic::RawLoadInt && n = 1 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         g2 = ins(g1, "rp", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
         return ins(g2, "rv", "load i64, ptr ".then(clone(g2.last)));
     };
-    if op = 69 && n = 2 {
+    if op is MirIntrinsic::RawStoreInt && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -487,13 +485,13 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Opera
         g3 = ins(g2, "rp", "inttoptr i64 ".then(a).then(" to ptr"));
         return giving(emit(g3, "store i64 ".then(v).then(", ptr ").then(clone(g3.last))), "0");
     };
-    if op = 70 && n = 1 {
+    if op is MirIntrinsic::RawLoadByte && n = 1 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         g2 = ins(g1, "rp", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
         g3 = ins(g2, "rb", "load i8, ptr ".then(clone(g2.last)));
         return ins(g3, "rz", "zext i8 ".then(clone(g3.last)).then(" to i64"));
     };
-    if op = 71 && n = 2 {
+    if op is MirIntrinsic::RawStoreByte && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TByte, get(args, 1));
@@ -503,7 +501,7 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Opera
         g4 = ins(g3, "rtb", "trunc i64 ".then(v).then(" to i8"));
         return giving(emit(g4, "store i8 ".then(clone(g4.last)).then(", ptr ").then(p)), "0");
     };
-    if op = 88 && n = 3 {
+    if op is MirIntrinsic::ThreadSpawn && n = 3 {
         fnTy = Type::TFn { args: [Type::TInt], ret: Box::new(Type::TInt) };
         g1 = operandValue(g, cx, f, &fnTy, get(args, 0));
         entry = clone(g1.last);
@@ -513,7 +511,7 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: Int, args: &List<Opera
         mode = clone(g3.last);
         return ins(g3, "th", "call i64 @tersus_thread_spawn(ptr ".then(entry).then(", i64 ").then(arg).then(", i64 ").then(mode).then(")"));
     };
-    if op = 89 && n = 2 {
+    if op is MirIntrinsic::ThreadJoin && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         handle = clone(g1.last);
         g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -532,7 +530,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         g1 = descriptor(g, cx, ty.ty);
         g1 = ins(g1, "env", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(24 + bytes)).then(")"));
         env = clone(g1.last);
-        g1 = emit(g1, "store ptr ".then(functionSymbol(pack.thunk)).then(", ptr ").then(env));
+        g1 = emit(g1, "store ptr ".then(functionSymbolIn(cx, pack.thunk)).then(", ptr ").then(env));
         g1 = ins(g1, "drop", "getelementptr ptr, ptr ".then(env).then(", i64 1"));
         drop = "null";
         if ownsIn(cx, ty.ty) { drop = dropSymbol(cx.types, ty.ty); };
@@ -574,23 +572,21 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         op = (rv as Rvalue::ListOp).op;
         args = (rv as Rvalue::ListOp).args;
         n = size(args);
-        // 10 writeByte, 11 writeError, 12 readByte, 13 argCount, 14 argByte, 15 pathByte, 16 fileLoad, 17 fileByte, 18 storeByte, 19 fileStore, 20 toByte, 21 fromByte,
-        // 22 to 34 the operations on addresses
-        if (op >= 22 && op <= 34) || op = 72 { return addressOp(g, cx, f, destType, op, args); };
-        // 35 uninitEmpty, 36 uninitNew, 37 uninitGet, 38 uninitTake, 39 uninitDiscard: an Uninit<T> is a T (an empty one is a T that is 0)
-        if op = 35 && n = 0 {
+        if op is MirIntrinsic::AddrNull || op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy {
+            return addressOp(g, cx, f, destType, op, args);
+        };
+        if op is MirIntrinsic::UninitEmpty && n = 0 {
             g1 = typeText(g, destType);
             t = clone(g1.last);
             return giving(g1, zeroOf(t));
         };
-        if (op = 36 || op = 37 || op = 38) && n = 1 { return operandValue(g, cx, f, destType, get(args, 0)); };
-        if op = 39 && n = 1 { return giving(g, "0"); };
-        // 40 to 44 an Int as a fixed-width integer: the same number in a register
-        if op >= 40 && op <= 44 && n = 1 { return operandValue(g, cx, f, Type::TInt, get(args, 0)); };
-        // 55 to 71, 76 to 85, and 88 to 89 explicit machine/kernel/thread intrinsics
-        if (op >= 55 && op <= 71) || (op >= 76 && op <= 85) || op = 88 || op = 89 { return machineIntrinsicOp(g, cx, f, op, args); };
-        // 91 joinTask returning a scalar T
-        if op = 91 && n = 2 {
+        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 { return operandValue(g, cx, f, destType, get(args, 0)); };
+        if op is MirIntrinsic::UninitDiscard && n = 1 { return giving(g, "0"); };
+        if (op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32) && n = 1 { return operandValue(g, cx, f, Type::TInt, get(args, 0)); };
+        if op is MirIntrinsic::BitAnd || op is MirIntrinsic::BitOr || op is MirIntrinsic::BitXor || op is MirIntrinsic::Shl || op is MirIntrinsic::Lshr || syscallArity(op) > 0 || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin {
+            return machineIntrinsicOp(g, cx, f, op, args);
+        };
+        if op is MirIntrinsic::JoinTask && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
             h = clone(g1.last);
             g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(destType)) }, get(args, 1));
@@ -601,31 +597,31 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             g5 = emit(g4, "call void @tersus_addr_free(ptr ".then(s).then(")"));
             return giving(g5, val);
         };
-        if op = 12 && n = 0 { return ins(g, "r", "call i64 @tersus_readByte()"); };
-        if op = 16 && n = 0 { return ins(g, "l", "call i64 @tersus_fileLoad()"); };
-        if op = 19 && n = 0 { return ins(g, "t", "call i64 @tersus_fileStore()"); };
-        if op = 13 && n = 0 { return ins(g, "n", "call i64 @tersus_argCount()"); };
+        if op is MirIntrinsic::ReadByte && n = 0 { return ins(g, "r", "call i64 @tersus_readByte()"); };
+        if op is MirIntrinsic::FileLoad && n = 0 { return ins(g, "l", "call i64 @tersus_fileLoad()"); };
+        if op is MirIntrinsic::FileStore && n = 0 { return ins(g, "t", "call i64 @tersus_fileStore()"); };
+        if op is MirIntrinsic::ArgCount && n = 0 { return ins(g, "n", "call i64 @tersus_argCount()"); };
         if n = 1 {
             a = get(args, 0);
-            if op = 15 || op = 18 || op = 11 || op = 10 || op = 21 {
+            if op is MirIntrinsic::PathByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteByte || op is MirIntrinsic::FromByte {
                 g1 = operandValue(g, cx, f, Type::TByte, a);
-                if op = 21 { return g1; };
+                if op is MirIntrinsic::FromByte { return g1; };
                 x = clone(g1.last);
                 callText = "call i64 @tersus_pathByte(i64 ";
                 base = "p";
-                if op = 18 { callText = "call i64 @tersus_storeByte(i64 "; base = "s"; };
-                if op = 11 { callText = "call i64 @tersus_writeError(i64 "; base = "e"; };
-                if op = 10 { callText = "call i64 @tersus_writeByte(i64 "; base = "w"; };
+                if op is MirIntrinsic::StoreByte { callText = "call i64 @tersus_storeByte(i64 "; base = "s"; };
+                if op is MirIntrinsic::WriteError { callText = "call i64 @tersus_writeError(i64 "; base = "e"; };
+                if op is MirIntrinsic::WriteByte { callText = "call i64 @tersus_writeByte(i64 "; base = "w"; };
                 return ins(g1, base, callText.then(x).then(")"));
             };
-            if op = 17 {
+            if op is MirIntrinsic::FileByte {
                 g1 = operandValue(g, cx, f, Type::TInt, a);
                 x = clone(g1.last);
                 return ins(g1, "f", "call i64 @tersus_fileByte(i64 ".then(x).then(")"));
             };
-            if op = 20 { return operandValue(g, cx, f, Type::TInt, a); };
+            if op is MirIntrinsic::ToByte { return operandValue(g, cx, f, Type::TInt, a); };
         };
-        if op = 14 && n = 2 {
+        if op is MirIntrinsic::ArgByte && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
             x = clone(g1.last);
             g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -796,23 +792,23 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         arr = sizedArray(ty);
         // 7 newArray, 8 newBoxed, 9 newEmptyBoxed, 6 set, 3 get, 1 first, 2 last, 28 addrGet, 30 addrTake
         // (an Uninit of a value held inline: an empty one is the words cleared, and the others the value as it is)
-        if op = 35 && n = 0 {
+        if op is MirIntrinsic::UninitEmpty && n = 0 {
             g1 = freeOld(g, cx, dropsOld, ty, dest);
             return zeroWords(g1, target, bytes);
         };
-        if (op = 36 || op = 37 || op = 38) && n = 1 {
+        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 {
             g1 = operandAddress(g, cx, f, ty, get(args, 0));
             src = clone(g1.last);
             return fromPart(g1, cx, dropsOld, ty, dest, src);
         };
         // (the value held inline in a slot of memory, which is read or taken: the slot is empty after, which only the permission says)
-        if (op = 28 || op = 30) && n = 2 {
+        if (op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrTake) && n = 2 {
             g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
             at = clone(g1.last);
             return fromPart(g1, cx, dropsOld, ty, dest, at);
         };
         // Array::fromList: the elements of the list move into the array, and only the buffer of the list is freed when cap > 0
-        if op = 45 && n = 1 && ty is Type::TArray && get(args, 0) is Operand::Move {
+        if op is MirIntrinsic::FromList && n = 1 && ty is Type::TArray && get(args, 0) is Operand::Move {
             o = get(args, 0);
             l = (o as Operand::Move).local;
             elem = clone(Box::unbox((ty as Type::TArray).elem));
@@ -843,7 +839,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g14 = emit(g13, "br label %".then(flDone));
             return label(g14, flDone);
         };
-        if op = 7 && n = 2 && arr.ok {
+        if op is MirIntrinsic::NewArray && n = 2 && arr.ok {
             // (an array that owns something is made in room of its own, then what the destination held is freed and the elements move in)
             if dropsOld && owns {
                 g1 = entryTemp(g, (bytes + 7) / 8);
@@ -854,7 +850,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             };
             return fillElements(g, cx, f, target, arr.elem, showInt(arr.length), true, arr.length, get(args, 1));
         };
-        if op = 6 && n = 3 && arr.ok {
+        if op is MirIntrinsic::Set && n = 3 && arr.ok {
             // (an array that owns something is moved to room of its own first, and what the destination held is freed)
             g1 = operandAddress(g, cx, f, ty, get(args, 0));
             src = clone(g1.last);
@@ -867,9 +863,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g6 = dropElement(g5, cx, arr.elem, target, index);
             return writeElement(g6, cx, arr.elem, target, index, value);
         };
-        if op = 86 && n = 3 {
+        if op is MirIntrinsic::Replace && n = 3 {
             if !(ty is Type::TNamed) { return failG(g, "replace destination is not a pair"); };
-            k = constructorG(g, cx, (ty as Type::TNamed).name);
+            k = constructorG(g, cx, typeNamedKey(&ty));
             if size(k.g.error.bytes) > 0 { return k.g; };
             ctor = ctorAt(cx, k.i);
             if size(ctor.fields) != 2 { return failG(k.g, "replace destination is not a pair"); };
@@ -904,7 +900,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return copyWords(g11, target, room, bytes);
         };
         // an element that is a value held inline, of an array or of a list
-        if op = 90 && n = 2 {
+        if op is MirIntrinsic::SpawnTask && n = 2 {
             if !(ty is Type::TNamed) { return failG(g, "thread spawn destination is not a pair"); };
             a0 = get(args, 0);
             if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CFn) {
@@ -914,7 +910,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             idx = sigIndex(cx, callee);
             if idx < 0 || idx >= size(cx.sigs) { return failG(g, "thread spawn refers to unknown callee"); };
             sig = get(cx.sigs, idx);
-            k = constructorG(g, cx, (ty as Type::TNamed).name);
+            k = constructorG(g, cx, typeNamedKey(&ty));
             if size(k.g.error.bytes) > 0 { return k.g; };
             ctor = ctorAt(cx, k.i);
             if size(ctor.fields) != 2 { return failG(k.g, "thread spawn destination is not a pair"); };
@@ -956,7 +952,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             p1 = clone(g11.last);
             return emit(g11, "store ptr ".then(slotPtr).then(", ptr ").then(p1));
         };
-        if op = 91 && n = 2 {
+        if op is MirIntrinsic::JoinTask && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
             h = clone(g1.last);
             g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(ty)) }, get(args, 1));
@@ -966,19 +962,19 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g5 = copyWords(g4, target, s, bytes);
             return emit(g5, "call void @tersus_addr_free(ptr ".then(s).then(")"));
         };
-        if op = 3 && n = 2 {
+        if op is MirIntrinsic::Get && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 1));
             index = clone(g1.last);
             g2 = elementOf(g1, cx, f, ty, get(args, 0), index);
             p = clone(g2.last);
             return fromPart(g2, cx, dropsOld, ty, dest, p);
         };
-        if op = 1 && n = 1 {
+        if op is MirIntrinsic::First && n = 1 {
             g1 = elementOf(g, cx, f, ty, get(args, 0), "0");
             p = clone(g1.last);
             return fromPart(g1, cx, dropsOld, ty, dest, p);
         };
-        if op = 2 && n = 1 {
+        if op is MirIntrinsic::Last && n = 1 {
             g1 = arrayLength(g, f, get(args, 0));
             length = clone(g1.last);
             g2 = lastIndex(g1, length);
@@ -1192,9 +1188,9 @@ fn cloneInto(g: Gen, cx: &Ctx, f: &Function, dest: Int, destType: &Type, o: &Ope
     return cloneValue(g, cx, f.name, destType, slot(dest), source);
 };
 
-fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, op: Int, args: &List<Operand>) -> Gen ~ {
+fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = listMutationArity(op);
-    if op = 74 && size(args) = 2 && ty is Type::TArray {
+    if op is MirIntrinsic::SetMut && size(args) = 2 && ty is Type::TArray {
         arr = sizedArray(ty);
         if !arr.ok { return failG(g, "mutable array set requires a sized array"); };
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
@@ -1236,14 +1232,14 @@ fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, o
     };
     if isRegAggregate(cx, ty) {
         rt = regAggregateText(cx, ty);
-        cur = ins(cur, "mr", "call ".then(rt).then(" ").then(functionSymbol(target)).then("(").then(callArgs).then(")"));
+        cur = ins(cur, "mr", "call ".then(rt).then(" ").then(functionSymbolIn(cx, target)).then("(").then(callArgs).then(")"));
         res = clone(cur.last);
         return emit(cur, "store ".then(rt).then(" ").then(res).then(", ptr ").then(place));
     };
     // The helper consumes the old header. Its noalias return slot cannot overlap that input.
     cur = entryTemp(cur, slotsIn(cx, ty));
     result = clone(cur.last);
-    cur = emit(cur, "call void ".then(functionSymbol(target)).then("(ptr ").then(result).then(", ").then(callArgs).then(")"));
+    cur = emit(cur, "call void ".then(functionSymbolIn(cx, target)).then("(ptr ").then(result).then(", ").then(callArgs).then(")"));
     return copyWords(cur, place, result, bytesIn(cx, ty));
 };
 
@@ -1305,7 +1301,7 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
         if size(g1.error.bytes) > 0 { return g1; };
         addr = clone(g1.last);
         ty = assignRefType(cx, f, root, steps);
-        if rv2 is Rvalue::ListOp && isListMutation((rv2 as Rvalue::ListOp).op) {
+        if rv2 is Rvalue::ListOp && isListMutationIntrinsic((rv2 as Rvalue::ListOp).op) {
             op = rv2 as Rvalue::ListOp;
             return emitListMutation(g1, cx, f, &ty, &addr, op.op, op.args);
         };
@@ -1333,7 +1329,7 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
     if !lt.ok { return failG(g, "Undeclared local ".then(showInt(dest))); };
     returned = entry && dest = 0 && !peek;
     // (a dissolve, told apart from Uninit::empty() as mir::ownership::common's dissolvedLocal says: what it takes apart is never read or dropped again)
-    if peek && rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 35 && size((rv as Rvalue::ListOp).args) = 0 { return g; };
+    if peek && rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::UninitEmpty && size((rv as Rvalue::ListOp).args) = 0 { return g; };
     if peek {
         if isAggregate(lt.ty) { return assignAggregate(g, cx, f, true, dest, lt.ty, rv); };
         g1 = rvalue(g, cx, f, lt.ty, rv);
@@ -1347,7 +1343,7 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
         if returned { return emit(g1, "store i1 true, ptr %returned"); };
         return g1;
     };
-    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op = 87 {
+    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef {
         return emitSwapRef(g, cx, entry, f, dest, lt.ty, (rv as Rvalue::ListOp).args);
     };
     if isAggregate(lt.ty) {

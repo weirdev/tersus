@@ -1,8 +1,43 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
+import data::meta::meta { Span };
+import data::defs::defs { DefEntry };
 import data::codec::codec { FnContract, Token, catStrings, countAt, fnClausesAt, namesAt, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan };
 import elaborate::out { typeTokenText };
-import elaborate::calls { teHead };
+import elaborate::calls { BoundCallInfo, teHead };
+
+struct DefState {
+    pub unitPkg: String,
+    pub unitModu: String,
+    pub traitWrappers: HashSet<String>,
+    pub traitStubs: HashSet<String>,
+    pub traitImplFns: HashSet<String>,
+    pub closureThunks: HashSet<String>,
+    pub closureStructs: HashSet<String>,
+    pub fnOwnerName: HashMap<String, String>,
+    pub fnTraitName: HashMap<String, String>,
+    pub fnTargetName: HashMap<String, String>,
+    pub boundCalls: HashMap<String, BoundCallInfo>,
+    pub importedDefs: HashMap<String, DefEntry>,
+};
+impl Clone for DefState { };
+
+fn emptyDefState() -> DefState ~ {
+    return DefState {
+        unitPkg: "",
+        unitModu: "",
+        traitWrappers: HashSet::new(),
+        traitStubs: HashSet::new(),
+        traitImplFns: HashSet::new(),
+        closureThunks: HashSet::new(),
+        closureStructs: HashSet::new(),
+        fnOwnerName: HashMap::new(),
+        fnTraitName: HashMap::new(),
+        fnTargetName: HashMap::new(),
+        boundCalls: HashMap::new(),
+        importedDefs: HashMap::new(),
+    };
+};
 
 // A type. kind: 0 Int, 1 Byte, 2 Bool, 3 a word (flag signed, n bits), 4 a named type (name, args: its arguments,
 // a size kind among them an ArgSize), 5 a variant (name), 6 an array (args: element, size), 7 Addr, 8 Block,
@@ -174,8 +209,12 @@ struct St {
     pub traitFns: HashMap<String, List<Int>>,
     pub traitParams: HashMap<String, List<String>>,
     pub traitSelf: List<Int>,
-    pub traitWrappers: HashSet<String>,
+    pub defState: DefState,
     pub declAttrs: HashMap<String, List<DeclAttr>>,
+    pub declSpans: HashMap<String, Span>,
+    pub oldParams: HashMap<String, Int>,
+    pub curLine: Int,
+    pub curCol: Int,
     pub derivedFns: List<String>,
     pub inTrait: Bool,
     pub assoc: HashMap<String, List<String>>,
@@ -303,8 +342,12 @@ fn copyState(st: &St) -> St ~ {
         traitFns: clone(st.traitFns),
         traitParams: clone(st.traitParams),
         traitSelf: clone(st.traitSelf),
-        traitWrappers: clone(st.traitWrappers),
+        defState: clone(st.defState),
         declAttrs: clone(st.declAttrs),
+        declSpans: clone(st.declSpans),
+        oldParams: clone(st.oldParams),
+        curLine: st.curLine,
+        curCol: st.curCol,
         derivedFns: clone(st.derivedFns),
         inTrait: clone(st.inTrait),
         assoc: clone(st.assoc),
@@ -921,21 +964,7 @@ fn sizeText(st: &St, t: Int, deep: Bool) -> String ~ {
     return catStrings("_", intText(x.n));
 };
 
-fn isLowerByte(c: Int) -> Bool ~ { return c >= 97 && c <= 122; };
 fn isUpperByte(c: Int) -> Bool ~ { return c >= 65 && c <= 90; };
-
-// Whether a name is bare and starts with a small letter (Types.bareLower)
-fn bareLower(name: &String) -> Bool ~ {
-    n = size(name.bytes);
-    if n = 0 || !isLowerByte(toInt(get(name.bytes, 0))) { return false; };
-    i = 1;
-    while i < n [{ affirm i >= 1; affirm n = size(name.bytes); }] shrinks n - i {
-        c = toInt(get(name.bytes, i));
-        if !(isLowerByte(c) || isUpperByte(c) || (c >= 48 && c <= 57)) { return false; };
-        i = i + 1;
-    };
-    return true;
-};
 
 // A parameter that starts with a capital letter is a type, and any other is a size
 fn isTypeName(name: &String) -> Bool ~ {
@@ -1030,7 +1059,6 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
     if k = 2 { return "Bool"; };
     if k = 3 { return wordName(x.flag, x.n); };
     if k = 4 {
-        if size(x.args) = 0 && bareLower(&x.name) { return catStrings("`", x.name); };
         return instanceText(st, r, deep);
     };
     if k = 5 { return clone(x.name); };

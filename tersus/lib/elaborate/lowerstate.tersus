@@ -1,9 +1,60 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
-import data::codec::codec { Size, Token, Type, sizeAt, typeAt, wordAt, tokenize, boxedClosureKey };
+import data::codec::codec { GenericArg, ParamKind, Size, Token, Type, paramKindText, tokenize, boxedClosureKey };
+import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta };
+import data::defs::defs { DefEntry };
 import elaborate::out { quotedName };
-import parser::syntax::syntax as ps;
-import elaborate::state { fnContractSuffix, fnNameWithContract, intText };
+import elaborate::calls { BoundCallInfo };
+import elaborate::state { DeclAttr, fnContractSuffix, fnNameWithContract, intText };
+
+struct UnitMeta {
+    pub pkg: String,
+    pub modu: String,
+    pub declAttrs: HashMap<String, List<MirAttr>>,
+    pub declSpans: HashMap<String, Span>,
+    pub traitStubs: HashSet<String>,
+    pub traitWrappers: HashSet<String>,
+    pub traitImplFns: HashSet<String>,
+    pub closureThunks: HashSet<String>,
+    pub closureStructs: HashSet<String>,
+    pub fnOwnerName: HashMap<String, String>,
+    pub fnTraitName: HashMap<String, String>,
+    pub fnTargetName: HashMap<String, String>,
+    pub boundCalls: HashMap<String, BoundCallInfo>,
+    pub traits: List<String>,
+    pub traitMethods: HashMap<String, List<String>>,
+    pub importedDefs: HashMap<String, DefEntry>,
+};
+impl Clone for UnitMeta { };
+
+fn emptyUnitMeta() -> UnitMeta ~ {
+    return UnitMeta {
+        pkg: "",
+        modu: "",
+        declAttrs: HashMap::new(),
+        declSpans: HashMap::new(),
+        traitStubs: HashSet::new(),
+        traitWrappers: HashSet::new(),
+        traitImplFns: HashSet::new(),
+        closureThunks: HashSet::new(),
+        closureStructs: HashSet::new(),
+        fnOwnerName: HashMap::new(),
+        fnTraitName: HashMap::new(),
+        fnTargetName: HashMap::new(),
+        boundCalls: HashMap::new(),
+        traits: [],
+        traitMethods: HashMap::new(),
+        importedDefs: HashMap::new(),
+    };
+};
+
+fn declAttrsToMir(attrs: &List<DeclAttr>) -> List<MirAttr> ~ {
+    out = [];
+    for a in attrs {
+        out.push(MirAttr { name: clone(a.name), hasArg: a.argKind != 0, arg: clone(a.arg), isStr: a.argKind = 1 });
+    };
+    return out;
+};
 
 // The lowering's own types, interned by their data text (MIR.md), so that two equal types are one number. kind: 0 Int,
 // 1 Byte, 2 Bool, 3 a word (flag signed, n bits), 4 a named type (name, args), 5 a variant (name), 6 an array (args:
@@ -11,7 +62,7 @@ import elaborate::state { fnContractSuffix, fnNameWithContract, intText };
 // function with parameters (sizes, types, args: its type), 14 a function (args: parameters, then the result), 15 an
 // unknown (n), 20 a size argument of a named type (size). text is the data's tokens, forName the type as an instance
 // name writes it.
-struct LTy { pub kind: Int, pub name: String, pub args: List<Int>, pub size: Size, pub n: Int, pub flag: Bool, pub sizes: List<String>, pub types: List<String>, pub text: String, pub forName: String };
+struct LTy { pub kind: Int, pub name: String, pub paramKind: ParamKind, pub args: List<Int>, pub size: Size, pub n: Int, pub flag: Bool, pub sizes: List<String>, pub types: List<String>, pub text: String, pub forName: String };
 impl Clone for LTy { };
 
 // An operand: k 0 copy, 1 move, 2 a constant (c its tokens; isList when it is a list, bytes when every element is a
@@ -25,14 +76,14 @@ impl Clone for Step { };
 
 // An rvalue: k 0 tokens as they are, 1 makedata (name, fields: the tokens after the name), 2 readfield (op, name,
 // field), 3 a borrow (root, steps, mutable), 4 use (op)
-struct Rv { pub k: Int, pub text: String, pub name: String, pub field: String, pub op: Op, pub root: Int, pub steps: List<Step>, pub mutable: Bool };
+struct Rv { pub k: Int, pub text: String, pub name: String, pub field: String, pub op: Op, pub root: Int, pub steps: List<Step>, pub mutable: Bool, pub readsPack: Bool, pub packLocal: Int };
 impl Clone for Rv { };
 
 // A statement: k 0 tokens as they are, 1 an assignment of makedata (a the local; name; text the tokens after the
 // name), 2 an assignment of readfield (a the local; c the local read or -1; text the operand; name; field), 3 a ghost
 // (a its kind: 0 validation, 1 axiom, 2 proof, 3 function, 4 position, 5 dissolve; c its environment; pay its payload;
 // text what follows the environment)
-struct Stmt { pub k: Int, pub a: Int, pub c: Int, pub pay: Int, pub name: String, pub field: String, pub text: String };
+struct Stmt { pub k: Int, pub a: Int, pub c: Int, pub pay: Int, pub name: String, pub field: String, pub text: String, pub readsPack: Bool, pub packLocal: Int };
 impl Clone for Stmt { };
 
 // A terminator: k 0 goto x, 1 switch (text the operand) x y, 2 call (text the callee, arguments and destination) x,
@@ -44,7 +95,7 @@ impl Clone for Term { };
 struct LBlock { pub present: Bool, pub stmts: List<Int>, pub term: Term };
 impl Clone for LBlock { };
 
-struct LDecl { pub present: Bool, pub ty: Int, pub hasName: Bool, pub name: String };
+struct LDecl { pub present: Bool, pub kind: LocalKind, pub ty: Int, pub hasName: Bool, pub name: String };
 impl Clone for LDecl { };
 
 struct Binding { pub isLocal: Bool, pub local: Int, pub ty: Int, pub fname: String };
@@ -62,7 +113,7 @@ impl Clone for PackLoopRec { };
 
 // A finished function, its blocks numbered from the entry
 struct LFn {
-    pub name: String, pub params: List<Int>, pub hasReturns: Bool, pub returns: Int, pub locals: List<LDecl>, pub sizes: List<String>, pub typeParams: List<String>,
+    pub name: String, pub meta: FnMeta, pub params: List<Int>, pub hasReturns: Bool, pub returns: Int, pub locals: List<LDecl>, pub sizes: List<String>, pub typeParams: List<String>,
     pub borrowed: List<Int>, pub mutBorrowed: List<Int>, pub from: List<Int>, pub blocks: List<LBlock>,
     pub requires: Int, pub ensures: Int, pub term: Int, pub loops: List<LoopRec>, pub env: Int, pub writes: List<String>, pub mutParams: List<String>, pub specFrom: List<String>
 };
@@ -70,7 +121,7 @@ impl Clone for LFn { };
 
 // The function being built, which a nested function's body puts aside while it is built
 struct Builder {
-    pub name: String, pub isMain: Bool, pub sizes: List<String>, pub typeParams: List<String>, pub borrowed: List<Int>, pub mutBorrowed: List<Int>,
+    pub name: String, pub isMain: Bool, pub meta: FnMeta, pub sizes: List<String>, pub typeParams: List<String>, pub borrowed: List<Int>, pub mutBorrowed: List<Int>,
     pub hasReturns: Bool, pub returns: Int, pub params: List<Int>, pub locals: List<LDecl>, pub nextLocal: Int,
     pub blocks: List<LBlock>, pub nextBlock: Int, pub hasOpen: Bool, pub openId: Int, pub openStmts: List<Int>,
     pub scopeNames: List<String>, pub scopeBinds: List<Binding>, pub scopeMarks: List<Int>, pub loops: List<LoopRec>,
@@ -125,14 +176,15 @@ struct LowSt {
     pub globals: HashMap<String, String>, pub globalsVersion: Int, pub assigned: HashSet<Int>, pub fnBindings: HashMap<Int, Int>,
     pub generics: HashMap<String, GenericRec>, pub invariants: HashMap<String, Int>,
     pub bounded: HashMap<String, BoundedRec>, pub instances: HashMap<String, String>, pub packLoops: HashMap<String, List<PackLoopRec>>,
-    pub copies: HashSet<String>, pub linears: HashSet<String>, pub externs: HashSet<String>, pub drops: HashSet<String>,
+    pub copies: HashSet<String>, pub linears: HashSet<String>, pub externs: HashSet<String>, pub externSpans: HashMap<String, Span>, pub drops: HashSet<String>,
     pub ghostTypes: HashSet<String>, pub ghostFns: HashSet<String>,
+    pub unitMeta: UnitMeta,
     pub prereg: HashMap<String, List<String>>, pub stubs: HashSet<String>,
     pub pn: List<AstNode>, pub pbase: Int,
     pub envs: List<EnvRec>, pub contents: List<String>, pub contentKeys: HashMap<String, Int>, pub contentTexts: HashMap<String, Int>,
     pub vis: Visible, pub visLow: Int, pub visEnv: Int, pub visEnvGv: Int,
     pub std: HashMap<String, Int>,
-    pub bName: String, pub bIsMain: Bool, pub bSizes: List<String>, pub bTypeParams: List<String>, pub bBorrowed: List<Int>, pub bMutBorrowed: List<Int>,
+    pub bName: String, pub bIsMain: Bool, pub bMeta: FnMeta, pub bSizes: List<String>, pub bTypeParams: List<String>, pub bBorrowed: List<Int>, pub bMutBorrowed: List<Int>,
     pub bHasReturns: Bool, pub bReturns: Int, pub bParams: List<Int>, pub bLocals: List<LDecl>, pub bNextLocal: Int,
     pub bBlocks: List<LBlock>, pub bNextBlock: Int, pub bHasOpen: Bool, pub bOpenId: Int, pub bOpenStmts: List<Int>,
     pub bScopeNames: List<String>, pub bScopeBinds: List<Binding>, pub bScopeMarks: List<Int>, pub bLoops: List<LoopRec>,
@@ -150,7 +202,7 @@ struct Swapped { pub ls: LowSt, pub b: Builder };
 
 fn swapBuilder(ls: LowSt, b: Builder) -> Swapped ~ {
     old = Builder {
-        name: ls.bName, isMain: ls.bIsMain, sizes: ls.bSizes, typeParams: ls.bTypeParams, borrowed: ls.bBorrowed,
+        name: ls.bName, isMain: ls.bIsMain, meta: ls.bMeta, sizes: ls.bSizes, typeParams: ls.bTypeParams, borrowed: ls.bBorrowed,
         mutBorrowed: ls.bMutBorrowed, hasReturns: ls.bHasReturns, returns: ls.bReturns,
         params: ls.bParams, locals: ls.bLocals, nextLocal: ls.bNextLocal, blocks: ls.bBlocks, nextBlock: ls.bNextBlock,
         hasOpen: ls.bHasOpen, openId: ls.bOpenId, openStmts: ls.bOpenStmts, scopeNames: ls.bScopeNames,
@@ -158,7 +210,7 @@ fn swapBuilder(ls: LowSt, b: Builder) -> Swapped ~ {
         line: ls.bLine, col: ls.bCol, packLoops: ls.bPackLoops, lent: ls.bLent
     };
     next = LowSt {
-        bName: b.name, bIsMain: b.isMain, bSizes: b.sizes, bTypeParams: b.typeParams, bBorrowed: b.borrowed, bMutBorrowed: b.mutBorrowed,
+        bName: b.name, bIsMain: b.isMain, bMeta: b.meta, bSizes: b.sizes, bTypeParams: b.typeParams, bBorrowed: b.borrowed, bMutBorrowed: b.mutBorrowed,
         bHasReturns: b.hasReturns, bReturns: b.returns, bParams: b.params, bLocals: b.locals,
         bNextLocal: b.nextLocal, bBlocks: b.blocks, bNextBlock: b.nextBlock, bHasOpen: b.hasOpen, bOpenId: b.openId,
         bOpenStmts: b.openStmts, bScopeNames: b.scopeNames, bScopeBinds: b.scopeBinds, bScopeMarks: b.scopeMarks, bLoops: b.loops,
@@ -169,15 +221,17 @@ fn swapBuilder(ls: LowSt, b: Builder) -> Swapped ~ {
 
 fn noOp() -> Op ~ { return Op { k: 2, l: 0 - 1, c: "", isList: false, bytes: false }; };
 
-fn noRv() -> Rv ~ { return Rv { k: 0, text: "", name: "", field: "", op: noOp(), root: 0 - 1, steps: [], mutable: false }; };
+fn noRv() -> Rv ~ { return Rv { k: 0, text: "", name: "", field: "", op: noOp(), root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 }; };
 
 fn noPend() -> Pend ~ { return Pend { isCall: false, rv: noRv(), callee: noOp(), args: [] }; };
 
 fn newBuilder(name: String, isMain: Bool, hasReturns: Bool, returns: Int) -> Builder ~ {
     locals = [];
-    if hasReturns { locals.push(LDecl { present: true, ty: returns, hasName: false, name: "" }); };
+    if hasReturns { locals.push(LDecl { present: true, kind: LocalKind::Return, ty: returns, hasName: false, name: "" }); };
+    kind = FnKind::Fn;
+    if isMain { kind = FnKind::Entry; };
     return Builder {
-        name: name, isMain: isMain, sizes: [], typeParams: [], borrowed: [], mutBorrowed: [],
+        name: name, isMain: isMain, meta: defaultFnMeta(kind), sizes: [], typeParams: [], borrowed: [], mutBorrowed: [],
         hasReturns: hasReturns, returns: returns, params: [], locals: locals, nextLocal: 1, blocks: [], nextBlock: 1,
         hasOpen: true, openId: 0, openStmts: [], scopeNames: [], scopeBinds: [], scopeMarks: [0], loops: [],
         hasPlace: false, line: 0, col: 0, packLoops: [], lent: []
@@ -191,12 +245,13 @@ fn newLowSt(pbase: Int, unitKey: String) -> LowSt ~ {
         ok: true, msg: "", listName: "List", boxName: "Box", copyName: "Copy", unitKey: unitKey, tys: [], tyIndex: HashMap::new(), defaulted: HashMap::new(), elab: [], nextElab: 0,
         stmts: [], types: HashMap::new(), functions: HashMap::new(), fnKeys: HashSet::new(), names: initNames,
         globals: HashMap::new(), globalsVersion: 0, assigned: HashSet::new(), fnBindings: HashMap::new(), generics: HashMap::new(), invariants: HashMap::new(), bounded: HashMap::new(), instances: HashMap::new(), packLoops: HashMap::new(),
-        copies: HashSet::new(), linears: HashSet::new(), externs: HashSet::new(), drops: HashSet::new(),
+        copies: HashSet::new(), linears: HashSet::new(), externs: HashSet::new(), externSpans: HashMap::new(), drops: HashSet::new(),
         ghostTypes: HashSet::new(), ghostFns: HashSet::new(),
+        unitMeta: emptyUnitMeta(),
         prereg: HashMap::new(), stubs: HashSet::new(), pn: [], pbase: pbase,
         envs: [], contents: [], contentKeys: HashMap::new(), contentTexts: HashMap::new(),
         vis: noVisible(0), visLow: 0, visEnv: 0 - 1, visEnvGv: 0, std: HashMap::new(),
-        bName: "main", bIsMain: true, bSizes: [], bTypeParams: [], bBorrowed: [], bMutBorrowed: [],
+        bName: "main", bIsMain: true, bMeta: defaultFnMeta(FnKind::Entry), bSizes: [], bTypeParams: [], bBorrowed: [], bMutBorrowed: [],
         bHasReturns: false, bReturns: 0 - 1, bParams: [], bLocals: [], bNextLocal: 1, bBlocks: [], bNextBlock: 1,
         bHasOpen: true, bOpenId: 0, bOpenStmts: [], bScopeNames: [], bScopeBinds: [], bScopeMarks: [0], bLoops: [],
         bHasPlace: false, bLine: 0, bCol: 0, bPackLoops: [], bLent: [],
@@ -289,7 +344,7 @@ fn setTexts(s: &HashSet<String>) -> List<String> ~ { return lwSort(s.elements())
 fn quote(name: &String) -> String ~ { return quotedName(name); };
 
 fn tyOf(ls: &LowSt, t: Int) -> LTy ~ {
-    if t < 0 || t >= size(ls.tys) { return LTy { kind: 0, name: "", args: [], size: Size::SAny, n: 0, flag: false, sizes: [], types: [], text: "int", forName: "Int" }; };
+    if t < 0 || t >= size(ls.tys) { return LTy { kind: 0, name: "", paramKind: ParamKind::TypeParam, args: [], size: Size::SAny, n: 0, flag: false, sizes: [], types: [], text: "int", forName: "Int" }; };
     return clone(get(ls.tys, t));
 };
 
@@ -326,7 +381,7 @@ fn intern(ls: LowSt, t: LTy) -> LowSt ~ {
 };
 
 fn lwBlank(kind: Int, text: String, forName: String) -> LTy ~ {
-    return LTy { kind: kind, name: "", args: [], size: Size::SAny, n: 0, flag: false, sizes: [], types: [], text: text, forName: forName };
+    return LTy { kind: kind, name: "", paramKind: ParamKind::TypeParam, args: [], size: Size::SAny, n: 0, flag: false, sizes: [], types: [], text: text, forName: forName };
 };
 
 fn simpleType(ls: LowSt, kind: Int) -> LowSt ~ {
@@ -400,7 +455,6 @@ fn namedType(ls: LowSt, base: String, args: List<Int>) -> LowSt ~ {
         if lwKind(&ls, a) = 20 { text = lwSp(text, tyText(&ls, a)); } else { text = lwSp(lwCat(text, " type"), tyText(&ls, a)); };
     };
     forName = lwInstanceText(&ls, &base, &args);
-    if size(args) = 0 && ps::isBareLower(&base) { forName = lwCat("`", &base); };
     t = lwBlank(4, text, forName);
     return intern(ls, LTy { name: base, args: args, ..t });
 };
@@ -427,9 +481,9 @@ fn variantType(ls: LowSt, name: String) -> LowSt ~ {
     return intern(ls, LTy { name: name, ..t });
 };
 
-fn paramType(ls: LowSt, name: String) -> LowSt ~ {
-    t = lwBlank(12, lwCat("param ", quote(&name)), lwCat("'", &name));
-    return intern(ls, LTy { name: name, ..t });
+fn paramType(ls: LowSt, name: String, kind: ParamKind) -> LowSt ~ {
+    t = lwBlank(12, lwCat(lwCat("param ", quote(&name)), paramKindText(kind)), lwCat("'", &name));
+    return intern(ls, LTy { name: name, paramKind: kind, ..t });
 };
 
 fn varType(ls: LowSt, n: Int) -> LowSt ~ {
@@ -498,11 +552,11 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
             c = Box::unbox(clone(contract));
             return fromCodecFn(ls, args, r, fnContractSuffix(&c));
         },
-        Type::TNamed { name: name, base: base, argc: argc, argTokens: argTokens } => { return fromCodecNamed(ls, base, argTokens); },
+        Type::TNamed { base: base, args: args } => { return fromCodecNamed(ls, base, args); },
         Type::TVariant { name: name } => { return variantType(ls, clone(name)); },
         Type::TVar { n: n } => { return varType(ls, n); },
         Type::TForall { sizes: sizes, types: types, body: body } => { ls = fromCodecTy(ls, &*body); return forallType(ls, clone(sizes), clone(types), ls.ty); },
-        Type::TParam { name: name } => { return paramType(ls, clone(name)); },
+        Type::TParam { name: name, kind: kind } => { return paramType(ls, clone(name), kind); },
         Type::TRef { inner: e } => { return fromCodecWrap(ls, 10, e); },
         Type::TMutRef { inner: e } => { return fromCodecWrap(ls, 11, e); },
         Type::TAddr { inner: e } => { return fromCodecWrap(ls, 7, e); },
@@ -526,25 +580,20 @@ fn fromCodecFn(ls: LowSt, args: &List<Type>, r: &Box<Type>, suffix: String) -> L
     return fnTypeWithContract(ls, params, ls.ty, suffix);
 };
 
-fn fromCodecNamed(ls: LowSt, base: &String, argTokens: &List<Token>) -> LowSt ~ {
+fn fromCodecNamed(ls: LowSt, base: &String, gargs: &List<GenericArg<Type>>) -> LowSt ~ {
     args = [];
-    p = 0;
-    while p < size(argTokens) && ls.ok = true [{ affirm p >= 0; }] ~ {
-        w = wordAt(argTokens, p);
-        if w.out is Option::None || w.pos >= size(argTokens) { return lfail(ls, "Lowering: a named type the data does not give whole"); };
-        if (w.out as Option::Some).value = "size" {
-            s = sizeAt(argTokens, w.pos);
-            if s.out is Option::None { return lfail(ls, "Lowering: a size the data does not give whole"); };
-            ls = lwSizeArg(ls, (s.out as Option::Some).value);
-            args.push(ls.ty);
-            p = s.pos;
-        } else {
-            a = typeAt(argTokens, w.pos);
-            if a.out is Option::None { return lfail(ls, "Lowering: a type the data does not give whole"); };
-            av = (a.out as Option::Some).value;
-            ls = fromCodecTy(ls, &av);
-            args.push(ls.ty);
-            p = a.pos;
+    for arg in gargs {
+        if ls.ok {
+            match arg {
+                GenericArg::SizeArg { sz: sz } => {
+                    ls = lwSizeArg(ls, clone(sz));
+                    args.push(ls.ty);
+                },
+                GenericArg::TypeArg { ty: ty } => {
+                    ls = fromCodecTy(ls, ty);
+                    args.push(ls.ty);
+                },
+            };
         };
     };
     return namedType(ls, clone(base), args);

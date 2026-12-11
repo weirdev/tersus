@@ -173,7 +173,7 @@ fn main() -> Int {
 
 ## Canonical names and linking (packages)
 
-A program compiled from a package (LANGUAGE.md, Modules) reaches the MIR as one `Program`, exactly as a single-file program does; there is no module field in the MIR and no emitter, runtime or `MirData` change. What differs is the names. A declaration of the entry module keeps the bare name it has in a single-file program, so existing programs produce identical MIR. A declaration of any other module is renamed before lowering to its canonical name `package$module$file$Local` (the file segment is the file's stem, present even when the single-file collapse lets source spell it at module level): `modules$geo$shapes$Point` is the `Point` of `geo/shapes.tersus` in package `modules`, and an impl function of it is `<modules$geo$shapes$Point as Eq>::eq`. `$` cannot be written in a Tersus name, so a canonical name cannot collide with a name a program writes, and an import alias is purely a source spelling: it never changes a symbol. An `extern fn` is named `extern <C name>` in the MIR, in C's namespace, not its module's.
+A program compiled from a package (LANGUAGE.md, Modules) reaches the MIR as one `Program`, exactly as a single-file program does; there is no module field in the MIR and no emitter, runtime or `MirData` change. What differs is the names. A declaration of the entry module keeps the bare name it has in a single-file program, so existing programs produce identical MIR. A declaration of any other module is renamed before lowering to its canonical name `package$module$file$Local` (the file segment is the file's stem, present even when the single-file collapse lets source spell it at module level): `modules$geo$shapes$Point` is the `Point` of `geo/shapes.tersus` in package `modules`, and an impl function of it is `<modules$geo$shapes$Point as Eq>::eq`. `$` cannot be written in a Tersus name, so a canonical name cannot collide with a name a program writes, and an import alias is purely a source spelling: it never changes a symbol. An `extern fn` keeps its bare or canonical MIR name and carries structured `FnMeta` (`kind: FnKind::ExternFn`, `hasExtern: true`, `externSymbol: "<C name>"`, plus source `(spanLine, spanCol)`) rather than an `"extern "` name prefix; the linker deduplicates externs by `externSymbol`, the emitter declares and calls `@"<escaped(externSymbol)>"`, and `tersus assumptions` prints the real `line <line>:<col>: extern fn <externSymbol>`.
 
 Each module is lowered separately (by the elaborator, seeded with stub functions and type declarations from the interfaces of its direct imports, `Interface`), and `Link.linkPrograms` merges the units: type, generic-struct and invariant maps and the function map are keyed by canonical name, `progMain` is the entry module's, and the `GhostFunction` statements of the dependency units are prepended to the entry `progMain`, so the validator learns an imported function at a definition before the entry program that calls it. The same name defined by two units with different definitions is a link error naming both modules. Two copies of the same unit (a compiler-library unit selected by several modules) are deduplicated by unit identity; a definition identical to the one already linked merges, as does an `extern fn` whose signature and contract agree (compared by signature, not body). Compiler-library units keep their bare names (`String`, `HashMap`, `<String>::concat` and the like), so a user declaration colliding with a library name is such a link error. `Link.pruneProgram` then keeps only what the entry program reaches: functions and types named from `progMain` through calls (including function values), fields, locals and returns, the functions a kept contract names, the functions a ghost expression reaches through a conditional's branches, a block expression's statements and result, and an ascribed expression (an ascription's type is not an expression), and the drop and trait-impl functions of kept types. That is what a selective import links: visibility is limited at the import site, and linking is limited by reachability. The copy step (below) runs at the end of linking, and monomorphization (`MirMono`), validation, ghost erasure and the later passes run once on the linked program, unchanged.
 
@@ -196,7 +196,7 @@ without changing reachability, implementation discovery or metadata scrubbing.
 
 ## The copy step (functions with bounds)
 
-The elaborator checks the body of a function with bounds once, against its bounds alone (LANGUAGE.md, Bounded types), and hands it back with its type parameters as parameters: a `BoundedDef` after the module's statements, with its expression types after the module's (AST_DATA.md). A call names the copy it needs (`total[List<Int>]`, the types rendered as an instance writes them, then the sizes its bounds name), and an `Instance` record says what each such name stands for: the function with bounds and its type and size arguments, which may name the type parameters of the function with bounds that makes the call (`count['T]`), and the copy's signature. A call through a bound is a call of `<$param T as Tr>::g`, and an `Instance` with no function gives its signature (the trait function's, with `Self` the parameter and the trait's parameters the bound's types; one of the prelude's `Sequence` or `Growable` that a builtin has is marked `$builtin`).
+The elaborator checks the body of a function with bounds once, against its bounds alone (LANGUAGE.md, Bounded types), and hands it back with its type parameters as parameters: a `BoundedDef` after the module's statements, with its expression types after the module's (AST_DATA.md). A call names the copy it needs (`total[List<Int>]`, the types rendered as an instance writes them, then the sizes its bounds name), and an `Instance` record says what each such name stands for: the function with bounds and its type and size arguments, which may name the type parameters of the function with bounds that makes the call (`count['T]`), and the copy's signature. A call through a bound is a call of `<$param T as Tr>::g`, and an `Instance` with no function gives its signature (the trait function's, with `Self` the parameter and the trait's parameters the bound's types; one of the prelude's `Sequence` or `Growable` that a builtin has carries `isBuiltin: true`, serialized as `instance "<name>" builtin` in MIR3).
 
 The lowering lowers a `BoundedDef` like any function with type parameters and records it in `progBounded` (the sizes its bounds name, its parameters bounded by `Copy`, and the functions lifted out of its body); an `Instance` is a stub of its signature while the program is lowered, which calls and proof terms name, recorded in `progInstances`. The check of moves covers the generic body once: a value of a type parameter is moved unless a bound makes the parameter `Copy`, and a call through a bound lends and gives `from` as the trait function's signature says. The stubs are not part of the unit.
 
@@ -461,8 +461,15 @@ one returning `Uninit<Int>`) is refused. The thunk's borrowed-parameter metadata
 must describe its receiver and shared arguments explicitly.
 
 The MIR package imports `data::codec::codec` for `Token`, `Parsed`, `Size`,
-`Type`, tokenization, escaping, decimal numbers and size/type read/write helpers.
-AST consumers import that same module; the MIR record schema and program
+`Type`, tokenization, escaping, decimal numbers and size/type read/write helpers,
+`data::intrinsics::intrinsics` for the canonical `MirBinOp` (16 binary ops),
+`MirIntrinsic` (97 MIR intrinsics), and `AstPrim` (126 AST primitives) enums,
+wire codecs, and semantic predicates (`isGhostIntrinsic`, `isListMutationIntrinsic`,
+`listMutationArity`, `listMutationHelper`, `isPureIntrinsic`, `isClonePureIntrinsic`,
+`isWorldReaderIntrinsic`, `syscallArity`), and `data::meta::meta` for structured
+local and function metadata (`LocalKind`, `FnKind`, `Span`, `MirAttr`, `FnMeta`,
+and their wire codecs).
+AST consumers import those same modules; the MIR record schema and program
 readers/writers stay in `lib/mir`. `mir::support::support` imports those
 codec types and the reader's declarations. It owns the shared declaration
 lookup and variant ownership, array classification, primitive layout results,
@@ -479,20 +486,23 @@ removing permissions. Their field layouts call those local rules.
 
 The shared MIR record declarations and parsers are in `lib/mir/reader/reader.tersus`; the normalizing writer is in `lib/mir/writer/writer.tersus`. `lib/mir/mir_reader/mir_reader.tersus` imports both and reads/writes version 1. The writer also exports `printProgramWithGhosts` for version 2, retaining numbered ghost IDs, and `printProgramAsRead`, which the eraser writes version 1 with: a list or a Box read from the `list` or `box` token of older data is written with that token again (`printTypeWith` of `data::codec::codec`), where the other entries write every list and Box as its named struct. `tersus mir --data p.tersus | tersus run lib/mir/mir_reader/mir_reader.tersus` prints the data again, byte for byte (`TestMirReader` does it natively for every example, every program of the native tests, and for the reader's own data, and has it refuse the texts that are not the data of a program). It reads the file that the writer of `MirData` makes: the types, then the functions, then `main`, a record to a line, and it stops at the first empty line. `lib/mir/emit/emit.tersus` is the lowering to LLVM IR written with that reader; it writes all of the IR of the program (`TestMirEmit`), and with the arguments `outline` and `bodies` the declarations with the descriptors and the entry point, and the code of each function.
 
-The first line is `tersus-mir 1`. Every other line is a record of words and numbers separated by one space, with names in quotes (the UTF-8 bytes of the name; printable ASCII as it is, and the others, `"` and `\` as `\xHH`), so the text is ASCII and a reader needs only a line, its words and its numbers. The order of the records is that of the maps they were in, which the emitter keeps: the types (`struct` and `enum`) by name, the functions by name, then `main`. A function is its `function` (or `main`) line, a `local` line for each local, a `block` line for each block followed by its statements and the line of its terminator, and `end`:
+The first line is `tersus-mir 1`. Every other line is a record of words and numbers separated by one space, with names in quotes (the UTF-8 bytes of the name; printable ASCII as it is, and the others, `"` and `\` as `\xHH`), so the text is ASCII and a reader needs only a line, its words and its numbers. The order of the records is that of the maps they were in, which the emitter keeps: the types (`struct` and `enum`) by name, the functions by name, then `main`. A function is its `function` (or `main`) line, its `fnmeta` line (`fnmeta kind <FnKindWord> span <line> <col> extern none|some "<sym>" flags <generic:0|1> <covered:0|1> attrs <N> [<"name"> (none|str <"arg">|ident <"arg">)]* [opaque <K> <id>*] [dispatch <M> <"target">*]`), a `local` line (`local <id> <kindWord> none|some "<name>" <Type>`) for each local, a `block` line for each block followed by its statements and the line of its terminator, and `end`:
 
 ```
 enum "Shape" 3 "Shape::Circle" 1 "radius" int "Shape::Rect" 2 "width" int "height" int "Shape::Empty" 0
 function "double" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0
-local 0 none int
-local 1 some "n" int
+fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0
+local 0 return none int
+local 1 user some "n" int
 block 0
 assign 0 binary add copy 1 copy 1
 return
 end
 ```
 
-A type is `int`, `byte`, `bool`, `list T`, `array T SIZE`, `box T`, `fn N T... T`, `named "n" N ARG...` (each ARG `size SIZE` or `type T`), `variant "n"`, `var N`, `forall N "n"... N "n"... T`, `param "n"` or `ref T`, and a size is `c N`, `any`, `p "n"` or `v N`. An operand is `copy L`, `move L` or `const C`, and a constant `int N`, `bool true`, `list N C...`, `array N C...`, `data "n" N ("f" C)...` or `fn "n"`. A statement is `assign L RVALUE`, `peek L RVALUE` or `drop L`, and a terminator `goto B`, `switch O B B`, `call O N O... L B`, `return` or `unreachable`. An rvalue is `use O`, `binary OP O O` (`add sub mul div mod eq noteq lt lteq gt gteq`), `listop OP N O...` (the names of the `ListOp`s, as `get`, `newArray` and `writeByte`), `makelist N O...`, `makebox O`, `unbox O`, `unsize O`, `makedata "n" N ("f" O)...`, `readfield O "n" "f"`, `isvariant O "n"`, `asvariant O "n"`, `clone O` or `takefield L "n" "f"`.
+`LocalKind` wire words are `user`, `return`, `temp`, `for_source`, `for_index`, `for_bound`, `match`, `destructure`, `pack_elem`, `old`, and `ghost`. `FnKind` wire words are `entry`, `fn`, `extern`, `builtin`, `trait_impl`, `trait_check`, `trait_stub`, `closure_thunk`, and `pack_contract`. `MirAttr` propagates function attributes (`@noinline`, `@cold`, `@inline(always|never)` / `@inline`) from AST to `lib/mir/emit/functions.tersus`. In MIR3, `isGeneric`, `isCovered`, `opaqueLocals`, and closed-world `dispatchTargets` live directly on `FnMeta` rather than as synthetic entries in `fun.env`.
+
+A type is `int`, `byte`, `bool`, `list T`, `array T SIZE`, `box T`, `fn N T... T`, `named "n" N ARG...` (each ARG `size SIZE` or `type T`), `variant "n"`, `var N`, `forall N "n"... N "n"... T`, `param "n" KIND` (where `KIND` is `type`, `size`, `pack`, `packidx I`, or `packdyn S`, decoded into `ParamKind`) or `ref T`, and a size is `c N`, `any`, `p "n"` or `v N`. In memory, `Type::TNamed { base: String, args: List<GenericArg<Type>> }` carries structured `GenericArg` values (`TypeArg { ty }` / `SizeArg { sz }`) rather than raw `argTokens` or backtick-escaped rendered strings; `MIR` passes never re-parse type strings (`textTypeAt` and `name-classes` are removed). An operand is `copy L`, `move L` or `const C`, and a constant `int N`, `bool true`, `list N C...`, `array N C...`, `data "n" N ("f" C)...` or `fn "n"`. A statement is `assign L RVALUE`, `peek L RVALUE` or `drop L`, and a terminator `goto B`, `switch O B B`, `call O N O... L B`, `return` or `unreachable`. An rvalue is `use O`, `binary OP O O` (`add sub mul div mod eq noteq lt lteq gt gteq`), `listop OP N O...` (the names of the `ListOp`s, as `get`, `newArray` and `writeByte`), `makelist N O...`, `makebox O`, `unbox O`, `unsize O`, `makedata "n" N ("f" O)...`, `readfield O "n" "f"`, `isvariant O "n"`, `asvariant O "n"`, `clone O` or `takefield L "n" "f"`.
 
 ### Ownership and storage
 
@@ -536,21 +546,23 @@ that can be supplied dynamically, and the operation cannot be used with
 ```
 tersus-mir 3
 struct ... | enum ...                  as in version 1
-generic "S" N "n"... M ("f" TYPE)...          a generic struct: its parameters and fields
-genericenum "E" N "n"... K ("V" M ("f" TYPE)...)...  a generic enum: its parameters and variants
+generic "S" N ("n" type|size)... M ("f" TYPE)...          a generic struct: its typed parameters and fields
+genericenum "E" N ("n" type|size)... K ("V" M ("f" TYPE)...)...  a generic enum: its typed parameters and variants
 invariant "S" P                        what every value of the struct meets
 bounded "f" N "s"... M "p"... K "g"... a function with bounds: the sizes its bounds name, its
   J LOOP...                            type parameters bounded by Copy, the functions lifted out of it,
                                        and its loops over a pack, each `HEADER BODY EXIT N BLOCK... M LOCAL...
                                        INDEX ELEMENT "type" LO HI TAKEN|none` (Mir.PackLoop)
-instance "n" "f" N ARG...              what the name of a copy stands for: the function with bounds
-                                       and its arguments (each ARG `size SIZE` or `type T`); "" and
-                                       none for a function a bound gives
+instance "n" "f" N ARG... | instance "n" builtin
+                                       what the name of a copy stands for: the function with bounds
+                                       and its arguments (each ARG `size SIZE` or `type T`); `builtin`
+                                       for a builtin-backed Sequence/Growable bound call
 shared N ("x" OPERAND)...              a shared environment, numbered from 0 in order
 function ... | main ...                the version 1 header line, then:
+fnmeta kind <FnKindWord> span <line> <col> extern none|some "<sym>" flags <0|1> <0|1> attrs <N> ... [opaque ...] [dispatch ...]
 spec requires P ensures P termination P|none writes N "w"... mutparams N "p"... from N "p"...
 env ENV
-local ...
+local <id> <kindWord> none|some "<name>" <Type>
 loop B body B invariant P termination P|none env ENV
 block B, its statements and terminator, ..., end
 copies N "x"...
@@ -578,7 +590,10 @@ ghost proof ENV P
 ghost function ENV "name" "source name" true|false
 ghost position ENV LINE COLUMN
 ghost dissolve ENV L
+ghost packread ENV LINE COLUMN
 ```
+
+`ghost packread` records source line/column spans for pack element reads (replacing synthetic `$pack read at LINE:COL` proof defines). Postcondition `old(...)` terms use structured `AstProof::OldTerm { n }` nodes resolved through `SplitEnv.oldOwn` rather than `"$old "` variable prefixes.
 
 The bare `ghost`, the numbered `ghost N` and `dissolve L` of version 2 are not
 records of version 3. The sets (`copies` to `nested`) are in ascending order.
@@ -703,3 +718,13 @@ The validator is written in Tersus (`lib/validation/`, one root module with expl
 - **Top-level `return` with no value** (`main` without one) leaves `_0` unassigned and `fnReturns = Nothing`.
 - **Recursive types** (`Tree`) need a pointer in a native layout; the MIR only names them.
 - **Mutual recursion** is ordinary in the MIR: `progFunctions` holds every function before validation, and the validator works out the call cycles from it.
+
+## Declaration identity (`DefTable` / `DefId`)
+
+`lib/data/defs/defs.tersus` defines `DefKind` (including `BoundCall` for `<$param P as Trait>::m`), `UnitDefRef`, and `DefEntry` (`id`, `kind`, `canonicalName`, `displayName`, `pkg`, `modu`, `fileStem`, `span`, `owner`, `traitDef`, `targetDef`, `originDef`, `externSymbol`, `attrs`, `isGhost`, `isGeneric`, `isCovered`), together with lookup/predicate helpers (`defAt`, `defHasPath`, `defIsTraitImpl`, `defIsTraitCheck`, `defIsTraitStub`, `defIsBoundCall`, `defIsFnTrait`, `defOwner`, `defTrait`, `defTarget`, `defOrigin`, `defBaseDef`, `defBaseName`, `defIsGhost`, `defExternSymbol`, `registerMonoTypeDef`, `registerMonoFnDef`).
+
+- **Per-unit `DefTable` (`F0`):** Each unit builds a deterministic per-unit `DefTable` (`0..N-1`) during elaboration/lowering (`lib/elaborate/{exports,elaborate,lowerout}.tersus`), including `DefKind::BoundCall` entries for trait-bound calls and `DefKind::Other` owner anchors for primitive inherent/trait impls, exports it in `AstInterface.defs` (`AstEntry::DefEntryNode`), and writes an optional `defs N` / `def ... [origin <id>]` section immediately after the `tersus-mir 3` header alongside `fnmeta ... [copy] [mono] [def <id>]` tags.
+- **Whole-program linking (`lib/mir/link/merge.tersus`):** Merging units flattens all unit `DefTable`s deterministically in `(unitOrder, defIdx)` order into a dense whole-program `DefId = 0..M-1` table (deduplicating `ExternFn` by `externSymbol` and shared declarations by `(canonicalName, kind)`), remapping every `owner`, `traitDef`, `targetDef`, `originDef`, `FullFunction.defId`, and `FullRecord.defId` so `defs[id].id == id`.
+- **Synthesized monomorphized/copy registrations:** `lib/mir/copies` (for generic copies and lifted copies, linking each copied `TraitCheck`'s `targetDef` to its copied `TraitImpl`), `lib/mir/instances`, `lib/mir/mono`, and `lib/mir/validationmono` register every synthesized type and function into `program.defs` with `originDef` pointing to its generic template `DefId`, and tag copied/monomorphized `FnMeta` with `isCopy` / `isMono`.
+- **MIR1/2 IR `DefId` resolution & zero string reverse-parsing:** `lib/mir/reader/reader.tersus` resolves `defId` onto every `Type::TNamed`, `Constant::CFn`, `Constant::CData`, `RefStep::Field`, `Rvalue::{PackClosure, MakeData, ReadField, IsVariant, AsVariant, TakeField}`, `TypeDecl`, and `Function` when reading MIR1/2. All MIR passes (`pack`, `copies`, `reachability`, `encode`, `moves`, `verify`, `erase`, `ownership`, `opt`, `emit`) and `lib/elaborate` query `DefTable` / `DefEntry` / `FnMeta` directly instead of reverse-parsing mangled strings (`parseImplCheckName`, `boundCallParts`, `companionOf`, `isStubName`, `isInstanceName`, `isCopyName`, `beforeAngle`, `implParts`, `isTraitStub`, `inherentPrimitiveOwner` are all deleted).
+- **One-way mangling & proof cache stability:** `compiler/proof` retains `canonicalName` cache keys for edit-stable verdict caching; `lib/mir/emit/types.tersus` formats LLVM symbols one-way through `mangleDef` / `mangleFnSymbol` / `mangleTypeSymbol` (preserving `@"fn."`/`@"drop."`/`@"print."`/`@"clone."`/`@"droprange."`/`@"type."` prefixes for `combineUnifiedSeed`).

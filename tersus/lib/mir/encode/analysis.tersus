@@ -6,16 +6,19 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, utf8Point, parseInt };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
+import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
+import data::meta::meta { LocalKind, FnKind };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, entryAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
-import mir::copies::keys { sameTokens, copyFind, parseImplCheckName };
+import data::defs::defs { DefEntry, defIsFnTrait, defTrait };
+import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire {
     StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, constKeyAt, fnTableContains, fnTableIndex,
-    isFnConstTokens, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitNodeAt, splitStatementAt,
+    isFnConstTokens, lookupSplitOldLocal, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitNodeAt, splitStatementAt,
     splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription
 };
 import mir::encode::types {
@@ -591,6 +594,12 @@ fn validationTermUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &
             return validationTermUses(base, extra, sharedData, env, &scope, b, out);
         },
         PackTerm::Bound { n: n } => { return uses; },
+        PackTerm::Old { n: n } => {
+            key = splitNameValue(base, extra, n);
+            oldLoc = lookupSplitOldLocal(env, &key);
+            if oldLoc is Option::Some { return useValidationOperand([word("copy"), intToken((oldLoc as Option::Some).value)], uses); };
+            return uses;
+        },
         PackTerm::Constant { v: v } => { return uses; },
         // exprToProof is undefined for IfExpr and BlockExpr.
         PackTerm::Other => { return ValidationUses { ok: false, ..uses }; },
@@ -844,7 +853,7 @@ fn identityResult(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo, idx
     param = get(&callee.params, idx);
     if size(&callee.fromLocals) != 1 || get(&callee.fromLocals, 0) != param { return false; };
     if !callee.locals.contains(&param) { return false; };
-    decl = callee.locals.lookup(&param, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    decl = callee.locals.lookup(&param, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: "", ty: [] });
     fp = fieldPaths(storage, true, table, unref(&callee.retType), unref(&decl.ty));
     return fp.ok && size(&fp.paths) = 1 && size(get(&fp.paths, 0)) = 0;
 };
@@ -1253,7 +1262,9 @@ fn writeReach(alias: &AliasEffects, root: Int) -> List<Int> ~ {
 };
 
 fn skipsHeldEffects(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
-    return call.isDirectFn && (call.calleeName.startsWith("builtin::") || !fnTableContains(fns, &call.calleeName));
+    if !call.isDirectFn { return false; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    return fi < 0 || fi >= size(&fns.items) || get(fns.items, fi).meta.kind = FnKind::BuiltinWrapper;
 };
 
 fn heldStale(fns: &FnTable, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
@@ -1641,7 +1652,7 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
         return RefLeavesResult { ok: true, leaves: out };
     };
     if wordIs(ty, 0, "named") {
-        inst = instanceNameAt(&table.classes, ty, 0);
+        inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
         key = clone(inst);
         if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
@@ -1842,7 +1853,7 @@ fn calleeWritesHeldSlots(storage: &StorageInfo, table: &TypeTable, callee: &FnIn
     for param in &callee.params {
         if intListHas(&callee.mutBorrowed, param) {
             if !callee.locals.contains(param) { return true; };
-            decl = callee.locals.lookup(param, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+            decl = callee.locals.lookup(param, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: "", ty: [] });
             if mayHaveReferenceLeaves(storage, table, unref(&decl.ty)) { return true; };
         };
     };
@@ -1877,7 +1888,7 @@ fn heldParams(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &
         };
     };
     if size(&params) > 0 {
-        if copyFind(&fnInfo.name, "extern ", 0) = 0 { return HeldParamsResult { ok: false, params: [] }; };
+        if fnInfo.meta.kind = FnKind::ExternFn { return HeldParamsResult { ok: false, params: [] }; };
         for blk in &fnInfo.blocks {
             n = size(&blk.lines);
             if n > 0 {
@@ -2967,7 +2978,7 @@ fn nonEmptyInvariants(prog: &FullProgram) -> HashSet<String> ~ {
 fn takenPermissionTuple(table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInfo: &FnInfo, source: Int, dest: Int) -> Bool ~ {
     if !fnInfo.locals.contains(&source) || !fnInfo.locals.contains(&dest) { return false; };
     decl = fnInfo.locals.lookupRef(&source);
-    if !(*decl).hasName || !(*decl).name.startsWith("$tuple ") { return false; };
+    if (*decl).kind != LocalKind::Destructure { return false; };
     if !wordIs(&(*decl).ty, 0, "named") { return false; };
     parts = tupleParts(&(*decl).ty);
     if !parts.found || size(&parts.parts) != 2 { return false; };
@@ -2977,7 +2988,7 @@ fn takenPermissionTuple(table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInf
     element = sliceTokens(second, 1, size(second));
     if !sameTokens(value, &element) || !referenceType(value) { return false; };
     base = textAt(&(*decl).ty, 1);
-    inst = instanceNameAt(&table.classes, &(*decl).ty, 0);
+    inst = instanceNameAt(&(*decl).ty, 0);
     if HashSet::contains(nonEmptyInvs, &base) || HashSet::contains(nonEmptyInvs, &inst) { return false; };
     destDecl = fnInfo.locals.lookupRef(&dest);
     return sameTokens(&(*destDecl).ty, value);
@@ -3134,31 +3145,6 @@ fn invariantParents(prog: &FullProgram, storage: &StorageInfo, table: &TypeTable
     return parents;
 };
 
-fn isInputOp(op: &String) -> Bool ~ {
-    return op = "readByte" || op = "argCount" || op = "argByte" || op = "pathByte"
-        || op = "fileLoad" || op = "fileByte" || op = "storeByte" || op = "fileStore"
-        || op = "syscall0" || op = "syscall1" || op = "syscall2" || op = "syscall3"
-        || op = "syscall4" || op = "syscall5" || op = "syscall6"
-        || op = "runtimeState" || op = "rawLoadInt" || op = "rawStoreInt"
-        || op = "rawLoadByte" || op = "rawStoreByte"
-        || op = "atomicLoad32" || op = "atomicStore32" || op = "atomicRmw32" || op = "atomicCmpXchg32"
-        || op = "atomicLoad64" || op = "atomicStore64" || op = "atomicRmw64" || op = "atomicCmpXchg64"
-        || op = "atomicFence" || op = "spinHint"
-        || op = "threadSpawn" || op = "threadJoin"
-        || op = "spawnTask" || op = "joinTask";
-};
-
-fn isReadsWorldOp(op: &String) -> Bool ~ {
-    return isInputOp(op) || op = "addrAlloc" || op = "addrResize"
-        || op = "blockAssume" || op = "blockAssumeShared"
-        || op = "atomicGhostSwap" || op = "atomicGhostRead";
-};
-
-fn readsOpMatch(includeAlloc: Bool, op: &String) -> Bool ~ {
-    if includeAlloc { return isReadsWorldOp(op); };
-    return isInputOp(op);
-};
-
 fn statementRvaluePos(line: &List<Token>) -> Int ~ {
     if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") { return 2; };
     if wordIs(line, 0, "assignref") { return stepsEnd(line, 2); };
@@ -3168,8 +3154,10 @@ fn statementRvaluePos(line: &List<Token>) -> Int ~ {
 fn readsStatement(includeAlloc: Bool, line: &List<Token>) -> Bool ~ {
     rvPos = statementRvaluePos(line);
     if rvPos < 0 || !wordIs(line, rvPos, "listop") { return false; };
-    op = textAt(line, rvPos + 1);
-    return readsOpMatch(includeAlloc, &op);
+    opWord = textAt(line, rvPos + 1);
+    op = mirIntrinsicFromWord(&opWord);
+    if op is Option::Some { return isWorldReaderIntrinsic((op as Option::Some).value, includeAlloc); };
+    return false;
 };
 
 fn collectConstantFns(ts: &List<Token>, at: Int, out: List<String>) -> List<String> ~ {
@@ -3250,55 +3238,13 @@ fn functionsNamed(fnInfo: &FnInfo) -> List<String> ~ {
 
 struct DispatchEnvInfo { pub hasComplete: Bool, pub targets: List<String> };
 
-struct DispatchEnvAcc { pub hasComplete: Bool, pub seen: HashSet<String>, pub targets: List<String> };
-
-fn addSharedDispatchEnv(sd: &SharedEnvData, own: &List<EnvEntry>, acc: DispatchEnvAcc) -> DispatchEnvAcc ~ {
-    if !sd.hasDispatch { return acc; };
-    hasComplete = acc.hasComplete;
-    seen = acc.seen;
-    targets = acc.targets;
-    for entry in &sd.entries {
-        if entryAt(own, &entry.name) < 0 {
-            if entry.name = "$dispatch" { hasComplete = true; };
-            if entry.name.startsWith("$dispatch ") && isFnConstTokens(&entry.value) {
-                target = textAt(&entry.value, 2);
-                if !HashSet::contains(&seen, &target) {
-                    seen.insert(clone(target));
-                    targets.push(target);
-                };
-            };
-        };
-    };
-    return DispatchEnvAcc { hasComplete: hasComplete, seen: seen, targets: targets };
+fn dispatchEnvOf(fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
+    return DispatchEnvInfo { hasComplete: fnInfo.meta.hasDispatch, targets: clone(fnInfo.meta.dispatchTargets) };
 };
 
-fn dispatchEnvOf(sharedData: &List<SharedEnvData>, fnInfo: &FnInfo) -> DispatchEnvInfo ~ {
-    hasComplete = false;
-    let seen: HashSet<String> = HashSet::new();
-    targets = [];
-    for entry in &fnInfo.env.own {
-        if entry.name = "$dispatch" { hasComplete = true; };
-        if entry.name.startsWith("$dispatch ") && isFnConstTokens(&entry.value) {
-            target = textAt(&entry.value, 2);
-            if !HashSet::contains(&seen, &target) {
-                seen.insert(clone(target));
-                targets.push(target);
-            };
-        };
-    };
-    acc = DispatchEnvAcc { hasComplete: hasComplete, seen: seen, targets: targets };
-    if fnInfo.env.sharedIdx >= 0 && fnInfo.env.sharedIdx < size(sharedData) {
-        acc = addSharedDispatchEnv(&get(sharedData, fnInfo.env.sharedIdx), &fnInfo.env.own, acc);
-    };
-    return DispatchEnvInfo { hasComplete: acc.hasComplete, targets: acc.targets };
-};
-
-fn unknownDispatch(fnName: &String, dispatch: &DispatchEnvInfo, fnNames: &HashSet<String>) -> Bool ~ {
-    parsed = parseImplCheckName(fnName);
-    if parsed is Option::None { return false; };
-    pv = (parsed as Option::Some).value;
-    if pv.owner != "$Self" { return false; };
-    if pv.traitName.startsWith("Fn$") || pv.traitName.startsWith("FnMut$") || pv.traitName.startsWith("FnOnce$") { return true; };
+fn unknownDispatch(defs: &List<DefEntry>, info: &FnInfo, dispatch: &DispatchEnvInfo, fnNames: &HashSet<String>) -> Bool ~ {
+    if info.meta.kind != FnKind::TraitStub { return false; };
+    if defIsFnTrait(defs, defTrait(defs, info.meta.defId)) { return true; };
     if !dispatch.hasComplete { return true; };
     for target in &dispatch.targets {
         if !HashSet::contains(fnNames, target) { return true; };
@@ -3310,14 +3256,15 @@ struct WorldReaderNode { pub name: String, pub deps: List<String> };
 struct WorldReadersAcc { pub known: HashSet<String>, pub nodes: List<WorldReaderNode> };
 
 fn addWorldReaderInfo(
+    defs: &List<DefEntry>,
     sharedData: &List<SharedEnvData>,
     fnNames: &HashSet<String>,
     includeAlloc: Bool,
     info: &FnInfo,
     acc: WorldReadersAcc
 ) -> WorldReadersAcc ~ {
-    dispatch = dispatchEnvOf(sharedData, info);
-    direct = unknownDispatch(&info.name, &dispatch, fnNames);
+    dispatch = dispatchEnvOf(info);
+    direct = unknownDispatch(defs, info, &dispatch, fnNames);
     if !direct {
         for blk in &info.blocks {
             n = size(&blk.lines);
@@ -3364,19 +3311,19 @@ fn closeWorldReaders(initKnown: HashSet<String>, nodes: &List<WorldReaderNode>) 
     return known;
 };
 
-fn worldReadersByInfos(sharedData: &List<SharedEnvData>, infos: &List<FnInfo>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn worldReadersByInfos(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, infos: &List<FnInfo>, includeAlloc: Bool) -> HashSet<String> ~ {
     let fnNames: HashSet<String> = HashSet::new();
     for info in infos {
         fnNames.insert(clone(info.name));
     };
     acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
     for info in infos {
-        acc = addWorldReaderInfo(sharedData, &fnNames, includeAlloc, info, acc);
+        acc = addWorldReaderInfo(defs, sharedData, &fnNames, includeAlloc, info, acc);
     };
     return closeWorldReaders(acc.known, &acc.nodes);
 };
 
-fn worldReadersByMap(sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn worldReadersByMap(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, includeAlloc: Bool) -> HashSet<String> ~ {
     let fnNames: HashSet<String> = HashSet::new();
     for name in names {
         if fnTableContains(fns, name) { fnNames.insert(clone(name)); };
@@ -3385,7 +3332,7 @@ fn worldReadersByMap(sharedData: &List<SharedEnvData>, fns: &FnTable, names: &Li
     for name in names {
         fi = fnTableIndex(fns, name);
         if fi >= 0 && fi < size(&fns.items) {
-            acc = addWorldReaderInfo(sharedData, &fnNames, includeAlloc, &get(fns.items, fi), acc);
+            acc = addWorldReaderInfo(defs, sharedData, &fnNames, includeAlloc, &get(fns.items, fi), acc);
         };
     };
     return closeWorldReaders(acc.known, &acc.nodes);
@@ -3397,7 +3344,7 @@ fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
         infos.push(parseFnInfo(f));
     };
     sharedData = buildSharedEnvData(&prog.shared);
-    return worldReadersByInfos(&sharedData, &infos, includeAlloc);
+    return worldReadersByInfos(&prog.defs, &sharedData, &infos, includeAlloc);
 };
 
 fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {

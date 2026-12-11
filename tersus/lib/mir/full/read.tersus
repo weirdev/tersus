@@ -1,14 +1,16 @@
 import std::core::types { Option };
 import data::codec::codec { Token, Parsed };
+import data::meta::meta { FnKind, FnMeta, defaultFnMeta, fnMetaAt, localKindFromWord };
+import data::defs::defs { DefEntry, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap };
 import data::reader::reader { parseAstLines };
 import data::ast::ast { AstNode, AstStatement, AstValidations };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
-import mir::full::tokens { argsEnd, integerAt, intsEnd, namesEnd, numberAt, operandsEnd, operandEnd, quotedAt, rvalueEnd, stepsEnd, textAt, tokenLine, typeEnd, word, wordIs, normalizeNumbers, normalizeTypes, sliceTokens };
+import mir::full::tokens { argsEnd, genericParamsEnd, integerAt, intsEnd, namesEnd, numberAt, operandsEnd, operandEnd, quotedAt, rvalueEnd, stepsEnd, textAt, tokenLine, typeEnd, word, wordIs, normalizeNumbers, normalizeTypes, sliceTokens };
 import mir::full::records { EnvEntry, envStart, envEnd, envEntries, expandEnv, listItems, mapPayloadLine, payloadMatches, payloadSlots, uniqueEntries, orderEntries, envTokens, keyOrder };
 import mir::full::write { mapProgramPayloads };
 
-fn noFunction() -> FullFunction ~ { return FullFunction { header: [], spec: [], env: [], locals: [], loops: [], blocks: [] }; };
-fn noFull() -> FullProgram ~ { return FullProgram { types: [], generics: [], invariants: [], bounded: [], boundedFacts: [], instances: [], ghostTypes: [], ghostFns: [], protocols: [], ownership: [], checked: false, functions: [], entry: noFunction(), trailer: [], arena: [], shared: [] }; };
+fn noFunction() -> FullFunction ~ { return FullFunction { defId: 0 - 1, header: [], meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: [] }; };
+fn noFull() -> FullProgram ~ { return FullProgram { defs: [], types: [], generics: [], invariants: [], bounded: [], boundedFacts: [], instances: [], ghostTypes: [], ghostFns: [], protocols: [], ownership: [], checked: false, functions: [], entry: noFunction(), trailer: [], arena: [], shared: [] }; };
 fn protocolRoles() -> List<String> ~ { return ["Box", "Clone", "Copy", "Deref", "Drop", "Eq", "List"]; };
 // A role's checked provider: one of the roles, and a declaration's name
 fn protocolOk(ts: &List<Token>) -> Bool ~ {
@@ -51,15 +53,16 @@ fn fieldsEnd(ts: &List<Token>, p: Int) -> Int ~ {
 fn declarationEnd(ts: &List<Token>) -> Int ~ {
     if !quotedAt(ts, 1) { return 0 - 1; };
     if wordIs(ts, 0, "struct") { return fieldsEnd(ts, 2); };
-    if wordIs(ts, 0, "generic") { return fieldsEnd(ts, namesEnd(ts, 2)); };
+    if wordIs(ts, 0, "generic") { return fieldsEnd(ts, genericParamsEnd(ts, 2)); };
     if wordIs(ts, 0, "genericenum") {
-        at = namesEnd(ts, 2);
+        at = genericParamsEnd(ts, 2);
         n = numberAt(ts, at); at = at + 1;
         if n < 0 { return 0 - 1; };
         for i in 0..n { if !quotedAt(ts, at) { return 0 - 1; }; at = fieldsEnd(ts, at + 1); if at < 0 { return at; }; };
         return at;
     };
     if wordIs(ts, 0, "instance") {
+        if wordIs(ts, 2, "builtin") { return 3; };
         if !quotedAt(ts, 2) { return 0 - 1; };
         return argsEnd(ts, 4, numberAt(ts, 3));
     };
@@ -121,15 +124,16 @@ fn loopOk(ts: &List<Token>) -> Bool ~ {
     return wordIs(ts, 0, "loop") && integerAt(ts, 1) is Option::Some && wordIs(ts, 2, "body") && integerAt(ts, 3) is Option::Some && wordIs(ts, 4, "invariant") && integerAt(ts, 5) is Option::Some && wordIs(ts, 6, "termination") && (wordIs(ts, 7, "none") || integerAt(ts, 7) is Option::Some) && wordIs(ts, 8, "env") && envEnd(ts, 9) = size(ts);
 };
 fn localOk(ts: &List<Token>) -> Bool ~ {
-    if !wordIs(ts, 0, "local") || integerAt(ts, 1) is Option::None { return false; };
-    if wordIs(ts, 2, "none") { return typeEnd(ts, 3) = size(ts); };
-    return wordIs(ts, 2, "some") && quotedAt(ts, 3) && typeEnd(ts, 4) = size(ts);
+    if !wordIs(ts, 0, "local") || integerAt(ts, 1) is Option::None || size(ts) < 5 { return false; };
+    if get(ts, 2).quoted || localKindFromWord(&get(ts, 2).text) is Option::None { return false; };
+    if wordIs(ts, 3, "none") { return typeEnd(ts, 4) = size(ts); };
+    return wordIs(ts, 3, "some") && quotedAt(ts, 4) && typeEnd(ts, 5) = size(ts);
 };
 fn ghostOk(ts: &List<Token>) -> Bool ~ {
     at = envEnd(ts, 2);
     if at < 0 { return false; };
     if wordIs(ts, 1, "validation") || wordIs(ts, 1, "axiom") || wordIs(ts, 1, "proof") || wordIs(ts, 1, "dissolve") { return integerAt(ts, at) is Option::Some && at + 1 = size(ts); };
-    if wordIs(ts, 1, "position") { return integerAt(ts, at) is Option::Some && integerAt(ts, at + 1) is Option::Some && at + 2 = size(ts); };
+    if wordIs(ts, 1, "position") || wordIs(ts, 1, "packread") { return integerAt(ts, at) is Option::Some && integerAt(ts, at + 1) is Option::Some && at + 2 = size(ts); };
     if wordIs(ts, 1, "function") { return quotedAt(ts, at) && quotedAt(ts, at + 1) && (wordIs(ts, at + 2, "true") || wordIs(ts, at + 2, "false")) && at + 3 = size(ts); };
     return false;
 };
@@ -158,17 +162,22 @@ fn lineOk(ts: &List<Token>, linkTransport: Bool) -> Bool ~ {
 fn functionAt(lines: &List<List<Token>>, start: Int, shared: &List<List<EnvEntry>>, linkTransport: Bool) -> Parsed<FullFunction> ~ {
     bad = Parsed<FullFunction> { out: Option::None, pos: 0 };
     if start < 0 { return bad; };
-    header = normalizeTypes(recordAt(lines, start)); spec = recordAt(lines, start + 1); env = recordAt(lines, start + 2);
-    if !headerOk(&header) || !specOk(&spec) || !wordIs(&env, 0, "env") || envEnd(&env, 1) != size(env) { return bad; };
+    header = normalizeTypes(recordAt(lines, start));
+    metaRow = recordAt(lines, start + 1);
+    spec = recordAt(lines, start + 2);
+    env = recordAt(lines, start + 3);
+    metaP = fnMetaAt(&metaRow);
+    if !headerOk(&header) || metaP.out is Option::None || !specOk(&spec) || !wordIs(&env, 0, "env") || envEnd(&env, 1) != size(env) { return bad; };
     e = expandEnv(env, shared); if e.out is Option::None { return bad; };
-    fun = FullFunction { header: header, spec: spec, env: (e.out as Option::Some).value, locals: [], loops: [], blocks: [] };
-    at = start + 3;
+    fmeta = (metaP.out as Option::Some).value;
+    fun = FullFunction { defId: fmeta.defId, header: header, meta: fmeta, spec: spec, env: (e.out as Option::Some).value, locals: [], loops: [], blocks: [] };
+    at = start + 4;
     more = true;
     while more [{ affirm at >= 0; }] ~ {
         row = recordAt(lines, at);
         if !wordIs(&row, 0, "local") { more = false; } else {
             row = normalizeTypes(row); if !localOk(&row) { return bad; };
-            fun.locals.push(FullRecord { name: textAt(&row, 1), tokens: row }); at = at + 1;
+            fun.locals.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row }); at = at + 1;
         };
     };
     more = true;
@@ -178,7 +187,7 @@ fn functionAt(lines: &List<List<Token>>, start: Int, shared: &List<List<EnvEntry
             if !loopOk(&row) { return bad; };
             loopName = textAt(&row, 1);
             e = expandEnv(row, shared); if e.out is Option::None { return bad; };
-            fun.loops.push(FullRecord { name: loopName, tokens: (e.out as Option::Some).value }); at = at + 1;
+            fun.loops.push(FullRecord { name: loopName, defId: 0 - 1, tokens: (e.out as Option::Some).value }); at = at + 1;
         };
     };
     more = true;
@@ -340,6 +349,15 @@ fn packLoopInvariants(nodes: List<AstNode>) -> List<AstNode> ~ {
     return nodes;
 };
 
+fn tagFullRecords(rows: &List<FullRecord>, idx: &HashMap<String, Int>) -> List<FullRecord> ~ {
+    let out: List<FullRecord> = [];
+    for r in rows {
+        did = HashMap::lookup(idx, &r.name, 0 - 1);
+        if did >= 0 { out.push(FullRecord { defId: did, ..clone(r) }); } else { out.push(clone(r)); };
+    };
+    return out;
+};
+
 fn parseFull(lines: &List<List<Token>>, linkTransport: Bool) -> Parsed<FullProgram> ~ {
     return parseFullFrom(lines, 0, linkTransport);
 };
@@ -352,6 +370,8 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
     at = start + 1;
     shared = [];
     phase = 0;
+    hasDefs = false;
+    defsExpected = 0 - 1;
     owners = 0 - 1;
     declaring = true;
     while declaring [{ affirm at >= 1; }] ~ {
@@ -362,20 +382,34 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
             kind = recordPhase(&row);
             if kind < phase || kind < 0 { return bad; };
             phase = kind;
-            if kind = 4 {
+            if kind = 0 {
+                if wordIs(&row, 0, "defs") {
+                    count = integerAt(&row, 1);
+                    if hasDefs || size(row) != 2 || count is Option::None || (count as Option::Some).value < 0 || textAt(&row, 1) != String::fromInt((count as Option::Some).value) { return bad; };
+                    hasDefs = true;
+                    defsExpected = (count as Option::Some).value;
+                } else {
+                    if !hasDefs || size(program.defs) >= defsExpected { return bad; };
+                    dp = defRecordAt(&row);
+                    if dp.out is Option::None { return bad; };
+                    dv = (dp.out as Option::Some).value;
+                    if dv.id != size(program.defs) { return bad; };
+                    program.defs.push(dv);
+                };
+            } else if kind = 5 {
                 row = normalizeTypes(row);
                 if !boundedFactsOk(&row) { return bad; };
-                program.boundedFacts.push(FullRecord { name: textAt(&row, 1), tokens: row });
-            } else if kind = 6 {
-                if size(row) != 2 || !quotedAt(&row, 1) { return bad; };
-                program.ghostTypes.push(FullRecord { name: textAt(&row, 1), tokens: row });
+                program.boundedFacts.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
             } else if kind = 7 {
                 if size(row) != 2 || !quotedAt(&row, 1) { return bad; };
-                program.ghostFns.push(FullRecord { name: textAt(&row, 1), tokens: row });
+                program.ghostTypes.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
             } else if kind = 8 {
-                if !protocolOk(&row) { return bad; };
-                program.protocols.push(FullRecord { name: textAt(&row, 1), tokens: row });
+                if size(row) != 2 || !quotedAt(&row, 1) { return bad; };
+                program.ghostFns.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
             } else if kind = 9 {
+                if !protocolOk(&row) { return bad; };
+                program.protocols.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
+            } else if kind = 10 {
                 // (the count comes first, once, and then exactly that many rows)
                 if wordIs(&row, 0, "ownership") {
                     count = integerAt(&row, 1);
@@ -384,9 +418,9 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
                     owners = (count as Option::Some).value;
                 } else {
                     if !program.checked || !ownedOk(&row) || size(program.ownership) >= owners { return bad; };
-                    program.ownership.push(FullRecord { name: textAt(&row, 1), tokens: row });
+                    program.ownership.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
                 };
-            } else if kind = 10 {
+            } else if kind = 11 {
                 if size(row) < 1 { return bad; };
                 env = [word("none")];
                 for i in 1..size(row) { env.push(clone(get(&row, i))); };
@@ -396,10 +430,25 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
             } else {
                 row = normalizeTypes(row);
                 if declarationEnd(&row) != size(row) { return bad; };
-                r = FullRecord { name: textAt(&row, 1), tokens: row };
+                r = FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row };
                 program = addRecord(program, kind, r);
             };
             at = at + 1;
+        };
+    };
+    if hasDefs && size(program.defs) != defsExpected { return bad; };
+    defTypeIdx = defTypeIndexMap(&program.defs);
+    defFnIdx = defFnIndexMap(&program.defs);
+    defAllIdx = defAllIndexMap(&program.defs);
+    if size(&program.defs) > 0 {
+        program = FullProgram {
+            types: tagFullRecords(&program.types, &defTypeIdx),
+            generics: tagFullRecords(&program.generics, &defTypeIdx),
+            invariants: tagFullRecords(&program.invariants, &defTypeIdx),
+            bounded: tagFullRecords(&program.bounded, &defFnIdx),
+            ghostTypes: tagFullRecords(&program.ghostTypes, &defAllIdx),
+            ghostFns: tagFullRecords(&program.ghostFns, &defFnIdx),
+            ..program
         };
     };
     readingFunctions = true;
@@ -407,7 +456,15 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
         if at >= size(lines) || !wordIs(get(lines, at), 0, "function") { readingFunctions = false; } else {
             fun = functionAt(lines, at, &shared, linkTransport); if fun.out is Option::None { return bad; };
             if fun.pos < 0 { return bad; };
-            program.functions.push((fun.out as Option::Some).value); at = fun.pos;
+            fv = (fun.out as Option::Some).value;
+            if fv.defId < 0 {
+                fd = HashMap::lookup(&defFnIdx, textAt(&fv.header, 1), 0 - 1);
+                if fd >= 0 {
+                    fm = FnMeta { defId: fd, ..fv.meta };
+                    fv = FullFunction { defId: fd, meta: fm, ..fv };
+                };
+            };
+            program.functions.push(fv); at = fun.pos;
         };
     };
     if program.checked && size(program.ownership) != owners { return bad; };
@@ -422,7 +479,15 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
     };
     if !wordIs(recordAt(lines, at), 0, "main") { return bad; };
     fun = functionAt(lines, at, &shared, linkTransport); if fun.out is Option::None { return bad; };
-    program = FullProgram { entry: (fun.out as Option::Some).value, ..program }; at = fun.pos;
+    mv = (fun.out as Option::Some).value;
+    if mv.defId < 0 {
+        md = HashMap::lookup(&defFnIdx, textAt(&mv.header, 1), 0 - 1);
+        if md >= 0 {
+            mm = FnMeta { defId: md, ..mv.meta };
+            mv = FullFunction { defId: md, meta: mm, ..mv };
+        };
+    };
+    program = FullProgram { entry: mv, ..program }; at = fun.pos;
     for i in 0..7 { program.trailer.push(recordAt(lines, at)); at = at + 1; };
     if !trailerOk(&program.trailer) { return bad; };
     if at < 0 || at >= size(lines) { return bad; };
@@ -441,25 +506,26 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
     return Parsed<FullProgram> { out: Option::Some { value: mapProgramPayloads(program, &roots) }, pos: size(lines) };
 };
 fn recordPhase(ts: &List<Token>) -> Int ~ {
-    if wordIs(ts, 0, "struct") || wordIs(ts, 0, "enum") { return 0; };
-    if wordIs(ts, 0, "generic") || wordIs(ts, 0, "genericenum") { return 1; };
-    if wordIs(ts, 0, "invariant") { return 2; };
-    if wordIs(ts, 0, "bounded") { return 3; };
-    if wordIs(ts, 0, "boundedfacts") { return 4; };
-    if wordIs(ts, 0, "instance") { return 5; };
-    if wordIs(ts, 0, "ghosttype") { return 6; };
-    if wordIs(ts, 0, "ghostfn") { return 7; };
-    if wordIs(ts, 0, "protocol") { return 8; };
-    if wordIs(ts, 0, "ownership") || wordIs(ts, 0, "owned") { return 9; };
-    if wordIs(ts, 0, "shared") { return 10; };
+    if wordIs(ts, 0, "defs") || wordIs(ts, 0, "def") { return 0; };
+    if wordIs(ts, 0, "struct") || wordIs(ts, 0, "enum") { return 1; };
+    if wordIs(ts, 0, "generic") || wordIs(ts, 0, "genericenum") { return 2; };
+    if wordIs(ts, 0, "invariant") { return 3; };
+    if wordIs(ts, 0, "bounded") { return 4; };
+    if wordIs(ts, 0, "boundedfacts") { return 5; };
+    if wordIs(ts, 0, "instance") { return 6; };
+    if wordIs(ts, 0, "ghosttype") { return 7; };
+    if wordIs(ts, 0, "ghostfn") { return 8; };
+    if wordIs(ts, 0, "protocol") { return 9; };
+    if wordIs(ts, 0, "ownership") || wordIs(ts, 0, "owned") { return 10; };
+    if wordIs(ts, 0, "shared") { return 11; };
     return 0 - 1;
 };
 fn addRecord(p: FullProgram, kind: Int, r: FullRecord) -> FullProgram ~ {
-    if kind = 0 { p.types.push(r); return p; };
-    if kind = 1 { p.generics.push(r); return p; };
-    if kind = 2 { p.invariants.push(r); return p; };
-    if kind = 3 { p.bounded.push(r); return p; };
-    if kind = 4 { p.boundedFacts.push(r); return p; };
+    if kind = 1 { p.types.push(r); return p; };
+    if kind = 2 { p.generics.push(r); return p; };
+    if kind = 3 { p.invariants.push(r); return p; };
+    if kind = 4 { p.bounded.push(r); return p; };
+    if kind = 5 { p.boundedFacts.push(r); return p; };
     p.instances.push(r); return p;
 };
 fn uniqueFunctions(fns: &List<FullFunction>) -> Bool ~ {

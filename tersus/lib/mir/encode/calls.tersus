@@ -2,6 +2,8 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTermination, AstValidation, AstValue };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { LocalKind, FnKind, defaultFnMeta };
 import data::codec::codec { Token, parseInt };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { EnvEntry, beforeText, entryAt };
@@ -37,7 +39,7 @@ import mir::encode::types {
 };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, WireVal,
-    assumeStep, bindSplitEnv, bindSplitLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isFnConstTokens, isStubName,
+    assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isFnConstTokens, isStubInTable,
     literalInt, localRef, namedFunction, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, sourceSuffix,
     splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wInt
 };
@@ -160,13 +162,13 @@ fn proofIndexesInto(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id
     args = splitTermItems(&penv.baseArena, extra, call.xs);
     sym = proofBuiltin(&penv.baseArena, extra, call.f);
     if sym.found && sym.value is AstBuiltin::Primitive {
-        pname = (sym.value as AstBuiltin::Primitive).name;
-        if pname = "Get" && size(&args) = 2 {
+        pop = (sym.value as AstBuiltin::Primitive).op;
+        if pop is AstPrim::Get && size(&args) = 2 {
             out = proofIndexOf(penv, extra, env, get(&args, 1), out);
             out = proofIndexesInto(penv, extra, env, get(&args, 0), out);
             return proofIndexesInto(penv, extra, env, get(&args, 1), out);
         };
-        if pname = "First" && size(&args) = 1 {
+        if pop is AstPrim::First && size(&args) = 1 {
             out.push([word("const"), word("int"), intToken(0)]);
             return proofIndexesInto(penv, extra, env, get(&args, 0), out);
         };
@@ -239,11 +241,11 @@ fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> 
 
 struct SuffixMatchAcc { pub matches: Int, pub target: String };
 
-fn scanSuffixBucket(own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+fn scanSuffixBucket(fns: &FnTable, own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
     matches = acc.matches;
     foundTarget = acc.target;
     for item in bucket {
-        if entryAt(own, &item.name) < 0 && !isStubName(&item.target) {
+        if entryAt(own, &item.name) < 0 && !isStubInTable(fns, &item.target) {
             matches = matches + 1;
             foundTarget = clone(item.target);
         };
@@ -251,10 +253,10 @@ fn scanSuffixBucket(own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: Suf
     return SuffixMatchAcc { matches: matches, target: foundTarget };
 };
 
-fn scanSharedSuffixBucket(sd: &SharedEnvData, own: &List<EnvEntry>, name: &String, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
+fn scanSharedSuffixBucket(fns: &FnTable, sd: &SharedEnvData, own: &List<EnvEntry>, name: &String, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
     p5i57 = sd.suffixFns.lookupIndex(name);
     if p5i57 >= 0 {
-        return scanSuffixBucket(own, sd.suffixFns.valueRefAt(p5i57), acc);
+        return scanSuffixBucket(fns, own, sd.suffixFns.valueRefAt(p5i57), acc);
     };
     return acc;
 };
@@ -268,7 +270,7 @@ fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<St
         if !ownSeenBefore(&env.own, i, &e.name) {
             if isFnConstTokens(&e.value) {
                 target = textAt(&e.value, 2);
-                if sourceSuffix(&e.name) = name && !isStubName(&target) {
+                if sourceSuffix(&e.name) = name && !isStubInTable(&penv.functions, &target) {
                     matches = matches + 1;
                     foundTarget = target;
                 };
@@ -277,7 +279,7 @@ fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<St
     };
     acc = SuffixMatchAcc { matches: matches, target: foundTarget };
     if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
-        acc = scanSharedSuffixBucket(&get(penv.sharedData, env.sharedIdx), &env.own, name, acc);
+        acc = scanSharedSuffixBucket(&penv.functions, &get(penv.sharedData, env.sharedIdx), &env.own, name, acc);
     };
     if acc.matches = 1 { return Option::Some { value: acc.target }; };
     return Option::None;
@@ -328,7 +330,7 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     pExtra = promised.extra;
     pSteps = promised.steps;
     pState = promised.state;
-    implName = validatorSymbol(callee);
+    implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
         implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, savedDepth));
         if !implFacts.ok {
@@ -589,7 +591,7 @@ fn permissionFree(storage: &StorageInfo, table: &TypeTable, initial: &List<List<
             inst = "";
             base = "";
             if tag = "named" {
-                inst = instanceNameAt(&table.classes, &t, 0);
+                inst = instanceNameAt(&t, 0);
                 base = textAt(&t, 1);
                 n = numberAt(&t, 2);
                 p = 3;
@@ -1013,7 +1015,7 @@ fn conversionWitnessFor(
     conv: &FnConversion,
     sig: FnValueSigResult
 ) -> WitnessResult ~ {
-    if conv.name.startsWith("extern ") || isStubName(&conv.name) || mayDivergeFn(base, &sig.extra, callee) {
+    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || mayDivergeFn(base, &sig.extra, callee) {
         return badWitness(sig.extra);
     };
     if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 || size(&callee.fromLocals) != 0 {
@@ -1074,7 +1076,7 @@ fn conversionWitnessFor(
     ensBlk = wrapContractBlock(base, reqBlk.extra, &sig.ensures);
     localIds = [0];
     let locs: HashMap<Int, LocalInfo> = HashMap::new();
-    locs.insert(0, LocalInfo { id: 0, hasName: false, name: "", ty: clone(sig.result) });
+    locs.insert(0, LocalInfo { id: 0, kind: LocalKind::Return, hasName: false, name: "", ty: clone(sig.result) });
     borrowed = clone(receiverParams);
     for i in 0..arity {
         if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
@@ -1083,21 +1085,21 @@ fn conversionWitnessFor(
             pname = get(&sig.paramNames, i);
             hasN = size(pname.bytes) > 0;
             localIds.push(pid);
-            locs.insert(pid, LocalInfo { id: pid, hasName: hasN, name: clone(pname), ty: unref(argTy) });
+            locs.insert(pid, LocalInfo { id: pid, kind: LocalKind::User, hasName: hasN, name: clone(pname), ty: unref(argTy) });
             if wordIs(argTy, 0, "ref") { borrowed.push(pid); };
         };
     };
     if conv.isBoxed {
         localIds.push(selfLocal);
-        locs.insert(selfLocal, LocalInfo { id: selfLocal, hasName: true, name: "$capture", ty: clone(conv.captureType) });
+        locs.insert(selfLocal, LocalInfo { id: selfLocal, kind: LocalKind::Temp, hasName: true, name: "$capture", ty: clone(conv.captureType) });
     };
     wName = "function conversion ".concat(&conv.name).concat(" #").concat(String::fromInt(index));
-    if conv.name.startsWith("builtin::") {
+    if callee.meta.kind = FnKind::BuiltinWrapper {
         if conv.isBoxed || !sameIntList(&callee.params, &params) || !sameIntSetKeys(&callee.localIds, &localIds) {
             return badWitness(ensBlk.extra);
         };
         wInfo = FnInfo {
-            name: wName, isMain: false, params: params, hasReturn: true, retType: sig.result,
+            name: wName, isMain: false, meta: defaultFnMeta(FnKind::Fn), params: params, hasReturn: true, retType: sig.result,
             sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [],
             requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
             specWrites: [], specMutParams: specMut, specFrom: [], env: witnessEnv,
@@ -1117,7 +1119,7 @@ fn conversionWitnessFor(
         FullBlock { id: 1, lines: [[word("return")]] }
     ];
     wInfo = FnInfo {
-        name: wName, isMain: false, params: allParams, hasReturn: true, retType: sig.result,
+        name: wName, isMain: false, meta: defaultFnMeta(FnKind::Fn), params: allParams, hasReturn: true, retType: sig.result,
         sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [],
         requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
         specWrites: [], specMutParams: specMut, specFrom: [], env: witnessEnv,
@@ -1323,7 +1325,7 @@ fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, 
             };
         };
         if !droppedShadows {
-            return SplitEnv { own: own, sharedIdx: callee.env.sharedIdx, onlyFnShared: callee.env.onlyFnShared };
+            return SplitEnv { own: own, oldOwn: [], sharedIdx: callee.env.sharedIdx, onlyFnShared: callee.env.onlyFnShared };
         };
     };
     for e in &sd.entries {
@@ -1331,7 +1333,7 @@ fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, 
             own = remapOneCalleeEntry(callee, saved, e, own);
         };
     };
-    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+    return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
 fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> SplitEnv ~ {
@@ -1342,7 +1344,7 @@ fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> Spli
     if callee.env.sharedIdx >= 0 && callee.env.sharedIdx < size(&penv.sharedData) {
         return remapCalleeSharedEnv(&get(penv.sharedData, callee.env.sharedIdx), callee, saved, own);
     };
-    return SplitEnv { own: own, sharedIdx: 0 - 1, onlyFnShared: false };
+    return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
 struct MutPostAcc { pub state: BuildState, pub steps: List<WireVal>, pub entries: List<PostLocalEntry> };
@@ -1351,7 +1353,7 @@ fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc
     if idx < 0 || idx >= size(&callee.params) { return acc; };
     p = get(&callee.params, idx);
     if !callee.locals.contains(&p) { return acc; };
-    d = callee.locals.lookup(&p, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    d = callee.locals.lookup(&p, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: "", ty: [] });
     if !d.hasName || !listHasString(&callee.specMutParams, &d.name) { return acc; };
     alloc = fresh(acc.state);
     postLocal = 0 - alloc.id - 1;
@@ -1382,7 +1384,7 @@ fn addHeldPost(
     if pIdx < 0 || pIdx >= size(snapLocals) || !callee.locals.contains(&h.localId) {
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
-    d = callee.locals.lookup(&h.localId, LocalInfo { id: 0, hasName: false, name: "", ty: [] });
+    d = callee.locals.lookup(&h.localId, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: "", ty: [] });
     if !d.hasName {
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
@@ -1599,7 +1601,7 @@ fn directCall(
     // 7. Postconditions & exported definitions (SelfHostedMir.hs:1948-1958).
     postEnv = env;
     for pe in &postEntries {
-        postEnv = bindSplitLocal(postEnv, "$old ".concat(&pe.name), pe.snapLocal);
+        postEnv = bindSplitOldLocal(postEnv, clone(pe.name), pe.snapLocal);
         postEnv = bindSplitLocal(postEnv, clone(pe.name), pe.postLocal);
     };
     for he in &heldEntries {
@@ -1627,7 +1629,7 @@ fn directCall(
     expState = exported.state;
 
     // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
-    symbol = "call:".concat(validatorSymbol(&callee.name));
+    symbol = "call:".concat(validatorSymbol(&penv.checkToImpl, &callee.name));
     named = namedFunction(&symbol, expState);
     tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, named.state);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
@@ -1722,12 +1724,10 @@ fn callProof(
     };
     if wordIs(row, 1, "const") && wordIs(row, 2, "fn") && quotedAt(row, 3) && ce = 4 {
         cname = textAt(row, 3);
-        if !cname.startsWith("builtin::") {
-            fi = fnTableIndex(&penv.functions, &cname);
-            if fi >= 0 && fi < size(&penv.functions.items) {
-                rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
-                return directCall(penv, caller, &get(penv.functions.items, fi), &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
-            };
+        fi = fnTableIndex(&penv.functions, &cname);
+        if fi >= 0 && fi < size(&penv.functions.items) && get(penv.functions.items, fi).meta.kind != FnKind::BuiltinWrapper {
+            rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
+            return directCall(penv, caller, &get(penv.functions.items, fi), &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         stripped = stripBuiltin(&cname);
         bi = builtinCall(&stripped, &args, (dest as Option::Some).value, state);

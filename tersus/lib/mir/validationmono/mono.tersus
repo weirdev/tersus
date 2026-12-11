@@ -2,15 +2,17 @@ import std::core::types { Option };
 import data::arena::arena { remapNode };
 import data::ast::ast { AstBuiltin, AstNode };
 import data::codec::codec { Token };
+import data::meta::meta { FnMeta };
+import data::defs::defs { defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
 import data::reader::reader { nameValue, nodeRefs };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::environments { baseIndex, replaceEnvBase };
 import mir::full::read { fieldsEnd };
 import mir::full::records { EnvEntry, entryAt, envEntries, envStart, orderEntries, payloadSlots };
-import mir::full::tokens { appendTokens, decimalText, intToken, integerAt, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, decimalText, genericParamsEnd, intToken, integerAt, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { sortFunctions };
-import mir::instances::complete { completeInstancesWith, namedInLocals };
-import mir::instances::names { InstanceNameClasses, instanceNameAt };
+import mir::instances::complete { completeInstances, namedInLocals };
+import mir::instances::names { instanceNameAt };
 import mir::mono::functions { MonoKey, MonoCall, MonoRedirect, monoArgumentType, monoFunctionIndex, monoKept, monoLocal, monoRenameLine, monoReturn, monoSection, monoSectionTokens };
 import mir::mono::tokens { MonoBinding, monoBind, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoSubstitute };
 import mir::mono::types { monoFields };
@@ -42,42 +44,42 @@ fn generic(f: &FullFunction) -> Bool ~ {
 };
 
 fn localType(row: &List<Token>) -> List<Token> ~ {
-    at = 3; if wordIs(row, 2, "some") { at = 4; };
+    at = 4; if wordIs(row, 3, "some") { at = 5; };
     return sliceTokens(row, at, size(row));
 };
 
-fn collectLocals(classes: &InstanceNameClasses, f: &FullFunction, named: List<MonoBinding>) -> List<MonoBinding> ~ {
-    for row in &f.locals { named = namedTypes(classes, localType(&row.tokens), 0, named); };
+fn collectLocals(f: &FullFunction, named: List<MonoBinding>) -> List<MonoBinding> ~ {
+    for row in &f.locals { named = namedTypes(localType(&row.tokens), 0, named); };
     return named;
 };
 
-fn collectFields(classes: &InstanceNameClasses, row: &List<Token>, at: Int, named: List<MonoBinding>) -> List<MonoBinding> ~ {
-    for field in monoFields(row, at + 1, numberAt(row, at)) { named = namedTypes(classes, &field.tokens, 0, named); };
+fn collectFields(row: &List<Token>, at: Int, named: List<MonoBinding>) -> List<MonoBinding> ~ {
+    for field in monoFields(row, at + 1, numberAt(row, at)) { named = namedTypes(&field.tokens, 0, named); };
     return named;
 };
 
-fn originalNames(classes: &InstanceNameClasses, p: &FullProgram) -> HashMap<String, List<Token>> ~ {
-    named = collectLocals(classes, &p.entry, []);
-    for f in &p.functions { named = collectLocals(classes, f, named); };
-    named = namedTypes(classes, monoReturn(&p.entry), 0, named);
-    for f in &p.functions { named = namedTypes(classes, monoReturn(f), 0, named); };
-    for d in &p.types { if wordIs(&d.tokens, 0, "struct") { named = collectFields(classes, &d.tokens, 2, named); }; };
+fn originalNames(p: &FullProgram) -> HashMap<String, List<Token>> ~ {
+    named = collectLocals(&p.entry, []);
+    for f in &p.functions { named = collectLocals(f, named); };
+    named = namedTypes(monoReturn(&p.entry), 0, named);
+    for f in &p.functions { named = namedTypes(monoReturn(f), 0, named); };
+    for d in &p.types { if wordIs(&d.tokens, 0, "struct") { named = collectFields(&d.tokens, 2, named); }; };
     for d in &p.types {
         if wordIs(&d.tokens, 0, "enum") {
             at = 3; n = numberAt(&d.tokens, 2);
             if n >= 0 {
-                for i in 0..n { named = collectFields(classes, &d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
+                for i in 0..n { named = collectFields(&d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
             };
         };
     };
     for d in &p.generics {
         if wordIs(&d.tokens, 0, "genericenum") {
-            at = namesEnd(&d.tokens, 2); n = numberAt(&d.tokens, at); at = at + 1;
+            at = genericParamsEnd(&d.tokens, 2); n = numberAt(&d.tokens, at); at = at + 1;
             if n >= 0 {
-                for i in 0..n { named = collectFields(classes, &d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
+                for i in 0..n { named = collectFields(&d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
             };
         } else {
-            named = collectFields(classes, &d.tokens, namesEnd(&d.tokens, 2), named);
+            named = collectFields(&d.tokens, genericParamsEnd(&d.tokens, 2), named);
         };
     };
     result = HashMap::new();
@@ -100,7 +102,7 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
     return types;
 };
 
-fn redirectCall(classes: &InstanceNameClasses, caller: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
+fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [] };
     if !wordIs(line, 0, "call") || !wordIs(line, 1, "const") || !wordIs(line, 2, "fn") { return unchanged; };
     callee = textAt(line, 3); idx = monoFunctionIndex(originals, &callee);
@@ -123,19 +125,19 @@ fn redirectCall(classes: &InstanceNameClasses, caller: &FullFunction, originals:
         at = end;
     };
     key = MonoKey { name: callee, types: callTypes(caller, target, &args, textAt(line, at), &typeParams), sizes: sizes };
-    out = [word("call"), word("const"), word("fn"), name(instanceLabel(classes, &key)), intToken(kept)];
+    out = [word("call"), word("const"), word("fn"), name(instanceLabel(&key)), intToken(kept)];
     for a in &args { out = appendTokens(out, a); };
     out = appendTokens(out, sliceTokens(line, at, size(line)));
     return MonoCall { line: out, needs: [key] };
 };
 
-fn redirect(classes: &InstanceNameClasses, f: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
+fn redirect(f: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
     blocks = []; needs = [];
     for b in &f.blocks {
         n = size(b.lines);
         if n = 0 { blocks.push(clone(b)); }
         else {
-            result = redirectCall(classes, &f, originals, last(&b.lines));
+            result = redirectCall(&f, originals, last(&b.lines));
             for k in &result.needs { needs.push(clone(k)); };
             rows = clone(b.lines); rows.set(n - 1, result.line);
             blocks.push(FullBlock { lines: rows, ..clone(b) });
@@ -310,7 +312,7 @@ fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, names: &List<MonoBi
     return RenamedRow { arena: arena, row: row };
 };
 
-fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, arena: List<AstNode>) -> InstResult ~ {
+fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, arena: List<AstNode>) -> InstResult ~ {
     tail = headerTail(&f.header);
     params = monoSection(&f.header, "params"); typeParams = monoSection(&tail, "typeparams"); sizeParams = monoSection(&tail, "sizeparams");
     kept = []; removed = []; types = []; sizes = []; values = [];
@@ -326,11 +328,11 @@ fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, sh
         if i < size(sizeParams) { sizes.push(MonoBinding { name: clone(get(&sizeParams, i)), tokens: [word("c"), word(clone(s))] }); };
         if i < size(removed) { values.push(MonoBinding { name: clone(get(&removed, i)), tokens: [word("const"), word("int"), word(clone(s))] }); };
     };
-    named = namedTypes(classes, monoReturn(&f), 0, collectLocals(classes, &f, []));
+    named = namedTypes(monoReturn(&f), 0, collectLocals(&f, []));
     renames = [];
     for b in &named {
         ty = monoSubstitute(&b.tokens, &sizes, &types);
-        renames.push(MonoBinding { name: clone(b.name), tokens: [name(instanceNameAt(classes, &ty, 0))] });
+        renames.push(MonoBinding { name: clone(b.name), tokens: [name(instanceNameAt(&ty, 0))] });
     };
     // Haskell's renames and hidden-local values are last-wins maps.
     names = []; i = size(renames);
@@ -361,8 +363,9 @@ fn instantiate(classes: &InstanceNameClasses, f: FullFunction, key: &MonoKey, sh
     };
     specRes = renameRowPayloads(arena, clone(f.spec), &names);
     arena = specRes.arena;
-    header = monoRenameVariantTokens(specializedHeader(&f, instanceLabel(classes, key), &kept, &removed, &sizes, &types), &names);
-    return InstResult { function: FullFunction { header: header, locals: locals, blocks: blocks, spec: specRes.row, env: renameEnv(&f.env, &operands, &names, shared), loops: loops }, arena: arena };
+    header = monoRenameVariantTokens(specializedHeader(&f, instanceLabel(key), &kept, &removed, &sizes, &types), &names);
+    instMeta = FnMeta { defId: 0 - 1, isMono: true, ..clone(f.meta) };
+    return InstResult { function: FullFunction { defId: 0 - 1, header: header, meta: instMeta, locals: locals, blocks: blocks, spec: specRes.row, env: renameEnv(&f.env, &operands, &names, shared), loops: loops }, arena: arena };
 };
 
 fn identity(key: &MonoKey) -> String ~ {
@@ -372,15 +375,15 @@ fn identity(key: &MonoKey) -> String ~ {
     return tokenLine(&ts);
 };
 
-fn build(classes: &InstanceNameClasses, originals: &List<FullFunction>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
+fn build(originals: &List<FullFunction>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
     i = 0;
     while i < size(&pending) [{ affirm i >= 0; }] ~ {
         key = clone(get(&pending, i)); id = identity(&key);
         if !work.seen.contains(&id) {
             idx = monoFunctionIndex(originals, &key.name);
             if idx >= 0 && idx < size(originals) {
-                inst = instantiate(classes, clone(get(originals, idx)), &key, shared, work.arena);
-                rewritten = redirect(classes, inst.function, originals);
+                inst = instantiate(clone(get(originals, idx)), &key, shared, work.arena);
+                rewritten = redirect(inst.function, originals);
                 for k in &rewritten.needs { pending.push(clone(k)); };
                 work.seen.insert(id);
                 work.copies.push(ValidationInstance { key: key, function: rewritten.function }); p4t4 = mem::replace(&mut work.copies, []); work = Work { seen: work.seen, copies: p4t4, arena: inst.arena };
@@ -420,7 +423,7 @@ fn roleKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, owned: 
     return [MonoKey { name: fname, types: types, sizes: sizes }];
 };
 
-fn retarget(classes: &InstanceNameClasses, ownership: &List<FullRecord>, owners: &List<ValidationRole>) -> List<FullRecord> ~ {
+fn retarget(ownership: &List<FullRecord>, owners: &List<ValidationRole>) -> List<FullRecord> ~ {
     byOwner = emptyRoleMap();
     for o in owners {
         cur = byOwner.lookup(&o.owner, []);
@@ -432,9 +435,9 @@ fn retarget(classes: &InstanceNameClasses, ownership: &List<FullRecord>, owners:
         updates = byOwner.lookup(&r.name, []);
         for o in &updates {
             at = 4 + 2 * o.role;
-            if at >= 0 && at < size(row) { row.set(at, name(instanceLabel(classes, &o.key))); };
+            if at >= 0 && at < size(row) { row.set(at, name(instanceLabel(&o.key))); };
         };
-        out.push(FullRecord { name: clone(r.name), tokens: row });
+        out.push(FullRecord { name: clone(r.name), defId: r.defId, tokens: row });
     };
     return out;
 };
@@ -459,23 +462,23 @@ fn winners(plain: &List<FullFunction>, done: &List<ValidationInstance>) -> List<
     return sortFunctions(fs);
 };
 
-fn completed(classes: &InstanceNameClasses, p: FullProgram, named: &HashMap<String, List<Token>>) -> FullProgram ~ {
-    p = completeInstancesWith(p, classes); types = [];
+fn completed(p: FullProgram, named: &HashMap<String, List<Token>>) -> FullProgram ~ {
+    p = completeInstances(p); types = [];
     for d in &p.types { if !symbolic(named.lookup(&d.name, []), 0) { types.push(clone(d)); }; };
     return FullProgram { types: types, ..p };
 };
 
-fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> FullProgram ~ {
+fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {
     anyGeneric = false;
     for f in &p.functions { if generic(f) { anyGeneric = true; }; };
     if !anyGeneric { return p; };
-    named = originalNames(classes, &p);
+    named = originalNames(&p);
     shared = rewritableEnvBases(&p.shared);
-    main = redirect(classes, clone(p.entry), &p.functions);
+    main = redirect(clone(p.entry), &p.functions);
     pending = main.needs; plain = [];
     for f in &p.functions {
         if !generic(f) {
-            redirected = redirect(classes, clone(f), &p.functions);
+            redirected = redirect(clone(f), &p.functions);
             for k in &redirected.needs { pending.push(clone(k)); };
             plain.push(redirected.function);
         };
@@ -484,7 +487,7 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
     ownership = clone(p.ownership);
     startArena = clone(p.arena);
     base = FullProgram { entry: main.function, functions: [], ..p };
-    work = build(classes, &originals, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
+    work = build(&originals, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
     fnIdx = emptyIntMap();
     nOrig = size(&originals);
     for i in 0..nOrig {
@@ -500,8 +503,8 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
     owners = []; roleDone = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
     while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
-        current = completed(classes, FullProgram { functions: winners(&plain, &work.copies), ..clone(base) }, &named);
-        held = originalNames(classes, &current);
+        current = completed(FullProgram { functions: winners(&plain, &work.copies), ..clone(base) }, &named);
+        held = originalNames(&current);
         pending = [];
         for d in &current.types {
             at = ownershipIdx.lookup(&d.name, 0 - 1);
@@ -521,8 +524,17 @@ fn monomorphizeForValidation(classes: &InstanceNameClasses, p: FullProgram) -> F
             };
         };
         if size(pending) = 0 || round = 4 { round = 5; }
-        else { work = build(classes, &originals, pending, work, &shared); round = round + 1; };
+        else { work = build(&originals, pending, work, &shared); round = round + 1; };
     };
-    base = FullProgram { ownership: retarget(classes, &ownership, &owners), arena: work.arena, ..base };
-    return completed(classes, FullProgram { functions: winners(&plain, &work.copies), ..base }, &named);
+    defs = clone(base.defs);
+    fnDefIdx = defFnIndexMap(&defs);
+    let taggedCopies: List<ValidationInstance> = [];
+    for item in &work.copies {
+        label = textAt(&item.function.header, 1);
+        did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &label, &item.key.name, defKindFromFnKind(item.function.meta.kind));
+        fm = FnMeta { defId: did, isMono: true, ..clone(item.function.meta) };
+        taggedCopies.push(ValidationInstance { key: clone(item.key), function: FullFunction { defId: did, meta: fm, ..clone(item.function) } });
+    };
+    base = FullProgram { defs: defs, ownership: retarget(&ownership, &owners), arena: work.arena, ..base };
+    return completed(FullProgram { functions: winners(&plain, &taggedCopies), ..base }, &named);
 };

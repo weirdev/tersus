@@ -1,11 +1,11 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Parsed, indexOf };
+import data::codec::codec { Token, Parsed };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromWord, listMutationArity, listMutationHelper };
 import mir::full::full { FullRecord, FullBlock, FullFunction, fnIndex };
 import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, name, numberAt, operandEnd, sliceTokens, stepsEnd, textAt, typeEnd, word, wordIs };
 import mir::instances::names { instanceNameAt };
 import mir::mono::functions { monoLocal };
 import mir::lists::types { ListContext, lowerListType, listElementType, boxContentType, listOfType, lowerListName, listFieldType };
-import mir::reader::reader { listWords, listMutationArity, listMutationHelper };
 
 struct ListBody {
     pub types: HashMap<Int, List<Token>>, pub temps: List<FullRecord>,
@@ -29,7 +29,7 @@ fn copyLocal(id: Int) -> List<Token> ~ { return [word("copy"), intToken(id)]; };
 fn constInt(n: Int) -> List<Token> ~ { return [word("const"), word("int"), intToken(n)]; };
 fn asConstant(c: &List<Token>) -> List<Token> ~ { return appendTokens([word("const")], c); };
 fn instruction(op: String, o: &List<Token>) -> List<Token> ~ { return appendTokens([word(op)], o); };
-fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 2, "some") { return 4; }; return 3; };
+fn localTypeStart(row: &List<Token>) -> Int ~ { if wordIs(row, 3, "some") { return 5; }; return 4; };
 fn localType(st: &ListBody, id: Int) -> List<Token> ~ { return HashMap::lookup(&st.types, &id, []); };
 
 fn constructorType(owner: &String) -> List<Token> ~ {
@@ -217,8 +217,8 @@ fn assign(st: ListBody, dest: Int, rv: &List<Token>) -> ListBody ~ {
 };
 fn freshLocal(st: ListBody, ty: &List<Token>) -> ListBody ~ {
     id = st.nextLocal;
-    row = [word("local"), intToken(id), word("none")];
-    d = FullRecord { name: String::fromInt(id), tokens: appendTokens(row, ty) };
+    row = [word("local"), intToken(id), word("temp"), word("none")];
+    d = FullRecord { name: String::fromInt(id), defId: 0 - 1, tokens: appendTokens(row, ty) };
     st.types.insert(id, clone(ty));
     st.temps.push(d); return ListBody { nextLocal: id + 1, ..st };
 };
@@ -317,7 +317,7 @@ fn nativeBorrowSteps(context: &ListContext, out: List<List<Token>>, ty: &List<To
     step = get(steps, i);
     if wordIs(step, 0, "field") {
         owner = textAt(step, 1);
-        if size(held) > 0 && owner != instanceNameAt(&context.classes, ty, 0) {
+        if size(held) > 0 && owner != instanceNameAt(ty, 0) {
             p4t2 = out; p4t2.push(instruction("index", constInt(0))); return nativeBorrowSteps(context, p4t2, &held, steps, i, wanted);
         };
         p4t3 = out; p4t3.push(renameStep(context, step)); return nativeBorrowSteps(context, p4t3, orInt(listFieldType(context, &owner, textAt(step, 2))), steps, i + 1, wanted);
@@ -348,7 +348,7 @@ fn lowerListOp(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
     destElem = listElementType(context, destTy);
     if (op = "push" || op = "set" || op = "pop" || op = "uninitNew") && size(destElem) > 0 { ty = sliceTokens(destTy, 0, size(destTy)); }
     else if op = "replace" && wordIs(&first, 0, "const") && wordIs(destTy, 0, "named") {
-        pairName = instanceNameAt(&context.classes, destTy, 0);
+        pairName = instanceNameAt(destTy, 0);
         cTy = listFieldType(context, &pairName, "0");
         if size(&cTy) > 0 { ty = cTy; };
     }
@@ -362,7 +362,7 @@ fn lowerListOp(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
     if n = 1 && (op = "length" || op = "last") {
         native = lowerListType(context, &ty);
         if !wordIs(&native, 0, "named") { native = listOfType(context, &native); };
-        owner = instanceNameAt(&context.classes, &native, 0);
+        owner = instanceNameAt(&native, 0);
         if op = "length" { return assign(st, dest, lengthRvalue(&l, &owner)); };
         len = st.nextLocal;
         st = assign(freshLocal(st, intType()), len, lengthRvalue(&l, &owner));
@@ -424,7 +424,7 @@ fn lowerRvalue(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
             if wordIs(&address, 0, "addr") { element = typeAt(&address, 1); };
         };
         if op = "replace" && wordIs(destTy, 0, "named") {
-            pairName = instanceNameAt(&context.classes, destTy, 0);
+            pairName = instanceNameAt(destTy, 0);
             elemTy = listFieldType(context, &pairName, "1");
             if size(&elemTy) > 0 { element = elemTy; };
         };
@@ -529,7 +529,7 @@ fn lowerAssign(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st: L
     return lowerRvalue(context, st, dest, &destTy, rv);
 };
 
-fn lowerListWrite(context: &ListContext, st: ListBody, row: &List<Token>, target: List<Token>, element: &List<Token>, at: Int, op: Int, helper: String) -> ListBody ~ {
+fn lowerListWrite(context: &ListContext, st: ListBody, row: &List<Token>, target: List<Token>, element: &List<Token>, at: Int, op: MirIntrinsic, helper: String) -> ListBody ~ {
     count = listMutationArity(op);
     args = operandsAt(row, at + 3, count);
     if numberAt(row, at + 2) != count || size(args) != count { return emit(st, clone(row)); };
@@ -556,28 +556,32 @@ fn lowerRefWrite(context: &ListContext, aliases: &HashMap<Int, List<Token>>, st:
     };
     at = stepsEnd(row, 2);
     if size(steps) = 0 && wordIs(row, at, "listop") {
-        op = indexOf(listWords(), textAt(row, at + 1));
-        helper = listMutationHelper(op);
-        if helper != "" {
-            element = listElementType(context, &ty);
-            if size(element) = 0 { element = boxedArrayElement(context, &ty); };
-            if size(element) = 0 {
-                if op = 74 && wordIs(&ty, 0, "array") {
-                    arrElem = sliceTokens(&ty, 1, typeEnd(&ty, 1));
-                    args = operandsAt(row, at + 3, 2);
-                    if numberAt(row, at + 2) = 2 && size(args) = 2 {
-                        iArg = operandFor(context, st, intType(), partAt(&args, 0));
-                        st = iArg.state;
-                        vArg = operandFor(context, st, &arrElem, partAt(&args, 1));
-                        st = vArg.state;
-                        call = out; call.push(word("listop")); call.push(word("setMut")); call.push(intToken(2));
-                        call = appendTokens(appendTokens(call, &iArg.operand), &vArg.operand);
-                        return emit(st, call);
+        opWord = textAt(row, at + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        if opOpt is Option::Some {
+            op = (opOpt as Option::Some).value;
+            helper = listMutationHelper(op);
+            if helper != "" {
+                element = listElementType(context, &ty);
+                if size(element) = 0 { element = boxedArrayElement(context, &ty); };
+                if size(element) = 0 {
+                    if op is MirIntrinsic::SetMut && wordIs(&ty, 0, "array") {
+                        arrElem = sliceTokens(&ty, 1, typeEnd(&ty, 1));
+                        args = operandsAt(row, at + 3, 2);
+                        if numberAt(row, at + 2) = 2 && size(args) = 2 {
+                            iArg = operandFor(context, st, intType(), partAt(&args, 0));
+                            st = iArg.state;
+                            vArg = operandFor(context, st, &arrElem, partAt(&args, 1));
+                            st = vArg.state;
+                            call = out; call.push(word("listop")); call.push(word("setMut")); call.push(intToken(2));
+                            call = appendTokens(appendTokens(call, &iArg.operand), &vArg.operand);
+                            return emit(st, call);
+                        };
                     };
+                    return emit(st, clone(row));
                 };
-                return emit(st, clone(row));
+                return lowerListWrite(context, st, row, out, &element, at, op, helper);
             };
-            return lowerListWrite(context, st, row, out, &element, at, op, helper);
         };
     };
     o = [];
