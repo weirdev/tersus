@@ -1,0 +1,767 @@
+// Lock-ordered async Mutex and RwLock (Phase 3 concurrency proofs for std::async).
+// Reuses zero-cost ghost tokens `Held` and `LevelTag` from `std::sync::ordered`.
+//
+// Because `Held` and ordered guards are `linear` and cannot instantiate affine `Future<T>`,
+// `AsyncOrderedMutex::lockAsync` and `AsyncOrderedRwLock::{readLockAsync, writeLockAsync}`
+// return concrete `linear` futures with:
+//   - `pollStep(self, cx: &Context) -> Self` (sets `ready = true` once acquired, or registers Waker)
+//   - `takeGuard(self) -> (guard, ghost Held)` (statically requires `self.ready = true`)
+//   - `cancel(self) -> ghost Held` (statically requires `self.ready = false`; unregisters waiter,
+//     baton-passes if popped, and returns original Held intact)
+//   - `wait(self) -> (guard, ghost Held) ~` (parking driver over AsyncParker; handles already-ready)
+//
+// Zero runtime cost for ghost tokens (`Held`, `LevelTag` erased by MirErase) and zero assumptions.
+
+import std::core::types { Option };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::linux { pageAlloc, pageFree };
+import std::task::task { Waker, Context };
+import std::sync::ordered { Held, LevelTag };
+import std::async::waiter {
+    AsyncParker, asyncParkerNew, asyncParkerParkBase, rawSpinLock, rawSpinUnlock,
+    rawWqAlloc, rawWqFree, rawWqFrontKind, rawWqRegister, rawWqRegisterKind,
+    rawWqCancel, rawWqPopOne, rawWqPopLeadingKind, wakeOption, wakeAllWakers
+};
+import std::async::locks { rawWriteCopy, rawReadCopy };
+
+// ---- AsyncOrderedMutex<T> ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount
+//   offset 16: locked (0 = unlocked, 1 = locked)
+//   offset 24: wqBase (RawWaitQueue)
+//   offset 64+: Copy value storage for T
+
+fn asyncOrdMutexRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncOrdMutexRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+fn rawOrdLockStep(base: Int, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+    d0 = rawSpinLock(base);
+    if load64Ord(base + 16, Ordering::Relaxed) = 0 {
+        d1 = store64Ord(base + 16, 1, Ordering::Acquire);
+        if curWid > 0 {
+            wq = load64Ord(base + 24, Ordering::Relaxed);
+            dRem = rawWqCancel(wq, curWid);
+        };
+        d2 = rawSpinUnlock(base);
+        return 0 - 1;
+    };
+    wq = load64Ord(base + 24, Ordering::Relaxed);
+    newWid = rawWqRegister(wq, curWid, w.clone());
+    d3 = rawSpinUnlock(base);
+    if newWid = 0 { d4 = w.wakeByRef(); };
+    return newWid;
+};
+
+fn rawOrdLockPoll(base: Int, curWid: Int, cx: &Context) -> Int [{ }] [{ }] ~ {
+    return rawOrdLockStep(base, curWid, cx.waker());
+};
+
+fn rawOrdLockWait(base: Int, startWid: Int) -> Int [{ }] [{ }] ~ {
+    (parker, w) = asyncParkerNew();
+    pBase = parker.base;
+    curWid = startWid;
+    while true [{ }] ~ {
+        res = rawOrdLockStep(base, curWid, &w);
+        if res < 0 { return 0; };
+        curWid = res;
+        if curWid > 0 { dp = asyncParkerParkBase(pBase); };
+    };
+    return 0;
+};
+
+// Linear guard proving exclusive ownership of an AsyncOrderedMutex<T> at lock level `level`.
+// Must be passed back to `AsyncOrderedMutex::unlock` in LIFO order on every path.
+linear struct AsyncOrderedMutexGuard<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    pub ghost prev: LevelTag,
+} invariant [{
+    affirm level > 0;
+    affirm prev.value >= 0;
+    affirm prev.value < level;
+}];
+
+// Linear future representing an in-flight async acquisition of an AsyncOrderedMutex<T>.
+// Must be driven to completion (`pollStep` + `takeGuard` or `wait`) or explicitly cancelled
+// (`cancel`), guaranteeing `Held` is never leaked on cancellation.
+linear struct AsyncOrderedLockFut<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    waiterId: Int,
+    pub ready: Bool,
+    pub ghost held: Held,
+} invariant [{
+    affirm level > 0;
+    affirm held.maxLevel >= 0;
+    affirm level > held.maxLevel;
+}];
+
+impl<T> AsyncOrderedLockFut<T> {
+    // Poll once: if acquired, returns Self with `ready = true`; otherwise registers the task's
+    // Waker and returns Self with `ready = false`.
+    fn pollStep(self: Self, cx: &Context) -> Self
+        [{ }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.held.maxLevel = self.held.maxLevel;
+        }] ~
+    {
+        AsyncOrderedLockFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if rdy {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h };
+        };
+        res = rawOrdLockPoll(base, wid, cx);
+        if res < 0 {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h };
+        };
+        return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: res, ready: false, held: h };
+    };
+
+    // Extract the acquired guard and updated Held token once `self.ready = true`.
+    fn takeGuard(self: Self) -> (AsyncOrderedMutexGuard<T>, ghost Held)
+        [{ affirm self.ready = true; }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }]
+    {
+        AsyncOrderedLockFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h } = self;
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedMutexGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+
+    // Cancel a pending lock future (`self.ready = false`), unregistering its waiter (baton-passing
+    // if already popped) and returning the original Held token intact.
+    fn cancel(self: Self) -> ghost Held
+        [{ affirm self.ready = false; }]
+        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+    {
+        AsyncOrderedLockFut { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h } = self;
+        if wid > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 24, Ordering::Relaxed);
+            removed = rawWqCancel(wq, wid);
+            let baton: Option<Waker> = Option::None;
+            if !removed && load64Ord(base + 16, Ordering::Relaxed) = 0 {
+                baton = rawWqPopOne(wq);
+            };
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(baton);
+        };
+        d3 = asyncOrdMutexRefDec(base);
+        return ghost h;
+    };
+
+    // Park the current thread until the ordered mutex is acquired (or return immediately if ready).
+    fn wait(self: Self) -> (AsyncOrderedMutexGuard<T>, ghost Held)
+        [{ }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }] ~
+    {
+        AsyncOrderedLockFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if !rdy {
+            d = rawOrdLockWait(base, wid);
+        };
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedMutexGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+};
+
+struct AsyncOrderedMutex<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+} invariant [{ affirm level > 0; affirm lockId = base; }];
+
+impl<T: Copy> Clone for AsyncOrderedMutex<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncOrdMutexRefInc(self.base);
+        return Self { base: self.base, seed: self.seed, lockId: self.lockId, level: self.level };
+    };
+};
+
+impl<T> Drop for AsyncOrderedMutex<T> {
+    fn drop(self: Self) -> Int {
+        return asyncOrdMutexRefDec(self.base);
+    };
+};
+
+impl<T> AsyncOrderedMutex<T> {
+    fn unlock(self: &Self, guard: AsyncOrderedMutexGuard<T>, ghost held: Held) -> ghost Held
+        [{
+            affirm guard.lockId = self.lockId;
+            affirm guard.level = self.level;
+            affirm guard.prev.value >= 0;
+            affirm guard.prev.value < self.level;
+            affirm held.maxLevel = self.level;
+        }]
+        [{ affirm return.maxLevel = guard.prev.value; }] ~
+    {
+        AsyncOrderedMutexGuard { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, prev: prevTag } = guard;
+        d0 = rawSpinLock(base);
+        d1 = store64Ord(base + 16, 0, Ordering::Release);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        nextW = rawWqPopOne(wq);
+        d2 = rawSpinUnlock(base);
+        d3 = wakeOption(nextW);
+        d4 = asyncOrdMutexRefDec(base);
+        return ghost held.restore(prevTag.value);
+    };
+};
+
+impl<T: Copy> AsyncOrderedMutex<T> {
+    fn new(value: T, level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, wq, Ordering::Relaxed);
+        d4 = rawWriteCopy(base + 64, value);
+        return Self { base: base, seed: value, lockId: base, level: level };
+    };
+
+    fn lockAsync(self: &Self, ghost held: Held) -> AsyncOrderedLockFut<T>
+        [{ affirm held.maxLevel >= 0; affirm self.level > held.maxLevel; }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.ready = false;
+            affirm return.held.maxLevel = held.maxLevel;
+        }]
+    {
+        d = asyncOrdMutexRefInc(self.base);
+        return AsyncOrderedLockFut<T> {
+            base: self.base,
+            seed: self.seed,
+            lockId: self.lockId,
+            level: self.level,
+            waiterId: 0,
+            ready: false,
+            held: held,
+        };
+    };
+
+    fn get(self: &Self, guard: &AsyncOrderedMutexGuard<T>) -> T
+        [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn set(self: &Self, guard: &AsyncOrderedMutexGuard<T>, value: T) -> Int
+        [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        return rawWriteCopy(self.base + 64, value);
+    };
+};
+
+fn asyncOrdMutexUnlock<T>(m: &AsyncOrderedMutex<T>, guard: AsyncOrderedMutexGuard<T>, ghost held: Held) -> ghost Held
+    [{
+        affirm guard.lockId = m.lockId;
+        affirm guard.level = m.level;
+        affirm guard.prev.value >= 0;
+        affirm guard.prev.value < m.level;
+        affirm held.maxLevel = m.level;
+    }]
+    [{ affirm return.maxLevel = guard.prev.value; }] ~
+{
+    return m.unlock(guard, ghost held);
+};
+
+fn asyncOrdMutexLockWait<T: Copy>(m: &AsyncOrderedMutex<T>, ghost held: Held) -> (AsyncOrderedMutexGuard<T>, ghost Held)
+    [{ affirm held.maxLevel >= 0; affirm m.level > held.maxLevel; }]
+    [{
+        affirm return.0.lockId = m.lockId;
+        affirm return.0.level = m.level;
+        affirm return.0.prev.value = held.maxLevel;
+        affirm return.1.maxLevel = m.level;
+    }] ~
+{
+    fut = m.lockAsync(ghost held);
+    return fut.wait();
+};
+
+// ---- AsyncOrderedRwLock<T> (writer-fair FIFO) ----
+
+fn asyncOrdRwRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncOrdRwRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+fn asyncOrdRwWakeEligible(base: Int) -> Int [{ }] [{ }] ~ {
+    d0 = rawSpinLock(base);
+    readers = load64Ord(base + 16, Ordering::Relaxed);
+    writer = load64Ord(base + 24, Ordering::Relaxed);
+    wq = load64Ord(base + 32, Ordering::Relaxed);
+    front = rawWqFrontKind(wq);
+    if writer = 0 && readers = 0 && front = 2 {
+        w = rawWqPopOne(wq);
+        d1 = rawSpinUnlock(base);
+        return wakeOption(w);
+    };
+    if writer = 0 && front = 1 {
+        ws = rawWqPopLeadingKind(wq, 1);
+        d1 = rawSpinUnlock(base);
+        return wakeAllWakers(ws);
+    };
+    d1 = rawSpinUnlock(base);
+    return 0;
+};
+
+fn rawOrdRwReadStep(base: Int, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+    d0 = rawSpinLock(base);
+    wq = load64Ord(base + 32, Ordering::Relaxed);
+    if load64Ord(base + 24, Ordering::Relaxed) = 0 && rawWqFrontKind(wq) != 2 {
+        r = load64Ord(base + 16, Ordering::Relaxed);
+        d1 = store64Ord(base + 16, r + 1, Ordering::Acquire);
+        if curWid > 0 { dRem = rawWqCancel(wq, curWid); };
+        d2 = rawSpinUnlock(base);
+        return 0 - 1;
+    };
+    newWid = rawWqRegisterKind(wq, curWid, 1, w.clone());
+    d3 = rawSpinUnlock(base);
+    if newWid = 0 { d4 = w.wakeByRef(); };
+    return newWid;
+};
+
+fn rawOrdRwReadPoll(base: Int, curWid: Int, cx: &Context) -> Int [{ }] [{ }] ~ {
+    return rawOrdRwReadStep(base, curWid, cx.waker());
+};
+
+fn rawOrdRwReadWait(base: Int, startWid: Int) -> Int [{ }] [{ }] ~ {
+    (parker, w) = asyncParkerNew();
+    pBase = parker.base;
+    curWid = startWid;
+    while true [{ }] ~ {
+        res = rawOrdRwReadStep(base, curWid, &w);
+        if res < 0 { return 0; };
+        curWid = res;
+        if curWid > 0 { dp = asyncParkerParkBase(pBase); };
+    };
+    return 0;
+};
+
+fn rawOrdRwWriteStep(base: Int, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+    d0 = rawSpinLock(base);
+    wq = load64Ord(base + 32, Ordering::Relaxed);
+    if load64Ord(base + 24, Ordering::Relaxed) = 0 && load64Ord(base + 16, Ordering::Relaxed) = 0 {
+        d1 = store64Ord(base + 24, 1, Ordering::Acquire);
+        if curWid > 0 { dRem = rawWqCancel(wq, curWid); };
+        d2 = rawSpinUnlock(base);
+        return 0 - 1;
+    };
+    newWid = rawWqRegisterKind(wq, curWid, 2, w.clone());
+    d3 = rawSpinUnlock(base);
+    if newWid = 0 { d4 = w.wakeByRef(); };
+    return newWid;
+};
+
+fn rawOrdRwWritePoll(base: Int, curWid: Int, cx: &Context) -> Int [{ }] [{ }] ~ {
+    return rawOrdRwWriteStep(base, curWid, cx.waker());
+};
+
+fn rawOrdRwWriteWait(base: Int, startWid: Int) -> Int [{ }] [{ }] ~ {
+    (parker, w) = asyncParkerNew();
+    pBase = parker.base;
+    curWid = startWid;
+    while true [{ }] ~ {
+        res = rawOrdRwWriteStep(base, curWid, &w);
+        if res < 0 { return 0; };
+        curWid = res;
+        if curWid > 0 { dp = asyncParkerParkBase(pBase); };
+    };
+    return 0;
+};
+
+linear struct AsyncOrderedReadGuard<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    pub ghost prev: LevelTag,
+} invariant [{
+    affirm level > 0;
+    affirm prev.value >= 0;
+    affirm prev.value < level;
+}];
+
+linear struct AsyncOrderedWriteGuard<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    pub ghost prev: LevelTag,
+} invariant [{
+    affirm level > 0;
+    affirm prev.value >= 0;
+    affirm prev.value < level;
+}];
+
+linear struct AsyncOrderedReadFut<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    waiterId: Int,
+    pub ready: Bool,
+    pub ghost held: Held,
+} invariant [{
+    affirm level > 0;
+    affirm held.maxLevel >= 0;
+    affirm level > held.maxLevel;
+}];
+
+linear struct AsyncOrderedWriteFut<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+    waiterId: Int,
+    pub ready: Bool,
+    pub ghost held: Held,
+} invariant [{
+    affirm level > 0;
+    affirm held.maxLevel >= 0;
+    affirm level > held.maxLevel;
+}];
+
+impl<T> AsyncOrderedReadFut<T> {
+    fn pollStep(self: Self, cx: &Context) -> Self
+        [{ }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.held.maxLevel = self.held.maxLevel;
+        }] ~
+    {
+        AsyncOrderedReadFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if rdy {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h };
+        };
+        res = rawOrdRwReadPoll(base, wid, cx);
+        if res < 0 {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h };
+        };
+        return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: res, ready: false, held: h };
+    };
+
+    fn takeGuard(self: Self) -> (AsyncOrderedReadGuard<T>, ghost Held)
+        [{ affirm self.ready = true; }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }]
+    {
+        AsyncOrderedReadFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h } = self;
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedReadGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+
+    fn cancel(self: Self) -> ghost Held
+        [{ affirm self.ready = false; }]
+        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+    {
+        AsyncOrderedReadFut { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h } = self;
+        if wid > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 32, Ordering::Relaxed);
+            removed = rawWqCancel(wq, wid);
+            d1 = rawSpinUnlock(base);
+            if !removed { d2 = asyncOrdRwWakeEligible(base); };
+        };
+        d3 = asyncOrdRwRefDec(base);
+        return ghost h;
+    };
+
+    fn wait(self: Self) -> (AsyncOrderedReadGuard<T>, ghost Held)
+        [{ }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }] ~
+    {
+        AsyncOrderedReadFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if !rdy {
+            d = rawOrdRwReadWait(base, wid);
+        };
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedReadGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+};
+
+impl<T> AsyncOrderedWriteFut<T> {
+    fn pollStep(self: Self, cx: &Context) -> Self
+        [{ }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.held.maxLevel = self.held.maxLevel;
+        }] ~
+    {
+        AsyncOrderedWriteFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if rdy {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h };
+        };
+        res = rawOrdRwWritePoll(base, wid, cx);
+        if res < 0 {
+            return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h };
+        };
+        return Self { base: base, seed: seed, lockId: lid, level: lvl, waiterId: res, ready: false, held: h };
+    };
+
+    fn takeGuard(self: Self) -> (AsyncOrderedWriteGuard<T>, ghost Held)
+        [{ affirm self.ready = true; }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }]
+    {
+        AsyncOrderedWriteFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h } = self;
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedWriteGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+
+    fn cancel(self: Self) -> ghost Held
+        [{ affirm self.ready = false; }]
+        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+    {
+        AsyncOrderedWriteFut { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h } = self;
+        if wid > 0 {
+            d0 = rawSpinLock(base);
+            wq = load64Ord(base + 32, Ordering::Relaxed);
+            dRem = rawWqCancel(wq, wid);
+            d1 = rawSpinUnlock(base);
+            d2 = asyncOrdRwWakeEligible(base);
+        };
+        d3 = asyncOrdRwRefDec(base);
+        return ghost h;
+    };
+
+    fn wait(self: Self) -> (AsyncOrderedWriteGuard<T>, ghost Held)
+        [{ }]
+        [{
+            affirm return.0.lockId = self.lockId;
+            affirm return.0.level = self.level;
+            affirm return.0.prev.value = self.held.maxLevel;
+            affirm return.1.maxLevel = self.level;
+        }] ~
+    {
+        AsyncOrderedWriteFut { base: base, seed: seed, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h } = self;
+        if !rdy {
+            d = rawOrdRwWriteWait(base, wid);
+        };
+        ghost prevTag = LevelTag { value: h.maxLevel };
+        g = AsyncOrderedWriteGuard<T> { base: base, seed: seed, lockId: lid, level: lvl, prev: prevTag };
+        return (g, ghost h.enter(lvl));
+    };
+};
+
+struct AsyncOrderedRwLock<T> {
+    base: Int,
+    seed: T,
+    pub lockId: Int,
+    pub level: Int,
+} invariant [{ affirm level > 0; affirm lockId = base; }];
+
+impl<T: Copy> Clone for AsyncOrderedRwLock<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncOrdRwRefInc(self.base);
+        return Self { base: self.base, seed: self.seed, lockId: self.lockId, level: self.level };
+    };
+};
+
+impl<T> Drop for AsyncOrderedRwLock<T> {
+    fn drop(self: Self) -> Int {
+        return asyncOrdRwRefDec(self.base);
+    };
+};
+
+impl<T> AsyncOrderedRwLock<T> {
+    fn readUnlock(self: &Self, guard: AsyncOrderedReadGuard<T>, ghost held: Held) -> ghost Held
+        [{
+            affirm guard.lockId = self.lockId;
+            affirm guard.level = self.level;
+            affirm guard.prev.value >= 0;
+            affirm guard.prev.value < self.level;
+            affirm held.maxLevel = self.level;
+        }]
+        [{ affirm return.maxLevel = guard.prev.value; }] ~
+    {
+        AsyncOrderedReadGuard { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, prev: prevTag } = guard;
+        d0 = rawSpinLock(base);
+        r = load64Ord(base + 16, Ordering::Relaxed);
+        d1 = store64Ord(base + 16, r - 1, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        let nextW: Option<Waker> = Option::None;
+        if r - 1 = 0 && rawWqFrontKind(wq) = 2 { nextW = rawWqPopOne(wq); };
+        d2 = rawSpinUnlock(base);
+        d3 = wakeOption(nextW);
+        d4 = asyncOrdRwRefDec(base);
+        return ghost held.restore(prevTag.value);
+    };
+
+    fn writeUnlock(self: &Self, guard: AsyncOrderedWriteGuard<T>, ghost held: Held) -> ghost Held
+        [{
+            affirm guard.lockId = self.lockId;
+            affirm guard.level = self.level;
+            affirm guard.prev.value >= 0;
+            affirm guard.prev.value < self.level;
+            affirm held.maxLevel = self.level;
+        }]
+        [{ affirm return.maxLevel = guard.prev.value; }] ~
+    {
+        AsyncOrderedWriteGuard { base: base, seed: ignoredSeed, lockId: ignoredId, level: ignoredLvl, prev: prevTag } = guard;
+        d0 = rawSpinLock(base);
+        d1 = store64Ord(base + 24, 0, Ordering::Release);
+        wq = load64Ord(base + 32, Ordering::Relaxed);
+        front = rawWqFrontKind(wq);
+        if front = 2 {
+            nextW = rawWqPopOne(wq);
+            d2 = rawSpinUnlock(base);
+            d3 = wakeOption(nextW);
+        } else if front = 1 {
+            readers = rawWqPopLeadingKind(wq, 1);
+            d2 = rawSpinUnlock(base);
+            d3 = wakeAllWakers(readers);
+        } else {
+            d2 = rawSpinUnlock(base);
+        };
+        d4 = asyncOrdRwRefDec(base);
+        return ghost held.restore(prevTag.value);
+    };
+};
+
+impl<T: Copy> AsyncOrderedRwLock<T> {
+    fn new(value: T, level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, 0, Ordering::Relaxed);
+        d4 = store64Ord(base + 32, wq, Ordering::Relaxed);
+        d5 = rawWriteCopy(base + 64, value);
+        return Self { base: base, seed: value, lockId: base, level: level };
+    };
+
+    fn readLockAsync(self: &Self, ghost held: Held) -> AsyncOrderedReadFut<T>
+        [{ affirm held.maxLevel >= 0; affirm self.level > held.maxLevel; }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.ready = false;
+            affirm return.held.maxLevel = held.maxLevel;
+        }]
+    {
+        d = asyncOrdRwRefInc(self.base);
+        return AsyncOrderedReadFut<T> {
+            base: self.base,
+            seed: self.seed,
+            lockId: self.lockId,
+            level: self.level,
+            waiterId: 0,
+            ready: false,
+            held: held,
+        };
+    };
+
+    fn writeLockAsync(self: &Self, ghost held: Held) -> AsyncOrderedWriteFut<T>
+        [{ affirm held.maxLevel >= 0; affirm self.level > held.maxLevel; }]
+        [{
+            affirm return.lockId = self.lockId;
+            affirm return.level = self.level;
+            affirm return.ready = false;
+            affirm return.held.maxLevel = held.maxLevel;
+        }]
+    {
+        d = asyncOrdRwRefInc(self.base);
+        return AsyncOrderedWriteFut<T> {
+            base: self.base,
+            seed: self.seed,
+            lockId: self.lockId,
+            level: self.level,
+            waiterId: 0,
+            ready: false,
+            held: held,
+        };
+    };
+
+    fn readGet(self: &Self, guard: &AsyncOrderedReadGuard<T>) -> T
+        [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn writeGet(self: &Self, guard: &AsyncOrderedWriteGuard<T>) -> T
+        [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        return rawReadCopy(self.base + 64, self.seed);
+    };
+
+    fn writeSet(self: &Self, guard: &AsyncOrderedWriteGuard<T>, value: T) -> Int
+        [{ affirm guard.lockId = self.lockId; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        return rawWriteCopy(self.base + 64, value);
+    };
+};

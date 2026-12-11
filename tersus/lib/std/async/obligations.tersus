@@ -1,0 +1,362 @@
+// Obligation-tracked async oneshot, notify, and condvar (Phase 4 concurrency proofs for std::async).
+// Reuses zero-cost linear ghost tokens `Held` (std::sync::ordered) and `OblDebt`, `MustSend<T>`,
+// `MustSignal` (std::sync::obligations) directly.
+//
+// Key properties:
+//   - `AsyncOblOneshot<T>::send` is lock-free and TERMINATING (no `~`), discharging linear
+//     `MustSend<T>` on every path and waking any registered receiver Waker.
+//   - `AsyncOblOneshot<T>::recv(&self, ghost held: &Held, ghost debt: &OblDebt)` and
+//     `AsyncOblNotify::wait(&self, ghost held: &Held, ghost debt: &OblDebt)` check Chalice
+//     wait-order via read-only ghost borrows and return ordinary `Future<T>` / `Future<Int>`
+//     values that compose directly with `blockOn`, `join2`, and `select2`.
+//   - `AsyncOblCondVar::waitAsync` releases an `AsyncOrderedMutexGuard<T>` while parked and
+//     re-acquires it before returning `(guard, ghost held, ghost debt)`.
+//   - Zero assumptions (`tersus assumptions` reports `No assumptions`) and zero ghost LLVM IR.
+
+import std::core::types { Option };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::linux { pageAlloc, pageFree };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future, blockOn };
+import std::sync::ordered { Held };
+import std::sync::obligations { OblDebt, MustSend, MustSignal };
+import std::async::waiter { RawWaitSlot, rawReadSlot, rawWriteSlot, rawNoopRawWaker };
+import std::async::locks { rawWriteOpt, rawReadOpt, AsyncNotify, AsyncNotifiedFut };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedMutexGuard, asyncOrdMutexUnlock, asyncOrdMutexLockWait };
+
+// ---- AsyncOblOneshot<T> (lock-free terminating send + Future<T> recv) ----
+//
+// Control page layout (`base`):
+//   offset   0: 32-bit atomic state:
+//                 0 = EMPTY (neither value nor waker registered)
+//                 1 = REGISTERING (receiver writing RawWaker at offset 64)
+//                 2 = WAITING (receiver registered RawWaker at offset 64)
+//                 3 = VALUE_READY (sender wrote Option::Some(val) at offset 160)
+//   offset   8: 64-bit atomic refcount
+//   offset  64: RawWaitSlot holding the single receiver's RawWaker (when state == 2)
+//   offset 160: Option<T> payload slot
+
+fn asyncOblOneshotRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncOblOneshotRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        if load32Ord(base, Ordering::Relaxed) = 2 {
+            // Drop any un-woken registered waker cleanly before freeing page
+            s = rawReadSlot(base + 64, rawNoopRawWaker());
+            w = Waker::fromRaw(s.raw);
+        };
+        d1 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+struct AsyncOblRecvFut<T> {
+    base: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncOblRecvFut<T> {
+    fn drop(self: Self) -> Int {
+        base = self.base;
+        if !self.done {
+            // If we left a Waker in WAITING state, claim it back cleanly (2 -> 0) and drop it.
+            prev = cmpxchg32Raw(base, 2, 0, Ordering::Acquire, Ordering::Relaxed);
+            if prev = 2 {
+                s = rawReadSlot(base + 64, rawNoopRawWaker());
+                w = Waker::fromRaw(s.raw);
+            };
+        };
+        return asyncOblOneshotRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<V> for AsyncOblRecvFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<V> [{ }] [{ }] {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        // Fast path: value already published
+        if load32Ord(base, Ordering::Acquire) = 3 {
+            let emptyV: Option<V> = Option::None;
+            opt = rawReadOpt(base + 160, emptyV);
+            return match opt {
+                Option::Some { value: v } => {
+                    (*self).done = true;
+                    Poll::Ready { value: v }
+                },
+                Option::None => Poll::Pending,
+            };
+        };
+        // Claim ownership of the waker slot: EMPTY (0) -> REGISTERING (1), or reclaim WAITING (2) -> REGISTERING (1)
+        prev = cmpxchg32Raw(base, 0, 1, Ordering::Acquire, Ordering::Acquire);
+        if prev = 2 {
+            prev2 = cmpxchg32Raw(base, 2, 1, Ordering::Acquire, Ordering::Acquire);
+            if prev2 = 2 {
+                // Drop previous waker before overwriting with fresh waker
+                oldSlot = rawReadSlot(base + 64, rawNoopRawWaker());
+                oldW = Waker::fromRaw(oldSlot.raw);
+                prev = 0;
+            } else {
+                prev = prev2;
+            };
+        };
+        if prev = 3 {
+            let emptyV2: Option<V> = Option::None;
+            opt2 = rawReadOpt(base + 160, emptyV2);
+            return match opt2 {
+                Option::Some { value: v } => {
+                    (*self).done = true;
+                    Poll::Ready { value: v }
+                },
+                Option::None => Poll::Pending,
+            };
+        };
+        if prev != 0 {
+            // Concurrent state transition; re-schedule immediately.
+            d = cx.wakeByRef();
+            return Poll::Pending;
+        };
+        // State is now REGISTERING (1): store cloned Waker, then publish REGISTERING (1) -> WAITING (2).
+        dW = rawWriteSlot(base + 64, RawWaitSlot { id: 1, kind: 1, raw: cx.cloneWaker().intoRaw() });
+        pubPrev = cmpxchg32Raw(base, 1, 2, Ordering::Release, Ordering::Acquire);
+        if pubPrev = 3 {
+            // Sender raced and set VALUE_READY (3) while we were REGISTERING (1);
+            // reclaim our stored waker (sender saw prev == 1 and did not touch slot 64) and return Ready!
+            sBack = rawReadSlot(base + 64, rawNoopRawWaker());
+            wBack = Waker::fromRaw(sBack.raw);
+            let emptyV3: Option<V> = Option::None;
+            opt3 = rawReadOpt(base + 160, emptyV3);
+            return match opt3 {
+                Option::Some { value: v } => {
+                    (*self).done = true;
+                    Poll::Ready { value: v }
+                },
+                Option::None => Poll::Pending,
+            };
+        };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncOblOneshot<T> {
+    base: Int,
+    pub chId: Int,
+    pub level: Int,
+} invariant [{ affirm level > 0; affirm chId = base; }];
+
+impl<T> Clone for AsyncOblOneshot<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncOblOneshotRefInc(self.base);
+        return Self { base: self.base, chId: self.chId, level: self.level };
+    };
+};
+
+impl<T> Drop for AsyncOblOneshot<T> {
+    fn drop(self: Self) -> Int {
+        return asyncOblOneshotRefDec(self.base);
+    };
+};
+
+impl<T: Copy> AsyncOblOneshot<T> {
+    // Create an obligation-tracked async oneshot channel at wait-level `level > 0`, returning
+    // both the clonable handle and the linear ghost `MustSend<T>` obligation.
+    fn new(placeholder: T, level: Int) -> (Self, ghost MustSend<T>)
+        [{ affirm level > 0; }]
+        [{
+            affirm return.0.level = level;
+            affirm return.1.chId = return.0.chId;
+            affirm return.1.level = level;
+        }]
+    {
+        base = pageAlloc(4096);
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = rawWriteOpt(base + 160, Option::Some { value: placeholder });
+        ch = Self { base: base, chId: base, level: level };
+        ghost obl = MustSend<T> { chId: base, level: level };
+        return (ch, ghost obl);
+    };
+
+    // Lock-free, TERMINATING (no `~`) send: discharges linear `MustSend<T>` and wakes receiver.
+    fn send(self: &Self, val: T, ghost obl: MustSend<T>) -> Int
+        [{ affirm obl.chId = self.chId; affirm obl.level = self.level; }]
+        [{ }]
+    {
+        MustSend { chId: ignoredId, level: ignoredLvl } = obl;
+        base = self.base;
+        dW = rawWriteOpt(base + 160, Option::Some { value: val });
+        prev = rmw32Xchg(base, 3, Ordering::AcqRel);
+        if prev = 2 {
+            s = rawReadSlot(base + 64, rawNoopRawWaker());
+            w = Waker::fromRaw(s.raw);
+            return w.wake();
+        };
+        return 0;
+    };
+
+    // Wait asynchronously under Chalice wait-order (checked via read-only ghost borrows `&Held`
+    // and `&OblDebt`), returning an ordinary `Future<T>` usable with `blockOn`, `join2`, `select2`.
+    fn recv(self: &Self, ghost held: &Held, ghost debt: &OblDebt) -> AsyncOblRecvFut<T>
+        [{
+            affirm held.maxLevel >= 0;
+            affirm self.level > held.maxLevel;
+            affirm debt.pending >= 0;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{ }]
+    {
+        d = asyncOblOneshotRefInc(self.base);
+        return AsyncOblRecvFut<T> { base: self.base, done: false };
+    };
+};
+
+// ---- AsyncOblNotify (obligation-tracked async notification with Future<Int> wait) ----
+
+struct AsyncOblNotify {
+    notify: AsyncNotify,
+    pub notifyId: Int,
+    pub level: Int,
+} invariant [{ affirm level > 0; }];
+
+impl Clone for AsyncOblNotify {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        return Self { notify: self.notify.clone(), notifyId: self.notifyId, level: self.level };
+    };
+};
+
+impl AsyncOblNotify {
+    fn new(level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        n = AsyncNotify::new();
+        nid = n.base;
+        return Self { notify: n, notifyId: nid, level: level };
+    };
+
+    fn reserve(self: &Self) -> ghost MustSignal
+        [{ }]
+        [{ affirm return.cvId = self.notifyId; affirm return.level = self.level; }]
+    {
+        return ghost MustSignal { cvId: self.notifyId, level: self.level };
+    };
+
+    fn signalOne(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = self.notifyId; affirm obl.level = self.level; }]
+        [{ }] ~
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.notify.notifyOne();
+    };
+
+    fn signalAll(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = self.notifyId; affirm obl.level = self.level; }]
+        [{ }] ~
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.notify.notifyAll();
+    };
+
+    // Wait asynchronously under Chalice wait-order, returning an ordinary `AsyncNotifiedFut: Future<Int>`.
+    fn wait(self: &Self, ghost held: &Held, ghost debt: &OblDebt) -> AsyncNotifiedFut
+        [{
+            affirm held.maxLevel >= 0;
+            affirm self.level > held.maxLevel;
+            affirm debt.pending >= 0;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{ }] ~
+    {
+        return self.notify.notified();
+    };
+};
+
+// ---- AsyncOblCondVar (obligation-tracked async condvar paired with AsyncOrderedMutex) ----
+
+struct AsyncOblCondVar {
+    notify: AsyncNotify,
+    pub cvId: Int,
+    pub level: Int,
+} invariant [{ affirm level > 0; }];
+
+impl Clone for AsyncOblCondVar {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        return Self { notify: self.notify.clone(), cvId: self.cvId, level: self.level };
+    };
+};
+
+impl AsyncOblCondVar {
+    fn new(level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        n = AsyncNotify::new();
+        cid = n.base;
+        return Self { notify: n, cvId: cid, level: level };
+    };
+
+    fn reserve(self: &Self) -> ghost MustSignal
+        [{ }]
+        [{ affirm return.cvId = self.cvId; affirm return.level = self.level; }]
+    {
+        return ghost MustSignal { cvId: self.cvId, level: self.level };
+    };
+
+    fn signalOne(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = self.cvId; affirm obl.level = self.level; }]
+        [{ }] ~
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.notify.notifyOne();
+    };
+
+    fn signalAll(self: &Self, ghost obl: MustSignal) -> Int
+        [{ affirm obl.cvId = self.cvId; affirm obl.level = self.level; }]
+        [{ }] ~
+    {
+        MustSignal { cvId: ignoredId, level: ignoredLvl } = obl;
+        return self.notify.notifyAll();
+    };
+
+    // Release the ordered mutex guard, asynchronously wait for a signal under Chalice wait-order
+    // (`self.level > guard.prev.value` and `debt.pending > 0 => self.level < debt.minLevel`),
+    // then asynchronously re-acquire the mutex and return `(guard, ghost held, ghost debt)`.
+    fn wait<T: Copy>(
+        self: &Self,
+        mutex: &AsyncOrderedMutex<T>,
+        guard: AsyncOrderedMutexGuard<T>,
+        ghost held: Held,
+        ghost debt: OblDebt
+    ) -> (AsyncOrderedMutexGuard<T>, ghost Held, ghost OblDebt)
+        [{
+            affirm guard.lockId = mutex.lockId;
+            affirm guard.level = mutex.level;
+            affirm guard.prev.value >= 0;
+            affirm guard.prev.value < mutex.level;
+            affirm held.maxLevel = mutex.level;
+            affirm self.level > guard.prev.value;
+            affirm debt.pending >= 0;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{
+            affirm return.0.lockId = mutex.lockId;
+            affirm return.0.level = mutex.level;
+            affirm return.0.prev.value = guard.prev.value;
+            affirm return.1.maxLevel = mutex.level;
+            affirm return.2.pending = debt.pending;
+            affirm return.2.minLevel = debt.minLevel;
+        }] ~
+    {
+        // Register notification future BEFORE unlocking mutex so no signal can be missed!
+        nf = self.notify.notified();
+        ghost hDown = asyncOrdMutexUnlock(mutex, guard, ghost held);
+        dW = blockOn(nf);
+        (newGuard, ghost hUp) = asyncOrdMutexLockWait(mutex, ghost hDown);
+        return (newGuard, ghost hUp, ghost debt);
+    };
+};
