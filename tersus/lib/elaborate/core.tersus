@@ -1,6 +1,6 @@
 import data::codec::codec { catStrings };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isProtocolName, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // TupleN for N from 0 to 32 is a struct with parameters T0..T(N-1) and fields 0..N-1; -1 for any other name
 fn tupleArity(base: &String) -> Int ~ {
@@ -171,7 +171,8 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
             vname = get(&instVariants, vi);
             if st.trialRound && !HashMap::contains(&st.ctors, vname) { st.trialCtors.push(clone(vname)); };
-            st.ctors.insert(clone(vname), CtorInfo { owner: clone(name), ownerTy: t, names: clone(get(&instFieldNames, vi)), types: clone(get(&instFieldTypes, vi)) });
+            vfNames = clone(get(&instFieldNames, vi));
+            st.ctors.insert(clone(vname), CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
             vi = vi + 1;
         };
         st.types.insert(clone(name), instVariants);
@@ -191,7 +192,7 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         if !HashMap::contains(&st.ctors, &name) { st.trialCtors.push(clone(name)); };
     };
     st.types.insert(clone(name), [clone(name)]);
-    st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields });
+    st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields, pubFlags: clone(g.pubFlags), imported: g.imported });
     return St { storeCache: HashMap::new(), ..st };
 };
 
@@ -208,7 +209,33 @@ fn argKnown(st: St, p: &String, a: Int, name: &String) -> St ~ {
     return checkType(st, t);
 };
 
-fn noCtor() -> CtorInfo ~ { return CtorInfo { owner: "", ownerTy: 0 - 1, names: [], types: [] }; };
+fn noCtor() -> CtorInfo ~ { return CtorInfo { owner: "", ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false }; };
+
+fn enforceFieldPrivacy() -> Bool ~ { return true; };
+
+fn isFieldPrivate(c: &CtorInfo, field: &String) -> Bool ~ {
+    if !c.imported { return false; };
+    i = 0;
+    while i < size(&c.names) [{ affirm i >= 0; }] ~ {
+        if get(&c.names, i) = clone(field) {
+            if i < size(&c.pubFlags) { return !get(&c.pubFlags, i); };
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn firstPrivateField(c: &CtorInfo) -> String ~ {
+    if !c.imported { return ""; };
+    i = 0;
+    while i < size(&c.names) [{ affirm i >= 0; }] ~ {
+        pubOk = if i < size(&c.pubFlags) { get(&c.pubFlags, i) } else { false };
+        if !pubOk { return clone(get(&c.names, i)); };
+        i = i + 1;
+    };
+    return "";
+};
 
 fn ctorInfo(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
@@ -219,7 +246,7 @@ fn ctorInfo(st: St, name: &String) -> St ~ {
     // (a generic struct of the program is its own constructor, with the fields its declaration gives)
     if HashMap::contains(&st.generics, name) {
         g = HashMap::lookup(&st.generics, name, noGeneric());
-        if !g.isEnum { return St { ctor: CtorInfo { owner: clone(name), ownerTy: 0 - 1, names: g.names, types: g.types }, ..st }; };
+        if !g.isEnum { return St { ctor: CtorInfo { owner: clone(name), ownerTy: 0 - 1, names: g.names, types: g.types, pubFlags: g.pubFlags, imported: g.imported }, ..st }; };
     };
     parts = splitVariantName(name);
     if size(parts) = 2 {
@@ -229,7 +256,8 @@ fn ctorInfo(st: St, name: &String) -> St ~ {
             if g.isEnum {
                 vi = genericVariantIndex(&g, get(&parts, 1));
                 if vi >= 0 && vi < size(g.variantFieldNames) && vi < size(g.variantFieldTypes) {
-                    return St { ctor: CtorInfo { owner: base, ownerTy: 0 - 1, names: clone(get(&g.variantFieldNames, vi)), types: clone(get(&g.variantFieldTypes, vi)) }, ..st };
+                    vfNames = clone(get(&g.variantFieldNames, vi));
+                    return St { ctor: CtorInfo { owner: base, ownerTy: 0 - 1, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&g.variantFieldTypes, vi)) }, ..st };
                 };
             };
         };
@@ -271,7 +299,7 @@ fn hasColons(name: &String) -> Bool ~ {
     return false;
 };
 
-struct Bindings { sizeNames: List<String>, sizes: List<Int>, typeNames: List<String>, types: List<Int> };
+struct Bindings { pub sizeNames: List<String>, pub sizes: List<Int>, pub typeNames: List<String>, pub types: List<Int> };
 impl Clone for Bindings { };
 
 fn matchType(st: &St, bs: Bindings, pattern: Int, actual: Int) -> Bindings ~ {
@@ -470,6 +498,12 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
     if declared.names != clone(fields) || size(fields) != size(argTys) {
         return typeError(st, catStrings(ctorName, " is built with the wrong fields"));
     };
+    if enforceFieldPrivacy() && declared.imported {
+        privField = firstPrivateField(&declared);
+        if size(privField.bytes) > 0 {
+            return typeError(st, catStrings(catStrings(catStrings("cannot construct ", clone(ctorName)), " because field "), catStrings(privField, " is private")));
+        };
+    };
     i = 0;
     while i < size(declared.types) && i < size(argTys) [{ affirm i >= 0; }] ~ {
         st = expect(st, catStrings(catStrings(catStrings("field ", clone(get(declared.names, i))), " of "), clone(ctorName)), get(declared.types, i), get(argTys, i));
@@ -531,6 +565,9 @@ fn fieldType(st: St, field: &String, structTy: Int) -> St ~ {
             if st.status != 0 { return st; };
             ft = fieldOf(&st.ctor, field);
             if ft < 0 { return typeError(st, catStrings(catStrings(name, " has no field "), clone(field))); };
+            if enforceFieldPrivacy() && isFieldPrivate(&st.ctor, field) {
+                return typeError(st, catStrings(catStrings(catStrings("field ", clone(field)), " of "), catStrings(clone(name), " is private")));
+            };
             return withTy(st, ft);
         };
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(clone(name), " has several variants, so its field "), clone(field)), catStrings(" may be absent: cast the value to a variant first, as in (value as ", clone(name))), catStrings("::Variant).", clone(field))), ", or take it apart with match"));
@@ -565,7 +602,8 @@ fn registerCtors(st: St, typeName: &String, ctors: &List<String>, fieldNames: &L
     i = size(ctors) - 1;
     while i >= 0 [{ affirm i < size(ctors); }] shrinks i + 1 {
         if i < size(fieldNames) && i < size(fieldTypes) {
-            st.ctors.insert(clone(get(ctors, i)), CtorInfo { owner: clone(typeName), ownerTy: 0 - 1, names: clone(get(fieldNames, i)), types: clone(get(fieldTypes, i)) });
+            fnames = clone(get(fieldNames, i));
+            st.ctors.insert(clone(get(ctors, i)), CtorInfo { owner: clone(typeName), ownerTy: 0 - 1, pubFlags: allTrueFlags(size(&fnames)), imported: false, names: fnames, types: clone(get(fieldTypes, i)) });
         };
         i = i - 1;
     };
