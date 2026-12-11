@@ -389,33 +389,54 @@ fn beforeColon(s: &String) -> String [{ }] [{ }] {
     return clone(s);
 };
 
-// Whether a type is only for the validator: a permission, a ghost struct/enum, a reference to one, or a struct made only of them
-fn ghostTypeAt(meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
+// Whether a type is only for the validator, using a precomputed set of all-ghost struct names.
+fn isGhostTypeIn(meta: &ProgramMeta, ghostStructs: &HashSet<String>, t: &Type, depth: Int) -> Bool ~ {
     if depth > 16 { return false; };
     if t is Type::TBlock { return true; };
-    if t is Type::TRef { return ghostTypeAt(meta, types, Box::unbox((t as Type::TRef).inner), depth + 1); };
-    if t is Type::TMutRef { return ghostTypeAt(meta, types, Box::unbox((t as Type::TMutRef).inner), depth + 1); };
+    if t is Type::TRef { return isGhostTypeIn(meta, ghostStructs, Box::unbox((t as Type::TRef).inner), depth + 1); };
+    if t is Type::TMutRef { return isGhostTypeIn(meta, ghostStructs, Box::unbox((t as Type::TMutRef).inner), depth + 1); };
     if t is Type::TVariant {
         vowner = beforeColon((t as Type::TVariant).name);
         return isGhostTypeName(meta, &vowner);
     };
     if t is Type::TNamed {
-        nm = clone((t as Type::TNamed).name);
-        if isGhostTypeName(meta, &nm) { return true; };
-        i = lookupDecl(types, &nm);
-        if i >= 0 {
-            d = get(types, i);
-            if d is TypeDecl::DStruct {
-                fields = (d as TypeDecl::DStruct).fields;
-                if size(fields) = 0 { return false; };
-                for fd in fields {
-                    if !ghostTypeAt(meta, types, fd.ty, depth + 1) { return false; };
-                };
-                return true;
-            };
-        };
+        tn = t as Type::TNamed;
+        if isGhostTypeName(meta, &tn.name) { return true; };
+        return HashSet::contains(ghostStructs, &tn.name);
     };
     return false;
+};
+
+fn buildGhostStructs(meta: &ProgramMeta, types: &List<TypeDecl>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    changed = true;
+    round = 0;
+    while changed && round < 16 [{ affirm round >= 0; affirm round <= 16; }] shrinks 16 - round {
+        changed = false;
+        for d in types {
+            if d is TypeDecl::DStruct {
+                sd = d as TypeDecl::DStruct;
+                if size(&sd.fields) > 0 && !HashSet::contains(&out, &sd.name) && !isGhostTypeName(meta, &sd.name) {
+                    allGhost = true;
+                    for fd in &sd.fields {
+                        if allGhost && !isGhostTypeIn(meta, &out, &fd.ty, 0) { allGhost = false; };
+                    };
+                    if allGhost {
+                        out.insert(clone(sd.name));
+                        changed = true;
+                    };
+                };
+            };
+        };
+        round = round + 1;
+    };
+    return out;
+};
+
+// Whether a type is only for the validator: a permission, a ghost struct/enum, a reference to one, or a struct made only of them
+fn ghostTypeAt(meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
+    ghostStructs = buildGhostStructs(meta, types);
+    return isGhostTypeIn(meta, &ghostStructs, t, depth);
 };
 
 fn ghostType(meta: &ProgramMeta, types: &List<TypeDecl>, t: &Type) -> Bool ~ {
@@ -428,40 +449,35 @@ fn emptyLocalIndex() -> HashMap<Int, LocalInfo> [{ }] [{ }] {
     return HashMap::new();
 };
 
-fn localInfo(meta: &ProgramMeta, types: &List<TypeDecl>, d: &LocalDecl, position: Int) -> LocalInfo ~ {
-    return LocalInfo { ghostBool: ghostType(meta, types, &d.ty), position: position };
+fn localInfo(meta: &ProgramMeta, ghostStructs: &HashSet<String>, d: &LocalDecl, position: Int) -> LocalInfo ~ {
+    return LocalInfo { ghostBool: isGhostTypeIn(meta, ghostStructs, &d.ty, 0), position: position };
 };
 
 fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
-    r = false;
-    match clone(rv) {
-        Rvalue::Use { o: o } => { r = ghostOperand(locals, &o); },
-        Rvalue::Copy { o: o } => { r = ghostOperand(locals, &o); },
-        Rvalue::BinaryOp { op: op, a: a, b: b } => { r = ghostOperand(locals, &a) || ghostOperand(locals, &b); },
-        Rvalue::ReadField { o: o, name: name, field: field } => { r = ghostOperand(locals, &o); },
-        Rvalue::TakeField { local: l, name: name, field: field } => { r = isGhostLocal(locals, l); },
-        Rvalue::IsVariant { o: o, name: name } => { r = ghostOperand(locals, &o); },
-        Rvalue::AsVariant { o: o, name: name } => { r = ghostOperand(locals, &o); },
-        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => { r = isGhostLocal(locals, root); },
-        Rvalue::Deref { o: o } => { r = ghostOperand(locals, &o); },
-        Rvalue::ListOp { op: op, args: args } => { r = ghostOp(op); },
-        Rvalue::MakeData { name: name, fields: fields, values: values } => { },
-        Rvalue::MakeList { items: items } => { },
-        Rvalue::MakeBox { o: o } => { },
-        Rvalue::PackClosure { env: env, thunk: thunk } => { },
-        Rvalue::Unbox { o: o } => { },
-        Rvalue::Unsize { o: o } => { },
+    if rv is Rvalue::Use { u = rv as Rvalue::Use; return ghostOperand(locals, &u.o); };
+    if rv is Rvalue::Copy { c = rv as Rvalue::Copy; return ghostOperand(locals, &c.o); };
+    if rv is Rvalue::BinaryOp {
+        b = rv as Rvalue::BinaryOp;
+        return ghostOperand(locals, &b.a) || ghostOperand(locals, &b.b);
     };
-    return r;
+    if rv is Rvalue::ReadField { rf = rv as Rvalue::ReadField; return ghostOperand(locals, &rf.o); };
+    if rv is Rvalue::TakeField { return isGhostLocal(locals, (rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::IsVariant { iv = rv as Rvalue::IsVariant; return ghostOperand(locals, &iv.o); };
+    if rv is Rvalue::AsVariant { av = rv as Rvalue::AsVariant; return ghostOperand(locals, &av.o); };
+    if rv is Rvalue::Borrow { return isGhostLocal(locals, (rv as Rvalue::Borrow).root); };
+    if rv is Rvalue::Deref { d = rv as Rvalue::Deref; return ghostOperand(locals, &d.o); };
+    if rv is Rvalue::ListOp { return ghostOp((rv as Rvalue::ListOp).op); };
+    return false;
 };
 
-fn indexLocals(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+fn indexLocals(meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function) -> HashMap<Int, LocalInfo> ~ {
     locals = emptyLocalIndex();
+    nLocs = size(&f.locals);
     i = 0;
-    while i < size(f.locals) [{ affirm i >= 0; affirm i <= size(f.locals); }] shrinks size(f.locals) - i {
-        d = &get(f.locals, i);
-        if !locals.contains((*d).id) {
-            locals.insert((*d).id, localInfo(meta, types, d, i));
+    while i < nLocs [{ affirm i >= 0; affirm i <= nLocs; affirm nLocs = size(f.locals); }] shrinks nLocs - i {
+        d = get(&f.locals, i);
+        if !locals.contains(d.id) {
+            locals.insert(d.id, localInfo(meta, ghostStructs, d, i));
         };
         i = i + 1;
     };
@@ -499,13 +515,9 @@ fn isGhostLocal(locals: &HashMap<Int, LocalInfo>, id: Int) -> Bool [{ }] [{ }] {
 };
 
 fn ghostOperand(locals: &HashMap<Int, LocalInfo>, o: &Operand) -> Bool ~ {
-    r = false;
-    match clone(o) {
-        Operand::Copy { local: l } => { r = isGhostLocal(locals, l); },
-        Operand::Move { local: l } => { r = isGhostLocal(locals, l); },
-        Operand::Const { value: c } => { },
-    };
-    return r;
+    if o is Operand::Copy { return isGhostLocal(locals, (o as Operand::Copy).local); };
+    if o is Operand::Move { return isGhostLocal(locals, (o as Operand::Move).local); };
+    return false;
 };
 
 fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List<Operand> ~ {
@@ -517,69 +529,68 @@ fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List
 };
 
 fn eraseRvalue(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
-    r = clone(rv);
-    match clone(rv) {
-        Rvalue::ListOp { op: op, args: args } => { r = Rvalue::ListOp { op: op, args: runtimeOperands(locals, args) }; },
-        Rvalue::MakeData { name: name, fields: fields, values: values } => {
-            names = [];
-            vals = [];
-            i = 0;
-            while i < size(values) && i < size(fields) [{ affirm i >= 0; affirm i <= size(values); affirm i <= size(fields); }] ~ {
-                if i < size(fields) {
-                    if !ghostOperand(locals, get(values, i)) {
-                        names.push(clone(get(fields, i)));
-                        vals.push(clone(get(values, i)));
-                    };
-                };
-                i = i + 1;
-            };
-            r = Rvalue::MakeData { name: clone(name), fields: names, values: vals };
-        },
-        Rvalue::Use { o: o } => { },
-        Rvalue::BinaryOp { op: op, a: a, b: b } => { },
-        Rvalue::MakeList { items: items } => { },
-        Rvalue::MakeBox { o: o } => { },
-        Rvalue::PackClosure { env: env, thunk: thunk } => { },
-        Rvalue::Unbox { o: o } => { },
-        Rvalue::Unsize { o: o } => { },
-        Rvalue::ReadField { o: o, name: name, field: field } => { },
-        Rvalue::IsVariant { o: o, name: name } => { },
-        Rvalue::AsVariant { o: o, name: name } => { },
-        Rvalue::Copy { o: o } => { },
-        Rvalue::TakeField { local: l, name: name, field: field } => { },
-        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => { },
-        Rvalue::Deref { o: o } => { },
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        return Rvalue::ListOp { op: lo.op, args: runtimeOperands(locals, &lo.args) };
     };
-    return r;
+    if rv is Rvalue::MakeData {
+        md = rv as Rvalue::MakeData;
+        names = [];
+        vals = [];
+        nV = size(&md.values);
+        nF = size(&md.fields);
+        lim = if nV < nF { nV } else { nF };
+        i = 0;
+        while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(md.values); affirm lim <= size(md.fields); }] shrinks lim - i {
+            if !ghostOperand(locals, get(&md.values, i)) {
+                names.push(clone(get(&md.fields, i)));
+                vals.push(clone(get(&md.values, i)));
+            };
+            i = i + 1;
+        };
+        return Rvalue::MakeData { name: clone(md.name), fields: names, values: vals };
+    };
+    return clone(rv);
 };
 
 fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
     out = [];
-    match clone(st) {
-        Statement::Assign { local: l, rv: rv } => {
-            if l = 0 && isGhostLocal(locals, 0) {
-                handled = false;
-                if rv is Rvalue::ListOp {
-                    op = (rv as Rvalue::ListOp).op;
-                    if !ghostOp(op) {
-                        out.push(Statement::Assign { local: 0, rv: Rvalue::ListOp { op: op, args: runtimeOperands(locals, (rv as Rvalue::ListOp).args) } });
-                        handled = true;
-                    };
+    if st is Statement::Assign {
+        a = st as Statement::Assign;
+        l = a.local;
+        if l = 0 && isGhostLocal(locals, 0) {
+            handled = false;
+            if a.rv is Rvalue::ListOp {
+                lo = a.rv as Rvalue::ListOp;
+                if !ghostOp(lo.op) {
+                    out.push(Statement::Assign { local: 0, rv: Rvalue::ListOp { op: lo.op, args: runtimeOperands(locals, &lo.args) } });
+                    handled = true;
                 };
-                if !handled { out.push(Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } }); };
-            } else if !isGhostLocal(locals, l) {
-                out.push(Statement::Assign { local: l, rv: eraseRvalue(locals, rv) });
             };
-        },
-        Statement::Peek { local: l, rv: rv } => { if !isGhostLocal(locals, l) { out.push(clone(st)); }; },
-        Statement::Drop { local: l } => { if !isGhostLocal(locals, l) { out.push(clone(st)); }; },
-        Statement::AssignRef { local: root, steps: steps, rv: rv } => { if !isGhostLocal(locals, root) { out.push(clone(st)); }; },
-        Statement::Ghost { id: id } => { },
-        Statement::Dissolve { local: l } => {
-            if !isGhostLocal(locals, l) {
-                out.push(Statement::Peek { local: l, rv: Rvalue::ListOp { op: 35, args: [] } });
-            };
-        },
+            if !handled { out.push(Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } }); };
+        } else if !isGhostLocal(locals, l) {
+            out.push(Statement::Assign { local: l, rv: eraseRvalue(locals, &a.rv) });
+        };
+        return out;
+    };
+    if st is Statement::Peek {
+        if !isGhostLocal(locals, (st as Statement::Peek).local) { out.push(clone(st)); };
+        return out;
+    };
+    if st is Statement::Drop {
+        if !isGhostLocal(locals, (st as Statement::Drop).local) { out.push(clone(st)); };
+        return out;
+    };
+    if st is Statement::AssignRef {
+        if !isGhostLocal(locals, (st as Statement::AssignRef).local) { out.push(clone(st)); };
+        return out;
+    };
+    if st is Statement::Dissolve {
+        l = (st as Statement::Dissolve).local;
+        if !isGhostLocal(locals, l) {
+            out.push(Statement::Peek { local: l, rv: Rvalue::ListOp { op: 35, args: [] } });
+        };
+        return out;
     };
     return out;
 };
@@ -595,7 +606,7 @@ fn retargetId(oldIds: &List<Int>, newIds: &List<Int>, id: Int) -> Int ~ {
     return id;
 };
 
-fn eraseFunction(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseFunction(meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
     // A new local for each operation or call that gives a permission to a ghost local: it gives 0 there instead
     firstFree = 1;
     for d in f.locals {
@@ -683,7 +694,7 @@ fn eraseFunction(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function, local
         blocks.push(MirBlock { id: b.id, stmts: stmts, term: term });
     };
     returns = clone(f.returns);
-    if f.hasReturn && ghostType(meta, types, f.returns) { returns = Type::TInt; };
+    if f.hasReturn && isGhostTypeIn(meta, ghostStructs, &f.returns, 0) { returns = Type::TInt; };
     return Function {
         name: clone(f.name), params: params, hasReturn: f.hasReturn, returns: returns,
         sizeParams: clone(f.sizeParams), typeParams: clone(f.typeParams), borrowed: borrowed, mutBorrowed: mutBorrowed, from: fromList,
@@ -691,7 +702,7 @@ fn eraseFunction(meta: &ProgramMeta, types: &List<TypeDecl>, f: &Function, local
     };
 };
 
-fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+fn eraseDeclsWith(meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
     out = [];
     for d in types {
         match clone(d) {
@@ -699,7 +710,7 @@ fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
                 if !isGhostTypeName(meta, &name) {
                     kept = [];
                     for fd in fields {
-                        if !ghostType(meta, types, fd.ty) { kept.push(clone(fd)); };
+                        if !isGhostTypeIn(meta, ghostStructs, &fd.ty, 0) { kept.push(clone(fd)); };
                     };
                     out.push(TypeDecl::DStruct { name: clone(name), fields: kept });
                 };
@@ -710,7 +721,7 @@ fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
                     for v in variants {
                         kept = [];
                         for fd in v.fields {
-                            if !ghostType(meta, types, fd.ty) { kept.push(clone(fd)); };
+                            if !isGhostTypeIn(meta, ghostStructs, &fd.ty, 0) { kept.push(clone(fd)); };
                         };
                         keptVars.push(Variant { name: clone(v.name), fields: kept });
                     };
@@ -720,6 +731,11 @@ fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
         };
     };
     return out;
+};
+
+fn eraseDecls(meta: &ProgramMeta, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+    ghostStructs = buildGhostStructs(meta, types);
+    return eraseDeclsWith(meta, &ghostStructs, types);
 };
 
 // ---- Uninit<T> is a T (withoutUninit) ----
@@ -814,6 +830,7 @@ fn plainRendered(t: &Type) -> String ~ {
 };
 
 fn plainName(name: &String) -> String ~ {
+    if !name.contains("Uninit") { return clone(name); };
     return plainRendered(Type::TNamed { name: clone(name), base: clone(name), argc: 0, argTokens: [] });
 };
 
@@ -890,13 +907,11 @@ fn plainConstant(c: &Constant) -> Constant ~ {
 };
 
 fn plainOperand(o: &Operand) -> Operand ~ {
-    r = clone(o);
-    match clone(o) {
-        Operand::Const { value: c } => { r = Operand::Const { value: plainConstant(c) }; },
-        Operand::Copy { local: l } => { },
-        Operand::Move { local: l } => { },
+    if o is Operand::Const {
+        oc = o as Operand::Const;
+        return Operand::Const { value: plainConstant(&oc.value) };
     };
-    return r;
+    return clone(o);
 };
 
 fn plainRefStep(s: &RefStep) -> RefStep ~ {
@@ -1014,23 +1029,26 @@ fn plainProgram(p: &Program) -> Program ~ {
         };
     };
     functions = [];
-    for f in p.functions { functions.push(plainFunction(f)); };
-    return Program { types: types, functions: functions, entry: plainFunction(p.entry), meta: clone(p.meta) };
+    for f in &p.functions { functions.push(plainFunction(f)); };
+    return Program { types: types, functions: functions, entry: plainFunction(&p.entry), meta: clone(p.meta) };
 };
 
-fn eraseProgram(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
-    types = eraseDecls(&p.meta, p.types);
+fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
+    types = eraseDeclsWith(&p.meta, ghostStructs, &p.types);
     functions = [];
+    nFns = size(&p.functions);
+    nIdx = size(indexes);
+    lim = if nFns < nIdx { nFns } else { nIdx };
     i = 0;
-    while i < size(p.functions) && i < size(indexes) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(indexes); }] shrinks size(p.functions) - i {
-        f = &get(p.functions, i);
-        if !isGhostFnName(&p.meta, &(*f).name) {
-            functions.push(eraseFunction(&p.meta, p.types, f, &get(indexes, i)));
+    while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
+        f = get(&p.functions, i);
+        if !isGhostFnName(&p.meta, &f.name) {
+            functions.push(eraseFunction(&p.meta, ghostStructs, f, get(indexes, i)));
         };
         i = i + 1;
     };
-    erased = Program { types: types, functions: functions, entry: eraseFunction(&p.meta, p.types, &p.entry, entryIndex), meta: clone(p.meta) };
-    return plainProgram(erased);
+    erased = Program { types: types, functions: functions, entry: eraseFunction(&p.meta, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
+    return plainProgram(&erased);
 };
 
 // ---- the casts of permissions ----
@@ -1145,11 +1163,14 @@ fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
 };
 
 fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> String ~ {
-    r = castProblemIn(p.types, &p.entry, entryIndex);
+    r = castProblemIn(&p.types, &p.entry, entryIndex);
     if r != "" { return r; };
+    nFns = size(&p.functions);
+    nIdx = size(indexes);
+    lim = if nFns < nIdx { nFns } else { nIdx };
     i = 0;
-    while i < size(p.functions) && i < size(indexes) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(indexes); }] shrinks size(p.functions) - i {
-        r = castProblemIn(p.types, &get(p.functions, i), &get(indexes, i));
+    while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
+        r = castProblemIn(&p.types, get(&p.functions, i), get(indexes, i));
         if r != "" { return r; };
         i = i + 1;
     };
@@ -1164,19 +1185,19 @@ fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
     };
     indexes = [];
     prog = (program.out as Option::Some).value;
-    i = 0;
-    while i < size(prog.functions) [{ affirm i >= 0; affirm i <= size(prog.functions); }] shrinks size(prog.functions) - i {
-        indexes.push(indexLocals(&prog.meta, prog.types, &get(prog.functions, i)));
-        i = i + 1;
+    ghostStructs = buildGhostStructs(&prog.meta, &prog.types);
+    for f in &prog.functions {
+        indexes.push(indexLocals(&prog.meta, &ghostStructs, f));
     };
-    entryIndex = indexLocals(&prog.meta, prog.types, &prog.entry);
-    problem = castProblem(prog, indexes, entryIndex);
+    entryIndex = indexLocals(&prog.meta, &ghostStructs, &prog.entry);
+    problem = castProblem(&prog, &indexes, &entryIndex);
     if problem != "" {
         problem.printError();
         writeError(toByte(10));
         return false;
     };
-    printProgramAsRead(eraseProgram(prog, indexes, entryIndex));
+    erasedOut = eraseProgram(&prog, &ghostStructs, &indexes, &entryIndex);
+    printProgramAsRead(&erasedOut);
     return true;
 };
 

@@ -78,6 +78,59 @@ fn failLine(prefix: &String, msg: &String) -> Int ~ {
     return eprintLine(&s);
 };
 
+fn profEnabled() -> Bool ~ {
+    ev = getEnv("TERSUS_PROFILE");
+    return ev.ok && ev.value = "1";
+};
+
+fn profLog(prof: Bool, phase: &String, startMs: Int) -> Int ~ {
+    if !prof { return 0; };
+    dt = monotonicMs() - startMs;
+    dtStr = String::fromInt(dt);
+    line = "[PROF] ".concat(phase).concat(": ").concat(&dtStr).concat("ms");
+    return eprintLine(&line);
+};
+
+fn profLogDur(prof: Bool, phase: &String, durMs: Int) -> Int ~ {
+    if !prof { return 0; };
+    dtStr = String::fromInt(durMs);
+    line = "[PROF] ".concat(phase).concat(": ").concat(&dtStr).concat("ms");
+    return eprintLine(&line);
+};
+
+fn programNeedsSpawnCheck(p: &FullProgram) -> Bool ~ {
+    for f in &p.functions {
+        for b in &f.blocks {
+            for row in &b.lines {
+                if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+                    return true;
+                };
+            };
+        };
+    };
+    for b in &p.entry.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && (wordIs(row, 3, "spawnOwned") || wordIs(row, 3, "spawnScoped")) {
+                return true;
+            };
+        };
+    };
+    h = &p.entry.header;
+    n = size(h);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(h, i, "returns") {
+            if wordIs(h, i + 1, "none") { return false; };
+            if wordIs(h, i + 1, "some") && (wordIs(h, i + 2, "int") || wordIs(h, i + 2, "bool") || wordIs(h, i + 2, "byte")) {
+                return false;
+            };
+            return true;
+        };
+        i = i + 1;
+    };
+    return true;
+};
+
 fn getArg(idx: Int) -> String ~ {
     let bs: List<Byte> = [];
     i = 0;
@@ -211,15 +264,20 @@ fn buildCheckSpawnsReq(libFns: &List<String>, mir: &String) -> String ~ {
 };
 
 fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool) -> LinkOut ~ {
+    prof = profEnabled();
     bad = LinkOut { ok: false, error: "", linkedMir: "", linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: "" };
+    t0 = monotonicMs();
     f0Res = callF0Worker(f0, req);
+    dp0 = profLog(prof, "f0_call", t0);
     if !f0Res.ok { return LinkOut { error: "elaborator worker crashed or closed", ..bad }; };
     if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
         msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { "elaborator exited nonzero" };
         return LinkOut { error: msg, ..bad };
     };
+    t1 = monotonicMs();
     replyLines = splitLines(&f0Res.stdout);
     parsed = parsePackageReply(&replyLines);
+    dp1 = profLog(prof, "f0_parse", t1);
     if !parsed.ok { return LinkOut { error: parsed.error, ..bad }; };
     nUnits = size(&parsed.units);
     if nUnits = 0 { return LinkOut { error: "elaborator returned zero units", ..bad }; };
@@ -231,15 +289,24 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
     hasCore = false;
     coreProg = noFull();
     coreMir = "";
+    finSerMs = 0;
+    finE0Ms = 0;
+    finParseMs = 0;
 
     for u in &parsed.units {
+        ts0 = monotonicMs();
         uMir = captureFullMir(&u.program);
+        finSerMs = finSerMs + (monotonicMs() - ts0);
         if !uMir.ok { return LinkOut { error: uMir.error, ..bad }; };
+        ts1 = monotonicMs();
         uLines = String::fromInt(countNewlines(&uMir.value));
         finReq = "pass finish-lowered\nprogram ".concat(&uLines).concat("\n").concat(&uMir.value);
         fin = runE0(e0, &finReq, "finish-lowered");
+        finE0Ms = finE0Ms + (monotonicMs() - ts1);
         if !fin.ok { return LinkOut { error: "Lowering failed: ".concat(&fin.error), ..bad }; };
+        ts2 = monotonicMs();
         fp = parseFullText(&fin.value);
+        finParseMs = finParseMs + (monotonicMs() - ts2);
         if !fp.ok { return LinkOut { error: fp.error, ..bad }; };
         if hasCompilerStd && u.pkg = "std" && u.hasSub && u.sub = "core" {
             hasCore = true;
@@ -255,7 +322,11 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
             userMirs.push(fin.value);
         };
     };
+    dp2a = profLogDur(prof, "finish_lowered_ser", finSerMs);
+    dp2b = profLogDur(prof, "finish_lowered_e0", finE0Ms);
+    dp2c = profLogDur(prof, "finish_lowered_parse", finParseMs);
 
+    t2 = monotonicMs();
     libCount = size(&libUnits);
     let linkUnits: List<LinkUnit> = [];
     let finMirs: List<String> = [];
@@ -284,18 +355,29 @@ fn elaborateAndLink(f0: &Worker, e0: &Worker, req: &String, hasCompilerStd: Bool
             linkReq = linkReq.concat(&uLine).concat(fm);
         };
     };
+    dp3 = profLog(prof, "link_req_build", t2);
 
+    t3 = monotonicMs();
     linked = runE0(e0, &linkReq, "link");
+    dp4 = profLog(prof, "e0_link", t3);
     if !linked.ok { return LinkOut { error: linked.error, ..bad }; };
+    t4 = monotonicMs();
     lp = parseFullText(&linked.value);
+    dp5 = profLog(prof, "link_parse", t4);
     if !lp.ok { return LinkOut { error: lp.error, ..bad }; };
 
+    t5 = monotonicMs();
     rcpt = checkLinkReceipt(&linkUnits, libCount, lp.program);
+    dp6 = profLog(prof, "link_receipt", t5);
     if !rcpt.ok { return LinkOut { error: rcpt.error, ..bad }; };
 
-    spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &linked.value);
-    sp = runE0(e0, &spReq, "check-spawns");
-    if !sp.ok { return LinkOut { error: sp.error, ..bad }; };
+    t6 = monotonicMs();
+    if programNeedsSpawnCheck(&rcpt.program) {
+        spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &linked.value);
+        sp = runE0(e0, &spReq, "check-spawns");
+        if !sp.ok { return LinkOut { error: sp.error, ..bad }; };
+    };
+    dp7 = profLog(prof, "check_spawns", t6);
 
     return LinkOut {
         ok: true, error: "",
@@ -509,6 +591,38 @@ fn runOneValidatorBatch(
     return statusOk(lastDigest);
 };
 
+fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
+    total = size(frames);
+    let order: List<Int> = [];
+    let sizes: List<Int> = [];
+    for i in 0..total {
+        order.push(i);
+        uf = get(frames, i);
+        sizes.push(size(&uf.payload.bytes));
+    };
+    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
+    oi = 1;
+    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+        keyIdx = get(&order, oi);
+        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
 fn runValidatorFrames(
     valPath: &String,
     valHash16: &String,
@@ -548,15 +662,19 @@ fn runValidatorFrames(
         wp = parseNonNegInt(&wEnv.value);
         if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
     };
+    order = lptFrameOrder(&uncached);
     let pids: List<Int> = [];
     let pidStripes: List<Int> = [];
     for w in 0..workers {
         let subF: List<EncodedFrame> = [];
         let subH: List<String> = [];
-        for i in 0..total {
-            if (i % workers) = w && i < size(&uncachedHashes) {
-                subF.push(clone(get(&uncached, i)));
-                subH.push(get(&uncachedHashes, i).clone());
+        for pos in 0..total {
+            if (pos % workers) = w && pos < size(&order) {
+                idx = get(&order, pos);
+                if idx >= 0 && idx < total && idx < size(&uncachedHashes) {
+                    subF.push(clone(get(&uncached, idx)));
+                    subH.push(get(&uncachedHashes, idx).clone());
+                };
             };
         };
         if size(&subF) > 0 {
@@ -587,10 +705,13 @@ fn runValidatorFrames(
         // Re-run only the failing stripe inline to fetch the exact obligation note from E0.
         let subF: List<EncodedFrame> = [];
         let subH: List<String> = [];
-        for i in 0..total {
-            if (i % workers) = failedShard && i < size(&uncachedHashes) {
-                subF.push(clone(get(&uncached, i)));
-                subH.push(get(&uncachedHashes, i).clone());
+        for pos in 0..total {
+            if (pos % workers) = failedShard && pos < size(&order) {
+                idx = get(&order, pos);
+                if idx >= 0 && idx < total && idx < size(&uncachedHashes) {
+                    subF.push(clone(get(&uncached, idx)));
+                    subH.push(get(&uncachedHashes, idx).clone());
+                };
             };
         };
         retry = runOneValidatorBatch(valPath, valHash16, cacheDir, &subF, &subH, true, e0, mono, viewMir, true);
@@ -600,12 +721,38 @@ fn runValidatorFrames(
     return statusOk("parallel-ok");
 };
 
-fn tokenizeTextLines(text: &String) -> List<List<Token>> ~ {
+fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
     lines = splitLines(text);
+    n = size(&lines);
     let out: List<List<Token>> = [];
-    for l in &lines {
-        tok = tokenizeMir(l);
-        if tok.out is Option::Some { p4v0 = (tok.out as Option::Some).value; out.push(p4v0); };
+    for i in 0..n {
+        l = get(&lines, i);
+        if l.startsWith("data ") {
+            tok = tokenizeMir(l);
+            if tok.out is Option::Some {
+                r = (tok.out as Option::Some).value;
+                if wordIs(&r, 0, "data") {
+                    cnt = integerAt(&r, 1);
+                    if cnt is Option::Some {
+                        cv = (cnt as Option::Some).value;
+                        if cv >= 2 && i + 2 < n {
+                            nodeCount = cv - 2;
+                            for j in 0..nodeCount {
+                                idx = i + 2 + j;
+                                if idx >= 0 && idx < n {
+                                    dt = tokenizeMir(get(&lines, idx));
+                                    if dt.out is Option::Some {
+                                        p4v0 = (dt.out as Option::Some).value;
+                                        out.push(p4v0);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    return out;
+                };
+            };
+        };
     };
     return out;
 };
@@ -618,11 +765,13 @@ fn validateLinkedProgram(
     linked: &LinkOut,
     skipCache: Bool
 ) -> ProofOut ~ {
+    prof = profEnabled();
     bad = ProofOut { ok: false, error: "", hasStorage: false, storageProg: noFull() };
     hasStorage = false;
     storageProg = noFull();
     storageMir = "";
 
+    tPhys = monotonicMs();
     if linked.hasCore {
         st = extractNativeStorage(linked.coreProg.clone());
         if !st.ok { return ProofOut { error: st.error, ..bad }; };
@@ -653,33 +802,43 @@ fn validateLinkedProgram(
         storageProg = stReparsed.program;
         storageMir = sMirRes.value;
     };
+    dpPhys = profLog(prof, "val_phys", tPhys);
 
     prep = if hasStorage {
-        origRows = tokenizeTextLines(&linked.linkedMir);
-        origData = extractDataRows(&origRows);
-        stRows = tokenizeTextLines(&storageMir);
-        stData = extractDataRows(&stRows);
-        prepareProofViewWithStorage(linked.linkedProg.clone(), &origData, &storageProg, &stData)
+        tTok = monotonicMs();
+        origData = extractDataRowsFromMirText(&linked.linkedMir);
+        stData = extractDataRowsFromMirText(&storageMir);
+        dpTok = profLog(prof, "val_prep_tokenize_linked", tTok);
+        tVw = monotonicMs();
+        pv = prepareProofViewWithStorage(linked.linkedProg.clone(), &origData, &storageProg, &stData);
+        dpVw = profLog(prof, "val_prep_view", tVw);
+        pv
     } else {
         prepareProofView(linked.linkedProg.clone())
     };
     if !prep.ok { return ProofOut { error: prep.error, ..bad }; };
 
+    tSer = monotonicMs();
     viewMirRes = captureFullMir(&prep.view);
     if !viewMirRes.ok { return ProofOut { error: viewMirRes.error, ..bad }; };
     progTag = if prep.mono { "prog-mono-" } else { "prog-plain-" };
     progSha = sha256String(&viewMirRes.value);
+    dpSer = profLog(prof, "val_prep_ser_sha", tSer);
     progKey = progTag.concat(&progSha);
     progMark = verdictMarkerPath(cacheDir, valHash16, &progKey);
     if skipCache || !isFile(&progMark) {
+        tEnc = monotonicMs();
         vLines = String::fromInt(countNewlines(&viewMirRes.value));
         encCmd = if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " };
         encReq = encCmd.concat(&vLines).concat("\n").concat(&viewMirRes.value);
         enc = runE0(e0, &encReq, "validation-encode");
         if !enc.ok { return ProofOut { error: "Validation failed: ".concat(&enc.error), ..bad }; };
         batch = parseEncodedFrames(&enc.value);
+        dpEnc = profLog(prof, "val_encode", tEnc);
         if !batch.ok { return ProofOut { error: batch.error, ..bad }; };
+        tRun = monotonicMs();
         vCheck = runValidatorFrames(valPath, valHash16, cacheDir, &batch.frames, skipCache, e0, prep.mono, &viewMirRes.value);
+        dpRun = profLog(prof, "val_run", tRun);
         if !vCheck.ok { return ProofOut { error: vCheck.error, ..bad }; };
         if !skipCache {
             vDirName2 = "verdicts-".concat(valHash16);
@@ -715,20 +874,28 @@ fn pruneProgram(e0: &Worker, prog: &FullProgram) -> ParsedFull ~ {
 };
 
 fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+    prof = profEnabled();
     bad = ParsedFull { ok: false, error: "", program: noFull() };
+    t0 = monotonicMs();
     wg = withoutGenericProgram(prog);
+    dp0 = profLog(prof, "lower_without_generic", t0);
     if !wg.ok { return ParsedFull { error: wg.error, ..bad }; };
     cur = wg.program;
 
     if !skipGeneralErase {
+        t1 = monotonicMs();
         er = eraseProgram(e0, cur.clone());
+        dp1 = profLog(prof, "lower_erase", t1);
         if !er.ok { return ParsedFull { error: er.error, ..bad }; };
+        t2 = monotonicMs();
         pr = pruneProgram(e0, &er.program);
+        dp2 = profLog(prof, "lower_prune1", t2);
         if !pr.ok { return ParsedFull { error: pr.error, ..bad }; };
         cur = pr.program;
     };
 
     // Expandable writes / pre-storage prune
+    t3 = monotonicMs();
     why1 = checkEraseScope(&cur);
     if size(&why1.bytes) > 0 { return ParsedFull { error: why1, ..bad }; };
     if hasExpandableWrites(&cur) {
@@ -746,8 +913,10 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageP
         if !pr2.ok { return ParsedFull { error: pr2.error, ..bad }; };
         cur = pr2.program;
     };
+    dp3 = profLog(prof, "lower_prune_expand", t3);
 
     // Storage lowering (physical std::core List/Box storage)
+    t4 = monotonicMs();
     if hasStorage {
         erSt = eraseProgram(e0, storageProg.clone());
         if !erSt.ok { return ParsedFull { error: erSt.error, ..bad }; };
@@ -778,29 +947,38 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageP
             let stUnits: List<LinkUnit> = [LinkUnit { pkg: "std", hasSub: true, sub: "core", program: plan.coreUnit }, LinkUnit { pkg: "main", hasSub: false, sub: "", program: comp1 }];
             rcpt = checkLinkReceipt(&stUnits, 1, mp.program);
             if !rcpt.ok { return ParsedFull { error: rcpt.error, ..bad }; };
-            spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &mergedSt.value);
-            sp = runE0(e0, &spReq, "storage check-spawns");
-            if !sp.ok { return ParsedFull { error: sp.error, ..bad }; };
+            if programNeedsSpawnCheck(&rcpt.program) {
+                spReq = buildCheckSpawnsReq(&rcpt.libraryFns, &mergedSt.value);
+                sp = runE0(e0, &spReq, "storage check-spawns");
+                if !sp.ok { return ParsedFull { error: sp.error, ..bad }; };
+            };
             cur = completeErasedInstancesProgram(rcpt.program);
         } else {
             cur = plan.preRewrite;
         };
     };
+    dp4 = profLog(prof, "lower_storage", t4);
     return ParsedFull { ok: true, error: "", program: cur };
 };
 
 // Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
 fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+    prof = profEnabled();
     post = lowerToPostStorage(e0, prog, hasStorage, storageProg, skipGeneralErase);
     if !post.ok { return statusErr(post.error); };
     cur = post.program;
+    tSer = monotonicMs();
     why2 = checkEraseScope(&cur);
     if size(&why2.bytes) > 0 { return statusErr(why2); };
     m = captureFullMir(&cur);
     if !m.ok { return m; };
     mode = if programHasPackClosure(&cur) { "verify-pack-pruned" } else { "verify-pruned" };
     req = "pass mono-ownership-emit ".concat(&mode).concat("\n").concat(&m.value);
-    return runE0(e0, &req, "mono-ownership-emit");
+    dpSer = profLog(prof, "emit_ser", tSer);
+    tE0 = monotonicMs();
+    out = runE0(e0, &req, "mono-ownership-emit");
+    dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
+    return out;
 };
 
 fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
@@ -1352,9 +1530,75 @@ fn compileEntryToIrIsolated(
     target: &String,
     skipCache: Bool
 ) -> StatusOut ~ {
+    prof = profEnabled();
+    tAll = monotonicMs();
+    tCap = monotonicMs();
     cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
+    dpCap = profLog(prof, "capture", tCap);
     if !cap.ok { return statusErr(cap.error); };
-    return compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
+    ir = compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
+    dpAll = profLog(prof, "compile_unit_total", tAll);
+    return ir;
+};
+
+fn emitBootstrapStageParallel(
+    tc: &Toolchain,
+    toolBin: &String,
+    val: &ValInfo,
+    compOpts: &CaptureOpts,
+    compEntry: &String,
+    elabOpts: &CaptureOpts,
+    elabEntry: &String,
+    emitOpts: &CaptureOpts,
+    emitEntry: &String,
+    stageTag: &String,
+    outPath: &String
+) -> StatusOut ~ {
+    pidStr = String::fromInt(sysGetPid());
+    parDir = joinPath(&tc.cacheDir, "boot-par-".concat(stageTag).concat("-").concat(&pidStr));
+    if !ensureDir(&parDir) { return statusErr("could not create parallel bootstrap dir"); };
+    cOut = joinPath(&parDir, "compiler.ll");
+    fOut = joinPath(&parDir, "frontend.ll");
+    eOut = joinPath(&parDir, "emitter.ll");
+
+    pC = intrinsic::syscall0(nrFork());
+    if pC = 0 {
+        ir = compileEntryToIrIsolated(tc, toolBin, val, compOpts, compEntry, false);
+        if !ir.ok { dE = failLine("bootstrap compiler failed: ", &ir.error); dX = sysExit(1); };
+        if !writeFileAtomic(&cOut, &ir.value, 420) { dE2 = eprintLine("could not write compiler.ll"); dX = sysExit(1); };
+        dX0 = sysExit(0);
+    };
+    pF = intrinsic::syscall0(nrFork());
+    if pF = 0 {
+        ir = compileEntryToIrIsolated(tc, toolBin, val, elabOpts, elabEntry, false);
+        if !ir.ok { dE = failLine("bootstrap frontend failed: ", &ir.error); dX = sysExit(1); };
+        if !writeFileAtomic(&fOut, &ir.value, 420) { dE2 = eprintLine("could not write frontend.ll"); dX = sysExit(1); };
+        dX0 = sysExit(0);
+    };
+    pE = intrinsic::syscall0(nrFork());
+    if pE = 0 {
+        ir = compileEntryToIrIsolated(tc, toolBin, val, emitOpts, emitEntry, false);
+        if !ir.ok { dE = failLine("bootstrap emitter failed: ", &ir.error); dX = sysExit(1); };
+        if !writeFileAtomic(&eOut, &ir.value, 420) { dE2 = eprintLine("could not write emitter.ll"); dX = sysExit(1); };
+        dX0 = sysExit(0);
+    };
+    if pC < 0 || pF < 0 || pE < 0 {
+        if pC > 0 { dWc = waitPidExit(pC); };
+        if pF > 0 { dWf = waitPidExit(pF); };
+        if pE > 0 { dWe = waitPidExit(pE); };
+        dRm0 = removeTree(&parDir, 4);
+        return statusErr("bootstrap --parallel failed to fork unit workers");
+    };
+    rcC = waitPidExit(pC);
+    rcF = waitPidExit(pF);
+    rcE = waitPidExit(pE);
+    if rcC != 0 || rcF != 0 || rcE != 0 {
+        dRm1 = removeTree(&parDir, 4);
+        return statusErr("bootstrap --parallel unit failed");
+    };
+    comb = combineUnifiedSeedFiles(&cOut, &fOut, &eOut, outPath);
+    dRm2 = removeTree(&parDir, 4);
+    return comb;
 };
 
 fn compileRuntimeToIrIsolated(
@@ -1426,43 +1670,43 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
         return 0;
     };
 
-    // Parallel full-seed emission mode: `--parallel` spawns compiler, frontend, and emitter concurrently.
-    if size(extra) > 0 && get(extra, 0) = "--parallel" && !checkFixpoints {
+    // Parallel full-seed emission mode (supports both `--parallel` alone and `--parallel --check-fixpoints`).
+    if size(extra) > 0 && get(extra, 0) = "--parallel" {
         pidStr = String::fromInt(sysGetPid());
-        parDir = joinPath(&tc.cacheDir, "boot-par-".concat(&pidStr));
-        dMkP = ensureDir(&parDir);
-        cOut = joinPath(&parDir, "compiler.ll");
-        fOut = joinPath(&parDir, "frontend.ll");
-        eOut = joinPath(&parDir, "emitter.ll");
-        let baseArgs: List<String> = ["--repo-root", tc.repoDir.clone(), "--std-root", tc.stdRoot.clone(), "--cache-dir", tc.cacheDir.clone(), "bootstrap"];
-        p4t1 = baseArgs.clone(); p4t1.push("--emit-unit"); p4t1.push("compiler"); p4t1.push(cOut.clone()); let aC: List<String> = p4t1;
-        p4t2 = baseArgs.clone(); p4t2.push("--emit-unit"); p4t2.push("frontend"); p4t2.push(fOut.clone()); let aF: List<String> = p4t2;
-        p4t3 = baseArgs; p4t3.push("--emit-unit"); p4t3.push("emitter"); p4t3.push(eOut.clone()); let aE: List<String> = p4t3;
-        pC = spawnAsync(&tc.e0Path, &aC);
-        pF = spawnAsync(&tc.e0Path, &aF);
-        pE = spawnAsync(&tc.e0Path, &aE);
-        if pC < 0 || pF < 0 || pE < 0 {
-            if pC >= 0 { dWc = waitPidExit(pC); };
-            if pF >= 0 { dWf = waitPidExit(pF); };
-            if pE >= 0 { dWe = waitPidExit(pE); };
-            dRm0 = removeTree(&parDir, 4);
-            dErr0 = eprintLine("bootstrap --parallel failed to spawn unit workers");
-            return 1;
+        bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concat(&pidStr));
+        dMk = ensureDir(&bootTmp);
+        t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(emitSeedOut) } else { joinPath(&bootTmp, "T1.ll") };
+        s1 = emitBootstrapStageParallel(tc, &tc.e0Path, val, &compOpts, &compEntry, &elabOpts, &elabEntry, &emitOpts, &emitEntry, "s1", &t1Out);
+        if !s1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
+        t1Sha = s1.value;
+        "T1.ll: ".print(); t1Sha.print(); "\n".print();
+        if !checkFixpoints {
+            dRm = removeTree(&bootTmp, 4);
+            "BOOTSTRAP_OK\n".print();
+            return 0;
         };
-        rcC = waitPidExit(pC);
-        rcF = waitPidExit(pF);
-        rcE = waitPidExit(pE);
-        if rcC != 0 || rcF != 0 || rcE != 0 {
-            dRm1 = removeTree(&parDir, 4);
-            dErr1 = eprintLine("bootstrap --parallel unit failed");
-            return 1;
-        };
-        outAbs = if size(&emitSeedOut.bytes) > 0 { absPath(emitSeedOut) } else { joinPath(&parDir, "tersus.ll") };
-        comb = combineUnifiedSeedFiles(&cOut, &fOut, &eOut, &outAbs);
-        dRm2 = removeTree(&parDir, 4);
-        if !comb.ok { d = failLine("bootstrap combine failed: ", &comb.error); return 1; };
-        "T1.ll: ".print(); comb.value.print(); "\n".print();
-        "BOOTSTRAP_OK\n".print();
+        r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
+        if !r1Ir.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
+        r1Sha = sha256String(&r1Ir.value);
+        "R1.ll: ".print(); r1Sha.print(); "\n".print();
+        t1Rd = readFileAll(&t1Out);
+        if !t1Rd.ok { dRm = removeTree(&bootTmp, 4); d = eprintLine("bootstrap could not read T1.ll"); return 1; };
+        t1Bin = joinPath(&bootTmp, "T1");
+        mT1 = materializeExecutable(tc, &t1Rd.value, &t1Bin, false, "-O2");
+        if !mT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
+        t2Out = joinPath(&bootTmp, "T2.ll");
+        s2 = emitBootstrapStageParallel(tc, &t1Bin, val, &compOpts, &compEntry, &elabOpts, &elabEntry, &emitOpts, &emitEntry, "s2", &t2Out);
+        if !s2.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
+        r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
+        dRm = removeTree(&bootTmp, 4);
+        if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
+        t2Sha = s2.value;
+        "T2.ll: ".print(); t2Sha.print(); "\n".print();
+        r2Sha = sha256String(&r2Ir.value);
+        "R2.ll: ".print(); r2Sha.print(); "\n".print();
+        if t1Sha != t2Sha { d = eprintLine("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
+        if r1Sha != r2Sha { d = eprintLine("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
+        "FIXPOINTS_OK T1==T2 R1==R2\n".print();
         return 0;
     };
 
