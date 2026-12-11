@@ -1,0 +1,300 @@
+# tersus behavioural corpus: std::async::locks (PR 2)
+CASE async_locks / AsyncMutex / tryLock, lock, withRef/withMut, and Drop auto-unlock
+KIND run-eq
+EXPECT 6
+11537
+
+SOURCE 949
+import std::core::types { Option };
+import std::future::future { blockOn };
+import std::async::locks { AsyncMutex };
+
+// Acquires via tryLock, mutates, and relies on Drop auto-unlock on function return.
+fn bumpViaAutoDrop(m: &AsyncMutex<Int>) -> Int [{ }] [{ }] ~ {
+    tOpt = m.tryLock();
+    return match tOpt {
+        Option::Some { value: g2 } => {
+            got = g2.get();
+            d2 = g2.set(got + 7);
+            got
+        },
+        Option::None => 0,
+    };
+};
+
+m = AsyncMutex::new(10);
+g1 = blockOn(m.lock());
+busy = m.tryLock();
+isBusy = if busy is Option::None { 1 } else { 0 };
+v0 = g1.withRef(fn(x: &Int) -> Int => *x + 5); // 15
+v1 = g1.withMut(fn(x: &mut Int) -> Int { *x = *x + 20; return *x; }); // 30
+d1 = g1.unlock();
+
+got = bumpViaAutoDrop(&m); // 30, sets to 37, Drop auto-unlocks!
+g3 = blockOn(m.lock());
+finalV = g3.get(); // 37
+d3 = g3.unlock();
+return isBusy * 10000 + v0 * 100 + finalV + (v1 - 30) + (got - 30);
+
+END
+CASE async_locks / AsyncMutex / contended increments across Thread::spawn OS threads
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 680
+import std::future::future { blockOn };
+import std::async::locks { AsyncMutex };
+
+fn bumpMany(m: AsyncMutex<Int>, count: Int) -> Int [{ affirm count >= 0; }] [{ }] ~ {
+    i = 0;
+    while i < count [{ affirm i >= 0; affirm i <= count; }] shrinks count - i {
+        g = blockOn(m.lock());
+        v = g.get();
+        d = g.set(v + 1);
+        du = g.unlock();
+        i = i + 1;
+    };
+    return count;
+};
+
+m = AsyncMutex::new(0);
+mWorker = m.clone();
+t = Thread::spawn(move fn() -> Int ~ => bumpMany(mWorker, 50));
+cMain = bumpMany(m.clone(), 50);
+cWork = t.join();
+gEnd = blockOn(m.lock());
+total = gEnd.get();
+du = gEnd.unlock();
+return total + (cMain - 50) + (cWork - 50);
+
+END
+CASE async_locks / AsyncMutex / cancelled lock future passes baton to next waiter
+KIND run-eq
+EXPECT 4
+142
+
+SOURCE 968
+import std::task::task { Poll, Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::async::combinators { select2, Either };
+import std::async::locks { AsyncMutex };
+
+// Baton-pass cancellation test:
+// Hold g0 -> poll f1 (queues first) -> poll f2 (queues second) -> unlock g0 (pops f1!)
+// -> drop f1 BEFORE polling it -> f1's Drop passes baton to f2 -> f2 acquires lock!
+m = AsyncMutex::new(42);
+g0 = blockOn(m.lock());
+cx = Context::fromWaker(Waker::noop());
+f1 = m.lock();
+f2 = m.lock();
+p1 = pollOnce(&mut f1, &mut cx); // Pending (queued #1)
+p2 = pollOnce(&mut f2, &mut cx); // Pending (queued #2)
+// Unlock g0 pops f1's waker; f1 is then dropped via select2 losing to ready(1)
+dU = g0.unlock();
+res = blockOn(select2(ready(1), f1));
+// f2 must still be able to acquire cleanly
+g2 = blockOn(f2);
+val = g2.get();
+dU2 = g2.unlock();
+ok = if p1.isPending() && p2.isPending() && res.isLeft() { 1 } else { 0 };
+return ok * 100 + val;
+
+END
+CASE async_locks / AsyncMutex / Copy struct invariant preserved across updates
+KIND run-eq
+EXPECT 4
+125
+
+SOURCE 432
+import std::future::future { blockOn };
+import std::async::locks { AsyncMutex };
+
+struct Balance {
+    pub cents: Int,
+} invariant [{ affirm cents >= 0; }];
+impl Clone for Balance { };
+impl Copy for Balance { };
+
+m = AsyncMutex::new(Balance { cents: 100 });
+g = blockOn(m.lock());
+b = g.get();
+d = g.set(Balance { cents: b.cents + 25 });
+du = g.unlock();
+g2 = blockOn(m.lock());
+out = g2.get().cents;
+du2 = g2.unlock();
+return out;
+
+END
+CASE async_locks / AsyncRwLock / concurrent readers and writer exclusion
+KIND run-eq
+EXPECT 5
+1161
+
+SOURCE 752
+import std::core::types { Option };
+import std::future::future { blockOn };
+import std::async::locks { AsyncRwLock };
+
+rw = AsyncRwLock::new(20);
+r1 = blockOn(rw.read());
+r2 = blockOn(rw.read());
+// Writer cannot acquire while readers hold lock
+wBusy = rw.tryWrite();
+okBusy = if wBusy is Option::None { 1 } else { 0 };
+s = r1.get() + r2.withRef(fn(x: &Int) -> Int => *x + 1); // 20 + 21 = 41
+dr1 = r1.unlock();
+dr2 = r2.unlock();
+
+w = blockOn(rw.write());
+rBusy = rw.tryRead();
+okRBusy = if rBusy is Option::None { 1 } else { 0 };
+dw = w.withMut(fn(x: &mut Int) -> Int { *x = *x + s; return *x; }); // 61
+dwu = w.unlock();
+r3 = blockOn(rw.read());
+finalV = r3.get(); // 61
+dr3 = r3.unlock();
+return okBusy * 1000 + okRBusy * 100 + finalV + (dw - 61);
+
+END
+CASE async_locks / AsyncRwLock / writer fairness blocks readers behind queued writer
+KIND run-eq
+EXPECT 4
+199
+
+SOURCE 991
+import std::core::types { Option };
+import std::task::task { Waker, Context };
+import std::future::future { pollOnce, blockOn };
+import std::async::locks { AsyncRwLock };
+
+// Writer-fair FIFO test:
+// r1 holds read lock -> wFut queues at head -> new tryRead() is blocked by waiting writer
+// -> r1 unlocks -> wFut acquires -> updates value -> unlocks -> queued r2 acquires updated value!
+rw = AsyncRwLock::new(10);
+r1 = blockOn(rw.read());
+cx = Context::fromWaker(Waker::noop());
+wFut = rw.write();
+pw = pollOnce(&mut wFut, &mut cx); // Pending (writer queued at head)
+rBlocked = rw.tryRead();           // None (writer-fair!)
+r2Fut = rw.read();
+pr2 = pollOnce(&mut r2Fut, &mut cx); // Pending (queued behind writer)
+
+dr1 = r1.unlock();
+wG = blockOn(wFut);
+dSet = wG.set(99);
+dwu = wG.unlock();
+r2G = blockOn(r2Fut);
+got = r2G.get(); // 99 (observed write!)
+dr2 = r2G.unlock();
+ok = if pw.isPending() && (rBlocked is Option::None) && pr2.isPending() { 1 } else { 0 };
+return ok * 100 + got;
+
+END
+CASE async_locks / AsyncRwLock / cancelled queued writer unblocks readers behind it
+KIND run-eq
+EXPECT 4
+155
+
+SOURCE 835
+import std::task::task { Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::async::combinators { select2 };
+import std::async::locks { AsyncRwLock };
+
+// Cancelled queued writer unblocks a reader queued behind it
+rw = AsyncRwLock::new(55);
+r1 = blockOn(rw.read());
+cx = Context::fromWaker(Waker::noop());
+wFut = rw.write();
+pw = pollOnce(&mut wFut, &mut cx); // Pending (writer at head)
+r2Fut = rw.read();
+pr2 = pollOnce(&mut r2Fut, &mut cx); // Pending (blocked behind writer)
+// Cancel wFut via select2 losing to ready(1) -> writer removed, r2 unblocked even while r1 still held!
+sel = blockOn(select2(ready(1), wFut));
+r2G = blockOn(r2Fut);
+got = r2G.get();
+dr2 = r2G.unlock();
+dr1 = r1.unlock();
+ok = if pw.isPending() && pr2.isPending() && sel.isLeft() { 1 } else { 0 };
+return ok * 100 + got;
+
+END
+CASE async_locks / AsyncNotify / stored permit and cancellation baton-pass
+KIND run-eq
+EXPECT 3
+17
+
+SOURCE 809
+import std::task::task { Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::async::combinators { select2 };
+import std::async::locks { AsyncNotify };
+
+// Stored permit (notifyOne before notified) + cancellation baton-pass
+n = AsyncNotify::new();
+d0 = n.notifyOne();
+d1 = blockOn(n.notified()); // consumes stored permit immediately
+
+// Now queue two waiters f1, f2 -> notifyOne pops f1 -> drop f1 -> baton passes to f2!
+cx = Context::fromWaker(Waker::noop());
+f1 = n.notified();
+f2 = n.notified();
+p1 = pollOnce(&mut f1, &mut cx);
+p2 = pollOnce(&mut f2, &mut cx);
+dn = n.notifyOne();
+sel = blockOn(select2(ready(1), f1));
+d2 = blockOn(f2); // succeeds via baton-pass!
+ok = if p1.isPending() && p2.isPending() && sel.isLeft() { 1 } else { 0 };
+return ok * 10 + 7 + d1 + d2;
+
+END
+CASE async_locks / AsyncNotify / notifyAll wakes multiple join2 waiters across threads
+KIND run-eq
+EXPECT 3
+88
+
+SOURCE 327
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::async::locks { AsyncNotify };
+
+n = AsyncNotify::new();
+f1 = n.notified();
+f2 = n.notified();
+n2 = n.clone();
+t = Thread::spawn(move fn() -> Int ~ => n2.notifyAll());
+(a, b) = blockOn(join2(f1, f2));
+dw = t.join();
+return 88 + a + b;
+
+END
+CASE async_locks / AsyncOnceCell / single-winner set wakes join2 waiters across threads
+KIND run-eq
+EXPECT 5
+1180
+
+SOURCE 746
+import std::core::types { Option };
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::async::locks { AsyncOnceCell };
+
+let cell: AsyncOnceCell<Int> = AsyncOnceCell::new();
+before = cell.isInitialized();
+emptyTry = cell.tryGet();
+c2 = cell.clone();
+t = Thread::spawn(move fn() -> Int ~ {
+    first = c2.set(60);
+    second = c2.set(999);
+    return (if first && !second { 1 } else { 0 });
+});
+(a, b) = blockOn(join2(cell.wait(), cell.wait()));
+setOk = t.join();
+after = cell.isInitialized();
+gotTry = match cell.tryGet() { Option::Some { value: v } => v, Option::None => 0 };
+flags = if !before && (emptyTry is Option::None) && after && setOk = 1 { 1 } else { 0 };
+return flags * 1000 + a + b + gotTry;
+
+END
