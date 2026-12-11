@@ -1,0 +1,256 @@
+# tersus behavioural corpus: std::async::channel (PR 3)
+CASE async_channel / AsyncOneshot / send, tryRecv, and cross-thread blockOn
+KIND run-eq
+EXPECT 4
+142
+
+SOURCE 978
+import std::future::future { blockOn };
+import std::sync::channel { RecvResult, TryRecvResult, SendResult };
+import std::async::channel { AsyncOneshot, AsyncOneshotRx, AsyncOneshotTx };
+
+// Send before tryRecv
+let p1: (AsyncOneshotRx<Int>, AsyncOneshotTx<Int>) = AsyncOneshot::new();
+(rx1, tx1) = p1;
+emptyBefore = rx1.tryRecv();
+s1 = tx1.send(19);
+got1 = rx1.tryRecv();
+v1 = if got1 is TryRecvResult::Value { (got1 as TryRecvResult::Value).value } else { 0 };
+afterDone = rx1.tryRecv();
+
+// Cross-thread blockOn(rx)
+let p2: (AsyncOneshotRx<Int>, AsyncOneshotTx<Int>) = AsyncOneshot::new();
+(rx2, tx2) = p2;
+t = Thread::spawn(move fn() -> Int ~ {
+    r = blockOn(rx2);
+    return if r is RecvResult::Value { (r as RecvResult::Value).value } else { 0 };
+});
+s2 = tx2.send(23);
+v2 = t.join();
+ok = if (emptyBefore is TryRecvResult::Empty) && (s1 is SendResult::Sent) && (afterDone is TryRecvResult::Closed) && (s2 is SendResult::Sent) { 1 } else { 0 };
+return ok * 100 + v1 + v2;
+
+END
+CASE async_channel / AsyncOneshot / tx.close wakes waiting rx with Closed
+KIND run-eq
+EXPECT 3
+77
+
+SOURCE 413
+import std::future::future { blockOn };
+import std::sync::channel { RecvResult };
+import std::async::channel { AsyncOneshot, AsyncOneshotRx, AsyncOneshotTx };
+
+let pair: (AsyncOneshotRx<Int>, AsyncOneshotTx<Int>) = AsyncOneshot::new();
+(rx, tx) = pair;
+t = Thread::spawn(move fn() -> Int ~ {
+    r = blockOn(rx);
+    return if r is RecvResult::Closed { 77 } else { 0 };
+});
+dc = tx.close();
+return t.join() + dc;
+
+END
+CASE async_channel / AsyncOneshot / dropping rx returns SendResult::Closed with value
+KIND run-eq
+EXPECT 3
+88
+
+SOURCE 425
+import std::sync::channel { SendResult };
+import std::async::channel { AsyncOneshot, AsyncOneshotRx, AsyncOneshotTx };
+
+fn dropRx(rx: AsyncOneshotRx<Int>) -> Int [{ }] [{ }] ~ {
+    return 0;
+};
+
+let pair: (AsyncOneshotRx<Int>, AsyncOneshotTx<Int>) = AsyncOneshot::new();
+(rx, tx) = pair;
+d = dropRx(rx);
+res = tx.send(88);
+got = if res is SendResult::Closed { (res as SendResult::Closed).value } else { 0 };
+return got + d;
+
+END
+CASE async_channel / AsyncOneshot / leaking linear AsyncOneshotTx is refused
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 181
+import std::async::channel { AsyncOneshot, AsyncOneshotRx, AsyncOneshotTx };
+
+let pair: (AsyncOneshotRx<Int>, AsyncOneshotTx<Int>) = AsyncOneshot::new();
+(rx, tx) = pair;
+return 0;
+
+END
+CASE async_channel / AsyncChannel / trySend, tryRecv, full, and drain-on-close
+KIND run-eq
+EXPECT 5
+1274
+
+SOURCE 1009
+import std::sync::channel { TrySendResult, TryRecvResult };
+import std::async::channel { AsyncChannel };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(2);
+cap = ch.capacity();
+e0 = ch.isEmpty();
+s1 = ch.trySend(10);
+s2 = ch.trySend(20);
+f1 = ch.isFull();
+s3 = ch.trySend(99);
+rej = if s3 is TrySendResult::Full { (s3 as TrySendResult::Full).value } else { 0 };
+dc = ch.close();
+isCl = ch.isClosed();
+s4 = ch.trySend(55);
+clRej = if s4 is TrySendResult::Closed { (s4 as TrySendResult::Closed).value } else { 0 };
+// Drain buffered items in FIFO order before observing Closed
+r1 = ch.tryRecv();
+r2 = ch.tryRecv();
+r3 = ch.tryRecv();
+v1 = if r1 is TryRecvResult::Value { (r1 as TryRecvResult::Value).value } else { 0 };
+v2 = if r2 is TryRecvResult::Value { (r2 as TryRecvResult::Value).value } else { 0 };
+ok = if cap = 2 && e0 && f1 && isCl && (s1 is TrySendResult::Sent) && (s2 is TrySendResult::Sent) && (r3 is TryRecvResult::Closed) { 1 } else { 0 };
+return ok * 1000 + v1 * 10 + v2 + rej + clRej + dc;
+
+END
+CASE async_channel / AsyncChannel / bounded backpressure across OS threads
+KIND run-eq
+EXPECT 4
+210
+
+SOURCE 681
+import std::future::future { blockOn };
+import std::sync::channel { RecvResult };
+import std::async::channel { AsyncChannel };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(2);
+chProd = ch.clone();
+t = Thread::spawn(move fn() -> Int ~ {
+    i = 1;
+    while i <= 6 [{ affirm i >= 1; affirm i <= 7; }] shrinks 7 - i {
+        d = blockOn(chProd.send(i * 10));
+        i = i + 1;
+    };
+    dc = chProd.close();
+    return 0;
+});
+acc = 0;
+draining = true;
+while draining [{ }] ~ {
+    msg = blockOn(ch.recv());
+    if msg is RecvResult::Value {
+        acc = acc + (msg as RecvResult::Value).value;
+    } else {
+        draining = false;
+    };
+};
+d = t.join();
+return acc + d;
+
+END
+CASE async_channel / AsyncChannel / single-thread join2(send, recv) interleaving
+KIND run-eq
+EXPECT 4
+157
+
+SOURCE 663
+import std::future::future { blockOn };
+import std::sync::channel { SendResult, RecvResult };
+import std::async::combinators { join2 };
+import std::async::channel { AsyncChannel };
+
+// Channel cap=1 is full with 5; join2 drives a blocked send(7) and two recvs on one task!
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+d0 = ch.trySend(5);
+(sr, r1) = blockOn(join2(ch.send(7), ch.recv()));
+r2 = blockOn(ch.recv());
+v1 = if r1 is RecvResult::Value { (r1 as RecvResult::Value).value } else { 0 };
+v2 = if r2 is RecvResult::Value { (r2 as RecvResult::Value).value } else { 0 };
+ok = if sr is SendResult::Sent { 1 } else { 0 };
+return ok * 100 + v1 * 10 + v2;
+
+END
+CASE async_channel / AsyncChannel / close wakes parked senders and receivers
+KIND run-eq
+EXPECT 5
+1166
+
+SOURCE 971
+import std::task::task { Waker, Context };
+import std::future::future { pollOnce, blockOn };
+import std::sync::channel { SendResult, RecvResult };
+import std::async::channel { AsyncChannel };
+
+// close() wakes a parked sender on a full channel with Closed { value } and a parked receiver on an empty channel with Closed
+let chFull: AsyncChannel<Int> = AsyncChannel::bounded(1);
+d0 = chFull.trySend(1);
+cx = Context::fromWaker(Waker::noop());
+sf = chFull.send(66);
+pS = pollOnce(&mut sf, &mut cx); // Pending (full)
+dc1 = chFull.close();
+sRes = blockOn(sf);
+sVal = if sRes is SendResult::Closed { (sRes as SendResult::Closed).value } else { 0 };
+
+let chEmpty: AsyncChannel<Int> = AsyncChannel::bounded(1);
+rf = chEmpty.recv();
+pR = pollOnce(&mut rf, &mut cx); // Pending (empty)
+dc2 = chEmpty.close();
+rRes = blockOn(rf);
+rCl = if rRes is RecvResult::Closed { 1 } else { 0 };
+ok = if pS.isPending() && pR.isPending() { 1 } else { 0 };
+return ok * 1000 + rCl * 100 + sVal;
+
+END
+CASE async_channel / AsyncChannel / cancelled recv and send futures pass baton
+KIND run-eq
+EXPECT 6
+13355
+
+SOURCE 1420
+import std::task::task { Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::sync::channel { SendResult, RecvResult };
+import std::async::combinators { select2 };
+import std::async::channel { AsyncChannel };
+
+// Baton-pass cancellation on both recv and send waiters:
+// 1. Empty channel: queue r1, r2 -> send(33) pops r1 -> cancel r1 via select2 -> baton passes to r2!
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+cx = Context::fromWaker(Waker::noop());
+r1 = ch.recv();
+r2 = ch.recv();
+pr1 = pollOnce(&mut r1, &mut cx);
+pr2 = pollOnce(&mut r2, &mut cx);
+ds = ch.trySend(33);
+sel1 = blockOn(select2(ready(1), r1));
+gotR2 = blockOn(r2);
+vR2 = if gotR2 is RecvResult::Value { (gotR2 as RecvResult::Value).value } else { 0 };
+
+// 2. Full channel: fill with 10 -> queue s1(44), s2(55) -> recv(10) pops s1 -> cancel s1 -> baton passes to s2!
+dFill = ch.trySend(10);
+s1 = ch.send(44);
+s2 = ch.send(55);
+ps1 = pollOnce(&mut s1, &mut cx);
+ps2 = pollOnce(&mut s2, &mut cx);
+dPop = ch.tryRecv();
+sel2 = blockOn(select2(ready(2), s1));
+resS2 = blockOn(s2);
+gotFinal = blockOn(ch.recv());
+vFinal = if gotFinal is RecvResult::Value { (gotFinal as RecvResult::Value).value } else { 0 };
+ok = if pr1.isPending() && pr2.isPending() && ps1.isPending() && ps2.isPending() && sel1.isLeft() && sel2.isLeft() && (resS2 is SendResult::Sent) { 1 } else { 0 };
+return ok * 10000 + vR2 * 100 + vFinal;
+
+END
+CASE async_channel / AsyncChannel / bounded(0) is refused by cap > 0 contract
+KIND check-fail
+EXPECT 7
+cap > 0
+SOURCE 122
+import std::async::channel { AsyncChannel };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(0);
+return ch.capacity();
+
+END

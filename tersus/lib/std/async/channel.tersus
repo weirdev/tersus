@@ -1,0 +1,582 @@
+// Async channels over std::task/std::future and shared page-backed RawWaitQueue:
+//   - AsyncOneshot<T> : single-shot channel returning (AsyncOneshotRx<T>, linear AsyncOneshotTx<T>);
+//                       AsyncOneshotRx<T> implements Future<RecvResult<T>> directly.
+//   - AsyncChannel<T> : clonable refcounted bounded MPMC channel with backpressure, drain-on-close,
+//                       Future-backed send/recv, and Drop cancellation baton-passing.
+//
+// Reuses RecvResult, TryRecvResult, SendResult, and TrySendResult from std::sync::channel.
+// All futures and handles are reference-free (`base: Int`), wake outside internal spinlocks,
+// and verify with zero assumptions.
+
+import std::core::types { Option };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::linux { pageAlloc, pageFree };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future };
+import std::sync::channel { RecvResult, TryRecvResult, SendResult, TrySendResult };
+import std::async::waiter {
+    rawSpinLock, rawSpinUnlock, rawWqAlloc, rawWqFree,
+    rawWqRegister, rawWqCancel, rawWqPopOne, rawWqDrainAll,
+    wakeOption, wakeAllWakers
+};
+import std::async::locks { rawWriteOpt, rawReadOpt };
+
+// ---- AsyncOneshot<T> ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount (starts at 2: 1 for Rx, 1 for Tx)
+//   offset 16: state: 0 = EMPTY, 1 = READY, 2 = TX_CLOSED, 3 = RX_DROPPED, 4 = CONSUMED
+//   offset 24: wqBase (RawWaitQueue page)
+//   offset 64+: Option<T> payload slot
+
+fn asyncOneshotRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        d1 = rawWqFree(wq);
+        d2 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+// Linear single-use sender: MirMoves enforces that every code path calls send() or close().
+linear struct AsyncOneshotTx<T> {
+    base: Int,
+};
+
+struct AsyncOneshotRx<T> {
+    base: Int,
+    waiterId: Int,
+    done: Bool,
+};
+
+struct AsyncOneshot<T> { };
+
+impl<T> AsyncOneshot<T> {
+    fn new() -> (AsyncOneshotRx<T>, AsyncOneshotTx<T>) [{ }] [{ }] {
+        base = pageAlloc(4096);
+        wq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 2, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, 0, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, wq, Ordering::Relaxed);
+        rx = AsyncOneshotRx<T> { base: base, waiterId: 0, done: false };
+        tx = AsyncOneshotTx<T> { base: base };
+        return (rx, tx);
+    };
+};
+
+impl<T> AsyncOneshotTx<T> {
+    // Close without sending a value, waking any waiting receiver with RecvResult::Closed.
+    fn close(self: Self) -> Int [{ }] [{ }] ~ {
+        AsyncOneshotTx { base: base } = self;
+        d0 = rawSpinLock(base);
+        let w: Option<Waker> = Option::None;
+        if load64Ord(base + 16, Ordering::Relaxed) = 0 {
+            d1 = store64Ord(base + 16, 2, Ordering::Release);
+            wq = load64Ord(base + 24, Ordering::Relaxed);
+            w = rawWqPopOne(wq);
+        };
+        d2 = rawSpinUnlock(base);
+        d3 = wakeOption(w);
+        return asyncOneshotRefDec(base);
+    };
+};
+
+impl<T: Copy> AsyncOneshotTx<T> {
+    // Send a value to the receiver; returns SendResult::Closed { value } if Rx was dropped.
+    fn send(self: Self, value: T) -> SendResult<T> [{ }] [{ }] ~ {
+        AsyncOneshotTx { base: base } = self;
+        d0 = rawSpinLock(base);
+        st = load64Ord(base + 16, Ordering::Relaxed);
+        if st = 3 {
+            d1 = rawSpinUnlock(base);
+            d2 = asyncOneshotRefDec(base);
+            return SendResult::Closed { value: value };
+        };
+        dW = rawWriteOpt(base + 64, Option::Some { value: value });
+        dS = store64Ord(base + 16, 1, Ordering::Release);
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        w = rawWqPopOne(wq);
+        d1 = rawSpinUnlock(base);
+        d2 = wakeOption(w);
+        d3 = asyncOneshotRefDec(base);
+        return SendResult::Sent;
+    };
+};
+
+impl<T> Drop for AsyncOneshotRx<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done {
+            d0 = rawSpinLock(base);
+            if load64Ord(base + 16, Ordering::Relaxed) = 0 {
+                d1 = store64Ord(base + 16, 3, Ordering::Release);
+            };
+            if self.waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, self.waiterId);
+            };
+            d2 = rawSpinUnlock(base);
+        };
+        return asyncOneshotRefDec(base);
+    };
+};
+
+impl<T: Copy> AsyncOneshotRx<T> {
+    fn tryRecv(self: &mut Self) -> TryRecvResult<T> [{ }] [{ }] ~ {
+        if (*self).done {
+            return TryRecvResult::Closed;
+        };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        st = load64Ord(base + 16, Ordering::Acquire);
+        if st = 1 {
+            let emptyT: Option<T> = Option::None;
+            opt = rawReadOpt(base + 64, emptyT);
+            dS = store64Ord(base + 16, 4, Ordering::Release);
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return match opt {
+                Option::Some { value: v } => TryRecvResult::Value { value: v },
+                Option::None => TryRecvResult::Closed,
+            };
+        };
+        if st = 2 || st = 4 {
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return TryRecvResult::Closed;
+        };
+        d1 = rawSpinUnlock(base);
+        return TryRecvResult::Empty;
+    };
+};
+
+impl<V: Copy> Future<RecvResult<V>> for AsyncOneshotRx<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<RecvResult<V>> [{ }] [{ }] ~ {
+        if (*self).done {
+            return Poll::Pending;
+        };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        st = load64Ord(base + 16, Ordering::Acquire);
+        if st = 1 {
+            let emptyV: Option<V> = Option::None;
+            opt = rawReadOpt(base + 64, emptyV);
+            dS = store64Ord(base + 16, 4, Ordering::Release);
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return match opt {
+                Option::Some { value: v } => Poll::Ready { value: RecvResult::Value { value: v } },
+                Option::None => Poll::Ready { value: RecvResult::Closed },
+            };
+        };
+        if st = 2 || st = 4 {
+            if (*self).waiterId > 0 {
+                wq = load64Ord(base + 24, Ordering::Relaxed);
+                dRem = rawWqCancel(wq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return Poll::Ready { value: RecvResult::Closed };
+        };
+        wq = load64Ord(base + 24, Ordering::Relaxed);
+        wid = rawWqRegister(wq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d2 = rawSpinUnlock(base);
+        if wid = 0 { d3 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+// ---- AsyncChannel<T> (bounded MPMC) ----
+//
+// Control page layout (`base`):
+//   offset  0: 32-bit spinlock
+//   offset  8: 64-bit atomic refcount
+//   offset 16: cap (> 0)
+//   offset 24: head (0..cap-1)
+//   offset 32: tail (0..cap-1)
+//   offset 40: len (0..cap)
+//   offset 48: closed (0 = open, 1 = closed)
+//   offset 56: sendWqBase (RawWaitQueue for senders waiting for capacity)
+//   offset 64: recvWqBase (RawWaitQueue for receivers waiting for items)
+//   offset 72: slotsBase (page-allocated ring buffer of Option<T>)
+//   offset 80: slotsPageBytes (total bytes allocated at slotsBase)
+//   offset 88: slotBytes (sizeof(Option<T>))
+
+fn asyncChanRefInc(base: Int) -> Int [{ }] [{ }] {
+    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+    return 0;
+};
+
+fn asyncChanRefDec(base: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(base + 8, 1, Ordering::Release);
+    if prev = 1 {
+        d0 = fence(Ordering::Acquire);
+        sWq = load64Ord(base + 56, Ordering::Relaxed);
+        rWq = load64Ord(base + 64, Ordering::Relaxed);
+        slotsBase = load64Ord(base + 72, Ordering::Relaxed);
+        slotsBytes = load64Ord(base + 80, Ordering::Relaxed);
+        d1 = rawWqFree(sWq);
+        d2 = rawWqFree(rWq);
+        if slotsBytes > 0 {
+            d3 = pageFree(slotsBase, slotsBytes);
+        };
+        d4 = pageFree(base, 4096);
+    };
+    return 0;
+};
+
+fn optSlotSize<T>(empty: Option<T>) -> Int [{ }] [{ affirm return > 0; }] {
+    (tmp, ghost tb) = Addr::alloc(1);
+    ghost tb = Addr::write(tmp, 0, empty, tb);
+    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
+    ghost tb = Addr::dropValue(tmp, 0, tb);
+    d = Addr::free(tmp, tb);
+    if sz > 0 { return sz; };
+    return 16;
+};
+
+struct AsyncSendFut<T> {
+    base: Int,
+    value: Option<T>,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncSendFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            sWq = load64Ord(base + 56, Ordering::Relaxed);
+            removed = rawWqCancel(sWq, self.waiterId);
+            let baton: Option<Waker> = Option::None;
+            cap = load64Ord(base + 16, Ordering::Relaxed);
+            len = load64Ord(base + 40, Ordering::Relaxed);
+            closed = load64Ord(base + 48, Ordering::Relaxed);
+            if !removed && (len < cap || closed = 1) {
+                baton = rawWqPopOne(sWq);
+            };
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(baton);
+        };
+        return asyncChanRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<SendResult<V>> for AsyncSendFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<SendResult<V>> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        cap = load64Ord(base + 16, Ordering::Relaxed);
+        len = load64Ord(base + 40, Ordering::Relaxed);
+        closed = load64Ord(base + 48, Ordering::Relaxed);
+        if closed = 1 {
+            if (*self).waiterId > 0 {
+                sWq = load64Ord(base + 56, Ordering::Relaxed);
+                dRem = rawWqCancel(sWq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            vOpt = mem::replace(&mut (*self).value, Option::None);
+            return match vOpt {
+                Option::Some { value: v } => Poll::Ready { value: SendResult::Closed { value: v } },
+                Option::None => Poll::Pending,
+            };
+        };
+        if len < cap && cap > 0 {
+            tail = load64Ord(base + 32, Ordering::Relaxed);
+            slotsBase = load64Ord(base + 72, Ordering::Relaxed);
+            slotBytes = load64Ord(base + 88, Ordering::Relaxed);
+            vOpt = mem::replace(&mut (*self).value, Option::None);
+            match vOpt {
+                Option::Some { value: v } => {
+                    dW = rawWriteOpt(slotsBase + tail * slotBytes, Option::Some { value: v });
+                    nextTail = (tail + 1) % cap;
+                    dT = store64Ord(base + 32, nextTail, Ordering::Relaxed);
+                    dL = store64Ord(base + 40, len + 1, Ordering::Release);
+                    if (*self).waiterId > 0 {
+                        sWq = load64Ord(base + 56, Ordering::Relaxed);
+                        dRem = rawWqCancel(sWq, (*self).waiterId);
+                        (*self).waiterId = 0;
+                    };
+                    rWq = load64Ord(base + 64, Ordering::Relaxed);
+                    rw = rawWqPopOne(rWq);
+                    d1 = rawSpinUnlock(base);
+                    d2 = wakeOption(rw);
+                    (*self).done = true;
+                    return Poll::Ready { value: SendResult::Sent };
+                },
+                Option::None => {
+                    d1 = rawSpinUnlock(base);
+                    (*self).done = true;
+                    return Poll::Pending;
+                },
+            };
+        };
+        sWq = load64Ord(base + 56, Ordering::Relaxed);
+        wid = rawWqRegister(sWq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d2 = rawSpinUnlock(base);
+        if wid = 0 { d3 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncRecvFut<T> {
+    base: Int,
+    waiterId: Int,
+    done: Bool,
+};
+
+impl<T> Drop for AsyncRecvFut<T> {
+    fn drop(self: Self) -> Int ~ {
+        base = self.base;
+        if !self.done && self.waiterId > 0 {
+            d0 = rawSpinLock(base);
+            rWq = load64Ord(base + 64, Ordering::Relaxed);
+            removed = rawWqCancel(rWq, self.waiterId);
+            let baton: Option<Waker> = Option::None;
+            len = load64Ord(base + 40, Ordering::Relaxed);
+            closed = load64Ord(base + 48, Ordering::Relaxed);
+            if !removed && (len > 0 || closed = 1) {
+                baton = rawWqPopOne(rWq);
+            };
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(baton);
+        };
+        return asyncChanRefDec(base);
+    };
+};
+
+impl<V: Copy> Future<RecvResult<V>> for AsyncRecvFut<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<RecvResult<V>> [{ }] [{ }] ~ {
+        if (*self).done { return Poll::Pending; };
+        base = (*self).base;
+        d0 = rawSpinLock(base);
+        cap = load64Ord(base + 16, Ordering::Relaxed);
+        len = load64Ord(base + 40, Ordering::Relaxed);
+        closed = load64Ord(base + 48, Ordering::Relaxed);
+        if len > 0 && cap > 0 {
+            head = load64Ord(base + 24, Ordering::Relaxed);
+            slotsBase = load64Ord(base + 72, Ordering::Relaxed);
+            slotBytes = load64Ord(base + 88, Ordering::Relaxed);
+            let emptyV: Option<V> = Option::None;
+            opt = rawReadOpt(slotsBase + head * slotBytes, emptyV);
+            nextHead = (head + 1) % cap;
+            dH = store64Ord(base + 24, nextHead, Ordering::Relaxed);
+            dL = store64Ord(base + 40, len - 1, Ordering::Release);
+            if (*self).waiterId > 0 {
+                rWq = load64Ord(base + 64, Ordering::Relaxed);
+                dRem = rawWqCancel(rWq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            sWq = load64Ord(base + 56, Ordering::Relaxed);
+            sw = rawWqPopOne(sWq);
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(sw);
+            (*self).done = true;
+            return match opt {
+                Option::Some { value: v } => Poll::Ready { value: RecvResult::Value { value: v } },
+                Option::None => Poll::Ready { value: RecvResult::Closed },
+            };
+        };
+        if closed = 1 {
+            if (*self).waiterId > 0 {
+                rWq = load64Ord(base + 64, Ordering::Relaxed);
+                dRem = rawWqCancel(rWq, (*self).waiterId);
+                (*self).waiterId = 0;
+            };
+            d1 = rawSpinUnlock(base);
+            (*self).done = true;
+            return Poll::Ready { value: RecvResult::Closed };
+        };
+        rWq = load64Ord(base + 64, Ordering::Relaxed);
+        wid = rawWqRegister(rWq, (*self).waiterId, cx.cloneWaker());
+        (*self).waiterId = wid;
+        d2 = rawSpinUnlock(base);
+        if wid = 0 { d3 = cx.wakeByRef(); };
+        return Poll::Pending;
+    };
+};
+
+struct AsyncChannel<T> {
+    base: Int,
+    pub cap: Int,
+} invariant [{ affirm cap > 0; }];
+
+impl<T> Clone for AsyncChannel<T> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }] {
+        d = asyncChanRefInc(self.base);
+        return Self { base: self.base, cap: self.cap };
+    };
+};
+
+impl<T> Drop for AsyncChannel<T> {
+    fn drop(self: Self) -> Int {
+        return asyncChanRefDec(self.base);
+    };
+};
+
+impl<T> AsyncChannel<T> {
+    fn bounded(cap: Int) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; }] {
+        let emptyT: Option<T> = Option::None;
+        sBytes = optSlotSize(emptyT);
+        totalBytes = ((cap * sBytes + 4095) / 4096) * 4096;
+        if totalBytes < 4096 { totalBytes = 4096; };
+        base = pageAlloc(4096);
+        slotsBase = pageAlloc(totalBytes);
+        sWq = rawWqAlloc();
+        rWq = rawWqAlloc();
+        d0 = store32Ord(base, 0, Ordering::Relaxed);
+        d1 = store64Ord(base + 8, 1, Ordering::Relaxed);
+        d2 = store64Ord(base + 16, cap, Ordering::Relaxed);
+        d3 = store64Ord(base + 24, 0, Ordering::Relaxed);
+        d4 = store64Ord(base + 32, 0, Ordering::Relaxed);
+        d5 = store64Ord(base + 40, 0, Ordering::Relaxed);
+        d6 = store64Ord(base + 48, 0, Ordering::Relaxed);
+        d7 = store64Ord(base + 56, sWq, Ordering::Relaxed);
+        d8 = store64Ord(base + 64, rWq, Ordering::Relaxed);
+        d9 = store64Ord(base + 72, slotsBase, Ordering::Relaxed);
+        d10 = store64Ord(base + 80, totalBytes, Ordering::Relaxed);
+        d11 = store64Ord(base + 88, sBytes, Ordering::Relaxed);
+        return Self { base: base, cap: cap };
+    };
+
+    fn capacity(self: &Self) -> Int [{ }] [{ affirm return = self.cap; affirm return > 0; }] {
+        return self.cap;
+    };
+
+    fn len(self: &Self) -> Int [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        l = load64Ord(base + 40, Ordering::Relaxed);
+        d1 = rawSpinUnlock(base);
+        return l;
+    };
+
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] ~ {
+        return self.len() = 0;
+    };
+
+    fn isFull(self: &Self) -> Bool [{ }] [{ }] ~ {
+        return self.len() = self.cap;
+    };
+
+    fn isClosed(self: &Self) -> Bool [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        c = load64Ord(base + 48, Ordering::Relaxed);
+        d1 = rawSpinUnlock(base);
+        return c = 1;
+    };
+
+    // Close the channel and wake all parked senders and receivers outside the spinlock.
+    // Remaining buffered items are still drained in FIFO order by receivers before Closed.
+    fn close(self: &Self) -> Int [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        dC = store64Ord(base + 48, 1, Ordering::Release);
+        sWq = load64Ord(base + 56, Ordering::Relaxed);
+        rWq = load64Ord(base + 64, Ordering::Relaxed);
+        sWakers = rawWqDrainAll(sWq);
+        rWakers = rawWqDrainAll(rWq);
+        d1 = rawSpinUnlock(base);
+        nS = wakeAllWakers(sWakers);
+        nR = wakeAllWakers(rWakers);
+        return nS + nR;
+    };
+
+    fn send(self: &Self, value: T) -> AsyncSendFut<T> [{ }] [{ }] {
+        d = asyncChanRefInc(self.base);
+        return AsyncSendFut<T> {
+            base: self.base,
+            value: Option::Some { value: value },
+            waiterId: 0,
+            done: false,
+        };
+    };
+
+    fn recv(self: &Self) -> AsyncRecvFut<T> [{ }] [{ }] {
+        d = asyncChanRefInc(self.base);
+        return AsyncRecvFut<T> {
+            base: self.base,
+            waiterId: 0,
+            done: false,
+        };
+    };
+};
+
+impl<T: Copy> AsyncChannel<T> {
+    fn trySend(self: &Self, value: T) -> TrySendResult<T> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        if load64Ord(base + 48, Ordering::Relaxed) = 1 {
+            d1 = rawSpinUnlock(base);
+            return TrySendResult::Closed { value: value };
+        };
+        cap = load64Ord(base + 16, Ordering::Relaxed);
+        len = load64Ord(base + 40, Ordering::Relaxed);
+        if len >= cap || cap <= 0 {
+            d1 = rawSpinUnlock(base);
+            return TrySendResult::Full { value: value };
+        };
+        tail = load64Ord(base + 32, Ordering::Relaxed);
+        slotsBase = load64Ord(base + 72, Ordering::Relaxed);
+        slotBytes = load64Ord(base + 88, Ordering::Relaxed);
+        dW = rawWriteOpt(slotsBase + tail * slotBytes, Option::Some { value: value });
+        dT = store64Ord(base + 32, (tail + 1) % cap, Ordering::Relaxed);
+        dL = store64Ord(base + 40, len + 1, Ordering::Release);
+        rWq = load64Ord(base + 64, Ordering::Relaxed);
+        rw = rawWqPopOne(rWq);
+        d1 = rawSpinUnlock(base);
+        d2 = wakeOption(rw);
+        return TrySendResult::Sent;
+    };
+
+    fn tryRecv(self: &Self) -> TryRecvResult<T> [{ }] [{ }] ~ {
+        base = self.base;
+        d0 = rawSpinLock(base);
+        cap = load64Ord(base + 16, Ordering::Relaxed);
+        len = load64Ord(base + 40, Ordering::Relaxed);
+        if len > 0 && cap > 0 {
+            head = load64Ord(base + 24, Ordering::Relaxed);
+            slotsBase = load64Ord(base + 72, Ordering::Relaxed);
+            slotBytes = load64Ord(base + 88, Ordering::Relaxed);
+            let emptyT: Option<T> = Option::None;
+            opt = rawReadOpt(slotsBase + head * slotBytes, emptyT);
+            dH = store64Ord(base + 24, (head + 1) % cap, Ordering::Relaxed);
+            dL = store64Ord(base + 40, len - 1, Ordering::Release);
+            sWq = load64Ord(base + 56, Ordering::Relaxed);
+            sw = rawWqPopOne(sWq);
+            d1 = rawSpinUnlock(base);
+            d2 = wakeOption(sw);
+            return match opt {
+                Option::Some { value: v } => TryRecvResult::Value { value: v },
+                Option::None => TryRecvResult::Closed,
+            };
+        };
+        closed = load64Ord(base + 48, Ordering::Relaxed);
+        d1 = rawSpinUnlock(base);
+        if closed = 1 { return TryRecvResult::Closed; };
+        return TryRecvResult::Empty;
+    };
+};
