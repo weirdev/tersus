@@ -2213,6 +2213,14 @@ return a.join() + b;    // 499500
 - **What a caller can prove** is what the bound says, which is nothing: `t = Thread::spawn(fn() -> Int => 42); r = t.join(); affirm r = 42;` is refused, as `map` promises only the size. A fact about the result comes through its type, a struct with an invariant. A fact the closure needs about what it captured is a clause of its input contract that names only captures, proved where the closure is made (`move fn() -> Int [{ affirm k >= 0; }] [{ }] => work(k)`, see Closures); its calls are checked as any body's are.
 - **A `Thread` is linear**: it must be joined exactly once, and the program cannot return a live thread handle from `main`. A thread handle cannot be stored in a list, so a dynamic number of threads is started recursively with `~` (`Thread::spawn(move fn() -> Int ~ => sumRange(lo, mid, depth - 1))`).
 - **Native execution** runs each spawned closure concurrently on an OS thread (`SYS_clone` + shared-futex join in freestanding Linux binaries; `pthread_create` / `pthread_join` in hosted POSIX binaries). Output from concurrent threads interleaves in no fixed order.
+- **Structured fork-join (`std::sync::parallel`):** `import std::sync::parallel { parallel };` (explicit import, reserving `std::async::parallel`) runs `0..32` heterogeneous `FnOnce() -> ..R` tasks concurrently — every task on a new worker OS thread — and returns their results as an inline tuple `(..R)`:
+  ```tersus
+  import std::sync::parallel { parallel };
+  () = parallel();
+  (only,) = parallel(fn() -> Int => size(&xs));
+  (a, b, c) = parallel(fn() -> Int => sum(&xs), move fn() -> List<Int> => buf, &reusable);
+  ```
+  Each task may borrow outer bindings read-only, consume moved captures (`move fn`), name a top-level `fn`, or borrow a reusable `Fn` closure (`&w`); borrowed bindings are frozen during `parallel(...)` and mutable again as soon as it returns. `&mut`-capturing closures and reference-bearing results are refused. See `examples/parallel.tersus`.
 
 ## Bytes
 

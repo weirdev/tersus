@@ -3,6 +3,7 @@
 // borrows across Thread with post-join mutation, reusable &w closures, heap aggregate moves/returns
 // with zero leaks under --freestanding-checked, and recursive fork-join.
 import std::atomic::atomic { AtomicInt, Ordering, spinHint };
+import std::sync::parallel { parallel };
 import std::sys::alloc { rtAllocBytes, rtFreePtr };
 
 fn fail(msg: &String) -> Int ~ {
@@ -57,6 +58,10 @@ fn incWork(addr: Int) -> Int [{ }] [{ }] {
 
 fn startHelper(n: Int) -> Thread<Int> [{ }] [{ }] {
     return Thread::spawn(move fn() -> Int => n * 3 + 1);
+};
+
+fn loadSeven() -> Int [{ }] [{ }] {
+    return 7;
 };
 
 fn testAll() -> Int ~ {
@@ -151,6 +156,60 @@ fn testAll() -> Int ~ {
     };
     if counter.load(Ordering::SeqCst) != 1250 {
         return fail("atomic counter mismatch across 5 threads");
+    };
+
+    // 5. std::sync::parallel: 2-way AtomicInt rendezvous proving genuine concurrent OS execution
+    //    (would deadlock if sequential or if either task ran inline before spawning the other)
+    pmem = rtAllocBytes(16);
+    p0 = intrinsic::atomicStore64(pmem, 0, 2);
+    p1 = intrinsic::atomicStore64(pmem + 8, 0, 2);
+    (pa, pb) = parallel(
+        move fn() -> Int ~ {
+            s = intrinsic::atomicStore64(pmem, 1, 2);
+            w = waitNonZero(pmem + 8);
+            v = intrinsic::atomicLoad64(pmem + 8, 1);
+            return 100 + v;
+        },
+        move fn() -> Int ~ {
+            w = waitNonZero(pmem);
+            v = intrinsic::atomicLoad64(pmem, 1);
+            s = intrinsic::atomicStore64(pmem + 8, 2, 2);
+            return 200 + v;
+        }
+    );
+    pf = rtFreePtr(pmem);
+    if pa != 102 || pb != 201 {
+        return fail("std::sync::parallel 2-way concurrency handshake mismatch");
+    };
+
+    // 6. std::sync::parallel: 0-ary, 1-ary, mixed borrowing/consuming/named/&w, nested parallel, post-join mutation
+    () = parallel();
+    (pOnly,) = parallel(fn() -> Int => size(&data));
+    pBuf = [1, 2];
+    pRight = fn() -> Int { if size(&data) < 100 { return 0; }; return sumSlice(&data, 50, 100); };
+    (pLeft, pGrown, pSeven, pRight1, pRight2) = parallel(
+        fn() -> Int { if size(&data) < 50 { return 0; }; return sumSlice(&data, 0, 50); },
+        move fn() -> List<Int> { ys = pBuf; ys.push(9); return ys; },
+        loadSeven,
+        &pRight,
+        &pRight
+    );
+    if pOnly != 101 || pLeft != 1275 || size(&pGrown) != 3 || get(&pGrown, 2) != 9 || pSeven != 7 || pRight1 != 3775 || pRight2 != 3775 || pRight() != 3775 {
+        return fail("std::sync::parallel mixed heterogeneous results mismatch");
+    };
+    (pNested1, pNested2) = parallel(
+        fn() -> Int {
+            (na, nb) = parallel(fn() -> Int => 11, fn() -> Int => 22);
+            return na + nb;
+        },
+        fn() -> Int => size(&data)
+    );
+    if pNested1 != 33 || pNested2 != 101 {
+        return fail("nested std::sync::parallel mismatch");
+    };
+    data.push(102);
+    if size(&data) != 102 || get(&data, 101) != 102 {
+        return fail("post-parallel mutation of borrowed data failed");
     };
 
     "NATIVE_THREADS_OK\n".print();
