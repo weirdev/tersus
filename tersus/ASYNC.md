@@ -273,7 +273,54 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 ## Decisions settled for v1
 
-1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<T>`)**: box only self-borrowed locals in `MirCoroutine` if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
-2. **`Waker::fromRaw` trust boundary**: ordinary function (runtime unsafe ops already surface in `tersus assumptions`); make `Waker.raw` private once field visibility lands.
+1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<T>`)**: box only self-borrowed locals later if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
+2. **`Waker::fromRaw` trust boundary**: ordinary function (runtime unsafe ops already surface in `tersus assumptions`); `Waker.raw` is private so callers go through `fromRaw`.
 3. **Void return convention**: keep `-> Int` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
 4. **Post-completion polling**: total (`Done -> Poll::Pending`), since Tersus has no `panic!`.
+
+---
+
+## Step 28b: `async fn` and prefix `await` design
+
+### 1. Surface syntax & precedence
+
+- **Reserved keywords**: `async` (`KwAsync`) and `await` (`KwAwait`) in `lib/parser/lexer/lexer.tersus`.
+- **Protocol & prelude bindings**: `Future`, `Poll`, and `Context` are registered as protocol roles in `lib/std/package.tersus` (`Future = future::future::Future;`, `Poll = task::task::Poll;`, `Context = task::task::Context;`), and `Future` is exported through the default prelude (matching Rust's prelude so common user names like `Context` and `Poll` never collide).
+- **Prefix `await`**: unary prefix operator at the same precedence as `!`, `-`, `*`, `&` (looser than postfix `.field`/`.method()`/calls, tighter than binary operators):
+  - `await fetch(id)` parses as `await (fetch(id))`.
+  - `await a() + await b()` parses as `(await a()) + (await b())`.
+  - Valid only inside an `async` body; requires the operand to satisfy `Future<T>` and evaluates to `T`.
+- **Forms (phased)**:
+  1. `async fn` (top-level functions, inherent `impl` methods, and generic `async fn<T, ...>`), with contracts, `writes(...)`, and optional `~`.
+  2. `async { ... }` / `async move { ... }` blocks (phase 2, reusing closure capture analysis).
+  - Out of v1: `async` trait methods, `async` closures, and unboxed direct recursion in `async fn`.
+
+### 2. Return type & module boundary
+
+- Every `async fn foo<...>(params...) -> T` synthesizes a sealed nominal struct `foo$Future<...>` (private `state` field) and an `impl<...> Future<T> for foo$Future<...>`.
+- `foo` lowers to `fn foo<...>(params...) -> foo$Future<...>` (lazy: calling `foo` stores arguments in `Start` and runs no body code until first `poll`).
+- Cross-module interfaces export `foo$Future` as a sealed type (public name, private fields) plus `impl Future<T> for foo$Future`, avoiding any `impl Trait` prerequisite.
+- External borrowed parameters (`xs: &List<Int>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
+
+### 3. Pipeline placement: purely valid existing `tersus-mir 3`
+
+- No `async`/`await` constructs are added to the `tersus-mir 3` wire format or any `lib/mir/` pass.
+- `lib/elaborate/lower.tersus` lowers `await` to an internal-only `Term::Await { future, dest, next }` on the in-memory `LFn` CFG (`lib/elaborate/lowerstate.tersus`).
+- `lib/elaborate/lowercoroutine.tersus` runs on each `async` `LFn` before `lowerout.tersus`, computing live locals across each `Term::Await` and rewriting the function into ordinary `TDecl`s (`foo$State` enum + sealed `foo$Future` struct) and ordinary `LFn`s (`foo` constructor + `<foo$Future as Future<T>>::poll`).
+- `lowerout.tersus` emits standard `tersus-mir 3`. `MirMoves`, `MirCopies`, `MirMono`, `MirEncode`, `lib/validation/`, `MirOwnership`, `MirErase`, and `MirEmit` remain unchanged, keeping the coroutine pass outside the TCB.
+
+### 4. State-machine layout, polling, and Tersus rules
+
+- **Minimal live-set variants**: each `Await_k` variant holds only locals live across suspension point `k` plus the active inner future `fut_k`. Cancellation drops the enum structurally with zero synthetic drop flags.
+- **Outer borrowed params & in-place polling**: external `&T` params live as immutable fields on `foo$Future` (keeping `foo$State` free of parameter borrows), and active inner futures are polled in place via `&mut` projection into `(*self).state`, avoiding per-poll moves on `Poll::Pending` and supporting inner futures that hold `&T`.
+- **Self-borrows across `await`**: rejected in v1 with a diagnostic; follow-up boxes self-borrowed locals into `Box<T>` inside the frame (still zero `Pin`).
+- **Linear values across `await`**: rejected in v1 because ordinary `Future<T>` values are affine (cancellable by `Drop`). Linear values created and consumed between `await` points work normally; `linear async fn` / cancellation protocols remain a purely additive follow-up (step 28c).
+- **Contracts & proof facts**: input contracts check at call sites and attach to `foo$Future`'s `invariant`; output contracts become `poll`'s conditional postcondition `(return is Poll::Ready) => ...` (using `ghost` anchor fields on `foo$Future` for zero runtime overhead after `MirErase`); per-state `invariant` clauses preserve active facts across `await` points for `lib/validation/`.
+- **Termination**: acyclic / `shrinks`-bounded non-`~` `async fn` lowers to a terminating `poll`; `async fn ... ~` lowers to a `~` `poll` (`traitCheckWrapper` + `divergingCopies`).
+
+### 5. Phased delivery
+
+1. **PR 1**: Register `Future`/`Poll`/`Context` protocols + default prelude exports, reserve `async`/`await` keywords in the lexer, and record this design in `ASYNC.md`.
+2. **PR 2**: Parser, AST, elaborator, and `lib/elaborate/lowercoroutine.tersus` for `async fn` + prefix `await`, `tests/corpus/async_await.tests`, and `examples/async_await.tersus`.
+3. **PR 3**: `async { ... }` / `async move { ... }` blocks and stdlib async combinators (`join`, `select`, async `Oneshot`).
+4. **Follow-ups**: Automatic `Box<T>` promotion for self-borrows across `await`, richer symbolic state invariants, and `linear async fn`.
