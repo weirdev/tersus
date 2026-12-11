@@ -1,6 +1,6 @@
 # Async and await foundations (design)
 
-> **Design (step 28a ready for implementation).** This is the design for the foundational types of step 28 of the roadmap in `README.md` (preparing for `async` / `await`). It builds on `POINTERS.md` (step 25), `DROPS.md` (step 26), linear types (step 27), `REFERENCES.md` (stages 1 to 5), closures, generic enums, non-`Block` `Drop` impls, `Option<T>`/`Result<T, E>`, `std::atomic`, and `std::sync::park`.
+> **Status: Step 28a implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), and `tests/corpus/future.tests` are built on top of generic enums, non-`Block` `Drop`, `Option<T>`/`Result<T, E>`, generic `mem::replace`, private-by-default struct fields (`pub` opt-in), `std::atomic`, and `std::sync::park`. Step 28b–e (`async fn` / `.await` syntax and `MirCoroutine` lowering) remains future work.
 
 ## The idea
 
@@ -263,11 +263,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 1. **Generic enums** (PR #358) & **`Option`/`Result`** (PR #369) — **Merged**.
 2. **Non-`Block` `Drop` impls** (PR #378) — **Merged**.
 3. **Move-based `replace` and generic `mem::replace(&mut T, T) -> T`** (PR #376) — **Merged**.
-4. **`std::task` and `std::future`**: add `lib/std/task/task.tersus` and `lib/std/future/future.tersus` (discovered dynamically by the native compiler), plus `tests/corpus/future.tests` covering:
-   - `Poll<T>` construction, `match`, `isReady`/`isPending`, checked `unwrap`, `pollMap`, `Clone`/`Copy`/`Eq`;
-   - `Waker::noop` and a custom `RawWaker` tracking clone/wake/wakeByRef/drop counts (including verifying `wake` dissolves `self` and does not also invoke `dropFn`);
-   - `Context` creation, `waker()`, `intoWaker()`, and forwarding `&mut Context` through a generic `Map<F, G>` combinator;
-   - `Ready` (over `Option<T>` + `mem::replace`), `Pending`, `PollFn`, a hand-written multi-step state-machine `Future<T>`, `pollOnce`, and parking `blockOn` (including waking a parked future from a spawned `Thread`, verified under `--freestanding-checked`).
+4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future<T>`, `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, and parking `blockOn` (3-state atomically refcounted page-allocated `Parker` over `std::sync::park` + `std::atomic` + `std::sys::linux::{pageAlloc, pageFree}`).
 5. **Follow-ups (step 28b–e)**:
    - Protocol bindings (`Future`, `Poll`, `Context`) in `lib/std/package.tersus` and prelude wiring.
    - `async fn` / `.await` syntax and `MirCoroutine` MIR state-machine lowering (liveness across `.await`, boxing self-borrowed locals, cancellation drop semantics, proof framing across suspensions, and `~` termination rules).
