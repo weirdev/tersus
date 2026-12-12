@@ -129,6 +129,8 @@ struct HeaderOut { pub names: List<String>, pub types: List<Type>, pub ret: Type
 impl Clone for HeaderOut { };
 struct ParamOut { pub names: List<String>, pub types: List<Type> };
 impl Clone for ParamOut { };
+struct ClosureParamOut { pub names: List<String>, pub types: List<Type>, pub selfMode: String };
+impl Clone for ClosureParamOut { };
 struct OneParam { pub name: String, pub ty: Type };
 impl Clone for OneParam { };
 struct FnShape { pub kind: String, pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub canonical: String, pub traitParams: List<String> };
@@ -5150,7 +5152,52 @@ fn oneParameter(sourceText: &lex::LexedSource, st: St) -> Res<OneParam> ~ {
     return ok( resultPartstState, OneParam { name: resultPartsvValue, ty: resultPartstValue });
 };
 
-fn parameters(sourceText: &lex::LexedSource, st: St) -> Res<ParamOut> ~ {
+fn atSelfWord(sourceText: &lex::LexedSource, pos: Int) -> Bool ~ {
+    return lex::sameTokenKind(lex::tokKindAt(sourceText, pos), lex::TokenKind::Ident)
+        && lex::tokSlice(sourceText, pos) = "self";
+};
+
+fn atSelfEnd(sourceText: &lex::LexedSource, pos: Int) -> Bool ~ {
+    k = lex::tokKindAt(sourceText, pos);
+    return lex::sameTokenKind(k, lex::TokenKind::Comma) || lex::sameTokenKind(k, lex::TokenKind::RParen);
+};
+
+fn trySelfReceiver(sourceText: &lex::LexedSource, st: St, allowLong: Bool) -> Res<String> ~ {
+    if atKind(sourceText, &st, lex::TokenKind::Amp) {
+        if atKindAt(sourceText, &st, 1, lex::TokenKind::KwMut) && atSelfWord(sourceText, st.pos + 2) && atSelfEnd(sourceText, st.pos + 3) {
+            return ok(St { pos: st.pos + 3, ..st }, "mut");
+        };
+        if atSelfWord(sourceText, st.pos + 1) && atSelfEnd(sourceText, st.pos + 2) {
+            return ok(St { pos: st.pos + 2, ..st }, "ref");
+        };
+        return ok(st, "");
+    };
+    if atSelfWord(sourceText, st.pos) {
+        if atSelfEnd(sourceText, st.pos + 1) {
+            return ok(St { pos: st.pos + 1, ..st }, "own");
+        };
+        if allowLong && atKindAt(sourceText, &st, 1, lex::TokenKind::Colon) {
+            p = st.pos + 2;
+            if lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::Amp) {
+                if lex::sameTokenKind(lex::tokKindAt(sourceText, p + 1), lex::TokenKind::KwMut)
+                    && lex::sameTokenKind(lex::tokKindAt(sourceText, p + 2), lex::TokenKind::KwSelf)
+                    && atSelfEnd(sourceText, p + 3) {
+                    return ok(St { pos: p + 3, ..st }, "mut");
+                };
+                if lex::sameTokenKind(lex::tokKindAt(sourceText, p + 1), lex::TokenKind::KwSelf)
+                    && atSelfEnd(sourceText, p + 2) {
+                    return ok(St { pos: p + 2, ..st }, "ref");
+                };
+            } else if lex::sameTokenKind(lex::tokKindAt(sourceText, p), lex::TokenKind::KwSelf)
+                && atSelfEnd(sourceText, p + 1) {
+                return ok(St { pos: p + 1, ..st }, "own");
+            };
+        };
+    };
+    return ok(st, "");
+};
+
+fn parameters(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -> Res<ParamOut> ~ {
     // at '('
     s = st;
     s = St { pos: s.pos + 1, ..s };
@@ -5158,6 +5205,22 @@ fn parameters(sourceText: &lex::LexedSource, st: St) -> Res<ParamOut> ~ {
     tys = [];
     if !atKind(sourceText, s, lex::TokenKind::RParen) {
         loop = true;
+        if allowSelf {
+            sr = trySelfReceiver(sourceText, s, false); Res { st: srSt, out: srOk } = sr;
+            s = srSt;
+            if srOk is Option::Some {
+                mode = (srOk as Option::Some).value;
+                if size(mode.bytes) > 0 {
+                    selfTy = namedTypeOf("Self", []);
+                    if s.hasSelfTy { selfTy = clone(s.selfTy); };
+                    if mode = "ref" { selfTy = Type::TRef { inner: Box::new(selfTy) }; }
+                    else if mode = "mut" { selfTy = Type::TMutRef { inner: Box::new(selfTy) }; };
+                    names.push("self");
+                    tys.push(selfTy);
+                    if atKind(sourceText, s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+                };
+            };
+        };
         while loop ~ {
             p = oneParameter(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
             if resultPartspOk is Option::None { return Res<ParamOut> { st: resultPartspState, out: Option::None }; };
@@ -5174,10 +5237,14 @@ fn parameters(sourceText: &lex::LexedSource, st: St) -> Res<ParamOut> ~ {
 };
 
 fn functHeader(sourceText: &lex::LexedSource, st: St) -> Res<HeaderOut> ~ {
+    return functHeaderWithSelf(sourceText, st, st.hasSelf);
+};
+
+fn functHeaderWithSelf(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -> Res<HeaderOut> ~ {
     empty = HeaderOut { names: [], types: [], ret: Type::TInt, ins: [], outs: [], writes: [], froms: [] };
     s = st;
     if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, "expected ("); };
-    ps = parameters(sourceText, s); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    ps = parameters(sourceText, s, allowSelf); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
     if resultPartspsOk is Option::None { return Res<HeaderOut> { st: resultPartspsState, out: Option::None }; };
     resultPartspsValue = (resultPartspsOk as Option::Some).value;
     s = resultPartspsState;
@@ -8288,7 +8355,7 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             methodTps = [];
         };
     };
-    h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
+    h = functHeaderWithSelf(sourceText, s, true); Res { st: resultPartshState, out: resultPartshOk } = h;
     if resultPartshOk is Option::None { return Res<Int> { st: St { typeParams: outerTps, ..resultPartshState }, out: Option::None }; };
     resultPartshValue = (resultPartshOk as Option::Some).value;
     s = St { typeParams: outerTps, ..resultPartshState };
@@ -8436,12 +8503,26 @@ fn fnTraitParams(st: &St, types: &List<Type>, ret: Type) -> List<String> ~ {
 
 fn fnShape(sourceText: &lex::LexedSource, st: St, kind: String) -> Res<FnShape> ~ {
     s = st;
-    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, cat3(kind, " takes a shape in parentheses, as in ", "Fn(x: Int) -> Int")); };
+    if !atKind(sourceText, s, lex::TokenKind::LParen) { return fail(s, cat3(kind, " takes a shape in parentheses, as in ", "Fn(&self, x: Int) -> Int")); };
     s = St { pos: s.pos + 1, ..s };
     names = [];
     tys = [];
     if !atKind(sourceText, s, lex::TokenKind::RParen) {
         loop = true;
+        sr = trySelfReceiver(sourceText, s, true); Res { st: srSt, out: srOk } = sr;
+        s = srSt;
+        if srOk is Option::Some {
+            mode = (srOk as Option::Some).value;
+            if size(mode.bytes) > 0 {
+                if kind != "Fn" {
+                    return fail(s, cat3("write Fn(", cat3(if mode = "mut" { "&mut self" } else if mode = "ref" { "&self" } else { "self" }, ", ...) instead of ", kind), "(...)"));
+                };
+                if mode = "ref" { kind = "Fn"; }
+                else if mode = "mut" { kind = "FnMut"; }
+                else if mode = "own" { kind = "FnOnce"; };
+                if atKind(sourceText, s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+            };
+        };
         while loop ~ {
             save = checkpoint(s);
             v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
@@ -8856,16 +8937,26 @@ fn closureOneParameter(sourceText: &lex::LexedSource, st: St) -> Res<OneParam> ~
     return ok( resultPartstState, OneParam { name: resultPartsvValue, ty: resultPartstValue });
 };
 
-fn closureParameters(sourceText: &lex::LexedSource, st: St) -> Res<ParamOut> ~ {
+fn closureParameters(sourceText: &lex::LexedSource, st: St) -> Res<ClosureParamOut> ~ {
     s = st;
     s = St { pos: s.pos + 1, ..s };
     names = [];
     tys = [];
+    selfMode = "";
     if !atKind(sourceText, s, lex::TokenKind::RParen) {
         loop = true;
+        sr = trySelfReceiver(sourceText, s, true); Res { st: srSt, out: srOk } = sr;
+        s = srSt;
+        if srOk is Option::Some {
+            mode = (srOk as Option::Some).value;
+            if size(mode.bytes) > 0 {
+                selfMode = mode;
+                if atKind(sourceText, s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+            };
+        };
         while loop ~ {
             p = closureOneParameter(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
-            if resultPartspOk is Option::None { return Res<ParamOut> { st: resultPartspState, out: Option::None }; };
+            if resultPartspOk is Option::None { return Res<ClosureParamOut> { st: resultPartspState, out: Option::None }; };
             resultPartspValue = (resultPartspOk as Option::Some).value;
             s = resultPartspState;
             names.push(clone(resultPartspValue.name));
@@ -8875,10 +8966,10 @@ fn closureParameters(sourceText: &lex::LexedSource, st: St) -> Res<ParamOut> ~ {
     };
     if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, "expected )"); };
     s = St { pos: s.pos + 1, ..s };
-    return ok( s, ParamOut { names: names, types: tys });
+    return ok( s, ClosureParamOut { names: names, types: tys, selfMode: selfMode });
 };
 
-fn closureValue(st: St, names: &List<String>, types: &List<Type>, ret: Type, ins: &List<Int>, outs: &List<Int>, termNode: Int, body: &List<Int>, isMove: Bool) -> Res<Int> ~ {
+fn closureValue(st: St, names: &List<String>, types: &List<Type>, ret: Type, ins: &List<Int>, outs: &List<Int>, termNode: Int, body: &List<Int>, isMove: Bool, selfMode: &String) -> Res<Int> ~ {
     empty = [];
     sig = signatureNode( st, types, ret, &empty, &empty, &empty, &empty); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
     if resultPartssigOk is Option::None { return Res<Int> { st: resultPartssigState, out: resultPartssigOk }; };
@@ -8923,6 +9014,17 @@ fn closureValue(st: St, names: &List<String>, types: &List<Type>, ret: Type, ins
         resultPartsmp2Value = (resultPartsmp2Ok as Option::Some).value;
         s = resultPartsmp2State;
         marker.push(resultPartsmp2Value);
+    };
+    if size(selfMode.bytes) > 0 {
+        mn3 = putName(s, catStrings("$self_", clone(selfMode))); Res { st: mn3St, out: mn3Ok } = mn3;
+        if mn3Ok is Option::None { return Res<Int> { st: mn3St, out: mn3Ok }; };
+        mn3v = (mn3Ok as Option::Some).value;
+        s = mn3St;
+        mp3 = emit(s, AstNode::Proof { value: AstProof::BVar { n: mn3v } }); Res { st: mp3St, out: mp3Ok } = mp3;
+        if mp3Ok is Option::None { return Res<Int> { st: mp3St, out: mp3Ok }; };
+        mp3v = (mp3Ok as Option::Some).value;
+        s = mp3St;
+        marker.push(mp3v);
     };
     ex = proofsList( s, &marker); Res { st: resultPartsexState, out: resultPartsexOk } = ex;
     if resultPartsexOk is Option::None { return Res<Int> { st: resultPartsexState, out: resultPartsexOk }; };
@@ -8986,12 +9088,12 @@ fn closureExpr(sourceText: &lex::LexedSource, st: St, isMove: Bool) -> Res<Int> 
         if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: Option::None }; };
         resultPartsrValue = (resultPartsrOk as Option::Some).value;
         body = [resultPartsrValue];
-        return closureValue( resultPartsrState, &resultPartspsValue.names, &resultPartspsValue.types, ret, &resultPartsinsValue, &resultPartsoutsValue, resultPartstermValue, &body, isMove);
+        return closureValue( resultPartsrState, &resultPartspsValue.names, &resultPartspsValue.types, ret, &resultPartsinsValue, &resultPartsoutsValue, resultPartstermValue, &body, isMove, &resultPartspsValue.selfMode);
     };
     body = curlyBlock(sourceText, s); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
     if resultPartsbodyOk is Option::None { return Res<Int> { st: resultPartsbodyState, out: Option::None }; };
     resultPartsbodyValue = (resultPartsbodyOk as Option::Some).value;
-    return closureValue( resultPartsbodyState, &resultPartspsValue.names, &resultPartspsValue.types, ret, &resultPartsinsValue, &resultPartsoutsValue, resultPartstermValue, &resultPartsbodyValue, isMove);
+    return closureValue( resultPartsbodyState, &resultPartspsValue.names, &resultPartspsValue.types, ret, &resultPartsinsValue, &resultPartsoutsValue, resultPartstermValue, &resultPartsbodyValue, isMove, &resultPartspsValue.selfMode);
 };
 
 fn scanGenericNames(sourceText: &lex::LexedSource, st: &St) -> List<String> ~ {
@@ -9001,6 +9103,7 @@ fn scanGenericNames(sourceText: &lex::LexedSource, st: &St) -> List<String> ~ {
     if !atKind(sourceText, s, lex::TokenKind::Lt) { return names; };
     s = St { pos: s.pos + 1, ..s };
     depth = 1;
+    pdepth = 0;
     loop = true;
     expectName = true;
     while loop ~ {
@@ -9018,9 +9121,12 @@ fn scanGenericNames(sourceText: &lex::LexedSource, st: &St) -> List<String> ~ {
                     expectName = false;
                 };
             } else {
-                if atKind(sourceText, s, lex::TokenKind::Lt) { depth = depth + 1; s = St { pos: s.pos + 1, ..s }; }
-                else { if atKind(sourceText, s, lex::TokenKind::Gt) { depth = depth - 1; s = St { pos: s.pos + 1, ..s }; if depth = 0 { loop = false; }; }
-                else { if atKind(sourceText, s, lex::TokenKind::Comma) && depth = 1 { expectName = true; s = St { pos: s.pos + 1, ..s }; } else { s = St { pos: s.pos + 1, ..s }; }; }; };
+                if atKind(sourceText, s, lex::TokenKind::LParen) { pdepth = pdepth + 1; s = St { pos: s.pos + 1, ..s }; }
+                else if atKind(sourceText, s, lex::TokenKind::RParen) { if pdepth > 0 { pdepth = pdepth - 1; }; s = St { pos: s.pos + 1, ..s }; }
+                else if atKind(sourceText, s, lex::TokenKind::Lt) { depth = depth + 1; s = St { pos: s.pos + 1, ..s }; }
+                else if atKind(sourceText, s, lex::TokenKind::Gt) { depth = depth - 1; s = St { pos: s.pos + 1, ..s }; if depth = 0 { loop = false; }; }
+                else if atKind(sourceText, s, lex::TokenKind::Comma) && depth = 1 && pdepth = 0 { expectName = true; s = St { pos: s.pos + 1, ..s }; }
+                else { s = St { pos: s.pos + 1, ..s }; };
             };
         };
     };
