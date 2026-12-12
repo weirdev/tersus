@@ -1,4 +1,4 @@
-import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValue, AstValueField, AstValueFields, AstValues };
+import data::ast::ast { AstArg, AstArgs, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues };
 import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord };
 import elaborate::asyncfn { attrsHaveAsync, preRegisterAsyncFn };
@@ -15,7 +15,7 @@ import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::calls { BoundCallInfo };
-import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundedParts, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rParam, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
+import elaborate::state { isWordTypeName, wordName, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundedParts, DeclAttr, Defined, FnSig, Generic, ImplArgs, St, TE, Template, Ty, addTy, argAt, arrayTy, builtinValueAt, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, protocolName, protocolIs, rParam, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, tyAt, typeError, typeNameText, typesChanged, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
@@ -1571,6 +1571,259 @@ fn closureRewrite(st: St, roots: &List<Int>, caps: &List<ClosureCap>, structName
 fn nthCap(caps: &List<ClosureCap>, i: Int) -> ClosureCap ~ {
     if i < 0 || i >= size(caps) { return ClosureCap { name: "", ty: 0 - 1, field: 0 - 1, updated: false, moved: false, isLinear: false }; };
     return clone(get(caps, i));
+};
+
+fn asyncCapConsumed(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
+    if closureCapMoved(st, ids, name) { return true; };
+    for id in ids {
+        nd = nodeIn(&st.nodes, id);
+        if nd is AstNode::Expression {
+            ex = (nd as AstNode::Expression).value;
+            if ex is AstExpression::F {
+                hk = closureHeadKey(st, id);
+                if hk = "UnBox" || hk = "Box::unbox" || hk = "std$core$types$Box::unbox" || hk = "Push" || hk = "Pop" || hk = "Set" {
+                    fargs = listItems(&st.nodes, (ex as AstExpression::F).xs);
+                    for fa in &fargs {
+                        fex = exprOf(st, fa);
+                        if fex is AstExpression::Var && nameText(&st.nodes, (fex as AstExpression::Var).n) = *name {
+                            return true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn asyncBlockIsCopy(st: St, t: Int) -> St ~ {
+    k = kindOf(&st, t);
+    if k = 0 || k = 1 || k = 2 || k = 3 || k = 7 || k = 10 || k = 23 { return St { ok: true, ..st }; };
+    return implementsMarker(st, "Copy", t);
+};
+
+fn asyncRewriteRefCaptures(st: St, ids: &List<Int>, byRefNames: &List<String>) -> St ~ {
+    if size(byRefNames) = 0 { return st; };
+    for id in ids {
+        if id >= 0 && id < size(st.nodes) {
+            nd = nodeIn(&st.nodes, id);
+            if nd is AstNode::Expression {
+                ex = (nd as AstNode::Expression).value;
+                if ex is AstExpression::F && closureHeadKey(&st, id) = "BorrowOf" {
+                    bargs = listItems(&st.nodes, (ex as AstExpression::F).xs);
+                    if size(&bargs) = 1 {
+                        a0 = get(&bargs, 0);
+                        a0ex = exprOf(&st, a0);
+                        if a0ex is AstExpression::Var {
+                            anm = nameText(&st.nodes, (a0ex as AstExpression::Var).n);
+                            if indexIn(byRefNames, &anm) >= 0 {
+                                st = emitVar(st, anm);
+                                replNode1 = nodeIn(&st.nodes, st.nid);
+                                if id >= 0 && id < size(st.nodes) { st.nodes.set(id, replNode1); };
+                            };
+                        };
+                    };
+                } else if ex is AstExpression::Var {
+                    nm = nameText(&st.nodes, (ex as AstExpression::Var).n);
+                    if indexIn(byRefNames, &nm) >= 0 {
+                        parent = closureParent(&st, ids, id);
+                        skipDeref = false;
+                        if parent >= 0 && closureHeadKey(&st, parent) = "BorrowOf" { skipDeref = true; };
+                        if !skipDeref {
+                            st = emitVar(st, nm);
+                            oneArg = [st.nid];
+                            st = emitBuiltinCall(st, "DerefOf", &oneArg);
+                            replNode2 = nodeIn(&st.nodes, st.nid);
+                            if id >= 0 && id < size(st.nodes) { st.nodes.set(id, replNode2); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn emitAsyncBlockDecl(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, structNode: Int, bodyTypes: &List<Int>) -> St ~ {
+    if size(parts) < 4 { return typeError(st, "async block check failed"); };
+    p0 = get(parts, 0);
+    p1 = get(parts, 1);
+    p2 = get(parts, 2);
+    p3 = get(parts, 3);
+    st = emitSignature(st, fsConcrete);
+    sigNode = st.nid;
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: p2, stmts: p3 } });
+    bodyNode = st.nid;
+    st = emitNames(st, &fsConcrete.params);
+    psNode = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    exportsNode = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: psNode, ins: p0, outs: p1, body: bodyNode, exports: exportsNode } });
+    st = emitVal(st, st.nid);
+    fnValExpr = st.nid;
+    st = emitName(st, clone(*fnName));
+    st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: fnValExpr } });
+    assignNode = st.nid;
+    st = emitName(st, "$async");
+    st = emit(st, AstNode::Attr { value: AstAttr { n: st.nid, arg: AstAttrArg::NoArg } });
+    aHead = st.nid;
+    st = emit(st, AstNode::Attrs { value: AstAttrs::End });
+    st = emit(st, AstNode::Attrs { value: AstAttrs::Cons { head: aHead, tail: st.nid } });
+    attrsNode = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::AttrDef { attrs: attrsNode, s: assignNode } });
+    attrDefNode = st.nid;
+
+    genOut = clone(st.genericOut);
+    genTypes = clone(st.genericTypes);
+    genOut.push(structNode);
+    genOut.push(attrDefNode);
+    for bt in bodyTypes { genTypes.push(bt); };
+    return St { genericOut: genOut, genericTypes: genTypes, ..st };
+};
+
+fn emitAsyncBlockCall(st: St, fnName: String, capNames: &List<String>, capByRef: &List<Bool>, hasDummy: Bool) -> St ~ {
+    argTes = [];
+    if hasDummy {
+        st = emitIntValue(st, 0);
+        st = emitVal(st, st.nid);
+        st = inferExpr(st, st.nid);
+        if st.status != 0 { return st; };
+        argTes.push(clone(st.te));
+    } else {
+        ci = 0;
+        while ci < size(capNames) && ci < size(capByRef) [{ affirm ci >= 0; }] ~ {
+            cn = get(capNames, ci);
+            st = emitVar(st, clone(cn));
+            argExpr = st.nid;
+            if get(capByRef, ci) {
+                oneArg = [argExpr];
+                st = emitBuiltinCall(st, "BorrowOf", &oneArg);
+                argExpr = st.nid;
+            };
+            st = inferExpr(st, argExpr);
+            if st.status != 0 { return st; };
+            argTes.push(clone(st.te));
+            ci = ci + 1;
+        };
+    };
+    return callResolved(st, fnName, &argTes);
+};
+
+fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
+    bx = exprOf(&st, blockNode);
+    if !(bx is AstExpression::BlockExpr) {
+        return typeError(st, "async block body must be a block");
+    };
+    be = bx as AstExpression::BlockExpr;
+    rawStmts = listItems(&st.nodes, be.xs);
+    fl = intLiteral(&st, be.e);
+    flags = 0;
+    if fl.ok { flags = fl.value; };
+    isMove = flags % 2 = 1;
+    mayDiverge = (flags / 2) % 2 = 1;
+
+    ids = closureNodes(&st, &rawStmts);
+    noBind = [];
+    bound = closureBoundNames(&st, &ids, &noBind);
+    capNames = [];
+    capTys = [];
+    capByRef = [];
+    byRefNames = [];
+    for id in &ids {
+        nm = closureNodeName(&st, id);
+        if size(nm.bytes) > 0 && indexIn(&bound, &nm) < 0 && indexIn(&capNames, &nm) < 0 {
+            locTy = scopeLookup(&st, &nm);
+            if locTy >= 0 {
+                st = zonk(st, locTy);
+                vty = st.ty;
+                vk = kindOf(&st, vty);
+                if vk = 11 || indexIn(&st.mutParams, &nm) >= 0 {
+                    return typeError(st, catStrings(catStrings("async block cannot capture &mut variable ", nm), "; pass owned values or &T borrows"));
+                };
+                st = asyncBlockIsCopy(st, vty);
+                vIsCopy = st.ok;
+                if isMove || vk = 10 || vIsCopy {
+                    capNames.push(nm);
+                    capTys.push(vty);
+                    capByRef.push(false);
+                } else {
+                    if closureCapUpdated(&st, &ids, &nm) {
+                        return typeError(st, catStrings(catStrings("cannot mutate captured variable ", nm), " in async block; write async move { ... }"));
+                    };
+                    if asyncCapConsumed(&st, &ids, &nm) {
+                        return typeError(st, catStrings(catStrings("cannot move non-Copy variable ", nm), " into async block; write async move { ... }"));
+                    };
+                    st = wrapTy(st, 10, vty);
+                    capNames.push(clone(nm));
+                    capTys.push(st.ty);
+                    capByRef.push(true);
+                    byRefNames.push(nm);
+                };
+            };
+        };
+    };
+
+    if size(&byRefNames) > 0 {
+        st = asyncRewriteRefCaptures(st, &ids, &byRefNames);
+    };
+
+    hasDummy = size(&capNames) = 0;
+    if hasDummy {
+        st = simpleTy(st, 0);
+        capNames.push("$asyncUnit");
+        capTys.push(st.ty);
+        capByRef.push(false);
+    };
+
+    fnName = catStrings(catStrings(catStrings("$asyncBlock$", &st.unitKey), "$"), intText(st.next));
+    st = St { next: st.next + 1, ..st };
+    st.declAttrs.insert(clone(fnName), [DeclAttr { name: "$async", argKind: 0, arg: "" }]);
+
+    st = freshVar(st);
+    retVar = st.ty;
+    fs0 = FnSig { sizes: [], types: [], params: clone(capNames), ptys: clone(capTys), rty: retVar, writes: [], froms: [] };
+
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    emptyV = st.nid;
+    termNode = 0 - 1;
+    if mayDiverge {
+        st = emit(st, AstNode::Termination { value: AstTermination::MayDiverge });
+        st = emit(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } });
+        termNode = st.nid;
+    } else {
+        st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        termNode = st.nid;
+    };
+
+    outerOuts = clone(st.outs);
+    outerTe = clone(st.te);
+    outerTes = clone(st.tes);
+    outerCurrent = clone(st.current);
+    outerNames = clone(st.names);
+    outerScopes = clone(st.scopes);
+    outerDefChecking = st.defChecking;
+    st = St { scopes: oneScope(), defChecking: false, ..st };
+
+    st = checkFunction(st, &fnName, clone(fs0), emptyV, emptyV, termNode, be.xs);
+    if st.status != 0 { return st; };
+    parts = clone(st.outs);
+    bodyTypes = clone(st.te.types);
+
+    st = zonk(st, retVar);
+    outTy = st.ty;
+    if kindOf(&st, outTy) = 15 {
+        return typeError(st, "cannot infer output type of async block");
+    };
+    fsConcrete = FnSig { rty: outTy, ..fs0 };
+    st = preRegisterAsyncFn(st, clone(fnName), &fsConcrete, mayDiverge);
+    if st.status != 0 { return st; };
+    structNode = st.nid;
+
+    st = emitAsyncBlockDecl(st, &fnName, &fsConcrete, &parts, structNode, &bodyTypes);
+    if st.status != 0 { return st; };
+    st = St { outs: outerOuts, te: outerTe, tes: outerTes, current: outerCurrent, names: outerNames, scopes: outerScopes, defChecking: outerDefChecking, ..st };
+    return emitAsyncBlockCall(st, fnName, &capNames, &capByRef, hasDummy);
 };
 
 // Check a synthesized declaration and keep what it adds, restoring the expression state around it
