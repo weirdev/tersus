@@ -1,13 +1,13 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstStatement };
 import data::codec::codec { GenericArg, Region, Type, catStrings, isRegionParamName, isSuperTraitName, superTraitBase };
 import data::meta::meta { Span, localExternSymbol };
-import data::defs::defs { DefKind, DefEntry, defKindTag, defFlagsPack, splitDefPath };
+import data::defs::defs { DefKind, DefEntry, FnTraitKind, defKindTag, defFlagsPackWithFnKind, splitDefPath };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitValidations };
 import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn };
 import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, isTypeName, joinWith, noGeneric, notModelled, nth, protocolName, rParam, structGeneric, structGenericWith, typeError, protocolIs };
-import elaborate::traits { isFnTraitName, optName, sortTexts, textBefore };
+import elaborate::traits { optName, sortTexts, textBefore };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
 // type or trait declared after it (predeclareOwn), and none of its types holding itself by value (checkOwnFinite)
@@ -243,7 +243,10 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                     if isSuperTraitName(rn) { traitSuperNames.push(superTraitBase(rn)); }
                     else { traitParamNames.push(clone(rn)); };
                 };
-                st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperNames); st.predeclared.insert(name);
+                if td.fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (td.fnKind as Option::Some).value); };
+                if !(td.fnKind is Option::Some && HashSet::contains(&st.traits, &name)) {
+                    st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperNames); st.predeclared.insert(name);
+                };
         };
         i = i - 1;
     };
@@ -260,6 +263,13 @@ fn heldBases(t: &Type) -> List<String> ~ {
         return [name.slice(0, i)];
     };
     if (t is Type::TArray) { inner = Box::unbox(clone((t as Type::TArray).elem)); return heldBases(&inner); };
+    if (t is Type::TTuple) {
+        out = [];
+        for e in (t as Type::TTuple).elems {
+            for b in heldBases(e) { out.push(clone(b)); };
+        };
+        return out;
+    };
     if (t is Type::TList) { return ["List"]; };
     if (t is Type::TBox) { return ["Box"]; };
     return [];
@@ -1057,6 +1067,7 @@ struct IfaceDefDraft {
     pub externSymbol: String,
     pub isGhost: Bool,
     pub isGeneric: Bool,
+    pub fnTraitKind: Option<FnTraitKind>,
 };
 impl Clone for IfaceDefDraft { };
 
@@ -1121,7 +1132,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                 seen.insert(key);
                 p = splitDefPath(&name, pkg, &modStr, "");
                 sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
-                drafts.push(IfaceDefDraft { kind: kind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: isGen });
+                drafts.push(IfaceDefDraft { kind: kind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: isGen, fnTraitKind: Option::None });
             };
         };
         if stmt is AstStatement::EnumDef {
@@ -1132,7 +1143,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                 seen.insert(key);
                 p = splitDefPath(&name, pkg, &modStr, "");
                 sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
-                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false });
+                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false, fnTraitKind: Option::None });
             };
             for v in listItems(&st.nodes, ed.vs) {
                 vnode = nodeIn(&st.nodes, v);
@@ -1142,7 +1153,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                     if !HashSet::contains(&seen, &vkey) {
                         seen.insert(vkey);
                         vp = splitDefPath(&vname, pkg, &modStr, "");
-                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false });
+                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: false, fnTraitKind: Option::None });
                     };
                 };
             };
@@ -1155,7 +1166,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                 seen.insert(key);
                 p = splitDefPath(&name, pkg, &modStr, "");
                 sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
-                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true });
+                drafts.push(IfaceDefDraft { kind: DefKind::Enum, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true, fnTraitKind: Option::None });
             };
             for v in listItems(&st.nodes, ged.vs) {
                 vnode = nodeIn(&st.nodes, v);
@@ -1165,7 +1176,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                     if !HashSet::contains(&seen, &vkey) {
                         seen.insert(vkey);
                         vp = splitDefPath(&vname, pkg, &modStr, "");
-                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true });
+                        drafts.push(IfaceDefDraft { kind: DefKind::Variant, canonicalName: clone(vname), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, ownerName: clone(name), traitName: "", targetName: "", externSymbol: "", isGhost: HashSet::contains(&st.ghostTypes, &name), isGeneric: true, fnTraitKind: Option::None });
                     };
                 };
             };
@@ -1178,13 +1189,13 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
         if stmt is AstStatement::TraitDef {
             td = stmt as AstStatement::TraitDef;
             name = nameText(&st.nodes, td.n);
-            tkind = if isFnTraitName(&name) { DefKind::FnTrait } else { DefKind::Trait };
+            tkind = if td.fnKind is Option::Some { DefKind::FnTrait } else { DefKind::Trait };
             tkey = catStrings(clone(name), catStrings("#", String::fromInt(defKindTag(tkind))));
             if !HashSet::contains(&seen, &tkey) {
                 seen.insert(tkey);
                 p = splitDefPath(&name, pkg, &modStr, "");
                 sp = HashMap::lookup(&st.declSpans, &name, Span { line: 0, col: 0 });
-                drafts.push(IfaceDefDraft { kind: tkind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: false, isGeneric: size(namesText(&st.nodes, td.ps)) > 0 });
+                drafts.push(IfaceDefDraft { kind: tkind, canonicalName: clone(name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: "", traitName: "", targetName: "", externSymbol: "", isGhost: false, isGeneric: size(namesText(&st.nodes, td.ps)) > 0, fnTraitKind: td.fnKind });
             };
             for f in listItems(&st.nodes, td.fs) {
                 fnode = nodeIn(&st.nodes, f);
@@ -1194,7 +1205,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
                     mkey = catStrings(clone(mcan), "#8");
                     if !HashSet::contains(&seen, &mkey) {
                         seen.insert(mkey);
-                        drafts.push(IfaceDefDraft { kind: DefKind::TraitMethod, canonicalName: mcan, displayName: mname, pkg: clone(pkg), modu: clone(modStr), fileStem: "", span: Span { line: 0, col: 0 }, ownerName: "", traitName: clone(name), targetName: "", externSymbol: "", isGhost: false, isGeneric: false });
+                        drafts.push(IfaceDefDraft { kind: DefKind::TraitMethod, canonicalName: mcan, displayName: mname, pkg: clone(pkg), modu: clone(modStr), fileStem: "", span: Span { line: 0, col: 0 }, ownerName: "", traitName: clone(name), targetName: "", externSymbol: "", isGhost: false, isGeneric: false, fnTraitKind: Option::None });
                     };
                 };
             };
@@ -1219,7 +1230,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             traitN = HashMap::lookup(&st.defState.fnTraitName, fname, "");
             targetN = HashMap::lookup(&st.defState.fnTargetName, fname, "");
             isGen = HashMap::contains(&st.templates, fname);
-            drafts.push(IfaceDefDraft { kind: fkind, canonicalName: clone(fname), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: ownerN, traitName: traitN, targetName: targetN, externSymbol: extSym, isGhost: HashSet::contains(&st.ghostFns, fname), isGeneric: isGen });
+            drafts.push(IfaceDefDraft { kind: fkind, canonicalName: clone(fname), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, ownerName: ownerN, traitName: traitN, targetName: targetN, externSymbol: extSym, isGhost: HashSet::contains(&st.ghostFns, fname), isGeneric: isGen, fnTraitKind: Option::None });
         };
     };
     sorted = sortDrafts(drafts);
@@ -1241,7 +1252,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
         st = emitName(st, clone(d.externSymbol)); extN = st.nid;
         dattrs = HashMap::lookup(&st.declAttrs, &d.canonicalName, []);
         st = emitDeclAttrList(st, &dattrs); attrN = st.nid;
-        flags = defFlagsPack(d.isGhost, d.isGeneric, false);
+        flags = defFlagsPackWithFnKind(d.isGhost, d.isGeneric, false, d.fnTraitKind);
         st = emit(st, AstNode::Entry { value: AstEntry::DefEntryNode { id: i, kind: defKindTag(d.kind), canonical: canN, display: dispN, pkg: pkgN, modu: moduN, fileStem: stemN, line: d.span.line, col: d.span.col, owner: ownerId, traitDef: traitId, targetDef: targetId, externSym: extN, attrs: attrN, flags: flags } });
         nodes.push(st.nid);
     };

@@ -100,6 +100,7 @@ fn refSteps(ts: &List<Token>, p: Int) -> List<List<Token>> ~ {
     for i in 0..n {
         end = operandEnd(ts, at + 1);
         if wordIs(ts, at, "field") { end = at + 3; };
+        if wordIs(ts, at, "tupleindex") { end = at + 2; };
         if end < 0 || end > size(ts) { return []; };
         out.push(sliceTokens(ts, at, end));
         at = end;
@@ -113,12 +114,12 @@ fn indexOperands(out: List<List<Token>>, steps: &List<List<Token>>) -> List<List
 fn rvalueOperands(ts: &List<Token>, p: Int) -> List<List<Token>> ~ {
     w = textAt(ts, p);
     if w = "listop" { return operandsAt(ts, p + 3, numberAt(ts, p + 2)); };
-    if w = "makelist" { return operandsAt(ts, p + 2, numberAt(ts, p + 1)); };
+    if w = "makelist" || w = "maketuple" { return operandsAt(ts, p + 2, numberAt(ts, p + 1)); };
     if w = "binary" { return operandsAt(ts, p + 2, 2); };
     if w = "makedata" { return dataOperands(ts, p + 3, numberAt(ts, p + 2)); };
     if w = "borrow" || w = "borrowmut" { return indexOperands([], refSteps(ts, p + 2)); };
     if w = "packclosure" { return operandsAt(ts, p + 1, 2); };
-    if w = "use" || w = "makebox" || w = "unbox" || w = "unsize" || w = "readfield" || w = "isvariant" || w = "asvariant" || w = "clone" || w = "deref" {
+    if w = "use" || w = "makebox" || w = "unbox" || w = "unsize" || w = "readfield" || w = "tupleindex" || w = "isvariant" || w = "asvariant" || w = "clone" || w = "deref" {
         return operandsAt(ts, p + 1, 1);
     };
     return [];
@@ -302,10 +303,22 @@ fn materialize(context: &ListContext, st: ListBody, ty: &List<Token>, o: &List<T
     return ListOperand { state: st, operand: renameOperand(context, o) };
 };
 
+fn tupleElemTypeAt(ty: &List<Token>, idx: Int) -> List<Token> ~ {
+    if !wordIs(ty, 0, "tuple") || idx < 0 { return []; };
+    n = numberAt(ty, 1);
+    if idx >= n { return []; };
+    p = 2;
+    for i in 0..idx { p = typeEnd(ty, p); if p < 0 { return []; }; };
+    end = typeEnd(ty, p);
+    if end <= p { return []; };
+    return sliceTokens(ty, p, end);
+};
+
 fn renameStep(context: &ListContext, step: &List<Token>) -> List<Token> ~ {
     if wordIs(step, 0, "field") {
         return [word("field"), name(lowerListName(context, textAt(step, 1))), name(textAt(step, 2))];
     };
+    if wordIs(step, 0, "tupleindex") { return clone(step); };
     return instruction("index", renameOperand(context, operandAt(step, 1)));
 };
 fn nativeBorrowSteps(context: &ListContext, out: List<List<Token>>, ty: &List<Token>, steps: &List<List<Token>>, i: Int, wanted: &List<Token>) -> List<List<Token>> ~ {
@@ -316,6 +329,13 @@ fn nativeBorrowSteps(context: &ListContext, out: List<List<Token>>, ty: &List<To
         return out;
     };
     step = get(steps, i);
+    if wordIs(step, 0, "tupleindex") {
+        if size(held) > 0 && !wordIs(ty, 0, "tuple") {
+            p4t = out; p4t.push(instruction("index", constInt(0))); return nativeBorrowSteps(context, p4t, &held, steps, i, wanted);
+        };
+        idx = numberAt(step, 1);
+        p4t = out; p4t.push(clone(step)); return nativeBorrowSteps(context, p4t, orInt(tupleElemTypeAt(ty, idx)), steps, i + 1, wanted);
+    };
     if wordIs(step, 0, "field") {
         owner = textAt(step, 1);
         if size(held) > 0 && owner != instanceNameAt(ty, 0) {
@@ -348,9 +368,8 @@ fn lowerListOp(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
     if size(ty) = 0 { ty = listOfType(context, intType()); };
     destElem = listElementType(context, destTy);
     if (op = "push" || op = "set" || op = "pop" || op = "uninitNew") && size(destElem) > 0 { ty = sliceTokens(destTy, 0, size(destTy)); }
-    else if op = "replace" && wordIs(&first, 0, "const") && wordIs(destTy, 0, "named") {
-        pairName = instanceNameAt(destTy, 0);
-        cTy = listFieldType(context, &pairName, "0");
+    else if op = "replace" && wordIs(&first, 0, "const") && wordIs(destTy, 0, "tuple") {
+        cTy = tupleElemTypeAt(destTy, 0);
         if size(&cTy) > 0 { ty = cTy; };
     }
     else if (op = "first" || op = "last" || op = "get") && wordIs(&first, 0, "const") { ty = listOfType(context, destTy); };
@@ -424,9 +443,8 @@ fn lowerRvalue(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
             address = operandType(context, &st, partAt(&args, 0));
             if wordIs(&address, 0, "addr") { element = typeAt(&address, 1); };
         };
-        if op = "replace" && wordIs(destTy, 0, "named") {
-            pairName = instanceNameAt(destTy, 0);
-            elemTy = listFieldType(context, &pairName, "1");
+        if op = "replace" && wordIs(destTy, 0, "tuple") {
+            elemTy = tupleElemTypeAt(destTy, 1);
             if size(&elemTy) > 0 { element = elemTy; };
         };
         out = [];
@@ -439,6 +457,28 @@ fn lowerRvalue(context: &ListContext, st: ListBody, dest: Int, destTy: &List<Tok
             out.push(v.operand);
         };
         return assign(st, dest, listRvalue(&op, &out));
+    };
+    if tag = "maketuple" {
+        n = numberAt(rv, 1);
+        if n < 0 { return assign(st, dest, rv); };
+        out = [word("maketuple"), intToken(n)];
+        at = 2;
+        for i in 0..n {
+            end = operandEnd(rv, at);
+            if end < 0 { return assign(st, dest, rv); };
+            v = operandFor(context, st, orInt(tupleElemTypeAt(destTy, i)), sliceTokens(rv, at, end));
+            st = v.state;
+            out = appendTokens(out, &v.operand);
+            at = end;
+        };
+        return assign(st, dest, &out);
+    };
+    if tag = "tupleindex" {
+        at = operandEnd(rv, 1);
+        o = sliceTokens(rv, 1, at);
+        rewritten = renameOperand(context, &o);
+        out = instruction("tupleindex", &rewritten);
+        return assign(st, dest, appendTokens(out, sliceTokens(rv, at, size(rv))));
     };
     if tag = "makedata" {
         owner = textAt(rv, 1);

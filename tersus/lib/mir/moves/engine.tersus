@@ -93,6 +93,7 @@ fn constIntOf(op: &List<Token>) -> Option<String> ~ {
 fn refStepOf(rs: &RefStepVal) -> Step ~ {
     match rs {
         RefStepVal::RefField { owner: o, field: f } => { return Step::SField { owner: clone(o), field: clone(f) }; },
+        RefStepVal::RefTupleIndex { index: idx } => { return Step::SField { owner: "$tuple", field: String::fromInt(idx) }; },
         RefStepVal::RefIndex { op: op } => {
             ci = constIntOf(op);
             if ci is Option::Some { return Step::SElem { hasIdx: true, idx: (ci as Option::Some).value }; };
@@ -104,6 +105,7 @@ fn refStepOf(rs: &RefStepVal) -> Step ~ {
 fn refStepConst(consts: &HashMap<Int, String>, rs: &RefStepVal) -> Step ~ {
     match rs {
         RefStepVal::RefField { owner: o, field: f } => { return Step::SField { owner: clone(o), field: clone(f) }; },
+        RefStepVal::RefTupleIndex { index: idx } => { return Step::SField { owner: "$tuple", field: String::fromInt(idx) }; },
         RefStepVal::RefIndex { op: op } => {
             ci = constIntOf(op);
             if ci is Option::Some { return Step::SElem { hasIdx: true, idx: (ci as Option::Some).value }; };
@@ -174,6 +176,7 @@ fn isConsumeTag(tag: &String) -> Bool ~ {
     if tag = "unsize" { return true; };
     if tag = "asvariant" { return true; };
     if tag = "makelist" { return true; };
+    if tag = "maketuple" { return true; };
     if tag = "makedata" { return true; };
     return false;
 };
@@ -181,6 +184,7 @@ fn isConsumeTag(tag: &String) -> Bool ~ {
 fn isReadTag(tag: &String) -> Bool ~ {
     if tag = "binary" { return true; };
     if tag = "readfield" { return true; };
+    if tag = "tupleindex" { return true; };
     if tag = "isvariant" { return true; };
     if tag = "clone" { return true; };
     if tag = "deref" { return true; };
@@ -194,6 +198,7 @@ fn isCarryTag(tag: &String) -> Bool ~ {
     if tag = "makebox" { return true; };
     if tag = "packclosure" { return true; };
     if tag = "makelist" { return true; };
+    if tag = "maketuple" { return true; };
     if tag = "makedata" { return true; };
     return false;
 };
@@ -209,7 +214,7 @@ fn isReadOutListOp(op: &String) -> Bool ~ {
 
 fn isProjection(line: &List<Token>, rvPos: Int) -> Bool ~ {
     tag = textAt(line, rvPos);
-    if tag = "readfield" || tag = "deref" { return true; };
+    if tag = "readfield" || tag = "tupleindex" || tag = "deref" { return true; };
     if tag = "listop" {
         opWord = textAt(line, rvPos + 1);
         opOpt = mirIntrinsicFromWord(&opWord);
@@ -318,7 +323,7 @@ fn rvalueRoles(line: &List<Token>, rvPos: Int) -> List<OpRole> ~ {
         for o in &ops { out.push(OpRole { op: clone(o), consume: false }); };
         return out;
     };
-    if tag = "takefield" {
+    if tag = "takefield" || tag = "taketupleindex" {
         l = integerAt(line, rvPos + 1).unwrapOr(0);
         return [OpRole { op: [Token { quoted: false, text: "copy" }, Token { quoted: false, text: String::fromInt(l) }], consume: false }];
     };
@@ -364,6 +369,14 @@ fn rvalueAccesses(line: &List<Token>, rvPos: Int) -> List<AccessItem> ~ {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) {
             return [AccessItem { local: (ol as Option::Some).value, steps: [Step::SField { owner: textAt(line, oe), field: textAt(line, oe + 1) }], consume: false }];
+        };
+        return [];
+    };
+    if tag = "tupleindex" {
+        oe = operandEnd(line, rvPos + 1);
+        ol = operandLocalAt(line, rvPos + 1);
+        if (ol is Option::Some) {
+            return [AccessItem { local: (ol as Option::Some).value, steps: [Step::SField { owner: "$tuple", field: textAt(line, oe) }], consume: false }];
         };
         return [];
     };
@@ -432,7 +445,7 @@ fn throughOps(fnInfo: &FnInfo, st: &MoveState, ops: &List<List<Token>>) -> Bool 
 fn sharedTransfer(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, st: &MoveState, moved: &List<Int>, line: &List<Token>, rvPos: Int) -> Bool ~ {
     tag = textAt(line, rvPos);
     if tag = "borrow" || tag = "borrowmut" || tag = "binary" || tag = "isvariant" { return false; };
-    if tag = "takefield" {
+    if tag = "takefield" || tag = "taketupleindex" {
         l = integerAt(line, rvPos + 1).unwrapOr(0);
         return !intListContains(moved, l) && sharedHeld(mp, cache, fnInfo, cx, st, l);
     };
@@ -449,7 +462,7 @@ fn sharedTransfer(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnC
         };
         return false;
     };
-    if tag = "readfield" || tag = "deref" || tag = "unbox" {
+    if tag = "readfield" || tag = "tupleindex" || tag = "deref" || tag = "unbox" {
         return throughOps(fnInfo, st, &ops);
     };
     if tag = "listop" {
@@ -1033,7 +1046,7 @@ fn externValues(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, pos: &Pos,
 
 fn sourceLocalOf(line: &List<Token>, rvPos: Int) -> Option<Int> ~ {
     tag = textAt(line, rvPos);
-    if tag = "deref" || tag = "readfield" { return operandLocalAt(line, rvPos + 1); };
+    if tag = "deref" || tag = "readfield" || tag = "tupleindex" { return operandLocalAt(line, rvPos + 1); };
     if tag = "listop" {
         op = textAt(line, rvPos + 1);
         ops = rvalueOperands(line, rvPos);
@@ -1051,6 +1064,10 @@ fn stepOfRvalue(consts: &HashMap<Int, String>, line: &List<Token>, rvPos: Int) -
         oe = operandEnd(line, rvPos + 1);
         return Step::SField { owner: textAt(line, oe), field: textAt(line, oe + 1) };
     };
+    if tag = "tupleindex" {
+        oe = operandEnd(line, rvPos + 1);
+        return Step::SField { owner: "$tuple", field: textAt(line, oe) };
+    };
     if tag = "listop" {
         op = textAt(line, rvPos + 1);
         if op = "addrGet" || op = "uninitGet" { return Step::SSlot; };
@@ -1066,7 +1083,7 @@ fn stepOfRvalue(consts: &HashMap<Int, String>, line: &List<Token>, rvPos: Int) -
 
 fn readOutSourceOf(line: &List<Token>, rvPos: Int) -> Option<Int> ~ {
     tag = textAt(line, rvPos);
-    if tag = "readfield" || tag = "deref" || tag = "unbox" { return operandLocalAt(line, rvPos + 1); };
+    if tag = "readfield" || tag = "tupleindex" || tag = "deref" || tag = "unbox" { return operandLocalAt(line, rvPos + 1); };
     if tag = "listop" {
         op = textAt(line, rvPos + 1);
         ops = rvalueOperands(line, rvPos);
@@ -1375,6 +1392,27 @@ fn assignLoanRule(
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: ex, fields: transferFieldsMap(st1, clone(clearedFields), d, src, false) };
     };
     if tag = "binary" || tag = "isvariant" || tag = "packclosure" { return noneRule; };
+    if tag = "maketuple" {
+        n = numberAt(line, rvPos + 1);
+        p = rvPos + 2;
+        allPlaces = [];
+        fl = clone(clearedFields);
+        if n > 0 {
+            for i in 0..n {
+                oe = operandEnd(line, p);
+                ol = operandLocalAt(line, p);
+                if (ol is Option::Some) {
+                    ls = loansOfState(st1, (ol as Option::Some).value);
+                    if size(&ls) > 0 {
+                        for lp in &ls { allPlaces.push(clone(lp)); };
+                        fl = putFieldLoan(fl, d, String::fromInt(i), ls);
+                    };
+                };
+                p = oe;
+            };
+        };
+        return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, allPlaces), fields: fl };
+    };
     if tag = "makedata" {
         n = numberAt(line, rvPos + 2);
         p = rvPos + 3;
@@ -1407,9 +1445,9 @@ fn assignLoanRule(
         };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, allPlaces), fields: clone(clearedFields) };
     };
-    if tag = "readfield" {
+    if tag = "readfield" || tag = "tupleindex" {
         oe = operandEnd(line, rvPos + 1);
-        field = textAt(line, oe + 1);
+        field = if tag = "tupleindex" { textAt(line, oe) } else { textAt(line, oe + 1) };
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::None) { return noneRule; };
         src = (ol as Option::Some).value;
@@ -1474,7 +1512,7 @@ fn assignLoanRule(
         };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, alts), fields: clone(clearedFields) };
     };
-    if tag = "takefield" {
+    if tag = "takefield" || tag = "taketupleindex" {
         exT = clone(base.extraLoans); exT.remove(&d);
         return LoanRuleOut { modelled: false, loans: clone(loansPrime), extras: exT, fields: clone(clearedFields) };
     };
@@ -1508,9 +1546,9 @@ fn assignParents(
     rawParents = [];
     if tag = "borrow" || tag = "borrowmut" {
         rawParents = clone(borrowParents);
-    } else if tag = "readfield" {
+    } else if tag = "readfield" || tag = "tupleindex" {
         oe = operandEnd(line, rvPos + 1);
-        field = textAt(line, oe + 1);
+        field = if tag = "tupleindex" { textAt(line, oe) } else { textAt(line, oe + 1) };
         ol = operandLocalAt(line, rvPos + 1);
         if isReferenceLocal(fnInfo, d) && (ol is Option::Some) && fieldLoansThrough(fnInfo, st1, (ol as Option::Some).value, &field) is Option::Some {
             rawParents = readOutParents(fnInfo, st1, (ol as Option::Some).value);
@@ -1534,7 +1572,7 @@ fn assignParents(
                 if (ol is Option::Some) && size(loansOfState(st1, (ol as Option::Some).value)) > 0 { rawParents.push((ol as Option::Some).value); };
             };
         };
-    } else if tag = "unsize" || tag = "makedata" || tag = "makelist" || tag = "makebox" {
+    } else if tag = "unsize" || tag = "makedata" || tag = "makelist" || tag = "maketuple" || tag = "makebox" {
         for o in rvalueOperands(line, rvPos) {
             ol = operandLocalTok(o);
             if (ol is Option::Some) && size(loansOfState(st1, (ol as Option::Some).value)) > 0 { rawParents.push((ol as Option::Some).value); };
@@ -1690,7 +1728,7 @@ fn assignLoanAndReadErrors(
 
     if !hasBorrow {
         lengthOnly = tag = "listop" && textAt(line, rvPos + 1) = "length";
-        callCopy = dIsCopy && HashSet::contains(callArgs, &d) && (tag = "readfield" || isProjection(line, rvPos));
+        callCopy = dIsCopy && HashSet::contains(callArgs, &d) && (tag = "readfield" || tag = "tupleindex" || isProjection(line, rvPos));
         exceptList = [d];
         if callCopy {
             caList = callArgs.elements();
@@ -1819,7 +1857,7 @@ fn assignStmt(
     dKind = localKindOf(fnInfo, d);
     forLoopList = dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee;
     tuplePart = false;
-    if tag = "readfield" {
+    if tag = "readfield" || tag = "tupleindex" {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) {
             if localKindOf(fnInfo, (ol as Option::Some).value) = LocalKind::Destructure { tuplePart = true; };

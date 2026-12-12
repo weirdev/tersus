@@ -451,7 +451,42 @@ fn typeFacts(
     if wordIs(ty, 0, "named") {
         return structTypeFacts(penv, ty, local, acc);
     };
+    if wordIs(ty, 0, "tuple") {
+        return tupleTypeFacts(ty, local, acc);
+    };
     return acc;
+};
+
+fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~ {
+    n = numberAt(ty, 1);
+    if n < 0 { return acc; };
+    proj = StructProjAcc { steps: acc.steps, env: [], fieldIds: [], state: acc.state };
+    for i in 0..n {
+        proj = projectStructField(local, String::fromInt(i), proj);
+    };
+    ctorKey = "ctor:$tuple:".concat(String::fromInt(n));
+    ctor = namedFunction(&ctorKey, proj.state);
+    alloc = fresh(ctor.state);
+    clocal = -1 - alloc.id;
+    argRefs = [];
+    for i in 0..n {
+        fname = String::fromInt(i);
+        idx = entryAt(&proj.env, &fname);
+        if idx >= 0 && idx < size(&proj.env) {
+            loc = integerAt(&get(proj.env, idx).value, 1);
+            if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
+        };
+    };
+    proj.steps.push(applyStep(clocal, ctor.id, argRefs)); p4t = mem::replace(&mut proj.steps, []); steps = p4t;
+    steps.push(assumeStep(0, localRef(local), localRef(clocal)));
+    added = [];
+    for i in 0..size(&proj.fieldIds) {
+        added.push(CtorFieldId { ctor: ctor.id, field: get(&proj.fieldIds, i), index: i });
+    };
+    st = alloc.state;
+    nextCfs = prependCtorFields(&added, &st.ctorFields);
+    dCf = mem::replace(&mut st.ctorFields, nextCfs);
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
 };
 
 fn localIsOpaque(fnInfo: &FnInfo, local: Int) -> Bool ~ {
@@ -786,8 +821,7 @@ fn encodeSequenceListOp(
         p5i63 = fnInfo.locals.lookupIndex(&dest);
         if p5i63 < 0 { return badComposite(acc.extra, acc.state); };
         destTy = clone((*fnInfo.locals.valueRefAt(p5i63)).ty);
-        if !wordIs(&destTy, 0, "named") { return badComposite(acc.extra, acc.state); };
-        pairName = instanceNameAt(&destTy, 0);
+        if !wordIs(&destTy, 0, "tuple") || numberAt(&destTy, 1) != 2 { return badComposite(acc.extra, acc.state); };
         listRef = operandAt(row, 5, p1, acc.state);
         if !listRef.ok { return badComposite(acc.extra, listRef.state); };
         idxRef = operandAt(row, p1, p2, listRef.state);
@@ -802,7 +836,7 @@ fn encodeSequenceListOp(
         if !gRes.ok { return badComposite(acc.extra, gRes.state); };
         sRes = setSteps(updLocal, listRef.refVal, idxRef.refVal, valRef.refVal, gRes.state);
         if !sRes.ok { return badComposite(acc.extra, sRes.state); };
-        ctorKey = "ctor:".concat(&pairName);
+        ctorKey = "ctor:$tuple:2";
         ctor = namedFunction(&ctorKey, sRes.state);
         create = applyStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]);
         proj0 = projectMakeDataField(dest, ctor.id, "0", localRef(updLocal), 0, MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state });
@@ -891,6 +925,59 @@ fn encodeCompositeAssignment(
 ) -> CompositeStmtResult ~ {
     if wordIs(row, 2, "makedata") {
         return encodeMakeData(penv, fnInfo, dest, row, acc);
+    };
+    if wordIs(row, 2, "maketuple") {
+        count = integerAt(row, 3);
+        if count is Option::None || (count as Option::Some).value < 0 {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        n = (count as Option::Some).value;
+        fields = [];
+        at = 4;
+        for i in 0..n {
+            end = operandEnd(row, at);
+            if end <= at || !validOperand(row, at, end) {
+                return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+            };
+            fields.push(MakeDataField { name: String::fromInt(i), op: sliceTokens(row, at, end) });
+            at = end;
+        };
+        if at != size(row) {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        snap = MakeDataSnapAcc { ok: true, names: [], refs: [], steps: [], state: acc.state };
+        for f in &fields { snap = snapshotMakeDataField(f, snap); };
+        if !snap.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: snap.state }; };
+        ctorKey = "ctor:$tuple:".concat(String::fromInt(n));
+        ctor = namedFunction(&ctorKey, snap.state);
+        create = applyStep(dest, ctor.id, clone(snap.refs));
+        proj = MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state };
+        for i in 0..size(&snap.names) {
+            if i < size(&snap.refs) {
+                proj = projectMakeDataField(dest, ctor.id, get(&snap.names, i), clone(get(&snap.refs, i)), i, proj);
+            };
+        };
+        nextCtorFields = prependCtorFields(&proj.ctorFields, &proj.state.ctorFields);
+        st = proj.state;
+        dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
+        steps = appendSteps(acc.steps, &snap.steps);
+        steps.push(create);
+        steps = appendSteps(steps, &proj.steps);
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st });
+    };
+    if wordIs(row, 2, "tupleindex") {
+        opEnd = operandEnd(row, 3);
+        idxOpt = integerAt(row, opEnd);
+        if opEnd <= 3 || opEnd + 1 != size(row) || !validOperand(row, 3, opEnd) || idxOpt is Option::None || (idxOpt as Option::Some).value < 0 {
+            return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
+        };
+        field = String::fromInt((idxOpt as Option::Some).value);
+        src = operandAt(row, 3, opEnd, acc.state);
+        if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
+        key = "field:".concat(&field);
+        fnRes = namedFunction(&key, src.state);
+        acc.steps.push(applyStep(dest, fnRes.id, [src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
     };
     if wordIs(row, 2, "makebox") || wordIs(row, 2, "unbox") || wordIs(row, 2, "unsize") || wordIs(row, 2, "clone") || wordIs(row, 2, "deref") {
         end = operandEnd(row, 3);

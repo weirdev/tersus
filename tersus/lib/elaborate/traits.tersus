@@ -1,10 +1,11 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValue, AstValueField, AstValueFields, AstValues };
-import data::codec::codec { Size, Type, catStrings, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
+import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
+import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::derive { collectDeriveParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
-import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, hasFunction, holdsGhost, isBoxTy, isListTy, isTuple, tupleType, typeCtors, unrefOf };
+import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, ensureInstance, hasFunction, holdsGhost, isBoxTy, isListTy, tupleType, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
@@ -109,7 +110,7 @@ fn substSelfAs(st: St, selfName: &String, selfType: Int, t: Int) -> St ~ {
     if x.kind = 4 && rawInstanceName(st, t) = clone(selfName) { return withTy(st, selfType); };
     // (a list and a Box are named types whose parts are looked into; any other named type is left as it is)
     if x.kind = 4 && !isListTy(st, t) && !isBoxTy(st, t) { return withTy(st, t); };
-    if x.kind = 4 || x.kind = 6 || x.kind = 7 || x.kind = 8 || x.kind = 9 || x.kind = 10 || x.kind = 11 || x.kind = 14 {
+    if x.kind = 4 || x.kind = 6 || x.kind = 7 || x.kind = 8 || x.kind = 9 || x.kind = 10 || x.kind = 11 || x.kind = 14 || x.kind = 17 {
         args = [];
         changed = false;
         i = 0;
@@ -159,14 +160,15 @@ fn rawSame(st: &St, a: Int, b: Int) -> Bool ~ {
 
 // trait Name<params>[: Super1 + Super2] { functions }: the functions' types and contracts are checked with Self a type that has no
 // constructors, and with no function of the program in sight (checkTrait)
-fn checkTrait(st: St, name: String, rawParams: List<String>, fns: List<Int>) -> St ~ {
+fn checkTrait(st: St, name: String, rawParams: List<String>, fns: List<Int>, fnKind: Option<FnTraitKind>) -> St ~ {
     params = [];
     supers = [];
     for rp in &rawParams {
         if isSuperTraitName(rp) { supers.push(superTraitBase(rp)); }
         else { params.push(clone(rp)); };
     };
-    if isFnTraitName(&name) && HashSet::contains(&st.traits, &name) && size(HashMap::lookup(&st.traitParams, &name, [])) = size(params) { return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st }; };
+    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
+    if !(fnKind is Option::None) && HashSet::contains(&st.traits, &name) && size(HashMap::lookup(&st.traitParams, &name, [])) = size(params) { return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st }; };
     wasPredeclared = HashSet::contains(&st.predeclared, &name);
     if wasPredeclared { st.predeclared.remove(&name); };
     if HashMap::contains(&st.types, &name) || (HashSet::contains(&st.traits, &name) && !wasPredeclared) { return typeError(st, catStrings(clone(name), " is already defined")); };
@@ -245,6 +247,7 @@ fn checkTrait(st: St, name: String, rawParams: List<String>, fns: List<Int>) -> 
     stubFns = clone(fns);
     stubParams = clone(params);
     st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, traitSelf: [], inTrait: false, ..st }; st.types.remove("Self"); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
+    if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
         st = putRefResult(st, clone(get(refNames, i)), clone(get(refParams, i)), clone(get(refFroms, i)));
@@ -285,6 +288,10 @@ fn proofTermNames(st: &St, p: Int, out: List<String>) -> List<String> ~ {
         for g in listItems(&st.nodes, (pr as AstProof::Forall).gs) { out = proofTermNames(st, g, out); };
         out = proofTermNames(st, (pr as AstProof::Forall).b, out);
     };
+    if pr is AstProof::Implies {
+        out = proofTermNames(st, (pr as AstProof::Implies).lhs, out);
+        out = proofTermNames(st, (pr as AstProof::Implies).rhs, out);
+    };
     return out;
 };
 
@@ -297,6 +304,18 @@ fn exprTermNames(st: &St, e: Int, out: List<String>) -> List<String> ~ {
     if x is AstExpression::F {
         out = exprTermNames(st, (x as AstExpression::F).f, out);
         for a in listItems(&st.nodes, (x as AstExpression::F).xs) { out = exprTermNames(st, a, out); };
+    };
+    if x is AstExpression::MethodCall {
+        mc = x as AstExpression::MethodCall;
+        out = exprTermNames(st, mc.target, out);
+        out.push(nameText(&st.nodes, mc.method));
+        for a in listItems(&st.nodes, mc.args) { out = exprTermNames(st, a, out); };
+    };
+    if x is AstExpression::TupleLit {
+        for a in listItems(&st.nodes, (x as AstExpression::TupleLit).xs) { out = exprTermNames(st, a, out); };
+    };
+    if x is AstExpression::TupleIndex {
+        out = exprTermNames(st, (x as AstExpression::TupleIndex).target, out);
     };
     return out;
 };
@@ -357,7 +376,7 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
     rty = st.ty;
     // (a trait whose functions the contracts call, by a name the trait has no function of, is a bound too, when it has the
     // trait's parameters or none)
-    bounds = [BoundInfo { p: "Self", n: clone(tname), ts: clone(targs) }];
+    bounds = [BoundInfo { p: "Self", n: clone(tname), ts: clone(targs), fnKind: fnTraitKindOf(&st, tname) }];
     mentioned = contractNames(&st, tf.outs, contractNames(&st, tf.ins, []));
     own = [];
     for g in HashMap::lookup(&st.traitFns, tname, []) { own.push(traitFnName(&st, g)); };
@@ -371,8 +390,8 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
                 gname = traitFnName(&st, g);
                 if indexIn(&mentioned, &gname) >= 0 && indexIn(&own, &gname) < 0 { uses = true; };
             };
-            if uses && size(otherParams) = 0 { bounds.push(BoundInfo { p: "Self", n: clone(k), ts: [] }); };
-            if uses && size(otherParams) > 0 && size(otherParams) = size(tparams) { bounds.push(BoundInfo { p: "Self", n: clone(k), ts: clone(targs) }); };
+            if uses && size(otherParams) = 0 { bounds.push(BoundInfo { p: "Self", n: clone(k), ts: [], fnKind: fnTraitKindOf(&st, &k) }); };
+            if uses && size(otherParams) > 0 && size(otherParams) = size(tparams) { bounds.push(BoundInfo { p: "Self", n: clone(k), ts: clone(targs), fnKind: fnTraitKindOf(&st, &k) }); };
         };
     };
     boundIds = [];
@@ -410,7 +429,8 @@ fn boundsOf(st: St, id: Int) -> St ~ {
             bd = (node as AstNode::Bound).value;
             tycs = codecTypesAt(&st.nodes, bd.ts);
             st = fromCodecs(st, &tycs);
-            out.push(BoundInfo { p: nameText(&st.nodes, bd.p), n: nameText(&st.nodes, bd.n), ts: clone(st.te.types) });
+            bTraitName = nameText(&st.nodes, bd.n);
+            out.push(BoundInfo { p: nameText(&st.nodes, bd.p), fnKind: fnTraitKindOf(&st, &bTraitName), n: bTraitName, ts: clone(st.te.types) });
         };
     };
     return St { boundsOut: out, ..st };
@@ -529,7 +549,7 @@ fn templateOf(st: &St, v: Int, bounds: &List<BoundInfo>, boundsNode: Int, fs: &F
 fn unknownIn(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
     if x.kind = 15 { return true; };
-    if x.kind = 4 || x.kind = 7 || x.kind = 8 || x.kind = 9 || x.kind = 10 || x.kind = 11 || x.kind = 14 {
+    if x.kind = 4 || x.kind = 7 || x.kind = 8 || x.kind = 9 || x.kind = 10 || x.kind = 11 || x.kind = 14 || x.kind = 17 {
         for a in x.args {
             if !isSize(st, a) && unknownIn(st, a) { return true; };
         };
@@ -667,21 +687,116 @@ fn wrapperValue(st: St, wrapperName: &String, wrapperTy: Int, expected: Int, cap
 
 struct ClosureCap { pub name: String, pub ty: Int, pub field: Int, pub updated: Bool, pub moved: Bool, pub isLinear: Bool };
 
+fn sameCodecTypeModParams(a: &Type, aParams: &List<String>, b: &Type, bParams: &List<String>) -> Bool ~ {
+    if a is Type::TParam && b is Type::TParam {
+        an = (a as Type::TParam).name;
+        bn = (b as Type::TParam).name;
+        ai = indexIn(aParams, &an);
+        bi = indexIn(bParams, &bn);
+        if ai >= 0 || bi >= 0 { return ai = bi; };
+        return an = bn;
+    };
+    if a is Type::TList && b is Type::TList {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TList).elem), aParams, Box::unbox((b as Type::TList).elem), bParams);
+    };
+    if a is Type::TBox && b is Type::TBox {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TBox).inner), aParams, Box::unbox((b as Type::TBox).inner), bParams);
+    };
+    if a is Type::TRef && b is Type::TRef {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TRef).inner), aParams, Box::unbox((b as Type::TRef).inner), bParams);
+    };
+    if a is Type::TMutRef && b is Type::TMutRef {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TMutRef).inner), aParams, Box::unbox((b as Type::TMutRef).inner), bParams);
+    };
+    if a is Type::TAddr && b is Type::TAddr {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TAddr).inner), aParams, Box::unbox((b as Type::TAddr).inner), bParams);
+    };
+    if a is Type::TBlock && b is Type::TBlock {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TBlock).inner), aParams, Box::unbox((b as Type::TBlock).inner), bParams);
+    };
+    if a is Type::TUninit && b is Type::TUninit {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TUninit).inner), aParams, Box::unbox((b as Type::TUninit).inner), bParams);
+    };
+    if a is Type::TArray && b is Type::TArray {
+        aa = a as Type::TArray;
+        ba = b as Type::TArray;
+        return aa.size = ba.size && sameCodecTypeModParams(Box::unbox(aa.elem), aParams, Box::unbox(ba.elem), bParams);
+    };
+    if a is Type::TNamed && b is Type::TNamed {
+        an = a as Type::TNamed;
+        bn = b as Type::TNamed;
+        if an.base != bn.base || size(&an.args) != size(&bn.args) { return false; };
+        for i in 0..size(&an.args) {
+            la = get(&an.args, i);
+            ra = get(&bn.args, i);
+            if la is GenericArg::TypeArg && ra is GenericArg::TypeArg {
+                lt = (la as GenericArg::TypeArg).ty;
+                rt = (ra as GenericArg::TypeArg).ty;
+                if !sameCodecTypeModParams(&lt, aParams, &rt, bParams) { return false; };
+            } else if la is GenericArg::SizeArg && ra is GenericArg::SizeArg {
+                if (la as GenericArg::SizeArg).sz != (ra as GenericArg::SizeArg).sz { return false; };
+            } else {
+                return false;
+            };
+        };
+        return true;
+    };
+    if a is Type::TTuple && b is Type::TTuple {
+        at = a as Type::TTuple;
+        bt = b as Type::TTuple;
+        if size(&at.elems) != size(&bt.elems) { return false; };
+        for i in 0..size(&at.elems) {
+            if !sameCodecTypeModParams(get(&at.elems, i), aParams, get(&bt.elems, i), bParams) { return false; };
+        };
+        return true;
+    };
+    return a = b;
+};
+
+fn matchingFnTraitForOwner(st: &St, owner: &String, targetTrait: &String, targetTfAt: Int, targetParams: &List<String>) -> String ~ {
+    tk = fnTraitKindOf(st, targetTrait);
+    if tk is Option::None { return ""; };
+    if (tk as Option::Some).value = FnTraitKind::Fn {
+        if HashMap::contains(&st.implArgs, pairKey(targetTrait, owner)) { return clone(targetTrait); };
+        return "";
+    };
+    targetTf = traitFnOf(st, targetTfAt);
+    targetSig = signatureOf(&st.nodes, targetTf.sig);
+    targetPtys = codecTypesAt(&st.nodes, targetSig.ts);
+    targetRet = codecTypeAt(&st.nodes, targetSig.ret);
+    targetHasContract = size(listItems(&st.nodes, targetTf.ins)) > 0 || size(listItems(&st.nodes, targetTf.outs)) > 0;
+    for e in HashMap::entries(&st.defState.fnTraitKinds) {
+        if e.value = FnTraitKind::Fn && HashMap::contains(&st.implArgs, pairKey(&e.key, owner)) {
+            candParams = HashMap::lookup(&st.traitParams, &e.key, []);
+            candFns = HashMap::lookup(&st.traitFns, &e.key, []);
+            candTfAt = traitFnNamed(st, &candFns, "call");
+            if size(&candParams) = size(targetParams) && candTfAt >= 0 {
+                candTf = traitFnOf(st, candTfAt);
+                candHasContract = size(listItems(&st.nodes, candTf.ins)) > 0 || size(listItems(&st.nodes, candTf.outs)) > 0;
+                candSig = signatureOf(&st.nodes, candTf.sig);
+                candPtys = codecTypesAt(&st.nodes, candSig.ts);
+                candRet = codecTypeAt(&st.nodes, candSig.ret);
+                if !targetHasContract && !candHasContract && size(&candPtys) = size(&targetPtys) && sameCodecTypeModParams(&candRet, &candParams, &targetRet, targetParams) {
+                    okAll = true;
+                    j = 1;
+                    while j < size(&candPtys) && j < size(&targetPtys) && okAll [{ affirm j >= 1; }] shrinks size(candPtys) - j {
+                        if !sameCodecTypeModParams(get(&candPtys, j), &candParams, get(&targetPtys, j), targetParams) { okAll = false; };
+                        j = j + 1;
+                    };
+                    if okAll { return clone(e.key); };
+                };
+            };
+        };
+    };
+    return "";
+};
+
 fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> St ~ {
     st = zonk(st, expected);
     ek = kindOf(&st, st.ty);
     if ek = 10 || ek = 11 { return St { ok: false, ..st }; };
     if st.defChecking || mentionsParameter(&st, refTy) || closureHasUnknown(&st, refTy) { return St { ok: false, ..st }; };
-    fnTrait = "";
-    if size(b.n.bytes) > 7 && b.n.slice(0, 7) = "FnOnce$" {
-        fnTrait = catStrings("Fn$", b.n.slice(7, size(b.n.bytes)));
-    } else if size(b.n.bytes) > 6 && b.n.slice(0, 6) = "FnMut$" {
-        fnTrait = catStrings("Fn$", b.n.slice(6, size(b.n.bytes)));
-    } else if size(b.n.bytes) > 3 && b.n.slice(0, 3) = "Fn$" {
-        fnTrait = clone(b.n);
-    } else {
-        return St { ok: false, ..st };
-    };
+    if fnTraitKindOf(&st, &b.n) is Option::None { return St { ok: false, ..st }; };
     innerTy = argAt(&st, refTy, 0);
     st = ownerOfValue(st, "call", innerTy);
     if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
@@ -692,6 +807,7 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
     if tfAt < 0 { return St { ok: false, ..st }; };
     tf = traitFnOf(st, tfAt);
     traitParams = HashMap::lookup(&st.traitParams, &b.n, []);
+    fnTrait = matchingFnTraitForOwner(&st, &owner, &b.n, tfAt, &traitParams);
     st = fnSigOf(st, tf.ps, tf.sig);
     if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
     callFs = clone(st.fnSig);
@@ -699,7 +815,7 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
     callFnName = "";
     term = 0 - 1;
     bodyName = catStrings(clone(owner), "$body");
-    if HashMap::contains(&st.implArgs, pairKey(&fnTrait, &owner)) {
+    if size(fnTrait.bytes) > 0 && HashMap::contains(&st.implArgs, pairKey(&fnTrait, &owner)) {
         ia = HashMap::lookup(&st.implArgs, pairKey(&fnTrait, &owner), ImplArgs { ty: 0, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
         for g in &ia.args {
             if !isSize(&st, g) {
@@ -1021,7 +1137,7 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
 fn wrapFnArgs(st: St, tm: &Template, pts: &List<Int>, inferred: &List<TE>) -> St ~ {
     args = clone(inferred);
     for b in &tm.bounds {
-        if isFnTraitName(&b.n) && !isWholePackName(&b.p) {
+        if isFnTrait(&st, &b.n) && !isWholePackName(&b.p) {
             found = 0 - 1;
             i = 0;
             while i < size(tm.ptys) && i < size(args) [{ affirm i >= 0; affirm i <= size(tm.ptys); affirm i <= size(args); }] shrinks size(tm.ptys) - i {
@@ -1219,6 +1335,11 @@ fn closureCapMoved(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
         };
         if node is AstNode::Expression {
             ex = (node as AstNode::Expression).value;
+            if ex is AstExpression::TupleLit {
+                for a in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+                    if isVar(&st, a) && varName(&st, a) = clone(name) { return true; };
+                };
+            };
             if ex is AstExpression::F {
                 call = ex as AstExpression::F;
                 key = closureHeadKey(&st, id);
@@ -1289,9 +1410,10 @@ fn closureKindRank(st: &St, bodyFs: &FnSig) -> Int ~ {
     return 2;
 };
 
-fn closureBoundRank(name: &String) -> Int ~ {
-    if size(name.bytes) > 6 && name.slice(0, 6) = "FnMut$" { return 1; };
-    if size(name.bytes) > 7 && name.slice(0, 7) = "FnOnce$" { return 2; };
+fn closureBoundRank(st: &St, b: &BoundInfo) -> Int ~ {
+    fk = b.fnKind;
+    if fk is Option::None { fk = fnTraitKindOf(st, &b.n); };
+    if fk is Option::Some { return fnTraitKindRank((fk as Option::Some).value); };
     return 0;
 };
 
@@ -1571,9 +1693,9 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     callFs = clone(st.fnSig);
     if size(bodyFs.ptys) != size(callFs.ptys) { return St { ok: false, ..st }; };
     closureRank = closureKindRank(&st, &bodyFs);
-    boundRank = closureBoundRank(&b.n);
+    boundRank = closureBoundRank(&st, b);
     if boundRank < closureRank {
-        want = fnTraitDisplay(&b.n);
+        want = fnTraitDisplay(&st, &b.n);
         if size(reason.bytes) > 0 {
             return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure ", clone(reason)), ", so it is "), closureKindWord(closureRank)), catStrings(catStrings(" and cannot be given where ", want), " is wanted")));
         };
@@ -1828,7 +1950,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
         if st.status != 0 { return st; };
         callFs = clone(st.fnSig);
         if size(callFs.ptys) != size(fs0.ptys) + 1 {
-            return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure takes ", intText(size(fs0.ptys))), " arguments, but "), fnTraitDisplay(&b.n)), catStrings(" takes ", intText(size(callFs.ptys) - 1))));
+            return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure takes ", intText(size(fs0.ptys))), " arguments, but "), fnTraitDisplay(&st, &b.n)), catStrings(" takes ", intText(size(callFs.ptys) - 1))));
         };
     };
     // the parameter and result types the bound gives, where the closure leaves them out
@@ -1932,9 +2054,9 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     for c in caps { if c.moved && c.field = c.ty { st = implementsMarker(st, "Copy", c.ty); if !st.ok { rank = 2; }; }; };
     if rank < 2 && anyUpdated { rank = 1; };
     if hasBound {
-        boundRank = closureBoundRank(&b.n);
+        boundRank = closureBoundRank(&st, &b);
         if boundRank < rank {
-            want = fnTraitDisplay(&b.n);
+            want = fnTraitDisplay(&st, &b.n);
             if size(reason.bytes) > 0 {
                 return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure ", reason), ", so it is "), closureKindWord(rank)), catStrings(catStrings(" and cannot be given where ", want), " is wanted")));
             };
@@ -2148,13 +2270,13 @@ fn synthesizeClosureArgs(st: St, tm: &Template, sizeVars: &List<Int>, typeVars: 
             st = zonk(st, nth(&pts, i));
             pt = st.ty;
             inner = unrefOf(&st, pt);
-            found = BoundInfo { p: "", n: "", ts: [] };
+            found = BoundInfo { p: "", n: "", ts: [], fnKind: Option::None };
             hasB = false;
             if i < size(tm.ptys) {
                 tmInner = unrefOf(&st, nth(&tm.ptys, i));
                 ix = tyAt(&st, tmInner);
                 if ix.kind = 12 {
-                    for bb in &tm.bounds { if bb.p = ix.name && isFnTraitName(&bb.n) { found = clone(bb); hasB = true; }; };
+                    for bb in &tm.bounds { if bb.p = ix.name && isFnTrait(&st, &bb.n) { found = clone(bb); hasB = true; }; };
                 };
             };
             traitArgTys = [];
@@ -2469,9 +2591,6 @@ fn expandPackReturnTy(st: St, t: Int, resultPacks: &List<String>, n: Int, forwar
 // worked out with them: `..S: Sequence<E>` gives every argument one E; `..F: FnOnce() -> ..R` pairs `..F#k` with `..R#k`)
 fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int, forwarding: Bool) -> PackedTemplate ~ {
     if packAt < 0 || packAt >= size(tm.ptys) || packAt >= size(tm.params) { return PackedTemplate { st: st, tm: clone(tm) }; };
-    if !forwarding && n > 32 && mentionsPackTuple(&st, tm.rty) {
-        return PackedTemplate { st: typeError(st, "a pack tuple has at most 32 parts"), tm: clone(tm) };
-    };
     packTy = tyAt(&st, get(tm.ptys, packAt));
     lent = packTy.kind = 10;
     if lent { packTy = tyAt(&st, nth(&packTy.args, 0)); };
@@ -2533,7 +2652,7 @@ fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int, forwarding: Bool) ->
                         bts.push(st.ty);
                     };
                 };
-                bounds.push(BoundInfo { p: catStrings(catStrings(clone(b.p), "#"), intText(k)), n: clone(b.n), ts: bts });
+                bounds.push(BoundInfo { p: catStrings(catStrings(clone(b.p), "#"), intText(k)), n: clone(b.n), ts: bts, fnKind: b.fnKind });
             };
         };
         k = k + 1;
@@ -2820,7 +2939,7 @@ fn templateSizeArguments(st: St, name: &String, tm: &Template, sizeVars: &List<I
 fn checkBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<Int>, types: &List<String>, typeVars: &List<Int>, b: &BoundInfo, t: Int) -> St ~ {
     st = traitArguments(st, clone(b.n), t);
     if st.status != 0 { return st; };
-    if !st.ok && isFnTraitName(&b.n) && kindOf(&st, t) = 4 {
+    if !st.ok && isFnTrait(&st, &b.n) && kindOf(&st, t) = 4 {
         st = makeClosureImplForType(st, b, t);
         if st.status != 0 { return st; };
         if st.ok {
@@ -2838,7 +2957,7 @@ fn checkBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<Int>,
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(name), " needs "), clone(b.p)), " to implement "), clone(b.n)), ", and the bounds of "), clone(st.current)), " do not say "), render(st, t)), catStrings(": ", clone(b.n))));
     };
     if !st.ok && isPackTypeName(&b.p) { return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " needs "), boundParameterText(&st, &b.p, t)), " to implement "), clone(b.n))); };
-    if !st.ok { return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(name), " needs "), clone(b.p)), " to implement "), fnTraitDisplay(&b.n)), ", and "), render(st, t)), " does not")); };
+    if !st.ok { return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(name), " needs "), clone(b.p)), " to implement "), fnTraitDisplay(&st, &b.n)), ", and "), render(st, t)), " does not")); };
     actual = clone(st.te.types);
     if size(actual) != size(b.ts) {
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(render(st, t), " gives "), clone(b.n)), " "), intText(size(actual))), " types, but the bound on "), clone(b.p)), catStrings(catStrings(" of ", clone(name)), " has ")), intText(size(b.ts))));
@@ -2940,6 +3059,7 @@ fn ownerOfValue(st: St, function: &String, ty: Int) -> St ~ {
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(function), " is called on a "), render(st, t)), ", which has no functions: call it on the value inside, as in Box::unbox(b)."), clone(function)), "(...)"), ""));
     };
     if x.kind = 4 { return St { names: [clone(x.name)], ..st }; };
+    if x.kind = 17 { return St { names: [tupleOwnerKey(size(x.args))], ..st }; };
     if x.kind = 0 { return St { names: ["Int"], ..st }; };
     if x.kind = 1 { return St { names: ["Byte"], ..st }; };
     if x.kind = 2 { return St { names: ["Bool"], ..st }; };
@@ -3059,12 +3179,99 @@ fn bareRelValue(st: St, key: String) -> St ~ {
 struct Matched { pub ok: Bool, pub names: List<String>, pub types: List<Int> };
 impl Clone for Matched { };
 
+fn isNoRefTrait(st: &St, name: &String) -> Bool ~ {
+    attrs = HashMap::lookup(&st.declAttrs, name, []);
+    for a in &attrs {
+        if a.name = "lang" && a.argKind = 1 && a.arg = "no_ref" { return true; };
+    };
+    return false;
+};
+
+fn implementsNoRef(st: St, tname: &String, t0: Int) -> St ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return implementsNoRefIn(st, tname, t0, &seen);
+};
+
+fn implementsNoRefIn(st: St, tname: &String, t0: Int, seen: &HashSet<String>) -> St ~ {
+    if st.status != 0 { return St { ok: false, ..st }; };
+    st = zonk(st, t0);
+    t = st.ty;
+    x = tyAt(st, t);
+    if x.kind <= 3 || x.kind = 7 || x.kind = 13 || x.kind = 14 || x.kind = 16 { return St { ok: true, ..st }; };
+    if x.kind = 10 || x.kind = 11 || x.kind = 15 { return St { ok: false, ..st }; };
+    if x.kind = 12 {
+        pOwner = parameterOwner(&x.name);
+        declared = st.defChecking && HashSet::contains(&st.impls, pairKey(tname, &pOwner));
+        return St { ok: declared, ..st };
+    };
+    if x.kind = 6 || x.kind = 8 || x.kind = 9 || isListTy(&st, t) || isBoxTy(&st, t) {
+        return implementsNoRefIn(st, tname, nth(&x.args, 0), seen);
+    };
+    if x.kind = 17 {
+        for a in x.args {
+            st = implementsNoRefIn(st, tname, a, seen);
+            if st.status != 0 || !st.ok { return st; };
+        };
+        return St { ok: true, ..st };
+    };
+    if x.kind = 4 {
+        if x.name = "Self" {
+            selfOwner = parameterOwner("Self");
+            declared = st.defChecking && HashSet::contains(&st.impls, pairKey(tname, &selfOwner));
+            return St { ok: declared, ..st };
+        };
+        st = ensureInstance(st, t);
+        if st.status != 0 { return st; };
+        n = instanceName(&st, t);
+        if HashSet::contains(seen, &n) { return St { ok: true, ..st }; };
+        if !HashMap::contains(&st.types, &n) { return St { ok: false, ..st }; };
+        nextSeen = clone(seen);
+        nextSeen.insert(clone(n));
+        st = typeCtors(st, &n);
+        if st.status != 0 { return st; };
+        for c in clone(st.names) {
+            st = ctorInfo(st, &c);
+            if st.status != 0 { return st; };
+            for ft in clone(st.ctor.types) {
+                st = implementsNoRefIn(st, tname, ft, &nextSeen);
+                if st.status != 0 || !st.ok { return st; };
+            };
+        };
+        return St { ok: true, ..st };
+    };
+    if x.kind = 5 {
+        st = ctorInfo(st, &x.name);
+        if st.status != 0 { return st; };
+        owner = clone(st.ctor.owner);
+        if HashSet::contains(seen, &owner) { return St { ok: true, ..st }; };
+        if !HashMap::contains(&st.types, &owner) { return St { ok: false, ..st }; };
+        nextSeen = clone(seen);
+        nextSeen.insert(clone(owner));
+        st = typeCtors(st, &owner);
+        if st.status != 0 { return st; };
+        for c in clone(st.names) {
+            st = ctorInfo(st, &c);
+            if st.status != 0 { return st; };
+            for ft in clone(st.ctor.types) {
+                st = implementsNoRefIn(st, tname, ft, &nextSeen);
+                if st.status != 0 || !st.ok { return st; };
+            };
+        };
+        return St { ok: true, ..st };
+    };
+    return St { ok: false, ..st };
+};
+
 // The types a type gives a trait that it implements (traitArguments): st.ok, and st.te.types
 fn traitArguments(st: St, tname: String, t: Int) -> St ~ {
     if wireOwnershipRole(&tname) {
         provider = protocolName(&st, &tname);
         if size(provider.bytes) = 0 { return gives(st, false, []); };
         tname = provider;
+    };
+    if isNoRefTrait(&st, &tname) {
+        st = implementsNoRef(st, &tname, t);
+        return St { te: TE { node: 0 - 1, types: [] }, ..st };
     };
     if (protocolIs(&st, "Clone", &tname) || protocolIs(&st, "Copy", &tname)) && HashMap::contains(&st.traitFns, &tname) && size(HashMap::lookup(&st.traitFns, &tname, [])) = 0 && size(HashMap::lookup(&st.traitParams, &tname, [])) = 0 {
         st = implementsMarker(st, clone(tname), t);
@@ -3116,6 +3323,7 @@ fn traitArgumentsOf(st: St, tname: String, t: Int) -> St ~ {
     base = "";
     args = [];
     if x.kind = 6 { base = "Array"; args = clone(x.args); } else {
+        if x.kind = 17 { base = tupleOwnerKey(size(x.args)); args = clone(x.args); } else {
         if isBoxTy(st, t) && kindOf(st, nth(&x.args, 0)) = 6 && implForBoxedArray(&st, &tname, &x.name) {
             // (the impls written for a Box of an array are for one of no size)
             elem = argAt(st, nth(&x.args, 0), 0);
@@ -3133,6 +3341,7 @@ fn traitArgumentsOf(st: St, tname: String, t: Int) -> St ~ {
                     if x.kind = 0 { base = "Int"; } else { if x.kind = 1 { base = "Byte"; } else { if x.kind = 2 { base = "Bool"; } else { if x.kind = 3 { base = wordName(x.flag, x.n); } else { return gives(st, false, []); }; }; }; };
                 };
             };
+        };
         };
     };
     st = ownImpl(st, &tname, &base, &args);
@@ -3162,7 +3371,7 @@ fn boundsMet(st: St, bounds: &List<BoundInfo>, boundNames: &List<String>, boundV
         t = get(boundVals, at);
         st = traitArguments(st, clone(b.n), t);
         if st.status != 0 { return st; };
-        if !st.ok && isFnTraitName(&b.n) && kindOf(&st, t) = 4 {
+        if !st.ok && isFnTrait(&st, &b.n) && kindOf(&st, t) = 4 {
             st = makeClosureImplForType(st, b, t);
             if st.status != 0 { return st; };
             if st.ok {
@@ -3218,7 +3427,7 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
     for g in &ia.args {
         if !isSize(st, g) { givenTypes.push(g); };
     };
-    if sx.kind != 4 {
+    if sx.kind != 4 && sx.kind != 17 {
         return St { ok: true, te: TE { node: 0 - 1, types: givenTypes }, names: [], tes: [], ..st };
     };
     selfArgs = clone(sx.args);
@@ -3278,6 +3487,18 @@ fn matchTypes(st: &St, p: Int, t: Int) -> Matched ~ {
         sk = kindOf(st, sa);
         if rawSame(st, sa, nth(&tx.args, 1)) || sk = 21 || sk = 22 { return matchTypes(st, nth(&px.args, 0), nth(&tx.args, 0)); };
         return Matched { ok: false, names: [], types: [] };
+    };
+    if px.kind = 17 && tx.kind = 17 {
+        if size(px.args) != size(tx.args) { return Matched { ok: false, names: [], types: [] }; };
+        names = [];
+        types = [];
+        for i in 0..size(px.args) {
+            m = matchTypes(st, get(px.args, i), get(tx.args, i));
+            if !m.ok { return Matched { ok: false, names: [], types: [] }; };
+            names = concatFront(m.names, names);
+            types = concatInts(m.types, types);
+        };
+        return Matched { ok: true, names: names, types: types };
     };
     return Matched { ok: rawSame(st, p, t), names: [], types: [] };
 };
@@ -3350,6 +3571,13 @@ fn parameterOk(st: St, tname: &String, t: Int) -> St ~ {
     if x.kind = 12 { return St { ok: true, ..st }; };
     if protocolIs(&st, "Clone", tname) && (isListTy(st, st.ty) || isBoxTy(st, st.ty)) { return parameterOk(st, tname, nth(&x.args, 0)); };
     if x.kind = 6 { return parameterOk(st, tname, nth(&x.args, 0)); };
+    if x.kind = 17 {
+        for a in x.args {
+            st = parameterOk(st, tname, a);
+            if st.status != 0 || !st.ok { return st; };
+        };
+        return St { ok: true, ..st };
+    };
     return implementsMarker(st, clone(tname), st.ty);
 };
 
@@ -3462,6 +3690,9 @@ fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int,
     if !top { return fail(st, "Type error: an impl can only be written at the top of the program"); };
     tname = optName(st, traitNode);
     typeName = nameText(&st.nodes, nameNode);
+    if size(tname.bytes) > 0 && isNoRefTrait(&st, &tname) {
+        return typeError(st, catStrings(catStrings("cannot write a manual impl for @lang(\"no_ref\") trait ", clone(tname)), "; it is checked structurally by the compiler"));
+    };
     if protocolIs(&st, "Clone", &tname) {
         if HashSet::contains(&st.linearTypes, &typeName) { return typeError(st, catStrings(catStrings(catStrings(catStrings("impl Clone for ", clone(typeName)), ": "), clone(typeName)), " is linear, so a value of it is used exactly once and is never copied")); };
     };
@@ -3479,7 +3710,7 @@ fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int,
     st = boundsOf(st, boundsNode);
     bounds = clone(st.boundsOut);
     functions = listItems(&st.nodes, fnsNode);
-    isBuiltinTarget = typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || typeName = "Array" || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
+    isBuiltinTarget = typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || typeName = "Array" || isTupleOwnerKey(&typeName) || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
     if size(&functions) = 0 && !isBuiltinTarget && size(tname.bytes) > 0 && size(HashMap::lookup(&st.traitFns, &tname, [])) > 0 {
         isDerivedEq = protocolIs(&st, "Eq", &tname);
         isDerivedClone = protocolIs(&st, "Clone", &tname);
@@ -3654,7 +3885,7 @@ fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, name
     st = selfOf(st, &typeName, selfInput);
     selfName = firstText(&st.names);
     selfType = st.ty;
-    if !(typeName = "Array" || typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || isTuple(&typeName) || HashMap::contains(&st.generics, &typeName)) {
+    if !(typeName = "Array" || typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || isTupleOwnerKey(&typeName) || HashMap::contains(&st.generics, &typeName)) {
         st = typeCtors(st, &typeName);
         if st.status != 0 { return st; };
     };
@@ -3728,7 +3959,7 @@ fn checkDropImpl(st: St, typeName: &String) -> St ~ {
     if typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(typeName) {
         return typeError(st, catStrings(here, " is Copy, and a copy of a value with a drop would be dropped twice"));
     };
-    if typeName = "Array" || isTuple(typeName) {
+    if typeName = "Array" || isTupleOwnerKey(typeName) {
         return typeError(st, catStrings(here, " is a built-in type, and only a struct or enum can implement Drop"));
     };
     if HashSet::contains(&st.linearTypes, typeName) { return typeError(st, catStrings(here, " is linear, so it is used by the program and not dropped")); };
@@ -4170,18 +4401,23 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
     return st;
 };
 
-fn isFnTraitName(name: &String) -> Bool ~ {
-    if size(name.bytes) > 3 && name.slice(0, 3) = "Fn$" { return true; };
-    if size(name.bytes) > 6 && name.slice(0, 6) = "FnMut$" { return true; };
-    if size(name.bytes) > 7 && name.slice(0, 7) = "FnOnce$" { return true; };
-    return false;
+fn fnTraitKindOf(st: &St, name: &String) -> Option<FnTraitKind> ~ {
+    if HashMap::contains(&st.defState.fnTraitKinds, name) {
+        return Option::Some { value: HashMap::lookup(&st.defState.fnTraitKinds, name, FnTraitKind::Fn) };
+    };
+    return Option::None;
 };
 
-fn fnTraitDisplay(name: &String) -> String ~ {
-    if !isFnTraitName(name) { return clone(name); };
-    i = 0;
-    while i < size(name.bytes) && get(name.bytes, i) != toByte(36) [{ affirm i >= 0; affirm i <= size(name.bytes); }] shrinks size(name.bytes) - i { i = i + 1; };
-    return catStrings(name.slice(0, i), "(...)");
+fn isFnTrait(st: &St, name: &String) -> Bool ~ {
+    return HashMap::contains(&st.defState.fnTraitKinds, name);
+};
+
+fn fnTraitDisplay(st: &St, name: &String) -> String ~ {
+    fk = fnTraitKindOf(st, name);
+    if fk is Option::Some {
+        return catStrings(fnTraitKindWord((fk as Option::Some).value), "(...)");
+    };
+    return clone(name);
 };
 
 fn fnBoundCall(st: St, funct: Int, fname: &String, args: &List<Int>) -> St ~ {
@@ -4195,7 +4431,7 @@ fn fnBoundCall(st: St, funct: Int, fname: &String, args: &List<Int>) -> St ~ {
     owner = parameterOwner(&x.name);
     traitName = "";
     for e in HashMap::entries(&st.traitFns) {
-        if isFnTraitName(&e.key) && HashMap::contains(&st.implArgs, pairKey(&e.key, &owner)) && traitFnNamed(st, &e.value, "call") >= 0 { traitName = clone(e.key); };
+        if isFnTrait(&st, &e.key) && HashMap::contains(&st.implArgs, pairKey(&e.key, &owner)) && traitFnNamed(st, &e.value, "call") >= 0 { traitName = clone(e.key); };
     };
     if size(traitName.bytes) = 0 { return St { ok: false, status: 0, ..st }; };
     st = inferAll(st, args);

@@ -76,6 +76,7 @@ fn dissolvedAfter(stmts: &List<Statement>, from: Int, local: Int) -> Bool ~ {
         if dissolvedLocal(st) = local { return true; };
         readsField = false;
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::ReadField { readsField = operandLocal(((st as Statement::Assign).rv as Rvalue::ReadField).o) = local; };
+        if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::TupleIndex { readsField = operandLocal(((st as Statement::Assign).rv as Rvalue::TupleIndex).o) = local; };
         if !readsField {
             if stmtDef(st) = local { return false; };
             for ro in statementRoles(st) { if operandLocal(&ro.operand) = local { return false; }; };
@@ -91,9 +92,21 @@ fn takesField(p: &Program, ix: &OwnIndex, cx: &Context, isTaken: &List<Bool>, st
     st = get(stmts, index);
     if !(st is Statement::Assign) { return false; };
     a = st as Statement::Assign;
-    if !(a.rv is Rvalue::ReadField) || !((a.rv as Rvalue::ReadField).o is Operand::Copy) { return false; };
+    s = 0; ctorNm = ""; fldNm = "";
+    if a.rv is Rvalue::ReadField {
+        rf = a.rv as Rvalue::ReadField;
+        if !(rf.o is Operand::Copy) { return false; };
+        s = operandLocal(&rf.o);
+        ctorNm = clone(rf.name);
+        fldNm = clone(rf.field);
+    } else if a.rv is Rvalue::TupleIndex {
+        ti = a.rv as Rvalue::TupleIndex;
+        if !(ti.o is Operand::Copy) { return false; };
+        s = operandLocal(&ti.o);
+        ctorNm = "$tuple";
+        fldNm = String::fromInt(ti.index);
+    } else { return false; };
     if !boolAt(&cx.info.needsDrop, a.local) { return false; };
-    r = a.rv as Rvalue::ReadField; s = operandLocal(&r.o);
     if (boolAt(&cx.isProjected, s) && !boolAt(isTaken, s)) || boolAt(&cx.info.isBorrowed, s) { return false; };
     spos = intAtDef(&cx.info.pos, s, 0 - 1);
     hasOwnDrop = false;
@@ -102,10 +115,10 @@ fn takesField(p: &Program, ix: &OwnIndex, cx: &Context, isTaken: &List<Bool>, st
     };
     if hasOwnDrop && !dissolvedAfter(stmts, index + 1, s) { return false; };
     if a.local != s {
-        return !keySetHas(after, whole(s)) && !keySetHas(after, fieldKey(&ix.names, s, &r.name, &r.field));
+        return !keySetHas(after, whole(s)) && !keySetHas(after, fieldKey(&ix.names, s, &ctorNm, &fldNm));
     };
     afters = forgetLocal(after, a.local);
-    return !keySetHas(&afters, whole(s)) && !keySetHas(&afters, fieldKey(&ix.names, s, &r.name, &r.field));
+    return !keySetHas(&afters, whole(s)) && !keySetHas(&afters, fieldKey(&ix.names, s, &ctorNm, &fldNm));
 };
 
 fn aliasSource(sources: &List<Alias>, local: Int) -> Alias ~ {
@@ -216,6 +229,7 @@ fn undisturbed(cx: &Context, block: Int, from: Int, to: Int, source: Int) -> Boo
             if st is Statement::Assign {
                 a = st as Statement::Assign;
                 if takesAt(cx, block, i) && a.rv is Rvalue::ReadField && (a.rv as Rvalue::ReadField).o is Operand::Copy && operandLocal((a.rv as Rvalue::ReadField).o) = source { return false; };
+                if takesAt(cx, block, i) && a.rv is Rvalue::TupleIndex && (a.rv as Rvalue::TupleIndex).o is Operand::Copy && operandLocal((a.rv as Rvalue::TupleIndex).o) = source { return false; };
                 if a.local = source || reaches(&cx.loans, block, i, a.local, source, false) { return false; };
                 sr = swapRefRoot(st);
                 if sr >= 0 && (sr = source || reaches(&cx.loans, block, i, sr, source, true)) { return false; };
@@ -260,7 +274,9 @@ fn withOperands(rv: &Rvalue, os: &List<Operand>) -> Rvalue ~ {
     if rv is Rvalue::Unbox && n = 1 { return Rvalue::Unbox { o: clone(get(os, 0)) }; };
     if rv is Rvalue::Unsize && n = 1 { return Rvalue::Unsize { o: clone(get(os, 0)) }; };
     if rv is Rvalue::MakeData { r = rv as Rvalue::MakeData; return Rvalue::MakeData { defId: r.defId, name: clone(r.name), fields: clone(r.fields), values: clone(os) }; };
+    if rv is Rvalue::MakeTuple { return Rvalue::MakeTuple { values: clone(os) }; };
     if rv is Rvalue::ReadField && n = 1 { r = rv as Rvalue::ReadField; return Rvalue::ReadField { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name), field: clone(r.field) }; };
+    if rv is Rvalue::TupleIndex && n = 1 { r = rv as Rvalue::TupleIndex; return Rvalue::TupleIndex { o: clone(get(os, 0)), index: r.index }; };
     if rv is Rvalue::IsVariant && n = 1 { r = rv as Rvalue::IsVariant; return Rvalue::IsVariant { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name) }; };
     if rv is Rvalue::AsVariant && n = 1 { r = rv as Rvalue::AsVariant; return Rvalue::AsVariant { o: clone(get(os, 0)), defId: r.defId, name: clone(r.name) }; };
     if rv is Rvalue::Copy && n = 1 { return Rvalue::Copy { o: clone(get(os, 0)) }; };
@@ -317,9 +333,13 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
         if rv is Rvalue::ReadField && (rv as Rvalue::ReadField).o is Operand::Copy && takesAt(cx, block, index) {
             f = rv as Rvalue::ReadField; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeField { local: operandLocal(&f.o), defId: f.defId, name: clone(f.name), field: clone(f.field) } });
         };
+        if rv is Rvalue::TupleIndex && (rv as Rvalue::TupleIndex).o is Operand::Copy && takesAt(cx, block, index) {
+            t = rv as Rvalue::TupleIndex; return singleton(Statement::Assign { local: d, rv: Rvalue::TakeTupleIndex { local: operandLocal(&t.o), index: t.index } });
+        };
         source = projectionSource(rv);
         sourceIsCopy = false;
         if rv is Rvalue::ReadField { sourceIsCopy = (rv as Rvalue::ReadField).o is Operand::Copy; };
+        if rv is Rvalue::TupleIndex { sourceIsCopy = (rv as Rvalue::TupleIndex).o is Operand::Copy; };
         if rv is Rvalue::Deref { sourceIsCopy = (rv as Rvalue::Deref).o is Operand::Copy; };
         if rv is Rvalue::ListOp && size((rv as Rvalue::ListOp).args) > 0 { sourceIsCopy = get((rv as Rvalue::ListOp).args, 0) is Operand::Copy; };
         // (a value that holds one with a drop is never copied: MirMoves sees that what it is a part of does not change while it is looked at)
@@ -418,6 +438,7 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
                     listSource = 0 - 1;
                     if a.rv is Rvalue::Use { listSource = operandLocal((a.rv as Rvalue::Use).o); };
                     if a.rv is Rvalue::ReadField { listSource = operandLocal((a.rv as Rvalue::ReadField).o); };
+                    if a.rv is Rvalue::TupleIndex { listSource = operandLocal((a.rv as Rvalue::TupleIndex).o); };
                     if listSource >= 0 {
                         stable = stableChain(cx, &r.sources, listSource);
                         if !stable && a.rv is Rvalue::Use && (a.rv as Rvalue::Use).o is Operand::Copy {
@@ -594,6 +615,12 @@ fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner>
                     if st is Statement::Peek && (st as Statement::Peek).local = l && (st as Statement::Peek).rv is Rvalue::ReadField {
                         field = clone(((st as Statement::Peek).rv as Rvalue::ReadField).field);
                     };
+                    if st is Statement::Assign && (st as Statement::Assign).local = l && (st as Statement::Assign).rv is Rvalue::TupleIndex {
+                        field = String::fromInt(((st as Statement::Assign).rv as Rvalue::TupleIndex).index);
+                    };
+                    if st is Statement::Peek && (st as Statement::Peek).local = l && (st as Statement::Peek).rv is Rvalue::TupleIndex {
+                        field = String::fromInt(((st as Statement::Peek).rv as Rvalue::TupleIndex).index);
+                    };
                 }; };
                 out.push(ViewOwner { local: src, field: field });
                 todo.push(src);
@@ -629,6 +656,11 @@ fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &Li
         if rv is Rvalue::ReadField && takesAt(cx, block, index) {
             read = rv as Rvalue::ReadField;
             for o in owners { if o.local = operandLocal(&read.o) && o.field = read.field { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
+        };
+        if rv is Rvalue::TupleIndex && takesAt(cx, block, index) {
+            read = rv as Rvalue::TupleIndex;
+            fstr = String::fromInt(read.index);
+            for o in owners { if o.local = operandLocal(&read.o) && o.field = fstr { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
         };
         for ro in roles(rv) { if ro.consume && ownerIn(owners, operandLocal(&ro.operand)) { return Disturbed { how: "is moved", owner: operandLocal(&ro.operand) }; }; };
     };

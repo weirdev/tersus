@@ -20,7 +20,7 @@ import mir::encode::wire {
     WireVal, ArenaStepsResult, BuildState, CtorFieldId, LambdaInfo, SplitEnv, StepsResult,
     wBool, wInt, wList, step, localRef, termRef, literalInt, checkStep, fresh, isFnConstTokens, operandAt, namedFunction,
     arraySizeSteps, fieldKey, lookupSplitOldLocal, ownSplitEnv, prependCtorFields, prependSplitEnv,
-    splitNameValue, splitNodeAt, splitTermItems, splitTermView, splitTransportNames, validatorSymbol
+    splitImpliesParts, splitNameValue, splitNodeAt, splitTermItems, splitTermView, splitTransportNames, validatorSymbol
 };
 
 struct ProofValue { pub ok: Bool, pub value: WireVal, pub state: BuildState };
@@ -112,6 +112,14 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         return unmodeledProof(extra, state);
     };
     if p is PackTerm::Constant { return constantOperand(&penv.baseArena, extra, (p as PackTerm::Constant).v, state); };
+    if p is PackTerm::TupleIndex {
+        ti = p as PackTerm::TupleIndex;
+        object = proofOperand(penv, extra, env, ti.target, state);
+        if !object.ok { return object; };
+        key = "field:".concat(String::fromInt(ti.index));
+        fnRes = namedFunction(&key, object.state);
+        return finishApplication(object.extra, fnRes.id, object.steps, [object.value], fnRes.state);
+    };
     if !(p is PackTerm::Call) { return unmodeledProof(extra, state); };
     call = p as PackTerm::Call;
     args = splitTermItems(&penv.baseArena, &extra, call.xs);
@@ -724,7 +732,11 @@ fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, 
         q = p as PackTerm::Quantifier;
         return checkForall(penv, extra, env, q.n, q.gs, q.b, state);
     };
-    if p is PackTerm::Constant || p is PackTerm::Atom {
+    if p is PackTerm::Implies {
+        imp = p as PackTerm::Implies;
+        return checkImplies(penv, extra, env, imp.lhs, imp.rhs, state);
+    };
+    if p is PackTerm::Constant || p is PackTerm::Atom || p is PackTerm::TupleIndex {
         val = proofOperand(penv, extra, env, id, state);
         if !val.ok { return unmodeledProof(val.extra, val.state); };
         tr = proofValue([word("const"), word("bool"), word("true")], val.state);
@@ -765,22 +777,24 @@ fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, 
     return ProofResult { ok: true, extra: right.extra, steps: steps, value: checkStep(relation, left.value, right.value), state: right.state };
 };
 
+fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofResult ~ {
+    imp = splitImpliesParts(&penv.baseArena, &extra, lhs, rhs);
+    let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    for guardId in &imp.guards {
+        prefix = checkForallGuard(penv, env, guardId, prefix);
+        if !prefix.ok { return unmodeledProof(prefix.extra, prefix.state); };
+    };
+    checked = proofCheck(penv, prefix.extra, env, imp.body, prefix.state);
+    if !checked.ok { return checked; };
+    steps = prefix.steps;
+    for s in &checked.steps { steps.push(clone(s)); };
+    steps.push(checked.value);
+    return ProofResult { ok: true, extra: checked.extra, steps: [], value: step("Scoped", [wList(steps)]), state: checked.state };
+};
+
 fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofResult ~ {
     indexName = splitNameValue(&penv.baseArena, &extra, name);
     guardIds = splitTermItems(&penv.baseArena, &extra, guards);
-    if indexName = "$implies" {
-        let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
-        for guardId in &guardIds {
-            prefix = checkForallGuard(penv, env, guardId, prefix);
-            if !prefix.ok { return unmodeledProof(prefix.extra, prefix.state); };
-        };
-        checked = proofCheck(penv, prefix.extra, env, body, prefix.state);
-        if !checked.ok { return checked; };
-        steps = prefix.steps;
-        for s in &checked.steps { steps.push(clone(s)); };
-        steps.push(checked.value);
-        return ProofResult { ok: true, extra: checked.extra, steps: [], value: step("Scoped", [wList(steps)]), state: checked.state };
-    };
     allocated = fresh(state);
     local = -1 - allocated.id;
     kToks = [word("copy"), intToken(local)];

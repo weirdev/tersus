@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::codec::codec { GenericArg, ParamKind, Region, Size, Token, Type, paramKindText, tokenize, boxedClosureKey, renderRegionForName };
 import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta };
-import data::defs::defs { DefEntry };
+import data::defs::defs { DefEntry, FnTraitKind };
 import elaborate::out { quotedName };
 import elaborate::calls { BoundCallInfo };
 import elaborate::state { DeclAttr, fnContractSuffix, fnNameWithContract, intText };
@@ -24,6 +24,7 @@ struct UnitMeta {
     pub traits: List<String>,
     pub traitMethods: HashMap<String, List<String>>,
     pub importedDefs: HashMap<String, DefEntry>,
+    pub fnTraitKinds: HashMap<String, FnTraitKind>,
 };
 impl Clone for UnitMeta { };
 
@@ -45,6 +46,7 @@ fn emptyUnitMeta() -> UnitMeta ~ {
         traits: [],
         traitMethods: HashMap::new(),
         importedDefs: HashMap::new(),
+        fnTraitKinds: HashMap::new(),
     };
 };
 
@@ -70,8 +72,8 @@ impl Clone for LTy { };
 struct Op { pub k: Int, pub l: Int, pub c: String, pub isList: Bool, pub bytes: Bool };
 impl Clone for Op { };
 
-// A step of a place: a field of a constructor, or an element at an operand
-struct Step { pub isField: Bool, pub ctor: String, pub field: String, pub index: Op };
+// A step of a place: a field of a constructor, a tuple element index, or an element at an operand
+struct Step { pub isField: Bool, pub isTuple: Bool, pub tupleIndex: Int, pub ctor: String, pub field: String, pub index: Op };
 impl Clone for Step { };
 
 // An rvalue: k 0 tokens as they are, 1 makedata (name, fields: the tokens after the name), 2 readfield (op, name,
@@ -475,6 +477,26 @@ fn namedType(ls: LowSt, base: String, args: List<Int>) -> LowSt ~ {
     return intern(ls, LTy { name: base, args: args, ..t });
 };
 
+fn tupleTypeLw(ls: LowSt, elems: List<Int>) -> LowSt ~ {
+    text = lwCat("tuple ", intText(size(elems)));
+    for e in &elems { text = lwSp(text, tyText(&ls, e)); };
+    forName = "()";
+    if size(elems) = 1 {
+        forName = lwCat3("(", lwInstanceArgName(&ls, get(&elems, 0)), ",)");
+    } else if size(elems) > 1 {
+        out = "(";
+        i = 0;
+        for e in &elems {
+            if i > 0 { out = lwCat(out, ", "); };
+            out = lwCat(out, lwInstanceArgName(&ls, e));
+            i = i + 1;
+        };
+        forName = lwCat(out, ")");
+    };
+    t = lwBlank(17, text, forName);
+    return intern(ls, LTy { args: elems, ..t });
+};
+
 fn wrapType(ls: LowSt, kind: Int, inner: Int) -> LowSt ~ {
     word = "addr";
     open = "Addr<";
@@ -587,6 +609,11 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
             return intern(ls, LTy { name: rtok, args: [elem], ..bt });
         },
         Type::TUninit { inner: e } => { return fromCodecWrap(ls, 9, e); },
+        Type::TTuple { elems: elems } => {
+            parts = [];
+            for e in elems { ls = fromCodecTy(ls, e); parts.push(ls.ty); };
+            return tupleTypeLw(ls, parts);
+        },
     };
     return ls;
 };
@@ -675,32 +702,13 @@ fn lwHasByte(name: &String, b: Int) -> Bool ~ {
     return false;
 };
 
-// Tuple and a number from 0 to 32 with no leading zero
-fn isTupleBase(base: &String) -> Bool ~ {
-    n = size(base.bytes);
-    if n < 6 || n > 7 { return false; };
-    prefix = "Tuple";
-    for i in 0..5 { if get(base.bytes, i) != get(prefix.bytes, i) { return false; }; };
-    v = 0;
-    for i in 5..n {
-        d = toInt(get(base.bytes, i)) - 48;
-        if d < 0 || d > 9 { return false; };
-        if i = 5 && d = 0 && n > 6 { return false; };
-        v = v * 10 + d;
-    };
-    return v <= 32;
-};
-
-// The types of the parts of a tuple type (Types.tupleParts), or none (ok false)
+// The types of the parts of a tuple type, or none (ok false)
 struct Parts { pub ok: Bool, pub types: List<Int> };
 
 fn tupleParts(ls: &LowSt, t: Int) -> Parts ~ {
     none = Parts { ok: false, types: [] };
-    if t < 0 || t >= size(ls.tys) || lwKind(ls, t) != 4 { return none; };
-    x = get(ls.tys, t);
-    if !isTupleBase(&x.name) { return none; };
-    for a in &x.args { if lwKind(ls, a) = 20 { return none; }; };
-    return Parts { ok: true, types: clone(x.args) };
+    if t < 0 || t >= size(ls.tys) || lwKind(ls, t) != 17 { return none; };
+    return Parts { ok: true, types: clone(get(ls.tys, t).args) };
 };
 
 // The name of the struct a type is
@@ -725,6 +733,14 @@ fn renderTy(ls: &LowSt, t: Int) -> String ~ {
     if k = 12 { return clone(x.name); };
     if k = 13 { return renderForall(ls, &x); };
     if k = 14 { return renderFn(ls, &x); };
+    if k = 17 {
+        if size(x.args) = 0 { return "()"; };
+        if size(x.args) = 1 { return lwCat3("(", renderTy(ls, get(&x.args, 0)), ",)"); };
+        out = "(";
+        i = 0;
+        for a in &x.args { if i > 0 { out = lwCat(out, ", "); }; out = lwCat(out, renderTy(ls, a)); i = i + 1; };
+        return lwCat(out, ")");
+    };
     if k = 15 { return "?"; };
     return clone(x.forName);
 };
@@ -786,6 +802,11 @@ fn defaultTyOnce(ls: LowSt, t: Int) -> LowSt ~ {
     k = x.kind;
     if k = 15 { return simpleType(ls, 0); };
     if k = 4 { return defaultNamed(ls, x); };
+    if k = 17 {
+        elems = [];
+        for a in &x.args { ls = defaultTy(ls, a); elems.push(ls.ty); };
+        return tupleTypeLw(ls, elems);
+    };
     if k = 6 {
         ls = defaultTy(ls, intAt(&x.args, 0));
         return arrayType(ls, ls.ty, clone(x.size));

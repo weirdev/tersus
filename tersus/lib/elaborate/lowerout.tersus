@@ -1,12 +1,11 @@
 import data::arena::arena { reorderArena };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnMeta, Span, fnMetaLine, localKindWord };
-import data::defs::defs { DefKind, DefEntry, defKindTag, defKindFromFnKind, defKindIsType, defKindIsFn, defLine, splitDefPath };
+import data::defs::defs { DefKind, DefEntry, FnTraitKind, defKindTag, defKindFromFnKind, defKindIsType, defKindIsFn, defLine, splitDefPath };
 import data::ast::ast { AstArg, AstAttr, AstAttrArg, AstAttrs, AstArgs, AstBody, AstBounds, AstBuiltin, AstElaborated, AstEntries, AstEntry, AstExpression, AstExpressions, AstFields, AstInterface, AstName, AstNames, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProgram, AstProof, AstProofs, AstRule, AstScheme, AstStatement, AstStatements, AstTermination, AstTraitFns, AstTypes, AstValidation, AstValidations, AstValue, AstValueFields, AstValues, AstVariants };
 import data::reader::reader { entriesAre, entriesAscending, namesAscending, nodeKind, nodeRefs };
 import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::state { intText };
-import elaborate::traits { isFnTraitName };
 import elaborate::lowerstate { BoundedRec, PackLoopRec, GenericRec, EnvRec, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, UnitMeta, fromCodecTy, intAt, lwCat, lwSort, lwTextLess, newLowSt, quote, setTexts, lwSp, tyText };
 import elaborate::lowerbuild { addNode, biOf, bodyOf, builtinOfExpr, definedFunction, exprAt, isFunct, isPrim, statementsList, stmtAt, valOf };
 import elaborate::lower { functionNames, lowerProgram };
@@ -167,6 +166,9 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstExpression::Val { v: v } => { refs.push(4); },
                 AstExpression::Var { n: n } => { refs.push(1); },
                 AstExpression::F { f: f, xs: xs } => { refs.push(6); refs.push(25); },
+                AstExpression::MethodCall { target: target, method: method, args: args } => { refs.push(6); refs.push(1); refs.push(25); },
+                AstExpression::TupleLit { xs: xs } => { refs.push(25); },
+                AstExpression::TupleIndex { target: target, index: index } => { refs.push(6); },
                 AstExpression::IfExpr { c: c, a: a, b: b } => { refs.push(6); refs.push(6); refs.push(6); },
                 AstExpression::BlockExpr { xs: xs, e: e } => { refs.push(24); refs.push(6); },
                 AstExpression::Ascribed { e: e, ty: ty } => { refs.push(6); refs.push(2); },
@@ -195,6 +197,8 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstProof::ATerm { n: n } => { refs.push(1); },
                 AstProof::CTerm { v: v } => { refs.push(4); },
                 AstProof::Forall { n: n, gs: gs, b: b } => { refs.push(1); refs.push(27); refs.push(9); },
+                AstProof::Implies { lhs: lhs, rhs: rhs } => { refs.push(9); refs.push(9); },
+                AstProof::TupleIndex { target: target, index: index } => { refs.push(9); },
                 AstProof::BVar { n: n } => { refs.push(1); },
                 AstProof::OldTerm { n: n } => { refs.push(1); },
             };
@@ -224,7 +228,7 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
                 AstStatement::Block { xs: xs } => { refs.push(24); },
                 AstStatement::If { e: e, a: a, b: b } => { refs.push(6); refs.push(24); refs.push(24); },
                 AstStatement::While { e: e, vs: vs, t: t, xs: xs } => { refs.push(6); refs.push(26); refs.push(20); refs.push(24); },
-                AstStatement::TraitDef { n: n, ps: ps, fs: fs } => { refs.push(1); refs.push(22); refs.push(33); },
+                AstStatement::TraitDef { n: n, ps: ps, fs: fs, fnKind: fnKind } => { refs.push(1); refs.push(22); refs.push(33); },
                 AstStatement::ImplDef { traitName: traitName, args: args, n: n, ty: ty, bs: bs, xs: xs } => { refs.push(19); refs.push(32); refs.push(1); refs.push(2); refs.push(34); refs.push(24); },
                 AstStatement::BoundedDef { bs: bs, s: s } => { refs.push(34); refs.push(11); },
                 AstStatement::Mark { line: line, col: col } => {  },
@@ -640,7 +644,7 @@ fn ensureOwnerRef(drafts: &mut List<UnitDefDraft>, seen: &mut HashSet<String>, k
     };
     knownNames.insert(clone(name));
     return addUnitDraft(drafts, seen, UnitDefDraft {
-        entry: DefEntry { id: 0 - 1, kind: DefKind::Other, canonicalName: clone(name), displayName: clone(name), pkg: "", modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+        entry: DefEntry { id: 0 - 1, kind: DefKind::Other, canonicalName: clone(name), displayName: clone(name), pkg: "", modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false, fnTraitKind: Option::None },
         ownerName: "", traitName: "", targetName: "",
     });
 };
@@ -664,14 +668,14 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>) -> UnitDefs ~ {
         isGh = HashSet::contains(&ls.ghostTypes, &n);
         knownNames.insert(clone(n));
         d0 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: false, isCovered: false },
+            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: false, isCovered: false, fnTraitKind: Option::None },
             ownerName: "", traitName: "", targetName: "",
         });
         if !td.isStruct {
             for vn in &td.variants {
                 vp = splitDefPath(vn, pkg, modu, "");
                 d1 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-                    entry: DefEntry { id: 0 - 1, kind: DefKind::Variant, canonicalName: clone(vn), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: isGh, isGeneric: false, isCovered: false },
+                    entry: DefEntry { id: 0 - 1, kind: DefKind::Variant, canonicalName: clone(vn), displayName: vp.displayName, pkg: vp.pkg, modu: vp.modu, fileStem: vp.fileStem, span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: isGh, isGeneric: false, isCovered: false, fnTraitKind: Option::None },
                     ownerName: clone(n), traitName: "", targetName: "",
                 });
             };
@@ -686,24 +690,27 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>) -> UnitDefs ~ {
         isGh = HashSet::contains(&ls.ghostTypes, &n);
         knownNames.insert(clone(n));
         d2 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: true, isCovered: false },
+            entry: DefEntry { id: 0 - 1, kind: kind, canonicalName: clone(n), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: isGh, isGeneric: true, isCovered: false, fnTraitKind: Option::None },
             ownerName: "", traitName: "", targetName: "",
         });
     };
     for tn in lwSort(clone(ls.unitMeta.traits)) {
-        tkind = if isFnTraitName(&tn) { DefKind::FnTrait } else { DefKind::Trait };
+        hasFnK = HashMap::contains(&ls.unitMeta.fnTraitKinds, &tn);
+        let fnK: Option<FnTraitKind> = Option::None;
+        if hasFnK { fnK = Option::Some { value: HashMap::lookup(&ls.unitMeta.fnTraitKinds, &tn, FnTraitKind::Fn) }; };
+        tkind = if hasFnK { DefKind::FnTrait } else { DefKind::Trait };
         p = splitDefPath(&tn, pkg, modu, "");
         sp = HashMap::lookup(&ls.unitMeta.declSpans, &tn, Span { line: 0, col: 0 });
         attrs = HashMap::lookup(&ls.unitMeta.declAttrs, &tn, []);
         knownNames.insert(clone(tn));
         d3 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-            entry: DefEntry { id: 0 - 1, kind: tkind, canonicalName: clone(tn), displayName: p.displayName, pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: false, isGeneric: false, isCovered: false },
+            entry: DefEntry { id: 0 - 1, kind: tkind, canonicalName: clone(tn), displayName: p.displayName, pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: sp, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: attrs, isGhost: false, isGeneric: false, isCovered: false, fnTraitKind: fnK },
             ownerName: "", traitName: "", targetName: "",
         });
         for mn in lwSort(HashMap::lookup(&ls.unitMeta.traitMethods, &tn, [])) {
             mcan = lwCat(lwCat(clone(tn), "::"), &mn);
             d4 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-                entry: DefEntry { id: 0 - 1, kind: DefKind::TraitMethod, canonicalName: mcan, displayName: clone(mn), pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+                entry: DefEntry { id: 0 - 1, kind: DefKind::TraitMethod, canonicalName: mcan, displayName: clone(mn), pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false, fnTraitKind: Option::None },
                 ownerName: "", traitName: clone(tn), targetName: "",
             });
         };
@@ -725,7 +732,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>) -> UnitDefs ~ {
             r1 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &traitN);
             r2 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &targetN);
             d5 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-                entry: DefEntry { id: 0 - 1, kind: fkind, canonicalName: clone((*f).name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: Span { line: (*f).meta.spanLine, col: (*f).meta.spanCol }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: extSym, attrs: clone((*f).meta.attrs), isGhost: isGh, isGeneric: isGen, isCovered: (*f).meta.isCovered },
+                entry: DefEntry { id: 0 - 1, kind: fkind, canonicalName: clone((*f).name), displayName: p.displayName, pkg: p.pkg, modu: p.modu, fileStem: p.fileStem, span: Span { line: (*f).meta.spanLine, col: (*f).meta.spanCol }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: extSym, attrs: clone((*f).meta.attrs), isGhost: isGh, isGeneric: isGen, isCovered: (*f).meta.isCovered, fnTraitKind: Option::None },
                 ownerName: ownerN, traitName: traitN, targetName: targetN,
             });
         };
@@ -736,7 +743,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>) -> UnitDefs ~ {
             r3 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &(*bc).traitName);
             r4 = ensureImportedRef(&mut drafts, &mut seen, &mut knownNames, &ls.unitMeta.importedDefs, &(*bc).stubName);
             d6 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
-                entry: DefEntry { id: 0 - 1, kind: DefKind::BoundCall, canonicalName: clone(bk), displayName: clone((*bc).method), pkg: clone((*bc).param), modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false },
+                entry: DefEntry { id: 0 - 1, kind: DefKind::BoundCall, canonicalName: clone(bk), displayName: clone((*bc).method), pkg: clone((*bc).param), modu: "", fileStem: "", span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: "", attrs: [], isGhost: false, isGeneric: false, isCovered: false, fnTraitKind: Option::None },
                 ownerName: "", traitName: clone((*bc).traitName), targetName: clone((*bc).stubName),
             });
         };

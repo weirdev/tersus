@@ -177,7 +177,10 @@ fn pushName(out: List<FieldName>, n: &FieldName) -> List<FieldName> ~ {
     out.push(clone(n)); return out;
 };
 fn stepNames(out: List<FieldName>, steps: &List<RefStep>) -> List<FieldName> ~ {
-    for s in steps { if s is RefStep::Field { f = s as RefStep::Field; out.push(FieldName { ctor: clone(f.ctor), field: clone(f.field) }); }; };
+    for s in steps {
+        if s is RefStep::Field { f = s as RefStep::Field; out.push(FieldName { ctor: clone(f.ctor), field: clone(f.field) }); };
+        if s is RefStep::TupleIndex { out.push(FieldName { ctor: "$tuple", field: String::fromInt((s as RefStep::TupleIndex).index) }); };
+    };
     return out;
 };
 fn statementNames(out: List<FieldName>, f: &Function) -> List<FieldName> ~ {
@@ -190,6 +193,8 @@ fn statementNames(out: List<FieldName>, f: &Function) -> List<FieldName> ~ {
             if st is Statement::AssignRef { rv = clone((st as Statement::AssignRef).rv); };
             if rv is Rvalue::ReadField { r = rv as Rvalue::ReadField; out.push(FieldName { ctor: clone(r.name), field: clone(r.field) }); };
             if rv is Rvalue::TakeField { r = rv as Rvalue::TakeField; out.push(FieldName { ctor: clone(r.name), field: clone(r.field) }); };
+            if rv is Rvalue::TupleIndex { out.push(FieldName { ctor: "$tuple", field: String::fromInt((rv as Rvalue::TupleIndex).index) }); };
+            if rv is Rvalue::TakeTupleIndex { out.push(FieldName { ctor: "$tuple", field: String::fromInt((rv as Rvalue::TakeTupleIndex).index) }); };
             if rv is Rvalue::Borrow { out = stepNames(out, (rv as Rvalue::Borrow).steps); };
         };
     }; };
@@ -341,11 +346,14 @@ fn roles(rv: &Rvalue) -> List<RoleOperand> ~ {
         Rvalue::Unbox { o: o } => { out.push(role(clone(o), true)); },
         Rvalue::Unsize { o: o } => { out.push(role(clone(o), true)); },
         Rvalue::MakeData { name: name, fields: fields, values: values } => { for o in values { out.push(role(clone(o), true)); }; },
+        Rvalue::MakeTuple { values: values } => { for o in values { out.push(role(clone(o), true)); }; },
         Rvalue::ReadField { o: o, name: name, field: field } => { out.push(role(clone(o), false)); },
+        Rvalue::TupleIndex { o: o, index: index } => { out.push(role(clone(o), false)); },
         Rvalue::IsVariant { o: o, name: name } => { out.push(role(clone(o), false)); },
         Rvalue::AsVariant { o: o, name: name } => { out.push(role(clone(o), true)); },
         Rvalue::Copy { o: o } => { out.push(role(clone(o), false)); },
         Rvalue::TakeField { local: l, name: name, field: field } => { out.push(role(Operand::Copy { local: l }, false)); },
+        Rvalue::TakeTupleIndex { local: l, index: index } => { out.push(role(Operand::Copy { local: l }, false)); },
         Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => {
             out.push(role(Operand::Copy { local: root }, false));
             for step in steps { if step is RefStep::Index { out.push(role(clone((step as RefStep::Index).o), false)); }; };
@@ -573,6 +581,10 @@ fn needsDropSeen(p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
     if t is Type::TBox || t is Type::TBoxedClosure { return true; };
     if t is Type::TList { return true; };
     if t is Type::TArray { return needsDropSeen(p, Box::unbox((t as Type::TArray).elem), seen); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if needsDropSeen(p, e, clone(seen)) { return true; }; };
+        return false;
+    };
     if t is Type::TNamed {
         if isStorageBoxType(p, t) || isStorageListType(p, t) {
             rk = storageRegionKind(t);
@@ -617,6 +629,14 @@ fn stepsType(p: &Program, start: &Type, steps: &List<RefStep>) -> Type ~ {
             f = step as RefStep::Field; result = Type::TInt;
             for field in fieldsOf(p, f.ctor) { if field.name = f.field { result = clone(field.ty); }; };
             ty = result;
+        } else if step is RefStep::TupleIndex {
+            idx = (step as RefStep::TupleIndex).index;
+            result = Type::TInt;
+            if ty is Type::TTuple {
+                es = (ty as Type::TTuple).elems;
+                if idx >= 0 && idx < size(&es) { result = clone(get(&es, idx)); };
+            };
+            ty = result;
         } else {
             result = Type::TInt;
             if ty is Type::TList { result = clone(Box::unbox((ty as Type::TList).elem)); };
@@ -639,12 +659,13 @@ fn stepsType(p: &Program, start: &Type, steps: &List<RefStep>) -> Type ~ {
     return ty;
 };
 fn isProjection(rv: &Rvalue) -> Bool {
-    if rv is Rvalue::ReadField || rv is Rvalue::Deref { return true; };
+    if rv is Rvalue::ReadField || rv is Rvalue::TupleIndex || rv is Rvalue::Deref { return true; };
     if rv is Rvalue::ListOp { op = (rv as Rvalue::ListOp).op; return op is MirIntrinsic::First || op is MirIntrinsic::Last || op is MirIntrinsic::Get || op is MirIntrinsic::AddrGet || op is MirIntrinsic::UninitGet; };
     return false;
 };
 fn projectionSource(rv: &Rvalue) -> Int ~ {
     if rv is Rvalue::ReadField { return operandLocal((rv as Rvalue::ReadField).o); };
+    if rv is Rvalue::TupleIndex { return operandLocal((rv as Rvalue::TupleIndex).o); };
     if rv is Rvalue::Deref { return operandLocal((rv as Rvalue::Deref).o); };
     if rv is Rvalue::ListOp && size((rv as Rvalue::ListOp).args) > 0 { return operandLocal(get((rv as Rvalue::ListOp).args, 0)); };
     return 0 - 1;
@@ -652,6 +673,9 @@ fn projectionSource(rv: &Rvalue) -> Int ~ {
 fn borrowKey(names: &List<FieldName>, root: Int, steps: &List<RefStep>) -> Key ~ {
     if size(steps) > 0 && get(steps, 0) is RefStep::Field {
         f = get(steps, 0) as RefStep::Field; return fieldKey(names, root, f.ctor, f.field);
+    };
+    if size(steps) > 0 && get(steps, 0) is RefStep::TupleIndex {
+        return fieldKey(names, root, "$tuple", String::fromInt((get(steps, 0) as RefStep::TupleIndex).index));
     };
     return whole(root);
 };
@@ -720,6 +744,10 @@ fn emptyOwnIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
 fn typeNeedsDropStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
     if t is Type::TBox || t is Type::TBoxedClosure || t is Type::TList { return true; };
     if t is Type::TArray { return typeNeedsDropStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if typeNeedsDropStep(p, ctorOwner, flags, e) { return true; }; };
+        return false;
+    };
     if t is Type::TNamed {
         n = t as Type::TNamed;
         if isStorageBox(p, &n.base) && size(n.args) = 1 { return true; };
@@ -751,6 +779,10 @@ fn typeHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bo
     if t is Type::TList { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TList).elem)); };
     if t is Type::TBox { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TBox).inner)); };
     if t is Type::TArray { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if typeHasRefStep(p, ctorOwner, flags, e) { return true; }; };
+        return false;
+    };
     if t is Type::TNamed {
         n = t as Type::TNamed;
         if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
@@ -793,6 +825,10 @@ fn holdsOwnDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     if t is Type::TList { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TList).elem)); };
     if t is Type::TBox { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TBox).inner)); };
     if t is Type::TAddr { return holdsOwnDropFast(p, ix, Box::unbox((t as Type::TAddr).inner)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if holdsOwnDropFast(p, ix, e) { return true; }; };
+        return false;
+    };
     if t is Type::TNamed {
         n = t as Type::TNamed;
         if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
