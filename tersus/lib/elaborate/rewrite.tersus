@@ -539,6 +539,31 @@ fn canonImplMethod(rw: Rw, s: Int, canonOwner: &String, canonTrait: &String) -> 
     return rw;
 };
 
+fn renderAstTraitSpec(nodes: &List<AstNode>, canonTrait: &String, argsNode: Int) -> String ~ {
+    if size(canonTrait.bytes) = 0 || canonTrait.startsWith("Fn$") || canonTrait.startsWith("FnMut$") || canonTrait.startsWith("FnOnce$") { return clone(canonTrait); };
+    items = listItems(nodes, argsNode);
+    if size(&items) = 0 { return clone(canonTrait); };
+    parts = [];
+    for id in &items {
+        node = nodeIn(nodes, id);
+        if node is AstNode::Arg {
+            ag = (node as AstNode::Arg).value;
+            if ag is AstArg::ArgType {
+                tn = nodeIn(nodes, (ag as AstArg::ArgType).t);
+                if tn is AstNode::Type { ty = (tn as AstNode::Type).value; parts.push(renderTypeForName(&ty, size(nodes))); };
+            } else if ag is AstArg::ArgSize {
+                sn = nodeIn(nodes, (ag as AstArg::ArgSize).s);
+                if sn is AstNode::Size { sv = (sn as AstNode::Size).value; parts.push(renderSizeForName(&sv)); };
+            } else if ag is AstArg::ArgRegion {
+                rn = nodeIn(nodes, (ag as AstArg::ArgRegion).r);
+                if rn is AstNode::Region { rv = (rn as AstNode::Region).value; parts.push(renderRegionForName(&rv)); };
+            };
+        };
+    };
+    if size(&parts) = 0 { return clone(canonTrait); };
+    return catStrings(catStrings(catStrings(clone(canonTrait), "<"), joinWith(&parts, ", ")), ">");
+};
+
 fn canonImpl(rw: Rw, s: Int) -> Rw ~ {
     stmt = statementOf(&rw.nodes, s);
     if !(stmt is AstStatement::ImplDef) { return rw; };
@@ -551,6 +576,7 @@ fn canonImpl(rw: Rw, s: Int) -> Rw ~ {
         canonTrait = nameText(&rw.nodes, tn);
     };
     rw = rwArgsAt(rw, a.args);
+    canonTraitSpec = renderAstTraitSpec(&rw.nodes, &canonTrait, a.args);
     owner = nameText(&rw.nodes, a.n);
     canonOwner = renameNamed(&rw.cn, &owner);
     rw = setNameAt(rw, a.n, clone(canonOwner));
@@ -567,9 +593,9 @@ fn canonImpl(rw: Rw, s: Int) -> Rw ~ {
             gn = (fs as AstStatement::GhostFnDef).n;
             gname = nameText(&rw.nodes, gn);
             gpart = implFunctionPart(&gname);
-            rw = setNameAt(rw, gn, implFunctionName(&canonOwner, &canonTrait, &gpart));
+            rw = setNameAt(rw, gn, implFunctionName(&canonOwner, &canonTraitSpec, &gpart));
         } else {
-            rw = canonImplMethod(rw, targetF, &canonOwner, &canonTrait);
+            rw = canonImplMethod(rw, targetF, &canonOwner, &canonTraitSpec);
         };
     };
     return rw;
@@ -776,11 +802,15 @@ fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
         rw = setNameAt(rw, n, clone(rwTrait));
     };
     rw = rwArgsAt(rw, a.args);
+    rawTraitSpec = renderAstTraitSpec(&rw.nodes, &rwTrait, a.args);
+    rts = rewriteTraitSpec(&rw.m, &rawTraitSpec);
+    if !rts.ok { return rwFail(rw, rts.text); };
+    rwTraitSpec = rts.text;
     rw = rwNamedAt(rw, a.n);
     rwOwner = nameText(&rw.nodes, a.n);
     rw = rwTypeAt(rw, a.ty);
     rw = rwBoundsAt(rw, a.bs);
-    for s in listItems(&rw.nodes, a.xs) { rw = rwImplMethod(rw, s, &rwOwner, &rwTrait); };
+    for s in listItems(&rw.nodes, a.xs) { rw = rwImplMethod(rw, s, &rwOwner, &rwTraitSpec); };
     return rw;
 };
 
@@ -1118,32 +1148,173 @@ fn functionTarget(m: &Maps, bound: &HashSet<String>, name: &String) -> Txt ~ {
         return txt(HashMap::lookup(&m.fns, name, ""), true);
     };
     if colons && HashMap::contains(&m.potentialFns, name) { return txtFail(uncovered("function", name, &m.potentialFns)); };
+    if colons && name != "Box::new" && name != "Box::unbox" {
+        at = colonsAt(name);
+        if at > 0 && at + 2 < size(name.bytes) {
+            lhs = name.slice(0, at);
+            rhs = name.slice(at + 2, size(name.bytes));
+            if HashMap::contains(&m.types, &lhs) {
+                tt = HashMap::lookup(&m.types, &lhs, TypeTarget { name: "", variant: false });
+                if !tt.variant && size(tt.name.bytes) > 0 {
+                    return txt(catStrings(catStrings(tt.name, "::"), &rhs), true);
+                };
+            };
+        };
+    };
     return txt(clone(name), false);
 };
 
-// Rewrite user-written UFCS path syntax `<Owner>::f` or `<Owner as Trait>::f` in expressions.
+// Rewrite user-written UFCS path syntax `<Owner>::f` or `<Owner as Trait<Args>>::f` in expressions.
 fn ufcsSep(s: &String) -> Int ~ {
     n = size(s.bytes);
     i = 0;
-    while i + 4 <= n [{ affirm i >= 0; affirm n = size(s.bytes); }] shrinks n - i {
+    while i + 4 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
         if get(s.bytes, i) = toByte(32) && get(s.bytes, i + 1) = toByte(97) && get(s.bytes, i + 2) = toByte(115) && get(s.bytes, i + 3) = toByte(32) { return i; };
         i = i + 1;
     };
     return 0 - 1;
 };
 
+fn trimSpecSpaces(s: String) -> String ~ {
+    n = size(s.bytes);
+    lo = 0;
+    while lo < n && get(&s.bytes, lo) = toByte(32) [{ affirm lo >= 0; affirm lo <= n; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && get(&s.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= n; }] shrinks hi - lo { hi = hi - 1; };
+    return s.slice(lo, hi);
+};
+
+fn splitSpecArgs(s: &String) -> List<String> ~ {
+    out = [];
+    n = size(s.bytes);
+    depth = 0;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        b = get(&s.bytes, i);
+        if b = toByte(60) || b = toByte(40) { depth = depth + 1; }
+        else if (b = toByte(62) || b = toByte(41)) && depth > 0 { depth = depth - 1; }
+        else if b = toByte(44) && depth = 0 {
+            out.push(trimSpecSpaces(s.slice(start, i)));
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if start <= n { out.push(trimSpecSpaces(s.slice(start, n))); };
+    return out;
+};
+
+fn findUfcsClose(name: &String) -> Int ~ {
+    n = size(name.bytes);
+    if n = 0 || get(&name.bytes, 0) != toByte(60) { return 0 - 1; };
+    depth = 1;
+    i = 1;
+    while i < n [{ affirm i >= 1; affirm i <= n; }] shrinks n - i {
+        b = get(&name.bytes, i);
+        if b = toByte(60) { depth = depth + 1; }
+        else if b = toByte(62) {
+            depth = depth - 1;
+            if depth = 0 { return i; };
+        };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fn rewriteTypeInSpec(m: &Maps, s: &String) -> Txt ~ {
+    n = size(s.bytes);
+    if n > 5 && s.slice(0, 5) = "&mut " {
+        inner = s.slice(5, n);
+        ri = rewriteTypeInSpec(m, &inner);
+        if !ri.ok { return ri; };
+        return txt(catStrings("&mut ", ri.text), ri.changed);
+    };
+    if n > 1 && get(&s.bytes, 0) = toByte(38) {
+        inner = s.slice(1, n);
+        ri = rewriteTypeInSpec(m, &inner);
+        if !ri.ok { return ri; };
+        return txt(catStrings("&", ri.text), ri.changed);
+    };
+    if n >= 2 && get(&s.bytes, 0) = toByte(40) && get(&s.bytes, n - 1) = toByte(41) {
+        if n = 2 { return txt("()", false); };
+        inner = s.slice(1, n - 1);
+        parts = splitSpecArgs(&inner);
+        out = [];
+        changed = false;
+        for a in &parts {
+            if size(a.bytes) > 0 {
+                ra = rewriteTypeInSpec(m, a);
+                if !ra.ok { return ra; };
+                if ra.changed { changed = true; };
+                out.push(ra.text);
+            };
+        };
+        if size(&out) = 1 { return txt(catStrings(catStrings("(", get(&out, 0)), ",)"), changed); };
+        return txt(catStrings(catStrings("(", joinWith(&out, ", ")), ")"), changed);
+    };
+    if n > 0 && get(&s.bytes, 0) = toByte(39) { return txt(clone(s), false); };
+    lt = indexOfByte(s, 60);
+    if lt < 0 || n = 0 || lt > n || lt + 1 > n - 1 || get(&s.bytes, n - 1) != toByte(62) {
+        none = HashSet::new();
+        return namedString(m, &none, s);
+    };
+    none = HashSet::new();
+    base = s.slice(0, lt);
+    rb = namedString(m, &none, &base);
+    if !rb.ok { return rb; };
+    inner = s.slice(lt + 1, n - 1);
+    parts = splitSpecArgs(&inner);
+    out = [];
+    changed = rb.changed;
+    for a in &parts {
+        ra = rewriteTypeInSpec(m, a);
+        if !ra.ok { return ra; };
+        if ra.changed { changed = true; };
+        out.push(ra.text);
+    };
+    return txt(catStrings(catStrings(catStrings(rb.text, "<"), joinWith(&out, ", ")), ">"), changed);
+};
+
+fn rewriteTraitSpec(m: &Maps, spec: &String) -> Txt ~ {
+    lt = indexOfByte(spec, 60);
+    n = size(spec.bytes);
+    if lt < 0 || n = 0 || lt > n || lt + 1 > n - 1 || get(&spec.bytes, n - 1) != toByte(62) {
+        t = traitTarget(m, spec);
+        return txt(clone(t), t != clone(spec));
+    };
+    base = spec.slice(0, lt);
+    tb = traitTarget(m, &base);
+    inner = spec.slice(lt + 1, n - 1);
+    parts = splitSpecArgs(&inner);
+    out = [];
+    changed = tb != base;
+    for a in &parts {
+        ra = rewriteTypeInSpec(m, a);
+        if !ra.ok { return ra; };
+        if ra.changed { changed = true; };
+        out.push(ra.text);
+    };
+    return txt(catStrings(catStrings(catStrings(tb, "<"), joinWith(&out, ", ")), ">"), changed);
+};
+
 fn implFull(m: &Maps, name: &String) -> Txt ~ {
     if size(name.bytes) < 1 || !startsWithByte(name, 60) { return txt(clone(name), false); };
-    close = indexOfByte(name, 62);
-    inside = if close >= 1 && close <= size(name.bytes) { name.slice(1, close) } else { name.slice(1, size(name.bytes)) };
-    method = if close >= 0 && close + 3 <= size(name.bytes) { name.slice(close + 3, size(name.bytes)) } else { "" };
+    close = findUfcsClose(name);
+    if close < 1 || close + 3 > size(name.bytes) { return txt(clone(name), false); };
+    inside = name.slice(1, close);
+    method = name.slice(close + 3, size(name.bytes));
     sep = ufcsSep(&inside);
-    rawOwner = if sep >= 0 && sep + 4 <= size(inside.bytes) { inside.slice(0, sep) } else { clone(inside) };
+    rawOwner = if sep >= 0 && sep <= size(inside.bytes) { inside.slice(0, sep) } else { clone(inside) };
     rawTrait = if sep >= 0 && sep + 4 <= size(inside.bytes) { inside.slice(sep + 4, size(inside.bytes)) } else { "" };
     none = HashSet::new();
     owner = namedString(m, &none, &rawOwner);
     if !owner.ok { return owner; };
-    traitName = if size(&rawTrait.bytes) > 0 { traitTarget(m, &rawTrait) } else { "" };
+    traitName = "";
+    if size(&rawTrait.bytes) > 0 {
+        rt = rewriteTraitSpec(m, &rawTrait);
+        if !rt.ok { return rt; };
+        traitName = rt.text;
+    };
     full = implFunctionName(&owner.text, &traitName, &method);
     return txt(clone(full), full != clone(name));
 };

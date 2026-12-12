@@ -11,7 +11,7 @@ import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitNa
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
 import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
-import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, fnTraitKindOf, implFunctionName, isClosureExpr, isClosureValue, ownerOfValue, pairKey, ownerThroughTrait, primitiveTraitCall, resolveAssociated, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitFnNamed, traitFnOf, traitOwner };
+import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     return St { te: TE { node: node, types: [t] }, ..st };
@@ -46,6 +46,20 @@ fn inferAll(st: St, args: &List<Int>) -> St ~ {
 };
 
 // A list-typed parameter gives its type to an argument that writes out a list (inferArg)
+fn isExpectedConvertCall(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        if size(listItems(&st.nodes, mc.args)) != 0 { return false; };
+        mname = nameText(&st.nodes, mc.method);
+        return mname = "into" || mname = "asRef" || mname = "asMut";
+    };
+    c = callOf(st, e);
+    if !c.ok || size(&c.args) != 1 || !isVar(st, c.head) { return false; };
+    fname = varName(st, c.head);
+    return fname = ".into" || fname = ".asRef" || fname = ".asMut";
+};
+
 fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
     f = tyAt(st, ft);
     params = [];
@@ -55,8 +69,11 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
     i = 0;
     while i < size(args) [{ affirm i >= 0; affirm size(params) = size(args); }] ~ {
         a = get(args, i);
-        p = unrefOf(st, get(params, i));
-        if isListTy(st, p) && literalContext(st, a) {
+        rawP = get(params, i);
+        p = unrefOf(st, rawP);
+        if isExpectedConvertCall(&st, a) {
+            st = inferExpected(st, "expression result", rawP, a, false);
+        } else if isListTy(st, p) && literalContext(st, a) {
             c = callOf(&st, a);
             if pushOnValue(&st, &c) {
                 st = routePush(st, &c, p);
@@ -156,6 +173,119 @@ fn inferExpected(st: St, context: String, wanted: Int, e: Int, returning: Bool) 
     return captureExpression(st, &value);
 };
 
+fn convertTraitName(st: &St, short: &String, canon: &String) -> String ~ {
+    if HashMap::contains(&st.traitFns, canon) { return clone(canon); };
+    if HashMap::contains(&st.traitFns, short) { return clone(short); };
+    return "";
+};
+
+fn tryExpectedInto(st: St, recv: TE, srcVal: Int, target: Int) -> St ~ {
+    intoTr = convertTraitName(&st, "Into", "std$core$convert$Into");
+    if size(intoTr.bytes) > 0 {
+        wantTarget = [target];
+        st = traitArgumentsMatching(st, clone(intoTr), srcVal, &wantTarget);
+        if st.status != 0 { return st; };
+        if st.ok && size(&st.te.types) = 1 && sameTy(&st, resolve(&st, teHead(&st.te)), target) && size(&st.names) > 0 {
+            spec = firstText(&st.names);
+            st = ownerOfValue(st, "into", srcVal);
+            if st.status != 0 { return st; };
+            srcOwner = firstText(&st.names);
+            callArgs = [recv];
+            st = callResolved(st, implFunctionName(&srcOwner, &spec, "into"), &callArgs);
+            return St { ok: true, ..st };
+        };
+    };
+    fromTr = convertTraitName(&st, "From", "std$core$convert$From");
+    if size(fromTr.bytes) > 0 {
+        wantSrc = [srcVal];
+        st = traitArgumentsMatching(st, clone(fromTr), target, &wantSrc);
+        if st.status != 0 { return st; };
+        if st.ok && size(&st.te.types) = 1 && sameTy(&st, resolve(&st, teHead(&st.te)), srcVal) && size(&st.names) > 0 {
+            spec = firstText(&st.names);
+            st = ownerOfValue(st, "from", target);
+            if st.status != 0 { return st; };
+            targetOwner = firstText(&st.names);
+            callArgs = [recv];
+            st = callResolved(st, implFunctionName(&targetOwner, &spec, "from"), &callArgs);
+            return St { ok: true, ..st };
+        };
+    };
+    return St { ok: false, ..st };
+};
+
+fn tryExpectedAsRef(st: St, recv: TE, srcRaw: Int, srcVal: Int, target: Int, isMut: Bool) -> St ~ {
+    wantKind = if isMut { 11 } else { 10 };
+    if kindOf(&st, target) != wantKind { return St { ok: false, ..st }; };
+    innerTarget = resolve(&st, argAt(&st, target, 0));
+    if kindOf(&st, innerTarget) = 15 { return St { ok: false, ..st }; };
+    tr = if isMut { convertTraitName(&st, "AsMut", "std$core$convert$AsMut") } else { convertTraitName(&st, "AsRef", "std$core$convert$AsRef") };
+    if size(tr.bytes) = 0 { return St { ok: false, ..st }; };
+    wantInner = [innerTarget];
+    st = traitArgumentsMatching(st, clone(tr), srcVal, &wantInner);
+    if st.status != 0 { return st; };
+    if st.ok && size(&st.te.types) = 1 && sameTy(&st, resolve(&st, teHead(&st.te)), innerTarget) && size(&st.names) > 0 {
+        spec = firstText(&st.names);
+        mname = if isMut { "asMut" } else { "asRef" };
+        st = ownerOfValue(st, mname, srcVal);
+        if st.status != 0 { return st; };
+        srcOwner = firstText(&st.names);
+        recvArg = recv;
+        if isMut && kindOf(&st, srcRaw) != 11 {
+            if kindOf(&st, srcRaw) = 10 { return fail(st, "Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"); };
+            st = requireBorrowPlace(st, recvArg.node);
+            if st.status != 0 { return st; };
+            st = borrowTypedPlace(st, true, recvArg.node, recvArg);
+            if st.status != 0 { return st; };
+            recvArg = clone(st.te);
+        } else if !isMut && kindOf(&st, srcRaw) != 10 && kindOf(&st, srcRaw) != 11 {
+            st = requireBorrowPlace(st, recvArg.node);
+            if st.status != 0 { return st; };
+            st = borrowTypedPlace(st, false, recvArg.node, recvArg);
+            if st.status != 0 { return st; };
+            recvArg = clone(st.te);
+        };
+        callArgs = [recvArg];
+        st = callResolved(st, implFunctionName(&srcOwner, &spec, mname), &callArgs);
+        return St { ok: true, ..st };
+    };
+    return St { ok: false, ..st };
+};
+
+fn tryExpectedConversion(st: St, e: Int, c: &Call, wanted: Int) -> St ~ {
+    fname = "";
+    recvNode = 0 - 1;
+    ex = exprOf(st, e);
+    if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        if size(listItems(&st.nodes, mc.args)) = 0 {
+            mname = nameText(&st.nodes, mc.method);
+            if mname = "into" || mname = "asRef" || mname = "asMut" {
+                fname = catStrings(".", mname);
+                recvNode = mc.target;
+            };
+        };
+    } else if c.ok && size(&c.args) = 1 && isVar(st, c.head) {
+        vn = varName(st, c.head);
+        if vn = ".into" || vn = ".asRef" || vn = ".asMut" {
+            fname = vn;
+            recvNode = get(&c.args, 0);
+        };
+    };
+    if recvNode < 0 { return St { ok: false, ..st }; };
+    st = zonk(st, wanted);
+    target = st.ty;
+    if kindOf(&st, target) = 15 { return St { ok: false, ..st }; };
+    st = inferExpr(st, recvNode);
+    if st.status != 0 { return st; };
+    recv = clone(st.te);
+    st = zonk(st, teHead(&recv));
+    srcRaw = st.ty;
+    srcVal = unrefOf(&st, srcRaw);
+    if kindOf(&st, srcVal) = 15 { return St { ok: false, ..st }; };
+    if fname = ".into" { return tryExpectedInto(st, recv, srcVal, target); };
+    return tryExpectedAsRef(st, recv, srcRaw, srcVal, target, fname = ".asMut");
+};
+
 fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bool) -> St ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::IfExpr {
@@ -182,6 +312,14 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         st = inferExpected(st, "argument 1 of push", wanted, get(c.args, 0), false);
         if st.status != 0 { return st; };
         return pushOnto(st, c.head, wanted, clone(st.te), get(c.args, 1));
+    };
+    st = tryExpectedConversion(st, e, &c, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        arg = clone(st.te);
+        st = expect(st, context, wanted, teHead(&arg));
+        if st.status != 0 { return st; };
+        return St { te: withResultType(&st, &arg, wanted), ..st };
     };
     if isListTy(st, wanted) && pushOnValue(&st, &c) { st = routePush(st, &c, wanted); } else { st = inferExpr(st, e); };
     if st.status != 0 { return st; };
@@ -1505,7 +1643,9 @@ fn awaitCall(st: St, inner: Int) -> St ~ {
     } else {
         return typeError(st, catStrings(render(st, futTy), " does not implement Future<T>"));
     };
-    pollFn = implFunctionName(&owner, &futureProto, "poll");
+    futureSpecs = implSpecsOf(&st, &futureProto, &owner);
+    futureSpec = if size(&futureSpecs) > 0 { clone(get(&futureSpecs, 0)) } else { clone(futureProto) };
+    pollFn = implFunctionName(&owner, &futureSpec, "poll");
     st = addTy(st, Ty { kind: 11, name: "", args: [futTy], n: 0, flag: false, sizes: [], types: [] });
     selfMutTy = st.ty;
     st = namedTy(st, clone(ctxProto), []);
@@ -1735,7 +1875,9 @@ fn derefStepExpr(st: St, te: TE) -> St ~ {
     if st.status != 0 { return st; };
     owner = firstText(&st.names);
     provider = protocolName(&st, "Deref");
-    st = emitVar(st, implFunctionName(&owner, &provider, "deref"));
+    derefSpecs = implSpecsOf(&st, &provider, &owner);
+    derefSpec = if size(&derefSpecs) > 0 { clone(get(&derefSpecs, 0)) } else { clone(provider) };
+    st = emitVar(st, implFunctionName(&owner, &derefSpec, "deref"));
     functNode = st.nid;
     callArgs = [te.node];
     st = emitCall(st, functNode, &callArgs);
@@ -2393,7 +2535,8 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         st = ownerThroughTrait(st, &path, &fns, &function, &ats);
         if st.status != 0 { return st; };
         owner = firstText(&st.names);
-        implFn = implFunctionName(&owner, &path, &function);
+        spec = secondTextOr(&st.names, &path);
+        implFn = implFunctionName(&owner, &spec, &function);
         if isLocalAllocatorOp(&implFn) {
             raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
             return callLocalAllocatorScoped(st, implFn, raw0, &inferred);
@@ -2404,7 +2547,8 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         st = inferAll(st, args);
         if st.status != 0 { return st; };
         inferred = clone(st.tes);
-        st = resolveAssociated(st, &path, &function);
+        ats = typesHeads(&inferred);
+        st = resolveAssociatedForArgs(st, &path, &function, &ats);
         if st.status != 0 { return st; };
         assocFn = firstText(&st.names);
         if isLocalAllocatorOp(&assocFn) {
@@ -2412,6 +2556,19 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
             return callLocalAllocatorScoped(st, assocFn, raw0, &inferred);
         };
         return callResolved(st, assocFn, &inferred);
+    };
+    if st.defChecking {
+        powner = parameterOwner(&path);
+        pakey = catStrings(catStrings(clone(powner), " "), clone(function));
+        if HashMap::contains(&st.assoc, &pakey) {
+            st = inferAll(st, args);
+            if st.status != 0 { return st; };
+            inferred = clone(st.tes);
+            ats = typesHeads(&inferred);
+            st = resolveAssociatedForArgs(st, &powner, &function, &ats);
+            if st.status != 0 { return st; };
+            return callResolved(st, firstText(&st.names), &inferred);
+        };
     };
     if funct < 0 {
         st = emitVar(st, catStrings(catStrings(path, "::"), function));
