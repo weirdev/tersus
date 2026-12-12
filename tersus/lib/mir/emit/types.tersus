@@ -41,6 +41,16 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
         e = layoutOf(types, arr.elem);
         return Layout { size: arr.length * e.size, align: e.align };
     };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = layoutOf(types, e);
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) + l.size;
+        };
+        return Layout { size: roundUp(end, align), align: align };
+    };
     n = declaredName(types, t);
     if !n.ok { return wordLayout(); };
     i = lookupDecl(types, n.text);
@@ -223,6 +233,10 @@ fn needsDrop(types: &List<TypeDecl>, p: &Program, t: &Type) -> Bool ~ {
 fn needsDropSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
     if ownsHeapWord(t) { return true; };
     if t is Type::TArray { return needsDropSeen(types, p, Box::unbox((t as Type::TArray).elem), seen); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if needsDropSeen(types, p, e, clone(seen)) { return true; }; };
+        return false;
+    };
     n = declaredName(types, t);
     if !n.ok { return false; };
     // (the struct that a list or box is made of owns the memory at its address — unless its allocator is BulkFree, in which case only its elements' drops matter)
@@ -302,7 +316,7 @@ fn llvmType(t: &Type) -> Res ~ {
         if !inner.ok { return inner; };
         return Res { ok: true, text: "ptr" };
     };
-    if t is Type::TNamed || t is Type::TVariant || t is Type::TFn || t is Type::TBoxedClosure { return Res { ok: true, text: "ptr" }; };
+    if t is Type::TNamed || t is Type::TVariant || t is Type::TTuple || t is Type::TFn || t is Type::TBoxedClosure { return Res { ok: true, text: "ptr" }; };
     return unsupported;
 };
 
@@ -322,6 +336,9 @@ fn parts(types: &List<TypeDecl>, t: &Type) -> List<Type> ~ {
         for v in variantsOf(types, typeNamedKey(t)) {
             for f in v.fields { out.push(canonical(types, f.ty)); };
         };
+    };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { out.push(canonical(types, e)); };
     };
     return out;
 };
@@ -547,6 +564,14 @@ fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Lis
     out = noStrings();
     arr = sizedArray(t);
     if arr.ok { return dropRegionKindsSeen(types, p, arr.elem, seen); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            if needsDrop(types, p, e) {
+                for k in dropRegionKindsSeen(types, p, e, seen) { out.push(clone(k)); };
+            };
+        };
+        return out;
+    };
     n = declaredName(types, t);
     if !n.ok || hasStringItem(seen, &n.text) { return out; };
     nextSeen = clone(seen);
@@ -581,6 +606,15 @@ fn dropRegionKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String
 fn dropKindsIn(cx: &Ctx, t: &Type) -> List<String> ~ {
     arr = sizedArray(t);
     if arr.ok { return dropKindsIn(cx, arr.elem); };
+    if t is Type::TTuple {
+        out = noStrings();
+        for e in (t as Type::TTuple).elems {
+            if needsDropIn(cx, e) {
+                for k in dropKindsIn(cx, e) { out.push(clone(k)); };
+            };
+        };
+        return out;
+    };
     n = declaredName(&cx.types, t);
     if !n.ok { return noStrings(); };
     idx = cx.dropKinds.lookupIndex(&n.text);
@@ -684,6 +718,21 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Li
         };
         return cloneHelperKindsSeen(types, p, arr.elem, seen);
     };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            ct = canonical(types, e);
+            if isAggregate(&ct) {
+                fnm = declaredName(types, &ct);
+                cf = if fnm.ok { cloneOf(p, fnm.text) } else { "" };
+                if size(cf.bytes) > 0 {
+                    for k in dropFnRegionKinds(p, &cf) { out.push(clone(k)); };
+                } else {
+                    for k in cloneHelperKindsSeen(types, p, &ct, seen) { out.push(clone(k)); };
+                };
+            };
+        };
+        return out;
+    };
     n = declaredName(types, t);
     if !n.ok || hasStringItem(seen, &n.text) { return out; };
     nextSeen = clone(seen);
@@ -744,6 +793,16 @@ fn cloneKindsIn(cx: &Ctx, t: &Type) -> List<String> ~ {
         imp = cloneImplName(cx, arr.elem);
         if imp.ok { return cloneImplKindsIn(cx, &imp.text); };
         return cloneKindsIn(cx, arr.elem);
+    };
+    if t is Type::TTuple {
+        out = noStrings();
+        for e in (t as Type::TTuple).elems {
+            ct = canonical(&cx.types, e);
+            if isAggregate(&ct) {
+                for k in cloneFieldKindsIn(cx, &ct) { out.push(clone(k)); };
+            };
+        };
+        return out;
     };
     n = declaredName(&cx.types, t);
     if !n.ok { return noStrings(); };
@@ -915,6 +974,10 @@ fn declaredIn(cx: &Ctx, t: &Type) -> Res [{ }] [{ }] {
 fn needsDropIn(cx: &Ctx, t: &Type) -> Bool ~ {
     if ownsHeapWord(t) { return true; };
     if t is Type::TArray { return needsDropIn(cx, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if needsDropIn(cx, e) { return true; }; };
+        return false;
+    };
     n = declaredIn(cx, t);
     if !n.ok { return false; };
     i = declIndex(cx, n.text);
@@ -931,11 +994,34 @@ fn layoutIn(cx: &Ctx, t: &Type) -> Layout ~ {
         e = layoutIn(cx, arr.elem);
         return Layout { size: arr.length * e.size, align: e.align };
     };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = layoutIn(cx, e);
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) + l.size;
+        };
+        return Layout { size: roundUp(end, align), align: align };
+    };
     n = declaredIn(cx, t);
     if !n.ok { return wordLayout(); };
     i = declIndex(cx, n.text);
     if i < 0 || i >= size(cx.sizes) || i >= size(cx.aligns) { return wordLayout(); };
     return Layout { size: get(cx.sizes, i), align: get(cx.aligns, i) };
+};
+
+fn tupleElemOffset(cx: &Ctx, elems: &List<Type>, index: Int) -> Int ~ {
+    offset = 0;
+    i = 0;
+    while i < size(elems) [{ affirm i >= 0; affirm i <= size(elems); }] ~ {
+        l = layoutIn(cx, get(elems, i));
+        offset = roundUp(offset, l.align);
+        if i = index { return offset; };
+        offset = offset + l.size;
+        i = i + 1;
+    };
+    return offset;
 };
 
 fn bytesIn(cx: &Ctx, t: &Type) -> Int ~ {
@@ -989,6 +1075,12 @@ fn structuralCloneCopiesBoxedOwner(cx: &Ctx, t: &Type, seen: &List<String>, memb
     if t is Type::TArray {
         if !structuralCloneCopiesBoxedOwner(cx, Box::unbox((t as Type::TArray).elem), seen, true, useMemberClone) { return false; };
         return !member || !useMemberClone || !cloneCandidate(cx, t, true).ok;
+    };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            if structuralCloneCopiesBoxedOwner(cx, e, seen, true, useMemberClone) { return !member || !useMemberClone || !cloneCandidate(cx, t, true).ok; };
+        };
+        return false;
     };
     n = declaredIn(cx, t);
     if !n.ok || containsName(seen, n.text) { return false; };
@@ -1218,6 +1310,17 @@ fn assignRefType(cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Ty
                     if j >= 0 { ty = clone(get(ctor.fields, j).ty); };
                 };
                 k = k + 1;
+            };
+        };
+        if step is RefStep::TupleIndex {
+            idx = (step as RefStep::TupleIndex).index;
+            if isBoxStruct(&cx.storage, &ty) {
+                h = listElement(cx, &ty);
+                if h.ok { ty = h.ty; };
+            };
+            if ty is Type::TTuple {
+                es = (ty as Type::TTuple).elems;
+                if idx >= 0 && idx < size(&es) { ty = clone(get(&es, idx)); };
             };
         };
         if step is RefStep::Index {

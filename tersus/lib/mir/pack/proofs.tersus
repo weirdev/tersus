@@ -25,7 +25,7 @@ impl Clone for ProofContext { };
 
 enum PackTerm {
     Atom { n: Int }, Bound { n: Int }, Old { n: Int }, Constant { v: Int }, Call { f: Int, xs: Int },
-    Quantifier { n: Int, gs: Int, b: Int }, Other
+    Quantifier { n: Int, gs: Int, b: Int }, Implies { lhs: Int, rhs: Int }, TupleIndex { target: Int, index: Int }, Other
 };
 
 fn addPayload(arena: List<AstNode>, node: AstNode) -> PackPayload ~ {
@@ -81,6 +81,8 @@ fn termView(arena: &List<AstNode>, id: Int) -> PackTerm ~ {
             AstProof::CTerm { v: v } => { return PackTerm::Constant { v: v }; },
             AstProof::FApp { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
             AstProof::Forall { n: n, gs: gs, b: b } => { return PackTerm::Quantifier { n: n, gs: gs, b: b }; },
+            AstProof::Implies { lhs: lhs, rhs: rhs } => { return PackTerm::Implies { lhs: lhs, rhs: rhs }; },
+            AstProof::TupleIndex { target: target, index: index } => { return PackTerm::TupleIndex { target: target, index: index }; },
         };
     };
     if node is AstNode::Expression {
@@ -88,6 +90,9 @@ fn termView(arena: &List<AstNode>, id: Int) -> PackTerm ~ {
             AstExpression::Var { n: n } => { return PackTerm::Atom { n: n }; },
             AstExpression::Val { v: v } => { return PackTerm::Constant { v: v }; },
             AstExpression::F { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
+            AstExpression::MethodCall { target: t, method: m, args: a } => { },
+            AstExpression::TupleLit { xs: xs } => { },
+            AstExpression::TupleIndex { target: target, index: index } => { return PackTerm::TupleIndex { target: target, index: index }; },
             AstExpression::IfExpr { c: c, a: a, b: b } => { },
             AstExpression::BlockExpr { xs: xs, e: e } => { },
             AstExpression::Ascribed { e: e, ty: ty } => { },
@@ -262,6 +267,15 @@ fn definedOutOfRange(x: &ProofContext, arena: &List<AstNode>, id: Int) -> String
             if k != "" { return k; };
         };
     };
+    if t is PackTerm::Implies {
+        imp = t as PackTerm::Implies;
+        k = definedOutOfRange(x, arena, imp.lhs);
+        if k != "" { return k; };
+        return definedOutOfRange(x, arena, imp.rhs);
+    };
+    if t is PackTerm::TupleIndex {
+        return definedOutOfRange(x, arena, (t as PackTerm::TupleIndex).target);
+    };
     return "";
 };
 
@@ -294,6 +308,21 @@ fn rewriteVariables(arena: List<AstNode>, id: Int, inProof: Bool, names: &HashMa
         b = rewriteVariables(gs.arena, q.b, true, names, substitute, binder, k);
         if gsId = q.gs && b.id = q.b { return keepPayload(b.arena, id); };
         return addPayload(b.arena, AstNode::Proof { value: AstProof::Forall { n: q.n, gs: gsId, b: b.id } });
+    };
+    if t is PackTerm::Implies {
+        imp = t as PackTerm::Implies;
+        l = rewriteVariables(arena, imp.lhs, true, names, substitute, binder, k);
+        lId = l.id;
+        r = rewriteVariables(l.arena, imp.rhs, true, names, substitute, binder, k);
+        if lId = imp.lhs && r.id = imp.rhs { return keepPayload(r.arena, id); };
+        return addPayload(r.arena, AstNode::Proof { value: AstProof::Implies { lhs: lId, rhs: r.id } });
+    };
+    if t is PackTerm::TupleIndex {
+        ti = t as PackTerm::TupleIndex;
+        sub = rewriteVariables(arena, ti.target, inProof, names, substitute, binder, k);
+        if sub.id = ti.target { return keepPayload(sub.arena, id); };
+        if inProof { return addPayload(sub.arena, AstNode::Proof { value: AstProof::TupleIndex { target: sub.id, index: ti.index } }); };
+        return addPayload(sub.arena, AstNode::Expression { value: AstExpression::TupleIndex { target: sub.id, index: ti.index } });
     };
     return keepPayload(arena, id);
 };
@@ -536,6 +565,31 @@ fn rewriteTerm(x: &ProofContext, arena: List<AstNode>, id: Int, inProof: Bool) -
         r = addPayload(b.arena, AstNode::Proof { value: AstProof::Forall { n: q.n, gs: gsId, b: b.id } });
         return termSuccess(r.arena, r.id);
     };
+    if t is PackTerm::Implies {
+        imp = t as PackTerm::Implies;
+        l = rewriteTerm(x, arena, imp.lhs, true);
+        if l.error != "" { return l; };
+        lId = l.id; lOutside = l.outside;
+        r = rewriteTerm(x, l.arena, imp.rhs, true);
+        if r.error != "" { return r; };
+        if lOutside != "" { return termOutside(r.arena, lOutside); };
+        if r.outside != "" { return r; };
+        if lId = imp.lhs && r.id = imp.rhs { return termSuccess(r.arena, id); };
+        built = addPayload(r.arena, AstNode::Proof { value: AstProof::Implies { lhs: lId, rhs: r.id } });
+        return termSuccess(built.arena, built.id);
+    };
+    if t is PackTerm::TupleIndex {
+        ti = t as PackTerm::TupleIndex;
+        sub = rewriteTerm(x, arena, ti.target, inProof);
+        if sub.error != "" || sub.outside != "" { return sub; };
+        if sub.id = ti.target { return termSuccess(sub.arena, id); };
+        if inProof {
+            built = addPayload(sub.arena, AstNode::Proof { value: AstProof::TupleIndex { target: sub.id, index: ti.index } });
+            return termSuccess(built.arena, built.id);
+        };
+        built = addPayload(sub.arena, AstNode::Expression { value: AstExpression::TupleIndex { target: sub.id, index: ti.index } });
+        return termSuccess(built.arena, built.id);
+    };
     return termSuccess(arena, id);
 };
 fn rewriteTerms(x: &ProofContext, arena: List<AstNode>, id: Int, inProof: Bool) -> PackTerms ~ {
@@ -592,6 +646,13 @@ fn mentionsIndex(x: &ProofContext, arena: &List<AstNode>, id: Int, binder: &Stri
         q = t as PackTerm::Quantifier;
         for g in termItems(arena, q.gs) { if mentionsIndex(x, arena, g, binder) { return true; }; };
         return mentionsIndex(x, arena, q.b, binder);
+    };
+    if t is PackTerm::Implies {
+        imp = t as PackTerm::Implies;
+        return mentionsIndex(x, arena, imp.lhs, binder) || mentionsIndex(x, arena, imp.rhs, binder);
+    };
+    if t is PackTerm::TupleIndex {
+        return mentionsIndex(x, arena, (t as PackTerm::TupleIndex).target, binder);
     };
     return false;
 };

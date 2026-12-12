@@ -1,9 +1,9 @@
 import std::core::types { Option };
-import data::codec::codec { GenericArg, Token, Size, Type, FnContract, namedTypeName, renderRegionForName, renderSizeForName, renderTypeForName };
+import data::codec::codec { GenericArg, Token, Size, Type, FnContract, namedTypeName, renderRegionForName, renderSizeForName, renderTypeForName, wordSpecName };
 import data::ast::ast { AstNode, AstValue, AstValues, AstValueField, AstValueFields, AstBody, AstExpression, AstProof, AstBuiltin, AstNames };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, sameAstPrim };
 import mir::full::tokens { decimalText };
-import mir::encode::wire { WireVal, wInt, wBool, wList, wData, splitNameValue, splitNodeAt, splitTermItems };
+import mir::encode::wire { WireVal, wInt, wBool, wList, wData, splitImpliesParts, splitNameValue, splitNodeAt, splitTermItems };
 
 struct InfixOp { pub found: Bool, pub op: String, pub level: Int };
 impl Clone for InfixOp { };
@@ -26,6 +26,8 @@ fn joinWith(parts: &List<String>, sep: &String) -> String ~ {
 };
 
 fn wordName(signed: Bool, bits: Int) -> String ~ {
+    wn = wordSpecName(signed, bits);
+    if wn is Option::Some { return (wn as Option::Some).value; };
     if signed { return "I".concat(String::fromInt(bits)); };
     return "U".concat(String::fromInt(bits));
 };
@@ -349,6 +351,12 @@ fn containsBoxedClosure(t: &Type) -> Bool ~ {
         Type::TNamed { base: base, args: args } => {
             return argsHaveBoxedClosure(args);
         },
+        Type::TTuple { elems: elems } => {
+            for i in 0..size(elems) {
+                if containsBoxedClosure(get(elems, i)) { return true; };
+            };
+            return false;
+        },
         Type::TList { elem: e } => { return containsBoxedClosure(Box::unbox(e)); },
         Type::TBox { inner: e } => { return containsBoxedClosure(Box::unbox(e)); },
         Type::TArray { elem: e, size: s } => { return containsBoxedClosure(Box::unbox(e)); },
@@ -440,6 +448,13 @@ fn renderType(t: &Type) -> String ~ {
             return namedTypeName(base, args);
         },
         Type::TVariant { name: name } => { return clone(name); },
+        Type::TTuple { elems: elems } => {
+            if size(elems) = 0 { return "()"; };
+            if size(elems) = 1 { return "(".concat(renderType(get(elems, 0))).concat(",)"); };
+            parts = [];
+            for i in 0..size(elems) { parts.push(renderType(get(elems, i))); };
+            return "(".concat(joinWith(&parts, ", ")).concat(")");
+        },
         Type::TVar { n: n } => { return "?"; },
     };
 };
@@ -792,16 +807,20 @@ fn renderProofAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, prec: Int
             AstProof::Forall { n: n, gs: gs, b: b } => {
                 v = splitNameValue(base, extra, n);
                 guards = splitTermItems(base, extra, gs);
-                if v = "$implies" {
-                    parts = [];
-                    for g in &guards { parts.push(renderProofAt(base, extra, g, 0)); };
-                    text = joinWith(&parts, " && ").concat(" => ").concat(renderProofAt(base, extra, b, 0));
-                    if prec > 0 { return "(".concat(text).concat(")"); };
-                    return text;
-                };
                 text = "forall ".concat(&v).concat(guardText(base, extra, &v, &guards)).concat(": ").concat(renderProofAt(base, extra, b, 0));
                 if prec > 0 { return "(".concat(text).concat(")"); };
                 return text;
+            },
+            AstProof::Implies { lhs: lhs, rhs: rhs } => {
+                imp = splitImpliesParts(base, extra, lhs, rhs);
+                parts = [];
+                for g in &imp.guards { parts.push(renderProofAt(base, extra, g, 0)); };
+                text = joinWith(&parts, " && ").concat(" => ").concat(renderProofAt(base, extra, imp.body, 0));
+                if prec > 0 { return "(".concat(text).concat(")"); };
+                return text;
+            },
+            AstProof::TupleIndex { target: target, index: index } => {
+                return renderProofAt(base, extra, target, 3).concat(".").concat(String::fromInt(index));
             },
         };
     };
@@ -813,6 +832,24 @@ fn renderProofAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, prec: Int
             },
             AstExpression::Val { v: v } => { return renderValue(base, extra, v); },
             AstExpression::F { f: f, xs: xs } => { return renderApp(base, extra, f, xs, prec); },
+            AstExpression::MethodCall { target: target, method: method, args: args } => {
+                mname = splitNameValue(base, extra, method);
+                argIds = splitTermItems(base, extra, args);
+                parts = [];
+                for i in 0..size(&argIds) { parts.push(renderProofAt(base, extra, get(&argIds, i), 0)); };
+                return renderProofAt(base, extra, target, 3).concat(".").concat(&mname).concat("(").concat(joinWith(&parts, ", ")).concat(")");
+            },
+            AstExpression::TupleLit { xs: xs } => {
+                itemIds = splitTermItems(base, extra, xs);
+                if size(&itemIds) = 0 { return "()"; };
+                if size(&itemIds) = 1 { return "(".concat(renderProofAt(base, extra, get(&itemIds, 0), 0)).concat(",)"); };
+                parts = [];
+                for i in 0..size(&itemIds) { parts.push(renderProofAt(base, extra, get(&itemIds, i), 0)); };
+                return "(".concat(joinWith(&parts, ", ")).concat(")");
+            },
+            AstExpression::TupleIndex { target: target, index: index } => {
+                return renderProofAt(base, extra, target, 3).concat(".").concat(String::fromInt(index));
+            },
             AstExpression::IfExpr { c: c, a: a, b: b } => { return ""; },
             AstExpression::BlockExpr { xs: xs, e: e } => { return ""; },
             AstExpression::Ascribed { e: e, ty: ty } => { return renderProofAt(base, extra, e, prec); },
@@ -845,6 +882,9 @@ fn isProofExpr(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Bool ~ {
             };
             return true;
         },
+        AstExpression::TupleIndex { target: target, index: index } => { return isProofExpr(base, extra, target); },
+        AstExpression::TupleLit { xs: xs } => { return false; },
+        AstExpression::MethodCall { target: target, method: method, args: args } => { return false; },
         AstExpression::IfExpr { c: c, a: a, b: b } => { return false; },
         AstExpression::BlockExpr { xs: xs, e: e } => { return false; },
     };
@@ -884,6 +924,24 @@ fn renderExpressionSplit(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -
                 parts.push(renderExpressionSplit(base, extra, get(&args, i)));
             };
             return head.concat("(").concat(joinWith(&parts, ", ")).concat(")");
+        },
+        AstExpression::MethodCall { target: target, method: method, args: args } => {
+            mname = splitNameValue(base, extra, method);
+            argIds = splitTermItems(base, extra, args);
+            parts = [];
+            for i in 0..size(&argIds) { parts.push(renderExpressionSplit(base, extra, get(&argIds, i))); };
+            return renderExpressionSplit(base, extra, target).concat(".").concat(&mname).concat("(").concat(joinWith(&parts, ", ")).concat(")");
+        },
+        AstExpression::TupleLit { xs: xs } => {
+            itemIds = splitTermItems(base, extra, xs);
+            if size(&itemIds) = 0 { return "()"; };
+            if size(&itemIds) = 1 { return "(".concat(renderExpressionSplit(base, extra, get(&itemIds, 0))).concat(",)"); };
+            parts = [];
+            for i in 0..size(&itemIds) { parts.push(renderExpressionSplit(base, extra, get(&itemIds, i))); };
+            return "(".concat(joinWith(&parts, ", ")).concat(")");
+        },
+        AstExpression::TupleIndex { target: target, index: index } => {
+            return renderExpressionSplit(base, extra, target).concat(".").concat(String::fromInt(index));
         },
         AstExpression::Val { v: v } => { return renderValue(base, extra, v); },
         AstExpression::Var { n: n } => {

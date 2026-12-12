@@ -23,7 +23,7 @@ import mir::encode::proofs { refOperandTokens };
 import mir::encode::sequence { applyStep, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::types {
     FieldSpec, ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent,
-    fieldsOf, holdsRef, listElement, listHasString, pushDeclFields, scalarType, typeKey, unref, variantFamily
+    fieldTypeLookup, fieldsOf, holdsRef, listElement, listHasString, pushDeclFields, scalarType, tupleElemTypes, typeKey, unref, variantFamily
 };
 import mir::encode::wire {
     BuildState, CtorFieldId, FnInfo, FnTable, LocalInfo, SplitEnv, StepsResult, StorageInfo, WireVal,
@@ -119,6 +119,7 @@ fn isIndexStep(st: &RefStepVal) -> Bool ~ {
     match st {
         RefStepVal::RefIndex { op: u } => { return true; },
         RefStepVal::RefField { owner: uo, field: uf } => { return false; },
+        RefStepVal::RefTupleIndex { index: ui } => { return false; },
     };
 };
 
@@ -149,6 +150,15 @@ fn placeRefOf(checked: Bool, rootRef: WireVal, steps: &List<RefStepVal>, b0: Bui
         match st {
             RefStepVal::RefField { owner: uo, field: field } => {
                 key = "field:".concat(field);
+                fnRes = namedFunction(&key, curState);
+                alloc = fresh(fnRes.state);
+                local = 0 - alloc.id - 1;
+                out.push(applyStep(local, fnRes.id, [curRef]));
+                curRef = localRef(local);
+                curState = alloc.state;
+            },
+            RefStepVal::RefTupleIndex { index: idx } => {
+                key = "field:".concat(String::fromInt(idx));
                 fnRes = namedFunction(&key, curState);
                 alloc = fresh(fnRes.state);
                 local = 0 - alloc.id - 1;
@@ -361,9 +371,49 @@ fn maybeUpdateInvariants(
 };
 
 // Matches SelfHostedMir.replacePlace.
+fn emptyTokens() -> List<Token> ~ { return []; };
+
+fn unwrapPlaceType(penv: &ProgramEnv, ty: &List<Token>) -> List<Token> ~ {
+    cur = unref(ty);
+    bc = boxContent(&penv.storage, &cur);
+    if bc is Option::Some { return unwrapPlaceType(penv, (bc as Option::Some).value); };
+    return cur;
+};
+
+fn stepChildType(penv: &ProgramEnv, rootTy: &List<Token>, step: &RefStepVal) -> List<Token> ~ {
+    base = unwrapPlaceType(penv, rootTy);
+    match step {
+        RefStepVal::RefField { owner: ctor, field: field } => {
+            fr = fieldsOf(&penv.table, &base);
+            if fr.found {
+                ft = fieldTypeLookup(&fr.fields, field);
+                if ft is Option::Some { return (ft as Option::Some).value; };
+            };
+            fr2 = fieldsOf(&penv.table, [word("named"), name(clone(ctor)), intToken(0)]);
+            if fr2.found {
+                ft2 = fieldTypeLookup(&fr2.fields, field);
+                if ft2 is Option::Some { return (ft2 as Option::Some).value; };
+            };
+            return [];
+        },
+        RefStepVal::RefTupleIndex { index: idx } => {
+            ets = tupleElemTypes(&base);
+            if idx >= 0 && idx < size(&ets) { return clone(get(&ets, idx)); };
+            return [];
+        },
+        RefStepVal::RefIndex { op: uo } => {
+            le = listElement(&penv.storage, &base);
+            if le is Option::Some { return (le as Option::Some).value; };
+            if wordIs(&base, 0, "array") { return sliceTokens(&base, 1, typeEnd(&base, 1)); };
+            return [];
+        },
+    };
+};
+
 fn replacePlace(
     assumeMode: Bool,
     penv: &ProgramEnv,
+    rootTy: &List<Token>,
     rootRef: WireVal,
     path: &List<RefStepVal>,
     valueRef: WireVal,
@@ -375,12 +425,13 @@ fn replacePlace(
     };
     head = get(path, 0);
     rest = sliceRefSteps(path, 1);
+    childTy = stepChildType(penv, rootTy, head);
     match head {
         RefStepVal::RefField { owner: ctor, field: field } => {
             oneStep = [clone(head)];
             r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
             if !r1.ok { return badTypedPlace(extra, r1.state); };
-            r2 = replacePlace(assumeMode, penv, r1.value, &rest, valueRef, extra, r1.state);
+            r2 = replacePlace(assumeMode, penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
             if !r2.ok { return r2; };
             fnames = replaceCtorFieldNames(&penv.table, ctor);
             if !fnames.found { return badTypedPlace(r2.extra, r2.state); };
@@ -419,13 +470,56 @@ fn replacePlace(
             allSteps = appendSteps(allSteps, &invRes.steps);
             return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: invRes.state };
         },
+        RefStepVal::RefTupleIndex { index: tidx } => {
+            baseTy = unwrapPlaceType(penv, rootTy);
+            ets = tupleElemTypes(&baseTy);
+            if size(&ets) = 0 || tidx < 0 || tidx >= size(&ets) { return badTypedPlace(extra, b0); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = replacePlace(assumeMode, penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            ctor = "$tuple:".concat(String::fromInt(size(&ets)));
+            field = String::fromInt(tidx);
+            names = [];
+            for i in 0..size(&ets) { names.push(String::fromInt(i)); };
+            fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+            for f in &names {
+                fa = stepReplaceFieldArg(&ctor, &field, f, &rootRef, &r2.value, fa);
+            };
+            if !fa.ok { return badTypedPlace(r2.extra, fa.state); };
+            ctorKey = "ctor:".concat(&ctor);
+            ctorRes = namedFunction(&ctorKey, fa.state);
+            alloc = fresh(ctorRes.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            create = applyStep(local, ctorRes.id, clone(fa.refs));
+            reg = CtorRegAcc { addedCfs: [], state: alloc.state };
+            for idx in 0..size(&names) {
+                reg = stepRegisterCtorField(ctorRes.id, get(&names, idx), idx, reg);
+            };
+            nextCfs = prependCtorFields(&reg.addedCfs, &reg.state.ctorFields);
+            dCf = mem::replace(&mut reg.state.ctorFields, nextCfs);
+            proj = StepsResult { ok: true, steps: [], state: reg.state };
+            for idx in 0..size(&names) {
+                if idx < size(&fa.refs) {
+                    proj = stepReplaceProject(&ctor, get(&names, idx), &newRef, get(&fa.refs, idx), proj);
+                };
+            };
+            if !proj.ok { return badTypedPlace(r2.extra, proj.state); };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &fa.steps);
+            allSteps.push(create);
+            allSteps = appendSteps(allSteps, &proj.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
+        },
         RefStepVal::RefIndex { op: op } => {
             idxRes = operandAt(op, 0, size(op), b0);
             if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
             oneStep = [clone(head)];
             r1 = placeRefOf(false, clone(rootRef), &oneStep, idxRes.state);
             if !r1.ok { return badTypedPlace(extra, r1.state); };
-            r2 = replacePlace(assumeMode, penv, r1.value, &rest, valueRef, extra, r1.state);
+            r2 = replacePlace(assumeMode, penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
             if !r2.ok { return r2; };
             alloc = fresh(r2.state);
             local = 0 - alloc.id - 1;
@@ -442,6 +536,7 @@ fn replacePlace(
 // Matches SelfHostedMir.updateRefOf.
 fn updateRefOf(
     penv: &ProgramEnv,
+    rootTy: &List<Token>,
     rootRef: WireVal,
     steps: &List<RefStepVal>,
     valueRef: WireVal,
@@ -453,12 +548,13 @@ fn updateRefOf(
     };
     head = get(steps, 0);
     rest = sliceRefSteps(steps, 1);
+    childTy = stepChildType(penv, rootTy, head);
     match head {
         RefStepVal::RefField { owner: ctor, field: field } => {
             oneStep = [clone(head)];
             r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
             if !r1.ok { return badTypedPlace(extra, r1.state); };
-            r2 = updateRefOf(penv, r1.value, &rest, valueRef, extra, r1.state);
+            r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
             if !r2.ok { return r2; };
             fnames = updateCtorFieldNames(&penv.table, ctor);
             if !fnames.found { return badTypedPlace(r2.extra, r2.state); };
@@ -489,13 +585,47 @@ fn updateRefOf(
             allSteps = appendSteps(allSteps, &invRes.steps);
             return TypedPlaceResult { ok: true, extra: invRes.extra, steps: allSteps, value: newRef, state: invRes.state };
         },
+        RefStepVal::RefTupleIndex { index: tidx } => {
+            baseTy = unwrapPlaceType(penv, rootTy);
+            ets = tupleElemTypes(&baseTy);
+            if size(&ets) = 0 || tidx < 0 || tidx >= size(&ets) { return badTypedPlace(extra, b0); };
+            oneStep = [clone(head)];
+            r1 = placeRefOf(false, clone(rootRef), &oneStep, b0);
+            if !r1.ok { return badTypedPlace(extra, r1.state); };
+            r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
+            if !r2.ok { return r2; };
+            field = String::fromInt(tidx);
+            names = [];
+            for i in 0..size(&ets) { names.push(String::fromInt(i)); };
+            fa = FieldRefsAcc { ok: true, steps: [], refs: [], state: r2.state };
+            for f in &names {
+                fa = stepUpdateFieldArg(&field, f, &rootRef, &r2.value, fa);
+            };
+            ctorKey = "ctor:$tuple:".concat(String::fromInt(size(&ets)));
+            ctorRes = namedFunction(&ctorKey, fa.state);
+            alloc = fresh(ctorRes.state);
+            local = 0 - alloc.id - 1;
+            newRef = localRef(local);
+            create = applyStep(local, ctorRes.id, clone(fa.refs));
+            proj = StepsResult { ok: true, steps: [], state: alloc.state };
+            for idx in 0..size(&names) {
+                if idx < size(&fa.refs) {
+                    proj = stepUpdateProject(get(&names, idx), &newRef, get(&fa.refs, idx), proj);
+                };
+            };
+            allSteps = appendSteps(r1.steps, &r2.steps);
+            allSteps = appendSteps(allSteps, &fa.steps);
+            allSteps.push(create);
+            allSteps = appendSteps(allSteps, &proj.steps);
+            return TypedPlaceResult { ok: true, extra: r2.extra, steps: allSteps, value: newRef, state: proj.state };
+        },
         RefStepVal::RefIndex { op: op } => {
             idxRes = operandAt(op, 0, size(op), b0);
             if !idxRes.ok { return badTypedPlace(extra, idxRes.state); };
             oneStep = [clone(head)];
             r1 = placeRefOf(false, clone(rootRef), &oneStep, idxRes.state);
             if !r1.ok { return badTypedPlace(extra, r1.state); };
-            r2 = updateRefOf(penv, r1.value, &rest, valueRef, extra, r1.state);
+            r2 = updateRefOf(penv, &childTy, r1.value, &rest, valueRef, extra, r1.state);
             if !r2.ok { return r2; };
             alloc = fresh(r2.state);
             local = 0 - alloc.id - 1;
@@ -776,6 +906,47 @@ fn keptAlong(penv: &ProgramEnv, ty: &List<Token>, paths: &List<List<RefStepVal>>
     if wordIs(ty, 0, "array") || listElement(&penv.storage, ty) is Option::Some {
         return equalUnder(-13, oldVal, newVal, b0);
     };
+    if wordIs(ty, 0, "tuple") {
+        ets = tupleElemTypes(ty);
+        steps = [];
+        cur = b0;
+        for i in 0..size(&ets) {
+            et = get(&ets, i);
+            if !holdsRef(&penv.storage, &penv.table, et) {
+                fkey = "field:".concat(String::fromInt(i));
+                fnRes = namedFunction(&fkey, cur);
+                below = [];
+                for p in paths {
+                    if size(p) > 0 {
+                        head = get(p, 0);
+                        if head is RefStepVal::RefTupleIndex && (head as RefStepVal::RefTupleIndex).index = i {
+                            below.push(sliceRefSteps(p, 1));
+                        };
+                    };
+                };
+                if size(&below) = 0 {
+                    eq = equalUnder(fnRes.id, clone(oldVal), clone(newVal), fnRes.state);
+                    if !eq.ok { return eq; };
+                    steps = appendSteps(steps, &eq.steps);
+                    cur = eq.state;
+                } else {
+                    a1 = fresh(fnRes.state);
+                    a2 = fresh(a1.state);
+                    was = 0 - a1.id - 1;
+                    now = 0 - a2.id - 1;
+                    inner = keptAlong(penv, et, &below, localRef(was), localRef(now), a2.state);
+                    if !inner.ok { return inner; };
+                    if size(&inner.steps) > 0 {
+                        steps.push(applyStep(was, fnRes.id, [clone(oldVal)]));
+                        steps.push(applyStep(now, fnRes.id, [clone(newVal)]));
+                        steps = appendSteps(steps, &inner.steps);
+                    };
+                    cur = inner.state;
+                };
+            };
+        };
+        return StepsResult { ok: true, steps: steps, state: cur };
+    };
     if wordIs(ty, 0, "named") {
         tname = textAt(ty, 1);
         if penv.table.decls.contains(&tname) {
@@ -988,7 +1159,8 @@ fn holderUpdates(
         refTy = clone(get(&leaves.leaves, 0).ty);
         rd = readHolderPointee(penv, fnInfo, entry, root, clone(newRoot), &refTy, curExtra, curState);
         if !rd.ok { return badTypedSteps(rd.extra, rd.state); };
-        upd = updateRefOf(penv, localRef(holder), &entry.path, rd.value, rd.extra, rd.state);
+        holderTy = localTypeOf(fnInfo, holder).unwrapOr(emptyTokens());
+        upd = updateRefOf(penv, &holderTy, localRef(holder), &entry.path, rd.value, rd.extra, rd.state);
         if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
         nextSeen = clone(seen); nextSeen.push(holder);
         deeper = holderUpdates(penv, ctx, fnInfo, checked, hasDefined, defined, &nextSeen, holder, clone(upd.value), upd.extra, upd.state);
@@ -1060,7 +1232,8 @@ fn alternativeWrites(
     curState = b0;
     for p in points {
         fullPath = concatRefPaths(&p.steps, place);
-        upd = updateRefOf(penv, localRef(p.root), &fullPath, clone(valueRef), curExtra, curState);
+        pRootTy = localTypeOf(fnInfo, p.root).unwrapOr(emptyTokens());
+        upd = updateRefOf(penv, &pRootTy, localRef(p.root), &fullPath, clone(valueRef), curExtra, curState);
         if !upd.ok { return badAltWrites(upd.extra, upd.state); };
         seenOwner = [p.root];
         curHasDef = upd.state.hasDefined;
@@ -1243,7 +1416,8 @@ fn writeVia(
         fullPath = concatRefPaths(&p0.steps, place);
         if !(hasIndexStep(&fullPath) && !ctx.alias.borrows.places.contains(&root)) {
             owner = p0.root;
-            upd = updateRefOf(penv, localRef(owner), &fullPath, valueRef, extra, b0);
+            ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
+            upd = updateRefOf(penv, &ownerTy, localRef(owner), &fullPath, valueRef, extra, b0);
             if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
             tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
             if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
@@ -1284,7 +1458,8 @@ fn writeVia(
         };
     };
     fullPath = concatRefPaths(&above, place);
-    upd = updateRefOf(penv, localRef(top), &fullPath, valueRef, ex3, b3);
+    topTy = localTypeOf(fnInfo, top).unwrapOr(emptyTokens());
+    upd = updateRefOf(penv, &topTy, localRef(top), &fullPath, valueRef, ex3, b3);
     if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
     tf = typeSteps(penv, fnInfo, top, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
     if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
@@ -1671,7 +1846,8 @@ fn applyOneHeldArg(
     if size(points) = 1 {
         p0 = get(points, 0);
         owner = p0.root;
-        upd = updateRefOf(penv, localRef(owner), &p0.steps, clone(hp.value), acc.extra, bIn);
+        ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
+        upd = updateRefOf(penv, &ownerTy, localRef(owner), &p0.steps, clone(hp.value), acc.extra, bIn);
         if !upd.ok { return badHeldArg(upd.extra, upd.state); };
         tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
         if !tf.ok { return badHeldArg(tf.extra, tf.state); };

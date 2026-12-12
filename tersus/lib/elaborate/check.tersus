@@ -199,6 +199,34 @@ fn scopeExpression(st: St, e: Int) -> St ~ {
         st = emitExpressions(st, &args);
         return emit(st, AstNode::Expression { value: AstExpression::F { f: f, xs: st.nid } });
     };
+    if ex is AstExpression::MethodCall {
+        a = ex as AstExpression::MethodCall;
+        st = scopeExpression(st, a.target);
+        target = st.nid;
+        args = [];
+        for x in listItems(&st.nodes, a.args) {
+            st = scopeExpression(st, x);
+            if st.status != 0 { return st; };
+            args.push(st.nid);
+        };
+        st = emitExpressions(st, &args);
+        return emit(st, AstNode::Expression { value: AstExpression::MethodCall { target: target, method: a.method, args: st.nid } });
+    };
+    if ex is AstExpression::TupleLit {
+        args = [];
+        for x in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            st = scopeExpression(st, x);
+            if st.status != 0 { return st; };
+            args.push(st.nid);
+        };
+        st = emitExpressions(st, &args);
+        return emit(st, AstNode::Expression { value: AstExpression::TupleLit { xs: st.nid } });
+    };
+    if ex is AstExpression::TupleIndex {
+        a = ex as AstExpression::TupleIndex;
+        st = scopeExpression(st, a.target);
+        return emit(st, AstNode::Expression { value: AstExpression::TupleIndex { target: st.nid, index: a.index } });
+    };
     if ex is AstExpression::Val {
         v = (ex as AstExpression::Val).v;
         node = nodeIn(&st.nodes, v);
@@ -301,6 +329,11 @@ fn scopeProof(st: St, p: Int) -> St ~ {
         st = scopeProofs(st, x.xs);
         return emit(st, AstNode::Proof { value: AstProof::FApp { f: f, xs: st.nid } });
     };
+    if a is AstProof::TupleIndex {
+        x = a as AstProof::TupleIndex;
+        st = scopeProof(st, x.target);
+        return emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: st.nid, index: x.index } });
+    };
     if a is AstProof::Forall {
         x = a as AstProof::Forall;
         name = nameText(&st.nodes, x.n);
@@ -314,6 +347,14 @@ fn scopeProof(st: St, p: Int) -> St ~ {
         b = st.nid;
         st = St { localNames: outer, ..st };
         return emit(st, AstNode::Proof { value: AstProof::Forall { n: x.n, gs: gs, b: b } });
+    };
+    if a is AstProof::Implies {
+        x = a as AstProof::Implies;
+        st = scopeProof(st, x.lhs);
+        lhs = st.nid;
+        st = scopeProof(st, x.rhs);
+        rhs = st.nid;
+        return emit(st, AstNode::Proof { value: AstProof::Implies { lhs: lhs, rhs: rhs } });
     };
     return St { nid: p, ..st };
 };
@@ -465,7 +506,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if stmt is AstStatement::TraitDef {
         if !top { return fail(st, "Type error: a trait can only be defined at the top of the program"); };
         td = stmt as AstStatement::TraitDef;
-        return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), listItems(&st.nodes, td.fs));
+        return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), listItems(&st.nodes, td.fs), td.fnKind);
     };
     if stmt is AstStatement::ImplDef {
         d = stmt as AstStatement::ImplDef;
@@ -579,7 +620,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return St { nid: s, te: TE { node: s, types: [] }, ..st };
         },
         AstStatement::AssignDeref { a: a, b: b } => { return checkAssignDeref(st, a, b); },
-        AstStatement::TraitDef { n: n, ps: ps, fs: fs } => { return fail(st, "Type error: a trait can only be defined at the top of the program"); },
+        AstStatement::TraitDef { n: n, ps: ps, fs: fs, fnKind: fnKind } => { return fail(st, "Type error: a trait can only be defined at the top of the program"); },
         AstStatement::ImplDef { traitName: tn, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return fail(st, "Type error: an impl can only be written at the top of the program"); },
         AstStatement::BoundedDef { bs: bs, s: inner } => { return fail(st, "Type error: a function with bounds on its types cannot be written in a block"); },
         AstStatement::AttrDef { attrs: attrs, s: inner } => { return fail(st, "Type error: attributes can only be written on top-level declarations"); },
@@ -1653,12 +1694,23 @@ fn proofExpression(st: &St, e: Int) -> Bool ~ {
         if !proofExpression(st, a.f) { return false; };
         for x in listItems(&st.nodes, a.xs) { if !proofExpression(st, x) { return false; }; };
     };
+    if ex is AstExpression::TupleLit {
+        for x in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) { if !proofExpression(st, x) { return false; }; };
+    };
+    if ex is AstExpression::TupleIndex {
+        return proofExpression(st, (ex as AstExpression::TupleIndex).target);
+    };
     return true;
 };
 
 fn containsListMutation(st: &St, e: Int) -> Bool ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::Ascribed { return containsListMutation(st, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::TupleLit {
+        for arg in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) { if containsListMutation(st, arg) { return true; }; };
+        return false;
+    };
+    if ex is AstExpression::TupleIndex { return containsListMutation(st, (ex as AstExpression::TupleIndex).target); };
     if !(ex is AstExpression::F) { return false; };
     call = ex as AstExpression::F;
     if isMutatingBuiltin(headKey(st, call.f)) || containsListMutation(st, call.f) { return true; };
@@ -1910,7 +1962,7 @@ fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
         return false;
     };
     if x.kind = 6 || (x.kind >= 7 && x.kind <= 10) { return selfExpands(st, name, nth(&x.args, 0)); };
-    if x.kind = 14 { for a in x.args { if selfExpands(st, name, a) { return true; }; }; };
+    if x.kind = 14 || x.kind = 17 { for a in x.args { if selfExpands(st, name, a) { return true; }; }; };
     return false;
 };
 
@@ -1924,7 +1976,7 @@ fn mentionsParameter(st: &St, t: Int) -> Bool ~ {
         };
         return false;
     };
-    if x.kind = 14 || (x.kind >= 7 && x.kind <= 11) { for a in x.args { if mentionsParameter(st, a) { return true; }; }; };
+    if x.kind = 14 || x.kind = 17 || (x.kind >= 7 && x.kind <= 11) { for a in x.args { if mentionsParameter(st, a) { return true; }; }; };
     return false;
 };
 
@@ -2088,6 +2140,11 @@ fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
     if x.kind = 8 { return true; };
     if x.kind = 10 { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = 17 {
+        if size(&x.args) = 0 { return false; };
+        for a in &x.args { if !isGhostTyAt(st, a, depth + 1) { return false; }; };
+        return true;
+    };
     if x.kind = 4 {
         if HashSet::contains(&st.ghostTypes, &x.name) { return true; };
         cs = HashMap::lookup(&st.types, &x.name, []);
@@ -2343,6 +2400,24 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
         er = checkGhostExpr(st, inGhostFn, returnsGhost, be.e, sr.gVars, sr.rVars);
         if size(&er.err.bytes) > 0 { return er; };
         return gOk(er.isGhost, gVars0, rVars0);
+    };
+    if ex is AstExpression::TupleLit {
+        args = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
+        gVars = gVars0;
+        rVars = rVars0;
+        allG = size(&args) > 0;
+        for a in &args {
+            ar = checkGhostExpr(st, inGhostFn, returnsGhost, a, gVars, rVars);
+            if size(&ar.err.bytes) > 0 { return ar; };
+            gVars = ar.gVars;
+            rVars = ar.rVars;
+            if !ar.isGhost { allG = false; };
+        };
+        return gOk(allG, gVars, rVars);
+    };
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        return checkGhostExpr(st, inGhostFn, returnsGhost, ti.target, gVars0, rVars0);
     };
     if ex is AstExpression::F {
         call = ex as AstExpression::F;

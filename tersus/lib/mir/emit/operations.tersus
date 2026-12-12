@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, layoutIn, listElement, localTypeOf, needsDropIn, ownsIn, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol };
+import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, layoutIn, listElement, localTypeOf, needsDropIn, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 import data::codec::codec { Size, Type, typeNamedKey };
@@ -652,6 +652,32 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if n > 0 && isArrayOperand(cx, f, get(args, 0)) { return arrayRead(g, cx, f, destType, op, args); };
         return failG(g, "Native code does not support this operation here");
     };
+    if rv is Rvalue::TupleIndex {
+        idx = (rv as Rvalue::TupleIndex).index;
+        lt = operandLocalType(f, (rv as Rvalue::TupleIndex).o);
+        if !lt.ok { return failG(g, "Tuple index operand has no local type"); };
+        ty0 = refTargetOf(&lt.ty);
+        if isBoxStruct(&cx.storage, &ty0) { h = listElement(cx, &ty0); if h.ok { ty0 = h.ty; }; };
+        if !(ty0 is Type::TTuple) { return failG(g, "Tuple index on non-tuple"); };
+        es = (ty0 as Type::TTuple).elems;
+        if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".then(showInt(idx))); };
+        g1 = dataBase(g, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
+        base = clone(g1.last);
+        return loadSlot(g1, get(&es, idx), base, tupleElemOffset(cx, &es, idx));
+    };
+    if rv is Rvalue::TakeTupleIndex {
+        idx = (rv as Rvalue::TakeTupleIndex).index;
+        lt = localTypeOf(f, (rv as Rvalue::TakeTupleIndex).local);
+        if !lt.ok { return failG(g, "Take tuple index local has no type"); };
+        ty0 = refTargetOf(&lt.ty);
+        if isBoxStruct(&cx.storage, &ty0) { h = listElement(cx, &ty0); if h.ok { ty0 = h.ty; }; };
+        if !(ty0 is Type::TTuple) { return failG(g, "Take tuple index on non-tuple"); };
+        es = (ty0 as Type::TTuple).elems;
+        if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".then(showInt(idx))); };
+        g1 = dataBase(g, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
+        base = clone(g1.last);
+        return loadSlot(g1, get(&es, idx), base, tupleElemOffset(cx, &es, idx));
+    };
     if rv is Rvalue::ReadField {
         name = (rv as Rvalue::ReadField).name;
         field = (rv as Rvalue::ReadField).field;
@@ -885,16 +911,14 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return writeElement(g6, cx, arr.elem, target, index, value);
         };
         if op is MirIntrinsic::Replace && n = 3 {
-            if !(ty is Type::TNamed) { return failG(g, "replace destination is not a pair"); };
-            k = constructorG(g, cx, typeNamedKey(&ty));
-            if size(k.g.error.bytes) > 0 { return k.g; };
-            ctor = ctorAt(cx, k.i);
-            if size(ctor.fields) != 2 { return failG(k.g, "replace destination is not a pair"); };
-            arrTy = get(ctor.fields, 0).ty;
-            elemTy = get(ctor.fields, 1).ty;
+            if !(ty is Type::TTuple) { return failG(g, "replace destination is not a pair"); };
+            es = (ty as Type::TTuple).elems;
+            if size(&es) != 2 { return failG(g, "replace destination is not a pair"); };
+            arrTy = clone(get(&es, 0));
+            elemTy = clone(get(&es, 1));
             aInfo = sizedArray(&arrTy);
-            if !aInfo.ok { return failG(k.g, "replace requires a sized array in native code"); };
-            g1 = operandAddress(k.g, cx, f, &arrTy, get(args, 0));
+            if !aInfo.ok { return failG(g, "replace requires a sized array in native code"); };
+            g1 = operandAddress(g, cx, f, &arrTy, get(args, 0));
             src = clone(g1.last);
             g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
             index = clone(g2.last);
@@ -902,9 +926,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             value = clone(g3.last);
             g4 = entryTemp(g3, (bytes + 7) / 8);
             room = clone(g4.last);
-            g5 = ins(g4, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 0))));
+            g5 = ins(g4, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, 0))));
             f0 = clone(g5.last);
-            g6 = ins(g5, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 1))));
+            g6 = ins(g5, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, 1))));
             f1 = clone(g6.last);
             g7 = copyWords(g6, f0, src, bytesIn(cx, &arrTy));
             g8 = elementAddress(g7, f0, index, bytesIn(cx, &elemTy));
@@ -922,7 +946,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         };
         // an element that is a value held inline, of an array or of a list
         if op is MirIntrinsic::SpawnTask && n = 2 {
-            if !(ty is Type::TNamed) { return failG(g, "thread spawn destination is not a pair"); };
+            if !(ty is Type::TTuple) { return failG(g, "thread spawn destination is not a pair"); };
+            es = (ty as Type::TTuple).elems;
+            if size(&es) != 2 { return failG(g, "thread spawn destination is not a pair"); };
             a0 = get(args, 0);
             if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CFn) {
                 return failG(g, "thread spawn is missing its constant function callee");
@@ -931,13 +957,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             idx = sigIndex(cx, callee);
             if idx < 0 || idx >= size(cx.sigs) { return failG(g, "thread spawn refers to unknown callee"); };
             sig = get(cx.sigs, idx);
-            k = constructorG(g, cx, typeNamedKey(&ty));
-            if size(k.g.error.bytes) > 0 { return k.g; };
-            ctor = ctorAt(cx, k.i);
-            if size(ctor.fields) != 2 { return failG(k.g, "thread spawn destination is not a pair"); };
             resBytes = if sig.hasReturn { bytesIn(cx, sig.returns) } else { 8 };
             slotBytes = if resBytes > 8 { resBytes } else { 8 };
-            g1 = ins(k.g, "tslot", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(slotBytes)).then(")"));
+            g1 = ins(g, "tslot", "call ptr @tersus_addr_alloc(i64 1, i64 ".then(showInt(slotBytes)).then(")"));
             slotPtr = clone(g1.last);
             argTy = if size(sig.params) > 0 { clone(get(sig.params, 0)) } else { Type::TInt };
             argBytes = if size(sig.params) > 0 { bytesIn(cx, argTy) } else { 8 };
@@ -966,10 +988,10 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g7 = ins(g6, "th", "call i64 @tersus_thread_spawn(ptr ".then(tramp).then(", i64 ").then(ji).then(", i64 -1)"));
             hVal = clone(g7.last);
             g8 = freeOld(g7, cx, f, dropsOld, ty, dest);
-            g9 = ins(g8, "tp0", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 0))));
+            g9 = ins(g8, "tp0", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, 0))));
             p0 = clone(g9.last);
             g10 = emit(g9, "store i64 ".then(hVal).then(", ptr ").then(p0));
-            g11 = ins(g10, "tp1", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(fieldOffset(cx, ctor, 1))));
+            g11 = ins(g10, "tp1", "getelementptr i8, ptr ".then(target).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, 1))));
             p1 = clone(g11.last);
             return emit(g11, "store ptr ".then(slotPtr).then(", ptr ").then(p1));
         };
@@ -1004,6 +1026,67 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             p = clone(g3.last);
             return fromPart(g3, cx, f, dropsOld, ty, dest, p);
         };
+    };
+    if rv is Rvalue::TupleIndex {
+        idx = (rv as Rvalue::TupleIndex).index;
+        lt = operandLocalType(f, (rv as Rvalue::TupleIndex).o);
+        if !lt.ok { return failG(g, "Tuple index operand has no local type"); };
+        ty0 = refTargetOf(&lt.ty);
+        if isBoxStruct(&cx.storage, &ty0) { h = listElement(cx, &ty0); if h.ok { ty0 = h.ty; }; };
+        if !(ty0 is Type::TTuple) { return failG(g, "Tuple index on non-tuple"); };
+        es = (ty0 as Type::TTuple).elems;
+        if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".then(showInt(idx))); };
+        g1 = dataBase(g, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
+        base = clone(g1.last);
+        g2 = ins(g1, "p", "getelementptr i8, ptr ".then(base).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, idx))));
+        p = clone(g2.last);
+        return fromPart(g2, cx, f, dropsOld, ty, dest, p);
+    };
+    if rv is Rvalue::TakeTupleIndex {
+        idx = (rv as Rvalue::TakeTupleIndex).index;
+        lt = localTypeOf(f, (rv as Rvalue::TakeTupleIndex).local);
+        if !lt.ok { return failG(g, "Take tuple index local has no type"); };
+        ty0 = refTargetOf(&lt.ty);
+        if isBoxStruct(&cx.storage, &ty0) { h = listElement(cx, &ty0); if h.ok { ty0 = h.ty; }; };
+        if !(ty0 is Type::TTuple) { return failG(g, "Take tuple index on non-tuple"); };
+        es = (ty0 as Type::TTuple).elems;
+        if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".then(showInt(idx))); };
+        g1 = dataBase(g, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
+        base = clone(g1.last);
+        g2 = ins(g1, "p", "getelementptr i8, ptr ".then(base).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, idx))));
+        p = clone(g2.last);
+        return fromPart(g2, cx, f, dropsOld, ty, dest, p);
+    };
+    if rv is Rvalue::MakeTuple {
+        if !(ty is Type::TTuple) { return failG(g, "MakeTuple destination is not a tuple"); };
+        es = (ty as Type::TTuple).elems;
+        values = (rv as Rvalue::MakeTuple).values;
+        if size(values) != size(&es) { return failG(g, "MakeTuple arity mismatch"); };
+        g1 = g;
+        texts = noStrings();
+        i = 0;
+        while i < size(&es) [{ affirm i >= 0; affirm i <= size(es); }] ~ {
+            et = get(&es, i);
+            valOp = get(values, i);
+            g1 = elementValue(g1, cx, f, et, valOp);
+            srcVal = clone(g1.last);
+            if isAggregate(et) && srcVal = target {
+                fbytes = bytesIn(cx, et);
+                g1 = entryTemp(g1, (fbytes + 7) / 8);
+                room = clone(g1.last);
+                g1 = copyWords(g1, room, srcVal, fbytes);
+                srcVal = room;
+            };
+            texts.push(srcVal);
+            i = i + 1;
+        };
+        g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
+        i = 0;
+        while i < size(&es) && i < size(texts) [{ affirm i >= 0; affirm i <= size(es); affirm i <= size(texts); }] ~ {
+            g2 = storeSlot(g2, cx, get(&es, i), target, tupleElemOffset(cx, &es, i), get(texts, i));
+            i = i + 1;
+        };
+        return g2;
     };
     // a field that is held inline
     if rv is Rvalue::ReadField {

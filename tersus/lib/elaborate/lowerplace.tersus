@@ -1,20 +1,24 @@
 import data::intrinsics::intrinsics { AstPrim };
 import data::ast::ast { AstExpression, AstNode };
 import elaborate::records { listItems, nameText, nodeIn };
-import elaborate::lowerstate { lwMalformed, LowSt, Op, Step, Stmt, TDecl, boxInner, claim, hasInt, intAt, isMutRefTy, isRefTy, isTupleBase, lfail, lwCat, lwCat3, lwInstanceText, lwKind, noOp, quote, simpleType, lwSp, tyOf, unrefTy, wrapType };
+import elaborate::lowerstate { lwMalformed, LowSt, Op, Step, Stmt, TDecl, boxInner, claim, hasInt, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, noOp, quote, simpleType, lwSp, tyOf, unrefTy, wrapType };
 import elaborate::lowerbuild { Bi, biOf, borrowRv, builtinOfExpr, cloneVariantPayload, copyOp, emitAssign, emitStmt, exprAt, ghostStmt, isPrim, lookupBinding, singleEnv, tempLocal, useRv, varNameOf };
 import elaborate::lowerexpr { captureOperand, exprEffects, lowerOperand };
 
 // A place as the local it starts from (ls.root), the steps from there (ls.steps) and its type (ls.ty). Each
 // expression of the place takes the type the elaborator gave it, in the order it gave them.
 
-// What a place expression is: 0 a variable, 1 a field, 2 a cast, 3 an element, 4 a dereference, 5 anything else
+// What a place expression is: 0 a variable, 1 a field, 2 a cast, 3 an element, 4 a dereference, 5 anything else, 6 a tuple index
 struct PlaceForm { pub kind: Int, pub name: String, pub field: String, pub sub: Int, pub index: Int };
 
 fn lwPlaceForm(src: &List<AstNode>, e: Int) -> PlaceForm ~ {
     other = PlaceForm { kind: 5, name: "", field: "", sub: 0 - 1, index: 0 - 1 };
     x = exprAt(src, e);
     if x is AstExpression::Var { return PlaceForm { kind: 0, name: nameText(src, (x as AstExpression::Var).n), ..other }; };
+    if x is AstExpression::TupleIndex {
+        ti = x as AstExpression::TupleIndex;
+        return PlaceForm { kind: 6, sub: ti.target, index: ti.index, ..other };
+    };
     if !(x is AstExpression::F) { return other; };
     f = (x as AstExpression::F).f;
     args = listItems(src, (x as AstExpression::F).xs);
@@ -40,9 +44,11 @@ fn placeResult(ls: LowSt, root: Int, steps: List<Step>, ty: Int) -> LowSt ~ {
     return LowSt { root: root, steps: steps, ty: ty, ..ls };
 };
 
-fn fieldStep(ctor: String, field: String) -> Step ~ { return Step { isField: true, ctor: ctor, field: field, index: noOp() }; };
+fn fieldStep(ctor: String, field: String) -> Step ~ { return Step { isField: true, isTuple: false, tupleIndex: 0, ctor: ctor, field: field, index: noOp() }; };
 
-fn indexStep(o: Op) -> Step ~ { return Step { isField: false, ctor: "", field: "", index: o }; };
+fn tupleStep(idx: Int) -> Step ~ { return Step { isField: false, isTuple: true, tupleIndex: idx, ctor: "", field: "", index: noOp() }; };
+
+fn indexStep(o: Op) -> Step ~ { return Step { isField: false, isTuple: false, tupleIndex: 0, ctor: "", field: "", index: o }; };
 
 fn lowerPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
     if !ls.ok { return ls; };
@@ -50,6 +56,7 @@ fn lowerPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
     form = lwPlaceForm(src, e);
     if form.kind = 0 { return varPlace(ls, &form.name); };
     if form.kind = 1 { return fieldPlace(ls, src, &form); };
+    if form.kind = 6 { return tupleIndexPlace(ls, src, &form); };
     if form.kind = 2 { return castPlace(ls, src, &form); };
     if form.kind = 3 { return indexPlace(ls, src, &form); };
     if form.kind = 4 {
@@ -94,6 +101,17 @@ fn fieldPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
     if !ls.ok { return ls; };
     ctor = clone(ls.name);
     p4t1 = steps; p4t1.push(fieldStep(ctor, clone(form.field))); return placeResult(ls, root, p4t1, fieldTy);
+};
+
+fn tupleIndexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
+    ls = claim(ls);
+    elemTy = ls.ty;
+    ls = lowerPlace(ls, src, form.sub);
+    if !ls.ok { return ls; };
+    root = ls.root;
+    steps = clone(ls.steps);
+    steps.push(tupleStep(form.index));
+    return placeResult(ls, root, steps, elemTy);
 };
 
 // (the variant is checked without an owned copy of it: a borrow of the place, and a ghost that it is the variant)
@@ -214,6 +232,15 @@ fn lowerDerefPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
         ctor = clone(ls.name);
         p4t3 = steps; p4t3.push(fieldStep(ctor, clone(form.field))); return placeResult(ls, root, p4t3, fieldTy);
     };
+    if form.kind = 6 {
+        ls = claim(ls);
+        elemTy = ls.ty;
+        ls = lowerDerefPlace(ls, src, form.sub);
+        if !ls.ok { return ls; };
+        root = ls.root;
+        steps = clone(ls.steps);
+        p4t = steps; p4t.push(tupleStep(form.index)); return placeResult(ls, root, p4t, elemTy);
+    };
     if form.kind = 3 && isIndexForm(src, e) {
         ls = claim(ls);
         elementTy = ls.ty;
@@ -274,7 +301,7 @@ fn fieldCtor(ls: LowSt, field: &String, t: Int) -> LowSt ~ {
 fn ctorsOf(ls: &LowSt, name: &String, base: &String) -> List<String> ~ {
     if HashMap::contains(&ls.types, name) { return declCtors(HashMap::lookup(&ls.types, name, noDecl()), name); };
     if HashMap::contains(&ls.types, base) { return declCtors(HashMap::lookup(&ls.types, base, noDecl()), name); };
-    if HashMap::contains(&ls.generics, base) || isTupleBase(base) { return [clone(name)]; };
+    if HashMap::contains(&ls.generics, base) { return [clone(name)]; };
     return [];
 };
 

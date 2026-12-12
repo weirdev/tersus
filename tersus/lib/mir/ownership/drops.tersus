@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import std::word { toByte };
-import data::codec::codec { GenericArg, Region, Type, typeNamedKey };
+import data::codec::codec { GenericArg, Region, Type, parseInt, typeNamedKey };
 import data::meta::meta { LocalKind };
 import mir::reader::reader { declIndex, dropOf, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, TypeDecl, Variant, Field, isStorageBox, isStorageList };
 import mir::support::support { variantsOf, declName };
@@ -207,6 +207,10 @@ fn ownTransferUses(names: &List<FieldName>, isTracked: &List<Bool>, parts: List<
         take = (st as Statement::Assign).rv as Rvalue::TakeField;
         return ownSetState(isTracked, consumed, fieldKey(names, take.local, &take.name, &take.field), OwnState::Empty);
     };
+    if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::TakeTupleIndex {
+        take = (st as Statement::Assign).rv as Rvalue::TakeTupleIndex;
+        return ownSetState(isTracked, consumed, fieldKey(names, take.local, "$tuple", String::fromInt(take.index)), OwnState::Empty);
+    };
     return consumed;
 };
 fn ownTransferStatement(names: &List<FieldName>, isTracked: &List<Bool>, parts: List<OwnPart>, st: &Statement) -> List<OwnPart> ~ {
@@ -396,6 +400,15 @@ fn dropTypeSlotCount(ix: &OwnIndex, p: &Program, t: &Type, seen: &List<String>) 
         elem = Box::unbox(clone(arr.elem));
         return dropTypeSlotCount(ix, p, &elem, seen);
     };
+    if t is Type::TTuple {
+        total = 0;
+        for e in (t as Type::TTuple).elems {
+            if needsDropFast(p, ix, e) {
+                total = total + dropTypeSlotCount(ix, p, e, seen);
+            };
+        };
+        return total;
+    };
     if !(t is Type::TNamed) { return 0; };
     nkey = typeNamedKey(t);
     if dropHasSeenStr(seen, &nkey) { return 0; };
@@ -474,8 +487,22 @@ fn dropShapeFast(ix: &OwnIndex, p: &Program, locals: &List<LocalDecl>, localPos:
                     ty = hv;
                     boxed = true;
                 };
+            } else if hv is Type::TTuple {
+                ty = hv;
+                boxed = true;
             };
         };
+    };
+    if ty is Type::TTuple {
+        es = (ty as Type::TTuple).elems;
+        fields = [];
+        for i in 0..size(&es) {
+            et = get(&es, i);
+            if needsDropFast(p, ix, et) { fields.push(Field { name: String::fromInt(i), ty: clone(et) }); };
+        };
+        out = [DropVariant { name: "$tuple", fields: fields, held: true }];
+        ftags = dropBuildFieldTags(ix, p, ownerDecl, &origTy, boxed, &out);
+        return DropShape { variants: out, hasDrop: false, boxed: boxed, fieldTags: ftags };
     };
     if ty is Type::TNamed {
         name = typeNamedKey(&ty);
@@ -646,6 +673,11 @@ fn dropTakeClear(names: &List<FieldName>, flags: &List<DropFlag>, st: &Statement
         local = dropFlagLocal(flags, fieldKey(names, take.local, &take.name, &take.field));
         if local >= 0 { out.push(dropSetFlag(local, false)); };
     };
+    if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::TakeTupleIndex {
+        take = (st as Statement::Assign).rv as Rvalue::TakeTupleIndex;
+        local = dropFlagLocal(flags, fieldKey(names, take.local, "$tuple", String::fromInt(take.index)));
+        if local >= 0 { out.push(dropSetFlag(local, false)); };
+    };
     return out;
 };
 fn dropWithStatementFlags(names: &List<FieldName>, flags: &List<DropFlag>, st: &Statement) -> List<Statement> ~ {
@@ -708,9 +740,18 @@ fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, p
         if boxed && v.held { facts.push(DropAct::Act { conditional: false, key: whole(local), stmts: singleton(Statement::Drop { local: local }) }); };
         if boxed && !v.held {
             source = acc.nextLocal;
-            acc = dropWithLocal(acc, Type::TVariant { name: clone(v.name) });
-            unboxed = Statement::Assign { local: source, rv: Rvalue::AsVariant { o: Operand::Move { local: local }, defId: 0 - 1, name: clone(v.name) } };
-            facts.push(DropAct::Act { conditional: false, key: whole(local), stmts: singleton(unboxed) });
+            if v.name = "$tuple" {
+                boxTy = localTypeIn(&acc.decls, local);
+                innerOpt = soleTypeArgument(&boxTy);
+                innerTy = if innerOpt.out is Option::Some { (innerOpt.out as Option::Some).value } else { Type::TTuple { elems: [] } };
+                acc = dropWithLocal(acc, innerTy);
+                unboxed = Statement::Assign { local: source, rv: Rvalue::Unbox { o: Operand::Move { local: local } } };
+                facts.push(DropAct::Act { conditional: false, key: whole(local), stmts: singleton(unboxed) });
+            } else {
+                acc = dropWithLocal(acc, Type::TVariant { name: clone(v.name) });
+                unboxed = Statement::Assign { local: source, rv: Rvalue::AsVariant { o: Operand::Move { local: local }, defId: 0 - 1, name: clone(v.name) } };
+                facts.push(DropAct::Act { conditional: false, key: whole(local), stmts: singleton(unboxed) });
+            };
         };
         if !boxed || !v.held {
             for f in &v.fields {
@@ -724,7 +765,13 @@ fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, p
                 acc = dropWithTaggedLocal(acc, clone(f.ty), ftag);
                 key = fieldKey(names, local, &v.name, &f.name);
                 conditional = ownFieldStateOf(isTracked, parts, &key) = OwnState::MaybeOwned;
-                stmts = pair(Statement::Assign { local: temp, rv: Rvalue::TakeField { local: source, defId: 0 - 1, name: clone(v.name), field: clone(f.name) } }, Statement::Drop { local: temp });
+                takeRv = if v.name = "$tuple" {
+                    pidx = parseInt(&f.name);
+                    Rvalue::TakeTupleIndex { local: source, index: if pidx.out is Option::Some { (pidx.out as Option::Some).value } else { 0 } }
+                } else {
+                    Rvalue::TakeField { local: source, defId: 0 - 1, name: clone(v.name), field: clone(f.name) }
+                };
+                stmts = pair(Statement::Assign { local: temp, rv: takeRv }, Statement::Drop { local: temp });
                 facts.push(DropAct::Act { conditional: conditional, key: key, stmts: stmts });
             };
         };

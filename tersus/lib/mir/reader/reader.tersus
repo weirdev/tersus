@@ -50,8 +50,8 @@ enum Operand { Copy { local: Int }, Move { local: Int }, Const { value: Constant
 
 impl Clone for Operand { };
 
-// A step from the root of a borrowed place to the place itself: a field of a struct or variant, or an element at an index
-enum RefStep { Field { defId: Int, ctor: String, field: String }, Index { o: Operand } };
+// A step from the root of a borrowed place to the place itself: a field of a struct or variant, a tuple element, or an element at an index
+enum RefStep { Field { defId: Int, ctor: String, field: String }, TupleIndex { index: Int }, Index { o: Operand } };
 
 impl Clone for RefStep { };
 
@@ -60,6 +60,9 @@ enum Rvalue {
     BinaryOp { op: MirBinOp, a: Operand, b: Operand },
     ListOp { op: MirIntrinsic, args: List<Operand> },
     MakeList { items: List<Operand> },
+    MakeTuple { values: List<Operand> },
+    TupleIndex { o: Operand, index: Int },
+    TakeTupleIndex { local: Int, index: Int },
     MakeBox { o: Operand },
     PackClosure { env: Operand, defId: Int, thunk: String },
     Unbox { o: Operand },
@@ -447,6 +450,11 @@ fn refStepAt(ts: &List<Token>, pos: Int) -> Parsed<RefStep> [{ affirm pos >= 0; 
         if f.out is Option::None { return failed(ts); };
         return done(RefStep::Field { defId: 0 - 1, ctor: (s.out as Option::Some).value, field: (f.out as Option::Some).value }, f.pos);
     };
+    if (w.out as Option::Some).value = "tupleindex" {
+        idx = intAt(ts, w.pos);
+        if idx.out is Option::None || (idx.out as Option::Some).value < 0 { return failed(ts); };
+        return done(RefStep::TupleIndex { index: (idx.out as Option::Some).value }, idx.pos);
+    };
     return failed(ts);
 };
 
@@ -520,6 +528,29 @@ fn rvalueAt(ts: &List<Token>, pos: Int) -> Parsed<Rvalue> [{ affirm pos >= 0; af
         items = operandsAt(ts, c.pos, cn);
         if items.out is Option::None { return failed(ts); };
         return done(Rvalue::MakeList { items: (items.out as Option::Some).value }, items.pos);
+    };
+    if kw = "maketuple" {
+        c = countAt(ts, next);
+        if c.out is Option::None { return failed(ts); };
+        cn = (c.out as Option::Some).value;
+        if cn < 0 { return failed(ts); };
+        items = operandsAt(ts, c.pos, cn);
+        if items.out is Option::None { return failed(ts); };
+        return done(Rvalue::MakeTuple { values: (items.out as Option::Some).value }, items.pos);
+    };
+    if kw = "tupleindex" {
+        o = operandAt(ts, next);
+        if o.out is Option::None || o.pos >= size(ts) { return failed(ts); };
+        idx = intAt(ts, o.pos);
+        if idx.out is Option::None || (idx.out as Option::Some).value < 0 { return failed(ts); };
+        return done(Rvalue::TupleIndex { o: (o.out as Option::Some).value, index: (idx.out as Option::Some).value }, idx.pos);
+    };
+    if kw = "taketupleindex" {
+        l = intAt(ts, next);
+        if l.out is Option::None || l.pos >= size(ts) { return failed(ts); };
+        idx = intAt(ts, l.pos);
+        if idx.out is Option::None || (idx.out as Option::Some).value < 0 { return failed(ts); };
+        return done(Rvalue::TakeTupleIndex { local: (l.out as Option::Some).value, index: (idx.out as Option::Some).value }, idx.pos);
     };
     if kw = "makedata" {
         s = nameAt(ts, next);
@@ -991,6 +1022,11 @@ fn resolveTypeDefIds(t: Type, typeIdx: &HashMap<String, Int>, allIdx: &HashMap<S
         Type::TVariant { name: name } => { return Type::TVariant { name: name }; },
         Type::TVar { n: n } => { return Type::TVar { n: n }; },
         Type::TParam { name: name, kind: kind } => { return Type::TParam { name: name, kind: kind }; },
+        Type::TTuple { elems: elems } => {
+            let out: List<Type> = [];
+            for e in &elems { out.push(resolveTypeDefIds(clone(e), typeIdx, allIdx, fuel - 1)); };
+            return Type::TTuple { elems: out };
+        },
     };
 };
 
@@ -1047,6 +1083,9 @@ fn resolveRefStepsDefIds(steps: List<RefStep>, typeIdx: &HashMap<String, Int>, f
             RefStep::Index { o: o } => {
                 out.push(RefStep::Index { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) });
             },
+            RefStep::TupleIndex { index: idx } => {
+                out.push(RefStep::TupleIndex { index: idx });
+            },
         };
     };
     return out;
@@ -1058,6 +1097,9 @@ fn resolveRvalueDefIds(rv: Rvalue, typeIdx: &HashMap<String, Int>, fnIdx: &HashM
         Rvalue::BinaryOp { op: op, a: a, b: b } => { return Rvalue::BinaryOp { op: op, a: resolveOperandDefIds(a, typeIdx, fnIdx, allIdx), b: resolveOperandDefIds(b, typeIdx, fnIdx, allIdx) }; },
         Rvalue::ListOp { op: op, args: args } => { return Rvalue::ListOp { op: op, args: resolveOperandsDefIds(args, typeIdx, fnIdx, allIdx) }; },
         Rvalue::MakeList { items: items } => { return Rvalue::MakeList { items: resolveOperandsDefIds(items, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::MakeTuple { values: values } => { return Rvalue::MakeTuple { values: resolveOperandsDefIds(values, typeIdx, fnIdx, allIdx) }; },
+        Rvalue::TupleIndex { o: o, index: idx } => { return Rvalue::TupleIndex { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx), index: idx }; },
+        Rvalue::TakeTupleIndex { local: l, index: idx } => { return Rvalue::TakeTupleIndex { local: l, index: idx }; },
         Rvalue::MakeBox { o: o } => { return Rvalue::MakeBox { o: resolveOperandDefIds(o, typeIdx, fnIdx, allIdx) }; },
         Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => {
             did = lookupDefId2(fnIdx, allIdx, &thunk);

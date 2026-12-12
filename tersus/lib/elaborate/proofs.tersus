@@ -3,7 +3,7 @@ import data::codec::codec { catStrings };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf };
 import elaborate::calls { bindInner, builtinIndexType, builtinRecord, checkCall, ctorArgTypes, emitIntValue, inScope, keyType, lookupProofVar, lookupVar, popScope, pushScope, teHead, valueInt, valueType };
 import elaborate::check { fnSigOf };
-import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ensureInstance, fieldOf, holdsGhost, isBoxTy, isListTy, literalOk, readField, splitVariantName };
+import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ensureInstance, fieldOf, holdsGhost, isBoxTy, isListTy, literalOk, readField, readTupleIndex, splitVariantName };
 import elaborate::expr { elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, isLookThroughKey, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath, unwrapVariantOwnerTy };
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, varName };
@@ -108,6 +108,27 @@ fn inferProof(st: St, p: Int) -> St ~ {
             st = emit(st, AstNode::Proof { value: AstProof::Forall { n: n, gs: st.nid, b: bn } });
             return St { ty: boolTy, ..st };
         },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            st = inferProof(st, lhs);
+            if st.status != 0 { return st; };
+            ln = st.nid;
+            lt = st.ty;
+            st = simpleTy(st, 2);
+            boolTy = st.ty;
+            st = expect(st, "left side of =>", boolTy, lt);
+            if st.status != 0 { return st; };
+            st = inferProof(st, rhs);
+            if st.status != 0 { return st; };
+            rn = st.nid;
+            rt = st.ty;
+            st = expect(st, "right side of =>", boolTy, rt);
+            if st.status != 0 { return st; };
+            st = emit(st, AstNode::Proof { value: AstProof::Implies { lhs: ln, rhs: rn } });
+            return St { ty: boolTy, ..st };
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            return proofTupleIndex(st, target, index);
+        },
         AstProof::FApp { f: f, xs: xs } => { items = listItems(&st.nodes, xs); return inferProofCall(st, p, f, &items); },
     };
     return st;
@@ -131,6 +152,13 @@ fn inferProofCall(st: St, p: Int, funct: Int, args: &List<Int>) -> St ~ {
 // Whether a proof reads the pack at an index made of the name
 fn readsPackAt(st: &St, p: Int, name: &String) -> Bool ~ {
     pr = proofOf(st, p);
+    if pr is AstProof::Implies {
+        imp = pr as AstProof::Implies;
+        return readsPackAt(st, imp.lhs, name) || readsPackAt(st, imp.rhs, name);
+    };
+    if pr is AstProof::TupleIndex {
+        return readsPackAt(st, (pr as AstProof::TupleIndex).target, name);
+    };
     if !(pr is AstProof::FApp) { return false; };
     call = pr as AstProof::FApp;
     args = listItems(&st.nodes, call.xs);
@@ -149,6 +177,13 @@ fn proofMentions(st: &St, p: Int, name: &String) -> Bool ~ {
         call = pr as AstProof::FApp;
         if proofMentions(st, call.f, name) { return true; };
         for a in listItems(&st.nodes, call.xs) { if proofMentions(st, a, name) { return true; }; };
+    };
+    if pr is AstProof::Implies {
+        imp = pr as AstProof::Implies;
+        return proofMentions(st, imp.lhs, name) || proofMentions(st, imp.rhs, name);
+    };
+    if pr is AstProof::TupleIndex {
+        return proofMentions(st, (pr as AstProof::TupleIndex).target, name);
     };
     return false;
 };
@@ -610,6 +645,32 @@ fn proofField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structProof: 
     return St { ty: t, ..st };
 };
 
+fn proofTupleIndex(st: St, targetProof: Int, index: Int) -> St ~ {
+    st = inferProof(st, targetProof);
+    if st.status != 0 { return st; };
+    targetNode = st.nid;
+    targetTy = st.ty;
+    reading = true;
+    while reading [{ }] ~ {
+        next = st.next;
+        st = beginTry(st);
+        st = readTupleIndex(st, index, targetTy);
+        if st.status = 1 {
+            st = undoTry(st, next);
+            st = derefStepProof(st, targetTy, targetNode);
+            if st.status != 0 { return st; };
+            if st.ok { targetTy = st.ty; targetNode = st.nid; } else {
+                st = readTupleIndex(st, index, targetTy);
+                reading = false;
+            };
+        } else { st = endTry(st); reading = false; };
+    };
+    if st.status != 0 { return st; };
+    t = st.ty;
+    st = emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: targetNode, index: index } });
+    return St { ty: t, ..st };
+};
+
 // A call of a function of the program by name in a proof (ordinaryCall and ghostTarget)
 fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~ {
     st = inferProofs(st, args);
@@ -864,12 +925,32 @@ fn rewriteOld(st: St, p: Int) -> St ~ {
         st = emitProofs(st, &out);
         return emit(st, AstNode::Proof { value: AstProof::Forall { n: fa.n, gs: st.nid, b: body } });
     };
+    if pr is AstProof::Implies {
+        imp = pr as AstProof::Implies;
+        st = rewriteOld(st, imp.lhs);
+        lhs = st.nid;
+        st = rewriteOld(st, imp.rhs);
+        rhs = st.nid;
+        if lhs = imp.lhs && rhs = imp.rhs { return St { nid: p, ..st }; };
+        return emit(st, AstNode::Proof { value: AstProof::Implies { lhs: lhs, rhs: rhs } });
+    };
+    if pr is AstProof::TupleIndex {
+        ti = pr as AstProof::TupleIndex;
+        st = rewriteOld(st, ti.target);
+        if st.nid = ti.target { return St { nid: p, ..st }; };
+        return emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: st.nid, index: ti.index } });
+    };
     return St { nid: p, ..st };
 };
 
 fn snapshot(st: St, q: Int) -> St ~ {
     pr = proofOf(st, q);
     if pr is AstProof::ATerm { return oldTerm(st, nameText(&st.nodes, (pr as AstProof::ATerm).n)); };
+    if pr is AstProof::TupleIndex {
+        ti = pr as AstProof::TupleIndex;
+        st = snapshot(st, ti.target);
+        return emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: st.nid, index: ti.index } });
+    };
     if pr is AstProof::FApp {
         call = pr as AstProof::FApp;
         args = listItems(&st.nodes, call.xs);

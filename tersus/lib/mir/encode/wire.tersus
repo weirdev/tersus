@@ -2,7 +2,8 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, parseInt, isWord, catStrings };
-import data::ast::ast { AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
+import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
+import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromTokens };
 import mir::full::environments { baseIndex };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
@@ -295,6 +296,8 @@ fn splitTermView(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> PackTe
             AstProof::CTerm { v: v } => { return PackTerm::Constant { v: v }; },
             AstProof::FApp { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
             AstProof::Forall { n: n, gs: gs, b: b } => { return PackTerm::Quantifier { n: n, gs: gs, b: b }; },
+            AstProof::Implies { lhs: lhs, rhs: rhs } => { return PackTerm::Implies { lhs: lhs, rhs: rhs }; },
+            AstProof::TupleIndex { target: target, index: index } => { return PackTerm::TupleIndex { target: target, index: index }; },
         };
     };
     if node is AstNode::Expression {
@@ -302,12 +305,63 @@ fn splitTermView(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> PackTe
             AstExpression::Var { n: n } => { return PackTerm::Atom { n: n }; },
             AstExpression::Val { v: v } => { return PackTerm::Constant { v: v }; },
             AstExpression::F { f: f, xs: xs } => { return PackTerm::Call { f: f, xs: xs }; },
+            AstExpression::MethodCall { target: t, method: m, args: a } => { },
+            AstExpression::TupleLit { xs: xs } => { },
+            AstExpression::TupleIndex { target: target, index: index } => { return PackTerm::TupleIndex { target: target, index: index }; },
             AstExpression::IfExpr { c: c, a: a, b: b } => { },
             AstExpression::BlockExpr { xs: xs, e: e } => { },
             AstExpression::Ascribed { e: e, ty: ty } => { },
         };
     };
     return PackTerm::Other;
+};
+
+struct ImpliesParts { pub guards: List<Int>, pub body: Int };
+
+fn splitConjuncts(base: &List<AstNode>, extra: &List<AstNode>, id: Int, out: List<Int>) -> List<Int> ~ {
+    p = splitTermView(base, extra, id);
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        fNode = splitNodeAt(base, extra, call.f);
+        if fNode is AstNode::Proof && (fNode as AstNode::Proof).value is AstProof::CTerm {
+            vNode = splitNodeAt(base, extra, ((fNode as AstNode::Proof).value as AstProof::CTerm).v);
+            if vNode is AstNode::Value && (vNode as AstNode::Value).value is AstValue::VFunct {
+                bNode = splitNodeAt(base, extra, ((vNode as AstNode::Value).value as AstValue::VFunct).body);
+                if bNode is AstNode::Body && (bNode as AstNode::Body).value is AstBody::BuiltinFunct {
+                    biNode = splitNodeAt(base, extra, ((bNode as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                    if biNode is AstNode::Builtin && (biNode as AstNode::Builtin).value is AstBuiltin::Primitive {
+                        op = ((biNode as AstNode::Builtin).value as AstBuiltin::Primitive).op;
+                        if op is AstPrim::And {
+                            args = splitTermItems(base, extra, call.xs);
+                            if size(&args) = 2 {
+                                out = splitConjuncts(base, extra, get(&args, 0), out);
+                                return splitConjuncts(base, extra, get(&args, 1), out);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    out.push(id);
+    return out;
+};
+
+fn splitImpliesParts(base: &List<AstNode>, extra: &List<AstNode>, lhs: Int, rhs: Int) -> ImpliesParts ~ {
+    guards = splitConjuncts(base, extra, lhs, []);
+    body = rhs;
+    peeling = true;
+    while peeling ~ {
+        t = splitTermView(base, extra, body);
+        if t is PackTerm::Implies {
+            imp = t as PackTerm::Implies;
+            guards = splitConjuncts(base, extra, imp.lhs, guards);
+            body = imp.rhs;
+        } else {
+            peeling = false;
+        };
+    };
+    return ImpliesParts { guards: guards, body: body };
 };
 
 fn splitWithoutAscription(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Int ~ {

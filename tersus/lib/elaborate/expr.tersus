@@ -1,15 +1,16 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstStatement, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { catStrings, wireOwnershipRole, isRegionParamName };
+import data::defs::defs { FnTraitKind };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin };
 import elaborate::calls { scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
 import elaborate::check { checkStatements, fnSigOf, mentionsParameter };
-import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, fieldOf, hasColons, hasFunction, holdsGhost, holdsRef, isBoxTy, isListTy, isTuple, literalOk, mayHoldRef, ownsHeap, readField, splitVariantName, tupleType, typeCtors, unrefOf };
-import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
+import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, fieldOf, hasColons, hasFunction, holdsGhost, holdsRef, isBoxTy, isListTy, literalOk, mayHoldRef, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, unrefOf };
+import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
 import elaborate::state { isPrimitiveTypeName, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
-import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, implFunctionName, isClosureExpr, isClosureValue, ownerOfValue, pairKey, ownerThroughTrait, primitiveTraitCall, resolveAssociated, synthesizeClosure, templateCall, traitArguments, traitFnNamed, traitFnOf, traitOwner };
+import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, fnBoundCall, fnTraitKindOf, implFunctionName, isClosureExpr, isClosureValue, ownerOfValue, pairKey, ownerThroughTrait, primitiveTraitCall, resolveAssociated, synthesizeClosure, templateCall, traitArguments, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     return St { te: TE { node: node, types: [t] }, ..st };
@@ -130,6 +131,17 @@ fn inferExprCore(st: St, e: Int) -> St ~ {
     };
     if ex is AstExpression::Val { return inferValueExpr(st, e, (ex as AstExpression::Val).v); };
     if ex is AstExpression::Var { return inferVarExpr(st, e, (ex as AstExpression::Var).n); };
+    if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        return inferMethodCall(st, e, mc.target, mc.method, mc.args);
+    };
+    if ex is AstExpression::TupleLit {
+        return inferTupleLit(st, (ex as AstExpression::TupleLit).xs);
+    };
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        return inferTupleIndex(st, ti.target, ti.index);
+    };
     return inferCall(st, e);
 };
 
@@ -151,9 +163,9 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         return inferBlock(st, a.xs, a.e, wanted, returning, context, 0 - 1);
     };
     c = callOf(st, e);
-    if isPackTupleTy(&st, wanted) && c.ok && c.key = "Ctor" && size(c.args) = 0 {
-        rec = builtinRecord(st, builtinHead(st, c.head));
-        if rec is AstBuiltin::Ctor && nameText(&st.nodes, (rec as AstBuiltin::Ctor).n) = "Tuple0" {
+    if isPackTupleTy(&st, wanted) && ex is AstExpression::TupleLit {
+        tparts = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
+        if size(&tparts) = 0 {
             st = emitVar(st, "<$tuple empty>");
             noArgs = [];
             st = emitCall(st, st.nid, &noArgs);
@@ -416,7 +428,7 @@ fn branchType(st: St, a: Int, b: Int) -> St ~ {
 
 fn inferValueExpr(st: St, e: Int, v: Int) -> St ~ {
     if isClosureValue(&st, v) {
-        noBound = BoundInfo { p: "", n: "", ts: [] };
+        noBound = BoundInfo { p: "", n: "", ts: [], fnKind: Option::None };
         noArgs = [];
         return synthesizeClosure(st, v, false, noBound, &noArgs, 0 - 1);
     };
@@ -683,7 +695,6 @@ fn packCallKind(st: &St, funct: Int, args: &List<Int>) -> Int ~ {
         if size(args) = 1 && (key = "Size" || (fname = "size" && !local)) { return 1; };
         if size(args) = 2 && (key = "Get" || (fname = "get" && !local)) { return 2; };
         if fname = "slice" && !local { return 3; };
-        if size(fname.bytes) > 1 && get(fname.bytes, 0) = toByte(46) { return 4; };
     };
     packs = 0;
     for a in args { if isPackVar(st, a) || isPackSlice(st, a) { packs = packs + 1; }; };
@@ -716,15 +727,13 @@ fn forwardCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     fex = exprOf(&st, funct);
     if fex is AstExpression::Var {
         fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
-        method = size(fname.bytes) > 1 && get(fname.bytes, 0) = toByte(46);
         resolved = size(fname.bytes) > 0 && get(fname.bytes, 0) = toByte(60);
         isTemplate = HashMap::contains(&st.templates, &fname) && !inScope(&st, &fname);
-        if inScope(&st, &fname) || fname = "clone" || fname = ".clone" { noPack = clone(fname); };
-        if !isTemplate && !method && !resolved && !traitPath(&fname) { noPack = clone(fname); };
+        if inScope(&st, &fname) || fname = "clone" { noPack = clone(fname); };
+        if !isTemplate && !resolved && !traitPath(&fname) { noPack = clone(fname); };
     };
     if !(fex is AstExpression::Var) { noPack = "the function it calls"; };
     if size(noPack.bytes) > 0 {
-        if size(noPack.bytes) > 1 && get(noPack.bytes, 0) = toByte(46) { noPack = noPack.slice(1, size(noPack.bytes)); };
         return typeError(st, catStrings(catStrings(catStrings(clone(st.pack), " is given to "), noPack), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
     };
     last = nth(args, size(args) - 1);
@@ -767,7 +776,6 @@ fn forwardCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
         callee = "the function it calls";
         if fex is AstExpression::Var {
             callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
-            if size(callee.bytes) > 1 && get(callee.bytes, 0) = toByte(46) { callee = callee.slice(1, size(callee.bytes)); };
         };
         return typeError(st, catStrings(catStrings(catStrings(clone(st.pack), " is given to "), callee), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
     };
@@ -1000,10 +1008,6 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
     if fex is AstExpression::Var {
         fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
         if fname = "clone" && !HashMap::contains(&st.fns, "clone") && !inScope(st, "clone") { return cloneCall(st, args); };
-        if fname = ".clone" && size(args) = 1 { return cloneMethod(st, args); };
-        if size(fname.bytes) > 1 && get(fname.bytes, 0) = toByte(46) && size(args) > 0 {
-            return methodCall(st, funct, fname.slice(1, size(fname.bytes)), args);
-        };
         if HashMap::contains(&st.ghostNames, &fname) && !inScope(st, &fname) && !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
             index = HashMap::lookup(&st.ghostNames, &fname, 0 - 1);
             key = builtinKindAt(st, index);
@@ -1298,10 +1302,14 @@ fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
     traitName = "";
     for e in HashMap::entries(&st.traitFns) {
         if HashMap::contains(&st.implArgs, pairKey(&e.key, &owner)) && traitFnNamed(st, &e.value, "call") >= 0 {
-            if size(e.key.bytes) > 7 && e.key.slice(0, 7) = "FnOnce$" {
-                traitName = clone(e.key);
-            } else if size(traitName.bytes) = 0 && ((size(e.key.bytes) > 3 && e.key.slice(0, 3) = "Fn$") || (size(e.key.bytes) > 6 && e.key.slice(0, 6) = "FnMut$")) {
-                traitName = clone(e.key);
+            fk = fnTraitKindOf(&st, &e.key);
+            if fk is Option::Some {
+                fkv = (fk as Option::Some).value;
+                if fkv = FnTraitKind::FnOnce {
+                    traitName = clone(e.key);
+                } else if size(traitName.bytes) = 0 {
+                    traitName = clone(e.key);
+                };
             };
         };
     };
@@ -1548,6 +1556,46 @@ fn inferField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: I
     return typed(st, st.nid, t, &parts);
 };
 
+fn inferTupleLit(st: St, xsNode: Int) -> St ~ {
+    args = listItems(&st.nodes, xsNode);
+    st = inferAll(st, &args);
+    if st.status != 0 { return st; };
+    inferred = clone(st.tes);
+    argTypes = typesHeads(&inferred);
+    st = tupleType(st, &argTypes);
+    t = st.ty;
+    argNodes = nodesOf(&inferred);
+    st = emitExpressions(st, &argNodes);
+    st = emit(st, AstNode::Expression { value: AstExpression::TupleLit { xs: st.nid } });
+    return typed(st, st.nid, t, &inferred);
+};
+
+fn inferTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
+    st = inferExpr(st, targetExpr);
+    if st.status != 0 { return st; };
+    s = clone(st.te);
+    reading = true;
+    while reading [{ }] ~ {
+        next = st.next;
+        st = beginTry(st);
+        st = readTupleIndex(st, index, head(&s.types));
+        if st.status = 1 {
+            st = undoTry(st, next);
+            st = derefStepExpr(st, clone(s));
+            if st.status != 0 { return st; };
+            if st.ok { s = clone(st.te); } else {
+                st = readTupleIndex(st, index, head(&s.types));
+                reading = false;
+            };
+        } else { st = endTry(st); reading = false; };
+    };
+    if st.status != 0 { return st; };
+    t = st.ty;
+    st = emit(st, AstNode::Expression { value: AstExpression::TupleIndex { target: s.node, index: index } });
+    parts = [s];
+    return typed(st, st.nid, t, &parts);
+};
+
 // An expression looked through one step, by a call of its type's deref where it has a Deref impl (derefStepExpr): st.ok
 // whether it was, st.te the call. A Box's look-through is the language's, in the type.
 fn derefStepExpr(st: St, te: TE) -> St ~ {
@@ -1632,11 +1680,10 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     ty0 = ownerTy0;
     if hasVariant { st = namedTy(st, clone(tyName), clone(ctorArgs)); ty0 = st.ty; };
     callee = funct;
-    tuple = isTuple(&base);
-    if !tuple { st = ensureInstance(st, ownerTy0); };
+    st = ensureInstance(st, ownerTy0);
     // (a struct or enum variant built with its type arguments is the instance they make, by its canonical name:
     // the name as written spells a list or a Box by the language's word, not by the declaration it is)
-    if !tuple && size(ctorArgs) > 0 {
+    if size(ctorArgs) > 0 {
         key = instanceName(&st, ownerTy0);
         if hasVariant { key = catStrings(catStrings(key, "::"), clone(get(&vparts, 1))); };
         if key != name {
@@ -1646,14 +1693,10 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
             name = key;
         };
     };
-    declared = [];
-    declaredFields = [];
-    if !tuple {
-        st = ctorInfo(st, &name);
-        if st.status != 0 { return st; };
-        declared = clone(st.ctor.types);
-        declaredFields = clone(st.ctor.names);
-    };
+    st = ctorInfo(st, &name);
+    if st.status != 0 { return st; };
+    declared = clone(st.ctor.types);
+    declaredFields = clone(st.ctor.names);
     inferred = [];
     if size(declared) = size(args) {
         i = 0;
@@ -1864,7 +1907,75 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
     return typed(st, st.nid, retZ, &checkedArgs);
 };
 
-fn methodCall(st: St, funct: Int, method: String, args: &List<Int>) -> St ~ {
+fn inferMethodCall(st: St, callNode: Int, target: Int, methodNode: Int, argsNode: Int) -> St ~ {
+    mname = nameText(&st.nodes, methodNode);
+    extra = listItems(&st.nodes, argsNode);
+    allArgs = [target];
+    for a in &extra { allArgs.push(a); };
+    if size(st.pack.bytes) > 0 {
+        if isPackVar(&st, target) { return typeError(st, packValueText(&st.pack)); };
+        packs = 0;
+        for a in &extra { if isPackVar(&st, a) || isPackSlice(&st, a) { packs = packs + 1; }; };
+        if packs > 0 {
+            last = nth(&extra, size(&extra) - 1);
+            if packs = 1 && (isPackVar(&st, last) || isPackSlice(&st, last)) {
+                return forwardMethodCall(st, callNode, mname, &allArgs);
+            };
+            return typeError(st, catStrings(clone(st.pack), " is forwarded only as the last argument of a call, where it fills the callee's pack, and once"));
+        };
+    };
+    if mname = "clone" && size(&allArgs) = 1 { return cloneMethod(st, &allArgs); };
+    return methodCall(st, callNode, mname, &allArgs);
+};
+
+fn forwardMethodCall(st: St, callNode: Int, method: String, allArgs: &List<Int>) -> St ~ {
+    if st.inGhost { return typeError(st, forwardInProofText(&st.pack)); };
+    if method = "clone" {
+        return typeError(st, catStrings(catStrings(catStrings(clone(st.pack), " is given to "), method), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
+    };
+    last = nth(allArgs, size(allArgs) - 1);
+    packNode = last;
+    lo = 0 - 1;
+    hi = 0 - 1;
+    if !isPackVar(&st, last) {
+        ex = exprOf(&st, last);
+        if !(ex is AstExpression::F) { return typeError(st, packValueText(&st.pack)); };
+        sliceArgs = listItems(&st.nodes, (ex as AstExpression::F).xs);
+        if size(sliceArgs) != 3 { return typeError(st, catStrings(catStrings("slice(", clone(st.pack)), ", a, b) takes the pack and the two bounds of the part of it it forwards")); };
+        packNode = nth(&sliceArgs, 0);
+        lo = nth(&sliceArgs, 1);
+        hi = nth(&sliceArgs, 2);
+        for b in &sliceArgs {
+            if b != packNode {
+                if !packIndexFolds(&st, b) {
+                    return typeError(st, catStrings(catStrings("slice(", clone(st.pack)), ", a, b) needs bounds fixed in each copy (numbers, size(args), the index of a for loop over args, and + - * of those)"));
+                };
+                lit = constantInt(&st, b);
+                if lit.status = 0 && lit.value < 0 { return typeError(st, catStrings(catStrings("slice(", clone(st.pack)), ", a, b) needs bounds of 0 or more")); };
+            };
+        };
+    };
+    callArgs = [];
+    i = 0;
+    while i + 1 < size(allArgs) [{ affirm i >= 0; }] ~ { callArgs.push(nth(allArgs, i)); i = i + 1; };
+    callArgs.push(packNode);
+    outerNode = st.forwardNode;
+    outerUsed = st.forwardUsed;
+    outerLo = st.forwardLo;
+    outerHi = st.forwardHi;
+    outerRep = clone(st.forwardRep);
+    st = St { forwardNode: packNode, forwardUsed: false, forwardLo: lo, forwardHi: hi, ..st };
+    st = methodCall(st, callNode, clone(method), &callArgs);
+    used = st.forwardUsed;
+    st = St { forwardNode: outerNode, forwardUsed: outerUsed, forwardLo: outerLo, forwardHi: outerHi, forwardRep: outerRep, ..st };
+    if st.status != 0 { return st; };
+    if !used {
+        return typeError(st, catStrings(catStrings(catStrings(clone(st.pack), " is given to "), method), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
+    };
+    return st;
+};
+
+fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     if size(args) > 0 && isVar(&st, nth(args, 0)) {
         rname = varName(&st, nth(args, 0));
         if (rname = "System" || indexIn(&st.regionScope, &rname) >= 0) && (method = "alloc" || method = "resize" || method = "free") && scopeLookup(&st, &rname) < 0 {
@@ -1929,12 +2040,12 @@ fn methodCall(st: St, funct: Int, method: String, args: &List<Int>) -> St ~ {
     st = inferDotArgs(st, receiver, args);
     if st.status != 0 { return st; };
     inferred = clone(st.tes);
-    if size(ownedParameter(&owner).bytes) > 0 { st = throughTrait(st, funct, &owner, &method); };
+    if size(ownedParameter(&owner).bytes) > 0 { st = throughTraitMethod(st, callNode, &owner, &method, args); };
     if isLocalAllocatorOp(&name) {
         raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
         return callLocalAllocatorScoped(st, name, raw0, &inferred);
     };
-    return callResolved(st, clone(name), &inferred);
+    return callResolved(st, name, &inferred);
 };
 
 fn inferDotArgs(st: St, receiver: TE, args: &List<Int>) -> St ~ {
@@ -1972,6 +2083,21 @@ fn throughTrait(st: St, head: Int, owner: &String, function: &String) -> St ~ {
     node = AstNode::Expression { value: AstExpression::Var { n: st.nid } };
     if st.trialRound { st.rewrittenNodes.push(NodeRewrite { at: head, was: clone(get(&st.nodes, head)) }); };
     st.nodes.set(head, node);
+    return st;
+};
+
+fn throughTraitMethod(st: St, callNode: Int, owner: &String, function: &String, allArgs: &List<Int>) -> St ~ {
+    origins = HashMap::lookup(&st.assoc, catStrings(catStrings(clone(owner), " "), clone(function)), []);
+    if size(origins) != 1 { return st; };
+    traitName = clone(get(origins, 0));
+    st = emitVar(st, catStrings(catStrings(traitName, "::"), clone(function)));
+    fNode = st.nid;
+    st = emitExpressions(st, allArgs);
+    xsNode = st.nid;
+    if callNode < 0 || callNode >= size(st.nodes) { return st; };
+    node = AstNode::Expression { value: AstExpression::F { f: fNode, xs: xsNode } };
+    if st.trialRound { st.rewrittenNodes.push(NodeRewrite { at: callNode, was: clone(get(&st.nodes, callNode)) }); };
+    st.nodes.set(callNode, node);
     return st;
 };
 
@@ -2246,30 +2372,20 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
         cloneProvider = protocolName(&st, "Clone");
         return traitCall(st, 0 - 1, cloneProvider, "clone", args);
     };
-    // (a tuple is cloned part by part, as a struct is by its impl)
-    if xx.kind = 4 && isTuple(&xx.name) {
-        name = instanceName(st, xtz);
-        st = ctorInfo(st, &name);
-        if st.status != 0 { return st; };
-        partNames = clone(st.ctor.names);
+    // (a tuple is cloned part by part)
+    if xx.kind = 17 {
+        arity = size(xx.args);
         parts = [];
-        for field in &partNames {
-            st = emitFieldValue(st, clone(name), clone(field));
-            st = emitVal(st, st.nid);
-            fieldFunct = st.nid;
-            fieldArgs = [x.node];
-            st = emitCall(st, fieldFunct, &fieldArgs);
+        for i in 0..arity {
+            st = emit(st, AstNode::Expression { value: AstExpression::TupleIndex { target: x.node, index: i } });
             partArgs = [st.nid];
             st = cloneCall(st, &partArgs);
             if st.status != 0 { return st; };
             parts.push(clone(st.te));
         };
-        tupleArgs = clone(xx.args);
-        st = emitCtorValue(st, clone(name), &tupleArgs, &partNames);
-        st = emitVal(st, st.nid);
-        ctorFunct = st.nid;
         partNodes = nodesOf(&parts);
-        st = emitCall(st, ctorFunct, &partNodes);
+        st = emitExpressions(st, &partNodes);
+        st = emit(st, AstNode::Expression { value: AstExpression::TupleLit { xs: st.nid } });
         return typed(st, st.nid, xt, &parts);
     };
     return cloneTrait(st, x);
@@ -2551,7 +2667,7 @@ fn defaultUnknown(st: St, t: Int) -> St ~ {
         return unify(st, t, st.ty);
     };
     if isListTy(st, t) || isBoxTy(st, t) || x.kind = 6 { return defaultUnknown(st, nth(&x.args, 0)); };
-    if x.kind = 4 {
+    if x.kind = 4 || x.kind = 17 {
         for a in x.args { if !isSize(&st, a) { st = defaultUnknown(st, a); }; };
     };
     return st;
@@ -3137,7 +3253,7 @@ fn usesParam(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
     if x.kind = 12 { return indexIn(scope, &x.name) >= 0; };
     if x.kind = 6 { return usesParam(st, scope, nth(&x.args, 0)); };
-    if x.kind = 4 || x.kind = 14 || (x.kind >= 7 && x.kind <= 11) {
+    if x.kind = 4 || x.kind = 14 || x.kind = 17 || (x.kind >= 7 && x.kind <= 11) {
         for a in x.args { if !isSize(st, a) && usesParam(st, scope, a) { return true; }; };
     };
     return false;
@@ -3207,12 +3323,10 @@ fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -
         return implementsMarkerIn(st, marker, nth(&x.args, 0), seen);
     };
     if x.kind = 4 && x.name = "Self" { return St { ok: cloning, ..st }; };
-    if x.kind = 4 && isTuple(&x.name) {
+    if x.kind = 17 {
         for a in x.args {
-            if !isSize(st, a) {
-                st = implementsMarkerIn(st, clone(marker), a, seen);
-                if !st.ok { return st; };
-            };
+            st = implementsMarkerIn(st, clone(marker), a, seen);
+            if !st.ok { return st; };
         };
         return St { ok: true, ..st };
     };

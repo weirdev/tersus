@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { GenericArg, Token, Size, Type, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
+import data::codec::codec { GenericArg, Token, Size, Type, WordKind, wordKindToType, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, listMutationHelper, syscallArity };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
@@ -54,6 +54,16 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
     if arr.ok {
         e = layoutOf(types, arr.elem);
         return Layout { size: arr.length * e.size, align: e.align };
+    };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = layoutOf(types, e);
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) + l.size;
+        };
+        return Layout { size: roundUp(end, align), align: align };
     };
     n = declaredName(types, t);
     if !n.ok { return wordLayout(); };
@@ -283,6 +293,7 @@ fn isUnknown(t: &Type) -> Bool ~ {
         Type::TVariant { name: name } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { signed: signed, bits: bits } => { },
+        Type::TTuple { elems: elems } => { for e in elems { if isUnknown(e) { r = true; }; }; },
     };
     return r;
 };
@@ -385,6 +396,15 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
     };
     if wanted is Type::TUninit && actual is Type::TUninit {
         return sub(p, Box::unbox((wanted as Type::TUninit).inner), Box::unbox((actual as Type::TUninit).inner));
+    };
+    if wanted is Type::TTuple && actual is Type::TTuple {
+        we = (wanted as Type::TTuple).elems;
+        ae = (actual as Type::TTuple).elems;
+        if size(&we) != size(&ae) { return false; };
+        for i in 0..size(&we) {
+            if i >= size(&ae) || !subType(p, get(&we, i), get(&ae, i), strict) { return false; };
+        };
+        return true;
     };
     if wanted is Type::TNamed && actual is Type::TVariant {
         info = ctorInfo(p, (actual as Type::TVariant).name);
@@ -562,6 +582,9 @@ fn stableBoxedAbi(t: &Type) -> Bool ~ {
             };
         };
     };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if !stableBoxedAbi(e) { return false; }; };
+    };
     return true;
 };
 
@@ -581,6 +604,10 @@ fn packable(p: &Program, t: &Type, seen: &List<String>) -> Bool ~ {
     if t is Type::TArray { return packable(p, Box::unbox((t as Type::TArray).elem), seen); };
     if t is Type::TList { return packable(p, Box::unbox((t as Type::TList).elem), seen); };
     if t is Type::TBox { return packable(p, Box::unbox((t as Type::TBox).inner), seen); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if !packable(p, e, seen) { return false; }; };
+        return true;
+    };
     if t is Type::TNamed || t is Type::TVariant {
         n = declaredName(p.types, t);
         if !n.ok { return false; };
@@ -736,6 +763,9 @@ fn rvalueOperands(rv: &Rvalue) -> List<Operand> [{ }] [{ }] {
         Rvalue::BinaryOp { op: op, a: a, b: b } => { out = pairOf(a, b); },
         Rvalue::ListOp { op: op, args: args } => { out = clone(args); },
         Rvalue::MakeList { items: items } => { out = clone(items); },
+        Rvalue::MakeTuple { values: values } => { out = clone(values); },
+        Rvalue::TupleIndex { o: o, index: index } => { out = single(o); },
+        Rvalue::TakeTupleIndex { local: l, index: index } => { out = single(Operand::Copy { local: l }); },
         Rvalue::MakeBox { o: o } => { out = single(o); },
         Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => { out = single(env); out.push(Operand::Const { value: Constant::CFn { defId: defId, name: clone(thunk) } }); },
         Rvalue::Unbox { o: o } => { out = single(o); },
@@ -801,12 +831,13 @@ fn listLike(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<I
     return r;
 };
 
-fn narrowType(op: MirIntrinsic) -> Type [{ }] [{ }] {
-    if op is MirIntrinsic::NarrowI8 { return Type::TWord { signed: true, bits: 8 }; };
-    if op is MirIntrinsic::NarrowI16 { return Type::TWord { signed: true, bits: 16 }; };
-    if op is MirIntrinsic::NarrowI32 { return Type::TWord { signed: true, bits: 32 }; };
-    if op is MirIntrinsic::NarrowU16 { return Type::TWord { signed: false, bits: 16 }; };
-    return Type::TWord { signed: false, bits: 32 };
+fn narrowType(op: MirIntrinsic) -> Option<Type> [{ }] [{ }] {
+    if op is MirIntrinsic::NarrowI8 { return Option::Some { value: wordKindToType(WordKind::I8) }; };
+    if op is MirIntrinsic::NarrowI16 { return Option::Some { value: wordKindToType(WordKind::I16) }; };
+    if op is MirIntrinsic::NarrowI32 { return Option::Some { value: wordKindToType(WordKind::I32) }; };
+    if op is MirIntrinsic::NarrowU16 { return Option::Some { value: wordKindToType(WordKind::U16) }; };
+    if op is MirIntrinsic::NarrowU32 { return Option::Some { value: wordKindToType(WordKind::U32) }; };
+    return Option::None;
 };
 
 fn addressWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, o: &Operand, d: &Type, rest: Int, resultCheck: Int) -> List<String> ~ {
@@ -1180,7 +1211,12 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     if op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32 {
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         out = intWhys(p, funcs, f, locals, args);
-        for w in resultWhy(d, narrowType(op)) { out.push(clone(w)); };
+        nt = narrowType(op);
+        if nt is Option::Some {
+            for w in resultWhy(d, (nt as Option::Some).value) { out.push(clone(w)); };
+        } else {
+            out.push("unknown narrow intrinsic ".concat(mirIntrinsicWord(op)));
+        };
         return out;
     };
     if op is MirIntrinsic::AddrNull {
@@ -1300,10 +1336,10 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     };
     if op is MirIntrinsic::Replace {
         if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
-        if !(d is Type::TNamed) { return one("replace destination is not a pair"); };
-        fields = ctorFields(p, typeNamedKey(d));
-        if size(fields) != 2 { return one("replace destination is not a pair"); };
-        container = get(fields, 0).ty;
+        if !(d is Type::TTuple) { return one("replace destination is not a pair"); };
+        elems = (d as Type::TTuple).elems;
+        if size(&elems) != 2 { return one("replace destination is not a pair"); };
+        container = clone(get(&elems, 0));
         elem = noTy();
         le = listElemOf(p, &container);
         if le.ok { elem = le; };
@@ -1311,7 +1347,7 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         db = boxInnerOf(p, &container);
         if !elem.ok && db.ok && db.ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((db.ty as Type::TArray).elem)) }; };
         if !elem.ok { return one("replace destination does not hold a list or array"); };
-        if !typeEq(&elem.ty, &get(fields, 1).ty) { out.push("replace destination element type does not match its container"); };
+        if !typeEq(&elem.ty, get(&elems, 1)) { out.push("replace destination element type does not match its container"); };
         if !fits(p, funcs, f, locals, &container, argAt(args, 0)) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not ").concat(renderType(&container))); };
         for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
         if !fits(p, funcs, f, locals, &elem.ty, argAt(args, 2)) { out.push(renderOperand(p, f, locals, argAt(args, 2)).concat(" is not ").concat(renderType(&elem.ty))); };
@@ -1439,6 +1475,16 @@ fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, ste
                 if fd.name = (step as RefStep::Field).field { ty = clone(fd.ty); found = true; };
             };
             if !found { return noTy(); };
+        };
+        if step is RefStep::TupleIndex {
+            idx = (step as RefStep::TupleIndex).index;
+            if ty is Type::TBox { ty = Box::unbox((ty as Type::TBox).inner); };
+            bt = boxInnerOf(p, &ty);
+            if bt.ok && bt.ty is Type::TTuple { ty = bt.ty; };
+            if !(ty is Type::TTuple) { return noTy(); };
+            es = (ty as Type::TTuple).elems;
+            if idx < 0 || idx >= size(&es) { return noTy(); };
+            ty = clone(get(&es, idx));
         };
         if step is RefStep::Index {
             if ty is Type::TBox { ty = Box::unbox((ty as Type::TBox).inner); };
@@ -1655,6 +1701,41 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 };
             };
         },
+        Rvalue::MakeTuple { values: values } => {
+            if !(d is Type::TTuple) { out = one("the result is ".concat(renderType(d)).concat(", not a tuple")); }
+            else {
+                es = (d as Type::TTuple).elems;
+                if size(values) != size(&es) { out = one("tuple has the wrong number of parts"); }
+                else {
+                    i = 0;
+                    while i < size(values) && i < size(&es) [{ affirm i >= 0; affirm i <= size(values); affirm i <= size(es); }] ~ {
+                        if i < size(&es) {
+                            et = get(&es, i);
+                            if !fits(p, funcs, f, locals, et, get(values, i)) { out.push(renderOperand(p, f, locals, get(values, i)).concat(" is not ").concat(renderType(et))); };
+                        };
+                        i = i + 1;
+                    };
+                };
+            };
+        },
+        Rvalue::TupleIndex { o: o, index: index } => {
+            ot = operandTy(p, funcs, f, locals, o);
+            if !ot.ok { out = one(renderOperand(p, f, locals, o).concat(" has no type")); }
+            else {
+                ty = ot.ty;
+                bt = boxInnerOf(p, &ty);
+                if bt.ok && bt.ty is Type::TTuple { ty = bt.ty; };
+                if !(ty is Type::TTuple) { out = one(renderOperand(p, f, locals, o).concat(" is not a tuple")); }
+                else {
+                    es = (ty as Type::TTuple).elems;
+                    if index < 0 || index >= size(&es) { out = one("tuple has no part ".concat(String::fromInt(index))); }
+                    else if !sub(p, d, get(&es, index)) { out = one("the part is ".concat(renderType(get(&es, index))).concat(", not ").concat(renderType(d))); };
+                };
+            };
+        },
+        Rvalue::TakeTupleIndex { local: l, index: index } => {
+            out = rvalueWhy(p, funcs, f, locals, d, Rvalue::TupleIndex { o: Operand::Copy { local: l }, index: index });
+        },
         Rvalue::ReadField { o: o, name: name, field: field } => {
             info = ctorInfo(p, name);
             if !info.ok { out = one("there is no constructor ".concat(name)); }
@@ -1802,6 +1883,11 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
         Type::TVar { n: n } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { signed: signed, bits: bits } => { },
+        Type::TTuple { elems: elems } => {
+            ne = [];
+            for e in elems { ne.push(substSizes(p, e, names, sizes)); };
+            r = Type::TTuple { elems: ne };
+        },
     };
     return r;
 };

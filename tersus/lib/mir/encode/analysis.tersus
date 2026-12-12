@@ -26,7 +26,7 @@ import mir::encode::types {
     buildSharedEnvData, splitEnvLookup,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
     fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
-    typeContainsReferences, listHasString
+    tupleElemTypes, typeContainsReferences, listHasString
 };
 
 // Static analyses for SelfHostedMir: CFG predecessors, loop regions, liveness,
@@ -35,6 +35,7 @@ import mir::encode::types {
 
 enum RefStepVal {
     RefField { owner: String, field: String },
+    RefTupleIndex { index: Int },
     RefIndex { op: List<Token> }
 };
 impl Clone for RefStepVal { };
@@ -48,12 +49,21 @@ fn sameRefStep(a: &RefStepVal, b: &RefStepVal) -> Bool ~ {
         RefStepVal::RefField { owner: oa, field: fa } => {
             match b {
                 RefStepVal::RefField { owner: ob, field: fb } => { return oa = ob && fa = fb; },
+                RefStepVal::RefTupleIndex { index: ui } => { return false; },
+                RefStepVal::RefIndex { op: uop } => { return false; },
+            };
+        },
+        RefStepVal::RefTupleIndex { index: ia } => {
+            match b {
+                RefStepVal::RefField { owner: uo, field: uf } => { return false; },
+                RefStepVal::RefTupleIndex { index: ib } => { return ia = ib; },
                 RefStepVal::RefIndex { op: uop } => { return false; },
             };
         },
         RefStepVal::RefIndex { op: xa } => {
             match b {
                 RefStepVal::RefField { owner: uo, field: uf } => { return false; },
+                RefStepVal::RefTupleIndex { index: ui } => { return false; },
                 RefStepVal::RefIndex { op: xb } => { return sameTokens(xa, xb); },
             };
         },
@@ -90,6 +100,11 @@ fn parseRefSteps(ts: &List<Token>, countPos: Int) -> ParsedRefSteps ~ {
         if wordIs(ts, p, "field") {
             out.push(RefStepVal::RefField { owner: textAt(ts, p + 1), field: textAt(ts, p + 2) });
             p = p + 3;
+        } else if wordIs(ts, p, "tupleindex") {
+            idx = integerAt(ts, p + 1);
+            if idx is Option::None || (idx as Option::Some).value < 0 { return ParsedRefSteps { steps: [], next: p, ok: false }; };
+            out.push(RefStepVal::RefTupleIndex { index: (idx as Option::Some).value });
+            p = p + 2;
         } else if wordIs(ts, p, "index") {
             oe = operandEnd(ts, p + 1);
             if oe <= p + 1 { return ParsedRefSteps { steps: [], next: p, ok: false }; };
@@ -185,7 +200,7 @@ fn parseCallTerm(term: &List<Token>) -> ParsedCall ~ {
 // Extract all operands of an rvalue starting at `ts[rvPos]`.
 fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
     tag = textAt(ts, rvPos);
-    if tag = "use" || tag = "makebox" || tag = "unbox" || tag = "unsize" || tag = "clone" || tag = "deref" || tag = "readfield" || tag = "isvariant" || tag = "asvariant" {
+    if tag = "use" || tag = "makebox" || tag = "unbox" || tag = "unsize" || tag = "clone" || tag = "deref" || tag = "readfield" || tag = "tupleindex" || tag = "isvariant" || tag = "asvariant" {
         oe = operandEnd(ts, rvPos + 1);
         return [sliceTokens(ts, rvPos + 1, oe)];
     };
@@ -209,7 +224,7 @@ fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
         }; };
         return out;
     };
-    if tag = "makelist" {
+    if tag = "makelist" || tag = "maketuple" {
         n = numberAt(ts, rvPos + 1);
         out = [];
         p = rvPos + 2;
@@ -238,6 +253,7 @@ fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
             match st {
                 RefStepVal::RefIndex { op: op } => { out.push(clone(op)); },
                 RefStepVal::RefField { owner: uo, field: uf } => { },
+                RefStepVal::RefTupleIndex { index: ui } => { },
             };
         };
         return out;
@@ -263,7 +279,7 @@ fn addLocalUse(uses: List<Int>, op: Option<Int>) -> List<Int> ~ {
 
 fn localRvalueUses(line: &List<Token>, at: Int) -> List<Int> ~ {
     uses = [];
-    if wordIs(line, at, "borrow") || wordIs(line, at, "borrowmut") || wordIs(line, at, "takefield") {
+    if wordIs(line, at, "borrow") || wordIs(line, at, "borrowmut") || wordIs(line, at, "takefield") || wordIs(line, at, "taketupleindex") {
         uses.push(integerAt(line, at + 1).unwrapOr(0));
     };
     for op in rvalueOperands(line, at) { uses = addLocalUse(uses, operandLocalTok(op)); };
@@ -592,6 +608,13 @@ fn validationTermUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &
             out = uses;
             for guard in splitTermItems(base, extra, gs) { out = validationTermUses(base, extra, sharedData, env, &scope, guard, out); };
             return validationTermUses(base, extra, sharedData, env, &scope, b, out);
+        },
+        PackTerm::Implies { lhs: lhs, rhs: rhs } => {
+            out = validationTermUses(base, extra, sharedData, env, bound, lhs, uses);
+            return validationTermUses(base, extra, sharedData, env, bound, rhs, out);
+        },
+        PackTerm::TupleIndex { target: target, index: index } => {
+            return validationTermUses(base, extra, sharedData, env, bound, target, uses);
         },
         PackTerm::Bound { n: n } => { return uses; },
         PackTerm::Old { n: n } => {
@@ -1217,7 +1240,7 @@ fn statementLeaks(leaks: List<AliasLeak>, line: &List<Token>, borrows: &TrackedB
     };
     rv = 2;
     if through { rv = parseRefSteps(line, 2).next; };
-    if wordIs(line, rv, "deref") || wordIs(line, rv, "readfield") || wordIs(line, rv, "binary") || wordIs(line, rv, "isvariant") {
+    if wordIs(line, rv, "deref") || wordIs(line, rv, "readfield") || wordIs(line, rv, "tupleindex") || wordIs(line, rv, "binary") || wordIs(line, rv, "isvariant") {
         return leaks;
     };
     p5i40 = fnInfo.locals.lookupIndex(&dest);
@@ -1636,6 +1659,18 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
     };
     be = boxContent(storage, ty);
     if be is Option::Some { bv = (be as Option::Some).value; return referenceLeavesGo(storage, table, seen, depth + 1, &bv); };
+    if wordIs(ty, 0, "tuple") {
+        if depth >= 16 { return RefLeavesResult { ok: false, leaves: [] }; };
+        ets = tupleElemTypes(ty);
+        out = [];
+        for i in 0..size(&ets) {
+            sub = referenceLeavesGo(storage, table, clone(seen), depth + 1, get(&ets, i));
+            if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
+            prefixed = prependLeafStep(RefStepVal::RefTupleIndex { index: i }, &sub.leaves);
+            for lf in &prefixed { out.push(clone(lf)); };
+        };
+        return RefLeavesResult { ok: true, leaves: out };
+    };
     fr = fieldsOf(table, ty);
     if fr.found {
         if listHasString(&seen, &fr.owner) || depth >= 16 {
@@ -1928,7 +1963,7 @@ fn candidateSupported(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     if isRef && referenceType(&inner) { return false; };
     tag = textAt(row, 2);
     if tag = "borrow" || tag = "borrowmut" { return true; };
-    if tag = "makedata" || tag = "makelist" { return !isRef; };
+    if tag = "makedata" || tag = "makelist" || tag = "maketuple" { return !isRef; };
     if tag = "listop" {
         op = textAt(row, 3);
         count = numberAt(row, 4);
@@ -1947,7 +1982,7 @@ fn candidateSupported(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
         };
         return false;
     };
-    if tag = "use" || tag = "clone" || tag = "readfield" || tag = "unbox" {
+    if tag = "use" || tag = "clone" || tag = "readfield" || tag = "tupleindex" || tag = "unbox" {
         return (operandLocalAt(row, 3) is Option::Some);
     };
     if tag = "asvariant" || tag = "deref" || tag = "makebox" {
@@ -2275,6 +2310,21 @@ fn candidateTransferConstruct(storage: &StorageInfo, table: &TypeTable, fnInfo: 
                 at = operandEnd(row, at);
             };
         };
+    } else if wordIs(row, 2, "maketuple") {
+        ets = [];
+        if fnInfo.locals.contains(&dest) { ets = tupleElemTypes(&(*fnInfo.locals.lookupRef(&dest)).ty); };
+        at = 4;
+        count = numberAt(row, 3);
+        if count > 0 {
+            for i in 0..count {
+                source = operandLocalAt(row, at);
+                if (source is Option::Some) && i < size(&ets) {
+                    path = [RefStepVal::RefTupleIndex { index: i }];
+                    places = candidateStoreType(storage, table, fnInfo, places, &before, dest, (source as Option::Some).value, path, get(&ets, i));
+                };
+                at = operandEnd(row, at);
+            };
+        };
     } else {
         ctor = textAt(row, 3);
         fields = fieldsOf(table, [word("named"), name(clone(ctor)), intToken(0)]);
@@ -2330,7 +2380,7 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         };
         return addCandidateTargets(places, dest, points);
     };
-    if tag = "makelist" || tag = "makedata" {
+    if tag = "makelist" || tag = "makedata" || tag = "maketuple" {
         return candidateTransferConstruct(storage, table, fnInfo, places, dest, row);
     };
     if tag = "listop" { return candidateTransferList(storage, table, fnInfo, places, dest, row); };
@@ -2351,11 +2401,14 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         };
         return candidateCopyLeaves(storage, table, fnInfo, places, dest, (source as Option::Some).value, []);
     };
-    if tag = "unbox" || tag = "readfield" {
+    if tag = "unbox" || tag = "readfield" || tag = "tupleindex" {
         path = [];
         if tag = "readfield" {
             at = operandEnd(row, 3);
             path = [RefStepVal::RefField { owner: textAt(row, at), field: textAt(row, at + 1) }];
+        } else if tag = "tupleindex" {
+            at = operandEnd(row, 3);
+            path = [RefStepVal::RefTupleIndex { index: integerAt(row, at).unwrapOr(0) }];
         };
         if candidateIsRef(fnInfo, dest) {
             roots = candidateRoots(fnInfo, &places, (source as Option::Some).value);
@@ -2475,6 +2528,11 @@ fn candidatePlaceType(table: &TypeTable, fnInfo: &FnInfo, place: &CandidatePoint
                 if next is Option::None { return Option::None; };
                 current = (next as Option::Some).value;
             },
+            RefStepVal::RefTupleIndex { index: idx } => {
+                ets = tupleElemTypes(&current);
+                if idx < 0 || idx >= size(&ets) { return Option::None; };
+                current = clone(get(&ets, idx));
+            },
             RefStepVal::RefIndex { op: index } => { return Option::None; },
         };
     };
@@ -2496,7 +2554,14 @@ fn candidateExactPoint(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
             if !paths.ok { return []; };
             for suffix in &paths.paths {
                 path = clone(point.path);
-                for step in suffix { path.push(RefStepVal::RefField { owner: clone(step.owner), field: clone(step.field) }); };
+                for step in suffix {
+                    if step.owner = "$tuple" {
+                        parsedIdx = parseInt(&step.field);
+                        if parsedIdx.out is Option::Some { path.push(RefStepVal::RefTupleIndex { index: (parsedIdx.out as Option::Some).value }); };
+                    } else {
+                        path.push(RefStepVal::RefField { owner: clone(step.owner), field: clone(step.field) });
+                    };
+                };
                 found.push(CandidatePoint { root: point.root, known: true, path: path });
             };
         };
@@ -2674,6 +2739,9 @@ fn candidateShowStep(step: &RefStepVal) -> String ~ {
         RefStepVal::RefField { owner: owner, field: field } => {
             return "RefField ".concat(candidateShowName(owner)).concat(" ").concat(candidateShowName(field));
         },
+        RefStepVal::RefTupleIndex { index: idx } => {
+            return "RefTupleIndex ".concat(String::fromInt(idx));
+        },
         RefStepVal::RefIndex { op: op } => {
             if wordIs(op, 0, "const") { return "RefIndex (Const (".concat(candidateShowConstant(op, 1)).concat("))"); };
             prefix = "RefIndex (Copy _";
@@ -2716,6 +2784,7 @@ fn candidateStabilize(point: &CandidatePoint, unstable: &HashSet<Int>) -> Candid
                     };
                 },
                 RefStepVal::RefField { owner: owner, field: field } => { },
+                RefStepVal::RefTupleIndex { index: idx } => { },
             };
         };
     };
@@ -2932,31 +3001,9 @@ struct ParsedTupleParts { pub found: Bool, pub parts: List<List<Token>> };
 
 fn noTupleParts() -> ParsedTupleParts ~ { return ParsedTupleParts { found: false, parts: [] }; };
 
-fn isTupleBase(base: &String) -> Bool ~ {
-    if size(base.bytes) < 6 || base.slice(0, 5) != "Tuple" { return false; };
-    digits = base.slice(5, size(base.bytes));
-    n = parseInt(&digits);
-    return n.out is Option::Some && (n.out as Option::Some).value >= 0 && (n.out as Option::Some).value <= 32 && String::fromInt((n.out as Option::Some).value) = digits;
-};
-
 fn tupleParts(ty: &List<Token>) -> ParsedTupleParts ~ {
-    if !wordIs(ty, 0, "named") { return noTupleParts(); };
-    base = textAt(ty, 1);
-    if !isTupleBase(&base) { return noTupleParts(); };
-    n = numberAt(ty, 2);
-    if n < 0 { return noTupleParts(); };
-    parts = [];
-    p = 3;
-    if n > 0 {
-        for i in 0..n {
-            if !wordIs(ty, p, "type") { return noTupleParts(); };
-            end = typeEnd(ty, p + 1);
-            if end <= p + 1 || end > size(ty) { return noTupleParts(); };
-            parts.push(sliceTokens(ty, p + 1, end));
-            p = end;
-        };
-    };
-    return ParsedTupleParts { found: true, parts: parts };
+    if !wordIs(ty, 0, "tuple") { return noTupleParts(); };
+    return ParsedTupleParts { found: true, parts: tupleElemTypes(ty) };
 };
 
 fn nonEmptyInvariants(prog: &FullProgram) -> HashSet<String> ~ {
@@ -2979,7 +3026,7 @@ fn takenPermissionTuple(table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInf
     if !fnInfo.locals.contains(&source) || !fnInfo.locals.contains(&dest) { return false; };
     decl = fnInfo.locals.lookupRef(&source);
     if (*decl).kind != LocalKind::Destructure { return false; };
-    if !wordIs(&(*decl).ty, 0, "named") { return false; };
+    if !wordIs(&(*decl).ty, 0, "tuple") { return false; };
     parts = tupleParts(&(*decl).ty);
     if !parts.found || size(&parts.parts) != 2 { return false; };
     value = get(&parts.parts, 0);
@@ -2987,9 +3034,6 @@ fn takenPermissionTuple(table: &TypeTable, nonEmptyInvs: &HashSet<String>, fnInf
     if !wordIs(second, 0, "block") && !wordIs(second, 0, "blockr") { return false; };
     element = sliceTokens(second, 1, size(second));
     if !sameTokens(value, &element) || !referenceType(value) { return false; };
-    base = textAt(&(*decl).ty, 1);
-    inst = instanceNameAt(&(*decl).ty, 0);
-    if HashSet::contains(nonEmptyInvs, &base) || HashSet::contains(nonEmptyInvs, &inst) { return false; };
     destDecl = fnInfo.locals.lookupRef(&dest);
     return sameTokens(&(*destDecl).ty, value);
 };
@@ -3039,7 +3083,7 @@ fn invariantTransferStmt(storage: &StorageInfo, table: &TypeTable, nonEmptyInvs:
     if destTok is Option::None { return parents; };
     dest = (destTok as Option::Some).value;
     tag = textAt(line, 2);
-    if tag = "readfield" {
+    if tag = "readfield" || tag = "tupleindex" {
         source = operandLocalAt(line, 3);
         if (source is Option::None) { return parents; };
         if takenPermissionTuple(table, nonEmptyInvs, fnInfo, (source as Option::Some).value, dest) {
@@ -3055,7 +3099,7 @@ fn invariantTransferStmt(storage: &StorageInfo, table: &TypeTable, nonEmptyInvs:
         sources = invariantOwner(storage, table, fnInfo, &parents, (sourceTok as Option::Some).value);
         return invariantPut(storage, table, fnInfo, parents, dest, sources);
     };
-    if tag = "makedata" {
+    if tag = "makedata" || tag = "maketuple" {
         let sources: HashSet<Int> = HashSet::new();
         for op in rvalueOperands(line, 2) {
             source = operandLocalTok(op);

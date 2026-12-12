@@ -44,6 +44,16 @@ fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
         e = layoutOf(types, arr.elem);
         return Layout { size: arr.length * e.size, align: e.align };
     };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = layoutOf(types, e);
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) + l.size;
+        };
+        return Layout { size: roundUp(end, align), align: align };
+    };
     n = declaredName(types, t);
     if !n.ok { return wordLayout(); };
     i = lookupDecl(types, n.text);
@@ -135,6 +145,15 @@ fn typeText(t: &Type) -> String ~ {
         Type::TNamed { base: base, args: args } => {
             r = namedTypeName(&base, &args);
         },
+        Type::TTuple { elems: elems } => {
+            if size(&elems) = 0 { r = "()"; }
+            else if size(&elems) = 1 { r = "(".concat(typeText(get(&elems, 0))).concat(",)"); }
+            else {
+                parts = [];
+                for e in &elems { parts.push(typeText(e)); };
+                r = "(".concat(joinWith(", ", parts)).concat(")");
+            };
+        },
         Type::TVariant { name: name } => { r = clone(name); },
         Type::TParam { name: name, kind: kind } => { r = "'".concat(clone(name)); },
         Type::TVar { n: n } => { r = "?".concat(showInt(n)); },
@@ -214,7 +233,183 @@ fn isGhostTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashS
         if isGhostTypeName(defs, meta, nt.defId, &nm) { return true; };
         return HashSet::contains(ghostStructs, &nm);
     };
+    if t is Type::TTuple {
+        es = (t as Type::TTuple).elems;
+        if size(&es) = 0 { return false; };
+        for e in &es { if !isGhostTypeIn(defs, meta, ghostStructs, e, depth + 1) { return false; }; };
+        return true;
+    };
     return false;
+};
+
+fn eraseTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, t: &Type, depth: Int) -> Type ~ {
+    if depth > 24 { return clone(t); };
+    r = clone(t);
+    match clone(t) {
+        Type::TTuple { elems: elems } => {
+            kept = [];
+            for e in &elems {
+                if !isGhostTypeIn(defs, meta, ghostStructs, e, 0) {
+                    kept.push(eraseTypeIn(defs, meta, ghostStructs, e, depth + 1));
+                };
+            };
+            r = Type::TTuple { elems: kept };
+        },
+        Type::TList { elem: e } => { r = Type::TList { elem: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TArray { elem: e, size: s } => { r = Type::TArray { elem: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), size: clone(s) }; },
+        Type::TBox { inner: e } => { r = Type::TBox { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), region: clone(rg) }; },
+        Type::TUninit { inner: e } => { r = Type::TUninit { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TMutRef { inner: e } => { r = Type::TMutRef { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
+        Type::TFn { args: args, ret: ret } => {
+            na = [];
+            for a in &args {
+                if !isGhostTypeIn(defs, meta, ghostStructs, a, 0) { na.push(eraseTypeIn(defs, meta, ghostStructs, a, depth + 1)); };
+            };
+            rt = Box::unbox(ret);
+            er = if isGhostTypeIn(defs, meta, ghostStructs, &rt, 0) { Type::TInt } else { eraseTypeIn(defs, meta, ghostStructs, &rt, depth + 1) };
+            r = Type::TFn { args: na, ret: Box::new(er) };
+        },
+        Type::TFnContract { args: args, ret: ret, contract: contract } => {
+            na = [];
+            for a in &args {
+                if !isGhostTypeIn(defs, meta, ghostStructs, a, 0) { na.push(eraseTypeIn(defs, meta, ghostStructs, a, depth + 1)); };
+            };
+            rt = Box::unbox(ret);
+            er = if isGhostTypeIn(defs, meta, ghostStructs, &rt, 0) { Type::TInt } else { eraseTypeIn(defs, meta, ghostStructs, &rt, depth + 1) };
+            r = Type::TFnContract { args: na, ret: Box::new(er), contract: clone(contract) };
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            newArgs = [];
+            for arg in &args {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => { newArgs.push(GenericArg::TypeArg { ty: eraseTypeIn(defs, meta, ghostStructs, ty, depth + 1) }); },
+                    GenericArg::SizeArg { sz: sz } => { newArgs.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { newArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                };
+            };
+            r = Type::TNamed { defId: defId, base: clone(base), args: newArgs };
+        },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            r = Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(body), depth + 1)) };
+        },
+        Type::TInt => { },
+        Type::TByte => { },
+        Type::TBool => { },
+        Type::TBoxedClosure { mutable: mutable, signature: signature } => { },
+        Type::TVariant { name: name } => { },
+        Type::TVar { n: n } => { },
+        Type::TParam { name: name, kind: kind } => { },
+        Type::TWord { signed: signed, bits: bits } => { },
+    };
+    return r;
+};
+
+fn unwrapTupleProjectionType(types: &List<TypeDecl>, tupleTy: &Type) -> Type ~ {
+    ty = clone(tupleTy);
+    steps = 0;
+    while steps < 16 [{ affirm steps >= 0; }] ~ {
+        steps = steps + 1;
+        if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); }
+        else if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); }
+        else if ty is Type::TBox { ty = Box::unbox((ty as Type::TBox).inner); }
+        else if ty is Type::TNamed {
+            nt = ty as Type::TNamed;
+            fullName = namedTypeName(&nt.base, &nt.args);
+            di = lookupDecl(types, &fullName);
+            unwrapped = false;
+            if di >= 0 && di < size(types) {
+                d = get(types, di);
+                if d is TypeDecl::DStruct {
+                    fs = (d as TypeDecl::DStruct).fields;
+                    if size(&fs) = 2 && get(&fs, 0).name = "addr" && get(&fs, 1).name = "blk" && get(&fs, 0).ty is Type::TAddr {
+                        ty = clone(Box::unbox((get(&fs, 0).ty as Type::TAddr).inner));
+                        unwrapped = true;
+                    };
+                };
+            };
+            if !unwrapped { return ty; };
+        }
+        else { return ty; };
+    };
+    return ty;
+};
+
+fn remapTupleIndex(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, tupleTy: &Type, index: Int) -> Int ~ {
+    ty = unwrapTupleProjectionType(types, tupleTy);
+    if !(ty is Type::TTuple) || index <= 0 { return index; };
+    es = (ty as Type::TTuple).elems;
+    kept = 0;
+    lim = if index < size(&es) { index } else { size(&es) };
+    for i in 0..lim {
+        if !isGhostTypeIn(defs, meta, ghostStructs, get(&es, i), 0) { kept = kept + 1; };
+    };
+    return kept;
+};
+
+fn unErasedLocalType(f: &Function, locals: &HashMap<Int, LocalInfo>, id: Int) -> Type ~ {
+    info = locals.lookup(id, noLocalInfo());
+    if info.position >= 0 && info.position < size(&f.locals) { return clone(get(&f.locals, info.position).ty); };
+    return Type::TInt;
+};
+
+fn unErasedOperandType(f: &Function, locals: &HashMap<Int, LocalInfo>, o: &Operand) -> Type ~ {
+    if o is Operand::Copy { return unErasedLocalType(f, locals, (o as Operand::Copy).local); };
+    if o is Operand::Move { return unErasedLocalType(f, locals, (o as Operand::Move).local); };
+    return Type::TInt;
+};
+
+fn eraseRefSteps(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
+    ty = clone(rootTy);
+    out = [];
+    for s in steps {
+        if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); };
+        if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
+        if s is RefStep::TupleIndex {
+            idx = (s as RefStep::TupleIndex).index;
+            newIdx = remapTupleIndex(defs, meta, ghostStructs, types, &ty, idx);
+            out.push(RefStep::TupleIndex { index: newIdx });
+            cur = unwrapTupleProjectionType(types, &ty);
+            if cur is Type::TTuple {
+                es = (cur as Type::TTuple).elems;
+                if idx >= 0 && idx < size(&es) { ty = clone(get(&es, idx)); } else { ty = Type::TInt; };
+            } else { ty = Type::TInt; };
+        } else if s is RefStep::Field {
+            sf = s as RefStep::Field;
+            out.push(clone(s));
+            nextTy = Type::TInt;
+            di = lookupDecl(types, &sf.ctor);
+            if di >= 0 && di < size(types) {
+                d = get(types, di);
+                if d is TypeDecl::DStruct {
+                    for fd in (d as TypeDecl::DStruct).fields { if fd.name = sf.field { nextTy = clone(fd.ty); }; };
+                };
+            } else {
+                for d in types {
+                    if d is TypeDecl::DEnum {
+                        for v in (d as TypeDecl::DEnum).variants {
+                            if v.name = sf.ctor {
+                                for fd in &v.fields { if fd.name = sf.field { nextTy = clone(fd.ty); }; };
+                            };
+                        };
+                    };
+                };
+            };
+            ty = nextTy;
+        } else {
+            out.push(clone(s));
+            cur = clone(ty);
+            if cur is Type::TList { ty = Box::unbox((cur as Type::TList).elem); }
+            else if cur is Type::TArray { ty = Box::unbox((cur as Type::TArray).elem); }
+            else if cur is Type::TBox {
+                inner = Box::unbox((cur as Type::TBox).inner);
+                if inner is Type::TArray { ty = Box::unbox((inner as Type::TArray).elem); } else { ty = inner; };
+            } else { ty = Type::TInt; };
+        };
+    };
+    return out;
 };
 
 fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>) -> HashSet<String> ~ {
@@ -272,6 +467,8 @@ fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~
     };
     if rv is Rvalue::ReadField { rf = rv as Rvalue::ReadField; return ghostOperand(locals, &rf.o); };
     if rv is Rvalue::TakeField { return isGhostLocal(locals, (rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::TupleIndex { ti = rv as Rvalue::TupleIndex; return ghostOperand(locals, &ti.o); };
+    if rv is Rvalue::TakeTupleIndex { return isGhostLocal(locals, (rv as Rvalue::TakeTupleIndex).local); };
     if rv is Rvalue::IsVariant { iv = rv as Rvalue::IsVariant; return ghostOperand(locals, &iv.o); };
     if rv is Rvalue::AsVariant { av = rv as Rvalue::AsVariant; return ghostOperand(locals, &av.o); };
     if rv is Rvalue::Borrow { return isGhostLocal(locals, (rv as Rvalue::Borrow).root); };
@@ -351,11 +548,30 @@ fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List
     return out;
 };
 
-fn eraseRvalue(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
+fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
     if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
         if lo.op is MirIntrinsic::BlockRetire { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } }; };
         return Rvalue::ListOp { op: lo.op, args: runtimeOperands(locals, &lo.args) };
+    };
+    if rv is Rvalue::MakeTuple {
+        mt = rv as Rvalue::MakeTuple;
+        return Rvalue::MakeTuple { values: runtimeOperands(locals, &mt.values) };
+    };
+    if rv is Rvalue::TupleIndex {
+        ti = rv as Rvalue::TupleIndex;
+        oty = unErasedOperandType(f, locals, &ti.o);
+        return Rvalue::TupleIndex { o: clone(ti.o), index: remapTupleIndex(defs, meta, ghostStructs, types, &oty, ti.index) };
+    };
+    if rv is Rvalue::TakeTupleIndex {
+        tti = rv as Rvalue::TakeTupleIndex;
+        lty = unErasedLocalType(f, locals, tti.local);
+        return Rvalue::TakeTupleIndex { local: tti.local, index: remapTupleIndex(defs, meta, ghostStructs, types, &lty, tti.index) };
+    };
+    if rv is Rvalue::Borrow {
+        b = rv as Rvalue::Borrow;
+        lty = unErasedLocalType(f, locals, b.root);
+        return Rvalue::Borrow { root: b.root, steps: eraseRefSteps(defs, meta, ghostStructs, types, &lty, &b.steps), mutable: b.mutable };
     };
     if rv is Rvalue::MakeData {
         md = rv as Rvalue::MakeData;
@@ -377,7 +593,7 @@ fn eraseRvalue(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
     return clone(rv);
 };
 
-fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
+fn eraseStatement(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
     out = [];
     if st is Statement::Assign {
         a = st as Statement::Assign;
@@ -393,12 +609,15 @@ fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Stat
             };
             if !handled { out.push(Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } }); };
         } else if !isGhostLocal(locals, l) {
-            out.push(Statement::Assign { local: l, rv: eraseRvalue(locals, &a.rv) });
+            out.push(Statement::Assign { local: l, rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &a.rv) });
         };
         return out;
     };
     if st is Statement::Peek {
-        if !isGhostLocal(locals, (st as Statement::Peek).local) { out.push(clone(st)); };
+        pk = st as Statement::Peek;
+        if !isGhostLocal(locals, pk.local) {
+            out.push(Statement::Peek { local: pk.local, rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &pk.rv) });
+        };
         return out;
     };
     if st is Statement::Drop {
@@ -406,7 +625,15 @@ fn eraseStatement(locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Stat
         return out;
     };
     if st is Statement::AssignRef {
-        if !isGhostLocal(locals, (st as Statement::AssignRef).local) { out.push(clone(st)); };
+        ar = st as Statement::AssignRef;
+        if !isGhostLocal(locals, ar.local) {
+            lty = unErasedLocalType(f, locals, ar.local);
+            out.push(Statement::AssignRef {
+                local: ar.local,
+                steps: eraseRefSteps(defs, meta, ghostStructs, types, &lty, &ar.steps),
+                rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &ar.rv)
+            });
+        };
         return out;
     };
     if st is Statement::Dissolve {
@@ -469,6 +696,16 @@ fn eraseExtractBlockRegion(pt: &Type, at: &Type, targetRp: &String) -> Option<Re
         pr = (pt as Type::TBlock).region;
         if pr is Region::RParam && (pr as Region::RParam).name = targetRp {
             return Option::Some { value: clone((at as Type::TBlock).region) };
+        };
+    };
+    if pt is Type::TTuple && at is Type::TTuple {
+        pes = (pt as Type::TTuple).elems;
+        aes = (at as Type::TTuple).elems;
+        pi = 0;
+        while pi < size(&pes) && pi < size(&aes) [{ affirm pi >= 0; }] ~ {
+            found = eraseExtractBlockRegion(get(&pes, pi), get(&aes, pi), targetRp);
+            if found is Option::Some { return found; };
+            pi = pi + 1;
         };
     };
     if pt is Type::TNamed && at is Type::TNamed {
@@ -551,7 +788,7 @@ fn ghostCallRegionHints(allFns: &List<Function>, f: &Function, locals: &HashMap<
     return hints;
 };
 
-fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
     // A new local for each operation or call that gives a permission to a ghost local: it gives 0 there instead
     firstFree = 1;
     for d in f.locals {
@@ -596,7 +833,7 @@ fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramM
     keptLocals = [];
     for d in f.locals {
         if !isGhostLocal(locals, d.id) || d.id = 0 {
-            nd = clone(d);
+            nd = LocalDecl { id: d.id, kind: d.kind, named: d.named, name: clone(d.name), ty: eraseTypeIn(defs, meta, ghostStructs, &d.ty, 0) };
             if d.id = 0 && isGhostLocal(locals, d.id) { nd = LocalDecl { id: d.id, kind: d.kind, named: d.named, name: clone(d.name), ty: Type::TInt }; };
             keptLocals.push(nd);
         };
@@ -622,7 +859,7 @@ fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramM
     for b in blocks1 {
         stmts = [];
         for st in b.stmts {
-            for es in eraseStatement(locals, st) { stmts.push(clone(es)); };
+            for es in eraseStatement(defs, meta, ghostStructs, types, f, locals, st) { stmts.push(clone(es)); };
         };
         term = clone(b.term);
         if b.term is Terminator::Call {
@@ -642,7 +879,7 @@ fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramM
         };
         blocks.push(MirBlock { id: b.id, stmts: stmts, term: term });
     };
-    returns = clone(f.returns);
+    returns = eraseTypeIn(defs, meta, ghostStructs, &f.returns, 0);
     if f.hasReturn && isGhostTypeIn(defs, meta, ghostStructs, &f.returns, 0) { returns = Type::TInt; };
     return Function {
         defId: f.defId, name: clone(f.name), meta: clone(f.meta), params: params, hasReturn: f.hasReturn, returns: returns,
@@ -659,7 +896,7 @@ fn eraseDeclsWith(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Hash
                 if !isGhostTypeName(defs, meta, defId, &name) {
                     kept = [];
                     for fd in fields {
-                        if !isGhostTypeIn(defs, meta, ghostStructs, &fd.ty, 0) { kept.push(clone(fd)); };
+                        if !isGhostTypeIn(defs, meta, ghostStructs, &fd.ty, 0) { kept.push(Field { name: clone(fd.name), ty: eraseTypeIn(defs, meta, ghostStructs, &fd.ty, 0) }); };
                     };
                     out.push(TypeDecl::DStruct { defId: defId, name: clone(name), fields: kept });
                 };
@@ -670,7 +907,7 @@ fn eraseDeclsWith(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Hash
                     for v in variants {
                         kept = [];
                         for fd in v.fields {
-                            if !isGhostTypeIn(defs, meta, ghostStructs, &fd.ty, 0) { kept.push(clone(fd)); };
+                            if !isGhostTypeIn(defs, meta, ghostStructs, &fd.ty, 0) { kept.push(Field { name: clone(fd.name), ty: eraseTypeIn(defs, meta, ghostStructs, &fd.ty, 0) }); };
                         };
                         keptVars.push(Variant { name: clone(v.name), fields: kept });
                     };
@@ -787,6 +1024,11 @@ fn plainType(t: &Type) -> Type ~ {
             };
             r = Type::TNamed { defId: defId, base: plainName(&base), args: newArgs };
         },
+        Type::TTuple { elems: elems } => {
+            ne = [];
+            for e in elems { ne.push(plainType(&e)); };
+            r = Type::TTuple { elems: ne };
+        },
         Type::TInt => { },
         Type::TByte => { },
         Type::TBool => { },
@@ -836,6 +1078,7 @@ fn plainRefStep(s: &RefStep) -> RefStep ~ {
     match clone(s) {
         RefStep::Index { o: o } => { r = RefStep::Index { o: plainOperand(o) }; },
         RefStep::Field { defId: defId, ctor: ctor, field: field } => { r = RefStep::Field { defId: defId, ctor: plainName(ctor), field: clone(field) }; },
+        RefStep::TupleIndex { index: idx } => { r = RefStep::TupleIndex { index: idx }; },
     };
     return r;
 };
@@ -861,6 +1104,13 @@ fn plainRvalue(rv: &Rvalue) -> Rvalue ~ {
             for o in items { out.push(plainOperand(o)); };
             r = Rvalue::MakeList { items: out };
         },
+        Rvalue::MakeTuple { values: values } => {
+            out = [];
+            for o in values { out.push(plainOperand(o)); };
+            r = Rvalue::MakeTuple { values: out };
+        },
+        Rvalue::TupleIndex { o: o, index: idx } => { r = Rvalue::TupleIndex { o: plainOperand(o), index: idx }; },
+        Rvalue::TakeTupleIndex { local: l, index: idx } => { r = Rvalue::TakeTupleIndex { local: l, index: idx }; },
         Rvalue::MakeBox { o: o } => { r = Rvalue::MakeBox { o: plainOperand(o) }; },
         Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => { r = Rvalue::PackClosure { env: plainOperand(env), defId: defId, thunk: clone(thunk) }; },
         Rvalue::Unbox { o: o } => { r = Rvalue::Unbox { o: plainOperand(o) }; },
@@ -970,11 +1220,11 @@ fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<Hash
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
         f = get(&p.functions, i);
         if !isGhostFnName(&p.defs, &p.meta, f.defId, &f.name) {
-            functions.push(eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, f, get(indexes, i)));
+            functions.push(eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, f, get(indexes, i)));
         };
         i = i + 1;
     };
-    erased = Program { defs: clone(p.defs), types: types, functions: functions, entry: eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
+    erased = Program { defs: clone(p.defs), types: types, functions: functions, entry: eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, &p.entry, entryIndex), meta: clone(p.meta) };
     return plainProgram(&erased);
 };
 
@@ -1033,6 +1283,9 @@ fn knownLayoutAt(types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
         Type::TMutRef { inner: e } => { },
         Type::TForall { sizes: sizes, types: types2, body: body } => { },
         Type::TWord { signed: signed, bits: bits } => { },
+        Type::TTuple { elems: elems } => {
+            for e in elems { if !knownLayoutAt(types, e, depth + 1) { r = false; }; };
+        },
     };
     return r;
 };
