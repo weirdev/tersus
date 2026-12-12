@@ -357,7 +357,7 @@ Before drops exist (step 26), linearity makes a `Vec` safe rather than leaky: a 
 Not every collection needs addresses. `Uninit<T>` is room for one `T` that may hold nothing, laid out as a `T`, with no tag and no drop of its own. It is the lighter way to get empty slots in a `Box` or an inline array (`Array<Uninit<T>, 8>`, a buffer in a frame).
 
 - Ghost facts `filled(u)` and `at(u)`, and the operations `Uninit::empty()`, `Uninit::new(x)`, `Uninit::get(u)` (a view, needs `filled(u)`) and `Uninit::take(u)` (needs `filled(u)`, moves `u`).
-- `array(n, Uninit::empty())` is accepted for any `T`, and `Array::uninit(n)` is a `Box<Array<Uninit<T>>>` of `n` empty slots.
+- `array(n, Uninit::empty())` is accepted for any `T`, and `BoxSlice::filled(n, Uninit::empty())` creates a heap slice of `n` empty slots.
 - `replace(a, i, x)` moves `x` into element `i` of an array or list and gives `(set(a, i, x), get(a, i))`. It is useful beyond `Uninit`: today nothing can be moved out of an element.
 - An `Uninit<T>` of a `T` that owns something is linear, and `Uninit::discard(u)`, which needs `!filled(u)`, consumes an empty one.
 

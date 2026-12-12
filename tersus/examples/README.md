@@ -66,7 +66,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `variadic.tersus` | `fn total<..T: Measure>(args: &..T) -> Int`: a function of any number of arguments of any types that meet a bound, with `size(args)`, `get(args, i)`, loops over the pack, a `forall` contract over it, a branch on `size(args)` that a copy for no arguments drops, and recursion that forwards `slice(args, 1, size(args))` | returns `60815` |
 | `array_sizes.tersus` | `fn dot<n>(a: Array<Int, n>, b: Array<Int, n>)`: a function over arrays of any size, with the size a value in the body and the contracts, a size in the result (`ones`), two sizes (`cells<rows, columns>`), and a function that passes on its own size; one copy is compiled for each size it is called with | returns `42` |
 | `sized_structs.tersus` | `struct Packet<n>`: a struct for each size, written `Packet<3>`; a field that uses the size or holds another struct of it; a function with sizes over any of them; a struct update with `..base` | returns `71` |
-| `box_array.tersus` | `Box<Array<Int>>`: an array on the heap whose size the Box carries, made by `Array::boxed(n, x)` with a run-time `n`; a `Box<Array<Int, 4>>` given where any size is wanted; `size`, `get` and `set` looking through the Box | returns `34` |
+| `box_array.tersus` | `BoxSlice<Int>`: a fixed-length heap slice carrying its length at runtime (`BoxSlice::filled(n, x)`, `BoxSlice::fromArray(a)`), with `Sequence<T>` (`size`, `get`, `set`) working uniformly across `BoxSlice<T>`, `Array<T, N>`, and `List<T>` | returns `34` |
 | `array_data.tersus` | An array as a field of a struct, as the fields of the variants of an enum (each as wide as its fields) and as the elements of a list; a function that builds a struct around a new array | returns `45` |
 | `strings.tersus` | String literals (the library struct `String` of UTF-8 bytes, `lib/std/string/string.tersus`): `size` counts bytes (`"caf\u{e9}"` is 5), `concat` and `push`, `get` on a pushed `Byte` proved, a string equal to another, and `total`, a function over any `Sequence<Int>`, taking one | returns `980` |
 | `traits.tersus` | A `trait` with contracts, `impl`s for an enum and a struct, `Self`, and the three ways to call a function of a type (`Shape::unit()`, `s.sides()` and `Measure::sides(s)`); an impl that asks for less and promises more than its trait | returns `55` |
@@ -178,7 +178,7 @@ Each of these parses, but fails validation (a few also fail concrete evaluation)
 | `rejected/array_unsized.tersus` | A parameter of type `Array<Int>`: with the size left out (it is `?`) the array can only be used behind a `Box` |
 | `rejected/sized_struct_mismatch.tersus` | A `Packet<2>` given where a `Packet<3>` is wanted: each size is a type of its own |
 | `rejected/array_size_param_mismatch.tersus` | `dot<n>` given arrays of 2 and 3 elements: the first decides `n`, and the second has to agree |
-| `rejected/box_array_size.tersus` | A `Box<Array<Int>>` made by `Array::boxed` given where a `Box<Array<Int, 3>>` is wanted: the unsizing conversion only goes from a size to no size |
+| `rejected/box_array_size.tersus` | A `BoxSlice<Int>` made by `BoxSlice::filled` given where a fixed-size `Box<Array<Int, 3>>` is wanted |
 | `rejected/array_push.tersus` | An array has no `push`: its size never changes |
 | `rejected/type_return_mismatch.tersus` | A function declared to return an `Int` returns a list |
 | `rejected/type_argument_mismatch.tersus` | `size` is applied to an `Int` |
