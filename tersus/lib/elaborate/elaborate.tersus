@@ -15,11 +15,11 @@ import elaborate::out { emit, emitStatements, emitTypes, hexText, quotedName };
 import elaborate::records { codecTypeAt, codecTypesAt, fieldCodecTypes, fieldNames, fieldPubs, fromCodec, fromCodecs, functionTypeFrom, listItems, nameText, namesText, nativeFn, nodeIn, sigData, signatureOf };
 import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { Span };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem };
 import elaborate::state { Way, CtorInfo, DefState, FnSig, Generic, ImplArgs, St, TE, Template, allTrueFlags, emptyDefState, enumGeneric, indexIn, intText, noBoundedParts, noGeneric, noPackTuples, notModelled, oneScope, protocolName, structGeneric, structGenericWith };
 import data::codec::codec { wireRoles };
 import data::reader::reader { before };
-import elaborate::wire { wireComplete, wireOwnBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
+import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
 import elaborate::traits { argListOf, boundsOf, checkDefinitions, emitInstances, isClosureValue };
 import elaborate::units { answerLoad, answerLoadWith };
 import elaborate::load { StdCache, newStdCache };
@@ -42,7 +42,7 @@ fn newState() -> St ~ {
         methodOf: HashMap::new(), ty: 0, ok: true, te: TE { node: 0 - 1, types: [] }, tes: [], outs: [], nid: 0 - 1, n: 0,
         gen: noGeneric(), ctor: CtorInfo { owner: "", ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false }, names: [],
         fnSig: FnSig { params: [], ptys: [], rty: 0, sizes: [], types: [], writes: [], froms: [] }, sigNode: 0 - 1, boundsOut: [],
-        seen: [], defQueue: [], defChecking: false, sequenceTraits: HashSet::new(), storageCopies: false,
+        seen: [], defQueue: [], defChecking: false, sequenceTraits: HashSet::new(),
         pack: "", packType: "", packLent: false, packBounds: [], packTuples: noPackTuples(), packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], packCounter: 0, packCallOffset: 0, forwardNode: 0 - 1, forwardUsed: false, forwardLo: 0 - 1, forwardHi: 0 - 1, forwardRep: "", status: 0, msg: ""
     };
 };
@@ -92,9 +92,9 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     nodes = &iface.nodes;
     // (the library's Sequence and Growable, by the module that declares them, not by their names)
     moduNode = nodeIn(nodes, v.modu);
-    preludeModule = false;
+    opsModule = false;
     if nameText(nodes, v.pkg) = "std" && moduNode is AstNode::OptName && (moduNode as AstNode::OptName).value is AstOptName::SomeName {
-        preludeModule = nameText(nodes, ((moduNode as AstNode::OptName).value as AstOptName::SomeName).n) = "prelude";
+        opsModule = nameText(nodes, ((moduNode as AstNode::OptName).value as AstOptName::SomeName).n) = "ops";
     };
     for e in listItems(nodes, v.types) {
         entry = entryOf(nodes, e);
@@ -163,7 +163,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 fns = [];
                 for f in listItems(nodes, te.fs) { fns.push(base + f); };
                 st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns);
-                if preludeModule && (localName(&name) = "Sequence" || localName(&name) = "Growable") { st.sequenceTraits.insert(clone(name)); };
+                if opsModule && (localName(&name) = "Sequence" || localName(&name) = "Growable") { st.sequenceTraits.insert(clone(name)); };
             };
             // (each interface's own trait gives its reference results, the first of a name winning)
             for f in listItems(nodes, te.fs) {
@@ -322,6 +322,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     isGeneric: defFlagsGeneric(de.flags),
                     isCovered: defFlagsCovered(de.flags),
                     fnTraitKind: fnKindVal,
+                    langItem: defFlagsLangItem(de.flags),
                 });
             };
         };
@@ -515,8 +516,7 @@ struct Unit {
     pub pkgName: String, pub modu: String, pub hasModule: Bool, pub predeclaring: Bool, pub viewing: Bool, pub extracting: Bool, pub keepOrder: Bool,
     pub ifaces: List<AstProgram>, pub ifaceKeys: List<String>, pub definitions: List<List<AstProgram>>, pub definitionKeys: List<List<String>>,
     pub program: Program,
-    pub wireProtocols: HashMap<String, List<String>>,
-    pub ownRoles: List<String>, pub ownProviders: List<String>, pub boundMsg: String
+    pub wireProtocols: HashMap<String, List<String>>
 };
 
 // Explicit protocol providers carried by a `tersus-elaborate 2` request.
@@ -625,11 +625,10 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     stmts = prepared.stmts;
     own = HashSet::new();
     for n in declaredTypeNames(&prepared.nodes, &stmts) { own.insert(clone(n)); };
-    storageCopies = unit.pkgName = "std" && unit.hasModule && unit.modu = "core";
     unitModuStr = if unit.hasModule { clone(unit.modu) } else { "" };
     ds0 = DefState { unitPkg: clone(unit.pkgName), unitModu: unitModuStr, ..st.defState };
-    st = St { ownTypes: own, nodes: prepared.nodes, unitKey: hexText(&modKey), defState: ds0, wireProtocols: clone(unit.wireProtocols), storageCopies: storageCopies, ..st };
-    if unit.hasModule && unit.pkgName = "std" && unit.modu = "prelude" {
+    st = St { ownTypes: own, nodes: prepared.nodes, unitKey: hexText(&modKey), defState: ds0, wireProtocols: clone(unit.wireProtocols), ..st };
+    if unit.hasModule && unit.pkgName = "std" && unit.modu = "ops" {
         for s in &stmts {
             stmt = stmtOf(&st, s);
             if stmt is AstStatement::AttrDef { stmt = stmtOf(&st, (stmt as AstStatement::AttrDef).s); };
@@ -640,7 +639,6 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         };
     };
     if !prepared.ok { st = unresolvedState(st, prepared.msg); };
-    if prepared.ok && size(unit.boundMsg.bytes) > 0 { st = unresolvedState(st, clone(unit.boundMsg)); };
     st = localScopes(st, &stmts);
     scopedStmts = listItems(&st.nodes, st.nid);
     st = St { localNames: HashMap::new(), ..st };
@@ -683,10 +681,10 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         };
     };
     if st.status = 0 {
-        st = wireOwnBindings(st, &unit.ownRoles, &unit.ownProviders);
-        st = wireValidateBindings(st);
-        st = gatherSignatures(st, &stmts);
-        if unit.predeclaring {
+        st = wireOwnLangBindings(st, &stmts);
+        if st.status = 0 { st = wireValidateBindings(st); };
+        if st.status = 0 { st = gatherSignatures(st, &stmts); };
+        if st.status = 0 && unit.predeclaring {
             st = predeclareOwn(st, &stmts);
             st = checkOwnFinite(st, &stmts);
         };
@@ -700,7 +698,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         types = clone(st.te.types);
         st = checkDefinitions(st);
         // (the checked ownership facts select their callees through templateReference, so emitInstances names them too)
-        if st.status = 0 { st = wireOwnBindings(st, &unit.ownRoles, &unit.ownProviders); st = wireComplete(st); };
+        if st.status = 0 { st = wireComplete(st); };
         // (the program is the Instance records of the copies it names and the functions bounds give, its statements, and
         // the checked bodies of its functions with bounds, whose expression types follow its own)
         st = emitInstances(st);
@@ -732,7 +730,9 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
             facts = reorderArena(&st.nodes, st.nid, "ownership");
             if unit.extracting {
                 elaborated = listItems(&st.nodes, statementsNode);
-                storageProvider = indexIn(&unit.ownRoles, "List") >= 0 || indexIn(&unit.ownRoles, "Box") >= 0;
+                listProv = protocolName(&st, "List");
+                boxProv = protocolName(&st, "Box");
+                storageProvider = (size(listProv.bytes) > 0 && HashSet::contains(&st.ownTypes, &listProv)) || (size(boxProv.bytes) > 0 && HashSet::contains(&st.ownTypes, &boxProv));
                 st = extractInterface(st, storageProvider, clone(unit.pkgName), clone(unit.modu), unit.hasModule, &stmts, &elaborated);
                 if st.status = 0 { st = wireWrapInterface(st, st.nid); };
                 if st.status = 0 { iface = reorderArena(&st.nodes, st.nid, "interface"); };
@@ -892,7 +892,7 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
     unit = Unit { pkgName: pkgName, modu: modu, hasModule: hasModule, predeclaring: predeclaring, viewing: viewing, extracting: extracting, keepOrder: false,
         ifaces: ifaces, ifaceKeys: ifaceKeys, definitions: definitions, definitionKeys: definitionKeys,
         program: sections.program,
-        wireProtocols: wire.protocols, ownRoles: [], ownProviders: [], boundMsg: "" };
+        wireProtocols: wire.protocols };
     tableVal = (table.out as Option::Some).value;
     answer = elaborateUnit(&tableVal, &sections.pkg, unit);
     if answer.status < 0 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };

@@ -12,17 +12,14 @@ struct FE { pub name: String, pub stem: String, pub path: String };
 impl Clone for FE { };
 struct ModId { pub pkg: String, pub modu: String, pub has: Bool };
 impl Clone for ModId { };
-// A package marker's binding of a protocol role (List, Box, Clone, Copy, Drop, Deref, Eq) to a declaration of the
-// package: `Role = module::Name;`, `Role = module::file::Name;`, or `Role = file::Name;` for a file at the package's root
-// (rooted). A module provides exactly the roles its package's marker binds to its declarations.
-struct MarkerBinding { pub role: String, pub path: List<String>, pub rooted: Bool };
-impl Clone for MarkerBinding { };
+struct Reexport { pub localName: String, pub originMod: ModId, pub originFile: String, pub originPath: String, pub originName: String };
+impl Clone for Reexport { };
 struct Layout {
     pub name: String, pub root: String, pub rootFiles: List<FE>, pub modNames: List<String>, pub modFiles: List<List<FE>>, pub modNested: List<List<String>>,
-    pub noPrelude: Bool, pub isPackage: Bool, pub bindings: List<MarkerBinding>
+    pub noPrelude: Bool, pub isPackage: Bool, pub coreModules: List<String>
 };
 impl Clone for Layout { };
-struct LFile { pub entry: FE, pub names: List<String>, pub imports: List<ps::FileImport> };
+struct LFile { pub entry: FE, pub names: List<String>, pub imports: List<ps::FileImport>, pub reexports: List<Reexport> };
 impl Clone for LFile { };
 struct PMod { pub id: ModId, pub layout: Layout, pub files: List<LFile> };
 impl Clone for PMod { };
@@ -40,7 +37,7 @@ struct Loaded {
     pub root: String, pub name: String, pub entryPath: String, pub entryId: ModId, pub ls: LS
 };
 struct Collapsed { pub ok: Bool, pub entry: FE };
-struct Config { pub ok: Bool, pub msg: String, pub noPrelude: Bool, pub bindings: List<MarkerBinding> };
+struct Config { pub ok: Bool, pub msg: String, pub noPrelude: Bool, pub coreModules: List<String> };
 struct LayoutR { pub ok: Bool, pub msg: String, pub layout: Layout };
 struct Found { pub ok: Bool, pub text: String };
 struct PR { pub ok: Bool, pub msg: String, pub imports: List<ps::FileImport>, pub program: AstProgram, pub decls: Decls };
@@ -205,7 +202,7 @@ fn stemsNamed(entries: &List<FE>, name: &String) -> List<FE> ~ {
 };
 
 fn buildLayout(provider: &SourceProvider, snap: &Snap, root: &String, noPrelude: Bool) -> LayoutR ~ {
-    bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, bindings: [] };
+    bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, coreModules: [] };
     listing = sourceDirectory(provider, snap, root);
     if !listing.ok { return LayoutR { ok: false, msg: cat(cat("package directory ", root), " not found"), layout: bad }; };
     config = packageNoPrelude(provider, snap, root);
@@ -234,20 +231,21 @@ fn buildLayout(provider: &SourceProvider, snap: &Snap, root: &String, noPrelude:
     };
     rootFiles = [];
     for e in tersusFiles(root, &listing.files) { if e.name != "package.tersus" { rootFiles.push(clone(e)); }; };
-    rootStems = [];
-    for e in &rootFiles { rootStems.push(clone(e.stem)); };
-    placed = placeBindings(&config.bindings, &sorted, &rootStems);
     markerPath = joinPath(root, "package.tersus");
-    if size(placed.msg.bytes) > 0 { return LayoutR { ok: false, msg: cat(cat(cat("package configuration: ", showText(&markerPath)), ": "), &placed.msg), layout: bad }; };
+    for cm in &config.coreModules {
+        if indexIn(&sorted, cm) < 0 {
+            return LayoutR { ok: false, msg: cat(cat(cat(cat("package configuration: ", showText(&markerPath)), ": core module "), cm), " is not a module of the package"), layout: bad };
+        };
+    };
     return LayoutR { ok: true, msg: "", layout: Layout { name: pathBaseName(root), root: clone(root), rootFiles: rootFiles, modNames: sorted, modFiles: modFiles,
-        modNested: modNested, noPrelude: config.noPrelude || noPrelude, isPackage: true, bindings: placed.bindings } };
+        modNested: modNested, noPrelude: config.noPrelude || noPrelude, isPackage: true, coreModules: config.coreModules } };
 };
 
-// The marker's configuration: blank, or `noPrelude = true;` / `noPrelude = false;`, with line comments
+// The marker's configuration: blank, `noPrelude = true|false;`, and optional `core = mod1, mod2;`, with line comments
 fn packageNoPrelude(provider: &SourceProvider, snap: &Snap, root: &String) -> Config ~ {
     marker = joinPath(root, "package.tersus");
     read = sourceMarker(provider, snap, root);
-    if !read.ok { return Config { ok: false, msg: cat("package marker not found: ", &marker), noPrelude: false, bindings: [] }; };
+    if !read.ok { return Config { ok: false, msg: cat("package marker not found: ", &marker), noPrelude: false, coreModules: [] }; };
     return markerConfig(&marker, &read.text);
 };
 
@@ -260,76 +258,14 @@ fn newLSWithSource(provider: SourceProvider) -> LS ~ {
         done: HashSet::new(), probes: [], programs: HashMap::new(), preludeSeeded: false, preludeSeed: emptyDecls() };
 };
 
-fn preludeImp2(modu: String, sym: String) -> ps::FileImport ~ {
-    return ps::FileImport { path: ["std", modu, sym], hasAlias: false, alias: "", hasNames: false, names: [], line: 0, column: 0 };
-};
-
-fn preludeImp3(modu: String, file: String, sym: String) -> ps::FileImport ~ {
-    return ps::FileImport { path: ["std", modu, file, sym], hasAlias: false, alias: "", hasNames: false, names: [], line: 0, column: 0 };
-};
-
-// Fixed documented prelude imports inserted before discovery and declaration seeding when noPrelude is false.
-fn preludeImports() -> List<ps::FileImport> ~ {
-    out = [];
-    out.push(preludeImp3("core", "types", "List"));
-    out.push(preludeImp3("core", "types", "Box"));
-    out.push(preludeImp3("core", "types", "Option"));
-    out.push(preludeImp3("core", "types", "Result"));
-    out.push(preludeImp3("core", "types", "whole"));
-    out.push(preludeImp3("core", "ownership", "Clone"));
-    out.push(preludeImp3("core", "ownership", "Copy"));
-    out.push(preludeImp3("core", "ownership", "NoRef"));
-    out.push(preludeImp3("core", "ownership", "Drop"));
-    out.push(preludeImp3("core", "ownership", "Deref"));
-    out.push(preludeImp3("core", "clone", "map"));
-    out.push(preludeImp3("core", "clone", "filter"));
-    out.push(preludeImp3("core", "clone", "fold"));
-    out.push(preludeImp3("core", "clone", "any"));
-    out.push(preludeImp3("core", "clone", "all"));
-    out.push(preludeImp3("core", "clone", "find"));
-    out.push(preludeImp3("core", "clone", "sortBy"));
-    out.push(preludeImp3("core", "clone", "mapArray"));
-    out.push(preludeImp3("core", "clone", "filterArray"));
-    out.push(preludeImp3("core", "clone", "foldArray"));
-    out.push(preludeImp3("core", "clone", "anyArray"));
-    out.push(preludeImp3("core", "clone", "allArray"));
-    out.push(preludeImp3("core", "clone", "findArray"));
-    out.push(preludeImp3("core", "clone", "sortArrayBy"));
-    out.push(preludeImp2("word", "toByte"));
-    out.push(preludeImp2("word", "toInt"));
-    out.push(preludeImp2("word", "Byte"));
-    out.push(preludeImp2("word", "I8"));
-    out.push(preludeImp2("word", "I16"));
-    out.push(preludeImp2("word", "I32"));
-    out.push(preludeImp2("word", "U16"));
-    out.push(preludeImp2("word", "U32"));
-    out.push(preludeImp2("eq", "Eq"));
-    out.push(preludeImp2("prelude", "Sequence"));
-    out.push(preludeImp2("prelude", "Growable"));
-    out.push(preludeImp2("prelude", "Hash"));
-    out.push(preludeImp2("prelude", "hashCombine"));
-    out.push(preludeImp2("string", "String"));
-    out.push(preludeImp2("string", "Format"));
-    out.push(preludeImp2("map", "HashMap"));
-    out.push(preludeImp2("map", "hashMapForEach"));
-    out.push(preludeImp2("map", "hashMapFold"));
-    out.push(preludeImp2("map", "hashMapRetainIf"));
-    out.push(preludeImp2("set", "HashSet"));
-    out.push(preludeImp2("set", "hashSetForEach"));
-    out.push(preludeImp2("set", "hashSetFold"));
-    out.push(preludeImp2("set", "hashSetRetainIf"));
-    out.push(preludeImp2("thread", "Thread"));
-    out.push(preludeImp2("thread", "ReadSlice"));
-    out.push(preludeImp3("core", "ownership", "Allocator"));
-    out.push(preludeImp3("core", "ownership", "BulkFree"));
-    out.push(preludeImp3("core", "ownership", "System"));
-    out.push(preludeImp3("future", "future", "Future"));
-    return out;
+// Single implicit prelude import: all public exports and `pub import` re-exports of `std::prelude::prelude`.
+fn preludeImport() -> ps::FileImport ~ {
+    return ps::FileImport { isPub: false, allExports: true, path: ["std", "prelude"], hasAlias: false, alias: "", hasNames: false, names: [], line: 0, column: 0 };
 };
 
 fn effectiveImports(noPrelude: Bool, explicit: &List<ps::FileImport>) -> List<ps::FileImport> ~ {
     if noPrelude { return clone(explicit); };
-    out = preludeImports();
+    out = [preludeImport()];
     for imp in explicit { out.push(clone(imp)); };
     return out;
 };
@@ -344,18 +280,29 @@ fn emptyMod(layout: &Layout, id: &ModId) -> PMod ~ { return PMod { id: clone(id)
 
 fn declsOfFile(pm: &PMod, stem: &String) -> List<String> ~ {
     out = [];
-    for f in &pm.files { if f.entry.stem = clone(stem) { for n in &f.names { out.push(clone(n)); }; }; };
+    for f in &pm.files {
+        if f.entry.stem = clone(stem) {
+            for n in &f.names { out.push(clone(n)); };
+            for re in &f.reexports { if indexIn(&out, &re.localName) < 0 { out.push(clone(re.localName)); }; };
+        };
+    };
     return out;
 };
 
 fn declsOfModule(pm: &PMod) -> List<String> ~ {
     out = [];
-    for f in &pm.files { for n in &f.names { out.push(clone(n)); }; };
+    for f in &pm.files {
+        for n in &f.names { out.push(clone(n)); };
+        for re in &f.reexports { if indexIn(&out, &re.localName) < 0 { out.push(clone(re.localName)); }; };
+    };
     return out;
 };
 
 fn fileWithDecl(pm: &PMod, name: &String) -> Found ~ {
-    for f in &pm.files { if indexIn(&f.names, name) >= 0 { return Found { ok: true, text: clone(f.entry.stem) }; }; };
+    for f in &pm.files {
+        if indexIn(&f.names, name) >= 0 { return Found { ok: true, text: clone(f.entry.stem) }; };
+        for re in &f.reexports { if re.localName = clone(name) { return Found { ok: true, text: clone(f.entry.stem) }; }; };
+    };
     return Found { ok: false, text: "" };
 };
 
@@ -448,9 +395,131 @@ fn parseModule(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, has: Bo
     fileList = clone(files.files);
     ls = stateOfFiles(files);
     if !ls.ok { return PMR { ls: ls, pm: emptyMod(layout, &id) }; };
-    pm = PMod { id: clone(id), layout: clone(layout), files: fileList };
-    ls = LS { parsing: saved, ..ls }; ls.parsed.insert(clone(key), clone(pm));
-    return PMR { ls: ls, pm: pm };
+    pmBase = PMod { id: clone(id), layout: clone(layout), files: clone(fileList) };
+    ls = LS { parsing: saved, ..ls };
+    ls.parsed.insert(clone(key), clone(pmBase));
+    return resolveModuleReexports(ls, snap, entryPath, layout, &id, &key, fileList);
+};
+
+struct ReexportRound { pub ls: LS, pub files: List<LFile>, pub progressed: Bool, pub hadErr: Bool, pub errMsg: String };
+
+fn resolveReexportRound(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &ModId, key: &String, curFiles: &List<LFile>) -> ReexportRound ~ {
+    pmCur = PMod { id: clone(id), layout: clone(layout), files: clone(curFiles) };
+    ls.parsed.insert(clone(key), clone(pmCur));
+    nextFiles = [];
+    progressed = false;
+    hadErr = false;
+    errMsg = "";
+    for f in curFiles {
+        reexports = clone(f.reexports);
+        beforeCount = size(&reexports);
+        for imp in &f.imports {
+            if imp.isPub {
+                r = resolveImport(ls, snap, false, entryPath, layout, &pmCur, &f.entry, imp);
+                ri = clone(r.ri);
+                ls = stateOfResolution(r);
+                if !ls.ok {
+                    if !hadErr {
+                        hadErr = true;
+                        errMsg = clone(ls.msg);
+                    };
+                    ls = LS { ok: true, msg: "", ..ls };
+                } else {
+                    reexports = collectReexports(&ls, &pmCur, &ri, reexports);
+                };
+            };
+        };
+        if size(&reexports) > beforeCount { progressed = true; };
+        nextFiles.push(LFile { reexports: reexports, ..clone(f) });
+    };
+    return ReexportRound { ls: ls, files: nextFiles, progressed: progressed, hadErr: hadErr, errMsg: errMsg };
+};
+
+fn resolveModuleReexports(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &ModId, key: &String, fileList: List<LFile>) -> PMR ~ {
+    curFiles = fileList;
+    maxRounds = size(&curFiles) + 2;
+    round = 0;
+    lastErr = "";
+    while round < maxRounds [{ affirm round >= 0; }] ~ {
+        round = round + 1;
+        rr = resolveReexportRound(ls, snap, entryPath, layout, id, key, &curFiles);
+        ls = rr.ls;
+        curFiles = rr.files;
+        if !rr.hadErr {
+            pm = PMod { id: clone(id), layout: clone(layout), files: curFiles };
+            ls.parsed.insert(clone(key), clone(pm));
+            return PMR { ls: ls, pm: pm };
+        };
+        lastErr = rr.errMsg;
+        if !rr.progressed {
+            return PMR { ls: failed(ls, lastErr), pm: emptyMod(layout, id) };
+        };
+    };
+    return PMR { ls: failed(ls, lastErr), pm: emptyMod(layout, id) };
+};
+
+fn pushReexport(out: List<Reexport>, re: Reexport) -> List<Reexport> ~ {
+    for prev in &out {
+        if prev.localName = re.localName && sameId(&prev.originMod, &re.originMod) && prev.originFile = re.originFile && prev.originName = re.originName {
+            return out;
+        };
+    };
+    out.push(re);
+    return out;
+};
+
+fn isPlainTopDeclName(name: &String) -> Bool ~ {
+    n = size(name.bytes);
+    if n = 0 { return false; };
+    if toInt(get(&name.bytes, 0)) = 60 { return false; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if toInt(get(&name.bytes, i)) = 58 { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn collectReexports(ls: &LS, sourcePm: &PMod, ri: &RImp, out: List<Reexport>) -> List<Reexport> ~ {
+    tpm = HashMap::lookup(&ls.parsed, modKey(&ri.target), clone(sourcePm));
+    for tf in &tpm.files {
+        if !ri.hasFile || ri.file = tf.entry.stem {
+            if ri.level = 2 && ri.hasSymbol {
+                if indexIn(&tf.names, &ri.symbol) >= 0 {
+                    out = pushReexport(out, Reexport { localName: clone(ri.symbol), originMod: clone(tpm.id), originFile: clone(tf.entry.stem), originPath: clone(tf.entry.path), originName: clone(ri.symbol) });
+                } else {
+                    for re in &tf.reexports {
+                        if re.localName = ri.symbol { out = pushReexport(out, clone(re)); };
+                    };
+                };
+            } else if ri.imp.hasNames {
+                for nm in &ri.imp.names {
+                    if indexIn(&tf.names, nm) >= 0 {
+                        out = pushReexport(out, Reexport { localName: clone(nm), originMod: clone(tpm.id), originFile: clone(tf.entry.stem), originPath: clone(tf.entry.path), originName: clone(nm) });
+                    } else {
+                        for re in &tf.reexports {
+                            if re.localName = clone(nm) { out = pushReexport(out, clone(re)); };
+                        };
+                    };
+                };
+            } else {
+                for nm in &tf.names {
+                    if isPlainTopDeclName(nm) {
+                        out = pushReexport(out, Reexport { localName: clone(nm), originMod: clone(tpm.id), originFile: clone(tf.entry.stem), originPath: clone(tf.entry.path), originName: clone(nm) });
+                    };
+                };
+                for re in &tf.reexports { out = pushReexport(out, clone(re)); };
+            };
+        };
+    };
+    return out;
+};
+
+fn reexportCoveredBy(ri: &RImp, localName: &String) -> Bool ~ {
+    if ri.imp.allExports { return true; };
+    if ri.level = 2 { return ri.hasSymbol && ri.symbol = clone(localName); };
+    if ri.imp.hasNames { return indexIn(&ri.imp.names, localName) >= 0; };
+    return true;
 };
 
 fn importSeedFor(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &ModId, entry: &FE) -> SeedR ~ {
@@ -463,14 +532,11 @@ fn importSeedFor(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &
         if ls.preludeSeeded {
             d = clone(ls.preludeSeed);
         } else {
-            pd = emptyDecls();
-            for imp in preludeImports() {
-                seeded = seedImport(ls, snap, entryPath, layout, id, entry, &imp);
-                seedOfImport = clone(seeded.decls);
-                ls = stateOfSeed(seeded);
-                if !ls.ok { return SeedR { ls: ls, decls: emptyDecls() }; };
-                pd = addImported(pd, &seedOfImport);
-            };
+            imp = preludeImport();
+            seeded = seedImport(ls, snap, entryPath, layout, id, entry, &imp);
+            pd = clone(seeded.decls);
+            ls = stateOfSeed(seeded);
+            if !ls.ok { return SeedR { ls: ls, decls: emptyDecls() }; };
             ls = LS { preludeSeeded: true, preludeSeed: clone(pd), ..ls };
             d = pd;
         };
@@ -533,9 +599,35 @@ fn seedImport(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &Mod
             for s in statementsOfProgram(program) {
                 d = seedStatement(d, &(*program).nodes, s, &ri, &tpm.id, &f.entry.stem, isCollapsed);
             };
+            for re in &f.reexports {
+                if reexportCoveredBy(&ri, &re.localName) && HashMap::contains(&ls.programs, &re.originPath) {
+                    origProg = HashMap::lookupRef(&ls.programs, &re.originPath);
+                    for s in statementsOfProgram(origProg) {
+                        d = seedReexportStatement(d, &(*origProg).nodes, s, re, &ri, &f.entry.stem, isCollapsed);
+                    };
+                };
+            };
         };
     };
     return SeedR { ls: ls, decls: d };
+};
+
+fn seedReexportStatement(d: Decls, nodes: &List<AstNode>, s: Int, re: &Reexport, ri: &RImp, stem: &String, isCollapsed: Bool) -> Decls ~ {
+    stmt = statementOf(nodes, s);
+    if stmt is AstStatement::AttrDef { return seedReexportStatement(d, nodes, (stmt as AstStatement::AttrDef).s, re, ri, stem, isCollapsed); };
+    if !(stmt is AstStatement::StructDef) && !(stmt is AstStatement::EnumDef) && !(stmt is AstStatement::GenericEnumDef) && !(stmt is AstStatement::TraitDef) && !(stmt is AstStatement::PredDef) { return d; };
+    names = declarationNames(nodes, [s]);
+    if size(names) = 0 { return d; };
+    old = clone(get(&names, 0));
+    if old != re.originName && beforeColon(&old) != re.originName { return d; };
+    canonical = canonicalOf(&re.originMod, true, &re.originFile, true, &old);
+    for prefix in seedPrefixes(stem, isCollapsed, &re.localName, ri) {
+        parts = clone(prefix);
+        for p in splitPath(&old) { parts.push(clone(p)); };
+        spelling = renderPath(&parts);
+        d = addImported(d, seedSpelling(nodes, &stmt, &old, &spelling, &canonical));
+    };
+    return d;
 };
 
 // A type, enum or trait an import makes visible, under each spelling the import gives it
@@ -603,6 +695,7 @@ fn seedSpelling(nodes: &List<AstNode>, stmt: &AstStatement, old: &String, spelli
 
 // Modules.importPrefixes: the prefixes under which an import makes a file's name visible
 fn seedPrefixes(fileSeg: &String, isCollapsed: Bool, local: &String, ri: &RImp) -> List<List<String>> ~ {
+    if ri.imp.allExports { return [[]]; };
     pkgName = clone(ri.target.pkg);
     moduleSeg = clone(pkgName);
     if ri.target.has { moduleSeg = clone(ri.target.modu); };
@@ -676,7 +769,7 @@ fn parseModuleFiles(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id
             check = checkDeclarationsOnly(id, e, e.path = clone(entryPath), &r.program.nodes, &stmts);
             if !check.ok { return FilesR { ls: failed(ls, check.text), files: [] }; };
             ls.programs.insert(clone(e.path), clone(r.program));
-            files.push(LFile { entry: clone(e), names: declarationNames(&r.program.nodes, &stmts), imports: effectiveImports(layout.noPrelude, &r.imports) });
+            files.push(LFile { entry: clone(e), names: declarationNames(&r.program.nodes, &stmts), imports: effectiveImports(layout.noPrelude, &r.imports), reexports: [] });
         };
     };
     return FilesR { ls: ls, files: files };
@@ -785,7 +878,7 @@ fn requestedRoots(snap: &Snap, pkg: &String) -> List<String> ~ {
 fn hasMarker(snap: &Snap, root: &String) -> Bool ~ { return hasFile(snap, joinPath(root, "package.tersus")); };
 
 fn ensureLayout(ls: LS, snap: &Snap, source: &Layout, pkg: &String) -> EnsureR ~ {
-    bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, bindings: [] };
+    bad = Layout { name: "", root: "", rootFiles: [], modNames: [], modFiles: [], modNested: [], noPrelude: false, isPackage: false, coreModules: [] };
     requested = requestedRoots(snap, pkg);
     sibling = joinPath(dirNameOf(&source.root), pkg);
     why = prepareSourceImport(&mut ls.provider, snap, &requested, source.isPackage, &sibling);
@@ -911,7 +1004,7 @@ fn rootProbe(ls: LS, snap: &Snap, layout: &Layout, path: &List<String>) -> PMR ~
         ls = probed(ls, &e.path);
         names = ps::declarationNamesText(ps::newSt(), read.text);
         if !names.ok { return PMR { ls: failed(ls, names.message), pm: emptyMod(layout, &rootId) }; };
-        files.push(LFile { entry: clone(e), names: names.names, imports: [] });
+        files.push(LFile { entry: clone(e), names: names.names, imports: [], reexports: [] });
     };
     return PMR { ls: ls, pm: PMod { id: rootId, layout: clone(layout), files: files } };
 };
@@ -1089,6 +1182,16 @@ fn visitModule(ls: LS, snap: &Snap, entryPath: &String, stack: &List<ModId>, id:
     ls = stateOfModule(parsedModule);
     if !ls.ok { return ls; };
     deps = [];
+    if !(id.has && indexIn(&pmod.layout.coreModules, &id.modu) >= 0) {
+        for cm in &pmod.layout.coreModules {
+            cid = layoutId(&pmod.layout, true, cm);
+            if !sameId(&cid, id) {
+                known = false;
+                for d in &deps { if sameId(d, &cid) { known = true; }; };
+                if !known { deps.push(cid); };
+            };
+        };
+    };
     for f in &pmod.files {
         resolved = [];
         for imp in &f.imports {
@@ -1098,11 +1201,26 @@ fn visitModule(ls: LS, snap: &Snap, entryPath: &String, stack: &List<ModId>, id:
             dep = clone(r.dep);
             ls = stateOfResolution(r);
             if !ls.ok { return ls; };
-            resolved.push(ri);
+            resolved.push(clone(ri));
             if hasDep {
                 known = false;
                 for d in &deps { if sameId(d, &dep) { known = true; }; };
                 if !known { deps.push(dep); };
+            };
+            tkey = modKey(&ri.target);
+            if HashMap::contains(&ls.parsed, &tkey) {
+                tpm = HashMap::lookup(&ls.parsed, &tkey, emptyMod(layout, &ri.target));
+                for tf in &tpm.files {
+                    if !ri.hasFile || ri.file = tf.entry.stem {
+                        for re in &tf.reexports {
+                            if reexportCoveredBy(&ri, &re.localName) && !sameId(&re.originMod, &pmod.id) {
+                                known = false;
+                                for d in &deps { if sameId(d, &re.originMod) { known = true; }; };
+                                if !known { deps.push(clone(re.originMod)); };
+                            };
+                        };
+                    };
+                };
             };
         };
         ls.resolved.insert(resolvedKey(&pmod.id, &f.entry.name), resolved);
@@ -1134,7 +1252,7 @@ fn findPackageRoot(snap: &Snap, entry: &String) -> Found ~ {
 
 fn soloLayout(entryPath: &String, noPrelude: Bool) -> Layout ~ {
     entry = FE { name: pathBaseName(entryPath), stem: fileStem(entryPath), path: clone(entryPath) };
-    return Layout { name: "", root: dirNameOf(entryPath), rootFiles: [entry], modNames: [], modFiles: [], modNested: [], noPrelude: noPrelude, isPackage: false, bindings: [] };
+    return Layout { name: "", root: dirNameOf(entryPath), rootFiles: [entry], modNames: [], modFiles: [], modNested: [], noPrelude: noPrelude, isPackage: false, coreModules: [] };
 };
 
 fn notLoaded(ls: LS, msg: String) -> Loaded ~ {
@@ -1268,23 +1386,37 @@ fn stdCacheFrom(ls: &LS, snap: &Snap) -> StdCache ~ {
     return StdCache { valid: true, dirs: stdDirsOf(snap), files: stdFilesOf(snap), parsed: parsed, programs: programs };
 };
 
+fn insertSortedModId(deps: List<ModId>, target: ModId) -> List<ModId> ~ {
+    for d in &deps { if sameId(d, &target) { return deps; }; };
+    placed = [];
+    done = false;
+    for d in deps {
+        if !done && idLess(&target, &d) { placed.push(clone(target)); done = true; };
+        placed.push(clone(d));
+    };
+    if !done { placed.push(target); };
+    return placed;
+};
+
 // The loaded module's dependencies, sorted (LoadedModule.loadedDependencies)
 fn dependenciesOf(ls: &LS, pm: &PMod) -> List<ModId> ~ {
     deps = [];
     for f in &pm.files {
         for ri in HashMap::lookup(&ls.resolved, resolvedKey(&pm.id, &f.entry.name), []) {
             if !sameId(&ri.target, &pm.id) {
-                known = false;
-                for d in &deps { if sameId(d, &ri.target) { known = true; }; };
-                if !known {
-                    placed = [];
-                    done = false;
-                    for d in deps {
-                        if !done && idLess(&ri.target, &d) { placed.push(clone(ri.target)); done = true; };
-                        placed.push(clone(d));
+                deps = insertSortedModId(deps, clone(ri.target));
+            };
+            tkey = modKey(&ri.target);
+            if HashMap::contains(&ls.parsed, &tkey) {
+                tpm = HashMap::lookup(&ls.parsed, &tkey, emptyMod(&pm.layout, &ri.target));
+                for tf in &tpm.files {
+                    if !ri.hasFile || ri.file = tf.entry.stem {
+                        for re in &tf.reexports {
+                            if reexportCoveredBy(&ri, &re.localName) && !sameId(&re.originMod, &pm.id) {
+                                deps = insertSortedModId(deps, clone(re.originMod));
+                            };
+                        };
                     };
-                    if !done { placed.push(clone(ri.target)); };
-                    deps = placed;
                 };
             };
         };
@@ -1292,20 +1424,18 @@ fn dependenciesOf(ls: &LS, pm: &PMod) -> List<ModId> ~ {
     return deps;
 };
 
-// ---- the marker configuration (Text.Parsec, with the token parser's whitespace and line comments) ----
+// ---- the marker configuration (thin package.tersus: `noPrelude` and optional `core` roots) ----
 
-// Parsec's reading of `noPrelude = true|false;`, in its words: a token is shown as a character where a keyword's end
-// or the end of the input was expected there, and as a string where a symbol was; a keyword just before the error,
-// with no space after it, adds that its end was expected
 fn markerConfig(marker: &String, text: &String) -> Config ~ {
     t = skipSpace(Cursor { text: clone(text), pos: 0, line: 1, col: 1 });
     noPrelude = false;
     prelude = false;
-    bindings = [];
+    hasCore = false;
+    coreModules = [];
     while !atEndOf(&t) ~ {
         start = Cursor { text: clone(t.text), pos: t.pos, line: t.line, col: t.col };
         word = wordAtCursor(&t);
-        if size(word.bytes) = 0 { return configError(marker, &t, true, "expecting \"noPrelude\", a protocol role or end of input"); };
+        if size(word.bytes) = 0 { return configError(marker, &t, true, "expecting \"noPrelude\", \"core\" or end of input"); };
         if word = "noPrelude" {
             if prelude { return configError(marker, &start, false, "noPrelude is given twice"); };
             prelude = true;
@@ -1321,32 +1451,31 @@ fn markerConfig(marker: &String, text: &String) -> Config ~ {
             noPrelude = value = "true";
             t = skipSpace(t);
             if byteAtCursor(&t) != 59 { return configError(marker, &t, false, "expecting \";\""); };
-        } else {
-            roles = markerRoles();
-            if indexIn(&roles, &word) < 0 { return configError(marker, &start, false, "expecting \"noPrelude\", a protocol role (List, Box, Clone, Copy, Drop, Deref, Eq) or end of input"); };
-            t = skipSpace(advance(t, size(word.bytes)));
-            if byteAtCursor(&t) != 61 { return configError(marker, &t, false, "expecting \"=\""); };
-            t = skipSpace(advance(t, 1));
-            path = [];
-            scanningName = true;
-            while scanningName ~ {
-                segment = wordAtCursor(&t);
-                if size(segment.bytes) = 0 { return configError(marker, &t, false, "expecting the name of a module, file or declaration"); };
-                path.push(clone(segment));
-                t = advance(t, size(segment.bytes));
-                if byteAtCursor(&t) = 58 && t.pos >= 0 && t.pos + 1 < size(t.text.bytes) && toInt(get(&t.text.bytes, t.pos + 1)) = 58 { t = advance(t, 2); } else { scanningName = false; };
-            };
-            if size(path) < 2 || size(path) > 3 { return configError(marker, &start, false, "a binding names module::Name, module::file::Name or file::Name"); };
-            bindings.push(MarkerBinding { role: word, path: path, rooted: false });
+        } else if word = "core" {
+            if hasCore { return configError(marker, &start, false, "core is given twice"); };
+            hasCore = true;
+            t = advance(t, 4);
+            startPos = t.pos;
             t = skipSpace(t);
+            glued = t.pos = startPos;
+            if byteAtCursor(&t) != 61 { return configError(marker, &t, false, afterKeyword(glued, "core", "\"=\"")); };
+            t = skipSpace(advance(t, 1));
+            scanningMods = true;
+            while scanningMods ~ {
+                mname = wordAtCursor(&t);
+                if size(mname.bytes) = 0 { return configError(marker, &t, false, "expecting a module name"); };
+                if indexIn(&coreModules, &mname) < 0 { coreModules.push(clone(mname)); };
+                t = skipSpace(advance(t, size(mname.bytes)));
+                if byteAtCursor(&t) = 44 { t = skipSpace(advance(t, 1)); } else { scanningMods = false; };
+            };
             if byteAtCursor(&t) != 59 { return configError(marker, &t, false, "expecting \";\""); };
+        } else {
+            return configError(marker, &start, false, "expecting \"noPrelude\", \"core\" or end of input");
         };
         t = skipSpace(advance(t, 1));
     };
-    return Config { ok: true, msg: "", noPrelude: noPrelude, bindings: bindings };
+    return Config { ok: true, msg: "", noPrelude: noPrelude, coreModules: coreModules };
 };
-
-fn markerRoles() -> List<String> ~ { return ["List", "Box", "Clone", "Copy", "Drop", "Deref", "Eq", "Future", "Poll", "Context"]; };
 
 // The identifier at the cursor, or "" (a letter or underscore, then letters, digits, underscores and primes)
 fn wordAtCursor(t: &Cursor) -> String ~ {
@@ -1360,24 +1489,6 @@ fn wordAtCursor(t: &Cursor) -> String ~ {
         p = p + 1;
     };
     return String { bytes: out };
-};
-
-struct Placed { pub bindings: List<MarkerBinding>, pub msg: String };
-
-// The bindings with the module or root file each names: a binding's first name is a module of the package, or, with
-// two names, a file at its root
-fn placeBindings(bindings: &List<MarkerBinding>, modules: &List<String>, rootStems: &List<String>) -> Placed ~ {
-    out = [];
-    for b in bindings {
-        if size(b.path) < 2 { return Placed { bindings: [], msg: "a binding names module::Name, module::file::Name or file::Name" }; };
-        first = clone(get(&b.path, 0));
-        if indexIn(modules, &first) >= 0 { out.push(MarkerBinding { rooted: false, ..clone(b) }); } else {
-            if size(b.path) = 2 && indexIn(rootStems, &first) >= 0 { out.push(MarkerBinding { rooted: true, ..clone(b) }); } else {
-                return Placed { bindings: [], msg: cat(cat(cat(cat("the binding of ", &b.role), " names "), &first), ", which is no module of the package nor a file at its root") };
-            };
-        };
-    };
-    return Placed { bindings: out, msg: "" };
 };
 
 fn afterKeyword(glued: Bool, word: &String, expected: &String) -> String ~ {
@@ -1451,5 +1562,5 @@ fn configErrorAt(marker: &String, t: &Cursor, c: Int, asCharacter: Bool, expecti
         };
     };
     msg = cat(cat(cat(&msg, "):\nunexpected "), &unexpected), "\n");
-    return Config { ok: false, msg: cat(&msg, expecting), noPrelude: false, bindings: [] };
+    return Config { ok: false, msg: cat(&msg, expecting), noPrelude: false, coreModules: [] };
 };

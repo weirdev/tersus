@@ -290,7 +290,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 ### 1. Surface syntax & precedence
 
 - **Reserved keywords**: `async` (`KwAsync`) and `await` (`KwAwait`) in `lib/parser/lexer/lexer.tersus`.
-- **Protocol & prelude bindings**: `Future`, `Poll`, and `Context` are registered as protocol roles in `lib/std/package.tersus` (`Future = future::future::Future;`, `Poll = task::task::Poll;`, `Context = task::task::Context;`), and `Future` is exported through the default prelude (matching Rust's prelude so common user names like `Context` and `Poll` never collide).
+- **Protocol & prelude bindings**: `Future`, `Poll`, and `Context` are registered as `@lang` items (`@lang("future")` on `std::future::Future`, `@lang("poll")` on `std::task::Poll`, `@lang("context")` on `std::task::Context`), and `Future` is re-exported through `lib/std/prelude/prelude.tersus` (matching Rust's prelude so common user names like `Context` and `Poll` never collide).
 - **Prefix `await`**: unary prefix operator at the same precedence as `!`, `-`, `*`, `&` (looser than postfix `.field`/`.method()`/calls, tighter than binary operators):
   - `await fetch(id)` parses as `await (fetch(id))`.
   - `await a() + await b()` parses as `(await a()) + (await b())`.

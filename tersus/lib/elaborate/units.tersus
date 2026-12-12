@@ -5,7 +5,7 @@ import data::reader::reader { parseAstLines };
 import elaborate::decls { fileDeclarations };
 import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, noWire, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
 import elaborate::libraries { Catalog, libIndex, readBlockWith, readBuiltinsWith, readCatalogWith };
-import elaborate::load { MarkerBinding, LFile, LS, Loaded, ModId, PMod, RImp, StdCache, dependenciesOf, emptyMod, isStdPath, layoutNames, lsFromStdCache, newStdCache, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
+import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, Reexport, StdCache, dependenciesOf, emptyMod, isStdPath, layoutNames, lsFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
 import elaborate::resolve { Decl, Imp, Line, PFile, Pkg, finishPackage, readLine, textAt, wordIs };
 import elaborate::snapshot { Snap, hasFile, joinPath, readSnapshot };
 import elaborate::state { indexIn, joinWith };
@@ -164,6 +164,34 @@ fn answerGraph(loaded: Loaded, snap: &Snap) -> Int ~ {
 
 // ---- a package or standalone unit: every module elaborated in order (PackageCompile.compileModulesUsing) ----
 
+fn expandedPrefixes(pm: &PMod, tfStem: &String, reLocal: &String, ri: &RImp) -> List<String> ~ {
+    if ri.imp.allExports || ri.level = 2 { return [""]; };
+    out = [];
+    if ri.imp.hasNames && indexIn(&ri.imp.names, reLocal) >= 0 {
+        out.push("");
+    };
+    if ri.level = 1 {
+        out.push(clone(tfStem));
+        if ri.imp.hasAlias { out.push(clone(ri.imp.alias)); };
+        return out;
+    };
+    moduleSeg = clone(ri.target.pkg);
+    whole = clone(ri.target.pkg);
+    if ri.target.has { moduleSeg = clone(ri.target.modu); whole = catStrings(catStrings(&ri.target.pkg, "::"), &ri.target.modu); };
+    out.push(catStrings(catStrings(&moduleSeg, "::"), tfStem));
+    out.push(catStrings(catStrings(&whole, "::"), tfStem));
+    isCollapsed = size(&pm.files) = 1 && get(&pm.files, 0).entry.stem = moduleSeg;
+    if isCollapsed {
+        out.push(clone(moduleSeg));
+        out.push(clone(whole));
+    };
+    if ri.imp.hasAlias {
+        out.push(catStrings(catStrings(&ri.imp.alias, "::"), tfStem));
+        if isCollapsed { out.push(clone(ri.imp.alias)); };
+    };
+    return out;
+};
+
 fn ownedPackage(ls: &LS, entry: &ModId) -> Pkg ~ {
     files = [];
     decls = [];
@@ -182,9 +210,24 @@ fn ownedPackage(ls: &LS, entry: &ModId) -> Pkg ~ {
             };
             imports = [];
             for ri in HashMap::lookup(&ls.resolved, resolvedKey(id, &f.entry.name), []) {
+                forced = [];
+                if ri.imp.allExports { forced.push(""); };
                 imports.push(Imp { level: ri.level, target: modKey(&ri.target), pkg: clone(ri.target.pkg), modu: clone(ri.target.modu), hasModu: ri.target.has,
                     file: clone(ri.file), hasFile: ri.hasFile, symbol: clone(ri.symbol), hasSymbol: ri.hasSymbol, alias: clone(ri.imp.alias), hasAlias: ri.imp.hasAlias,
-                    names: clone(ri.imp.names), hasNames: ri.imp.hasNames });
+                    names: clone(ri.imp.names), hasNames: ri.imp.hasNames, hasForcedPrefixes: ri.imp.allExports, forcedPrefixes: forced });
+                tpm = moduleOf(ls, &ri.target);
+                for tf in &tpm.files {
+                    if !ri.hasFile || ri.file = tf.entry.stem {
+                        for re in &tf.reexports {
+                            if reexportCoveredBy(&ri, &re.localName) {
+                                prefs = expandedPrefixes(&tpm, &tf.entry.stem, &re.localName, &ri);
+                                imports.push(Imp { level: 2, target: modKey(&re.originMod), pkg: clone(re.originMod.pkg), modu: clone(re.originMod.modu), hasModu: re.originMod.has,
+                                    file: clone(re.originFile), hasFile: true, symbol: clone(re.originName), hasSymbol: true, alias: "", hasAlias: false,
+                                    names: [], hasNames: false, hasForcedPrefixes: true, forcedPrefixes: prefs });
+                            };
+                        };
+                    };
+                };
             };
             files.push(PFile { key: clone(key), pkg: clone(id.pkg), modu: clone(id.modu), hasModu: id.has, stem: clone(f.entry.stem), name: clone(f.entry.name),
                 imports: imports, entry: false, collapsed: false, prefix: "" });
@@ -265,44 +308,6 @@ fn printAnswered(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answe
     return n + "\n".print() + printAnswerBody(answer);
 };
 
-struct Own { pub roles: List<String>, pub providers: List<String>, pub msg: String };
-
-// The roles a module's own declarations are given by its package's bindings: each binding of the module names one
-// declaration of it, of the kind of its role (a type for List and Box, a trait for the others), by that declaration's
-// canonical name; a binding of the module that names none, or names more than one, is refused
-fn ownBindings(pkg: &Pkg, key: &String, modu: &String, hasModu: Bool, bindings: &List<MarkerBinding>) -> Own ~ {
-    roles = [];
-    providers = [];
-    for b in bindings {
-        if size(b.path) >= 2 {
-            first = clone(get(&b.path, 0));
-            mine = (b.rooted && !hasModu) || (!b.rooted && hasModu && first = clone(modu));
-            if mine {
-                local = clone(get(&b.path, size(b.path) - 1));
-                stem = "";
-                hasStem = false;
-                if b.rooted { stem = clone(first); hasStem = true; } else { if size(b.path) = 3 { stem = clone(get(&b.path, 1)); hasStem = true; }; };
-                kind = 2;
-                if b.role = "List" || b.role = "Box" || b.role = "Poll" || b.role = "Context" { kind = 0; };
-                found = [];
-                for d in &pkg.decls {
-                    if d.key = clone(key) && d.local = local && (!hasStem || d.stem = stem) && d.kind = kind && indexIn(&found, &d.canonical) < 0 { found.push(clone(d.canonical)); };
-                };
-                shown = joinWith(&b.path, "::");
-                if size(found) = 0 {
-                    what = "trait";
-                    if kind = 0 { what = "type"; };
-                    return Own { roles: [], providers: [], msg: catStrings(catStrings(catStrings(catStrings(catStrings(catStrings("Type error: the package binds ", &b.role), " to "), &shown), ", which is no "), &what), " of the module") };
-                };
-                if size(found) > 1 { return Own { roles: [], providers: [], msg: catStrings(catStrings(catStrings(catStrings("Type error: the package binds ", &b.role), " to "), &shown), ", which names more than one declaration") }; };
-                roles.push(clone(b.role));
-                providers.push(clone(get(&found, 0)));
-            };
-        };
-    };
-    return Own { roles: roles, providers: providers, msg: "" };
-};
-
 fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire) -> Int ~ {
     if !loaded.ok {
         message = clone(loaded.msg);
@@ -376,13 +381,10 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
                 definitionPrograms.push(programsOf(&t, &uniqueDefKeys));
                 definitionKeys.push(uniqueDefKeys);
             };
-            unitKey = modKey(id);
-            bindingsOwn = ownBindings(&pkg, &unitKey, &id.modu, id.has, &pm.layout.bindings);
             unit = Unit { pkgName: clone(id.pkg), modu: clone(id.modu), hasModule: id.has, predeclaring: pm.layout.isPackage, viewing: false, extracting: true, keepOrder: !pm.layout.isPackage,
                 ifaces: programsOf(&t, &depKeys), ifaceKeys: clone(depKeys), definitions: definitionPrograms, definitionKeys: definitionKeys,
                 program: joinedProgram(&ls, &pm.files),
-                wireProtocols: clone(wire.protocols),
-                ownRoles: bindingsOwn.roles, ownProviders: bindingsOwn.providers, boundMsg: bindingsOwn.msg };
+                wireProtocols: clone(wire.protocols) };
             answer = elaborateUnit(table, &pkg, unit);
             if answer.status < 0 { return malformed(); };
             if answer.status != 0 {
