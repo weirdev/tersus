@@ -767,7 +767,7 @@ fn matchingFnTraitForOwner(st: &St, owner: &String, targetTrait: &String, target
     targetRet = codecTypeAt(&st.nodes, targetSig.ret);
     targetHasContract = size(listItems(&st.nodes, targetTf.ins)) > 0 || size(listItems(&st.nodes, targetTf.outs)) > 0;
     for e in HashMap::entries(&st.defState.fnTraitKinds) {
-        if e.value = FnTraitKind::Fn && HashMap::contains(&st.implArgs, pairKey(&e.key, owner)) {
+        if (e.value = FnTraitKind::Fn || e.value = FnTraitKind::FnThin) && HashMap::contains(&st.implArgs, pairKey(&e.key, owner)) {
             candParams = HashMap::lookup(&st.traitParams, &e.key, []);
             candFns = HashMap::lookup(&st.traitFns, &e.key, []);
             candTfAt = traitFnNamed(st, &candFns, "call");
@@ -797,7 +797,8 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
     ek = kindOf(&st, st.ty);
     if ek = 10 || ek = 11 { return St { ok: false, ..st }; };
     if st.defChecking || mentionsParameter(&st, refTy) || closureHasUnknown(&st, refTy) { return St { ok: false, ..st }; };
-    if fnTraitKindOf(&st, &b.n) is Option::None { return St { ok: false, ..st }; };
+    tk = fnTraitKindOf(&st, &b.n);
+    if tk is Option::None || (tk as Option::Some).value = FnTraitKind::FnThin { return St { ok: false, ..st }; };
     innerTy = argAt(&st, refTy, 0);
     st = ownerOfValue(st, "call", innerTy);
     if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
@@ -834,7 +835,7 @@ fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> 
         st = fnSigOf(st, rec.ps, rec.sig);
         if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
         bodyFs = clone(st.fnSig);
-        if size(bodyFs.ptys) != size(callFs.ptys) || size(callFs.ptys) = 0 || closureKindRank(&st, &bodyFs) != 0 {
+        if size(bodyFs.ptys) != size(callFs.ptys) || size(callFs.ptys) = 0 || closureKindRank(&st, &bodyFs, false) > 1 {
             return St { ok: false, ..st };
         };
         argNames = [];
@@ -1403,31 +1404,36 @@ fn closureMentions(st: &St, t: Int, name: &String) -> Bool ~ {
     return false;
 };
 
-fn closureKindRank(st: &St, bodyFs: &FnSig) -> Int ~ {
-    if size(bodyFs.ptys) = 0 { return 2; };
+fn closureKindRank(st: &St, bodyFs: &FnSig, emptyCaps: Bool) -> Int ~ {
+    if size(bodyFs.ptys) = 0 { return 3; };
     k = kindOf(st, nth(&bodyFs.ptys, 0));
-    if k = 10 { return 0; };
-    if k = 11 { return 1; };
-    return 2;
+    if k = 10 {
+        if emptyCaps { return 0; };
+        return 1;
+    };
+    if k = 11 { return 2; };
+    return 3;
 };
 
 fn closureBoundRank(st: &St, b: &BoundInfo) -> Int ~ {
     fk = b.fnKind;
     if fk is Option::None { fk = fnTraitKindOf(st, &b.n); };
     if fk is Option::Some { return fnTraitKindRank((fk as Option::Some).value); };
-    return 0;
+    return 1;
 };
 
 fn closureSelfWord(rank: Int) -> String ~ {
-    if rank = 0 { return "&self"; };
-    if rank = 1 { return "&mut self"; };
+    if rank = 0 { return "non-capturing fn"; };
+    if rank = 1 { return "&self"; };
+    if rank = 2 { return "&mut self"; };
     return "self";
 };
 
 fn closureKindWord(rank: Int) -> String ~ {
-    if rank = 0 { return "Fn"; };
-    if rank = 1 { return "FnMut"; };
-    return "FnOnce";
+    if rank = 0 { return "Fn(...)"; };
+    if rank = 1 { return "Fn(&self, ...)"; };
+    if rank = 2 { return "Fn(&mut self, ...)"; };
+    return "Fn(self, ...)";
 };
 
 // A field read of self for a capture, dereferenced when the field is the borrow of the capture; raw is the field itself
@@ -1699,7 +1705,9 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
     callFs = clone(st.fnSig);
     if size(bodyFs.ptys) != size(callFs.ptys) { return St { ok: false, ..st }; };
-    closureRank = closureKindRank(&st, &bodyFs);
+    st = ctorInfo(st, structName);
+    emptyCaps = size(&st.ctor.names) = 0;
+    closureRank = closureKindRank(&st, &bodyFs, emptyCaps);
     boundRank = closureBoundRank(&st, b);
     if boundRank < closureRank {
         want = fnTraitDisplay(&st, &b.n);
@@ -1708,7 +1716,7 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
         };
         return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure is ", closureKindWord(closureRank)), " and cannot be given where "), want), " is wanted"));
     };
-    if boundRank = 2 && closureRank < 2 {
+    if boundRank = 3 && closureRank < 3 {
         if HashSet::contains(&st.linearTypes, structName) {
             return typeError(st, "a linear closure must declare self and cannot be adapted to a consuming callable");
         };
@@ -2065,13 +2073,14 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
         caps.push(ClosureCap { name: clone(nm), ty: capTy, field: field, updated: updated, moved: moved, isLinear: lin });
     };
     rank = 0;
-    if anyLinear { rank = 2; };
-    for c in caps { if c.moved && c.field = c.ty { st = implementsMarker(st, "Copy", c.ty); if !st.ok { rank = 2; }; }; };
-    if rank < 2 && anyUpdated { rank = 1; };
+    if size(caps) > 0 { rank = 1; };
+    if anyLinear { rank = 3; };
+    for c in caps { if c.moved && c.field = c.ty { st = implementsMarker(st, "Copy", c.ty); if !st.ok { rank = 3; }; }; };
+    if rank < 3 && anyUpdated { rank = 2; };
     explicitRank = 0 - 1;
-    if closureMarker(&st, rec.exports, "$self_ref") { explicitRank = 0; }
-    else if closureMarker(&st, rec.exports, "$self_mut") { explicitRank = 1; }
-    else if closureMarker(&st, rec.exports, "$self_own") { explicitRank = 2; };
+    if closureMarker(&st, rec.exports, "$self_ref") { explicitRank = 1; }
+    else if closureMarker(&st, rec.exports, "$self_mut") { explicitRank = 2; }
+    else if closureMarker(&st, rec.exports, "$self_own") { explicitRank = 3; };
     if explicitRank >= 0 {
         if rank > explicitRank {
             if size(reason.bytes) > 0 {
@@ -2080,11 +2089,16 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
             return typeError(st, catStrings(catStrings("this closure needs ", closureSelfWord(rank)), catStrings(" rather than ", closureSelfWord(explicitRank))));
         };
         rank = explicitRank;
+    } else if !hasBound && size(caps) > 0 {
+        return typeError(st, "this capturing closure must declare its receiver mode: write fn(&self, ...), fn(&mut self, ...), or fn(self, ...)");
     };
     if hasBound {
         boundRank = closureBoundRank(&st, &b);
         if boundRank < rank {
             want = fnTraitDisplay(&st, &b.n);
+            if boundRank = 0 && size(caps) > 0 {
+                return typeError(st, catStrings(catStrings("this closure captures ", firstText(&capNames)), catStrings(", so it cannot be given where non-capturing ", catStrings(want, " is wanted"))));
+            };
             if size(reason.bytes) > 0 {
                 return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure ", reason), ", so it is "), closureKindWord(rank)), catStrings(catStrings(" and cannot be given where ", want), " is wanted")));
             };
@@ -2205,7 +2219,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     };
     st = St { outs: outerOuts, te: outerTe, tes: outerTes, current: outerCurrent, names: outerNames, ..st };
     // the body function: self and the closure's parameters, the captures as fields of self
-    if rank = 0 { st = wrapTy(st, 10, structTy); } else if rank = 1 { st = wrapTy(st, 11, structTy); } else { st = withTy(st, structTy); };
+    if rank <= 1 { st = wrapTy(st, 10, structTy); } else if rank = 2 { st = wrapTy(st, 11, structTy); } else { st = withTy(st, structTy); };
     receiverTy = st.ty;
     bodyParams = ["self"];
     for p in &fs.params { bodyParams.push(clone(p)); };
@@ -4459,7 +4473,7 @@ fn isFnTrait(st: &St, name: &String) -> Bool ~ {
 fn fnTraitDisplay(st: &St, name: &String) -> String ~ {
     fk = fnTraitKindOf(st, name);
     if fk is Option::Some {
-        return catStrings(fnTraitKindWord((fk as Option::Some).value), "(...)");
+        return fnTraitKindWord((fk as Option::Some).value);
     };
     return clone(name);
 };
