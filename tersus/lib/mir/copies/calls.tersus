@@ -4,7 +4,7 @@ import mir::full::read { fieldsEnd };
 import mir::full::tokens { argEnd, integerAt, intToken, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import std::core::types { Option };
 import data::defs::defs { defCanonicalName };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, copyFind };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
 
@@ -47,7 +47,7 @@ fn target(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, 
         if size(ty) > 0 {
             resolved = resolveBound(program, cx, constants, caller, libraryBuiltin(program, cx, callee), &bv.traitName, &bv.method, &ty, args, dest);
             if resolved.error = "" && resolved.target is CopyTarget::Named {
-                stub = if bv.stubDef >= 0 { defCanonicalName(&program.defs, bv.stubDef) } else { bv.traitName.concat(" for $Self::").concat(&bv.method) };
+                stub = if bv.stubDef >= 0 { defCanonicalName(&program.defs, bv.stubDef) } else { traitBaseOf(&bv.traitName).concat(" for $Self::").concat(&bv.method) };
                 edge = DispatchEdge { stub: stub, callee: clone((resolved.target as CopyTarget::Named).name) };
                 return CopyCall { dispatch: [edge], ..resolved };
             };
@@ -130,10 +130,219 @@ fn checkedClone(program: &FullProgram, ty: &List<Token>) -> String ~ {
 fn inlineClone(ty: &List<Token>) -> Bool ~ {
     return wordType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") || isReference(ty);
 };
+fn substTraitSpec(cx: &CopyCx, spec: &String) -> String ~ {
+    lt = copyFind(spec, "<", 0);
+    n = size(spec.bytes);
+    if lt < 0 || n = 0 || lt + 1 > n - 1 || get(spec.bytes, n - 1) != toByte(62) { return clone(spec); };
+    base = spec.slice(0, lt);
+    inner = spec.slice(lt + 1, n - 1);
+    parts = splitAngleComma(&inner);
+    out = [];
+    for p in &parts { out.push(substSpecAtom(cx, p)); };
+    return base.concat("<").concat(joinComma(&out)).concat(">");
+};
+fn splitAngleComma(s: &String) -> List<String> ~ {
+    out = [];
+    n = size(s.bytes);
+    depth = 0;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        b = get(s.bytes, i);
+        if b = toByte(60) || b = toByte(40) { depth = depth + 1; }
+        else if (b = toByte(62) || b = toByte(41)) && depth > 0 { depth = depth - 1; }
+        else if b = toByte(44) && depth = 0 {
+            out.push(trimSpaces(s.slice(start, i)));
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if start <= n { out.push(trimSpaces(s.slice(start, n))); };
+    return out;
+};
+fn trimSpaces(s: String) -> String ~ {
+    n = size(s.bytes);
+    lo = 0;
+    while lo < n && get(s.bytes, lo) = toByte(32) [{ affirm lo >= 0; affirm lo <= n; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && get(s.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= n; }] shrinks hi - lo { hi = hi - 1; };
+    return s.slice(lo, hi);
+};
+fn joinComma(parts: &List<String>) -> String ~ {
+    out = "";
+    for i in 0..size(parts) {
+        if i > 0 { out.pushStr(", "); };
+        out.pushStr(get(parts, i));
+    };
+    return out;
+};
+fn substSpecAtom(cx: &CopyCx, atom: &String) -> String ~ {
+    n = size(atom.bytes);
+    if n > 5 && atom.slice(0, 5) = "&mut " {
+        inner = atom.slice(5, n);
+        return "&mut ".concat(substSpecAtom(cx, &inner));
+    };
+    if n > 1 && get(atom.bytes, 0) = toByte(38) {
+        inner = atom.slice(1, n);
+        return "&".concat(substSpecAtom(cx, &inner));
+    };
+    if n >= 2 && get(atom.bytes, 0) = toByte(40) && get(atom.bytes, n - 1) = toByte(41) {
+        if n = 2 { return "()"; };
+        inner = atom.slice(1, n - 1);
+        parts = splitAngleComma(&inner);
+        out = [];
+        for p in &parts {
+            if size(p.bytes) > 0 { out.push(substSpecAtom(cx, p)); };
+        };
+        if size(&out) = 1 { return "(".concat(get(&out, 0)).concat(",)"); };
+        return "(".concat(joinComma(&out)).concat(")");
+    };
+    lookupName = if n > 1 && get(atom.bytes, 0) = toByte(39) { atom.slice(1, n) } else { clone(atom) };
+    ty = copyLookup(&cx.types, &lookupName);
+    if size(&ty) > 0 { return renderSpecType(&ty); };
+    sz = copyLookup(&cx.sizes, &lookupName);
+    if size(&sz) > 1 { return textAt(&sz, 1); };
+    lt = copyFind(atom, "<", 0);
+    if lt >= 0 { return substTraitSpec(cx, atom); };
+    return clone(atom);
+};
+fn renderSpecType(ty: &List<Token>) -> String ~ {
+    if wordIs(ty, 0, "int") { return "Int"; };
+    if wordIs(ty, 0, "byte") { return "Byte"; };
+    if wordIs(ty, 0, "bool") { return "Bool"; };
+    if wordIs(ty, 0, "ref") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return "&".concat(renderSpecType(&inner));
+    };
+    if wordIs(ty, 0, "mutref") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return "&mut ".concat(renderSpecType(&inner));
+    };
+    if wordIs(ty, 0, "tuple") {
+        arity = numberAt(ty, 1);
+        if arity <= 0 { return "()"; };
+        out = [];
+        p = 2;
+        for i in 0..arity {
+            if p >= 0 && p < size(ty) {
+                end = typeEnd(ty, p);
+                if end > p && end <= size(ty) {
+                    elem = sliceTokens(ty, p, end);
+                    out.push(renderSpecType(&elem));
+                    p = end;
+                };
+            };
+        };
+        if size(&out) = 1 { return "(".concat(get(&out, 0)).concat(",)"); };
+        return "(".concat(joinComma(&out)).concat(")");
+    };
+    if wordIs(ty, 0, "named") { return instanceNameAt(ty, 0); };
+    return renderCopyType(ty);
+};
+fn specAtomMatches(pat: &String, conc: &String) -> Bool ~ {
+    if pat = conc { return true; };
+    pn = size(pat.bytes);
+    cn = size(conc.bytes);
+    if pn > 1 && get(pat.bytes, 0) = toByte(39) { return true; };
+    if pn > 5 && pat.slice(0, 5) = "&mut " {
+        if cn > 5 && conc.slice(0, 5) = "&mut " {
+            pi = pat.slice(5, pn);
+            ci = conc.slice(5, cn);
+            return specAtomMatches(&pi, &ci);
+        };
+        return false;
+    };
+    if pn > 1 && get(pat.bytes, 0) = toByte(38) {
+        if cn > 1 && get(conc.bytes, 0) = toByte(38) && !(cn > 5 && conc.slice(0, 5) = "&mut ") {
+            pi = pat.slice(1, pn);
+            ci = conc.slice(1, cn);
+            return specAtomMatches(&pi, &ci);
+        };
+        return false;
+    };
+    if pn >= 2 && cn >= 2 && get(pat.bytes, 0) = toByte(40) && get(pat.bytes, pn - 1) = toByte(41) && get(conc.bytes, 0) = toByte(40) && get(conc.bytes, cn - 1) = toByte(41) {
+        pInner = pat.slice(1, pn - 1);
+        cInner = conc.slice(1, cn - 1);
+        pParts = splitAngleComma(&pInner);
+        cParts = splitAngleComma(&cInner);
+        if size(&pParts) != size(&cParts) { return false; };
+        for i in 0..size(&pParts) {
+            if !specAtomMatches(get(&pParts, i), get(&cParts, i)) { return false; };
+        };
+        return true;
+    };
+    plt = copyFind(pat, "<", 0);
+    clt = copyFind(conc, "<", 0);
+    if plt < 0 || clt < 0 || pn = 0 || cn = 0 { return false; };
+    if plt + 1 > pn - 1 || clt + 1 > cn - 1 { return false; };
+    if get(pat.bytes, pn - 1) != toByte(62) || get(conc.bytes, cn - 1) != toByte(62) { return false; };
+    if pat.slice(0, plt) != conc.slice(0, clt) { return false; };
+    pInner = pat.slice(plt + 1, pn - 1);
+    cInner = conc.slice(clt + 1, cn - 1);
+    pParts = splitAngleComma(&pInner);
+    cParts = splitAngleComma(&cInner);
+    if size(&pParts) != size(&cParts) { return false; };
+    for i in 0..size(&pParts) {
+        if !specAtomMatches(get(&pParts, i), get(&cParts, i)) { return false; };
+    };
+    return true;
+};
+fn specSpecificity(pat: &String) -> Int ~ {
+    pn = size(pat.bytes);
+    if pn > 1 && get(pat.bytes, 0) = toByte(39) { return 0; };
+    if pn > 5 && pat.slice(0, 5) = "&mut " {
+        pi = pat.slice(5, pn);
+        return 10 + specSpecificity(&pi);
+    };
+    if pn > 1 && get(pat.bytes, 0) = toByte(38) {
+        pi = pat.slice(1, pn);
+        return 10 + specSpecificity(&pi);
+    };
+    if pn >= 2 && get(pat.bytes, 0) = toByte(40) && get(pat.bytes, pn - 1) = toByte(41) {
+        pInner = pat.slice(1, pn - 1);
+        pParts = splitAngleComma(&pInner);
+        score = 10;
+        for p in &pParts { score = score + specSpecificity(p); };
+        return score;
+    };
+    plt = copyFind(pat, "<", 0);
+    if plt < 0 || pn = 0 || plt + 1 > pn - 1 || get(pat.bytes, pn - 1) != toByte(62) { return 10; };
+    pInner = pat.slice(plt + 1, pn - 1);
+    pParts = splitAngleComma(&pInner);
+    score = 10;
+    for p in &pParts { score = score + specSpecificity(p); };
+    return score;
+};
+fn findGenericTraitCallee(program: &FullProgram, owner: &String, baseTrait: &String, subSpec: &String, method: &String) -> String ~ {
+    prefix = "<".concat(owner).concat(" as ").concat(baseTrait).concat("<");
+    plen = size(prefix.bytes);
+    suffix = ">>::".concat(method);
+    slen = size(suffix.bytes);
+    bare = subSpec = baseTrait;
+    found = "";
+    bestScore = 0 - 1;
+    for i in 0..size(program.functions) {
+        fname = textAt(&get(program.functions, i).header, 1);
+        flen = size(fname.bytes);
+        if flen > plen + slen && fname.startsWith(&prefix) && fname.slice(flen - slen, flen) = suffix {
+            candArgs = fname.slice(plen, flen - slen);
+            candSpec = clone(baseTrait).concat("<").concat(&candArgs).concat(">");
+            if bare || specAtomMatches(&candSpec, subSpec) {
+                score = specSpecificity(&candSpec);
+                if score > bestScore {
+                    bestScore = score;
+                    found = fname;
+                };
+            };
+        };
+    };
+    return found;
+};
 fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, library: Bool, traitName: &String, method: &String, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
-    if copyRoleIs(program, "Clone", traitName) && method = "clone" { return traitClone(program, cx, constants, caller, ty, args, dest); };
+    baseTrait = traitBaseOf(traitName);
+    if copyRoleIs(program, "Clone", &baseTrait) && method = "clone" { return traitClone(program, cx, constants, caller, ty, args, dest); };
     base = unref(ty);
-    if copyRoleIs(program, "Eq", traitName) && method = "eq" {
+    if copyRoleIs(program, "Eq", &baseTrait) && method = "eq" {
         if wordType(&base) { return resolved(CopyTarget::InlineEq); };
         elem = unsizedBoxed(program, ty); helper = copyRoleHelper(program, "Eq", "eqBoxedArrays");
         if elem is Option::Some && helper != "" && boundedIndex(program, &helper) >= 0 {
@@ -144,7 +353,7 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
     inner = boxedArray(program, &base);
     if library && size(inner) > 0 && !wordIs(&inner, typeEnd(&inner, 1), "any") {
         if method = "set" {
-            helper = siblingHelper(program, traitName, "sizedBoxedSet");
+            helper = siblingHelper(program, &baseTrait, "sizedBoxedSet");
             elemEnd = typeEnd(&inner, 1);
             if helper != "" && wordIs(&inner, elemEnd, "c") {
                 elemTy = sliceTokens(&inner, 1, elemEnd);
@@ -156,7 +365,16 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
     };
     owner = ownerOfType(program, &base);
     if owner != "" {
-        callee = "<".concat(owner).concat(" as ").concat(traitName).concat(">::").concat(method);
+        subSpec = substTraitSpec(cx, traitName);
+        callee = "<".concat(&owner).concat(" as ").concat(&subSpec).concat(">::").concat(method);
+        if functionIndex(program, &callee) < 0 {
+            alt = "<".concat(&owner).concat(" as ").concat(&baseTrait).concat(">::").concat(method);
+            if subSpec != baseTrait && functionIndex(program, &alt) >= 0 { callee = alt; }
+            else {
+                gen = findGenericTraitCallee(program, &owner, &baseTrait, &subSpec, method);
+                if gen != "" { callee = gen; };
+            };
+        };
         if functionIndex(program, &callee) >= 0 {
             witness = Option::Some { value: clone(ty) };
             if library && (method = "size" || method = "get") && sequenceType(program, ty) {
