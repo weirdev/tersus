@@ -1,0 +1,1143 @@
+import data::ast::ast { AstExpression, AstNode, AstOptTermination, AstStatement, AstTermination, AstValidations, AstValue };
+import data::codec::codec { Token, tokenize };
+import data::meta::meta { FnKind, LocalKind, defaultFnMeta };
+import elaborate::asyncfn { asyncFutureName, asyncStateName, attrsHaveAsync };
+import elaborate::records { nameText };
+import elaborate::state { intText };
+import elaborate::lowerstate { LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, hasInt, intAt, lfail, lwBaseName, lwCat, lwCat3, lwKind, lwSort, lwSp, namedType, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType };
+import elaborate::lowerbuild { addNode, emptyBlockPayload, ghostStmt, gotoTerm, returnTerm, statementsList, stmtAt, unreachableTerm };
+
+// Lowers every `async fn` into:
+//   1. `enum <fn>$State` (Start, Await0..Await_{K-1}, optional Loop0..Loop_{M-1}, Done)
+//   2. `struct <fn>$Future` (outer &T params + private `state: <fn>$State`)
+//   3. `fn <fn>(...) -> <fn>$Future` (lazy constructor)
+//   4. `fn <<fn>$Future as Future>::poll(&mut self, cx: &mut Context) -> Poll<R>`
+//   5. `fn <Future for <fn>$Future>::poll` (trait check companion)
+// All emitted MIR is standard `tersus-mir 3`; `Term::Await` (k=5) never escapes `lib/elaborate/`.
+
+struct AwaitSite {
+    pub fut: Int,
+    pub futTy: Int,
+    pub pollTy: Int,
+    pub outTy: Int,
+    pub dest: Int,
+    pub callee: String
+};
+impl Clone for AwaitSite { };
+
+struct CoroAwait {
+    pub blockId: Int,
+    pub siteIdx: Int,
+    pub nextBlock: Int
+};
+impl Clone for CoroAwait { };
+
+struct ReadWrite {
+    pub reads: List<Int>,
+    pub writes: List<Int>
+};
+impl Clone for ReadWrite { };
+
+struct LinearCheck {
+    pub found: Bool,
+    pub seen: HashSet<String>
+};
+impl Clone for LinearCheck { };
+
+fn parseNonNegInt(text: &String) -> Int ~ {
+    n = size(text.bytes);
+    if n = 0 { return 0 - 1; };
+    acc = 0;
+    for i in 0..n {
+        b = toInt(get(&text.bytes, i));
+        if b < 48 || b > 57 { return 0 - 1; };
+        acc = acc * 10 + (b - 48);
+    };
+    return acc;
+};
+
+fn pushUniqueInt(xs: List<Int>, v: Int) -> List<Int> ~ {
+    if v >= 0 && !hasInt(&xs, v) { xs.push(v); };
+    return xs;
+};
+
+fn coroTokens(text: &String) -> List<Token> ~ {
+    p = tokenize(text);
+    if p.out is Option::Some { return (p.out as Option::Some).value; };
+    return [];
+};
+
+fn scanOperandsInTokens(ts: &List<Token>, start: Int, end: Int, reads: List<Int>) -> List<Int> ~ {
+    if start < 0 { return reads; };
+    i = start;
+    while i < end && i < size(ts) [{ affirm i >= 0; }] shrinks end - i {
+        tok = get(ts, i);
+        if !tok.quoted && (tok.text = "copy" || tok.text = "move" || tok.text = "borrow" || tok.text = "borrowmut") {
+            if i + 1 < end && i + 1 < size(ts) {
+                ntok = get(ts, i + 1);
+                if !ntok.quoted {
+                    v = parseNonNegInt(&ntok.text);
+                    reads = pushUniqueInt(reads, v);
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return reads;
+};
+
+fn scanStmtRW(s: &Stmt) -> ReadWrite ~ {
+    reads = [];
+    writes = [];
+    if s.k = 3 { return ReadWrite { reads: reads, writes: writes }; };
+    ts = coroTokens(&s.text);
+    if size(&ts) < 2 { return ReadWrite { reads: reads, writes: writes }; };
+    t0 = get(&ts, 0);
+    if !t0.quoted && t0.text = "assign" {
+        t1 = get(&ts, 1);
+        if !t1.quoted { writes = pushUniqueInt(writes, parseNonNegInt(&t1.text)); };
+        reads = scanOperandsInTokens(&ts, 2, size(&ts), reads);
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    if !t0.quoted && t0.text = "assignref" {
+        t1 = get(&ts, 1);
+        if !t1.quoted { reads = pushUniqueInt(reads, parseNonNegInt(&t1.text)); };
+        reads = scanOperandsInTokens(&ts, 2, size(&ts), reads);
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    return ReadWrite { reads: reads, writes: writes };
+};
+
+fn scanTermRW(ls: &LowSt, t: &Term) -> ReadWrite ~ {
+    reads = [];
+    writes = [];
+    if t.k = 1 {
+        ts = coroTokens(&t.text);
+        reads = scanOperandsInTokens(&ts, 0, size(&ts), reads);
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    if t.k = 2 {
+        ts = coroTokens(&t.text);
+        n = size(&ts);
+        if n > 0 {
+            tlast = get(&ts, n - 1);
+            if !tlast.quoted { writes = pushUniqueInt(writes, parseNonNegInt(&tlast.text)); };
+        };
+        if n > 1 { reads = scanOperandsInTokens(&ts, 0, n - 1, reads); };
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    if t.k = 3 {
+        reads = pushUniqueInt(reads, 0);
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    if t.k = 5 && t.y >= 0 && t.y < size(ls.stmts) {
+        site = awaitSiteAt(ls, t.y);
+        reads = pushUniqueInt(reads, site.fut);
+        return ReadWrite { reads: reads, writes: writes };
+    };
+    return ReadWrite { reads: reads, writes: writes };
+};
+
+fn renderToken(tok: &Token) -> String ~ {
+    if tok.quoted { return quote(&tok.text); };
+    return clone(tok.text);
+};
+
+fn renderTokens(ts: &List<Token>) -> String ~ {
+    out = "";
+    i = 0;
+    for tok in ts {
+        part = renderToken(tok);
+        if i = 0 { out = part; } else { out = lwSp(out, &part); };
+        i = i + 1;
+    };
+    return out;
+};
+
+fn renameZeroInStmtText(text: &String, origRet: Int) -> String ~ {
+    ts = coroTokens(text);
+    n = size(&ts);
+    if n < 2 { return clone(*text); };
+    rep = intText(origRet);
+    changed = false;
+    t0 = get(&ts, 0);
+    if !t0.quoted && (t0.text = "assign" || t0.text = "assignref") {
+        if 1 < size(&ts) && !get(&ts, 1).quoted && get(&ts, 1).text = "0" {
+            ts.set(1, Token { quoted: false, text: clone(rep) });
+            changed = true;
+        };
+    };
+    i = 2;
+    while i + 1 < size(&ts) [{ affirm i >= 2; }] ~ {
+        ti = get(&ts, i);
+        if !ti.quoted && (ti.text = "copy" || ti.text = "move" || ti.text = "borrow" || ti.text = "borrowmut") {
+            if i + 1 < size(&ts) {
+                tn = get(&ts, i + 1);
+                if !tn.quoted && tn.text = "0" {
+                    ts.set(i + 1, Token { quoted: false, text: clone(rep) });
+                    changed = true;
+                };
+            };
+        };
+        i = i + 1;
+    };
+    if !changed { return clone(*text); };
+    return renderTokens(&ts);
+};
+
+fn renameZeroInCallText(text: &String, origRet: Int) -> String ~ {
+    ts = coroTokens(text);
+    n = size(&ts);
+    if n < 1 { return clone(*text); };
+    rep = intText(origRet);
+    changed = false;
+    last = n - 1;
+    if last >= 0 && last < size(&ts) && !get(&ts, last).quoted && get(&ts, last).text = "0" {
+        ts.set(last, Token { quoted: false, text: clone(rep) });
+        changed = true;
+    };
+    i = 0;
+    while i + 2 < size(&ts) [{ affirm i >= 0; }] ~ {
+        ti = get(&ts, i);
+        if !ti.quoted && (ti.text = "copy" || ti.text = "move") {
+            if i + 1 < size(&ts) {
+                tn = get(&ts, i + 1);
+                if !tn.quoted && tn.text = "0" {
+                    ts.set(i + 1, Token { quoted: false, text: clone(rep) });
+                    changed = true;
+                };
+            };
+        };
+        i = i + 1;
+    };
+    if !changed { return clone(*text); };
+    return renderTokens(&ts);
+};
+
+fn renameZeroInSwitchText(text: &String, origRet: Int) -> String ~ {
+    ts = coroTokens(text);
+    n = size(&ts);
+    if n = 2 && !get(&ts, 0).quoted && (get(&ts, 0).text = "copy" || get(&ts, 0).text = "move") && !get(&ts, 1).quoted && get(&ts, 1).text = "0" {
+        return lwSp(clone(get(&ts, 0).text), intText(origRet));
+    };
+    return clone(*text);
+};
+
+fn isLinearLTyGo(ls: &LowSt, t: Int, seen: HashSet<String>) -> LinearCheck ~ {
+    if t < 0 || t >= size(ls.tys) { return LinearCheck { found: false, seen: seen }; };
+    k = lwKind(ls, t);
+    if k = 8 || k = 9 { return LinearCheck { found: true, seen: seen }; };
+    if k = 4 {
+        nm = typeNameOf(ls, t);
+        base = lwBaseName(&nm);
+        if HashSet::contains(&ls.linears, &nm) || HashSet::contains(&ls.linears, &base) {
+            return LinearCheck { found: true, seen: seen };
+        };
+        if HashSet::contains(&seen, &nm) { return LinearCheck { found: false, seen: seen }; };
+        seen.insert(clone(nm));
+        x = tyOf(ls, t);
+        for a in &x.args {
+            if lwKind(ls, a) != 20 {
+                r = isLinearLTyGo(ls, a, seen);
+                seen = r.seen;
+                if r.found { return LinearCheck { found: true, seen: seen }; };
+            };
+        };
+        if HashMap::contains(&ls.typeFields, &nm) {
+            for ft in HashMap::lookup(&ls.typeFields, &nm, []) {
+                r = isLinearLTyGo(ls, ft, seen);
+                seen = r.seen;
+                if r.found { return LinearCheck { found: true, seen: seen }; };
+            };
+        };
+    };
+    if k = 6 {
+        x = tyOf(ls, t);
+        if size(x.args) > 0 { return isLinearLTyGo(ls, intAt(&x.args, 0), seen); };
+    };
+    return LinearCheck { found: false, seen: seen };
+};
+
+fn isLinearLTy(ls: &LowSt, t: Int) -> Bool ~ {
+    return isLinearLTyGo(ls, t, HashSet::new()).found;
+};
+
+fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>) -> LinearCheck ~ {
+    if t < 0 || t >= size(ls.tys) { return LinearCheck { found: false, seen: seen }; };
+    k = lwKind(ls, t);
+    if k = 4 {
+        nm = typeNameOf(ls, t);
+        base = lwBaseName(&nm);
+        if nm = *futName || base = *futName { return LinearCheck { found: true, seen: seen }; };
+        if base = ls.boxName || base = ls.listName { return LinearCheck { found: false, seen: seen }; };
+        if HashSet::contains(&seen, &nm) { return LinearCheck { found: false, seen: seen }; };
+        seen.insert(clone(nm));
+        x = tyOf(ls, t);
+        for a in &x.args {
+            if lwKind(ls, a) != 20 {
+                r = mentionsFutureGo(ls, a, futName, seen);
+                seen = r.seen;
+                if r.found { return LinearCheck { found: true, seen: seen }; };
+            };
+        };
+    };
+    if k = 6 {
+        x = tyOf(ls, t);
+        if size(x.args) > 0 { return mentionsFutureGo(ls, intAt(&x.args, 0), futName, seen); };
+    };
+    return LinearCheck { found: false, seen: seen };
+};
+
+fn mentionsFutureDirectly(ls: &LowSt, t: Int, futName: &String) -> Bool ~ {
+    return mentionsFutureGo(ls, t, futName, HashSet::new()).found;
+};
+
+fn addRawStmt(ls: LowSt, text: String) -> LowSt ~ {
+    id = size(ls.stmts);
+    ls.stmts.push(Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text, readsPack: false, packLocal: 0 - 1 });
+    return LowSt { id: id, ..ls };
+};
+
+fn localTyAt(locals: &List<LDecl>, l: Int) -> Int ~ {
+    if l >= 0 && l < size(locals) { return get(locals, l).ty; };
+    return 0;
+};
+
+fn localPresentAt(locals: &List<LDecl>, l: Int) -> Bool ~ {
+    if l >= 0 && l < size(locals) { return get(locals, l).present; };
+    return false;
+};
+
+fn setPollBlock(blocks: List<LBlock>, idx: Int, blk: LBlock) -> List<LBlock> ~ {
+    if idx >= 0 && idx < size(&blocks) { blocks.set(idx, blk); };
+    return blocks;
+};
+
+fn sortInts(xs: List<Int>) -> List<Int> ~ {
+    out = [];
+    for v in &xs {
+        next = [];
+        inserted = false;
+        for cur in &out {
+            if !inserted && v < cur { next.push(v); inserted = true; };
+            next.push(cur);
+        };
+        if !inserted { next.push(v); };
+        out = next;
+    };
+    return out;
+};
+
+fn emptyValidationsPayload(ls: LowSt) -> LowSt ~ {
+    return emptyBlockPayload(ls);
+};
+
+fn mayDivergePayload(ls: LowSt) -> LowSt ~ {
+    ls = addNode(ls, AstNode::Termination { value: AstTermination::MayDiverge });
+    termNode = ls.id;
+    ls = addNode(ls, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: termNode } });
+    optTerm = ls.id;
+    ls = addNode(ls, AstNode::Value { value: AstValue::VBool { b: true } });
+    v = ls.id;
+    ls = addNode(ls, AstNode::Expression { value: AstExpression::Val { v: v } });
+    e = ls.id;
+    ls = addNode(ls, AstNode::Validations { value: AstValidations::End });
+    vs = ls.id;
+    none = [];
+    ls = statementsList(ls, &none);
+    xs = ls.id;
+    return addNode(ls, AstNode::Statement { value: AstStatement::While { e: e, vs: vs, t: optTerm, xs: xs } });
+};
+
+fn pollVariantName(ls: &LowSt, pollTy: Int, variant: String) -> String ~ {
+    return lwCat3(typeNameOf(ls, pollTy), "::", &variant);
+};
+
+fn localDisplayName(locals: &List<LDecl>, l: Int) -> String ~ {
+    if l >= 0 && l < size(locals) {
+        d = get(locals, l);
+        if d.hasName && size(d.name.bytes) > 0 { return clone(d.name); };
+    };
+    return lwCat("_", intText(l));
+};
+
+fn awaitSiteAt(ls: &LowSt, idx: Int) -> AwaitSite ~ {
+    if idx >= 0 && idx < size(ls.stmts) {
+        st = get(&ls.stmts, idx);
+        if st.k = 5 {
+            return AwaitSite {
+                fut: st.a,
+                futTy: st.pay,
+                pollTy: parseNonNegInt(&st.field),
+                outTy: parseNonNegInt(&st.text),
+                dest: st.c,
+                callee: clone(st.name)
+            };
+        };
+    };
+    return AwaitSite { fut: 0, futTy: 0, pollTy: 0, outTy: 0, dest: 0, callee: "" };
+};
+
+fn coroAwaitAt(xs: &List<CoroAwait>, idx: Int) -> CoroAwait ~ {
+    if idx >= 0 && idx < size(xs) { return clone(get(xs, idx)); };
+    return CoroAwait { blockId: 0 - 1, siteIdx: 0 - 1, nextBlock: 0 - 1 };
+};
+
+fn intsAt(xs: &List<List<Int>>, idx: Int) -> List<Int> ~ {
+    if idx >= 0 && idx < size(xs) { return clone(get(xs, idx)); };
+    return [];
+};
+
+fn addMainGhostFn(ls: LowSt, fnName: &String) -> LowSt ~ {
+    mainKey = "";
+    if !HashMap::contains(&ls.functions, &mainKey) { return ls; };
+    mf = HashMap::lookup(&ls.functions, &mainKey, LFn {
+        name: "", meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [],
+        borrowed: [], mutBorrowed: [], from: [], blocks: [], requires: 0 - 1, ensures: 0 - 1, term: 0 - 1,
+        loops: [], env: 0 - 1, writes: [], mutParams: [], specFrom: []
+    });
+    if size(mf.blocks) = 0 || !get(&mf.blocks, 0).present { return ls; };
+    g = ghostStmt(3, 0 - 1, 0 - 1, lwSp(lwSp(quote(fnName), quote(fnName)), "true"));
+    gid = size(ls.stmts);
+    ls.stmts.push(g);
+    b0 = clone(get(&mf.blocks, 0));
+    newStmts = [gid];
+    for sid in &b0.stmts { newStmts.push(sid); };
+    mf.blocks.set(0, LBlock { present: true, stmts: newStmts, term: b0.term });
+    ls.functions.insert(mainKey, mf);
+    return ls;
+};
+
+fn coroComputeLiveIn(ls: &LowSt, f: &LFn) -> List<List<Int>> ~ {
+    numBlocks = size(f.blocks);
+    let blockReads: List<List<Int>> = [];
+    let blockWrites: List<List<Int>> = [];
+    let liveIn: List<List<Int>> = [];
+    let liveOut: List<List<Int>> = [];
+    for b in 0..numBlocks {
+        blk = get(&f.blocks, b);
+        rs = [];
+        ws = [];
+        if blk.present {
+            for sid in &blk.stmts {
+                if sid >= 0 && sid < size(ls.stmts) {
+                    st = get(&ls.stmts, sid);
+                    rw = scanStmtRW(&st);
+                    for r in &rw.reads { if !hasInt(&ws, r) { rs = pushUniqueInt(rs, r); }; };
+                    for w in &rw.writes { ws = pushUniqueInt(ws, w); };
+                };
+            };
+            trw = scanTermRW(ls, &blk.term);
+            for r in &trw.reads { if !hasInt(&ws, r) { rs = pushUniqueInt(rs, r); }; };
+            for w in &trw.writes { ws = pushUniqueInt(ws, w); };
+        };
+        blockReads.push(rs);
+        blockWrites.push(ws);
+        liveIn.push([]);
+        liveOut.push([]);
+    };
+
+    changed = true;
+    while changed ~ {
+        changed = false;
+        b = numBlocks - 1;
+        while b >= 0 ~ {
+            if b < size(f.blocks) {
+                blk = get(&f.blocks, b);
+                outSet = [];
+                if blk.present {
+                    t = blk.term;
+                    succs = [];
+                    if t.k = 0 || t.k = 2 { succs.push(t.x); };
+                    if t.k = 1 { succs.push(t.x); succs.push(t.y); };
+                    if t.k = 5 { succs.push(t.x); };
+                    for s in &succs {
+                        inS = intsAt(&liveIn, s);
+                        for v in &inS {
+                            skipDest = false;
+                            if t.k = 5 && t.y >= 0 && t.y < size(ls.stmts) {
+                                if v = awaitSiteAt(ls, t.y).dest { skipDest = true; };
+                            };
+                            if !skipDest { outSet = pushUniqueInt(outSet, v); };
+                        };
+                    };
+                };
+                inSet = intsAt(&blockReads, b);
+                wsB = intsAt(&blockWrites, b);
+                for v in &outSet {
+                    if !hasInt(&wsB, v) { inSet = pushUniqueInt(inSet, v); };
+                };
+                prevOut = intsAt(&liveOut, b);
+                prevIn = intsAt(&liveIn, b);
+                if size(&outSet) != size(&prevOut) || size(&inSet) != size(&prevIn) {
+                    if b < size(&liveOut) { liveOut.set(b, outSet); };
+                    if b < size(&liveIn) { liveIn.set(b, inSet); };
+                    changed = true;
+                };
+            };
+            b = b - 1;
+        };
+    };
+    return liveIn;
+};
+
+fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, startVariant: &String, futTy: Int, stateTy: Int, f: &LFn, ownedParams: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>) -> LowSt ~ {
+    ctorLocals = [LDecl { present: true, kind: LocalKind::Return, ty: futTy, hasName: false, name: "" }];
+    ci = 1;
+    while ci < size(f.locals) [{ affirm ci >= 1; }] ~ {
+        if hasInt(&f.params, ci) {
+            ctorLocals.push(clone(get(&f.locals, ci)));
+        } else {
+            ctorLocals.push(LDecl { kind: LocalKind::Temp, present: false, ty: 0 - 1, hasName: false, name: "" });
+        };
+        ci = ci + 1;
+    };
+    ctorStmts = [];
+    refBorrowLocals = [];
+    ri = 0;
+    while ri < size(refParams) && ri < size(refFieldTys) [{ affirm ri >= 0; }] ~ {
+        rp = get(refParams, ri);
+        rty = get(refFieldTys, ri);
+        bl = size(&ctorLocals);
+        ctorLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
+        ls = addRawStmt(ls, lwCat3(lwCat("assign ", intText(bl)), " borrow ", lwSp(intText(rp), "0")));
+        ctorStmts.push(ls.id);
+        refBorrowLocals.push(bl);
+        ri = ri + 1;
+    };
+    startLocal = size(&ctorLocals);
+    ctorLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: "" });
+    mkStart = lwSp(lwSp(lwCat("assign ", intText(startLocal)), "makedata"), lwSp(quote(startVariant), intText(size(ownedParams))));
+    for p in ownedParams {
+        pfield = lwCat("p", intText(p));
+        mkStart = lwSp(lwSp(mkStart, quote(&pfield)), lwCat("copy ", intText(p)));
+    };
+    ls = addRawStmt(ls, mkStart);
+    ctorStmts.push(ls.id);
+    mkFut = lwSp(lwSp("assign 0 makedata", quote(futName)), intText(size(refParams) + 1));
+    rj = 0;
+    while rj < size(refParams) && rj < size(&refBorrowLocals) [{ affirm rj >= 0; }] ~ {
+        rname = localDisplayName(&f.locals, get(refParams, rj));
+        mkFut = lwSp(lwSp(mkFut, quote(&rname)), lwCat("copy ", intText(get(&refBorrowLocals, rj))));
+        rj = rj + 1;
+    };
+    mkFut = lwSp(lwSp(mkFut, quote("state")), lwCat("copy ", intText(startLocal)));
+    ls = addRawStmt(ls, mkFut);
+    ctorStmts.push(ls.id);
+    ls = emptyValidationsPayload(ls);
+    emptyEns = ls.id;
+    ctorFn = LFn {
+        name: clone(*fnName),
+        meta: clone(f.meta),
+        params: clone(f.params),
+        hasReturns: true,
+        returns: futTy,
+        locals: ctorLocals,
+        sizes: clone(f.sizes),
+        typeParams: clone(f.typeParams),
+        borrowed: clone(f.borrowed),
+        mutBorrowed: [],
+        from: clone(*refParams),
+        blocks: [LBlock { present: true, stmts: ctorStmts, term: returnTerm() }],
+        requires: f.requires,
+        ensures: emptyEns,
+        term: 0 - 1,
+        loops: [],
+        env: f.env,
+        writes: [],
+        mutParams: [],
+        specFrom: []
+    };
+    ls.functions.insert(clone(*fnName), ctorFn);
+    return ls;
+};
+
+fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, f: &LFn, ownedParams: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>) -> LowSt ~ {
+    ls = wrapType(ls, 11, stateTy);
+    stateMutRefTy = ls.ty;
+    ls = wrapType(ls, 11, ctxTy);
+    ctxMutRefTy = ls.ty;
+    ls = simpleType(ls, 2);
+    boolTy = ls.ty;
+    numBlocks = size(f.blocks);
+    numAwaits = size(awaits);
+    numLoopHeaders = size(loopHeaders);
+    useDispatchLoop = numLoopHeaders > 0;
+
+    pollLocals = [LDecl { present: true, kind: LocalKind::Return, ty: pollRetTy, hasName: false, name: "" }];
+    pi = 1;
+    while pi < size(f.locals) [{ affirm pi >= 1; }] ~ {
+        pollLocals.push(clone(get(&f.locals, pi)));
+        pi = pi + 1;
+    };
+    selfL = size(&pollLocals); pollLocals.push(LDecl { present: true, kind: LocalKind::User, ty: futTy, hasName: true, name: "self" });
+    cxL = size(&pollLocals); pollLocals.push(LDecl { present: true, kind: LocalKind::User, ty: ctxTy, hasName: true, name: "cx" });
+    origRetL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: outputTy, hasName: false, name: "" });
+    stateRefL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateMutRefTy, hasName: false, name: "" });
+    doneL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: "" });
+    curL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: "" });
+    condL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: "" });
+    ls = variantType(ls, clone(*startVariant));
+    startCastL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: ls.ty, hasName: false, name: "" });
+    selfValL = size(&pollLocals); pollLocals.push(LDecl { present: true, kind: LocalKind::Return, ty: futTy, hasName: false, name: "" });
+
+    resumeStartB = 1 + numBlocks;
+    doneB = 2 + numBlocks;
+    dispatchBodyB = 3 + numBlocks;
+    extraDisp = 0;
+    if useDispatchLoop { extraDisp = 1; };
+    baseAwaitB = 3 + numBlocks + extraDisp;
+    baseLoopB = baseAwaitB + 6 * numAwaits;
+    totalPollBlocks = baseLoopB + 3 * numLoopHeaders;
+    pollBlocks = [];
+    if totalPollBlocks > 0 {
+        for bi in 0..totalPollBlocks {
+            pollBlocks.push(LBlock { present: false, stmts: [], term: unreachableTerm() });
+        };
+    };
+
+    blockToAwait = [];
+    blockToLoop = [];
+    for b in 0..numBlocks { blockToAwait.push(0 - 1); blockToLoop.push(0 - 1); };
+    for k in 0..numAwaits {
+        ab = coroAwaitAt(awaits, k).blockId;
+        if ab >= 0 && ab < size(&blockToAwait) { blockToAwait.set(ab, k); };
+    };
+    for li in 0..numLoopHeaders {
+        lh = intAt(loopHeaders, li);
+        if lh >= 0 && lh < size(&blockToLoop) { blockToLoop.set(lh, li); };
+    };
+
+    pollReadyName = pollVariantName(&ls, pollRetTy, "Ready");
+    pollPendingName = pollVariantName(&ls, pollRetTy, "Pending");
+
+    entryStmts = [];
+    ls = addRawStmt(ls, lwSp(lwSp(lwCat3("assign ", intText(stateRefL), " borrowmut "), intText(selfL)), lwSp("1 field", lwSp(quote(futName), quote("state")))));
+    entryStmts.push(ls.id);
+    ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(doneL), " makedata "), lwSp(quote(doneVariant), "0")));
+    entryStmts.push(ls.id);
+    ls = addRawStmt(ls, lwCat3(lwCat("assign ", intText(curL)), " listop swapRef 2 copy ", lwSp(intText(stateRefL), lwCat("copy ", intText(doneL)))));
+    entryStmts.push(ls.id);
+    ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(condL), " isvariant copy "), lwSp(intText(curL), quote(startVariant))));
+    entryStmts.push(ls.id);
+    firstMissB = doneB;
+    if numAwaits > 0 { firstMissB = baseAwaitB; } else if numLoopHeaders > 0 { firstMissB = baseLoopB; };
+    if useDispatchLoop {
+        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: [], term: Term { k: 1, text: "const bool true", x: dispatchBodyB, y: doneB } });
+        pollBlocks = setPollBlock(pollBlocks, dispatchBodyB, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat("copy ", intText(condL)), x: resumeStartB, y: firstMissB } });
+    } else {
+        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat("copy ", intText(condL)), x: resumeStartB, y: firstMissB } });
+    };
+
+    rsStmts = [];
+    if size(ownedParams) > 0 {
+        for p in ownedParams {
+            pfield = lwCat("p", intText(p));
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(p), " readfield copy "), lwSp(intText(curL), lwSp(quote(startVariant), quote(&pfield)))));
+            rsStmts.push(ls.id);
+        };
+    };
+    if size(refParams) > 0 {
+        ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+        rsStmts.push(ls.id);
+        rk = 0;
+        while rk < size(refParams) && rk < size(refFieldTys) [{ affirm rk >= 0; }] ~ {
+            rp = get(refParams, rk);
+            rty = get(refFieldTys, rk);
+            rname = localDisplayName(&f.locals, rp);
+            tmpRef = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+            rsStmts.push(ls.id);
+            ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef))));
+            rsStmts.push(ls.id);
+            rk = rk + 1;
+        };
+    };
+    startTarget = 1;
+    if intAt(&blockToLoop, 0) >= 0 { startTarget = baseLoopB + 3 * intAt(&blockToLoop, 0) + 2; };
+    pollBlocks = setPollBlock(pollBlocks, resumeStartB, LBlock { present: true, stmts: rsStmts, term: gotoTerm(startTarget) });
+
+    doneStmts = [];
+    ls = addRawStmt(ls, lwSp("assign 0 makedata", lwSp(quote(&pollPendingName), "0")));
+    doneStmts.push(ls.id);
+    pollBlocks = setPollBlock(pollBlocks, doneB, LBlock { present: true, stmts: doneStmts, term: returnTerm() });
+
+    for b in 0..numBlocks {
+        blk = get(&f.blocks, b);
+        if blk.present {
+            newStmts = [];
+            for sid in &blk.stmts {
+                if sid >= 0 && sid < size(ls.stmts) {
+                    st = get(&ls.stmts, sid);
+                    if st.k = 3 {
+                        newStmts.push(sid);
+                    } else {
+                        nt = renameZeroInStmtText(&st.text, origRetL);
+                        ls = addRawStmt(ls, nt);
+                        newStmts.push(ls.id);
+                    };
+                };
+            };
+            t = blk.term;
+            newTerm = unreachableTerm();
+            if t.k = 0 {
+                tx = t.x + 1;
+                if intAt(&blockToLoop, t.x) >= 0 { tx = baseLoopB + 3 * intAt(&blockToLoop, t.x) + 2; };
+                newTerm = gotoTerm(tx);
+            };
+            if t.k = 1 {
+                tx = t.x + 1;
+                ty2 = t.y + 1;
+                if intAt(&blockToLoop, t.x) >= 0 { tx = baseLoopB + 3 * intAt(&blockToLoop, t.x) + 2; };
+                if intAt(&blockToLoop, t.y) >= 0 { ty2 = baseLoopB + 3 * intAt(&blockToLoop, t.y) + 2; };
+                newTerm = Term { k: 1, text: renameZeroInSwitchText(&t.text, origRetL), x: tx, y: ty2 };
+            };
+            if t.k = 2 {
+                tx = t.x + 1;
+                if intAt(&blockToLoop, t.x) >= 0 { tx = baseLoopB + 3 * intAt(&blockToLoop, t.x) + 2; };
+                newTerm = Term { k: 2, text: renameZeroInCallText(&t.text, origRetL), x: tx, y: 0 - 1 };
+            };
+            if t.k = 3 {
+                ls = addRawStmt(ls, lwSp(lwSp("assign 0 makedata", quote(&pollReadyName)), lwSp("1", lwSp(quote("value"), lwCat("copy ", intText(origRetL))))));
+                newStmts.push(ls.id);
+                newTerm = returnTerm();
+            };
+            if t.k = 5 {
+                ak = intAt(&blockToAwait, b);
+                newTerm = gotoTerm(baseAwaitB + 6 * ak + 2);
+            };
+            pollBlocks = setPollBlock(pollBlocks, b + 1, LBlock { present: true, stmts: newStmts, term: newTerm });
+        };
+    };
+
+    for k in 0..numAwaits {
+        ca = coroAwaitAt(awaits, k);
+        site = awaitSiteAt(&ls, ca.siteIdx);
+        saved = intsAt(savedPerAwait, k);
+        avName = lwCat3(clone(*stateName), "::Await", intText(k));
+        chkB = baseAwaitB + 6 * k;
+        resB = baseAwaitB + 6 * k + 1;
+        polB = baseAwaitB + 6 * k + 2;
+        aftB = baseAwaitB + 6 * k + 3;
+        rdyB = baseAwaitB + 6 * k + 4;
+        pndB = baseAwaitB + 6 * k + 5;
+        missB = doneB;
+        if k + 1 < numAwaits { missB = baseAwaitB + 6 * (k + 1); } else if numLoopHeaders > 0 { missB = baseLoopB; };
+
+        chkCondL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: "" });
+        chkStmts = [];
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(chkCondL), " isvariant copy "), lwSp(intText(curL), quote(&avName))));
+        chkStmts.push(ls.id);
+        pollBlocks = setPollBlock(pollBlocks, chkB, LBlock { present: true, stmts: chkStmts, term: Term { k: 1, text: lwCat("copy ", intText(chkCondL)), x: resB, y: missB } });
+
+        resStmts = [];
+        for v in &saved {
+            vfield = lwCat("l", intText(v));
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(v), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote(&vfield)))));
+            resStmts.push(ls.id);
+        };
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(site.fut), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote("fut")))));
+        resStmts.push(ls.id);
+        if size(refParams) > 0 {
+            ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+            resStmts.push(ls.id);
+            rk2 = 0;
+            while rk2 < size(refParams) && rk2 < size(refFieldTys) [{ affirm rk2 >= 0; }] ~ {
+                rp = get(refParams, rk2);
+                rty = get(refFieldTys, rk2);
+                rname = localDisplayName(&f.locals, rp);
+                tmpRef2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
+                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef2), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+                resStmts.push(ls.id);
+                ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef2))));
+                resStmts.push(ls.id);
+                rk2 = rk2 + 1;
+            };
+        };
+        pollBlocks = setPollBlock(pollBlocks, resB, LBlock { present: true, stmts: resStmts, term: gotoTerm(polB) });
+
+        polStmts = [];
+        ls = wrapType(ls, 11, site.futTy);
+        futMutRefTy = ls.ty;
+        futRefL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futMutRefTy, hasName: false, name: "" });
+        cxRefL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: ctxMutRefTy, hasName: false, name: "" });
+        pollResL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: site.pollTy, hasName: false, name: "" });
+        ls = addRawStmt(ls, lwCat3(lwCat("assign ", intText(futRefL)), " borrowmut ", lwSp(intText(site.fut), "0")));
+        polStmts.push(ls.id);
+        ls = addRawStmt(ls, lwCat3(lwCat("assign ", intText(cxRefL)), " borrowmut ", lwSp(intText(cxL), "0")));
+        polStmts.push(ls.id);
+        callTxt = lwSp(lwSp(lwSp(lwSp(clone(site.callee), "2"), lwCat("copy ", intText(futRefL))), lwCat("copy ", intText(cxRefL))), intText(pollResL));
+        pollBlocks = setPollBlock(pollBlocks, polB, LBlock { present: true, stmts: polStmts, term: Term { k: 2, text: callTxt, x: aftB, y: 0 - 1 } });
+
+        innerReadyName = pollVariantName(&ls, site.pollTy, "Ready");
+        aftCondL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: "" });
+        aftStmts = [];
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(aftCondL), " isvariant copy "), lwSp(intText(pollResL), quote(&innerReadyName))));
+        aftStmts.push(ls.id);
+        pollBlocks = setPollBlock(pollBlocks, aftB, LBlock { present: true, stmts: aftStmts, term: Term { k: 1, text: lwCat("copy ", intText(aftCondL)), x: rdyB, y: pndB } });
+
+        rdyStmts = [];
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(site.dest), " readfield copy "), lwSp(intText(pollResL), lwSp(quote(&innerReadyName), quote("value")))));
+        rdyStmts.push(ls.id);
+        rdyTarget = ca.nextBlock + 1;
+        if intAt(&blockToLoop, ca.nextBlock) >= 0 { rdyTarget = baseLoopB + 3 * intAt(&blockToLoop, ca.nextBlock) + 2; };
+        pollBlocks = setPollBlock(pollBlocks, rdyB, LBlock { present: true, stmts: rdyStmts, term: gotoTerm(rdyTarget) });
+
+        pndStmts = [];
+        repackL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: "" });
+        mkAv = lwSp(lwSp(lwCat("assign ", intText(repackL)), "makedata"), lwSp(quote(&avName), intText(size(&saved) + 1)));
+        for v in &saved {
+            vfield = lwCat("l", intText(v));
+            mkAv = lwSp(lwSp(mkAv, quote(&vfield)), lwCat("copy ", intText(v)));
+        };
+        mkAv = lwSp(lwSp(mkAv, quote("fut")), lwCat("copy ", intText(site.fut)));
+        ls = addRawStmt(ls, mkAv);
+        pndStmts.push(ls.id);
+        ls = addRawStmt(ls, lwSp(lwSp(lwCat3("assignref ", intText(selfL), " 1 field "), lwSp(quote(futName), quote("state"))), lwCat("use copy ", intText(repackL))));
+        pndStmts.push(ls.id);
+        ls = addRawStmt(ls, lwSp("assign 0 makedata", lwSp(quote(&pollPendingName), "0")));
+        pndStmts.push(ls.id);
+        pollBlocks = setPollBlock(pollBlocks, pndB, LBlock { present: true, stmts: pndStmts, term: returnTerm() });
+    };
+
+    for li in 0..numLoopHeaders {
+        lh = intAt(loopHeaders, li);
+        savedL = intsAt(savedPerLoop, li);
+        lpName = lwCat3(clone(*stateName), "::Loop", intText(li));
+        chkLB = baseLoopB + 3 * li;
+        resLB = baseLoopB + 3 * li + 1;
+        trampLB = baseLoopB + 3 * li + 2;
+        missLB = doneB;
+        if li + 1 < numLoopHeaders { missLB = baseLoopB + 3 * (li + 1); };
+
+        chkLCond = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: "" });
+        chkLStmts = [];
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(chkLCond), " isvariant copy "), lwSp(intText(curL), quote(&lpName))));
+        chkLStmts.push(ls.id);
+        pollBlocks = setPollBlock(pollBlocks, chkLB, LBlock { present: true, stmts: chkLStmts, term: Term { k: 1, text: lwCat("copy ", intText(chkLCond)), x: resLB, y: missLB } });
+
+        resLStmts = [];
+        for v in &savedL {
+            vfield = lwCat("l", intText(v));
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(v), " readfield copy "), lwSp(intText(curL), lwSp(quote(&lpName), quote(&vfield)))));
+            resLStmts.push(ls.id);
+        };
+        if size(refParams) > 0 {
+            ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+            resLStmts.push(ls.id);
+            rk3 = 0;
+            while rk3 < size(refParams) && rk3 < size(refFieldTys) [{ affirm rk3 >= 0; }] ~ {
+                rp = get(refParams, rk3);
+                rty = get(refFieldTys, rk3);
+                rname = localDisplayName(&f.locals, rp);
+                tmpRef3 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
+                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef3), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+                resLStmts.push(ls.id);
+                ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef3))));
+                resLStmts.push(ls.id);
+                rk3 = rk3 + 1;
+            };
+        };
+        pollBlocks = setPollBlock(pollBlocks, resLB, LBlock { present: true, stmts: resLStmts, term: gotoTerm(lh + 1) });
+
+        trampStmts = [];
+        trampL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: "" });
+        mkLp = lwSp(lwSp(lwCat("assign ", intText(trampL)), "makedata"), lwSp(quote(&lpName), intText(size(&savedL))));
+        for v in &savedL {
+            vfield = lwCat("l", intText(v));
+            mkLp = lwSp(lwSp(mkLp, quote(&vfield)), lwCat("copy ", intText(v)));
+        };
+        ls = addRawStmt(ls, mkLp);
+        trampStmts.push(ls.id);
+        ls = addRawStmt(ls, lwSp(lwSp(lwCat3("assignref ", intText(selfL), " 1 field "), lwSp(quote(futName), quote("state"))), lwCat("use copy ", intText(trampL))));
+        trampStmts.push(ls.id);
+        pollBlocks = setPollBlock(pollBlocks, trampLB, LBlock { present: true, stmts: trampStmts, term: gotoTerm(0) });
+    };
+
+    pollLoops = [];
+    pollTerm = f.term;
+    if useDispatchLoop {
+        ls = emptyValidationsPayload(ls);
+        dispInv = ls.id;
+        ls = mayDivergePayload(ls);
+        dispTerm = ls.id;
+        pollLoops.push(LoopRec { header: 0, body: dispatchBodyB, inv: dispInv, term: dispTerm, env: f.env });
+        if pollTerm < 0 { pollTerm = dispTerm; };
+    } else {
+        for lp in &f.loops {
+            pollLoops.push(LoopRec { header: lp.header + 1, body: lp.body + 1, inv: lp.inv, term: lp.term, env: lp.env });
+        };
+    };
+
+    ls = emptyValidationsPayload(ls);
+    pollReq = ls.id;
+    ls = emptyValidationsPayload(ls);
+    pollEns = ls.id;
+    pollFn = LFn {
+        name: clone(*pollName),
+        meta: defaultFnMeta(FnKind::TraitImpl),
+        params: [selfL, cxL],
+        hasReturns: true,
+        returns: pollRetTy,
+        locals: pollLocals,
+        sizes: clone(f.sizes),
+        typeParams: clone(f.typeParams),
+        borrowed: [selfL, cxL],
+        mutBorrowed: [selfL, cxL],
+        from: [],
+        blocks: pollBlocks,
+        requires: pollReq,
+        ensures: pollEns,
+        term: pollTerm,
+        loops: pollLoops,
+        env: f.env,
+        writes: ["self", "cx"],
+        mutParams: ["self", "cx"],
+        specFrom: []
+    };
+    ls.functions.insert(clone(*pollName), pollFn);
+    ls.fnKeys.insert(clone(*pollName));
+    ls.names.insert(clone(*pollName));
+
+    checkName = lwCat3(lwCat(clone(*futureProto), " for "), futName, "::poll");
+    ls = wrapType(ls, 11, futTy);
+    selfMutRefTy = ls.ty;
+    chkLocals = [
+        LDecl { present: true, kind: LocalKind::Return, ty: pollRetTy, hasName: false, name: "" },
+        LDecl { present: true, kind: LocalKind::User, ty: futTy, hasName: true, name: "self" },
+        LDecl { present: true, kind: LocalKind::User, ty: ctxTy, hasName: true, name: "cx" },
+        LDecl { kind: LocalKind::Temp, present: true, ty: selfMutRefTy, hasName: false, name: "" },
+        LDecl { kind: LocalKind::Temp, present: true, ty: ctxMutRefTy, hasName: false, name: "" }
+    ];
+    chkStmts = [];
+    ls = addRawStmt(ls, "assign 3 borrowmut 1 0");
+    chkStmts.push(ls.id);
+    ls = addRawStmt(ls, "assign 4 borrowmut 2 0");
+    chkStmts.push(ls.id);
+    chkCallTxt = lwSp(lwSp("const fn", quote(pollName)), "2 copy 3 copy 4 0");
+    ls = emptyValidationsPayload(ls);
+    chkReq = ls.id;
+    ls = emptyValidationsPayload(ls);
+    chkEns = ls.id;
+    chkFn = LFn {
+        name: clone(checkName),
+        meta: defaultFnMeta(FnKind::TraitCheck),
+        params: [1, 2],
+        hasReturns: true,
+        returns: pollRetTy,
+        locals: chkLocals,
+        sizes: clone(f.sizes),
+        typeParams: clone(f.typeParams),
+        borrowed: [1, 2],
+        mutBorrowed: [1, 2],
+        from: [],
+        blocks: [
+            LBlock { present: true, stmts: chkStmts, term: Term { k: 2, text: chkCallTxt, x: 1, y: 0 - 1 } },
+            LBlock { present: true, stmts: [], term: returnTerm() }
+        ],
+        requires: chkReq,
+        ensures: chkEns,
+        term: pollTerm,
+        loops: [],
+        env: f.env,
+        writes: ["self", "cx"],
+        mutParams: ["self", "cx"],
+        specFrom: []
+    };
+    ls.functions.insert(clone(checkName), chkFn);
+    ls.fnKeys.insert(clone(checkName));
+    ls.names.insert(clone(checkName));
+    ls = addMainGhostFn(ls, pollName);
+    ls = addMainGhostFn(ls, &checkName);
+    return ls;
+};
+
+fn lowerOneCoroutine(ls: LowSt, fnName: String, futureProto: &String, pollProto: &String, ctxProto: &String) -> LowSt ~ {
+    if !HashMap::contains(&ls.functions, &fnName) { return ls; };
+    f = HashMap::lookup(&ls.functions, &fnName, LFn {
+        name: "", meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [],
+        borrowed: [], mutBorrowed: [], from: [], blocks: [], requires: 0 - 1, ensures: 0 - 1, term: 0 - 1,
+        loops: [], env: 0 - 1, writes: [], mutParams: [], specFrom: []
+    });
+    if size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0 || size(ctxProto.bytes) = 0 {
+        return lfail(ls, "Type error: async fn requires Future, Poll, and Context protocols");
+    };
+
+    futName = asyncFutureName(&fnName);
+    stateName = asyncStateName(&fnName);
+    pollName = lwCat3(lwCat("<", &futName), " as ", lwCat(clone(*futureProto), ">::poll"));
+    outputTy = f.returns;
+
+    ls = namedType(ls, clone(stateName), []);
+    stateTy = ls.ty;
+    ls = namedType(ls, clone(futName), []);
+    futTy = ls.ty;
+    ls = namedType(ls, clone(*ctxProto), []);
+    ctxTy = ls.ty;
+    ls = namedType(ls, clone(*pollProto), [outputTy]);
+    pollRetTy = ls.ty;
+
+    refParams = [];
+    ownedParams = [];
+    for p in &f.params {
+        if hasInt(&f.borrowed, p) { refParams.push(p); } else { ownedParams.push(p); };
+    };
+
+    awaits = [];
+    numBlocks = size(f.blocks);
+    for b in 0..numBlocks {
+        blk = get(&f.blocks, b);
+        if blk.present && blk.term.k = 5 {
+            awaits.push(CoroAwait { blockId: b, siteIdx: blk.term.y, nextBlock: blk.term.x });
+        };
+    };
+    numAwaits = size(&awaits);
+
+    liveIn = coroComputeLiveIn(&ls, &f);
+
+    let savedPerAwait: List<List<Int>> = [];
+    for k in 0..numAwaits {
+        ca = coroAwaitAt(&awaits, k);
+        if ca.siteIdx < 0 || ca.siteIdx >= size(ls.stmts) {
+            return lfail(ls, "Lowering: invalid await site index");
+        };
+        site = awaitSiteAt(&ls, ca.siteIdx);
+        if mentionsFutureDirectly(&ls, site.futTy, &futName) {
+            return lfail(ls, lwCat3("Type error: recursive async fn ", &fnName, " has infinite future size"));
+        };
+        saved = [];
+        nextLive = intsAt(&liveIn, ca.nextBlock);
+        for v in &nextLive {
+            if v > 0 && v != site.dest && !hasInt(&refParams, v) && localPresentAt(&f.locals, v) {
+                vty = localTyAt(&f.locals, v);
+                vk = lwKind(&ls, vty);
+                if vk = 10 || vk = 11 {
+                    return lfail(ls, lwCat3("Type error: borrow ", localDisplayName(&f.locals, v), " of a local variable cannot be held across await"));
+                };
+                if isLinearLTy(&ls, vty) {
+                    return lfail(ls, lwCat3("Type error: linear value ", localDisplayName(&f.locals, v), " cannot be held across await"));
+                };
+                saved.push(v);
+            };
+        };
+        savedPerAwait.push(sortInts(saved));
+    };
+
+    loopHeaders = [];
+    let savedPerLoop: List<List<Int>> = [];
+    if numAwaits > 0 && size(f.loops) > 0 {
+        for lp in &f.loops {
+            if !hasInt(&loopHeaders, lp.header) {
+                loopHeaders.push(lp.header);
+                savedL = [];
+                hdrLive = intsAt(&liveIn, lp.header);
+                for v in &hdrLive {
+                    if v > 0 && !hasInt(&refParams, v) && localPresentAt(&f.locals, v) {
+                        vty = localTyAt(&f.locals, v);
+                        vk = lwKind(&ls, vty);
+                        if vk = 10 || vk = 11 {
+                            return lfail(ls, lwCat3("Type error: borrow ", localDisplayName(&f.locals, v), " of a local variable cannot be held across await"));
+                        };
+                        if isLinearLTy(&ls, vty) {
+                            return lfail(ls, lwCat3("Type error: linear value ", localDisplayName(&f.locals, v), " cannot be held across await"));
+                        };
+                        savedL.push(v);
+                    };
+                };
+                savedPerLoop.push(sortInts(savedL));
+            };
+        };
+    };
+
+    startVariant = lwCat(clone(stateName), "::Start");
+    doneVariant = lwCat(clone(stateName), "::Done");
+    totalVariants = 2 + numAwaits + size(&loopHeaders);
+    enumLine = lwSp(lwSp("enum", quote(&stateName)), intText(totalVariants));
+    variantNames = [clone(startVariant)];
+    enumLine = lwSp(lwSp(enumLine, quote(&startVariant)), intText(size(&ownedParams)));
+    for p in &ownedParams {
+        pty = localTyAt(&f.locals, p);
+        pfield = lwCat("p", intText(p));
+        enumLine = lwSp(lwSp(enumLine, quote(&pfield)), tyText(&ls, pty));
+    };
+    for k in 0..numAwaits {
+        ca = coroAwaitAt(&awaits, k);
+        site = awaitSiteAt(&ls, ca.siteIdx);
+        saved = intsAt(&savedPerAwait, k);
+        avName = lwCat3(clone(stateName), "::Await", intText(k));
+        variantNames.push(clone(avName));
+        enumLine = lwSp(lwSp(enumLine, quote(&avName)), intText(size(&saved) + 1));
+        for v in &saved {
+            vty = localTyAt(&f.locals, v);
+            vfield = lwCat("l", intText(v));
+            enumLine = lwSp(lwSp(enumLine, quote(&vfield)), tyText(&ls, vty));
+        };
+        enumLine = lwSp(lwSp(enumLine, quote("fut")), tyText(&ls, site.futTy));
+    };
+    for li in 0..size(&loopHeaders) {
+        savedL = intsAt(&savedPerLoop, li);
+        lpName = lwCat3(clone(stateName), "::Loop", intText(li));
+        variantNames.push(clone(lpName));
+        enumLine = lwSp(lwSp(enumLine, quote(&lpName)), intText(size(&savedL)));
+        for v in &savedL {
+            vty = localTyAt(&f.locals, v);
+            vfield = lwCat("l", intText(v));
+            enumLine = lwSp(lwSp(enumLine, quote(&vfield)), tyText(&ls, vty));
+        };
+    };
+    variantNames.push(clone(doneVariant));
+    enumLine = lwSp(lwSp(enumLine, quote(&doneVariant)), "0");
+    ls.types.insert(clone(stateName), TDecl { isStruct: false, fieldNames: [], fieldTypes: [], variants: variantNames, line: enumLine });
+
+    structLine = lwSp(lwSp("struct", quote(&futName)), intText(size(&refParams) + 1));
+    refFieldTys = [];
+    for rp in &refParams {
+        u = localTyAt(&f.locals, rp);
+        ls = wrapType(ls, 10, u);
+        rty = ls.ty;
+        refFieldTys.push(rty);
+        rname = localDisplayName(&f.locals, rp);
+        structLine = lwSp(lwSp(structLine, quote(&rname)), tyText(&ls, rty));
+    };
+    structLine = lwSp(lwSp(structLine, quote("state")), tyText(&ls, stateTy));
+    ls.types.insert(clone(futName), TDecl { isStruct: true, fieldNames: [], fieldTypes: [], variants: [], line: structLine });
+
+    ls = coroEmitCtor(ls, &fnName, &futName, &startVariant, futTy, stateTy, &f, &ownedParams, &refParams, &refFieldTys);
+    return coroEmitPoll(ls, futureProto, &futName, &stateName, &pollName, &startVariant, &doneVariant, futTy, stateTy, ctxTy, pollRetTy, outputTy, &f, &ownedParams, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop);
+};
+
+fn collectAsyncFnNames(src: &List<AstNode>, stmts: &List<Int>) -> List<String> ~ {
+    seen = HashSet::new();
+    for s in stmts {
+        stmt = stmtAt(src, s);
+        if stmt is AstStatement::AttrDef {
+            ad = stmt as AstStatement::AttrDef;
+            if attrsHaveAsync(src, ad.attrs) {
+                inner = stmtAt(src, ad.s);
+                if inner is AstStatement::Assign {
+                    seen.insert(nameText(src, (inner as AstStatement::Assign).n));
+                };
+            };
+        };
+    };
+    return lwSort(seen.elements());
+};
+
+fn lowerCoroutines(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, storage: &List<String>) -> LowSt ~ {
+    names = collectAsyncFnNames(src, stmts);
+    if size(&names) = 0 { return ls; };
+    futureProto = "";
+    pollProto = "";
+    ctxProto = "";
+    if size(storage) >= 6 {
+        futureProto = clone(get(storage, 3));
+        pollProto = clone(get(storage, 4));
+        ctxProto = clone(get(storage, 5));
+    };
+    if size(pollProto.bytes) = 0 { pollProto = "std$task$task$Poll"; };
+    if size(ctxProto.bytes) = 0 { ctxProto = "std$task$task$Context"; };
+    for n in &names {
+        if ls.ok { ls = lowerOneCoroutine(ls, clone(n), &futureProto, &pollProto, &ctxProto); };
+    };
+    return ls;
+};

@@ -1,12 +1,13 @@
-import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstStatement };
+import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstValidations };
 import data::codec::codec { GenericArg, Region, Type, catStrings, isRegionParamName, isSuperTraitName, superTraitBase };
 import data::meta::meta { Span, localExternSymbol };
 import data::defs::defs { DefKind, DefEntry, FnTraitKind, defKindTag, defFlagsPackWithFnKind, splitDefPath };
+import elaborate::asyncfn { asyncFutureName, asyncImplFnName, isAsyncDecl };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
-import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitValidations };
-import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn };
-import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, isTypeName, joinWith, noGeneric, notModelled, nth, protocolName, rParam, structGeneric, structGenericWith, typeError, protocolIs };
+import elaborate::out { emit, emitName, emitNames, emitStatements, emitType, emitTypes, emitValidations };
+import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf };
+import elaborate::state { CtorInfo, DeclAttr, Generic, St, Template, Ty, addTy, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, isTypeName, joinWith, namedTy, noGeneric, notModelled, nth, protocolName, rParam, structGeneric, structGenericWith, tyAt, typeError, protocolIs };
 import elaborate::traits { optName, sortTexts, textBefore };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
@@ -615,6 +616,14 @@ fn ownNamesOf(st: &St, original: &List<Int>) -> List<String> ~ {
         if (stmt is AstStatement::GenericEnumDef) { ownNames.push(nameText(&st.nodes, (stmt as AstStatement::GenericEnumDef).n)); };
         if (stmt is AstStatement::TraitDef) { ownNames.push(nameText(&st.nodes, (stmt as AstStatement::TraitDef).n)); };
     };
+    for e in st.declAttrs.entries() {
+        hasA = false;
+        for a in &e.value { if a.name = "$async" { hasA = true; }; };
+        if hasA {
+            fnFut = asyncFutureName(&e.key);
+            if indexIn(&ownNames, &fnFut) < 0 { ownNames.push(fnFut); };
+        };
+    };
     return ownNames;
 };
 
@@ -825,8 +834,71 @@ fn functionsSection(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
             if v >= 0 && indexIn(&sc.declaredFns, &name) >= 0 {
                 value = nativeFn(&st.nodes, v);
                 if value.ok {
+                    fnSigNode = value.sig;
+                    fnOutsNode = value.outs;
+                    fnTermNode = value.term;
+                    if isAsyncDecl(&st, &name) {
+                        futNameA = asyncFutureName(&name);
+                        sigA = signatureOf(&st.nodes, value.sig);
+                        st = namedTy(st, clone(futNameA), []);
+                        futTyA = st.ty;
+                        st = emitType(st, futTyA);
+                        futRetNode = st.nid;
+                        st = emit(st, AstNode::Signature { value: AstSignature { ts: sigA.ts, ret: futRetNode, ss: sigA.ss, ps: sigA.ps, ws: sigA.ws, fs: sigA.fs } });
+                        fnSigNode = st.nid;
+                        st = emit(st, AstNode::Validations { value: AstValidations::End });
+                        fnOutsNode = st.nid;
+                        st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+                        fnTermNode = st.nid;
+
+                        fProto = protocolName(&st, "Future");
+                        pProto = protocolName(&st, "Poll");
+                        if size(pProto.bytes) = 0 && HashMap::contains(&st.generics, "std$task$task$Poll") { pProto = "std$task$task$Poll"; };
+                        cProto = protocolName(&st, "Context");
+                        if size(cProto.bytes) = 0 && HashMap::contains(&st.types, "std$task$task$Context") { cProto = "std$task$task$Context"; };
+                        if size(fProto.bytes) > 0 && size(pProto.bytes) > 0 && size(cProto.bytes) > 0 {
+                            pollNameA = asyncImplFnName(&futNameA, &fProto, "poll");
+                            chkNameA = catStrings(catStrings(catStrings(clone(fProto), " for "), clone(futNameA)), "::poll");
+                            st = addTy(st, Ty { kind: 11, name: "", args: [futTyA], n: 0, flag: false, sizes: [], types: [] });
+                            selfMutA = st.ty;
+                            st = namedTy(st, clone(cProto), []);
+                            ctxTyA = st.ty;
+                            st = addTy(st, Ty { kind: 11, name: "", args: [ctxTyA], n: 0, flag: false, sizes: [], types: [] });
+                            ctxMutA = st.ty;
+                            pollFnTyA = HashMap::lookup(&st.fns, &pollNameA, 0 - 1);
+                            pollRetA = futTyA;
+                            if pollFnTyA >= 0 {
+                                pft = tyAt(&st, pollFnTyA);
+                                if size(&pft.args) > 0 { pollRetA = get(&pft.args, size(&pft.args) - 1); };
+                            };
+                            pNamesA = ["self", "cx"];
+                            st = emitNames(st, &pNamesA);
+                            pollPsNode = st.nid;
+                            pollParamTys = [selfMutA, ctxMutA];
+                            st = emitTypes(st, &pollParamTys);
+                            pollTsNode = st.nid;
+                            st = emitType(st, pollRetA);
+                            pollRetNode = st.nid;
+                            noNamesA = [];
+                            st = emitNames(st, &noNamesA);
+                            emptyNsA = st.nid;
+                            st = emitNames(st, &pNamesA);
+                            writesNsA = st.nid;
+                            st = emit(st, AstNode::Signature { value: AstSignature { ts: pollTsNode, ret: pollRetNode, ss: emptyNsA, ps: emptyNsA, ws: writesNsA, fs: emptyNsA } });
+                            pollSigNode = st.nid;
+                            st = emit(st, AstNode::Validations { value: AstValidations::End });
+                            pollEmptyV = st.nid;
+                            st = emit(st, AstNode::Proofs { value: AstProofs::End });
+                            pollEmptyEx = st.nid;
+                            for extraName in [pollNameA, chkNameA] {
+                                st = emitName(st, clone(extraName));
+                                st = emit(st, AstNode::Entry { value: AstEntry::FunctionEntry { n: st.nid, ps: pollPsNode, sig: pollSigNode, ins: pollEmptyV, outs: pollEmptyV, term: value.term, exports: pollEmptyEx } });
+                                functions = replaceKeyed(functions, Keyed { a: clone(extraName), b: "", node: st.nid });
+                            };
+                        };
+                    };
                     st = emitName(st, clone(name));
-                    st = emit(st, AstNode::Entry { value: AstEntry::FunctionEntry { n: st.nid, ps: value.ps, sig: value.sig, ins: value.ins, outs: value.outs, term: value.term, exports: value.exports } });
+                    st = emit(st, AstNode::Entry { value: AstEntry::FunctionEntry { n: st.nid, ps: value.ps, sig: fnSigNode, ins: value.ins, outs: fnOutsNode, term: fnTermNode, exports: value.exports } });
                     functions = replaceKeyed(functions, Keyed { a: name, b: "", node: st.nid });
                 };
             };

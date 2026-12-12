@@ -2,6 +2,7 @@ import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, Ast
 import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { catStrings, wireOwnershipRole, isRegionParamName };
 import data::defs::defs { FnTraitKind };
+import elaborate::asyncfn { isAsyncDecl };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin };
 import elaborate::calls { scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
 import elaborate::check { checkStatements, fnSigOf, mentionsParameter };
@@ -892,6 +893,10 @@ fn inferPlaceCall(st: St, e: Int, c: Call) -> St ~ {
         return derefCall(st, nth(&c.args, 0));
     };
     if c.key = "OldOf" { return fail(st, "Type error: old(...) is only written in a postcondition, of the place an update parameter is to"); };
+    if c.key = "AwaitOf" {
+        if size(c.args) != 1 { return typeError(st, "await takes one Future expression"); };
+        return awaitCall(st, nth(&c.args, 0));
+    };
     return inferNamedCall(st, e, c.head, &c.args, &c.callee, &c.key);
 };
 
@@ -1455,6 +1460,79 @@ fn borrowTypedPlace(st: St, mutable: Bool, place: Int, placeT: TE) -> St ~ {
     st = emitBuiltinCall(st, key, &borrowArgs);
     parts = [placeT];
     return typed(st, st.nid, t, &parts);
+};
+
+// await expr: checks that expr implements Future<T>, resolves its poll callee, and emits $await(expr, pollCallee)
+fn awaitCall(st: St, inner: Int) -> St ~ {
+    if !isAsyncDecl(&st, &st.current) {
+        return typeError(st, "await can only be used inside an async fn");
+    };
+    st = inferExpr(st, inner);
+    if st.status != 0 { return st; };
+    argTe = clone(st.te);
+    st = zonk(st, teHead(&argTe));
+    futTy = st.ty;
+    futureProto = protocolName(&st, "Future");
+    pollProto = protocolName(&st, "Poll");
+    if size(pollProto.bytes) = 0 && HashMap::contains(&st.generics, "std$task$task$Poll") { pollProto = "std$task$task$Poll"; };
+    ctxProto = protocolName(&st, "Context");
+    if size(ctxProto.bytes) = 0 && HashMap::contains(&st.types, "std$task$task$Context") { ctxProto = "std$task$task$Context"; };
+    if size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0 || size(ctxProto.bytes) = 0 {
+        return typeError(st, "await requires std::future::Future, std::task::Poll, and std::task::Context");
+    };
+    st = traitArguments(st, clone(futureProto), futTy);
+    if st.status != 0 { return st; };
+    targs = clone(st.te.types);
+    if !st.ok || size(targs) != 1 {
+        return typeError(st, catStrings(render(st, futTy), " does not implement Future<T>"));
+    };
+    st = zonk(st, get(&targs, 0));
+    outTy = st.ty;
+    fx = tyAt(&st, futTy);
+    owner = "";
+    if fx.kind = 4 { owner = baseNameOf(&fx.name); }
+    else if fx.kind = 5 {
+        st = ctorInfo(st, &fx.name);
+        if st.status != 0 { return st; };
+        owner = baseNameOf(&st.ctor.owner);
+    } else {
+        return typeError(st, catStrings(render(st, futTy), " does not implement Future<T>"));
+    };
+    pollFn = implFunctionName(&owner, &futureProto, "poll");
+    st = addTy(st, Ty { kind: 11, name: "", args: [futTy], n: 0, flag: false, sizes: [], types: [] });
+    selfMutTy = st.ty;
+    st = namedTy(st, clone(ctxProto), []);
+    ctxTy = st.ty;
+    st = addTy(st, Ty { kind: 11, name: "", args: [ctxTy], n: 0, flag: false, sizes: [], types: [] });
+    ctxMutTy = st.ty;
+    st = emitVar(st, "$awaitSelf");
+    selfDummy = st.nid;
+    st = emitVar(st, "$awaitCx");
+    cxDummy = st.nid;
+    dummyArgs = [TE { node: selfDummy, types: [selfMutTy] }, TE { node: cxDummy, types: [ctxMutTy] }];
+    st = callResolved(st, pollFn, &dummyArgs);
+    if st.status != 0 { return st; };
+    callNode = st.te.node;
+    pollRetTy = teHead(&st.te);
+    resolvedCallee = "";
+    cxExpr = exprOf(&st, callNode);
+    if cxExpr is AstExpression::F {
+        resolvedCallee = varName(&st, (cxExpr as AstExpression::F).f);
+    };
+    if size(resolvedCallee.bytes) = 0 {
+        return typeError(st, catStrings("could not resolve Future::poll for ", render(st, futTy)));
+    };
+    st = fnTy(st, [selfMutTy, ctxMutTy], pollRetTy);
+    pollFnTy = st.ty;
+    st = emitVar(st, resolvedCallee);
+    calleeNode = st.nid;
+    calleeTe = TE { node: calleeNode, types: [pollFnTy] };
+    st = emitVar(st, "$await");
+    awaitHead = st.nid;
+    awaitArgs = [argTe.node, calleeNode];
+    st = emitCall(st, awaitHead, &awaitArgs);
+    parts = [argTe, calleeTe];
+    return typed(st, st.nid, outTy, &parts);
 };
 
 // *r: the value a reference is to

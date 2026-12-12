@@ -1,10 +1,11 @@
 import data::ast::ast { AstArg, AstExpression, AstNode, AstStatement };
 import data::codec::codec { Size, isRegionParamName, isUpperName };
 import data::meta::meta { LocalKind, FnKind, FnMeta, Span, defaultFnMeta, localExternSymbol };
+import elaborate::asyncfn { asyncFutureName, attrsHaveAsync };
 import elaborate::loweriface { stubFunction };
 import elaborate::records { codecRegionAt, codecSizeAt, codecTypeAt, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::state { intText };
-import elaborate::lowerstate { PackLoopRec, simpleType, lwMalformed, Swapped, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Rv, Stmt, TDecl, Term, argOf, claim, defaultTy, forNameOf, fromCodecTy, functionType, hasInt, hasText, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, lwBaseName, lwRegionTokens, lwSort, lwTextAt, newBuilder, quote, renderTy, lwSizeTokens, lwSp, tyOf, tyText, typeNameOf, unrefTy, wrapType, Sig };
+import elaborate::lowerstate { PackLoopRec, simpleType, lwMalformed, Swapped, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Rv, Stmt, TDecl, Term, argOf, claim, defaultTy, forNameOf, fromCodecTy, functionType, hasInt, hasText, intAt, isMutRefTy, isRefTy, lfail, lwCat, lwCat3, lwInstanceText, lwKind, lwBaseName, lwRegionTokens, lwSort, lwTextAt, namedType, newBuilder, quote, renderTy, lwSizeTokens, lwSp, tyOf, tyText, typeNameOf, unrefTy, wrapType, Sig };
 import elaborate::lowerbuild { binaryRv, copyOp, listRv, opText, packReadMark, tempLocal, validationReadsPack, assignStmt, bindName, bodyOf, borrowRv, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, fnConst, ghostHere, ghostStmt, gotoTerm, isFunct, isVarExpr, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, newLocalWithKind, openBlock, positionStmt, returnTerm, rvText, setDecl, setGlobal, stepsText, stmtAt, terminate, terminationPayload, textRv, uniqueName, unreachableTerm, useRv, valOf, validationsPayload, varNameOf, visibleEnv };
 import elaborate::lowerexpr { finishInto, lentNames, lowerCondition, lowerLast, lowerOperand, lwLastColons, materializeFunction, rvPend };
 import elaborate::lowerplace { lowerDerefPlace };
@@ -672,7 +673,15 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
     assigned = functionAssigned(&ls, v) && size(sig.sizes) = 0;
     if atTop {
         ls = setGlobal(ls, clone(var), clone(name));
-        ls = setGlobalTy(ls, clone(var), fnType0);
+        extFnType = fnType0;
+        futKey = asyncFutureName(&var);
+        if HashMap::contains(&ls.types, &futKey) {
+            ls = namedType(ls, futKey, []);
+            futRetTy = ls.ty;
+            ls = functionType(ls, clone(sig.sizes), clone(sig.types), clone(sig.ptys), futRetTy);
+            extFnType = ls.ty;
+        };
+        ls = setGlobalTy(ls, clone(var), extFnType);
     };
     top = "false";
     if atTop { top = "true"; };
@@ -802,6 +811,7 @@ fn renamedTerm(t: &Term, mapping: &List<Int>) -> Term ~ {
     if t.k = 0 { return Term { k: 0, text: "", x: renamedBlock(mapping, t.x), y: 0 - 1 }; };
     if t.k = 1 { return Term { k: 1, text: clone(t.text), x: renamedBlock(mapping, t.x), y: renamedBlock(mapping, t.y) }; };
     if t.k = 2 { return Term { k: 2, text: clone(t.text), x: renamedBlock(mapping, t.x), y: 0 - 1 }; };
+    if t.k = 5 { return Term { k: 5, text: clone(t.text), x: renamedBlock(mapping, t.x), y: t.y }; };
     return clone(t);
 };
 
@@ -824,7 +834,7 @@ fn blockOrder(blocks: &List<LBlock>) -> List<Int> ~ {
             order.push(b);
             t = get(blocks, b).term;
             if t.k = 1 { stack.push(t.y); stack.push(t.x); };
-            if t.k = 0 || t.k = 2 { stack.push(t.x); };
+            if t.k = 0 || t.k = 2 || t.k = 5 { stack.push(t.x); };
         };
     };
     return order;
@@ -957,11 +967,18 @@ fn registerTopLevel(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>) -> LowSt 
 };
 
 fn registerOne(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
+    return registerOneWith(ls, src, s, false);
+};
+
+fn registerOneWith(ls: LowSt, src: &List<AstNode>, s: Int, isAsync: Bool) -> LowSt ~ {
     if !(nodeIn(src, s) is AstNode::Statement) { return lwMalformed(ls, "a statement"); };
     stmt = stmtAt(src, s);
-    if stmt is AstStatement::AttrDef { return registerOne(ls, src, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::AttrDef {
+        ad = stmt as AstStatement::AttrDef;
+        return registerOneWith(ls, src, ad.s, isAsync || attrsHaveAsync(src, ad.attrs));
+    };
     if stmt is AstStatement::PredDef { return ls; };
-    if stmt is AstStatement::BoundedDef { return registerOne(ls, src, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::BoundedDef { return registerOneWith(ls, src, (stmt as AstStatement::BoundedDef).s, isAsync); };
     if stmt is AstStatement::Instance { return registerInstance(ls, src, stmt); };
     f = definedFunction(src, clone(stmt));
     if f < 0 || !(stmt is AstStatement::Assign) { return ls; };
@@ -977,6 +994,27 @@ fn registerOne(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     if !assigned {
         ls = sigType(ls, src, parts.sig);
         globalFnType = ls.ty;
+        afutKey = asyncFutureName(&var);
+        if isAsync || HashMap::contains(&ls.types, &afutKey) {
+            ls = readSig(ls, src, parts.sig);
+            asig = clone(ls.sig);
+            ls = namedType(ls, clone(afutKey), []);
+            afutTy = ls.ty;
+            ls = functionType(ls, clone(asig.sizes), clone(asig.types), clone(asig.ptys), afutTy);
+            globalFnType = ls.ty;
+            apollName = lwCat3(lwCat("<", &afutKey), " as ", "std$future$future$Future>::poll");
+            ls = namedType(ls, "std$task$task$Context", []);
+            actxTy = ls.ty;
+            ls = namedType(ls, "std$task$task$Poll", [asig.rty]);
+            apollRetTy = ls.ty;
+            ls = wrapType(ls, 11, afutTy);
+            aselfMut = ls.ty;
+            ls = wrapType(ls, 11, actxTy);
+            actxMut = ls.ty;
+            ls = functionType(ls, [], [], [aselfMut, actxMut], apollRetTy);
+            ls = setGlobalTy(ls, clone(apollName), ls.ty);
+            ls = setGlobal(ls, apollName, clone(apollName));
+        };
         ls = setGlobalTy(ls, clone(var), globalFnType);
         ls = setGlobal(ls, var, name);
     };

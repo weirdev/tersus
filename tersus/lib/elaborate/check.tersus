@@ -1,6 +1,7 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
 import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase };
 import data::meta::meta { Span };
+import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
@@ -490,6 +491,23 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         target = attrTargetName(&st.nodes, ad.s);
         st = recordDeclAttrs(st, ad.attrs, &target);
         innerStmt = stmtOf(st, ad.s);
+        isAsync = attrsHaveAsync(&st.nodes, ad.attrs);
+        asyncStructNode = 0 - 1;
+        if isAsync {
+            if innerStmt is AstStatement::Assign {
+                aa = innerStmt as AstStatement::Assign;
+                av = functionValue(st, aa.e);
+                if av >= 0 {
+                    aval = nativeFn(&st.nodes, av);
+                    st = fnSigOf(st, aval.ps, aval.sig);
+                    if st.status != 0 { return st; };
+                    afs = clone(st.fnSig);
+                    st = preRegisterAsyncFn(st, clone(target), &afs, isMayDiverge(&st, aval.term));
+                    if st.status != 0 { return st; };
+                    asyncStructNode = st.nid;
+                };
+            };
+        };
         st = checkItem(st, top, ad.s);
         if st.status != 0 { return st; };
         if !(innerStmt is AstStatement::ImplDef) && !(innerStmt is AstStatement::TraitDef) && !(innerStmt is AstStatement::BoundedDef) && !(innerStmt is AstStatement::PredDef) {
@@ -498,6 +516,11 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                 firstOut = get(&outs, 0);
                 st = emit(st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: firstOut } });
                 outs.set(0, st.nid);
+                if isAsync && asyncStructNode >= 0 {
+                    withStruct = [asyncStructNode];
+                    for o in &outs { withStruct.push(o); };
+                    return St { outs: withStruct, ..st };
+                };
                 return St { outs: outs, ..st };
             };
         };
@@ -1316,8 +1339,11 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     sig = signatureOf(&st.nodes, value.sig);
     st = fnTypeOf(st, &fs);
     fnT = st.ty;
-    if top { st.fns.insert(clone(name), fnT); };
-    st = assignVar(st, &name, fnT);
+    isAsync = isAsyncDecl(&st, &name);
+    extFnT = fnT;
+    if isAsync { extFnT = HashMap::lookup(&st.fns, &name, fnT); };
+    if top { st.fns.insert(clone(name), extFnT); };
+    st = assignVar(st, &name, extFnT);
     if st.status != 0 { return st; };
     // (a function nested in a body checked against its bounds is checked as any function is: those bounds are not its)
     outerDefChecking = st.defChecking;
@@ -1329,7 +1355,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     parts = clone(st.outs);
     bodyTypes = clone(st.te.types);
     from = clone(st.names);
-    if size(from) > 0 { st = putRefResult(st, clone(name), clone(fs.params), clone(from)); };
+    if !isAsync && size(from) > 0 { st = putRefResult(st, clone(name), clone(fs.params), clone(from)); };
     sigNode = value.sig;
     if rewritten || from != fs.froms {
         tsNode = sig.ts;
@@ -2425,7 +2451,16 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
     };
     if ex is AstExpression::TupleIndex {
         ti = ex as AstExpression::TupleIndex;
-        return checkGhostExpr(st, inGhostFn, returnsGhost, ti.target, gVars0, rVars0);
+        tr = checkGhostExpr(st, inGhostFn, returnsGhost, ti.target, gVars0, rVars0);
+        if size(&tr.err.bytes) > 0 { return tr; };
+        if !tr.isGhost && ti.index = 1 {
+            tex = exprOf(st, ti.target);
+            if tex is AstExpression::Var {
+                pKey = catStrings("$pair:", nameText(&st.nodes, (tex as AstExpression::Var).n));
+                if HashSet::contains(&tr.gVars, &pKey) { return gOk(true, tr.gVars, tr.rVars); };
+            };
+        };
+        return tr;
     };
     if ex is AstExpression::F {
         call = ex as AstExpression::F;
