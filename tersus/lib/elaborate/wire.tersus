@@ -1,12 +1,14 @@
+import std::core::types { Option };
 import data::ast::ast { AstEntries, AstEntry, AstInterface, AstNode, AstStatement, AstExpression, AstProgram };
 import data::codec::codec { catStrings, wireOwnershipRole };
+import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName };
 import data::reader::reader { entryKey, transportNames };
-import elaborate::check { stmtOf, mentionsParameter };
+import elaborate::check { readAstAttrs, stmtOf, mentionsParameter };
 import elaborate::core { baseNameOf, isBoxTy };
 import elaborate::out { emit, emitName, emitNames, quotedName, typeTokenText };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::builtins { substitute };
-import elaborate::state { beginTry, endTry, undoTry, GenericCall, St, TE, Ty, Way, addTy, argAt, firstText, indexIn, intText, isSize, joinWith, kindOf, listTy, namedTy, notModelled, nth, rawInstanceName, protocolIs, protocolName, resolve, simpleTy, tyAt, typeError, zonk };
+import elaborate::state { beginTry, endTry, undoTry, DeclAttr, GenericCall, St, TE, Ty, Way, addTy, argAt, firstText, indexIn, intText, isSize, joinWith, kindOf, listTy, namedTy, notModelled, nth, rawInstanceName, protocolIs, protocolName, resolve, simpleTy, tyAt, typeError, zonk };
 import elaborate::expr { providerHelper };
 import elaborate::traits { emptyTemplate, hasCloneHelper, implFunctionName, pairKey, sortTexts, templateCall, traitArguments, unknownIn, unsizedBoxedArray };
 
@@ -37,7 +39,7 @@ fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -
                 declaredTrait = traitValue as AstEntry::TraitEntry;
                 if nameText(&iface.nodes, declaredTrait.n) = clone(provider) { visible = true; };
             };
-            if role = "List" || role = "Box" || role = "Poll" || role = "Context" {
+            if role = "List" || role = "Box" || role = "StringLiteral" || role = "Poll" || role = "Context" {
                 v = (base as AstNode::Interface).value;
                 candidates = listItems(&iface.nodes, v.types);
                 for e in listItems(&iface.nodes, v.generics) { candidates.push(e); };
@@ -72,6 +74,11 @@ fn wireValidateBindings(st: St) -> St ~ {
     bindings = clone(st.wireProtocols);
     for e in bindings.entries() {
         if size(e.value) > 1 {
+            li = langItemFromRoleName(&e.key);
+            if li is Option::Some {
+                aname = langItemAttrName((li as Option::Some).value);
+                return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings("conflicting ", &e.key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&e.value, ", ")));
+            };
             return typeError(st, catStrings(catStrings(catStrings("conflicting ", &e.key), " providers: "), joinWith(&e.value, ", ")));
         };
     };
@@ -101,16 +108,61 @@ fn wireLocal(name: &String) -> String ~ {
     return name.slice(start, size(name.bytes));
 };
 
-// The roles a package marker binds to the module's own declarations (elaborate.ownProviders)
-fn wireOwnBindings(st: St, roles: &List<String>, providers: &List<String>) -> St ~ {
-    i = 0;
-    while i < size(roles) && i < size(providers) [{ affirm i >= 0; }] shrinks size(roles) - i {
-        role = clone(get(roles, i));
-        provider = clone(get(providers, i));
-        previous = st.wireProtocols.lookup(&role, []);
-        if indexIn(&previous, &provider) < 0 { previous.push(provider); };
-        st.wireProtocols.insert(role, sortTexts(previous));
-        i = i + 1;
+// Collect `@lang("...")` bindings from this module's own top-level declarations.
+fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
+    for s in stmts {
+        cur = s;
+        stmt = stmtOf(&st, cur);
+        if stmt is AstStatement::AttrDef {
+            let allAttrs: List<DeclAttr> = [];
+            while stmt is AstStatement::AttrDef ~ {
+                ad = stmt as AstStatement::AttrDef;
+                for a in readAstAttrs(&st.nodes, ad.attrs) { allAttrs.push(clone(a)); };
+                cur = ad.s;
+                stmt = stmtOf(&st, cur);
+            };
+            langCount = 0;
+            for a in &allAttrs {
+                if a.name = "lang" {
+                    if a.argKind != 1 {
+                        return typeError(st, "@lang requires a string literal argument");
+                    };
+                    liOpt = langItemFromAttrName(&a.arg);
+                    if liOpt is Option::None {
+                        return typeError(st, catStrings(catStrings("unknown @lang item \"", &a.arg), "\""));
+                    };
+                    langCount = langCount + 1;
+                    if langCount > 1 {
+                        return typeError(st, "a declaration cannot have multiple @lang attributes");
+                    };
+                    li = (liOpt as Option::Some).value;
+                    target = "";
+                    if langItemIsEnum(li) {
+                        if stmt is AstStatement::EnumDef {
+                            target = nameText(&st.nodes, (stmt as AstStatement::EnumDef).n);
+                        } else if stmt is AstStatement::GenericEnumDef {
+                            target = nameText(&st.nodes, (stmt as AstStatement::GenericEnumDef).n);
+                        } else {
+                            return typeError(st, catStrings(catStrings("@lang(\"", &a.arg), "\") can only be applied to an enum"));
+                        };
+                    } else if langItemIsType(li) {
+                        if !(stmt is AstStatement::StructDef) {
+                            return typeError(st, catStrings(catStrings("@lang(\"", &a.arg), "\") can only be applied to a struct"));
+                        };
+                        target = nameText(&st.nodes, (stmt as AstStatement::StructDef).n);
+                    } else {
+                        if !(stmt is AstStatement::TraitDef) {
+                            return typeError(st, catStrings(catStrings("@lang(\"", &a.arg), "\") can only be applied to a trait"));
+                        };
+                        target = nameText(&st.nodes, (stmt as AstStatement::TraitDef).n);
+                    };
+                    role = langItemRoleName(li);
+                    previous = st.wireProtocols.lookup(&role, []);
+                    if indexIn(&previous, &target) < 0 { previous.push(target); };
+                    st.wireProtocols.insert(role, sortTexts(previous));
+                };
+            };
+        };
     };
     return st;
 };

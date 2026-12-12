@@ -1,7 +1,7 @@
-import mir::support::support { Res, Layout, noStrings, showInt, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
+import mir::support::support { Res, Layout, noStrings, showInt, joinWith, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, typeNamedKey };
 import data::meta::meta { FnKind };
-import data::defs::defs { DefEntry, DefKind, defFnIndexMap, defTypeIndexMap, defHasPath, defOrigin, defBaseName };
+import data::defs::defs { DefEntry, DefKind, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseName };
 import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
 
 impl String {
@@ -415,7 +415,6 @@ struct Storage {
     pub boxName: String,
     pub listTypes: HashSet<String>,
     pub boxTypes: HashSet<String>,
-    pub stringTypes: HashSet<String>,
     pub printBases: HashMap<String, String>,
 };
 
@@ -424,20 +423,18 @@ impl Clone for Storage { };
 fn storageOf(p: &Program) -> Storage ~ {
     listTypes = HashSet::new();
     boxTypes = HashSet::new();
-    stringTypes = HashSet::new();
     printBases = HashMap::new();
     for d in &p.types {
         dn = declName(d);
         did = typeDeclDefId(d);
         if isStorageListDef(p, did, &dn) { listTypes.insert(clone(dn)); };
         if isStorageBoxDef(p, did, &dn) { boxTypes.insert(clone(dn)); };
-        if did >= 0 && defHasPath(&p.defs, did, "std", "string", "String") { stringTypes.insert(clone(dn)); };
         if did >= 0 && defOrigin(&p.defs, did) >= 0 {
             bn = defBaseName(&p.defs, did);
             if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
         };
     };
-    return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName), listTypes: listTypes, boxTypes: boxTypes, stringTypes: stringTypes, printBases: printBases };
+    return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName), listTypes: listTypes, boxTypes: boxTypes, printBases: printBases };
 };
 
 fn isListDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
@@ -446,10 +443,6 @@ fn isListDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
 
 fn isBoxDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
     return HashSet::contains(&st.boxTypes, name) || (size(&st.boxName.bytes) > 0 && name = st.boxName);
-};
-
-fn isStringDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
-    return HashSet::contains(&st.stringTypes, name);
 };
 
 fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String [{ }] [{ }] {
@@ -1067,8 +1060,53 @@ fn slotsIn(cx: &Ctx, t: &Type) -> Int ~ {
     return (bytesIn(cx, t) + 7) / 8;
 };
 
-// Small 8-byte-aligned aggregates whose exact byte size is 1, 2, or 3 words (8, 16, or 24 bytes:
-// List, String, Box, Option, small structs/arrays) pass by value and return in registers as `[N x i64]`.
+// Small 8-byte-aligned aggregates whose exact byte size is 1, 2, or 3 words (8, 16, or 24 bytes)
+// pass by value and return in registers. Structs and tuples whose flattened non-empty fields are
+// 8-byte words keep pointer fields as `ptr` (`{ ptr, i64, i64 }`, `{ ptr }`, etc.), so wrapper
+// structs such as `String { bytes: List<Byte> }` preserve pointer provenance with no special case.
+struct RegWords { pub ok: Bool, pub words: List<String> };
+
+impl Clone for RegWords { };
+
+fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: Int) -> RegWords ~ {
+    if depth <= 0 || size(&out) > 3 { return RegWords { ok: false, words: noStrings() }; };
+    if t is Type::TBlock { return RegWords { ok: true, words: out }; };
+    if t is Type::TUninit { return flattenRegWords(types, Box::unbox((t as Type::TUninit).inner), out, depth - 1); };
+    if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TBoxedClosure || t is Type::TBox {
+        out.push("ptr");
+        return RegWords { ok: true, words: out };
+    };
+    if t is Type::TInt || (t is Type::TWord && (t as Type::TWord).bits = 64) {
+        out.push("i64");
+        return RegWords { ok: true, words: out };
+    };
+    if t is Type::TTuple {
+        cur = out;
+        for e in (t as Type::TTuple).elems {
+            r = flattenRegWords(types, e, cur, depth - 1);
+            if !r.ok { return r; };
+            cur = r.words;
+        };
+        return RegWords { ok: true, words: cur };
+    };
+    if t is Type::TNamed {
+        i = lookupDecl(types, typeNamedKey(t));
+        if i >= 0 && i < size(types) {
+            d = get(types, i);
+            if d is TypeDecl::DStruct {
+                cur = out;
+                for f in (d as TypeDecl::DStruct).fields {
+                    r = flattenRegWords(types, &f.ty, cur, depth - 1);
+                    if !r.ok { return r; };
+                    cur = r.words;
+                };
+                return RegWords { ok: true, words: cur };
+            };
+        };
+    };
+    return RegWords { ok: false, words: noStrings() };
+};
+
 fn isRegLayout(l: &Layout) -> Bool [{ }] [{ }] {
     return l.align >= 8 && (l.size = 8 || l.size = 16 || l.size = 24);
 };
@@ -1079,15 +1117,21 @@ fn isRegAggregate(cx: &Ctx, t: &Type) -> Bool ~ {
     return isRegLayout(&l);
 };
 
-fn regAggregateText(cx: &Ctx, t: &Type) -> String ~ {
-    slots = slotsIn(cx, t);
-    if slots = 3 && (isListStruct(&cx.storage, t) || (t is Type::TNamed && isStringDeclName(&cx.storage, typeNamedKey(t)))) {
-        return "{ ptr, i64, i64 }";
-    };
-    if slots = 1 && isBoxStruct(&cx.storage, t) {
-        return "{ ptr }";
+fn regAggregateTextOf(types: &List<TypeDecl>, t: &Type) -> String ~ {
+    slots = slotsOf(types, t);
+    flat = flattenRegWords(types, t, noStrings(), 16);
+    if flat.ok && size(&flat.words) = slots && slots >= 1 && slots <= 3 {
+        hasPtr = false;
+        for w in &flat.words { if w = "ptr" { hasPtr = true; }; };
+        if hasPtr {
+            return "{ ".then(joinWith(", ", &flat.words)).then(" }");
+        };
     };
     return "[".then(showInt(slots)).then(" x i64]");
+};
+
+fn regAggregateText(cx: &Ctx, t: &Type) -> String ~ {
+    return regAggregateTextOf(&cx.types, t);
 };
 
 fn cloneTakesPtr(cx: &Ctx, name: &String) -> Bool ~ {
