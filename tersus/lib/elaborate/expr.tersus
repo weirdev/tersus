@@ -1447,7 +1447,7 @@ fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
         owner = firstText(&st.names);
     };
     if size(owner.bytes) = 0 {
-        return typeError(st, "thread spawn requires a callable implementing FnOnce() -> T");
+        return typeError(st, "thread spawn requires a callable implementing Fn(self) -> T");
     };
     traitName = "";
     for e in HashMap::entries(&st.traitFns) {
@@ -1464,7 +1464,7 @@ fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
         };
     };
     if size(traitName.bytes) = 0 {
-        return typeError(st, "intrinsic::spawnTask requires a callable implementing FnOnce() -> T");
+        return typeError(st, "intrinsic::spawnTask requires a callable implementing Fn(self) -> T");
     };
     calleeName = implFunctionName(&owner, &traitName, "call");
     st = callResolved(st, clone(calleeName), inferred0);
@@ -2092,7 +2092,7 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
         ctorCall = st.nid;
         st = namedTy(st, clone(sysType), []);
         sysReceiver = TE { node: ctorCall, types: [st.ty] };
-        st = inferDotArgs(st, sysReceiver, args);
+        st = inferDotArgs(st, sysReceiver, args, false);
         if st.status != 0 { return st; };
         inferred = clone(st.tes);
         sysFnName = implFunctionName(&sysType, &allocTrait, &method);
@@ -2272,7 +2272,7 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
             st = checkCallWrites(st, receiver.node);
             if st.status != 0 { return st; };
         };
-        st = inferDotArgs(st, receiver, args);
+        st = inferDotArgs(st, receiver, args, false);
         if st.status != 0 { return st; };
         inferred = clone(st.tes);
         index = HashMap::lookup(&st.methods, &method, 0 - 1);
@@ -2305,7 +2305,7 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
         st = checkCallWrites(st, receiver.node);
         if st.status != 0 { return st; };
     };
-    st = inferDotArgs(st, receiver, args);
+    st = inferDotArgs(st, receiver, args, HashMap::contains(&st.templates, &name));
     if st.status != 0 { return st; };
     inferred = clone(st.tes);
     if size(ownedParameter(&owner).bytes) > 0 { st = throughTraitMethod(st, callNode, &owner, &method, args); };
@@ -2316,13 +2316,18 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     return callResolved(st, name, &inferred);
 };
 
-fn inferDotArgs(st: St, receiver: TE, args: &List<Int>) -> St ~ {
+fn inferDotArgs(st: St, receiver: TE, args: &List<Int>, deferClosures: Bool) -> St ~ {
     inferred = [receiver];
     i = 1;
     while i < size(args) [{ affirm i >= 0; }] ~ {
-        st = inferExpr(st, get(args, i));
-        if st.status != 0 { return st; };
-        inferred.push(clone(st.te));
+        ai = get(args, i);
+        if deferClosures && isClosureExpr(&st, ai) {
+            inferred.push(TE { node: ai, types: [] });
+        } else {
+            st = inferExpr(st, ai);
+            if st.status != 0 { return st; };
+            inferred.push(clone(st.te));
+        };
         i = i + 1;
     };
     return St { tes: inferred, ..st };
@@ -2544,13 +2549,37 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         return callResolved(st, implFn, &inferred);
     };
     if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
-        st = inferAll(st, args);
-        if st.status != 0 { return st; };
-        inferred = clone(st.tes);
-        ats = typesHeads(&inferred);
-        st = resolveAssociatedForArgs(st, &path, &function, &ats);
-        if st.status != 0 { return st; };
-        assocFn = firstText(&st.names);
+        hasClosure = false;
+        for a in args { if isClosureExpr(&st, a) { hasClosure = true; }; };
+        assocFn = "";
+        inferred = [];
+        if hasClosure {
+            st = resolveAssociated(st, &path, &function);
+            if st.status != 0 { return st; };
+            assocFn = firstText(&st.names);
+            if HashMap::contains(&st.templates, &assocFn) {
+                for a in args {
+                    if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
+                    else {
+                        st = inferExpr(st, a);
+                        if st.status != 0 { return st; };
+                        inferred.push(clone(st.te));
+                    };
+                };
+            } else {
+                st = inferAll(st, args);
+                if st.status != 0 { return st; };
+                inferred = clone(st.tes);
+            };
+        } else {
+            st = inferAll(st, args);
+            if st.status != 0 { return st; };
+            inferred = clone(st.tes);
+            ats = typesHeads(&inferred);
+            st = resolveAssociatedForArgs(st, &path, &function, &ats);
+            if st.status != 0 { return st; };
+            assocFn = firstText(&st.names);
+        };
         if isLocalAllocatorOp(&assocFn) {
             raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
             return callLocalAllocatorScoped(st, assocFn, raw0, &inferred);
@@ -3058,9 +3087,7 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
                 st = emitBuiltinCall(st, "BorrowOf", &oneArg);
                 recvNode = st.nid;
             } else if recvKind = 11 {
-                oneArg = [recvNode];
-                st = emitBuiltinCall(st, "BorrowMutOf", &oneArg);
-                recvNode = st.nid;
+                return typeError(st, "this closure takes &mut self: call it as (&mut c)(...)");
             } else {
                 oneArg = [recvNode];
                 st = emitBuiltinCall(st, "DerefOf", &oneArg);
