@@ -1,6 +1,6 @@
 # Async and await foundations (design)
 
-> **Status: Step 28a + `std::async` concurrency stdlib implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (`lib/std/async/*.tersus`), `examples/futures.tersus`, `examples/async_verified_ledger.tersus`, and `tests/corpus/{future,async_core,async_locks,async_channel,async_proofs}.tests` are implemented with zero assumptions. Step 28b–e (`async fn` / `.await` syntax and `MirCoroutine` lowering) remains future work.
+> **Status: Steps 28a, `std::async` concurrency stdlib, and Step 28b (`async fn` + prefix `await`) implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (`lib/std/async/*.tersus`), `async fn` + prefix `await` (`lib/elaborate/asyncfn.tersus`, `lib/elaborate/lowercoroutine.tersus`), `examples/{futures,async_await,async_verified_ledger}.tersus`, and `tests/corpus/{future,async_await,async_core,async_locks,async_channel,async_proofs}.tests` are implemented with zero assumptions. `async { ... }` / `async move { ... }` blocks and generic `async fn` remain follow-up work.
 
 ## The idea
 

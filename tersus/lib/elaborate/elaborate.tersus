@@ -1,8 +1,9 @@
 import std::core::types { Option };
 import data::arena::arena { remapNode, reorderArena };
-import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptName, AstProgram, AstStatement, printAst };
+import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptName, AstOptTermination, AstProgram, AstStatement, AstTermination, printAst };
 import data::codec::codec { Parsed, Token, Type, catStrings, done, intAt, tokenize, isSuperTraitName, superTraitBase };
 import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRecords };
+import elaborate::asyncfn { attrsHaveAsync, preRegisterAsyncFn };
 import elaborate::builtintable { defaultBuiltinTable };
 import elaborate::builtins { loadBuiltins };
 import elaborate::check { checkStatements, fnSigOf, functionValue, localScopes, readAstAttrs, stmtOf };
@@ -411,15 +412,36 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
     gathered = HashMap::new();
     for s in stmts {
         stmt = stmtOf(st, s);
-        if stmt is AstStatement::AttrDef { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        isAsync = false;
+        if stmt is AstStatement::AttrDef {
+            ad = stmt as AstStatement::AttrDef;
+            isAsync = attrsHaveAsync(&st.nodes, ad.attrs);
+            stmt = stmtOf(st, ad.s);
+        };
         if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             v = functionValue(st, a.e);
             name = nameText(&st.nodes, a.n);
             if v >= 0 && !isClosureValue(&st, v) && !HashMap::contains(&st.stdNames, &name) && !HashMap::contains(&st.ghostNames, &name) {
-                value = nativeFn(&st.nodes, v);
-                sd = sigData(&st.nodes, value.sig); st = functionTypeFrom(st, &sd);
-                gathered.insert(name, st.ty);
+                if isAsync {
+                    value = nativeFn(&st.nodes, v);
+                    st = fnSigOf(st, value.ps, value.sig);
+                    if st.status != 0 { return st; };
+                    fs = clone(st.fnSig);
+                    div = false;
+                    tn = nodeIn(&st.nodes, value.term);
+                    if tn is AstNode::OptTermination && (tn as AstNode::OptTermination).value is AstOptTermination::SomeTermination {
+                        tv = nodeIn(&st.nodes, ((tn as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t);
+                        if tv is AstNode::Termination && (tv as AstNode::Termination).value is AstTermination::MayDiverge { div = true; };
+                    };
+                    st = preRegisterAsyncFn(st, clone(name), &fs, div);
+                    if st.status != 0 { return st; };
+                    gathered.insert(name, HashMap::lookup(&st.fns, &name, 0));
+                } else {
+                    value = nativeFn(&st.nodes, v);
+                    sd = sigData(&st.nodes, value.sig); st = functionTypeFrom(st, &sd);
+                    gathered.insert(name, st.ty);
+                };
             };
         };
     };
@@ -579,7 +601,7 @@ fn unitMetaOf(st: &St) -> UnitMeta ~ {
 };
 
 fn unitAnswer(st: &St, out: AstProgram, iface: AstProgram, facts: AstProgram, extracting: Bool) -> Answer ~ {
-    storage = [protocolName(st, "List"), protocolName(st, "Box"), protocolName(st, "Copy")];
+    storage = [protocolName(st, "List"), protocolName(st, "Box"), protocolName(st, "Copy"), protocolName(st, "Future"), protocolName(st, "Poll"), protocolName(st, "Context")];
     return Answer { status: st.status, msg: clone(st.msg), out: out, iface: iface, facts: facts, extracting: extracting, storage: storage, templateFacts: clone(st.templateFacts), ordinaryFrames: clone(st.ordinaryFrames), unitKey: clone(st.unitKey), unitMeta: unitMetaOf(st), lowered: 0, mir: noMir("") };
 };
 

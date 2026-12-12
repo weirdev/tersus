@@ -1,0 +1,216 @@
+import data::ast::ast { AstArg, AstArgs, AstAttr, AstField, AstFields, AstNode, AstStatement, AstValidations };
+import data::codec::codec { catStrings };
+import elaborate::out { emit, emitName, emitNames, emitType, emitTypes, emitVar };
+import elaborate::records { listItems, nameText, nativeFn, nodeIn };
+import elaborate::refs { putRefResult };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, ImplArgs, St, TE, Ty, addTy, argAt, fnTy, indexIn, kindOf, namedTy, notModelled, nth, protocolName, render, resolve, structGenericWith, tyAt, typeError, zonk };
+
+fn asyncNoFacts() -> List<String> ~ { return ["", "", "", "", "", "", ""]; };
+
+fn asyncSanitizeName(name: &String) -> String ~ {
+    out = [];
+    for b in &name.bytes {
+        c = toInt(b);
+        if c = 60 || c = 62 || c = 58 || c = 32 {
+            out.push(toByte(36));
+        } else {
+            out.push(b);
+        };
+    };
+    return String { bytes: out };
+};
+
+fn asyncFutureName(name: &String) -> String ~ { return catStrings(asyncSanitizeName(name), "$Future"); };
+
+fn asyncStateName(name: &String) -> String ~ { return catStrings(asyncSanitizeName(name), "$State"); };
+
+fn asyncPairKey(a: &String, b: &String) -> (String, String) ~ { return (clone(*a), clone(*b)); };
+
+fn asyncImplFnName(owner: &String, traitName: &String, method: &String) -> String ~ {
+    return catStrings(catStrings(catStrings(catStrings("<", clone(*owner)), " as "), clone(*traitName)), catStrings(">::", clone(*method)));
+};
+
+fn allFalseFlags(n: Int) -> List<Bool> ~ {
+    out = [];
+    if n <= 0 { return out; };
+    for i in 0..n { out.push(false); };
+    return out;
+};
+
+fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
+    if attrsNode < 0 { return false; };
+    for id in listItems(nodes, attrsNode) {
+        nd = nodeIn(nodes, id);
+        if nd is AstNode::Attr {
+            if nameText(nodes, (nd as AstNode::Attr).value.n) = "$async" { return true; };
+        };
+    };
+    return false;
+};
+
+fn isAsyncDecl(st: &St, name: &String) -> Bool ~ {
+    if size(name.bytes) = 0 { return false; };
+    attrs = HashMap::lookup(&st.declAttrs, name, []);
+    for a in &attrs {
+        if a.name = "$async" { return true; };
+    };
+    return false;
+};
+
+fn emitPrivateFields(st: St, names: &List<String>, tys: &List<Int>) -> St ~ {
+    fieldNodes = [];
+    i = 0;
+    while i < size(names) && i < size(tys) [{ affirm i >= 0; }] shrinks size(names) - i {
+        st = emitName(st, clone(get(names, i)));
+        fnNode = st.nid;
+        st = emitType(st, get(tys, i));
+        ftNode = st.nid;
+        st = emit(st, AstNode::Field { value: AstField { n: fnNode, ty: ftNode, isPub: false } });
+        fieldNodes.push(st.nid);
+        i = i + 1;
+    };
+    st = emit(st, AstNode::Fields { value: AstFields::End });
+    tail = st.nid;
+    j = size(fieldNodes) - 1;
+    while j >= 0 [{ affirm j < size(fieldNodes); }] shrinks j + 1 {
+        st = emit(st, AstNode::Fields { value: AstFields::Cons { head: get(&fieldNodes, j), tail: tail } });
+        tail = st.nid;
+        j = j - 1;
+    };
+    return st;
+};
+
+// Pre-registers the sealed `<fn>$Future` struct, its `impl Future<R>`, its `poll` signature,
+// and `<fn>`'s external return type `<fn>$Future` (with `from` loans for any `&T` params).
+// Leaves the emitted `AstStatement::StructDef` node id in `st.nid` with zero new fields on `St`.
+fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ {
+    futName = asyncFutureName(&name);
+    futureProto = protocolName(&st, "Future");
+    pollProto = protocolName(&st, "Poll");
+    if size(pollProto.bytes) = 0 && HashMap::contains(&st.generics, "std$task$task$Poll") { pollProto = "std$task$task$Poll"; };
+    ctxProto = protocolName(&st, "Context");
+    if size(ctxProto.bytes) = 0 && HashMap::contains(&st.types, "std$task$task$Context") { ctxProto = "std$task$task$Context"; };
+    if size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0 || size(ctxProto.bytes) = 0 {
+        return typeError(st, "async fn requires std::future::Future, std::task::Poll, and std::task::Context");
+    };
+    if size(fs.sizes) > 0 || size(fs.types) > 0 {
+        return typeError(st, "generic async fn is not supported yet in this step");
+    };
+    refParams = [];
+    refParamTys = [];
+    i = 0;
+    while i < size(fs.params) && i < size(fs.ptys) [{ affirm i >= 0; }] shrinks size(fs.params) - i {
+        pt = get(&fs.ptys, i);
+        pk = kindOf(&st, pt);
+        if pk = 11 {
+            return typeError(st, "async fn cannot take &mut parameters yet; pass owned values or &T borrows");
+        };
+        if pk = 10 {
+            refParams.push(clone(get(&fs.params, i)));
+            refParamTys.push(pt);
+        };
+        i = i + 1;
+    };
+    stateName = asyncStateName(&name);
+    pollName = asyncImplFnName(&futName, &futureProto, "poll");
+    outputTy = fs.rty;
+
+    st = namedTy(st, clone(stateName), []);
+    stateTy = st.ty;
+    fNames = [];
+    fTys = [];
+    j = 0;
+    while j < size(refParams) && j < size(refParamTys) [{ affirm j >= 0; }] shrinks size(refParams) - j {
+        fNames.push(clone(get(&refParams, j)));
+        fTys.push(get(&refParamTys, j));
+        j = j + 1;
+    };
+    fNames.push("state");
+    fTys.push(stateTy);
+
+    st = emitName(st, clone(futName));
+    futNameNode = st.nid;
+    noParams = [];
+    st = emitNames(st, &noParams);
+    psNode = st.nid;
+    st = emitPrivateFields(st, &fNames, &fTys);
+    fsNode = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    vsNode = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::StructDef { n: futNameNode, ps: psNode, fs: fsNode, vs: vsNode } });
+    structNode = st.nid;
+
+    if HashMap::contains(&st.types, &futName) {
+        return St { nid: structNode, ..st };
+    };
+
+    doneCtor = catStrings(clone(stateName), "::Done");
+    st.types.insert(clone(stateName), [clone(doneCtor)]);
+    st.ctors.insert(doneCtor, CtorInfo { owner: clone(stateName), ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false });
+    st.ownTypes.insert(clone(stateName));
+    st.wireOwnership.insert(clone(stateName), asyncNoFacts());
+
+    st = namedTy(st, clone(futName), []);
+    futTy = st.ty;
+    st = St { storeCache: HashMap::new(), ..st };
+    st.types.insert(clone(futName), [clone(futName)]);
+    st.ctors.insert(clone(futName), CtorInfo { owner: clone(futName), ownerTy: 0 - 1, names: clone(fNames), types: clone(fTys), pubFlags: allFalseFlags(size(&fNames)), imported: false });
+    st.ownTypes.insert(clone(futName));
+    st.wireOwnership.insert(clone(futName), asyncNoFacts());
+
+    st = emitType(st, futTy);
+    futTyNode = st.nid;
+    st = emitType(st, outputTy);
+    outTyNode = st.nid;
+    st = emit(st, AstNode::Arg { value: AstArg::ArgType { t: outTyNode } });
+    outArgNode = st.nid;
+    st = emit(st, AstNode::Args { value: AstArgs::End });
+    st = emit(st, AstNode::Args { value: AstArgs::Cons { head: outArgNode, tail: st.nid } });
+    outArgsNode = st.nid;
+    st.impls.insert(asyncPairKey(&futureProto, &futName));
+    st.implArgs.insert(asyncPairKey(&futureProto, &futName), ImplArgs { ty: futTy, args: [outputTy], tyNode: futTyNode, argsNode: outArgsNode });
+    assocK = catStrings(clone(futName), " poll");
+    existingAssoc = HashMap::lookup(&st.assoc, &assocK, []);
+    if indexIn(&existingAssoc, &futureProto) < 0 { existingAssoc.push(clone(futureProto)); };
+    st.assoc.insert(assocK, existingAssoc);
+
+    st = addTy(st, Ty { kind: 11, name: "", args: [futTy], n: 0, flag: false, sizes: [], types: [] });
+    selfMutTy = st.ty;
+    st = namedTy(st, clone(ctxProto), []);
+    ctxTy = st.ty;
+    st = addTy(st, Ty { kind: 11, name: "", args: [ctxTy], n: 0, flag: false, sizes: [], types: [] });
+    ctxMutTy = st.ty;
+    st = namedTy(st, clone(pollProto), [outputTy]);
+    pollRetTy = st.ty;
+    st = fnTy(st, [selfMutTy, ctxMutTy], pollRetTy);
+    pollFnTy = st.ty;
+    checkName = catStrings(catStrings(catStrings(clone(futureProto), " for "), clone(futName)), "::poll");
+    st.fns.insert(clone(checkName), pollFnTy);
+    st.derivedFns.push(clone(checkName));
+    st.fns.insert(clone(pollName), pollFnTy);
+    st.derivedFns.push(clone(pollName));
+    st.defState.traitImplFns.insert(clone(pollName));
+    st.defState.fnOwnerName.insert(clone(pollName), clone(futName));
+    st.defState.fnTraitName.insert(clone(pollName), clone(futureProto));
+    st.defState.fnTargetName.insert(clone(pollName), catStrings(clone(futureProto), "::poll"));
+    st.defState.traitWrappers.insert(clone(checkName));
+    st.defState.fnOwnerName.insert(clone(checkName), clone(futName));
+    st.defState.fnTraitName.insert(clone(checkName), clone(futureProto));
+    st.defState.fnTargetName.insert(clone(checkName), clone(pollName));
+
+    st = fnTy(st, clone(fs.ptys), futTy);
+    extFnTy = st.ty;
+    st.fns.insert(clone(name), extFnTy);
+    if size(refParams) > 0 {
+        st = putRefResult(st, clone(name), clone(fs.params), clone(refParams));
+    };
+
+    existingAttrs = HashMap::lookup(&st.declAttrs, &name, []);
+    hasMark = false;
+    for a in &existingAttrs { if a.name = "$async" { hasMark = true; }; };
+    if !hasMark {
+        existingAttrs.push(DeclAttr { name: "$async", argKind: 0, arg: "" });
+        st.declAttrs.insert(clone(name), existingAttrs);
+    };
+    return St { nid: structNode, ..st };
+};
