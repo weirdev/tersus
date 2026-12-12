@@ -61,7 +61,7 @@ impl<T> Poll<T> {
 
 // Free function so closure arguments infer parameter types from the bound
 // (matching `hashMapForEach` / `hashMapFold` in `LANGUAGE.md`).
-fn pollMap<T, U, F: FnOnce(T) -> U>(p: Poll<T>, f: F) -> Poll<U> {
+fn pollMap<T, U, F: Fn(self, T) -> U>(p: Poll<T>, f: F) -> Poll<U> {
     return match p {
         Poll::Ready { value: v } => Poll::Ready { value: f(v) },
         Poll::Pending => Poll::Pending,
@@ -186,7 +186,7 @@ Omitting `writes(...)` on `trait Future<T>` defaults to `writes(self, cx)`, lett
 
 - **`Ready<T>` and `ready(value)`**: wraps `value: Option<T>`. First poll uses `mem::replace(&mut (*self).value, Option::None)` to move `v` out with zero cloning and zero heap allocation, returning `Poll::Ready { value: v }`; subsequent polls see `Option::None` and return `Poll::Pending`.
 - **`Pending<T>` and `pending()`**: empty generic struct `struct Pending<T> { };` whose `poll` always returns `Poll::Pending`.
-- **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: FnMut(&mut Context) -> Poll<T>` closure as a `Future<T>`.
+- **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: Fn(&mut self, &mut Context) -> Poll<T>` closure as a `Future<T>`.
 - **`pollOnce<T, F: Future<T>>(f: &mut F, cx: &mut Context) -> Poll<T>`**: single non-blocking poll step (terminating, usable from non-`~` callers and tests).
 - **`blockOn<T, F: Future<T>>(f: F) -> T ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped.
 
