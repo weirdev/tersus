@@ -597,7 +597,7 @@ fn total() -> Int {
 | `Uninit::take(u)` | `filled(u)` | what it holds, moved out (`u` is used) |
 | `Uninit::discard(u)` | `filled(u) = false` | `0`; an empty one is used up |
 
-`filled(u)` and `at(u)` say what the validator knows of one. `array(n, Uninit::empty())` and `Array::uninit(n)` (a Box of an array of `n` empty slots) are arrays of them. An `Uninit` of a value that owns nothing (an `Int`, a struct of them) is copied as its bits; one of a value that owns something (a list) is linear, since nothing frees what it holds but taking it out, and so it is in no array. An `Uninit` is not compared. Natively an `Uninit<T>` is a `T`, and an empty one its words cleared; `eval` keeps an empty one as no value, and reports a read of it.
+`filled(u)` and `at(u)` say what the validator knows of one. `array(n, Uninit::empty())` and `BoxSlice::filled(n, Uninit::empty())` are arrays/slices of them. An `Uninit` of a value that owns nothing (an `Int`, a struct of them) is copied as its bits; one of a value that owns something (a list) is linear, since nothing frees what it holds but taking it out, and so it is in no array. An `Uninit` is not compared. Natively an `Uninit<T>` is a `T`, and an empty one its words cleared; `eval` keeps an empty one as no value, and reports a read of it.
 
 `replace(a, i, x)` moves `x` into element `i` of a list or an array and moves out the previous element as `(set(a, i, x), get(a, i))` without requiring `Clone`.
 
@@ -986,7 +986,7 @@ The standard library seeds these builtin functions:
 - `push(&mut list, x)` / `list.push(x)`: appends `x` to `list` in place and returns `0`. Free-function calls require an explicit `&mut` borrow (or an incoming `&mut` parameter); method syntax `list.push(x)` borrows the receiver mutably automatically.
 - `pop(&mut list)` / `list.pop()`: drops the last element of `list` in place and returns `0`. The list must not be empty (`Could not prove: size(list) > 0` otherwise); the remaining elements stay in their places. There is no `pop` of an array, whose size never changes.
 - **Methods.** The functions of a list can be written as methods: `l.push(x)`, `l.pop()`, `l.size()`, `l.get(i)`, `l.set(i, x)`, `l.first()`, `l.last()` are `push(&mut l, x)`, `pop(&mut l)`, `size(&l)`, `get(&l, i)`, `set(&mut l, i, x)`, `first(&l)`, `last(&l)`, and `size`, `first`, `last`, `get` and `set` are methods of an array and of a Box of an array too (`examples/list_methods.tersus`). A list literal is not given a method (`[1, 2].size()` does not parse): name it first.
-- `set(&mut seq, index, x)` / `seq.set(index, x)`: replaces the element at `index` of a `List<T>`, `Array<T, n>`, or `Box<Array<T>>` in place and returns `0`. The index must satisfy `0 <= index < size(seq)`.
+- `set(&mut seq, index, x)` / `seq.set(index, x)`: replaces the element at `index` of a `List<T>`, `Array<T, n>`, or `BoxSlice<T>` in place and returns `0`. The index must satisfy `0 <= index < size(seq)`.
 - `array(n, x)`: returns an array of `n` copies of `x`, an `Array<T, n>`. The size is a constant that is not negative (see Arrays).
 - `#[1, 2, 3]`: an array written out, the elements being literals, an `Array<Int, 3>`.
 - `+` and `-`: integer arithmetic.
@@ -1605,7 +1605,7 @@ return *r;   // 10; ys cannot be assigned or moved while r is live
 
 - **`from` names the parameters the result may be from** (`from xs`, or `from (a, b)` when the body chooses between them). With exactly one reference parameter it may be left out; with several it is required. Every place the function returns has to be of one of them: returning a reference to a local is refused. With several candidates, all of them are frozen while the result is live, since which one it is is the callee's choice.
 - **In a contract, `return` is what the reference is to** (`*return` is the same thing written as a place), so a promise about the result is a promise about the caller's place.
-- A reference result is a local like any other reference: it can be read through, given on to a lent parameter, and returned by another function whose `from` it satisfies. An update reference (`&mut T`) can be returned too (`-> &mut T from xs`), and the caller may then assign through it. The origin of a result may come through a trait method (`Trait::getr(...)` uses the trait's own `from`). Indirect calls with reference results are not validated because `fn` types do not carry `from`. It cannot be returned by the program. Native code returns a reference as the address of the place, since a borrowed parameter is passed by address. `&b` for a Box borrows its owning handle; `&*b` borrows its payload. Sized non-array payload borrows work in native code, including a Box field or list element reached without an intermediate Box traversal. Native storage does not yet provide a borrowed whole-array view through a Box; cloning its unboxed sized array retains the owning whole-array materialization. A reference to an unsized value (`&Array<T>`, made by borrowing through a `Box`, as in `&*b` for `b: Box<Array<Int>>`) works in the interpreter — its size is the size of what it is to — but native code does not carry the size with the address yet and refuses it.
+- A reference result is a local like any other reference: it can be read through, given on to a lent parameter, and returned by another function whose `from` it satisfies. An update reference (`&mut T`) can be returned too (`-> &mut T from xs`), and the caller may then assign through it. The origin of a result may come through a trait method (`Trait::getr(...)` uses the trait's own `from`). Indirect calls with reference results are not validated because `fn` types do not carry `from`. It cannot be returned by the program. Native code returns a reference as the address of the place, since a borrowed parameter is passed by address. `&b` for a Box borrows its owning handle; `&*b` borrows its payload. Sized non-array payload borrows work in native code, including a Box field or list element reached without an intermediate Box traversal. Native storage does not yet provide a borrowed whole-array view through a Box; cloning its unboxed sized array retains the owning whole-array materialization. For runtime-sized heap buffers, use `BoxSlice<T>` (`std::slice::BoxSlice`, in the prelude) instead of an unsized array.
 
 #### Holding references in a struct
 
@@ -1662,7 +1662,7 @@ ys = clone(xs);          // a copy, which has the value of xs and shares nothing
 - **A use of a moved value is an error**, along any path to it: after an `if` that moves it in one branch, and in the next iteration of a loop that moves it (`x was moved at line 5:9 and cannot be used again`). Assigning the variable gives it a value again, so `xs = push(xs, 1);` moves `xs` into `push` and gives the result back. A field can be moved out of a struct while the others are kept (`a = p.name;`), and the struct as a whole cannot be used after that.
 - **A part of a value that is read is not a move.** `get(rows, i)`, `first`, `last`, a field, the contents of a `Box`, and the value a `match` or `for` is over are *views* of the value they come from: `size(get(rows, i))`, `row = get(rows, i)` followed by reads of `row`, and `for x in xs { total = total + size(x); }` move and copy nothing. Taking a view for itself is the move that is an error: `get(rows, i)` cannot be moved out of `rows`, which still holds it (`cannot move row (rows[..]) out of a list, which still holds it: write clone(row)`), and a field of a value that is lent cannot be moved out of it (`p.name is lent (&T)`). Write `clone(get(rows, i))`, `clone(p.name)`. These calls lend a stable original place to `Clone`, without first cloning the element or field into a temporary. Each element or field's custom `Clone` runs once on that path, including in a derived impl. Pure index expressions, including conditional and match indexes, keep this borrowed path. For other indexes on an owned List or Array, the checker clones the earlier collection before evaluating the index, then clones the selected element. This preserves the earlier snapshot if the index changes the original collection. Indexes in a borrowed path are captured from left to right as each is evaluated. A terminal Box-valued field can be lent as a Box. For a non-array payload with a lent Clone implementation, `clone(Box::unbox(place))` lends the pointee of a stable Box place through the existing `&*place` borrow, without consuming the source Box or cloning it first; recursive derived Clone and the library's Box Clone therefore visit each recursive child once. Sized boxed arrays retain whole-array materialization: native storage represents their elements as a List, not a Box slot containing an inline array. Their terminal Box handles can still be lent as handles. Other Box-traversing clone expressions retain the ordinary materialization path; optimizing those is outside this change. A named intermediate (`tmp = get(rows, i); copy = clone(tmp);`) retains the usual view materialization rules, and two explicit `clone` calls still make two clones. Incidental native copies are not additional logical `clone` operations: removing their extra custom-Clone callbacks from a directly cloned place corrects native behavior to match the documented view behavior and the interpreter. A variant field still requires proof of its variant. A user function named `get` remains a function call, not an indexed place; its result is evaluated before cloning. `clone(r)` copies a reference, while `clone(*r)` clones the value it refers to.
 - **A struct update from a value that is still wanted** says `..clone(base)`: `P { n: p.n + 1, ..clone(p) }` clones the fields that are not given, one by one, and not the whole of `p`. It needs those fields to be Clone, not `P`. A base that is not a clone moves the fields that are not given.
-- **`array(n, x)` and `Array::boxed(n, x)`** make `n` copies of `x`, so `x` is moved into them and its type has to be Clone.
+- **`array(n, x)` and `BoxSlice::filled(n, x)`** make `n` copies of `x`, so `x` is moved into them and its type has to be Clone.
 - **Type parameters.** `clone(x)` of a value of a type made of a type parameter needs the parameter bounded by `Clone` (or `Copy`, since a Copy type is Clone), in any function: one without bounds clones no value of a type parameter (`twice clones a T, and its bounds do not say T: Clone`, see Type parameters), and `array(n, x)` of one, which makes copies of it, needs the bound too. With the bound, `fn twice<T: Clone>(x: T) -> List<T>` is made for each type it is called with, as any function with a bound is (see Bounded types), so its `clone` is the type's own `Clone`, and a call with a type that is not Clone is refused (`twice needs T to implement Clone, and S does not`). The copies the compiler makes for its own reasons, which the program does not write (of a part of a value it reads, of a value whose type is made of a type parameter in a function without bounds, and the element copies of the native list and Box helpers in `lib/std/lists/lists.tersus`), need no bound: in native code they are made by the `Clone` impl of the type the value turns out to have, when it has one (the impl has to give `return = self`, so the copy has the value of the value either way), and by a copy of the words and of what the fields and elements hold when it does not, and a copy inside that impl of a value of its own type is the copy it is made of, not the impl called again.
 - **What the check does not see.** Native code may still make a copy for a view that is only read, when the original changes before the view is used, and a `for` loop over a variable that is used again after it is given a copy of the list (`for x in clone(xs)` says so, and `for i in 0..size(xs)` with `get(xs, i)` makes none). That is a cost and not a meaning: values do not change, and the copy shares nothing with the original.
 
@@ -2000,30 +2000,30 @@ dot(x, x);                   // fine
 
 See `examples/arrays.tersus`. Natively an array is `N` 8-byte words in the slot of its local (an element that is an array is its words, in line), an array given to a function is its address and the function copies it, and an array that a function returns is written into room the caller gives it. A result is printed as a list is, `[0, 9, 0, 0]`.
 
-The size can be written `?`, or left out (`Array<Int>` is `Array<Int, ?>`), for an array whose size the type does not say. Such an array is *unsized*: it is not a value of its own, and can only be used behind a pointer that carries the size. The pointer is `Box`: `Box<Array<Int>>` is the address of the elements and how many there are, and it is the type of an array on the heap whose size the program works out.
+Fixed-size arrays always require a size (`Array<T, N>`); unsized `Array<T>` and `Array<T, ?>` are not part of the language. For a fixed-length heap-allocated buffer whose length is decided at runtime, use `BoxSlice<T>` (in `std::slice` and re-exported in the prelude):
 
 ```tersus
-fn total(a: Box<Array<Int>>) -> Int [{ define s = size(a); affirm s >= 0; }] [{ }] {
+fn total(a: &BoxSlice<Int>) -> Int [{ }] [{ }] {
     sum = 0;
     i = 0;
-    while i < size(a) [{ affirm i >= 0; affirm i <= size(a); }] shrinks size(a) - i {
-        sum = sum + get(a, i);
+    while i < a.len [{ affirm i >= 0; affirm i <= a.len; }] shrinks a.len - i {
+        sum = sum + *a.atRef(i);
         i = i + 1;
     };
     return sum;
 };
 
 n = 3 + 2;
-five = Array::boxed(n, 2);          // n is any Int that is not negative: Box<Array<Int>>
-fixed = Box::new(#[1, 2, 3, 4]);    // Box<Array<Int, 4>>: the size is in the type
-return total(five) + total(fixed);  // 20
+five = BoxSlice::filled(n, 2);              // n is any Int >= 0: BoxSlice<Int>
+fixed = BoxSlice::fromArray(#[1, 2, 3, 4]); // convert Array<Int, 4> -> BoxSlice<Int>
+return total(&five) + total(&fixed);        // 20
 ```
 
-- **`Array::boxed(n, x)`** makes `n` copies of `x` on the heap, with an `n` that the program works out (`array(n, x)` needs a constant, since it is held inline). It has the contract of `array`: `n` must not be negative, the size is `n`, and every element is `x`. It is written as a call and cannot be used as a value.
-- **`Array::empty()`** is the Box of an array of no elements (`size` 0), of the element type that the program decides: no element is needed, since there is none. It is how an empty list is made without a value of its type, and is written as a call.
-- **A Box of an array of a size is a Box of an array of any size where one is wanted** (`Box<Array<Int, 4>>` is given to a parameter of type `Box<Array<Int>>`): the unsizing conversion, which keeps the value and makes the size part of the Box. It is made where a value is given to something that has a type: an argument, a field of a struct or enum, a returned value, and a variable that already has the type. It does not go the other way (`Box<Array<Int>>` is not a `Box<Array<Int, 3>>`), since the size is then only known when the program runs.
-- **What the validator knows.** A `Box<Array<T, N>>` has the size `N` from its type, as an array has, and the size carried by a `Box<Array<T>>` is the `size` of it, so a function over any size says what it needs of it in a contract (`get(a, 0)` needs `size(a) > 0`) and the caller proves it.
-- **What it holds.** The elements are any value that has a size, as for any array.
+- **`BoxSlice::filled(n, x)`** makes `n` copies of `x` on the heap (`T: Clone`), with `n >= 0` decided at runtime (`return.len = n` and every element equals `x`).
+- **`BoxSlice::empty()`** creates an empty `BoxSlice<T>` (`return.len = 0`) with no `Clone` bound or element value required.
+- **`BoxSlice::fromArray(a)`** / **`BoxSlice::fromList(xs)`** (and `From<Array<T, n>>`, `From<List<T>>`) construct a `BoxSlice<T>` from an array or list; `s.intoList()` unwraps it back to `List<T>`, and `s.asRef()` borrows `&List<T>`.
+- **`BoxSlice<T>` implements `Sequence<T>`, `Clone`, and `Eq`**, and exposes a verified `pub len: Int` field (`len = size(data)` and `len >= 0`), so struct invariants and contracts can reason directly about `s.len` and `s.atRef(i)` / `s.setAt(i, x)`.
+- **Fixed-size `Box<Array<T, N>>`** remains an ordinary `Box` holding a fixed-size array whose size `N` is part of its type.
 
 An array is a value like a number, so it can be a field of a struct or an enum and an element of a list (`examples/array_data.tersus`): `struct Image { id: Int, pixels: Array<Int, 4> }`, `enum Tile { Row { cells: Array<Int, 2> }, Block { id: Int, cells: Array<Int, 4> } }`, `List<Array<Int, 2>>`. Reading a field or an element gives a copy of the array, which the program can change without changing the struct or the list (`set` gives a new array), and a struct is updated around a new one with `..base`. The array's words are in line, in the struct (the variants of an enum are as wide as their fields) or one after another in the list, so no array is allocated apart.
 
@@ -2073,7 +2073,7 @@ return size(wrap(40)) + size(pick(false, push([], 1), push(push([], 2), 3)));   
 
 - **The arguments decide the types.** `wrap(40)` makes `T` an `Int`, the `T` of that `pick` a `List<Int>`; every use of `T` in the signature has to agree (`pick(true, 1, true)` is `argument 3 of pick: expected Int, got Bool`). A type that nothing decides, as `nil()` for `fn nil<T>() -> List<T>`, is an `Int`, as the element of `[]` is when nothing decides it. A call does not write the types, and a function with type parameters is called, not named (`h = wrap` is an error).
 - **The function knows nothing of `T`.** It is validated once, with `T` a type of its own: a value of it can be moved, borrowed, and kept in a list, an array or a `Box`, and `a + 1` for a `T` is an error, as are `a = b` (which needs `T: Eq`) and a copy of one. Contracts can speak of the values (`size(items)`, `get(items, 0)`) as usual.
-- **A copy of a `T` needs a bound.** `clone(x)` or `x.clone()` of a value whose type is or holds a type parameter (`T`, `List<T>`, `Pair<T>`), a struct update `..clone(base)` of one, and `array(n, x)` or `Array::boxed(n, x)` of a `T`, which make copies, need the parameter bounded by `Clone` (or `Copy`): `fn twice<T>(x: T) -> List<T> { return push(push([], clone(x)), x); }` is `twice clones a T, and its bounds do not say T: Clone`. With the bound, `fn twice<T: Clone>(x: T) -> List<T>` is a function with bounds (see Bounded types): its body is checked once against the bound, and it is made and validated for each list of types it is called with, which have to be Clone. The same holds for a function of an impl (`impl<T: Clone> Two<T> { ... }`, which can stand beside an `impl<T> Two<T>` for the functions that do not copy) and of an impl of a trait. A function nested in another cannot have bounds, so it copies no value of a type parameter. The copies the program does not write are not asked for a bound: native code's copy of a part of a value it reads, and the field-by-field copy that `impl<T> Clone for Pair<T> { };` gives a struct.
+- **A copy of a `T` needs a bound.** `clone(x)` or `x.clone()` of a value whose type is or holds a type parameter (`T`, `List<T>`, `Pair<T>`), a struct update `..clone(base)` of one, and `array(n, x)` or `BoxSlice::filled(n, x)` of a `T`, which make copies, need the parameter bounded by `Clone` (or `Copy`): `fn twice<T>(x: T) -> List<T> { return push(push([], clone(x)), x); }` is `twice clones a T, and its bounds do not say T: Clone`. With the bound, `fn twice<T: Clone>(x: T) -> List<T>` is a function with bounds (see Bounded types): its body is checked once against the bound, and it is made and validated for each list of types it is called with, which have to be Clone. The same holds for a function of an impl (`impl<T: Clone> Two<T> { ... }`, which can stand beside an `impl<T> Two<T>` for the functions that do not copy) and of an impl of a trait. A function nested in another cannot have bounds, so it copies no value of a type parameter. The copies the program does not write are not asked for a bound: native code's copy of a part of a value it reads, and the field-by-field copy that `impl<T> Clone for Pair<T> { };` gives a struct.
 - **A function that calls itself** gives each of its type parameters as it is, in any order, or a type that does not use them (`f(b, a, n - 1)`, `f(1, n - 1)`). `f(push([], a), n - 1)` is an error: native code has a copy of the function for each type, and a type that grows at each call would need one for each depth.
 - **A call ties the references it is given together.** The function may move a value of a `T` from one argument into a place another argument reaches, so at the call every holder an argument reaches through an update reference may hold any reference any argument lends or holds afterwards (Lent parameters, "A borrow ends at the last use of the reference").
 - **Not a function.** A type parameter is a type of value: `id(inc)` for a function `inc` is an error, since native code has no copy of a function for it.
@@ -2097,7 +2097,7 @@ fn swap<U>(p: &Pair<U>) -> Pair<U> {
 };
 
 struct Holder<T> {
-    items: Box<Array<T>>,
+    items: BoxSlice<T>,
     len: Int,
 };
 
@@ -2107,7 +2107,7 @@ return size(q.a);   // 2
 
 - **Each list of types and sizes is a struct of its own.** `Pair<Int>` and `Pair<Bool>` cannot be compared or given for each other (`argument 1 of f: expected Pair<Int>, got Pair<Bool>`), and the fields have the types (`field b of Pair<Int>: expected Int, got Bool`). A struct written with none (`fn f(p: Pair)`) is an error, as is a type that is a function.
 - **A function with type parameters takes any of them**: `swap(Pair<List<Int>> { ... })` makes `U` a `List<Int>`, as it does for a list (`MirMono` matches the types of the instance's arguments), and native code is made for each type, so a `Pair<List<Int>>` owns its lists and is moved, copied and freed as a struct with them.
-- **It is an ordinary struct otherwise**: held inline, read with `.`, updated with `..base`, held in a `Box`, a list or an array, compared, and printed as `Pair { a: ..., b: ... }`. It may hold itself in a `Box` or a list (`next: Box<Node<T>>`), not by value. A field can be a `Box<Array<T>>` and a contract can speak of it (`size(return.items) = n`), which is the shape of a list that is a library type.
+- **It is an ordinary struct otherwise**: held inline, read with `.`, updated with `..base`, held in a `Box`, a list or an array, compared, and printed as `Pair { a: ..., b: ... }`. It may hold itself in a `Box` or a list (`next: Box<Node<T>>`), not by value. A field can be a `BoxSlice<T>` and a contract can speak of it (`return.items.len = n`), which is the shape of a list that is a library type.
 - **Generic enums** take type and size parameters the same way structs do: `enum Poll<T> { Ready { value: T }, Pending };`, `enum Either<L, R> { Left { left: L }, Right { right: R } };`, `enum Fixed<T, n> { Full { data: Array<T, n> }, Empty };`, and `linear enum Resource<T> { Held { v: T }, Closed };`. Variants are constructed as `Poll::Ready { value: 42 }`, `Poll<Int>::Ready { value: 42 }`, `Poll::Pending`, or `Poll<Int>::Pending`, and matched, tested (`is`), and cast (`as`) with either `Poll::Ready`, `Poll<Int>::Ready`, or `Self::Ready` inside an `impl<T> Poll<T>`. Derived `impl<T: Clone> Clone`, `impl<T> Copy`, and `impl<T: Eq> Eq` work over all variants, and recursive generic enums are held through `Box<Tree<T>>`.
 - **What it cannot be yet**: a size of `?`, and a struct literal that leaves the types out (`Pair { a: 1, b: 2 }`): the types are written on struct literals. Their functions are written in an `impl<T>` (below).
 
@@ -2138,17 +2138,17 @@ return size(q.b);                             // 1
 
 ### A list written in Tersus
 
-The pieces above are enough to write a growable list as a library: a `Box` of an array that holds the elements, and the number in use, with an invariant that every function relies on and the trait of a sequence that it implements.
+The pieces above are enough to write a growable list as a library: a `BoxSlice<T>` that holds the elements, and the number in use, with an invariant that every function relies on and the trait of a sequence that it implements.
 
 ```
 struct Vec<T> {
-    data: Box<Array<T>>,
+    data: BoxSlice<T>,
     len: Int,
-} invariant [{ affirm len >= 0; affirm len <= size(data); affirm size(data) >= 1; }];
+} invariant [{ affirm len >= 0; affirm len <= data.len; affirm data.len >= 1; }];
 
-impl<T: Clone> Vec<T> {                          // Array::boxed copies the filler, and get clones an element out
+impl<T: Clone> Vec<T> {                          // BoxSlice::filled copies the filler, and get clones an element out
     fn new(filler: T) -> Self [{ }] [{ affirm return.len = 0; }] {
-        return Self { data: Array::boxed(4, filler), len: 0 };
+        return Self { data: BoxSlice::filled(4, filler), len: 0 };
     };
 };
 
@@ -2448,7 +2448,7 @@ use the compiler-owned unit contract described in [MIR.md](MIR.md).
 - **Box operations.** A scalar `Box<T>` has one runtime field, `addr`;
   `boxNew` and `boxUnbox` allocate and take its value. Its Drop impl drops the
   value and frees the slot. A Box of an array uses List storage:
-  `Array::boxed` calls `listFilled`, `Array::empty` calls `listNew`, and
+  `BoxSlice::filled` and `BoxSlice::empty` delegate to `List` storage, and
   boxing/unboxing an inline array moves its elements into/out of that storage.
 - **Names and linking.** Normal user compilation reserves `List`, `Box` and
   the native helper function names. Native linking also refuses a user/helper
@@ -2492,7 +2492,7 @@ return total(a) + total(Packet<1> { id: 1, body: #[10] });   // 13 + 11
 - **Each size is a type of its own.** `Packet<3>` and `Packet<2>` cannot be compared or given for each other (`argument 1 of first: expected Packet<3>, got Packet<2>`). The sizes are written in a type and in a literal (`Packet<3> { ... }`, `Packet<m> { ... }` in a function that has the size `m`), as many as the declaration has, each a number or a size of the function. A struct with sizes written with none (`fn f(p: Packet)`) or with `?` is an error.
 - **A function with sizes takes any of them.** `fn total<m>(p: Packet<m>)` is called with a `Packet<3>` and its `m` is 3, as it is for an array; the size is decided by the arguments.
 - **It is an ordinary struct otherwise**: held inline (a `Packet<4>` is the words of its fields), read with `.`, updated with `..base`, held in a `Box` or a list, compared, and printed as `Packet { id: 7, body: [1, 2, 3] }`. A struct with sizes may hold itself in a `Box` (`next: Box<L<n>>`), not by value.
-- **What it cannot be yet**: methods and traits for a concrete size specialization (`impl Packet<4>`), and a size of `?` (a struct whose last field has a size that a `Box` carries, as `Box<Array<T>>` does). Both structs and enums take type and size parameters (`struct Packet<T, n>`, `enum Fixed<T, n>`).
+- **What it cannot be yet**: methods and traits for a concrete size specialization (`impl Packet<4>`), and unsized fields (use `BoxSlice<T>` for a runtime-sized heap buffer). Both structs and enums take type and size parameters (`struct Packet<T, n>`, `enum Fixed<T, n>`).
 - **How it is made.** A struct with sizes is declared once and is a struct of its own, named by the sizes (`Packet<4>`), for each list that the program uses: the checker makes it the first time the name is looked at, the lowering declares the ones the program mentions (`completeInstances`), and a function with sizes is made for each size by `MirMono`, which renames the structs it uses with the sizes put in. The executor treats `Packet<n>` and `Packet<3>` as the one struct `Packet`.
 
 See `examples/sized_structs.tersus`.
@@ -2513,7 +2513,7 @@ return a;                             // [[1], [2, 3], [1]]
 - **A literal is for Int, Bool and arrays of them**: `#[[1], [2]]` is an error (make the array with `array(n, x)` and `set`), since a literal is a constant that is written out.
 - **Not a function**: an array of functions is an error.
 - **Frame limit.** The 8192 words an array held in a frame can have are counted in words of the elements (`Array<P, 3000>` for a struct of 3 words takes 9000).
-- **On the heap.** `Array::boxed(n, x)` and a `Box<Array<T>>` hold elements of any of these types too; the Box frees them when it is freed.
+- **On the heap.** `BoxSlice::filled(n, x)` and `BoxSlice<T>` hold elements of any of these types too and free them when dropped.
 
 ## Custom Allocators And Regions
 
