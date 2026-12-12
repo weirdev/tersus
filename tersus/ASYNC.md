@@ -1,6 +1,6 @@
 # Async and await foundations (design)
 
-> **Status: Steps 28a, `std::async` concurrency stdlib, and Step 28b (`async fn` + prefix `await`) implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (`lib/std/async/*.tersus`), `async fn` + prefix `await` (`lib/elaborate/asyncfn.tersus`, `lib/elaborate/lowercoroutine.tersus`), `examples/{futures,async_await,async_verified_ledger}.tersus`, and `tests/corpus/{future,async_await,async_core,async_locks,async_channel,async_proofs}.tests` are implemented with zero assumptions. `async { ... }` / `async move { ... }` blocks and generic `async fn` remain follow-up work.
+> **Status: Steps 28a, `std::async` concurrency stdlib, and Step 28b (`async fn`, `async` / `async move` blocks, and prefix `await`) implemented.** `std::task` (`lib/std/task/task.tersus`), `std::future` (`lib/std/future/future.tersus`), `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (`lib/std/async/*.tersus`), `async fn` + `async` / `async move` blocks + prefix `await` (`lib/elaborate/asyncfn.tersus`, `lib/elaborate/lowercoroutine.tersus`, `lib/elaborate/traits.tersus`), `examples/{futures,async_await,async_verified_ledger}.tersus`, and `tests/corpus/{future,async_await,async_blocks,async_core,async_locks,async_channel,async_proofs}.tests` are implemented with zero assumptions. Generic `async fn` remains follow-up work.
 
 ## The idea
 
