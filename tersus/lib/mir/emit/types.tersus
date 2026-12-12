@@ -403,7 +403,7 @@ struct Sig { pub defId: Int, pub name: String, pub params: List<Type>, pub ptrs:
 impl Clone for Sig { };
 
 // What builds a value: a struct (tag 0, which has no word for it) or a variant of an enum (its position in the enum), the enum it is of, and its fields
-struct Ctor { pub name: String, pub owner: String, pub tag: Int, pub tagged: Bool, pub fields: List<Field> };
+struct Ctor { pub name: String, pub owner: String, pub tag: Int, pub tagged: Bool, pub fields: List<Field>, pub fieldOffsets: List<Int> };
 
 impl Clone for Ctor { };
 
@@ -459,9 +459,7 @@ fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String
     return clone(vName);
 };
 
-struct Ctx { pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub names: List<String>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>> };
-
-impl Clone for Ctx { };
+struct Ctx { pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub names: List<String>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>> };
 
 struct LT { pub ok: Bool, pub ty: Type };
 
@@ -519,7 +517,7 @@ fn ctorsOf(types: &List<TypeDecl>) -> List<Ctor> ~ {
     out = noCtors();
     for d in types {
         if d is TypeDecl::DStruct {
-            out.push(Ctor { name: clone((d as TypeDecl::DStruct).name), owner: clone((d as TypeDecl::DStruct).name), tag: 0, tagged: false, fields: clone((d as TypeDecl::DStruct).fields) });
+            out.push(Ctor { name: clone((d as TypeDecl::DStruct).name), owner: clone((d as TypeDecl::DStruct).name), tag: 0, tagged: false, fields: clone((d as TypeDecl::DStruct).fields), fieldOffsets: [] });
         };
     };
     for d in types {
@@ -528,7 +526,7 @@ fn ctorsOf(types: &List<TypeDecl>) -> List<Ctor> ~ {
             i = 0;
             while i < size(variants) [{ affirm i >= 0; affirm i <= size(variants); }] shrinks size(variants) - i {
                 v = get(variants, i);
-                out.push(Ctor { name: clone(v.name), owner: clone((d as TypeDecl::DEnum).name), tag: i, tagged: true, fields: clone(v.fields) });
+                out.push(Ctor { name: clone(v.name), owner: clone((d as TypeDecl::DEnum).name), tag: i, tagged: true, fields: clone(v.fields), fieldOffsets: [] });
                 i = i + 1;
             };
         };
@@ -888,25 +886,64 @@ fn contextOf(program: &Program) -> Ctx ~ {
             if size(&iks) > 0 { cloneImplKinds.insert(cf, iks); };
         };
     };
-    return Ctx { defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, names: names, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
+    let sigIndexMap: HashMap<String, Int> = HashMap::new();
+    for si in 0..size(&sigs) {
+        sn = clone(get(&sigs, si).name);
+        if sigIndexMap.lookupIndex(&sn) < 0 { sigIndexMap.insert(sn, si); };
+    };
+    let nameIndex: HashMap<String, Int> = HashMap::new();
+    for ni in 0..size(&names) {
+        nm = clone(get(&names, ni));
+        if nameIndex.lookupIndex(&nm) < 0 { nameIndex.insert(nm, ni); };
+    };
+    let ctorIndexMap: HashMap<String, Int> = HashMap::new();
+    for ci in 0..size(&ctorNames) {
+        cn = clone(get(&ctorNames, ci));
+        if ctorIndexMap.lookupIndex(&cn) < 0 { ctorIndexMap.insert(cn, ci); };
+    };
+    cx0 = Ctx { defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
+    // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.
+    let enumStart: HashMap<String, Int> = HashMap::new();
+    for d in &cx0.types {
+        if d is TypeDecl::DEnum {
+            ed = d as TypeDecl::DEnum;
+            payload = 1;
+            for v in &ed.variants {
+                for f in &v.fields {
+                    fl = layoutIn(&cx0, &f.ty);
+                    if fl.align > payload { payload = fl.align; };
+                };
+            };
+            enumStart.insert(clone(ed.name), roundUp(4, payload));
+        };
+    };
+    let filledCtors: List<Ctor> = [];
+    for c in &cx0.ctors {
+        start = if c.tagged { enumStart.lookup(&c.owner, 4) } else { 0 };
+        let offs: List<Int> = [];
+        off = 0;
+        for f in &c.fields {
+            fl = layoutIn(&cx0, &f.ty);
+            off = roundUp(off, fl.align);
+            offs.push(start + off);
+            off = off + fl.size;
+        };
+        filledCtors.push(Ctor { name: clone(c.name), owner: clone(c.owner), tag: c.tag, tagged: c.tagged, fields: clone(c.fields), fieldOffsets: offs });
+    };
+    dOldCtors = mem::replace(&mut cx0.ctors, filledCtors);
+    return cx0;
 };
 
-// The index of the declaration of a struct or an enum, or -1 (the same as lookupDecl, without copying the declarations)
+// The index of the declaration of a struct or an enum, or -1 (O(1) via Ctx.nameIndex)
 fn declIndex(cx: &Ctx, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(cx.names); }] {
-    i = 0;
-    while i < size(cx.names) [{ affirm i >= 0; affirm i <= size(cx.names); }] shrinks size(cx.names) - i {
-        if get(cx.names, i) = name { return i; };
-        i = i + 1;
-    };
+    i = cx.nameIndex.lookup(name, 0 - 1);
+    if i >= 0 && i < size(cx.names) { return i; };
     return 0 - 1;
 };
 
 fn sigIndex(cx: &Ctx, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(cx.sigs); }] {
-    i = 0;
-    while i < size(cx.sigs) [{ affirm i >= 0; affirm i <= size(cx.sigs); }] shrinks size(cx.sigs) - i {
-        if get(cx.sigs, i).name = name { return i; };
-        i = i + 1;
-    };
+    i = cx.sigIndexMap.lookup(name, 0 - 1);
+    if i >= 0 && i < size(cx.sigs) { return i; };
     return 0 - 1;
 };
 
@@ -952,11 +989,8 @@ fn sharedCloneReceiver(cx: &Ctx, owner: &Type, name: &String) -> Bool ~ {
 
 // The index of the constructor with a name, or -1 (Mir.constructor)
 fn ctorIndex(cx: &Ctx, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(cx.ctorNames); }] {
-    i = 0;
-    while i < size(cx.ctorNames) [{ affirm i >= 0; affirm i <= size(cx.ctorNames); }] shrinks size(cx.ctorNames) - i {
-        if get(cx.ctorNames, i) = name { return i; };
-        i = i + 1;
-    };
+    i = cx.ctorIndexMap.lookup(name, 0 - 1);
+    if i >= 0 && i < size(cx.ctorNames) { return i; };
     return 0 - 1;
 };
 
@@ -1224,7 +1258,7 @@ fn sharedType(cx: &Ctx, f: &Function, os: &List<Operand>) -> Type ~ {
 // The constructor at an index of the table (a made-up one when there is none, which constructorG has said)
 fn ctorAt(cx: &Ctx, i: Int) -> Ctor [{ }] [{ }] {
     if i >= 0 && i < size(cx.ctors) { return clone(get(cx.ctors, i)); };
-    return Ctor { name: "", owner: "", tag: 0, tagged: false, fields: [] };
+    return Ctor { name: "", owner: "", tag: 0, tagged: false, fields: [], fieldOffsets: [] };
 };
 
 // The index of a field in the fields of a constructor, or -1
@@ -1240,22 +1274,25 @@ fn fieldIndex(fields: &List<Field>, name: &String) -> Int [{ }] [{ affirm return
 // The byte offset of the field at a position of a constructor: an enum value starts with a word that says the variant, a struct with its first field. A field is a word, or
 // the words of a value held inline.
 fn fieldOffset(cx: &Ctx, c: &Ctor, i: Int) -> Int ~ {
-    // (the fields of a variant of an enum start after the tag, where every variant's fields can start: Mir.fieldOffsets)
+    if i >= 0 && i < size(&c.fieldOffsets) {
+        return get(&c.fieldOffsets, i);
+    };
+    // Fallback for any synthetic Ctor without precomputed fieldOffsets.
     types = &cx.types;
     start = 0;
     if c.tagged {
         payload = 1;
-        k = lookupDecl(types, c.owner);
-        if k >= 0 {
+        k = declIndex(cx, &c.owner);
+        if k >= 0 && k < size(types) {
             d = &get(types, k);
-            match *d {
-                TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-                    for v in variants {
-                        l = fieldsLayout(types, &v.fields);
-                        if l.align > payload { payload = l.align; };
+            if (*d) is TypeDecl::DEnum {
+                ed = (*d) as TypeDecl::DEnum;
+                for v in &ed.variants {
+                    for f in &v.fields {
+                        fl = layoutIn(cx, &f.ty);
+                        if fl.align > payload { payload = fl.align; };
                     };
-                },
-                TypeDecl::DStruct { defId: defId, name: name, fields: fields } => { },
+                };
             };
         };
         start = roundUp(4, payload);
