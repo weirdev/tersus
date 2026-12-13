@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue };
+import data::ast::ast { AstArg, AstAssocConstraint, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue, AstWherePred };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName };
 import elaborate::core { baseNameOf };
 import elaborate::records { listItems, nameText, nodeIn };
@@ -461,6 +461,36 @@ fn rwSignatureAt(rw: Rw, sig: Int) -> Rw ~ {
     return rwTypeAt(rw, s.ret);
 };
 
+fn rwAssocConstraintsAt(rw: Rw, list: Int) -> Rw ~ {
+    for cid in listItems(&rw.nodes, list) {
+        cn = nodeIn(&rw.nodes, cid);
+        if cn is AstNode::AssocConstraint {
+            ac = (cn as AstNode::AssocConstraint).value;
+            match ac {
+                AstAssocConstraint::TypeEq { n: an, ty: tyNode } => { rw = rwTypeAt(rw, tyNode); },
+                AstAssocConstraint::TypeBound { n: an, bs: bsNode } => { rw = rwBoundsAt(rw, bsNode); },
+                AstAssocConstraint::ConstEq { n: an, e: eNode } => { rw = rwExpr(rw, eNode); },
+            };
+        };
+    };
+    return rw;
+};
+
+fn rwWhereAt(rw: Rw, list: Int) -> Rw ~ {
+    for pid in listItems(&rw.nodes, list) {
+        pn = nodeIn(&rw.nodes, pid);
+        if pn is AstNode::WherePred {
+            wp = (pn as AstNode::WherePred).value;
+            match wp {
+                AstWherePred::TypeBound { ty: tyNode, bs: bsNode } => { rw = rwTypeAt(rw, tyNode); rw = rwBoundsAt(rw, bsNode); },
+                AstWherePred::TypeEq { lhs: lNode, rhs: rNode } => { rw = rwTypeAt(rw, lNode); rw = rwTypeAt(rw, rNode); },
+                AstWherePred::ConstEq { lhs: lNode, rhs: rNode } => { rw = rwExpr(rw, lNode); rw = rwExpr(rw, rNode); },
+            };
+        };
+    };
+    return rw;
+};
+
 fn rwBoundsAt(rw: Rw, list: Int) -> Rw ~ {
     for b in listItems(&rw.nodes, list) {
         node = nodeIn(&rw.nodes, b);
@@ -469,6 +499,7 @@ fn rwBoundsAt(rw: Rw, list: Int) -> Rw ~ {
             traitName = nameText(&rw.nodes, v.n);
             if rw.cn.on { rw = setNameAt(rw, v.n, canonName(&rw.cn, &traitName)); } else { rw = setNameAt(rw, v.n, traitTarget(&rw.m, &traitName)); };
             rw = rwTypesAt(rw, v.ts);
+            rw = rwAssocConstraintsAt(rw, v.cs);
         };
     };
     return rw;
@@ -506,10 +537,12 @@ fn canonStatement(rw: Rw, s: Int) -> Rw ~ {
             node = nodeIn(&rw.nodes, f);
             if node is AstNode::TraitFn { rw = rwSignatureAt(rw, (node as AstNode::TraitFn).value.sig); };
         };
+        for itemId in listItems(&rw.nodes, a.items) { rw = rwStatement(rw, itemId); };
         return rw;
     };
     if stmt is AstStatement::Assign { return canonFunction(rw, s); };
     if stmt is AstStatement::AttrDef { return canonStatement(rw, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { wd = stmt as AstStatement::WhereDef; rw = rwWhereAt(rw, wd.wh); return canonStatement(rw, wd.s); };
     if stmt is AstStatement::PredDef { return rw; };
     if stmt is AstStatement::BoundedDef { a = stmt as AstStatement::BoundedDef; rw = rwBoundsAt(rw, a.bs); return canonFunction(rw, a.s); };
     if stmt is AstStatement::AxiomDef { return canonAt(rw, (stmt as AstStatement::AxiomDef).n); };
@@ -574,6 +607,16 @@ fn functBody(nodes: &List<AstNode>, v: Int) -> Int ~ {
 
 fn canonImplMethod(rw: Rw, s: Int, canonOwner: &String, canonTrait: &String) -> Rw ~ {
     stmt = statementOf(&rw.nodes, s);
+    if stmt is AstStatement::ImplTypeDef {
+        itd = stmt as AstStatement::ImplTypeDef;
+        rw = rwWhereAt(rw, itd.wh);
+        return rwTypeAt(rw, itd.ty);
+    };
+    if stmt is AstStatement::ImplConstDef {
+        icd = stmt as AstStatement::ImplConstDef;
+        rw = rwTypeAt(rw, icd.ty);
+        return rwExpr(rw, icd.e);
+    };
     if stmt is AstStatement::BoundedDef {
         b = stmt as AstStatement::BoundedDef;
         rw = rwBoundsAt(rw, b.bs);
@@ -672,6 +715,22 @@ fn rwStatement(rw: Rw, s: Int) -> Rw ~ {
     if !rw.ok { return rw; };
     stmt = statementOf(&rw.nodes, s);
     if stmt is AstStatement::AttrDef { return rwStatement(rw, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { wd = stmt as AstStatement::WhereDef; rw = rwWhereAt(rw, wd.wh); return rwStatement(rw, wd.s); };
+    if stmt is AstStatement::TraitTypeDef {
+        ttd = stmt as AstStatement::TraitTypeDef;
+        rw = rwBoundsAt(rw, ttd.bs);
+        rw = rwWhereAt(rw, ttd.wh);
+        dn = nodeIn(&rw.nodes, ttd.defTy);
+        if dn is AstNode::OptType && (dn as AstNode::OptType).value is AstOptType::SomeType {
+            rw = rwTypeAt(rw, ((dn as AstNode::OptType).value as AstOptType::SomeType).t);
+        };
+        return rw;
+    };
+    if stmt is AstStatement::ImplTypeDef {
+        itd = stmt as AstStatement::ImplTypeDef;
+        rw = rwWhereAt(rw, itd.wh);
+        return rwTypeAt(rw, itd.ty);
+    };
     if stmt is AstStatement::PredDef { return rw; };
     if stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef || stmt is AstStatement::TraitDef || stmt is AstStatement::ImplDef { return rwDeclaration(rw, &stmt); };
     if stmt is AstStatement::BoundedDef || stmt is AstStatement::AxiomDef || stmt is AstStatement::ProofDef || stmt is AstStatement::Assign { return rwDefinition(rw, &stmt); };

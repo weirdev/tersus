@@ -3,7 +3,7 @@ import data::ast::ast { AstNode };
 import data::meta::meta { FnMeta };
 import data::defs::defs { DefEntry };
 import mir::full::read { parseFull, parseFullFrom };
-import mir::full::tokens { textAt };
+import mir::full::tokens { appendTokens, argEnd, numberAt, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::full::write { emitProgram, clearMetadata };
 
 fn fullAt(lines: &List<List<Token>>) -> Parsed<FullProgram> ~ { return parseFull(lines, true); };
@@ -34,7 +34,7 @@ struct FullProgram {
     pub defs: List<DefEntry>,
     pub types: List<FullRecord>, pub generics: List<FullRecord>, pub invariants: List<FullRecord>,
     pub bounded: List<FullRecord>, pub boundedFacts: List<FullRecord>, pub instances: List<FullRecord>,
-    pub ghostTypes: List<FullRecord>, pub ghostFns: List<FullRecord>,
+    pub ghostTypes: List<FullRecord>, pub ghostFns: List<FullRecord>, pub assocTypes: List<FullRecord>,
     pub protocols: List<FullRecord>, pub ownership: List<FullRecord>, pub checked: Bool,
     pub functions: List<FullFunction>, pub entry: FullFunction,
     pub trailer: List<List<Token>>, pub arena: List<AstNode>, pub shared: List<List<Token>>
@@ -43,3 +43,233 @@ impl Clone for FullProgram { };
 
 fn rowIndex(rows: &List<FullRecord>, n: &String) -> Int ~ { i = 0; for r in rows { if r.name = n { return i; }; i = i + 1; }; return 0 - 1; };
 fn fnIndex(fns: &List<FullFunction>, n: &String) -> Int ~ { i = 0; for f in fns { if textAt(&f.header, 1) = n { return i; }; i = i + 1; }; return 0 - 1; };
+
+// Shared token-level associated-type projection normalizer for MirCopies, ValidationMono, and MirMono.
+struct AssocBind { pub name: String, pub tokens: List<Token> };
+impl Clone for AssocBind { };
+struct AssocMatch { pub ok: Bool, pub binds: List<AssocBind> };
+impl Clone for AssocMatch { };
+
+fn assocLookup(bs: &List<AssocBind>, k: &String) -> List<Token> ~ {
+    for b in bs { if b.name = k { return clone(b.tokens); }; };
+    return [];
+};
+
+fn assocTokensSymbolic(ts: &List<Token>) -> Bool ~ {
+    for i in 0..size(ts) {
+        if !quotedAt(ts, i) && (wordIs(ts, i, "param") || wordIs(ts, i, "proj") || wordIs(ts, i, "p") || wordIs(ts, i, "sassoc")) { return true; };
+    };
+    return false;
+};
+
+fn assocMatchPat(pat: &List<Token>, actual: &List<Token>, bs: List<AssocBind>) -> AssocMatch ~ {
+    if size(pat) = 0 || size(actual) = 0 { return AssocMatch { ok: false, binds: bs }; };
+    if wordIs(pat, 0, "param") {
+        pname = textAt(pat, 1);
+        prev = assocLookup(&bs, &pname);
+        if size(&prev) > 0 { return AssocMatch { ok: prev = *actual, binds: bs }; };
+        bs.push(AssocBind { name: pname, tokens: clone(actual) });
+        return AssocMatch { ok: true, binds: bs };
+    };
+    tag = textAt(pat, 0);
+    if tag != textAt(actual, 0) { return AssocMatch { ok: false, binds: bs }; };
+    if tag = "named" {
+        if textAt(pat, 1) != textAt(actual, 1) { return AssocMatch { ok: false, binds: bs }; };
+        n = numberAt(pat, 2);
+        if n < 0 || n != numberAt(actual, 2) { return AssocMatch { ok: false, binds: bs }; };
+        ap = 3; bp = 3;
+        for i in 0..n {
+            ae = argEnd(pat, ap); be = argEnd(actual, bp);
+            if ae <= ap || be <= bp { return AssocMatch { ok: false, binds: bs }; };
+            if wordIs(pat, ap, "type") && wordIs(actual, bp, "type") {
+                pSub = sliceTokens(pat, ap + 1, ae);
+                aSub = sliceTokens(actual, bp + 1, be);
+                m = assocMatchPat(&pSub, &aSub, bs);
+                if !m.ok { return m; };
+                bs = m.binds;
+            } else if wordIs(pat, ap, "size") && wordIs(actual, bp, "size") && wordIs(pat, ap + 1, "p") {
+                sname = textAt(pat, ap + 2);
+                sval = sliceTokens(actual, bp + 1, be);
+                prev = assocLookup(&bs, &sname);
+                if size(&prev) > 0 { if prev != sval { return AssocMatch { ok: false, binds: bs }; }; }
+                else { bs.push(AssocBind { name: sname, tokens: sval }); };
+            } else if sliceTokens(pat, ap, ae) != sliceTokens(actual, bp, be) {
+                return AssocMatch { ok: false, binds: bs };
+            };
+            ap = ae; bp = be;
+        };
+        return AssocMatch { ok: true, binds: bs };
+    };
+    if tag = "tuple" {
+        n = numberAt(pat, 1);
+        if n < 0 || n != numberAt(actual, 1) { return AssocMatch { ok: false, binds: bs }; };
+        ap = 2; bp = 2;
+        for i in 0..n {
+            ae = typeEnd(pat, ap); be = typeEnd(actual, bp);
+            if ae <= ap || be <= bp { return AssocMatch { ok: false, binds: bs }; };
+            pSub = sliceTokens(pat, ap, ae);
+            aSub = sliceTokens(actual, bp, be);
+            m = assocMatchPat(&pSub, &aSub, bs);
+            if !m.ok { return m; };
+            bs = m.binds; ap = ae; bp = be;
+        };
+        return AssocMatch { ok: true, binds: bs };
+    };
+    if tag = "array" || tag = "list" || tag = "box" || tag = "ref" || tag = "mutref" || tag = "addr" || tag = "block" || tag = "uninit" {
+        ae = typeEnd(pat, 1); be = typeEnd(actual, 1);
+        if ae <= 1 || be <= 1 { return AssocMatch { ok: false, binds: bs }; };
+        pSub = sliceTokens(pat, 1, ae);
+        aSub = sliceTokens(actual, 1, be);
+        m = assocMatchPat(&pSub, &aSub, bs);
+        if !m.ok { return m; };
+        bs = m.binds;
+        if tag = "array" {
+            if wordIs(pat, ae, "p") {
+                sname = textAt(pat, ae + 1);
+                sval = sliceTokens(actual, be, size(actual));
+                prev = assocLookup(&bs, &sname);
+                if size(&prev) > 0 { return AssocMatch { ok: prev = sval, binds: bs }; };
+                bs.push(AssocBind { name: sname, tokens: sval });
+                return AssocMatch { ok: true, binds: bs };
+            };
+            return AssocMatch { ok: sliceTokens(pat, ae, size(pat)) = sliceTokens(actual, be, size(actual)), binds: bs };
+        };
+        return AssocMatch { ok: true, binds: bs };
+    };
+    return AssocMatch { ok: *pat = *actual, binds: bs };
+};
+
+fn assocSubstTokens(ts: &List<Token>, bs: &List<AssocBind>) -> List<Token> ~ {
+    if size(bs) = 0 { return clone(ts); };
+    out = [];
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
+        if wordIs(ts, i, "param") && i + 2 < size(ts) {
+            pk = textAt(ts, i + 1);
+            rep = assocLookup(bs, &pk);
+            if size(&rep) > 0 {
+                out = appendTokens(out, &rep);
+                nextI = typeEnd(ts, i);
+                if nextI > i && nextI <= size(ts) { i = nextI; } else { i = i + 1; };
+            } else { out.push(clone(get(ts, i))); i = i + 1; };
+        } else if wordIs(ts, i, "p") && i + 1 < size(ts) && quotedAt(ts, i + 1) {
+            sk = textAt(ts, i + 1);
+            rep = assocLookup(bs, &sk);
+            if size(&rep) > 0 { out = appendTokens(out, &rep); i = i + 2; }
+            else { out.push(clone(get(ts, i))); i = i + 1; };
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int) -> List<Token> ~ {
+    if size(assocTypes) = 0 || fuel <= 0 || size(ty) = 0 { return clone(ty); };
+    hasP = false;
+    for i in 0..size(ty) { if !quotedAt(ty, i) && wordIs(ty, i, "proj") { hasP = true; }; };
+    if !hasP { return clone(ty); };
+    out = [];
+    i = 0;
+    while i < size(ty) [{ affirm i >= 0; affirm i <= size(ty); }] ~ {
+        if !quotedAt(ty, i) && wordIs(ty, i, "proj") {
+            end = typeEnd(ty, i);
+            if end <= i || end > size(ty) { out.push(clone(get(ty, i))); i = i + 1; }
+            else {
+                se = typeEnd(ty, i + 1);
+                rawSelf = sliceTokens(ty, i + 1, se);
+                selfToks = normalizeProjType(&rawSelf, assocTypes, fuel - 1);
+                trName = textAt(ty, se);
+                n1 = numberAt(ty, se + 2);
+                at = se + 3;
+                tArgsToks = [];
+                if n1 > 0 {
+                    for k in 0..n1 {
+                        ae = argEnd(ty, at);
+                        if ae > at {
+                            rawArg = sliceTokens(ty, at, ae);
+                            normArg = normalizeProjType(&rawArg, assocTypes, fuel - 1);
+                            tArgsToks = appendTokens(tArgsToks, &normArg);
+                            at = ae;
+                        };
+                    };
+                };
+                anName = textAt(ty, at);
+                n2 = numberAt(ty, at + 1);
+                at2 = at + 2;
+                aArgsToks = [];
+                if n2 > 0 {
+                    for k in 0..n2 {
+                        ae2 = argEnd(ty, at2);
+                        if ae2 > at2 {
+                            rawArg2 = sliceTokens(ty, at2, ae2);
+                            normArg2 = normalizeProjType(&rawArg2, assocTypes, fuel - 1);
+                            aArgsToks = appendTokens(aArgsToks, &normArg2);
+                            at2 = ae2;
+                        };
+                    };
+                };
+                resolved = [];
+                if !assocTokensSymbolic(&selfToks) {
+                    for rec in assocTypes {
+                        if size(&resolved) = 0 && wordIs(&rec.tokens, 0, "assoctype") {
+                            rTr = textAt(&rec.tokens, 2);
+                            rAn = textAt(&rec.tokens, 3);
+                            if (size(trName.bytes) = 0 || rTr = trName) && rAn = anName {
+                                rse = typeEnd(&rec.tokens, 4);
+                                if rse > 4 && rse < size(&rec.tokens) {
+                                    pat = sliceTokens(&rec.tokens, 4, rse);
+                                    m = assocMatchPat(&pat, &selfToks, []);
+                                    if m.ok {
+                                        rhs = sliceTokens(&rec.tokens, rse, size(&rec.tokens));
+                                        subRhs = assocSubstTokens(&rhs, &m.binds);
+                                        resolved = normalizeProjType(&subRhs, assocTypes, fuel - 1);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                if size(&resolved) > 0 {
+                    out = appendTokens(out, &resolved);
+                } else {
+                    out.push(word("proj"));
+                    out = appendTokens(out, &selfToks);
+                    trHdr = sliceTokens(ty, se, se + 3);
+                    out = appendTokens(out, &trHdr);
+                    out = appendTokens(out, &tArgsToks);
+                    anHdr = sliceTokens(ty, at, at + 2);
+                    out = appendTokens(out, &anHdr);
+                    out = appendTokens(out, &aArgsToks);
+                };
+                i = end;
+            };
+        } else {
+            out.push(clone(get(ty, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn normalizeFunctionAssoc(f: FullFunction, assocTypes: &List<FullRecord>) -> FullFunction ~ {
+    if size(assocTypes) = 0 { return f; };
+    newHeader = normalizeProjType(&f.header, assocTypes, 64);
+    let newLocals: List<FullRecord> = [];
+    for d in &f.locals {
+        newLocals.push(FullRecord { tokens: normalizeProjType(&d.tokens, assocTypes, 64), ..clone(d) });
+    };
+    let newBlocks: List<FullBlock> = [];
+    for b in &f.blocks {
+        let newLines: List<List<Token>> = [];
+        for ln in &b.lines { newLines.push(normalizeProjType(ln, assocTypes, 64)); };
+        newBlocks.push(FullBlock { id: b.id, lines: newLines });
+    };
+    return FullFunction { header: newHeader, locals: newLocals, blocks: newBlocks, ..f };
+};
+
+fn normalizeRecordAssoc(r: FullRecord, assocTypes: &List<FullRecord>) -> FullRecord ~ {
+    if size(assocTypes) = 0 { return r; };
+    return FullRecord { tokens: normalizeProjType(&r.tokens, assocTypes, 64), ..r };
+};

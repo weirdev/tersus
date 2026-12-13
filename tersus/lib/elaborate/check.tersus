@@ -11,8 +11,8 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitNames, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
-import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::traits { boundsOf, boundsWithEqsOf, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
@@ -550,7 +550,79 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), superTraitNames(&st.nodes, td.supers), listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind);
     };
     if stmt is AstStatement::WhereDef {
-        return fail(st, "Type error: where clauses are parsed but not yet supported in elaboration (Phase 2)");
+        if !top { return fail(st, "Type error: where clauses can only be written on top-level declarations"); };
+        wd = stmt as AstStatement::WhereDef;
+        inner = stmtOf(st, wd.s);
+        if inner is AstStatement::ImplDef {
+            d = inner as AstStatement::ImplDef;
+            return checkImplDefWithWhere(st, top, d.traitName, d.args, d.n, d.ty, d.bs, d.xs, wd.wh);
+        };
+        if inner is AstStatement::TraitDef {
+            td = inner as AstStatement::TraitDef;
+            st = wherePredsOf(st, wd.wh);
+            if st.status != 0 { return st; };
+            return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), superTraitNames(&st.nodes, td.supers), listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind);
+        };
+        if inner is AstStatement::StructDef || inner is AstStatement::EnumDef || inner is AstStatement::GenericEnumDef {
+            st = wherePredsOf(st, wd.wh);
+            if st.status != 0 { return st; };
+            wBounds = clone(st.boundsOut);
+            wEqs = clone(st.projEqsOut);
+            outerAB = clone(st.activeBounds);
+            outerPE = clone(st.projEqs);
+            st = St { activeBounds: wBounds, projEqs: wEqs, ..st };
+            st = checkStatement(st, top, wd.s);
+            st = St { activeBounds: outerAB, projEqs: outerPE, ..st };
+            if st.status != 0 { return st; };
+            return St { outs: [st.nid], ..st };
+        };
+        if inner is AstStatement::BoundedDef {
+            bd = inner as AstStatement::BoundedDef;
+            inner2 = stmtOf(st, bd.s);
+            if inner2 is AstStatement::Assign {
+                a = inner2 as AstStatement::Assign;
+                v = functionValue(st, a.e);
+                if v >= 0 {
+                    st = boundsWithEqsOf(st, bd.bs);
+                    if st.status != 0 { return st; };
+                    bounds = clone(st.boundsOut);
+                    eqs = clone(st.projEqsOut);
+                    st = wherePredsOf(st, wd.wh);
+                    if st.status != 0 { return st; };
+                    wBounds = clone(st.boundsOut);
+                    wEqs = clone(st.projEqsOut);
+                    for wb in &wBounds { bounds.push(clone(wb)); };
+                    for we in &wEqs { eqs.push(clone(we)); };
+                    value = nativeFn(&st.nodes, v);
+                    st = fnSigOf(st, value.ps, value.sig);
+                    fs = clone(st.fnSig);
+                    tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
+                    tm = Template { projEqs: eqs, ..tm };
+                    st = declareTemplate(st, nameText(&st.nodes, a.n), bounds, tm);
+                    return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
+                };
+            };
+        };
+        if inner is AstStatement::Assign {
+            a = inner as AstStatement::Assign;
+            v = functionValue(st, a.e);
+            if v >= 0 {
+                st = wherePredsOf(st, wd.wh);
+                if st.status != 0 { return st; };
+                wBounds = clone(st.boundsOut);
+                wEqs = clone(st.projEqsOut);
+                st = emit(st, AstNode::Bounds { value: AstBounds::End });
+                emptyBs = st.nid;
+                value = nativeFn(&st.nodes, v);
+                st = fnSigOf(st, value.ps, value.sig);
+                fs = clone(st.fnSig);
+                tm = templateOf(st, v, &wBounds, emptyBs, &fs, 0 - 1);
+                tm = Template { projEqs: wEqs, ..tm };
+                st = declareTemplate(st, nameText(&st.nodes, a.n), wBounds, tm);
+                return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
+            };
+        };
+        return fail(st, "Type error: where clauses are only supported on functions, traits, impls, structs, and enums");
     };
     if stmt is AstStatement::ConstDef {
         return fail(st, "Type error: const declarations are parsed but not yet supported in elaboration (Phase 5)");
@@ -570,12 +642,15 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             v = functionValue(st, a.e);
             if v >= 0 {
                 if !top { return fail(st, "Type error: a function with bounds on its types can only be defined at the top of the program or in an impl of a type, not in a block or a function"); };
-                st = boundsOf(st, bd.bs);
+                st = boundsWithEqsOf(st, bd.bs);
+                if st.status != 0 { return st; };
                 bounds = clone(st.boundsOut);
+                eqs = clone(st.projEqsOut);
                 value = nativeFn(&st.nodes, v);
                 st = fnSigOf(st, value.ps, value.sig);
                 fs = clone(st.fnSig);
                 tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
+                tm = Template { projEqs: eqs, ..tm };
                 st = declareTemplate(st, nameText(&st.nodes, a.n), bounds, tm);
                 return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
             };

@@ -1,6 +1,6 @@
 import data::codec::codec { catStrings, isRegionParamName, regionParamBase };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, nth, protocolName, rawInstanceName, render, resolve, structGeneric, tupleTy, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, normalizeTy, nth, protocolName, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, tupleTy, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
@@ -92,8 +92,10 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
     x = tyAt(st, t);
     if x.kind != 4 { return st; };
     name = rawInstanceName(st, t);
+    scopedKey = if st.eqScopeId > 0 { catStrings(catStrings(intText(st.eqScopeId), " "), clone(name)) } else { "" };
+    if st.eqScopeId > 0 && HashMap::contains(&st.scopedCtors, &scopedKey) { return st; };
     // (a library's interface gives the constructor of its own body's instance, List<'T>, as a physical view without its type)
-    if HashMap::contains(&st.types, &name) || size(x.args) = 0 { return st; };
+    if (st.eqScopeId = 0 && HashMap::contains(&st.types, &name)) || size(x.args) = 0 { return st; };
     st = genericOf(st, &x.name);
     if !st.ok { return st; };
     g = clone(st.gen);
@@ -156,6 +158,20 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " gives a size where "), catStrings(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")"));
     };
     fields = clone(st.te.types);
+    if st.hasProjections {
+        normFields = [];
+        for ft in &fields {
+            st = normalizeTy(st, ft);
+            if st.status != 0 { return st; };
+            normFields.push(st.ty);
+        };
+        fields = normFields;
+    };
+    if st.eqScopeId > 0 {
+        st.scopedCtors.insert(scopedKey, CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields, pubFlags: clone(g.pubFlags), imported: g.imported });
+        if !HashMap::contains(&st.types, &name) { st.types.insert(clone(name), [clone(name)]); };
+        return St { storeCache: HashMap::new(), ..st };
+    };
     if st.trialRound {
         if !HashMap::contains(&st.types, &name) { st.trialTypes.push(clone(name)); };
         if !HashMap::contains(&st.ctors, &name) { st.trialCtors.push(clone(name)); };
@@ -223,6 +239,12 @@ fn firstPrivateField(c: &CtorInfo) -> String ~ {
 
 fn ctorInfo(st: St, name: &String) -> St ~ {
     if st.status != 0 { return st; };
+    if st.eqScopeId > 0 {
+        sk = catStrings(catStrings(intText(st.eqScopeId), " "), clone(name));
+        if HashMap::contains(&st.scopedCtors, &sk) {
+            return St { ctor: HashMap::lookup(&st.scopedCtors, &sk, noCtor()), ..st };
+        };
+    };
     if HashMap::contains(&st.ctors, name) {
         info = HashMap::lookup(&st.ctors, name, noCtor());
         return St { ctor: info, ..st };
@@ -737,6 +759,7 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = 12 {
+        if x.name = "Self" && (st.inTrait || HashMap::contains(&st.types, "Self")) { return st; };
         if indexIn(&st.typeScope, &x.name) < 0 && indexIn(&st.packElements, &x.name) < 0 {
             return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(x.name), " is not a type here: a function declares a type parameter, as in fn f<"), clone(x.name)), catStrings(">(a: ", clone(x.name))), ")"));
         };
@@ -758,7 +781,28 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = 18 {
-        return typeError(st, catStrings("associated type projection ", catStrings(render(st, t), " is parsed but not yet supported in elaboration (Phase 2)")));
+        st = normalizeTy(st, t);
+        if st.status != 0 { return st; };
+        nt = st.ty;
+        nx = tyAt(&st, nt);
+        if nx.kind != 18 { return checkType(st, nt); };
+        for a in &nx.args {
+            if kindOf(&st, a) < 20 {
+                st = checkType(st, a);
+                if st.status != 0 { return st; };
+            };
+        };
+        trName = if size(&nx.types) > 0 { clone(get(&nx.types, 0)) } else { "" };
+        if size(trName.bytes) = 0 {
+            return typeError(st, catStrings("unknown associated type ", render(&st, nt)));
+        };
+        if !HashSet::contains(&st.traits, &trName) {
+            return typeError(st, catStrings("unknown trait ", clone(trName)));
+        };
+        if !traitDeclaresAssoc(&st, &trName, &nx.name, 16) {
+            return typeError(st, catStrings(catStrings(catStrings("trait ", clone(trName)), " has no associated type "), clone(nx.name)));
+        };
+        return st;
     };
     if x.kind = 10 || x.kind = 11 {
         inner = tyAt(st, nth(&x.args, 0));
