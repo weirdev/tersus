@@ -1,6 +1,7 @@
 import data::arena::arena { nodeChildren };
 import data::ast::ast { AstArgs, AstBounds, AstExpressions, AstFields, AstNames, AstNode, AstProofs, AstStatements, AstTraitFns, AstTypes, AstValidations, AstValueFields, AstValues, AstVariants };
 import data::codec::codec { Token };
+import data::meta::meta { hasMirModelAttr, mirModelAttr };
 import data::reader::reader { tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, rowIndex };
 import mir::full::read { noFull };
@@ -126,23 +127,6 @@ fn functionIsGeneric(fun: &FullFunction) -> Bool ~ {
     return tCount > 0;
 };
 
-fn hasOutOfScopeStorageLayouts(p: &FullProgram) -> Bool ~ {
-    let storageNames: HashSet<String> = HashSet::new();
-    for rec in &p.protocols {
-        if (rec.name = "List" || rec.name = "Box") && size(&rec.tokens) >= 3 {
-            prov = textAt(&rec.tokens, 2);
-            if size(&prov.bytes) > 0 {
-                storageNames.insert(prov);
-            };
-        };
-    };
-    if storageNames.size() = 0 { return false; };
-    for r in &p.types { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
-    for r in &p.generics { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
-    for r in &p.invariants { bn = baseNameOf(&r.name); if storageNames.contains(&bn) { return true; }; };
-    return false;
-};
-
 fn hasBoxedClosureAnnotation(p: &FullProgram) -> Bool ~ {
     let rows: List<List<Token>> = [];
     for r in &p.types { rows.push(clone(r.tokens)); };
@@ -173,284 +157,91 @@ fn emptyTrailer() -> List<List<Token>> ~ {
     return out;
 };
 
-fn protocolProvider(p: &FullProgram, role: String) -> String ~ {
-    for rec in &p.protocols {
-        if rec.name = role && size(&rec.tokens) >= 3 {
-            return textAt(&rec.tokens, 2);
-        };
-    };
-    return "";
-};
-
-fn dropFnForOwner(p: &FullProgram, owner: &String) -> String ~ {
-    for rec in &p.ownership {
-        if rec.name = owner && size(&rec.tokens) >= 5 {
-            fnName = textAt(&rec.tokens, 4);
-            if size(&fnName.bytes) > 0 { return fnName; };
-        };
-    };
-    return "";
-};
-
-fn isNativeStorageHelper(name: &String) -> Bool ~ {
-    return name = "std$core$storage$listNew"
-        || name = "std$core$storage$listLen"
-        || name = "std$core$storage$listGet"
-        || name = "std$core$storage$listFirst"
-        || name = "std$core$storage$listLast"
-        || name = "std$core$storage$listPop"
-        || name = "std$core$storage$listPopValue"
-        || name = "std$core$storage$listSet"
-        || name = "std$core$storage$listReplace"
-        || name = "std$core$storage$listPush"
-        || name = "std$core$storage$listPushGrow"
-        || name = "std$core$storage$listFilled"
-        || name = "std$core$storage$listWithCapacity"
-        || name = "std$core$storage$listPushReserved"
-        || name = "std$core$storage$listMaterialize"
-        || name = "std$core$storage$boxNew"
-        || name = "std$core$storage$boxUnbox";
-};
-
-// Exact mirror of MirHousekeeping.nativeStorage on live finished std::core MIR3.
-fn extractNativeStorage(core: FullProgram) -> PrepResult ~ {
-    listProv = protocolProvider(&core, "List");
-    boxProv = protocolProvider(&core, "Box");
-    if size(&listProv.bytes) = 0 || size(&boxProv.bytes) = 0 {
-        return prepErr("native storage: std::core missing List or Box protocol binding");
-    };
-    listDrop = dropFnForOwner(&core, &listProv);
-    boxDrop = dropFnForOwner(&core, &boxProv);
-    if size(&listDrop.bytes) = 0 || size(&boxDrop.bytes) = 0 {
-        return prepErr("native storage: std::core missing List or Box Drop binding");
+fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
+    let modelTypes: HashSet<String> = HashSet::new();
+    for de in &core.defs {
+        m = mirModelAttr(&de.attrs);
+        if m = "sequence" || m = "box" { modelTypes.insert(clone(de.canonicalName)); };
     };
     let keepFns: HashSet<String> = HashSet::new();
-    keepFns.insert(clone(listDrop));
-    keepFns.insert(clone(boxDrop));
-    listTpl = clone(listProv).concat("<'T>");
-    boxTpl = clone(boxProv).concat("<'T>");
-
-    let typesOut: List<FullRecord> = [];
-    for r in &core.types {
-        if r.name = listTpl || r.name = boxTpl {
-            typesOut.push(clone(r));
+    for rec in &core.ownership {
+        if modelTypes.contains(&rec.name) {
+            if size(&rec.tokens) >= 5 {
+                df = textAt(&rec.tokens, 4);
+                if size(&df.bytes) > 0 { keepFns.insert(df); };
+            };
+            if size(&rec.tokens) >= 9 {
+                dr = textAt(&rec.tokens, 8);
+                if size(&dr.bytes) > 0 { keepFns.insert(dr); };
+            };
         };
     };
-    let genericsOut: List<FullRecord> = [];
-    for r in &core.generics {
-        if r.name = listProv || r.name = boxProv {
-            genericsOut.push(clone(r));
+    let byName: HashMap<String, Int> = HashMap::new();
+    let work: List<String> = [];
+    for i in 0..size(&core.functions) {
+        f = get(&core.functions, i);
+        fnm = textAt(&f.header, 1);
+        byName.insert(clone(fnm), i);
+        if hasMirModelAttr(&f.meta.attrs) || keepFns.contains(&fnm) {
+            keepFns.insert(clone(fnm));
+            work.push(fnm);
         };
     };
-    let invariantsOut: List<FullRecord> = [];
-    for r in &core.invariants {
-        if r.name = listProv || r.name = boxProv {
-            invariantsOut.push(clone(r));
+    while size(&work) > 0 [{ }] ~ {
+        curName = clone(get(&work, size(&work) - 1));
+        work.pop();
+        idx = HashMap::lookup(&byName, &curName, 0 - 1);
+        if idx >= 0 && idx < size(&core.functions) {
+            f = get(&core.functions, idx);
+            for b in &f.blocks {
+                for row in &b.lines {
+                    if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
+                        cn = textAt(row, 3);
+                        if HashMap::contains(&byName, &cn) && !keepFns.contains(&cn) {
+                            keepFns.insert(clone(cn));
+                            work.push(cn);
+                        };
+                    };
+                };
+            };
         };
     };
-    if size(&genericsOut) != 2 || size(&invariantsOut) != 2 {
-        return prepErr("native storage: std::core missing List or Box generic/invariant definition");
-    };
-    let fnsOut: List<FullFunction> = [];
+    let keptFns: List<FullFunction> = [];
     for f in &core.functions {
-        fname = textAt(&f.header, 1);
-        if keepFns.contains(&fname) || isNativeStorageHelper(&fname) {
-            fnsOut.push(clone(f));
-        };
+        fnm = textAt(&f.header, 1);
+        if keepFns.contains(&fnm) { keptFns.push(clone(f)); };
     };
-    if size(&fnsOut) != 19 {
-        return prepErr("native storage: std::core does not contain all required storage/drop functions");
+    let keptTypes: List<FullRecord> = [];
+    for r in &core.types {
+        bn = baseNameOf(&r.name);
+        if modelTypes.contains(&bn) { keptTypes.push(clone(r)); };
+    };
+    let keptGenerics: List<FullRecord> = [];
+    for r in &core.generics {
+        bn = baseNameOf(&r.name);
+        if modelTypes.contains(&bn) { keptGenerics.push(clone(r)); };
+    };
+    let keptInvs: List<FullRecord> = [];
+    for r in &core.invariants {
+        bn = baseNameOf(&r.name);
+        if modelTypes.contains(&bn) { keptInvs.push(clone(r)); };
     };
     view = FullProgram {
-        types: typesOut, generics: genericsOut, invariants: invariantsOut,
-        bounded: [], boundedFacts: [], instances: [],
-        functions: fnsOut, trailer: emptyTrailer(), ..core
+        types: keptTypes,
+        generics: keptGenerics,
+        invariants: keptInvs,
+        bounded: [],
+        boundedFacts: [],
+        instances: [],
+        functions: keptFns,
+        trailer: emptyTrailer(),
+        ..core
     };
     return PrepResult { ok: true, error: "", mono: true, view: view };
 };
 
-fn sameTokenRow(a: &List<Token>, b: &List<Token>) -> Bool ~ {
-    return tokenLine(a) = tokenLine(b);
-};
-
-fn astChildIds(node: &AstNode) -> List<Int> ~ {
-    if node is AstNode::Statements {
-        v = (node as AstNode::Statements).value;
-        match v { AstStatements::End => { return []; }, AstStatements::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Validations {
-        v = (node as AstNode::Validations).value;
-        match v { AstValidations::End => { return []; }, AstValidations::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Proofs {
-        v = (node as AstNode::Proofs).value;
-        match v { AstProofs::End => { return []; }, AstProofs::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Expressions {
-        v = (node as AstNode::Expressions).value;
-        match v { AstExpressions::End => { return []; }, AstExpressions::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Names {
-        v = (node as AstNode::Names).value;
-        match v { AstNames::End => { return []; }, AstNames::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Values {
-        v = (node as AstNode::Values).value;
-        match v { AstValues::End => { return []; }, AstValues::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Fields {
-        v = (node as AstNode::Fields).value;
-        match v { AstFields::End => { return []; }, AstFields::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Variants {
-        v = (node as AstNode::Variants).value;
-        match v { AstVariants::End => { return []; }, AstVariants::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::ValueFields {
-        v = (node as AstNode::ValueFields).value;
-        match v { AstValueFields::End => { return []; }, AstValueFields::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Types {
-        v = (node as AstNode::Types).value;
-        match v { AstTypes::End => { return []; }, AstTypes::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Args {
-        v = (node as AstNode::Args).value;
-        match v { AstArgs::End => { return []; }, AstArgs::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::TraitFns {
-        v = (node as AstNode::TraitFns).value;
-        match v { AstTraitFns::End => { return []; }, AstTraitFns::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    if node is AstNode::Bounds {
-        v = (node as AstNode::Bounds).value;
-        match v { AstBounds::End => { return []; }, AstBounds::Cons { head: h, tail: t } => { return [h, t]; }, };
-    };
-    return nodeChildren(node);
-};
-
-fn sameAstNode(
-    arenaA: &List<AstNode>, rowsA: &List<List<Token>>, idA: Int,
-    arenaB: &List<AstNode>, rowsB: &List<List<Token>>, idB: Int,
-    depth: Int
-) -> Bool ~ {
-    if depth > 256 { return false; };
-    if idA < 0 || idA >= size(arenaA) || idA >= size(rowsA) { return false; };
-    if idB < 0 || idB >= size(arenaB) || idB >= size(rowsB) { return false; };
-    kidsA = astChildIds(get(arenaA, idA));
-    kidsB = astChildIds(get(arenaB, idB));
-    if size(&kidsA) != size(&kidsB) { return false; };
-    toksA = get(rowsA, idA);
-    toksB = get(rowsB, idB);
-    if size(&kidsA) = 0 {
-        return sameTokenRow(toksA, toksB);
-    };
-    if size(toksA) != size(toksB) { return false; };
-    kIdx = 0;
-    for t in 0..size(toksA) [{ affirm size(toksA) = size(toksB); affirm kIdx >= 0; }] {
-        ta = get(toksA, t);
-        tb = get(toksB, t);
-        ia = integerAt(toksA, t);
-        ib = integerAt(toksB, t);
-        isChildSlot = false;
-        if kIdx < size(&kidsA) && kIdx < size(&kidsB) && ia is Option::Some && ib is Option::Some {
-            if (ia as Option::Some).value = get(&kidsA, kIdx) && (ib as Option::Some).value = get(&kidsB, kIdx) {
-                isChildSlot = true;
-                kIdx = kIdx + 1;
-            };
-        };
-        if !isChildSlot {
-            if ta.quoted != tb.quoted || ta.text != tb.text { return false; };
-        };
-    };
-    if kIdx != size(&kidsA) { return false; };
-    for k in 0..size(&kidsA) [{ affirm size(kidsA) = size(kidsB); }] {
-        if !sameAstNode(arenaA, rowsA, get(&kidsA, k), arenaB, rowsB, get(&kidsB, k), depth + 1) {
-            return false;
-        };
-    };
-    return true;
-};
-
-// Matches Pipeline.oneMarkerEach + SelfHostedMir.validationView False (failing closed
-// on any out-of-scope boxed signature, capture effect, or sourceContainerView layout).
 fn prepareProofView(p: FullProgram) -> PrepResult ~ {
     deduped = oneMarkerEach(p);
-    view = FullProgram { trailer: emptyTrailer(), ..deduped };
-    mono = false;
-    for f in &view.functions {
-        if functionIsGeneric(f) { mono = true; };
-    };
-    return PrepResult { ok: true, error: "", mono: mono, view: view };
-};
-
-// Matches SelfHostedMir.validationView False with an independently physically-proved std::core
-// storage catalog: verifies exact generic & invariant AST equality before stripping storage layouts.
-fn prepareProofViewWithStorage(
-    p: FullProgram, origDataRows: &List<List<Token>>,
-    storage: &FullProgram, storageDataRows: &List<List<Token>>
-) -> PrepResult ~ {
-    let stripLayouts: HashSet<String> = HashSet::new();
-    for rec in &p.protocols {
-        if (rec.name = "List" || rec.name = "Box") && size(&rec.tokens) >= 3 {
-            prov = textAt(&rec.tokens, 2);
-            if size(&prov.bytes) > 0 {
-                origG = rowIndex(&p.generics, &prov);
-                origI = rowIndex(&p.invariants, &prov);
-                hasType = false;
-                for tr in &p.types {
-                    bn = baseNameOf(&tr.name);
-                    if bn = prov { hasType = true; };
-                };
-                if origG >= 0 || origI >= 0 || hasType {
-                    stG = rowIndex(&storage.generics, &prov);
-                    stI = rowIndex(&storage.invariants, &prov);
-                    if origG < 0 || origI < 0 || stG < 0 || stI < 0 {
-                        return prepErr("proof prep: storage layout missing from program or physically-certified std::core");
-                    };
-                    if origG >= size(&p.generics) || stG >= size(&storage.generics)
-                        || origI >= size(&p.invariants) || stI >= size(&storage.invariants) {
-                        return prepErr("proof prep: storage layout index out of range");
-                    };
-                    ogRec = get(&p.generics, origG);
-                    sgRec = get(&storage.generics, stG);
-                    if !sameTokenRow(&ogRec.tokens, &sgRec.tokens) {
-                        return prepErr("proof prep: storage generic mismatch against physically-certified std::core");
-                    };
-                    oiRec = get(&p.invariants, origI);
-                    siRec = get(&storage.invariants, stI);
-                    oId = integerAt(&oiRec.tokens, 2);
-                    sId = integerAt(&siRec.tokens, 2);
-                    if size(&oiRec.tokens) != 3 || size(&siRec.tokens) != 3 || oId is Option::None || sId is Option::None {
-                        return prepErr("proof prep: malformed storage invariant record");
-                    };
-                    if !sameAstNode(&p.arena, origDataRows, (oId as Option::Some).value, &storage.arena, storageDataRows, (sId as Option::Some).value, 0) {
-                        return prepErr("proof prep: storage invariant mismatch against physically-certified std::core");
-                    };
-                    stripLayouts.insert(prov);
-                };
-            };
-        };
-    };
-    let keptTypes: List<FullRecord> = [];
-    for r in &p.types {
-        bn = baseNameOf(&r.name);
-        if !stripLayouts.contains(&bn) { keptTypes.push(clone(r)); };
-    };
-    let keptGenerics: List<FullRecord> = [];
-    for r in &p.generics {
-        bn = baseNameOf(&r.name);
-        if !stripLayouts.contains(&bn) { keptGenerics.push(clone(r)); };
-    };
-    let keptInvariants: List<FullRecord> = [];
-    for r in &p.invariants {
-        bn = baseNameOf(&r.name);
-        if !stripLayouts.contains(&bn) { keptInvariants.push(clone(r)); };
-    };
-    stripped = FullProgram {
-        types: keptTypes, generics: keptGenerics, invariants: keptInvariants, ..p
-    };
-    deduped = oneMarkerEach(stripped);
     view = FullProgram { trailer: emptyTrailer(), ..deduped };
     mono = false;
     for f in &view.functions {

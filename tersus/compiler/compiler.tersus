@@ -8,7 +8,6 @@ import mir::full::full { FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { emitFull, outputFull };
-import mir::lists::request { lowerStorage };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
 import mir::reachability::prune { pruneProgram };
@@ -20,8 +19,8 @@ import compiler::os { DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Wo
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
-import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractDataRows, extractNativeStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView, prepareProofViewWithStorage };
-import compiler::backend { BackendResult, ParsedMir12, StoragePlanOut, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, planStorageLowering, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
+import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
+import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
 import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeDriverSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
@@ -41,9 +40,7 @@ impl Clone for LinkOut { };
 
 struct ProofOut {
     pub ok: Bool,
-    pub error: String,
-    pub hasStorage: Bool,
-    pub storageProg: FullProgram
+    pub error: String
 };
 impl Clone for ProofOut { };
 
@@ -1377,16 +1374,13 @@ fn validateLinkedProgram(
     skipCache: Bool
 ) -> ProofOut ~ {
     prof = profEnabled();
-    bad = ProofOut { ok: false, error: "", hasStorage: false, storageProg: noFull() };
-    hasStorage = false;
-    storageProg = noFull();
-    storageMir = "";
+    bad = ProofOut { ok: false, error: "" };
 
     tPhys = monotonicMs();
     if linked.hasCore {
-        st = extractNativeStorage(linked.coreProg.clone());
-        if !st.ok { return ProofOut { error: st.error, ..bad }; };
-        sMirRes = captureFullMir(&st.view);
+        corePrep = extractModelStorage(linked.coreProg.clone());
+        if !corePrep.ok { return ProofOut { error: corePrep.error, ..bad }; };
+        sMirRes = captureFullMir(&corePrep.view);
         if !sMirRes.ok { return ProofOut { error: sMirRes.error, ..bad }; };
         physSha = sha256String(&sMirRes.value);
         physKey = "phys-".concat(&physSha);
@@ -1407,26 +1401,10 @@ fn validateLinkedProgram(
                 dWrP = writeFileAtomic(&physMark, "VERIFIED\n", 420);
             };
         };
-        stReparsed = parseFullText(&sMirRes.value);
-        if !stReparsed.ok { return ProofOut { error: stReparsed.error, ..bad }; };
-        hasStorage = true;
-        storageProg = stReparsed.program;
-        storageMir = sMirRes.value;
     };
     dpPhys = profLog(prof, "val_phys", tPhys);
 
-    prep = if hasStorage {
-        tTok = monotonicMs();
-        origData = extractDataRowsFromMirText(&linked.linkedMir);
-        stData = extractDataRowsFromMirText(&storageMir);
-        dpTok = profLog(prof, "val_prep_tokenize_linked", tTok);
-        tVw = monotonicMs();
-        pv = prepareProofViewWithStorage(linked.linkedProg.clone(), &origData, &storageProg, &stData);
-        dpVw = profLog(prof, "val_prep_view", tVw);
-        pv
-    } else {
-        prepareProofView(linked.linkedProg.clone())
-    };
+    prep = prepareProofView(linked.linkedProg.clone());
     if !prep.ok { return ProofOut { error: prep.error, ..bad }; };
 
     tSer = monotonicMs();
@@ -1459,7 +1437,7 @@ fn validateLinkedProgram(
         };
     };
 
-    return ProofOut { ok: true, error: "", hasStorage: hasStorage, storageProg: storageProg };
+    return ProofOut { ok: true, error: "" };
 };
 
 fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
@@ -1506,7 +1484,7 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     return ParsedFull { ok: true, error: "", program: rest.program };
 };
 
-fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
     prof = profEnabled();
     bad = ParsedFull { ok: false, error: "", program: noFull() };
     t0 = monotonicMs();
@@ -1540,50 +1518,16 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageP
     };
     dp3 = profLog(prof, "lower_prune_expand", t3);
 
-    // Storage lowering (physical std::core List/Box storage)
     t4 = monotonicMs();
-    if hasStorage {
-        erSt = eraseProgram(e0, storageProg.clone());
-        if !erSt.ok { return ParsedFull { error: erSt.error, ..bad }; };
-        plan = planStorageLowering(cur.clone(), storageProg, &erSt.program);
-        if !plan.ok { return ParsedFull { error: plan.error, ..bad }; };
-        if plan.needed {
-            llProg = lowerStorage(plan.preRewrite);
-            comp1 = completeErasedInstancesProgram(llProg);
-            comp1Mir = captureFullMir(&comp1);
-            if !comp1Mir.ok { return ParsedFull { error: comp1Mir.error, ..bad }; };
-            coreMir = captureFullMir(&plan.coreUnit);
-            if !coreMir.ok { return ParsedFull { error: coreMir.error, ..bad }; };
-            cLines = String::fromInt(countNewlines(&coreMir.value));
-            pLines = String::fromInt(countNewlines(&comp1Mir.value));
-            mReq = "pass link\nmerge-copies 2 1 record\nunit \"std\" some \"core\" "
-                .concat(&cLines).concat("\n").concat(&coreMir.value)
-                .concat("unit \"main\" none ").concat(&pLines).concat("\n").concat(&comp1Mir.value);
-            mergedSt = runE0(e0, &mReq, "storage link");
-            if !mergedSt.ok { return ParsedFull { error: mergedSt.error, ..bad }; };
-            mp = parseFullText(&mergedSt.value);
-            if !mp.ok { return ParsedFull { error: mp.error, ..bad }; };
-            let stUnits: List<LinkUnit> = [LinkUnit { pkg: "std", hasSub: true, sub: "core", program: plan.coreUnit }, LinkUnit { pkg: "main", hasSub: false, sub: "", program: comp1 }];
-            rcpt = checkLinkReceipt(&stUnits, 1, mp.program);
-            if !rcpt.ok { return ParsedFull { error: rcpt.error, ..bad }; };
-            if programNeedsSpawnCheck(&rcpt.program) {
-                spReq = buildCheckSpawnsReq(&mergedSt.value);
-                sp = runE0(e0, &spReq, "storage check-spawns");
-                if !sp.ok { return ParsedFull { error: sp.error, ..bad }; };
-            };
-            cur = completeErasedInstancesProgram(rcpt.program);
-        } else {
-            cur = plan.preRewrite;
-        };
-    };
-    dp4 = profLog(prof, "lower_storage", t4);
+    cur = completeErasedInstancesProgram(cur);
+    dp4 = profLog(prof, "lower_complete", t4);
     return ParsedFull { ok: true, error: "", program: cur };
 };
 
 // Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
-fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
     prof = profEnabled();
-    post = lowerToPostStorage(e0, prog, hasStorage, storageProg, skipGeneralErase);
+    post = lowerToPostStorage(e0, prog, skipGeneralErase);
     if !post.ok { return statusErr(post.error); };
     cur = post.program;
     tSer = monotonicMs();
@@ -1600,8 +1544,8 @@ fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, hasStorage: Bool, storagePr
     return out;
 };
 
-fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, hasStorage: Bool, storageProg: &FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
-    post = lowerToPostStorage(e0, prog, hasStorage, storageProg, skipGeneralErase);
+fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+    post = lowerToPostStorage(e0, prog, skipGeneralErase);
     if !post.ok { return statusErr(post.error); };
     cur = post.program;
 
@@ -1729,9 +1673,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     if !valLinked.ok { return ValInfo { error: "validator link failed: ".concat(&valLinked.error), ..bad }; };
     if !valLinked.hasCore { return ValInfo { error: "validator link missing std::core", ..bad }; };
 
-    st = extractNativeStorage(valLinked.coreProg.clone());
-    if !st.ok { return ValInfo { error: "validator storage extract failed: ".concat(&st.error), ..bad }; };
-    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), true, &st.view, true);
+    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false);
     if !valIr.ok { return ValInfo { error: "validator emit failed: ".concat(&valIr.error), ..bad }; };
 
     candName = "validator-unchecked-".concat(&key16);
@@ -1906,7 +1848,7 @@ fn runOneTestCase(
         if !linked.ok { return matchExpectedFail(c, &linked.error); };
         proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
         if !proved.ok { return matchExpectedFail(c, &proved.error); };
-        ir = lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
         if !ir.ok { return matchExpectedFail(c, &ir.error); };
         ran = buildAndRunIrCaptured(tc, &ir.value, &c.args, &c.stdinText, "", checked);
         if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
@@ -1936,7 +1878,7 @@ fn runOneTestCase(
     };
 
     if c.kind = "run-eq" || c.kind = "pkg-run-eq" {
-        ir = lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
         if !ir.ok { return statusErr("backend failed: ".concat(&ir.error)); };
         workDir = "";
         if size(&c.dataFiles) > 0 {
@@ -2125,7 +2067,7 @@ fn compileEntryToIr(
     if !linked.ok { return statusErr(linked.error); };
     proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
     if !proved.ok { return statusErr(proved.error); };
-    return lowerAndEmitFused(e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    return lowerAndEmitFused(e0, linked.linkedProg, false);
 };
 
 fn compileCapturedToIrIsolated(
@@ -2149,7 +2091,7 @@ fn compileCapturedToIrIsolated(
     if !proved.ok { return statusErr(proved.error); };
     eW2 = startWorker(toolBin, false);
     if !eW2.ok { return statusErr("could not restart emitter worker"); };
-    ir = lowerAndEmitFused(&eW2, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    ir = lowerAndEmitFused(&eW2, linked.linkedProg, false);
     dE2 = closeWorker(eW2);
     return ir;
 };
@@ -2192,7 +2134,7 @@ fn compileEntryToIrIsolated(
     if !proved.ok { return statusErr(proved.error); };
     eW2 = startWorker(toolBin, false);
     if !eW2.ok { return statusErr("could not restart emitter worker"); };
-    ir = lowerAndEmitFused(&eW2, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    ir = lowerAndEmitFused(&eW2, linked.linkedProg, false);
     dE2 = closeWorker(eW2);
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
@@ -2967,7 +2909,7 @@ fn runMain() -> Int ~ {
             linked.linkedMir.print();
             return 0;
         };
-        owned = lowerToOwnedMir1(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
         dc2 = closeWorker(e0);
         if !owned.ok { d = eprintLine(&owned.error); return 1; };
         owned.value.print();
@@ -2975,14 +2917,14 @@ fn runMain() -> Int ~ {
     };
 
     if cli.cmd = "owned" {
-        owned = lowerToOwnedMir1(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
         dc2 = closeWorker(e0);
         if !owned.ok { d = eprintLine(&owned.error); return 1; };
         owned.value.print();
         return 0;
     };
 
-    ir = lowerAndEmitFused(&e0, linked.linkedProg, proved.hasStorage, &proved.storageProg, false);
+    ir = lowerAndEmitFused(&e0, linked.linkedProg, false);
     dc2 = closeWorker(e0);
     if !ir.ok {
         d = eprintLine(&ir.error);

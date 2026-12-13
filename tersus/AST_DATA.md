@@ -346,9 +346,7 @@ The `definitions` blocks extend the experimental `tersus-elaborate 1` envelope; 
 For a module of a package (in a `package` load, below), the elaborator resolves the module's names before it checks them: it names each file's
 declarations canonically (`package$module$file$Local`; the entry module's keep their names), rewrites each file's
 references through the spellings its imports give, puts the files' statements in the package's order of the module's
-files with types and traits first, then impls, then the rest, and refuses a module that declares one of the List and Box helper functions native
-code calls (`listNew`, `listLen`, `listGet`, `listFirst`, `listLast`, `listPop`, `listSet`, `listPush`, `listFilled`,
-`boxNew`, `boxUnbox`) or impls a trait for a type when neither is the module's. With libraries, it selects those the
+files with types and traits first, then impls, then the rest, and refuses a module that impls a trait for a type when neither is the module's. (`List` and `Box` operations are discovered dynamically via `@model(...)` attributes rather than reserved function names.) With libraries, it selects those the
 module's statements as read call for (the rule a program is parsed with; for a module, the
 `String`, `HashMap` and `HashSet` the interfaces it imports name count as mentions) and sees their interfaces, closed
 over what they import (the list and Box types only when selected) and without what the module declares itself, in

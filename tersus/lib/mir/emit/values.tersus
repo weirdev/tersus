@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, isArray, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate };
-import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt };
+import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 
 // The code of a function
@@ -316,7 +316,6 @@ fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen 
         return emit(g, "store i8 0, ptr ".then(at));
     };
     if c is Constant::CFn { return emit(g, "store ptr ".then(functionSymbolIn(cx, (c as Constant::CFn).name)).then(", ptr ").then(at)); };
-    if c is Constant::CList { return failG(g, "Native code has no list constant: ".then(renderType(ty))); };
     if c is Constant::CArray {
         elementTy = arrayElement(ty);
         g1 = constantWords(g, &elementTy, (c as Constant::CArray).items);
@@ -449,14 +448,26 @@ fn dataBase(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
     return giving(g1, at);
 };
 
+fn isBoxOfArray(cx: &Ctx, t: &Type) -> Bool ~ {
+    if !isBoxStruct(&cx.storage, t) { return false; };
+    h = listElement(cx, t);
+    return h.ok && isArray(&h.ty);
+};
+
 // Whether an operand is an array
-fn isArrayOperand(cx: &Ctx, f: &Function, o: &Operand) -> Bool [{ }] [{ }] {
+fn isArrayOperand(cx: &Ctx, f: &Function, o: &Operand) -> Bool ~ {
     if o is Operand::Const { return (o as Operand::Const).value is Constant::CArray; };
     lt = operandLocalType(f, o);
     if !lt.ok { return false; };
-    if isArray(lt.ty) || isListStruct(&cx.storage, lt.ty) { return true; };
-    if lt.ty is Type::TRef { return isListStruct(&cx.storage, Box::unbox((lt.ty as Type::TRef).inner)); };
-    if lt.ty is Type::TMutRef { return isListStruct(&cx.storage, Box::unbox((lt.ty as Type::TMutRef).inner)); };
+    if isArray(lt.ty) || isListStruct(&cx.storage, lt.ty) || isBoxOfArray(cx, &lt.ty) { return true; };
+    if lt.ty is Type::TRef {
+        inner = Box::unbox((lt.ty as Type::TRef).inner);
+        return isListStruct(&cx.storage, &inner) || isBoxOfArray(cx, &inner);
+    };
+    if lt.ty is Type::TMutRef {
+        inner = Box::unbox((lt.ty as Type::TMutRef).inner);
+        return isListStruct(&cx.storage, &inner) || isBoxOfArray(cx, &inner);
+    };
     return false;
 };
 
@@ -472,15 +483,15 @@ fn arrayPtr(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Ge
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
     if !lt.ok { return failG(g, "Undeclared local ".then(showInt(l))); };
-    // (a list of native code holds the address of the elements in its first word)
-    if isListStruct(&cx.storage, lt.ty) { return ins(g, "a", "load ptr, ptr ".then(slot(l))); };
+    // (a list or Box of native code holds the address of the elements in its first word)
+    if isListStruct(&cx.storage, lt.ty) || isBoxStruct(&cx.storage, lt.ty) { return ins(g, "a", "load ptr, ptr ".then(slot(l))); };
     if lt.ty is Type::TRef || lt.ty is Type::TMutRef {
         g1 = ins(g, "a", "load ptr, ptr ".then(slot(l)));
         at = clone(g1.last);
         inner = Type::TInt;
         if lt.ty is Type::TRef { inner = Box::unbox((lt.ty as Type::TRef).inner); }
         else if lt.ty is Type::TMutRef { inner = Box::unbox((lt.ty as Type::TMutRef).inner); };
-        if isListStruct(&cx.storage, inner) { return ins(g1, "a", "load ptr, ptr ".then(at)); };
+        if isListStruct(&cx.storage, inner) || isBoxStruct(&cx.storage, inner) { return ins(g1, "a", "load ptr, ptr ".then(at)); };
         return g1;
     };
     return giving(g, slot(l));
@@ -510,8 +521,8 @@ fn writeElement(g: Gen, cx: &Ctx, elementTy: &Type, base: &String, index: &Strin
     return storeAt(g1, elementTy, p, value);
 };
 
-// The number of elements of an array operand, as text in `last`: a constant when the size is in the type, and what a Box of an array of no size carries otherwise
-fn arrayLength(g: Gen, f: &Function, o: &Operand) -> Gen ~ {
+// The number of elements of an array operand, as text in `last`: a constant from the sized array type (including through &/&mut or Box)
+fn arrayLength(g: Gen, cx: &Ctx, f: &Function, o: &Operand) -> Gen ~ {
     if o is Operand::Const {
         c = (o as Operand::Const).value;
         if c is Constant::CArray { return giving(g, showInt(size((c as Constant::CArray).items))); };
@@ -522,8 +533,16 @@ fn arrayLength(g: Gen, f: &Function, o: &Operand) -> Gen ~ {
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
     if !lt.ok { return failG(g, "Undeclared local ".then(showInt(l))); };
-    arr = sizedArray(lt.ty);
+    inner = refTargetOf(&lt.ty);
+    arr = sizedArray(&inner);
     if arr.ok { return giving(g, showInt(arr.length)); };
+    if isBoxStruct(&cx.storage, &inner) {
+        h = listElement(cx, &inner);
+        if h.ok {
+            arrB = sizedArray(&h.ty);
+            if arrB.ok { return giving(g, showInt(arrB.length)); };
+        };
+    };
     return failG(g, "Not an array: Local ".then(showInt(l)));
 };
 
@@ -558,17 +577,15 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
         if step is RefStep::Field {
             ctorName = (step as RefStep::Field).ctor;
             fieldName = (step as RefStep::Field).field;
-            if fieldName != "addr" && fieldName != "blk" {
-                unwrapping = isBoxStruct(&cx.storage, &ty);
-                while unwrapping ~ {
-                    h = listElement(cx, &ty);
-                    if h.ok {
-                        g1 = ins(g1, "p", "load ptr, ptr ".then(at));
-                        at = clone(g1.last);
-                        ty = h.ty;
-                        unwrapping = isBoxStruct(&cx.storage, &ty);
-                    } else { unwrapping = false; };
-                };
+            unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty);
+            while unwrapping ~ {
+                h = listElement(cx, &ty);
+                if h.ok {
+                    g1 = ins(g1, "p", "load ptr, ptr ".then(at));
+                    at = clone(g1.last);
+                    ty = h.ty;
+                    unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty);
+                } else { unwrapping = false; };
             };
             k = constructorG(g1, cx, ctorName);
             if size(k.g.error.bytes) > 0 { return k.g; };

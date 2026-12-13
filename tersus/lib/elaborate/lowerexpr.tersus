@@ -6,7 +6,7 @@ import elaborate::builtins { isListMutationBuiltin, isMutatingBuiltin };
 import elaborate::out { hexText };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::state { intText };
-import elaborate::lowerstate { lwMalformed, Swapped, swapBuilder, Builder, LowSt, Op, Pend, Rv, Step, Stmt, Term, argOf, boxInner, claim, fnType, forNameOf, hasInt, hasText, intAt, isRefTy, lfail, lwBaseName, lwCat, lwCat3, lwHasByte, lwInstanceText, lwKind, lwTextAt, newBuilder, noOp, noRv, quote, lwSp, tupleParts, tyOf, typeNameOf, unrefTy, wrapType, isMutRefTy };
+import elaborate::lowerstate { lwMalformed, Swapped, swapBuilder, Builder, LowSt, Op, Pend, Rv, Step, Stmt, Term, argOf, boxInner, claim, fnType, forNameOf, hasInt, hasText, intAt, isListType, isRefTy, lfail, listElemOf, listHasStandardLayout, lwBaseName, lwCat, lwCat3, lwHasByte, lwInstanceText, lwKind, lwTextAt, modelFn, newBuilder, noOp, noRv, quote, lwSp, simpleType, tupleParts, tyOf, typeNameOf, unrefTy, wrapType, isMutRefTy };
 import elaborate::lowerbuild { Bi, packLocalOf, packReadMark, assignStmt, biOf, binaryRv, borrowRv, builtinOfExpr, connectiveOf, constOp, copyOp, definedFunction, emitAssign, emitStmt, exprAt, enterScope, fnConst, gotoTerm, isFunct, isPrim, leaveScope, listRv, lookupBinding, lwBuiltinOfValue, lwShow, makeDataRv, makeTupleRv, newBlock, newLocal, opText, openBlock, opsText, pairRvOf, readFieldRv, returnTerm, stepsText, stmtAt, tempLocal, terminate, textRv, tupleIndexRv, unaryRv, uniqueName, useRv, valOf, valueAt, varNameOf };
 import elaborate::lower { buildFunction, definedParamTypes, lowerStatements, skipExpr };
 import elaborate::lowerplace { fieldCtor, lowerPlace };
@@ -64,6 +64,130 @@ fn varOperand(ls: LowSt, src: &List<AstNode>, name: String, ty: Int) -> LowSt ~ 
     return lfail(ls, lwCat("Undefined variable: ", &name));
 };
 
+fn callPend(calleeName: String, args: List<Op>) -> Pend ~ {
+    return Pend { isCall: true, rv: noRv(), callee: fnConst(&calleeName), args: args };
+};
+
+fn valueHasList(src: &List<AstNode>, v: Int) -> Bool ~ {
+    if !(nodeIn(src, v) is AstNode::Value) { return false; };
+    val = valueAt(src, v);
+    if val is AstValue::VList { return true; };
+    if val is AstValue::VData {
+        for f in listItems(src, (val as AstValue::VData).xs) {
+            node = nodeIn(src, f);
+            if node is AstNode::ValueField {
+                if valueHasList(src, (node as AstNode::ValueField).value.v) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn allScalarValues(src: &List<AstNode>, items: &List<Int>) -> Bool ~ {
+    for v in items {
+        if !(nodeIn(src, v) is AstNode::Value) { return false; };
+        val = valueAt(src, v);
+        if !(val is AstValue::VInt) && !(val is AstValue::VBool) { return false; };
+    };
+    return true;
+};
+
+fn arrayConstant(ls: LowSt, src: &List<AstNode>, xs: Int) -> LowSt ~ {
+    items = listItems(src, xs);
+    text = lwCat("array ", intText(size(&items)));
+    for v in &items {
+        ls = constantOf(ls, src, v);
+        if !ls.ok { return ls; };
+        text = lwSp(text, &ls.op.c);
+    };
+    return LowSt { op: constOp(text), ..ls };
+};
+
+fn lowerListValue(ls: LowSt, src: &List<AstNode>, xs: Int, ty: Int) -> LowSt ~ {
+    items = listItems(src, xs);
+    n = size(&items);
+    u = unrefTy(&ls, ty);
+    elem = listElemOf(&ls, u);
+    if elem < 0 {
+        ls = simpleType(ls, 0);
+        elem = ls.ty;
+    };
+    ek = lwKind(&ls, elem);
+    isScalarElem = ek = 0 || ek = 1 || ek = 2;
+    isStdRegion = size(tyOf(&ls, u).args) = 1;
+    if n = 0 {
+        newFn = modelFn(&ls, "seqNew");
+        if size(&newFn.bytes) = 0 { return lfail(ls, "an empty list literal requires a @model(seqNew) function"); };
+        ls = tempLocal(ls, ty);
+        tmp = ls.root;
+        ls = finishInto(ls, tmp, callPend(newFn, []));
+        return LowSt { op: copyOp(tmp), ty: ty, ..ls };
+    };
+    if isScalarElem && isStdRegion && allScalarValues(src, &items) && listHasStandardLayout(&ls) {
+        ls = arrayConstant(ls, src, xs);
+        if !ls.ok { return ls; };
+        arrOp = clone(ls.op);
+        ls = tempLocal(ls, ty);
+        tmp = ls.root;
+        sargs = [arrOp];
+        ls = emitAssign(ls, tmp, listRv("staticList", &sargs));
+        return LowSt { op: copyOp(tmp), ty: ty, ..ls };
+    };
+    wcFn = modelFn(&ls, "seqWithCapacity");
+    newFn = modelFn(&ls, "seqNew");
+    pushFn = modelFn(&ls, "seqPush");
+    if size(&pushFn.bytes) = 0 || (size(&wcFn.bytes) = 0 && size(&newFn.bytes) = 0) { return lfail(ls, "a list literal requires @model(seqNew) and @model(seqPush) functions"); };
+    ls = tempLocal(ls, ty);
+    tmp = ls.root;
+    if size(&wcFn.bytes) > 0 {
+        ls = finishInto(ls, tmp, callPend(wcFn, [constOp(lwCat("int ", intText(n)))]));
+    } else {
+        ls = finishInto(ls, tmp, callPend(newFn, []));
+    };
+    for v in &items {
+        ls = valueOperand(ls, src, v, elem);
+        if !ls.ok { return ls; };
+        itemOp = clone(ls.op);
+        ls = finishInto(ls, tmp, callPend(clone(pushFn), [copyOp(tmp), itemOp]));
+    };
+    return LowSt { op: copyOp(tmp), ty: ty, ..ls };
+};
+
+fn fieldTypeInDecl(ls: &LowSt, owner: &String, fname: &String) -> Int ~ {
+    if HashMap::contains(&ls.types, owner) {
+        td = HashMap::lookupRef(&ls.types, owner);
+        for i in 0..size(&(*td).fieldNames) {
+            if get(&(*td).fieldNames, i) = fname && i < size(&(*td).fieldTypes) { return get(&(*td).fieldTypes, i); };
+        };
+    };
+    return 0 - 1;
+};
+
+fn lowerDataValue(ls: LowSt, src: &List<AstNode>, cname: String, xs: Int, ty: Int) -> LowSt ~ {
+    fields = listItems(src, xs);
+    instName = typeNameOf(&ls, unrefTy(&ls, ty));
+    owner = if size(&instName.bytes) > 0 && HashMap::contains(&ls.types, &instName) { instName } else { clone(cname) };
+    let fNames: List<String> = [];
+    let fOps: List<Op> = [];
+    for f in &fields {
+        node = nodeIn(src, f);
+        if node is AstNode::ValueField {
+            vf = (node as AstNode::ValueField).value;
+            fname = nameText(src, vf.n);
+            fty = fieldTypeInDecl(&ls, &owner, &fname);
+            if fty < 0 { ls = simpleType(ls, 0); fty = ls.ty; };
+            ls = valueOperand(ls, src, vf.v, fty);
+            if !ls.ok { return ls; };
+            fNames.push(fname);
+            fOps.push(clone(ls.op));
+        };
+    };
+    ls = tempLocal(ls, ty);
+    tmp = ls.root;
+    ls = emitAssign(ls, tmp, makeDataRv(cname, &fNames, &fOps));
+    return LowSt { op: copyOp(tmp), ty: ty, ..ls };
+};
+
 fn valueOperand(ls: LowSt, src: &List<AstNode>, v: Int, ty: Int) -> LowSt ~ {
     if !(nodeIn(src, v) is AstNode::Value) { return lwMalformed(ls, "a value"); };
     b = lwBuiltinOfValue(src, v);
@@ -72,6 +196,13 @@ fn valueOperand(ls: LowSt, src: &List<AstNode>, v: Int, ty: Int) -> LowSt ~ {
     value = valueAt(src, v);
     if value is AstValue::VFnRef {
         return materializeFunction(ls, nameText(src, (value as AstValue::VFnRef).n), ty);
+    };
+    if value is AstValue::VList {
+        return lowerListValue(ls, src, (value as AstValue::VList).xs, ty);
+    };
+    if value is AstValue::VData && valueHasList(src, v) {
+        vd = value as AstValue::VData;
+        return lowerDataValue(ls, src, nameText(src, vd.n), vd.xs, ty);
     };
     ls = constantOf(ls, src, v);
     return LowSt { ty: ty, ..ls };
@@ -99,7 +230,7 @@ fn constantOf(ls: LowSt, src: &List<AstNode>, v: Int) -> LowSt ~ {
             return LowSt { op: constOp(lwCat("int ", nameText(src, n))), ..ls };
         },
         AstValue::VBool { b: b } => { if b { return LowSt { op: constOp("bool true"), ..ls }; }; return LowSt { op: constOp("bool false"), ..ls }; },
-        AstValue::VList { xs: xs } => { return listConstant(ls, src, xs); },
+        AstValue::VList { xs: xs } => { return lfail(ls, "A list constant must be materialized as a value"); },
         AstValue::VData { n: n, xs: xs } => { return dataConstant(ls, src, nameText(src, n), xs); },
         AstValue::VFnRef { n: n } => { return lfail(ls, "A function is not an aggregate constant"); },
         AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } => { return lfail(ls, "A function is not a constant"); },
@@ -119,19 +250,6 @@ fn isByteValue(src: &List<AstNode>, v: Int) -> Bool ~ {
         n = n * 10 + d;
     };
     return n < 256;
-};
-
-fn listConstant(ls: LowSt, src: &List<AstNode>, xs: Int) -> LowSt ~ {
-    items = listItems(src, xs);
-    text = lwCat("list ", intText(size(items)));
-    bytes = true;
-    for v in &items {
-        if !isByteValue(src, v) { bytes = false; };
-        ls = constantOf(ls, src, v);
-        if !ls.ok { return ls; };
-        text = lwSp(text, &ls.op.c);
-    };
-    return LowSt { op: Op { k: 2, l: 0 - 1, c: text, isList: true, bytes: bytes }, ..ls };
 };
 
 fn dataConstant(ls: LowSt, src: &List<AstNode>, name: String, xs: Int) -> LowSt ~ {
@@ -175,13 +293,13 @@ fn builtinFunction(ls: LowSt, src: &List<AstNode>, b: Int, ft: Int) -> LowSt ~ {
         ls = emitAssign(ls, refTemp, borrowRv(targetLocal, [], true));
         mops = [copyOp(refTemp)];
         for j in 1..size(&ops) { mops.push(clone(get(&ops, j))); };
-        ls = lowerListMutation(ls, &bi, &mops, rty);
+        ls = lowerListMutation(ls, &bi, &ptys, &mops, rty);
     } else {
-        ls = builtinRvalue(ls, src, &bi, &ptys, &ops);
+        ls = lowerBuiltinCall(ls, src, &bi, &ptys, &ops, rty);
     };
     if !ls.ok { return ls; };
-    rv = clone(ls.pend.rv);
-    ls = emitAssign(ls, 0, &rv);
+    pend = clone(ls.pend);
+    ls = finishInto(ls, 0, pend);
     ls = terminate(ls, returnTerm());
     ls = buildFunction(ls, src, 0 - 1, 0 - 1, 0 - 1, 0 - 1, [], [], [], []);
     Swapped { ls: back, b: done } = swapBuilder(ls, outer);
@@ -361,7 +479,7 @@ fn lowerLastWith(ls: LowSt, src: &List<AstNode>, e: Int, ty: Int) -> LowSt ~ {
         ls = tempLocal(ls, ty);
         destLocal = ls.root;
         ls = newBlock(ls);
-        nextBlock = ls.root;
+        nextBlock = ls.id;
         awaitIdx = size(ls.stmts);
         ls.stmts.push(Stmt { k: 5, a: futLocal, c: destLocal, pay: futTy, name: opText(&calleeOp), field: intText(pollTy), text: intText(ty), readsPack: false, packLocal: 0 - 1 });
         ls = terminate(ls, Term { k: 5, text: "", x: nextBlock, y: awaitIdx });
@@ -629,15 +747,67 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
         o = clone(ls.op);
         return LowSt { pend: rvPend(unaryRv("deref", &o)), ty: result, ..ls };
     };
+    if isPrim(&bi, AstPrim::ArrayFrom) {
+        if size(args) != 1 { return wrongArity(ls, &bi); };
+        a0 = intAt(args, 0);
+        if nodeIn(src, a0) is AstNode::Expression {
+            ax = exprAt(src, a0);
+            if ax is AstExpression::Val {
+                v0 = (ax as AstExpression::Val).v;
+                if nodeIn(src, v0) is AstNode::Value {
+                    vx = valueAt(src, v0);
+                    if vx is AstValue::VList {
+                        ls = claim(ls);
+                        if !ls.ok { return ls; };
+                        ls = arrayConstant(ls, src, (vx as AstValue::VList).xs);
+                        if !ls.ok { return ls; };
+                        return LowSt { pend: rvPend(useRv(clone(ls.op))), ty: result, ..ls };
+                    };
+                };
+            };
+        };
+        ls = lowerOperand(ls, src, a0);
+        if !ls.ok { return ls; };
+        return LowSt { pend: rvPend(useRv(clone(ls.op))), ty: result, ..ls };
+    };
+    if isPrim(&bi, AstPrim::BytesFrom) {
+        if size(args) != 1 { return wrongArity(ls, &bi); };
+        a0 = intAt(args, 0);
+        if nodeIn(src, a0) is AstNode::Expression {
+            ax = exprAt(src, a0);
+            if ax is AstExpression::Val {
+                v0 = (ax as AstExpression::Val).v;
+                if nodeIn(src, v0) is AstNode::Value {
+                    vx = valueAt(src, v0);
+                    if vx is AstValue::VList {
+                        ls = claim(ls);
+                        if !ls.ok { return ls; };
+                        xs0 = (vx as AstValue::VList).xs;
+                        for bv in listItems(src, xs0) {
+                            if !isByteValue(src, bv) { return lfail(ls, "A list of bytes is written with numbers from 0 to 255"); };
+                        };
+                        ls = lowerListValue(ls, src, xs0, result);
+                        if !ls.ok { return ls; };
+                        return LowSt { pend: rvPend(useRv(clone(ls.op))), ty: result, ..ls };
+                    };
+                };
+            };
+        };
+        return lfail(ls, "A list of bytes is written with numbers from 0 to 255");
+    };
     // (the sequence a read of it is from is lent to the read, so a later argument that changes it is not seen)
     if isPrim(&bi, AstPrim::SpawnTask) && size(args) = 2 {
         a0 = intAt(args, 0);
         ls = claim(ls);
         if !ls.ok { return ls; };
-        if !(nodeIn(src, a0) is AstNode::Expression) || !(exprAt(src, a0) is AstExpression::Var) {
+        if !(nodeIn(src, a0) is AstNode::Expression) {
             return lfail(ls, "thread spawn is missing its resolved callable");
         };
-        calleeName = nameText(src, (exprAt(src, a0) as AstExpression::Var).n);
+        ax = exprAt(src, a0);
+        if !(ax is AstExpression::Var) {
+            return lfail(ls, "thread spawn is missing its resolved callable");
+        };
+        calleeName = nameText(src, (ax as AstExpression::Var).n);
         ls = lowerOperand(ls, src, intAt(args, 1));
         if !ls.ok { return ls; };
         argOp = clone(ls.op);
@@ -648,11 +818,12 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
     mutation = bi.kind = 0 && isListMutationBuiltin(&bi.name);
     swap = isPrim(&bi, AstPrim::MemReplace);
     if mutation || swap { references = [1]; };
-    if isPrim(&bi, AstPrim::Get) || isPrim(&bi, AstPrim::First) || isPrim(&bi, AstPrim::Last) || isPrim(&bi, AstPrim::Size) { references.push(0); };
+    if isPrim(&bi, AstPrim::Get) || isPrim(&bi, AstPrim::First) || isPrim(&bi, AstPrim::Last) || isPrim(&bi, AstPrim::Size) || isPrim(&bi, AstPrim::ListSliceCopy) { references.push(0); };
+    if isPrim(&bi, AstPrim::ListExtend) { references = [0, 0]; };
     LoweredOps { ls: next, ops: ops, tys: tys } = lowerOperands(ls, src, &references, args, false);
     ls = next;
     if !ls.ok { return ls; };
-    if mutation { return lowerListMutation(ls, &bi, &ops, result); };
+    if mutation { return lowerListMutation(ls, &bi, &tys, &ops, result); };
     if swap {
         if size(ops) != 2 { return wrongArity(ls, &bi); };
         if get(&ops, 0).k != 0 { return lfail(ls, "mem::replace needs a reference local"); };
@@ -662,9 +833,10 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
     if size(pair) = 2 {
         ls = pairRvalue(ls, &bi, &pair, result, &ops);
     } else {
-        if isPrim(&bi, AstPrim::Replace) && size(ops) = 3 { ls = LowSt { pend: rvPend(listRv("replace", &ops)), ty: result, ..ls }; } else { ls = builtinRvalue(ls, src, &bi, &tys, &ops); };
+        ls = lowerBuiltinCall(ls, src, &bi, &tys, &ops, result);
     };
     if !ls.ok { return ls; };
+    if ls.pend.isCall { return LowSt { ty: result, ..ls }; };
     rv = clone(ls.pend.rv);
     if rv.k = 1 && lwKind(&ls, result) = 4 {
         vat = lwLastColons(&rv.name);
@@ -695,20 +867,80 @@ fn lwLastColons(name: &String) -> Int ~ {
     return lastColon;
 };
 
-fn lowerListMutation(ls: LowSt, bi: &Bi, ops: &List<Op>, result: Int) -> LowSt ~ {
+fn isDirectValueType(ls: &LowSt, t: Int) -> Bool ~ {
+    k = lwKind(ls, t);
+    return k = 0 || k = 1 || k = 2 || k = 3 || k = 7 || k = 8 || k = 10 || k = 11 || k = 14;
+};
+
+fn callRefAndDeref(ls: LowSt, refTag: &String, valTag: &String, ops: &List<Op>, result: Int) -> LowSt ~ {
+    valFn = modelFn(&ls, valTag);
+    if isDirectValueType(&ls, result) && size(&valFn.bytes) > 0 {
+        return LowSt { pend: callPend(valFn, clone(ops)), ty: result, ..ls };
+    };
+    refFn = modelFn(&ls, refTag);
+    if size(&refFn.bytes) > 0 {
+        ls = wrapType(ls, 10, result);
+        refTy = ls.ty;
+        ls = tempLocal(ls, refTy);
+        r = ls.root;
+        ls = finishInto(ls, r, callPend(refFn, clone(ops)));
+        rop = copyOp(r);
+        return LowSt { pend: rvPend(unaryRv("deref", &rop)), ty: result, ..ls };
+    };
+    if size(&valFn.bytes) > 0 {
+        return LowSt { pend: callPend(valFn, clone(ops)), ty: result, ..ls };
+    };
+    return lfail(ls, lwCat("missing @model function: ", refTag));
+};
+
+fn callModelOrFail(ls: LowSt, tag: &String, ops: &List<Op>, result: Int) -> LowSt ~ {
+    fnName = modelFn(&ls, tag);
+    if size(&fnName.bytes) = 0 { return lfail(ls, lwCat("missing @model function: ", tag)); };
+    return LowSt { pend: callPend(fnName, clone(ops)), ty: result, ..ls };
+};
+
+fn lowerBuiltinCall(ls: LowSt, src: &List<AstNode>, bi: &Bi, tys: &List<Int>, ops: &List<Op>, result: Int) -> LowSt ~ {
+    if bi.kind = 0 {
+        p = bi.prim;
+        n = size(ops);
+        isList0 = size(tys) > 0 && isListType(&ls, intAt(tys, 0));
+        if p is AstPrim::Size && n = 1 && isList0 { return callModelOrFail(ls, "seqLen", ops, result); };
+        if p is AstPrim::Get && n = 2 && isList0 { return callRefAndDeref(ls, "seqGetRef", "seqGet", ops, result); };
+        if p is AstPrim::First && n = 1 && isList0 { return callRefAndDeref(ls, "seqFirstRef", "seqFirst", ops, result); };
+        if p is AstPrim::Last && n = 1 && isList0 { return callRefAndDeref(ls, "seqLastRef", "seqLast", ops, result); };
+        if p is AstPrim::ListPush && n = 2 { return callModelOrFail(ls, "seqPush", ops, result); };
+        if p is AstPrim::ListPop && n = 1 { return callModelOrFail(ls, "seqPop", ops, result); };
+        if p is AstPrim::ListSet && n = 3 && isList0 { return callModelOrFail(ls, "seqSet", ops, result); };
+        if p is AstPrim::Replace && n = 3 {
+            if isList0 { return callModelOrFail(ls, "seqReplace", ops, result); };
+            return LowSt { pend: rvPend(listRv("replace", ops)), ty: result, ..ls };
+        };
+        if p is AstPrim::ListExtend && n = 2 { return callModelOrFail(ls, "seqExtend", ops, result); };
+        if p is AstPrim::ListSliceCopy && n = 3 { return callModelOrFail(ls, "seqSliceCopy", ops, result); };
+        if p is AstPrim::NewBox && n = 1 {
+            return callModelOrFail(ls, "boxNew", ops, result);
+        };
+        if p is AstPrim::UnBox && n = 1 {
+            return callModelOrFail(ls, "boxUnbox", ops, result);
+        };
+    };
+    return builtinRvalue(ls, src, bi, tys, ops);
+};
+
+fn lowerListMutation(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>, result: Int) -> LowSt ~ {
     n = size(ops);
     if n = 0 { return wrongArity(ls, bi); };
-    word = "";
-    if bi.prim is AstPrim::Push && n = 2 { word = "pushMut"; };
-    if bi.prim is AstPrim::Set && n = 3 { word = "setMut"; };
-    if bi.prim is AstPrim::Pop && n = 1 { word = "popMut"; };
-    if word = "" { return wrongArity(ls, bi); };
+    isList0 = size(tys) > 0 && isListType(&ls, intAt(tys, 0));
+    if bi.prim is AstPrim::Push && n = 2 { return callModelOrFail(ls, "seqPushMut", ops, result); };
+    if bi.prim is AstPrim::Pop && n = 1 { return callModelOrFail(ls, "seqPopMut", ops, result); };
+    if bi.prim is AstPrim::Set && n = 3 && isList0 { return callModelOrFail(ls, "seqSetMut", ops, result); };
+    if !(bi.prim is AstPrim::Set) || n != 3 { return wrongArity(ls, bi); };
     root = get(ops, 0);
-    if root.k != 0 { return lfail(ls, "a mutable List operation needs a reference local"); };
+    if root.k != 0 { return lfail(ls, "a mutable array operation needs a reference local"); };
     args = [];
     for i in 1..size(ops) { args.push(clone(get(ops, i))); };
     place = lwCat3("assignref ", intText(root.l), " 0");
-    text = lwSp(lwSp(lwSp(place, "listop"), word), opsText(&args));
+    text = lwSp(lwSp(lwSp(place, "listop"), "setMut"), opsText(&args));
     ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: "", field: "", text: text, readsPack: false, packLocal: 0 - 1 });
     return LowSt { pend: rvPend(useRv(constOp("int 0"))), ty: result, ..ls };
 };
@@ -875,8 +1107,6 @@ fn primitiveRest(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
 };
 
 fn unaryWord(p: AstPrim) -> String ~ {
-    if p is AstPrim::NewBox { return "makebox"; };
-    if p is AstPrim::UnBox { return "unbox"; };
     if p is AstPrim::CloneOf { return "clone"; };
     return "";
 };
@@ -911,7 +1141,6 @@ fn listWord1(p: AstPrim) -> String ~ {
     if p is AstPrim::Size { return "length"; };
     if p is AstPrim::First { return "first"; };
     if p is AstPrim::Last { return "last"; };
-    if p is AstPrim::Pop || p is AstPrim::ListPop { return "pop"; };
     if p is AstPrim::ArrayFromList { return "fromList"; };
     return listWord1b(p);
 };
@@ -927,7 +1156,6 @@ fn listWord1b(p: AstPrim) -> String ~ {
 
 fn listWord2(p: AstPrim) -> String ~ {
     if p is AstPrim::Get { return "get"; };
-    if p is AstPrim::Push || p is AstPrim::ListPush { return "push"; };
     if p is AstPrim::NewArray { return "newArray"; };
     if p is AstPrim::ArgByte { return "argByte"; };
     return "";
@@ -942,6 +1170,7 @@ fn pointerWord(p: AstPrim) -> String ~ {
     if p is AstPrim::AddrFromInt { return "addrFromInt"; };
     if p is AstPrim::AddrAlloc { return "addrAlloc"; };
     if p is AstPrim::AddrGet { return "addrGet"; };
+    if p is AstPrim::AddrGetRef { return "addrGetRef"; };
     if p is AstPrim::AddrWrite { return "addrWrite"; };
     if p is AstPrim::AddrTake { return "addrTake"; };
     if p is AstPrim::AddrDropValue { return "addrDropValue"; };
@@ -965,6 +1194,8 @@ fn pointerWord(p: AstPrim) -> String ~ {
     if p is AstPrim::BlockAssume { return "blockAssume"; };
     if p is AstPrim::BlockCast { return "blockCast"; };
     if p is AstPrim::BlockAssumeShared { return "blockAssumeShared"; };
+    if p is AstPrim::BlockEmpty { return "blockEmpty"; };
+    if p is AstPrim::BlockDiscardEmpty { return "blockDiscardEmpty"; };
     if p is AstPrim::UninitEmpty { return "uninitEmpty"; };
     if p is AstPrim::UninitNew { return "uninitNew"; };
     if p is AstPrim::UninitGet { return "uninitGet"; };

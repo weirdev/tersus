@@ -939,7 +939,7 @@ fn unwrapVariantOwnerTy(st: &St, t0: Int) -> Int ~ {
     t = resolve(st, t0);
     unwrapping = true;
     while unwrapping [{ }] ~ {
-        if isBoxTy(st, t) || kindOf(st, t) = 10 || kindOf(st, t) = 11 {
+        if kindOf(st, t) = 10 || kindOf(st, t) = 11 {
             t = resolve(st, argAt(st, t, 0));
         } else { unwrapping = false; };
     };
@@ -1523,14 +1523,68 @@ fn borrowCall(st: St, mutable: Bool, place: Int) -> St ~ {
         innerT = clone(st.te);
         st = zonk(st, teHead(&innerT));
         itz = st.ty;
-        if isBoxTy(st, itz) {
-            boxed = argAt(st, itz, 0);
-            derefArgs = [innerT.node];
-            st = emitBuiltinCall(st, "DerefOf", &derefArgs);
-            parts = [innerT];
-            st = typed(st, st.nid, boxed, &parts);
-            placeT = clone(st.te);
-        } else {
+        ik = kindOf(st, itz);
+        boxBypass = false;
+        placeT = TE { node: 0 - 1, types: [] };
+        if ik != 10 && ik != 11 {
+            if isBoxTy(st, itz) && (mutable || kindOf(st, argAt(st, itz, 0)) = 6) {
+                boxed = argAt(st, itz, 0);
+                derefArgs = [innerT.node];
+                st = emitBuiltinCall(st, "DerefOf", &derefArgs);
+                parts = [innerT];
+                st = typed(st, st.nid, boxed, &parts);
+                placeT = clone(st.te);
+                boxBypass = true;
+            } else if !mutable {
+                st = derefTarget(st, itz);
+                if st.status != 0 { return st; };
+                if st.ok {
+                    st = derefOwner(st, itz);
+                    if st.status != 0 { return st; };
+                    owner = firstText(&st.names);
+                    provider = protocolName(&st, "Deref");
+                    derefSpecs = implSpecsOf(&st, &provider, &owner);
+                    derefSpec = if size(&derefSpecs) > 0 { clone(get(&derefSpecs, 0)) } else { clone(provider) };
+                    st = emitVar(st, implFunctionName(&owner, &derefSpec, "deref"));
+                    functNode = st.nid;
+                    callArgs = [innerT.node];
+                    st = emitCall(st, functNode, &callArgs);
+                    st = inferExpr(st, st.nid);
+                    if st.status != 0 { return st; };
+                    callTe = clone(st.te);
+                    st = zonk(st, teHead(&callTe));
+                    if kindOf(st, st.ty) = 10 || kindOf(st, st.ty) = 11 {
+                        return St { te: callTe, ..st };
+                    };
+                };
+            } else {
+                st = traitArguments(st, "DerefMut", itz);
+                if st.status != 0 { return st; };
+                dmTypes = clone(st.te.types);
+                if st.ok && size(dmTypes) = 1 {
+                    st = derefOwner(st, itz);
+                    if st.status != 0 { return st; };
+                    owner = firstText(&st.names);
+                    provider = protocolName(&st, "DerefMut");
+                    dmSpecs = implSpecsOf(&st, &provider, &owner);
+                    dmSpec = if size(&dmSpecs) > 0 { clone(get(&dmSpecs, 0)) } else { clone(provider) };
+                    st = emitVar(st, implFunctionName(&owner, &dmSpec, "derefMut"));
+                    functNode = st.nid;
+                    bArgs = [innerT.node];
+                    st = emitBuiltinCall(st, "BorrowMutOf", &bArgs);
+                    callArgs = [st.nid];
+                    st = emitCall(st, functNode, &callArgs);
+                    st = inferExpr(st, st.nid);
+                    if st.status != 0 { return st; };
+                    callTe = clone(st.te);
+                    st = zonk(st, teHead(&callTe));
+                    if kindOf(st, st.ty) = 11 {
+                        return St { te: callTe, ..st };
+                    };
+                };
+            };
+        };
+        if !boxBypass {
             st = inferExpr(st, place);
             if st.status != 0 { return st; };
             placeT = clone(st.te);
@@ -1679,6 +1733,9 @@ fn derefCall(st: St, inner: Int) -> St ~ {
         etz = st.ty;
         ek = kindOf(st, etz);
         if ek != 10 && ek != 11 {
+            st = derefStepExpr(st, clone(innerT));
+            if st.status != 0 { return st; };
+            if st.ok { return st; };
             return typeError(st, catStrings(catStrings("* is only through a reference, and the value here is ", render(st, etz)), ": write *r for a reference r, or clone(x) for a copy of a value"));
         };
         t = argAt(st, etz, 0);
@@ -1753,13 +1810,8 @@ fn inferField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: I
     st = zonk(st, head(&s.types));
     ty = st.ty;
     f = funct;
-    // (a Box's own fields, the address of what it holds and the permission to it, are read as the Box instance's;
-    // concrete struct ghost fields record their owner so ghost non-interference sees them even in nested scopes)
-    if size(owner.bytes) = 0 && isBoxTy(st, ty) && (name = "addr" || name = "blk") {
-        st = emitFieldValue(st, instanceName(st, ty), clone(name));
-        st = emitVal(st, st.nid);
-        f = st.nid;
-    } else if size(owner.bytes) = 0 && !isBoxTy(st, ty) && kindOf(st, ty) = 4 && size(tyAt(st, ty).args) = 0 {
+    // concrete struct ghost fields record their owner so ghost non-interference sees them even in nested scopes
+    if size(owner.bytes) = 0 && kindOf(st, ty) = 4 && size(tyAt(st, ty).args) = 0 {
         st = zonk(st, t);
         ftx = tyAt(st, st.ty);
         if ftx.kind = 8 || (ftx.kind = 4 && HashSet::contains(&st.ghostTypes, &ftx.name)) {
@@ -1855,12 +1907,123 @@ fn inferTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
     return typed(st, st.nid, t, &parts);
 };
 
-// An expression looked through one step, by a call of its type's deref where it has a Deref impl (derefStepExpr): st.ok
-// whether it was, st.te the call. A Box's look-through is the language's, in the type.
+fn unwrapBoxForAssign(st: St, t0: Int) -> St ~ {
+    st = zonk(st, t0);
+    t = st.ty;
+    if kindOf(st, t) = 10 || kindOf(st, t) = 11 {
+        st = zonk(st, argAt(st, t, 0));
+        t = st.ty;
+    };
+    if isBoxTy(st, t) {
+        return St { ok: true, ty: argAt(st, t, 0), ..st };
+    };
+    return St { ok: false, ty: t, ..st };
+};
+
+fn inferAssignLhs(st: St, e: Int) -> St ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        return inferAssignTupleIndex(st, ti.target, ti.index);
+    };
+    c = callOf(st, e);
+    if c.ok && c.key = "Field" && size(c.args) = 1 {
+        rec = headBuiltin(st, c.head);
+        if rec is AstBuiltin::FieldBuiltin {
+            fb = rec as AstBuiltin::FieldBuiltin;
+            owner = "";
+            on = nodeIn(&st.nodes, fb.owner);
+            if on is AstNode::OptName && (on as AstNode::OptName).value is AstOptName::SomeName {
+                owner = nameText(&st.nodes, ((on as AstNode::OptName).value as AstOptName::SomeName).n);
+            };
+            name = nameText(&st.nodes, fb.n);
+            return inferAssignField(st, c.head, owner, name, nth(&c.args, 0));
+        };
+    };
+    return inferExpr(st, e);
+};
+
+fn inferAssignField(st: St, funct: Int, owner: String, name: String, structExpr: Int) -> St ~ {
+    st = inferAssignLhs(st, structExpr);
+    if st.status != 0 { return st; };
+    s = clone(st.te);
+    curTy = head(&s.types);
+    reading = true;
+    while reading [{ }] ~ {
+        next = st.next;
+        st = beginTry(st);
+        st = readField(st, &owner, &name, curTy);
+        if st.status = 1 {
+            st = undoTry(st, next);
+            st = unwrapBoxForAssign(st, curTy);
+            if st.ok {
+                curTy = st.ty;
+            } else {
+                st = derefStepExpr(st, clone(s));
+                if st.status != 0 { return st; };
+                if st.ok { s = clone(st.te); curTy = head(&s.types); } else {
+                    st = readField(st, &owner, &name, curTy);
+                    reading = false;
+                };
+            };
+        } else { st = endTry(st); reading = false; };
+    };
+    if st.status != 0 { return st; };
+    t = st.ty;
+    st = zonk(st, head(&s.types));
+    ty = st.ty;
+    f = funct;
+    if size(owner.bytes) = 0 && kindOf(st, ty) = 4 && size(tyAt(st, ty).args) = 0 {
+        st = zonk(st, t);
+        ftx = tyAt(st, st.ty);
+        if ftx.kind = 8 || (ftx.kind = 4 && HashSet::contains(&st.ghostTypes, &ftx.name)) {
+            st = emitFieldValue(st, instanceName(st, ty), clone(name));
+            st = emitVal(st, st.nid);
+            f = st.nid;
+        };
+    };
+    callArgs = [s.node];
+    st = emitCall(st, f, &callArgs);
+    parts = [s];
+    return typed(st, st.nid, t, &parts);
+};
+
+fn inferAssignTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
+    st = inferAssignLhs(st, targetExpr);
+    if st.status != 0 { return st; };
+    s = clone(st.te);
+    curTy = head(&s.types);
+    reading = true;
+    while reading [{ }] ~ {
+        next = st.next;
+        st = beginTry(st);
+        st = readTupleIndex(st, index, curTy);
+        if st.status = 1 {
+            st = undoTry(st, next);
+            st = unwrapBoxForAssign(st, curTy);
+            if st.ok {
+                curTy = st.ty;
+            } else {
+                st = derefStepExpr(st, clone(s));
+                if st.status != 0 { return st; };
+                if st.ok { s = clone(st.te); curTy = head(&s.types); } else {
+                    st = readTupleIndex(st, index, curTy);
+                    reading = false;
+                };
+            };
+        } else { st = endTry(st); reading = false; };
+    };
+    if st.status != 0 { return st; };
+    t = st.ty;
+    st = emit(st, AstNode::Expression { value: AstExpression::TupleIndex { target: s.node, index: index } });
+    parts = [s];
+    return typed(st, st.nid, t, &parts);
+};
+
+// An expression looked through one step, by a call of its type's Deref::deref -> &T from self
 fn derefStepExpr(st: St, te: TE) -> St ~ {
     st = zonk(st, teHead(&te));
     t = st.ty;
-    if isBoxTy(st, t) { return St { ok: false, te: te, ..st }; };
     st = derefTarget(st, t);
     if st.status != 0 { return st; };
     if !st.ok { return St { te: te, ..st }; };
@@ -1876,6 +2039,16 @@ fn derefStepExpr(st: St, te: TE) -> St ~ {
     st = emitCall(st, functNode, &callArgs);
     st = inferExpr(st, st.nid);
     if st.status != 0 { return st; };
+    callTe = clone(st.te);
+    st = zonk(st, teHead(&callTe));
+    ck = kindOf(st, st.ty);
+    if ck = 10 || ck = 11 {
+        innerTy = argAt(st, st.ty, 0);
+        derefArgs = [callTe.node];
+        st = emitBuiltinCall(st, "DerefOf", &derefArgs);
+        parts = [callTe];
+        st = typed(st, st.nid, innerTy, &parts);
+    };
     return St { ok: true, ..st };
 };
 
@@ -1883,10 +2056,11 @@ fn derefStepExpr(st: St, te: TE) -> St ~ {
 fn derefExpr(st: St, te: TE) -> St ~ {
     looking = true;
     current = te;
-    while looking [{ }] ~ {
+    steps = 0;
+    while looking && steps < 32 [{ affirm steps >= 0; }] ~ {
         st = derefStepExpr(st, clone(current));
         if st.status != 0 { return st; };
-        if st.ok { current = clone(st.te); } else { looking = false; };
+        if st.ok { current = clone(st.te); steps = steps + 1; } else { looking = false; };
     };
     return St { te: current, ..st };
 };
@@ -1895,10 +2069,6 @@ fn derefExpr(st: St, te: TE) -> St ~ {
 fn derefTarget(st: St, t0: Int) -> St ~ {
     st = zonk(st, t0);
     t = st.ty;
-    if isBoxTy(st, t) {
-        inner = argAt(st, t, 0);
-        return St { ok: true, ty: inner, ..st };
-    };
     st = traitArguments(st, "Deref", t);
     if st.status != 0 { return st; };
     // (the list is read once, so that its length and its element are of one value)
@@ -2347,8 +2517,11 @@ fn throughTrait(st: St, head: Int, owner: &String, function: &String) -> St ~ {
     st = emitName(st, catStrings(catStrings(traitName, "::"), clone(function)));
     if head < 0 || head >= size(st.nodes) { return st; };
     node = AstNode::Expression { value: AstExpression::Var { n: st.nid } };
-    if st.trialRound { st.rewrittenNodes.push(NodeRewrite { at: head, was: clone(get(&st.nodes, head)) }); };
-    st.nodes.set(head, node);
+    if st.trialRound {
+        prevNode = clone(get(&st.nodes, head));
+        st.rewrittenNodes.push(NodeRewrite { at: head, was: prevNode });
+    };
+    if head >= 0 && head < size(st.nodes) { st.nodes.set(head, node); };
     return st;
 };
 
@@ -2362,8 +2535,11 @@ fn throughTraitMethod(st: St, callNode: Int, owner: &String, function: &String, 
     xsNode = st.nid;
     if callNode < 0 || callNode >= size(st.nodes) { return st; };
     node = AstNode::Expression { value: AstExpression::F { f: fNode, xs: xsNode } };
-    if st.trialRound { st.rewrittenNodes.push(NodeRewrite { at: callNode, was: clone(get(&st.nodes, callNode)) }); };
-    st.nodes.set(callNode, node);
+    if st.trialRound {
+        prevNode = clone(get(&st.nodes, callNode));
+        st.rewrittenNodes.push(NodeRewrite { at: callNode, was: prevNode });
+    };
+    if callNode >= 0 && callNode < size(st.nodes) { st.nodes.set(callNode, node); };
     return st;
 };
 
@@ -3294,13 +3470,6 @@ fn checkBuiltinCall(st: St, key: String, name: String, ft: Int, ats: &List<Int>)
         x = tyAt(st, t);
         if x.kind = 6 { return arrayCall(st, &key, &name, false, nth(&x.args, 1), ats); };
         if isBoxTy(st, t) && kindOf(st, nth(&x.args, 0)) = 6 { return arrayCall(st, &key, &name, true, argAt(st, nth(&x.args, 0), 1), ats); };
-        return checkCall(st, &name, ft, ats);
-    };
-    if size(ats) > 0 && isLookThroughKey(&key) {
-        st = zonk(st, nth(ats, 0));
-        t = st.ty;
-        lookedThrough = clone(ats); lookedThrough.set(0, argAt(st, t, 0));
-        if isBoxTy(st, t) { return checkCall(st, &name, ft, &lookedThrough); };
         return checkCall(st, &name, ft, ats);
     };
     return checkCall(st, &name, ft, ats);

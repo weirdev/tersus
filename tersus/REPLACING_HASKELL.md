@@ -720,12 +720,12 @@ validator, ownership and the emitter, which are Tersus programs the host runs. F
 
 Draft [PR #157](https://github.com/weirdev/tersus/pull/157) is deferred.
 Move/linearity/spawn checking (`lib/mir/moves/`, `pass moves` /
-`pass finish-lowered` / `pass check-spawns`) and late list/Box rewriting
-(`lib/mir/lists/`, `pass lower-lists`) now run solely in Tersus through the
+`pass finish-lowered` / `pass check-spawns`) runs solely in Tersus through the
 pinned emitter seed; the former Haskell implementations in `MirMoves.hs` and
 `MirLists.hs` and the standalone `dev/mir-moves/` and `dev/mir-lists/` probes
-are deleted, leaving thin native-pass bridges (plus `MirLists`'s `hasLists`
-check and storage-unit linking).
+are deleted, and in Phase 6b `lib/mir/lists/` (`pass lower-lists`) itself was
+deleted entirely once `List<T, A>` and `Box<T, A>` became ordinary `Type::TNamed`
+structs lowered directly via `@lang(...)` / `@model(...)` attributes.
 
 Proof encoding and on-demand refusal notes now run solely in Tersus
 (`lib/mir/encode/`, dispatched from `lib/mir/emit/emit.tersus` via

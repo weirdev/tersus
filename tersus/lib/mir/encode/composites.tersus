@@ -19,23 +19,32 @@ import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, box
 import mir::encode::variants { variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
     BuildState, CtorFieldId, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, WireVal,
-    assumeStep, checkStep, fieldKey, fresh, literalBigInt, literalInt, localRef, namedFunction, operandAt,
+    assumeStep, checkStep, fieldKey, fresh, isModelBoxName, isModelSequenceName, literalBigInt, literalInt, localRef, namedFunction, noStorage, operandAt,
     ownSplitEnv, prependCtorFields, splitNodeAt, step, termRef, wBool, wData, wInt, wList
 };
 
 struct InvariantsMap { pub ok: Bool, pub clauses: HashMap<String, List<Int>> };
 
-fn buildInvariantsMap(prog: &FullProgram) -> InvariantsMap ~ {
+fn buildInvariantsMapFiltered(prog: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> InvariantsMap ~ {
     let out: HashMap<String, List<Int>> = HashMap::new();
     let emptyExtra: List<AstNode> = [];
     for rec in &prog.invariants {
-        id = integerAt(&rec.tokens, 2);
-        if id is Option::None { return InvariantsMap { ok: false, clauses: out }; };
-        cls = contractClauses(&prog.arena, &emptyExtra, (id as Option::Some).value);
-        if !cls.ok { return InvariantsMap { ok: false, clauses: out }; };
-        out.insert(clone(rec.name), cls.items);
+        b = baseNameOf(&rec.name);
+        isModel = isModelSequenceName(storage, &b) || isModelBoxName(storage, &b);
+        if includeModelStructs || !isModel {
+            id = integerAt(&rec.tokens, 2);
+            if id is Option::None { return InvariantsMap { ok: false, clauses: out }; };
+            cls = contractClauses(&prog.arena, &emptyExtra, (id as Option::Some).value);
+            if !cls.ok { return InvariantsMap { ok: false, clauses: out }; };
+            out.insert(clone(rec.name), cls.items);
+        };
     };
     return InvariantsMap { ok: true, clauses: out };
+};
+
+fn buildInvariantsMap(prog: &FullProgram) -> InvariantsMap ~ {
+    empty = noStorage();
+    return buildInvariantsMapFiltered(prog, &empty, true);
 };
 
 fn hasDoubleColon(s: &String) -> Bool ~ {
@@ -745,28 +754,16 @@ fn encodeSequenceListOp(
         steps = appendSteps(appendSteps(acc.steps, &res.steps), &inst.steps);
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: inst.extra, steps: steps, state: inst.state });
     };
-    if op = "push" {
-        if argc != 2 { return badComposite(acc.extra, acc.state); };
-        mid = operandEnd(row, 5);
-        end = operandEnd(row, mid);
-        if end != size(row) || !validOperand(row, 5, mid) || !validOperand(row, mid, end) { return badComposite(acc.extra, acc.state); };
-        listRef = operandAt(row, 5, mid, acc.state);
-        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
-        valRef = operandAt(row, mid, end, listRef.state);
-        if !valRef.ok { return badComposite(acc.extra, valRef.state); };
-        res = pushSteps(dest, listRef.refVal, valRef.refVal, valRef.state);
-        if !res.ok { return badComposite(acc.extra, res.state); };
-        steps = appendSteps(acc.steps, &res.steps);
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
-    };
-    if op = "pop" {
+    if op = "staticList" {
         if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
-        listRef = operandAt(row, 5, size(row), acc.state);
-        if !listRef.ok { return badComposite(acc.extra, listRef.state); };
-        res = popSteps(dest, listRef.refVal, listRef.state);
-        if !res.ok { return badComposite(acc.extra, res.state); };
-        steps = appendSteps(acc.steps, &res.steps);
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
+        listToks = sliceTokens(row, 5, size(row));
+        if size(&listToks) >= 2 && wordIs(&listToks, 0, "const") && wordIs(&listToks, 1, "array") {
+            listToks.set(1, word("list"));
+        };
+        src = operandAt(&listToks, 0, size(&listToks), acc.state);
+        if !src.ok { return badComposite(acc.extra, src.state); };
+        acc.steps.push(step("Assign", [wInt(dest), src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
+        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
     if op = "newArray" || op = "newBoxed" {
         if argc != 2 { return badComposite(acc.extra, acc.state); };
@@ -989,7 +986,7 @@ fn encodeCompositeAssignment(
         acc.steps.push(applyStep(dest, fnRes.id, [src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
     };
-    if wordIs(row, 2, "makebox") || wordIs(row, 2, "unbox") || wordIs(row, 2, "unsize") || wordIs(row, 2, "clone") || wordIs(row, 2, "deref") {
+    if wordIs(row, 2, "clone") || wordIs(row, 2, "deref") {
         end = operandEnd(row, 3);
         if end != size(row) || !validOperand(row, 3, end) {
             return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state };
