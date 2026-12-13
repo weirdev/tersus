@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, isArray, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate };
-import data::codec::codec { Type, parseInt };
+import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 
 // The code of a function
@@ -173,21 +173,19 @@ fn constructorG(g: Gen, cx: &Ctx, name: &String) -> CtorAt [{ }] [{ }] {
 
 // The LLVM type a number of the type is stored as
 fn memoryType(t: &Type) -> String [{ }] [{ }] {
-    if t is Type::TByte || t is Type::TBool { return "i8"; };
-    if t is Type::TWord { return "i".then(showInt((t as Type::TWord).bits)); };
+    if t is Type::TBool { return "i8"; };
+    ik = intKindOf(t);
+    if ik is Option::Some { return intKindLlvmType((ik as Option::Some).value); };
     return "i64";
 };
 
-// A value in memory is as many bytes as its type has (layoutOf): an Int or an address 8, a Bool 1 (0 or 1), a Byte 1 and a fixed-width integer its bits over 8, and a
-// pointer 8. In a register a number is an i64 and a Bool an i1, so a narrower one is truncated to be stored and widened when it is loaded (with its sign, for a signed one).
+// A value in memory is as many bytes as its type has (layoutOf): an integer uses its native width (i8, i16, i32, i64, i128),
+// a Bool is stored as i8 (0 or 1) and held in registers as i1, and a pointer is ptr.
 fn storeAt(g: Gen, t: &Type, p: &String, value: &String) -> Gen [{ }] [{ }] {
-    if t is Type::TByte || t is Type::TWord {
-        width = memoryType(t);
-        g1 = ins(g, "w", "trunc i64 ".then(value).then(" to ").then(width));
-        w = clone(g1.last);
-        return emit(g1, "store ".then(width).then(" ").then(w).then(", ptr ").then(p));
+    ik = intKindOf(t);
+    if ik is Option::Some {
+        return emit(g, "store ".then(intKindLlvmType((ik as Option::Some).value)).then(" ").then(value).then(", ptr ").then(p));
     };
-    if isNumberWord(t) { return emit(g, "store i64 ".then(value).then(", ptr ").then(p)); };
     if t is Type::TBool {
         g1 = ins(g, "w", "zext i1 ".then(value).then(" to i8"));
         w = clone(g1.last);
@@ -197,15 +195,10 @@ fn storeAt(g: Gen, t: &Type, p: &String, value: &String) -> Gen [{ }] [{ }] {
 };
 
 fn loadAt(g: Gen, t: &Type, p: &String) -> Gen [{ }] [{ }] {
-    if t is Type::TByte || t is Type::TWord {
-        width = memoryType(t);
-        how = "zext";
-        if t is Type::TWord && (t as Type::TWord).signed { how = "sext"; };
-        g1 = ins(g, "w", "load ".then(width).then(", ptr ").then(p));
-        w = clone(g1.last);
-        return ins(g1, "v", clone(how).then(" ").then(width).then(" ").then(w).then(" to i64"));
+    ik = intKindOf(t);
+    if ik is Option::Some {
+        return ins(g, "v", "load ".then(intKindLlvmType((ik as Option::Some).value)).then(", ptr ").then(p));
     };
-    if isNumberWord(t) { return ins(g, "v", "load i64, ptr ".then(p)); };
     if t is Type::TBool {
         g1 = ins(g, "w", "load i8, ptr ".then(p));
         w = clone(g1.last);
@@ -239,6 +232,7 @@ fn elementAddress(g: Gen, base: &String, index: &String, bytes: Int) -> Gen [{ }
 fn flattenConstant(ws: List<String>, c: &Constant) -> List<String> ~ {
     out = ws;
     if c is Constant::CInt { out.push(showInt((c as Constant::CInt).n)); };
+    if c is Constant::CBigInt { out.push(clone((c as Constant::CBigInt).text)); };
     if c is Constant::CBool {
         if (c as Constant::CBool).b { out.push("1"); } else { out.push("0"); };
     };
@@ -316,6 +310,7 @@ fn constantWords(g: Gen, elementTy: &Type, cs: &List<Constant>) -> Gen ~ {
 // Writes a constant into the words at an address, of the type that it is
 fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen ~ {
     if c is Constant::CInt { return emit(g, "store ".then(memoryType(ty)).then(" ").then(showInt((c as Constant::CInt).n)).then(", ptr ").then(at)); };
+    if c is Constant::CBigInt { return emit(g, "store ".then(memoryType(ty)).then(" ").then((c as Constant::CBigInt).text).then(", ptr ").then(at)); };
     if c is Constant::CBool {
         if (c as Constant::CBool).b { return emit(g, "store i8 1, ptr ".then(at)); };
         return emit(g, "store i8 0, ptr ".then(at));
@@ -367,6 +362,7 @@ fn constantAggregate(g: Gen, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
 // The text of a constant, in `last`
 fn constantValue(g: Gen, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
     if c is Constant::CInt { return giving(g, showInt((c as Constant::CInt).n)); };
+    if c is Constant::CBigInt { return giving(g, clone((c as Constant::CBigInt).text)); };
     if c is Constant::CBool {
         if (c as Constant::CBool).b { return giving(g, "true"); };
         return giving(g, "false");

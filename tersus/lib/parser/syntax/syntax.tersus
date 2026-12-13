@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Parsed, Size, Region, Type, GenericArg, ParamKind, FnContract, WordKind, PrimitiveType, wordSpecName, primitiveFromName, primitiveFromSurfaceName, primitiveFromWire, primitiveToType, tupleOwnerKey, isTupleOwnerKey, sizeAt, regionAt, typeAt, paramKindAt, paramKindTokens, sizeToTokens, typeToTokens, namedTypeName, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderSizeForName, renderTypeForName, renderRegionForName, isRegionParamName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
+import data::codec::codec { Token, Parsed, Size, Region, Type, GenericArg, ParamKind, FnContract, WordKind, IntKind, PrimitiveType, wordKindName, intKindFromSuffix, intKindMinDecimal, intKindMaxDecimal, intKindName, decimalCmp, decimalInIntKindRange, primitiveFromName, primitiveFromSurfaceName, primitiveFromWire, primitiveToType, tupleOwnerKey, isTupleOwnerKey, sizeAt, regionAt, typeAt, paramKindAt, paramKindTokens, sizeToTokens, typeToTokens, namedTypeName, wordOf, hexValue, quoted, catStrings, renderFnClauses, renderSizeForName, renderTypeForName, renderRegionForName, isRegionParamName, boxedClosureInSpan, boxedClosureKey, printInt, printName, printNames, newLine, printType };
 import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstTraitRef, AstTraitRefs, AstAssocConstraint, AstAssocConstraints, AstWherePred, AstWherePreds, AstOptExpr, AstOptType, AstName, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstProof, AstRule, AstStatement, AstSignature, AstTraitFn, AstBound, AstField, AstVariant, AstValueField, AstArg, AstOptName, AstOptTermination, AstBuiltin, AstNames, AstValues, AstStatements, AstExpressions, AstValidations, AstProofs, AstFields, AstVariants, AstValueFields, AstTypes, AstArgs, AstTraitFns, AstBounds, AstElaborated, AstNode, AstProgram, printBool, printAst, relationWords };
 import data::defs::defs { FnTraitKind, fnTraitKindFromWord };
 import data::arena::arena { reorderArena, nodeChildren };
@@ -924,11 +924,8 @@ fn renderTypeName(t: Type) -> String ~ {
         Type::TInt => { r = "Int"; },
         Type::TByte => { r = "Byte"; },
         Type::TBool => { r = "Bool"; },
-        Type::TWord { signed: signed, bits: bits } => {
-            wn = wordSpecName(signed, bits);
-            if wn is Option::Some { r = (wn as Option::Some).value; }
-            else if signed { r = catStrings("I", String::fromInt(bits)); }
-            else { r = catStrings("U", String::fromInt(bits)); };
+        Type::TWord { kind: kind } => {
+            r = wordKindName(kind);
         },
         Type::TList { elem: e } => { r = cat3("List<", renderTypeName(Box::unbox(e)), ">"); },
         Type::TBox { inner: e } => { r = cat3("Box<", renderTypeName(Box::unbox(e)), ">"); },
@@ -1354,29 +1351,102 @@ fn qualifiedName(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
 
 // ---- values ----
 
-fn digitsValue(st: St, text: &String, negative: Bool) -> Res<Int> ~ {
-    // a VInt value node; the magnitude must fit Int (Parse.vint: Int is 64 bits)
-    acc = 0;
+fn decMulAddDigits(digits: List<Int>, mul: Int, add: Int) -> List<Int> ~ {
+    out = digits;
+    carry = add;
     i = 0;
-    n = size(text.bytes);
-    if n = 0 { return fail(st, "expected an integer"); };
-    while i < n ~ {
-        c = toInt(get(&text.bytes, i));
-        d = c - 48;
-        if d < 0 || d > 9 { return fail(st, "expected an integer"); };
-        if acc < 0 - 922337203685477580 || (acc = 0 - 922337203685477580 && d > 8) { return fail(st, "Integer literal out of range (Int is 64 bits)"); };
-        acc = acc * 10 - d;
+    while i < size(&out) [{ affirm i >= 0; affirm i <= size(out); }] ~ {
+        cur = get(&out, i) * mul + carry;
+        out.set(i, cur % 10);
+        carry = cur / 10;
         i = i + 1;
     };
-    value = acc;
-    if !negative {
-        if acc = 0 - 9223372036854775807 - 1 { return fail(st, "Integer literal out of range (Int is 64 bits)"); };
-        value = 0 - acc;
+    while carry > 0 ~ {
+        out.push(carry % 10);
+        carry = carry / 10;
     };
-    nm = putName( st, String::fromInt(value)); Res { st: resultPartsnmState, out: resultPartsnmOk } = nm;
+    return out;
+};
+
+fn digitsToDecimalString(digits: &List<Int>, negative: Bool) -> String ~ {
+    n = size(digits);
+    if n = 0 { return "0"; };
+    while n > 1 && get(digits, n - 1) = 0 [{ affirm n >= 1; affirm n <= size(digits); }] ~ { n = n - 1; };
+    if n = 1 && get(digits, 0) = 0 { return "0"; };
+    out = [];
+    if negative { out.push(toByte(45)); };
+    i = n;
+    while i > 0 [{ affirm i >= 0; affirm i <= n; affirm n <= size(digits); }] ~ {
+        i = i - 1;
+        d = get(digits, i);
+        if d >= 0 && d <= 9 { out.push(toByte(48 + d)); };
+    };
+    return String { bytes: out };
+};
+
+fn digitsValue(st: St, text: &String, negative: Bool) -> Res<Int> ~ {
+    n = size(text.bytes);
+    if n = 0 { return fail(st, "expected an integer"); };
+    radix = 10;
+    pos = 0;
+    if n >= 2 && toInt(get(&text.bytes, 0)) = 48 {
+        b1 = toInt(get(&text.bytes, 1));
+        if b1 = 120 || b1 = 88 { radix = 16; pos = 2; }
+        else if b1 = 98 || b1 = 66 { radix = 2; pos = 2; }
+        else if b1 = 111 || b1 = 79 { radix = 8; pos = 2; };
+    };
+    // Find suffix start (first 'i' or 'u' after digits)
+    suffixStart = n;
+    scan = pos;
+    while scan < n && suffixStart = n [{ affirm scan >= 0; affirm scan <= n; affirm suffixStart >= 0; affirm suffixStart <= n; affirm n = size(text.bytes); }] ~ {
+        c = toInt(get(&text.bytes, scan));
+        if c = 105 || c = 117 { suffixStart = scan; }
+        else { scan = scan + 1; };
+    };
+    digits = [0];
+    digitCount = 0;
+    i = pos;
+    while i < suffixStart [{ affirm i >= 0; affirm i <= suffixStart; affirm suffixStart <= n; affirm n = size(text.bytes); }] ~ {
+        c = toInt(get(&text.bytes, i));
+        if c != 95 {
+            d = 0 - 1;
+            if c >= 48 && c <= 57 { d = c - 48; }
+            else if c >= 65 && c <= 70 { d = c - 55; }
+            else if c >= 97 && c <= 102 { d = c - 87; };
+            if d < 0 || d >= radix { return fail(st, "expected an integer"); };
+            digits = decMulAddDigits(digits, radix, d);
+            if size(&digits) > 42 { return fail(st, "Integer literal out of range"); };
+            digitCount = digitCount + 1;
+        };
+        i = i + 1;
+    };
+    if digitCount = 0 { return fail(st, "expected an integer"); };
+    decStr = digitsToDecimalString(&digits, negative);
+    if suffixStart < n {
+        suffixBytes = [];
+        for si in suffixStart..n { suffixBytes.push(get(&text.bytes, si)); };
+        suffix = String { bytes: suffixBytes };
+        ik = intKindFromSuffix(&suffix);
+        if ik is Option::None { return fail(st, catStrings("unknown integer literal suffix: ", suffix)); };
+        kind = (ik as Option::Some).value;
+        if !decimalInIntKindRange(&decStr, kind) {
+            return fail(st, catStrings(catStrings("Integer literal out of range for ", intKindName(kind)), ""));
+        };
+        nm = putName(st, decStr); Res { st: nmSt, out: nmOk } = nm;
+        if nmOk is Option::None { return Res<Int> { st: nmSt, out: nmOk }; };
+        return emit(nmSt, AstNode::Value { value: AstValue::VTypedInt { n: (nmOk as Option::Some).value, kind: kind } });
+    };
+    // Unsuffixed literal: allow full 128-bit range (I128::MIN..U128::MAX) at parse time;
+    // elaborator checks exact target range (or I64 if unconstrained).
+    min128 = intKindMinDecimal(IntKind::I128);
+    max128 = intKindMaxDecimal(IntKind::U128);
+    if decimalCmp(&decStr, &min128) < 0 || decimalCmp(&decStr, &max128) > 0 {
+        return fail(st, "Integer literal out of range (Int is 64 bits)");
+    };
+    nm = putName(st, decStr); Res { st: resultPartsnmState, out: resultPartsnmOk } = nm;
     if resultPartsnmOk is Option::None { return Res<Int> { st: resultPartsnmState, out: resultPartsnmOk }; };
     resultPartsnmValue = (resultPartsnmOk as Option::Some).value;
-    return emit( resultPartsnmState, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } });
+    return emit(resultPartsnmState, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } });
 };
 
 fn valueNode(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
@@ -1553,7 +1623,7 @@ fn sizeArgument(sourceText: &lex::LexedSource, st: St) -> Res<Size> ~ {
         text = lex::tokSlice(sourceText, s.pos);
         s = St { pos: s.pos + 1, ..s };
         p = parseDigitsText( s, text); Res { st: resultPartspState, out: resultPartspOk } = p;
-        if resultPartspOk is Option::None { return fail(resultPartspState, "a size that does not fit"); };
+        if resultPartspOk is Option::None { return fail(resultPartspState, "Integer literal out of range (Int is 64 bits)"); };
         resultPartspValue = (resultPartspOk as Option::Some).value;
         return ok( resultPartspState, Size::SConst { n: resultPartspValue });
     };
@@ -1616,7 +1686,7 @@ fn parseDigitsText(st: St, text: &String) -> Res<Int> ~ {
     while i < size(text.bytes) ~ {
         d = toInt(get(&text.bytes, i)) - 48;
         if d < 0 || d > 9 { return fail(st, "expected a number"); };
-        if acc > 922337203685477580 || (acc = 922337203685477580 && d > 7) { return fail(st, "a number that does not fit"); };
+        if acc > 922337203685477580 || (acc = 922337203685477580 && d > 7) { return fail(st, "Integer literal out of range (Int is 64 bits)"); };
         acc = acc * 10 + d;
         i = i + 1;
     };
@@ -1890,7 +1960,7 @@ fn ghostTypeOf(t: Type) -> Bool ~ {
         Type::TParam { name: n, kind: k } => { okGhost = true; },
         Type::TAddr { inner: e } => { okGhost = false; },
         Type::TUninit { inner: e } => { okGhost = false; },
-        Type::TWord { signed: a, bits: b } => { okGhost = false; },
+        Type::TWord { kind: a } => { okGhost = false; },
         Type::TTuple { elems: elems } => {
             okGhost = size(elems) > 0;
             for e in elems { if okGhost && !ghostTypeOf(clone(e)) { okGhost = false; }; };
@@ -3221,6 +3291,9 @@ fn nameLedExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartslitOk is Option::Some { return Res<Int> { st: resultPartslitState, out: resultPartslitOk }; };
     literalError = errorText(resultPartslitState);
     literalPos = errorPosition(resultPartslitState);
+    if literalError = "Integer literal out of range (Int is 64 bits)" {
+        return Res<Int> { st: resultPartslitState, out: Option::None };
+    };
     s = restore(resultPartslitState, save);
     if size(literalError.bytes) > 0 && (size(s.err.bytes) = 0 || literalPos > s.errPos) {
         s = St { err: literalError, errPos: literalPos, ..s };
@@ -3536,7 +3609,7 @@ fn litHead(sourceText: &lex::LexedSource, st: St) -> Res<LitOut> ~ {
     candidate = clone(base);
     params = findGenerics( s, matched);
     if size(params) > 0 && !isVar {
-        if hasGenericArguments(sourceText, s, params) {
+        if atKind(sourceText, s, lex::TokenKind::Lt) {
             g = genericArguments(sourceText, s, params); Res { st: resultPartsgState, out: resultPartsgOk } = g;
             if resultPartsgOk is Option::None { return Res<LitOut> { st: resultPartsgState, out: Option::None }; };
             resultPartsgValue = (resultPartsgOk as Option::Some).value;
@@ -3557,7 +3630,12 @@ fn litHead(sourceText: &lex::LexedSource, st: St) -> Res<LitOut> ~ {
 fn tryStructLiteralExpr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     save = checkpoint(st);
     head = litHead(sourceText, st); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
-    if resultPartsheadOk is Option::None { return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None }; };
+    if resultPartsheadOk is Option::None {
+        if resultPartsheadState.err = "Integer literal out of range (Int is 64 bits)" {
+            return Res<Int> { st: resultPartsheadState, out: Option::None };
+        };
+        return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None };
+    };
     resultPartsheadValue = (resultPartsheadOk as Option::Some).value;
     s = resultPartsheadState;
     h = resultPartsheadValue;
@@ -4316,7 +4394,12 @@ fn withFieldsProof(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int>
 fn tryStructLiteralProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     save = checkpoint(st);
     head = litHead(sourceText, st); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
-    if resultPartsheadOk is Option::None { return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None }; };
+    if resultPartsheadOk is Option::None {
+        if resultPartsheadState.err = "Integer literal out of range (Int is 64 bits)" {
+            return Res<Int> { st: resultPartsheadState, out: Option::None };
+        };
+        return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None };
+    };
     resultPartsheadValue = (resultPartsheadOk as Option::Some).value;
     s = resultPartsheadState;
     h = resultPartsheadValue;
@@ -4470,6 +4553,7 @@ fn valueBuiltinPrim(st: &St, valueId: Int) -> String ~ {
         match v {
             AstValue::VFunct { ps: a, ins: b, outs: c, body: d, exports: e } => { out = bodyPrimName( st, d); },
             AstValue::VInt { n: a } => { out = ""; },
+            AstValue::VTypedInt { n: a, kind: k } => { out = ""; },
             AstValue::VList { xs: a } => { out = ""; },
             AstValue::VBool { b: a } => { out = ""; },
             AstValue::VData { n: a, xs: b } => { out = ""; },
@@ -4723,6 +4807,7 @@ fn copyValue(st: St, id: Int) -> Res<Int> ~ {
         v = (n as AstNode::Value).value;
         match v {
             AstValue::VInt { n: a } => { return copyVInt( st, a); },
+            AstValue::VTypedInt { n: a, kind: k } => { return copyVTypedInt( st, a, k); },
             AstValue::VBool { b: b } => { return emit( st, AstNode::Value { value: AstValue::VBool { b: b } }); },
             AstValue::VList { xs: xs } => { return copyVList( st, xs); },
             AstValue::VData { n: a, xs: b } => { return copyVData( st, a, b); },
@@ -4738,6 +4823,13 @@ fn copyVInt(st: St, nameId: Int) -> Res<Int> ~ {
     if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
     resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
     return emit( resultPartsnnState, AstNode::Value { value: AstValue::VInt { n: resultPartsnnValue } });
+};
+
+fn copyVTypedInt(st: St, nameId: Int, kind: IntKind) -> Res<Int> ~ {
+    nn = copyNameId( st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return emit( resultPartsnnState, AstNode::Value { value: AstValue::VTypedInt { n: resultPartsnnValue, kind: kind } });
 };
 
 fn copyVFnRef(st: St, nameId: Int) -> Res<Int> ~ {
@@ -5339,6 +5431,7 @@ fn functionTypeProofTokens(st: &St, id: Int, out: List<Token>) -> List<Token> ~ 
             if !(value is AstNode::Value) { return []; };
             match (value as AstNode::Value).value {
                 AstValue::VInt { n: n } => { out.push(wordTok("int")); out.push(wordTok(nameText(st, n))); return out; },
+                AstValue::VTypedInt { n: n, kind: k } => { out.push(wordTok("int")); out.push(wordTok(nameText(st, n))); return out; },
                 AstValue::VBool { b: b } => { out.push(wordTok("bool")); if b { out.push(wordTok("true")); } else { out.push(wordTok("false")); }; return out; },
                 AstValue::VList { xs: xs } => { return []; },
                 AstValue::VData { n: n, xs: xs } => { return []; },
@@ -6636,7 +6729,7 @@ fn cWordType(t: Type) -> Bool ~ {
         Type::TParam { name: a, kind: k } => { out = false; },
         Type::TMutRef { inner: e } => { out = false; },
         Type::TUninit { inner: e } => { out = false; },
-        Type::TWord { signed: a, bits: b } => { out = false; },
+        Type::TWord { kind: a } => { out = false; },
         Type::TTuple { elems: elems } => { out = false; },
         Type::TProj { selfTy: st } => { out = false; },
     };
@@ -6665,7 +6758,7 @@ fn matchRefBlock(inner: Type) -> Bool ~ {
         Type::TMutRef { inner: x } => { out = false; },
         Type::TAddr { inner: x } => { out = false; },
         Type::TUninit { inner: x } => { out = false; },
-        Type::TWord { signed: a, bits: b } => { out = false; },
+        Type::TWord { kind: a } => { out = false; },
         Type::TTuple { elems: elems } => { out = false; },
         Type::TProj { selfTy: st } => { out = false; },
     };
@@ -9445,7 +9538,7 @@ fn collectTypeParams(t: Type, acc: List<String>) -> List<String> ~ {
         Type::TInt => { },
         Type::TByte => { },
         Type::TBool => { },
-        Type::TWord { signed: a, bits: b } => { },
+        Type::TWord { kind: a } => { },
         Type::TNamed { base: b, args: args } => {
             for arg in args {
                 if arg is GenericArg::TypeArg {

@@ -1,7 +1,7 @@
 import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, layoutIn, listElement, localTypeOf, needsDropIn, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
-import data::codec::codec { Size, Type, typeNamedKey };
+import data::codec::codec { Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity };
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 
@@ -49,9 +49,18 @@ fn intMin() -> String [{ }] [{ }] {
     return showInt(0 - 9223372036854775807 - 1);
 };
 
-// A value as the word the runtime takes: an Int as it is, a Bool as 0 or 1, a Box as its address; in `last`
+// A value as the word the runtime takes: an Int/64-bit int as it is, narrower ints sign/zero-extended to i64, a Bool as 0 or 1, a Box as its address; in `last`
 fn toWord(g: Gen, t: &Type, value: &String) -> Gen [{ }] [{ }] {
-    if isNumberWord(t) { return giving(g, value); };
+    ik = intKindOf(t);
+    if ik is Option::Some {
+        k = (ik as Option::Some).value;
+        bits = intKindBits(k);
+        if bits < 64 {
+            how = if intKindSigned(k) { "sext" } else { "zext" };
+            return ins(g, "w", clone(how).then(" ").then(intKindLlvmType(k)).then(" ").then(value).then(" to i64"));
+        };
+        return giving(g, value);
+    };
     if t is Type::TBool { return ins(g, "w", "zext i1 ".then(value).then(" to i64")); };
     return ins(g, "w", "ptrtoint ptr ".then(value).then(" to i64"));
 };
@@ -494,8 +503,7 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
     if op is MirIntrinsic::RawLoadByte && n = 1 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
         g2 = ins(g1, "rp", "inttoptr i64 ".then(clone(g1.last)).then(" to ptr"));
-        g3 = ins(g2, "rb", "load i8, ptr ".then(clone(g2.last)));
-        return ins(g3, "rz", "zext i8 ".then(clone(g3.last)).then(" to i64"));
+        return ins(g2, "rb", "load i8, ptr ".then(clone(g2.last)));
     };
     if op is MirIntrinsic::RawStoreByte && n = 2 {
         g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
@@ -504,8 +512,7 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
         v = clone(g2.last);
         g3 = ins(g2, "rp", "inttoptr i64 ".then(a).then(" to ptr"));
         p = clone(g3.last);
-        g4 = ins(g3, "rtb", "trunc i64 ".then(v).then(" to i8"));
-        return giving(emit(g4, "store i8 ".then(clone(g4.last)).then(", ptr ").then(p)), "0");
+        return giving(emit(g3, "store i8 ".then(v).then(", ptr ").then(p)), "0");
     };
     if (op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes) && n = 2 {
         addrTy = Type::TAddr { inner: Box::new(Type::TByte) };
@@ -627,7 +634,36 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         };
         if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 { return operandValue(g, cx, f, destType, get(args, 0)); };
         if op is MirIntrinsic::UninitDiscard && n = 1 { return giving(g, "0"); };
-        if (op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32) && n = 1 { return operandValue(g, cx, f, Type::TInt, get(args, 0)); };
+        if (op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32) && n = 1 {
+            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            dk = intKindOf(destType);
+            if dk is Option::Some {
+                return ins(g1, "nw", "trunc i64 ".then(clone(g1.last)).then(" to ").then(intKindLlvmType((dk as Option::Some).value)));
+            };
+            return g1;
+        };
+        if (op is MirIntrinsic::IntCast || op is MirIntrinsic::IntBitCast) && n = 1 {
+            a = get(args, 0);
+            lt = operandLocalType(f, a);
+            srcTy = if lt.ok { lt.ty } else { clone(destType) };
+            g1 = operandValue(g, cx, f, &srcTy, a);
+            skOpt = intKindOf(&srcTy);
+            dkOpt = intKindOf(destType);
+            if skOpt is Option::Some && dkOpt is Option::Some {
+                sk = (skOpt as Option::Some).value;
+                dk = (dkOpt as Option::Some).value;
+                sb = intKindBits(sk);
+                db = intKindBits(dk);
+                if sb > db {
+                    return ins(g1, "ic", "trunc ".then(intKindLlvmType(sk)).then(" ").then(clone(g1.last)).then(" to ").then(intKindLlvmType(dk)));
+                };
+                if sb < db {
+                    how = if intKindSigned(sk) { "sext" } else { "zext" };
+                    return ins(g1, "ic", clone(how).then(" ").then(intKindLlvmType(sk)).then(" ").then(clone(g1.last)).then(" to ").then(intKindLlvmType(dk)));
+                };
+            };
+            return g1;
+        };
         if op is MirIntrinsic::BitAnd || op is MirIntrinsic::BitOr || op is MirIntrinsic::BitXor || op is MirIntrinsic::Shl || op is MirIntrinsic::Lshr || syscallArity(op) > 0 || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SlotSize || op is MirIntrinsic::SlotAlign || op is MirIntrinsic::RefAddr || op is MirIntrinsic::BlockRetire {
             return machineIntrinsicOp(g, cx, f, op, args);
         };
@@ -648,23 +684,45 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if op is MirIntrinsic::ArgCount && n = 0 { return ins(g, "n", "call i64 @tersus_argCount()"); };
         if n = 1 {
             a = get(args, 0);
-            if op is MirIntrinsic::PathByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteByte || op is MirIntrinsic::FromByte {
+            if op is MirIntrinsic::FromByte {
+                lt = operandLocalType(f, a);
+                srcTy = if lt.ok { lt.ty } else { Type::TByte };
+                g1 = operandValue(g, cx, f, &srcTy, a);
+                skOpt = intKindOf(&srcTy);
+                if skOpt is Option::Some {
+                    sk = (skOpt as Option::Some).value;
+                    if intKindBits(sk) < 64 {
+                        how = if intKindSigned(sk) { "sext" } else { "zext" };
+                        return ins(g1, "fb", clone(how).then(" ").then(intKindLlvmType(sk)).then(" ").then(clone(g1.last)).then(" to i64"));
+                    };
+                };
+                return g1;
+            };
+            if op is MirIntrinsic::PathByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteByte {
                 g1 = operandValue(g, cx, f, Type::TByte, a);
-                if op is MirIntrinsic::FromByte { return g1; };
-                x = clone(g1.last);
+                g2 = ins(g1, "bz", "zext i8 ".then(clone(g1.last)).then(" to i64"));
+                x = clone(g2.last);
                 callText = "call i64 @tersus_pathByte(i64 ";
                 base = "p";
+                returnsByte = false;
                 if op is MirIntrinsic::StoreByte { callText = "call i64 @tersus_storeByte(i64 "; base = "s"; };
-                if op is MirIntrinsic::WriteError { callText = "call i64 @tersus_writeError(i64 "; base = "e"; };
-                if op is MirIntrinsic::WriteByte { callText = "call i64 @tersus_writeByte(i64 "; base = "w"; };
-                return ins(g1, base, callText.then(x).then(")"));
+                if op is MirIntrinsic::WriteError { callText = "call i64 @tersus_writeError(i64 "; base = "e"; returnsByte = true; };
+                if op is MirIntrinsic::WriteByte { callText = "call i64 @tersus_writeByte(i64 "; base = "w"; returnsByte = true; };
+                g3 = ins(g2, base, callText.then(x).then(")"));
+                if returnsByte {
+                    return ins(g3, "bt", "trunc i64 ".then(clone(g3.last)).then(" to i8"));
+                };
+                return g3;
             };
             if op is MirIntrinsic::FileByte {
                 g1 = operandValue(g, cx, f, Type::TInt, a);
                 x = clone(g1.last);
                 return ins(g1, "f", "call i64 @tersus_fileByte(i64 ".then(x).then(")"));
             };
-            if op is MirIntrinsic::ToByte { return operandValue(g, cx, f, Type::TInt, a); };
+            if op is MirIntrinsic::ToByte {
+                g1 = operandValue(g, cx, f, Type::TInt, a);
+                return ins(g1, "tb", "trunc i64 ".then(clone(g1.last)).then(" to i8"));
+            };
         };
         if op is MirIntrinsic::ArgByte && n = 2 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
