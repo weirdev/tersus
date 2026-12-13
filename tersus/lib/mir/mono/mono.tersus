@@ -11,10 +11,12 @@ import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegio
 struct MonoInstance { pub key: MonoKey, pub function: FullFunction };
 impl Clone for MonoInstance { };
 
-struct MonoDone { pub items: List<MonoInstance>, pub byName: HashMap<String, List<Int>> };
+struct MonoDone { pub items: List<MonoInstance>, pub byName: HashMap<String, List<Int>>, pub error: String };
+
+struct MonoResult { pub ok: Bool, pub error: String, pub program: FullProgram };
 
 fn emptyMonoDone() -> MonoDone ~ {
-    return MonoDone { items: [], byName: HashMap::new() };
+    return MonoDone { items: [], byName: HashMap::new(), error: "" };
 };
 
 fn monoDoneHas(done: &MonoDone, key: &MonoKey) -> Bool ~ {
@@ -33,6 +35,7 @@ fn monoBuild(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, gener
             idx = HashMap::lookup(fnIdx, &key.name, 0 - 1);
             if idx >= 0 && idx < size(originals) {
                 redirect = monoRedirectWith(monoInstantiate(clone(get(originals, idx)), &key), genericsOnly, genericIdx);
+                if size(done.error.bytes) = 0 && size(redirect.error.bytes) > 0 { done = MonoDone { error: clone(redirect.error), ..done }; };
                 pos = size(done.items);
                 cur = HashMap::lookup(&done.byName, &key.name, []);
                 cur.push(pos);
@@ -406,10 +409,10 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
     return FullProgram { entry: entry2, functions: fns2, ..program };
 };
 
-fn monomorphize(program: FullProgram) -> FullProgram ~ {
+fn monomorphize(program: FullProgram) -> MonoResult ~ {
     anyGeneric = false;
     for f in &program.functions { if monoGeneric(f) { anyGeneric = true; }; };
-    if !anyGeneric { return program; };
+    if !anyGeneric { return MonoResult { ok: true, error: "", program: program }; };
     program = clearFunctionMetadata(program);
     program = monoLiftFreeRegions(program);
     originalNamed = monoProgramNamed(program, true);
@@ -430,17 +433,22 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
     genericMap = monoBuildGenericMap(&erasedGenerics);
     erasedTypes = monoEraseDecls(&program.types);
     dropCtx = monoBuildDropCtx(&erasedGenerics, &erasedTypes, &program.ownership, &genericsOnly, &genericIdx, &program.trailer);
+    monoErr = "";
     main = monoRedirectWith(clone(program.entry), &genericsOnly, &genericIdx);
+    if size(monoErr.bytes) = 0 && size(main.error.bytes) > 0 { monoErr = clone(main.error); };
     mainFn = monoNormalizeLocalRegionsWith(main.function, &dropCtx);
     plain = []; pending = main.needs;
     for f in &program.functions {
         if !monoGeneric(f) {
             redirected = monoRedirectWith(clone(f), &genericsOnly, &genericIdx);
+            if size(monoErr.bytes) = 0 && size(redirected.error.bytes) > 0 { monoErr = clone(redirected.error); };
             plain.push(monoNormalizeLocalRegionsWith(redirected.function, &dropCtx));
             for need in redirected.needs { pending.push(clone(need)); };
         };
     };
     done = monoBuild(&genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, pending, emptyMonoDone());
+    if size(monoErr.bytes) = 0 && size(done.error.bytes) > 0 { monoErr = clone(done.error); };
+    if size(monoErr.bytes) > 0 { return MonoResult { ok: false, error: monoErr, program: program }; };
     ownership = clone(program.ownership);
     ownershipIdx = emptyIntMap();
     for i in 0..size(ownership) {
@@ -512,8 +520,9 @@ fn monomorphize(program: FullProgram) -> FullProgram ~ {
     finalAcc = monoNamedAddTypes(&rewritten.types, finalAcc);
     finalCompleted = monoCompleteWithDefs(finalAcc, &erasedGenerics, &genericMap, &erasedTypes, defs);
     finalTypes = monoFilterTypes(&finalCompleted.types, &origNamedMap);
-    finalOwnership = monoEnsureRegionOwnership(rewritten.ownership, &finalTypes);
-    return FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten };
+    finalOwnership = monoEnsureRegionOwnership(clone(rewritten.ownership), &finalTypes);
+    if size(done.error.bytes) > 0 { return MonoResult { ok: false, error: done.error, program: rewritten }; };
+    return MonoResult { ok: true, error: "", program: FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten } };
 };
 
 fn monoBaseOf(name: &String) -> String ~ {
@@ -562,6 +571,8 @@ fn runMono(lines: &List<List<Token>>) -> Bool ~ {
     if size(lines) < 2 { "the input is not full MIR version 3\n".printError(); return false; };
     parsed = fullAtFrom(lines, 1);
     if parsed.out is Option::None { "the input is not full MIR version 3\n".printError(); return false; };
-    printFull(monomorphize((parsed.out as Option::Some).value));
+    res = monomorphize((parsed.out as Option::Some).value);
+    if !res.ok { clone(res.error).concat("\n").printError(); return false; };
+    printFull(res.program);
     return true;
 };

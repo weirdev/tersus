@@ -294,6 +294,55 @@ fn isUnknown(t: &Type) -> Bool ~ {
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { signed: signed, bits: bits } => { },
         Type::TTuple { elems: elems } => { for e in elems { if isUnknown(e) { r = true; }; }; },
+        Type::TProj { selfTy: selfTy, traitArgs: traitArgs, assocArgs: assocArgs } => {
+            if isUnknown(Box::unbox(selfTy)) { r = true; };
+            for arg in traitArgs { if arg is GenericArg::TypeArg { at = (arg as GenericArg::TypeArg).ty; if isUnknown(&at) { r = true; }; }; };
+            for arg in assocArgs { if arg is GenericArg::TypeArg { at = (arg as GenericArg::TypeArg).ty; if isUnknown(&at) { r = true; }; }; };
+        },
+    };
+    return r;
+};
+
+fn hasProjectionSize(s: &Size) -> Bool ~ {
+    return s is Size::SAssoc;
+};
+
+fn hasProjection(t: &Type) -> Bool ~ {
+    r = false;
+    match t {
+        Type::TProj { selfTy: st } => { r = true; },
+        Type::TList { elem: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TArray { elem: e, size: s } => { r = hasProjection(Box::unbox(e)) || hasProjectionSize(s); },
+        Type::TBox { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TAddr { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TRef { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TMutRef { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TBlock { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TUninit { inner: e } => { r = hasProjection(Box::unbox(e)); },
+        Type::TFn { args: args, ret: ret } => {
+            r = hasProjection(Box::unbox(ret));
+            for a in args { if hasProjection(a) { r = true; }; };
+        },
+        Type::TBoxedClosure { signature: signature } => { r = hasProjection(Box::unbox(signature)); },
+        Type::TFnContract { args: args, ret: ret, contract: contract } => {
+            r = hasProjection(Box::unbox(ret));
+            for a in args { if hasProjection(a) { r = true; }; };
+        },
+        Type::TForall { body: body } => { r = hasProjection(Box::unbox(body)); },
+        Type::TNamed { args: args } => {
+            for arg in args {
+                if arg is GenericArg::TypeArg { at = (arg as GenericArg::TypeArg).ty; if hasProjection(&at) { r = true; }; };
+                if arg is GenericArg::SizeArg { asz = (arg as GenericArg::SizeArg).sz; if hasProjectionSize(&asz) { r = true; }; };
+            };
+        },
+        Type::TTuple { elems: elems } => { for e in elems { if hasProjection(e) { r = true; }; }; },
+        Type::TInt => { },
+        Type::TByte => { },
+        Type::TBool => { },
+        Type::TVariant { name: name } => { },
+        Type::TParam { name: name, kind: kind } => { },
+        Type::TVar { n: n } => { },
+        Type::TWord { signed: signed, bits: bits } => { },
     };
     return r;
 };
@@ -335,8 +384,8 @@ fn sub(p: &Program, wanted: &Type, actual: &Type) -> Bool ~ {
 };
 
 fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
-    if wanted is Type::TParam { return true; };
-    if actual is Type::TParam { return true; };
+    if wanted is Type::TParam || wanted is Type::TProj { return true; };
+    if actual is Type::TParam || actual is Type::TProj { return true; };
     if strict {
         if (wanted is Type::TRef) != (actual is Type::TRef) || (wanted is Type::TMutRef) != (actual is Type::TMutRef) { return false; };
         if wanted is Type::TRef && actual is Type::TRef { return subType(p, Box::unbox((wanted as Type::TRef).inner), Box::unbox((actual as Type::TRef).inner), true); };
@@ -378,6 +427,14 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
             Size::SConst { n: wn } => { same = actualSize is Size::SConst && (actualSize as Size::SConst).n = wn; },
             Size::SParam { name: pn } => { same = actualSize is Size::SParam && (actualSize as Size::SParam).name = pn; },
             Size::SVar { n: vn } => { same = actualSize is Size::SVar && (actualSize as Size::SVar).n = vn; },
+            Size::SAssoc { selfTokens: st, traitDef: td, traitName: tn, traitArgs: ta, assoc: an } => {
+                same = actualSize is Size::SAssoc
+                    && (actualSize as Size::SAssoc).traitDef = td
+                    && (actualSize as Size::SAssoc).traitName = tn
+                    && (actualSize as Size::SAssoc).assoc = an
+                    && (actualSize as Size::SAssoc).selfTokens = st
+                    && (actualSize as Size::SAssoc).traitArgs = ta;
+            },
         };
         if !same { return false; };
         return subType(p, Box::unbox((wanted as Type::TArray).elem), Box::unbox((actual as Type::TArray).elem), strict);
@@ -1910,6 +1967,10 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
             for e in elems { ne.push(substSizes(p, e, names, sizes)); };
             r = Type::TTuple { elems: ne };
         },
+        Type::TProj { selfTy: selfTy, traitDef: traitDef, traitName: traitName, traitArgs: traitArgs, assoc: assoc, assocArgs: assocArgs } => {
+            ns = substSizes(p, Box::unbox(selfTy), names, sizes);
+            r = Type::TProj { selfTy: Box::new(ns), traitDef: traitDef, traitName: clone(traitName), traitArgs: clone(traitArgs), assoc: clone(assoc), assocArgs: clone(assocArgs) };
+        },
     };
     return r;
 };
@@ -2082,6 +2143,7 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
     if findBlock(f, 0) < 0 { out.push(clone(prefix).concat("no entry block bb0")); };
     for d in f.locals {
         if isUnknown(d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has no known type")); };
+        if size(f.typeParams) = 0 && hasProjection(d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has unnormalized projection type ").concat(renderType(d.ty))); };
         if d.ty is Type::TArray && slotsOf(types, d.ty) > 8192 {
             out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" is ").concat(renderType(d.ty)).concat(", which takes ").concat(String::fromInt(slotsOf(types, d.ty))).concat(" words, more than the 8192 that an array held in a frame can have"));
         };
