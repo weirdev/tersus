@@ -1,6 +1,6 @@
 import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, emitStorageRegionKind, dropFnRegionKinds, dropRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isBoxDeclName, isListDeclName, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
-import data::codec::codec { Type };
+import data::codec::codec { Type, wordKindSigned, wordKindBits };
 import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
 
 fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
@@ -533,10 +533,14 @@ fn printWordLines(types: &List<TypeDecl>, tagIn: &String, ty: &Type) -> List<Str
         return out;
     };
     simple = simpleLayout(ty);
+    if simple.ok && simple.layout.size = 16 {
+        out.push("    ".then(w).then(" = ptrtoint ptr ").then(p).then(" to i64"));
+        return out;
+    };
     if simple.ok && simple.layout.size < 8 {
         bits = showInt(simple.layout.size * 8);
         ext = "zext";
-        if ty is Type::TWord { if (ty as Type::TWord).signed { ext = "sext"; }; };
+        if ty is Type::TWord { if wordKindSigned((ty as Type::TWord).kind) { ext = "sext"; }; };
         out.push("    %".then(clone(tag)).then("v = load i").then(bits).then(", ptr ").then(p));
         out.push("    ".then(w).then(" = ").then(ext).then(" i").then(bits).then(" %".then(clone(tag)).then("v to i64")));
         return out;
@@ -655,6 +659,71 @@ fn printFieldStart(types: &List<TypeDecl>, variants: &List<Variant>, isEnumKind:
     return 0;
 };
 
+// The lines that print a 128-bit integer whose pointer is in %w, in decimal
+fn printDecimal128Lines(signed: Bool) -> List<String> ~ {
+    out = noStrings();
+    out.push("    %p128 = inttoptr i64 %w to ptr");
+    out.push("    %val128 = load i128, ptr %p128");
+    if signed {
+        out.push("    %negc = icmp slt i128 %val128, 0");
+        out.push("    br i1 %negc, label %neg, label %conv0");
+        out.push("neg:");
+        for l in printTextLines("m", "-") { out.push(clone(l)); };
+        out.push("    %mag0 = sub i128 0, %val128");
+        out.push("    br label %conv");
+        out.push("conv0:");
+        out.push("    br label %conv");
+        out.push("conv:");
+        out.push("    %mag = phi i128 [%mag0, %neg], [%val128, %conv0]");
+    } else {
+        out.push("    %mag = add i128 %val128, 0");
+    };
+    out.push("    %buf = alloca [40 x i8]");
+    out.push("    %vp = alloca i128");
+    out.push("    store i128 %mag, ptr %vp");
+    out.push("    %cp = alloca i64");
+    out.push("    store i64 0, ptr %cp");
+    out.push("    %iszero = icmp eq i128 %mag, 0");
+    out.push("    br i1 %iszero, label %zero, label %dhead");
+    out.push("zero:");
+    for l in printTextLines("z", "0") { out.push(clone(l)); };
+    out.push("    ret void");
+    out.push("dhead:");
+    out.push("    %v = load i128, ptr %vp");
+    out.push("    %ddone = icmp eq i128 %v, 0");
+    out.push("    br i1 %ddone, label %ohead, label %dbody");
+    out.push("dbody:");
+    out.push("    %d = urem i128 %v, 10");
+    out.push("    %d64 = trunc i128 %d to i64");
+    out.push("    %ch = add i64 %d64, 48");
+    out.push("    %chi = trunc i64 %ch to i8");
+    out.push("    %c = load i64, ptr %cp");
+    out.push("    %pos = sub i64 39, %c");
+    out.push("    %bp = getelementptr i8, ptr %buf, i64 %pos");
+    out.push("    store i8 %chi, ptr %bp");
+    out.push("    %nv = udiv i128 %v, 10");
+    out.push("    store i128 %nv, ptr %vp");
+    out.push("    %nc = add i64 %c, 1");
+    out.push("    store i64 %nc, ptr %cp");
+    out.push("    br label %dhead");
+    out.push("ohead:");
+    out.push("    %c2 = load i64, ptr %cp");
+    out.push("    %odone = icmp eq i64 %c2, 0");
+    out.push("    br i1 %odone, label %fin, label %obody");
+    out.push("obody:");
+    out.push("    %pos2 = sub i64 40, %c2");
+    out.push("    %bp2 = getelementptr i8, ptr %buf, i64 %pos2");
+    out.push("    %ch2 = load i8, ptr %bp2");
+    out.push("    %chw = zext i8 %ch2 to i64");
+    out.push("    %wr = call i64 @tersus_writeByte(i64 %chw)");
+    out.push("    %nc2 = sub i64 %c2, 1");
+    out.push("    store i64 %nc2, ptr %cp");
+    out.push("    br label %ohead");
+    out.push("fin:");
+    out.push("    ret void");
+    return out;
+};
+
 // The function that prints a value of the type
 fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<String> ~ {
     out = noStrings();
@@ -665,12 +734,18 @@ fn printFunctionLines(types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<St
         out.push("}");
         return out;
     };
-    if t is Type::TWord && (t as Type::TWord).signed {
-        for l in printDecimalLines(true) { out.push(clone(l)); };
+    if t is Type::TWord {
+        wk = (t as Type::TWord).kind;
+        if wordKindBits(wk) = 128 {
+            for l in printDecimal128Lines(wordKindSigned(wk)) { out.push(clone(l)); };
+            out.push("}");
+            return out;
+        };
+        for l in printDecimalLines(wordKindSigned(wk)) { out.push(clone(l)); };
         out.push("}");
         return out;
     };
-    if t is Type::TByte || t is Type::TWord {
+    if t is Type::TByte {
         for l in printDecimalLines(false) { out.push(clone(l)); };
         out.push("}");
         return out;

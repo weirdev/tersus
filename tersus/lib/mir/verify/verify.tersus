@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { GenericArg, Token, Size, Type, WordKind, wordKindToType, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
+import data::codec::codec { GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, listMutationHelper, syscallArity };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
@@ -292,7 +292,7 @@ fn isUnknown(t: &Type) -> Bool ~ {
         },
         Type::TVariant { name: name } => { },
         Type::TParam { name: name, kind: kind } => { },
-        Type::TWord { signed: signed, bits: bits } => { },
+        Type::TWord { kind: kind } => { },
         Type::TTuple { elems: elems } => { for e in elems { if isUnknown(e) { r = true; }; }; },
         Type::TProj { selfTy: selfTy, traitArgs: traitArgs, assocArgs: assocArgs } => {
             if isUnknown(Box::unbox(selfTy)) { r = true; };
@@ -342,7 +342,7 @@ fn hasProjection(t: &Type) -> Bool ~ {
         Type::TVariant { name: name } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TVar { n: n } => { },
-        Type::TWord { signed: signed, bits: bits } => { },
+        Type::TWord { kind: kind } => { },
     };
     return r;
 };
@@ -563,9 +563,19 @@ fn constantFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, c: &Constant)
     r = false;
     match c {
         Constant::CInt { n: n } => {
-            r = wanted is Type::TInt;
-            if wanted is Type::TByte { r = n >= 0 && n < 256; };
-            if wanted is Type::TWord { r = wordInRange((wanted as Type::TWord).signed, (wanted as Type::TWord).bits, n); };
+            ik = intKindOf(wanted);
+            if ik is Option::Some {
+                k = (ik as Option::Some).value;
+                ns = String::fromInt(n);
+                r = decimalInIntKindRange(&ns, k);
+            };
+        },
+        Constant::CBigInt { text: s } => {
+            ik = intKindOf(wanted);
+            if ik is Option::Some {
+                k = (ik as Option::Some).value;
+                r = decimalInIntKindRange(s, k);
+            };
         },
         Constant::CBool { b: b } => { r = wanted is Type::TBool; },
         Constant::CList { items: items } => {
@@ -695,6 +705,7 @@ fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         Operand::Const { value: c } => {
             match c {
                 Constant::CInt { n: n } => { r = TyRes { ok: true, ty: Type::TInt }; },
+                Constant::CBigInt { text: s } => { r = TyRes { ok: true, ty: Type::TInt }; },
                 Constant::CBool { b: b } => { r = TyRes { ok: true, ty: Type::TBool }; },
                 Constant::CData { name: name, fields: fields, values: values } => {
                     info = ctorInfo(p, name);
@@ -790,6 +801,7 @@ fn constantFunctions(c: &Constant) -> List<String> ~ {
         Constant::CArray { items: items } => { for v in items { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CData { name: name, fields: fields, values: values } => { for v in values { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CInt { n: n } => { },
+        Constant::CBigInt { text: s } => { },
         Constant::CBool { b: b } => { },
     };
     return out;
@@ -1255,14 +1267,27 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     if op is MirIntrinsic::FromByte {
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         okFrom = fits(p, funcs, f, locals, Type::TByte, argAt(args, 0))
-            || fits(p, funcs, f, locals, Type::TWord { signed: true, bits: 8 }, argAt(args, 0))
-            || fits(p, funcs, f, locals, Type::TWord { signed: true, bits: 16 }, argAt(args, 0))
-            || fits(p, funcs, f, locals, Type::TWord { signed: true, bits: 32 }, argAt(args, 0))
-            || fits(p, funcs, f, locals, Type::TWord { signed: false, bits: 16 }, argAt(args, 0))
-            || fits(p, funcs, f, locals, Type::TWord { signed: false, bits: 32 }, argAt(args, 0));
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I8 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I16 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I32 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::U16 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::U32 }, argAt(args, 0));
         if !okFrom { out = expectedWhy(p, f, locals, Type::TByte, argAt(args, 0)); };
         for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
         return out;
+    };
+    if op is MirIntrinsic::IntCast || op is MirIntrinsic::IntBitCast {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        dstKind = intKindOf(d);
+        if dstKind is Option::None { return one("intCast result must be an integer type, got ".concat(renderType(d))); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok { return one("intCast operand has no type"); };
+        srcKind = intKindOf(&srcTy.ty);
+        if srcKind is Option::None { return one("intCast operand must be an integer type, got ".concat(renderType(&srcTy.ty))); };
+        if op is MirIntrinsic::IntBitCast && intKindBits((srcKind as Option::Some).value) != intKindBits((dstKind as Option::Some).value) {
+            return one("intBitCast requires equal bit widths");
+        };
+        return [];
     };
     if op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32 {
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
@@ -1688,7 +1713,9 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 if ta.ok && tb.ok {
                     // (only words are compared: any other value is compared by its Eq, which the checker calls in its place)
                     if !isWordType(ta.ty) || !isWordType(tb.ty) { out.push("only words are compared, and the operands are ".concat(renderType(ta.ty)).concat(" and ").concat(renderType(tb.ty))); }
-                    else if !sub(p, ta.ty, tb.ty) && !sub(p, tb.ty, ta.ty) {
+                    else if !sub(p, ta.ty, tb.ty) && !sub(p, tb.ty, ta.ty)
+                        && !(b is Operand::Const && fits(p, funcs, f, locals, ta.ty, b))
+                        && !(a is Operand::Const && fits(p, funcs, f, locals, tb.ty, a)) {
                         out.push("the operands are ".concat(renderType(ta.ty)).concat(" and ").concat(renderType(tb.ty)));
                     };
                 };
@@ -1961,7 +1988,7 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
         Type::TVariant { name: name } => { },
         Type::TVar { n: n } => { },
         Type::TParam { name: name, kind: kind } => { },
-        Type::TWord { signed: signed, bits: bits } => { },
+        Type::TWord { kind: kind } => { },
         Type::TTuple { elems: elems } => {
             ne = [];
             for e in elems { ne.push(substSizes(p, e, names, sizes)); };

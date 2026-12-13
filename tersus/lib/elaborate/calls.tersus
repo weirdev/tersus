@@ -1,13 +1,13 @@
-import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue };
+import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue, AstValues };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
-import data::codec::codec { catStrings, isRegionParamName };
+import data::codec::codec { IntKind, catStrings, isRegionParamName, intKindName, intKindMinDecimal, intKindMaxDecimal, decimalInIntKindRange };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinSchemeType, schemeType, substitute };
 import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, isBoxTy, isListTy, splitVariantName, unrefOf };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
 import elaborate::traits { boxedNamedThunk, implFunctionName, isFnTrait };
 import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData };
-import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, zonk };
+import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, wordNameOfTy, zonk };
 
 struct BoundCallInfo {
     pub param: String,
@@ -222,6 +222,7 @@ fn valueType(st: St, v: Int) -> St ~ {
     scrutinee = (node as AstNode::Value).value;
     match scrutinee {
         AstValue::VInt { n: n } => { return simpleTy(st, 0); },
+        AstValue::VTypedInt { n: n, kind: k } => { return intKindTy(st, k); },
         AstValue::VBool { b: b } => { return simpleTy(st, 2); },
         AstValue::VData { n: n, xs: xs } => {
             name = nameText(&st.nodes, n);
@@ -657,29 +658,24 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         return St { te: TE { node: st.nid, types: [w, w] }, ..st };
     };
     if wx.kind = 11 && ax.kind = 10 { return typeError(st, "a read reference cannot initialize an update reference"); };
-    literal = intLiteral(st, arg.node);
-    if wx.kind = 3 && ax.kind = 0 && literal.ok {
-        n = literal.value;
-        low = 0;
-        high = 0;
-        if wx.flag { low = 0 - power2(wx.n - 1); high = power2(wx.n - 1); } else { high = power2(wx.n); };
-        if n >= low && n < high {
-            callArgs = [arg.node];
-            st = emitBuiltinCall(st, catStrings(wordName(wx.flag, wx.n), " ToWord"), &callArgs);
-            return St { te: TE { node: st.nid, types: prepend(w, &arg.types) }, ..st };
+    litName = intLiteralName(&st, arg.node);
+    if (wx.kind = 3 || wx.kind = 1) && ax.kind = 0 && litName >= 0 {
+        tkOpt = intKindOfTy(&wx);
+        if tkOpt is Option::Some {
+            tk = (tkOpt as Option::Some).value;
+            decText = nameText(&st.nodes, litName);
+            if decimalInIntKindRange(&decText, tk) {
+                st = emit(st, AstNode::Value { value: AstValue::VTypedInt { n: litName, kind: tk } });
+                st = emitVal(st, st.nid);
+                node = st.nid;
+                st = intKindTy(st, tk);
+                return St { te: TE { node: node, types: [st.ty] }, ..st };
+            };
+            nm = intKindName(tk);
+            lo = intKindMinDecimal(tk);
+            hi = intKindMaxDecimal(tk);
+            return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(decText, " is not a "), clone(nm)), catStrings(": a ", clone(nm))), " is from "), lo), catStrings(" to ", hi)));
         };
-        nm = wordName(wx.flag, wx.n);
-        return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(intText(n), " is not a "), clone(nm)), catStrings(": a ", clone(nm))), " is from "), intText(low)), catStrings(" to ", intText(high - 1))));
-    };
-    if wx.kind = 1 && ax.kind = 0 && literal.ok {
-        n = literal.value;
-        if n >= 0 && n < 256 {
-            callArgs = [arg.node];
-            st = emitBuiltinCall(st, "U8 ToWord", &callArgs);
-            st = simpleTy(st, 1);
-            return St { te: TE { node: st.nid, types: prepend(st.ty, &arg.types) }, ..st };
-        };
-        return typeError(st, catStrings(intText(n), " is not a Byte: a Byte is from 0 to 255"));
     };
     if isListTy(st, w) && isListTy(st, a) && kindOf(st, nth(&wx.args, 0)) = 1 && kindOf(st, nth(&ax.args, 0)) = 0 {
         items = listLiteralInts(st, arg.node);
@@ -695,6 +691,41 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
                 return St { te: TE { node: node, types: prepend(st.ty, &arg.types) }, ..st };
             };
             return fail(st, "Type error: a list of Bytes is written with numbers from 0 to 255");
+        };
+    };
+    if isListTy(st, w) && isListTy(st, a) && kindOf(st, nth(&wx.args, 0)) = 3 && kindOf(st, nth(&ax.args, 0)) = 0 {
+        names = listLiteralIntNames(&st, arg.node);
+        if names.ok {
+            elemTy = tyAt(&st, nth(&wx.args, 0));
+            tkOpt = intKindOfTy(&elemTy);
+            if tkOpt is Option::Some {
+                tk = (tkOpt as Option::Some).value;
+                inRange = true;
+                for nid in &names.value {
+                    nt = nameText(&st.nodes, nid);
+                    if !decimalInIntKindRange(&nt, tk) { inRange = false; };
+                };
+                if inRange {
+                    st = emit(st, AstNode::Values { value: AstValues::End });
+                    tail = st.nid;
+                    i = size(&names.value);
+                    while i > 0 [{ affirm i >= 0; affirm i <= size(names.value); }] shrinks i {
+                        i = i - 1;
+                        st = emit(st, AstNode::Value { value: AstValue::VTypedInt { n: get(&names.value, i), kind: tk } });
+                        vId = st.nid;
+                        st = emit(st, AstNode::Values { value: AstValues::Cons { head: vId, tail: tail } });
+                        tail = st.nid;
+                    };
+                    st = emit(st, AstNode::Value { value: AstValue::VList { xs: tail } });
+                    st = emitVal(st, st.nid);
+                    node = st.nid;
+                    st = intKindTy(st, tk);
+                    st = listTy(st, st.ty);
+                    return St { te: TE { node: node, types: [st.ty] }, ..st };
+                };
+                nm = intKindName(tk);
+                return fail(st, catStrings(catStrings(catStrings(catStrings(catStrings("Type error: a list of ", nm), " is written with numbers from "), intKindMinDecimal(tk)), " to "), intKindMaxDecimal(tk)));
+            };
         };
     };
     return St { te: arg, ..st };
@@ -750,6 +781,19 @@ impl Clone for IntResult { };
 struct IntsResult { pub value: List<Int>, pub ok: Bool };
 impl Clone for IntsResult { };
 
+// The name-node id of an unsuffixed integer literal expression (Val (VInt n)), or -1.
+fn intLiteralName(st: &St, e: Int) -> Int ~ {
+    node = nodeIn(&st.nodes, e);
+    if !(node is AstNode::Expression) { return 0 - 1; };
+    ex = (node as AstNode::Expression).value;
+    if !(ex is AstExpression::Val) { return 0 - 1; };
+    vn = nodeIn(&st.nodes, (ex as AstExpression::Val).v);
+    if !(vn is AstNode::Value) { return 0 - 1; };
+    val = (vn as AstNode::Value).value;
+    if !(val is AstValue::VInt) { return 0 - 1; };
+    return (val as AstValue::VInt).n;
+};
+
 // The integer an expression writes out (Val (VInt n)); only literals that fit an Int
 fn intLiteral(st: &St, e: Int) -> IntResult ~ {
     node = nodeIn(&st.nodes, e);
@@ -763,9 +807,15 @@ fn valueInt(st: &St, v: Int) -> IntResult ~ {
     node = nodeIn(&st.nodes, v);
     if !(node is AstNode::Value) { return IntResult { value: 0, ok: false }; };
     value = (node as AstNode::Value).value;
-    if !(value is AstValue::VInt) { return IntResult { value: 0, ok: false }; };
-    text = nameText(&st.nodes, (value as AstValue::VInt).n);
-    return decimalValue(&text);
+    if value is AstValue::VInt {
+        text = nameText(&st.nodes, (value as AstValue::VInt).n);
+        return decimalValue(&text);
+    };
+    if value is AstValue::VTypedInt {
+        text = nameText(&st.nodes, (value as AstValue::VTypedInt).n);
+        return decimalValue(&text);
+    };
+    return IntResult { value: 0, ok: false };
 };
 
 fn decimalValue(text: &String) -> IntResult ~ {
@@ -791,6 +841,27 @@ fn decimalValue(text: &String) -> IntResult ~ {
         i = i + 1;
     };
     return IntResult { value: value, ok: true };
+};
+
+fn listLiteralIntNames(st: &St, e: Int) -> IntsResult ~ {
+    bad = IntsResult { value: [], ok: false };
+    node = nodeIn(&st.nodes, e);
+    if !(node is AstNode::Expression) { return bad; };
+    ex = (node as AstNode::Expression).value;
+    if !(ex is AstExpression::Val) { return bad; };
+    vnode = nodeIn(&st.nodes, (ex as AstExpression::Val).v);
+    if !(vnode is AstNode::Value) { return bad; };
+    value = (vnode as AstNode::Value).value;
+    if !(value is AstValue::VList) { return bad; };
+    out = [];
+    for item in listItems(&st.nodes, (value as AstValue::VList).xs) {
+        inNode = nodeIn(&st.nodes, item);
+        if !(inNode is AstNode::Value) { return bad; };
+        iv = (inNode as AstNode::Value).value;
+        if !(iv is AstValue::VInt) { return bad; };
+        out.push((iv as AstValue::VInt).n);
+    };
+    return IntsResult { value: out, ok: true };
 };
 
 fn listLiteralInts(st: &St, e: Int) -> IntsResult ~ {
