@@ -1,7 +1,7 @@
 import data::codec::codec { Token, isRegionParamName, tupleOwnerKey };
-import mir::full::full { FullProgram, FullFunction };
+import mir::full::full { FullProgram, FullFunction, normalizeProjType };
 import mir::full::read { fieldsEnd };
-import mir::full::tokens { argEnd, integerAt, intToken, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, name, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import std::core::types { Option };
 import data::defs::defs { defCanonicalName };
 import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, copyFind };
@@ -35,6 +35,69 @@ fn namedCopy(cx: &CopyCx, key: CopyKey, extras: List<List<Token>>) -> CopyCall ~
     };
 };
 
+fn resolveProjParamType(program: &FullProgram, cx: &CopyCx, key: &String) -> List<Token> ~ {
+    if !key.startsWith("$proj ") { return copyLookup(&cx.types, key); };
+    if size(key.bytes) < 10 { return []; };
+    inner = key.slice(6, size(key.bytes));
+    n = size(inner.bytes);
+    if n < 4 { return []; };
+    selfStr = "";
+    traitStr = "";
+    assocStr = "";
+    if toInt(get(&inner.bytes, 0)) = 60 {
+        depth = 0;
+        asAt = 0 - 1;
+        gtAt = 0 - 1;
+        i = 0;
+        while i < n [{ affirm i >= 0; }] shrinks n - i {
+            b = toInt(get(&inner.bytes, i));
+            if b = 60 { depth = depth + 1; }
+            else if b = 62 {
+                depth = depth - 1;
+                if depth = 0 && gtAt < 0 { gtAt = i; };
+            } else if depth = 1 && asAt < 0 && i + 4 <= n && inner.slice(i, i + 4) = " as " {
+                asAt = i;
+            };
+            i = i + 1;
+        };
+        if asAt > 1 && gtAt > asAt + 4 && gtAt + 3 <= n && inner.slice(gtAt + 1, gtAt + 3) = "::" {
+            selfStr = inner.slice(1, asAt);
+            traitStr = inner.slice(asAt + 4, gtAt);
+            assocStr = inner.slice(gtAt + 3, n);
+        } else {
+            return [];
+        };
+    } else {
+        sep = 0 - 1;
+        i = 0;
+        while i + 2 <= n [{ affirm i >= 0; }] shrinks n - i {
+            if inner.slice(i, i + 2) = "::" { sep = i; };
+            i = i + 1;
+        };
+        if sep <= 0 || sep + 2 >= n { return []; };
+        selfStr = inner.slice(0, sep);
+        assocStr = inner.slice(sep + 2, n);
+    };
+    selfToks = [];
+    if selfStr.startsWith("<") {
+        subKey = "$proj ".concat(&selfStr);
+        selfToks = resolveProjParamType(program, cx, &subKey);
+    } else {
+        selfToks = copyLookup(&cx.types, &selfStr);
+    };
+    if size(&selfToks) = 0 { return []; };
+    projToks = [word("proj")];
+    projToks = appendTokens(projToks, &selfToks);
+    projToks.push(name(traitStr));
+    projToks.push(intToken(0 - 1));
+    projToks.push(intToken(0));
+    projToks.push(name(assocStr));
+    projToks.push(intToken(0));
+    norm = normalizeProjType(&projToks, &program.assocTypes, 64);
+    if size(&norm) > 0 && !wordIs(&norm, 0, "proj") { return norm; };
+    return [];
+};
+
 fn target(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     lifted = HashMap::lookup(&cx.lifted, callee, "");
     if lifted != "" { return resolved(CopyTarget::Named { name: lifted, extras: [] }); };
@@ -43,7 +106,7 @@ fn target(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, 
     bound = boundCallOf(&program.defs, &cx.boundCalls, callee);
     if bound is Option::Some {
         bv = (bound as Option::Some).value;
-        ty = copyLookup(&cx.types, &bv.param);
+        ty = resolveProjParamType(program, cx, &bv.param);
         if size(ty) > 0 {
             resolved = resolveBound(program, cx, constants, caller, libraryBuiltin(program, cx, callee), &bv.traitName, &bv.method, &ty, args, dest);
             if resolved.error = "" && resolved.target is CopyTarget::Named {

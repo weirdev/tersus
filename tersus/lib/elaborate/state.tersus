@@ -110,7 +110,19 @@ fn oneScope() -> Scopes ~ {
     return Scopes { names: [], types: [], marks: [0] };
 };
 
-// A bound on a type parameter: the parameter, the trait and the types it gives the trait
+// A trait's associated type declaration (and optional default)
+struct TraitAssocType { pub name: String, pub gatParams: List<String>, pub boundsNode: Int, pub whereNode: Int, pub hasDefault: Bool, pub defaultTyNode: Int };
+impl Clone for TraitAssocType { };
+
+// An impl's associated type definition (with impl pattern SelfTy for substitution)
+struct ImplAssocType { pub name: String, pub gatParams: List<String>, pub selfPatTy: Int, pub rhsTy: Int, pub rhsNode: Int };
+impl Clone for ImplAssocType { };
+
+// An active `where T::Assoc = Ty` or inline `Trait<Assoc = Ty>` equality assumption
+struct ProjEq { pub lhs: Int, pub rhs: Int };
+impl Clone for ProjEq { };
+
+// A bound on a type parameter (or rigid projection): p is param name or "$proj ..." owner key
 struct BoundInfo { pub p: String, pub n: String, pub ts: List<Int>, pub fnKind: Option<FnTraitKind> };
 impl Clone for BoundInfo { };
 
@@ -121,7 +133,7 @@ impl Clone for ImplArgs { };
 // A function with bounds on its types (Template): its bounds, its parameters, its signature as types, and the records of
 // its contracts, termination and body (an imported one has only its signature and bounds)
 struct Template {
-    pub bounds: List<BoundInfo>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
+    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
     pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
     pub boundsNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
 };
@@ -223,6 +235,17 @@ struct St {
     pub traitFns: HashMap<String, List<Int>>,
     pub traitParams: HashMap<String, List<String>>,
     pub traitSupers: HashMap<String, List<String>>,
+    pub traitAssocTypes: HashMap<String, List<TraitAssocType>>,
+    pub implAssocTypes: HashMap<(String, String), List<ImplAssocType>>,
+    pub projEqs: List<ProjEq>,
+    pub pendingProjEqs: List<ProjEq>,
+    pub activeBounds: List<BoundInfo>,
+    pub currentTrait: String,
+    pub currentImplTrait: String,
+    pub currentImplOwner: String,
+    pub eqScopeId: Int,
+    pub hasProjections: Bool,
+    pub scopedCtors: HashMap<String, CtorInfo>,
     pub traitSelf: List<Int>,
     pub defState: DefState,
     pub declAttrs: HashMap<String, List<DeclAttr>>,
@@ -308,6 +331,7 @@ struct St {
     pub names: List<String>,
     pub fnSig: FnSig,
     pub boundsOut: List<BoundInfo>,
+    pub projEqsOut: List<ProjEq>,
     pub sigNode: Int,
     pub seen: List<String>,
     pub defQueue: List<String>,
@@ -368,6 +392,17 @@ fn copyState(st: &St) -> St ~ {
         traitFns: clone(st.traitFns),
         traitParams: clone(st.traitParams),
         traitSupers: clone(st.traitSupers),
+        traitAssocTypes: clone(st.traitAssocTypes),
+        implAssocTypes: clone(st.implAssocTypes),
+        projEqs: clone(st.projEqs),
+        pendingProjEqs: clone(st.pendingProjEqs),
+        activeBounds: clone(st.activeBounds),
+        currentTrait: clone(st.currentTrait),
+        currentImplTrait: clone(st.currentImplTrait),
+        currentImplOwner: clone(st.currentImplOwner),
+        eqScopeId: st.eqScopeId,
+        hasProjections: st.hasProjections,
+        scopedCtors: clone(st.scopedCtors),
         traitSelf: clone(st.traitSelf),
         defState: clone(st.defState),
         declAttrs: clone(st.declAttrs),
@@ -453,6 +488,7 @@ fn copyState(st: &St) -> St ~ {
         names: clone(st.names),
         fnSig: clone(st.fnSig),
         boundsOut: clone(st.boundsOut),
+        projEqsOut: clone(st.projEqsOut),
         sigNode: clone(st.sigNode),
         seen: clone(st.seen),
         defQueue: clone(st.defQueue),
@@ -551,6 +587,11 @@ fn unclonedParameter(st: &St, t: Int) -> String ~ {
     if x.kind = 12 {
         if st.defChecking && (HashSet::contains(&st.impls, (protocolName(st, "Clone"), parameterOwner(&x.name))) || HashSet::contains(&st.impls, (protocolName(st, "Copy"), parameterOwner(&x.name)))) { return ""; };
         return clone(x.name);
+    };
+    if x.kind = 18 {
+        pk = projOwnerKey(st, resolve(st, t));
+        if st.defChecking && (HashSet::contains(&st.impls, (protocolName(st, "Clone"), clone(pk))) || HashSet::contains(&st.impls, (protocolName(st, "Copy"), clone(pk)))) { return ""; };
+        return pk;
     };
     for a in &x.args {
         p = unclonedParameter(st, a);
@@ -1115,12 +1156,342 @@ fn unifyAll(st: St, xs: &List<Int>, ys: &List<Int>, args: Bool) -> St ~ {
     return St { ok: true, ..st };
 };
 
+fn projTy(st: St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List<Int>, assoc: String, assocArgs: List<Int>) -> St ~ {
+    allArgs = [selfTy];
+    for a in &traitArgs { allArgs.push(a); };
+    for a in &assocArgs { allArgs.push(a); };
+    st = addTy(st, Ty { kind: 18, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
+    return St { hasProjections: true, ..st };
+};
+
+fn projTraitName(st: &St, t: Int) -> String ~ {
+    x = tyAt(st, resolve(st, t));
+    if size(&x.types) > 0 { return clone(get(&x.types, 0)); };
+    return "";
+};
+
+fn projOwnerKey(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 12 { return clone(x.name); };
+    if x.kind = 18 { return catStrings("$proj ", render(st, r)); };
+    return render(st, r);
+};
+
+fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 15 || x.kind = 23 || x.kind = 33 { return true; };
+    for a in &x.args { if tyContainsVar(st, a) { return true; }; };
+    return false;
+};
+
+fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    for ta in HashMap::lookup(&st.traitAssocTypes, trName, []) {
+        if ta.name = assoc { return true; };
+    };
+    for sup in HashMap::lookup(&st.traitSupers, trName, []) {
+        if traitDeclaresAssoc(st, &sup, assoc, depth - 1) { return true; };
+    };
+    return false;
+};
+
+fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -> String ~ {
+    if depth <= 0 { return ""; };
+    for ta in HashMap::lookup(&st.traitAssocTypes, trName, []) {
+        if ta.name = assoc { return clone(trName); };
+    };
+    found = "";
+    for sup in HashMap::lookup(&st.traitSupers, trName, []) {
+        sub = findAssocTraitInSuper(st, &sup, assoc, depth - 1);
+        if size(sub.bytes) > 0 {
+            if size(found.bytes) = 0 { found = sub; }
+            else if found != sub { return "$ambig"; };
+        };
+    };
+    return found;
+};
+
+struct PatMatchOut { pub ok: Bool, pub names: List<String>, pub vals: List<Int> };
+impl Clone for PatMatchOut { };
+
+fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<Int>) -> PatMatchOut ~ {
+    p = resolve(st, pat);
+    a = resolve(st, actual);
+    px = tyAt(st, p);
+    ax = tyAt(st, a);
+    if px.kind = 12 || px.kind = 22 || px.kind = 31 {
+        idx = indexIn(&names, &px.name);
+        if idx >= 0 && idx < size(&vals) {
+            return PatMatchOut { ok: sameTy(st, get(&vals, idx), a), names: names, vals: vals };
+        };
+        names.push(clone(px.name));
+        vals.push(a);
+        return PatMatchOut { ok: true, names: names, vals: vals };
+    };
+    if px.kind != ax.kind { return PatMatchOut { ok: false, names: names, vals: vals }; };
+    if px.kind <= 2 { return PatMatchOut { ok: true, names: names, vals: vals }; };
+    if px.kind = 3 { return PatMatchOut { ok: px.n = ax.n && px.flag = ax.flag, names: names, vals: vals }; };
+    if px.kind = 20 { return PatMatchOut { ok: px.n = ax.n, names: names, vals: vals }; };
+    if px.kind = 30 { return PatMatchOut { ok: true, names: names, vals: vals }; };
+    if px.kind = 4 {
+        if px.name != ax.name || size(&px.args) != size(&ax.args) { return PatMatchOut { ok: false, names: names, vals: vals }; };
+    } else if px.kind = 5 || px.kind = 18 {
+        if px.name != ax.name || size(&px.args) != size(&ax.args) || px.types != ax.types { return PatMatchOut { ok: false, names: names, vals: vals }; };
+    } else if size(&px.args) != size(&ax.args) {
+        return PatMatchOut { ok: false, names: names, vals: vals };
+    };
+    i = 0;
+    while i < size(&px.args) && i < size(&ax.args) [{ affirm i >= 0; }] ~ {
+        m = matchTyPat(st, get(&px.args, i), get(&ax.args, i), names, vals);
+        if !m.ok { return m; };
+        names = m.names; vals = m.vals;
+        i = i + 1;
+    };
+    return PatMatchOut { ok: true, names: names, vals: vals };
+};
+
+fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ {
+    if size(names) = 0 { return withTy(st, t); };
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 12 || x.kind = 22 || x.kind = 31 {
+        idx = indexIn(names, &x.name);
+        if idx >= 0 && idx < size(vals) { return withTy(st, get(vals, idx)); };
+        return withTy(st, r);
+    };
+    if size(&x.args) = 0 { return withTy(st, r); };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = substAssocTy(st, a, names, vals);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
+fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 0 { return "Int"; };
+    if x.kind = 1 { return "Byte"; };
+    if x.kind = 2 { return "Bool"; };
+    if x.kind = 3 { return render(st, r); };
+    if x.kind = 4 { return clone(x.name); };
+    if x.kind = 6 { return "Array"; };
+    if x.kind = 17 { return catStrings("$tuple$", intText(size(&x.args))); };
+    return "";
+};
+
+fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
+    sr = resolve(st, selfTy);
+    sx = tyAt(st, sr);
+    if st.inTrait && ((sx.kind = 12 && sx.name = "Self") || (sx.kind = 4 && sx.name = "Self")) {
+        if size(st.currentTrait.bytes) > 0 {
+            found = findAssocTraitInSuper(st, &st.currentTrait, assoc, 16);
+            if size(found.bytes) > 0 { return found; };
+        };
+    };
+    if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
+        h = headOwnerOfTy(st, sr);
+        if h = st.currentImplOwner || (sx.kind = 4 && sx.name = "Self") {
+            found = findAssocTraitInSuper(st, &st.currentImplTrait, assoc, 16);
+            if size(found.bytes) > 0 { return found; };
+        };
+    };
+    if sx.kind = 12 || sx.kind = 18 {
+        okKey = projOwnerKey(st, sr);
+        found = "";
+        for b in &st.activeBounds {
+            if b.p = okKey {
+                sub = findAssocTraitInSuper(st, &b.n, assoc, 16);
+                if size(sub.bytes) > 0 {
+                    if size(found.bytes) = 0 { found = sub; }
+                    else if found != sub { return "$ambig"; };
+                };
+            };
+        };
+        if size(found.bytes) > 0 { return found; };
+    };
+    // Concrete type outside impl: check if a single impl of any trait for headOwnerOfTy defines `assoc`
+    h2 = headOwnerOfTy(st, sr);
+    if size(h2.bytes) > 0 {
+        found = "";
+        for e in HashMap::entries(&st.implAssocTypes) {
+            if e.key.1 = h2 {
+                for ia in &e.value {
+                    if ia.name = assoc {
+                        if size(found.bytes) = 0 { found = clone(e.key.0); }
+                        else if found != e.key.0 { return "$ambig"; };
+                    };
+                };
+            };
+        };
+        if size(found.bytes) > 0 { return found; };
+    };
+    return "";
+};
+
+fn normalizeTy(st: St, t: Int) -> St ~ {
+    if !st.hasProjections { return withTy(st, resolve(&st, t)); };
+    return normalizeTyGo(st, t, [], 64);
+};
+
+fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
+    if st.status != 0 { return withTy(st, t); };
+    r = resolve(&st, t);
+    if fuel <= 0 {
+        return typeError(st, catStrings("normalization depth limit (64) exceeded for ", render(&st, r)));
+    };
+    x = tyAt(&st, r);
+    if x.kind != 18 {
+        if size(&x.args) = 0 { return withTy(st, r); };
+        newArgs = [];
+        changed = false;
+        for a in &x.args {
+            if kindOf(&st, a) < 20 {
+                st = normalizeTyGo(st, a, clone(stack), fuel);
+                if st.status != 0 { return st; };
+                if st.ty != a { changed = true; };
+                newArgs.push(st.ty);
+            } else {
+                newArgs.push(a);
+            };
+        };
+        if !changed { return withTy(st, r); };
+        return addTy(st, Ty { args: newArgs, ..x });
+    };
+    // Step 1: normalize selfTy and args
+    if size(&x.args) = 0 { return withTy(st, r); };
+    st = normalizeTyGo(st, get(&x.args, 0), clone(stack), fuel);
+    if st.status != 0 { return st; };
+    selfN = st.ty;
+    newArgs = [selfN];
+    i = 1;
+    while i < size(&x.args) [{ affirm i >= 1; }] ~ {
+        a = get(&x.args, i);
+        if kindOf(&st, a) < 20 {
+            st = normalizeTyGo(st, a, clone(stack), fuel);
+            if st.status != 0 { return st; };
+            newArgs.push(st.ty);
+        } else {
+            newArgs.push(a);
+        };
+        i = i + 1;
+    };
+    assocName = clone(x.name);
+    trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { "" };
+    if size(trName.bytes) = 0 && !tyContainsVar(&st, selfN) {
+        resolvedTr = resolveShorthandProjTrait(&st, selfN, &assocName);
+        if resolvedTr = "$ambig" {
+            return typeError(st, catStrings(catStrings(catStrings("ambiguous associated type ", render(&st, selfN)), "::"), catStrings(clone(assocName), ": disambiguate with <Type as Trait>::Assoc")));
+        };
+        if size(resolvedTr.bytes) > 0 { trName = resolvedTr; };
+    };
+    st = addTy(st, Ty { args: newArgs, types: [clone(trName)], ..x });
+    projId = st.ty;
+    // Step 2: Pending projection (selfTy contains unresolved TVar)
+    if tyContainsVar(&st, selfN) { return withTy(st, projId); };
+    // Step 3: Cycle check
+    key = render(&st, projId);
+    if indexIn(&stack, &key) >= 0 {
+        return typeError(st, catStrings("cycle while normalizing associated type: ", key));
+    };
+    nextStack = clone(stack);
+    nextStack.push(key);
+    // Step 4: Local equality assumptions (`where T::Assoc = Ty` / `Trait<Assoc = Ty>`)
+    for eq in clone(st.projEqs) {
+        eqL = resolve(&st, eq.lhs);
+        if sameTy(&st, eqL, projId) {
+            return normalizeTyGo(st, eq.rhs, nextStack, fuel - 1);
+        };
+        // Also match if eq.lhs has empty traitName and same self + assoc
+        elx = tyAt(&st, eqL);
+        if elx.kind = 18 && elx.name = assocName && size(&elx.args) > 0 && sameTy(&st, get(&elx.args, 0), selfN) {
+            etr = if size(&elx.types) > 0 { clone(get(&elx.types, 0)) } else { "" };
+            if size(etr.bytes) = 0 || size(trName.bytes) = 0 || etr = trName {
+                return normalizeTyGo(st, eq.rhs, nextStack, fuel - 1);
+            };
+        };
+    };
+    // Step 5: Impl lookup in st.implAssocTypes
+    ownerHead = headOwnerOfTy(&st, selfN);
+    if size(ownerHead.bytes) > 0 && size(trName.bytes) > 0 {
+        specs = HashMap::lookup(&st.implSpecs, (clone(trName), clone(ownerHead)), []);
+        if size(&specs) = 0 { specs = [clone(trName)]; };
+        for spec in &specs {
+            ias = HashMap::lookup(&st.implAssocTypes, (clone(spec), clone(ownerHead)), []);
+            for ia in &ias {
+                if ia.name = assocName {
+                    m = matchTyPat(&st, ia.selfPatTy, selfN, [], []);
+                    if m.ok {
+                        st = substAssocTy(st, ia.rhsTy, &m.names, &m.vals);
+                        return normalizeTyGo(st, st.ty, nextStack, fuel - 1);
+                    };
+                };
+            };
+        };
+    };
+    // Step 6: Rigid projection
+    return withTy(st, projId);
+};
+
+fn drainPendingProjs(st: St) -> St ~ {
+    if size(&st.pendingProjEqs) = 0 { return st; };
+    round = 0;
+    while size(&st.pendingProjEqs) > 0 && round < 16 [{ affirm round >= 0; }] ~ {
+        pending = clone(st.pendingProjEqs);
+        st = St { pendingProjEqs: [], ..st };
+        progressed = false;
+        for pe in &pending {
+            st = normalizeTy(st, pe.lhs);
+            if st.status != 0 { return st; };
+            nl = st.ty;
+            st = normalizeTy(st, pe.rhs);
+            if st.status != 0 { return st; };
+            nr = st.ty;
+            if kindOf(&st, nl) = 18 && tyContainsVar(&st, nl) {
+                st.pendingProjEqs.push(ProjEq { lhs: nl, rhs: nr });
+            } else if kindOf(&st, nr) = 18 && tyContainsVar(&st, nr) {
+                st.pendingProjEqs.push(ProjEq { lhs: nl, rhs: nr });
+            } else {
+                progressed = true;
+                st = unify(st, nl, nr);
+                if !st.ok {
+                    return typeError(st, catStrings(catStrings("associated type mismatch: ", render(&st, nl)), catStrings(" != ", render(&st, nr))));
+                };
+            };
+        };
+        if !progressed { round = 16; } else { round = round + 1; };
+    };
+    return st;
+};
+
 // Makes the two types equal if they can be; st.ok says whether they could
 fn unify(st: St, a: Int, b: Int) -> St ~ {
+    if st.hasProjections {
+        st = normalizeTy(st, a);
+        if st.status != 0 { return St { ok: false, ..st }; };
+        a = st.ty;
+        st = normalizeTy(st, b);
+        if st.status != 0 { return St { ok: false, ..st }; };
+        b = st.ty;
+    };
     x = resolve(st, a);
     y = resolve(st, b);
     kx = kindOf(st, x);
     ky = kindOf(st, y);
+    if kx = 18 && tyContainsVar(&st, x) && ky != 15 {
+        st.pendingProjEqs.push(ProjEq { lhs: x, rhs: y });
+        return St { ok: true, ..st };
+    };
+    if ky = 18 && tyContainsVar(&st, y) && kx != 15 {
+        st.pendingProjEqs.push(ProjEq { lhs: y, rhs: x });
+        return St { ok: true, ..st };
+    };
     if kx = 15 && ky = 15 && numberOf(st, x) = numberOf(st, y) { return St { ok: true, ..st }; };
     if kx = 15 && !occurs(st, numberOf(st, x), y) {
         return bindVar(st, numberOf(st, x), y);
@@ -1212,6 +1583,15 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         ys = argsOf(st, y);
         if size(xs) = size(ys) { return unifyAll(st, &xs, &ys, false); };
         return St { ok: false, ..st };
+    };
+    if kx = 18 {
+        tx = tyAt(&st, x);
+        ty2 = tyAt(&st, y);
+        if tx.name != ty2.name || size(&tx.args) != size(&ty2.args) { return St { ok: false, ..st }; };
+        trX = if size(&tx.types) > 0 { clone(get(&tx.types, 0)) } else { "" };
+        trY = if size(&ty2.types) > 0 { clone(get(&ty2.types, 0)) } else { "" };
+        if size(trX.bytes) > 0 && size(trY.bytes) > 0 && trX != trY { return St { ok: false, ..st }; };
+        return unifyAll(st, &tx.args, &ty2.args, true);
     };
     if kx = 14 {
         if nameOf(st, x) != nameOf(st, y) { return St { ok: false, ..st }; };
