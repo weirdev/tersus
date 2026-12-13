@@ -4,24 +4,25 @@ import std::set::set { HashSet };
 import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysClose, sysExit, sysRead, sysWriteAll };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token, quoteName };
-import data::meta::meta { FnKind };
+import data::meta::meta { FnKind, hasMirModelAttr };
 import data::defs::defs { defImplNameForCheckNameMap };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd };
-import mir::full::tokens { argEnd, intToken, integerAt, namesEnd, numberAt, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { argEnd, intToken, integerAt, namesEnd, numberAt, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::encode::analysis { swapRefRootTok, worldReadersByMap };
 import mir::encode::calls { conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, sameConversion };
 import mir::encode::checks { FnConversion, buildCallGraph, fnConversions, indirectCycleWithMain, localTypeOf };
-import mir::encode::composites { buildInvariantsMap };
+import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
 import mir::encode::contracts { RuleState, collectRules, contractClauses, genericClauses };
 import mir::encode::loops { mayDivergeFn };
+import mir::encode::models { addCanonicalModelInvariants, modelClosureNames, validateProgramModels };
 import mir::encode::notes { NoteResult, noteFromBlocks };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
-import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, buildSharedEnvData, buildTypeTable, holdsRefStored, ruleProgramEnv, splitEnvHas };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, buildTypeTableFiltered, holdsRefStored, ruleProgramEnv, splitEnvHas };
 import mir::encode::wire {
     BuildState, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, WireVal, contextOf, emptyBuild,
-    buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, ownSplitEnv,
-    parseFnInfo, protocolStorageOf, serializeFunction, wData, wInt, wList
+    buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isModelBoxName, isModelSequenceName, ownSplitEnv,
+    parseFnInfo, protocolStorageOf, serializeFunction, validatorSymbol, wData, wInt, wList
 };
 
 // Program-level MIR3 encoder matching SelfHostedMir.encodeMono / encodePrepared and obligationNotePrepared.
@@ -181,9 +182,47 @@ fn isStdLibBuiltinName(name: &String) -> Bool ~ {
     return name = "=" || name = "!=" || name = "<" || name = ">" || name = "<=" || name = ">=";
 };
 
-fn isValidatedFunction(physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+fn fnTouchesModelStruct(storage: &StorageInfo, fnInfo: &FnInfo) -> Bool ~ {
+    if size(&storage.seqNames) = 0 && size(&storage.boxNames) = 0 && size(&storage.listName.bytes) = 0 && size(&storage.boxName.bytes) = 0 { return false; };
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+                if wordIs(row, 2, "makedata") {
+                    cn = textAt(row, 3);
+                    bn = baseNameOf(&cn);
+                    if isModelSequenceName(storage, &bn) || isModelBoxName(storage, &bn) {
+                        return true;
+                    };
+                } else if wordIs(row, 2, "readfield") {
+                    oe = operandEnd(row, 3);
+                    cn = textAt(row, oe);
+                    bn = baseNameOf(&cn);
+                    if isModelSequenceName(storage, &bn) || isModelBoxName(storage, &bn) {
+                        return true;
+                    };
+                } else if wordIs(row, 2, "takefield") {
+                    cn = textAt(row, 4);
+                    bn = baseNameOf(&cn);
+                    if isModelSequenceName(storage, &bn) || isModelBoxName(storage, &bn) {
+                        return true;
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn fnIsPhysical(storage: &StorageInfo, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+    if physical { return true; };
+    if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
+    return fnTouchesModelStruct(storage, fnInfo);
+};
+
+fn isValidatedFunction(modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
     if fnInfo.meta.kind = FnKind::TraitStub { return false; };
     if fnInfo.meta.isCovered { return false; };
+    if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
     return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
 
@@ -265,13 +304,20 @@ struct EncodeEntriesAcc { pub ok: Bool, pub error: String, pub entries: List<Cor
 fn encodeOneFunction(
     prog: &FullProgram,
     penv: &ProgramEnv,
+    physPenv: &ProgramEnv,
+    modelClosure: &HashSet<String>,
     physical: Bool,
     keepNotes: Bool,
     fnInfo: &FnInfo,
     acc: EncodeEntriesAcc
 ) -> EncodeEntriesAcc ~ {
     if !acc.ok { return acc; };
-    enc = encodeFunctionWire(prog, penv, [], physical, keepNotes, fnInfo);
+    fnPhys = fnIsPhysical(&penv.storage, modelClosure, physical, fnInfo);
+    enc = if fnPhys && !physical {
+        encodeFunctionWire(prog, physPenv, [], true, keepNotes, fnInfo)
+    } else {
+        encodeFunctionWire(prog, penv, [], fnPhys, keepNotes, fnInfo)
+    };
     if !enc.ok {
         return EncodeEntriesAcc { ok: false, error: "an operation in ".concat(&fnInfo.name), entries: acc.entries };
     };
@@ -285,16 +331,18 @@ fn encodeOneFunction(
 fn maybeEncodeFunction(
     prog: &FullProgram,
     penv: &ProgramEnv,
+    physPenv: &ProgramEnv,
+    modelClosure: &HashSet<String>,
     physical: Bool,
     keepNotes: Bool,
     fnInfo: &FnInfo,
     acc: EncodeEntriesAcc
 ) -> EncodeEntriesAcc ~ {
     if !acc.ok { return acc; };
-    if fnInfo.meta.kind = FnKind::ExternFn || fnInfo.meta.kind = FnKind::BuiltinWrapper || !isValidatedFunction(physical, fnInfo) {
+    if fnInfo.meta.kind = FnKind::ExternFn || fnInfo.meta.kind = FnKind::BuiltinWrapper || !isValidatedFunction(modelClosure, physical, fnInfo) {
         return acc;
     };
-    return encodeOneFunction(prog, penv, physical, keepNotes, fnInfo, acc);
+    return encodeOneFunction(prog, penv, physPenv, modelClosure, physical, keepNotes, fnInfo, acc);
 };
 
 fn encodeOneRule(
@@ -569,6 +617,8 @@ fn lptEncodeOrder(fns: &List<FnInfo>, workIdxs: &List<Int>) -> List<Int> ~ {
 fn encodeFunctionsParallel(
     prog: &FullProgram,
     penv: &ProgramEnv,
+    physPenv: &ProgramEnv,
+    modelClosure: &HashSet<String>,
     physical: Bool,
     workIdxs: &List<Int>
 ) -> EncodeEntriesAcc ~ {
@@ -608,7 +658,12 @@ fn encodeFunctionsParallel(
                             fi = get(workIdxs, wi);
                             if fi >= 0 && fi < size(&penv.functions.items) {
                                 fnInfo = &get(penv.functions.items, fi);
-                                enc = encodeFunctionWire(prog, penv, [], physical, false, fnInfo);
+                                fnPhys = fnIsPhysical(&penv.storage, modelClosure, physical, fnInfo);
+                                enc = if fnPhys && !physical {
+                                    encodeFunctionWire(prog, physPenv, [], true, false, fnInfo)
+                                } else {
+                                    encodeFunctionWire(prog, penv, [], fnPhys, false, fnInfo)
+                                };
                                 if !enc.ok {
                                     hadErr = true;
                                     errMsg = "an operation in ".concat(&(*fnInfo).name);
@@ -722,7 +777,7 @@ fn encodeFunctionsParallel(
         for wi in 0..nWork {
             fi = get(workIdxs, wi);
             if fi >= 0 && fi < size(&penv.functions.items) {
-                acc = encodeOneFunction(prog, penv, physical, false, &get(penv.functions.items, fi), acc);
+                acc = encodeOneFunction(prog, penv, physPenv, modelClosure, physical, false, &get(penv.functions.items, fi), acc);
             };
         };
         return acc;
@@ -739,12 +794,16 @@ fn encodeFunctionsParallel(
 
 fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding ~ {
     storage = protocolStorageOf(prog);
-    table = buildTypeTable(prog);
-    invs = buildInvariantsMap(prog);
+    table = buildTypeTableFiltered(prog, &storage, physical);
+    invs = buildInvariantsMapFiltered(prog, &storage, physical);
     if !invs.ok { return coreError("an axiom or proof rule"); };
 
     mainInfo = parseFnInfo(&prog.entry);
     allFns = buildFnTable(&prog.functions);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    mcheck = validateProgramModels(prog, &storage, &checkToImpl, &allFns);
+    if !mcheck.ok { return coreError(mcheck.error); };
+    modelClosure = modelClosureNames(&storage, &checkToImpl, &allFns);
     rawFnNames = [];
     for fi in &allFns.items {
         rawFnNames.push(clone(fi.name));
@@ -909,24 +968,45 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     sharedData = buildSharedEnvData(&prog.shared);
     worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, true);
     inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, false);
-    callGraph = buildCallGraph(&allFns, &sortedFnNames);
+    callGraph = buildCallGraph(prog, &allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);
     for node in &witnessExtra { baseArena.push(clone(node)); };
 
+    rawPhysInvs = buildInvariantsMap(prog);
+    if !rawPhysInvs.ok { return coreError("an axiom or proof rule"); };
+    canonInvs = addCanonicalModelInvariants(&baseArena, [], &storage, rawPhysInvs.clauses);
+    physBaseArena = clone(baseArena);
+    for node in &canonInvs.extra { physBaseArena.push(clone(node)); };
+    physTable = buildTypeTableFiltered(prog, &storage, true);
+
     penv = ProgramEnv {
-        baseArena: baseArena,
+        baseArena: if physical { clone(physBaseArena) } else { baseArena },
         functions: allFns,
+        functionNames: clone(sortedFnNames),
+        callGraph: clone(callGraph),
+        rules: clone(registry.rules),
+        sharedData: sharedData,
+        readers: clone(worldReaders),
+        inputReaders: clone(inputReaders),
+        storage: clone(storage),
+        table: table,
+        invariants: if physical { clone(canonInvs.invariants) } else { invs.clauses },
+        checkToImpl: clone(checkToImpl)
+    };
+    physPenv = ProgramEnv {
+        baseArena: physBaseArena,
+        functions: buildFnTable(&prog.functions),
         functionNames: sortedFnNames,
         callGraph: callGraph,
         rules: registry.rules,
-        sharedData: sharedData,
+        sharedData: buildSharedEnvData(&prog.shared),
         readers: worldReaders,
         inputReaders: inputReaders,
         storage: storage,
-        table: table,
-        invariants: invs.clauses,
-        checkToImpl: defImplNameForCheckNameMap(&prog.defs)
+        table: physTable,
+        invariants: canonInvs.invariants,
+        checkToImpl: checkToImpl
     };
 
     let workIdxs: List<Int> = [];
@@ -934,18 +1014,18 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < size(&penv.functions.items) {
             fnInfo = &get(penv.functions.items, fi);
-            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(physical, fnInfo) {
+            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(&modelClosure, physical, fnInfo) {
                 workIdxs.push(fi);
             };
         };
     };
     acc = if !keepNotes && size(&workIdxs) >= 40 {
-        encodeFunctionsParallel(prog, &penv, physical, &workIdxs)
+        encodeFunctionsParallel(prog, &penv, &physPenv, &modelClosure, physical, &workIdxs)
     } else {
         sAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
         for fi in &workIdxs {
             if fi >= 0 && fi < size(&penv.functions.items) {
-                sAcc = encodeOneFunction(prog, &penv, physical, keepNotes, &get(penv.functions.items, fi), sAcc);
+                sAcc = encodeOneFunction(prog, &penv, &physPenv, &modelClosure, physical, keepNotes, &get(penv.functions.items, fi), sAcc);
             };
         };
         sAcc
@@ -953,7 +1033,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     if !acc.ok { return coreError(acc.error); };
 
     for wfn in &witnesses {
-        acc = encodeOneFunction(prog, &penv, physical, keepNotes, wfn, acc);
+        acc = encodeOneFunction(prog, &penv, &physPenv, &modelClosure, physical, keepNotes, wfn, acc);
     };
     if !acc.ok { return coreError(acc.error); };
 

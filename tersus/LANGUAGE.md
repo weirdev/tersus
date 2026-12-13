@@ -62,12 +62,18 @@ Attributes are rejected on non-declaration statements (such as assignments or `r
 - `@cold` and `@noinline` (plus `@inline`, `@inline(always)`, `@inline(never)`): preserved through monomorphization and generic copying (`FnMeta.attrs`), respected by the MIR small-function inliner (`lib/mir/opt/inline.tersus`), and emitted as LLVM function attributes (`cold`, `noinline`, `inlinehint`, `alwaysinline`).
 - `@export`: preserves the function as a root across reachability pruning (`lib/mir/reachability/prune.tersus`), prevents interprocedural parameter range narrowing (`lib/mir/opt/arith.tersus`) and read-only borrow promotion (`lib/mir/opt/inline.tersus`), and emits non-internal (`define`) LLVM linkage instead of `define internal`.
 
-**Lang items (`@lang("...")`).** The compiler recognizes fifteen `@lang("...")` hooks on top-level `struct`, `enum`, and `trait` declarations:
+**Lang items (`@lang("...")`) and `@model(...)` attributes.** The compiler recognizes fifteen `@lang("...")` hooks on top-level `struct`, `enum`, and `trait` declarations:
 - Struct lang items: `@lang("list_literal")` (`List`), `@lang("box")` (`Box`), `@lang("string_literal")` (`String`, must be a non-generic struct with a single `List<Byte>` field; `"..."` string literals elaborate to it), `@lang("context")` (`Context`).
 - Enum lang items: `@lang("poll")` (`Poll`).
 - Trait lang items: `@lang("copy")` (`Copy`), `@lang("clone")` (`Clone`), `@lang("drop")` (`Drop`), `@lang("deref")` (`Deref`), `@lang("deref_mut")` (`DerefMut`), `@lang("eq")` (`Eq`), `@lang("no_ref")` (`NoRef`), `@lang("allocator")` (`Allocator`), `@lang("bulk_free")` (`BulkFree`), `@lang("future")` (`Future`).
 
-Unknown `@lang("...")` names, wrong declaration kinds, non-string arguments, multiple `@lang` attributes on one declaration, and duplicate `@lang("...")` definitions across loaded modules/packages are refused. Standalone `--no-prelude` files and `noPrelude = true;` packages may supply their own `@lang("...")` declarations.
+The `@model(...)` attribute connects a library container struct and its ordinary functions to the validator's abstract sequence/box model and elaborator lowering without compiler-hardcoded type or helper names:
+- Struct models: `@model(sequence)` (`List<T, A>`) and `@model(box)` (`Box<T, A>`).
+- Function models: `@model(seqNew)`, `@model(seqWithCapacity)`, `@model(seqLen)`, `@model(seqGetRef)`, `@model(seqFirstRef)`, `@model(seqLastRef)`, `@model(seqGet)`, `@model(seqFirst)`, `@model(seqLast)`, `@model(seqPush)`, `@model(seqPop)`, `@model(seqSet)`, `@model(seqReplace)`, `@model(seqPushMut)`, `@model(seqSetMut)`, `@model(seqPopMut)`, `@model(seqExtend)`, `@model(seqSliceCopy)`, `@model(boxNew)`, `@model(boxUnbox)`, and `@model(boxDeref)`.
+
+In `validate-self`, `std::core` is still physically verified against its real `Addr`/`Block` invariants, while callers outside `std::core` validate against the abstract sequence/box model via the `@model(...)` bridge in `lib/mir/encode/` without expanding physical `Addr`/`Block` facts into every caller.
+
+Unknown `@lang("...")` or `@model(...)` names, wrong declaration kinds, non-string `@lang` arguments, multiple `@lang` attributes on one declaration, and duplicate `@lang("...")` definitions across loaded modules/packages are refused. Standalone `--no-prelude` files and `noPrelude = true;` packages may supply their own `@lang("...")` and `@model(...)` declarations.
 
 ## Comments
 
@@ -149,7 +155,7 @@ A name declared in another file or module may be used only through a covering im
 
 **Standard package and prelude.** The standard library is the ordinary installed package `std` (`lib/std/`), which opts out of the prelude (`noPrelude = true;`) and imports its own modules explicitly. Its modules are importable by name from any package, standalone file, or stdin (`import std::core::types { List };`, `import std::map::HashMap;`, etc.), using the compiler installation's `std` root by default or `--std-root` when overridden. When a compilation unit's effective `noPrelude` is `false`, every file receives a fixed listed set of ordinary single-symbol imports before import discovery and declaration seeding:
 - `std::core::types`: `List`, `Box`, `Option`, `Result`, `whole`
-- `std::core::ownership`: `Clone`, `Copy`, `NoRef`, `Drop`, `Deref`, `Allocator`, `BulkFree`, `System`
+- `std::core::ownership`: `Clone`, `Copy`, `NoRef`, `Drop`, `Deref`, `DerefMut`, `Allocator`, `BulkFree`, `System`
 - `std::core::clone`: `map`, `filter`, `fold`, `any`, `all`, `find`, `sortBy`, `mapArray`, `filterArray`, `foldArray`, `anyArray`, `allArray`, `findArray`, `sortArrayBy`
 - `std::word`: `toByte`, `toInt`, `Byte`, `I8`, `I16`, `I32`, `U16`, `U32`
 - `std::eq`: `Eq`
@@ -449,7 +455,7 @@ return sum(Box::new(Tree::Branch { left: leaf, value: 2, right: Box::new(Tree::L
 
 - **`Box::new(x)`** holds `x` in a Box; `Box::unbox(b)` gives back what a Box holds. They are written as calls and cannot be used as values (`h = Box::new` is an error).
 - **A Box has the value of what it holds.** It changes where the value lives, not what it is: `Box::new(p) = Box::new(q)` compares `p` and `q` (with the Eq of what they hold, see Equality), the validator reasons about a Box as about its contents, and `Box::unbox(Box::new(x))` is `x`. `Box<Tree>` and `Tree` are different types, and neither is used for the other.
-- **A Box is looked into where a struct or an enum is looked at.** A field of a boxed struct is read as `b.x`, the base of an update can be a Box (`P { x: 9, ..b }`), `b is Tree::Branch`, `b as Tree::Branch` and `match b { ... }` work on a Box, and `shrinks b` is the shrinking of a value that loses a field at a time. A function over the contents of a Box is called on `Box::unbox(b)`, as in `Box::unbox(b).total()`. A type of the program is looked into the same way when it implements `Deref` for what it holds (see Deref); a Box is the one such type the language gives itself, since what it holds is not a field of it.
+- **A Box is looked into through `Deref<T>` where a struct or an enum is looked at.** `Box<T>` implements `Deref<T>` in `std::core::types` via `Addr::getRef(self.addr, 0, self.blk)`, returning `&T from self`. A field of a boxed struct is read as `b.x`, the base of an update can be a Box (`P { x: 9, ..b }`), `b is Tree::Branch`, `b as Tree::Branch` and `match b { ... }` read through `&T` (to move non-`Copy` fields out of a Box, unbox it with `Box::unbox(b)`), and `shrinks b` is the shrinking of a value that loses a field at a time. A function over the contents of a Box is called on `Box::unbox(b)`, as in `Box::unbox(b).total()`. Any user type implementing `Deref<T>` is looked into the same way (see Deref).
 - **What a Box can hold.** Any type that has a size: a struct or an enum, an `Int` or a `Bool`, a list, an array of a size, another Box (`Box::unbox(Box::new(3))` is `3`). An array of no size, `Array<T>` or `Array<T, ?>`, is held only behind a Box (see Arrays), and `Box::unbox` cannot take one out, since it would not know how much to take.
 - **A Box of an array is looked through by `size`, `first`, `last`, `get` and `set`**, which work on it as on the array (`set` gives the Box back with the element changed, in place when nothing else has the Box).
 - **Where a Box lives.** Natively a struct or an enum is not on the heap: it is held where it is made, as the words of its fields (an enum a word that says the variant and then the fields of that variant), in the frame of a function, in a field, or in a list, and copied by value. A `Box` is what puts one on the heap, and the pointer to it is one word (a `StdBox` of `lib/std/box/box.tersus`, see Lists In Native Code), so a type that holds itself holds it in a `Box` (or at an `Addr`); the list is the other thing on the heap. A `Box` of an array, of a size or of any, is a list of native code (a `StdList`: the address, the number of elements and the room, three words held in line).
@@ -681,33 +687,39 @@ The call has to meet the impl's input contract, which the trait's input contract
 - **A trait's contracts are type checked where the trait is written**, with `Self` as a type that has no fields, so they can mention the other parameters and `return` but not read a field of a `Self` value (`affirm self.value > 0;` in a trait is a type error). A contract calls the functions of the trait on `Self` (`size(self)`) and the functions of the program, and the check of an impl resolves them to the impl's. A contract may also be written over the trait's own type parameters (`affirm a > 0;` for a parameter of the trait's type): it is checked for each impl with the types that impl gives the trait.
 - **`Clone`** is the trait that `clone(x)` and `x.clone()` call: `trait Clone { fn clone(self: &Self) -> Self [{ }] [{ affirm return = self; }]; }` in `lib/std/core/clone.tersus`, which the compiler imports for a program unless it declares a trait `Clone` of its own (see Implicit libraries). A struct or enum says it is Clone with `impl Clone for T { };`, which the parser writes out as the impl that clones the fields (of the same variant, for an enum), or with an impl that has a body, whose `clone` has to give the value of the value it clones. **`Copy`** is a trait with no functions: a struct or enum says it has it with `impl Copy for T { };`, and the checker checks the fields (see Moves, Clone And Copy). A function with a type parameter can bound it by either: `fn twice<T: Clone>(x: T) -> List<T>`.
 - **`Eq`** is the trait `=` and `!=` call (see Equality).
-- **`Deref<T>`** says that a value of the type holds a `T` and is looked into where a struct or an enum is looked at, through the value its `deref` gives (see the next section). `Deref` remains single-target per type (a type implements `Deref` at most once).
+- **`Deref<T>` and `DerefMut<T>`** say that a value of the type holds a `T` and is looked into where a struct or an enum is looked at, through `&T from self` (or `&mut T from self` for `&mut *w`; see the next section). Both traits are in `lib/std/core/ownership.tersus` and re-exported by `lib/std/prelude/prelude.tersus`; declaring any prelude trait suppresses the prelude (see Implicit libraries). `Deref` remains single-target per type (a type implements `Deref` at most once).
 - **Parameterized traits & conversions (`From<T>`, `Into<T>`, `AsRef<T>`, `AsMut<T>`)**: a type may implement a parameterized trait multiple times for distinct trait type arguments (e.g., `impl From<Int> for Id` and `impl From<Bool> for Id`), disambiguated either by argument types (`Id::from(7)`), expected type (`let x: Id = 7.into();`, `f(p.asRef())`, `g(p.asMut())`), or an explicit qualified path (`<Id as From<Int>>::from(7)`). The four conversion traits live in `lib/std/core/convert.tersus` and are imported with the prelude. Implementing `From<T> for U` automatically enables `x.into()` wherever a `U` is expected; an explicit `Into<U>` impl takes priority when written. `Int` implements `From` for `Byte`, `I8`, `I16`, `I32`, `U16`, and `U32`; `String` implements `From<List<Byte>>`, `From<Int>`, `AsRef<List<Byte>>`, and `AsMut<List<Byte>>`.
 - `trait`, `impl` and `Self` are reserved (`Self` cannot be the name of a type or a trait); `implement` and `traits` are still ordinary names. Trait and impl blocks end with `;` like every declaration.
 
 ### Deref
 
-A type that holds another can say so with `Deref`, and is then looked into where a struct or an enum is looked at, as a Box is:
+A type that holds another can say so with `Deref<T>` (and optionally `DerefMut<T>`), returning a reference borrowed from `self` so non-`Copy` / non-`Clone` inner values are looked into in place without copying:
 
 ```tersus
+@lang("deref")
 trait Deref<T> {
-    fn deref(self: &Self) -> T [{ }] [{ }];
+    fn deref(self: &Self) -> &T from self [{ }] [{ }];
+};
+
+@lang("deref_mut")
+trait DerefMut<T> {
+    fn derefMut(self: &mut Self) -> &mut T from self [{ }] [{ }];
 };
 
 struct W { v: P };
 
 impl Deref<P> for W {
-    fn deref(self: &Self) -> P [{ }] [{ affirm return = self.v; }] { return clone(self.v); };
+    fn deref(self: &Self) -> &P from self [{ }] [{ affirm *return = self.v; }] { return &self.v; };
 };
 
 w = W { v: P { x: 4, y: 5 } };
 return w.x + w.y;                       // 9: the fields of the P it holds
 ```
 
-- **Where the look-through applies.** A field read (`w.x`), a test of the variant (`w is E::A`), a cast (`w as E::A`), a `match` on the value, the base of an update (`P { x: 9, ..w }`) and `shrinks w` all work on what `deref` gives, in code and in proofs. A field the type has itself is read as it is (`w.v` above), and only a field it does not have is read through it. A type can be looked through in steps (`W` to a `W` to a `P`).
-- **What it does not do.** The functions of what is held are not the functions of the holder: a method is called on the value inside, as with a Box (`w.deref().total()`, and `w.total()` is an error). A value of the type is not a value of what it holds anywhere else: it is not given where a `T` is wanted, and `=` on it is the Eq of the holder, not of what it holds.
-- **`deref` is an ordinary function.** It is lent its value (`&Self`), it can be called in code and in proofs, and what a caller knows of the value it gives is its contract. What is read from it is a view of the value the call gives, so a `match` takes the fields out of that value, and the holder is neither moved nor changed by being looked through.
-- **A Box is the `Deref` the language gives itself.** What a Box holds is not a field of it, so no impl a program writes can give it; the language looks through a Box as it looks through a type with a `Deref` impl, and `Box::new`/`Box::unbox`, the comparison of two Boxes by what they hold and the unsizing of a Box of an array are the rest of what it does by name (see Box).
+- **Where the look-through applies.** A field read (`w.x`), `&*w` (or `&mut *w` via `DerefMut`), `*w`, a test of the variant (`w is E::A`), a cast (`w as E::A`), a `match` on the value, the base of an update (`P { x: 9, ..w }`) and `shrinks w` all step through `Deref::deref`, in code and in proofs. Inherent visible fields of the wrapper type resolve first (field-before-deref precedence), and only a field it does not expose is looked up through `Deref`. A type can be looked through in steps (`W` to a `W` to a `P`).
+- **What it does not do.** The functions of what is held are not the functions of the holder: a method is called on the value inside (`(*w.deref()).total()`, and `w.total()` is an error). A value of the type is not a value of what it holds anywhere else: it is not given where a `T` is wanted, and `=` on it is the Eq of the holder, not of what it holds.
+- **`deref` is an ordinary function.** It is lent its value (`&Self`), returns `&T from self`, can be called in code and in proofs, and what a caller knows of the referent is its contract (`*return = ...`). Because `deref` borrows `&T`, reading fields or matching through `Deref` borrows in place without moving; to move non-`Copy` fields out of a `Box<T>`, use `Box::unbox(b)`.
+- **`Box<T>` implements `Deref<T>` directly in `std::core::types`.** `impl<T> Deref<T> for Box<T>` returns `Addr::getRef(self.addr, 0, self.blk)` (ensuring `*return = at(self.blk, 0)`), with no special-case auto-deref bypasses in the elaborator. Inside `std::core`, `Box`'s private `addr`/`blk` fields resolve first; outside `std::core`, field privacy causes `b.addr`/`b.blk` to resolve through `Deref` onto the inner `T`.
 
 ### A trait with types
 

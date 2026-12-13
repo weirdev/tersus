@@ -3,7 +3,7 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
-import data::meta::meta { LocalKind, FnKind, defaultFnMeta };
+import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
 import data::codec::codec { Token, parseInt };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { EnvEntry, beforeText, entryAt };
@@ -25,6 +25,7 @@ import mir::encode::contracts {
 };
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
 import mir::encode::notes { maybeWithNote, tagStepsContext };
+import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofbuilders { mkAssert, mkAtom, mkBool, mkInt, mkPrimApp, mkRel };
 import mir::encode::proofs { ProofResult, proofOperand, proofValue, refOperandTokens };
 import mir::encode::references {
@@ -38,9 +39,9 @@ import mir::encode::types {
     listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
 };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, WireVal,
-    assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isFnConstTokens, isStubInTable,
-    literalInt, localRef, namedFunction, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, sourceSuffix,
+    ArenaStepsResult, BuildState, CtorFieldId, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, WireVal,
+    assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isFnConstTokens, isStubInTable,
+    literalInt, localRef, namedFunction, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wInt
 };
 
@@ -302,7 +303,9 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
             return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
         };
     };
-    if state.inlineDepth > 0 {
+    implName0 = validatorSymbol(&penv.checkToImpl, callee);
+    maxDepth = if implName0 != callee { 2 } else { 1 };
+    if state.inlineDepth >= maxDepth {
         return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
     };
     argOps = [];
@@ -337,7 +340,7 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     pState = promised.state;
     implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
-        implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, savedDepth));
+        implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, 0));
         if !implFacts.ok {
             return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: [], state: withInlineDepthState(implFacts.state, savedDepth) };
         };
@@ -1240,7 +1243,7 @@ fn entryVariantSteps(
     };
     termVal = (term as Option::Some).value;
     recursive = false;
-    cnames = callNamesOf(fnInfo);
+    cnames = if penv.callGraph.contains(&fnInfo.name) { penv.callGraph.lookup(&fnInfo.name, []) } else { callNamesOf(fnInfo) };
     for c in &cnames {
         if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
     };
@@ -1560,6 +1563,23 @@ fn directCall(
     snapLocals = snap.locals;
     snapRefs = snap.refs;
 
+    if !snapState.physical && size(&snapRefs) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee.name)) {
+        snapSteps.push(step("Assign", [wInt(dest), clone(get(&snapRefs, 0))]));
+        return CallProofResult {
+            ok: true,
+            extra: extra,
+            steps: snapSteps,
+            posts: [],
+            heldPosts: [],
+            state: snapState,
+            dest: dest,
+            target: target,
+            isDirect: true,
+            calleeName: clone(callee.name),
+            args: clone(args)
+        };
+    };
+
     // 2. addPost for mutParams.
     mutAcc = MutPostAcc { state: snapState, steps: [], entries: [] };
     for i in 0..size(&callee.params) {
@@ -1706,6 +1726,289 @@ fn directCall(
     };
 };
 
+fn modelCallProof(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    mtag: &String,
+    args: &List<List<Token>>,
+    dest: Int,
+    target: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> CallProofResult ~ {
+    if state.physical || callee.name = caller.name { return badCallProof(extra, state); };
+    n = size(args);
+    if mtag = "boxNew" || mtag = "boxUnbox" || mtag = "boxDeref" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        return CallProofResult {
+            ok: true, extra: extra, steps: [step("Assign", [wInt(dest), r0.refVal])],
+            posts: [], heldPosts: [], state: r0.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqNew" {
+        if n != 0 { return badCallProof(extra, state); };
+        zero = literalInt(0, state);
+        if !zero.ok { return badCallProof(extra, zero.state); };
+        alloc = fresh(zero.state);
+        sizeLocal = -1 - alloc.id;
+        steps = [
+            applyStep(dest, -15, []),
+            applyStep(sizeLocal, -13, [localRef(dest)]),
+            assumeStep(0, localRef(sizeLocal), termRef(zero.id))
+        ];
+        return CallProofResult {
+            ok: true, extra: extra, steps: steps,
+            posts: [], heldPosts: [], state: alloc.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqWithCapacity" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        c0 = operandAt(a0, 0, size(a0), state);
+        if !c0.ok { return badCallProof(extra, c0.state); };
+        zero = literalInt(0, c0.state);
+        if !zero.ok { return badCallProof(extra, zero.state); };
+        alloc = fresh(zero.state);
+        sizeLocal = -1 - alloc.id;
+        steps = [
+            checkStep(3, termRef(zero.id), c0.refVal),
+            applyStep(dest, -15, []),
+            applyStep(sizeLocal, -13, [localRef(dest)]),
+            assumeStep(0, localRef(sizeLocal), termRef(zero.id))
+        ];
+        return CallProofResult {
+            ok: true, extra: extra, steps: steps,
+            posts: [], heldPosts: [], state: alloc.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqLen" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        zero = literalInt(0, r0.state);
+        if !zero.ok { return badCallProof(extra, zero.state); };
+        steps = [
+            applyStep(dest, -13, [r0.refVal]),
+            assumeStep(3, termRef(zero.id), localRef(dest))
+        ];
+        return CallProofResult {
+            ok: true, extra: extra, steps: steps,
+            posts: [], heldPosts: [], state: zero.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqGetRef" || mtag = "seqGet" {
+        if n != 2 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        r1 = operandAt(a1, 0, size(a1), r0.state);
+        if !r1.ok { return badCallProof(extra, r1.state); };
+        res = getSteps(dest, r0.refVal, r1.refVal, r1.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        inst = indexInstances(penv, extra, a1, res.state);
+        return CallProofResult {
+            ok: true, extra: inst.extra, steps: appendSteps(res.steps, &inst.steps),
+            posts: [], heldPosts: [], state: inst.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqFirstRef" || mtag = "seqFirst" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        res = firstSteps(dest, r0.refVal, r0.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        zeroToks = [word("const"), word("int"), intToken(0)];
+        inst = indexInstances(penv, extra, &zeroToks, res.state);
+        return CallProofResult {
+            ok: true, extra: inst.extra, steps: appendSteps(res.steps, &inst.steps),
+            posts: [], heldPosts: [], state: inst.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqLastRef" || mtag = "seqLast" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        listRefCopy = clone(r0.refVal);
+        res = lastSteps(dest, r0.refVal, r0.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        one = literalInt(1, res.state);
+        if !one.ok { return badCallProof(extra, one.state); };
+        si = fresh(one.state);
+        sizeLocal = -1 - si.id;
+        li = fresh(si.state);
+        lastIndex = -1 - li.id;
+        lastToks = [word("copy"), intToken(lastIndex)];
+        inst = indexInstances(penv, extra, &lastToks, li.state);
+        steps = res.steps;
+        if size(&inst.steps) > 0 {
+            steps.push(applyStep(sizeLocal, -13, [listRefCopy]));
+            steps.push(applyStep(lastIndex, -2, [localRef(sizeLocal), termRef(one.id)]));
+            steps = appendSteps(steps, &inst.steps);
+        };
+        return CallProofResult {
+            ok: true, extra: inst.extra, steps: steps,
+            posts: [], heldPosts: [], state: inst.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqPush" {
+        if n != 2 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        r1 = operandAt(a1, 0, size(a1), r0.state);
+        if !r1.ok { return badCallProof(extra, r1.state); };
+        res = pushSteps(dest, r0.refVal, r1.refVal, r1.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        return CallProofResult {
+            ok: true, extra: extra, steps: res.steps,
+            posts: [], heldPosts: [], state: res.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqPop" {
+        if n != 1 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        res = popSteps(dest, r0.refVal, r0.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        return CallProofResult {
+            ok: true, extra: extra, steps: res.steps,
+            posts: [], heldPosts: [], state: res.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqSet" {
+        if n != 3 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        a2 = get(args, 2);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        r1 = operandAt(a1, 0, size(a1), r0.state);
+        if !r1.ok { return badCallProof(extra, r1.state); };
+        r2 = operandAt(a2, 0, size(a2), r1.state);
+        if !r2.ok { return badCallProof(extra, r2.state); };
+        res = setSteps(dest, r0.refVal, r1.refVal, r2.refVal, r2.state);
+        if !res.ok { return badCallProof(extra, res.state); };
+        return CallProofResult {
+            ok: true, extra: extra, steps: res.steps,
+            posts: [], heldPosts: [], state: res.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqReplace" {
+        if n != 3 { return badCallProof(extra, state); };
+        a0 = get(args, 0);
+        a1 = get(args, 1);
+        a2 = get(args, 2);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        r1 = operandAt(a1, 0, size(a1), r0.state);
+        if !r1.ok { return badCallProof(extra, r1.state); };
+        r2 = operandAt(a2, 0, size(a2), r1.state);
+        if !r2.ok { return badCallProof(extra, r2.state); };
+        aOld = fresh(r2.state);
+        oldLocal = -1 - aOld.id;
+        aUpd = fresh(aOld.state);
+        updLocal = -1 - aUpd.id;
+        gRes = getSteps(oldLocal, clone(r0.refVal), clone(r1.refVal), aUpd.state);
+        if !gRes.ok { return badCallProof(extra, gRes.state); };
+        sRes = setSteps(updLocal, r0.refVal, r1.refVal, r2.refVal, gRes.state);
+        if !sRes.ok { return badCallProof(extra, sRes.state); };
+        ctorKey = "ctor:$tuple:2";
+        ctor = namedFunction(&ctorKey, sRes.state);
+        f0 = namedFunction("field:0", ctor.state);
+        f1 = namedFunction("field:1", f0.state);
+        p0 = fresh(f1.state);
+        p1 = fresh(p0.state);
+        steps = appendSteps(gRes.steps, &sRes.steps);
+        steps.push(applyStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]));
+        steps.push(applyStep(-1 - p0.id, f0.id, [localRef(dest)]));
+        steps.push(assumeStep(0, localRef(-1 - p0.id), localRef(updLocal)));
+        steps.push(applyStep(-1 - p1.id, f1.id, [localRef(dest)]));
+        steps.push(assumeStep(0, localRef(-1 - p1.id), localRef(oldLocal)));
+        st = p1.state;
+        cf = prependCtorFields([
+            CtorFieldId { ctor: ctor.id, field: f0.id, index: 0 },
+            CtorFieldId { ctor: ctor.id, field: f1.id, index: 1 }
+        ], &st.ctorFields);
+        dCf = mem::replace(&mut st.ctorFields, cf);
+        return CallProofResult {
+            ok: true, extra: extra, steps: steps,
+            posts: [], heldPosts: [], state: st, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqPushMut" || mtag = "seqSetMut" || mtag = "seqPopMut" {
+        pNames = paramNameLocalsOf(callee);
+        if size(&pNames) = 0 || n = 0 { return badCallProof(extra, state); };
+        p0Name = clone(get(&pNames, 0).name);
+        a0 = get(args, 0);
+        r0 = operandAt(a0, 0, size(a0), state);
+        if !r0.ok { return badCallProof(extra, r0.state); };
+        pa = fresh(r0.state);
+        postLocal = -1 - pa.id;
+        res = if mtag = "seqPushMut" && n = 2 {
+            a1 = get(args, 1);
+            r1 = operandAt(a1, 0, size(a1), pa.state);
+            if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else { pushSteps(postLocal, r0.refVal, r1.refVal, r1.state) }
+        } else if mtag = "seqSetMut" && n = 3 {
+            a1 = get(args, 1);
+            a2 = get(args, 2);
+            r1 = operandAt(a1, 0, size(a1), pa.state);
+            if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else {
+                r2 = operandAt(a2, 0, size(a2), r1.state);
+                if !r2.ok { StepsResult { ok: false, steps: [], state: r2.state } } else { setSteps(postLocal, r0.refVal, r1.refVal, r2.refVal, r2.state) }
+            }
+        } else if mtag = "seqPopMut" && n = 1 {
+            popSteps(postLocal, r0.refVal, pa.state)
+        } else {
+            StepsResult { ok: false, steps: [], state: pa.state }
+        };
+        if !res.ok { return badCallProof(extra, res.state); };
+        zero = literalInt(0, res.state);
+        if !zero.ok { return badCallProof(extra, zero.state); };
+        steps = res.steps;
+        steps.push(step("Assign", [wInt(dest), termRef(zero.id)]));
+        return CallProofResult {
+            ok: true, extra: extra, steps: steps,
+            posts: [PostOutput { name: p0Name, refVal: localRef(postLocal) }],
+            heldPosts: [], state: zero.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    if mtag = "seqExtend" || mtag = "seqSliceCopy" {
+        opName = if mtag = "seqExtend" { "listExtend" } else { "listSliceCopy" };
+        synRow = [word("assign"), intToken(dest), word("listop"), word(clone(opName)), intToken(n)];
+        for a in args { synRow = appendTokens(synRow, a); };
+        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, extra, state);
+        if !ps.ok { return badCallProof(ps.extra, ps.state); };
+        return CallProofResult {
+            ok: true, extra: ps.extra, steps: ps.steps,
+            posts: [], heldPosts: [], state: ps.state, dest: dest, target: target,
+            isDirect: true, calleeName: clone(callee.name), args: clone(args)
+        };
+    };
+    return badCallProof(extra, state);
+};
+
 fn callProof(
     penv: &ProgramEnv,
     caller: &FnInfo,
@@ -1739,8 +2042,15 @@ fn callProof(
         cname = textAt(row, 3);
         fi = fnTableIndex(&penv.functions, &cname);
         if fi >= 0 && fi < size(&penv.functions.items) && get(penv.functions.items, fi).meta.kind != FnKind::BuiltinWrapper {
+            calleeFn = &get(penv.functions.items, fi);
+            if !state.physical {
+                mtag = mirModelAttr(&(*calleeFn).meta.attrs);
+                if size(&mtag.bytes) > 0 {
+                    return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
+                };
+            };
             rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
-            return directCall(penv, caller, &get(penv.functions.items, fi), &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
+            return directCall(penv, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         // Generic region allocator call `<@r as ...Allocator>::alloc|resize|free`: encode with Allocator's trait contract via System's impl
         if cname.startsWith("<@") && cname.contains("Allocator>::") {

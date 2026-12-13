@@ -117,14 +117,14 @@ fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> 
 // An element of an array that is a word, or its length
 fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, os: &List<Operand>) -> Gen ~ {
     n = size(os);
-    if op is MirIntrinsic::Length && n = 1 { return arrayLength(g, f, get(os, 0)); };
+    if op is MirIntrinsic::Length && n = 1 { return arrayLength(g, cx, f, get(os, 0)); };
     if op is MirIntrinsic::First && n = 1 {
         g1 = arrayPtr(g, cx, f, destType, get(os, 0));
         base = clone(g1.last);
         return loadAt(g1, destType, base);
     };
     if op is MirIntrinsic::Last && n = 1 {
-        g1 = arrayLength(g, f, get(os, 0));
+        g1 = arrayLength(g, cx, f, get(os, 0));
         length = clone(g1.last);
         g2 = lastIndex(g1, length);
         index = clone(g2.last);
@@ -241,6 +241,9 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
         p = clone(g1.last);
         return loadAt(g1, destType, p);
+    };
+    if op is MirIntrinsic::AddrGetRef && n = 2 {
+        return slotAddress(g, cx, f, get(args, 0), get(args, 1));
     };
     if op is MirIntrinsic::AddrWrite && n = 3 {
         e = addressElement(f, get(args, 0));
@@ -598,15 +601,24 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         return giving(g1, env);
     };
     if rv is Rvalue::Use { return operandValue(g, cx, f, destType, (rv as Rvalue::Use).o); };
-    if rv is Rvalue::Borrow { return placeAddress(g, cx, f, (rv as Rvalue::Borrow).root, (rv as Rvalue::Borrow).steps); };
+    if rv is Rvalue::Borrow {
+        b = rv as Rvalue::Borrow;
+        g1 = placeAddress(g, cx, f, b.root, b.steps);
+        pt = assignRefType(cx, f, b.root, b.steps);
+        if isBoxStruct(&cx.storage, &pt) && (destType is Type::TRef || destType is Type::TMutRef) {
+            wanted = refTargetOf(destType);
+            if !isBoxStruct(&cx.storage, &wanted) {
+                return ins(g1, "p", "load ptr, ptr ".then(clone(g1.last)));
+            };
+        };
+        return g1;
+    };
     if rv is Rvalue::Deref {
         o = (rv as Rvalue::Deref).o;
         g1 = operandPointer(g, cx, f, o);
         at = clone(g1.last);
         return loadAt(g1, destType, at);
     };
-    // (native code has no Box: a Box is made into a struct of lib/std/core/storage.tersus first, see MirLists)
-    if rv is Rvalue::MakeBox || rv is Rvalue::Unbox { return failG(g, "Native code has no Box: a Box is made into the struct of lib/std/core/storage.tersus first (see MirLists)"); };
     if rv is Rvalue::BinaryOp {
         op = (rv as Rvalue::BinaryOp).op;
         a = (rv as Rvalue::BinaryOp).a;
@@ -619,12 +631,11 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         y = clone(g2.last);
         return binary(g2, cx, op, ty, x, y);
     };
-    if rv is Rvalue::MakeList { return failG(g, "Native code has no list: a list is made into the struct of lib/std/core/storage.tersus first (see MirLists)"); };
     if rv is Rvalue::ListOp {
         op = (rv as Rvalue::ListOp).op;
         args = (rv as Rvalue::ListOp).args;
         n = size(args);
-        if op is MirIntrinsic::AddrNull || op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy {
+        if op is MirIntrinsic::AddrNull || op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy {
             return addressOp(g, cx, f, destType, op, args);
         };
         if op is MirIntrinsic::UninitEmpty && n = 0 {
@@ -981,6 +992,23 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             };
             return fillElements(g, cx, f, target, arr.elem, showInt(arr.length), true, arr.length, get(args, 1));
         };
+        if op is MirIntrinsic::Set && n = 3 && isBoxStruct(&cx.storage, ty) {
+            bh = listElement(cx, ty);
+            ba = if bh.ok { sizedArray(&bh.ty) } else { sizedArray(ty) };
+            if !ba.ok { return failG(g, "set requires an element type"); };
+            g1 = operandAddress(g, cx, f, ty, get(args, 0));
+            src = clone(g1.last);
+            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            index = clone(g2.last);
+            g3 = elementValue(g2, cx, f, &ba.elem, get(args, 2));
+            value = clone(g3.last);
+            g4 = freeOld(g3, cx, f, dropsOld, ty, dest);
+            g5 = copyWords(g4, target, src, bytes);
+            g6 = ins(g5, "bp", "load ptr, ptr ".then(target));
+            base = clone(g6.last);
+            g7 = dropElement(g6, cx, f, &ba.elem, base, index, operandLocalId(get(args, 0)));
+            return writeElement(g7, cx, &ba.elem, base, index, value);
+        };
         if op is MirIntrinsic::Set && n = 3 && arr.ok {
             // (an array that owns something is moved to room of its own first, and what the destination held is freed)
             g1 = operandAddress(g, cx, f, ty, get(args, 0));
@@ -1001,7 +1029,12 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             arrTy = clone(get(&es, 0));
             elemTy = clone(get(&es, 1));
             aInfo = sizedArray(&arrTy);
-            if !aInfo.ok { return failG(g, "replace requires a sized array in native code"); };
+            isBoxArr = false;
+            if isBoxStruct(&cx.storage, &arrTy) {
+                hArr = listElement(cx, &arrTy);
+                if hArr.ok && sizedArray(&hArr.ty).ok { isBoxArr = true; };
+            };
+            if !aInfo.ok && !isBoxArr { return failG(g, "replace requires a sized or boxed array in native code"); };
             g1 = operandAddress(g, cx, f, &arrTy, get(args, 0));
             src = clone(g1.last);
             g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
@@ -1015,7 +1048,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g6 = ins(g5, "p", "getelementptr inbounds i8, ptr ".then(room).then(", i64 ").then(showInt(tupleElemOffset(cx, &es, 1))));
             f1 = clone(g6.last);
             g7 = copyWords(g6, f0, src, bytesIn(cx, &arrTy));
-            g8 = elementAddress(g7, f0, index, bytesIn(cx, &elemTy));
+            g7b = if isBoxArr { ins(g7, "bp", "load ptr, ptr ".then(f0)) } else { giving(g7, clone(f0)) };
+            basePtr = clone(g7b.last);
+            g8 = elementAddress(g7b, basePtr, index, bytesIn(cx, &elemTy));
             ep = clone(g8.last);
             g9 = if isAggregate(&elemTy) {
                 copyWords(g8, f1, ep, bytesIn(cx, &elemTy))
@@ -1024,7 +1059,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
                 oldScalar = clone(gl.last);
                 storeAt(gl, &elemTy, f1, oldScalar)
             };
-            g10 = writeElement(g9, cx, &elemTy, f0, index, value);
+            g10 = writeElement(g9, cx, &elemTy, basePtr, index, value);
             g11 = freeOld(g10, cx, f, dropsOld, ty, dest);
             return copyWords(g11, target, room, bytes);
         };
@@ -1102,7 +1137,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return fromPart(g1, cx, f, dropsOld, ty, dest, p);
         };
         if op is MirIntrinsic::Last && n = 1 {
-            g1 = arrayLength(g, f, get(args, 0));
+            g1 = arrayLength(g, cx, f, get(args, 0));
             length = clone(g1.last);
             g2 = lastIndex(g1, length);
             index = clone(g2.last);
@@ -1263,81 +1298,39 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
         return copyWords(g2, target, src, bytes);
     };
-    // Box::new of an inline array: a Box of an array is a list of native code (MirLists), so the elements move into memory of their own, with
-    // as many in use as there is room for
-    if rv is Rvalue::MakeBox && isListStruct(&cx.storage, ty) {
-        o = (rv as Rvalue::MakeBox).o;
+    // StaticList: constant scalar List<T> — zero-alloc { ptr @.cK, i64 N, i64 0 } when peeked, else mutable heap copy { ptr %p, i64 N, i64 N }
+    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::StaticList {
+        args = (rv as Rvalue::ListOp).args;
+        if size(&args) != 1 || !isListStruct(&cx.storage, ty) { return failG(g, "staticList requires one constant array and a List destination"); };
+        o = get(&args, 0);
         element = listElement(cx, ty);
-        if !element.ok { return failG(g, "a list of native code without its element type"); };
-        count = 0 - 1;
-        held = operandLocalType(f, o);
-        if held.ok && sizedArray(held.ty).ok { count = sizedArray(held.ty).length; };
-        if o is Operand::Const {
-            c = (o as Operand::Const).value;
-            if c is Constant::CArray { count = size((c as Constant::CArray).items); };
-        };
-        if count < 0 { return failG(g, "Box::new of an array that has no size"); };
-        elementBytes = bytesIn(cx, element.ty);
-        if count = 0 || ((isPeek || element.ty is Type::TByte) && o is Operand::Const) {
-            g1 = g;
-            m = "null";
-            if count > 0 {
-                g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
+        if !element.ok { return failG(g, "staticList destination has no element type"); };
+        if !(o is Operand::Const) || !((o as Operand::Const).value is Constant::CArray) { return failG(g, "staticList requires a constant array"); };
+        count = size(((o as Operand::Const).value as Constant::CArray).items);
+        g1 = freeOld(g, cx, f, dropsOld, ty, dest);
+        m = "null";
+        cap = 0;
+        if count > 0 {
+            g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
+            src = clone(g1.last);
+            if isPeek {
+                m = src;
+                cap = 0;
+            } else {
+                elemBytes = bytesIn(cx, &element.ty);
+                g1 = ins(g1, "p", "call ptr @tersus_addr_alloc(i64 ".then(showInt(count)).then(", i64 ").then(showInt(elemBytes)).then(")"));
                 m = clone(g1.last);
+                g1 = copyWords(g1, m, src, count * elemBytes);
+                cap = count;
             };
-            g6 = emit(g1, "store ptr ".then(m).then(", ptr ").then(target));
-            g7 = ins(g6, "q", "getelementptr i8, ptr ".then(target).then(", i64 8"));
-            lengthAddress = clone(g7.last);
-            g8 = emit(g7, "store i64 ".then(showInt(count)).then(", ptr ").then(lengthAddress));
-            g9 = ins(g8, "q", "getelementptr i8, ptr ".then(target).then(", i64 16"));
-            capacityAddress = clone(g9.last);
-            return emit(g9, "store i64 0, ptr ".then(capacityAddress));
         };
-        g1 = operandAddress(g, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
-        src = clone(g1.last);
-        g2 = ins(g1, "p", "call ptr @tersus_addr_alloc(i64 ".then(showInt(count)).then(", i64 ").then(showInt(elementBytes)).then(")"));
-        p = clone(g2.last);
-        g4 = copyWords(g2, p, src, count * elementBytes);
-        g5 = freeOld(g4, cx, f, dropsOld, ty, dest);
-        g6 = emit(g5, "store ptr ".then(p).then(", ptr ").then(target));
+        g6 = emit(g1, "store ptr ".then(m).then(", ptr ").then(target));
         g7 = ins(g6, "q", "getelementptr i8, ptr ".then(target).then(", i64 8"));
         lengthAddress = clone(g7.last);
         g8 = emit(g7, "store i64 ".then(showInt(count)).then(", ptr ").then(lengthAddress));
         g9 = ins(g8, "q", "getelementptr i8, ptr ".then(target).then(", i64 16"));
         capacityAddress = clone(g9.last);
-        return emit(g9, "store i64 ".then(showInt(count)).then(", ptr ").then(capacityAddress));
-    };
-    // Box::unbox of a Box of an array: the elements move out of the memory of the list, which is freed
-    if rv is Rvalue::Unbox && isListStruct(&cx.storage, operandLocalType(f, (rv as Rvalue::Unbox).o).ty) {
-        o = (rv as Rvalue::Unbox).o;
-        l = 0;
-        if o is Operand::Copy { l = (o as Operand::Copy).local; };
-        if o is Operand::Move { l = (o as Operand::Move).local; };
-        if o is Operand::Move {
-            g1 = ins(g, "p", "load ptr, ptr ".then(slot(l)));
-            p = clone(g1.last);
-            g1a = ins(g1, "cp", "getelementptr i8, ptr ".then(slot(l)).then(", i64 16"));
-            capAddress = clone(g1a.last);
-            g1b = ins(g1a, "cap", "load i64, ptr ".then(capAddress));
-            cap = clone(g1b.last);
-            g3 = freeOld(g1b, cx, f, dropsOld, ty, dest);
-            g4 = copyWords(g3, target, p, bytes);
-            g5 = ins(g4, "hc", "icmp sgt i64 ".then(cap).then(", 0"));
-            hasCap = clone(g5.last);
-            g6 = freshLabel(g5, "ubfree");
-            ubFree = clone(g6.last);
-            g7 = freshLabel(g6, "ubdone");
-            ubDone = clone(g7.last);
-            g8 = emit(g7, "br i1 ".then(hasCap).then(", label %").then(ubFree).then(", label %").then(ubDone));
-            g9 = label(g8, ubFree);
-            g10 = emit(g9, "call void @tersus_addr_free(ptr ".then(p).then(")"));
-            g11 = emit(g10, "br label %".then(ubDone));
-            return label(g11, ubDone);
-        };
-        g1 = ins(g, "p", "load ptr, ptr ".then(slot(l)));
-        p = clone(g1.last);
-        g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
-        return copyWords(g2, target, p, bytes);
+        return emit(g9, "store i64 ".then(showInt(cap)).then(", ptr ").then(capacityAddress));
     };
     return failG(g, "Native code does not support this for a value held inline yet");
 };
@@ -1365,7 +1358,12 @@ fn cloneInto(g: Gen, cx: &Ctx, f: &Function, dest: Int, destType: &Type, o: &Ope
     if o is Operand::Copy { source = slot((o as Operand::Copy).local); };
     if o is Operand::Move { source = slot((o as Operand::Move).local); };
     if o is Operand::Const { return failG(g, "Native code does not copy a constant"); };
-    if !isAggregate(destType) { return copyWords(g, slot(dest), source, bytesIn(cx, destType)); };
+    if !isAggregate(destType) {
+        g1 = typeText(g, destType);
+        t = clone(g1.last);
+        g2 = ins(g1, "v", "load ".then(t).then(", ptr ").then(source));
+        return emit(g2, "store ".then(t).then(" ").then(clone(g2.last)).then(", ptr ").then(slot(dest)));
+    };
     owns = ownsIn(cx, destType);
     if owns {
         // the copy is made before what the local held is freed, since it can be a part of it (`t = clone of t.next`)
@@ -1379,7 +1377,6 @@ fn cloneInto(g: Gen, cx: &Ctx, f: &Function, dest: Int, destType: &Type, o: &Ope
 };
 
 fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, placeLocal: Int, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
-    n = listMutationArity(op);
     if op is MirIntrinsic::SetMut && size(args) = 2 && ty is Type::TArray {
         arr = sizedArray(ty);
         if !arr.ok { return failG(g, "mutable array set requires a sized array"); };
@@ -1390,47 +1387,20 @@ fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, p
         g3 = dropElement(g2, cx, f, arr.elem, place, index, placeLocal);
         return writeElement(g3, cx, arr.elem, place, index, value);
     };
-    if size(args) != n + 1 || size(args) = 0 || !isListStruct(&cx.storage, ty) { return failG(g, "a mutable list operation must be lowered before native emission"); };
-    callee = get(args, 0);
-    if !(callee is Operand::Const) || !((callee as Operand::Const).value is Constant::CFn) { return failG(g, "a mutable list operation is missing its storage helper"); };
-    target = ((callee as Operand::Const).value as Constant::CFn).name;
-    idx = sigIndex(cx, target);
-    if idx < 0 || idx >= size(cx.sigs) { return failG(g, "unknown mutable list storage helper"); };
-    sig = get(cx.sigs, idx);
-    if size(sig.params) != size(args) || !sig.hasReturn || sig.returns != ty { return failG(g, "incorrect mutable list storage helper signature"); };
-    for ptr in sig.ptrs { if ptr { return failG(g, "a mutable list storage helper must take its arguments by value"); }; };
-    cur = g;
-    callArgs = "ptr ".then(place);
-    if isRegAggregate(cx, ty) {
-        rt0 = regAggregateText(cx, ty);
-        cur = ins(cur, "lv", "load ".then(rt0).then(", ptr ").then(place));
-        callArgs = clone(rt0).then(" ").then(clone(cur.last));
+    if op is MirIntrinsic::SetMut && size(args) = 2 && isBoxStruct(&cx.storage, ty) {
+        bh = listElement(cx, ty);
+        ba = if bh.ok { sizedArray(&bh.ty) } else { sizedArray(ty) };
+        if !ba.ok { return failG(g, "mutable boxed array set requires an element type"); };
+        g0 = ins(g, "p", "load ptr, ptr ".then(place));
+        base = clone(g0.last);
+        g1 = operandValue(g0, cx, f, Type::TInt, get(args, 0));
+        index = clone(g1.last);
+        g2 = elementValue(g1, cx, f, &ba.elem, get(args, 1));
+        value = clone(g2.last);
+        g3 = dropElement(g2, cx, f, &ba.elem, base, index, placeLocal);
+        return writeElement(g3, cx, &ba.elem, base, index, value);
     };
-    for i in 1..size(args) {
-        if i >= size(sig.params) { return failG(cur, "incorrect mutable list storage helper arity"); };
-        argTy = get(sig.params, i);
-        cur = operandValue(cur, cx, f, argTy, get(args, i));
-        val = clone(cur.last);
-        if isRegAggregate(cx, argTy) {
-            rt = regAggregateText(cx, argTy);
-            cur = ins(cur, "rv", "load ".then(rt).then(", ptr ").then(val));
-            callArgs = callArgs.then(", ").then(rt).then(" ").then(clone(cur.last));
-        } else {
-            cur = typeText(cur, argTy);
-            callArgs = callArgs.then(", ").then(cur.last).then(" ").then(val);
-        };
-    };
-    if isRegAggregate(cx, ty) {
-        rt = regAggregateText(cx, ty);
-        cur = ins(cur, "mr", "call ".then(rt).then(" ").then(functionSymbolIn(cx, target)).then("(").then(callArgs).then(")"));
-        res = clone(cur.last);
-        return emit(cur, "store ".then(rt).then(" ").then(res).then(", ptr ").then(place));
-    };
-    // The helper consumes the old header. Its noalias return slot cannot overlap that input.
-    cur = entryTemp(cur, slotsIn(cx, ty));
-    result = clone(cur.last);
-    cur = emit(cur, "call void ".then(functionSymbolIn(cx, target)).then("(ptr ").then(result).then(", ").then(callArgs).then(")"));
-    return copyWords(cur, place, result, bytesIn(cx, ty));
+    return failG(g, "unsupported mutable operation in native emission");
 };
 
 fn emitSwapRef(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, ty: &Type, args: &List<Operand>) -> Gen ~ {

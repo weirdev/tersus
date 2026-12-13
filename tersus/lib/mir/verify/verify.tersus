@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
 import data::codec::codec { GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
-import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, listMutationHelper, syscallArity };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
 
@@ -48,8 +48,12 @@ fn global(prefix: &String, name: &String) -> String [{ }] [{ }] {
 fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
     simple = simpleLayout(t);
     if simple.ok { return simple.layout; };
-    if t is Type::TList { return Layout { size: 24, align: 8 }; };
-    if t is Type::TBox && Box::unbox((t as Type::TBox).inner) is Type::TArray { return Layout { size: 24, align: 8 }; };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        if size(&nt.args) >= 1 && get(&nt.args, 0) is GenericArg::TypeArg && (get(&nt.args, 0) as GenericArg::TypeArg).ty is Type::TArray {
+            if nt.base = "Box" || nt.base.endsWith("$Box") { return Layout { size: 24, align: 8 }; };
+        };
+    };
     arr = sizedArray(t);
     if arr.ok {
         e = layoutOf(types, arr.elem);
@@ -261,9 +265,7 @@ fn isUnknown(t: &Type) -> Bool ~ {
     r = false;
     match t {
         Type::TVar { n: n } => { r = true; },
-        Type::TList { elem: e } => { r = isUnknown(Box::unbox(e)); },
         Type::TArray { elem: e, size: s } => { r = isUnknown(Box::unbox(e)); },
-        Type::TBox { inner: e } => { r = isUnknown(Box::unbox(e)); },
         Type::TAddr { inner: e } => { r = isUnknown(Box::unbox(e)); },
         Type::TRef { inner: e } => { r = isUnknown(Box::unbox(e)); },
         Type::TMutRef { inner: e } => { r = isUnknown(Box::unbox(e)); },
@@ -311,9 +313,7 @@ fn hasProjection(t: &Type) -> Bool ~ {
     r = false;
     match t {
         Type::TProj { selfTy: st } => { r = true; },
-        Type::TList { elem: e } => { r = hasProjection(Box::unbox(e)); },
         Type::TArray { elem: e, size: s } => { r = hasProjection(Box::unbox(e)) || hasProjectionSize(s); },
-        Type::TBox { inner: e } => { r = hasProjection(Box::unbox(e)); },
         Type::TAddr { inner: e } => { r = hasProjection(Box::unbox(e)); },
         Type::TRef { inner: e } => { r = hasProjection(Box::unbox(e)); },
         Type::TMutRef { inner: e } => { r = hasProjection(Box::unbox(e)); },
@@ -357,20 +357,17 @@ fn storageArgument(t: &Type) -> TyRes ~ {
 };
 
 fn listElemOf(p: &Program, t: &Type) -> TyRes ~ {
-    if t is Type::TList { return TyRes { ok: true, ty: clone(Box::unbox((t as Type::TList).elem)) }; };
     if isStorageListType(p, t) { return storageArgument(t); };
     return noTy();
 };
 
-// The type a Box holds, in either of its spellings
+// The type a Box holds
 fn boxInnerOf(p: &Program, t: &Type) -> TyRes ~ {
-    if t is Type::TBox { return TyRes { ok: true, ty: clone(Box::unbox((t as Type::TBox).inner)) }; };
     if isStorageBoxType(p, t) { return storageArgument(t); };
     return noTy();
 };
 
 fn isListTy(p: &Program, t: &Type) -> Bool ~ {
-    if t is Type::TList { return true; };
     return isStorageListType(p, t);
 };
 
@@ -393,31 +390,6 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
     };
     if wanted is Type::TRef { return subType(p, Box::unbox((wanted as Type::TRef).inner), actual, strict); };
     if actual is Type::TRef { return subType(p, wanted, Box::unbox((actual as Type::TRef).inner), strict); };
-    if wanted is Type::TList && actual is Type::TList {
-        return subType(p, Box::unbox((wanted as Type::TList).elem), Box::unbox((actual as Type::TList).elem), strict);
-    };
-    // (a list and a Box are named types in the checker and their own shapes here, so a name a field read was
-    // written against and the shape of the value it is read from are two spellings of one type)
-    if wanted is Type::TNamed && actual is Type::TList {
-        if !isStorageListType(p, wanted) { return false; };
-        et = storageArgument(wanted);
-        return et.ok && sub(p, et.ty, Box::unbox((actual as Type::TList).elem));
-    };
-    if wanted is Type::TList && actual is Type::TNamed {
-        if !isStorageListType(p, actual) { return false; };
-        et = storageArgument(actual);
-        return et.ok && sub(p, Box::unbox((wanted as Type::TList).elem), et.ty);
-    };
-    if wanted is Type::TBox && actual is Type::TNamed {
-        if !isStorageBoxType(p, actual) { return false; };
-        et = storageArgument(actual);
-        return et.ok && sub(p, Box::unbox((wanted as Type::TBox).inner), et.ty);
-    };
-    if wanted is Type::TNamed && actual is Type::TBox {
-        if !isStorageBoxType(p, wanted) { return false; };
-        et = storageArgument(wanted);
-        return et.ok && sub(p, et.ty, Box::unbox((actual as Type::TBox).inner));
-    };
     if wanted is Type::TArray && actual is Type::TArray {
         ws = (wanted as Type::TArray).size;
         actualSize = (actual as Type::TArray).size;
@@ -438,9 +410,6 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
         };
         if !same { return false; };
         return subType(p, Box::unbox((wanted as Type::TArray).elem), Box::unbox((actual as Type::TArray).elem), strict);
-    };
-    if wanted is Type::TBox && actual is Type::TBox {
-        return subType(p, Box::unbox((wanted as Type::TBox).inner), Box::unbox((actual as Type::TBox).inner), strict);
     };
     if wanted is Type::TAddr && actual is Type::TAddr {
         return subType(p, Box::unbox((wanted as Type::TAddr).inner), Box::unbox((actual as Type::TAddr).inner), strict);
@@ -578,14 +547,6 @@ fn constantFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, c: &Constant)
             };
         },
         Constant::CBool { b: b } => { r = wanted is Type::TBool; },
-        Constant::CList { items: items } => {
-            le = listElemOf(p, wanted);
-            if le.ok {
-                e = le.ty;
-                r = true;
-                for v in items { if !constantFits(p, funcs, e, v) { r = false; }; };
-            };
-        },
         Constant::CArray { items: items } => {
             if wanted is Type::TArray {
                 sz = (wanted as Type::TArray).size;
@@ -633,8 +594,6 @@ fn stableBoxedAbi(t: &Type) -> Bool ~ {
     if t is Type::TBoxedClosure { return closureSignature(t).ok; };
     if t is Type::TArray { return stableBoxedAbi(Box::unbox((t as Type::TArray).elem)); };
     if t is Type::TAddr { return stableBoxedAbi(Box::unbox((t as Type::TAddr).inner)); };
-    if t is Type::TList { return stableBoxedAbi(Box::unbox((t as Type::TList).elem)); };
-    if t is Type::TBox { return stableBoxedAbi(Box::unbox((t as Type::TBox).inner)); };
     if t is Type::TFn {
         fnShape = t as Type::TFn;
         for arg in fnShape.args { if !stableBoxedAbi(arg) { return false; }; };
@@ -669,8 +628,6 @@ fn packable(p: &Program, t: &Type, seen: &List<String>) -> Bool ~ {
     if t is Type::TRef || t is Type::TMutRef || t is Type::TBlock || t is Type::TUninit || t is Type::TParam || t is Type::TVar || t is Type::TForall { return false; };
     if t is Type::TAddr { return packable(p, Box::unbox((t as Type::TAddr).inner), seen); };
     if t is Type::TArray { return packable(p, Box::unbox((t as Type::TArray).elem), seen); };
-    if t is Type::TList { return packable(p, Box::unbox((t as Type::TList).elem), seen); };
-    if t is Type::TBox { return packable(p, Box::unbox((t as Type::TBox).inner), seen); };
     if t is Type::TTuple {
         for e in (t as Type::TTuple).elems { if !packable(p, e, seen) { return false; }; };
         return true;
@@ -712,7 +669,6 @@ fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                     if info.ok { r = TyRes { ok: true, ty: Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] } }; };
                 },
                 Constant::CFn { name: name } => { r = functionTypeOfName(p, funcs, name); },
-                Constant::CList { items: items } => { },
                 Constant::CArray { items: items } => { },
             };
         },
@@ -797,7 +753,6 @@ fn constantFunctions(c: &Constant) -> List<String> ~ {
     out = [];
     match c {
         Constant::CFn { name: name } => { out = single(name); },
-        Constant::CList { items: items } => { for v in items { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CArray { items: items } => { for v in items { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CData { name: name, fields: fields, values: values } => { for v in values { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CInt { n: n } => { },
@@ -831,13 +786,10 @@ fn rvalueOperands(rv: &Rvalue) -> List<Operand> [{ }] [{ }] {
         Rvalue::Use { o: o } => { out = single(o); },
         Rvalue::BinaryOp { op: op, a: a, b: b } => { out = pairOf(a, b); },
         Rvalue::ListOp { op: op, args: args } => { out = clone(args); },
-        Rvalue::MakeList { items: items } => { out = clone(items); },
         Rvalue::MakeTuple { values: values } => { out = clone(values); },
         Rvalue::TupleIndex { o: o, index: index } => { out = single(o); },
         Rvalue::TakeTupleIndex { local: l, index: index } => { out = single(Operand::Copy { local: l }); },
-        Rvalue::MakeBox { o: o } => { out = single(o); },
         Rvalue::PackClosure { env: env, defId: defId, thunk: thunk } => { out = single(env); out.push(Operand::Const { value: Constant::CFn { defId: defId, name: clone(thunk) } }); },
-        Rvalue::Unbox { o: o } => { out = single(o); },
         Rvalue::MakeData { name: name, fields: fields, values: values } => { out = clone(values); },
         Rvalue::ReadField { o: o, name: name, field: field } => { out = single(o); },
         Rvalue::IsVariant { o: o, name: name } => { out = single(o); },
@@ -852,7 +804,6 @@ fn rvalueOperands(rv: &Rvalue) -> List<Operand> [{ }] [{ }] {
 
 
 fn sequenceFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, e: &Type, o: &Operand) -> Bool ~ {
-    if fits(p, funcs, f, locals, Type::TList { elem: Box::new(clone(e)) }, o) { return true; };
     ot = operandTy(p, funcs, f, locals, o);
     if ot.ok {
         t = ot.ty;
@@ -892,7 +843,7 @@ fn listLike(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<I
     };
     r = false;
     match o {
-        Operand::Const { value: c } => { r = c is Constant::CList || c is Constant::CArray; },
+        Operand::Const { value: c } => { r = c is Constant::CArray; },
         Operand::Copy { local: l } => { },
         Operand::Move { local: l } => { },
     };
@@ -969,6 +920,16 @@ fn pointerWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap
         for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
         return out;
     };
+    if op is MirIntrinsic::AddrGetRef {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        ot = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !ot.ok || !(ot.ty is Type::TAddr) { return one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not an address")); };
+        elem = Box::unbox((ot.ty as Type::TAddr).inner);
+        wantRef = Type::TRef { inner: Box::new(clone(elem)) };
+        if !sub(p, d, &wantRef) { out = one("the result is ".concat(renderType(&wantRef)).concat(", not ").concat(renderType(d))); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
     if op is MirIntrinsic::AddrWrite {
         if n < 3 || n > 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         ot = operandTy(p, funcs, f, locals, argAt(args, 0));
@@ -1021,6 +982,19 @@ fn sharedScalarElement(elem: &Type) -> Bool ~ {
 
 fn blockOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
     n = size(args);
+    if op is MirIntrinsic::BlockEmpty {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        if !(d is Type::TBlock) { return one("the result is ".concat(renderType(clone(d))).concat(", not a Block")); };
+        return [];
+    };
+    if op is MirIntrinsic::BlockDiscardEmpty {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        actual = operandTy(p, funcs, f, locals, argAt(args, 0));
+        out = [];
+        if !actual.ok || !(actual.ty is Type::TBlock) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not a Block")); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
     if op is MirIntrinsic::BlockFrac || op is MirIntrinsic::BlockFull {
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         actual = operandTy(p, funcs, f, locals, argAt(args, 0));
@@ -1072,29 +1046,10 @@ fn blockOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap
     return out;
 };
 
-fn listMutationHelperWhy(p: &Program, funcs: &FunctionIndex, ty: &Type, elem: &Type, op: MirIntrinsic, o: &Operand) -> List<String> ~ {
-    if !(o is Operand::Const) || !((o as Operand::Const).value is Constant::CFn) { return one("a native list mutation needs its storage helper"); };
-    cfn = (o as Operand::Const).value as Constant::CFn;
-    name = cfn.name;
-    baseName = if cfn.defId >= 0 { defBaseName(&p.defs, cfn.defId) } else { clone(name) };
-    if baseName != listMutationHelper(op) { return one("a native list mutation names the wrong storage helper"); };
-    sig = functionTypeOfName(p, funcs, name);
-    if !sig.ok || !(sig.ty is Type::TFn) { return one("a native list mutation needs a specialized storage helper"); };
-    fnType = sig.ty as Type::TFn;
-    expected = [clone(ty)];
-    if op is MirIntrinsic::SetMut { expected.push(Type::TInt); };
-    if !(op is MirIntrinsic::PopMut) { expected.push(clone(elem)); };
-    if size(fnType.args) != size(expected) || !typeEq(ty, Box::unbox(fnType.ret)) { return one("a native list mutation helper must take and return the same List by value"); };
-    for i in 0..size(expected) {
-        if i >= size(fnType.args) || !typeEq(get(expected, i), get(fnType.args, i)) { return one("a native list mutation helper has the wrong parameter types"); };
-    };
-    return [];
-};
-
 fn listMutationWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
     lt = localTy(f, locals, root);
     if !lt.ok { return []; };
-    if size(steps) != 0 { return one("mutable list operations need a reborrow of the destination place"); };
+    if size(steps) != 0 { return one("mutable array operations need a reborrow of the destination place"); };
     ty = lt.ty;
     if ty is Type::TMutRef {
         ty = Box::unbox((ty as Type::TMutRef).inner);
@@ -1105,34 +1060,23 @@ fn listMutationWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &Ha
         for id in f.mutBorrowed { if id = root { mutable = true; }; };
         for id in f.borrowed { if id = root { borrowed = true; }; };
         for id in f.params { if id = root { parameter = true; }; };
-        if !mutable || !borrowed || !parameter { return one("mutable list operations need a mutable reference or a mutable borrowed parameter"); };
+        if !mutable || !borrowed || !parameter { return one("mutable array operations need a mutable reference or a mutable borrowed parameter"); };
     };
-    elem = listElemOf(p, ty);
-    if !elem.ok && op is MirIntrinsic::SetMut {
+    elem = noTy();
+    if op is MirIntrinsic::SetMut {
         if ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((ty as Type::TArray).elem)) }; }
         else {
             bi = boxInnerOf(p, ty);
             if bi.ok && bi.ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((bi.ty as Type::TArray).elem)) }; };
         };
     };
-    if !elem.ok { return one("mutable list operations need a List referent"); };
+    if !elem.ok { return one("mutable array set needs an Array or Box<Array> referent"); };
     want = listMutationArity(op);
-    offset = 0;
-    out = [];
-    if size(args) = want + 1 {
-        offset = 1;
-        out = listMutationHelperWhy(p, funcs, &ty, &elem.ty, op, argAt(args, 0));
-    } else if size(args) != want { return one(mirIntrinsicWord(op).concat(" has the wrong number of operands")); };
-    if op is MirIntrinsic::SetMut {
-        for w in intWhys(p, funcs, f, locals, single(argAt(args, offset))) { out.push(clone(w)); };
-    };
-    if want > 0 {
-        x = argAt(args, offset + want - 1);
-        if offset = 1 && !(x is Operand::Const) {
-            for w in exactOperandWhy(p, funcs, f, locals, elem.ty, x) { out.push(clone(w)); };
-        } else if !fits(p, funcs, f, locals, elem.ty, x) {
-            out.push(renderOperand(p, f, locals, x).concat(" is not ").concat(renderType(elem.ty)));
-        };
+    if size(args) != want { return one(mirIntrinsicWord(op).concat(" has the wrong number of operands")); };
+    out = intWhys(p, funcs, f, locals, single(argAt(args, 0)));
+    x = argAt(args, 1);
+    if !fits(p, funcs, f, locals, elem.ty, x) {
+        out.push(renderOperand(p, f, locals, x).concat(" is not ").concat(renderType(elem.ty)));
     };
     return out;
 };
@@ -1149,42 +1093,28 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     };
     if op is MirIntrinsic::First || op is MirIntrinsic::Last {
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
-        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not ").concat(renderType(Type::TList { elem: Box::new(clone(d)) }))); };
+        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not a sequence of ").concat(renderType(d))); };
         return out;
     };
     if op is MirIntrinsic::Get {
         if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
-        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not ").concat(renderType(Type::TList { elem: Box::new(clone(d)) }))); };
+        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not a sequence of ").concat(renderType(d))); };
         for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
         return out;
     };
-    if op is MirIntrinsic::Push || op is MirIntrinsic::Set {
-        isSetOp = op is MirIntrinsic::Set;
-        wantN = 2;
-        if isSetOp { wantN = 3; };
-        if n != wantN { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+    if op is MirIntrinsic::Set {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         elem = noTy();
-        le2 = listElemOf(p, d);
-        if le2.ok { elem = le2; };
-        if !elem.ok && d is Type::TArray && isSetOp { elem = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TArray).elem)) }; };
+        if d is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TArray).elem)) }; };
         db4 = boxInnerOf(p, d);
-        if !elem.ok && db4.ok && isSetOp {
+        if !elem.ok && db4.ok {
             inner = db4.ty;
             if inner is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((inner as Type::TArray).elem)) }; };
         };
-        if !elem.ok { return one("the result is ".concat(renderType(d)).concat(", not a list")); };
+        if !elem.ok { return one("the result is ".concat(renderType(d)).concat(", not an array")); };
         if !fits(p, funcs, f, locals, d, argAt(args, 0)) { out = expectedWhy(p, f, locals, d, argAt(args, 0)); };
-        xi = 1;
-        if isSetOp {
-            for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
-            xi = 2;
-        };
-        if !fits(p, funcs, f, locals, elem.ty, argAt(args, xi)) { out.push(renderOperand(p, f, locals, argAt(args, xi)).concat(" is not ").concat(renderType(elem.ty))); };
-        return out;
-    };
-    if op is MirIntrinsic::Pop {
-        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
-        if !fits(p, funcs, f, locals, d, argAt(args, 0)) { out = expectedWhy(p, f, locals, d, argAt(args, 0)); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        if !fits(p, funcs, f, locals, elem.ty, argAt(args, 2)) { out.push(renderOperand(p, f, locals, argAt(args, 2)).concat(" is not ").concat(renderType(elem.ty))); };
         return out;
     };
     if op is MirIntrinsic::NewArray {
@@ -1305,7 +1235,7 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         if d is Type::TAddr { return []; };
         return one("the result is ".concat(renderType(d)).concat(", not an address"));
     };
-    if op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree {
+    if op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree {
         return pointerWhy(p, funcs, f, locals, d, op, args);
     };
     if op is MirIntrinsic::UninitEmpty || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake {
@@ -1321,7 +1251,7 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         if d is Type::TArray {
             e = clone(Box::unbox((d as Type::TArray).elem));
-            if !sequenceFits(p, funcs, f, locals, e, argAt(args, 0)) { return expectedWhy(p, f, locals, Type::TList { elem: Box::new(e) }, argAt(args, 0)); };
+            if !sequenceFits(p, funcs, f, locals, e, argAt(args, 0)) { return one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not a list of ").concat(renderType(&e))); };
             return out;
         };
         return one("Array::fromList needs a result that is an array");
@@ -1440,6 +1370,13 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     if op is MirIntrinsic::SpinHint {
         if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::StaticList {
+        if n != 1 { return one("staticList expects 1 operand"); };
+        if !listElemOf(p, d).ok { return one("staticList destination is not a list"); };
+        a0 = argAt(args, 0);
+        if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CArray) { return one("staticList expects a constant array"); };
+        return [];
     };
     if op is MirIntrinsic::Replace {
         if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
@@ -1592,12 +1529,8 @@ fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, ste
             idx = (step as RefStep::TupleIndex).index;
             unw = true;
             while unw ~ {
-                if ty is Type::TBox {
-                    ty = Box::unbox((ty as Type::TBox).inner);
-                } else {
-                    bt = boxInnerOf(p, &ty);
-                    if bt.ok { ty = bt.ty; } else { unw = false; };
-                };
+                bt = boxInnerOf(p, &ty);
+                if bt.ok { ty = bt.ty; } else { unw = false; };
             };
             if !(ty is Type::TTuple) { return noTy(); };
             es = (ty as Type::TTuple).elems;
@@ -1605,24 +1538,26 @@ fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, ste
             ty = clone(get(&es, idx));
         };
         if step is RefStep::Index {
-            if ty is Type::TBox { ty = Box::unbox((ty as Type::TBox).inner); };
-            if ty is Type::TList { ty = Box::unbox((ty as Type::TList).elem); }
-            else if ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); }
+            if ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); }
             else if ty is Type::TNamed {
                 // Native containers declare the exact slot type in addr, including nested Boxes.
                 tyKey = typeNamedKey(&ty);
                 boxed = isStorageBoxType(p, &ty);
-                fields = ctorFields(p, &tyKey);
-                found = false;
-                for fd in fields {
-                    if fd.name = "addr" && fd.ty is Type::TAddr {
-                        ty = clone(Box::unbox((fd.ty as Type::TAddr).inner));
-                        found = true;
+                bt = boxInnerOf(p, &ty);
+                if boxed && bt.ok && bt.ty is Type::TArray {
+                    ty = Box::unbox((bt.ty as Type::TArray).elem);
+                } else {
+                    fields = ctorFields(p, &tyKey);
+                    found = false;
+                    for fd in fields {
+                        if fd.name = "addr" && fd.ty is Type::TAddr {
+                            ty = clone(Box::unbox((fd.ty as Type::TAddr).inner));
+                            found = true;
+                        };
                     };
+                    if !found { return noTy(); };
+                    if boxed && ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); };
                 };
-                if !found { return noTy(); };
-                // (a Box's one slot holds the whole array, so an index is of the array's element)
-                if boxed && ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); };
             } else { return noTy(); };
         };
         if throughLast || i + 1 < size(steps) {
@@ -1730,52 +1665,6 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         Rvalue::ListOp { op: op, args: args } => {
             out = listOpWhy(p, funcs, f, locals, d, op, args, false);
         },
-        Rvalue::MakeList { items: items } => {
-            mle = listElemOf(p, d);
-            if mle.ok {
-                e = mle.ty;
-                for o in items { if !fits(p, funcs, f, locals, e, o) { out.push(renderOperand(p, f, locals, o).concat(" is not ").concat(renderType(clone(e)))); }; };
-            } else { out = one("the result is ".concat(renderType(d)).concat(", not a list")); };
-        },
-        Rvalue::MakeBox { o: o } => {
-            mb = boxInnerOf(p, d);
-            if mb.ok {
-                held = mb.ty;
-                // (boxing an array whose size no use decided hides the size, as an unsize does)
-                hidden = false;
-                if held is Type::TArray && (held as Type::TArray).size is Size::SAny {
-                    ot = operandTy(p, funcs, f, locals, o);
-                    if ot.ok && ot.ty is Type::TArray && (ot.ty as Type::TArray).size is Size::SVar && sub(p, Box::unbox((held as Type::TArray).elem), Box::unbox((ot.ty as Type::TArray).elem)) { hidden = true; };
-                };
-                if !hidden && !fits(p, funcs, f, locals, held, o) { out = expectedWhy(p, f, locals, held, o); };
-            } else if isListTy(p, d) {
-                et = storageArgument(d);
-                ot = operandTy(p, funcs, f, locals, o);
-                okBox = false;
-                if et.ok {
-                    if ot.ok && ot.ty is Type::TArray && sub(p, et.ty, Box::unbox((ot.ty as Type::TArray).elem)) { okBox = true; };
-                    if o is Operand::Const && (o as Operand::Const).value is Constant::CArray { okBox = true; };
-                };
-                if !okBox { out = one(renderOperand(p, f, locals, o).concat(" is not an array")); };
-            } else { out = one("the result is ".concat(renderType(d)).concat(", not a Box")); };
-        },
-        Rvalue::Unbox { o: o } => {
-            ot = operandTy(p, funcs, f, locals, o);
-            matched = false;
-            ub = boxInnerOf(p, ot.ty);
-            if ot.ok && ub.ok {
-                held = ub.ty;
-                if !sub(p, d, held) { out = one("the result is ".concat(renderType(d)).concat(", not ").concat(renderType(held))); };
-                matched = true;
-            };
-            if !matched && ot.ok && isListTy(p, &ot.ty) {
-                et = storageArgument(&ot.ty);
-                if et.ok && d is Type::TArray && sub(p, Box::unbox((d as Type::TArray).elem), et.ty) { matched = true; };
-                if !matched { out = one("the result is ".concat(renderType(d)).concat(", not an array")); };
-                matched = true;
-            };
-            if !matched { out = one(renderOperand(p, f, locals, o).concat(" is not a Box")); };
-        },
         Rvalue::MakeData { name: name, fields: fields, values: values } => {
             info = ctorInfo(p, name);
             if !info.ok { out = one("there is no constructor ".concat(name)); }
@@ -1861,11 +1750,17 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             };
         },
         Rvalue::AsVariant { o: o, name: name } => {
-            info = ctorInfo(p, name);
-            if !info.ok { out = one("there is no constructor ".concat(name)); }
-            else {
-                if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(info.typeName)); };
-                if !sub(p, d, Type::TVariant { name: clone(name) }) { out.push("the result is ".concat(renderType(d)).concat(", not ").concat(name)); };
+            if name = "$tuple" && d is Type::TTuple {
+                ot = operandTy(p, funcs, f, locals, o);
+                ub = boxInnerOf(p, &ot.ty);
+                if !ot.ok || !ub.ok || !sub(p, d, &ub.ty) { out = one(renderOperand(p, f, locals, o).concat(" is not a Box of ").concat(renderType(d))); };
+            } else {
+                info = ctorInfo(p, name);
+                if !info.ok { out = one("there is no constructor ".concat(name)); }
+                else {
+                    if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(info.typeName)); };
+                    if !sub(p, d, Type::TVariant { name: clone(name) }) { out.push("the result is ".concat(renderType(d)).concat(", not ").concat(name)); };
+                };
             };
         },
         Rvalue::Copy { o: o } => {
@@ -1878,13 +1773,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             if d is Type::TRef { wanted = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TRef).inner)) }; };
             if d is Type::TMutRef { wanted = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TMutRef).inner)) }; };
             if pt.ok && held.ok && wanted.ok && typeEq(wanted.ty, held.ty) {
-                sourceBox = pt.ty is Type::TBox;
-                if pt.ty is Type::TNamed {
-                    for field in ctorFields(p, typeNamedKey(&pt.ty)) {
-                        if field.name = "blk" && field.ty is Type::TBlock && typeEq(Box::unbox((field.ty as Type::TBlock).inner), held.ty) { sourceBox = true; };
-                    };
-                };
-                if sourceBox { pt = held; };
+                pt = held;
             };
             if !pt.ok { out = one("a reference is to a place that is not there"); }
             else if d is Type::TRef {
@@ -1933,8 +1822,6 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
             };
             r = Type::TArray { elem: Box::new(substSizes(p, Box::unbox(e), names, sizes)), size: ns };
         },
-        Type::TList { elem: e } => { r = Type::TList { elem: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
-        Type::TBox { inner: e } => { r = Type::TBox { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TMutRef { inner: e } => { r = Type::TMutRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
@@ -1958,32 +1845,26 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
         Type::TByte => { },
         Type::TBool => { },
         Type::TNamed { defId: defId, base: base, args: args } => {
-            listElem = listElemOf(p, t);
-            boxInner = boxInnerOf(p, t);
-            if listElem.ok { r = Type::TList { elem: Box::new(substSizes(p, listElem.ty, names, sizes)) }; }
-            else if boxInner.ok { r = Type::TBox { inner: Box::new(substSizes(p, boxInner.ty, names, sizes)) }; }
-            else {
-                newArgs = [];
-                for arg in args {
-                    match arg {
-                        GenericArg::TypeArg { ty: ty } => { newArgs.push(GenericArg::TypeArg { ty: substSizes(p, ty, names, sizes) }); },
-                        GenericArg::SizeArg { sz: sz } => {
-                            ns = clone(sz);
-                            if sz is Size::SParam {
-                                nm = (sz as Size::SParam).name;
-                                i = 0;
-                                while i < size(names) && i < size(sizes) [{ affirm i >= 0; affirm i <= size(names); affirm i <= size(sizes); }] ~ {
-                                    if i < size(sizes) && get(names, i) = nm { ns = clone(get(sizes, i)); };
-                                    i = i + 1;
-                                };
+            newArgs = [];
+            for arg in args {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => { newArgs.push(GenericArg::TypeArg { ty: substSizes(p, ty, names, sizes) }); },
+                    GenericArg::SizeArg { sz: sz } => {
+                        ns = clone(sz);
+                        if sz is Size::SParam {
+                            nm = (sz as Size::SParam).name;
+                            i = 0;
+                            while i < size(names) && i < size(sizes) [{ affirm i >= 0; affirm i <= size(names); affirm i <= size(sizes); }] ~ {
+                                if i < size(sizes) && get(names, i) = nm { ns = clone(get(sizes, i)); };
+                                i = i + 1;
                             };
-                            newArgs.push(GenericArg::SizeArg { sz: ns });
-                        },
-                        GenericArg::RegionArg { rg: rg } => { newArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
-                    };
+                        };
+                        newArgs.push(GenericArg::SizeArg { sz: ns });
+                    },
+                    GenericArg::RegionArg { rg: rg } => { newArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
                 };
-                r = Type::TNamed { defId: defId, base: clone(base), args: newArgs };
             };
+            r = Type::TNamed { defId: defId, base: clone(base), args: newArgs };
         },
         Type::TVariant { name: name } => { },
         Type::TVar { n: n } => { },

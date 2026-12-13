@@ -7,7 +7,7 @@ import std::set::set { HashSet };
 import data::codec::codec { Token, utf8Point, parseInt };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
-import data::meta::meta { LocalKind, FnKind };
+import data::meta::meta { LocalKind, FnKind, hasMirModelAttr, mirModelAttr };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, entryAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
@@ -200,7 +200,7 @@ fn parseCallTerm(term: &List<Token>) -> ParsedCall ~ {
 // Extract all operands of an rvalue starting at `ts[rvPos]`.
 fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
     tag = textAt(ts, rvPos);
-    if tag = "use" || tag = "makebox" || tag = "unbox" || tag = "unsize" || tag = "clone" || tag = "deref" || tag = "readfield" || tag = "tupleindex" || tag = "isvariant" || tag = "asvariant" {
+    if tag = "use" || tag = "clone" || tag = "deref" || tag = "readfield" || tag = "tupleindex" || tag = "isvariant" || tag = "asvariant" {
         oe = operandEnd(ts, rvPos + 1);
         return [sliceTokens(ts, rvPos + 1, oe)];
     };
@@ -224,7 +224,7 @@ fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
         }; };
         return out;
     };
-    if tag = "makelist" || tag = "maketuple" {
+    if tag = "maketuple" {
         n = numberAt(ts, rvPos + 1);
         out = [];
         p = rvPos + 2;
@@ -1212,6 +1212,18 @@ fn localLeakIsMutable(fnInfo: &FnInfo, l: Int) -> Bool ~ {
     return false;
 };
 
+fn isReadOnlyModelCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
+    if !call.isCall || !call.isDirectFn { return false; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    fiItem = &get(fns.items, fi);
+    mtag = mirModelAttr(&(*fiItem).meta.attrs);
+    return mtag = "seqLen" || mtag = "seqGet" || mtag = "seqFirst" || mtag = "seqLast"
+        || mtag = "seqGetRef" || mtag = "seqFirstRef" || mtag = "seqLastRef"
+        || mtag = "boxDeref" || mtag = "boxUnbox"
+        || mtag = "seqNew" || mtag = "seqWithCapacity";
+};
+
 fn appendLenderLeaks(leaks: List<AliasLeak>, ops: &List<List<Token>>, borrows: &TrackedBorrows, fnInfo: &FnInfo) -> List<AliasLeak> ~ {
     out = leaks;
     for op in ops {
@@ -1290,8 +1302,16 @@ fn skipsHeldEffects(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
     return fi < 0 || fi >= size(&fns.items) || get(fns.items, fi).meta.kind = FnKind::BuiltinWrapper;
 };
 
+fn isModelCalleeCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
+    if !call.isDirectFn { return false; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    f = &get(fns.items, fi);
+    return hasMirModelAttr(&(*f).meta.attrs);
+};
+
 fn heldStale(fns: &FnTable, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
-    if alias.holders.size() = 0 || skipsHeldEffects(fns, call) { return []; };
+    if alias.holders.size() = 0 || skipsHeldEffects(fns, call) || isModelCalleeCall(fns, call) { return []; };
     for arg in &call.args {
         l = operandLocalTok(arg);
         if (l is Option::Some) && HashSet::contains(&alias.holders, (l as Option::Some).value) {
@@ -1390,7 +1410,11 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
                 };
             };
         };
-        for row in &calls { leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo); };
+        for row in &calls {
+            if !isReadOnlyModelCall(fns, &row.call) {
+                leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo);
+            };
+        };
     } else {
         for block in &fnInfo.blocks {
             n = size(&block.lines);
@@ -1963,15 +1987,10 @@ fn candidateSupported(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     if isRef && referenceType(&inner) { return false; };
     tag = textAt(row, 2);
     if tag = "borrow" || tag = "borrowmut" { return true; };
-    if tag = "makedata" || tag = "makelist" || tag = "maketuple" { return !isRef; };
+    if tag = "makedata" || tag = "maketuple" { return !isRef; };
     if tag = "listop" {
         op = textAt(row, 3);
         count = numberAt(row, 4);
-        if op = "push" && count = 2 {
-            afterSource = operandEnd(row, 5);
-            source = sliceTokens(row, 5, afterSource);
-            return !isRef && (literalListLength(fnInfo, &source) is Option::Some) && (operandLocalAt(row, afterSource) is Option::Some);
-        };
         if op = "first" && count = 1 || op = "get" && count = 2 {
             if op = "get" {
                 index = operandEnd(row, 5);
@@ -1982,10 +2001,10 @@ fn candidateSupported(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
         };
         return false;
     };
-    if tag = "use" || tag = "clone" || tag = "readfield" || tag = "tupleindex" || tag = "unbox" {
+    if tag = "use" || tag = "clone" || tag = "readfield" || tag = "tupleindex" {
         return (operandLocalAt(row, 3) is Option::Some);
     };
-    if tag = "asvariant" || tag = "deref" || tag = "makebox" {
+    if tag = "asvariant" || tag = "deref" {
         return !isRef && (operandLocalAt(row, 3) is Option::Some);
     };
     return false;
@@ -2000,13 +2019,22 @@ fn candidateFromArgument(callee: &FnInfo, args: &List<List<Token>>, param: Int) 
     return false;
 };
 
-fn candidateUpdatesDescribed(storage: &StorageInfo, table: &TypeTable, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
+fn candidateUpdatesDescribed(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
     for i in 0..size(&callee.params) {
         if i >= size(args) { return true; };
         param = get(&callee.params, i);
         if intListHas(&callee.mutBorrowed, param) && callee.locals.contains(&param) {
             decl = callee.locals.lookupRef(&param);
             inner = unref(&(*decl).ty);
+            if size(&callee.typeParams) > 0 {
+                argLoc = operandLocalTok(get(args, i));
+                if argLoc is Option::Some {
+                    al = (argLoc as Option::Some).value;
+                    if fnInfo.locals.contains(&al) {
+                        inner = unref(&(*fnInfo.locals.lookupRef(&al)).ty);
+                    };
+                };
+            };
             if typeContainsReferences(storage, table, &inner) && !referenceLeaves(storage, table, &inner).ok { return false; };
         };
     };
@@ -2033,7 +2061,7 @@ fn candidateCoveredCallee(
     if tracked {
         if !localReferenceLeaves(storage, table, fnInfo, dest).ok || !candidateFromLocalsCovered(callee, args) { return false; };
     };
-    return candidateUpdatesDescribed(storage, table, callee, args);
+    return candidateUpdatesDescribed(storage, table, fnInfo, callee, args);
 };
 
 fn candidateCovered(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, call: &ParsedCall) -> Bool ~ {
@@ -2380,7 +2408,7 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         };
         return addCandidateTargets(places, dest, points);
     };
-    if tag = "makelist" || tag = "makedata" || tag = "maketuple" {
+    if tag = "makedata" || tag = "maketuple" {
         return candidateTransferConstruct(storage, table, fnInfo, places, dest, row);
     };
     if tag = "listop" { return candidateTransferList(storage, table, fnInfo, places, dest, row); };
@@ -2393,15 +2421,7 @@ fn candidateTransferStatement(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         };
         return candidateCopyLeaves(storage, table, fnInfo, places, dest, (source as Option::Some).value, []);
     };
-    if tag = "makebox" {
-        if candidateIsRef(fnInfo, (source as Option::Some).value) {
-            points = candidateRoots(fnInfo, &places, (source as Option::Some).value);
-            places = CandidatePlacesState { members: candidateMemberInsert(places.members, dest, [], &points), ..places };
-            return places;
-        };
-        return candidateCopyLeaves(storage, table, fnInfo, places, dest, (source as Option::Some).value, []);
-    };
-    if tag = "unbox" || tag = "readfield" || tag = "tupleindex" {
+    if tag = "readfield" || tag = "tupleindex" {
         path = [];
         if tag = "readfield" {
             at = operandEnd(row, 3);
@@ -2579,9 +2599,13 @@ fn candidateCallPoints(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo
     points = [];
     for source in &sources {
         bounded = candidateBounded(fnInfo, places, source.localId);
-        for point in &bounded {
-            if source.scalarIdentity { points.push(clone(point)); }
-            else { points.push(CandidatePoint { root: point.root, known: false, path: [] }); };
+        if size(&bounded) = 0 {
+            points.push(CandidatePoint { root: source.localId, known: false, path: [] });
+        } else {
+            for point in &bounded {
+                if source.scalarIdentity { points.push(clone(point)); }
+                else { points.push(CandidatePoint { root: point.root, known: false, path: [] }); };
+            };
         };
     };
     return points;
@@ -2611,6 +2635,10 @@ fn candidateInvalidateParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &F
     if (source is Option::None) { return state; };
     decl = callee.locals.lookupRef(&param);
     ty = unref(&(*decl).ty);
+    sv = (source as Option::Some).value;
+    if size(&callee.typeParams) > 0 && fnInfo.locals.contains(&sv) {
+        ty = unref(&(*fnInfo.locals.lookupRef(&sv)).ty);
+    };
     if !typeContainsReferences(storage, table, &ty) { return state; };
     leaves = referenceLeaves(storage, table, &ty);
     if !leaves.ok { return state; };
@@ -3110,7 +3138,7 @@ fn invariantTransferStmt(storage: &StorageInfo, table: &TypeTable, nonEmptyInvs:
         };
         return invariantPut(storage, table, fnInfo, parents, dest, sources);
     };
-    if tag = "use" || tag = "clone" || tag = "makebox" || tag = "unbox" || tag = "deref" || tag = "asvariant" {
+    if tag = "use" || tag = "clone" || tag = "deref" || tag = "asvariant" {
         source = operandLocalAt(line, 3);
         if (source is Option::None) { return parents; };
         sources = invariantParentsOf(&parents, (source as Option::Some).value);

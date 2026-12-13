@@ -6,7 +6,7 @@ import data::codec::codec { Token, IntKind, intKindFromWire, intKindMinDecimal, 
 import data::meta::meta { FnKind };
 import data::defs::defs { defImplNameForCheckNameMap };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
-import mir::full::tokens { integerAt, intToken, operandEnd, sliceTokens, textAt, word, wordIs };
+import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, word, wordIs };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::encode::analysis {
     LocalBlockLiveness, aliasingOfWithConflicted, candidateModelled, candidatePlaces,
@@ -22,7 +22,7 @@ import mir::encode::composites {
     sizeParameterSteps, typeSteps, validOperand, validSizeParams
 };
 import mir::encode::contracts {
-    RuleState, appendSteps, definitionEnvSplit, exprToProof,
+    RuleState, appendSteps, contractClauses, contractSteps, defineContractClauses, definitionEnvSplit, exprToProof,
     functionContract, functionRequiresContract, rewriteSteps, ruleAssertion
 };
 import mir::encode::literalfacts { placeBlockLiterals };
@@ -30,6 +30,7 @@ import mir::encode::loops {
     CondEntry, LoopEncoding, VariantTestInfo, blockIndexById, compareRel, encodeLoop,
     noVariantTestInfo, variantTestIn
 };
+import mir::encode::models { effectiveModelTag, modelPostClauses, modelPreClauses };
 import mir::encode::notes { maybeNotedProof, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
 import mir::encode::proofs { proofCheck, proofOperand };
@@ -42,10 +43,10 @@ import mir::encode::references {
 import mir::encode::sequence { applyStep };
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, splitEnvHas };
 import mir::instances::names { instanceNameAt };
-import mir::encode::variants { variantFamily };
+import mir::encode::variants { variantFamily, variantPredicate };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, FnInfo, FnTable, LoopInfo, ProofRule, RefResult, SplitEnv, StepsResult, StorageInfo, WireVal,
-    assumeStep, buildFnTable, checkStep, contextWithApps, emptyBuild, fresh, literalBigInt, literalInt,
+    assumeStep, buildFnTable, checkStep, contextWithApps, emptyBuild, fresh, isModelBoxName, isModelSequenceName, literalBigInt, literalInt,
     localRef, namedFunction, operandAt, parseFnInfo, protocolStorageOf,
     serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, step, termRef, wData, wInt, wList
 };
@@ -738,91 +739,48 @@ fn finishLoopCall(
     endDefined: &HashSet<Int>,
     acc: BlockSteps
 ) -> BlockEncoding ~ {
-    accExtra = acc.extra;
-    accSteps = acc.steps;
-    accState = acc.state;
-    called = callProof(penv, fnInfo, termInfo, row, accExtra, accState);
-    parsedCall = parseCallTerm(row);
-    stale = heldStale(&penv.functions, &ctx.refs.alias, &parsedCall);
-    if !called.ok || size(&called.posts) != 0 || size(&called.heldPosts) != 0 || size(&stale) != 0 {
-        return rejectedBlock(called.extra, called.state);
-    };
-    calledExtra = called.extra;
-    calledSteps = called.steps;
-    calledState = called.state;
-    callDest = called.dest;
-    nextIdx = blockIndexById(fnInfo, called.target);
-    if nextIdx < 0 || nextIdx >= size(&fnInfo.blocks) { return rejectedBlock(calledExtra, calledState); };
-    nextBlk = get(&fnInfo.blocks, nextIdx);
-    yes = 0 - 1;
-    no = 0 - 1;
-    rel = 0 - 1;
-    aToks = [];
-    cToks = [];
-    if size(&nextBlk.lines) = 2 {
-        l0 = get(&nextBlk.lines, 0);
-        l1 = get(&nextBlk.lines, 1);
-        condDest = integerAt(l0, 1);
-        op = textAt(l0, 3);
-        cmpRel = compareRel(&op);
-        aEnd = operandEnd(l0, 4);
-        cEnd = operandEnd(l0, aEnd);
-        condLocal = integerAt(l1, 2);
-        y0 = integerAt(l1, 3);
-        n0 = integerAt(l1, 4);
-        matched = wordIs(l0, 0, "assign") && condDest is Option::Some && wordIs(l0, 2, "binary") && cmpRel >= 0
-            && validOperand(l0, 4, aEnd) && validOperand(l0, aEnd, cEnd) && cEnd = size(l0)
-            && size(l1) = 5 && wordIs(l1, 0, "switch") && wordIs(l1, 1, "copy")
-            && condLocal is Option::Some && y0 is Option::Some && n0 is Option::Some && (condDest as Option::Some).value = (condLocal as Option::Some).value;
-        if !matched || y0 is Option::None || n0 is Option::None { return rejectedBlock(calledExtra, calledState); };
-        yes = (y0 as Option::Some).value;
-        no = (n0 as Option::Some).value;
-        rel = cmpRel;
-        aToks = sliceTokens(l0, 4, aEnd);
-        cToks = sliceTokens(l0, aEnd, cEnd);
-    } else if size(&nextBlk.lines) = 1 {
-        l0 = get(&nextBlk.lines, 0);
-        condLocal = integerAt(l0, 2);
-        y0 = integerAt(l0, 3);
-        n0 = integerAt(l0, 4);
-        matched = size(l0) = 5 && wordIs(l0, 0, "switch") && wordIs(l0, 1, "copy")
-            && condLocal is Option::Some && y0 is Option::Some && n0 is Option::Some && (condLocal as Option::Some).value = callDest;
-        if !matched || y0 is Option::None || n0 is Option::None { return rejectedBlock(calledExtra, calledState); };
-        if (y0 as Option::Some).value = spec.body {
-            yes = (y0 as Option::Some).value;
-            no = (n0 as Option::Some).value;
-            rel = 0;
-            aToks = [word("copy"), intToken(callDest)];
-            cToks = [word("const"), word("bool"), word("true")];
-        } else if (n0 as Option::Some).value = spec.body {
-            yes = (n0 as Option::Some).value;
-            no = (y0 as Option::Some).value;
-            rel = 0;
-            aToks = [word("copy"), intToken(callDest)];
-            cToks = [word("const"), word("bool"), word("false")];
+    curAcc = acc;
+    curRow = clone(row);
+    curBlk = clone(block);
+    hops = 0;
+    going = true;
+    while going && hops < 16 [{ affirm hops >= 0; }] ~ {
+        if !wordIs(&curRow, 0, "call") {
+            going = false;
         } else {
-            return rejectedBlock(calledExtra, calledState);
+            called = callProof(penv, fnInfo, termInfo, &curRow, curAcc.extra, curAcc.state);
+            parsedCall = parseCallTerm(&curRow);
+            stale = heldStale(&penv.functions, &ctx.refs.alias, &parsedCall);
+            if !called.ok || size(&called.posts) != 0 || size(&called.heldPosts) != 0 || size(&stale) != 0 {
+                return rejectedBlock(called.extra, called.state);
+            };
+            callDest = called.dest;
+            nextIdx = blockIndexById(fnInfo, called.target);
+            if nextIdx < 0 || nextIdx >= size(&fnInfo.blocks) { return rejectedBlock(called.extra, called.state); };
+            baseSteps = appendSteps(curAcc.steps, &called.steps);
+            typed = typeSteps(penv, fnInfo, callDest, TypedSteps { ok: true, extra: called.extra, steps: baseSteps, state: called.state });
+            if !typed.ok { return rejectedBlock(typed.extra, typed.state); };
+            destAfter = afterChange(penv, &ctx.refs, fnInfo, ctx.trackDefined, endDefined, true, callDest, typed.extra, typed.state);
+            if !destAfter.ok { return rejectedBlock(destAfter.extra, destAfter.state); };
+            curConds = curAcc.conditions;
+            curConds.remove(&callDest);
+            curAcc = BlockSteps { ok: true, extra: destAfter.extra, steps: appendSteps(typed.steps, &destAfter.steps), state: destAfter.state, conditions: curConds };
+            curBlk = clone(get(&fnInfo.blocks, nextIdx));
+            nLines = size(&curBlk.lines);
+            if nLines = 0 { return rejectedBlock(curAcc.extra, curAcc.state); };
+            if nLines > 1 {
+                for si in 0..nLines - 1 {
+                    curAcc = scalarStatement(penv, ctx, fnInfo, get(&curBlk.lines, si), curAcc);
+                    if !curAcc.ok { return rejectedBlock(curAcc.extra, curAcc.state); };
+                };
+            };
+            curRow = clone(get(&curBlk.lines, nLines - 1));
+            hops = hops + 1;
         };
-    } else {
-        return rejectedBlock(calledExtra, calledState);
     };
-    left = operandAt(&aToks, 0, size(&aToks), calledState);
-    if !left.ok { return rejectedBlock(calledExtra, left.state); };
-    right = operandAt(&cToks, 0, size(&cToks), left.state);
-    if !right.ok { return rejectedBlock(calledExtra, right.state); };
-    baseSteps = appendSteps(accSteps, &calledSteps);
-    typed = typeSteps(penv, fnInfo, callDest, TypedSteps { ok: true, extra: calledExtra, steps: baseSteps, state: right.state });
-    if !typed.ok { return rejectedBlock(typed.extra, typed.state); };
-    typedSteps = typed.steps;
-    destAfter = afterChange(penv, &ctx.refs, fnInfo, ctx.trackDefined, endDefined, true, callDest, typed.extra, typed.state);
-    if !destAfter.ok { return rejectedBlock(destAfter.extra, destAfter.state); };
-    daSteps = destAfter.steps;
-    loopRes = encodeLoop(
-        penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
-        fnInfo, block.id, spec, yes, no, 0, rel, left.refVal, right.refVal, noVariantTestInfo(),
-        destAfter.extra, destAfter.state
-    );
-    return finishLoopEncoding(block.id, appendSteps(typedSteps, &daSteps), loopRes);
+    if wordIs(&curRow, 0, "call") { return rejectedBlock(curAcc.extra, curAcc.state); };
+    // Run switch loop encoding on curBlk's switch, keeping header block.id for the Loop wire block!
+    return finishLoopSwitch(penv, ctx, fnInfo, block.id, &curBlk, spec, &curRow, curAcc);
 };
 
 fn finishLoopBlock(
@@ -839,6 +797,19 @@ fn finishLoopBlock(
     if wordIs(row, 0, "call") {
         return finishLoopCall(penv, ctx, fnInfo, termInfo, block, spec, row, endDefined, acc);
     };
+    return finishLoopSwitch(penv, ctx, fnInfo, block.id, block, spec, row, acc);
+};
+
+fn finishLoopSwitch(
+    penv: &ProgramEnv,
+    ctx: &ScalarContext,
+    fnInfo: &FnInfo,
+    headerId: Int,
+    block: &FullBlock,
+    spec: &LoopInfo,
+    row: &List<Token>,
+    acc: BlockSteps
+) -> BlockEncoding ~ {
     accExtra = acc.extra;
     accSteps = acc.steps;
     accState = acc.state;
@@ -853,14 +824,14 @@ fn finishLoopBlock(
         local = integerAt(row, 2);
         if local is Option::None { return rejectedBlock(accExtra, accState); };
         if accConds.contains((local as Option::Some).value) {
-        cond = accConds.lookup((local as Option::Some).value, CondEntry { relation: 0, leftLocal: 0, rightLocal: 0 });
+            cond = accConds.lookup((local as Option::Some).value, CondEntry { relation: 0, leftLocal: 0, rightLocal: 0 });
             loopRes = encodeLoop(
                 penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
-                fnInfo, block.id, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
+                fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
                 cond.relation, localRef(cond.leftLocal), localRef(cond.rightLocal), noVariantTestInfo(),
                 accExtra, accState
             );
-            return finishLoopEncoding(block.id, accSteps, loopRes);
+            return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         vtest = variantTestIn(block, (local as Option::Some).value);
         if vtest.found {
@@ -875,21 +846,32 @@ fn finishLoopBlock(
             vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: fam.id, constructorId: varFn.id };
             loopRes = encodeLoop(
                 penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
-                fnInfo, block.id, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
+                fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
                 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo,
                 accExtra, trueRef.state
             );
-            return finishLoopEncoding(block.id, accSteps, loopRes);
+            return finishLoopEncoding(headerId, accSteps, loopRes);
+        };
+        if (no as Option::Some).value = spec.body && (yes as Option::Some).value != spec.body {
+            falseRef = boolOperand(false, accState);
+            if !falseRef.ok { return rejectedBlock(accExtra, falseRef.state); };
+            loopRes = encodeLoop(
+                penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
+                fnInfo, headerId, spec, (no as Option::Some).value, (yes as Option::Some).value, (local as Option::Some).value,
+                0, localRef((local as Option::Some).value), falseRef.refVal, noVariantTestInfo(),
+                accExtra, falseRef.state
+            );
+            return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         trueRef = boolOperand(true, accState);
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
         loopRes = encodeLoop(
             penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
-            fnInfo, block.id, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
+            fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value,
             0, localRef((local as Option::Some).value), trueRef.refVal, noVariantTestInfo(),
             accExtra, trueRef.state
         );
-        return finishLoopEncoding(block.id, accSteps, loopRes);
+        return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     if wordIs(row, 1, "const") && wordIs(row, 2, "bool") {
         val = wordIs(row, 3, "true");
@@ -899,11 +881,11 @@ fn finishLoopBlock(
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
         loopRes = encodeLoop(
             penv, &ctx.refs, &ctx.regions, &ctx.defAssigned,
-            fnInfo, block.id, spec, (yes as Option::Some).value, (no as Option::Some).value, 0,
+            fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, 0,
             0, boolRef.refVal, trueRef.refVal, noVariantTestInfo(),
             accExtra, trueRef.state
         );
-        return finishLoopEncoding(block.id, accSteps, loopRes);
+        return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     return rejectedBlock(accExtra, accState);
 };
@@ -936,6 +918,13 @@ fn finishScalarBlock(
         initial = RuleState { ok: true, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 };
         checked = functionContract(penv, fnInfo.ensuresNode, false, initial);
         if !checked.ok { return rejectedBlock(checked.extra, checked.state); };
+        mtag = effectiveModelTag(&penv.storage, &penv.checkToImpl, fnInfo);
+        if size(&mtag.bytes) > 0 {
+            post = modelPostClauses(&penv.baseArena, checked.extra, &mtag, fnInfo);
+            if !post.ok { return rejectedBlock(post.extra, checked.state); };
+            checked = contractSteps(penv, false, &post.clauses, RuleState { ok: true, extra: post.extra, steps: checked.steps, state: checked.state, env: checked.env, nextLocal: checked.nextLocal });
+            if !checked.ok { return rejectedBlock(checked.extra, checked.state); };
+        };
         outCtx = "output contract";
         tagged = tagStepsContext(checked.state.keepNotes, checked.steps, startLen, &outCtx);
         return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, tagged, wData("ExecutionEnd::Done", [])), state: checked.state };
@@ -1277,7 +1266,7 @@ fn throughContainer(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, opP
     ltTy = (lt as Option::Some).value;
     if !wordIs(&ltTy, 0, "named") { return false; };
     base = textAt(&ltTy, 1);
-    if base = storage.listName || base = storage.boxName {
+    if isModelSequenceName(storage, &base) || isModelBoxName(storage, &base) {
         return baseNameOf(owner) != base;
     };
     return false;
@@ -1286,7 +1275,7 @@ fn throughContainer(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, opP
 fn logicalRvalue(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, rvStart: Int) -> Bool ~ {
     if wordIs(row, rvStart, "listop") {
         op = textAt(row, rvStart + 1);
-        if op = "length" || op = "first" || op = "last" || op = "get" || op = "push" || op = "pop" || op = "set" || op = "replace" || op = "newArray" || op = "newBoxed" || op = "newEmptyBoxed" || op = "fromList" {
+        if op = "length" || op = "first" || op = "last" || op = "get" || op = "set" || op = "replace" || op = "newArray" || op = "fromList" || op = "staticList" {
             return true;
         };
         argc = integerAt(row, rvStart + 2);
@@ -1299,9 +1288,6 @@ fn logicalRvalue(storage: &StorageInfo, info: &FnInfo, row: &List<Token>, rvStar
             p = nextP;
         };
         return false;
-    };
-    if wordIs(row, rvStart, "makelist") || wordIs(row, rvStart, "makebox") || wordIs(row, rvStart, "unbox") || wordIs(row, rvStart, "unsize") {
-        return true;
     };
     if wordIs(row, rvStart, "use") {
         return isContainerConstant(row, rvStart + 1);
@@ -1448,7 +1434,31 @@ fn encodeFunctionWire(
     withSizes = sizeParameterSteps(true, info, &info.params, StepsResult { ok: true, steps: pfSteps, state: pfState });
     if !withSizes.ok { return badFunctionWire(pfExtra); };
     initialContract = RuleState { ok: true, extra: pfExtra, steps: withSizes.steps, state: withSizes.state, env: clone(info.env), nextLocal: 0 };
-    required = functionRequiresContract(penv, info.requiresNode, initialContract);
+    mtag = effectiveModelTag(&penv.storage, &penv.checkToImpl, info);
+    required = if size(&mtag.bytes) > 0 {
+        mpre = modelPreClauses(&penv.baseArena, initialContract.extra, &mtag, info);
+        if !mpre.ok {
+            RuleState { ok: false, extra: mpre.extra, steps: initialContract.steps, state: initialContract.state, env: initialContract.env, nextLocal: 0 }
+        } else {
+            assumedPre = contractSteps(penv, true, &mpre.clauses, RuleState { ok: true, extra: mpre.extra, steps: initialContract.steps, state: initialContract.state, env: initialContract.env, nextLocal: 0 });
+            if !assumedPre.ok { assumedPre } else {
+                checkedPre = functionContract(penv, info.requiresNode, false, assumedPre);
+                if !checkedPre.ok { checkedPre } else {
+                    reqCls = contractClauses(&penv.baseArena, &checkedPre.extra, info.requiresNode);
+                    if !reqCls.ok {
+                        RuleState { ok: false, ..checkedPre }
+                    } else {
+                        cEnv = checkedPre.env;
+                        cNext = checkedPre.nextLocal;
+                        defs = defineContractClauses(penv, false, &cEnv, &reqCls.items, checkedPre.extra, checkedPre.steps, checkedPre.state);
+                        RuleState { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state, env: cEnv, nextLocal: cNext }
+                    }
+                }
+            }
+        }
+    } else {
+        functionRequiresContract(penv, info.requiresNode, initialContract)
+    };
     if !required.ok { return badFunctionWire(required.extra); };
     reqExtra = required.extra;
     reqSteps = required.steps;
@@ -1492,7 +1502,7 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
     sharedData = buildSharedEnvData(&prog.shared);
     worldReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &fnNames, true);
     inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &fnNames, false);
-    callGraph = buildCallGraph(&allFns, &fnNames);
+    callGraph = buildCallGraph(prog, &allFns, &fnNames);
     baseArena = clone(prog.arena);
     for node in &extra { baseArena.push(clone(node)); };
     penv = ProgramEnv {

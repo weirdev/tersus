@@ -8,7 +8,7 @@ import mir::full::records { EnvEntry, entryAt, envEntries };
 import mir::full::tokens { textAt, quotedAt, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
-import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, noStorage, protocolStorageOf, sourceSuffix };
+import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, protocolStorageOf, sourceSuffix };
 
 // Type-level helpers, FieldPaths.hs port (fieldPaths / mayBe), and reference-holder
 // predicates matching SelfHostedMir.hs.
@@ -31,6 +31,7 @@ struct TypeTable {
     pub decls: HashMap<String, TypeDeclInfo>,
     pub order: List<String>,
     pub cacheStorage: StorageInfo,
+    pub modelElems: HashMap<String, List<Token>>,
     pub declHoldsMutRef: HashMap<String, Bool>,
     pub declHoldsRef: HashMap<String, Bool>,
     pub declHoldsRefStored: HashMap<String, Bool>,
@@ -42,6 +43,7 @@ fn emptyTypeTable() -> TypeTable ~ {
         decls: HashMap::new(),
         order: [],
         cacheStorage: noStorage(),
+        modelElems: HashMap::new(),
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
@@ -190,12 +192,19 @@ fn parseFieldList(ts: &List<Token>, start: Int) -> ParsedFields ~ {
     return ParsedFields { fields: out, next: p };
 };
 
-fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
+fn isModelStorageTypeName(storage: &StorageInfo, tname: &String) -> Bool ~ {
+    b = baseNameOf(tname);
+    return isModelSequenceName(storage, &b) || isModelBoxName(storage, &b);
+};
+
+fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> TypeTable ~ {
     let decls: HashMap<String, TypeDeclInfo> = HashMap::new();
+    let modelElems: HashMap<String, List<Token>> = HashMap::new();
     order = [];
     for rec in &program.types {
         ts = &rec.tokens;
         tname = rec.name;
+        if includeModelStructs || !isModelStorageTypeName(storage, &tname) {
         if wordIs(ts, 0, "struct") {
             pf = parseFieldList(ts, 2);
             decls.insert(clone(tname), TypeDeclInfo {
@@ -219,18 +228,32 @@ fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
             });
             order.push(clone(tname));
         };
+        } else if wordIs(ts, 0, "struct") {
+            pf = parseFieldList(ts, 2);
+            if size(&pf.fields) > 0 {
+                f0 = get(&pf.fields, 0).ty;
+                if wordIs(&f0, 0, "addr") {
+                    modelElems.insert(clone(tname), sliceTokens(&f0, 1, size(&f0)));
+                };
+            };
+        };
     };
-    storage = protocolStorageOf(program);
     baseTable = TypeTable {
         decls: decls,
         order: order,
         cacheStorage: clone(storage),
+        modelElems: modelElems,
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
         declContainsRefs: HashMap::new()
     };
-    return populateTypeCaches(&storage, baseTable);
+    return populateTypeCaches(storage, baseTable);
+};
+
+fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
+    storage = protocolStorageOf(program);
+    return buildTypeTableFiltered(program, &storage, true);
 };
 
 fn baseNameOf(n: &String) -> String ~ {
@@ -265,16 +288,22 @@ fn scalarType(ty: &List<Token>) -> Bool ~ {
 
 fn listElement(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~ {
     if wordIs(ty, 0, "list") { return Option::Some { value: sliceTokens(ty, 1, size(ty)) }; };
-    if wordIs(ty, 0, "named") && size(storage.listName.bytes) > 0 && textAt(ty, 1) = storage.listName && numberAt(ty, 2) = 1 && wordIs(ty, 3, "type") {
-        return Option::Some { value: sliceTokens(ty, 4, typeEnd(ty, 4)) };
+    if wordIs(ty, 0, "named") && numberAt(ty, 2) >= 1 && wordIs(ty, 3, "type") {
+        tn = textAt(ty, 1);
+        if isModelSequenceName(storage, &tn) {
+            return Option::Some { value: sliceTokens(ty, 4, typeEnd(ty, 4)) };
+        };
     };
     return Option::None;
 };
 
 fn boxContent(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~ {
     if wordIs(ty, 0, "box") { return Option::Some { value: sliceTokens(ty, 1, size(ty)) }; };
-    if wordIs(ty, 0, "named") && size(storage.boxName.bytes) > 0 && textAt(ty, 1) = storage.boxName && numberAt(ty, 2) = 1 && wordIs(ty, 3, "type") {
-        return Option::Some { value: sliceTokens(ty, 4, typeEnd(ty, 4)) };
+    if wordIs(ty, 0, "named") && numberAt(ty, 2) >= 1 && wordIs(ty, 3, "type") {
+        tn = textAt(ty, 1);
+        if isModelBoxName(storage, &tn) {
+            return Option::Some { value: sliceTokens(ty, 4, typeEnd(ty, 4)) };
+        };
     };
     return Option::None;
 };
@@ -713,6 +742,10 @@ fn holdsWhereWork(
                         seen.insert(clone(base));
                         work = pushDeclFieldsByKey(work, &table.decls, &base);
                     };
+                } else if table.modelElems.contains(&inst) {
+                    work.push(clone(*table.modelElems.lookupRef(&inst)));
+                } else if table.modelElems.contains(&base) {
+                    work.push(clone(*table.modelElems.lookupRef(&base)));
                 } else {
                     return true;
                 };
@@ -815,6 +848,10 @@ fn typeContainsRefsWork(
                                 work = pushDeclFields(work, d);
                             };
                         };
+                    } else if table.modelElems.contains(&inst) {
+                        work.push(clone(*table.modelElems.lookupRef(&inst)));
+                    } else if table.modelElems.contains(&base) {
+                        work.push(clone(*table.modelElems.lookupRef(&base)));
                     } else {
                         return true;
                     };
@@ -874,6 +911,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         decls: baseTable.decls,
         order: baseTable.order,
         cacheStorage: baseTable.cacheStorage,
+        modelElems: baseTable.modelElems,
         declHoldsMutRef: mutRefCache,
         declHoldsRef: refCache,
         declHoldsRefStored: refStoredCache,
@@ -895,6 +933,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         decls: midTable.decls,
         order: midTable.order,
         cacheStorage: midTable.cacheStorage,
+        modelElems: midTable.modelElems,
         declHoldsMutRef: midTable.declHoldsMutRef,
         declHoldsRef: midTable.declHoldsRef,
         declHoldsRefStored: midTable.declHoldsRefStored,

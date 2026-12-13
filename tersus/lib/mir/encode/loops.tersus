@@ -24,7 +24,7 @@ import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvLookup
 import mir::encode::variants { variantRequirement };
 import mir::encode::wire {
     BuildState, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, WireVal,
-    bindSplitLocal, checkStep, emptySplitEnv, fieldKey, fnTableContains, fnTableIndex, fresh, isFnConstTokens,
+    bindSplitLocal, checkStep, emptySplitEnv, fieldKey, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isFnConstTokens,
     literalInt, localRef, namedFunction, operandAt, splitNameValue, splitNodeAt,
     splitStatementAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wData, wInt, wList
 };
@@ -294,6 +294,9 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
             lu = splitEnvLookup(&penv.sharedData, env, &fname);
             if lu.found && isFnConstTokens(&lu.value) {
                 callee = textAt(&lu.value, 2);
+                if !state.physical && size(&args) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
+                    return exprOperand(penv, env, get(&args, 0), extra, state);
+                };
                 if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
                 argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
                 for argId in &args {
@@ -323,6 +326,9 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
         pop = (sym.value as AstBuiltin::Primitive).op;
         if pop is AstPrim::Size && size(&args) = 1 {
             return exprApply1(penv, env, -13, get(&args, 0), extra, state);
+        };
+        if (pop is AstPrim::DerefOf || pop is AstPrim::BorrowOf) && size(&args) = 1 {
+            return exprOperand(penv, env, get(&args, 0), extra, state);
         };
         if size(&args) = 2 {
             op = 0;
@@ -406,6 +412,40 @@ fn allUpperStable(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, assi
     vars = expressionVars(&penv.baseArena, extra, exprId, []);
     for v in &vars { if !upperStable(penv, env, assigned, v) { return false; }; };
     return true;
+};
+
+fn matchPartsVar(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, exprId: Int) -> Option<String> ~ {
+    cur = exprId;
+    steps = 0;
+    while steps < 8 [{ affirm steps >= 0; }] ~ {
+        v = matchExprVar(&penv.baseArena, extra, cur);
+        if v is Option::Some { return v; };
+        node = splitNodeAt(&penv.baseArena, extra, cur);
+        if !(node is AstNode::Expression) { return Option::None; };
+        expr = (node as AstNode::Expression).value;
+        if !(expr is AstExpression::F) { return Option::None; };
+        call = expr as AstExpression::F;
+        args = splitTermItems(&penv.baseArena, extra, call.xs);
+        if size(&args) != 1 { return Option::None; };
+        sym = proofBuiltin(&penv.baseArena, extra, call.f);
+        if sym.found && sym.value is AstBuiltin::Primitive && ((sym.value as AstBuiltin::Primitive).op is AstPrim::DerefOf || (sym.value as AstBuiltin::Primitive).op is AstPrim::BorrowOf) {
+            cur = get(&args, 0);
+            steps = steps + 1;
+        } else {
+            fNode = splitNodeAt(&penv.baseArena, extra, call.f);
+            if fNode is AstNode::Expression && (fNode as AstNode::Expression).value is AstExpression::Var {
+                fname = splitNameValue(&penv.baseArena, extra, ((fNode as AstNode::Expression).value as AstExpression::Var).n);
+                callee = clone(fname);
+                lu = splitEnvLookup(&penv.sharedData, env, &fname);
+                if lu.found && isFnConstTokens(&lu.value) { callee = textAt(&lu.value, 2); };
+                if isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
+                    cur = get(&args, 0);
+                    steps = steps + 1;
+                } else { return Option::None; };
+            } else { return Option::None; };
+        };
+    };
+    return Option::None;
 };
 
 fn matchExprVar(base: &List<AstNode>, extra: &List<AstNode>, exprId: Int) -> Option<String> ~ {
@@ -921,7 +961,7 @@ fn encodeLoop(
         };
     } else if termVal is AstTermination::Parts {
         exprId = (termVal as AstTermination::Parts).e;
-        v = matchExprVar(&penv.baseArena, &ex1, exprId);
+        v = matchPartsVar(penv, &ex1, &spec.env, exprId);
         if v is Option::None { return rejectedLoop(ex1, st1); };
         vName = (v as Option::Some).value;
         lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
