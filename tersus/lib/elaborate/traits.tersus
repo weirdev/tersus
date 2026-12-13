@@ -1,7 +1,7 @@
 import data::ast::ast { AstArg, AstArgs, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues };
 import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isSuperTraitName, superTraitBase, isRegionParamName, regionParamBase };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord };
-import elaborate::asyncfn { attrsHaveAsync, preRegisterAsyncFn };
+import elaborate::asyncfn { asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
@@ -295,8 +295,11 @@ fn checkTrait(st: St, name: String, rawParams: List<String>, fns: List<Int>, fnK
         i = i + 1;
     };
     for f in &stubFns {
-        st = traitStub(st, &name, &stubParams, f);
-        if st.status != 0 { return st; };
+        sfName = traitFnName(&st, f);
+        if !traitMethodIsAsync(&st, &name, &sfName) {
+            st = traitStub(st, &name, &stubParams, f);
+            if st.status != 0 { return st; };
+        };
     };
     return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
 };
@@ -532,6 +535,13 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
     };
     writes = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
     fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: writes, froms: clone(tm.from) };
+    if isAsyncDecl(&st, &name) {
+        for pt in &fs.ptys {
+            if kindOf(&st, pt) = 11 {
+                return typeError(st, "async fn cannot take &mut parameters yet; pass owned values or &T borrows");
+            };
+        };
+    };
     st = checkTemplateSignature(st, &name, &fs, &bounds);
     if st.status != 0 { return st; };
     packAt = packParameter(&st, &tm);
@@ -1873,6 +1883,137 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
     return emitAsyncBlockCall(st, fnName, &capNames, &capByRef, hasDummy);
 };
 
+struct SavedTypeNode {
+    pub id: Int,
+    pub node: AstNode,
+};
+impl Clone for SavedTypeNode { };
+
+fn templateUsesAsyncTrait(st: &St, tm: &Template) -> Bool ~ {
+    for b in &tm.bounds {
+        if traitHasAsyncMethod(st, &b.n) { return true; };
+    };
+    return false;
+};
+
+fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &String, concrete: &List<Int>, pts: &List<Int>, resultTy: Int, args: &List<TE>) -> St ~ {
+    isAsync = isAsyncDecl(&st, name);
+    if st.defChecking {
+        outTy = resultTy;
+        if isAsync {
+            st = namedTy(st, "$AsyncFuture", [resultTy]);
+            outTy = st.ty;
+        };
+        st = emitVar(st, clone(*instance));
+        fnHead = st.nid;
+        argNodes = [];
+        for a in args { argNodes.push(a.node); };
+        st = emitCall(st, fnHead, &argNodes);
+        return typed(st, st.nid, outTy, args);
+    };
+    instFn = asyncSanitizeName(instance);
+    if !HashMap::contains(&st.fns, &instFn) {
+        cParams = [];
+        cPtys = [];
+        nReal = size(tm.params) - size(tm.sizes);
+        i = 0;
+        while i < nReal && i < size(tm.params) && i < size(pts) [{ affirm i >= 0; }] ~ {
+            cParams.push(clone(get(tm.params, i)));
+            st = zonk(st, get(pts, i));
+            cPtys.push(st.ty);
+            i = i + 1;
+        };
+        tmWrites = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
+        fsConcrete = FnSig { sizes: [], types: [], params: cParams, ptys: cPtys, rty: resultTy, writes: tmWrites, froms: clone(tm.from) };
+        mayDiv = isMayDiverge(&st, tm.term);
+
+        structNode = 0 - 1;
+        if isAsync {
+            st = preRegisterAsyncFn(st, clone(instFn), &fsConcrete, mayDiv);
+            if st.status != 0 { return st; };
+            structNode = st.nid;
+        } else {
+            st = fnTy(st, clone(fsConcrete.ptys), resultTy);
+            st.fns.insert(clone(instFn), st.ty);
+        };
+
+        // Temporarily substitute AstNode::Type nodes inside tm.body with concrete type arguments, then restore.
+        bodyRoots = [tm.body];
+        bodyIds = closureNodes(&st, &bodyRoots);
+        let savedNodes: List<SavedTypeNode> = [];
+        if size(tm.types) > 0 && size(concrete) > 0 {
+            for nid in &bodyIds {
+                if nid >= 0 && nid < size(st.nodes) {
+                    nd = nodeIn(&st.nodes, nid);
+                    if nd is AstNode::Type {
+                        origTyC = (nd as AstNode::Type).value;
+                        st = fromCodec(st, &origTyC);
+                        origTyId = st.ty;
+                        st = substTraitArgs(st, &tm.types, concrete, origTyId);
+                        subTyId = st.ty;
+                        if subTyId != origTyId {
+                            savedNodes.push(SavedTypeNode { id: nid, node: nd });
+                            st = emitType(st, subTyId);
+                            replNd = nodeIn(&st.nodes, st.nid);
+                            if nid >= 0 && nid < size(st.nodes) { st.nodes.set(nid, replNd); };
+                        };
+                    };
+                };
+            };
+        };
+
+        outerOuts = clone(st.outs);
+        outerTe = clone(st.te);
+        outerTes = clone(st.tes);
+        outerCurrent = clone(st.current);
+        outerNames = clone(st.names);
+        outerScopes = clone(st.scopes);
+        outerDefChecking = st.defChecking;
+        st = St { scopes: oneScope(), defChecking: false, ..st };
+
+        st = emit(st, AstNode::Validations { value: AstValidations::End });
+        emptyV = st.nid;
+        st = checkFunction(st, &instFn, clone(fsConcrete), emptyV, emptyV, tm.term, tm.body);
+
+        // Always restore original tm.body AstNode::Type nodes before returning or handling errors.
+        for sv in &savedNodes {
+            if sv.id >= 0 && sv.id < size(st.nodes) { st.nodes.set(sv.id, clone(sv.node)); };
+        };
+        if st.status != 0 { return st; };
+        parts = clone(st.outs);
+        bodyTypes = clone(st.te.types);
+
+        if isAsync {
+            st = emitAsyncBlockDecl(st, &instFn, &fsConcrete, &parts, structNode, &bodyTypes);
+            if st.status != 0 { return st; };
+        } else {
+            if size(&parts) < 4 { return typeError(st, "specialized function check failed"); };
+            st = emitSignature(st, &fsConcrete);
+            sigNode = st.nid;
+            st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: get(&parts, 2), stmts: get(&parts, 3) } });
+            bodyNode = st.nid;
+            st = emitNames(st, &fsConcrete.params);
+            psNode = st.nid;
+            noProofs = [];
+            st = emitProofs(st, &noProofs);
+            exportsNode = st.nid;
+            st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: psNode, ins: get(&parts, 0), outs: get(&parts, 1), body: bodyNode, exports: exportsNode } });
+            st = emitVal(st, st.nid);
+            fnValExpr = st.nid;
+            st = emitName(st, clone(instFn));
+            st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: fnValExpr } });
+            assignNode = st.nid;
+            genOut = clone(st.genericOut);
+            genTypes = clone(st.genericTypes);
+            genOut.push(assignNode);
+            for bt in &bodyTypes { genTypes.push(bt); };
+            st = St { genericOut: genOut, genericTypes: genTypes, ..st };
+        };
+        st = St { outs: outerOuts, te: outerTe, tes: outerTes, current: outerCurrent, names: outerNames, scopes: outerScopes, defChecking: outerDefChecking, ..st };
+    };
+    return callResolved(st, instFn, args);
+};
+
 // Check a synthesized declaration and keep what it adds, restoring the expression state around it
 fn closureAbsorb(st: St, stmt: Int) -> St ~ {
     outerOuts = clone(st.outs);
@@ -2770,6 +2911,14 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
             i = i + 1;
         };
         refTm = Template { params: params, ptys: ptys, ..refTm };
+    };
+    if isAsyncDecl(&st, &name) || templateUsesAsyncTrait(&st, &tm) {
+        instNames = [];
+        for t in &refTypes { instNames.push(typeNameText(&st, t, true)); };
+        for sz in &boundedValues { instNames.push(sizeText(&st, sz, true)); };
+        asyncInstance = catStrings(clone(name), catStrings(catStrings("[", joinWith(&instNames, ", ")), "]"));
+        st = zonk(st, result);
+        return specializeAsyncTemplate(st, &name, &tm, &asyncInstance, &concrete, &pts, st.ty, &args);
     };
     st = templateReference(st, &name, &refTm, &refTypes, &bounded, &boundedValues);
     instance = firstText(&st.names);
@@ -3694,6 +3843,12 @@ fn traitArgumentsMatching(st: St, tname: String, t: Int, wantedArgs: &List<Int>)
         st = implementsNoRef(st, &tname, t);
         return St { te: TE { node: 0 - 1, types: [] }, ..st };
     };
+    if protocolIs(&st, "Future", &tname) {
+        fx = tyAt(&st, resolve(&st, t));
+        if fx.kind = 4 && baseNameOf(&fx.name) = "$AsyncFuture" && size(fx.args) = 1 {
+            return gives(st, true, [nth(&fx.args, 0)]);
+        };
+    };
     if (protocolIs(&st, "Clone", &tname) || protocolIs(&st, "Copy", &tname)) && HashMap::contains(&st.traitFns, &tname) && size(HashMap::lookup(&st.traitFns, &tname, [])) = 0 && size(HashMap::lookup(&st.traitParams, &tname, [])) = 0 {
         st = implementsMarker(st, clone(tname), t);
         return St { te: TE { node: 0 - 1, types: [] }, ..st };
@@ -4443,16 +4598,41 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 rewritten = st.ok;
                 native = nativeFn(&st.nodes, v);
                 isAsyncM = methodAttrs >= 0 && attrsHaveAsync(&st.nodes, methodAttrs);
+                if size(tname.bytes) > 0 {
+                    expectAsync = traitMethodIsAsync(&st, tname, &part);
+                    if expectAsync && !isAsyncM {
+                        return typeError(st, catStrings(catStrings("impl of ", clone(*tname)), catStrings("::", catStrings(clone(part), " must be async fn"))));
+                    };
+                    if !expectAsync && isAsyncM {
+                        return typeError(st, catStrings(catStrings(clone(*tname), "::"), catStrings(clone(part), " is not an async fn in its trait")));
+                    };
+                };
                 asyncStructM = 0 - 1;
                 if isAsyncM {
-                    st = preRegisterAsyncFn(st, clone(name), &fs, isMayDiverge(&st, native.term));
-                    if st.status != 0 { return st; };
-                    asyncStructM = st.nid;
+                    if size(fs.sizes) > 0 || size(fs.types) > 0 {
+                        st = emit(st, AstNode::Bounds { value: AstBounds::End });
+                        emptyBsM = st.nid;
+                        noBsM = [];
+                        st = rewrittenSignature(st, native.sig, &fs);
+                        sigNodeM = st.nid;
+                        tmM = templateOf(st, v, &noBsM, emptyBsM, &fs, sigNodeM);
+                        st = declareTemplate(st, clone(name), noBsM, tmM);
+                        if st.status != 0 { return st; };
+                        defined.push(Defined { name: clone(part), params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: sigNodeM });
+                        v = 0 - 1;
+                        bounded = true;
+                    } else {
+                        st = preRegisterAsyncFn(st, clone(name), &fs, isMayDiverge(&st, native.term));
+                        if st.status != 0 { return st; };
+                        asyncStructM = st.nid;
+                    };
                 };
-                st = checkFunctionWith(st, true, clone(name), a.n, v, clone(fs), rewritten);
-                if st.status != 0 { return st; };
-                if isAsyncM && asyncStructM >= 0 { checked.push(asyncStructM); };
-                defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: st.sigNode });
+                if v >= 0 {
+                    st = checkFunctionWith(st, true, clone(name), a.n, v, clone(fs), rewritten);
+                    if st.status != 0 { return st; };
+                    if isAsyncM && asyncStructM >= 0 { checked.push(asyncStructM); };
+                    defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: st.sigNode });
+                };
             };
         };
         if v < 0 && !bounded { st = checkStatement(st, true, curS); };
@@ -4480,14 +4660,16 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
         at = indexIn(&names, &fname);
         if at < 0 || at >= size(defined) { return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), " lacks the function "), fname)); };
         d = get(defined, at);
-        params = wrapperParams(st, &tf, &d);
-        st = traitCheckWrapper(st, tname, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
-        valueNode = st.nid;
-        wrapperName = nameText(&st.nodes, st.n);
-        st = checkFunctionDef(st, true, wrapperName, st.n, valueNode);
-        if st.status != 0 { return st; };
-        checks.push(st.nid);
-        for t in &st.te.types { types.push(t); };
+        if !traitMethodIsAsync(&st, tname, &fname) {
+            params = wrapperParams(st, &tf, &d);
+            st = traitCheckWrapper(st, tname, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
+            valueNode = st.nid;
+            wrapperName = nameText(&st.nodes, st.n);
+            st = checkFunctionDef(st, true, wrapperName, st.n, valueNode);
+            if st.status != 0 { return st; };
+            checks.push(st.nid);
+            for t in &st.te.types { types.push(t); };
+        };
     };
     return St { outs: checks, te: TE { node: 0 - 1, types: types }, ..st };
 };
@@ -4647,9 +4829,11 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
         at = indexIn(&names, &fname);
         if at < 0 || at >= size(parts.defined) { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), fname)); };
         d = get(parts.defined, at);
-        params = wrapperParams(st, &tf, &d);
-        st = traitCheckWrapper(st, traitSpec, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
-        parts.wrapperOf.push(implFunctionName(typeName, traitSpec, &fname)); parts.wrapperValues.push(st.nid); parts.wrapperNames.push(nameText(&st.nodes, st.n));
+        if !traitMethodIsAsync(&st, tname, &fname) {
+            params = wrapperParams(st, &tf, &d);
+            st = traitCheckWrapper(st, traitSpec, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
+            parts.wrapperOf.push(implFunctionName(typeName, traitSpec, &fname)); parts.wrapperValues.push(st.nid); parts.wrapperNames.push(nameText(&st.nodes, st.n));
+        };
     };
     return St { boundedParts: parts, ..st };
 };
@@ -4681,6 +4865,16 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
             if st.status != 0 { return st; };
             tm = templateOf(st, get(parts.values, i), bounds, boundsNode, &fs, get(parts.defined, i).sigNode);
             part = implFunctionPart(&name);
+            if size(tname.bytes) > 0 {
+                isAsyncBm = isAsyncDecl(&st, &name);
+                expectAsyncBm = traitMethodIsAsync(&st, tname, &part);
+                if expectAsyncBm && !isAsyncBm {
+                    return typeError(st, catStrings(catStrings("impl of ", clone(*tname)), catStrings("::", catStrings(clone(part), " must be async fn"))));
+                };
+                if !expectAsyncBm && isAsyncBm {
+                    return typeError(st, catStrings(catStrings(clone(*tname), "::"), catStrings(clone(part), " is not an async fn in its trait")));
+                };
+            };
             st.defState.fnOwnerName.insert(clone(name), clone(typeName));
             if size(tname.bytes) > 0 {
                 st.defState.traitImplFns.insert(clone(name));
@@ -4778,6 +4972,10 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     st = checkFunction(st, name, clone(fs), tm.ins, tm.outs, tm.term, tm.body);
     if stub { st = St { inTrait: false, ..st }; };
     if st.status != 0 { return st; };
+    if isAsyncDecl(&st, name) || templateUsesAsyncTrait(&st, &tm) {
+        // Elaborator-time specialized at each concrete call site; do not emit a polymorphic BoundedDef.
+        return St { defChecking: outerDefChecking, impls: impls, implArgs: implArgs, assoc: assoc, fns: fns, refResultNames: refResultNames, refResultParams: refResultParams, refResultFroms: refResultFroms, packBounds: outerPackBounds, ..st };
+    };
     parts = clone(st.outs);
     bodyTypes = clone(st.te.types);
     from = clone(st.names);
@@ -4822,7 +5020,12 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         for q in &fs.ptys { st = substTraitArgs(st, &params, args, q); st = substSelfAs(st, "Self", pty, st.ty); ptys.push(st.ty); };
         st = substTraitArgs(st, &params, args, fs.rty);
         st = substSelfAs(st, "Self", pty, st.ty);
-        boundSig = FnSig { params: clone(fs.params), ptys: ptys, rty: st.ty, sizes: clone(fs.sizes), types: clone(fs.types), writes: clone(fs.writes), froms: clone(fs.froms) };
+        boundRetTy = st.ty;
+        if traitMethodIsAsync(&st, tname, &fname) {
+            st = namedTy(st, "$AsyncFuture", [boundRetTy]);
+            boundRetTy = st.ty;
+        };
+        boundSig = FnSig { params: clone(fs.params), ptys: ptys, rty: boundRetTy, sizes: clone(fs.sizes), types: clone(fs.types), writes: clone(fs.writes), froms: clone(fs.froms) };
         st = fnTypeOf(st, &boundSig);
         fty = st.ty;
         bname = implFunctionName(&owner, &traitSpec, &fname);
