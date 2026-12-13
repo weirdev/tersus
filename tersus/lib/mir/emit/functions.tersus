@@ -1,5 +1,5 @@
 import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, externSymbolOf, functionSymbolIn, hasInt, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
-import mir::emit::values { Gen, blockLabel, constructorG, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
+import mir::emit::values { ConstPool, Gen, blockLabel, constructorG, copyWords, dataBase, emit, emptyConstPool, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, newGenWithPool, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -333,8 +333,8 @@ fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
 };
 
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
-fn emitBody(cx: &Ctx, entry: Bool, f: &Function) -> Gen ~ {
-    g = newGen(f.name);
+fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen ~ {
+    g = newGenWithPool(f.name, pool);
     if size(f.blocks) = 0 { return g; };
     span = localSpan(&f.locals);
     bspan = blockSpan(&f.blocks);
@@ -466,15 +466,17 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function) -> Gen ~ {
     return g;
 };
 
+fn emitBody(cx: &Ctx, entry: Bool, f: &Function) -> Gen ~ {
+    return emitBodyWithPool(cx, entry, f, emptyConstPool());
+};
+
 // The function around its blocks
 
 // What a function is as text: its lines, and the types its code makes a function for (the newest first), or why there is none
-struct FnOut { pub ok: Bool, pub error: String, pub lines: List<String>, pub types: List<Type> };
-
-impl Clone for FnOut { };
+struct FnOut { pub ok: Bool, pub error: String, pub lines: List<String>, pub types: List<Type>, pub constPool: ConstPool };
 
 fn failedFn(message: &String) -> FnOut [{ }] [{ }] {
-    return FnOut { ok: false, error: clone(message), lines: noStrings(), types: noTypes() };
+    return FnOut { ok: false, error: clone(message), lines: noStrings(), types: noTypes(), constPool: emptyConstPool() };
 };
 
 // What a local takes in the frame: a word, or for a value held inline all the words it is made of
@@ -505,7 +507,7 @@ fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
         ret = r.text;
     };
     line = "declare ".then(ret).then(" ").then(mangleFnSymbol(&cx.defs, f)).then("(").then(joinWith(", ", ptexts)).then(")");
-    p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: "", lines: p4t0, types: noTypes() };
+    p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: "", lines: p4t0, types: noTypes(), constPool: emptyConstPool() };
 };
 
 fn isAllocatorRefType(cx: &Ctx, t: &Type) -> Bool ~ {
@@ -574,7 +576,7 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
                 };
                 if rv is Rvalue::ListOp {
                     op = (rv as Rvalue::ListOp).op;
-                    if op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::ArgByte || op is MirIntrinsic::PathByte || op is MirIntrinsic::FileLoad || op is MirIntrinsic::FileByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::FileStore
+                    if op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::ArgByte || op is MirIntrinsic::PathByte || op is MirIntrinsic::FileLoad || op is MirIntrinsic::FileByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::FileStore || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes
                         || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy
                         || syscallArity(op) > 0 || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawStoreByte
                         || op is MirIntrinsic::PushMut || op is MirIntrinsic::SetMut || op is MirIntrinsic::PopMut || op is MirIntrinsic::Replace
@@ -609,7 +611,7 @@ fn fnUsesRefAddr(f: &Function) -> Bool ~ {
     return false;
 };
 
-fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~ {
+fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: ConstPool, inlineGlobals: Bool) -> FnOut ~ {
     prefix = "In ".then(f.name).then(": ");
     ptexts = noStrings();
     for p in f.params {
@@ -643,7 +645,7 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
         if !r.ok { return failedFn(prefix.then(r.text)); };
         localTexts.push(r.text);
     };
-    body = emitBody(cx, entry, f);
+    body = emitBodyWithPool(cx, entry, f, pool);
     if size(body.error.bytes) > 0 { return failedFn(prefix.then(body.error)); };
     // a parameter that is lent and held inline is the caller's words, which the function reads where they are: it has no room of its own
     directRet = returnsSret && returnSlotDirect(entry, f);
@@ -708,7 +710,9 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
     linkage = if hasExport { "define " } else { "define internal " };
     header = linkage.then(returnType).then(" ").then(symbol).then("(").then(joinWith(", ", params)).then(") ").then(fnAttrs).then(" {");
     lines = noStrings();
-    for l in body.globals { lines.push(clone(l)); };
+    if inlineGlobals {
+        for l in body.globals { lines.push(clone(l)); };
+    };
     lines.push(header);
     lines.push("entry:");
     j = 0;
@@ -759,5 +763,9 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~
         m = m - 1;
         newest.push(clone(get(body.types, m)));
     };
-    return FnOut { ok: true, error: "", lines: lines, types: newest };
+    return FnOut { ok: true, error: "", lines: lines, types: newest, constPool: body.constPool };
+};
+
+fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~ {
+    return emitFunctionWithPool(cx, entry, symbol, f, emptyConstPool(), true);
 };
