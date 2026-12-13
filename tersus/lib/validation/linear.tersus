@@ -1,31 +1,35 @@
 import validation::context { canonicalContext, canonicalFacts, integerValueIn };
-import validation::differences { safeBoundSum, safeProduct, semanticFacts };
-import validation::model { ApplicationTerm, IntegerLookup, Joined, LinFact, LinPivot, LinTerm, SumResult, ValidatorContext };
+import validation::differences { semanticFacts };
+import validation::model { ApplicationTerm, IntegerLookup, Joined, LinFact, LinPivot, LinTerm, ValInt, ValidatorContext };
 import validation::relations { canonicalIn, containsValue, hasEquality, leastClasses };
+import validation::valint { viAdd, viEq, viFloorDiv, viFloorMod, viGcd, viGe, viGt, viIsNeg, viIsPos, viIsZero, viLimbCount, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
 
-
-
-fn linCoeff(terms: &List<LinTerm>, term: Int) -> Int {
+fn linCoeff(terms: &List<LinTerm>, term: Int) -> ValInt {
     for tPosition in 0..size(terms) {
         t = get(terms, tPosition);
-        if t.term = term { return t.coeff; };
+        if t.term = term { return clone(t.coeff); };
     };
-    return 0;
+    return viZero();
 };
 
 // The terms with coeff added to term's: the position of a term already
 // there is kept, a sum of zero drops it, and a new term goes at the end.
-// (it takes the list, so the common cases write one cell or push one)
-fn linAddTerm(terms: List<LinTerm>, term: Int, coeff: Int) -> List<LinTerm> {
-    if coeff = 0 { return terms; };
+fn linAddTerm(terms: List<LinTerm>, term: Int, coeff: &ValInt) -> List<LinTerm> {
+    if viIsZero(coeff) { return terms; };
     for tPosition in 0..size(terms) {
         t = get(terms, tPosition);
         if t.term = term {
-            if t.coeff + coeff = 0 { return linDropTerm(terms, term); };
-            terms.set(tPosition, LinTerm { term: term, coeff: t.coeff + coeff }); return terms;
+            sum = viAdd(&t.coeff, coeff);
+            if viIsZero(&sum) { return linDropTerm(terms, term); };
+            terms.set(tPosition, LinTerm { term: term, coeff: sum }); return terms;
         };
     };
-    terms.push(LinTerm { term: term, coeff: coeff }); return terms;
+    terms.push(LinTerm { term: term, coeff: clone(coeff) }); return terms;
+};
+
+fn linAddSmall(terms: List<LinTerm>, term: Int, coeff: Int) -> List<LinTerm> {
+    c = viSmall(coeff);
+    return linAddTerm(terms, term, &c);
 };
 
 fn linDropTerm(terms: List<LinTerm>, term: Int) -> List<LinTerm> {
@@ -37,154 +41,130 @@ fn linDropTerm(terms: List<LinTerm>, term: Int) -> List<LinTerm> {
     return result;
 };
 
-fn linScale(terms: &List<LinTerm>, factor: Int) -> List<LinTerm> {
+fn linScale(terms: &List<LinTerm>, factor: &ValInt) -> List<LinTerm> {
     result = [];
-    for t in terms { result.push(LinTerm { term: t.term, coeff: t.coeff * factor }); };
+    for t in terms { result.push(LinTerm { term: t.term, coeff: viMul(&t.coeff, factor) }); };
     return result;
-};
-
-fn linGcdStep(x: Int, y: Int) -> Int [{ affirm x >= 0; affirm y >= 0; }] [{ }] shrinks y {
-    if y = 0 { return x; };
-    return linGcdStep(y, x % y);
-};
-
-fn linGcd(a: Int, b: Int) -> Int {
-    x = a;
-    if x < 0 { x = 0 - x; };
-    y = b;
-    if y < 0 { y = 0 - y; };
-    return linGcdStep(x, y);
-};
-
-fn linFloorDiv(a: Int, g: Int) -> Int {
-    if g = 0 { return a; };
-    // (/ is floor division, as the division facts say it is)
-    return a / g;
 };
 
 // Over integers a fact may be divided through by the gcd of its
 // coefficients, rounding the bound down: 2i - 2j <= 1 is i - j <= 0.
 fn linNormalize(fact: &LinFact) -> LinFact {
-    g = 0;
-    for t in fact.terms { g = linGcd(g, t.coeff); };
-    if g <= 1 { return clone(fact); };
+    g = viZero();
+    for t in fact.terms { g = viGcd(&g, &t.coeff); };
+    one = viOne();
+    if !viGt(&g, &one) { return clone(fact); };
     terms = [];
-    for t in fact.terms { terms.push(LinTerm { term: t.term, coeff: t.coeff / g }); };
-    return LinFact { terms: terms, bound: linFloorDiv(fact.bound, g) };
+    for t in fact.terms { terms.push(LinTerm { term: t.term, coeff: viFloorDiv(&t.coeff, &g) }); };
+    return LinFact { terms: terms, bound: viFloorDiv(&fact.bound, &g) };
 };
 
-fn linCombine(a: &LinFact, scaleA: Int, b: &LinFact, scaleB: Int) -> LinFact {
-    // The reference reasons over mathematical integers; a running
-    // program cannot. A combination whose bound (or a coefficient) is
-    // not representable is dropped, by returning a fact that says
-    // nothing: 0 <= the greatest integer.
-    boundA = safeProduct(scaleA, a.bound);
-    if boundA is SumResult::Overflow { return LinFact { terms: [], bound: 9223372036854775807 }; };
-    boundB = safeProduct(scaleB, b.bound);
-    if boundB is SumResult::Overflow { return LinFact { terms: [], bound: 9223372036854775807 }; };
-    bound = safeBoundSum((boundA as SumResult::Sum).value, (boundB as SumResult::Sum).value);
-    if bound is SumResult::Overflow { return LinFact { terms: [], bound: 9223372036854775807 }; };
+fn linCombine(a: &LinFact, scaleA: &ValInt, b: &LinFact, scaleB: &ValInt) -> LinFact {
+    boundA = viMul(scaleA, &a.bound);
+    boundB = viMul(scaleB, &b.bound);
+    bound = viAdd(&boundA, &boundB);
+    // Guard against pathological exponential coefficient blowup (>960 bits) during elimination:
+    // returning trivial `0 <= 1` is sound and drops only the over-large combination.
+    if viLimbCount(&bound) > 32 { return LinFact { terms: [], bound: viOne() }; };
     terms = [];
     for tPosition in 0..size(a.terms) {
         t = get(a.terms, tPosition);
-        p = safeProduct(t.coeff, scaleA);
-        if p is SumResult::Overflow { return LinFact { terms: [], bound: 9223372036854775807 }; };
-        terms = linAddTerm(terms, t.term, (p as SumResult::Sum).value);
+        p = viMul(&t.coeff, scaleA);
+        if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
+        terms = linAddTerm(terms, t.term, &p);
     };
     for tPosition in 0..size(b.terms) {
         t = get(b.terms, tPosition);
-        p = safeProduct(t.coeff, scaleB);
-        if p is SumResult::Overflow { return LinFact { terms: [], bound: 9223372036854775807 }; };
-        terms = linAddTerm(terms, t.term, (p as SumResult::Sum).value);
+        p = viMul(&t.coeff, scaleB);
+        if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
+        terms = linAddTerm(terms, t.term, &p);
     };
-    return linNormalize(LinFact { terms: terms, bound: (bound as SumResult::Sum).value });
+    combined = LinFact { terms: terms, bound: bound };
+    return linNormalize(&combined);
 };
 
-fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: Int) -> LinFact {
-    terms = linAddTerm([], t1, c1);
-    terms = linAddTerm(terms, t2, c2);
+fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: ValInt) -> LinFact {
+    terms = linAddSmall([], t1, c1);
+    terms = linAddSmall(terms, t2, c2);
     return LinFact { terms: terms, bound: bound };
 };
 
 fn linFacts(context: &ValidatorContext) -> List<LinFact> {
     valueClasses = leastClasses(semanticFacts(context.equalities, context.applications, context.constants));
     facts = [];
+    one = viOne();
     for orderPosition in 0..size(context.orders) {
         order = get(context.orders, orderPosition);
-        bound = 0;
-        if order.strict { bound = -1; };
+        bound = viZero();
+        if order.strict { bound = viNegOne(); };
         facts.push(linFact2(order.smaller, 1, order.greater, -1, bound));
     };
     for dPosition in 0..size(context.differences) {
         d = get(context.differences, dPosition);
-        facts.push(linFact2(d.left, 1, d.right, -1, d.bound));
+        facts.push(linFact2(d.left, 1, d.right, -1, clone(d.bound)));
     };
     for ePosition in 0..size(context.equalities) {
         e = get(context.equalities, ePosition);
-        facts.push(linFact2(e.left, 1, e.right, -1, 0));
-        facts.push(linFact2(e.left, -1, e.right, 1, 0));
+        facts.push(linFact2(e.left, 1, e.right, -1, viZero()));
+        facts.push(linFact2(e.left, -1, e.right, 1, viZero()));
     };
     for cPosition in 0..size(context.constants) {
         c = get(context.constants, cPosition);
         if c.kind = 0 {
-            facts.push(linFact2(c.id, 1, c.id, 0, c.value));
-            // (the least integer has no negation a program can write;
-            // the fact it would give, that the term is at least that
-            // integer, says nothing, so it is left out)
-            if c.value > -9223372036854775807 - 1 {
-                facts.push(linFact2(c.id, -1, c.id, 0, 0 - c.value));
-            };
+            facts.push(linFact2(c.id, 1, c.id, 0, clone(c.value)));
+            facts.push(linFact2(c.id, -1, c.id, 0, viNeg(&c.value)));
         };
     };
     for appPosition in 0..size(context.applications) {
         app = get(context.applications, appPosition);
         if app.function = -13 {
             if size(app.arguments) = 1 {
-                facts.push(linFact2(app.id, -1, app.id, 0, 0));
+                facts.push(linFact2(app.id, -1, app.id, 0, viZero()));
             };
         };
         if size(app.arguments) = 2 {
             a = get(app.arguments, 0);
             b = get(app.arguments, 1);
             if app.function = -1 {
-                t = linAddTerm([], app.id, 1);
-                t = linAddTerm(t, a, -1);
-                t = linAddTerm(t, b, -1);
-                facts.push(LinFact { terms: t, bound: 0 });
-                t = linAddTerm([], app.id, -1);
-                t = linAddTerm(t, a, 1);
-                t = linAddTerm(t, b, 1);
-                facts.push(LinFact { terms: t, bound: 0 });
+                t = linAddSmall([], app.id, 1);
+                t = linAddSmall(t, a, -1);
+                t = linAddSmall(t, b, -1);
+                facts.push(LinFact { terms: t, bound: viZero() });
+                t = linAddSmall([], app.id, -1);
+                t = linAddSmall(t, a, 1);
+                t = linAddSmall(t, b, 1);
+                facts.push(LinFact { terms: t, bound: viZero() });
             };
             if app.function = -2 {
-                t = linAddTerm([], app.id, 1);
-                t = linAddTerm(t, a, -1);
-                t = linAddTerm(t, b, 1);
-                facts.push(LinFact { terms: t, bound: 0 });
-                t = linAddTerm([], app.id, -1);
-                t = linAddTerm(t, a, 1);
-                t = linAddTerm(t, b, -1);
-                facts.push(LinFact { terms: t, bound: 0 });
+                t = linAddSmall([], app.id, 1);
+                t = linAddSmall(t, a, -1);
+                t = linAddSmall(t, b, 1);
+                facts.push(LinFact { terms: t, bound: viZero() });
+                t = linAddSmall([], app.id, -1);
+                t = linAddSmall(t, a, 1);
+                t = linAddSmall(t, b, -1);
+                facts.push(LinFact { terms: t, bound: viZero() });
             };
             if app.function = -4 {
                 bv = integerValueIn(valueClasses, context.constants, b);
                 if bv is IntegerLookup::Found {
                     divisor = (bv as IntegerLookup::Found).value;
-                    if divisor > 0 {
-                        t = linAddTerm([], app.id, divisor);
-                        t = linAddTerm(t, a, -1);
-                        facts.push(LinFact { terms: t, bound: 0 });
-                        t = linAddTerm([], a, 1);
-                        t = linAddTerm(t, app.id, 0 - divisor);
-                        facts.push(LinFact { terms: t, bound: divisor - 1 });
+                    negDiv = viNeg(&divisor);
+                    if viIsPos(&divisor) {
+                        t = linAddTerm([], app.id, &divisor);
+                        t = linAddSmall(t, a, -1);
+                        facts.push(LinFact { terms: t, bound: viZero() });
+                        t = linAddSmall([], a, 1);
+                        t = linAddTerm(t, app.id, &negDiv);
+                        facts.push(LinFact { terms: t, bound: viSub(&divisor, &one) });
                     };
-                    if divisor < 0 {
-                        t = linAddTerm([], app.id, divisor);
-                        t = linAddTerm(t, a, -1);
-                        facts.push(LinFact { terms: t, bound: 0 - divisor - 1 });
-                        t = linAddTerm([], a, 1);
-                        t = linAddTerm(t, app.id, 0 - divisor);
-                        facts.push(LinFact { terms: t, bound: 0 });
+                    if viIsNeg(&divisor) {
+                        t = linAddTerm([], app.id, &divisor);
+                        t = linAddSmall(t, a, -1);
+                        facts.push(LinFact { terms: t, bound: viSub(&negDiv, &one) });
+                        t = linAddSmall([], a, 1);
+                        t = linAddTerm(t, app.id, &negDiv);
+                        facts.push(LinFact { terms: t, bound: viZero() });
                     };
                 };
             };
@@ -192,34 +172,35 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                 bv = integerValueIn(valueClasses, context.constants, b);
                 if bv is IntegerLookup::Found {
                     divisor = (bv as IntegerLookup::Found).value;
-                    if divisor > 0 {
-                        facts.push(linFact2(app.id, 1, app.id, 0, divisor - 1));
-                        facts.push(linFact2(app.id, -1, app.id, 0, 0));
+                    negDiv = viNeg(&divisor);
+                    if viIsPos(&divisor) {
+                        facts.push(linFact2(app.id, 1, app.id, 0, viSub(&divisor, &one)));
+                        facts.push(linFact2(app.id, -1, app.id, 0, viZero()));
                     };
-                    if divisor < 0 {
-                        facts.push(linFact2(app.id, 1, app.id, 0, 0));
-                        facts.push(linFact2(app.id, -1, app.id, 0, 0 - divisor - 1));
+                    if viIsNeg(&divisor) {
+                        facts.push(linFact2(app.id, 1, app.id, 0, viZero()));
+                        facts.push(linFact2(app.id, -1, app.id, 0, viSub(&negDiv, &one)));
                     };
-                    if divisor != 0 {
+                    if !viIsZero(&divisor) {
                         for otherPosition in 0..size(context.applications) {
                             other = get(context.applications, otherPosition);
                             if other.function = -4 {
                                 if size(other.arguments) = 2 {
                                     if hasEquality(context.equalities, get(other.arguments, 0), a) {
                                         if hasEquality(context.equalities, get(other.arguments, 1), b) {
-                                            t = linAddTerm([], a, 1);
-                                            t = linAddTerm(t, other.id, 0 - divisor);
-                                            t = linAddTerm(t, app.id, -1);
-                                            facts.push(LinFact { terms: t, bound: 0 });
-                                            t = linAddTerm([], a, -1);
-                                            t = linAddTerm(t, other.id, divisor);
-                                            t = linAddTerm(t, app.id, 1);
-                                            facts.push(LinFact { terms: t, bound: 0 });
+                                            t = linAddSmall([], a, 1);
+                                            t = linAddTerm(t, other.id, &negDiv);
+                                            t = linAddSmall(t, app.id, -1);
+                                            facts.push(LinFact { terms: t, bound: viZero() });
+                                            t = linAddSmall([], a, -1);
+                                            t = linAddTerm(t, other.id, &divisor);
+                                            t = linAddSmall(t, app.id, 1);
+                                            facts.push(LinFact { terms: t, bound: viZero() });
                                         };
                                     };
                                 };
                             };
-                            if divisor > 0 {
+                            if viIsPos(&divisor) {
                                 if other.function = -5 {
                                     if size(other.arguments) = 2 {
                                         if hasEquality(context.equalities, get(other.arguments, 1), b) {
@@ -237,29 +218,30 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                                                                         if size(modY.arguments) = 2 {
                                                                             if hasEquality(context.equalities, get(modY.arguments, 0), ry) {
                                                                                 if hasEquality(context.equalities, get(modY.arguments, 1), b) {
-                                                                                    t = linAddTerm([], app.id, 1);
-                                                                                    t = linAddTerm(t, other.id, -1);
-                                                                                    t = linAddTerm(t, modY.id, -1);
-                                                                                    facts.push(LinFact { terms: t, bound: 0 });
-                                                                                    t = linAddTerm([], app.id, -1);
-                                                                                    t = linAddTerm(t, other.id, 1);
-                                                                                    t = linAddTerm(t, modY.id, 1);
-                                                                                    facts.push(LinFact { terms: t, bound: divisor });
+                                                                                    t = linAddSmall([], app.id, 1);
+                                                                                    t = linAddSmall(t, other.id, -1);
+                                                                                    t = linAddSmall(t, modY.id, -1);
+                                                                                    facts.push(LinFact { terms: t, bound: viZero() });
+                                                                                    t = linAddSmall([], app.id, -1);
+                                                                                    t = linAddSmall(t, other.id, 1);
+                                                                                    t = linAddSmall(t, modY.id, 1);
+                                                                                    facts.push(LinFact { terms: t, bound: clone(divisor) });
                                                                                     kvx = integerValueIn(valueClasses, context.constants, other.id);
                                                                                     kvy = integerValueIn(valueClasses, context.constants, modY.id);
                                                                                     if kvx is IntegerLookup::Found {
                                                                                         if kvy is IntegerLookup::Found {
-                                                                                            if (kvx as IntegerLookup::Found).value + (kvy as IntegerLookup::Found).value >= divisor {
-                                                                                                t = linAddTerm([], app.id, 1);
-                                                                                                t = linAddTerm(t, other.id, -1);
-                                                                                                t = linAddTerm(t, modY.id, -1);
-                                                                                                facts.push(LinFact { terms: t, bound: 0 - divisor });
+                                                                                            sumKv = viAdd((kvx as IntegerLookup::Found).value, (kvy as IntegerLookup::Found).value);
+                                                                                            if viGe(&sumKv, &divisor) {
+                                                                                                t = linAddSmall([], app.id, 1);
+                                                                                                t = linAddSmall(t, other.id, -1);
+                                                                                                t = linAddSmall(t, modY.id, -1);
+                                                                                                facts.push(LinFact { terms: t, bound: clone(negDiv) });
                                                                                             };
-                                                                                            if (kvx as IntegerLookup::Found).value + (kvy as IntegerLookup::Found).value < divisor {
-                                                                                                t = linAddTerm([], app.id, -1);
-                                                                                                t = linAddTerm(t, other.id, 1);
-                                                                                                t = linAddTerm(t, modY.id, 1);
-                                                                                                facts.push(LinFact { terms: t, bound: 0 });
+                                                                                            if viLt(&sumKv, &divisor) {
+                                                                                                t = linAddSmall([], app.id, -1);
+                                                                                                t = linAddSmall(t, other.id, 1);
+                                                                                                t = linAddSmall(t, modY.id, 1);
+                                                                                                facts.push(LinFact { terms: t, bound: viZero() });
                                                                                             };
                                                                                         };
                                                                                     };
@@ -277,29 +259,30 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                                                                         if size(modY.arguments) = 2 {
                                                                             if hasEquality(context.equalities, get(modY.arguments, 0), ry) {
                                                                                 if hasEquality(context.equalities, get(modY.arguments, 1), b) {
-                                                                                    t = linAddTerm([], app.id, 1);
-                                                                                    t = linAddTerm(t, other.id, -1);
-                                                                                    t = linAddTerm(t, modY.id, -1);
-                                                                                    facts.push(LinFact { terms: t, bound: 0 });
-                                                                                    t = linAddTerm([], app.id, -1);
-                                                                                    t = linAddTerm(t, other.id, 1);
-                                                                                    t = linAddTerm(t, modY.id, 1);
-                                                                                    facts.push(LinFact { terms: t, bound: divisor });
+                                                                                    t = linAddSmall([], app.id, 1);
+                                                                                    t = linAddSmall(t, other.id, -1);
+                                                                                    t = linAddSmall(t, modY.id, -1);
+                                                                                    facts.push(LinFact { terms: t, bound: viZero() });
+                                                                                    t = linAddSmall([], app.id, -1);
+                                                                                    t = linAddSmall(t, other.id, 1);
+                                                                                    t = linAddSmall(t, modY.id, 1);
+                                                                                    facts.push(LinFact { terms: t, bound: clone(divisor) });
                                                                                     kvx = integerValueIn(valueClasses, context.constants, other.id);
                                                                                     kvy = integerValueIn(valueClasses, context.constants, modY.id);
                                                                                     if kvx is IntegerLookup::Found {
                                                                                         if kvy is IntegerLookup::Found {
-                                                                                            if (kvx as IntegerLookup::Found).value + (kvy as IntegerLookup::Found).value >= divisor {
-                                                                                                t = linAddTerm([], app.id, 1);
-                                                                                                t = linAddTerm(t, other.id, -1);
-                                                                                                t = linAddTerm(t, modY.id, -1);
-                                                                                                facts.push(LinFact { terms: t, bound: 0 - divisor });
+                                                                                            sumKv = viAdd((kvx as IntegerLookup::Found).value, (kvy as IntegerLookup::Found).value);
+                                                                                            if viGe(&sumKv, &divisor) {
+                                                                                                t = linAddSmall([], app.id, 1);
+                                                                                                t = linAddSmall(t, other.id, -1);
+                                                                                                t = linAddSmall(t, modY.id, -1);
+                                                                                                facts.push(LinFact { terms: t, bound: clone(negDiv) });
                                                                                             };
-                                                                                            if (kvx as IntegerLookup::Found).value + (kvy as IntegerLookup::Found).value < divisor {
-                                                                                                t = linAddTerm([], app.id, -1);
-                                                                                                t = linAddTerm(t, other.id, 1);
-                                                                                                t = linAddTerm(t, modY.id, 1);
-                                                                                                facts.push(LinFact { terms: t, bound: 0 });
+                                                                                            if viLt(&sumKv, &divisor) {
+                                                                                                t = linAddSmall([], app.id, -1);
+                                                                                                t = linAddSmall(t, other.id, 1);
+                                                                                                t = linAddSmall(t, modY.id, 1);
+                                                                                                facts.push(LinFact { terms: t, bound: viZero() });
                                                                                             };
                                                                                         };
                                                                                     };
@@ -317,14 +300,15 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                                                         if hasEquality(context.equalities, sumApp.id, a) {
                                                             kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 1));
                                                             if kv is IntegerLookup::Found {
-                                                                if (kv as IntegerLookup::Found).value % divisor = 0 {
+                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
+                                                                if viIsZero(&remKv) {
                                                                     if hasEquality(context.equalities, get(sumApp.arguments, 0), x) {
-                                                                        t = linAddTerm([], app.id, 1);
-                                                                        t = linAddTerm(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
-                                                                        t = linAddTerm([], app.id, -1);
-                                                                        t = linAddTerm(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
+                                                                        t = linAddSmall([], app.id, 1);
+                                                                        t = linAddSmall(t, other.id, -1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
+                                                                        t = linAddSmall([], app.id, -1);
+                                                                        t = linAddSmall(t, other.id, 1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
                                                                     };
                                                                 };
                                                             };
@@ -339,27 +323,29 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                                                         if hasEquality(context.equalities, sumApp.id, a) {
                                                             kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 1));
                                                             if kv is IntegerLookup::Found {
-                                                                if (kv as IntegerLookup::Found).value % divisor = 0 {
+                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
+                                                                if viIsZero(&remKv) {
                                                                     if hasEquality(context.equalities, get(sumApp.arguments, 0), x) {
-                                                                        t = linAddTerm([], app.id, 1);
-                                                                        t = linAddTerm(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
-                                                                        t = linAddTerm([], app.id, -1);
-                                                                        t = linAddTerm(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
+                                                                        t = linAddSmall([], app.id, 1);
+                                                                        t = linAddSmall(t, other.id, -1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
+                                                                        t = linAddSmall([], app.id, -1);
+                                                                        t = linAddSmall(t, other.id, 1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
                                                                     };
                                                                 };
                                                             };
                                                             kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 0));
                                                             if kv is IntegerLookup::Found {
-                                                                if (kv as IntegerLookup::Found).value % divisor = 0 {
+                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
+                                                                if viIsZero(&remKv) {
                                                                     if hasEquality(context.equalities, get(sumApp.arguments, 1), x) {
-                                                                        t = linAddTerm([], app.id, 1);
-                                                                        t = linAddTerm(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
-                                                                        t = linAddTerm([], app.id, -1);
-                                                                        t = linAddTerm(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: 0 });
+                                                                        t = linAddSmall([], app.id, 1);
+                                                                        t = linAddSmall(t, other.id, -1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
+                                                                        t = linAddSmall([], app.id, -1);
+                                                                        t = linAddSmall(t, other.id, 1);
+                                                                        facts.push(LinFact { terms: t, bound: viZero() });
                                                                     };
                                                                 };
                                                             };
@@ -379,22 +365,24 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                 av = integerValueIn(valueClasses, context.constants, a);
                 if av is IntegerLookup::Found {
                     c = (av as IntegerLookup::Found).value;
-                    t = linAddTerm([], app.id, 1);
-                    t = linAddTerm(t, b, 0 - c);
-                    facts.push(LinFact { terms: t, bound: 0 });
-                    t = linAddTerm([], app.id, -1);
-                    t = linAddTerm(t, b, c);
-                    facts.push(LinFact { terms: t, bound: 0 });
+                    negC = viNeg(&c);
+                    t = linAddSmall([], app.id, 1);
+                    t = linAddTerm(t, b, &negC);
+                    facts.push(LinFact { terms: t, bound: viZero() });
+                    t = linAddSmall([], app.id, -1);
+                    t = linAddTerm(t, b, &c);
+                    facts.push(LinFact { terms: t, bound: viZero() });
                 };
                 bv = integerValueIn(valueClasses, context.constants, b);
                 if bv is IntegerLookup::Found {
                     c = (bv as IntegerLookup::Found).value;
-                    t = linAddTerm([], app.id, 1);
-                    t = linAddTerm(t, a, 0 - c);
-                    facts.push(LinFact { terms: t, bound: 0 });
-                    t = linAddTerm([], app.id, -1);
-                    t = linAddTerm(t, a, c);
-                    facts.push(LinFact { terms: t, bound: 0 });
+                    negC = viNeg(&c);
+                    t = linAddSmall([], app.id, 1);
+                    t = linAddTerm(t, a, &negC);
+                    facts.push(LinFact { terms: t, bound: viZero() });
+                    t = linAddSmall([], app.id, -1);
+                    t = linAddTerm(t, a, &c);
+                    facts.push(LinFact { terms: t, bound: viZero() });
                 };
             };
         };
@@ -403,11 +391,12 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
 };
 
 fn linSameFact(a: &LinFact, b: &LinFact) -> Bool {
-    if a.bound != b.bound { return false; };
+    if !viEq(&a.bound, &b.bound) { return false; };
     if size(a.terms) != size(b.terms) { return false; };
     for tPosition in 0..size(a.terms) {
         t = get(a.terms, tPosition);
-        if linCoeff(b.terms, t.term) != t.coeff { return false; };
+        bc = linCoeff(b.terms, t.term);
+        if !viEq(&bc, &t.coeff) { return false; };
     };
     return true;
 };
@@ -451,34 +440,30 @@ fn linContradictionOrdered(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
         for fPosition in 0..size(current) {
             f = get(current, fPosition);
             c = linCoeff(f.terms, v);
-            if c > 0 { pos.push(LinPivot { fact: clone(f), coeff: c }); };
-            if c < 0 { neg.push(LinPivot { fact: clone(f), coeff: c }); };
-            if c = 0 { zero.push(clone(f)); };
+            if viIsPos(&c) { pos.push(LinPivot { fact: clone(f), coeff: c }); }
+            else if viIsNeg(&c) { neg.push(LinPivot { fact: clone(f), coeff: c }); }
+            else { zero.push(clone(f)); };
         };
         next = zero;
         for fPosition in 0..size(pos) {
             f = get(pos, fPosition);
             for gPosition in 0..size(neg) {
                 g = get(neg, gPosition);
-                next.push(linCombine(f.fact, 0 - g.coeff, g.fact, f.coeff));
+                negG = viNeg(&g.coeff);
+                next.push(linCombine(&f.fact, &negG, &g.fact, &f.coeff));
             };
         };
         current = next;
         for fPosition in 0..size(current) {
             f = get(current, fPosition);
             if size(f.terms) = 0 {
-                if f.bound < 0 { return true; };
+                if viIsNeg(&f.bound) { return true; };
             };
         };
     };
     return false;
 };
 
-// The same elimination, but each round first removes the variable whose
-// positive and negative facts combine into the fewest new facts. The order
-// matters to the integer reasoning: a variable that appears only in the
-// identity of a scaled term carries a divisibility constraint, and removing
-// it first would lose that constraint, so both orders are tried.
 fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
     if linContradictionOrdered(facts, vars) { return true; };
     current = clone(facts);
@@ -495,8 +480,8 @@ fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
             for fPosition in 0..size(current) {
                 f = get(current, fPosition);
                 c = linCoeff(f.terms, v);
-                if c > 0 { posCount = posCount + 1; };
-                if c < 0 { negCount = negCount + 1; };
+                if viIsPos(&c) { posCount = posCount + 1; };
+                if viIsNeg(&c) { negCount = negCount + 1; };
             };
             if posCount + negCount > 0 {
                 cost = posCount * negCount;
@@ -515,23 +500,24 @@ fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
         for fPosition in 0..size(current) {
             f = get(current, fPosition);
             c = linCoeff(f.terms, v);
-            if c > 0 { pos.push(LinPivot { fact: clone(f), coeff: c }); };
-            if c < 0 { neg.push(LinPivot { fact: clone(f), coeff: c }); };
-            if c = 0 { zero.push(clone(f)); };
+            if viIsPos(&c) { pos.push(LinPivot { fact: clone(f), coeff: c }); }
+            else if viIsNeg(&c) { neg.push(LinPivot { fact: clone(f), coeff: c }); }
+            else { zero.push(clone(f)); };
         };
         next = zero;
         for fPosition in 0..size(pos) {
             f = get(pos, fPosition);
             for gPosition in 0..size(neg) {
                 g = get(neg, gPosition);
-                next.push(linCombine(f.fact, 0 - g.coeff, g.fact, f.coeff));
+                negG = viNeg(&g.coeff);
+                next.push(linCombine(&f.fact, &negG, &g.fact, &f.coeff));
             };
         };
         current = next;
         for fPosition in 0..size(current) {
             f = get(current, fPosition);
             if size(f.terms) = 0 {
-                if f.bound < 0 { return true; };
+                if viIsNeg(&f.bound) { return true; };
             };
         };
         nextVars = [];
@@ -541,9 +527,6 @@ fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
     return false;
 };
 
-// The relevant terms after a fact between a and b: each side joins when the
-// other is relevant (and not a constant, unless throughConstants); a fact
-// between two constants joins nothing when constantPairsApart
 fn joinRelevant(relevant: HashSet<Int>, constantIds: &HashSet<Int>, a: Int, b: Int, throughConstants: Bool, constantPairsApart: Bool) -> Joined {
     set = relevant;
     if constantPairsApart && constantIds.contains(a) && constantIds.contains(b) { return Joined { set: set, grew: false }; };
@@ -556,39 +539,34 @@ fn joinRelevant(relevant: HashSet<Int>, constantIds: &HashSet<Int>, a: Int, b: I
 };
 
 fn linearEntails(context: &ValidatorContext, left: Int, right: Int, bound: Int) -> Bool {
-    return linearEntailsIn(context, leastClasses(canonicalFacts(context)), left, right, bound);
+    b = viSmall(bound);
+    return linearEntailsInVal(context, leastClasses(canonicalFacts(context)), left, right, &b);
 };
 
-// The same, with the terms named by their classes under equalities the
-// context entails (the analysis's, which a caller with one has)
 fn linearEntailsIn(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: Int) -> Bool {
+    b = viSmall(bound);
+    return linearEntailsInVal(context, classes, left, right, &b);
+};
+
+fn linearEntailsInVal(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: &ValInt) -> Bool {
     canon = canonicalContext(context, classes);
     goalLeft = canonicalIn(classes, left);
     goalRight = canonicalIn(classes, right);
-    // (an order between two integer constants says nothing their values do
-    // not, and the chain of them would join every constant to the goal)
     constantIds = HashSet::new();
     for c in canon.constants { if c.kind = 0 { constantIds.insert(c.id); }; };
     wideTerms = linearRelevant(canon, constantIds, goalLeft, goalRight, true);
     wide = linearAttempt(canon, wideTerms, goalLeft, goalRight, bound);
     if wide != 2 { return wide = 1; };
-    // (past the budget, the facts are taken again without joining through a
-    // constant: x in 0 <= x brings every term with a bound into the goal's
-    // component, though only a contradiction there could bear on the goal)
     narrowTerms = linearRelevant(canon, constantIds, goalLeft, goalRight, false);
     if narrowTerms.size() >= wideTerms.size() { return false; };
     return linearAttempt(canon, narrowTerms, goalLeft, goalRight, bound) = 1;
 };
 
-// The terms in the goal's own component of the term graph: only the facts
-// over them can bear on it, and the rest would spend the variable budget.
-// A constant joins the terms it is tied to only when throughConstants.
 fn linearRelevant(canon: &ValidatorContext, constantIds: &HashSet<Int>, goalLeft: Int, goalRight: Int, throughConstants: Bool) -> HashSet<Int> {
     relevant = HashSet::new();
     relevant.insert(goalLeft);
     relevant.insert(goalRight);
     growing = true;
-    // (each round that grows the set adds a term of the context to it)
     for round in 0..2 * (size(canon.equalities) + size(canon.orders) + size(canon.differences)) + 2 * size(canon.applications) + 2 {
         if growing {
             Joined { set: relevant, grew: growing } = relevantRound(canon, constantIds, relevant, throughConstants);
@@ -612,8 +590,6 @@ fn relevantRound(canon: &ValidatorContext, constantIds: &HashSet<Int>, given: Ha
         Joined { set: relevant, grew: g } = joinRelevant(relevant, constantIds, get(canon.differences, fPosition).left, get(canon.differences, fPosition).right, throughConstants, true);
         if g { grew = true; };
     };
-    // (only arithmetic gives linear facts that join a term to its
-    // arguments: through a get, every element of a literal would join)
     for appPosition in 0..size(canon.applications) {
         Joined { set: relevant, grew: g } = joinApplication(relevant, constantIds, get(canon.applications, appPosition), throughConstants);
         if g { grew = true; };
@@ -637,7 +613,7 @@ fn joinApplication(given: HashSet<Int>, constantIds: &HashSet<Int>, app: &Applic
 
 // 1 when the facts over the relevant terms and the goal's negation are
 // contradictory, 0 when they are not, 2 when they are past the budget
-fn linearAttempt(canon: &ValidatorContext, relevant: &HashSet<Int>, goalLeft: Int, goalRight: Int, bound: Int) -> Int {
+fn linearAttempt(canon: &ValidatorContext, relevant: &HashSet<Int>, goalLeft: Int, goalRight: Int, bound: &ValInt) -> Int {
     kept = [];
     for f in linFacts(canon) {
         use = true;
@@ -645,7 +621,9 @@ fn linearAttempt(canon: &ValidatorContext, relevant: &HashSet<Int>, goalLeft: In
         if use { kept.push(clone(f)); };
     };
     facts = linDedup(kept);
-    facts.push(linFact2(goalLeft, -1, goalRight, 1, 0 - bound - 1));
+    negBound = viNeg(bound);
+    one = viOne();
+    facts.push(linFact2(goalLeft, -1, goalRight, 1, viSub(&negBound, &one)));
     if size(facts) > 160 { return 2; };
     vars = [];
     for fPosition in 0..size(facts) {

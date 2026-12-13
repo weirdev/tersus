@@ -1,0 +1,603 @@
+// Hybrid arbitrary-precision integer for the Tersus validator:
+// - Fast path: ValInt::Small holds any signed 64-bit Int with zero heap allocation.
+// - Fallback: ValInt::Big holds out-of-range integers in canonical little-endian base 2^30 limbs
+//   (no trailing zeros; values fitting in signed 64-bit Int are always canonicalized to Small).
+// Base 2^30 (1073741824) ensures limb*limb + limb + carry < 2^62, so all limb arithmetic
+// executes in plain signed 64-bit Int without overflow.
+
+import validation::model { BigInt, ValInt };
+
+struct MagDivMod {
+    pub q: List<Int>,
+    pub r: List<Int>,
+};
+
+impl Clone for MagDivMod { };
+
+struct ValIntParsed {
+    pub value: ValInt,
+    pub pos: Int,
+    pub digits: Bool,
+};
+
+fn viBase() -> Int [{ }] [{ affirm return = 1073741824; }] { return 1073741824; };
+fn viBase2() -> Int [{ }] [{ affirm return = 1152921504606846976; }] { return 1152921504606846976; };
+fn viI64Max() -> Int [{ }] [{ affirm return = 9223372036854775807; }] { return 9223372036854775807; };
+fn viI64Min() -> Int [{ }] [{ affirm return = -9223372036854775808; }] { return -9223372036854775808; };
+
+fn viSmall(v: Int) -> ValInt [{ }] [{ }] {
+    return ValInt::Small { v: v };
+};
+
+fn viZero() -> ValInt [{ }] [{ }] { return ValInt::Small { v: 0 }; };
+fn viOne() -> ValInt [{ }] [{ }] { return ValInt::Small { v: 1 }; };
+fn viNegOne() -> ValInt [{ }] [{ }] { return ValInt::Small { v: -1 }; };
+
+fn viIsSmall(x: &ValInt) -> Bool [{ }] [{ }] {
+    return x is ValInt::Small;
+};
+
+fn viAsSmall(x: &ValInt) -> Int [{ }] [{ }] {
+    if x is ValInt::Small { return (x as ValInt::Small).v; };
+    return 0;
+};
+
+fn viIsZero(x: &ValInt) -> Bool [{ }] [{ }] {
+    if x is ValInt::Small { return (x as ValInt::Small).v = 0; };
+    return false;
+};
+
+fn viIsNeg(x: &ValInt) -> Bool [{ }] [{ }] {
+    if x is ValInt::Small { return (x as ValInt::Small).v < 0; };
+    b = Box::unbox((x as ValInt::Big).big);
+    return b.neg;
+};
+
+fn viIsPos(x: &ValInt) -> Bool [{ }] [{ }] {
+    if x is ValInt::Small { return (x as ValInt::Small).v > 0; };
+    b = Box::unbox((x as ValInt::Big).big);
+    return !b.neg;
+};
+
+fn viIsNonNeg(x: &ValInt) -> Bool [{ }] [{ }] {
+    return !viIsNeg(x);
+};
+
+fn viLimbCount(x: &ValInt) -> Int [{ }] [{ affirm return >= 0; }] {
+    if x is ValInt::Small { return 3; };
+    b = Box::unbox((x as ValInt::Big).big);
+    return size(b.limbs);
+};
+
+fn viTrim(limbs: List<Int>) -> List<Int> [{ }] [{ }] {
+    while size(limbs) > 0 [{ affirm size(limbs) >= 0; }] shrinks size(limbs) {
+        if get(limbs, size(limbs) - 1) != 0 { return limbs; };
+        limbs.pop();
+    };
+    return limbs;
+};
+
+fn viFromMag(neg: Bool, raw: List<Int>) -> ValInt [{ }] [{ }] {
+    limbs = viTrim(raw);
+    n = size(limbs);
+    if n = 0 { return ValInt::Small { v: 0 }; };
+    if n = 1 {
+        v = get(limbs, 0);
+        if neg { return ValInt::Small { v: 0 - v }; };
+        return ValInt::Small { v: v };
+    };
+    if n = 2 {
+        v = get(limbs, 0) + get(limbs, 1) * viBase();
+        if neg { return ValInt::Small { v: 0 - v }; };
+        return ValInt::Small { v: v };
+    };
+    if n = 3 {
+        l0 = get(limbs, 0);
+        l1 = get(limbs, 1);
+        l2 = get(limbs, 2);
+        if l2 < 8 {
+            v = l0 + l1 * viBase() + l2 * viBase2();
+            if neg { return ValInt::Small { v: 0 - v }; };
+            return ValInt::Small { v: v };
+        };
+        if neg && l2 = 8 && l1 = 0 && l0 = 0 {
+            return ValInt::Small { v: viI64Min() };
+        };
+    };
+    return ValInt::Big { big: Box::new(BigInt { neg: neg, limbs: limbs }) };
+};
+
+fn smallToBig(v: Int) -> BigInt [{ }] [{ }] {
+    if v = 0 { return BigInt { neg: false, limbs: [] }; };
+    if v = viI64Min() { return BigInt { neg: true, limbs: [0, 0, 8] }; };
+    neg = v < 0;
+    m = v;
+    if neg { m = 0 - m; };
+    limbs = [];
+    base = viBase();
+    while m > 0 [{ affirm m >= 0; }] shrinks m {
+        limbs.push(m % base);
+        m = m / base;
+    };
+    return BigInt { neg: neg, limbs: limbs };
+};
+
+fn viToBig(x: &ValInt) -> BigInt [{ }] [{ }] {
+    if x is ValInt::Small { return smallToBig((x as ValInt::Small).v); };
+    return clone(Box::unbox((x as ValInt::Big).big));
+};
+
+fn magCmp(a: &List<Int>, b: &List<Int>) -> Int [{ }] [{ }] {
+    na = size(a);
+    nb = size(b);
+    if na < nb { return -1; };
+    if na > nb { return 1; };
+    i = na;
+    while i > 0 [{ affirm i >= 0; affirm i <= na; affirm na = size(a); affirm na = size(b); }] shrinks i {
+        i = i - 1;
+        ai = get(a, i);
+        bi = get(b, i);
+        if ai < bi { return -1; };
+        if ai > bi { return 1; };
+    };
+    return 0;
+};
+
+fn magAdd(a: &List<Int>, b: &List<Int>) -> List<Int> [{ }] [{ }] {
+    na = size(a);
+    nb = size(b);
+    n = na;
+    if nb > n { n = nb; };
+    out = [];
+    carry = 0;
+    base = viBase();
+    for i in 0..n {
+        av = 0;
+        if i < na { av = get(a, i); };
+        bv = 0;
+        if i < nb { bv = get(b, i); };
+        s = av + bv + carry;
+        if s >= base {
+            out.push(s - base);
+            carry = 1;
+        } else {
+            out.push(s);
+            carry = 0;
+        };
+    };
+    if carry > 0 { out.push(carry); };
+    return out;
+};
+
+// Precondition: a >= b in magnitude
+fn magSub(a: &List<Int>, b: &List<Int>) -> List<Int> [{ }] [{ }] {
+    na = size(a);
+    nb = size(b);
+    out = [];
+    borrow = 0;
+    base = viBase();
+    for i in 0..na {
+        av = get(a, i);
+        bv = 0;
+        if i < nb { bv = get(b, i); };
+        d = av - bv - borrow;
+        if d < 0 {
+            out.push(d + base);
+            borrow = 1;
+        } else {
+            out.push(d);
+            borrow = 0;
+        };
+    };
+    return viTrim(out);
+};
+
+fn magMul(a: &List<Int>, b: &List<Int>) -> List<Int> [{ }] [{ }] {
+    na = size(a);
+    nb = size(b);
+    if na = 0 || nb = 0 { return []; };
+    total = na + nb;
+    out = [];
+    for k in 0..total { out.push(0); };
+    base = viBase();
+    i = 0;
+    while i < na [{ affirm i >= 0; affirm i <= na; affirm na = size(a); affirm nb = size(b); affirm total = na + nb; affirm size(out) = total; }] shrinks na - i {
+        ai = get(a, i);
+        carry = 0;
+        j = 0;
+        while j < nb [{ affirm j >= 0; affirm j <= nb; affirm i >= 0; affirm i < na; affirm na = size(a); affirm nb = size(b); affirm total = na + nb; affirm size(out) = total; }] shrinks nb - j {
+            idx = i + j;
+            cur = get(&out, idx) + ai * get(b, j) + carry;
+            out.set(idx, cur % base);
+            carry = cur / base;
+            j = j + 1;
+        };
+        if carry > 0 {
+            pos = i + nb;
+            while carry > 0 && pos < total [{ affirm pos >= 0; affirm pos <= total; affirm total = size(out); }] shrinks total - pos {
+                cur = get(&out, pos) + carry;
+                out.set(pos, cur % base);
+                carry = cur / base;
+                pos = pos + 1;
+            };
+        };
+        i = i + 1;
+    };
+    return viTrim(out);
+};
+
+fn magMulAddSmall(a: &List<Int>, mul: Int, add: Int) -> List<Int> [{ affirm mul >= 0; affirm add >= 0; }] [{ }] {
+    n = size(a);
+    out = [];
+    carry = add;
+    base = viBase();
+    for i in 0..n {
+        cur = get(a, i) * mul + carry;
+        out.push(cur % base);
+        carry = cur / base;
+    };
+    if carry > 0 {
+        while carry > 0 [{ affirm carry >= 0; }] shrinks carry {
+            out.push(carry % base);
+            carry = carry / base;
+        };
+    };
+    return viTrim(out);
+};
+
+fn magShiftAddBit(a: List<Int>, bit: Int) -> List<Int> [{ }] [{ }] {
+    n = size(a);
+    carry = bit;
+    base = viBase();
+    for i in 0..n {
+        cur = get(a, i) * 2 + carry;
+        if cur >= base {
+            a.set(i, cur - base);
+            carry = 1;
+        } else {
+            a.set(i, cur);
+            carry = 0;
+        };
+    };
+    if carry > 0 { a.push(carry); };
+    return viTrim(a);
+};
+
+fn magDivMod(a: &List<Int>, b: &List<Int>) -> MagDivMod [{ }] [{ }] {
+    if size(b) = 0 { return MagDivMod { q: [], r: [] }; };
+    cmp = magCmp(a, b);
+    if cmp < 0 { return MagDivMod { q: [], r: clone(a) }; };
+    if cmp = 0 { return MagDivMod { q: [1], r: [] }; };
+    na = size(a);
+    base = viBase();
+    // Fast single-limb division
+    if size(b) = 1 {
+        d = get(b, 0);
+        if d <= 0 { return MagDivMod { q: [], r: [] }; };
+        q = [];
+        for k in 0..na { q.push(0); };
+        rem = 0;
+        i = na;
+        while i > 0 [{ affirm i >= 0; affirm i <= na; affirm na = size(a); affirm na = size(q); }] shrinks i {
+            i = i - 1;
+            cur = rem * base + get(a, i);
+            q.set(i, cur / d);
+            rem = cur % d;
+        };
+        r = [];
+        if rem > 0 { r.push(rem); };
+        return MagDivMod { q: viTrim(q), r: r };
+    };
+    // General binary long division (exact, bounded by 30 * size(a) iterations)
+    q = [];
+    for k in 0..na { q.push(0); };
+    rem = [];
+    li = na;
+    while li > 0 [{ affirm li >= 0; affirm li <= na; affirm na = size(a); affirm na = size(q); }] shrinks li {
+        li = li - 1;
+        limb = get(a, li);
+        qLimb = 0;
+        for step in 0..30 {
+            bi = 29 - step;
+            bit = intrinsic::bitAnd(intrinsic::lshr(limb, bi), 1);
+            rem = magShiftAddBit(rem, bit);
+            if magCmp(&rem, b) >= 0 {
+                rem = magSub(&rem, b);
+                qLimb = qLimb + intrinsic::shl(1, bi);
+            };
+        };
+        q.set(li, qLimb);
+    };
+    return MagDivMod { q: viTrim(q), r: viTrim(rem) };
+};
+
+fn viEq(a: &ValInt, b: &ValInt) -> Bool [{ }] [{ }] {
+    if a is ValInt::Small && b is ValInt::Small {
+        return (a as ValInt::Small).v = (b as ValInt::Small).v;
+    };
+    if a is ValInt::Big && b is ValInt::Big {
+        ba = Box::unbox((a as ValInt::Big).big);
+        bb = Box::unbox((b as ValInt::Big).big);
+        if ba.neg != bb.neg { return false; };
+        return magCmp(&ba.limbs, &bb.limbs) = 0;
+    };
+    return false;
+};
+
+fn viCmp(a: &ValInt, b: &ValInt) -> Int [{ }] [{ }] {
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        return 0;
+    };
+    aneg = viIsNeg(a);
+    bneg = viIsNeg(b);
+    if aneg && !bneg { return -1; };
+    if !aneg && bneg { return 1; };
+    // Same sign: Small has strictly smaller magnitude than Big
+    if a is ValInt::Small {
+        if aneg { return 1; };
+        return -1;
+    };
+    if b is ValInt::Small {
+        if aneg { return -1; };
+        return 1;
+    };
+    ba = Box::unbox((a as ValInt::Big).big);
+    bb = Box::unbox((b as ValInt::Big).big);
+    c = magCmp(&ba.limbs, &bb.limbs);
+    if aneg { return 0 - c; };
+    return c;
+};
+
+fn viLt(a: &ValInt, b: &ValInt) -> Bool [{ }] [{ }] { return viCmp(a, b) < 0; };
+fn viLe(a: &ValInt, b: &ValInt) -> Bool [{ }] [{ }] { return viCmp(a, b) <= 0; };
+fn viGt(a: &ValInt, b: &ValInt) -> Bool [{ }] [{ }] { return viCmp(a, b) > 0; };
+fn viGe(a: &ValInt, b: &ValInt) -> Bool [{ }] [{ }] { return viCmp(a, b) >= 0; };
+
+fn viMin(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if viCmp(a, b) <= 0 { return clone(a); };
+    return clone(b);
+};
+
+fn viMax(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if viCmp(a, b) >= 0 { return clone(a); };
+    return clone(b);
+};
+
+fn viHashKey(x: &ValInt) -> Int [{ }] [{ }] {
+    if x is ValInt::Small { return (x as ValInt::Small).v; };
+    b = Box::unbox((x as ValInt::Big).big);
+    h = 1469598103;
+    if b.neg { h = h + 1; };
+    for i in 0..size(&b.limbs) {
+        h = intrinsic::bitAnd(intrinsic::bitXor(h, get(&b.limbs, i)) * 16777619, 2147483647);
+    };
+    return h;
+};
+
+fn viNeg(a: &ValInt) -> ValInt [{ }] [{ }] {
+    if a is ValInt::Small {
+        v = (a as ValInt::Small).v;
+        if v = viI64Min() { return ValInt::Big { big: Box::new(BigInt { neg: false, limbs: [0, 0, 8] }) }; };
+        return ValInt::Small { v: 0 - v };
+    };
+    b = Box::unbox((a as ValInt::Big).big);
+    return viFromMag(!b.neg, clone(b.limbs));
+};
+
+fn viAbs(a: &ValInt) -> ValInt [{ }] [{ }] {
+    if viIsNeg(a) { return viNeg(a); };
+    return clone(a);
+};
+
+fn viAddBig(ba: &BigInt, bb: &BigInt) -> ValInt [{ }] [{ }] {
+    if ba.neg = bb.neg {
+        return viFromMag(ba.neg, magAdd(&ba.limbs, &bb.limbs));
+    };
+    c = magCmp(&ba.limbs, &bb.limbs);
+    if c = 0 { return viZero(); };
+    if c > 0 { return viFromMag(ba.neg, magSub(&ba.limbs, &bb.limbs)); };
+    return viFromMag(bb.neg, magSub(&bb.limbs, &ba.limbs));
+};
+
+fn viAdd(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        fits = true;
+        if bv > 0 && av > viI64Max() - bv { fits = false; };
+        if bv < 0 && av < viI64Min() - bv { fits = false; };
+        if fits { return ValInt::Small { v: av + bv }; };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    return viAddBig(&ba, &bb);
+};
+
+fn viSub(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        fits = true;
+        if bv > 0 && av < viI64Min() + bv { fits = false; };
+        if bv < 0 && av > viI64Max() + bv { fits = false; };
+        if fits { return ValInt::Small { v: av - bv }; };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    nb = BigInt { neg: !bb.neg, limbs: bb.limbs };
+    return viAddBig(&ba, &nb);
+};
+
+fn smallMulFits(a: Int, b: Int) -> Bool [{ }] [{ }] {
+    if a > 0 {
+        if b > 0 {
+            if a > viI64Max() / b { return false; };
+        };
+        if b < 0 {
+            bound = viI64Min() / a;
+            if b < bound { return false; };
+            if b = bound && viI64Min() % a != 0 { return false; };
+        };
+    };
+    if a < 0 {
+        if b > 0 {
+            bound = viI64Min() / b;
+            if a < bound { return false; };
+            if a = bound && viI64Min() % b != 0 { return false; };
+        };
+        if b < 0 {
+            bound = viI64Max() / b;
+            if a < bound { return false; };
+            if a = bound && viI64Max() % b != 0 { return false; };
+        };
+    };
+    return true;
+};
+
+fn viMul(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        if smallMulFits(av, bv) { return ValInt::Small { v: av * bv }; };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    neg = ba.neg != bb.neg;
+    return viFromMag(neg, magMul(&ba.limbs, &bb.limbs));
+};
+
+fn viFloorDiv(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if viIsZero(b) { return viZero(); };
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        if bv = 0 { return viZero(); };
+        if av = viI64Min() && bv = -1 {
+            return ValInt::Big { big: Box::new(BigInt { neg: false, limbs: [0, 0, 8] }) };
+        };
+        return ValInt::Small { v: av / bv };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    dm = magDivMod(&ba.limbs, &bb.limbs);
+    if ba.neg = bb.neg {
+        return viFromMag(false, dm.q);
+    };
+    if size(&dm.r) = 0 {
+        return viFromMag(true, dm.q);
+    };
+    oneLimb = [1];
+    return viFromMag(true, magAdd(&dm.q, &oneLimb));
+};
+
+fn viFloorMod(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if viIsZero(b) { return viZero(); };
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        if bv = 0 { return viZero(); };
+        if av = viI64Min() && bv = -1 { return viZero(); };
+        return ValInt::Small { v: av % bv };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    dm = magDivMod(&ba.limbs, &bb.limbs);
+    if size(&dm.r) = 0 { return viZero(); };
+    if ba.neg = bb.neg {
+        return viFromMag(bb.neg, dm.r);
+    };
+    return viFromMag(bb.neg, magSub(&bb.limbs, &dm.r));
+};
+
+fn smallGcdStep(x: Int, y: Int) -> Int [{ affirm x >= 0; affirm y >= 0; }] [{ affirm return >= 0; }] shrinks y {
+    if y = 0 { return x; };
+    return smallGcdStep(y, x % y);
+};
+
+fn viGcd(a: &ValInt, b: &ValInt) -> ValInt [{ }] [{ }] {
+    if viIsZero(a) { return viAbs(b); };
+    if viIsZero(b) { return viAbs(a); };
+    if a is ValInt::Small && b is ValInt::Small {
+        av = (a as ValInt::Small).v;
+        bv = (b as ValInt::Small).v;
+        if av != viI64Min() && bv != viI64Min() {
+            x = av;
+            if x < 0 { x = 0 - x; };
+            y = bv;
+            if y < 0 { y = 0 - y; };
+            return ValInt::Small { v: smallGcdStep(x, y) };
+        };
+    };
+    ba = viToBig(a);
+    bb = viToBig(b);
+    x = ba.limbs;
+    y = bb.limbs;
+    // Lamé bound: Euclidean algorithm terminates in < 2 * (bits(x) + bits(y)) steps.
+    budget = 60 * (size(&x) + size(&y)) + 8;
+    while size(&y) > 0 && budget > 0 [{ affirm budget >= 0; }] shrinks budget {
+        dm = magDivMod(&x, &y);
+        x = clone(y);
+        y = dm.r;
+        budget = budget - 1;
+    };
+    if size(&y) > 0 { return viOne(); };
+    return viFromMag(false, x);
+};
+
+// Parse an arbitrarily large signed decimal integer starting at `start` (skipping leading whitespace <= 32).
+fn viParseDecimalBytes(bytes: &List<Int>, start: Int) -> ValIntParsed [{ affirm start >= 0; affirm start <= size(bytes); }] [{ affirm return.pos >= start; affirm return.pos <= size(bytes); }] {
+    pos = start;
+    n = size(bytes);
+    while pos < n [{ affirm pos >= start; affirm pos <= n; affirm n = size(bytes); }] shrinks n - pos {
+        if get(bytes, pos) > 32 {
+            // found start
+            neg = false;
+            if get(bytes, pos) = 45 {
+                neg = true;
+                pos = pos + 1;
+            };
+            first = pos;
+            // Try fast negative-accumulated I64 parse while <= 18 digits; spill to BigInt past that.
+            acc = 0;
+            digits = 0;
+            isBig = false;
+            limbs = [];
+            while pos < n [{ affirm pos >= first; affirm pos <= n; affirm first >= start; affirm n = size(bytes); affirm digits >= 0; }] shrinks n - pos {
+                c = get(bytes, pos);
+                if c < 48 || c > 57 {
+                    if pos = first { return ValIntParsed { value: viZero(), pos: pos, digits: false }; };
+                    if isBig { return ValIntParsed { value: viFromMag(neg, limbs), pos: pos, digits: true }; };
+                    if neg { return ValIntParsed { value: ValInt::Small { v: acc }, pos: pos, digits: true }; };
+                    if acc = viI64Min() { return ValIntParsed { value: ValInt::Big { big: Box::new(BigInt { neg: false, limbs: [0, 0, 8] }) }, pos: pos, digits: true }; };
+                    return ValIntParsed { value: ValInt::Small { v: 0 - acc }, pos: pos, digits: true };
+                };
+                d = c - 48;
+                if !isBig {
+                    // Check if acc * 10 - d fits in I64 (minInt = -9223372036854775808)
+                    if acc < -922337203685477580 || (acc = -922337203685477580 && d > 8) {
+                        isBig = true;
+                        b0 = smallToBig(acc);
+                        limbs = magMulAddSmall(&b0.limbs, 10, d);
+                    } else {
+                        acc = acc * 10 - d;
+                    };
+                } else {
+                    limbs = magMulAddSmall(&limbs, 10, d);
+                };
+                digits = digits + 1;
+                pos = pos + 1;
+            };
+            if pos = first { return ValIntParsed { value: viZero(), pos: pos, digits: false }; };
+            if isBig { return ValIntParsed { value: viFromMag(neg, limbs), pos: pos, digits: true }; };
+            if neg { return ValIntParsed { value: ValInt::Small { v: acc }, pos: pos, digits: true }; };
+            if acc = viI64Min() { return ValIntParsed { value: ValInt::Big { big: Box::new(BigInt { neg: false, limbs: [0, 0, 8] }) }, pos: pos, digits: true }; };
+            return ValIntParsed { value: ValInt::Small { v: 0 - acc }, pos: pos, digits: true };
+        };
+        pos = pos + 1;
+    };
+    return ValIntParsed { value: viZero(), pos: pos, digits: false };
+};
