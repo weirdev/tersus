@@ -6655,10 +6655,13 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         resultPartslstValue = (resultPartslstOk as Option::Some).value;
         return stmtNode( resultPartslstState, AstStatement::Block { xs: resultPartslstValue });
     };
-    // deref assignment, then call/assign
+    // deref or direct field assignment, then call/assign
     da = tryDerefAssign(sourceText, s); Res { st: resultPartsdaState, out: resultPartsdaOk } = da;
     if resultPartsdaOk is Option::Some { return Res<Int> { st: resultPartsdaState, out: resultPartsdaOk }; };
     s = resultPartsdaState;
+    fa = tryFieldAssign(sourceText, s); Res { st: resultPartsfaState, out: resultPartsfaOk } = fa;
+    if resultPartsfaOk is Option::Some { return Res<Int> { st: resultPartsfaState, out: resultPartsfaOk }; };
+    s = resultPartsfaState;
     // assign: [ghost] variable = (not ==)
     save = checkpoint(s);
     sAssign = s;
@@ -7019,7 +7022,7 @@ fn derefBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     };
     if atKind(sourceText, s, lex::TokenKind::LParen) {
         s = St { pos: s.pos + 1, ..s };
-        inner = derefBase(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        inner = derefPlace(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
         if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
         resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
         s = resultPartsinnerState;
@@ -7028,6 +7031,94 @@ fn derefBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         return ok( s, resultPartsinnerValue);
     };
     return fail(s, "expected a dereference");
+};
+
+fn tryFieldAssign(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    save = checkpoint(s);
+    lhs = fieldAssignPlace(sourceText, s, true); Res { st: lhsState, out: lhsOk } = lhs;
+    if lhsOk is Option::None { return Res<Int> { st: restore(lhsState, save), out: Option::None }; };
+    lhsVal = (lhsOk as Option::Some).value;
+    s = lhsState;
+    if atKind(sourceText, s, lex::TokenKind::Eq) && !atKindAt(sourceText, s, 1, lex::TokenKind::Eq) {
+        s = St { pos: s.pos + 1, ..s };
+        e = expression(sourceText, s); Res { st: eState, out: eOk } = e;
+        if eOk is Option::None { return Res<Int> { st: eState, out: eOk }; };
+        return stmtNode(eState, AstStatement::AssignDeref { a: lhsVal, b: (eOk as Option::Some).value });
+    };
+    return Res<Int> { st: restore(s, save), out: Option::None };
+};
+
+fn fieldAssignPlace(sourceText: &lex::LexedSource, st: St, requireField: Bool) -> Res<Int> ~ {
+    s = st;
+    base = fieldAssignBase(sourceText, s); Res { st: baseState, out: baseOk } = base;
+    if baseOk is Option::None { return Res<Int> { st: baseState, out: baseOk }; };
+    acc = (baseOk as Option::Some).value;
+    s = baseState;
+    hasField = false;
+    lastWasField = false;
+    loop = true;
+    while loop ~ {
+        k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: kState, out: kOk } = k;
+        kVal = (kOk as Option::Some).value;
+        if kVal {
+            s2 = kState;
+            dc = declaredCtorNode(sourceText, s2); Res { st: dcState, out: dcOk } = dc;
+            if dcOk is Option::None { return Res<Int> { st: dcState, out: Option::None }; };
+            cast = castExprOf(dcState, (dcOk as Option::Some).value, acc); Res { st: castState, out: castOk } = cast;
+            if castOk is Option::None { return Res<Int> { st: castState, out: castOk }; };
+            s = castState;
+            acc = (castOk as Option::Some).value;
+            lastWasField = false;
+        } else {
+            s = kState;
+            if atKind(sourceText, s, lex::TokenKind::Dot) {
+                s = St { pos: s.pos + 1, ..s };
+                if atKind(sourceText, s, lex::TokenKind::IntLit) {
+                    idxText = lex::tokSlice(sourceText, s.pos);
+                    s = St { pos: s.pos + 1, ..s };
+                    idx = parseNonNegative(&idxText);
+                    if idx < 0 { return fail(s, "expected a tuple index"); };
+                    ti = exprNode(s, AstExpression::TupleIndex { target: acc, index: idx }); Res { st: tiState, out: tiOk } = ti;
+                    if tiOk is Option::None { return Res<Int> { st: tiState, out: tiOk }; };
+                    s = tiState;
+                    acc = (tiOk as Option::Some).value;
+                    hasField = true;
+                    lastWasField = true;
+                } else {
+                    v = parseVariable(sourceText, s); Res { st: vState, out: vOk } = v;
+                    if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+                    fname = (vOk as Option::Some).value;
+                    fe = fieldExprOf(vState, fname, acc); Res { st: feState, out: feOk } = fe;
+                    if feOk is Option::None { return Res<Int> { st: feState, out: feOk }; };
+                    s = feState;
+                    acc = (feOk as Option::Some).value;
+                    hasField = true;
+                    lastWasField = true;
+                };
+            } else { loop = false; };
+        };
+    };
+    if requireField && (!hasField || !lastWasField) { return fail(s, "expected a field place"); };
+    return ok(s, acc);
+};
+
+fn fieldAssignBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::LParen) {
+        s = St { pos: s.pos + 1, ..s };
+        inner = fieldAssignPlace(sourceText, s, false); Res { st: inState, out: inOk } = inner;
+        if inOk is Option::None { return Res<Int> { st: inState, out: inOk }; };
+        s = inState;
+        if !atKind(sourceText, s, lex::TokenKind::RParen) { return fail(s, "expected )"); };
+        s = St { pos: s.pos + 1, ..s };
+        return ok(s, (inOk as Option::Some).value);
+    };
+    v = parseVariable(sourceText, s); Res { st: vState, out: vOk } = v;
+    if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+    nn = putName(vState, (vOk as Option::Some).value); Res { st: nnState, out: nnOk } = nn;
+    if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
+    return exprNode(nnState, AstExpression::Var { n: (nnOk as Option::Some).value });
 };
 
 // ---- match ----

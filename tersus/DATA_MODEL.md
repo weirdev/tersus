@@ -82,7 +82,7 @@ match s {                                      // statement form: arms are block
 - **Field access:** `x.f` on a struct is always allowed. On an enum value it has the input contract "`x` is a variant that has `f`", checked like the index of `get`. A `match` arm, an `if x is V` branch or an earlier `affirm x is V;` establishes it. `x is V` is a Bool expression and also a proof, so it appears in `affirm`, contracts and `if`.
 - **`match`:** an arm is a variant pattern, `=>`, and an expression (in an expression `match`) or a block (in a statement `match`). Patterns are flat; nested data is taken apart with a second `match`. Every variant must have an arm, which is checked syntactically against the declaration. A pattern names each field it wants (`radius: r` binds `r`) and may leave fields out.
 - **Equality:** `=` is the trait `Eq` (LANGUAGE.md, Equality): the words compare as they are, and any other type by its impl, which `impl Eq for T { };` writes to compare the fields. Ordering (`<`, `<=`, ...) is for `Int`.
-- **No field assignment at first.** Write `n = Node { next: 3, ..n };`. Sugar (`n.next = 3`, `nodes[i].next = 3`) is a later phase and is only rewriting.
+- **Direct field mutation.** `n.next = 3;`, nested field paths (`a.b.c = 9;`), tuple parts (`t.0 = 7;`), `Box` fields (`b.x = 5;`), `&mut` parameter fields (`self.n = 1;`), and proven enum variant fields (`(s as Shape::Circle).radius = 5;`) mutate the target place in place via `AssignRef` without cloning sibling fields, while preserving value semantics, checking invariants, and dropping only the overwritten owning field. `n = Node { next: 3, ..n };` remains available for functional updates.
 
 ## Types
 

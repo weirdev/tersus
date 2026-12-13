@@ -1,8 +1,8 @@
 import data::codec::codec { Type };
 import data::intrinsics::intrinsics { MirIntrinsic, isListMutationIntrinsic };
-import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl };
+import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl, isStorageBox };
 import mir::support::support { lookupDecl, ownerOf, variantsOf };
-import mir::ownership::common { Rewrite, fieldsOf, stepsType, localTypeIn, getLocal, freshLocal, concatStatements, nextLocal, singleton, pair, triple, intSetHas };
+import mir::ownership::common { Rewrite, fieldsOf, stepsType, localTypeIn, getLocal, freshLocal, concatStatements, nextLocal, singleton, pair, triple, intSetHas, soleTypeArgument };
 import mir::ownership::rewrite { sortLocals };
 
 fn placeType(p: &Program, locals: &List<LocalDecl>, root: Int, steps: &List<RefStep>) -> Type ~ { return stepsType(p, localTypeIn(locals, root), steps); };
@@ -30,6 +30,27 @@ fn mustExpandMutPlace(p: &Program, locals: &List<LocalDecl>, root: Int, steps: &
 fn tailSteps(steps: &List<RefStep>) -> List<RefStep> ~ { out = []; if size(steps) > 0 { for i in 1..size(steps) { out.push(clone(get(steps, i))); }; }; return out; };
 fn expandPlace(p: &Program, root: Int, steps: &List<RefStep>, value: &Operand, r: &mut Rewrite) -> List<Statement> ~ {
     if size(steps) = 0 { return singleton(Statement::Assign { local: root, rv: Rvalue::Use { o: clone(value) } }); };
+    rootTy0 = localTypeIn(r.locals, root);
+    isBox = false;
+    boxInnerTy = Type::TInt;
+    if rootTy0 is Type::TBox {
+        isBox = true;
+        boxInnerTy = clone(Box::unbox((rootTy0 as Type::TBox).inner));
+    } else if rootTy0 is Type::TNamed {
+        named0 = rootTy0 as Type::TNamed;
+        arg0 = soleTypeArgument(&rootTy0);
+        if arg0.out is Option::Some && isStorageBox(p, &named0.base) {
+            isBox = true;
+            boxInnerTy = clone((arg0.out as Option::Some).value);
+        };
+    };
+    if isBox {
+        unboxed = freshLocal(&mut *r, boxInnerTy);
+        stmts = singleton(Statement::Assign { local: unboxed, rv: Rvalue::Unbox { o: Operand::Copy { local: root } } });
+        stmts = concatStatements(stmts, expandPlace(p, unboxed, steps, value, &mut *r));
+        stmts.push(Statement::Assign { local: root, rv: Rvalue::MakeBox { o: Operand::Copy { local: unboxed } } });
+        return stmts;
+    };
     step = get(steps, 0);
     subTy = placeType(p, r.locals, root, singleton(clone(step)));
     sub = freshLocal(&mut *r, subTy);
@@ -78,7 +99,7 @@ fn expandStatement(p: &Program, f: &Function, st: &Statement, r: &mut Rewrite) -
     a = st as Statement::AssignRef; ty = getLocal(f, a.local).ty;
     if a.rv is Rvalue::ListOp && isListMutationIntrinsic((a.rv as Rvalue::ListOp).op) { return singleton(clone(st)); };
     if ty is Type::TRef || ty is Type::TMutRef { return singleton(clone(st)); };
-    if intSetHas(f.mutBorrowed, a.local) && !mustExpandMutPlace(p, r.locals, a.local, a.steps) {
+    if (intSetHas(f.mutBorrowed, a.local) || size(a.steps) > 0) && !mustExpandMutPlace(p, r.locals, a.local, a.steps) {
         if !(a.rv is Rvalue::Use) && !(a.rv is Rvalue::Deref) {
             targetType = placeType(p, r.locals, a.local, a.steps);
             temp = freshLocal(&mut *r, targetType);
@@ -102,7 +123,7 @@ fn hasExpandableWrites(p: &Program, f: &Function) -> Bool ~ {
                 a = st as Statement::AssignRef;
                 ty = getLocal(f, a.local).ty;
                 if !(ty is Type::TRef) && !(ty is Type::TMutRef) {
-                    if !intSetHas(f.mutBorrowed, a.local) { return true; };
+                    if !intSetHas(f.mutBorrowed, a.local) && size(a.steps) = 0 { return true; };
                     if mustExpandMutPlace(p, f.locals, a.local, a.steps) { return true; };
                     if !(a.rv is Rvalue::Use) && !(a.rv is Rvalue::Deref) { return true; };
                 };
