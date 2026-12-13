@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue };
-import data::codec::codec { GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, isSuperTraitName, superTraitBase };
+import data::codec::codec { GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName };
 import elaborate::core { baseNameOf };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::check { indexOfByte };
@@ -227,6 +227,25 @@ fn bindStorageType(t: &Type, list: &String, box: &String) -> Type ~ {
             for e in elems { out.push(bindStorageType(e, list, box)); };
             return Type::TTuple { elems: out };
         },
+        Type::TProj { selfTy: selfTy, traitDef: traitDef, traitName: traitName, traitArgs: traitArgs, assoc: assoc, assocArgs: assocArgs } => {
+            nt = [];
+            for arg in traitArgs {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => { nt.push(GenericArg::TypeArg { ty: bindStorageType(ty, list, box) }); },
+                    GenericArg::SizeArg { sz: sz } => { nt.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { nt.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                };
+            };
+            na = [];
+            for arg in assocArgs {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => { na.push(GenericArg::TypeArg { ty: bindStorageType(ty, list, box) }); },
+                    GenericArg::SizeArg { sz: sz } => { na.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { na.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                };
+            };
+            return Type::TProj { selfTy: Box::new(bindStorageType(&*selfTy, list, box)), traitDef: traitDef, traitName: clone(traitName), traitArgs: nt, assoc: clone(assoc), assocArgs: na };
+        },
     };
 };
 
@@ -359,6 +378,43 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
                 out.push(x.ty);
             };
             return rwTyOk(Type::TTuple { elems: out }, changed);
+        },
+        Type::TProj { selfTy: selfTy, traitDef: traitDef, traitName: traitName, traitArgs: traitArgs, assoc: assoc, assocArgs: assocArgs } => {
+            sx = rwType(m, cn, params, &*selfTy);
+            if !sx.ok { return sx; };
+            changed = sx.changed;
+            tn = clone(traitName);
+            if size(tn.bytes) > 0 {
+                tn2 = traitTarget(m, &tn);
+                if tn2 != tn { tn = tn2; changed = true; };
+            };
+            nt = [];
+            for arg in traitArgs {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => {
+                        ax = rwType(m, cn, params, ty);
+                        if !ax.ok { return ax; };
+                        changed = changed || ax.changed;
+                        nt.push(GenericArg::TypeArg { ty: ax.ty });
+                    },
+                    GenericArg::SizeArg { sz: sz } => { nt.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { nt.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                };
+            };
+            na = [];
+            for arg in assocArgs {
+                match arg {
+                    GenericArg::TypeArg { ty: ty } => {
+                        ax2 = rwType(m, cn, params, ty);
+                        if !ax2.ok { return ax2; };
+                        changed = changed || ax2.changed;
+                        na.push(GenericArg::TypeArg { ty: ax2.ty });
+                    },
+                    GenericArg::SizeArg { sz: sz } => { na.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::RegionArg { rg: rg } => { na.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                };
+            };
+            return rwTyOk(Type::TProj { selfTy: Box::new(sx.ty), traitDef: traitDef, traitName: tn, traitArgs: nt, assoc: clone(assoc), assocArgs: na }, changed);
         },
     };
 };
@@ -715,18 +771,17 @@ fn rwDeclaration(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     };
     if stmt is AstStatement::TraitDef {
         a = stmt as AstStatement::TraitDef;
-        // Rewrite any supertrait names (stored as ":SuperName" in a.ps) to their canonical module names
-        for pid in listItems(&rw.nodes, a.ps) {
-            pname = nameText(&rw.nodes, pid);
-            if isSuperTraitName(&pname) {
-                sup = superTraitBase(&pname);
-                rw = setNameAt(rw, pid, catStrings(":", traitTarget(&rw.m, &sup)));
+        names = namesAt(&rw.nodes, a.ps);
+        rw = withParams(rw, &names);
+        for sid in listItems(&rw.nodes, a.supers) {
+            snode = nodeIn(&rw.nodes, sid);
+            if snode is AstNode::TraitRef {
+                tr = (snode as AstNode::TraitRef).value;
+                sup = nameText(&rw.nodes, tr.n);
+                rw = setNameAt(rw, tr.n, traitTarget(&rw.m, &sup));
+                rw = rwArgsAt(rw, tr.args);
             };
         };
-        names = namesAt(&rw.nodes, a.ps);
-        realNames = [];
-        for n in &names { if !isSuperTraitName(n) { realNames.push(clone(n)); }; };
-        rw = withParams(rw, &realNames);
         for f in listItems(&rw.nodes, a.fs) { rw = rwTraitFn(rw, f); };
     };
     if stmt is AstStatement::ImplDef { rw = rwImpl(rw, stmt); };

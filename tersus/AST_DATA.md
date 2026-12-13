@@ -202,7 +202,7 @@ order, with no key twice, and every entry of one map is of the one kind it
 holds: `NamesEntry NAME NAMES` (types, trait parameters, companions),
 `CtorEntry NAME OWNER FIELDS`, `GenericEntry NAME NAMES FIELDS`,
 `GenericEnumEntry NAME NAMES VARIANTS` (in the `GENERICS` list alongside `GenericEntry`),
-`InvariantEntry NAME VALIDATIONS`, `TraitEntry NAME TRAITFNS`,
+`InvariantEntry NAME VALIDATIONS`, `TraitEntry NAME SUPERS TRAITFNS`,
 `FunctionEntry NAME NAMES SIGNATURE VALIDATIONS VALIDATIONS OPTTERMINATION
 PROOFS`, `PairEntry NAME NAME` (impls), `AssocEntry NAME NAME OPTNAMES`,
 `ImplArgsEntry NAME NAME TYPE ARGS`, `ImplBoundsEntry NAME NAME BOUNDS` and
@@ -216,6 +216,8 @@ list of `NoName`/`SomeName`, and `NoType`/`SomeType TYPE` an optional type.
 Both readers refuse an entry of the wrong kind for its map and entries or set
 members out of order (Haskell in `InterfaceData`; names compare by code point,
 which is UTF-8 byte order, and a pair by its first name, then its second).
+
+`TraitDef NAME PARAMS SUPERS TRAITFNS ITEMS` and `FnTraitDef KIND NAME PARAMS SUPERS TRAITFNS ITEMS` carry structured supertraits (`AstTraitRefs` / `TraitRef NAME ARGS CONSTRAINTS`, replacing the legacy `":Super"` string-prefix encoding) and associated item declarations (`TraitTypeDef`, `TraitConstDef`). `Bound PARAM TRAIT TYPES CONSTRAINTS` carries associated constraints (`AssocTypeEq`, `AssocTypeBound`, `AssocConstEq`), and `WhereDef WHEREPREDS STMT`, `ImplTypeDef`, `ImplConstDef`, `ConstDef`, and `ConstFnDef` represent `where` clauses, associated impl items, and `const` / `const fn` declarations (see `ASSOC_TYPES_CONSTS.md`). In the shared codec, `Type::TProj` serializes as `proj <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>" <nAssocArgs> ...`, and `Size::SAssoc` serializes as `sassoc <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>"`.
 
 A builtin-table root is an `Entries` list of `BuiltinEntry BUILTIN SURFACES
 SCHEME VALUE`: the builtin, the names a program calls it by (`SurfaceEntry
