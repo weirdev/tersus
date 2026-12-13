@@ -51,15 +51,19 @@ reference API must not introduce a hidden escape from them.
 expansion through `MirHousekeeping.expandRefWrites`. It runs after ghost erasure
 and before list lowering or monomorphization: symbolic types and sizes, generic
 struct templates and function metadata must still be present. Reference-typed
-roots stay `AssignRef` for the emitter. A borrow through `*expression` first
+roots, `&mut`-parameter writes, and direct field/tuple mutations on owned locals
+with concrete non-reference targets stay `AssignRef` for the emitter so only the
+overwritten owning field is dropped and sibling fields are never cloned. A borrow through `*expression` first
 loads the reference word produced by that expression; a reference field's
-pointer slot is not the place its pointee occupies. Value-root writes reconstruct logical
-fields and sequence elements using the accumulated temporary declarations and
-all fields of the selected enum variant, so nested sequence element types and
-unwritten sibling fields survive. `MirLists` lowers right-hand expressions and
-renames selectors on retained reference writes; `MirMono` substitutes their
-indices and concrete constructor names. The Haskell host returns explicit
-errors and restores proof metadata using numbered ghost identities (see `MIR.md`).
+pointer slot is not the place its pointee occupies. Value-root writes that must
+expand (for example reference-typed or type-parameter fields, including through
+`Box`) reconstruct logical fields and sequence elements using the accumulated
+temporary declarations and all fields of the selected enum variant, so nested
+sequence element types and unwritten sibling fields survive. `MirLists` lowers
+right-hand expressions and renames selectors on retained reference writes
+(including tuple-index steps); `MirMono` substitutes their indices and concrete
+constructor names. The Haskell host returns explicit errors and restores proof
+metadata using numbered ghost identities (see `MIR.md`).
 
 ## Native held-reference validation
 

@@ -1,5 +1,6 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue };
 import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase };
+import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { Span };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn };
 import elaborate::builtins { isMutatingBuiltin };
@@ -9,7 +10,7 @@ import elaborate::expr { derefExpr, freshElementType, inferExpected, inferExpr, 
 import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations };
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, mentionsVariable };
-import elaborate::refs { declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
+import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
 import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
 import elaborate::traits { boundsOf, checkImplDef, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf };
 
@@ -2033,8 +2034,8 @@ fn indexOfByte(text: &String, b: Int) -> Int ~ {
     return 0 - 1;
 };
 
-// *r = value; and (*r).field = value;: the place must be through an update reference, and the value is
-// evaluated before the replacement, so its types come first (checkStatement, AssignDeref)
+// *r = value;, (*r).field = value;, and direct field/tuple mutation s.field = value; / t.0 = value;:
+// the value is evaluated before the replacement, so its types come first (checkStatement, AssignDeref)
 fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
     beforeRefs = refsOf(&st);
     st = inferExpr(st, lhs);
@@ -2047,30 +2048,82 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
     st = inferExpr(st, lhs);
     if st.status != 0 { return st; };
     lhsT = clone(st.te);
-    refExpr = derefRoot(st, lhsT.node);
-    if refExpr < 0 { return fail(st, "Type error: assignment through a reference is written *r = value; or (*r).field = value;"); };
-    mutable = false;
-    refName = varName(st, refExpr);
-    if isVar(st, refExpr) && indexIn(&st.mutParams, &refName) >= 0 {
-        mutable = true;
-    } else {
-        reference = typedChild(st, &lhsT, refExpr);
-        if reference.node < 0 || size(reference.types) = 0 { return typeError(st, "an assignment reference has no recorded expression type"); };
-        st = zonk(st, teHead(&reference));
-        mutable = kindOf(st, st.ty) = 11;
+    if !assignPlaceForm(&st, lhsT.node) {
+        return typeError(st, "cannot mutate a field through a Deref impl: deref returns a value, not a mutable place");
     };
-    if !mutable { return fail(st, "Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"); };
-    places = expressionPlaces(st, refExpr);
-    suffix = derefSteps(st, lhsT.node);
+    refExpr = derefRoot(st, lhsT.node);
     targets = [];
-    for beforePlace in &places {
-        path = clone(beforePlace.steps);
-        for step in &suffix { path.push(clone(step)); };
-        place = Place { steps: path, ..clone(beforePlace) };
-        if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-            return typeError(st, catStrings(catStrings(catStrings("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+    if refExpr >= 0 {
+        mutable = false;
+        refName = varName(st, refExpr);
+        if isVar(st, refExpr) && indexIn(&st.mutParams, &refName) >= 0 {
+            mutable = true;
+        } else {
+            reference = typedChild(st, &lhsT, refExpr);
+            if reference.node < 0 || size(reference.types) = 0 { return typeError(st, "an assignment reference has no recorded expression type"); };
+            st = zonk(st, teHead(&reference));
+            mutable = kindOf(st, st.ty) = 11;
         };
-        targets.push(place);
+        if !mutable { return fail(st, "Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"); };
+        places = expressionPlaces(st, refExpr);
+        suffix = derefSteps(st, lhsT.node);
+        for beforePlace in &places {
+            path = clone(beforePlace.steps);
+            for step in &suffix { path.push(clone(step)); };
+            place = Place { steps: path, ..clone(beforePlace) };
+            if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
+                return typeError(st, catStrings(catStrings(catStrings("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+            };
+            targets.push(place);
+        };
+    } else {
+        place = placeSteps(&st, lhsT.node);
+        if !place.ok || size(place.steps) = 0 {
+            return fail(st, "Type error: assignment through a reference is written *r = value; or (*r).field = value;");
+        };
+        root = clone(place.root);
+        if indexIn(&st.withTargets, &root) >= 0 {
+            return typeError(st, catStrings(clone(root), " is lent by its with block and cannot be mutated inside it"));
+        };
+        if indexIn(&st.readOnly, &root) >= 0 {
+            return typeError(st, catStrings(clone(root), " is borrowed (&), so its fields cannot be mutated"));
+        };
+        if indexIn(&st.sizeScope, &root) >= 0 {
+            return typeError(st, catStrings(clone(root), " is a size parameter of the function and cannot be mutated"));
+        };
+        existing = scopeLookup(st, &root);
+        rootKind = 0 - 1;
+        if existing >= 0 {
+            st = zonk(st, existing);
+            existing = st.ty;
+            rootKind = kindOf(st, existing);
+            if rootKind = 10 {
+                return fail(st, "Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut");
+            };
+            for locReg in &st.activeLocals {
+                if locReg >= 0 && locReg < size(st.tys) {
+                    locId = get(st.tys, locReg).n;
+                    if mentionsLocalRegion(&st, head(&exprT.types), locId) && !mentionsLocalRegion(&st, existing, locId) {
+                        rname = clone(get(st.tys, locReg).name);
+                        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(root), " is a "), render(&st, existing)), catStrings(", and cannot hold a value in ", rname)), "; clone it"));
+                    };
+                };
+            };
+        };
+        if rootKind = 11 {
+            resolved = resolveRefPlaces(&st, clone(root), clone(place.steps));
+            for rp in &resolved {
+                if size(st.writes) > 0 && indexIn(&st.mutParams, &rp.root) >= 0 && !withinWrites(&st.writes, rp) {
+                    return typeError(st, catStrings(catStrings(catStrings("this assignment changes ", writesTarget(rp)), ", which the writes clause of the function does not allow "), writesText(st)));
+                };
+                targets.push(clone(rp));
+            };
+        } else {
+            if size(st.writes) > 0 && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
+                return typeError(st, catStrings(catStrings(catStrings("this assignment changes ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+            };
+            targets.push(place);
+        };
     };
     st = recordPlaceReferences(st, &targets, &exprT);
     if st.status != 0 { return st; };
@@ -2337,11 +2390,17 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
             if size(&er2.err.bytes) > 0 { return er2; };
             gVars = er2.gVars;
             rVars = er2.rVars;
-            if inGhostFn {
-                return gErr("a ghost function cannot write through a mutable reference", gVars, rVars);
-            };
-            if er1.isGhost || er2.isGhost {
-                return gErr("a ghost value cannot be written through a runtime reference", gVars, rVars);
+            if derefRoot(st, a.a) >= 0 {
+                if inGhostFn {
+                    return gErr("a ghost function cannot write through a mutable reference", gVars, rVars);
+                };
+                if er1.isGhost || er2.isGhost {
+                    return gErr("a ghost value cannot be written through a runtime reference", gVars, rVars);
+                };
+            } else {
+                if !inGhostFn && !er1.isGhost && er2.isGhost {
+                    return gErr("a ghost value cannot be assigned to a runtime field", gVars, rVars);
+                };
             };
         } else if stmt is AstStatement::Return {
             er = checkGhostExpr(st, inGhostFn, returnsGhost, (stmt as AstStatement::Return).e, gVars, rVars);
@@ -2385,6 +2444,87 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
         };
     };
     return gOk(false, gVars, rVars);
+};
+
+fn fieldTypeInStaticTy(st: &St, ty0: Int, fieldName: &String) -> Int ~ {
+    if ty0 < 0 { return 0 - 1; };
+    t = resolve(st, ty0);
+    x = tyAt(st, t);
+    if x.kind = 10 || x.kind = 11 { return fieldTypeInStaticTy(st, nth(&x.args, 0), fieldName); };
+    if isBoxTy(st, t) && fieldName != "addr" && fieldName != "blk" { return fieldTypeInStaticTy(st, nth(&x.args, 0), fieldName); };
+    if x.kind = 4 {
+        nm = instanceName(st, t);
+        cs = HashMap::lookup(&st.types, &nm, []);
+        if size(&cs) = 0 { cs = HashMap::lookup(&st.types, &x.name, []); };
+        for cName in &cs {
+            if HashMap::contains(&st.ctors, cName) {
+                ci = HashMap::lookup(&st.ctors, cName, noCtor());
+                fi = 0;
+                while fi < size(&ci.names) && fi < size(&ci.types) [{ affirm fi >= 0; }] ~ {
+                    if get(&ci.names, fi) = fieldName { return get(&ci.types, fi); };
+                    fi = fi + 1;
+                };
+            };
+        };
+    } else if x.kind = 5 && HashMap::contains(&st.ctors, &x.name) {
+        ci = HashMap::lookup(&st.ctors, &x.name, noCtor());
+        fi = 0;
+        while fi < size(&ci.names) && fi < size(&ci.types) [{ affirm fi >= 0; }] ~ {
+            if get(&ci.names, fi) = fieldName { return get(&ci.types, fi); };
+            fi = fi + 1;
+        };
+    };
+    return 0 - 1;
+};
+
+fn ghostExprStaticTy(st: &St, e: Int) -> Int ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Var {
+        vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
+        return scopeLookup(st, &vn);
+    };
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        rt = ghostExprStaticTy(st, ti.target);
+        if rt < 0 { return 0 - 1; };
+        t = resolve(st, rt);
+        x = tyAt(st, t);
+        if x.kind = 10 || x.kind = 11 || isBoxTy(st, t) { t = resolve(st, nth(&x.args, 0)); x = tyAt(st, t); };
+        if x.kind = 17 && ti.index >= 0 && ti.index < size(&x.args) { return get(&x.args, ti.index); };
+        return 0 - 1;
+    };
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        args = listItems(&st.nodes, call.xs);
+        fex = exprOf(st, call.f);
+        if fex is AstExpression::Val {
+            vn = nodeIn(&st.nodes, (fex as AstExpression::Val).v);
+            if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                bodyNode = nodeIn(&st.nodes, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+                if bodyNode is AstNode::Body && (bodyNode as AstNode::Body).value is AstBody::BuiltinFunct {
+                    bn = nodeIn(&st.nodes, ((bodyNode as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                    if bn is AstNode::Builtin {
+                        bv = (bn as AstNode::Builtin).value;
+                        if bv is AstBuiltin::FieldBuiltin && size(&args) = 1 {
+                            fname = nameText(&st.nodes, (bv as AstBuiltin::FieldBuiltin).n);
+                            rt = ghostExprStaticTy(st, get(&args, 0));
+                            return fieldTypeInStaticTy(st, rt, &fname);
+                        };
+                        if bv is AstBuiltin::Primitive && (bv as AstBuiltin::Primitive).op is AstPrim::DerefOf && size(&args) = 1 {
+                            rt = ghostExprStaticTy(st, get(&args, 0));
+                            if rt >= 0 {
+                                t = resolve(st, rt);
+                                x = tyAt(st, t);
+                                if x.kind = 10 || x.kind = 11 { return nth(&x.args, 0); };
+                                return t;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0 - 1;
 };
 
 fn fieldIsGhostType(st: &St, ownerOpt: Int, fieldName: &String) -> Bool ~ {
@@ -2478,6 +2618,10 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
                 if HashSet::contains(&tr.gVars, &pKey) { return gOk(true, tr.gVars, tr.rVars); };
             };
         };
+        if !tr.isGhost {
+            tt = ghostExprStaticTy(st, e);
+            if tt >= 0 && isGhostTy(st, tt) { return gOk(true, tr.gVars, tr.rVars); };
+        };
         return tr;
     };
     if ex is AstExpression::F {
@@ -2530,6 +2674,11 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
                             fb = bv as AstBuiltin::FieldBuiltin;
                             fname = nameText(&st.nodes, fb.n);
                             fTyG = fieldIsGhostType(st, fb.owner, &fname);
+                            if !fTyG && size(&args) = 1 {
+                                rTy = ghostExprStaticTy(st, get(&args, 0));
+                                ft = fieldTypeInStaticTy(st, rTy, &fname);
+                                if ft >= 0 && isGhostTy(st, ft) { fTyG = true; };
+                            };
                             if !fTyG && fname = "1" && size(&args) = 1 {
                                 arg0ex = exprOf(st, get(&args, 0));
                                 if arg0ex is AstExpression::Var {
