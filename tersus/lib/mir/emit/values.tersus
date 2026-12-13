@@ -15,12 +15,24 @@ import mir::reader::reader { Constant, Operand, RefStep, Function };
 // Everything the Haskell emits is here: words, values held inline (arrays, structs and enums), Boxes, clones and drops, the calls and returns of each, and the function
 // around its blocks. `bodies` shows the blocks of each function, `ir` is all of the IR.
 
-struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool };
+struct ConstPool { pub defs: HashMap<String, String>, pub lines: List<String> };
+
+impl Clone for ConstPool { };
+
+fn emptyConstPool() -> ConstPool [{ }] [{ }] {
+    return ConstPool { defs: HashMap::new(), lines: noStrings() };
+};
+
+struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub constPool: ConstPool, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool };
 
 impl Clone for Gen { };
 
+fn newGenWithPool(owner: &String, pool: ConstPool) -> Gen [{ }] [{ }] {
+    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), constPool: pool, temps: noStrings(), error: "", last: "", owner: clone(owner), hasOverflow: false };
+};
+
 fn newGen(owner: &String) -> Gen [{ }] [{ }] {
-    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: "", last: "", owner: clone(owner), hasOverflow: false };
+    return newGenWithPool(owner, emptyConstPool());
 };
 
 // The first error is the one that is kept
@@ -248,21 +260,57 @@ fn arrayElement(t: &Type) -> Type ~ {
     return clone(t);
 };
 
-// The words of a constant array of elements of a type as a global that the code only reads: its name in `last`
+fn hexNibble(n: Int) -> Byte [{ }] [{ }] {
+    if n >= 0 && n < 10 { return toByte(48 + n); };
+    if n >= 10 && n < 16 { return toByte(55 + n); };
+    return toByte(48);
+};
+
+fn formatLlvmByteString(ws: &List<String>) -> String ~ {
+    out = [toByte(99), toByte(34)];
+    for w in ws {
+        p = parseInt(w);
+        v = if p.out is Option::Some { (p.out as Option::Some).value } else { 0 };
+        b = intrinsic::bitAnd(v, 255);
+        if b >= 32 && b <= 126 && b != 34 && b != 92 {
+            out.push(toByte(b));
+        } else {
+            out.push(toByte(92));
+            out.push(hexNibble(b / 16));
+            out.push(hexNibble(b % 16));
+        };
+    };
+    out.push(toByte(34));
+    return String::fromBytes(out);
+};
+
+// The words of a constant array of elements of a type as a deduplicated `.rodata` global: its name in `last`
 fn constantWords(g: Gen, elementTy: &Type, cs: &List<Constant>) -> Gen ~ {
-    k = global("const.", clone(g.owner).then("#").then(showInt(g.count)));
     ws = noStrings();
     for c in cs { ws = flattenConstant(ws, c); };
     inner = innermostElement(elementTy);
     element = memoryType(&inner);
     body = "zeroinitializer";
     if size(ws) > 0 {
-        parts = noStrings();
-        for w in ws { parts.push(clone(element).then(" ").then(w)); };
-        body = "[".then(joinWith(", ", parts)).then("]");
+        if element = "i8" {
+            body = formatLlvmByteString(&ws);
+        } else {
+            parts = noStrings();
+            for w in ws { parts.push(clone(element).then(" ").then(w)); };
+            body = "[".then(joinWith(", ", parts)).then("]");
+        };
     };
-    line = clone(k).then(" = private constant [").then(showInt(size(ws))).then(" x ").then(element).then("] ").then(body);
-    g.globals.push(line); return Gen { count: g.count + 1, last: k, ..g };
+    decl = "[".then(showInt(size(ws))).then(" x ").then(element).then("] ").then(body);
+    if HashMap::contains(&g.constPool.defs, &decl) {
+        existing = HashMap::lookup(&g.constPool.defs, &decl, "");
+        return Gen { last: existing, ..g };
+    };
+    k = global("const.ro.", showInt(size(&g.constPool.lines)));
+    line = clone(k).then(" = private unnamed_addr constant ").then(&decl);
+    g.constPool.defs.insert(decl, clone(k));
+    g.constPool.lines.push(clone(line));
+    g.globals.push(line);
+    return Gen { last: k, ..g };
 };
 
 // Writes a constant into the words at an address, of the type that it is

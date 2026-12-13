@@ -58,7 +58,7 @@ else
     mkdir -p "$TMP/chunks"
     awk -v outdir="$TMP/chunks" -v N="$JOBS" '
         BEGIN { hdr = ""; nfuncs = 0; pending = ""; in_fn = 0 }
-        /^declare / || /^@tersus_rt_state =/ { hdr = hdr $0 "\n"; next }
+        /^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0) { hdr = hdr $0 "\n"; next }
         /^@/ { pending = pending $0 "\n"; next }
         /^define / {
             in_fn = 1
