@@ -1,5 +1,16 @@
 import std::sys::linux { sysClose, sysGetPid };
 import std::sys::runtime { rtEntryFinish };
+import data::validator::validator {
+    ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    ForallTemplate, LimitHints, LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
+    TemplateNode, TemplateNodeKind, TemplateRelation, TermAllocator, TermOrigin, ValInt,
+    ValidationOutcome, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef,
+    decodeWireFunctionStr, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin,
+    fnSymbol, isBuiltinFn, isHostTerm, isMintedTerm, limitHintsFromMask, limitHintsToMask,
+    noLimitHints, outcomeBlock, outcomeHintsMask, outcomeStep, outcomeToCode, parseVerdictInts,
+    sameValidatorBuiltin, termOrigin, validatorBuiltinFromTag, validatorBuiltinToTag,
+    viParseDecimalStr, viSmall, wireMaxScopeDepth
+};
 import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, startWorker, stringToMemfd, trimAscii, writeFileMode };
 import compiler::bootstrap { Toolchain, initToolchain };
 
@@ -139,6 +150,113 @@ fn testAll() -> Int ~ {
     dcBP = sysClose(bpFd);
     if !bpRes.ok || !bpRes.stderr.contains("expected a name") {
         return fail("F0 parse did not report syntax error");
+    };
+
+    // 7. Test shared data::validator::validator typed IR, tags, verdicts, and wire codec round-trip
+    for tag in 0..24 {
+        bOpt = validatorBuiltinFromTag(tag);
+        if bOpt is Option::None { return fail("validatorBuiltinFromTag returned None for valid tag"); };
+        b = (bOpt as Option::Some).value;
+        if validatorBuiltinToTag(b) != tag { return fail("validatorBuiltin tag round-trip mismatch"); };
+    };
+    if validatorBuiltinFromTag(0 - 1) is Option::Some || validatorBuiltinFromTag(24) is Option::Some {
+        return fail("validatorBuiltinFromTag accepted out-of-range tag");
+    };
+    if !isBuiltinFn(fnBuiltin(ValidatorBuiltin::BitAnd), ValidatorBuiltin::BitAnd) {
+        return fail("BitAnd builtin predicate failed");
+    };
+    if fnBuiltin(ValidatorBuiltin::Add) is ValidatorFn::Symbol || fnSymbol(42) is ValidatorFn::Builtin {
+        return fail("ValidatorFn builtin/symbol discrimination failed");
+    };
+
+    for mask in 0..16 {
+        hOpt = limitHintsFromMask(mask);
+        if hOpt is Option::None { return fail("limitHintsFromMask returned None for valid mask"); };
+        h = (hOpt as Option::Some).value;
+        if limitHintsToMask(h) != mask { return fail("limitHints mask round-trip mismatch"); };
+        vo = ValidationOutcome::Unproved { block: 3, step: 7, hints: h };
+        vRecOpt = parseVerdictInts(outcomeToCode(vo), outcomeHintsMask(vo), outcomeBlock(vo), outcomeStep(vo), 2);
+        if vRecOpt is Option::None { return fail("parseVerdictInts failed on Unproved round-trip"); };
+        vRec = (vRecOpt as Option::Some).value;
+        if vRec.index != 2 || !(vRec.outcome is ValidationOutcome::Unproved) {
+            return fail("parseVerdictInts decoded wrong Unproved verdict");
+        };
+    };
+    if parseVerdictInts(0, 0, 0 - 1, 0 - 1, 0 - 1) is Option::None {
+        return fail("parseVerdictInts rejected Valid verdict");
+    };
+    if parseVerdictInts(5, 0, 0, 0, 0) is Option::Some || parseVerdictInts(1, 16, 0, 0, 0) is Option::Some {
+        return fail("parseVerdictInts accepted invalid code or hintsMask");
+    };
+
+    ta = TermAllocator { hostLimit: 100, nextTerm: 100 };
+    if !isHostTerm(ta.hostLimit, 99) || isHostTerm(ta.hostLimit, 100) || !isMintedTerm(ta.hostLimit, 100) {
+        return fail("TermAllocator host/minted predicates failed");
+    };
+    if !(termOrigin(&ta, 0) is TermOrigin::Host) || !(termOrigin(&ta, 100) is TermOrigin::Minted) {
+        return fail("termOrigin classification failed");
+    };
+
+    bigOpt = viParseDecimalStr("170141183460469231731687303715884105728");
+    if bigOpt is Option::None { return fail("viParseDecimalStr failed on 2^127"); };
+    bigVal = (bigOpt as Option::Some).value;
+    if !(bigVal is ValInt::Big) { return fail("viParseDecimalStr did not produce ValInt::Big for 2^127"); };
+
+    ctx0 = emptyValidatorContext();
+    ctx = ValidatorContext {
+        constants: [
+            ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(0) },
+            ConstantTerm { id: 2, kind: ConstantKind::BoolConst, value: viSmall(1) },
+            ConstantTerm { id: 5, kind: ConstantKind::IntConst, value: bigVal }
+        ],
+        applications: [ApplicationTerm { id: 3, function: fnBuiltin(ValidatorBuiltin::BitAnd), arguments: [1, 1] }],
+        ..ctx0
+    };
+    binds = [LocalBindingPair { local: 0, term: 1 }];
+    blk0 = ExecutionBlock {
+        id: 0,
+        steps: [
+            ExecutionStep::Apply { local: 1, result: 4, function: fnBuiltin(ValidatorBuiltin::BitAnd), arguments: [ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }] },
+            ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 }, quiet: true },
+        ],
+        end: ExecutionEnd::Loop {
+            exit: 1,
+            body: 0,
+            region: [0],
+            checks: [],
+            assumptions: [],
+            havoc: [0],
+            relation: ValidatorRelation::Less,
+            left: ValueRef::Local { local: 0 },
+            right: ValueRef::Term { term: 1 },
+            variant: ValueRef::Local { local: 0 },
+            variantMode: LoopVariantMode::CountingUp,
+            variantOther: ValueRef::Term { term: 1 },
+            zero: ValueRef::Term { term: 1 },
+            variantTest: Option::Some { value: LoopVariantTest { object: ValueRef::Local { local: 0 }, family: 5, constructor: 6 } },
+            orTests: [LoopTest { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 1 } }],
+        },
+    };
+    blk1 = ExecutionBlock { id: 1, steps: [], end: ExecutionEnd::Done };
+    blks = [blk0, blk1];
+    wireStr = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
+    dec = decodeWireFunctionStr(&wireStr, wireMaxScopeDepth());
+    if !dec.ok || dec.value.entry != 0 || size(&dec.value.blocks) != 2 || dec.value.initial.alloc.hostLimit != 10 || dec.value.initial.localLimit != 5 {
+        return fail("wire function encode/decode round-trip failed");
+    };
+    decBlk0 = get(&dec.value.blocks, 0);
+    if size(&decBlk0.steps) != 2 || !(get(&decBlk0.steps, 1) is ExecutionStep::Check) {
+        return fail("decoded block 0 steps mismatch");
+    };
+    chk1 = get(&decBlk0.steps, 1) as ExecutionStep::Check;
+    if !chk1.quiet { return fail("decoded Check.quiet flag lost"); };
+    if !(decBlk0.end is ExecutionEnd::Loop) { return fail("decoded block 0 end not Loop"); };
+    lp0 = decBlk0.end as ExecutionEnd::Loop;
+    if !(lp0.variantMode is LoopVariantMode::CountingUp) || lp0.variantTest is Option::None || size(&lp0.orTests) != 1 {
+        return fail("decoded Loop variantMode/variantTest/orTests mismatch");
+    };
+    if size(&dec.value.initial.context.constants) != 3 || !(get(&dec.value.initial.context.constants, 2).value is ValInt::Big) {
+        return fail("decoded Big ValInt constant mismatch");
     };
 
     return 0;

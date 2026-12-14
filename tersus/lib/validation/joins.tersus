@@ -1,8 +1,9 @@
 import validation::context { analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
 import std::interner::interner { Interner };
 import validation::linear { linearEntails };
-import validation::model { ApplicationTerm, Arrival, ConstantTerm, ConstructorField, ContextAnalysis, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, FactIndex, ForallTemplate, HullLinks, MergePair, Minted, NormalizedSide, OrderFact, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorContext, ValidatorGoal, ValueLookup, ValueRef, VariantFact, WriteOf };
-import validation::relations { applicationAt, emptyIntMap, emptyPositions, intAt, minInt, sameIn, ufFind, ufUnion };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, sameConstantKind, sameValidatorFn };
+import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
+import validation::relations { applicationAt, emptyIntMap, emptyPositions, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
 import validation::state { bindLocal, commonTemplates, emptyMergePairs, goalSides, lookupLocal, noTemplates };
@@ -13,19 +14,13 @@ import validation::valint { viAsSmall, viEq, viIsSmall, viSmall };
 
 
 fn writeOf(context: &ValidatorContext, classes: &HashMap<Int, Int>, signs: &SignFacts, k: Int, setApp: &ApplicationTerm) -> WriteOf {
-    if setApp.function = -17 && size(setApp.arguments) = 3 {
+    if isBuiltinFn(setApp.function, ValidatorBuiltin::Set) && size(setApp.arguments) = 3 {
         return WriteOf { written: true, pushed: false, inner: get(setApp.arguments, 0), idx: get(setApp.arguments, 1), value: get(setApp.arguments, 2) };
     };
-    if setApp.function = -16 && size(setApp.arguments) = 2 {
+    if isBuiltinFn(setApp.function, ValidatorBuiltin::Push) && size(setApp.arguments) = 2 {
         st = sizeTermOf(context, classes, get(setApp.arguments, 0));
         if st.found {
             if linearEntails(context, k, st.term, 0) {
-                // At or below the old length is only half of being in the list
-                // pushed to. The read split here can be a get written in a
-                // proof, which carries no bounds of its own, so without a lower
-                // bound splitAtWrite's elsewhere arm would equate it with a
-                // fresh read of the old list at an index that list need not
-                // have. At the write index itself there is no such equation.
                 if sameIn(classes, k, st.term) || knownNonnegativeWith(context, signs, k) {
                     return WriteOf { written: true, pushed: true, inner: get(setApp.arguments, 0), idx: st.term, value: get(setApp.arguments, 1) };
                 };
@@ -35,7 +30,6 @@ fn writeOf(context: &ValidatorContext, classes: &HashMap<Int, Int>, signs: &Sign
     return WriteOf { written: false, pushed: false, inner: 0, idx: 0, value: 0 };
 };
 
-// The terms of the goal's sides and the arguments of the applications they are
 fn nearTerms(context: &ValidatorContext, classes: &HashMap<Int, Int>, sides: &List<Int>) -> List<Int> {
     near = clone(sides);
     for appPosition in 0..size(context.applications) {
@@ -54,58 +48,60 @@ fn equalToAny(classes: &HashMap<Int, Int>, term: Int, terms: &List<Int>) -> Bool
     return false;
 };
 
-fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, budget: Int, floor: Int) -> SplitResult [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 1 {
+fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, budget: Int, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 1 {
     if depth <= 0 || budget <= 0 { return SplitResult { holds: false, used: 0 }; };
     used = 0;
     analysis = analyzeContext(state.context);
-    // (writeOf needs the signs; a goal with no read to split never asks)
     signs = SignFacts { classes: emptyIntMap(), equalities: [], orders: [], zero: 0, zeroFound: false };
     signsReady = false;
     near = nearTerms(state.context, analysis.classes, goalSides(goal));
     tried = 0;
-    // (the newest reads first: a read a split made is the one to split next)
     count = size(state.context.applications);
     for back in 0..count {
-        app = applicationAt(state.context.applications, count - 1 - back);
-        if app.function = -14 && size(app.arguments) = 2 && tried < 3 && used < budget && size(state.templates) = 0 {
-            if equalToAny(analysis.classes, app.id, near) {
-                k = get(app.arguments, 1);
-                if signsReady = false { signs = signFacts(state.context); signsReady = true; };
-                for setAppPosition in 0..size(state.context.applications) {
-                    w = writeOf(state.context, analysis.classes, signs, k, get(state.context.applications, setAppPosition));
-                    if w.written {
-                        if sameIn(analysis.classes, get(state.context.applications, setAppPosition).id, get(app.arguments, 0)) {
-                            tried = tried + 1;
-                            r = splitAtWrite(state, analysis, goal, depth, budget - used, app.id, k, w, floor);
-                            used = used + r.used;
-                            if r.holds { return SplitResult { holds: true, used: used }; };
+        appOpt = applicationAt(state.context.applications, count - 1 - back);
+        if appOpt is Option::Some {
+            app = (appOpt as Option::Some).value;
+            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && tried < 3 && used < budget && size(state.templates) = 0 {
+                if equalToAny(analysis.classes, app.id, near) {
+                    k = get(app.arguments, 1);
+                    if signsReady = false { signs = signFacts(state.context); signsReady = true; };
+                    for setAppPosition in 0..size(state.context.applications) {
+                        w = writeOf(state.context, analysis.classes, signs, k, get(state.context.applications, setAppPosition));
+                        if w.written {
+                            if sameIn(analysis.classes, get(state.context.applications, setAppPosition).id, get(app.arguments, 0)) {
+                                tried = tried + 1;
+                                r = splitAtWrite(state, analysis, goal, depth, budget - used, app.id, k, w, alloc);
+                                used = used + r.used;
+                                if r.holds { return SplitResult { holds: true, used: used }; };
+                            };
                         };
                     };
                 };
             };
         };
     };
-    // (a read of a list a forall fact is about, at an index on no known side of
-    // the fact's bound: the goal holds below the bound and at or above it)
     rangeTried = 0;
     for back in 0..count {
-        app = applicationAt(state.context.applications, count - 1 - back);
-        if app.function = -14 && size(app.arguments) = 2 && rangeTried < 2 && used < budget {
-            if equalToAny(analysis.classes, app.id, near) {
-                k = get(app.arguments, 1);
-                list = get(app.arguments, 0);
-                for factPosition in 0..size(state.context.applications) {
-                    fact = get(state.context.applications, factPosition);
-                    if fact.function = -30 && size(fact.arguments) = 5 && rangeTried < 2 && used < budget {
-                        if sameIn(analysis.classes, get(fact.arguments, 0), list) || sameIn(analysis.classes, get(fact.arguments, 1), list) {
-                            for side in 0..2 {
-                                bound = get(fact.arguments, 2 + side);
-                                if rangeTried < 2 && used < budget {
-                                    if linearEntails(state.context, bound, k, 0) = false && linearEntails(state.context, k, bound, -1) = false {
-                                        rangeTried = rangeTried + 1;
-                                        r = splitAtBound(state, goal, depth, budget - used, k, bound, floor);
-                                        used = used + r.used;
-                                        if r.holds { return SplitResult { holds: true, used: used }; };
+        appOpt = applicationAt(state.context.applications, count - 1 - back);
+        if appOpt is Option::Some {
+            app = (appOpt as Option::Some).value;
+            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && rangeTried < 2 && used < budget {
+                if equalToAny(analysis.classes, app.id, near) {
+                    k = get(app.arguments, 1);
+                    list = get(app.arguments, 0);
+                    for factPosition in 0..size(state.context.applications) {
+                        fact = get(state.context.applications, factPosition);
+                        if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < 2 && used < budget {
+                            if sameIn(analysis.classes, get(fact.arguments, 0), list) || sameIn(analysis.classes, get(fact.arguments, 1), list) {
+                                for side in 0..2 {
+                                    bound = get(fact.arguments, 2 + side);
+                                    if rangeTried < 2 && used < budget {
+                                        if linearEntails(state.context, bound, k, 0) = false && linearEntails(state.context, k, bound, -1) = false {
+                                            rangeTried = rangeTried + 1;
+                                            r = splitAtBound(state, goal, depth, budget - used, k, bound, alloc);
+                                            used = used + r.used;
+                                            if r.holds { return SplitResult { holds: true, used: used }; };
+                                        };
                                     };
                                 };
                             };
@@ -118,10 +114,7 @@ fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, b
     return SplitResult { holds: false, used: used };
 };
 
-// The goal at a read of a write: at the write's index the read is the value written; elsewhere it is a read of the
-// list written to, at an index other than the write's (below it, for a push, where writeOf has also required the
-// index to be in the list pushed to)
-fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &ValidatorGoal, depth: Int, budget: Int, readId: Int, k: Int, w: &WriteOf, floor: Int) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
+fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &ValidatorGoal, depth: Int, budget: Int, readId: Int, k: Int, w: &WriteOf, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
     used = 0;
     context = clone(state.context);
     sameIndex = sameIn(analysis.classes, k, w.idx);
@@ -130,17 +123,18 @@ fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &Valid
         p4t0 = clone(context.equalities); p4t0.push(EqualityFact { left: k, right: w.idx }); p4t0.push(EqualityFact { left: readId, right: w.value }); atIdx = ValidatorContext { equalities: p4t0, ..clone(context) };
         atOk = analyzeContext(atIdx).contradictory;
         if atOk = false { used = used + 1; atOk = entailsGoal(atIdx, clone(goal)); };
-        // (the value may itself be read from a write: a node set from the node there)
         if atOk = false && used < budget {
-            deeper = splitReadOverWrite(ExecutionState { context: clone(atIdx), ..clone(state) }, clone(goal), depth - 1, budget - used, floor);
+            deeper = splitReadOverWrite(ExecutionState { context: clone(atIdx), ..clone(state) }, clone(goal), depth - 1, budget - used, alloc);
             used = used + deeper.used;
             atOk = deeper.holds;
         };
     };
     if atOk = false { return SplitResult { holds: false, used: used }; };
     if sameIndex { return SplitResult { holds: true, used: used }; };
-    newRead = freshBelow(state, floor);
-    apps = clone(context.applications); apps.push(ApplicationTerm { id: newRead, function: -14, arguments: [w.inner, k] });
+    fa = freshAlloc(state, alloc);
+    newRead = fa.nextTerm;
+    nextAlloc = TermAllocator { hostLimit: fa.hostLimit, nextTerm: newRead + 1 };
+    apps = clone(context.applications); apps.push(ApplicationTerm { id: newRead, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [w.inner, k] });
     p4t1 = clone(context.equalities); p4t1.push(EqualityFact { left: readId, right: newRead }); p4t2 = clone(context.different); p4t2.push(DisequalityFact { left: k, right: w.idx }); elsewhere = ValidatorContext { applications: apps, equalities: p4t1, different: p4t2, ..clone(context) };
     if w.pushed {
         p4t3 = clone(elsewhere.orders); p4t3.push(OrderFact { smaller: k, greater: w.idx, strict: true }); elsewhere = ValidatorContext { orders: p4t3, ..clone(elsewhere) };
@@ -148,104 +142,108 @@ fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &Valid
     elseOk = analyzeContext(elsewhere).contradictory;
     if elseOk = false { used = used + 1; elseOk = entailsGoal(elsewhere, clone(goal)); };
     if elseOk = false {
-        deeper = splitReadOverWrite(ExecutionState { context: clone(elsewhere), ..clone(state) }, clone(goal), depth - 1, budget - used, floor);
+        deeper = splitReadOverWrite(ExecutionState { context: clone(elsewhere), alloc: nextAlloc, ..clone(state) }, clone(goal), depth - 1, budget - used, nextAlloc);
         used = used + deeper.used;
         elseOk = deeper.holds;
     };
     return SplitResult { holds: elseOk, used: used };
 };
 
-// The goal at a read on no known side of a forall fact's bound: below the bound, and at or above it
-fn splitAtBound(state: &ExecutionState, goal: &ValidatorGoal, depth: Int, budget: Int, k: Int, bound: Int, floor: Int) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
+fn splitAtBound(state: &ExecutionState, goal: &ValidatorGoal, depth: Int, budget: Int, k: Int, bound: Int, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
     used = 0;
     p4t4 = clone(state.context.orders); p4t4.push(OrderFact { smaller: k, greater: bound, strict: true }); below = ValidatorContext { orders: p4t4, ..clone(state.context) };
-    below = withInstances(state, below, floor);
+    below = withInstances(state, below, alloc);
     belowOk = analyzeContext(below).contradictory;
     if belowOk = false { used = used + 1; belowOk = entailsGoal(below, clone(goal)); };
     if belowOk = false {
-        deeper = splitReadOverWrite(ExecutionState { context: clone(below), ..clone(state) }, clone(goal), depth - 1, budget - used, floor);
+        deeper = splitReadOverWrite(ExecutionState { context: clone(below), ..clone(state) }, clone(goal), depth - 1, budget - used, alloc);
         used = used + deeper.used;
         belowOk = deeper.holds;
     };
     if belowOk = false { return SplitResult { holds: false, used: used }; };
     p4t5 = clone(state.context.orders); p4t5.push(OrderFact { smaller: bound, greater: k, strict: false }); above = ValidatorContext { orders: p4t5, ..clone(state.context) };
-    above = withInstances(state, above, floor);
+    above = withInstances(state, above, alloc);
     aboveOk = analyzeContext(above).contradictory;
     if aboveOk = false { used = used + 1; aboveOk = entailsGoal(above, clone(goal)); };
     if aboveOk = false {
-        deeper = splitReadOverWrite(ExecutionState { context: clone(above), ..clone(state) }, clone(goal), depth - 1, budget - used, floor);
+        deeper = splitReadOverWrite(ExecutionState { context: clone(above), ..clone(state) }, clone(goal), depth - 1, budget - used, alloc);
         used = used + deeper.used;
         aboveOk = deeper.holds;
     };
     return SplitResult { holds: aboveOk, used: used };
 };
 
-// A term new to the state, and the state with its floor below it
 fn mint(state: ExecutionState) -> Minted {
-    term = state.floor - 1;
-    return Minted { state: ExecutionState { floor: term, ..state }, term: term };
+    term = state.alloc.nextTerm;
+    nextAlloc = TermAllocator { hostLimit: state.alloc.hostLimit, nextTerm: term + 1 };
+    return Minted { state: ExecutionState { alloc: nextAlloc, ..state }, term: term };
 };
 
-// A term new to a state that is part of another: below both what it mentions
-// and the floor of the whole it was taken from, whose other terms it may meet
-fn freshBelow(state: &ExecutionState, floor: Int) -> Int {
-    return minInt(leastTermInUse(state), floor) - 1;
+fn freshAlloc(state: &ExecutionState, alloc: TermAllocator) -> TermAllocator {
+    hi = maxInt(maxInt(maxTermInUse(state) + 1, state.alloc.nextTerm), alloc.nextTerm);
+    hl = maxInt(state.alloc.hostLimit, alloc.hostLimit);
+    if hi < hl { hi = hl; };
+    return TermAllocator { hostLimit: hl, nextTerm: hi };
 };
 
-fn leastTermInUse(state: &ExecutionState) -> Int {
-    least = -999;
-    for binding in state.locals.entries() { if binding.value < least { least = binding.value; }; };
+fn maxTermInUse(state: &ExecutionState) -> Int {
+    hi = 0;
+    for binding in state.locals.entries() { if binding.value > hi { hi = binding.value; }; };
     for factPosition in 0..size(state.context.equalities) {
         fact = get(state.context.equalities, factPosition);
-        if fact.left < least { least = fact.left; };
-        if fact.right < least { least = fact.right; };
+        if fact.left > hi { hi = fact.left; };
+        if fact.right > hi { hi = fact.right; };
     };
     for factPosition in 0..size(state.context.different) {
         fact = get(state.context.different, factPosition);
-        if fact.left < least { least = fact.left; };
-        if fact.right < least { least = fact.right; };
+        if fact.left > hi { hi = fact.left; };
+        if fact.right > hi { hi = fact.right; };
     };
     for factPosition in 0..size(state.context.orders) {
         fact = get(state.context.orders, factPosition);
-        if fact.smaller < least { least = fact.smaller; };
-        if fact.greater < least { least = fact.greater; };
+        if fact.smaller > hi { hi = fact.smaller; };
+        if fact.greater > hi { hi = fact.greater; };
     };
     for factPosition in 0..size(state.context.differences) {
         fact = get(state.context.differences, factPosition);
-        if fact.left < least { least = fact.left; };
-        if fact.right < least { least = fact.right; };
+        if fact.left > hi { hi = fact.left; };
+        if fact.right > hi { hi = fact.right; };
     };
-    // (an application is read where it is: it holds a list)
     for vPosition in 0..size(state.context.variants) {
         object = get(state.context.variants, vPosition).object;
-        if object < least { least = object; };
+        if object > hi { hi = object; };
     };
     for cPosition in 0..size(state.context.constants) {
         id = get(state.context.constants, cPosition).id;
-        if id < least { least = id; };
+        if id > hi { hi = id; };
     };
     for appPosition in 0..size(state.context.applications) {
         id = get(state.context.applications, appPosition).id;
-        if id < least { least = id; };
+        if id > hi { hi = id; };
         function = get(state.context.applications, appPosition).function;
-        if function < least { least = function; };
+        if function is ValidatorFn::Symbol {
+            sid = (function as ValidatorFn::Symbol).id;
+            if sid > hi { hi = sid; };
+        };
         count = size(get(state.context.applications, appPosition).arguments);
         for k in 0..count {
             a = intAt(get(state.context.applications, appPosition).arguments, k, 0);
-            if a < least { least = a; };
+            if a > hi { hi = a; };
         };
     };
-    // (a template's literal and function ids are the data's and need not occur in the facts)
     for template in state.templates {
         for node in template.nodes {
-            if node.function < least { least = node.function; };
+            if node.function is ValidatorFn::Symbol {
+                sid = (node.function as ValidatorFn::Symbol).id;
+                if sid > hi { hi = sid; };
+            };
             if node.value is ValueRef::Term {
                 term = (node.value as ValueRef::Term).term;
-                if term < least { least = term; };
+                if term > hi { hi = term; };
             };
         };
     };
-    return least;
+    return hi;
 };
 
 fn sameConstructorField(a: &ConstructorField, b: &ConstructorField) -> Bool {
@@ -259,16 +257,13 @@ fn mergeTerm(joined: &HashMap<Int, Int>, ambiguous: &HashSet<Int>, term: Int) ->
     return ValueLookup::Found { term: term };
 };
 
-fn normalizedContext(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool, raw: &RawFacts) -> NormalizedSide {
+fn normalizedContext(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<MergePair>, leftSide: Bool, raw: &RawFacts) -> NormalizedSide {
     joined = emptyIntMap();
     ambiguous = HashSet::new();
-    // (a term a local keeps as itself across the join keeps its facts: a local
-    // joined from it on this side is said equal to it here, not renamed into
-    // it, or the local that keeps it would lose what is known of it)
     kept = HashSet::new();
     for pairPosition in 0..size(pairs) {
         pair = get(pairs, pairPosition);
-        if pair.joined = pair.left && pair.joined = pair.right && pair.left < 0 {
+        if pair.joined = pair.left && pair.joined = pair.right && isMintedTerm(alloc.hostLimit, pair.left) {
             kept.insert(pair.left);
             joined.insert(pair.left, pair.left);
         };
@@ -278,10 +273,7 @@ fn normalizedContext(context: &ValidatorContext, pairs: &List<MergePair>, leftSi
         pair = get(pairs, pairPosition);
         source = pair.right;
         if leftSide { source = pair.left; };
-        // (a literal is a term every fact may speak of, not the local's own
-        // value: renaming it would turn m >= 1 into m >= c after c = 1 on one
-        // side; the joined value gets its range from the bounds instead)
-        if source >= 0 {
+        if isHostTerm(alloc.hostLimit, source) {
         } else if kept.contains(source) {
             if pair.joined != source { sameAsKept.push(EqualityFact { left: pair.joined, right: source }); };
         } else if ambiguous.contains(source) = false {
@@ -421,7 +413,7 @@ fn sameVariantFact(a: &VariantFact, b: &VariantFact) -> Bool {
 };
 
 fn sameApplication(a: &ApplicationTerm, b: &ApplicationTerm) -> Bool {
-    return a.id = b.id && a.function = b.function && a.arguments = b.arguments;
+    return a.id = b.id && sameValidatorFn(a.function, b.function) && a.arguments = b.arguments;
 };
 
 // A fact a join keeps when both paths hold it: a key that equal facts share,
@@ -443,7 +435,7 @@ impl JoinedFact for ApplicationTerm {
 
 impl JoinedFact for ConstantTerm {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return self.id; };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.id = other.id && self.kind = other.kind && viEq(&self.value, &other.value); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.id = other.id && sameConstantKind(self.kind, other.kind) && viEq(&self.value, &other.value); };
 };
 
 impl JoinedFact for OrderFact {
@@ -561,7 +553,7 @@ fn commonContext(left: &ValidatorContext, right: &ValidatorContext) -> Validator
 fn constantTermWithValue(context: &ValidatorContext, value: Int) -> ValueLookup {
     for constantPosition in 0..size(context.constants) {
         constant = get(context.constants, constantPosition);
-        if constant.kind = 0 {
+        if constant.kind is ConstantKind::IntConst {
             if viIsSmall(&constant.value) && viAsSmall(&constant.value) = value { return ValueLookup::Found { term: constant.id }; };
         };
     };
@@ -614,7 +606,7 @@ fn sideTerm(overlay: &HashMap<Int, Int>, trunkLocals: &HashMap<Int, Int>, local:
     return lookupLocal(trunkLocals, local);
 };
 
-struct LocalsJoin { pub locals: HashMap<Int, Int>, pub pairs: List<MergePair>, pub byLeft: HullLinks, pub floor: Int };
+struct LocalsJoin { pub locals: HashMap<Int, Int>, pub pairs: List<MergePair>, pub byLeft: HullLinks, pub alloc: TermAllocator };
 
 fn pairOf(join: &LocalsJoin, left: Int, right: Int) -> ValueLookup {
     for position in linkedItems(join.byLeft, left) {
@@ -626,22 +618,19 @@ fn pairOf(join: &LocalsJoin, left: Int, right: Int) -> ValueLookup {
 };
 
 fn withMergePair(join: LocalsJoin, pair: MergePair) -> LocalsJoin {
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, floor: floor } = join;
+    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
     byLeft = linkAppend(byLeft, pair.left, size(pairs));
-    p4t8 = pairs; p4t8.push(pair); return LocalsJoin { locals: locals, pairs: p4t8, byLeft: byLeft, floor: floor };
+    p4t8 = pairs; p4t8.push(pair); return LocalsJoin { locals: locals, pairs: p4t8, byLeft: byLeft, alloc: alloc };
 };
 
 fn withJoinedLocal(join: LocalsJoin, local: Int, term: Int) -> LocalsJoin {
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, floor: floor } = join;
-    return LocalsJoin { locals: bindLocal(locals, local, term), pairs: pairs, byLeft: byLeft, floor: floor };
+    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
+    return LocalsJoin { locals: bindLocal(locals, local, term), pairs: pairs, byLeft: byLeft, alloc: alloc };
 };
 
 fn joinLocal(join: LocalsJoin, local: Int, leftTerm: Int, rightTerm: Int) -> LocalsJoin {
-    if leftTerm >= 0 && leftTerm = rightTerm { return withJoinedLocal(join, local, leftTerm); };
+    if isHostTerm(join.alloc.hostLimit, leftTerm) && leftTerm = rightTerm { return withJoinedLocal(join, local, leftTerm); };
     if leftTerm = rightTerm {
-        // (another local joined from the kept term is said equal to it
-        // rather than renamed into it, which would take from this local
-        // what is known of it)
         kept = withJoinedLocal(join, local, leftTerm);
         if pairOf(kept, leftTerm, leftTerm) is ValueLookup::Missing {
             return withMergePair(kept, MergePair { left: leftTerm, right: leftTerm, joined: leftTerm });
@@ -650,26 +639,21 @@ fn joinLocal(join: LocalsJoin, local: Int, leftTerm: Int, rightTerm: Int) -> Loc
     };
     known = pairOf(join, leftTerm, rightTerm);
     if known is ValueLookup::Found { return withJoinedLocal(join, local, (known as ValueLookup::Found).term); };
-    joined = join.floor - 1;
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, floor: floor } = join;
-    return withMergePair(LocalsJoin { locals: bindLocal(locals, local, joined), pairs: pairs, byLeft: byLeft, floor: joined }, MergePair { left: leftTerm, right: rightTerm, joined: joined });
+    joined = join.alloc.nextTerm;
+    nextAlloc = TermAllocator { hostLimit: join.alloc.hostLimit, nextTerm: joined + 1 };
+    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: oldAlloc } = join;
+    return withMergePair(LocalsJoin { locals: bindLocal(locals, local, joined), pairs: pairs, byLeft: byLeft, alloc: nextAlloc }, MergePair { left: leftTerm, right: rightTerm, joined: joined });
 };
 
-// A prefix term either side's locals hold keeps its name on both sides: it
-// is one value on both, and renaming it into a joined term on one side only
-// would part the suffix facts each side has about it.
 fn withPrefixTerm(join: LocalsJoin, prefix: &FactIndex, term: Int) -> LocalsJoin {
-    // (weights keep a zero for a term whose facts were cut off)
-    if term < 0 && prefix.weights.lookup(term, 0) > 0 && pairOf(join, term, term) is ValueLookup::Missing {
+    if isMintedTerm(join.alloc.hostLimit, term) && prefix.weights.lookup(term, 0) > 0 && pairOf(join, term, term) is ValueLookup::Missing {
         return withMergePair(join, MergePair { left: term, right: term, joined: term });
     };
     return join;
 };
 
-// The locals either side binds anew, joined: the left's in its order, then
-// the right's the left does not bind anew
-fn joinOverlays(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, floor: Int) -> LocalsJoin {
-    join = LocalsJoin { locals: emptyIntMap(), pairs: emptyMergePairs(), byLeft: noLinks(), floor: floor };
+fn joinOverlays(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, alloc: TermAllocator) -> LocalsJoin {
+    join = LocalsJoin { locals: emptyIntMap(), pairs: emptyMergePairs(), byLeft: noLinks(), alloc: alloc };
     for binding in left.entries() {
         join = withPrefixTerm(join, prefix, binding.value);
         other = sideTerm(right, trunkLocals, binding.key);
@@ -739,27 +723,33 @@ fn pairSources(pairs: &List<MergePair>, leftSide: Bool) -> List<Int> {
     return sources;
 };
 
-// Two arrivals at the trunk's top joined into one there (see above)
+fn mergeAlloc(a: TermAllocator, b: TermAllocator) -> TermAllocator {
+    hl = maxInt(a.hostLimit, b.hostLimit);
+    nt = maxInt(a.nextTerm, b.nextTerm);
+    if nt < hl { nt = hl; };
+    return TermAllocator { hostLimit: hl, nextTerm: nt };
+};
+
 fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
-    join = joinOverlays(trunk.state.locals, trunk.index, left.overlay, right.overlay, minInt(left.floor, right.floor));
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, floor: floor } = join;
+    baseAlloc = mergeAlloc(left.alloc, right.alloc);
+    mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
+    join = joinOverlays(trunk.state.locals, trunk.index, left.overlay, right.overlay, baseAlloc);
+    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
     noRaw = RawFacts { terms: [], starts: [], definitions: HashSet::new() };
-    leftSide = normalizedContext(left.suffix, pairs, true, noRaw);
-    rightSide = normalizedContext(right.suffix, pairs, false, leftSide.raw);
+    leftSide = normalizedContext(left.suffix, alloc, pairs, true, noRaw);
+    rightSide = normalizedContext(right.suffix, alloc, pairs, false, leftSide.raw);
     ownTemplates = left.ownTemplates || right.ownTemplates;
     templates = noTemplates();
     if ownTemplates { templates = commonTemplates(effectiveTemplates(left, trunk.state.templates), effectiveTemplates(right, trunk.state.templates)); };
     merged = commonContext(leftSide.context, rightSide.context);
-    // (a non-negative id's constant is one fact of both states: kept once,
-    // unless the prefix already states it)
     known = HashSet::new();
     for c in merged.constants { known.insert(c.id); };
     ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = merged;
     for c in leftSide.context.constants {
-        if c.id >= 0 && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
+        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
     };
     for c in rightSide.context.constants {
-        if c.id >= 0 && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
+        if isHostTerm(alloc.hostLimit, c.id) && known.contains(c.id) = false && trunk.index.constantAt.contains(c.id) = false { constants.push(clone(c)); known.insert(c.id); };
     };
     suffix = ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
     keptFacts = keptRawFacts(rightSide, suffix, keptRawFacts(leftSide, suffix, HashSet::new()));
@@ -767,28 +757,26 @@ fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
     for binding in left.overlay.entries() { named.insert(binding.value); };
     for binding in right.overlay.entries() { named.insert(binding.value); };
     for binding in locals.entries() { named.insert(binding.value); };
-    hulled = addDifferenceHull(suffix, floor, droppedDefinitions(rightSide.raw, keptFacts), pairs, hullSide(trunk, left.suffix, pairSources(pairs, true)), hullSide(trunk, right.suffix, pairSources(pairs, false)), named, trunk.index.valueAt);
-    return Arrival { mark: clone(left.mark), suffix: hulled.context, overlay: locals, ownTemplates: ownTemplates, templates: templates, floor: hulled.floor };
+    hulled = addDifferenceHull(suffix, alloc, droppedDefinitions(rightSide.raw, keptFacts), pairs, hullSide(trunk, left.suffix, pairSources(pairs, true)), hullSide(trunk, right.suffix, pairSources(pairs, false)), named, trunk.index.valueAt);
+    return Arrival { mark: clone(left.mark), suffix: hulled.context, overlay: locals, ownTemplates: ownTemplates, templates: templates, alloc: hulled.alloc, localLimit: mergedLocalLimit };
 };
 
 fn emptyContext() -> ValidatorContext {
     return ValidatorContext { equalities: [], applications: [], constants: [], orders: [], different: [], variants: [], fieldFunctions: [], constructorFunctions: [], constructorFields: [], differences: [] };
 };
 
-// Two whole states merged: arrivals at the empty mark of an empty trunk
 fn mergeStates(left: &ExecutionState, right: &ExecutionState) -> StateMergeLookup {
-    empty = Trunk { state: ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), floor: 0 }, index: noFactIndex(), trail: [], saved: [] };
+    baseAlloc = mergeAlloc(left.alloc, right.alloc);
+    mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
+    empty = Trunk { state: ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), alloc: baseAlloc, localLimit: mergedLocalLimit }, index: noFactIndex(), trail: [], saved: [] };
     mark = [0, 0, 0, 0, 0, 0, 0, 0];
-    leftArrival = Arrival { mark: clone(mark), suffix: clone(left.context), overlay: clone(left.locals), ownTemplates: true, templates: clone(left.templates), floor: left.floor };
-    rightArrival = Arrival { mark: mark, suffix: clone(right.context), overlay: clone(right.locals), ownTemplates: true, templates: clone(right.templates), floor: right.floor };
+    leftArrival = Arrival { mark: clone(mark), suffix: clone(left.context), overlay: clone(left.locals), ownTemplates: true, templates: clone(left.templates), alloc: left.alloc, localLimit: left.localLimit };
+    rightArrival = Arrival { mark: mark, suffix: clone(right.context), overlay: clone(right.locals), ownTemplates: true, templates: clone(right.templates), alloc: right.alloc, localLimit: right.localLimit };
     merged = mergeArrivals(empty, leftArrival, rightArrival);
-    return StateMergeLookup::Found { state: ExecutionState { context: merged.suffix, locals: merged.overlay, templates: merged.templates, floor: merged.floor } };
+    return StateMergeLookup::Found { state: ExecutionState { context: merged.suffix, locals: merged.overlay, templates: merged.templates, alloc: merged.alloc, localLimit: merged.localLimit } };
 };
 
-// What one side of a merge knows, indexed once. Classes are union-find roots
-// over equalities and equal kind-0 constants; a class id names a class, and
-// values holds the kind-0 value of a class that has one.
-struct HullIndex { pub parent: HashMap<Int, Int>, pub values: HashMap<Int, Int>, pub defs: HashMap<Int, Int>, pub lows: HashMap<Int, Int>, pub highs: HashMap<Int, Int>, pub edges: HashMap<Int, Int>, pub names: HashMap<Int, Int>, pub anyNames: HashMap<Int, Int> };
+struct HullIndex { pub parent: HashMap<Int, Int>, pub values: HashMap<Int, Int>, pub defs: HashMap<Int, Int>, pub lows: HashMap<Int, Int>, pub highs: HashMap<Int, Int>, pub edges: HashMap<Int, Int>, pub names: HashMap<Int, Int>, pub anyNames: HashMap<Int, Int>, pub alloc: TermAllocator };
 
 struct HullForm { pub coeffs: HashMap<Int, Int>, pub leaves: List<Int>, pub leafTerms: List<Int>, pub constant: Int, pub valid: Bool, pub lo: Int, pub hi: Int, pub unknownLo: Int, pub unknownHi: Int, pub partLo: HashMap<Int, Int>, pub partHi: HashMap<Int, Int>, pub single: Int, pub singleCount: Int, pub root: Int, pub seen: HashSet<Int> };
 
@@ -883,7 +871,7 @@ fn linkedItems(links: &HullLinks, key: Int) -> List<Int> {
     return taken;
 };
 
-fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool) -> HullIndex {
+fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<MergePair>, leftSide: Bool) -> HullIndex {
     parent = emptyIntMap();
     weight = emptyIntMap();
     for position in 0..size(context.equalities) {
@@ -893,7 +881,7 @@ fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool
     firstOfValue = emptyIntMap();
     for position in 0..size(context.constants) {
         c = get(context.constants, position);
-        if c.kind = 0 && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
+        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
             cv = viAsSmall(&c.value);
             p5i205 = firstOfValue.lookupIndex(cv);
             if p5i205 >= 0 {
@@ -904,7 +892,7 @@ fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool
     values = emptyIntMap();
     for position in 0..size(context.constants) {
         c = get(context.constants, position);
-        if c.kind = 0 && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
+        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
             k = ufFind(parent, c.id);
             if values.contains(k) = false { values.insert(k, viAsSmall(&c.value)); };
         };
@@ -912,7 +900,7 @@ fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool
     defs = emptyIntMap();
     for position in 0..size(context.applications) {
         a = get(context.applications, position);
-        if size(a.arguments) = 2 && (a.function = -1 || a.function = -2) {
+        if size(a.arguments) = 2 && (isBuiltinFn(a.function, ValidatorBuiltin::Add) || isBuiltinFn(a.function, ValidatorBuiltin::Sub)) {
             k = ufFind(parent, a.id);
             if defs.contains(k) = false { defs.insert(k, position); };
         };
@@ -951,9 +939,6 @@ fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool
             if edges.contains(key) = false || db < edges.lookup(key, 0) { edges.insert(key, db); };
         };
     };
-    // (a class holding a negative pair source is named by the first such
-    // pair's joined term, as normalization renames it; a non-negative source
-    // keeps its own id)
     names = emptyIntMap();
     anyNames = emptyIntMap();
     for position in 0..size(pairs) {
@@ -961,10 +946,10 @@ fn hullIndex(context: &ValidatorContext, pairs: &List<MergePair>, leftSide: Bool
         source = p.right;
         if leftSide { source = p.left; };
         k = ufFind(parent, source);
-        if source < 0 && names.contains(k) = false { names.insert(k, p.joined); };
+        if isMintedTerm(alloc.hostLimit, source) && names.contains(k) = false { names.insert(k, p.joined); };
         if anyNames.contains(k) = false { anyNames.insert(k, p.joined); };
     };
-    return HullIndex { parent: parent, values: values, defs: defs, lows: lows, highs: highs, edges: edges, names: names, anyNames: anyNames };
+    return HullIndex { parent: parent, values: values, defs: defs, lows: lows, highs: highs, edges: edges, names: names, anyNames: anyNames, alloc: alloc };
 };
 
 fn hullRoots(index: &HullIndex, selected: &List<MergePair>, leftSide: Bool) -> HashMap<Int, Int> {
@@ -979,13 +964,11 @@ fn hullRoots(index: &HullIndex, selected: &List<MergePair>, leftSide: Bool) -> H
     return roots;
 };
 
-// The classes whose add/sub definition reaches a dropped definition: a
-// breadth-first walk up from the dropped ones, each class queued once.
 fn hullReach(index: &HullIndex, context: &ValidatorContext, dropped: &List<Int>) -> HashSet<Int> {
     users = noLinks();
     for position in 0..size(context.applications) {
         a = get(context.applications, position);
-        if size(a.arguments) = 2 && (a.function = -1 || a.function = -2) {
+        if size(a.arguments) = 2 && (isBuiltinFn(a.function, ValidatorBuiltin::Add) || isBuiltinFn(a.function, ValidatorBuiltin::Sub)) {
             k = ufFind(index.parent, a.id);
             users = linkAppend(users, ufFind(index.parent, intAt(a.arguments, 0, 0)), k);
             users = linkAppend(users, ufFind(index.parent, intAt(a.arguments, 1, 0)), k);
@@ -1019,15 +1002,12 @@ fn hullName(index: &HullIndex, term: Int) -> Int {
     return index.names.lookup(ufFind(index.parent, term), term);
 };
 
-// One root-edge candidate per end of a fact touching a selected root class,
-// owned by the class's first selected pair
 fn hullRootEdge(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>, root: Int, other: Int, otherClass: Int) -> HullLinks {
     if roots.contains(root) = false { return links; };
     owner = roots.lookup(root, 0);
     result = links;
     if index.anyNames.contains(otherClass) { result = linkAppend(result, owner, index.anyNames.lookup(otherClass, 0)); };
-    // (a stable id names itself on both sides, even inside a renamed class)
-    if other >= 0 { return linkAppend(result, owner, other); };
+    if isHostTerm(index.alloc.hostLimit, other) { return linkAppend(result, owner, other); };
     return linkAppend(result, owner, hullName(index, other));
 };
 
@@ -1054,10 +1034,6 @@ fn hullEdgeLinks(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>,
     return result;
 };
 
-// The affine form of a pair source on one side. The root's own add/sub
-// definition is always expanded; below it only an unnamed, negative,
-// non-source class not yet expanded on this side in this merge, so each
-// class is expanded at most once per side however many pairs reach it.
 fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &HashSet<Int>, sources: &HashSet<Int>, visited: HashSet<Int>) -> HullForm {
     coeffs = emptyIntMap();
     leaves = [];
@@ -1075,7 +1051,7 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
         k = ufFind(index.parent, t);
         expandable = head = 0;
         if expandable = false {
-            expandable = t < 0 && named.contains(t) = false && sources.contains(t) = false && seen.contains(k) = false;
+            expandable = isMintedTerm(index.alloc.hostLimit, t) && named.contains(t) = false && sources.contains(t) = false && seen.contains(k) = false;
         };
         head = head + 1;
         position = index.defs.lookup(k, -1);
@@ -1087,7 +1063,7 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
             seen.insert(k);
             a = get(context.applications, position);
             terms.push(intAt(a.arguments, 0, 0)); terms.push(intAt(a.arguments, 1, 0));
-            if a.function = -1 { signs.push(c); signs.push(c); } else { signs.push(c); signs.push(0 - c); };
+            if isBuiltinFn(a.function, ValidatorBuiltin::Add) { signs.push(c); signs.push(c); } else { signs.push(c); signs.push(0 - c); };
         } else {
             if coeffs.contains(k) = false { leaves.push(k); leafTerms.push(t); };
             n = coeffs.lookup(k, 0) + c;
@@ -1223,9 +1199,9 @@ fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joine
     };
     if present = false && canMint {
         constantOf.insert(value, next);
-        constants.push(ConstantTerm { id: next, kind: 0, value: viSmall(value) });
+        constants.push(ConstantTerm { id: next, kind: ConstantKind::IntConst, value: viSmall(value) });
         bound = next;
-        next = next - 1;
+        next = next + 1;
         present = true;
     };
     if present {
@@ -1314,9 +1290,9 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
                     totalTerm = values.lookup(total, 0);
                     if constantOf.contains(total) { totalTerm = constantOf.lookup(total, 0); };
                     if known && canMint {
-                        applications.push(ApplicationTerm { id: next, function: -1, arguments: [q.joined, p.joined] });
+                        applications.push(ApplicationTerm { id: next, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [q.joined, p.joined] });
                         equalities.push(EqualityFact { left: next, right: totalTerm });
-                        next = next - 1;
+                        next = next + 1;
                         sums = sums + 1;
                     };
                 };
@@ -1346,14 +1322,14 @@ fn hullSelected(pairs: &List<MergePair>, li: &HullIndex, ri: &HullIndex, lreach:
 // either side or the merged state mentions; near the bottom of Int it mints
 // nothing and drops the facts that would need a new term. A constant it needs
 // is the merged facts' own, else the prefix's (values), else minted.
-struct Hulled { pub context: ValidatorContext, pub floor: Int };
+struct Hulled { pub context: ValidatorContext, pub alloc: TermAllocator };
 
-fn addDifferenceHull(merged: ValidatorContext, least: Int, dropped: &List<Int>, pairs: &List<MergePair>, left: &ValidatorContext, right: &ValidatorContext, named: &HashSet<Int>, values: &HashMap<Int, Int>) -> Hulled {
-    if size(pairs) = 0 { return Hulled { context: merged, floor: least }; };
-    li = hullIndex(left, pairs, true);
-    ri = hullIndex(right, pairs, false);
+fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &List<Int>, pairs: &List<MergePair>, left: &ValidatorContext, right: &ValidatorContext, named: &HashSet<Int>, values: &HashMap<Int, Int>) -> Hulled {
+    if size(pairs) = 0 { return Hulled { context: merged, alloc: alloc }; };
+    li = hullIndex(left, alloc, pairs, true);
+    ri = hullIndex(right, alloc, pairs, false);
     selected = hullSelected(pairs, li, ri, hullReach(li, left, dropped), hullReach(ri, right, dropped));
-    if size(selected) = 0 { return Hulled { context: merged, floor: least }; };
+    if size(selected) = 0 { return Hulled { context: merged, alloc: alloc }; };
     leftSources = HashSet::new();
     rightSources = HashSet::new();
     byJoined = emptyIntMap();
@@ -1367,14 +1343,13 @@ fn addDifferenceHull(merged: ValidatorContext, least: Int, dropped: &List<Int>, 
     constantOf = emptyIntMap();
     for position in 0..size(merged.constants) {
         c = get(merged.constants, position);
-        if c.kind = 0 && viIsSmall(&c.value) {
+        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) {
             cv = viAsSmall(&c.value);
             if constantOf.contains(cv) = false { constantOf.insert(cv, c.id); };
         };
     };
-    canMint = least > -4611686018427387904;
-    next = 0;
-    if canMint { next = least - 1; };
+    canMint = alloc.nextTerm < 4611686018427387904;
+    next = alloc.nextTerm;
     ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = merged;
     facts = HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
     lv = HashSet::new();
@@ -1388,7 +1363,8 @@ fn addDifferenceHull(merged: ValidatorContext, least: Int, dropped: &List<Int>, 
         rv = rf.seen;
     };
     HullFacts { orders: hullOrders, differences: hullDifferences, constants: hullConstants, applications: hullApplications, equalities: hullEqualities, constantOf: finalConstantOf, next: finalNext, canMint: finalCanMint } = hullSums(facts, values, li, ri, selected);
-    floor = least;
-    if finalCanMint && finalNext < least { floor = finalNext + 1; };
-    return Hulled { context: ValidatorContext { equalities: hullEqualities, applications: hullApplications, constants: hullConstants, orders: hullOrders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: hullDifferences }, floor: floor };
+    outNext = alloc.nextTerm;
+    if finalCanMint && finalNext > outNext { outNext = finalNext; };
+    outAlloc = TermAllocator { hostLimit: alloc.hostLimit, nextTerm: outNext };
+    return Hulled { context: ValidatorContext { equalities: hullEqualities, applications: hullApplications, constants: hullConstants, orders: hullOrders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: hullDifferences }, alloc: outAlloc };
 };

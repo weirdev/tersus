@@ -6,6 +6,7 @@ import data::ast::ast { AstNode };
 import data::codec::codec { Token, quoteName };
 import data::meta::meta { FnKind, hasMirModelAttr };
 import data::defs::defs { defImplNameForCheckNameMap };
+import data::validator::validator { ExecutionEnd, LocalBindingPair, ValidatorContext, emptyValidatorContext };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd };
 import mir::full::tokens { argEnd, intToken, integerAt, namesEnd, numberAt, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
@@ -20,9 +21,9 @@ import mir::encode::notes { NoteResult, noteFromBlocks };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
 import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, baseNameOf, buildSharedEnvData, buildTypeTable, buildTypeTableFiltered, holdsRefStored, ruleProgramEnv, splitEnvHas };
 import mir::encode::wire {
-    BuildState, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, WireVal, contextOf, emptyBuild,
+    BuildState, EncBlock, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, contextOf, emptyBuildWithLocals,
     buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isModelBoxName, isModelSequenceName, ownSplitEnv,
-    parseFnInfo, protocolStorageOf, serializeFunction, validatorSymbol, wData, wInt, wList
+    parseFnInfo, protocolStorageOf, serializeFunction, validatorSymbol
 };
 
 // Program-level MIR3 encoder matching SelfHostedMir.encodeMono / encodePrepared and obligationNotePrepared.
@@ -42,7 +43,7 @@ struct ProgramEncoding {
 struct CoreEntry {
     pub name: String,
     pub text: String,
-    pub blocks: WireVal
+    pub blocks: List<EncBlock>
 };
 
 struct CoreProgramEncoding {
@@ -226,35 +227,52 @@ fn isValidatedFunction(modelClosure: &HashSet<String>, physical: Bool, fnInfo: &
     return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
 
-struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<WireVal>, pub state: BuildState };
+struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<LocalBindingPair>, pub state: BuildState };
 
 fn addRuleParam(param: &String, index: Int, acc: RuleBindAcc) -> RuleBindAcc ~ {
     allocated = fresh(acc.state);
-    acc.env.push(EnvEntry { name: clone(param), value: [word("copy"), intToken(index)] }); p4t0 = mem::replace(&mut acc.env, []); acc.bindings.push(wData("Entry", [wInt(index), wInt(allocated.id)])); p4t1 = mem::replace(&mut acc.bindings, []); return RuleBindAcc {
+    acc.env.push(EnvEntry { name: clone(param), value: [word("copy"), intToken(index)] }); p4t0 = mem::replace(&mut acc.env, []);
+    acc.bindings.push(LocalBindingPair { local: index, term: allocated.id });
+    p4t1 = mem::replace(&mut acc.bindings, []);
+    return RuleBindAcc {
         env: p4t0,
         bindings: p4t1,
         state: allocated.state
     };
 };
 
+fn badRuleWire(extra: List<AstNode>) -> FunctionWireEncoding ~ {
+    return FunctionWireEncoding {
+        ok: false, extra: extra, entry: 0, ctx: emptyValidatorContext(),
+        localBindings: [], hostLimit: 0, localLimit: 0, blocks: []
+    };
+};
+
 fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding ~ {
-    if !found.hasBody { return FunctionWireEncoding { ok: false, extra: extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
-    base = emptyBuild();
+    if !found.hasBody { return badRuleWire(extra); };
+    base = emptyBuildWithLocals(size(&found.params));
     racc = RuleBindAcc { env: [], bindings: [], state: BuildState { keepNotes: keepNotes, ..base } };
     for i in 0..size(&found.params) {
         racc = addRuleParam(get(&found.params, i), i, racc);
     };
     initial = RuleState { ok: true, extra: extra, steps: [], state: racc.state, env: ownSplitEnv(racc.env), nextLocal: size(&found.params) };
     inputs = genericClauses(penv, true, &found.ins, initial);
-    if !inputs.ok { return FunctionWireEncoding { ok: false, extra: inputs.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    if !inputs.ok { return badRuleWire(inputs.extra); };
     body = genericClauses(penv, false, &found.body, inputs);
-    if !body.ok { return FunctionWireEncoding { ok: false, extra: body.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
+    if !body.ok { return badRuleWire(body.extra); };
     outputs = genericClauses(penv, false, &found.outs, body);
-    if !outputs.ok { return FunctionWireEncoding { ok: false, extra: outputs.extra, entry: 0, initial: wInt(0), blocks: wInt(0) }; };
-    locals = wData("HashMap", [wList([wList(racc.bindings)]), wInt(size(&found.params))]);
-    start = wData("ExecutionState", [contextOf(&outputs.state), locals, wList([]), wInt(0)]);
-    blocks = wList([wData("ExecutionBlock", [wInt(0), wList(outputs.steps), wData("ExecutionEnd::Done", [])])]);
-    return FunctionWireEncoding { ok: true, extra: outputs.extra, entry: 0, initial: start, blocks: blocks };
+    if !outputs.ok { return badRuleWire(outputs.extra); };
+    blocks = [EncBlock { id: 0, steps: outputs.steps, loopCheckNotes: [], end: ExecutionEnd::Done }];
+    return FunctionWireEncoding {
+        ok: true,
+        extra: outputs.extra,
+        entry: 0,
+        ctx: contextOf(&outputs.state),
+        localBindings: racc.bindings,
+        hostLimit: outputs.state.nextTerm,
+        localLimit: outputs.state.nextTempLocal,
+        blocks: blocks
+    };
 };
 
 struct WitnessAcc { pub ok: Bool, pub error: String, pub extra: List<AstNode>, pub witnesses: List<FnInfo> };
@@ -292,11 +310,15 @@ fn addConversionWitness(
     acc.witnesses.push(w.fnInfo); p4t2 = mem::replace(&mut acc.witnesses, []); return WitnessAcc { ok: true, error: "", extra: w.extra, witnesses: p4t2 };
 };
 
-fn makeCoreEntry(name: String, keepNotes: Bool, entry: Int, initial: &WireVal, blocks: WireVal) -> CoreEntry ~ {
+fn makeCoreEntry(name: String, keepNotes: Bool, enc: FunctionWireEncoding) -> CoreEntry ~ {
     if keepNotes {
-        return CoreEntry { name: name, text: "", blocks: blocks };
+        return CoreEntry { name: name, text: "", blocks: enc.blocks };
     };
-    return CoreEntry { name: name, text: serializeFunction(entry, initial, &blocks), blocks: wInt(0) };
+    return CoreEntry {
+        name: name,
+        text: serializeFunction(enc.entry, &enc.ctx, &enc.localBindings, enc.hostLimit, enc.localLimit, &enc.blocks),
+        blocks: []
+    };
 };
 
 struct EncodeEntriesAcc { pub ok: Bool, pub error: String, pub entries: List<CoreEntry> };
@@ -321,10 +343,7 @@ fn encodeOneFunction(
     if !enc.ok {
         return EncodeEntriesAcc { ok: false, error: "an operation in ".concat(&fnInfo.name), entries: acc.entries };
     };
-    encEntry = enc.entry;
-    encInit = enc.initial;
-    encBlocks = enc.blocks;
-    entry = makeCoreEntry(clone(fnInfo.name), keepNotes, encEntry, &encInit, encBlocks);
+    entry = makeCoreEntry(clone(fnInfo.name), keepNotes, enc);
     acc.entries.push(entry); p4t3 = mem::replace(&mut acc.entries, []); return EncodeEntriesAcc { ok: true, error: "", entries: p4t3 };
 };
 
@@ -354,12 +373,8 @@ fn encodeOneRule(
     if !acc.ok { return acc; };
     rule = ruleEnv.rules.lookup(rname, emptyProofRule());
     renc = encodeRuleWire(ruleEnv, [], &rule, keepNotes);
-    rencOk = renc.ok;
-    rencEntry = renc.entry;
-    rencInit = renc.initial;
-    rencBlocks = renc.blocks;
-    if rencOk {
-        entry = makeCoreEntry("rule ".concat(rname), keepNotes, rencEntry, &rencInit, rencBlocks);
+    if renc.ok {
+        entry = makeCoreEntry("rule ".concat(rname), keepNotes, renc);
         acc.entries.push(entry); p4t4 = mem::replace(&mut acc.entries, []); return EncodeEntriesAcc { ok: true, error: "", entries: p4t4 };
     };
     return EncodeEntriesAcc { ok: true, error: "", entries: acc.entries };
@@ -668,10 +683,7 @@ fn encodeFunctionsParallel(
                                     hadErr = true;
                                     errMsg = "an operation in ".concat(&(*fnInfo).name);
                                 } else {
-                                    encEntry = enc.entry;
-                                    encInit = enc.initial;
-                                    encBlocks = enc.blocks;
-                                    entry = makeCoreEntry(clone((*fnInfo).name), false, encEntry, &encInit, encBlocks);
+                                    entry = makeCoreEntry(clone((*fnInfo).name), false, enc);
                                     wiStr = String::fromInt(wi);
                                     nLenStr = String::fromInt(size(&entry.name.bytes));
                                     tLenStr = String::fromInt(size(&entry.text.bytes));
@@ -786,7 +798,7 @@ fn encodeFunctionsParallel(
     let entries: List<CoreEntry> = [];
     for wi in 0..nWork {
         if wi < size(&slotHas) && wi < size(&slotNames) && wi < size(&slotTexts) && get(&slotHas, wi) {
-            entries.push(CoreEntry { name: clone(get(&slotNames, wi)), text: clone(get(&slotTexts, wi)), blocks: wInt(0) });
+            entries.push(CoreEntry { name: clone(get(&slotNames, wi)), text: clone(get(&slotTexts, wi)), blocks: [] });
         };
     };
     return EncodeEntriesAcc { ok: true, error: "", entries: entries };
@@ -1039,10 +1051,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     mainEnc = encodeFunctionWire(prog, &penv, [], physical, keepNotes, &mainInfo);
     if !mainEnc.ok { return coreError("an operation in ".concat(&mainInfo.name)); };
-    mainEntryId = mainEnc.entry;
-    mainInit = mainEnc.initial;
-    mainBlocks = mainEnc.blocks;
-    mainEntry = makeCoreEntry(clone(mainInfo.name), keepNotes, mainEntryId, &mainInit, mainBlocks);
+    mainEntry = makeCoreEntry(clone(mainInfo.name), keepNotes, mainEnc);
 
     ruleEnv = ruleProgramEnv(penv.baseArena, penv.rules);
     rawRuleNames = [];

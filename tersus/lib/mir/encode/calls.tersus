@@ -5,6 +5,7 @@ import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTer
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
 import data::codec::codec { Token, parseInt };
+import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { EnvEntry, beforeText, entryAt };
 import mir::full::tokens {
@@ -39,10 +40,11 @@ import mir::encode::types {
     listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
 };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, CtorFieldId, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, WireVal,
-    assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isFnConstTokens, isStubInTable,
-    literalInt, localRef, namedFunction, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
-    splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wInt
+    ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, encStep,
+    fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
+    literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
+    splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, termRef, validatorSymbol
 };
 
 // ---- Lambda instantiation (SelfHostedMir.hs:618-670, 775-791) ----
@@ -55,7 +57,7 @@ fn lambdaFree(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int)
     return addFreeNames(penv, extra, env, id, []);
 };
 
-struct LambdaFreeAcc { pub ok: Bool, pub refs: List<WireVal>, pub state: BuildState };
+struct LambdaFreeAcc { pub ok: Bool, pub refs: List<ValueRef>, pub state: BuildState };
 
 fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: LambdaFreeAcc) -> LambdaFreeAcc ~ {
     if !acc.ok { return acc; };
@@ -70,16 +72,16 @@ fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: La
 
 fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> ProofResult ~ {
     key = lambdaName(&penv.baseArena, &extra, index, id);
-    lamFn = namedFunction(&key, state);
+    lamFn = internSymbol(ValidatorSymbol::Lambda { key: key }, state);
     freeNames = lambdaFree(penv, &extra, env, id);
     argAcc = LambdaFreeAcc { ok: true, refs: [], state: lamFn.state };
     for varName in &freeNames {
         argAcc = addLambdaFreeArg(penv, env, varName, argAcc);
     };
-    if !argAcc.ok { return ProofResult { ok: false, extra: extra, steps: [], value: wInt(0), state: argAcc.state }; };
-    alloc = fresh(argAcc.state);
-    local = -1 - alloc.id;
-    apply = applyStep(local, lamFn.id, argAcc.refs);
+    if !argAcc.ok { return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: argAcc.state }; };
+    alloc = freshLocal(argAcc.state);
+    local = alloc.id;
+    apply = applySymStep(local, lamFn.id, argAcc.refs);
     return ProofResult { ok: true, extra: extra, steps: [apply], value: localRef(local), state: alloc.state };
 };
 
@@ -91,9 +93,9 @@ fn instantiateLambda(penv: &ProgramEnv, extra: List<AstNode>, info: &LambdaInfo,
     if !sT.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: sT.state }; };
     refK = operandAt(kToks, 0, size(kToks), sT.state);
     if !refK.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: refK.state }; };
-    alloc = fresh(refK.state);
-    local = -1 - alloc.id;
-    element = applyStep(local, -14, [sM.value, refK.refVal]);
+    alloc = freshLocal(refK.state);
+    local = alloc.id;
+    element = applyBuiltinStep(local, ValidatorBuiltin::Get, [sM.value, refK.refVal]);
     assumed = assumeStep(0, localRef(local), sT.value);
     p4t1 = appendTermSteps(sM.steps, &sT.steps); p4t1.push(element); p4t1.push(assumed); steps = p4t1;
     return ArenaStepsResult { ok: true, extra: sT.extra, steps: steps, state: alloc.state };
@@ -296,7 +298,7 @@ fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
     return state;
 };
 
-fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<WireVal>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -349,7 +351,7 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
 };
 
-fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<WireVal>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
     fi = fnTableIndex(&penv.functions, callee);
     if fi < 0 || fi >= size(&penv.functions.items) {
         return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
@@ -375,7 +377,7 @@ fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildS
         a0 = get(args, 0);
         val = operandAt(a0, 0, size(a0), state);
         if !val.ok { return StepsResult { ok: false, steps: [], state: val.state }; };
-        return StepsResult { ok: true, steps: [applyStep(dest, -13, [val.refVal])], state: val.state };
+        return StepsResult { ok: true, steps: [applyBuiltinStep(dest, ValidatorBuiltin::Size, [val.refVal])], state: val.state };
     };
     if name = "get" {
         if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
@@ -843,7 +845,7 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
     };
 };
 
-struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<WireVal>, pub locals: List<Int>, pub refs: List<WireVal> };
+struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
 
 fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
     if !snap.ok { return snap; };
@@ -858,9 +860,9 @@ fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
     if !val.ok {
         return CallSnapshots { ok: false, state: val.state, steps: snapSteps, locals: snapLocals, refs: snapRefs };
     };
-    alloc = fresh(val.state);
-    local = -1 - alloc.id;
-    p4t3 = snapSteps; p4t3.push(step("Assign", [wInt(local), val.refVal])); p4t4 = snapLocals; p4t4.push(local); p4t5 = snapRefs; p4t5.push(localRef(local)); return CallSnapshots {
+    alloc = freshLocal(val.state);
+    local = alloc.id;
+    p4t3 = snapSteps; p4t3.push(assignStep(local, val.refVal)); p4t4 = snapLocals; p4t4.push(local); p4t5 = snapRefs; p4t5.push(localRef(local)); return CallSnapshots {
         ok: true,
         state: alloc.state,
         steps: p4t3,
@@ -921,10 +923,10 @@ fn indirectCall(
     postExtra = posts.extra;
     postSteps = posts.steps;
     postState = posts.state;
-    steps = [step("RequireDefined", [localRef(calleeLocal)])];
+    steps = [encStep(ExecutionStep::RequireDefined { value: localRef(calleeLocal) })];
     steps = appendSteps(steps, &snapSteps);
     steps = appendSteps(steps, &chkSteps);
-    steps.push(step("Havoc", [wInt(dest)]));
+    steps.push(havocStep(dest));
     steps = appendSteps(steps, &postSteps);
     return CallProofResult {
         ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
@@ -1219,13 +1221,13 @@ fn collectProgramConversions(prog: &FullProgram) -> ProgramConversions ~ {
 
 // ---- Termination and unified directCall / callProof ----
 
-struct TermInfo { pub hasTerm: Bool, pub isParts: Bool, pub callerRef: WireVal };
+struct TermInfo { pub hasTerm: Bool, pub isParts: Bool, pub callerRef: ValueRef };
 
 fn noTermInfo() -> TermInfo ~ {
-    return TermInfo { hasTerm: false, isParts: false, callerRef: wInt(0) };
+    return TermInfo { hasTerm: false, isParts: false, callerRef: termRef(0) };
 };
 
-struct EntryVariantResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub termInfo: TermInfo, pub state: BuildState };
+struct EntryVariantResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub termInfo: TermInfo, pub state: BuildState };
 
 fn entryVariantSteps(
     penv: &ProgramEnv,
@@ -1363,7 +1365,7 @@ fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> Spli
     return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
-struct MutPostAcc { pub state: BuildState, pub steps: List<WireVal>, pub entries: List<PostLocalEntry> };
+struct MutPostAcc { pub state: BuildState, pub steps: List<EncStep>, pub entries: List<PostLocalEntry> };
 
 fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc) -> MutPostAcc ~ {
     if idx < 0 || idx >= size(&callee.params) { return acc; };
@@ -1371,18 +1373,18 @@ fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc
     if !callee.locals.contains(&p) { return acc; };
     d = callee.locals.lookup(&p, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: "", ty: [] });
     if !d.hasName || !listHasString(&callee.specMutParams, &d.name) { return acc; };
-    alloc = fresh(acc.state);
-    postLocal = 0 - alloc.id - 1;
+    alloc = freshLocal(acc.state);
+    postLocal = alloc.id;
     snapLocal = p;
     if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
-    acc.steps.push(step("Havoc", [wInt(postLocal)])); p4t7 = mem::replace(&mut acc.steps, []); acc.entries.push(PostLocalEntry { name: d.name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []); return MutPostAcc {
+    acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []); acc.entries.push(PostLocalEntry { name: d.name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []); return MutPostAcc {
         state: alloc.state,
         steps: p4t7,
         entries: p4t8
     };
 };
 
-struct HeldPostAcc { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<WireVal>, pub entries: List<HeldLocalEntry> };
+struct HeldPostAcc { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<EncStep>, pub entries: List<HeldLocalEntry> };
 
 fn addHeldPost(
     penv: &ProgramEnv,
@@ -1405,20 +1407,20 @@ fn addHeldPost(
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
     snapLocal = get(snapLocals, pIdx);
-    valAlloc = fresh(accState);
-    valLocal = 0 - valAlloc.id - 1;
+    valAlloc = freshLocal(accState);
+    valLocal = valAlloc.id;
     valRef = localRef(valLocal);
     innerTy = unref(&h.leaf.ty);
     tf = typeFacts(penv, callee, valLocal, &innerTy, TypedSteps { ok: true, extra: accExtra, steps: [], state: valAlloc.state });
     if !tf.ok { return HeldPostAcc { ok: false, extra: tf.extra, state: tf.state, steps: accSteps, entries: accEntries }; };
-    reb = replacePlace(true, penv, &d.ty, localRef(snapLocal), &h.leaf.path, clone(valRef), tf.extra, tf.state);
+    reb = replacePlace(true, penv, &d.ty, localRef(snapLocal), &h.leaf.path, valRef, tf.extra, tf.state);
     if !reb.ok { return HeldPostAcc { ok: false, extra: reb.extra, state: reb.state, steps: accSteps, entries: accEntries }; };
-    postAlloc = fresh(reb.state);
-    postLocal = 0 - postAlloc.id - 1;
-    steps = accSteps; steps.push(step("Havoc", [wInt(valLocal)]));
+    postAlloc = freshLocal(reb.state);
+    postLocal = postAlloc.id;
+    steps = accSteps; steps.push(havocStep(valLocal));
     steps = appendSteps(steps, &tf.steps);
     steps = appendSteps(steps, &reb.steps);
-    steps.push(step("Assign", [wInt(postLocal), reb.value]));
+    steps.push(assignStep(postLocal, reb.value));
     p4t9 = accEntries; p4t9.push(HeldLocalEntry { name: d.name, holderLocal: postLocal, path: clone(h.leaf.path), value: valRef }); return HeldPostAcc {
         ok: true,
         extra: reb.extra,
@@ -1444,7 +1446,7 @@ fn encodeCalleeOutputClauses(
     return contractSteps(penv, true, ensClauses, RuleState { ok: true, extra: extra, state: state, steps: [], env: env, nextLocal: 0 });
 };
 
-struct HeldDefsStep { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub state: BuildState };
+struct HeldDefsStep { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
 
 fn maybeHeldRequiresDefs(
     penv: &ProgramEnv,
@@ -1459,9 +1461,9 @@ fn maybeHeldRequiresDefs(
     return HeldDefsStep { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state };
 };
 
-struct ReaderTagStep { pub ok: Bool, pub argRefs: List<WireVal>, pub state: BuildState };
+struct ReaderTagStep { pub ok: Bool, pub argRefs: List<ValueRef>, pub state: BuildState };
 
-fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<WireVal>, state: BuildState) -> ReaderTagStep ~ {
+fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
     if !penv.readers.contains(calleeName) {
         return ReaderTagStep { ok: true, argRefs: argRefs, state: state };
     };
@@ -1496,11 +1498,11 @@ fn directCallVariantSteps(
         ev = exprOperand(penv, env, expr, extra, state);
         if !ev.ok { return HeldDefsStep { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
         measureNote = "the measure of ".concat(&callee.name).concat(" (its shrinks) is smaller at this call");
-        chk = checkStep(2, clone(ev.value), clone(termInfo.callerRef));
+        chk = checkStep(2, ev.value, termInfo.callerRef);
         if termInfo.isParts {
-            chk = maybeWithNote(ev.state.keepNotes, measureNote, step("CheckWithin", [ev.value, clone(termInfo.callerRef)]));
+            chk = maybeWithNote(ev.state.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: termInfo.callerRef }));
         } else {
-            chk = maybeWithNote(ev.state.keepNotes, measureNote, checkStep(2, ev.value, clone(termInfo.callerRef)));
+            chk = maybeWithNote(ev.state.keepNotes, measureNote, checkStep(2, ev.value, termInfo.callerRef));
         };
         ev.steps.push(chk); p4t11 = mem::replace(&mut ev.steps, []); return HeldDefsStep { ok: true, extra: ev.extra, steps: p4t11, state: ev.state };
     };
@@ -1564,7 +1566,7 @@ fn directCall(
     snapRefs = snap.refs;
 
     if !snapState.physical && size(&snapRefs) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee.name)) {
-        snapSteps.push(step("Assign", [wInt(dest), clone(get(&snapRefs, 0))]));
+        snapSteps.push(assignStep(dest, get(&snapRefs, 0)));
         return CallProofResult {
             ok: true,
             extra: extra,
@@ -1662,13 +1664,13 @@ fn directCall(
     expState = exported.state;
 
     // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
-    symbol = "call:".concat(validatorSymbol(&penv.checkToImpl, &callee.name));
-    named = namedFunction(&symbol, expState);
+    sym = ValidatorSymbol::Call { name: validatorSymbol(&penv.checkToImpl, &callee.name) };
+    named = internSymbol(sym, expState);
     tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, named.state);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
     argRefs = tagged.argRefs;
     afterCall = tagged.state;
-    resultStep = applyStep(dest, named.id, argRefs);
+    resultStep = applySymStep(dest, named.id, argRefs);
     if size(&callee.specFrom) = 1 {
         fromName = get(&callee.specFrom, 0);
         fromLoc = lookupNamedParamLocal(&pNameLocals, fromName);
@@ -1678,14 +1680,14 @@ fn directCall(
                 matchedPost = false;
                 for pe in &postEntries {
                     if !matchedPost && pe.name = fromName {
-                        resultStep = step("Assign", [wInt(dest), localRef(pe.postLocal)]);
+                        resultStep = assignStep(dest, localRef(pe.postLocal));
                         matchedPost = true;
                     };
                 };
                 if !matchedPost {
                     for ni in 0..size(&pNameLocals) {
                         if !matchedPost && get(&pNameLocals, ni).name = fromName && ni < size(&snapLocals) {
-                            resultStep = step("Assign", [wInt(dest), localRef(get(&snapLocals, ni))]);
+                            resultStep = assignStep(dest, localRef(get(&snapLocals, ni)));
                             matchedPost = true;
                         };
                     };
@@ -1745,7 +1747,7 @@ fn modelCallProof(
         r0 = operandAt(a0, 0, size(a0), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         return CallProofResult {
-            ok: true, extra: extra, steps: [step("Assign", [wInt(dest), r0.refVal])],
+            ok: true, extra: extra, steps: [assignStep(dest, r0.refVal)],
             posts: [], heldPosts: [], state: r0.state, dest: dest, target: target,
             isDirect: true, calleeName: clone(callee.name), args: clone(args)
         };
@@ -1754,11 +1756,11 @@ fn modelCallProof(
         if n != 0 { return badCallProof(extra, state); };
         zero = literalInt(0, state);
         if !zero.ok { return badCallProof(extra, zero.state); };
-        alloc = fresh(zero.state);
-        sizeLocal = -1 - alloc.id;
+        alloc = freshLocal(zero.state);
+        sizeLocal = alloc.id;
         steps = [
-            applyStep(dest, -15, []),
-            applyStep(sizeLocal, -13, [localRef(dest)]),
+            applyBuiltinStep(dest, ValidatorBuiltin::ArrayLit, []),
+            applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]),
             assumeStep(0, localRef(sizeLocal), termRef(zero.id))
         ];
         return CallProofResult {
@@ -1774,12 +1776,12 @@ fn modelCallProof(
         if !c0.ok { return badCallProof(extra, c0.state); };
         zero = literalInt(0, c0.state);
         if !zero.ok { return badCallProof(extra, zero.state); };
-        alloc = fresh(zero.state);
-        sizeLocal = -1 - alloc.id;
+        alloc = freshLocal(zero.state);
+        sizeLocal = alloc.id;
         steps = [
             checkStep(3, termRef(zero.id), c0.refVal),
-            applyStep(dest, -15, []),
-            applyStep(sizeLocal, -13, [localRef(dest)]),
+            applyBuiltinStep(dest, ValidatorBuiltin::ArrayLit, []),
+            applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]),
             assumeStep(0, localRef(sizeLocal), termRef(zero.id))
         ];
         return CallProofResult {
@@ -1796,7 +1798,7 @@ fn modelCallProof(
         zero = literalInt(0, r0.state);
         if !zero.ok { return badCallProof(extra, zero.state); };
         steps = [
-            applyStep(dest, -13, [r0.refVal]),
+            applyBuiltinStep(dest, ValidatorBuiltin::Size, [r0.refVal]),
             assumeStep(3, termRef(zero.id), localRef(dest))
         ];
         return CallProofResult {
@@ -1847,16 +1849,16 @@ fn modelCallProof(
         if !res.ok { return badCallProof(extra, res.state); };
         one = literalInt(1, res.state);
         if !one.ok { return badCallProof(extra, one.state); };
-        si = fresh(one.state);
-        sizeLocal = -1 - si.id;
-        li = fresh(si.state);
-        lastIndex = -1 - li.id;
+        si = freshLocal(one.state);
+        sizeLocal = si.id;
+        li = freshLocal(si.state);
+        lastIndex = li.id;
         lastToks = [word("copy"), intToken(lastIndex)];
         inst = indexInstances(penv, extra, &lastToks, li.state);
         steps = res.steps;
         if size(&inst.steps) > 0 {
-            steps.push(applyStep(sizeLocal, -13, [listRefCopy]));
-            steps.push(applyStep(lastIndex, -2, [localRef(sizeLocal), termRef(one.id)]));
+            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [listRefCopy]));
+            steps.push(applyBuiltinStep(lastIndex, ValidatorBuiltin::Sub, [localRef(sizeLocal), termRef(one.id)]));
             steps = appendSteps(steps, &inst.steps);
         };
         return CallProofResult {
@@ -1924,26 +1926,25 @@ fn modelCallProof(
         if !r1.ok { return badCallProof(extra, r1.state); };
         r2 = operandAt(a2, 0, size(a2), r1.state);
         if !r2.ok { return badCallProof(extra, r2.state); };
-        aOld = fresh(r2.state);
-        oldLocal = -1 - aOld.id;
-        aUpd = fresh(aOld.state);
-        updLocal = -1 - aUpd.id;
-        gRes = getSteps(oldLocal, clone(r0.refVal), clone(r1.refVal), aUpd.state);
+        aOld = freshLocal(r2.state);
+        oldLocal = aOld.id;
+        aUpd = freshLocal(aOld.state);
+        updLocal = aUpd.id;
+        gRes = getSteps(oldLocal, r0.refVal, r1.refVal, aUpd.state);
         if !gRes.ok { return badCallProof(extra, gRes.state); };
         sRes = setSteps(updLocal, r0.refVal, r1.refVal, r2.refVal, gRes.state);
         if !sRes.ok { return badCallProof(extra, sRes.state); };
-        ctorKey = "ctor:$tuple:2";
-        ctor = namedFunction(&ctorKey, sRes.state);
-        f0 = namedFunction("field:0", ctor.state);
-        f1 = namedFunction("field:1", f0.state);
-        p0 = fresh(f1.state);
-        p1 = fresh(p0.state);
+        ctor = internSymbol(ValidatorSymbol::TupleCtor { arity: 2 }, sRes.state);
+        f0 = internSymbol(ValidatorSymbol::Field { name: "0" }, ctor.state);
+        f1 = internSymbol(ValidatorSymbol::Field { name: "1" }, f0.state);
+        p0 = freshLocal(f1.state);
+        p1 = freshLocal(p0.state);
         steps = appendSteps(gRes.steps, &sRes.steps);
-        steps.push(applyStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]));
-        steps.push(applyStep(-1 - p0.id, f0.id, [localRef(dest)]));
-        steps.push(assumeStep(0, localRef(-1 - p0.id), localRef(updLocal)));
-        steps.push(applyStep(-1 - p1.id, f1.id, [localRef(dest)]));
-        steps.push(assumeStep(0, localRef(-1 - p1.id), localRef(oldLocal)));
+        steps.push(applySymStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]));
+        steps.push(applySymStep(p0.id, f0.id, [localRef(dest)]));
+        steps.push(assumeStep(0, localRef(p0.id), localRef(updLocal)));
+        steps.push(applySymStep(p1.id, f1.id, [localRef(dest)]));
+        steps.push(assumeStep(0, localRef(p1.id), localRef(oldLocal)));
         st = p1.state;
         cf = prependCtorFields([
             CtorFieldId { ctor: ctor.id, field: f0.id, index: 0 },
@@ -1963,8 +1964,8 @@ fn modelCallProof(
         a0 = get(args, 0);
         r0 = operandAt(a0, 0, size(a0), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
-        pa = fresh(r0.state);
-        postLocal = -1 - pa.id;
+        pa = freshLocal(r0.state);
+        postLocal = pa.id;
         res = if mtag = "seqPushMut" && n = 2 {
             a1 = get(args, 1);
             r1 = operandAt(a1, 0, size(a1), pa.state);
@@ -1986,7 +1987,7 @@ fn modelCallProof(
         zero = literalInt(0, res.state);
         if !zero.ok { return badCallProof(extra, zero.state); };
         steps = res.steps;
-        steps.push(step("Assign", [wInt(dest), termRef(zero.id)]));
+        steps.push(assignStep(dest, termRef(zero.id)));
         return CallProofResult {
             ok: true, extra: extra, steps: steps,
             posts: [PostOutput { name: p0Name, refVal: localRef(postLocal) }],

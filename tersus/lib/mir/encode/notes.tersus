@@ -2,8 +2,9 @@ import std::core::types { Option };
 import data::codec::codec { GenericArg, Token, Size, Type, FnContract, namedTypeName, renderRegionForName, renderSizeForName, renderTypeForName, wordKindName, wordSpecName };
 import data::ast::ast { AstNode, AstValue, AstValues, AstValueField, AstValueFields, AstBody, AstExpression, AstProof, AstBuiltin, AstNames };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, sameAstPrim };
+import data::validator::validator { ExecutionEnd, ExecutionStep };
 import mir::full::tokens { decimalText };
-import mir::encode::wire { WireVal, wInt, wBigInt, wBool, wList, wData, splitImpliesParts, splitNameValue, splitNodeAt, splitTermItems };
+import mir::encode::wire { EncBlock, EncStep, splitImpliesParts, splitNameValue, splitNodeAt, splitTermItems };
 
 struct InfixOp { pub found: Bool, pub op: String, pub level: Int };
 impl Clone for InfixOp { };
@@ -11,7 +12,7 @@ impl Clone for InfixOp { };
 struct NoteResult { pub found: Bool, pub text: String };
 impl Clone for NoteResult { };
 
-struct NotedFunction { pub name: String, pub blocks: WireVal };
+struct NotedFunction { pub name: String, pub blocks: List<EncBlock> };
 
 struct ProofBuiltinLookup { pub found: Bool, pub value: AstBuiltin };
 impl Clone for ProofBuiltinLookup { };
@@ -976,98 +977,38 @@ fn renderExpression(arena: &List<AstNode>, id: Int) -> String ~ {
     return renderExpressionSplit(arena, &emptyExtra, id);
 };
 
-// Obligation notes on wire values (matching SelfHostedMir.withNote, notedProof, renote, withoutNotes, noteFrom).
-// Notes are attached as a trailing sentinel WData("$note", [WData(text, [])]) field and stripped by withoutNotes.
+// Obligation notes carried on typed EncStep values for refusal diagnostics (`pass validation-note`).
 
-fn noteEntry(text: String) -> WireVal ~ {
-    return wData("$note", [wData(text, [])]);
+fn withNote(text: String, value: EncStep) -> EncStep ~ {
+    return EncStep { step: value.step, note: text };
 };
 
-fn isNoteEntry(value: &WireVal) -> Bool ~ {
-    match value {
-        WireVal::WInt { n: n } => { return false; },
-        WireVal::WBigInt { text: text } => { return false; },
-        WireVal::WBool { v: v } => { return false; },
-        WireVal::WList { items: items } => { return false; },
-        WireVal::WData { name: name, fields: fields } => {
-            if name != "$note" || size(fields) != 1 { return false; };
-            inner = get(fields, 0);
-            return inner is WireVal::WData;
-        },
-    };
-};
-
-fn noteEntryText(value: &WireVal) -> NoteResult ~ {
-    empty = NoteResult { found: false, text: "" };
-    match value {
-        WireVal::WInt { n: n } => { return empty; },
-        WireVal::WBigInt { text: text } => { return empty; },
-        WireVal::WBool { v: v } => { return empty; },
-        WireVal::WList { items: items } => { return empty; },
-        WireVal::WData { name: name, fields: fields } => {
-            if name != "$note" || size(fields) != 1 { return empty; };
-            inner = get(fields, 0);
-            if inner is WireVal::WData {
-                innerData = inner as WireVal::WData;
-                return NoteResult { found: true, text: clone(innerData.name) };
-            };
-            return empty;
-        },
-    };
-};
-
-fn lookupNoteField(fields: &List<WireVal>) -> NoteResult ~ {
-    for i in 0..size(fields) {
-        entry = noteEntryText(get(fields, i));
-        if entry.found { return entry; };
-    };
-    return NoteResult { found: false, text: "" };
-};
-
-fn withNote(text: String, value: WireVal) -> WireVal ~ {
-    if value is WireVal::WData {
-        d = value as WireVal::WData;
-        d.fields.push(noteEntry(text)); p4t0 = mem::replace(&mut d.fields, []); return wData(d.name, p4t0);
-    };
-    return value;
-};
-
-fn notedProofSplit(base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+fn notedProofSplit(base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: EncStep) -> EncStep ~ {
     return withNote(renderVarProofSplit(base, extra, proofId), value);
 };
 
-fn notedProof(arena: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+fn notedProof(arena: &List<AstNode>, proofId: Int, value: EncStep) -> EncStep ~ {
     return withNote(renderVarProof(arena, proofId), value);
 };
 
-fn renote(text: String, value: WireVal) -> WireVal ~ {
-    if value is WireVal::WData {
-        d = value as WireVal::WData;
-        existing = lookupNoteField(&d.fields);
-        if existing.found {
-            kept = [];
-            for i in 0..size(&d.fields) {
-                f = get(&d.fields, i);
-                if !isNoteEntry(f) { kept.push(clone(f)); };
-            };
-            p4t1 = kept; p4t1.push(noteEntry(text)); return wData(d.name, p4t1);
-        };
-        return wData(d.name, d.fields);
+fn renote(text: String, value: EncStep) -> EncStep ~ {
+    if size(&value.note.bytes) > 0 {
+        return EncStep { step: value.step, note: text };
     };
     return value;
 };
 
-fn maybeWithNote(keepNotes: Bool, text: String, value: WireVal) -> WireVal ~ {
+fn maybeWithNote(keepNotes: Bool, text: String, value: EncStep) -> EncStep ~ {
     if !keepNotes { return value; };
     return withNote(text, value);
 };
 
-fn maybeNotedProof(keepNotes: Bool, base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: WireVal) -> WireVal ~ {
+fn maybeNotedProof(keepNotes: Bool, base: &List<AstNode>, extra: &List<AstNode>, proofId: Int, value: EncStep) -> EncStep ~ {
     if !keepNotes { return value; };
     return notedProofSplit(base, extra, proofId, value);
 };
 
-fn maybeRenoteSteps(keepNotes: Bool, text: String, steps: List<WireVal>) -> List<WireVal> ~ {
+fn maybeRenoteSteps(keepNotes: Bool, text: String, steps: List<EncStep>) -> List<EncStep> ~ {
     if !keepNotes { return steps; };
     out = [];
     for i in 0..size(&steps) {
@@ -1076,51 +1017,18 @@ fn maybeRenoteSteps(keepNotes: Bool, text: String, steps: List<WireVal>) -> List
     return out;
 };
 
-fn withoutNotes(value: &WireVal) -> WireVal ~ {
-    match value {
-        WireVal::WInt { n: n } => { return wInt(n); },
-        WireVal::WBigInt { text: text } => { return wBigInt(clone(text)); },
-        WireVal::WBool { v: v } => { return wBool(v); },
-        WireVal::WList { items: items } => {
-            out = [];
-            for i in 0..size(items) { out.push(withoutNotes(get(items, i))); };
-            return wList(out);
-        },
-        WireVal::WData { name: name, fields: fields } => {
-            out = [];
-            for i in 0..size(fields) {
-                f = get(fields, i);
-                if !isNoteEntry(f) { out.push(withoutNotes(f)); };
-            };
-            return wData(clone(name), out);
-        },
+fn appendNoteContext(ctx: &String, value: EncStep) -> EncStep ~ {
+    if size(ctx.bytes) = 0 || size(&value.note.bytes) = 0 { return value; };
+    sep = "\t";
+    hasTab = false;
+    for bi in 0..size(value.note.bytes) {
+        if get(value.note.bytes, bi) = toByte(9) { hasTab = true; };
     };
+    if hasTab { sep = ", "; };
+    return EncStep { step: value.step, note: value.note.concat(&sep).concat(ctx) };
 };
 
-fn appendNoteContext(ctx: &String, value: WireVal) -> WireVal ~ {
-    if value is WireVal::WData {
-        d = value as WireVal::WData;
-        existing = lookupNoteField(&d.fields);
-        if existing.found {
-            kept = [];
-            for i in 0..size(&d.fields) {
-                f = get(&d.fields, i);
-                if !isNoteEntry(f) { kept.push(clone(f)); };
-            };
-            sep = "\t";
-            hasTab = false;
-            for bi in 0..size(existing.text.bytes) {
-                if get(existing.text.bytes, bi) = toByte(9) { hasTab = true; };
-            };
-            if hasTab { sep = ", "; };
-            p4t2 = kept; p4t2.push(noteEntry(existing.text.concat(&sep).concat(ctx))); return wData(d.name, p4t2);
-        };
-        return wData(d.name, d.fields);
-    };
-    return value;
-};
-
-fn tagStepsContext(keepNotes: Bool, steps: List<WireVal>, fromIdx: Int, ctx: &String) -> List<WireVal> ~ {
+fn tagStepsContext(keepNotes: Bool, steps: List<EncStep>, fromIdx: Int, ctx: &String) -> List<EncStep> ~ {
     if !keepNotes || size(ctx.bytes) = 0 { return steps; };
     out = [];
     for i in 0..size(&steps) {
@@ -1133,70 +1041,66 @@ fn tagStepsContext(keepNotes: Bool, steps: List<WireVal>, fromIdx: Int, ctx: &St
     return out;
 };
 
-fn describeWireOp(stepVal: &WireVal) -> NoteResult ~ {
-    if stepVal is WireVal::WData {
-        d = stepVal as WireVal::WData;
-        return NoteResult { found: true, text: "op:".concat(&d.name) };
-    };
-    return NoteResult { found: false, text: "" };
+fn describeStepOp(s: &ExecutionStep) -> NoteResult ~ {
+    if s is ExecutionStep::Assign { return NoteResult { found: true, text: "op:ExecutionStep::Assign" }; };
+    if s is ExecutionStep::Apply { return NoteResult { found: true, text: "op:ExecutionStep::Apply" }; };
+    if s is ExecutionStep::ApplyFresh { return NoteResult { found: true, text: "op:ExecutionStep::ApplyFresh" }; };
+    if s is ExecutionStep::Literal { return NoteResult { found: true, text: "op:ExecutionStep::Literal" }; };
+    if s is ExecutionStep::Push { return NoteResult { found: true, text: "op:ExecutionStep::Push" }; };
+    if s is ExecutionStep::Last { return NoteResult { found: true, text: "op:ExecutionStep::Last" }; };
+    if s is ExecutionStep::Set { return NoteResult { found: true, text: "op:ExecutionStep::Set" }; };
+    if s is ExecutionStep::Pop { return NoteResult { found: true, text: "op:ExecutionStep::Pop" }; };
+    if s is ExecutionStep::NewArray { return NoteResult { found: true, text: "op:ExecutionStep::NewArray" }; };
+    if s is ExecutionStep::Havoc { return NoteResult { found: true, text: "op:ExecutionStep::Havoc" }; };
+    if s is ExecutionStep::RequireDefined { return NoteResult { found: true, text: "op:ExecutionStep::RequireDefined" }; };
+    if s is ExecutionStep::Check { return NoteResult { found: true, text: "op:ExecutionStep::Check" }; };
+    if s is ExecutionStep::Assume { return NoteResult { found: true, text: "op:ExecutionStep::Assume" }; };
+    if s is ExecutionStep::AssumeVariant { return NoteResult { found: true, text: "op:ExecutionStep::AssumeVariant" }; };
+    if s is ExecutionStep::RequireVariant { return NoteResult { found: true, text: "op:ExecutionStep::RequireVariant" }; };
+    if s is ExecutionStep::CheckWithin { return NoteResult { found: true, text: "op:ExecutionStep::CheckWithin" }; };
+    if s is ExecutionStep::AssumeForall { return NoteResult { found: true, text: "op:ExecutionStep::AssumeForall" }; };
+    if s is ExecutionStep::Scoped { return NoteResult { found: true, text: "op:ExecutionStep::Scoped" }; };
+    return NoteResult { found: true, text: "op:ExecutionStep::Unsupported" };
 };
 
-fn noteOfWireStep(stepVal: &WireVal) -> NoteResult ~ {
-    if stepVal is WireVal::WData {
-        data = stepVal as WireVal::WData;
-        return lookupNoteField(&data.fields);
-    };
-    return NoteResult { found: false, text: "" };
+fn describeEndOp(e: &ExecutionEnd) -> NoteResult ~ {
+    if e is ExecutionEnd::Done { return NoteResult { found: true, text: "op:ExecutionEnd::Done" }; };
+    if e is ExecutionEnd::Jump { return NoteResult { found: true, text: "op:ExecutionEnd::Jump" }; };
+    if e is ExecutionEnd::Branch { return NoteResult { found: true, text: "op:ExecutionEnd::Branch" }; };
+    if e is ExecutionEnd::BooleanBranch { return NoteResult { found: true, text: "op:ExecutionEnd::BooleanBranch" }; };
+    if e is ExecutionEnd::Loop { return NoteResult { found: true, text: "op:ExecutionEnd::Loop" }; };
+    return NoteResult { found: true, text: "op:ExecutionEnd::Unsupported" };
 };
 
-fn noteFromBlocks(blocks: &WireVal, blockId: Int, stepIndex: Int) -> NoteResult ~ {
+fn noteFromBlocks(blocks: &List<EncBlock>, blockId: Int, stepIndex: Int) -> NoteResult ~ {
     none = NoteResult { found: false, text: "" };
-    if !(blocks is WireVal::WList) { return none; };
-    blockList = blocks as WireVal::WList;
-    for i in 0..size(&blockList.items) {
-        block = get(&blockList.items, i);
-        if block is WireVal::WData {
-            blockData = block as WireVal::WData;
-            if size(&blockData.fields) >= 3 {
-                idField = get(&blockData.fields, 0);
-                if idField is WireVal::WInt && (idField as WireVal::WInt).n = blockId {
-                    stepsVal = get(&blockData.fields, 1);
-                    if !(stepsVal is WireVal::WList) { return none; };
-                    stepsList = stepsVal as WireVal::WList;
-                    endVal = get(&blockData.fields, 2);
-                    if endVal is WireVal::WData {
-                        endData = endVal as WireVal::WData;
-                        if endData.name = "ExecutionEnd::Loop" && size(&endData.fields) > 3 {
-                            checksVal = get(&endData.fields, 3);
-                            if checksVal is WireVal::WList {
-                                checksList = checksVal as WireVal::WList;
-                                if stepIndex >= 0 && stepIndex < size(&checksList.items) {
-                                    chkNote = noteOfWireStep(get(&checksList.items, stepIndex));
-                                    if chkNote.found {
-                                        return NoteResult {
-                                            found: true,
-                                            text: "the invariant ".concat(&chkNote.text).concat(" of the loop at block ").concat(String::fromInt(blockId))
-                                        };
-                                    };
-                                    return NoteResult {
-                                        found: true,
-                                        text: "that the measure of the loop at block ".concat(String::fromInt(blockId)).concat(" (its shrinks) is not negative and smaller after each iteration")
-                                    };
-                                };
-                            };
-                        };
+    for i in 0..size(blocks) {
+        block = get(blocks, i);
+        if block.id = blockId {
+            if block.end is ExecutionEnd::Loop && stepIndex >= 0 && stepIndex < size(&block.loopCheckNotes) {
+                chkNote = get(&block.loopCheckNotes, stepIndex);
+                if size(&chkNote.bytes) > 0 {
+                    return NoteResult {
+                        found: true,
+                        text: "the invariant ".concat(chkNote).concat(" of the loop at block ").concat(String::fromInt(blockId))
                     };
-                    if stepIndex >= 0 && stepIndex < size(&stepsList.items) {
-                        found = noteOfWireStep(get(&stepsList.items, stepIndex));
-                        if found.found { return found; };
-                        return describeWireOp(get(&stepsList.items, stepIndex));
-                    };
-                    if stepIndex < 0 {
-                        return describeWireOp(endVal);
-                    };
-                    return none;
+                };
+                return NoteResult {
+                    found: true,
+                    text: "that the measure of the loop at block ".concat(String::fromInt(blockId)).concat(" (its shrinks) is not negative and smaller after each iteration")
                 };
             };
+            if stepIndex >= 0 && stepIndex < size(&block.steps) {
+                st = get(&block.steps, stepIndex);
+                if size(&st.note.bytes) > 0 {
+                    return NoteResult { found: true, text: clone(st.note) };
+                };
+                return describeStepOp(&st.step);
+            };
+            if stepIndex < 0 {
+                return describeEndOp(&block.end);
+            };
+            return none;
         };
     };
     return none;

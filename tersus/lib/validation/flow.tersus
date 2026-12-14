@@ -1,10 +1,22 @@
-import validation::execution { assumeBooleanFact, assumeBooleanTest, assumeRelation, checkNear, contextSizes, entailsIn, executeIndexed, goalInSlices, indexTo, localGoal, maxScopeDepth, quietStep };
-import validation::joins { commonContext, emptyContext, leastTermInUse, linkAppend, linkedItems, mergeArrivals, noLinks };
+import validation::execution {
+    assumeBooleanFact, assumeBooleanTest, assumeRelation, checkNear, contextSizes, entailsIn,
+    executeIndexed, goalInSlices, indexTo, localGoal, maxScopeDepth, outcomeFailed, quietStep
+};
+import validation::joins {
+    commonContext, emptyContext, linkAppend, linkedItems, maxTermInUse, mergeArrivals, noLinks
+};
 import validation::loopInference { copyPartners, inferLoopCandidateGoals, loopMentions };
-import validation::model { Arrival, CandidateSteps, EqualityFact, ExecutionBlock, ExecutionEnd, ExecutionFlowResult, ExecutionResult, ExecutionState, ExecutionStep, ForallTemplate, HullLinks, InferGoal, IntegerLookup, LoopEntryTerms, LoopFrame, LoopIteration, LoopRound, LoopSplit, LoopTest, StepsRun, SweepOrder, SweepResult, TrailEntry, Trunk, TrunkAnswer, TrunkRun, ValidatorContext, ValidatorGoal, ValueLookup, ValueRef, VariantFact };
-import validation::relations { containsValue, emptyIntMap, intAt, minInt };
-import validation::state { assumesForall, countPast, localEntry, localsUndone, stateLocalsBefore, negateRelation, noTemplates, resolveValue };
-import validation::validation { Truncated, clampedStart, factsBetween, indexFacts, noFactIndex, truncatedState, valueNear, withFacts };
+import data::validator::validator { EqualityFact, ExecutionBlock, ExecutionEnd, ExecutionState, ExecutionStep, ForallTemplate, LoopTest, LoopVariantMode, LoopVariantTest, StepOutcome, TermAllocator, ValidationOutcome, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef, VariantFact, noLimitHints };
+import validation::model { Arrival, CandidateSteps, ExecutionFlowResult, ExecutionResult, HullLinks, InferGoal, IntegerLookup, LoopEntryTerms, LoopFrame, LoopIteration, LoopRound, LoopSplit, StepsRun, SweepOrder, SweepResult, TrailEntry, Trunk, TrunkAnswer, TrunkRun, ValidatorGoal, ValueLookup };
+import validation::relations { containsValue, emptyIntMap, intAt, maxInt, minInt };
+import validation::state {
+    assumesForall, countPast, localEntry, localsUndone, negateRelation, noTemplates, resolveValue,
+    stateLocalsBefore
+};
+import validation::validation {
+    Truncated, clampedStart, factsBetween, indexFacts, noFactIndex, truncatedState, valueNear,
+    withFacts
+};
 import validation::valint { viIsZero };
 
 
@@ -17,12 +29,10 @@ fn executionTable(blocks: &List<ExecutionBlock>) -> HashMap<Int, ExecutionBlock>
     return table;
 };
 
-// (an id below -1 is refused because the outermost sweep's header is -2)
 fn uniqueExecutionBlocks(blocks: &List<ExecutionBlock>) -> Bool {
     seen = HashSet::new();
     for blockPosition in 0..size(blocks) {
         block = get(blocks, blockPosition);
-        if block.id < -1 { return false; };
         if !seen.insert(block.id) { return false; };
     };
     return true;
@@ -51,28 +61,22 @@ fn stepRange(steps: &List<ExecutionStep>, from: Int, to: Int) -> List<ExecutionS
     return out;
 };
 
-fn addVariantFact(context: ValidatorContext, state: &ExecutionState, object: ValueRef, family: Int, constructor: Int, matches: Bool) -> ValidatorContext {
-    if family < 0 { return context; };
-    found = resolveValue(state, object);
+fn addVariantFact(context: ValidatorContext, state: &ExecutionState, test: Option<LoopVariantTest>, matches: Bool) -> ValidatorContext {
+    if test is Option::None { return context; };
+    vt = (test as Option::Some).value;
+    found = resolveValue(state, vt.object);
     if found is ValueLookup::Found {
-        context.variants.push(VariantFact { object: (found as ValueLookup::Found).term, family: family, constructor: constructor, matches: matches }); return context;
+        context.variants.push(VariantFact { object: (found as ValueLookup::Found).term, family: vt.family, constructor: vt.constructor, matches: matches }); return context;
     };
     return context;
 };
 
-// A sweep runs every block on one state, its trunk, and keeps a state that
-// waits at a block as a mark on the trunk and what it has beyond it (an
-// Arrival). Steps only append facts and rebind locals, so a fork costs what
-// its arms add, and running an arm is cutting the trunk back to the arm's mark
-// and appending the arm's own facts. A state waiting above a mark the trunk is
-// cut back to first takes the trunk's facts between the two into its own
-// (rebased), so it never depends on facts that are gone. The marks of the
-// states waiting are prefixes of the trunk, each at or below the next (live
-// holds them in that order), and a sweep never cuts the trunk below the mark
-// it started from, which keeps the states a caller holds intact.
+fn emptyAlloc() -> TermAllocator {
+    return TermAllocator { hostLimit: 0, nextTerm: 0 };
+};
 
 fn emptyState() -> ExecutionState {
-    return ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), floor: 0 };
+    return ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 };
 };
 
 fn trunkMark(trunk: &Trunk) -> List<Int> {
@@ -103,25 +107,21 @@ fn markMin(a: &List<Int>, b: &List<Int>) -> List<Int> {
     return out;
 };
 
-// An arrival that is the trunk's state as it is
 fn arrivalAtTop(trunk: &Trunk) -> Arrival {
-    return Arrival { mark: trunkMark(trunk), suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: trunk.state.floor };
+    return Arrival { mark: trunkMark(trunk), suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: trunk.state.alloc, localLimit: trunk.state.localLimit };
 };
 
 fn templatesEntry() -> TrailEntry {
     return TrailEntry { local: 0, had: false, term: 0, isTemplates: true };
 };
 
-// (these read through a reference: the pinned emitter that owns the validator
-// copies a field taken out of a struct whole when a value is then borrowed
-// from the local it went to)
 fn templatesOf(state: &ExecutionState) -> List<ForallTemplate> {
     return clone(state.templates);
 };
 
 fn arrivalAt(waiting: &List<Arrival>, position: Int) -> Arrival {
     if position >= 0 && position < size(waiting) { return clone(get(waiting, position)); };
-    return Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: 0 };
+    return Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 };
 };
 
 fn markAt(marks: &List<List<Int>>, position: Int) -> List<Int> {
@@ -129,7 +129,22 @@ fn markAt(marks: &List<List<Int>>, position: Int) -> List<Int> {
     return [];
 };
 
-// The steps run on the trunk, with what they rebind on the trail
+fn stepOutcomeToValidation(outcome: StepOutcome, block: Int, useStep: Bool) -> ValidationOutcome {
+    if outcome is StepOutcome::Unproved {
+        u = outcome as StepOutcome::Unproved;
+        step = -1;
+        if useStep { step = u.step; };
+        return ValidationOutcome::Unproved { block: block, step: step, hints: u.hints };
+    };
+    if outcome is StepOutcome::Malformed {
+        m = outcome as StepOutcome::Malformed;
+        step = -1;
+        if useStep { step = m.step; };
+        return ValidationOutcome::Malformed { block: block, step: step };
+    };
+    return ValidationOutcome::Valid;
+};
+
 fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     trail = stateLocalsBefore(trail, state, steps);
@@ -138,16 +153,14 @@ fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
         saved.push(templatesOf(state));
     };
     StepsRun { result: result, index: after } = executeIndexed(state, index, steps);
-    ExecutionResult { status: status, failedAt: failedAt, state: ran } = result;
-    return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, status: status, failedAt: failedAt };
+    ExecutionResult { outcome: outcome, state: ran } = result;
+    return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: outcome };
 };
 
-// The trunk cut back to a mark: its facts with their links, and its trail
-// undone newest first
 fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     Truncated { state: cut, index: cutIndex } = truncatedState(state, index, mark);
-    ExecutionState { context: context, locals: locals, templates: templates, floor: floor } = cut;
+    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = cut;
     length = intAt(mark, 7, 0);
     locals = localsUndone(locals, trail, length);
     for back in 0..countPast(size(trail), length) {
@@ -159,11 +172,9 @@ fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
             };
         };
     };
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, floor: floor }, index: cutIndex, trail: trailTo(trail, length), saved: saved };
+    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: cutIndex, trail: trailTo(trail, length), saved: saved };
 };
 
-// The locals the trail binds from position from to position to, as they
-// are bound now, and whether it changes the templates there
 struct TrailSpan { pub overlay: HashMap<Int, Int>, pub templates: Bool };
 
 fn trailSpan(trunk: &Trunk, from: Int, to: Int) -> TrailSpan {
@@ -177,18 +188,15 @@ fn trailSpan(trunk: &Trunk, from: Int, to: Int) -> TrailSpan {
     return TrailSpan { overlay: overlay, templates: changed };
 };
 
-// The trunk's state as an arrival at a mark below its top
 fn capture(trunk: &Trunk, mark: &List<Int>) -> Arrival {
     span = trailSpan(trunk, intAt(mark, 7, 0), size(trunk.trail));
     templates = noTemplates();
     if span.templates { templates = clone(trunk.state.templates); };
-    return Arrival { mark: clone(mark), suffix: factsBetween(trunk.state.context, mark, contextSizes(trunk.state), emptyContext()), overlay: span.overlay, ownTemplates: span.templates, templates: templates, floor: trunk.state.floor };
+    return Arrival { mark: clone(mark), suffix: factsBetween(trunk.state.context, mark, contextSizes(trunk.state), emptyContext()), overlay: span.overlay, ownTemplates: span.templates, templates: templates, alloc: trunk.state.alloc, localLimit: trunk.state.localLimit };
 };
 
-// An arrival rebased to a lower mark: the trunk is at the arrival's own mark,
-// and what lies between the two marks becomes the arrival's
 fn rebased(trunk: &Trunk, arrival: Arrival, target: &List<Int>) -> Arrival {
-    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: templates, floor: floor } = arrival;
+    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: templates, alloc: alloc, localLimit: localLimit } = arrival;
     span = trailSpan(trunk, intAt(target, 7, 0), intAt(mark, 7, 0));
     TrailSpan { overlay: lower, templates: changed } = span;
     for binding in overlay.entries() { lower.insert(binding.key, binding.value); };
@@ -196,15 +204,13 @@ fn rebased(trunk: &Trunk, arrival: Arrival, target: &List<Int>) -> Arrival {
         ownTemplates = true;
         templates = clone(trunk.state.templates);
     };
-    return Arrival { mark: clone(target), suffix: factsBetween(trunk.state.context, target, mark, suffix), overlay: lower, ownTemplates: ownTemplates, templates: templates, floor: floor };
+    return Arrival { mark: clone(target), suffix: factsBetween(trunk.state.context, target, mark, suffix), overlay: lower, ownTemplates: ownTemplates, templates: templates, alloc: alloc, localLimit: localLimit };
 };
 
-// The arrival made the trunk's state, at its mark: its facts appended and
-// indexed, its locals and templates set on the trail, its floor taken
 fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: own, floor: floor } = arrival;
-    ExecutionState { context: context, locals: locals, templates: templates, floor: old } = state;
+    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: own, alloc: alloc, localLimit: localLimit } = arrival;
+    ExecutionState { context: context, locals: locals, templates: templates, alloc: oldAlloc, localLimit: oldLocal } = state;
     context = withFacts(context, suffix);
     for binding in overlay.entries() {
         trail.push(localEntry(locals, binding.key));
@@ -216,7 +222,7 @@ fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
         templates = own;
     };
     index = indexFacts(index, context);
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, floor: floor }, index: index, trail: trail, saved: saved };
+    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
 };
 
 fn extendedTrunk(trunk: Trunk) -> Trunk {
@@ -232,7 +238,6 @@ fn holdsOn(trunk: &Trunk, goal: ValidatorGoal) -> Bool {
     return entailsIn(trunk.state.context, trunk.index, goal);
 };
 
-// Whether a goal holds on the trunk's state
 fn trunkHolds(trunk: Trunk, goal: ValidatorGoal) -> TrunkAnswer {
     extended = extendedTrunk(trunk);
     holds = holdsOn(extended, goal);
@@ -242,16 +247,15 @@ fn trunkHolds(trunk: Trunk, goal: ValidatorGoal) -> TrunkAnswer {
 fn contradictoryOn(trunk: &Trunk, seeds: &List<Int>) -> Bool {
     if size(seeds) = 0 { return false; };
     probe = get(seeds, 0);
-    return goalInSlices(trunk.state.context, trunk.index, seeds, ValidatorGoal::Less { left: probe, right: probe }, -1).holds;
+    return goalInSlices(trunk.state.context, trunk.index, seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds;
 };
 
-// The trunk with facts appended above its top, for a question, then cut back
 fn withFactsAbove(trunk: Trunk, facts: &ValidatorContext) -> Trunk {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    ExecutionState { context: context, locals: locals, templates: templates, floor: floor } = state;
+    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
     context = withFacts(context, facts);
     index = indexFacts(index, context);
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, floor: floor }, index: index, trail: trail, saved: saved };
+    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
 };
 
 fn contradictoryAbove(trunk: Trunk, facts: &ValidatorContext, seeds: &List<Int>) -> TrunkAnswer {
@@ -268,61 +272,50 @@ fn holdsAbove(trunk: Trunk, facts: &ValidatorContext, goal: ValidatorGoal) -> Tr
     return TrunkAnswer { trunk: rewindTrunk(above, mark), holds: holds };
 };
 
-// What a region round holds while it runs: the trunk, the mark it started
-// from, every state delivered (its mark kept beside it), the states still
-// waiting in mark order (consumed ones are skipped), the pending chain of
-// positions per block, the positions delivered to the loop's own exit, and
-// how the round stands.
-struct SweepWork { pub trunk: Trunk, pub base: List<Int>, pub waiting: List<Arrival>, pub marks: List<List<Int>>, pub live: List<Int>, pub consumed: HashSet<Int>, pub pending: HullLinks, pub exits: List<Int>, pub dropped: List<Int>, pub status: Int, pub block: Int, pub step: Int, pub settled: Bool, pub arrivals: Int, pub merges: Int };
+struct SweepWork { pub trunk: Trunk, pub base: List<Int>, pub waiting: List<Arrival>, pub marks: List<List<Int>>, pub live: List<Int>, pub consumed: HashSet<Int>, pub pending: HullLinks, pub exits: List<Int>, pub dropped: List<Int>, pub outcome: ValidationOutcome, pub block: Int, pub settled: Bool, pub arrivals: Int, pub merges: Int };
 
-fn sweepFailure(status: Int, id: Int, step: Int, trunk: Trunk) -> SweepResult {
-    return SweepResult { result: ExecutionFlowResult { status: status, block: id, step: step, state: emptyState() }, dropped: [], exits: [], arrivals: 0, merges: 0, trunk: trunk };
+fn sweepFailure(outcome: ValidationOutcome, trunk: Trunk) -> SweepResult {
+    return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: [], exits: [], arrivals: 0, merges: 0, trunk: trunk };
 };
 
-fn settleAt(work: SweepWork, status: Int, block: Int, step: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: oldStatus, block: oldBlock, step: oldStep, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: true, arrivals: arrivals, merges: merges };
+fn settleWith(work: SweepWork, outcome: ValidationOutcome, block: Int) -> SweepWork {
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: true, arrivals: arrivals, merges: merges };
 };
 
-// A return block that ran: the round stands at it
 fn ranAt(work: SweepWork, block: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: oldBlock, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: 0, block: block, step: -1, settled: settled, arrivals: arrivals, merges: merges };
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: ValidationOutcome::Valid, block: block, settled: settled, arrivals: arrivals, merges: merges };
 };
 
 fn counted(work: SweepWork, arrivals: Int, merges: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: oldArrivals, merges: oldMerges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: oldArrivals + arrivals, merges: oldMerges + merges };
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: oldArrivals, merges: oldMerges } = work;
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: oldArrivals + arrivals, merges: oldMerges + merges };
 };
 
 fn withTrunk(work: SweepWork, trunk: Trunk) -> SweepWork {
-    SweepWork { trunk: old, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges };
+    SweepWork { trunk: old, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
 };
 
-// A round's work and its trunk, taken apart
 struct Opened { pub work: SweepWork, pub trunk: Trunk };
 
 fn opened(work: SweepWork) -> Opened {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
     empty = Trunk { state: emptyState(), index: noFactIndex(), trail: [], saved: [] };
-    return Opened { work: SweepWork { trunk: empty, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges }, trunk: trunk };
+    return Opened { work: SweepWork { trunk: empty, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges }, trunk: trunk };
 };
 
-// A state stored as waiting (at the top of the live order); its position is
-// the number of states stored before it. rewindWork stops at the first state
-// at or below its target, so the live order must be the order of the marks: a
-// state below the top one is refused rather than stored out of order.
 fn stored(work: SweepWork, arrival: Arrival) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
     top = intAt(live, size(live) - 1, -1);
     if top >= 0 && top < size(marks) && markAtMost(get(marks, top), arrival.mark) = false {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: 3, block: block, step: -1, settled: true, arrivals: arrivals, merges: merges };
+        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
     };
     live.push(size(waiting));
     marks.push(clone(arrival.mark));
     waiting.push(arrival);
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges };
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
 };
 
 fn markOf(work: &SweepWork, position: Int) -> List<Int> {
@@ -331,26 +324,21 @@ fn markOf(work: &SweepWork, position: Int) -> List<Int> {
 
 struct TakenArrival { pub work: SweepWork, pub arrival: Arrival };
 
-// A waiting state taken out to run: it waits no longer
 fn takeArrival(work: SweepWork, position: Int) -> TakenArrival {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
     arrival = arrivalAtTop(trunk);
     if position >= 0 && position < size(waiting) {
         arrival = arrivalAt(waiting, position);
-        waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: 0 });
-    } else { settled = true; status = 3; };
+        waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 });
+    } else { settled = true; outcome = ValidationOutcome::InvalidGraph { block: block }; };
     consumed.insert(position);
-    return TakenArrival { work: SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges }, arrival: arrival };
+    return TakenArrival { work: SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges }, arrival: arrival };
 };
 
-// The trunk cut back to target, each waiting state above it rebased first,
-// highest first so that the trunk is at that state's own mark when it is
 fn rewindWork(work: SweepWork, target: &List<Int>) -> SweepWork {
     if work.settled { return work; };
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
     broken = markAtMost(base, target) = false || markAtMost(target, trunkMark(trunk)) = false;
-    // (from the top down to the first state waiting at or below target: the
-    // ones under it are too, so the scan costs what it lifts or drops)
     cut = size(live);
     scan = size(live);
     stop = false;
@@ -368,7 +356,7 @@ fn rewindWork(work: SweepWork, target: &List<Int>) -> SweepWork {
         };
     };
     if broken {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: 3, block: block, step: -1, settled: true, arrivals: arrivals, merges: merges };
+        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
     };
     lifted = [];
     for k in clampedStart(cut, size(live))..size(live) {
@@ -387,14 +375,11 @@ fn rewindWork(work: SweepWork, target: &List<Int>) -> SweepWork {
     };
     trunk = rewindTrunk(trunk, target);
     for p in lifted { live.push(p); };
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges };
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
 };
 
-// The states waiting at a block, merged in the order they were delivered,
-// made the trunk's state. Only soundness, not precision, is independent of
-// that order.
 fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork {
-    if size(taken) = 0 { return settleAt(work, 2, -1, -1); };
+    if size(taken) = 0 { return settleWith(work, ValidationOutcome::Malformed { block: -1, step: -1 }, -1); };
     common = markOf(work, get(taken, 0));
     for position in 1..size(taken) { common = markMin(common, markOf(work, get(taken, position))); };
     rewound = rewindWork(work, common);
@@ -410,7 +395,6 @@ fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork {
     return withTrunk(rest, restore(trunk, folded));
 };
 
-// A waiting state made the trunk's state on its own
 fn materialized(work: SweepWork, position: Int) -> SweepWork {
     rewound = rewindWork(work, markOf(work, position));
     if rewound.settled { return rewound; };
@@ -419,113 +403,112 @@ fn materialized(work: SweepWork, position: Int) -> SweepWork {
     return withTrunk(rest, restore(trunk, arrival));
 };
 
-struct TrunkRunWork { pub work: SweepWork, pub status: Int, pub failedAt: Int };
+struct TrunkRunWork { pub work: SweepWork, pub outcome: StepOutcome };
 
-// What the last block's steps did to the round
 fn runOnWork(work: SweepWork, steps: &List<ExecutionStep>) -> TrunkRunWork {
     Opened { work: rest, trunk: trunk } = opened(work);
-    TrunkRun { trunk: ran, status: status, failedAt: failedAt } = runOnTrunk(trunk, steps);
-    return TrunkRunWork { work: withTrunk(rest, ran), status: status, failedAt: failedAt };
+    TrunkRun { trunk: ran, outcome: outcome } = runOnTrunk(trunk, steps);
+    return TrunkRunWork { work: withTrunk(rest, ran), outcome: outcome };
 };
 
-// The back edge's checks, its candidates and the variant, on the trunk
-struct BackEdge { pub trunk: Trunk, pub status: Int, pub step: Int, pub dropped: List<Int> };
+struct BackEdge { pub trunk: Trunk, pub outcome: ValidationOutcome, pub dropped: List<Int> };
 
-// What the variant has to show at an edge back to the header: it is smaller
-// than it was when the iteration started, in whichever of the four senses the
-// loop was written with.
+fn headerOrDefault(header: Option<Int>) -> Int {
+    if header is Option::Some { return (header as Option::Some).value; };
+    return -1;
+};
+
 fn checkLoopVariant(trunk: Trunk, frame: &LoopFrame) -> BackEdge {
+    hdr = headerOrDefault(frame.header);
     next = resolveOn(trunk, frame.variant);
     if next is ValueLookup::Found {
         nextTerm = (next as ValueLookup::Found).term;
-        if frame.variantMode = 0 {
+        if frame.variantMode is LoopVariantMode::CountingDown {
             TrunkAnswer { trunk: t0, holds: smaller } = trunkHolds(trunk, ValidatorGoal::Less { left: nextTerm, right: frame.prior });
-            if smaller = false { return BackEdge { trunk: t0, status: 1, step: -1, dropped: [] }; };
-            return BackEdge { trunk: t0, status: 0, step: -1, dropped: [] };
+            if smaller = false { return BackEdge { trunk: t0, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: [] }; };
+            return BackEdge { trunk: t0, outcome: ValidationOutcome::Valid, dropped: [] };
         };
-        if frame.variantMode = 1 {
+        if frame.variantMode is LoopVariantMode::CountingUp {
             otherAfter = resolveOn(trunk, frame.variantOther);
             if otherAfter is ValueLookup::Found {
                 TrunkAnswer { trunk: t1, holds: same } = trunkHolds(trunk, ValidatorGoal::Equal { left: (otherAfter as ValueLookup::Found).term, right: frame.priorOther });
-                if same = false { return BackEdge { trunk: t1, status: 1, step: -1, dropped: [] }; };
+                if same = false { return BackEdge { trunk: t1, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: [] }; };
                 TrunkAnswer { trunk: t2, holds: closer } = trunkHolds(t1, ValidatorGoal::Less { left: frame.prior, right: nextTerm });
-                if closer = false { return BackEdge { trunk: t2, status: 1, step: -1, dropped: [] }; };
-                return BackEdge { trunk: t2, status: 0, step: -1, dropped: [] };
+                if closer = false { return BackEdge { trunk: t2, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: [] }; };
+                return BackEdge { trunk: t2, outcome: ValidationOutcome::Valid, dropped: [] };
             };
-            return BackEdge { trunk: trunk, status: 2, step: -1, dropped: [] };
+            return BackEdge { trunk: trunk, outcome: ValidationOutcome::Malformed { block: hdr, step: -1 }, dropped: [] };
         };
-        if frame.variantMode = 3 {
+        if frame.variantMode is LoopVariantMode::StructuralParts {
             TrunkAnswer { trunk: t3, holds: within } = trunkHolds(trunk, ValidatorGoal::Within { inner: nextTerm, outer: frame.prior });
-            if within = false { return BackEdge { trunk: t3, status: 1, step: -1, dropped: [] }; };
+            if within = false { return BackEdge { trunk: t3, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: [] }; };
             TrunkAnswer { trunk: t4, holds: other } = trunkHolds(t3, ValidatorGoal::Different { left: nextTerm, right: frame.prior });
-            if other = false { return BackEdge { trunk: t4, status: 1, step: -1, dropped: [] }; };
-            return BackEdge { trunk: t4, status: 0, step: -1, dropped: [] };
+            if other = false { return BackEdge { trunk: t4, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: [] }; };
+            return BackEdge { trunk: t4, outcome: ValidationOutcome::Valid, dropped: [] };
         };
-        return BackEdge { trunk: trunk, status: 0, step: -1, dropped: [] };
+        return BackEdge { trunk: trunk, outcome: ValidationOutcome::Valid, dropped: [] };
     };
-    return BackEdge { trunk: trunk, status: 2, step: -1, dropped: [] };
+    return BackEdge { trunk: trunk, outcome: ValidationOutcome::Malformed { block: hdr, step: -1 }, dropped: [] };
 };
 
-// An edge back to the header. The user's invariant and the variant are the
-// function's to prove; an inferred candidate is only a guess, so each is tried
-// on its own and quietly, and every one that fails is reported (and its
-// facts cut off the trunk again). The caller sweeps the region again without
-// them and believes nothing this round produced, because the round's other
-// proofs may have used a candidate that turned out not to hold here.
 fn sweepBackEdge(trunk: Trunk, frame: &LoopFrame) -> BackEdge {
-    TrunkRun { trunk: checked, status: status, failedAt: failedAt } = runOnTrunk(trunk, frame.checks);
-    if status != 0 { return BackEdge { trunk: checked, status: status, step: failedAt, dropped: [] }; };
+    hdr = headerOrDefault(frame.header);
+    TrunkRun { trunk: checked, outcome: outcome } = runOnTrunk(trunk, frame.checks);
+    if outcomeFailed(outcome) { return BackEdge { trunk: checked, outcome: stepOutcomeToValidation(outcome, hdr, true), dropped: [] }; };
     dropped = [];
     from = 0;
     for candidate in 0..size(frame.candEnds) {
         to = get(frame.candEnds, candidate);
         before = trunkMark(checked);
-        TrunkRun { trunk: tried, status: triedStatus, failedAt: triedAt } = runOnTrunk(checked, stepRange(frame.candChecks, from, to));
-        if triedStatus != 0 {
+        TrunkRun { trunk: tried, outcome: triedOutcome } = runOnTrunk(checked, stepRange(frame.candChecks, from, to));
+        if outcomeFailed(triedOutcome) {
             dropped.push(candidate);
             checked = rewindTrunk(tried, before);
         } else { checked = tried; };
         from = to;
     };
-    if size(dropped) > 0 { return BackEdge { trunk: checked, status: 1, step: -1, dropped: dropped }; };
+    if size(dropped) > 0 { return BackEdge { trunk: checked, outcome: ValidationOutcome::Unproved { block: hdr, step: -1, hints: noLimitHints() }, dropped: dropped }; };
     return checkLoopVariant(checked, frame);
 };
 
 fn backEdge(frame: &LoopFrame, work: SweepWork) -> SweepWork {
+    hdr = headerOrDefault(frame.header);
     Opened { work: rest, trunk: trunk } = opened(work);
-    BackEdge { trunk: after, status: status, step: step, dropped: back } = sweepBackEdge(trunk, frame);
-    SweepWork { trunk: none, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: oldStatus, block: oldBlock, step: oldStep, settled: settled, arrivals: arrivals, merges: merges } = rest;
+    BackEdge { trunk: after, outcome: outcome, dropped: back } = sweepBackEdge(trunk, frame);
+    SweepWork { trunk: none, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = rest;
     for candidate in back {
         if containsValue(dropped, candidate) = false { dropped.push(candidate); };
     };
-    if size(back) = 0 && status != 0 {
-        return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: frame.header, step: step, settled: true, arrivals: arrivals, merges: merges };
+    if size(back) = 0 && !(outcome is ValidationOutcome::Valid) {
+        return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: hdr, settled: true, arrivals: arrivals, merges: merges };
     };
-    return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: oldStatus, block: oldBlock, step: oldStep, settled: settled, arrivals: arrivals, merges: merges };
+    return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges };
 };
 
-fn activeHeader(header: Int, target: Int) -> Bool {
-    if header < 0 { return false; };
-    return target = header;
+fn matchesOpt(opt: Option<Int>, target: Int) -> Bool {
+    if opt is Option::Some { return (opt as Option::Some).value = target; };
+    return false;
+};
+
+fn activeHeader(header: Option<Int>, target: Int) -> Bool {
+    return matchesOpt(header, target);
 };
 
 fn withPending(work: SweepWork, block: Int, position: Int, arrived: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: oldBlock, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: linkAppend(pending, block, position), exits: exits, dropped: dropped, status: status, block: oldBlock, step: step, settled: settled, arrivals: arrivals + arrived, merges: merges };
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: linkAppend(pending, block, position), exits: exits, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals + arrived, merges: merges };
 };
 
 fn withExit(work: SweepWork, position: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
-    p4t1 = exits; p4t1.push(position); return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: p4t1, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges };
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
+    p4t1 = exits; p4t1.push(position); return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: p4t1, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
 };
 
-// Where a stored state goes: the back edge at once, the loop's own exit, or
-// a block of the region to wait for its turn
 fn routeStored(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, target: Int, position: Int, work: SweepWork) -> SweepWork {
     if work.settled { return work; };
     if activeHeader(frame.header, target) { return backEdge(frame, materialized(work, position)); };
-    if frame.header >= 0 && target = frame.exit { return withExit(work, position); };
-    if blocks.contains(target) = false { return settleAt(work, 3, target, -1); };
+    if matchesOpt(frame.exit, target) { return withExit(work, position); };
+    if blocks.contains(target) = false { return settleWith(work, ValidationOutcome::InvalidGraph { block: target }, target); };
     return withPending(work, target, position, 1);
 };
 
@@ -534,36 +517,30 @@ fn routeNew(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, target: In
     return routeStored(blocks, frame, target, position, stored(work, arrival));
 };
 
-// The two arms of a test, each run on the trunk from the block's state: the
-// first is kept as its own facts and the trunk cut back, the second stays on
-// the trunk. Both are stored before either is routed, since routing one to
-// the back edge runs it at once.
 fn forkArms(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, work: SweepWork, id: Int, yes: Int, yesSteps: &List<ExecutionStep>, no: Int, noSteps: &List<ExecutionStep>, failStep: Bool) -> SweepWork {
     Opened { work: rest, trunk: trunk } = opened(work);
     fork = trunkMark(trunk);
-    TrunkRun { trunk: afterYes, status: yesStatus, failedAt: yesAt } = runOnTrunk(trunk, yesSteps);
-    if yesStatus != 0 {
-        step = -1;
-        if failStep { step = yesAt; };
-        return settleAt(withTrunk(rest, afterYes), yesStatus, id, step);
+    TrunkRun { trunk: afterYes, outcome: yesOutcome } = runOnTrunk(trunk, yesSteps);
+    if outcomeFailed(yesOutcome) {
+        return settleWith(withTrunk(rest, afterYes), stepOutcomeToValidation(yesOutcome, id, failStep), id);
     };
+    yesDead = yesOutcome is StepOutcome::Unreachable;
     yesArrival = arrivalAtTop(afterYes);
-    if yesAt != -2 { yesArrival = capture(afterYes, fork); };
-    TrunkRun { trunk: afterNo, status: noStatus, failedAt: noAt } = runOnTrunk(rewindTrunk(afterYes, fork), noSteps);
-    if noStatus != 0 {
-        step = -1;
-        if failStep { step = noAt; };
-        return settleAt(withTrunk(rest, afterNo), noStatus, id, step);
+    if yesDead = false { yesArrival = capture(afterYes, fork); };
+    TrunkRun { trunk: afterNo, outcome: noOutcome } = runOnTrunk(rewindTrunk(afterYes, fork), noSteps);
+    if outcomeFailed(noOutcome) {
+        return settleWith(withTrunk(rest, afterNo), stepOutcomeToValidation(noOutcome, id, failStep), id);
     };
-    if noAt = -2 { afterNo = rewindTrunk(afterNo, fork); };
+    noDead = noOutcome is StepOutcome::Unreachable;
+    if noDead { afterNo = rewindTrunk(afterNo, fork); };
     noArrival = arrivalAtTop(afterNo);
     routed = withTrunk(rest, afterNo);
     yesAt0 = size(routed.waiting);
-    if yesAt != -2 { routed = stored(routed, yesArrival); };
+    if yesDead = false { routed = stored(routed, yesArrival); };
     noAt0 = size(routed.waiting);
-    if noAt != -2 { routed = stored(routed, noArrival); };
-    if yesAt != -2 { routed = routeStored(blocks, frame, yes, yesAt0, routed); };
-    if noAt != -2 { routed = routeStored(blocks, frame, no, noAt0, routed); };
+    if noDead = false { routed = stored(routed, noArrival); };
+    if yesDead = false { routed = routeStored(blocks, frame, yes, yesAt0, routed); };
+    if noDead = false { routed = routeStored(blocks, frame, no, noAt0, routed); };
     return routed;
 };
 
@@ -576,24 +553,20 @@ fn resolveIn(work: &SweepWork, value: ValueRef) -> ValueLookup {
 };
 
 fn assumeStep(term: Int, literal: Int) -> List<ExecutionStep> {
-    return [ExecutionStep::Assume { relation: 0, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: literal } }];
+    return [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: literal } }];
 };
 
-// The trunk with term = literal assumed, and the comparisons that decides
 fn decidedTrunk(trunk: Trunk, term: Int, literal: Int) -> Trunk {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    ExecutionState { context: context, locals: locals, templates: templates, floor: floor } = state;
-    decided = assumeBooleanFact(assumeRelation(context, 0, term, literal), index, term, literal);
-    return Trunk { state: ExecutionState { context: decided, locals: locals, templates: templates, floor: floor }, index: index, trail: trail, saved: saved };
+    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
+    decided = assumeBooleanFact(assumeRelation(context, ValidatorRelation::Equal, term, literal), index, term, literal);
+    return Trunk { state: ExecutionState { context: decided, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
 };
 
 fn decides(trunk: &Trunk, term: Int, literal: Int) -> Bool {
-    return checkNear(trunk.state.context, trunk.index, 0, term, literal);
+    return checkNear(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, literal);
 };
 
-// Where a block's end sends the trunk's state. A test the facts already
-// answer takes one edge only, which is what keeps an arm the program cannot
-// reach from being checked.
 fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &ExecutionEnd, id: Int, work: SweepWork) -> SweepWork {
     if end is ExecutionEnd::Jump {
         top = topOf(work);
@@ -630,15 +603,11 @@ fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &Ex
                 };
             };
         };
-        return settleAt(work, 2, id, -1);
+        return settleWith(work, ValidationOutcome::Malformed { block: id, step: -1 }, id);
     };
-    return settleAt(work, 2, id, -1);
+    return settleWith(work, ValidationOutcome::Malformed { block: id, step: -1 }, id);
 };
 
-// A return block, or a latch (a jump to the header being swept), runs once
-// per arrival. Neither delivers into the region: a return delivers nothing
-// and a latch goes only to the back edge, so a host-numbered id one of their
-// runs makes never meets another run's at a merge.
 fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, latch: Bool) -> SweepWork {
     id = (*block).id;
     ran = work;
@@ -646,10 +615,10 @@ fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, 
         if ran.settled = false {
             ready = materialized(ran, get(taken, position));
             if ready.settled { ran = ready; } else {
-                TrunkRunWork { work: after, status: status, failedAt: failedAt } = runOnWork(ready, (*block).steps);
-                if status != 0 {
-                    ran = settleAt(after, status, id, failedAt);
-                } else if failedAt != -2 {
+                TrunkRunWork { work: after, outcome: outcome } = runOnWork(ready, (*block).steps);
+                if outcomeFailed(outcome) {
+                    ran = settleWith(after, stepOutcomeToValidation(outcome, id, true), id);
+                } else if !(outcome is StepOutcome::Unreachable) {
                     if latch { ran = backEdge(frame, after); } else { ran = ranAt(after, id); };
                 } else { ran = after; };
             };
@@ -658,29 +627,25 @@ fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, 
     return ran;
 };
 
-// A block with no steps that only jumps on (the join an if leaves) hands each
-// arrival to its target as it is: it runs nothing and merges nothing.
 fn forwardArrivals(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, target: Int, taken: &List<Int>, work: SweepWork) -> SweepWork {
-    if frame.header >= 0 && target = frame.exit {
+    if matchesOpt(frame.exit, target) {
         leaving = work;
         for position in taken { leaving = withExit(leaving, position); };
         return leaving;
     };
-    if blocks.contains(target) = false { return settleAt(work, 3, target, -1); };
+    if blocks.contains(target) = false { return settleWith(work, ValidationOutcome::InvalidGraph { block: target }, target); };
     moved = work;
     for position in taken { moved = withPending(moved, target, position, 0); };
     return moved;
 };
 
-// Every other block, a branch with an edge to the header included, runs once
-// on the merge of everything that arrived.
 fn runOnce(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork) -> SweepWork {
     id = (*block).id;
     merged = mergeTaken(counted(work, 0, size(taken) - 1), taken);
     if merged.settled { return merged; };
-    TrunkRunWork { work: after, status: status, failedAt: failedAt } = runOnWork(merged, (*block).steps);
-    if status != 0 { return settleAt(after, status, id, failedAt); };
-    if failedAt = -2 { return after; };
+    TrunkRunWork { work: after, outcome: outcome } = runOnWork(merged, (*block).steps);
+    if outcomeFailed(outcome) { return settleWith(after, stepOutcomeToValidation(outcome, id, true), id); };
+    if outcome is StepOutcome::Unreachable { return after; };
     return deliverEnd(blocks, frame, (*block).end, id, after);
 };
 
@@ -694,10 +659,8 @@ fn sweepPlain(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &
     return runOnce(blocks, frame, block, taken, work);
 };
 
-// Where an iteration starts the variant must be at least the zero (a count)
-// or below its other end (a gap closing from below).
-fn variantStartGoal(mode: Int, terms: LoopEntryTerms) -> ValidatorGoal {
-    if mode = 0 { return ValidatorGoal::AtMost { left: terms.zero, right: terms.prior }; };
+fn variantStartGoal(mode: LoopVariantMode, terms: LoopEntryTerms) -> ValidatorGoal {
+    if mode is LoopVariantMode::CountingDown { return ValidatorGoal::AtMost { left: terms.zero, right: terms.prior }; };
     return ValidatorGoal::AtMost { left: terms.prior, right: terms.priorOther };
 };
 
@@ -713,13 +676,9 @@ fn testTermsOf(trunk: &Trunk, test: &LoopTest) -> TestTerms {
 };
 
 fn splitFailure(trunk: Trunk) -> LoopSplit {
-    return LoopSplit { status: 2, trunk: trunk, yes: emptyContext(), no: emptyContext() };
+    return LoopSplit { ok: false, trunk: trunk, yes: emptyContext(), no: emptyContext() };
 };
 
-// The two ways out of the loop's test, as facts above the header state. An
-// iteration runs with the test true: where the loop has several tests any one
-// of them may be the reason, so it has what they have in common, plus the
-// relations every one of them entails. The exit edge has all of them false.
 fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) -> LoopSplit {
     negated = emptyContext();
     joinedYes = emptyContext();
@@ -735,7 +694,6 @@ fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) 
         if terms.found = false { return splitFailure(trunk); };
         ta = terms.left;
         tb = terms.right;
-        // (an = or != test against a Boolean literal also gives what it says about the comparison behind the value)
         pathFacts = assumeBooleanTest(&trunk.state.context, &trunk.index, assumeRelation(clone(negated), test.relation, ta, tb), test.relation, ta, tb);
         ValidatorContext { equalities: pathEqualities, applications: pathApplications, constants: pathConstants, orders: pathOrders, different: pathDifferent, variants: pathVariants, fieldFunctions: pathFields, constructorFunctions: pathConstructors, constructorFields: pathConstructorFields, differences: pathDifferences } = pathFacts;
         pathEqualities.push(EqualityFact { left: prior, right: prior }); pathEqualities.push(EqualityFact { left: priorOther, right: priorOther });
@@ -781,11 +739,11 @@ fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) 
             if everyPath { joinedYes = assumeRelation(joinedYes, relation, ta, tb); };
         };
     };
-    return LoopSplit { status: 0, trunk: trunk, yes: joinedYes, no: negated };
+    return LoopSplit { ok: true, trunk: trunk, yes: joinedYes, no: negated };
 };
 
-fn variantFactOn(facts: ValidatorContext, trunk: &Trunk, object: ValueRef, family: Int, constructor: Int, matches: Bool) -> ValidatorContext {
-    return addVariantFact(facts, trunk.state, object, family, constructor, matches);
+fn variantFactOn(facts: ValidatorContext, trunk: &Trunk, test: Option<LoopVariantTest>, matches: Bool) -> ValidatorContext {
+    return addVariantFact(facts, trunk.state, test, matches);
 };
 
 fn testTermsOn(trunk: &Trunk, tests: &List<LoopTest>) -> List<Int> {
@@ -796,14 +754,19 @@ fn candidatesFor(trunk: &Trunk, havoc: &List<Int>, mentions: &HashSet<Int>, part
     return inferLoopCandidateGoals(trunk.state, trunk.index, havoc, mentions, partners);
 };
 
-fn trunkFloor(trunk: &Trunk) -> Int {
-    return trunk.state.floor;
+fn trunkAlloc(trunk: &Trunk) -> TermAllocator {
+    return trunk.state.alloc;
 };
 
-fn iterationFailure(status: Int, step: Int, trunk: Trunk) -> LoopIteration {
-    floor = trunkFloor(trunk);
-    none = Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: floor };
-    return LoopIteration { status: status, step: step, trunk: trunk, yes: clone(none), no: none, noFeasible: false, prior: 0, priorOther: 0 };
+fn trunkLocalLimit(trunk: &Trunk) -> Int {
+    return trunk.state.localLimit;
+};
+
+fn iterationFailure(outcome: ValidationOutcome, trunk: Trunk) -> LoopIteration {
+    alloc = trunkAlloc(trunk);
+    locLim = trunkLocalLimit(trunk);
+    none = Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
+    return LoopIteration { outcome: outcome, trunk: trunk, yes: clone(none), no: none, noFeasible: false, prior: 0, priorOther: 0 };
 };
 
 fn withEqualities(context: ValidatorContext, a: Int, b: Int) -> ValidatorContext {
@@ -812,114 +775,116 @@ fn withEqualities(context: ValidatorContext, a: Int, b: Int) -> ValidatorContext
     return ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
 };
 
-// An iteration: the header state on the trunk with the region's locals
-// arbitrary, then what the loop assumes, the candidates still standing and
-// the header's own steps; the state the body starts in (the test true, the
-// variant's start value pinned), and the exit edge's state.
 fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps) -> LoopIteration {
+    id = (*block).id;
     if (*block).end is ExecutionEnd::Loop {
         loop = (*block).end as ExecutionEnd::Loop;
         havocSteps = [];
         for position in 0..size(loop.havoc) { havocSteps.push(ExecutionStep::Havoc { local: get(loop.havoc, position) }); };
-        TrunkRun { trunk: changed, status: changedStatus, failedAt: changedAt } = runOnTrunk(trunk, havocSteps);
-        if changedStatus != 0 { return iterationFailure(changedStatus, -1, changed); };
-        TrunkRun { trunk: assumed, status: assumedStatus, failedAt: assumedAt } = runOnTrunk(changed, loop.assumptions);
-        if assumedStatus != 0 { return iterationFailure(assumedStatus, assumedAt, assumed); };
-        TrunkRun { trunk: guessed, status: guessedStatus, failedAt: guessedAt } = runOnTrunk(assumed, cands.assumes);
-        if guessedStatus != 0 { return iterationFailure(guessedStatus, guessedAt, guessed); };
-        TrunkRun { trunk: header, status: headerStatus, failedAt: headerAt } = runOnTrunk(guessed, (*block).steps);
-        if headerStatus != 0 { return iterationFailure(headerStatus, headerAt, header); };
+        TrunkRun { trunk: changed, outcome: changedOutcome } = runOnTrunk(trunk, havocSteps);
+        if outcomeFailed(changedOutcome) { return iterationFailure(stepOutcomeToValidation(changedOutcome, id, false), changed); };
+        TrunkRun { trunk: assumed, outcome: assumedOutcome } = runOnTrunk(changed, loop.assumptions);
+        if outcomeFailed(assumedOutcome) { return iterationFailure(stepOutcomeToValidation(assumedOutcome, id, true), assumed); };
+        TrunkRun { trunk: guessed, outcome: guessedOutcome } = runOnTrunk(assumed, cands.assumes);
+        if outcomeFailed(guessedOutcome) { return iterationFailure(stepOutcomeToValidation(guessedOutcome, id, true), guessed); };
+        TrunkRun { trunk: header, outcome: headerOutcome } = runOnTrunk(guessed, (*block).steps);
+        if outcomeFailed(headerOutcome) { return iterationFailure(stepOutcomeToValidation(headerOutcome, id, true), header); };
         header = extendedTrunk(header);
         terms = loopEntryTerms(header, loop.left, loop.right, loop.variant, loop.variantOther, loop.zero);
-        if terms.found = false { return iterationFailure(2, -1, header); };
+        if terms.found = false { return iterationFailure(ValidationOutcome::Malformed { block: id, step: -1 }, header); };
         tests = loopTests(loop.relation, loop.left, loop.right, loop.orTests);
-        LoopSplit { status: splitStatus, trunk: split, yes: yesFacts, no: noFacts } = loopSplit(header, tests, terms.prior, terms.priorOther);
-        if splitStatus != 0 { return iterationFailure(splitStatus, -1, split); };
-        yesFacts = variantFactOn(yesFacts, split, loop.variantObject, loop.variantFamily, loop.variantConstructor, true);
+        LoopSplit { ok: splitOk, trunk: split, yes: yesFacts, no: noFacts } = loopSplit(header, tests, terms.prior, terms.priorOther);
+        if splitOk = false { return iterationFailure(ValidationOutcome::Malformed { block: id, step: -1 }, split); };
+        yesFacts = variantFactOn(yesFacts, split, loop.variantTest, true);
         starts = true;
-        if loop.variantMode = 0 || loop.variantMode = 1 {
+        if (loop.variantMode is LoopVariantMode::CountingDown) || (loop.variantMode is LoopVariantMode::CountingUp) {
             TrunkAnswer { trunk: asked, holds: holds } = holdsAbove(split, yesFacts, variantStartGoal(loop.variantMode, terms));
             split = asked;
             starts = holds;
         };
-        if starts = false { return iterationFailure(1, -1, split); };
+        if starts = false { return iterationFailure(ValidationOutcome::Unproved { block: id, step: -1, hints: noLimitHints() }, split); };
         yesFacts = withEqualities(yesFacts, terms.prior, terms.priorOther);
-        noFacts = variantFactOn(noFacts, split, loop.variantObject, loop.variantFamily, loop.variantConstructor, false);
+        noFacts = variantFactOn(noFacts, split, loop.variantTest, false);
         seeds = testTermsOn(split, tests);
         TrunkAnswer { trunk: asked, holds: noContradictory } = contradictoryAbove(split, noFacts, seeds);
         mark = trunkMark(asked);
-        floor = trunkFloor(asked);
-        yes = Arrival { mark: clone(mark), suffix: yesFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: floor };
-        no = Arrival { mark: mark, suffix: noFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), floor: floor };
-        return LoopIteration { status: 0, step: -1, trunk: asked, yes: yes, no: no, noFeasible: noContradictory = false, prior: terms.prior, priorOther: terms.priorOther };
+        alloc = trunkAlloc(asked);
+        locLim = trunkLocalLimit(asked);
+        yes = Arrival { mark: clone(mark), suffix: yesFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
+        no = Arrival { mark: mark, suffix: noFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
+        return LoopIteration { outcome: ValidationOutcome::Valid, trunk: asked, yes: yes, no: no, noFeasible: noContradictory = false, prior: terms.prior, priorOther: terms.priorOther };
     };
-    return iterationFailure(2, -1, trunk);
+    return iterationFailure(ValidationOutcome::Malformed { block: id, step: -1 }, trunk);
 };
 
 fn loopBodyUnreachable(trunk: Trunk, tests: &List<LoopTest>) -> TrunkAnswer {
     mark = trunkMark(trunk);
     for test in tests {
-        TrunkRun { trunk: ran, status: status, failedAt: failedAt } = runOnTrunk(trunk, [ExecutionStep::Assume { relation: test.relation, left: test.left, right: test.right }]);
+        TrunkRun { trunk: ran, outcome: outcome } = runOnTrunk(trunk, [ExecutionStep::Assume { relation: test.relation, left: test.left, right: test.right }]);
         trunk = rewindTrunk(ran, mark);
-        if status != 0 || failedAt != -2 { return TrunkAnswer { trunk: trunk, holds: false }; };
+        if !(outcome is StepOutcome::Unreachable) { return TrunkAnswer { trunk: trunk, holds: false }; };
     };
     return TrunkAnswer { trunk: trunk, holds: size(tests) > 0 };
 };
 
-// One round of a loop: sweep the region from the body under the candidates
-// still standing. It leaves the loop with the header state under the failed
-// test, and with each state the body delivered to the loop's own exit (the
-// false edge of a later conjunct of the test), as it was delivered.
 fn loopRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List<Int>>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int) -> LoopRound [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     id = (*block).id;
-    LoopIteration { status: status, step: step, trunk: header, yes: yes, no: no, noFeasible: noFeasible, prior: prior, priorOther: priorOther } = loopIteration(block, trunk, cands);
-    if status != 0 { return LoopRound { swept: sweepFailure(status, id, step, header), exits: [] }; };
-    if measure <= 0 { return LoopRound { swept: sweepFailure(3, id, -1, header), exits: [] }; };
+    LoopIteration { outcome: outcome, trunk: header, yes: yes, no: no, noFeasible: noFeasible, prior: prior, priorOther: priorOther } = loopIteration(block, trunk, cands);
+    if !(outcome is ValidationOutcome::Valid) { return LoopRound { swept: sweepFailure(outcome, header), exits: [] }; };
+    if measure <= 0 { return LoopRound { swept: sweepFailure(ValidationOutcome::InvalidGraph { block: id }, header), exits: [] }; };
     if (*block).end is ExecutionEnd::Loop {
         loop = (*block).end as ExecutionEnd::Loop;
-        p4t2 = clone(frame.active); p4t2.push(id); inner = LoopFrame { header: id, exit: loop.exit, active: p4t2, region: clone(loop.region), checks: clone(loop.checks), candChecks: clone(cands.checks), candEnds: clone(cands.ends), variant: loop.variant, variantMode: loop.variantMode, variantOther: loop.variantOther, prior: prior, priorOther: priorOther };
+        p4t2 = clone(frame.active); p4t2.push(id);
+        inner = LoopFrame {
+            header: Option::Some { value: id },
+            exit: Option::Some { value: loop.exit },
+            active: p4t2,
+            region: clone(loop.region),
+            checks: clone(loop.checks),
+            candChecks: clone(cands.checks),
+            candEnds: clone(cands.ends),
+            variant: loop.variant,
+            variantMode: loop.variantMode,
+            variantOther: loop.variantOther,
+            prior: prior,
+            priorOther: priorOther,
+        };
         tests = loopTests(loop.relation, loop.left, loop.right, loop.orTests);
         exits = [];
         if noFeasible { exits.push(no); };
         TrunkAnswer { trunk: asked, holds: unreachable } = loopBodyUnreachable(header, tests);
         if unreachable {
-            // (an empty successful sweep: a body no test lets execution into delivers nothing)
-            return LoopRound { swept: SweepResult { result: ExecutionFlowResult { status: 0, block: id, step: -1, state: emptyState() }, dropped: [], exits: [], arrivals: 0, merges: 0, trunk: asked }, exits: exits };
+            return LoopRound { swept: SweepResult { result: ExecutionFlowResult { outcome: ValidationOutcome::Valid, state: emptyState() }, dropped: [], exits: [], arrivals: 0, merges: 0, trunk: asked }, exits: exits };
         };
         SweepResult { result: result, dropped: dropped, exits: bodyExits, arrivals: arrivals, merges: merges, trunk: after } = sweep(blocks, partners, inner, loop.body, restore(asked, yes), total, measure - 1);
-        if result.status != 0 || size(dropped) > 0 { exits = []; } else {
+        if !(result.outcome is ValidationOutcome::Valid) || size(dropped) > 0 { exits = []; } else {
             for leaving in bodyExits { exits.push(clone(leaving)); };
         };
         return LoopRound { swept: SweepResult { result: result, dropped: dropped, exits: [], arrivals: arrivals, merges: merges, trunk: after }, exits: exits };
     };
-    return LoopRound { swept: sweepFailure(2, id, -1, header), exits: [] };
+    return LoopRound { swept: sweepFailure(ValidationOutcome::Malformed { block: id, step: -1 }, header), exits: [] };
 };
 
-// A nested loop's header: its arrivals merged, its entry checks, then rounds
-// until one drops no candidate, each from the merged state (the trunk is cut
-// back to it). A round that failed for another reason is tried once more with
-// no candidates; running out of rounds refuses.
 fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List<Int>>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, total: Int, measure: Int) -> SweepWork [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     id = (*block).id;
     merged = mergeTaken(counted(work, 0, size(taken) - 1), taken);
     if merged.settled { return merged; };
     if (*block).end is ExecutionEnd::Loop {
         loop = (*block).end as ExecutionEnd::Loop;
-        if loopFieldsValid(loop.relation, loop.variantMode) = false { return settleAt(merged, 2, id, -1); };
         Opened { work: looping, trunk: trunk } = opened(merged);
         entry = trunkMark(trunk);
-        TrunkRun { trunk: checked, status: entryStatus, failedAt: entryAt } = runOnTrunk(trunk, loop.checks);
-        if entryStatus != 0 { return settleAt(withTrunk(looping, checked), entryStatus, id, entryAt); };
-        TrunkRun { trunk: before, status: beforeStatus, failedAt: beforeAt } = runOnTrunk(rewindTrunk(checked, entry), (*block).steps);
-        if beforeStatus != 0 { return settleAt(withTrunk(looping, before), beforeStatus, id, beforeAt); };
+        TrunkRun { trunk: checked, outcome: entryOutcome } = runOnTrunk(trunk, loop.checks);
+        if outcomeFailed(entryOutcome) { return settleWith(withTrunk(looping, checked), stepOutcomeToValidation(entryOutcome, id, true), id); };
+        TrunkRun { trunk: before, outcome: beforeOutcome } = runOnTrunk(rewindTrunk(checked, entry), (*block).steps);
+        if outcomeFailed(beforeOutcome) { return settleWith(withTrunk(looping, before), stepOutcomeToValidation(beforeOutcome, id, true), id); };
         trunk = extendedTrunk(rewindTrunk(before, entry));
-        if measure <= 0 { return settleAt(withTrunk(looping, trunk), 3, id, -1); };
+        if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
         mentions = loopMentions(blocks, loop.region);
         inferred = candidatesFor(trunk, loop.havoc, mentions, partners);
         survivors = clone(inferred);
         finished = false;
         failed = false;
-        failure = ExecutionFlowResult { status: 2, block: id, step: -1, state: emptyState() };
+        failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
         for attempt in 0..size(inferred) + 2 {
             if finished = false && failed = false {
                 LoopRound { swept: swept, exits: exits } = loopRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1);
@@ -929,7 +894,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List
                 if size(dropped) > 0 {
                     survivors = withoutCandidates(survivors, dropped);
                 } else {
-                    if result.status = 0 {
+                    if result.outcome is ValidationOutcome::Valid {
                         leaving = withTrunk(looping, trunk);
                         first = size(leaving.waiting);
                         for exit in exits { leaving = stored(leaving, clone(exit)); };
@@ -945,68 +910,53 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List
                 };
             };
         };
-        if failed { return settleAt(withTrunk(looping, trunk), failure.status, failure.block, failure.step); };
-        return settleAt(withTrunk(looping, trunk), 2, id, -1);
+        if failed { return settleWith(withTrunk(looping, trunk), failure.outcome, id); };
+        return settleWith(withTrunk(looping, trunk), ValidationOutcome::Malformed { block: id, step: -1 }, id);
     };
-    return settleAt(merged, 2, id, -1);
+    return settleWith(merged, ValidationOutcome::Malformed { block: id, step: -1 }, id);
 };
 
 fn leftoverArrivals(work: SweepWork) -> SweepWork {
     entries = work.pending.first.entries();
-    if size(entries) > 0 { return settleAt(work, 3, get(entries, 0).key, -1); };
+    if size(entries) > 0 {
+        k = get(entries, 0).key;
+        return settleWith(work, ValidationOutcome::InvalidGraph { block: k }, k);
+    };
     return work;
 };
 
 fn withoutWaiting(work: SweepWork, block: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: oldBlock, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
     HullLinks { first: first, last: last, next: next, prev: prev, items: items } = pending;
     first.remove(block);
     last.remove(block);
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: HullLinks { first: first, last: last, next: next, prev: prev, items: items }, exits: exits, dropped: dropped, status: status, block: oldBlock, step: step, settled: settled, arrivals: arrivals, merges: merges };
+    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: HullLinks { first: first, last: last, next: next, prev: prev, items: items }, exits: exits, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges };
 };
 
 fn sweepWorkStart(start: Int, trunk: Trunk) -> SweepWork {
     base = trunkMark(trunk);
     first = arrivalAtTop(trunk);
-    return SweepWork { trunk: trunk, base: clone(base), waiting: [first], marks: [base], live: [0], consumed: HashSet::new(), pending: linkAppend(noLinks(), start, 0), exits: [], dropped: [], status: 0, block: start, step: -1, settled: false, arrivals: 1, merges: 0 };
+    return SweepWork { trunk: trunk, base: clone(base), waiting: [first], marks: [base], live: [0], consumed: HashSet::new(), pending: linkAppend(noLinks(), start, 0), exits: [], dropped: [], outcome: ValidationOutcome::Valid, block: start, settled: false, arrivals: 1, merges: 0 };
 };
 
-// The round's verdict, the states it left at the loop's exit, and the trunk
 fn sweepFinished(work: SweepWork) -> SweepResult {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, status: status, block: block, step: step, settled: settled, arrivals: arrivals, merges: merges } = work;
+    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
     leaving = [];
     for position in exits {
         if position >= 0 && position < size(waiting) { leaving.push(arrivalAt(waiting, position)); };
     };
-    return SweepResult { result: ExecutionFlowResult { status: status, block: block, step: step, state: emptyState() }, dropped: dropped, exits: leaving, arrivals: arrivals, merges: merges, trunk: trunk };
+    return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: dropped, exits: leaving, arrivals: arrivals, merges: merges, trunk: trunk };
 };
 
-// One visit per block. The blocks of the region are put in an order where a
-// block follows everything that delivers to it, and the states that arrive at
-// a block are merged into one before it runs, so a branch costs its two arms
-// and not the paths through them. Facts only one arm has are lost at the
-// merge.
-//
-// With N blocks run once in a region round, and B states the nested loops it
-// runs delivered to their own exits, at most 2N + 1 + B states arrive anywhere
-// but a forwarder and at most 2N + B merges are made. A nested loop delivers at
-// most twice the blocks it runs once, so one round's count is linear in the
-// blocks of the nest, while rounds still multiply with the nesting depth;
-// forwarding moves each arrival along a chain of forwarders at most as long as
-// the nesting.
-//
-// `measure` falls by one on each call around sweep, sweepLoop and loopRound.
-// A nested loop is entered under a header no enclosing sweep holds, so the
-// depth is bounded by the blocks; a sweep that would run out refuses.
 fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List<Int>>, frame: &LoopFrame, start: Int, trunk: Trunk, total: Int, measure: Int) -> SweepResult [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     if activeHeader(frame.header, start) {
-        BackEdge { trunk: after, status: status, step: step, dropped: dropped } = sweepBackEdge(trunk, frame);
-        return SweepResult { result: ExecutionFlowResult { status: status, block: frame.header, step: step, state: emptyState() }, dropped: dropped, exits: [], arrivals: 1, merges: 0, trunk: after };
+        BackEdge { trunk: after, outcome: outcome, dropped: dropped } = sweepBackEdge(trunk, frame);
+        return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: dropped, exits: [], arrivals: 1, merges: 0, trunk: after };
     };
     reached = sweepReached(blocks, start, frame.header, frame.exit, total + 1);
-    if sweepGraphFault(blocks, frame, reached) != 0 { return sweepFailure(3, start, -1, trunk); };
+    if sweepGraphFault(blocks, frame, reached) != 0 { return sweepFailure(ValidationOutcome::InvalidGraph { block: start }, trunk); };
     ordering = sweepTopologicalOrder(blocks, frame.header, reached);
-    if ordering.status != 0 { return sweepFailure(ordering.status, start, -1, trunk); };
+    if ordering.ok = false { return sweepFailure(ValidationOutcome::InvalidGraph { block: start }, trunk); };
     work = sweepWorkStart(start, trunk);
     for position in 0..size(ordering.order) {
         if work.settled = false {
@@ -1018,9 +968,9 @@ fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List<Int
                 if p5i198 >= 0 {
                     block = blocks.valueRefAt(p5i198);
                     if (*block).end is ExecutionEnd::Loop {
-                        if measure <= 0 { work = settleAt(work, 3, id, -1); } else { work = sweepLoop(blocks, partners, frame, block, taken, work, total, measure - 1); };
+                        if measure <= 0 { work = settleWith(work, ValidationOutcome::InvalidGraph { block: id }, id); } else { work = sweepLoop(blocks, partners, frame, block, taken, work, total, measure - 1); };
                     } else { work = sweepPlain(blocks, frame, block, taken, work); };
-                } else { work = settleAt(work, 3, id, -1); };
+                } else { work = settleWith(work, ValidationOutcome::InvalidGraph { block: id }, id); };
             };
         };
     };
@@ -1028,9 +978,6 @@ fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &HashMap<Int, List<Int
     return sweepFinished(work);
 };
 
-// A test the state decides takes one arm only, so an arm naming a block the
-// function does not have is left out here and refused if a state is ever
-// delivered to it. Every other end's targets must exist.
 fn testTargets(blocks: &HashMap<Int, ExecutionBlock>, yes: Int, no: Int) -> List<Int> {
     out = [];
     if blocks.contains(yes) { out.push(yes); };
@@ -1038,9 +985,6 @@ fn testTargets(blocks: &HashMap<Int, ExecutionBlock>, yes: Int, no: Int) -> List
     return out;
 };
 
-// Every block an end can deliver to, once each. A nested loop gives its exit
-// alone: the blocks of its own region, and the blocks outside it that only
-// lead to returns, belong to the sweep of that region.
 fn sweepSuccessors(blocks: &HashMap<Int, ExecutionBlock>, id: Int) -> List<Int> {
     raw = [];
     p5i199 = blocks.lookupIndex(id);
@@ -1066,9 +1010,7 @@ fn sweepSuccessors(blocks: &HashMap<Int, ExecutionBlock>, id: Int) -> List<Int> 
     return out;
 };
 
-// The blocks this sweep is responsible for: what the start reaches without
-// taking a back edge to the header or the loop's own exit.
-fn sweepReached(blocks: &HashMap<Int, ExecutionBlock>, start: Int, header: Int, exit: Int, limit: Int) -> List<Int> [{ affirm limit >= 0; }] [{ }] {
+fn sweepReached(blocks: &HashMap<Int, ExecutionBlock>, start: Int, header: Option<Int>, exit: Option<Int>, limit: Int) -> List<Int> [{ affirm limit >= 0; }] [{ }] {
     reached = [start];
     seen = HashSet::new();
     seen.insert(start);
@@ -1080,7 +1022,7 @@ fn sweepReached(blocks: &HashMap<Int, ExecutionBlock>, start: Int, header: Int, 
             successors = sweepSuccessors(blocks, id);
             for position in 0..size(successors) {
                 target = get(successors, position);
-                if target != header && target != exit {
+                if matchesOpt(header, target) = false && matchesOpt(exit, target) = false {
                     if seen.contains(target) = false {
                         seen.insert(target);
                         reached.push(target);
@@ -1093,17 +1035,6 @@ fn sweepReached(blocks: &HashMap<Int, ExecutionBlock>, start: Int, header: Int, 
     return reached;
 };
 
-// A graph this sweep can be trusted with. Everything it reaches is a block it
-// has; a nested loop is entered at its header alone; neither that header nor
-// any block of its region is a header already being swept, so the recursion
-// cannot re-enter a header and its depth is bounded by the block count; and a
-// block outside this region, which the language can only reach on the way to
-// a return, never leads back into it.
-//
-// A region is the blocks that reach its header, so a nested loop whose body
-// always returns adds nothing to the enclosing region and its own region is
-// legitimately no part of it. Membership is checked against the block table
-// and against what this sweep reached, never against the enclosing region.
 fn sweepGraphFault(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, reached: &List<Int>) -> Int {
     if size(reached) = 0 { return 9; };
     active = blockSet(frame.active);
@@ -1129,7 +1060,7 @@ fn sweepGraphFault(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, rea
             };
         } else { return 1; };
     };
-    if frame.header < 0 { return 0; };
+    if frame.header is Option::None { return 0; };
     region = blockSet(frame.region);
     for position in 0..size(reached) {
         id = get(reached, position);
@@ -1137,7 +1068,7 @@ fn sweepGraphFault(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, rea
             successors = sweepSuccessors(blocks, id);
             for successorPosition in 0..size(successors) {
                 target = get(successors, successorPosition);
-                if target = frame.header { return 7; };
+                if matchesOpt(frame.header, target) { return 7; };
                 if region.contains(target) { return 8; };
             };
         };
@@ -1145,17 +1076,14 @@ fn sweepGraphFault(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, rea
     return 0;
 };
 
-// The reached blocks in an order where a block follows every block that can
-// deliver to it, so its arrivals are all known when it is reached. A block
-// left over is in a cycle the region's back edges do not account for.
-fn sweepTopologicalOrder(blocks: &HashMap<Int, ExecutionBlock>, header: Int, reached: &List<Int>) -> SweepOrder {
+fn sweepTopologicalOrder(blocks: &HashMap<Int, ExecutionBlock>, header: Option<Int>, reached: &List<Int>) -> SweepOrder {
     arriving = HashMap::new();
     for position in 0..size(reached) { arriving.insert(get(reached, position), 0); };
     for position in 0..size(reached) {
         successors = sweepSuccessors(blocks, get(reached, position));
         for successorPosition in 0..size(successors) {
             target = get(successors, successorPosition);
-            if target != header {
+            if matchesOpt(header, target) = false {
                 if arriving.contains(target) { prev = arriving.lookup(target, 0); arriving.insert(target, prev + 1); };
             };
         };
@@ -1175,7 +1103,7 @@ fn sweepTopologicalOrder(blocks: &HashMap<Int, ExecutionBlock>, header: Int, rea
             successors = sweepSuccessors(blocks, id);
             for successorPosition in 0..size(successors) {
                 target = get(successors, successorPosition);
-                if target != header {
+                if matchesOpt(header, target) = false {
                     p5i201 = arriving.lookupIndex(target);
                     if p5i201 >= 0 {
                         left = clone(*arriving.valueRefAt(p5i201)) - 1;
@@ -1186,8 +1114,8 @@ fn sweepTopologicalOrder(blocks: &HashMap<Int, ExecutionBlock>, header: Int, rea
             };
         };
     };
-    if size(order) != size(reached) { return SweepOrder { status: 3, order: [] }; };
-    return SweepOrder { status: 0, order: order };
+    if size(order) != size(reached) { return SweepOrder { ok: false, order: [] }; };
+    return SweepOrder { ok: true, order: order };
 };
 
 fn loopEntryTerms(trunk: &Trunk, left: ValueRef, right: ValueRef, variant: ValueRef, variantOther: ValueRef, zero: ValueRef) -> LoopEntryTerms {
@@ -1216,14 +1144,7 @@ fn loopEntryTerms(trunk: &Trunk, left: ValueRef, right: ValueRef, variant: Value
     return missing;
 };
 
-fn loopFieldsValid(relation: Int, variantMode: Int) -> Bool {
-    if relation < 0 { return false; };
-    if relation > 3 { return false; };
-    if variantMode < 0 { return false; };
-    return variantMode <= 3;
-};
-
-fn loopTests(relation: Int, left: ValueRef, right: ValueRef, orTests: &List<LoopTest>) -> List<LoopTest> {
+fn loopTests(relation: ValidatorRelation, left: ValueRef, right: ValueRef, orTests: &List<LoopTest>) -> List<LoopTest> {
     tests = [LoopTest { relation: relation, left: left, right: right }];
     for extra in orTests { tests.push(clone(extra)); };
     return tests;
@@ -1261,99 +1182,197 @@ fn testTerms(state: &ExecutionState, tests: &List<LoopTest>) -> List<Int> {
     return terms;
 };
 
-fn refFloor(ref: &ValueRef, least: Int) -> Int {
+fn fnMaxTerm(f: ValidatorFn, hi: Int) -> Int {
+    if f is ValidatorFn::Symbol {
+        sid = (f as ValidatorFn::Symbol).id;
+        if sid > hi { return sid; };
+    };
+    return hi;
+};
+
+fn refMaxTerm(ref: &ValueRef, hi: Int) -> Int {
     if ref is ValueRef::Term {
         term = (ref as ValueRef::Term).term;
-        if term < least { return term; };
+        if term > hi { return term; };
     };
-    return least;
+    return hi;
 };
 
-fn refsFloor(refs: &List<ValueRef>, least: Int) -> Int {
-    low = least;
-    for r in refs { low = refFloor(r, low); };
-    return low;
+fn refsMaxTerm(refs: &List<ValueRef>, hi: Int) -> Int {
+    top = hi;
+    for r in refs { top = refMaxTerm(r, top); };
+    return top;
 };
 
-fn stepsFloor(steps: &List<ExecutionStep>, least: Int, depth: Int) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
-    low = least;
+fn stepsMaxTerm(steps: &List<ExecutionStep>, hi: Int, depth: Int) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
+    top = hi;
     for step in steps {
-        if step is ExecutionStep::Assign { low = refFloor((step as ExecutionStep::Assign).value, low); };
+        if step is ExecutionStep::Assign { top = refMaxTerm((step as ExecutionStep::Assign).value, top); };
         if step is ExecutionStep::Apply {
             apply = step as ExecutionStep::Apply;
-            low = refsFloor(apply.arguments, minInt(minInt(apply.result, apply.function), low));
+            top = refsMaxTerm(apply.arguments, fnMaxTerm(apply.function, maxInt(apply.result, top)));
         };
         if step is ExecutionStep::ApplyFresh {
             fresh = step as ExecutionStep::ApplyFresh;
-            low = refsFloor(fresh.arguments, minInt(fresh.function, low));
+            top = refsMaxTerm(fresh.arguments, fnMaxTerm(fresh.function, top));
         };
         if step is ExecutionStep::Literal {
             literal = step as ExecutionStep::Literal;
-            low = refsFloor(literal.arguments, minInt(minInt(literal.result, literal.function), low));
+            top = refsMaxTerm(literal.arguments, fnMaxTerm(literal.function, maxInt(literal.result, top)));
         };
-        if step is ExecutionStep::Push { pushed = step as ExecutionStep::Push; low = refFloor(pushed.list, refFloor(pushed.value, refFloor(pushed.zero, low))); };
-        if step is ExecutionStep::Last { last = step as ExecutionStep::Last; low = refFloor(last.list, refFloor(last.zero, low)); };
-        if step is ExecutionStep::Set { update = step as ExecutionStep::Set; low = refFloor(update.list, refFloor(update.index, refFloor(update.value, low))); };
-        if step is ExecutionStep::Pop { low = refFloor((step as ExecutionStep::Pop).list, low); };
-        if step is ExecutionStep::NewArray { array = step as ExecutionStep::NewArray; low = refFloor(array.length, refFloor(array.value, low)); };
-        if step is ExecutionStep::RequireDefined { low = refFloor((step as ExecutionStep::RequireDefined).value, low); };
-        if step is ExecutionStep::Check { check = step as ExecutionStep::Check; low = refFloor(check.left, refFloor(check.right, low)); };
-        if step is ExecutionStep::Assume { assumed = step as ExecutionStep::Assume; low = refFloor(assumed.left, refFloor(assumed.right, low)); };
-        if step is ExecutionStep::AssumeVariant { low = refFloor((step as ExecutionStep::AssumeVariant).object, low); };
-        if step is ExecutionStep::RequireVariant { low = refFloor((step as ExecutionStep::RequireVariant).object, low); };
-        if step is ExecutionStep::CheckWithin { within = step as ExecutionStep::CheckWithin; low = refFloor(within.inner, refFloor(within.outer, low)); };
+        if step is ExecutionStep::Push { pushed = step as ExecutionStep::Push; top = refMaxTerm(pushed.list, refMaxTerm(pushed.value, refMaxTerm(pushed.zero, top))); };
+        if step is ExecutionStep::Last { last = step as ExecutionStep::Last; top = refMaxTerm(last.list, refMaxTerm(last.zero, top)); };
+        if step is ExecutionStep::Set { update = step as ExecutionStep::Set; top = refMaxTerm(update.list, refMaxTerm(update.index, refMaxTerm(update.value, top))); };
+        if step is ExecutionStep::Pop { top = refMaxTerm((step as ExecutionStep::Pop).list, top); };
+        if step is ExecutionStep::NewArray { array = step as ExecutionStep::NewArray; top = refMaxTerm(array.length, refMaxTerm(array.value, top)); };
+        if step is ExecutionStep::RequireDefined { top = refMaxTerm((step as ExecutionStep::RequireDefined).value, top); };
+        if step is ExecutionStep::Check { check = step as ExecutionStep::Check; top = refMaxTerm(check.left, refMaxTerm(check.right, top)); };
+        if step is ExecutionStep::Assume { assumed = step as ExecutionStep::Assume; top = refMaxTerm(assumed.left, refMaxTerm(assumed.right, top)); };
+        if step is ExecutionStep::AssumeVariant { top = refMaxTerm((step as ExecutionStep::AssumeVariant).object, top); };
+        if step is ExecutionStep::RequireVariant { top = refMaxTerm((step as ExecutionStep::RequireVariant).object, top); };
+        if step is ExecutionStep::CheckWithin { within = step as ExecutionStep::CheckWithin; top = refMaxTerm(within.inner, refMaxTerm(within.outer, top)); };
         if step is ExecutionStep::AssumeForall {
-            for node in (step as ExecutionStep::AssumeForall).template.nodes { low = refFloor(node.value, minInt(node.function, low)); };
+            for node in (step as ExecutionStep::AssumeForall).template.nodes { top = refMaxTerm(node.value, fnMaxTerm(node.function, top)); };
         };
-        if step is ExecutionStep::Scoped && depth > 0 { low = stepsFloor((step as ExecutionStep::Scoped).steps, low, depth - 1); };
+        if step is ExecutionStep::Scoped && depth > 0 { top = stepsMaxTerm((step as ExecutionStep::Scoped).steps, top, depth - 1); };
     };
-    return low;
+    return top;
 };
 
-fn endFloor(end: &ExecutionEnd, least: Int) -> Int {
-    low = least;
+fn endMaxTerm(end: &ExecutionEnd, hi: Int) -> Int {
+    top = hi;
     if end is ExecutionEnd::Branch {
         branch = end as ExecutionEnd::Branch;
-        low = stepsFloor(branch.noSteps, stepsFloor(branch.yesSteps, low, maxScopeDepth()), maxScopeDepth());
+        top = stepsMaxTerm(branch.noSteps, stepsMaxTerm(branch.yesSteps, top, maxScopeDepth()), maxScopeDepth());
     };
     if end is ExecutionEnd::BooleanBranch {
         branch = end as ExecutionEnd::BooleanBranch;
-        low = refFloor(branch.value, refFloor(branch.trueValue, refFloor(branch.falseValue, low)));
+        top = refMaxTerm(branch.value, refMaxTerm(branch.trueValue, refMaxTerm(branch.falseValue, top)));
     };
     if end is ExecutionEnd::Loop {
         header = end as ExecutionEnd::Loop;
-        low = stepsFloor(header.assumptions, stepsFloor(header.checks, low, maxScopeDepth()), maxScopeDepth());
-        low = refFloor(header.left, refFloor(header.right, refFloor(header.variant, refFloor(header.variantOther, low))));
-        low = refFloor(header.zero, refFloor(header.variantObject, low));
-        for orTest in header.orTests { low = refFloor(orTest.left, refFloor(orTest.right, low)); };
+        top = stepsMaxTerm(header.assumptions, stepsMaxTerm(header.checks, top, maxScopeDepth()), maxScopeDepth());
+        top = refMaxTerm(header.left, refMaxTerm(header.right, refMaxTerm(header.variant, refMaxTerm(header.variantOther, top))));
+        top = refMaxTerm(header.zero, top);
+        if header.variantTest is Option::Some { top = refMaxTerm((header.variantTest as Option::Some).value.object, top); };
+        for orTest in header.orTests { top = refMaxTerm(orTest.left, refMaxTerm(orTest.right, top)); };
     };
-    return low;
+    return top;
 };
 
-// The least id the blocks name, below which every term made while they run is new
-fn blocksFloor(blocks: &List<ExecutionBlock>, least: Int) -> Int {
-    low = least;
-    for block in blocks { low = endFloor(block.end, stepsFloor(block.steps, low, maxScopeDepth())); };
-    return low;
+fn blocksMaxTerm(blocks: &List<ExecutionBlock>, hi: Int) -> Int {
+    top = hi;
+    for block in blocks { top = endMaxTerm(block.end, stepsMaxTerm(block.steps, top, maxScopeDepth())); };
+    return top;
+};
+
+fn refMaxLocal(ref: &ValueRef, hi: Int) -> Int {
+    if ref is ValueRef::Local {
+        loc = (ref as ValueRef::Local).local;
+        if loc > hi { return loc; };
+    };
+    return hi;
+};
+
+fn refsMaxLocal(refs: &List<ValueRef>, hi: Int) -> Int {
+    top = hi;
+    for r in refs { top = refMaxLocal(r, top); };
+    return top;
+};
+
+fn stepsMaxLocal(steps: &List<ExecutionStep>, hi: Int, depth: Int) -> Int [{ affirm depth >= 0; }] [{ }] shrinks depth {
+    top = hi;
+    for step in steps {
+        if step is ExecutionStep::Assign { s = step as ExecutionStep::Assign; top = refMaxLocal(s.value, maxInt(s.local, top)); };
+        if step is ExecutionStep::Apply { s = step as ExecutionStep::Apply; top = refsMaxLocal(s.arguments, maxInt(s.local, top)); };
+        if step is ExecutionStep::ApplyFresh { s = step as ExecutionStep::ApplyFresh; top = refsMaxLocal(s.arguments, maxInt(s.local, top)); };
+        if step is ExecutionStep::Literal { s = step as ExecutionStep::Literal; top = refsMaxLocal(s.arguments, top); };
+        if step is ExecutionStep::Push { s = step as ExecutionStep::Push; top = refMaxLocal(s.list, refMaxLocal(s.value, refMaxLocal(s.zero, maxInt(s.local, top)))); };
+        if step is ExecutionStep::Last { s = step as ExecutionStep::Last; top = refMaxLocal(s.list, refMaxLocal(s.zero, maxInt(s.local, top))); };
+        if step is ExecutionStep::Set { s = step as ExecutionStep::Set; top = refMaxLocal(s.list, refMaxLocal(s.index, refMaxLocal(s.value, maxInt(s.local, top)))); };
+        if step is ExecutionStep::Pop { s = step as ExecutionStep::Pop; top = refMaxLocal(s.list, maxInt(s.local, top)); };
+        if step is ExecutionStep::NewArray { s = step as ExecutionStep::NewArray; top = refMaxLocal(s.length, refMaxLocal(s.value, maxInt(s.local, top))); };
+        if step is ExecutionStep::Havoc { top = maxInt((step as ExecutionStep::Havoc).local, top); };
+        if step is ExecutionStep::RequireDefined { top = refMaxLocal((step as ExecutionStep::RequireDefined).value, top); };
+        if step is ExecutionStep::Check { s = step as ExecutionStep::Check; top = refMaxLocal(s.left, refMaxLocal(s.right, top)); };
+        if step is ExecutionStep::Assume { s = step as ExecutionStep::Assume; top = refMaxLocal(s.left, refMaxLocal(s.right, top)); };
+        if step is ExecutionStep::AssumeVariant { top = refMaxLocal((step as ExecutionStep::AssumeVariant).object, top); };
+        if step is ExecutionStep::RequireVariant { top = refMaxLocal((step as ExecutionStep::RequireVariant).object, top); };
+        if step is ExecutionStep::CheckWithin { s = step as ExecutionStep::CheckWithin; top = refMaxLocal(s.inner, refMaxLocal(s.outer, top)); };
+        if step is ExecutionStep::AssumeForall {
+            for node in (step as ExecutionStep::AssumeForall).template.nodes { top = refMaxLocal(node.value, top); };
+        };
+        if step is ExecutionStep::Scoped && depth > 0 { top = stepsMaxLocal((step as ExecutionStep::Scoped).steps, top, depth - 1); };
+    };
+    return top;
+};
+
+fn endMaxLocal(end: &ExecutionEnd, hi: Int) -> Int {
+    top = hi;
+    if end is ExecutionEnd::Branch {
+        branch = end as ExecutionEnd::Branch;
+        top = stepsMaxLocal(branch.noSteps, stepsMaxLocal(branch.yesSteps, top, maxScopeDepth()), maxScopeDepth());
+    };
+    if end is ExecutionEnd::BooleanBranch {
+        branch = end as ExecutionEnd::BooleanBranch;
+        top = refMaxLocal(branch.value, refMaxLocal(branch.trueValue, refMaxLocal(branch.falseValue, top)));
+    };
+    if end is ExecutionEnd::Loop {
+        header = end as ExecutionEnd::Loop;
+        for h in header.havoc { top = maxInt(h, top); };
+        top = stepsMaxLocal(header.assumptions, stepsMaxLocal(header.checks, top, maxScopeDepth()), maxScopeDepth());
+        top = refMaxLocal(header.left, refMaxLocal(header.right, refMaxLocal(header.variant, refMaxLocal(header.variantOther, top))));
+        top = refMaxLocal(header.zero, top);
+        if header.variantTest is Option::Some { top = refMaxLocal((header.variantTest as Option::Some).value.object, top); };
+        for orTest in header.orTests { top = refMaxLocal(orTest.left, refMaxLocal(orTest.right, top)); };
+    };
+    return top;
+};
+
+fn blocksMaxLocal(blocks: &List<ExecutionBlock>, hi: Int) -> Int {
+    top = hi;
+    for block in blocks { top = endMaxLocal(block.end, stepsMaxLocal(block.steps, top, maxScopeDepth())); };
+    return top;
 };
 
 fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState) -> SweepResult {
-    if uniqueExecutionBlocks(blocks) = false { return withFinalState(sweepFailure(3, entry, -1, Trunk { state: clone(initial), index: noFactIndex(), trail: [], saved: [] })); };
+    if uniqueExecutionBlocks(blocks) = false { return withFinalState(sweepFailure(ValidationOutcome::InvalidGraph { block: entry }, Trunk { state: clone(initial), index: noFactIndex(), trail: [], saved: [] })); };
     whole = [];
     for blockPosition in 0..size(blocks) { whole.push(get(blocks, blockPosition).id); };
-    outer = LoopFrame { header: -2, exit: -2, active: [], region: whole, checks: [], candChecks: [], candEnds: [], variant: ValueRef::Term { term: 0 }, variantMode: 0, variantOther: ValueRef::Term { term: 0 }, prior: 0, priorOther: 0 };
-    // (the floor a caller states is trusted only as far as the scan bears it
-    // out, and an id the blocks name enters the state when its step runs)
-    start = ExecutionState { floor: blocksFloor(blocks, minInt(initial.floor, leastTermInUse(initial))), ..clone(initial) };
+    outer = LoopFrame {
+        header: Option::None,
+        exit: Option::None,
+        active: [],
+        region: whole,
+        checks: [],
+        candChecks: [],
+        candEnds: [],
+        variant: ValueRef::Term { term: 0 },
+        variantMode: LoopVariantMode::CountingDown,
+        variantOther: ValueRef::Term { term: 0 },
+        prior: 0,
+        priorOther: 0,
+    };
+    maxTerm = blocksMaxTerm(blocks, maxTermInUse(initial));
+    hostLimit = maxInt(initial.alloc.hostLimit, maxTerm + 1);
+    if hostLimit < 0 { hostLimit = 0; };
+    nextTerm = maxInt(initial.alloc.nextTerm, hostLimit);
+    maxLoc = 0;
+    for binding in initial.locals.entries() {
+        if binding.key > maxLoc { maxLoc = binding.key; };
+    };
+    maxLoc = blocksMaxLocal(blocks, maxLoc);
+    localLimit = maxInt(initial.localLimit, maxLoc + 1);
+    if localLimit < 0 { localLimit = 0; };
+    start = ExecutionState { alloc: TermAllocator { hostLimit: hostLimit, nextTerm: nextTerm }, localLimit: localLimit, ..clone(initial) };
     return withFinalState(sweep(executionTable(blocks), copyPartners(blocks), outer, entry, Trunk { state: start, index: noFactIndex(), trail: [], saved: [] }, size(blocks), 3 * size(blocks) + 3));
 };
 
-// The verdict with the trunk's state, the state the sweep stopped in
 fn withFinalState(swept: SweepResult) -> SweepResult {
     SweepResult { result: result, dropped: dropped, exits: exits, arrivals: arrivals, merges: merges, trunk: trunk } = swept;
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    ExecutionFlowResult { status: status, block: block, step: step, state: none } = result;
-    return SweepResult { result: ExecutionFlowResult { status: status, block: block, step: step, state: state }, dropped: dropped, exits: exits, arrivals: arrivals, merges: merges, trunk: Trunk { state: emptyState(), index: index, trail: trail, saved: saved } };
+    ExecutionFlowResult { outcome: outcome, state: none } = result;
+    return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: state }, dropped: dropped, exits: exits, arrivals: arrivals, merges: merges, trunk: Trunk { state: emptyState(), index: index, trail: trail, saved: saved } };
 };
 
 fn validateExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState) -> ExecutionFlowResult {

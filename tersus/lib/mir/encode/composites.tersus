@@ -4,6 +4,7 @@ import std::set::set { HashSet };
 import data::ast::ast { AstNode, AstValidation };
 import data::codec::codec { Token, IntKind, intKindFromWire, intKindMinDecimal, intKindMaxPlusOneDecimal };
 import data::meta::meta { LocalKind };
+import data::validator::validator { ExecutionEnd, ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { argEnd, integerAt, intToken, isPackParamAt, numberAt, operandEnd, paramEnd, quotedAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
@@ -18,9 +19,10 @@ import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popS
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, listElement, listHasString, scalarType, splitEnvHas, typeKey };
 import mir::encode::variants { variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
-    BuildState, CtorFieldId, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, WireVal,
-    assumeStep, checkStep, fieldKey, fresh, isModelBoxName, isModelSequenceName, literalBigInt, literalInt, localRef, namedFunction, noStorage, operandAt,
-    ownSplitEnv, prependCtorFields, splitNodeAt, step, termRef, wBool, wData, wInt, wList
+    BuildState, CtorFieldId, EncStep, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, checkStep, encStep, fieldSymbol, freshLocal,
+    havocStep, internSymbol, isModelBoxName, isModelSequenceName, literalBigInt, literalInt, localRef,
+    noStorage, operandAt, ownSplitEnv, prependCtorFields, splitNodeAt, stripEncSteps, termRef
 };
 
 struct InvariantsMap { pub ok: Bool, pub clauses: HashMap<String, List<Int>> };
@@ -212,14 +214,14 @@ fn sizeParameterSteps(assumeMode: Bool, fnInfo: &FnInfo, values: &List<Int>, acc
     return StepsResult { ok: true, steps: steps, state: zero.state };
 };
 
-struct TypedSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub state: BuildState };
+struct TypedSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
 
 fn sizedSteps(local: Int, expectedSize: Int, acc: TypedSteps) -> TypedSteps ~ {
     expected = literalInt(expectedSize, acc.state);
     if !expected.ok { return TypedSteps { ok: false, state: expected.state, ..acc }; };
-    alloc = fresh(expected.state);
-    sizeLocal = -1 - alloc.id;
-    acc.steps.push(applyStep(sizeLocal, -13, [localRef(local)])); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
+    alloc = freshLocal(expected.state);
+    sizeLocal = alloc.id;
+    acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)])); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
     steps.push(assumeStep(0, localRef(sizeLocal), termRef(expected.id)));
     return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
 };
@@ -227,21 +229,20 @@ fn sizedSteps(local: Int, expectedSize: Int, acc: TypedSteps) -> TypedSteps ~ {
 fn sizedByParamSteps(fnInfo: &FnInfo, local: Int, name: &String, acc: TypedSteps) -> TypedSteps ~ {
     found = findSizeParamLocal(fnInfo, name);
     if !found.found { return acc; };
-    alloc = fresh(acc.state);
-    sizeLocal = -1 - alloc.id;
-    acc.steps.push(applyStep(sizeLocal, -13, [localRef(local)])); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
+    alloc = freshLocal(acc.state);
+    sizeLocal = alloc.id;
+    acc.steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)])); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
     steps.push(assumeStep(0, localRef(sizeLocal), localRef(found.local)));
     return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
 };
 
-struct StructProjAcc { pub steps: List<WireVal>, pub env: List<EnvEntry>, pub fieldIds: List<Int>, pub state: BuildState };
+struct StructProjAcc { pub steps: List<EncStep>, pub env: List<EnvEntry>, pub fieldIds: List<Int>, pub state: BuildState };
 
 fn projectStructField(local: Int, field: &String, acc: StructProjAcc) -> StructProjAcc ~ {
-    key = "field:".concat(field);
-    fnRes = namedFunction(&key, acc.state);
-    alloc = fresh(fnRes.state);
-    fieldLocal = -1 - alloc.id;
-    apply = applyStep(fieldLocal, fnRes.id, [localRef(local)]);
+    fnRes = internSymbol(ValidatorSymbol::Field { name: clone(field) }, acc.state);
+    alloc = freshLocal(fnRes.state);
+    fieldLocal = alloc.id;
+    apply = applySymStep(fieldLocal, fnRes.id, [localRef(local)]);
     nextEnv = bindRuleLocal(acc.env, clone(field), fieldLocal);
     acc.steps.push(apply); p4t2 = mem::replace(&mut acc.steps, []); acc.fieldIds.push(fnRes.id); p4t3 = mem::replace(&mut acc.fieldIds, []); return StructProjAcc {
         steps: p4t2,
@@ -267,10 +268,9 @@ fn structTypeFactsForDecl(
     for f in &decl.structFields {
         proj = projectStructField(local, &f.name, proj);
     };
-    ctorKey = "ctor:".concat(inst);
-    ctor = namedFunction(&ctorKey, proj.state);
-    alloc = fresh(ctor.state);
-    clocal = -1 - alloc.id;
+    ctor = internSymbol(ValidatorSymbol::Ctor { name: clone(inst) }, proj.state);
+    alloc = freshLocal(ctor.state);
+    clocal = alloc.id;
     argRefs = [];
     for f in &decl.structFields {
         idx = entryAt(&proj.env, &f.name);
@@ -279,7 +279,7 @@ fn structTypeFactsForDecl(
             if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
         };
     };
-    proj.steps.push(applyStep(clocal, ctor.id, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
+    proj.steps.push(applySymStep(clocal, ctor.id, argRefs)); p4t4 = mem::replace(&mut proj.steps, []); steps = p4t4;
     steps.push(assumeStep(0, localRef(local), localRef(clocal)));
     added = [];
     for i in 0..size(&proj.fieldIds) {
@@ -332,12 +332,12 @@ fn addElementInvariant(
     proofId = (clause as AstValidation::ProofAssert).p;
     if proofHasForall(&penv.baseArena, &acc.extra, proofId) { return acc; };
     savedState = clone(acc.state);
-    mAlloc = fresh(acc.state);
-    marker = -1 - mAlloc.id;
-    eAlloc = fresh(mAlloc.state);
-    elemLocal = -1 - eAlloc.id;
+    mAlloc = freshLocal(acc.state);
+    marker = mAlloc.id;
+    eAlloc = freshLocal(mAlloc.state);
+    elemLocal = eAlloc.id;
     proj = StructProjAcc {
-        steps: [applyStep(elemLocal, -14, [localRef(listLocal), localRef(marker)])],
+        steps: [applyBuiltinStep(elemLocal, ValidatorBuiltin::Get, [localRef(listLocal), localRef(marker)])],
         env: [],
         fieldIds: [],
         state: eAlloc.state
@@ -347,7 +347,7 @@ fn addElementInvariant(
     };
     fieldEnv = ownSplitEnv(proj.env);
     checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, proj.state);
-    if checked.ok && (checked.value is WireVal::WData) && (checked.value as WireVal::WData).name = "ExecutionStep::Check" {
+    if checked.ok && (checked.value.step is ExecutionStep::Check) {
         zero = literalInt(0, checked.state);
         if zero.ok {
             checks = [
@@ -453,18 +453,18 @@ fn typeFacts(
     le = listElement(&penv.storage, ty);
     if le is Option::Some {
         lev = (le as Option::Some).value;
-        alloc = fresh(acc.state);
-        sizeLocal = -1 - alloc.id;
+        alloc = freshLocal(acc.state);
+        sizeLocal = alloc.id;
         steps = acc.steps;
-        steps.push(applyStep(sizeLocal, -13, [localRef(local)]));
+        steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)]));
         sized = TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
         return listElementInvariants(penv, local, sizeLocal, &lev, sized);
     };
     if proofPackElement(&penv.storage, ty) {
-        alloc = fresh(acc.state);
-        sizeLocal = -1 - alloc.id;
+        alloc = freshLocal(acc.state);
+        sizeLocal = alloc.id;
         steps = acc.steps;
-        steps.push(applyStep(sizeLocal, -13, [localRef(local)]));
+        steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(local)]));
         return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state };
     };
     if wordIs(ty, 0, "named") {
@@ -483,10 +483,9 @@ fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~
     for i in 0..n {
         proj = projectStructField(local, String::fromInt(i), proj);
     };
-    ctorKey = "ctor:$tuple:".concat(String::fromInt(n));
-    ctor = namedFunction(&ctorKey, proj.state);
-    alloc = fresh(ctor.state);
-    clocal = -1 - alloc.id;
+    ctor = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, proj.state);
+    alloc = freshLocal(ctor.state);
+    clocal = alloc.id;
     argRefs = [];
     for i in 0..n {
         fname = String::fromInt(i);
@@ -496,7 +495,7 @@ fn tupleTypeFacts(ty: &List<Token>, local: Int, acc: TypedSteps) -> TypedSteps ~
             if loc is Option::Some { argRefs.push(localRef((loc as Option::Some).value)); };
         };
     };
-    proj.steps.push(applyStep(clocal, ctor.id, argRefs)); p4t = mem::replace(&mut proj.steps, []); steps = p4t;
+    proj.steps.push(applySymStep(clocal, ctor.id, argRefs)); p4t = mem::replace(&mut proj.steps, []); steps = p4t;
     steps.push(assumeStep(0, localRef(local), localRef(clocal)));
     added = [];
     for i in 0..size(&proj.fieldIds) {
@@ -531,10 +530,10 @@ fn typeSteps(
 
 // Composite and sequence statements
 
-fn lastSteps(dest: Int, sequence: WireVal, state: BuildState) -> StepsResult ~ {
+fn lastSteps(dest: Int, sequence: ValueRef, state: BuildState) -> StepsResult ~ {
     zero = literalInt(0, state);
     if !zero.ok { return StepsResult { ok: false, steps: [], state: zero.state }; };
-    lastStep = maybeWithNote(zero.state.keepNotes, "size(list) > 0", step("Last", [wInt(dest), sequence, termRef(zero.id)]));
+    lastStep = maybeWithNote(zero.state.keepNotes, "size(list) > 0", encStep(ExecutionStep::Last { local: dest, list: sequence, zero: termRef(zero.id) }));
     return StepsResult { ok: true, steps: [lastStep], state: zero.state };
 };
 
@@ -572,7 +571,7 @@ fn bindEnvEntry(env: List<EnvEntry>, name: String, op: List<Token>) -> List<EnvE
     env.push(entry); return env;
 };
 
-struct MakeDataSnapAcc { pub ok: Bool, pub names: List<String>, pub refs: List<WireVal>, pub steps: List<WireVal>, pub state: BuildState };
+struct MakeDataSnapAcc { pub ok: Bool, pub names: List<String>, pub refs: List<ValueRef>, pub steps: List<EncStep>, pub state: BuildState };
 
 fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDataSnapAcc ~ {
     if !acc.ok { return acc; };
@@ -582,9 +581,9 @@ fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDat
     accState = acc.state;
     val = operandAt(&field.op, 0, size(&field.op), accState);
     if !val.ok { return MakeDataSnapAcc { ok: false, names: accNames, refs: accRefs, steps: accSteps, state: val.state }; };
-    alloc = fresh(val.state);
-    local = -1 - alloc.id;
-    save = step("Assign", [wInt(local), val.refVal]);
+    alloc = freshLocal(val.state);
+    local = alloc.id;
+    save = assignStep(local, val.refVal);
     p4t7 = accNames; p4t7.push(clone(field.name)); p4t8 = accRefs; p4t8.push(localRef(local)); p4t9 = accSteps; p4t9.push(save); return MakeDataSnapAcc {
         ok: true,
         names: p4t7,
@@ -594,21 +593,20 @@ fn snapshotMakeDataField(field: &MakeDataField, acc: MakeDataSnapAcc) -> MakeDat
     };
 };
 
-struct MakeDataProjAcc { pub steps: List<WireVal>, pub ctorFields: List<CtorFieldId>, pub state: BuildState };
+struct MakeDataProjAcc { pub steps: List<EncStep>, pub ctorFields: List<CtorFieldId>, pub state: BuildState };
 
-fn projectMakeDataField(dest: Int, ctorId: Int, field: &String, origRef: WireVal, index: Int, acc: MakeDataProjAcc) -> MakeDataProjAcc ~ {
-    key = "field:".concat(field);
-    fnRes = namedFunction(&key, acc.state);
-    alloc = fresh(fnRes.state);
-    local = -1 - alloc.id;
-    readStep = applyStep(local, fnRes.id, [localRef(dest)]);
+fn projectMakeDataField(dest: Int, ctorId: Int, field: &String, origRef: ValueRef, index: Int, acc: MakeDataProjAcc) -> MakeDataProjAcc ~ {
+    fnRes = internSymbol(ValidatorSymbol::Field { name: clone(field) }, acc.state);
+    alloc = freshLocal(fnRes.state);
+    local = alloc.id;
+    readStep = applySymStep(local, fnRes.id, [localRef(dest)]);
     known = assumeStep(0, localRef(local), origRef);
     acc.steps.push(readStep); acc.steps.push(known); p4t10 = mem::replace(&mut acc.steps, []); steps = p4t10;
     cfs = acc.ctorFields; cfs.push(CtorFieldId { ctor: ctorId, field: fnRes.id, index: index });
     return MakeDataProjAcc { steps: steps, ctorFields: cfs, state: alloc.state };
 };
 
-struct CompositeStmtResult { pub handled: Bool, pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub state: BuildState };
+struct CompositeStmtResult { pub handled: Bool, pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
 
 fn finishTypedComposite(
     penv: &ProgramEnv,
@@ -640,15 +638,13 @@ fn encodeMakeDataInvariants(
     return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
 };
 
-fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<WireVal>, state: BuildState) -> StepsResult ~ {
+fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
     if !firstColonIsDouble(name) {
         return StepsResult { ok: true, steps: steps, state: state };
     };
-    famKey = "enum:".concat(variantFamily(name));
-    fam = namedFunction(&famKey, state);
-    varKey = "variant:".concat(name);
-    var = namedFunction(&varKey, fam.state);
-    nextSteps = steps; nextSteps.push(step("AssumeVariant", [localRef(dest), wInt(fam.id), wInt(var.id), wBool(true)]));
+    fam = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(name) }, state);
+    var = internSymbol(ValidatorSymbol::Variant { name: clone(name) }, fam.state);
+    nextSteps = steps; nextSteps.push(encStep(ExecutionStep::AssumeVariant { object: localRef(dest), family: fam.id, constructor: var.id, matches: true }));
     return StepsResult { ok: true, steps: nextSteps, state: var.state };
 };
 
@@ -677,9 +673,8 @@ fn encodeMakeData(
     snapRefs = snaps.refs;
     snapSteps = snaps.steps;
     snapState = snaps.state;
-    ctorKey = "ctor:".concat(&parsed.name);
-    ctor = namedFunction(&ctorKey, snapState);
-    create = applyStep(dest, ctor.id, clone(snapRefs));
+    ctor = internSymbol(ValidatorSymbol::Ctor { name: clone(parsed.name) }, snapState);
+    create = applySymStep(dest, ctor.id, clone(snapRefs));
     proj = MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state };
     for i in 0..size(&snapNames) {
         if i < size(&snapRefs) {
@@ -716,7 +711,7 @@ fn encodeSequenceListOp(
         if argEnd != size(row) || !validOperand(row, 8, argEnd) { return badComposite(acc.extra, acc.state); };
         argRef = operandAt(row, 8, argEnd, acc.state);
         if !argRef.ok { return badComposite(acc.extra, argRef.state); };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
+        acc.steps.push(havocStep(dest)); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: argRef.state });
     };
     if op = "joinTask" {
@@ -728,14 +723,14 @@ fn encodeSequenceListOp(
         if !hRef.ok { return badComposite(acc.extra, hRef.state); };
         sRef = operandAt(row, mid, end, hRef.state);
         if !sRef.ok { return badComposite(acc.extra, sRef.state); };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
+        acc.steps.push(havocStep(dest)); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: sRef.state });
     };
     if op = "length" {
         if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) { return badComposite(acc.extra, acc.state); };
         src = operandAt(row, 5, size(row), acc.state);
         if !src.ok { return badComposite(acc.extra, src.state); };
-        acc.steps.push(applyStep(dest, -13, [src.refVal])); p4t11 = mem::replace(&mut acc.steps, []); steps = p4t11;
+        acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::Size, [src.refVal])); p4t11 = mem::replace(&mut acc.steps, []); steps = p4t11;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
     if op = "get" {
@@ -762,7 +757,7 @@ fn encodeSequenceListOp(
         };
         src = operandAt(&listToks, 0, size(&listToks), acc.state);
         if !src.ok { return badComposite(acc.extra, src.state); };
-        acc.steps.push(step("Assign", [wInt(dest), src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
+        acc.steps.push(assignStep(dest, src.refVal)); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
     if op = "newArray" || op = "newBoxed" {
@@ -795,10 +790,10 @@ fn encodeSequenceListOp(
         if argc != 0 || size(row) != 5 { return badComposite(acc.extra, acc.state); };
         zero = literalInt(0, acc.state);
         if !zero.ok { return badComposite(acc.extra, zero.state); };
-        alloc = fresh(zero.state);
-        sizeLocal = -1 - alloc.id;
-        acc.steps.push(applyStep(dest, -15, [])); p4t12 = mem::replace(&mut acc.steps, []); steps = p4t12;
-        steps.push(applyStep(sizeLocal, -13, [localRef(dest)]));
+        alloc = freshLocal(zero.state);
+        sizeLocal = alloc.id;
+        acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::ArrayLit, [])); p4t12 = mem::replace(&mut acc.steps, []); steps = p4t12;
+        steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
         steps.push(assumeStep(0, localRef(sizeLocal), termRef(zero.id)));
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state });
     };
@@ -835,17 +830,16 @@ fn encodeSequenceListOp(
         if !idxRef.ok { return badComposite(acc.extra, idxRef.state); };
         valRef = operandAt(row, p2, p3, idxRef.state);
         if !valRef.ok { return badComposite(acc.extra, valRef.state); };
-        aOld = fresh(valRef.state);
-        oldLocal = -1 - aOld.id;
-        aUpd = fresh(aOld.state);
-        updLocal = -1 - aUpd.id;
-        gRes = getSteps(oldLocal, clone(listRef.refVal), clone(idxRef.refVal), aUpd.state);
+        aOld = freshLocal(valRef.state);
+        oldLocal = aOld.id;
+        aUpd = freshLocal(aOld.state);
+        updLocal = aUpd.id;
+        gRes = getSteps(oldLocal, listRef.refVal, idxRef.refVal, aUpd.state);
         if !gRes.ok { return badComposite(acc.extra, gRes.state); };
         sRes = setSteps(updLocal, listRef.refVal, idxRef.refVal, valRef.refVal, gRes.state);
         if !sRes.ok { return badComposite(acc.extra, sRes.state); };
-        ctorKey = "ctor:$tuple:2";
-        ctor = namedFunction(&ctorKey, sRes.state);
-        create = applyStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]);
+        ctor = internSymbol(ValidatorSymbol::TupleCtor { arity: 2 }, sRes.state);
+        create = applySymStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]);
         proj0 = projectMakeDataField(dest, ctor.id, "0", localRef(updLocal), 0, MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state });
         proj = projectMakeDataField(dest, ctor.id, "1", localRef(oldLocal), 1, proj0);
         nextCtorFields = prependCtorFields(&proj.ctorFields, &proj.state.ctorFields);
@@ -878,16 +872,16 @@ fn encodeSequenceListOp(
         // Haskell always interns literal 1 and allocates size/index temporaries before checking lambdaInstances.
         one = literalInt(1, res.state);
         if !one.ok { return badComposite(acc.extra, one.state); };
-        si = fresh(one.state);
-        sizeLocal = -1 - si.id;
-        li = fresh(si.state);
-        lastIndex = -1 - li.id;
+        si = freshLocal(one.state);
+        sizeLocal = si.id;
+        li = freshLocal(si.state);
+        lastIndex = li.id;
         lastToks = [word("copy"), intToken(lastIndex)];
         inst = indexInstances(penv, acc.extra, &lastToks, li.state);
         steps = appendSteps(acc.steps, &res.steps);
         if size(&inst.steps) > 0 {
-            steps.push(applyStep(sizeLocal, -13, [listRefCopy]));
-            steps.push(applyStep(lastIndex, -2, [localRef(sizeLocal), termRef(one.id)]));
+            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [listRefCopy]));
+            steps.push(applyBuiltinStep(lastIndex, ValidatorBuiltin::Sub, [localRef(sizeLocal), termRef(one.id)]));
             steps = appendSteps(steps, &inst.steps);
         };
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: inst.extra, steps: steps, state: inst.state });
@@ -899,22 +893,21 @@ fn encodeSequenceListOp(
         ltTy = (lt as Option::Some).value;
         src = operandAt(row, 5, size(row), acc.state);
         if !src.ok { return badComposite(acc.extra, src.state); };
-        acc.steps.push(step("Assign", [wInt(dest), src.refVal])); p4t13 = mem::replace(&mut acc.steps, []); steps = p4t13;
-        // Haskell allocates the size temporary unconditionally before inspecting the destination array size.
-        si = fresh(src.state);
-        sizeLocal = -1 - si.id;
+        acc.steps.push(assignStep(dest, src.refVal)); p4t13 = mem::replace(&mut acc.steps, []); steps = p4t13;
+        si = freshLocal(src.state);
+        sizeLocal = si.id;
         asize = arraySizeInfo(&ltTy);
         if asize.kind = 1 {
             expected = literalInt(asize.constSize, si.state);
             if !expected.ok { return badComposite(acc.extra, expected.state); };
-            steps.push(applyStep(sizeLocal, -13, [localRef(dest)]));
+            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
             steps.push(checkStep(0, localRef(sizeLocal), termRef(expected.id)));
             return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: expected.state });
         };
         if asize.kind = 2 {
             found = findSizeParamLocal(fnInfo, &asize.paramName);
             if !found.found { return badComposite(acc.extra, si.state); };
-            steps.push(applyStep(sizeLocal, -13, [localRef(dest)]));
+            steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
             steps.push(checkStep(0, localRef(sizeLocal), localRef(found.local)));
             return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: si.state });
         };
@@ -955,13 +948,12 @@ fn encodeCompositeAssignment(
         snap = MakeDataSnapAcc { ok: true, names: [], refs: [], steps: [], state: acc.state };
         for f in &fields { snap = snapshotMakeDataField(f, snap); };
         if !snap.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: snap.state }; };
-        ctorKey = "ctor:$tuple:".concat(String::fromInt(n));
-        ctor = namedFunction(&ctorKey, snap.state);
-        create = applyStep(dest, ctor.id, clone(snap.refs));
+        ctor = internSymbol(ValidatorSymbol::TupleCtor { arity: n }, snap.state);
+        create = applySymStep(dest, ctor.id, clone(snap.refs));
         proj = MakeDataProjAcc { steps: [], ctorFields: [], state: ctor.state };
         for i in 0..size(&snap.names) {
             if i < size(&snap.refs) {
-                proj = projectMakeDataField(dest, ctor.id, get(&snap.names, i), clone(get(&snap.refs, i)), i, proj);
+                proj = projectMakeDataField(dest, ctor.id, get(&snap.names, i), get(&snap.refs, i), i, proj);
             };
         };
         nextCtorFields = prependCtorFields(&proj.ctorFields, &proj.state.ctorFields);
@@ -981,9 +973,8 @@ fn encodeCompositeAssignment(
         field = String::fromInt((idxOpt as Option::Some).value);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        key = "field:".concat(&field);
-        fnRes = namedFunction(&key, src.state);
-        acc.steps.push(applyStep(dest, fnRes.id, [src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
+        fnRes = internSymbol(ValidatorSymbol::Field { name: field }, src.state);
+        acc.steps.push(applySymStep(dest, fnRes.id, [src.refVal])); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
     };
     if wordIs(row, 2, "clone") || wordIs(row, 2, "deref") {
@@ -993,7 +984,7 @@ fn encodeCompositeAssignment(
         };
         src = operandAt(row, 3, end, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        acc.steps.push(step("Assign", [wInt(dest), src.refVal])); p4t14 = mem::replace(&mut acc.steps, []); steps = p4t14;
+        acc.steps.push(assignStep(dest, src.refVal)); p4t14 = mem::replace(&mut acc.steps, []); steps = p4t14;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
     if wordIs(row, 2, "packclosure") {
@@ -1002,8 +993,8 @@ fn encodeCompositeAssignment(
         };
         cap = integerAt(row, 4);
         if cap is Option::None { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
-        acc.steps.push(step("RequireDefined", [localRef((cap as Option::Some).value)])); p4t15 = mem::replace(&mut acc.steps, []); steps = p4t15;
-        steps.push(step("Havoc", [wInt(dest)]));
+        acc.steps.push(encStep(ExecutionStep::RequireDefined { value: localRef((cap as Option::Some).value) })); p4t15 = mem::replace(&mut acc.steps, []); steps = p4t15;
+        steps.push(havocStep(dest));
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: acc.state });
     };
     if wordIs(row, 2, "readfield") {
@@ -1015,9 +1006,9 @@ fn encodeCompositeAssignment(
         field = textAt(row, opEnd + 1);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        key = fieldKey(&penv.storage, &src.state, true, &owner, &field);
-        fnRes = namedFunction(&key, src.state);
-        acc.steps.push(applyStep(dest, fnRes.id, [src.refVal])); p4t16 = mem::replace(&mut acc.steps, []); steps = p4t16;
+        sym = fieldSymbol(&penv.storage, &src.state, true, &owner, &field);
+        fnRes = internSymbol(sym, src.state);
+        acc.steps.push(applySymStep(dest, fnRes.id, [src.refVal])); p4t16 = mem::replace(&mut acc.steps, []); steps = p4t16;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
     };
     if wordIs(row, 2, "isvariant") {
@@ -1029,7 +1020,7 @@ fn encodeCompositeAssignment(
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
         predRes = variantPredicate(&vname, src.state);
-        acc.steps.push(applyStep(dest, predRes.id, [src.refVal])); p4t17 = mem::replace(&mut acc.steps, []); steps = p4t17;
+        acc.steps.push(applySymStep(dest, predRes.id, [src.refVal])); p4t17 = mem::replace(&mut acc.steps, []); steps = p4t17;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: predRes.state });
     };
     if wordIs(row, 2, "asvariant") {
@@ -1040,7 +1031,7 @@ fn encodeCompositeAssignment(
         vname = textAt(row, opEnd);
         src = operandAt(row, 3, opEnd, acc.state);
         if !src.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: src.state }; };
-        acc.steps.push(step("Assign", [wInt(dest), src.refVal])); p4t18 = mem::replace(&mut acc.steps, []); steps = p4t18;
+        acc.steps.push(assignStep(dest, src.refVal)); p4t18 = mem::replace(&mut acc.steps, []); steps = p4t18;
         if !hasDoubleColon(&vname) {
             return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
         };
@@ -1155,18 +1146,17 @@ fn testedBefore(fnInfo: &FnInfo, preds: &HashMap<Int, Int>, source: Int, here: I
     return testedBeforeGo(fnInfo, preds, source, here, HashSet::new());
 };
 
-struct ConstructedAcc { pub steps: List<WireVal>, pub refs: List<WireVal>, pub state: BuildState };
+struct ConstructedAcc { pub steps: List<EncStep>, pub refs: List<ValueRef>, pub state: BuildState };
 
-fn readConstructedField(object: &WireVal, ctorId: Int, index: Int, field: &String, acc: ConstructedAcc) -> ConstructedAcc ~ {
-    key = "field:".concat(field);
-    fnRes = namedFunction(&key, acc.state);
-    alloc = fresh(fnRes.state);
-    local = -1 - alloc.id;
+fn readConstructedField(object: ValueRef, ctorId: Int, index: Int, field: &String, acc: ConstructedAcc) -> ConstructedAcc ~ {
+    fnRes = internSymbol(ValidatorSymbol::Field { name: clone(field) }, acc.state);
+    alloc = freshLocal(fnRes.state);
+    local = alloc.id;
     st = alloc.state;
     entry = [CtorFieldId { ctor: ctorId, field: fnRes.id, index: index }];
     nextCtorFields = prependCtorFields(&entry, &st.ctorFields);
     dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
-    readStep = applyStep(local, fnRes.id, [clone(object)]);
+    readStep = applySymStep(local, fnRes.id, [object]);
     acc.steps.push(readStep); p4t19 = mem::replace(&mut acc.steps, []); acc.refs.push(localRef(local)); p4t20 = mem::replace(&mut acc.refs, []); return ConstructedAcc {
         steps: p4t19,
         refs: p4t20,
@@ -1174,16 +1164,15 @@ fn readConstructedField(object: &WireVal, ctorId: Int, index: Int, field: &Strin
     };
 };
 
-fn constructedSteps(object: WireVal, ctor: &String, fields: &List<String>, state: BuildState) -> StepsResult ~ {
-    ctorKey = "ctor:".concat(ctor);
-    ctorRes = namedFunction(&ctorKey, state);
+fn constructedSteps(object: ValueRef, ctor: &String, fields: &List<String>, state: BuildState) -> StepsResult ~ {
+    ctorRes = internSymbol(ValidatorSymbol::Ctor { name: clone(ctor) }, state);
     acc = ConstructedAcc { steps: [], refs: [], state: ctorRes.state };
     for i in 0..size(fields) {
-        acc = readConstructedField(&object, ctorRes.id, i, get(fields, i), acc);
+        acc = readConstructedField(object, ctorRes.id, i, get(fields, i), acc);
     };
-    alloc = fresh(acc.state);
-    builtLocal = -1 - alloc.id;
-    acc.steps.push(applyStep(builtLocal, ctorRes.id, acc.refs)); p4t21 = mem::replace(&mut acc.steps, []); steps = p4t21;
+    alloc = freshLocal(acc.state);
+    builtLocal = alloc.id;
+    acc.steps.push(applySymStep(builtLocal, ctorRes.id, acc.refs)); p4t21 = mem::replace(&mut acc.steps, []); steps = p4t21;
     steps.push(assumeStep(0, object, localRef(builtLocal)));
     return StepsResult { ok: true, steps: steps, state: alloc.state };
 };
@@ -1191,20 +1180,19 @@ fn constructedSteps(object: WireVal, ctor: &String, fields: &List<String>, state
 struct VariantFields { pub name: String, pub fields: List<String> };
 impl Clone for VariantFields { };
 
-struct EnumSwitchResult { pub matched: Bool, pub ok: Bool, pub steps: List<WireVal>, pub ending: WireVal, pub state: BuildState };
+struct EnumSwitchResult { pub matched: Bool, pub ok: Bool, pub steps: List<EncStep>, pub ending: ExecutionEnd, pub state: BuildState };
 
 fn maybeLastVariant(
     remaining: &List<VariantFields>,
-    object: WireVal,
+    object: ValueRef,
     famId: Int,
     state: BuildState
 ) -> StepsResult ~ {
     if size(remaining) != 1 { return StepsResult { ok: true, steps: [], state: state }; };
     last = get(remaining, 0);
-    lastKey = "variant:".concat(&last.name);
-    lastVar = namedFunction(&lastKey, state);
-    built = constructedSteps(clone(object), &last.name, &last.fields, lastVar.state);
-    extra = [step("AssumeVariant", [object, wInt(famId), wInt(lastVar.id), wBool(true)])];
+    lastVar = internSymbol(ValidatorSymbol::Variant { name: clone(last.name) }, state);
+    built = constructedSteps(object, &last.name, &last.fields, lastVar.state);
+    extra = [encStep(ExecutionStep::AssumeVariant { object: object, family: famId, constructor: lastVar.id, matches: true })];
     extra = appendSteps(extra, &built.steps);
     return StepsResult { ok: true, steps: extra, state: built.state };
 };
@@ -1217,20 +1205,18 @@ fn enumSwitchBranch(
     local: Int,
     yes: Int,
     no: Int,
-    steps: List<WireVal>,
+    steps: List<EncStep>,
     state: BuildState
 ) -> EnumSwitchResult ~ {
     stmtCount = size(&block.lines) - 1;
     vt = variantTestAt(&block.lines, stmtCount, local);
     if !vt.found {
-        return EnumSwitchResult { matched: false, ok: true, steps: steps, ending: wInt(0), state: state };
+        return EnumSwitchResult { matched: false, ok: true, steps: steps, ending: ExecutionEnd::Unsupported, state: state };
     };
     object = localRef(vt.object);
     family = variantFamily(&vt.variantName);
-    famKey = "enum:".concat(&family);
-    fam = namedFunction(&famKey, state);
-    varKey = "variant:".concat(&vt.variantName);
-    var = namedFunction(&varKey, fam.state);
+    fam = internSymbol(ValidatorSymbol::EnumFamily { family: clone(family) }, state);
+    var = internSymbol(ValidatorSymbol::Variant { name: clone(vt.variantName) }, fam.state);
     variants = [];
     p5i64 = table.decls.lookupIndex(&family);
     if p5i64 >= 0 {
@@ -1256,12 +1242,12 @@ fn enumSwitchBranch(
         if v.name = vt.variantName { yesFields = clone(v.fields); };
         if !listHasString(&excluded, &v.name) { remaining.push(clone(v)); };
     };
-    yesBuilt = constructedSteps(clone(object), &vt.variantName, &yesFields, var.state);
-    noStepsRes = maybeLastVariant(&remaining, clone(object), fam.id, yesBuilt.state);
-    yesSteps = appendSteps([step("AssumeVariant", [clone(object), wInt(fam.id), wInt(var.id), wBool(true)])], &yesBuilt.steps);
-    noSteps = appendSteps([step("AssumeVariant", [object, wInt(fam.id), wInt(var.id), wBool(false)])], &noStepsRes.steps);
-    ending = wData("ExecutionEnd::Branch", [wInt(yes), wInt(no), wList(yesSteps), wList(noSteps)]);
-    p4t22 = steps; p4t22.push(step("RequireDefined", [localRef(local)])); return EnumSwitchResult {
+    yesBuilt = constructedSteps(object, &vt.variantName, &yesFields, var.state);
+    noStepsRes = maybeLastVariant(&remaining, object, fam.id, yesBuilt.state);
+    yesSteps = appendSteps([encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: true })], &yesBuilt.steps);
+    noSteps = appendSteps([encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: false })], &noStepsRes.steps);
+    ending = ExecutionEnd::Branch { yes: yes, no: no, yesSteps: stripEncSteps(&yesSteps), noSteps: stripEncSteps(&noSteps) };
+    p4t22 = steps; p4t22.push(encStep(ExecutionStep::RequireDefined { value: localRef(local) })); return EnumSwitchResult {
         matched: true,
         ok: true,
         steps: p4t22,

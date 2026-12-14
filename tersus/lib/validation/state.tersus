@@ -1,5 +1,7 @@
 import validation::execution { localGoal };
-import validation::model { ArgumentsLookup, ExecutionState, ExecutionStep, FactIndex, ForallTemplate, TrailEntry, IntegerLookup, MergePair, NegatedRelation, ValidatorContext, ValidatorGoal, ValueLookup, ValueRef };
+import data::validator::validator { ConstantKind, ExecutionState, ExecutionStep, ForallTemplate, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef };
+import validation::model { ArgumentsLookup, FactIndex, IntegerLookup, MergePair, NegatedRelation, TrailEntry, ValidatorGoal, ValueLookup };
+import validation::relations { sameSymbolId };
 import validation::validation { entailsAnyIn };
 import validation::valint { viAsSmall, viIsSmall };
 
@@ -120,14 +122,10 @@ fn termInUse(state: &ExecutionState, index: &FactIndex, term: Int) -> Bool {
     if index.constantAt.contains(term) { return true; };
     if index.weights.contains(term) = false { return false; };
     if index.weights.lookup(term, 0) > 0 { return true; };
-    for p in 0..size(state.context.applications) { if get(state.context.applications, p).function = term { return true; }; };
+    for p in 0..size(state.context.applications) { if sameSymbolId(term, get(state.context.applications, p).function) { return true; }; };
     return false;
 };
 
-// The MIR bridge reserves -1 through -19 for builtin functions and uses
-// non-negative IDs for input terms. A bounded search supplies path-local
-// symbols without aliasing any term still mentioned by the state. Exhaustion
-// is reported as unsupported rather than reusing a live identifier.
 fn goalSides(goal: &ValidatorGoal) -> List<Int> {
     if goal is ValidatorGoal::Equal { g = goal as ValidatorGoal::Equal; return [g.left, g.right]; };
     if goal is ValidatorGoal::Different { g = goal as ValidatorGoal::Different; return [g.left, g.right]; };
@@ -138,33 +136,33 @@ fn goalSides(goal: &ValidatorGoal) -> List<Int> {
     return [];
 };
 
-fn negateRelation(relation: Int, left: Int, right: Int) -> NegatedRelation {
-    if relation = 0 { return NegatedRelation { relation: 1, left: left, right: right }; };
-    if relation = 1 { return NegatedRelation { relation: 0, left: left, right: right }; };
-    if relation = 2 { return NegatedRelation { relation: 3, left: right, right: left }; };
-    return NegatedRelation { relation: 2, left: right, right: left };
+fn negateRelation(relation: ValidatorRelation, left: Int, right: Int) -> NegatedRelation {
+    if relation is ValidatorRelation::Equal { return NegatedRelation { relation: ValidatorRelation::Different, left: left, right: right }; };
+    if relation is ValidatorRelation::Different { return NegatedRelation { relation: ValidatorRelation::Equal, left: left, right: right }; };
+    if relation is ValidatorRelation::Less { return NegatedRelation { relation: ValidatorRelation::AtMost, left: right, right: left }; };
+    return NegatedRelation { relation: ValidatorRelation::Less, left: right, right: left };
 };
 
-// The comparison that produced the term, negated when the term has to be
-// false. The application keeps the operands from the time of the comparison.
 fn relationGoals(context: &ValidatorContext, term: Int, truth: Bool) -> List<ValidatorGoal> {
     goals = [];
     for appPosition in 0..size(context.applications) {
         app = get(context.applications, appPosition);
-        if app.id = term {
+        if app.id = term && (app.function is ValidatorFn::Builtin) {
             if size(app.arguments) = 2 {
+                op = (app.function as ValidatorFn::Builtin).op;
                 a = get(app.arguments, 0);
                 b = get(app.arguments, 1);
-                relation = -1;
+                hasRel = false;
+                relation = ValidatorRelation::Equal;
                 left = a;
                 right = b;
-                if app.function = -6 { relation = 0; };
-                if app.function = -7 { relation = 1; };
-                if app.function = -8 { relation = 2; };
-                if app.function = -9 { relation = 3; };
-                if app.function = -10 { relation = 2; left = b; right = a; };
-                if app.function = -11 { relation = 3; left = b; right = a; };
-                if relation >= 0 {
+                if op is ValidatorBuiltin::Eq { relation = ValidatorRelation::Equal; hasRel = true; };
+                if op is ValidatorBuiltin::Neq { relation = ValidatorRelation::Different; hasRel = true; };
+                if op is ValidatorBuiltin::Lt { relation = ValidatorRelation::Less; hasRel = true; };
+                if op is ValidatorBuiltin::Le { relation = ValidatorRelation::AtMost; hasRel = true; };
+                if op is ValidatorBuiltin::Gt { relation = ValidatorRelation::Less; left = b; right = a; hasRel = true; };
+                if op is ValidatorBuiltin::Ge { relation = ValidatorRelation::AtMost; left = b; right = a; hasRel = true; };
+                if hasRel {
                     if truth = false {
                         opposite = negateRelation(relation, left, right);
                         relation = opposite.relation;
@@ -179,42 +177,31 @@ fn relationGoals(context: &ValidatorContext, term: Int, truth: Bool) -> List<Val
     return goals;
 };
 
-// Recognize a boolean directly or through the comparison that produced it.
-// The literal is the term for the truth value being asked about, so `truth` and
-// `literal` always agree.
 fn booleanKnown(context: &ValidatorContext, term: Int, literal: Int, truth: Bool) -> Bool {
     goals = relationGoals(context, term, truth); goals.push(ValidatorGoal::Equal { left: term, right: literal });
     return entailsAnyIn(context, goals);
 };
 
-// A boolean term that the context knows to be a literal: kind 1 is a boolean,
-// and its value is 0 or 1. Returns -1 when missing.
 fn booleanLiteral(context: &ValidatorContext, term: Int) -> Int {
     for constantPosition in 0..size(context.constants) {
         constant = get(context.constants, constantPosition);
         if constant.id = term {
-            if constant.kind = 1 && viIsSmall(&constant.value) { return viAsSmall(&constant.value); };
+            if (constant.kind is ConstantKind::BoolConst) && viIsSmall(&constant.value) { return viAsSmall(&constant.value); };
         };
     };
     return -1;
 };
 
-// The term for the boolean constant with this value, if the program has one.
-// A check against the other value has to name its own literal.
 fn booleanConstant(context: &ValidatorContext, value: Int) -> ValueLookup {
     for constantPosition in 0..size(context.constants) {
         constant = get(context.constants, constantPosition);
-        if constant.kind = 1 {
+        if constant.kind is ConstantKind::BoolConst {
             if viIsSmall(&constant.value) && viAsSmall(&constant.value) = value { return ValueLookup::Found { term: constant.id }; };
         };
     };
     return ValueLookup::Missing;
 };
 
-// A disequality asks the term for the opposite of the literal it was compared
-// with, so the literal itself cannot answer it. The producing comparison still
-// can; a plain constant needs the term for that value, which the program may
-// not mention at all.
 fn booleanOpposite(context: &ValidatorContext, term: Int, truth: Bool) -> Bool {
     goals = relationGoals(context, term, truth);
     value = 0;
@@ -226,14 +213,11 @@ fn booleanOpposite(context: &ValidatorContext, term: Int, truth: Bool) -> Bool {
     return entailsAnyIn(context, goals);
 };
 
-// `term` has to be the literal `value` when the operands are equal and the
-// other value when they differ, so a disequality asks for the opposite
-// literal rather than reusing the one it was compared with.
-fn booleanAgainstLiteral(context: &ValidatorContext, term: Int, literal: Int, value: Int, relation: Int) -> Bool {
+fn booleanAgainstLiteral(context: &ValidatorContext, term: Int, literal: Int, value: Int, relation: ValidatorRelation) -> Bool {
     if value != 0 {
         if value != 1 { return false; };
     };
-    if relation = 0 {
+    if relation is ValidatorRelation::Equal {
         if value = 1 { return booleanKnown(context, term, literal, true); };
         return booleanKnown(context, term, literal, false);
     };
@@ -241,13 +225,9 @@ fn booleanAgainstLiteral(context: &ValidatorContext, term: Int, literal: Int, va
     return booleanOpposite(context, term, false);
 };
 
-// A check of a boolean term against a literal is the comparison that produced
-// the term, so `below = true` follows from `below` being `x < 6` with x < 6.
-// The relation itself stays with the terms that were compared, not with the
-// current values of the locals.
-fn booleanCheck(context: &ValidatorContext, relation: Int, left: Int, right: Int) -> Bool {
-    if relation != 0 {
-        if relation != 1 { return false; };
+fn booleanCheck(context: &ValidatorContext, relation: ValidatorRelation, left: Int, right: Int) -> Bool {
+    if !(relation is ValidatorRelation::Equal) && !(relation is ValidatorRelation::Different) {
+        return false;
     };
     a = booleanLiteral(context, left);
     if a >= 0 {

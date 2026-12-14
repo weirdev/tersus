@@ -5,6 +5,13 @@ import data::codec::codec { Token, parseInt, isValidSignedDecimal, isWord, catSt
 import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromTokens, mirModelAttr };
+import data::validator::validator {
+    ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest, TemplateNode, TemplateNodeKind,
+    TemplateRelation, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef,
+    emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, viParseDecimalStr, viSmall,
+    wireMaxScopeDepth
+};
 import mir::full::environments { baseIndex };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock };
 import mir::full::records { EnvEntry, entryAt, envEntries, envStart };
@@ -12,41 +19,86 @@ import mir::full::tokens { appendTokens, intToken, textAt, quotedAt, word, wordI
 import mir::pack::proofs { PackTerm };
 import mir::copies::keys { copyFind };
 
-// Wire-format value matching ValidatorNative.serializeValue byte-for-byte.
-// Field names are omitted on the wire; only field order matters.
-enum WireVal {
-    WInt { n: Int },
-    WBigInt { text: String },
-    WBool { v: Bool },
-    WList { items: List<WireVal> },
-    WData { name: String, fields: List<WireVal> }
+// Typed step and block wrappers carrying optional obligation notes for refusal
+// diagnostics (`pass validation-note`). Wire serialization strips notes and
+// encodes the shared `data::validator::validator` types directly.
+struct EncStep {
+    pub step: ExecutionStep,
+    pub note: String,
 };
-impl Clone for WireVal { };
+impl Clone for EncStep { };
 
-fn wInt(n: Int) -> WireVal ~ { return WireVal::WInt { n: n }; };
-fn wBigInt(text: String) -> WireVal ~ { return WireVal::WBigInt { text: text }; };
-fn wBool(v: Bool) -> WireVal ~ { return WireVal::WBool { v: v }; };
-fn wList(items: List<WireVal>) -> WireVal ~ { return WireVal::WList { items: items }; };
-fn wData(name: String, fields: List<WireVal>) -> WireVal ~ { return WireVal::WData { name: name, fields: fields }; };
-
-fn step(name: String, fields: List<WireVal>) -> WireVal ~ {
-    return wData("ExecutionStep::".concat(&name), fields);
+struct EncBlock {
+    pub id: Int,
+    pub steps: List<EncStep>,
+    pub loopCheckNotes: List<String>,
+    pub end: ExecutionEnd,
 };
+impl Clone for EncBlock { };
 
-fn localRef(local: Int) -> WireVal ~ {
-    return wData("ValueRef::Local", [wInt(local)]);
+fn encStep(s: ExecutionStep) -> EncStep ~ {
+    return EncStep { step: s, note: "" };
 };
 
-fn termRef(term: Int) -> WireVal ~ {
-    return wData("ValueRef::Term", [wInt(term)]);
+fn stripEncSteps(steps: &List<EncStep>) -> List<ExecutionStep> ~ {
+    out = [];
+    for s in steps { out.push(clone(s.step)); };
+    return out;
 };
 
-fn checkStep(relation: Int, left: WireVal, right: WireVal) -> WireVal ~ {
-    return step("Check", [wInt(relation), left, right]);
+fn encBlockToWire(b: &EncBlock) -> ExecutionBlock ~ {
+    return ExecutionBlock { id: b.id, steps: stripEncSteps(&b.steps), end: clone(b.end) };
 };
 
-fn assumeStep(relation: Int, left: WireVal, right: WireVal) -> WireVal ~ {
-    return step("Assume", [wInt(relation), left, right]);
+fn localRef(local: Int) -> ValueRef ~ {
+    return ValueRef::Local { local: local };
+};
+
+fn termRef(term: Int) -> ValueRef ~ {
+    return ValueRef::Term { term: term };
+};
+
+fn relOfInt(r: Int) -> ValidatorRelation ~ {
+    if r = 0 { return ValidatorRelation::Equal; };
+    if r = 1 { return ValidatorRelation::Different; };
+    if r = 2 { return ValidatorRelation::Less; };
+    return ValidatorRelation::AtMost;
+};
+
+fn checkStepRel(rel: ValidatorRelation, left: ValueRef, right: ValueRef) -> EncStep ~ {
+    return encStep(ExecutionStep::Check { relation: rel, left: left, right: right, quiet: false });
+};
+
+fn assumeStepRel(rel: ValidatorRelation, left: ValueRef, right: ValueRef) -> EncStep ~ {
+    return encStep(ExecutionStep::Assume { relation: rel, left: left, right: right });
+};
+
+fn checkStep(relation: Int, left: ValueRef, right: ValueRef) -> EncStep ~ {
+    return checkStepRel(relOfInt(relation), left, right);
+};
+
+fn assumeStep(relation: Int, left: ValueRef, right: ValueRef) -> EncStep ~ {
+    return assumeStepRel(relOfInt(relation), left, right);
+};
+
+fn assignStep(local: Int, value: ValueRef) -> EncStep ~ {
+    return encStep(ExecutionStep::Assign { local: local, value: value });
+};
+
+fn applyFreshStep(local: Int, f: ValidatorFn, args: List<ValueRef>) -> EncStep ~ {
+    return encStep(ExecutionStep::ApplyFresh { local: local, function: f, arguments: args });
+};
+
+fn applyBuiltinStep(local: Int, b: ValidatorBuiltin, args: List<ValueRef>) -> EncStep ~ {
+    return applyFreshStep(local, fnBuiltin(b), args);
+};
+
+fn applySymStep(local: Int, symId: Int, args: List<ValueRef>) -> EncStep ~ {
+    return applyFreshStep(local, fnSymbol(symId), args);
+};
+
+fn havocStep(local: Int) -> EncStep ~ {
+    return encStep(ExecutionStep::Havoc { local: local });
 };
 
 fn pushStr(out: List<Byte>, s: &String) -> List<Byte> ~ {
@@ -79,57 +131,17 @@ fn pushInt(out: List<Byte>, n: Int) -> List<Byte> ~ {
     out.push(toByte(48 + r)); return out;
 };
 
-fn serializeBytesInto(out: List<Byte>, value: &WireVal) -> List<Byte> ~ {
-    match value {
-        WireVal::WInt { n: n } => {
-            out.push(toByte(105)); out.push(toByte(32));
-            out = pushInt(out, n);
-            out.push(toByte(32)); return out;
-        },
-        WireVal::WBigInt { text: text } => {
-            out.push(toByte(73)); out.push(toByte(32));
-            out = pushStr(out, text);
-            out.push(toByte(32)); return out;
-        },
-        WireVal::WBool { v: v } => {
-            if v {
-                out.push(toByte(98)); out.push(toByte(32)); out.push(toByte(49)); out.push(toByte(32)); return out;
-            };
-            out.push(toByte(98)); out.push(toByte(32)); out.push(toByte(48)); out.push(toByte(32)); return out;
-        },
-        WireVal::WList { items: items } => {
-            out.push(toByte(108)); out.push(toByte(32));
-            out = pushInt(out, size(items));
-            out.push(toByte(32));
-            for item in items { out = serializeBytesInto(out, item); };
-            return out;
-        },
-        WireVal::WData { name: name, fields: fields } => {
-            out.push(toByte(100)); out.push(toByte(32)); out.push(toByte(110)); out.push(toByte(32));
-            out = pushInt(out, size(name.bytes));
-            out.push(toByte(32));
-            out = pushStr(out, name);
-            out.push(toByte(32));
-            out = pushInt(out, size(fields));
-            out.push(toByte(32));
-            for field in fields { out = serializeBytesInto(out, field); };
-            return out;
-        },
-    };
-};
-
-fn serializeWire(value: &WireVal) -> String ~ {
-    let empty: List<Byte> = [];
-    return String { bytes: serializeBytesInto(empty, value) };
-};
-
-fn serializeFunction(entry: Int, initial: &WireVal, blocks: &WireVal) -> String ~ {
-    let empty: List<Byte> = [];
-    out = pushInt(empty, entry);
-    out.push(toByte(10));
-    out = serializeBytesInto(out, initial);
-    out = serializeBytesInto(out, blocks);
-    return String { bytes: out };
+fn serializeFunction(
+    entry: Int,
+    ctx: &ValidatorContext,
+    bindings: &List<LocalBindingPair>,
+    hostLimit: Int,
+    localLimit: Int,
+    blocks: &List<EncBlock>
+) -> String ~ {
+    let wireBlocks: List<ExecutionBlock> = [];
+    for blk in blocks { wireBlocks.push(encBlockToWire(blk)); };
+    return encodeWireFunctionWithBindings(entry, ctx, bindings, hostLimit, localLimit, &wireBlocks, wireMaxScopeDepth());
 };
 
 // The function symbol the validator sees for a name: a check function `Tr for O::g`
@@ -160,8 +172,57 @@ fn emptyProofRule() -> ProofRule ~ {
     return ProofRule { params: [], ins: [], outs: [], hasBody: false, body: [] };
 };
 
-struct NamedId { pub name: String, pub id: Int };
-impl Clone for NamedId { };
+// Typed symbol partitioning replacing string prefixes ("field:", "ctor:", "call:",
+// "enum:", "variant:", "isvariant:", "ghostop:", "lambda:").
+enum ValidatorSymbol {
+    Field { name: String },
+    BoxField { name: String },
+    Ctor { name: String },
+    TupleCtor { arity: Int },
+    Call { name: String },
+    EnumFamily { family: String },
+    Variant { name: String },
+    IsVariant { name: String },
+    GhostOp { name: String },
+    Lambda { key: String },
+    Op { name: String },
+};
+impl Clone for ValidatorSymbol { };
+
+struct SymbolTable {
+    pub fields: HashMap<String, Int>,
+    pub boxFields: HashMap<String, Int>,
+    pub ctors: HashMap<String, Int>,
+    pub tupleCtors: HashMap<Int, Int>,
+    pub calls: HashMap<String, Int>,
+    pub enumFamilies: HashMap<String, Int>,
+    pub variants: HashMap<String, Int>,
+    pub isVariants: HashMap<String, Int>,
+    pub ghostOps: HashMap<String, Int>,
+    pub lambdas: HashMap<String, Int>,
+    pub ops: HashMap<String, Int>,
+    pub fieldIds: List<Int>,
+    pub ctorIds: List<Int>,
+};
+impl Clone for SymbolTable { };
+
+fn emptySymbolTable() -> SymbolTable ~ {
+    return SymbolTable {
+        fields: HashMap::new(),
+        boxFields: HashMap::new(),
+        ctors: HashMap::new(),
+        tupleCtors: HashMap::new(),
+        calls: HashMap::new(),
+        enumFamilies: HashMap::new(),
+        variants: HashMap::new(),
+        isVariants: HashMap::new(),
+        ghostOps: HashMap::new(),
+        lambdas: HashMap::new(),
+        ops: HashMap::new(),
+        fieldIds: [],
+        ctorIds: [],
+    };
+};
 
 struct CtorFieldId { pub ctor: Int, pub field: Int, pub index: Int };
 impl Clone for CtorFieldId { };
@@ -543,12 +604,13 @@ fn isBoxDerefFn(storage: &StorageInfo, name: &String) -> Bool ~ {
 
 struct BuildState {
     pub nextTerm: Int,
+    pub programLocalLimit: Int,
+    pub nextTempLocal: Int,
     pub literalIds: HashMap<String, Int>,
     pub literalTokens: HashMap<Int, List<Token>>,
-    pub literalTerms: List<WireVal>,
-    pub literalApps: List<WireVal>,
-    pub namedFunctions: List<NamedId>,
-    pub namedIndex: HashMap<String, Int>,
+    pub literalTerms: List<ConstantTerm>,
+    pub literalApps: List<ApplicationTerm>,
+    pub symbols: SymbolTable,
     pub ctorFields: List<CtorFieldId>,
     pub inlineDepth: Int,
     pub exports: HashMap<String, List<Token>>,
@@ -565,15 +627,18 @@ struct BuildState {
     pub currentLine: Int
 };
 
-fn emptyBuild() -> BuildState ~ {
+fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
+    lim = programLocalLimit;
+    if lim < 1 { lim = 1; };
     return BuildState {
         nextTerm: 0,
+        programLocalLimit: lim,
+        nextTempLocal: lim,
         literalIds: HashMap::new(),
         literalTokens: HashMap::new(),
         literalTerms: [],
         literalApps: [],
-        namedFunctions: [],
-        namedIndex: HashMap::new(),
+        symbols: emptySymbolTable(),
         ctorFields: [],
         inlineDepth: 0,
         exports: HashMap::new(),
@@ -591,10 +656,26 @@ fn emptyBuild() -> BuildState ~ {
     };
 };
 
+fn emptyBuild() -> BuildState ~ {
+    return emptyBuildWithLocals(1);
+};
+
+fn maxLocalLimit(info: &FnInfo) -> Int ~ {
+    hi = 0;
+    for lid in &info.localIds {
+        if lid >= hi { hi = lid + 1; };
+    };
+    for pid in &info.params {
+        if pid >= hi { hi = pid + 1; };
+    };
+    if hi < 1 { hi = 1; };
+    return hi;
+};
+
 struct IdResult { pub id: Int, pub state: BuildState, pub ok: Bool };
-struct StepsResult { pub steps: List<WireVal>, pub state: BuildState, pub ok: Bool };
-struct ArenaStepsResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub state: BuildState };
-struct RefResult { pub refVal: WireVal, pub state: BuildState, pub ok: Bool };
+struct StepsResult { pub steps: List<EncStep>, pub state: BuildState, pub ok: Bool };
+struct ArenaStepsResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
+struct RefResult { pub refVal: ValueRef, pub state: BuildState, pub ok: Bool };
 
 fn fresh(b: BuildState) -> IdResult ~ {
     i = b.nextTerm;
@@ -602,28 +683,117 @@ fn fresh(b: BuildState) -> IdResult ~ {
     return IdResult { id: i, state: b, ok: true };
 };
 
-fn namedFunction(name: &String, b: BuildState) -> IdResult ~ {
-    if name = "bitAnd" { return IdResult { id: -34, state: b, ok: true }; };
-    p5i89 = b.namedIndex.lookupIndex(name);
-    if p5i89 >= 0 {
-        return IdResult { id: clone(*b.namedIndex.valueRefAt(p5i89)), state: b, ok: true };
-    };
-    i = b.nextTerm;
-    dNt = mem::replace(&mut b.nextTerm, i + 1);
-    b.namedIndex.insert(clone(name), i);
-    b.namedFunctions.push(NamedId { name: clone(name), id: i });
+fn freshLocal(b: BuildState) -> IdResult ~ {
+    i = b.nextTempLocal;
+    dNt = mem::replace(&mut b.nextTempLocal, i + 1);
     return IdResult { id: i, state: b, ok: true };
 };
 
-// Matches SelfHostedMir.arraySizeSteps
-fn arraySizeSteps(arrayRef: WireVal, blockRef: WireVal, b0: BuildState) -> StepsResult ~ {
-    cap = namedFunction("blockcap", b0);
-    c = fresh(cap.state);
-    capLocal = 0 - c.id - 1;
-    s = fresh(c.state);
-    sizeLocal = 0 - s.id - 1;
-    st1 = step("ApplyFresh", [wInt(capLocal), wInt(cap.id), wList([blockRef])]);
-    st2 = step("ApplyFresh", [wInt(sizeLocal), wInt(-13), wList([arrayRef])]);
+fn internSymbol(sym: ValidatorSymbol, b: BuildState) -> IdResult ~ {
+    match sym {
+        ValidatorSymbol::Field { name: name } => {
+            idx = b.symbols.fields.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.fields.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.fields.insert(name, i);
+            b.symbols.fieldIds.push(i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::BoxField { name: name } => {
+            idx = b.symbols.boxFields.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.boxFields.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.boxFields.insert(name, i);
+            b.symbols.fieldIds.push(i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::Ctor { name: name } => {
+            idx = b.symbols.ctors.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.ctors.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.ctors.insert(name, i);
+            b.symbols.ctorIds.push(i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::TupleCtor { arity: arity } => {
+            idx = b.symbols.tupleCtors.lookupIndex(&arity);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.tupleCtors.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.tupleCtors.insert(arity, i);
+            b.symbols.ctorIds.push(i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::Call { name: name } => {
+            idx = b.symbols.calls.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.calls.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.calls.insert(name, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::EnumFamily { family: family } => {
+            idx = b.symbols.enumFamilies.lookupIndex(&family);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.enumFamilies.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.enumFamilies.insert(family, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::Variant { name: name } => {
+            idx = b.symbols.variants.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.variants.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.variants.insert(name, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::IsVariant { name: name } => {
+            idx = b.symbols.isVariants.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.isVariants.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.isVariants.insert(name, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::GhostOp { name: name } => {
+            idx = b.symbols.ghostOps.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.ghostOps.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.ghostOps.insert(name, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::Lambda { key: key } => {
+            idx = b.symbols.lambdas.lookupIndex(&key);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.lambdas.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.lambdas.insert(key, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+        ValidatorSymbol::Op { name: name } => {
+            idx = b.symbols.ops.lookupIndex(&name);
+            if idx >= 0 { return IdResult { id: clone(*b.symbols.ops.valueRefAt(idx)), state: b, ok: true }; };
+            i = b.nextTerm;
+            dNt = mem::replace(&mut b.nextTerm, i + 1);
+            b.symbols.ops.insert(name, i);
+            return IdResult { id: i, state: b, ok: true };
+        },
+    };
+};
+
+fn arraySizeSteps(arrayRef: ValueRef, blockRef: ValueRef, b0: BuildState) -> StepsResult ~ {
+    cap = internSymbol(ValidatorSymbol::Op { name: "blockcap" }, b0);
+    c = freshLocal(cap.state);
+    capLocal = c.id;
+    s = freshLocal(c.state);
+    sizeLocal = s.id;
+    st1 = applySymStep(capLocal, cap.id, [blockRef]);
+    st2 = applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [arrayRef]);
     st3 = assumeStep(0, localRef(sizeLocal), localRef(capLocal));
     return StepsResult { steps: [st1, st2, st3], state: s.state, ok: true };
 };
@@ -633,14 +803,14 @@ fn ownerBaseName(owner: &String) -> String ~ {
     return owner.slice(0, p);
 };
 
-fn fieldKey(storage: &StorageInfo, b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> String ~ {
+fn fieldSymbol(storage: &StorageInfo, b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> ValidatorSymbol ~ {
     if !b.physical && hasOwner && (field = "addr" || field = "blk") {
         base = ownerBaseName(owner);
         if isModelBoxName(storage, &base) {
-            return "field:Box.".concat(field);
+            return ValidatorSymbol::BoxField { name: clone(field) };
         };
     };
-    return "field:".concat(field);
+    return ValidatorSymbol::Field { name: clone(field) };
 };
 
 fn hasCtorField(xs: &List<CtorFieldId>, target: &CtorFieldId) -> Bool ~ {
@@ -671,8 +841,6 @@ fn pushConstKeyToken(out: List<Byte>, t: &Token) -> List<Byte> ~ {
     out.push(toByte(59)); return out;
 };
 
-// Serialize a MIR3 constant token span starting at `pos` into a canonical map key
-// matching Haskell `Eq M.Constant`.
 fn constKeyAt(ts: &List<Token>, pos: Int, end: Int) -> String ~ {
     let out: List<Byte> = [];
     if pos < 0 || end < pos || end > size(ts) { return ""; };
@@ -697,7 +865,7 @@ fn literalInt(n: Int, b: BuildState) -> IdResult ~ {
     };
     i = b.nextTerm;
     dNt = mem::replace(&mut b.nextTerm, i + 1);
-    entry = wData("ConstantTerm", [wInt(i), wInt(0), wInt(n)]);
+    entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: viSmall(n) };
     toks = [word("const"), word("int"), intToken(n)];
     b.literalIds.insert(key, i);
     b.literalTokens.insert(i, toks);
@@ -710,6 +878,8 @@ fn literalBigInt(decimal: &String, b: BuildState) -> IdResult ~ {
     if parsed.out is Option::Some {
         return literalInt((parsed.out as Option::Some).value, b);
     };
+    viOpt = viParseDecimalStr(decimal);
+    if viOpt is Option::None { return IdResult { id: 0, state: b, ok: false }; };
     let out: List<Byte> = [];
     out = pushStr(out, "W3:int;W");
     out = pushInt(out, size(decimal.bytes));
@@ -723,7 +893,7 @@ fn literalBigInt(decimal: &String, b: BuildState) -> IdResult ~ {
     };
     i = b.nextTerm;
     dNt = mem::replace(&mut b.nextTerm, i + 1);
-    entry = wData("ConstantTerm", [wInt(i), wInt(0), wBigInt(clone(decimal))]);
+    entry = ConstantTerm { id: i, kind: ConstantKind::IntConst, value: (viOpt as Option::Some).value };
     toks = [word("const"), word("int"), word(clone(decimal))];
     b.literalIds.insert(key, i);
     b.literalTokens.insert(i, toks);
@@ -737,14 +907,13 @@ fn appendListElemApps(i: Int, ids: &List<Int>, cur0: BuildState) -> IdResult ~ {
         idxRes = literalInt(idx, cur);
         if !idxRes.ok { return idxRes; };
         st = idxRes.state;
-        elemApp = wData("ApplicationTerm", [wInt(get(ids, idx)), wInt(-14), wList([wInt(i), wInt(idxRes.id)])]);
+        elemApp = ApplicationTerm { id: get(ids, idx), function: fnBuiltin(ValidatorBuiltin::Get), arguments: [i, idxRes.id] };
         st.literalApps.push(elemApp);
         cur = st;
     };
     return IdResult { id: i, state: cur, ok: true };
 };
 
-// Allocate a MIR3 constant starting at `ts[at]` (after the `const` keyword).
 fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     if at < 0 || end <= at || end > size(ts) { return IdResult { id: 0, state: b, ok: false }; };
     key = constKeyAt(ts, at, end);
@@ -754,8 +923,8 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     };
     tag = textAt(ts, at);
     if tag = "list" || tag = "array" {
-        ctor = -12;
-        if tag = "array" { ctor = -15; };
+        ctor = ValidatorBuiltin::ListLit;
+        if tag = "array" { ctor = ValidatorBuiltin::ArrayLit; };
         n = numberAt(ts, at + 1);
         if n < 0 { return IdResult { id: 0, state: b, ok: false }; };
         cur = b;
@@ -775,11 +944,8 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         fRes = fresh(lenRes.state);
         i = fRes.id;
         cur = fRes.state;
-        argVals = [];
-        for id in &ids { argVals.push(wInt(id)); };
-        listApp = wData("ApplicationTerm", [wInt(i), wInt(ctor), wList(argVals)]);
-        sizeApp = wData("ApplicationTerm", [wInt(lenRes.id), wInt(-13), wList([wInt(i)])]);
-        // Haskell stores newest-first via `listApp : sizeApp : literalApps`; we append reversed and reverse in contextOf.
+        listApp = ApplicationTerm { id: i, function: fnBuiltin(ctor), arguments: clone(ids) };
+        sizeApp = ApplicationTerm { id: lenRes.id, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [i] };
         cur.literalApps.push(sizeApp);
         cur.literalApps.push(listApp);
         span = sliceTokens(ts, at, end);
@@ -801,7 +967,7 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         if parsed is Option::Some {
             fRes = fresh(b);
             st = fRes.state;
-            entry = wData("ConstantTerm", [wInt(fRes.id), wInt(0), wInt((parsed as Option::Some).value)]);
+            entry = ConstantTerm { id: fRes.id, kind: ConstantKind::IntConst, value: viSmall((parsed as Option::Some).value) };
             st.literalIds.insert(key, fRes.id);
             st.literalTokens.insert(fRes.id, [word("const"), word("int"), intToken((parsed as Option::Some).value)]);
             st.literalTerms.push(entry);
@@ -821,7 +987,7 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
         if wordIs(ts, at + 1, "true") { bv = 1; btext = "true"; } else if !wordIs(ts, at + 1, "false") { return IdResult { id: 0, state: b, ok: false }; };
         fRes = fresh(b);
         st = fRes.state;
-        entry = wData("ConstantTerm", [wInt(fRes.id), wInt(1), wInt(bv)]);
+        entry = ConstantTerm { id: fRes.id, kind: ConstantKind::BoolConst, value: viSmall(bv) };
         st.literalIds.insert(key, fRes.id);
         st.literalTokens.insert(fRes.id, [word("const"), word("bool"), word(btext)]);
         st.literalTerms.push(entry);
@@ -830,7 +996,6 @@ fn literalAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
     return IdResult { id: 0, state: b, ok: false };
 };
 
-// Advance past one MIR3 constant token span starting at `at`.
 fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
     tag = textAt(ts, at);
     if tag = "int" || tag = "bool" || tag = "fn" { return at + 2; };
@@ -860,54 +1025,59 @@ fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
 fn operandAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> RefResult ~ {
     if wordIs(ts, at, "copy") {
         loc = integerAt(ts, at + 1);
-        if loc is Option::None { return RefResult { refVal: wInt(0), state: b, ok: false }; };
+        if loc is Option::None { return RefResult { refVal: termRef(0), state: b, ok: false }; };
         return RefResult { refVal: localRef((loc as Option::Some).value), state: b, ok: true };
     };
     if wordIs(ts, at, "const") {
         lit = literalAt(ts, at + 1, end, b);
-        if !lit.ok { return RefResult { refVal: wInt(0), state: lit.state, ok: false }; };
+        if !lit.ok { return RefResult { refVal: termRef(0), state: lit.state, ok: false }; };
         return RefResult { refVal: termRef(lit.id), state: lit.state, ok: true };
     };
-    return RefResult { refVal: wInt(0), state: b, ok: false };
+    return RefResult { refVal: termRef(0), state: b, ok: false };
 };
 
-fn reverseWire(items: &List<WireVal>) -> List<WireVal> ~ {
+fn reverseApps(items: &List<ApplicationTerm>) -> List<ApplicationTerm> ~ {
     out = [];
     n = size(items);
     for i in 0..n { out.push(clone(get(items, n - 1 - i))); };
     return out;
 };
 
-// Matches SelfHostedMir.contextOf field-for-field and order-for-order.
-fn contextOf(b: &BuildState) -> WireVal ~ {
-    return contextWithApps(b, reverseWire(&b.literalApps));
+fn reverseConsts(items: &List<ConstantTerm>) -> List<ConstantTerm> ~ {
+    out = [];
+    n = size(items);
+    for i in 0..n { out.push(clone(get(items, n - 1 - i))); };
+    return out;
 };
 
-fn contextWithApps(b: &BuildState, apps: List<WireVal>) -> WireVal ~ {
-    fieldFns = [];
-    ctorFns = [];
-    n = size(&b.namedFunctions);
-    for i in 0..n {
-        entry = get(&b.namedFunctions, n - 1 - i);
-        if entry.name.startsWith("field:") { fieldFns.push(wInt(entry.id)); };
-        if entry.name.startsWith("ctor:") { ctorFns.push(wInt(entry.id)); };
-    };
+fn reverseInts(items: &List<Int>) -> List<Int> ~ {
+    out = [];
+    n = size(items);
+    for i in 0..n { out.push(get(items, n - 1 - i)); };
+    return out;
+};
+
+fn contextOf(b: &BuildState) -> ValidatorContext ~ {
+    return contextWithApps(b, reverseApps(&b.literalApps));
+};
+
+fn contextWithApps(b: &BuildState, apps: List<ApplicationTerm>) -> ValidatorContext ~ {
     cFields = [];
     for cf in &b.ctorFields {
-        cFields.push(wData("ConstructorField", [wInt(cf.ctor), wInt(cf.field), wInt(cf.index)]));
+        cFields.push(ConstructorField { constructor: cf.ctor, field: cf.field, index: cf.index });
     };
-    return wData("ValidatorContext", [
-        wList([]),
-        wList(apps),
-        wList(reverseWire(&b.literalTerms)),
-        wList([]),
-        wList([]),
-        wList([]),
-        wList(fieldFns),
-        wList(ctorFns),
-        wList(cFields),
-        wList([])
-    ]);
+    return ValidatorContext {
+        equalities: [],
+        applications: apps,
+        constants: reverseConsts(&b.literalTerms),
+        orders: [],
+        different: [],
+        variants: [],
+        fieldFunctions: reverseInts(&b.symbols.fieldIds),
+        constructorFunctions: reverseInts(&b.symbols.ctorIds),
+        constructorFields: cFields,
+        differences: [],
+    };
 };
 
 // Structured representation of a parsed MIR3 function header, locals, and spec metadata.
