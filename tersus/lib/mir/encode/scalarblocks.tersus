@@ -4,7 +4,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
-import data::codec::codec { Token, IntKind, intKindBits, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp };
+import data::codec::codec { Token, IntKind, intKindBits, intKindSigned, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp, FloatKind, floatKindBits, floatKindFromWire, floatKindIsRaw, floatKindWire };
 import data::meta::meta { FnKind };
 import data::defs::defs { defImplNameForCheckNameMap };
 import data::validator::validator {
@@ -55,7 +55,7 @@ import mir::encode::wire {
     SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps,
     emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, isModelBoxName, isModelSequenceName,
-    literalBigInt, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
+    literalBigInt, literalBool, literalFloat, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
     serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, termRef
 };
 
@@ -126,6 +126,134 @@ fn checkDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: Bu
     return BinaryResult { ok: true, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
 
+fn destFloatKind(fnInfo: &FnInfo, dest: Int) -> Option<FloatKind> ~ {
+    dlt = localTypeOf(fnInfo, dest);
+    if dlt is Option::None { return Option::None; };
+    dty = (dlt as Option::Some).value;
+    if size(&dty) != 1 || get(&dty, 0).quoted { return Option::None; };
+    t0 = get(&dty, 0).text;
+    return floatKindFromWire(&t0);
+};
+
+fn floatBinaryBuiltin(op: &String) -> Option<ValidatorBuiltin> ~ {
+    if op = "add" { return Option::Some { value: ValidatorBuiltin::FloatAdd }; };
+    if op = "sub" { return Option::Some { value: ValidatorBuiltin::FloatSub }; };
+    if op = "mul" { return Option::Some { value: ValidatorBuiltin::FloatMul }; };
+    if op = "div" { return Option::Some { value: ValidatorBuiltin::FloatDiv }; };
+    if op = "mod" { return Option::Some { value: ValidatorBuiltin::FloatRem }; };
+    return Option::None;
+};
+
+fn floatOkBuiltin(op: &String) -> Option<ValidatorBuiltin> ~ {
+    if op = "add" { return Option::Some { value: ValidatorBuiltin::FloatAddOk }; };
+    if op = "sub" { return Option::Some { value: ValidatorBuiltin::FloatSubOk }; };
+    if op = "mul" { return Option::Some { value: ValidatorBuiltin::FloatMulOk }; };
+    if op = "div" { return Option::Some { value: ValidatorBuiltin::FloatDivOk }; };
+    if op = "mod" { return Option::Some { value: ValidatorBuiltin::FloatRemOk }; };
+    return Option::None;
+};
+
+fn floatAssumeNotNan(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+    fls = literalBool(false, st);
+    if !fls.ok { return StepsResult { ok: false, steps: steps, state: fls.state }; };
+    nanTmp = freshLocal(fls.state);
+    nanLocal = nanTmp.id;
+    s2 = steps;
+    s2.push(applyBuiltinStep(nanLocal, ValidatorBuiltin::FloatIsNan, [localRef(dest)]));
+    s2.push(assumeStep(0, localRef(nanLocal), termRef(fls.id)));
+    return StepsResult { ok: true, steps: s2, state: nanTmp.state };
+};
+
+fn floatCheckPredTrue(sym: ValidatorBuiltin, args: List<ValueRef>, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+    tru = literalBool(true, st);
+    if !tru.ok { return StepsResult { ok: false, steps: steps, state: tru.state }; };
+    chkTmp = freshLocal(tru.state);
+    chkLocal = chkTmp.id;
+    s2 = steps;
+    s2.push(applyBuiltinStep(chkLocal, sym, args));
+    s2.push(checkStep(0, localRef(chkLocal), termRef(tru.id)));
+    return StepsResult { ok: true, steps: s2, state: chkTmp.state };
+};
+
+fn floatCheckNotNan(valRef: ValueRef, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+    fls = literalBool(false, st);
+    if !fls.ok { return StepsResult { ok: false, steps: steps, state: fls.state }; };
+    nanTmp = freshLocal(fls.state);
+    nanLocal = nanTmp.id;
+    s2 = steps;
+    s2.push(applyBuiltinStep(nanLocal, ValidatorBuiltin::FloatIsNan, [valRef]));
+    s2.push(checkStep(0, localRef(nanLocal), termRef(fls.id)));
+    return StepsResult { ok: true, steps: s2, state: nanTmp.state };
+};
+
+fn floatAssumeFinite(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+    tru = literalBool(true, st);
+    if !tru.ok { return StepsResult { ok: false, steps: steps, state: tru.state }; };
+    finTmp = freshLocal(tru.state);
+    finLocal = finTmp.id;
+    s2 = steps;
+    s2.push(applyBuiltinStep(finLocal, ValidatorBuiltin::FloatIsFinite, [localRef(dest)]));
+    s2.push(assumeStep(0, localRef(finLocal), termRef(tru.id)));
+    return StepsResult { ok: true, steps: s2, state: finTmp.state };
+};
+
+fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<FloatKind> ~ {
+    if wordIs(row, start, "copy") || wordIs(row, start, "move") {
+        loc = integerAt(row, start + 1);
+        if loc is Option::Some { return destFloatKind(fnInfo, (loc as Option::Some).value); };
+    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "float") {
+        tw = textAt(row, start + 2);
+        return floatKindFromWire(&tw);
+    };
+    return Option::None;
+};
+
+fn operandIsU128(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Bool ~ {
+    if wordIs(row, start, "copy") || wordIs(row, start, "move") {
+        loc = integerAt(row, start + 1);
+        if loc is Option::Some {
+            ikOpt = destIntKind(fnInfo, (loc as Option::Some).value);
+            if ikOpt is Option::Some { return (ikOpt as Option::Some).value is IntKind::U128; };
+        };
+    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "word") {
+        return textAt(row, start + 2) = "u128";
+    };
+    return false;
+};
+
+fn floatIntBoundLoBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
+    if !signed { return 0; };
+    exp = (if is64 { 1023 } else { 127 }) + (bits - 1);
+    if is64 { return intrinsic::bitOr(-9223372036854775808, intrinsic::shl(exp, 52)); };
+    return intrinsic::bitOr(2147483648, intrinsic::shl(exp, 23));
+};
+
+fn floatIntBoundHasHi(is64: Bool, signed: Bool, bits: Int) -> Bool ~ {
+    return is64 || signed || bits < 128;
+};
+
+fn floatIntBoundHiBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
+    pow = if signed { bits - 1 } else { bits };
+    exp = (if is64 { 1023 } else { 127 }) + pow;
+    if is64 { return intrinsic::shl(exp, 52); };
+    return intrinsic::shl(exp, 23);
+};
+
+fn operandNumericTag(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> String ~ {
+    fk = operandFloatKind(fnInfo, row, start);
+    if fk is Option::Some { return floatKindWire((fk as Option::Some).value); };
+    if wordIs(row, start, "copy") || wordIs(row, start, "move") {
+        loc = integerAt(row, start + 1);
+        if loc is Option::Some {
+            ik = destIntKind(fnInfo, (loc as Option::Some).value);
+            if ik is Option::Some { return intKindSuffix((ik as Option::Some).value); };
+        };
+    } else if wordIs(row, start, "const") && wordIs(row, start + 1, "int") {
+        return "i64";
+    };
+    return "other";
+};
+
 fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
     op = textAt(row, 3);
     symOpt = binarySymbol(&op);
@@ -140,6 +268,39 @@ fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsRes
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return badBinary(acc.steps, rhs.state); };
     if isCompareBuiltin(symbol) {
+        cmpFk = operandFloatKind(fnInfo, row, 4);
+        if cmpFk is Option::None { cmpFk = operandFloatKind(fnInfo, row, middle); };
+        if cmpFk is Option::Some {
+            if op = "eq" {
+                p4tFeq = mem::replace(&mut acc.steps, []); stepsFeq = p4tFeq;
+                stepsFeq.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatEq, [lhs.refVal, rhs.refVal]));
+                return BinaryResult { ok: true, steps: stepsFeq, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+            };
+            if op = "noteq" {
+                p4tFne = mem::replace(&mut acc.steps, []); stepsFne = p4tFne;
+                stepsFne.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatNeq, [lhs.refVal, rhs.refVal]));
+                return BinaryResult { ok: true, steps: stepsFne, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+            };
+            if floatKindIsRaw((cmpFk as Option::Some).value) {
+                p4tRaw = mem::replace(&mut acc.steps, []); stepsRaw = p4tRaw;
+                rawCmpName = "rawFloatCmp";
+                if op = "lt" { rawCmpName = "rawFloatLt"; }
+                else if op = "lteq" { rawCmpName = "rawFloatLe"; }
+                else if op = "gt" { rawCmpName = "rawFloatGt"; }
+                else if op = "gteq" { rawCmpName = "rawFloatGe"; };
+                rawTag = floatKindWire((cmpFk as Option::Some).value);
+                calledRaw = internSymbol(ValidatorSymbol::Op { name: rawCmpName.concat(":").concat(&rawTag) }, rhs.state);
+                stepsRaw.push(applySymStep(dest, calledRaw.id, [lhs.refVal, rhs.refVal]));
+                return BinaryResult { ok: true, steps: stepsRaw, state: calledRaw.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+            };
+            p4tFord = mem::replace(&mut acc.steps, []); stepsFord = p4tFord;
+            fordSym = ValidatorBuiltin::FloatLt;
+            if op = "lteq" { fordSym = ValidatorBuiltin::FloatLe; }
+            else if op = "gt" { fordSym = ValidatorBuiltin::FloatGt; }
+            else if op = "gteq" { fordSym = ValidatorBuiltin::FloatGe; };
+            stepsFord.push(applyBuiltinStep(dest, fordSym, [lhs.refVal, rhs.refVal]));
+            return BinaryResult { ok: true, steps: stepsFord, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+        };
         left = freshLocal(rhs.state);
         right = freshLocal(left.state);
         leftLocal = left.id;
@@ -148,6 +309,27 @@ fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsRes
         steps.push(assignStep(rightLocal, rhs.refVal));
         steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal]));
         return BinaryResult { ok: true, steps: steps, state: right.state, isCompare: true, rel: compareRel(&op), leftLocal: leftLocal, rightLocal: rightLocal };
+    };
+    dfkOpt = destFloatKind(fnInfo, dest);
+    if dfkOpt is Option::Some {
+        dfk = (dfkOpt as Option::Some).value;
+        fsymOpt = floatBinaryBuiltin(&op);
+        if fsymOpt is Option::None { return badBinary(acc.steps, rhs.state); };
+        p4tFl = mem::replace(&mut acc.steps, []);
+        cur = StepsResult { ok: true, steps: p4tFl, state: rhs.state };
+        if !floatKindIsRaw(dfk) {
+            okSymOpt = floatOkBuiltin(&op);
+            if okSymOpt is Option::Some {
+                cur = floatCheckPredTrue((okSymOpt as Option::Some).value, [clone(lhs.refVal), clone(rhs.refVal)], cur.steps, cur.state);
+                if !cur.ok { return badBinary(cur.steps, cur.state); };
+            };
+        };
+        cur.steps.push(applyBuiltinStep(dest, (fsymOpt as Option::Some).value, [lhs.refVal, rhs.refVal]));
+        if !floatKindIsRaw(dfk) {
+            cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+            if !cur.ok { return badBinary(cur.steps, cur.state); };
+        };
+        return BinaryResult { ok: true, steps: cur.steps, state: cur.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
     if symbol is ValidatorBuiltin::Div || symbol is ValidatorBuiltin::Mod {
         zero = literalInt(0, rhs.state);
@@ -677,6 +859,131 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
             };
         };
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: val.state };
+    };
+    if op = "floatIsNan" || op = "floatIsInf" || op = "floatIsFinite" || op = "floatNeg" || op = "floatAbs" || op = "floatSqrt"
+        || op = "floatToRaw" || op = "floatFromRaw" || op = "floatToBits" || op = "floatFromBits" || op = "floatCast" {
+        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+        };
+        val = operandAt(row, 5, size(row), acc.state);
+        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
+        p4tFi = mem::replace(&mut acc.steps, []);
+        cur = StepsResult { ok: true, steps: p4tFi, state: val.state };
+        if op = "floatIsNan" {
+            cur.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsNan, [val.refVal]));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatIsInf" {
+            cur.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsInf, [val.refVal]));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatIsFinite" {
+            cur.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsFinite, [val.refVal]));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatToRaw" {
+            cur.steps.push(assignStep(dest, val.refVal));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatFromRaw" {
+            cur = floatCheckNotNan(clone(val.refVal), cur.steps, cur.state);
+            if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+            cur.steps.push(assignStep(dest, val.refVal));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        dfkOpt = destFloatKind(fnInfo, dest);
+        isNonRawDst = dfkOpt is Option::Some && !floatKindIsRaw((dfkOpt as Option::Some).value);
+        if op = "floatNeg" || op = "floatAbs" {
+            sym = if op = "floatNeg" { ValidatorBuiltin::FloatNeg } else { ValidatorBuiltin::FloatAbs };
+            cur.steps.push(applyBuiltinStep(dest, sym, [val.refVal]));
+            if isNonRawDst {
+                cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+            };
+            return ArenaStepsResult { ok: cur.ok, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatSqrt" {
+            if isNonRawDst {
+                cur = floatCheckPredTrue(ValidatorBuiltin::FloatSqrtOk, [clone(val.refVal)], cur.steps, cur.state);
+                if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+            };
+            sqTag = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "32" } else { "64" };
+            called = internSymbol(ValidatorSymbol::Op { name: "floatSqrt:".concat(&sqTag) }, cur.state);
+            cur = StepsResult { ok: true, steps: cur.steps, state: called.state };
+            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+            if isNonRawDst {
+                cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+            };
+            return ArenaStepsResult { ok: cur.ok, extra: extra, steps: cur.steps, state: cur.state };
+        };
+        if op = "floatToBits" {
+            tbFk = operandFloatKind(fnInfo, row, 5);
+            tbTag = if tbFk is Option::Some && floatKindBits((tbFk as Option::Some).value) = 32 { "32" } else { "64" };
+            called = internSymbol(ValidatorSymbol::Op { name: "floatToBits:".concat(&tbTag) }, cur.state);
+            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, called.state));
+        };
+        if op = "floatFromBits" {
+            fbTag = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "32" } else { "64" };
+            called = internSymbol(ValidatorSymbol::Op { name: "floatFromBits:".concat(&fbTag) }, cur.state);
+            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: called.state };
+        };
+        // floatCast: int <-> float or float <-> float
+        srcIsFloat = false;
+        srcIsRaw = false;
+        srcIs64 = true;
+        srcFkOpt = operandFloatKind(fnInfo, row, 5);
+        if srcFkOpt is Option::Some {
+            srcFk = (srcFkOpt as Option::Some).value;
+            srcIsFloat = true;
+            srcIsRaw = floatKindIsRaw(srcFk);
+            srcIs64 = floatKindBits(srcFk) = 64;
+        };
+        srcIsU128 = !srcIsFloat && operandIsU128(fnInfo, row, 5);
+        if srcIsFloat && isNonRawDst && srcIsRaw {
+            cur = floatCheckNotNan(clone(val.refVal), cur.steps, cur.state);
+            if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+        };
+        dstIkOpt = destIntKind(fnInfo, dest);
+        if srcIsFloat && dstIkOpt is Option::Some {
+            dstIk = (dstIkOpt as Option::Some).value;
+            dstSigned = intKindSigned(dstIk);
+            dstBits = intKindBits(dstIk);
+            cur = floatCheckPredTrue(ValidatorBuiltin::FloatIsFinite, [clone(val.refVal)], cur.steps, cur.state);
+            if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+            loLit = literalFloat(srcIs64, floatIntBoundLoBits(srcIs64, dstSigned, dstBits), cur.state);
+            if !loLit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: loLit.state }; };
+            cur = StepsResult { ok: true, steps: cur.steps, state: loLit.state };
+            cur = floatCheckPredTrue(ValidatorBuiltin::FloatLe, [termRef(loLit.id), clone(val.refVal)], cur.steps, cur.state);
+            if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+            if floatIntBoundHasHi(srcIs64, dstSigned, dstBits) {
+                hiLit = literalFloat(srcIs64, floatIntBoundHiBits(srcIs64, dstSigned, dstBits), cur.state);
+                if !hiLit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: hiLit.state }; };
+                cur = StepsResult { ok: true, steps: cur.steps, state: hiLit.state };
+                cur = floatCheckPredTrue(ValidatorBuiltin::FloatLt, [clone(val.refVal), termRef(hiLit.id)], cur.steps, cur.state);
+                if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
+            };
+            srcTagI = operandNumericTag(fnInfo, row, 5);
+            dstTagI = intKindSuffix(dstIk);
+            called = internSymbol(ValidatorSymbol::Op { name: "floatToInt:".concat(&srcTagI).concat("->").concat(&dstTagI) }, cur.state);
+            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, called.state));
+        };
+        srcTagC = operandNumericTag(fnInfo, row, 5);
+        dstTagC = if dfkOpt is Option::Some { floatKindWire((dfkOpt as Option::Some).value) } else { "other" };
+        called = internSymbol(ValidatorSymbol::Op { name: "floatCast:".concat(&srcTagC).concat("->").concat(&dstTagC) }, cur.state);
+        cur = StepsResult { ok: true, steps: cur.steps, state: called.state };
+        cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+        if !srcIsFloat && dfkOpt is Option::Some {
+            if !(srcIsU128 && floatKindBits((dfkOpt as Option::Some).value) = 32) {
+                cur = floatAssumeFinite(dest, cur.steps, cur.state);
+            } else if isNonRawDst {
+                cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+            };
+        } else if isNonRawDst {
+            cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+        };
+        return ArenaStepsResult { ok: cur.ok, extra: extra, steps: cur.steps, state: cur.state };
     };
     nr = narrowOpRange(op);
     if nr.isWord {

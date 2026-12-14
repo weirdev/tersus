@@ -1,6 +1,6 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstStatement, AstValue };
-import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, astPrimCastTarget, astPrimBitCastTarget, isIntBinOpPrim, isIntShiftPrim, isIntUnaryPrim, isIntBitCountPrim, isIntRotatePrim };
-import data::codec::codec { IntKind, catStrings, intKindBits, isRegionParamName, isLifetimeParamName };
+import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, astPrimCastTarget, astPrimBitCastTarget, isIntBinOpPrim, isIntShiftPrim, isIntUnaryPrim, isIntBitCountPrim, isIntRotatePrim, astPrimFloatCastTarget };
+import data::codec::codec { IntKind, catStrings, intKindBits, isRegionParamName, isLifetimeParamName, FloatKind, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::defs::defs { FnTraitKind, regionAllocCallName, wireOwnershipRole };
 import elaborate::asyncfn { isAsyncDecl };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin, substitute };
@@ -10,7 +10,7 @@ import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInf
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, ConstInfo, ImplAssocConst, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, headOwnerOfTy, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, matchTyPat, maxInt, namedTy, noConstInfo, noGeneric, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, resolveShorthandConstTrait, sameTy, simpleTy, sizeConst, teHeadAt, traitDeclaresAssoc, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, unifyRegion, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime };
+import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, ConstInfo, ImplAssocConst, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, headOwnerOfTy, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, matchTyPat, maxInt, namedTy, noConstInfo, noGeneric, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, resolveShorthandConstTrait, sameTy, simpleTy, sizeConst, teHeadAt, traitDeclaresAssoc, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, unifyRegion, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime, floatKindOfTy, floatTy };
 import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, satisfiesExactEq, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
@@ -1450,6 +1450,35 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
         if key = "Not" && size(args) = 1 {
             return inferNotOp(st, funct, args);
         };
+        if st.inGhost && size(args) = 1 && (key = "FloatToBits" || key = "FloatSqrt") {
+            st = inferAll(st, args);
+            if st.status != 0 { return st; };
+            inf1 = clone(st.tes);
+            if size(&inf1) = 1 {
+                e1f = clone(get(&inf1, 0));
+                st = zonkNorm(st, teHead(&e1f));
+                if st.status != 0 { return st; };
+                at1f = st.ty;
+                ax1f = tyAt(&st, at1f);
+                fk1f = floatKindOfTy(&ax1f);
+                if fk1f is Option::None { return typeError(st, catStrings(key, " expects a floating-point argument")); };
+                is32f = floatKindBits((fk1f as Option::Some).value) = 32;
+                tagKey = if key = "FloatToBits" {
+                    if is32f { "FloatToBits32" } else { "FloatToBits64" }
+                } else {
+                    if is32f { "FloatSqrt32" } else { "FloatSqrt64" }
+                };
+                resTy1f = at1f;
+                if key = "FloatToBits" {
+                    st = intKindTy(st, if is32f { IntKind::U32 } else { IntKind::U64 });
+                    resTy1f = st.ty;
+                };
+                an1f = [e1f.node];
+                ps1f = [e1f];
+                st = emitBuiltinCall(st, tagKey, &an1f);
+                return typed(st, st.nid, resTy1f, &ps1f);
+            };
+        };
         primOpt = astPrimFromWord(&key);
         if primOpt is Option::Some {
             prim = (primOpt as Option::Some).value;
@@ -1482,10 +1511,76 @@ fn inferCheckedArith(st: St, key: String, args: &List<Int>) -> St ~ {
     st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
     ax = tyAt(&st, at); bx = tyAt(&st, bt);
     if st.inGhost {
-        if intKindOfTy(&ax) is Option::None || intKindOfTy(&bx) is Option::None {
-            return typeError(st, catStrings(key, " expects integer operands"));
+        aNum = intKindOfTy(&ax) is Option::Some || floatKindOfTy(&ax) is Option::Some;
+        bNum = intKindOfTy(&bx) is Option::Some || floatKindOfTy(&bx) is Option::Some;
+        if !aNum || !bNum {
+            return typeError(st, catStrings(key, " expects numeric operands"));
+        };
+        if floatKindOfTy(&ax) is Option::Some || floatKindOfTy(&bx) is Option::Some {
+            if key = "Minus" && ax.kind = 0 && floatKindOfTy(&bx) is Option::Some {
+                a0Ng = nodeIn(&st.nodes, a0.node);
+                if a0Ng is AstNode::Expression && (a0Ng as AstNode::Expression).value is AstExpression::Val {
+                    avNg = nodeIn(&st.nodes, ((a0Ng as AstNode::Expression).value as AstExpression::Val).v);
+                    if avNg is AstNode::Value && (avNg as AstNode::Value).value is AstValue::VInt {
+                        if nameText(&st.nodes, ((avNg as AstNode::Value).value as AstValue::VInt).n) = "0" {
+                            argNodes = [b0.node];
+                            parts = [b0];
+                            st = emitBuiltinCall(st, "FloatNeg", &argNodes);
+                            return typed(st, st.nid, bt, &parts);
+                        };
+                    };
+                };
+            };
+            st = expect(st, catStrings("argument 2 of ", clone(key)), at, bt);
+            if st.status != 0 { return st; };
+            st = zonk(st, at);
+            resTy = st.ty;
+            fKey = "FloatAdd";
+            if key = "Minus" { fKey = "FloatSub"; }
+            else if key = "Times" { fKey = "FloatMul"; }
+            else if key = "Div" { fKey = "FloatDiv"; }
+            else if key = "Mod" { fKey = "FloatRem"; };
+            argNodes = [a0.node, b0.node];
+            parts = [a0, b0];
+            st = emitBuiltinCall(st, fKey, &argNodes);
+            return typed(st, st.nid, resTy, &parts);
         };
         st = simpleTy(st, 0);
+        resTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        st = emitBuiltinCall(st, key, &argNodes);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    // Unary checked negation `-x` on float expressions (desugared by parser as `0 - x`) -> FloatNeg(x)
+    if key = "Minus" && ax.kind = 0 && bx.kind = 19 {
+        aNode = nodeIn(&st.nodes, a0.node);
+        if aNode is AstNode::Expression && (aNode as AstNode::Expression).value is AstExpression::Val {
+            avNode = nodeIn(&st.nodes, ((aNode as AstNode::Expression).value as AstExpression::Val).v);
+            if avNode is AstNode::Value && (avNode as AstNode::Value).value is AstValue::VInt {
+                if nameText(&st.nodes, ((avNode as AstNode::Value).value as AstValue::VInt).n) = "0" {
+                    argNodes = [b0.node];
+                    parts = [b0];
+                    st = emitBuiltinCall(st, "FloatNeg", &argNodes);
+                    return typed(st, st.nid, bt, &parts);
+                };
+            };
+        };
+    };
+    if ax.kind = 19 || bx.kind = 19 {
+        if ax.kind = 19 && bx.kind = 19 {
+            st = coerce(st, at, b0);
+            if st.status != 0 { return st; };
+            b0 = clone(st.te);
+            st = zonk(st, teHead(&b0)); bt = st.ty;
+            st = coerce(st, bt, a0);
+            if st.status != 0 { return st; };
+            a0 = clone(st.te);
+            st = zonk(st, teHead(&a0)); at = st.ty;
+        };
+        st = expect(st, catStrings("argument 2 of ", clone(key)), at, bt);
+        if st.status != 0 { return st; };
+        st = zonk(st, at);
         resTy = st.ty;
         argNodes = [a0.node, b0.node];
         parts = [a0, b0];
@@ -1536,9 +1631,40 @@ fn inferOrdering(st: St, key: String, args: &List<Int>) -> St ~ {
     st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
     ax = tyAt(&st, at); bx = tyAt(&st, bt);
     if st.inGhost {
-        if intKindOfTy(&ax) is Option::None || intKindOfTy(&bx) is Option::None {
-            return typeError(st, "ordering comparison expects integer operands");
+        aNum = intKindOfTy(&ax) is Option::Some || floatKindOfTy(&ax) is Option::Some;
+        bNum = intKindOfTy(&bx) is Option::Some || floatKindOfTy(&bx) is Option::Some;
+        if !aNum || !bNum {
+            return typeError(st, "ordering comparison expects numeric operands");
         };
+        st = simpleTy(st, 2);
+        boolTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        emitKey = clone(key);
+        if floatKindOfTy(&ax) is Option::Some || floatKindOfTy(&bx) is Option::Some {
+            st = expect(st, "argument 2 of the comparison", at, bt);
+            if st.status != 0 { return st; };
+            if key = "Rel 2" { emitKey = "FloatLt"; }
+            else if key = "Rel 3" { emitKey = "FloatGt"; }
+            else if key = "Rel 4" { emitKey = "FloatLe"; }
+            else if key = "Rel 5" { emitKey = "FloatGe"; };
+        };
+        st = emitBuiltinCall(st, emitKey, &argNodes);
+        return typed(st, st.nid, boolTy, &parts);
+    };
+    if ax.kind = 19 || bx.kind = 19 {
+        if ax.kind = 19 && bx.kind = 19 {
+            st = coerce(st, at, b0);
+            if st.status != 0 { return st; };
+            b0 = clone(st.te);
+            st = zonk(st, teHead(&b0)); bt = st.ty;
+            st = coerce(st, bt, a0);
+            if st.status != 0 { return st; };
+            a0 = clone(st.te);
+            st = zonk(st, teHead(&a0)); at = st.ty;
+        };
+        st = expect(st, "argument 2 of the comparison", at, bt);
+        if st.status != 0 { return st; };
         st = simpleTy(st, 2);
         boolTy = st.ty;
         argNodes = [a0.node, b0.node];
@@ -2045,9 +2171,60 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
             if ctOpt is Option::Some {
                 st = zonk(st, get(argTys, 0));
                 argTy0 = tyAt(&st, st.ty);
-                if intKindOfTy(&argTy0) is Option::None {
-                    return typeError(st, catStrings(name, " expects an integer argument"));
+                if intKindOfTy(&argTy0) is Option::None && floatKindOfTy(&argTy0) is Option::None {
+                    return typeError(st, catStrings(name, " expects an integer or floating-point argument"));
                 };
+            };
+            fctOpt = astPrimFloatCastTarget(primOp);
+            if fctOpt is Option::Some {
+                st = zonk(st, get(argTys, 0));
+                argTyF = tyAt(&st, st.ty);
+                if intKindOfTy(&argTyF) is Option::None && floatKindOfTy(&argTyF) is Option::None {
+                    return typeError(st, catStrings(name, " expects an integer or floating-point argument"));
+                };
+            };
+            if primOp is AstPrim::FloatNeg || primOp is AstPrim::FloatAbs || primOp is AstPrim::FloatSqrt
+                || primOp is AstPrim::FloatIsNan || primOp is AstPrim::FloatIsInf || primOp is AstPrim::FloatIsFinite {
+                st = zonk(st, get(argTys, 0));
+                argTyFl = tyAt(&st, st.ty);
+                if floatKindOfTy(&argTyFl) is Option::None {
+                    return typeError(st, catStrings(name, " expects a floating-point argument"));
+                };
+            };
+            if primOp is AstPrim::FloatToBits {
+                st = zonk(st, get(argTys, 0));
+                argTyTb = tyAt(&st, st.ty);
+                fkOpt = floatKindOfTy(&argTyTb);
+                if fkOpt is Option::None { return typeError(st, catStrings(name, " expects a floating-point argument")); };
+                retIntK = if floatKindBits((fkOpt as Option::Some).value) = 32 { IntKind::U32 } else { IntKind::U64 };
+                st = intKindTy(st, retIntK);
+                st = expect(st, clone(name), st.ty, resultT);
+                if st.status != 0 { return st; };
+                st = zonk(st, resultT); resultT = st.ty;
+            };
+            if primOp is AstPrim::FloatToRaw {
+                st = zonk(st, get(argTys, 0));
+                argTyTr = tyAt(&st, st.ty);
+                fkOpt = floatKindOfTy(&argTyTr);
+                if fkOpt is Option::None || floatKindIsRaw((fkOpt as Option::Some).value) {
+                    return typeError(st, catStrings(name, " expects an F32 or F64 argument"));
+                };
+                st = floatTy(st, floatKindToRaw((fkOpt as Option::Some).value));
+                st = expect(st, clone(name), st.ty, resultT);
+                if st.status != 0 { return st; };
+                st = zonk(st, resultT); resultT = st.ty;
+            };
+            if primOp is AstPrim::FloatFromRaw {
+                st = zonk(st, get(argTys, 0));
+                argTyFr = tyAt(&st, st.ty);
+                fkOpt = floatKindOfTy(&argTyFr);
+                if fkOpt is Option::None || !floatKindIsRaw((fkOpt as Option::Some).value) {
+                    return typeError(st, catStrings(name, " expects a RawF32 or RawF64 argument"));
+                };
+                st = floatTy(st, floatKindFromRaw((fkOpt as Option::Some).value));
+                st = expect(st, clone(name), st.ty, resultT);
+                if st.status != 0 { return st; };
+                st = zonk(st, resultT); resultT = st.ty;
             };
             bctOpt = astPrimBitCastTarget(primOp);
             if bctOpt is Option::Some {
@@ -3297,7 +3474,7 @@ fn sequenceType(st: &St, t: Int) -> Bool ~ {
 
 fn primitiveEq(st: &St, t: Int) -> Bool ~ {
     k = kindOf(st, t);
-    return k = 0 || k = 1 || k = 2 || k = 3 || k = 7;
+    return k = 0 || k = 1 || k = 2 || k = 3 || k = 7 || k = 19;
 };
 
 // a = b and a != b in code: the words of a primitive value are compared, and any other value by its Eq
@@ -3371,6 +3548,21 @@ fn inferGhostEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St
     t1 = st.ty;
     x0 = tyAt(&st, t0);
     x1 = tyAt(&st, t1);
+    fk0g = floatKindOfTy(&x0);
+    fk1g = floatKindOfTy(&x1);
+    if size(&inferred) >= 2 && fk0g is Option::Some && fk1g is Option::Some
+        && !floatKindIsRaw((fk0g as Option::Some).value) && !floatKindIsRaw((fk1g as Option::Some).value) {
+        st = expect(st, "argument 2 of the comparison", t0, t1);
+        if st.status != 0 { return st; };
+        e0g = clone(get(&inferred, 0));
+        e1g = clone(get(&inferred, 1));
+        argNodesG = [e0g.node, e1g.node];
+        partsG = [e0g, e1g];
+        st = emitBuiltinCall(st, if negated { "FloatNeq" } else { "FloatEq" }, &argNodesG);
+        eqNidG = st.nid;
+        st = simpleTy(st, 2);
+        return typed(st, eqNidG, st.ty, &partsG);
+    };
     if intKindOfTy(&x0) is Option::Some && intKindOfTy(&x1) is Option::Some {
         st = inferExpr(st, funct);
         if st.status != 0 { return st; };
@@ -3630,7 +3822,7 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
         return cloneWrap(st, x, xt);
     };
     // (a word, an address, a function and a reference are their own copy)
-    if k = 0 || k = 1 || k = 2 || k = 3 || k = 7 || k = 14 || k = 10 || k = 11 { st.te = x; return st; };
+    if k = 0 || k = 1 || k = 2 || k = 3 || k = 7 || k = 14 || k = 10 || k = 11 || k = 19 { st.te = x; return st; };
     if k = 12 || k = 15 || mentionsParameter(st, xtz) {
         uncloned = unclonedParameter(&st, xtz);
         if size(uncloned.bytes) > 0 {
@@ -3792,7 +3984,7 @@ fn stableCloneIndex(st: &St, e: Int) -> Bool ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::Val {
         v = nodeIn(&st.nodes, (ex as AstExpression::Val).v);
-        return v is AstNode::Value && ((v as AstNode::Value).value is AstValue::VInt || (v as AstNode::Value).value is AstValue::VTypedInt || (v as AstNode::Value).value is AstValue::VBool);
+        return v is AstNode::Value && ((v as AstNode::Value).value is AstValue::VInt || (v as AstNode::Value).value is AstValue::VTypedInt || (v as AstNode::Value).value is AstValue::VFloat || (v as AstNode::Value).value is AstValue::VBool);
     };
     if ex is AstExpression::IfExpr {
         a = ex as AstExpression::IfExpr;
@@ -4603,7 +4795,7 @@ fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -
     st = zonk(st, t0);
     t = st.ty;
     x = tyAt(st, t);
-    if x.kind <= 3 || x.kind = 14 || x.kind = 15 || x.kind = 7 { st.ok = true; return st; };
+    if x.kind <= 3 || x.kind = 14 || x.kind = 15 || x.kind = 7 || x.kind = 19 { st.ok = true; return st; };
     if x.kind = 10 { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
     if x.kind = 12 && cloning {
         allClone = parametersClone(&st, t);
