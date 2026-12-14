@@ -4,6 +4,7 @@ import std::sys::runtime { rtEntryFinish };
 import data::codec::codec { Token, isRegionParamName, regionParamBase };
 import data::meta::meta { FnKind };
 import data::reader::reader { tokenizeMir };
+import data::validator::validator { LimitHints, ValidationOutcome };
 import mir::full::full { FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
@@ -1011,16 +1012,12 @@ fn shownFrameName(frameName: &String) -> String ~ {
     return frameName.clone();
 };
 
-fn isUnprovedStatus(status: Int) -> Bool ~ {
-    return status = 1 || status >= 16;
-};
-
-fn formatHintReasons(mask: Int) -> String ~ {
+fn formatHintReasons(hints: LimitHints) -> String ~ {
     let parts: List<String> = [];
-    if (mask % 2) != 0 { parts.push("slice capped"); };
-    if ((mask / 2) % 2) != 0 { parts.push("saturation budget exhausted"); };
-    if ((mask / 4) % 2) != 0 { parts.push("read-over-write split budget exhausted"); };
-    if ((mask / 8) % 2) != 0 { parts.push("forall template cap reached"); };
+    if hints.sliceCapped { parts.push("slice capped"); };
+    if hints.satCapped { parts.push("saturation budget exhausted"); };
+    if hints.rowCapped { parts.push("read-over-write split budget exhausted"); };
+    if hints.templateCapped { parts.push("forall template cap reached"); };
     if size(&parts) = 0 { return ""; };
     out = "validator limit: ";
     for i in 0..size(&parts) {
@@ -1030,11 +1027,12 @@ fn formatHintReasons(mask: Int) -> String ~ {
     return out;
 };
 
-fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, status: Int, block: Int, step: Int) -> String ~ {
+fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
     shown = shownFrameName(frameName);
-    bStr = String::fromInt(block);
-    sStr = String::fromInt(step);
-    if status = 2 {
+    if outcome is ValidationOutcome::Malformed {
+        uo = outcome as ValidationOutcome::Malformed;
+        bStr = String::fromInt(uo.block);
+        sStr = String::fromInt(uo.step);
         detail = "";
         if hasNote && noteText.startsWith("op:") && size(&noteText.bytes) > 3 {
             op = strSlice(noteText, 3, size(&noteText.bytes));
@@ -1043,12 +1041,20 @@ fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, s
         return "the program uses a feature the Tersus validator does not model yet: an operation in "
             .concat(frameName).concat(", block ").concat(&bStr).concat(", step ").concat(&sStr).concat(&detail);
     };
-    if status = 3 {
+    if outcome is ValidationOutcome::InvalidGraph {
         return "the program uses a feature the Tersus validator does not model yet: the control flow of ".concat(frameName);
     };
-    if !isUnprovedStatus(status) {
+    if outcome is ValidationOutcome::UncheckedCycle {
+        lf = outcome as ValidationOutcome::UncheckedCycle;
+        bStr = String::fromInt(lf.block);
         return "the program uses a feature the Tersus validator does not model yet: a loop of ".concat(frameName).concat(" at block ").concat(&bStr);
     };
+    if !(outcome is ValidationOutcome::Unproved) {
+        return "Validation succeeded";
+    };
+    unp = outcome as ValidationOutcome::Unproved;
+    bStr = String::fromInt(unp.block);
+    sStr = String::fromInt(unp.step);
 
     // Split raw note: ignore "op:..." on unproved status; split optional "\t<ctx>" context suffix.
     hasBody = false;
@@ -1067,7 +1073,7 @@ fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, s
         hasBody = true;
     };
 
-    limitText = if status >= 16 { formatHintReasons(status - 16) } else { "" };
+    limitText = formatHintReasons(unp.hints);
     suffix = "";
     if size(&ctxText.bytes) > 0 && size(&limitText.bytes) > 0 {
         suffix = " [".concat(&ctxText).concat("; ").concat(&limitText).concat("]");
@@ -1097,9 +1103,19 @@ fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, s
         .concat(&shown).concat(", block ").concat(&bStr).concat(", step ").concat(&sStr).concat(")").concat(&suffix);
 };
 
-fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &String, status: Int, block: Int, step: Int) -> String ~ {
-    if !isUnprovedStatus(status) && status != 2 {
-        return formatRefusalWithNote(false, "", frameName, status, block, step);
+fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
+    let block = 0 - 1;
+    let step = 0 - 1;
+    if outcome is ValidationOutcome::Unproved {
+        unp = outcome as ValidationOutcome::Unproved;
+        block = unp.block;
+        step = unp.step;
+    } else if outcome is ValidationOutcome::Malformed {
+        uo = outcome as ValidationOutcome::Malformed;
+        block = uo.block;
+        step = uo.step;
+    } else {
+        return formatRefusalWithNote(false, "", frameName, outcome);
     };
     passName = if mono { "pass validation-mono-note " } else { "pass validation-note " };
     bStr = String::fromInt(block);
@@ -1116,11 +1132,11 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
             tv = (tok.out as Option::Some).value;
             if size(&tv) = 2 && wordIs(&tv, 0, "NOTE") && quotedAt(&tv, 1) {
                 noteText = textAt(&tv, 1);
-                return formatRefusalWithNote(true, &noteText, frameName, status, block, step);
+                return formatRefusalWithNote(true, &noteText, frameName, outcome);
             };
         };
     };
-    return formatRefusalWithNote(false, "", frameName, status, block, step);
+    return formatRefusalWithNote(false, "", frameName, outcome);
 };
 
 fn runValidatorChunk(
@@ -1144,13 +1160,13 @@ fn runValidatorChunk(
     if !vRes.ok { return statusErr("could not run certified validator"); };
     verdict = parseValidatorVerdict(&vRes.stdout, &vRes.stderr);
     if !verdict.ok { return statusErr("Validation failed: ".concat(&verdict.error)); };
-    if !verdict.proved {
+    if !(verdict.outcome is ValidationOutcome::Valid) {
         if !fetchNote { return statusErr("Validation failed"); };
         fName = "<unknown>";
         if verdict.index >= 0 && verdict.index < size(chunk) {
             fName = get(chunk, verdict.index).name.clone();
         };
-        note = fetchFailureNote(e0, mono, viewMir, &fName, verdict.status, verdict.block, verdict.step);
+        note = fetchFailureNote(e0, mono, viewMir, &fName, verdict.outcome);
         return statusErr("Validation failed: ".concat(&note));
     };
 
@@ -1622,12 +1638,15 @@ fn hashDirTree(dir: &String, depth: Int) -> String ~ {
 fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -> ValInfo ~ {
     bad = ValInfo { ok: false, error: "", path: "", hash16: "" };
     libDir = joinPath(&tc.repoDir, "lib");
+    dataDir = joinPath(&libDir, "data");
+    dataValDir = joinPath(&dataDir, "validator");
     valDir = joinPath(&libDir, "validation");
     valEntry = joinPath(&valDir, "driver.tersus");
     if !isFile(&valEntry) {
         return ValInfo { error: "could not find validator source at ".concat(&valEntry), ..bad };
     };
     valSrcHash = hashDirTree(&valDir, 3);
+    dataValSrcHash = hashDirTree(&dataValDir, 3);
     stdSrcHash = hashDirTree(&tc.stdRoot, 4);
     f0H = sha256File(&tc.f0Path);
     e0H = sha256File(&tc.e0Path);
@@ -1635,7 +1654,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     if !f0H.ok || !e0H.ok || !rtH.ok {
         return ValInfo { error: "could not hash bootstrap artifacts for validator key", ..bad };
     };
-    keyInput = "val-v3\n".concat(&valSrcHash).concat("\n").concat(&stdSrcHash)
+    keyInput = "val-v4\n".concat(&valSrcHash).concat("\n").concat(&dataValSrcHash).concat("\n").concat(&stdSrcHash)
         .concat("\n").concat(&f0H.value).concat("\n").concat(&e0H.value).concat("\n").concat(&rtH.value);
     keySha = sha256String(&keyInput);
     key16 = strSlice(&keySha, 0, 16);
@@ -1649,7 +1668,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         certRd = readFileAll(&certPath);
         binSha = sha256File(&valBin);
         if certRd.ok && binSha.ok {
-            expectedPrefix = "checks-v3 ".concat(&binSha.value);
+            expectedPrefix = "checks-v4 ".concat(&binSha.value);
             if certRd.value.startsWith(&expectedPrefix) {
                 aud = auditElfPath(&valBin);
                 if aud.ok {
@@ -1660,11 +1679,11 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     };
 
     // 1. Build candidate validator from lib/validation/driver.tersus (erasing physical storage only).
-    let noRoots: List<PkgRoot> = [];
+    let valRoots: List<PkgRoot> = [PkgRoot { name: "data", path: dataDir.clone() }];
     valOpts = CaptureOpts {
         noPrelude: false,
         stdRoot: tc.stdRoot.clone(),
-        pkgRoots: noRoots,
+        pkgRoots: valRoots,
         catalog: ""
     };
     capVal = captureFileEntry(&valOpts, &valEntry);
@@ -1717,7 +1736,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     };
 
     // 3. Publish certificate + certified validator binary atomically.
-    certBody = "checks-v3 ".concat(&candSha.value).concat("\n");
+    certBody = "checks-v4 ".concat(&candSha.value).concat("\n");
     if !writeFileAtomic(&certPath, &certBody, 384) {
         du = unlinkPath(&candPath);
         return ValInfo { error: "could not write validator certificate", ..bad };

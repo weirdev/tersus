@@ -4,6 +4,7 @@ import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstStatement, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { Token };
+import data::validator::validator { ExecutionEnd, ExecutionStep, LoopTest, LoopVariantMode, LoopVariantTest, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, word, wordIs };
@@ -23,10 +24,11 @@ import mir::encode::sequencefacts { proofBuiltin };
 import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvLookup };
 import mir::encode::variants { variantRequirement };
 import mir::encode::wire {
-    BuildState, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, WireVal,
-    bindSplitLocal, checkStep, emptySplitEnv, fieldKey, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isFnConstTokens,
-    literalInt, localRef, namedFunction, operandAt, splitNameValue, splitNodeAt,
-    splitStatementAt, splitTermItems, splitTermView, step, termRef, validatorSymbol, wData, wInt, wList
+    BuildState, EncStep, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
+    fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
+    localRef, operandAt, relOfInt, splitNameValue, splitNodeAt, splitStatementAt, splitTermItems,
+    splitTermView, stripEncSteps, termRef, validatorSymbol
 };
 
 fn loopType(
@@ -48,12 +50,12 @@ fn compareRel(op: &String) -> Int ~ {
     return 0 - 1;
 };
 
-struct NormalRel { pub relation: Int, pub left: WireVal, pub right: WireVal };
+struct NormalRel { pub relation: ValidatorRelation, pub left: ValueRef, pub right: ValueRef };
 
-fn normalRelation(rel: Int, a: WireVal, b: WireVal) -> NormalRel ~ {
-    if rel = 4 { return NormalRel { relation: 2, left: b, right: a }; };
-    if rel = 5 { return NormalRel { relation: 3, left: b, right: a }; };
-    return NormalRel { relation: rel, left: a, right: b };
+fn normalRelation(rel: Int, a: ValueRef, b: ValueRef) -> NormalRel ~ {
+    if rel = 4 { return NormalRel { relation: ValidatorRelation::Less, left: b, right: a }; };
+    if rel = 5 { return NormalRel { relation: ValidatorRelation::AtMost, left: b, right: a }; };
+    return NormalRel { relation: relOfInt(rel), left: a, right: b };
 };
 
 fn terminationAt(base: &List<AstNode>, extra: &List<AstNode>, payloadId: Int) -> Option<AstTermination> ~ {
@@ -111,17 +113,17 @@ fn variantTestIn(block: &FullBlock, local: Int) -> VariantTest ~ {
     return VariantTest { found: true, object: sliceTokens(chosen, 3, 5), variant: textAt(chosen, 5) };
 };
 
-struct VariantTestInfo { pub found: Bool, pub object: WireVal, pub familyId: Int, pub constructorId: Int };
+struct VariantTestInfo { pub found: Bool, pub object: ValueRef, pub familyId: Int, pub constructorId: Int };
 
 fn noVariantTestInfo() -> VariantTestInfo ~ {
-    return VariantTestInfo { found: false, object: wInt(0), familyId: 0 - 1, constructorId: 0 - 1 };
+    return VariantTestInfo { found: false, object: termRef(0), familyId: 0 - 1, constructorId: 0 - 1 };
 };
 
-struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub value: WireVal, pub state: BuildState };
-struct ExprArgs { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub values: List<WireVal>, pub state: BuildState };
+struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
+struct ExprArgs { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub values: List<ValueRef>, pub state: BuildState };
 
 fn unmodeledExpr(extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
-    return ExprResult { ok: false, extra: extra, steps: [], value: wInt(0), state: state };
+    return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
 
 fn withInlineDepth(state: BuildState, depth: Int) -> BuildState ~ {
@@ -129,7 +131,7 @@ fn withInlineDepth(state: BuildState, depth: Int) -> BuildState ~ {
     return state;
 };
 
-fn factsResult(ok: Bool, extra: List<AstNode>, steps: List<WireVal>, state: BuildState) -> RuleState ~ {
+fn factsResult(ok: Bool, extra: List<AstNode>, steps: List<EncStep>, state: BuildState) -> RuleState ~ {
     return RuleState { ok: ok, extra: extra, steps: steps, state: state, env: emptySplitEnv(), nextLocal: 0 };
 };
 
@@ -166,7 +168,7 @@ fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<I
     return bindSplitLocal(SplitEnv { own: own, oldOwn: clone(baseEnv.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false }, "return", resultLocal);
 };
 
-fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<WireVal>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -211,29 +213,29 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
 };
 
-fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<WireVal>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
     fi = fnTableIndex(&penv.functions, callee);
     if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(true, extra, [], state); };
     return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fi), refs, resultLocal, extra, state);
 };
 
-fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnId: Int, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
     if !arg.ok { return arg; };
-    alloc = fresh(arg.state);
-    local = -1 - alloc.id;
-    apply = applyStep(local, fnId, [arg.value]);
+    alloc = freshLocal(arg.state);
+    local = alloc.id;
+    apply = applyStep(local, fnVal, [arg.value]);
     arg.steps.push(apply); p4t0 = mem::replace(&mut arg.steps, []); return ExprResult { ok: true, extra: arg.extra, steps: p4t0, value: localRef(local), state: alloc.state };
 };
 
 fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, field: &String, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
     if !arg.ok { return arg; };
-    key = fieldKey(&penv.storage, &arg.state, hasOwner, owner, field);
-    called = namedFunction(&key, arg.state);
-    alloc = fresh(called.state);
-    local = -1 - alloc.id;
-    apply = applyStep(local, called.id, [arg.value]);
+    sym = fieldSymbol(&penv.storage, &arg.state, hasOwner, owner, field);
+    called = internSymbol(sym, arg.state);
+    alloc = freshLocal(called.state);
+    local = alloc.id;
+    apply = applySymStep(local, called.id, [arg.value]);
     arg.steps.push(apply); p4t1 = mem::replace(&mut arg.steps, []); return ExprResult { ok: true, extra: arg.extra, steps: p4t1, value: localRef(local), state: alloc.state };
 };
 
@@ -289,7 +291,7 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
         if fExpr is AstExpression::Var {
             fname = splitNameValue(&penv.baseArena, &extra, (fExpr as AstExpression::Var).n);
             if fname = "size" && size(&args) = 1 {
-                return exprApply1(penv, env, -13, get(&args, 0), extra, state);
+                return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
             };
             lu = splitEnvLookup(&penv.sharedData, env, &fname);
             if lu.found && isFnConstTokens(&lu.value) {
@@ -307,11 +309,11 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
                 argSteps = argAcc.steps;
                 argValues = argAcc.values;
                 argState = argAcc.state;
-                sym = "call:".concat(validatorSymbol(&penv.checkToImpl, &callee));
-                named = namedFunction(&sym, argState);
-                alloc = fresh(named.state);
-                local = -1 - alloc.id;
-                apply = applyStep(local, named.id, clone(argValues));
+                sym = ValidatorSymbol::Call { name: validatorSymbol(&penv.checkToImpl, &callee) };
+                named = internSymbol(sym, argState);
+                alloc = freshLocal(named.state);
+                local = alloc.id;
+                apply = applySymStep(local, named.id, clone(argValues));
                 facts = exprProofCallFacts(penv, &callee, &argValues, local, argExtra, alloc.state);
                 if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
                 p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
@@ -325,24 +327,24 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
     if sym.value is AstBuiltin::Primitive {
         pop = (sym.value as AstBuiltin::Primitive).op;
         if pop is AstPrim::Size && size(&args) = 1 {
-            return exprApply1(penv, env, -13, get(&args, 0), extra, state);
+            return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
         };
         if (pop is AstPrim::DerefOf || pop is AstPrim::BorrowOf) && size(&args) = 1 {
             return exprOperand(penv, env, get(&args, 0), extra, state);
         };
         if size(&args) = 2 {
-            op = 0;
-            if pop is AstPrim::Plus { op = -1; }
-            else if pop is AstPrim::Minus { op = -2; }
-            else if pop is AstPrim::Times { op = -3; };
-            if op = 0 { return unmodeledExpr(extra, state); };
+            let opOpt: Option<ValidatorBuiltin> = Option::None;
+            if pop is AstPrim::Plus { opOpt = Option::Some { value: ValidatorBuiltin::Add }; }
+            else if pop is AstPrim::Minus { opOpt = Option::Some { value: ValidatorBuiltin::Sub }; }
+            else if pop is AstPrim::Times { opOpt = Option::Some { value: ValidatorBuiltin::Mul }; };
+            if opOpt is Option::None { return unmodeledExpr(extra, state); };
             left = exprOperand(penv, env, get(&args, 0), extra, state);
             if !left.ok { return left; };
             right = exprOperand(penv, env, get(&args, 1), left.extra, left.state);
             if !right.ok { return right; };
-            alloc = fresh(right.state);
-            local = -1 - alloc.id;
-            p4t4 = appendSteps(left.steps, &right.steps); p4t4.push(applyStep(local, op, [left.value, right.value])); steps = p4t4;
+            alloc = freshLocal(right.state);
+            local = alloc.id;
+            p4t4 = appendSteps(left.steps, &right.steps); p4t4.push(applyBuiltinStep(local, (opOpt as Option::Some).value, [left.value, right.value])); steps = p4t4;
             return ExprResult { ok: true, extra: right.extra, steps: steps, value: localRef(local), state: alloc.state };
         };
         return unmodeledExpr(extra, state);
@@ -729,7 +731,7 @@ fn expandDefinitions(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<
     return ExpandedClauses { ok: acc.ok, extra: acc.extra, clauses: acc.clauses };
 };
 
-struct InvariantAcc { pub ok: Bool, pub extra: List<AstNode>, pub checks: List<WireVal>, pub assumptions: List<WireVal>, pub state: BuildState };
+struct InvariantAcc { pub ok: Bool, pub extra: List<AstNode>, pub checks: List<EncStep>, pub assumptions: List<EncStep>, pub state: BuildState };
 
 fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: InvariantAcc) -> InvariantAcc ~ {
     if !acc.ok { return acc; };
@@ -785,18 +787,18 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: 
     chkSteps = checked.steps;
     chkVal = checked.value;
     chkState = checked.state;
-    if !(chkVal is WireVal::WData) || (chkVal as WireVal::WData).name != "ExecutionStep::Check" {
+    if !(chkVal.step is ExecutionStep::Check) {
         return InvariantAcc { ok: false, extra: chkExtra, checks: accChecks, assumptions: accAssumptions, state: chkState };
     };
-    fields = clone((chkVal as WireVal::WData).fields);
-    assumption = step("Assume", fields);
+    chk = chkVal.step as ExecutionStep::Check;
+    assumption = encStep(ExecutionStep::Assume { relation: chk.relation, left: chk.left, right: chk.right });
     notedCheck = maybeNotedProof(chkState.keepNotes, &penv.baseArena, &chkExtra, p, chkVal);
     checks = appendSteps(accChecks, &chkSteps); checks.push(notedCheck);
     assumptions = appendSteps(accAssumptions, &chkSteps); assumptions.push(assumption);
     return InvariantAcc { ok: true, extra: chkExtra, checks: checks, assumptions: assumptions, state: chkState };
 };
 
-struct OrTestsAcc { pub ok: Bool, pub values: List<WireVal>, pub state: BuildState };
+struct OrTestsAcc { pub ok: Bool, pub values: List<LoopTest>, pub state: BuildState };
 
 fn encodeOneOrTest(raw: &RawOrTest, acc: OrTestsAcc) -> OrTestsAcc ~ {
     if !acc.ok { return acc; };
@@ -805,11 +807,11 @@ fn encodeOneOrTest(raw: &RawOrTest, acc: OrTestsAcc) -> OrTestsAcc ~ {
     rref = operandAt(&raw.rightToks, 0, size(&raw.rightToks), lref.state);
     if !rref.ok { return OrTestsAcc { ok: false, values: acc.values, state: rref.state }; };
     nr = normalRelation(raw.relation, lref.refVal, rref.refVal);
-    item = wData("LoopTest", [wInt(nr.relation), nr.left, nr.right]);
+    item = LoopTest { relation: nr.relation, left: nr.left, right: nr.right };
     acc.values.push(item); p4t8 = mem::replace(&mut acc.values, []); return OrTestsAcc { ok: true, values: p4t8, state: rref.state };
 };
 
-struct GenVariantResult { pub ok: Bool, pub hasGenVariant: Bool, pub steps: List<WireVal>, pub refVal: WireVal, pub extra: List<AstNode>, pub state: BuildState };
+struct GenVariantResult { pub ok: Bool, pub hasGenVariant: Bool, pub steps: List<EncStep>, pub refVal: ValueRef, pub extra: List<AstNode>, pub state: BuildState };
 
 fn evalLoopGenVariant(
     penv: &ProgramEnv,
@@ -826,20 +828,20 @@ fn evalLoopGenVariant(
         if v is Option::None && !(umv.matched && allUpperStable(penv, &extra, loopEnv, assigned, umv.upperId)) {
             ev = exprOperand(penv, loopEnv, exprId, extra, state);
             if !ev.ok {
-                return GenVariantResult { ok: false, hasGenVariant: false, steps: [], refVal: wInt(0), extra: ev.extra, state: ev.state };
+                return GenVariantResult { ok: false, hasGenVariant: false, steps: [], refVal: termRef(0), extra: ev.extra, state: ev.state };
             };
             return GenVariantResult { ok: true, hasGenVariant: true, steps: ev.steps, refVal: ev.value, extra: ev.extra, state: ev.state };
         };
     };
-    return GenVariantResult { ok: true, hasGenVariant: false, steps: [], refVal: wInt(0), extra: extra, state: state };
+    return GenVariantResult { ok: true, hasGenVariant: false, steps: [], refVal: termRef(0), extra: extra, state: state };
 };
 
-struct VariantRefResult { pub ok: Bool, pub steps: List<WireVal>, pub refVal: WireVal, pub state: BuildState };
+struct VariantRefResult { pub ok: Bool, pub steps: List<EncStep>, pub refVal: ValueRef, pub state: BuildState };
 
 fn evalLoopVariantRef(
     hasGenVariant: Bool,
-    genRef: WireVal,
-    genSteps: List<WireVal>,
+    genRef: ValueRef,
+    genSteps: List<EncStep>,
     variantToks: &List<Token>,
     state: BuildState
 ) -> VariantRefResult ~ {
@@ -847,7 +849,7 @@ fn evalLoopVariantRef(
         return VariantRefResult { ok: true, steps: genSteps, refVal: genRef, state: state };
     };
     vr = operandAt(variantToks, 0, size(variantToks), state);
-    if !vr.ok { return VariantRefResult { ok: false, steps: [], refVal: wInt(0), state: vr.state }; };
+    if !vr.ok { return VariantRefResult { ok: false, steps: [], refVal: termRef(0), state: vr.state }; };
     return VariantRefResult { ok: true, steps: [], refVal: vr.refVal, state: vr.state };
 };
 
@@ -863,14 +865,14 @@ fn evalLoopUpper(
         return exprOperand(penv, loopEnv, upperExprId, extra, state);
     };
     uz = literalInt(0, state);
-    if !uz.ok { return ExprResult { ok: false, extra: extra, steps: [], value: wInt(0), state: uz.state }; };
+    if !uz.ok { return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), state: uz.state }; };
     return ExprResult { ok: true, extra: extra, steps: [], value: termRef(uz.id), state: uz.state };
 };
 
-struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub extraSteps: List<WireVal>, pub ending: WireVal, pub state: BuildState };
+struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub extraSteps: List<EncStep>, pub checkNotes: List<String>, pub ending: ExecutionEnd, pub state: BuildState };
 
 fn rejectedLoop(extra: List<AstNode>, state: BuildState) -> LoopEncoding ~ {
-    return LoopEncoding { ok: false, extra: extra, extraSteps: [], ending: wInt(0), state: state };
+    return LoopEncoding { ok: false, extra: extra, extraSteps: [], checkNotes: [], ending: ExecutionEnd::Unsupported, state: state };
 };
 
 fn encodeLoop(
@@ -885,8 +887,8 @@ fn encodeLoop(
     no: Int,
     dummyLocal: Int,
     rel: Int,
-    leftRef: WireVal,
-    rightRef: WireVal,
+    leftRef: ValueRef,
+    rightRef: ValueRef,
     variantInfo: VariantTestInfo,
     extra: List<AstNode>,
     withCondition: BuildState
@@ -923,7 +925,7 @@ fn encodeLoop(
     ex1 = gv.extra;
     st1 = gv.state;
 
-    mode = 0 - 1;
+    mode = LoopVariantMode::CountingDown;
     variantToks = [];
     variantLocal = dummyLocal;
     hasUpperExpr = false;
@@ -938,7 +940,7 @@ fn encodeLoop(
             if !lu.found { return rejectedLoop(ex1, st1); };
             loc = integerAt(&lu.value, 1);
             if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-            mode = 0;
+            mode = LoopVariantMode::CountingDown;
             variantToks = lu.value;
             variantLocal = (loc as Option::Some).value;
         } else {
@@ -948,13 +950,13 @@ fn encodeLoop(
                 if !lu.found { return rejectedLoop(ex1, st1); };
                 loc = integerAt(&lu.value, 1);
                 if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-                mode = 1;
+                mode = LoopVariantMode::CountingUp;
                 variantToks = lu.value;
                 variantLocal = (loc as Option::Some).value;
                 hasUpperExpr = true;
                 upperExprId = umv.upperId;
             } else {
-                mode = 0;
+                mode = LoopVariantMode::CountingDown;
                 variantToks = [word("const"), word("int"), intToken(0)];
                 variantLocal = dummyLocal;
             };
@@ -968,11 +970,11 @@ fn encodeLoop(
         if !lu.found { return rejectedLoop(ex1, st1); };
         loc = integerAt(&lu.value, 1);
         if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-        mode = 3;
+        mode = LoopVariantMode::StructuralParts;
         variantToks = lu.value;
         variantLocal = (loc as Option::Some).value;
     } else if termVal is AstTermination::MayDiverge {
-        mode = 2;
+        mode = LoopVariantMode::MayDiverge;
         variantToks = [word("const"), word("int"), intToken(0)];
         variantLocal = dummyLocal;
         isMayDiverge = true;
@@ -984,7 +986,8 @@ fn encodeLoop(
     if decl is Option::None { return rejectedLoop(ex1, st1); };
     declTy = (decl as Option::Some).value;
     isInt = size(&declTy) = 1 && wordIs(&declTy, 0, "int");
-    if !(mode >= 2 || isInt || hasGenVariant) { return rejectedLoop(ex1, st1); };
+    isNonCounting = mode is LoopVariantMode::MayDiverge || mode is LoopVariantMode::StructuralParts;
+    if !(isNonCounting || isInt || hasGenVariant) { return rejectedLoop(ex1, st1); };
     if !(hasGenVariant || !hasUpperExpr || allUpperStable(penv, &ex1, &spec.env, &assigned, upperExprId)) {
         return rejectedLoop(ex1, st1);
     };
@@ -1064,40 +1067,38 @@ fn encodeLoop(
         extraSteps.push(checkStep(2, clone(zeroRef), clone(zeroRef)));
     };
 
-    regionVals = [];
-    for r in &regionSorted { regionVals.push(wInt(r)); };
-    havocVals = [];
-    for h in &havocked { havocVals.push(wInt(h)); };
-
     effectiveMode = mode;
-    if hasGenVariant { effectiveMode = 0; };
-    vObj = localRef(dummyLocal);
-    vFam = 0 - 1;
-    vCtor = 0 - 1;
+    if hasGenVariant { effectiveMode = LoopVariantMode::CountingDown; };
+    let vTest: Option<LoopVariantTest> = Option::None;
     if variantInfo.found {
-        vObj = variantInfo.object;
-        vFam = variantInfo.familyId;
-        vCtor = variantInfo.constructorId;
+        vTest = Option::Some {
+            value: LoopVariantTest {
+                object: variantInfo.object,
+                family: variantInfo.familyId,
+                constructor: variantInfo.constructorId,
+            },
+        };
     };
 
-    ending = wData("ExecutionEnd::Loop", [
-        wInt(exitBlock),
-        wInt(yes),
-        wList(regionVals),
-        wList(invChecks),
-        wList(invAssumptions),
-        wList(havocVals),
-        wInt(norm.relation),
-        norm.left,
-        norm.right,
-        variantRef,
-        wInt(effectiveMode),
-        upperRef,
-        zeroRef,
-        vObj,
-        wInt(vFam),
-        wInt(vCtor),
-        wList(orAcc.values)
-    ]);
-    return LoopEncoding { ok: true, extra: invExtra, extraSteps: extraSteps, ending: ending, state: orAcc.state };
+    checkNotes = [];
+    for cs in &invChecks { checkNotes.push(clone(cs.note)); };
+
+    ending = ExecutionEnd::Loop {
+        exit: exitBlock,
+        body: yes,
+        region: regionSorted,
+        checks: stripEncSteps(&invChecks),
+        assumptions: stripEncSteps(&invAssumptions),
+        havoc: havocked,
+        relation: norm.relation,
+        left: norm.left,
+        right: norm.right,
+        variant: variantRef,
+        variantMode: effectiveMode,
+        variantOther: upperRef,
+        zero: zeroRef,
+        variantTest: vTest,
+        orTests: orAcc.values,
+    };
+    return LoopEncoding { ok: true, extra: invExtra, extraSteps: extraSteps, checkNotes: checkNotes, ending: ending, state: orAcc.state };
 };

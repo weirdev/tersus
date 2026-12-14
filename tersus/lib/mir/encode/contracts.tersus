@@ -4,17 +4,18 @@ import std::set::set { HashSet };
 import data::ast::ast { AstExpression, AstNode, AstProof, AstRule, AstStatement, AstStatements, AstValidation, AstValidations };
 import data::codec::codec { Token };
 import data::reader::reader { nameValue, transportNames };
+import data::validator::validator { ExecutionStep };
 import mir::full::full { FullFunction, FullProgram };
 import mir::full::records { EnvEntry, entryAt, envEnd, nodeAt, statementAt };
 import mir::full::tokens { integerAt, intToken, word, wordIs };
 import mir::pack::proofs { PackTerm };
 import mir::encode::notes { maybeNotedProof };
-import mir::encode::proofbuilders { mkApp, mkAssert, mkAtom, mkInt, mkPrimApp, mkProofList, mkRel };
+import mir::encode::proofbuilders { mkApp, mkAssert, mkInt, mkProofList, mkRel };
 import mir::encode::types { ProgramEnv, SharedEnvData, SuffixFnEntry, splitEnvHas, splitEnvLookup };
 import mir::encode::wire {
-    BuildState, ProofRule, SplitEnv, WireVal, assumeStep, bindSplitLocal, checkStep, emptyProofRule,
-    fresh, isFnConstTokens, ownSeenBefore, sourceSuffix, splitAddName, splitAddPayload, splitNameValue,
-    splitNodeAt, splitStatementAt, splitTermItems, splitTermView, step, wBool, wInt
+    BuildState, EncStep, ProofRule, SplitEnv, assignStep, assumeStep, bindSplitLocal, checkStep,
+    emptyProofRule, encStep, freshLocal, isFnConstTokens, ownSeenBefore, sourceSuffix, splitAddPayload,
+    splitNameValue, splitNodeAt, splitStatementAt, splitTermItems, splitTermView
 };
 import mir::encode::proofs { proofCheck, proofOperand, proofValue };
 import mir::encode::quantifiers { assumedForall, assumedImplies };
@@ -28,13 +29,13 @@ struct RuleRegistry {
 struct RuleState {
     pub ok: Bool,
     pub extra: List<AstNode>,
-    pub steps: List<WireVal>,
+    pub steps: List<EncStep>,
     pub state: BuildState,
     pub env: SplitEnv,
     pub nextLocal: Int
 };
 
-struct AssumedSteps { pub ok: Bool, pub steps: List<WireVal> };
+struct AssumedSteps { pub ok: Bool, pub steps: List<EncStep> };
 struct ValidationsList { pub ok: Bool, pub items: List<Int> };
 struct SubstNode { pub ok: Bool, pub extra: List<AstNode>, pub id: Int };
 struct SubstList { pub ok: Bool, pub extra: List<AstNode>, pub items: List<Int>, pub changed: Bool };
@@ -42,9 +43,9 @@ struct SubstMapResult { pub ok: Bool, pub extra: List<AstNode>, pub subst: HashM
 struct InstantiateResult { pub ok: Bool, pub extra: List<AstNode>, pub clauses: List<Int> };
 struct RuleCollectAcc { pub ok: Bool, pub rules: HashMap<String, ProofRule>, pub seen: HashSet<String> };
 struct ContractAcc { pub ok: Bool, pub ruleState: RuleState, pub subst: HashMap<String, Int> };
-struct ContractDefsAcc { pub ok: Bool, pub extra: List<AstNode>, pub subst: HashMap<String, Int>, pub steps: List<WireVal>, pub state: BuildState };
+struct ContractDefsAcc { pub ok: Bool, pub extra: List<AstNode>, pub subst: HashMap<String, Int>, pub steps: List<EncStep>, pub state: BuildState };
 
-fn appendSteps(out: List<WireVal>, more: &List<WireVal>) -> List<WireVal> ~ {
+fn appendSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
     for s in more { out.push(clone(s)); };
     return out;
 };
@@ -161,57 +162,6 @@ fn collectRulesInFunction(arena: &List<AstNode>, fnValue: &FullFunction, acc: Ru
     return acc;
 };
 
-fn addEqToLtPlus1(base: &List<AstNode>, reg: RuleRegistry) -> RuleRegistry ~ {
-    ltPlusName = "eqToLtPlus1";
-    if reg.rules.contains(&ltPlusName) { return reg; };
-    x1 = mkAtom(base, reg.extra, "x");
-    one = mkInt(base, x1.extra, 1);
-    plus = mkPrimApp(base, one.extra, "Plus", [x1.id, one.id]);
-    defName = splitAddName(base, plus.extra, "xPlusOne");
-    defClause = splitAddPayload(base, defName.extra, AstNode::Validation { value: AstValidation::AssignProofVar { n: defName.id, e: plus.id } });
-    x2 = mkAtom(base, defClause.extra, "x");
-    xpo = mkAtom(base, x2.extra, "xPlusOne");
-    lt = mkRel(base, xpo.extra, 2, x2.id, xpo.id);
-    assertClause = mkAssert(base, lt.extra, lt.id);
-    nextRules = reg.rules; nextRules.insert(ltPlusName, ProofRule {
-        params: ["x"],
-        ins: [],
-        outs: [defClause.id, assertClause.id],
-        hasBody: false,
-        body: []
-    });
-    return RuleRegistry { ok: true, extra: assertClause.extra, rules: nextRules };
-};
-
-fn addEqToGtZero(base: &List<AstNode>, reg: RuleRegistry) -> RuleRegistry ~ {
-    gtZeroName = "eqToGtZero";
-    if reg.rules.contains(&gtZeroName) { return reg; };
-    x1 = mkAtom(base, reg.extra, "x");
-    gtz = splitAddPayload(base, x1.extra, AstNode::Rule { value: AstRule::CheckGtZero { p: x1.id } });
-    in1 = splitAddPayload(base, gtz.extra, AstNode::Validation { value: AstValidation::Rewrite { r: gtz.id } });
-    x2 = mkAtom(base, in1.extra, "x");
-    z1 = mkInt(base, x2.extra, 0);
-    gt1 = mkRel(base, z1.extra, 3, x2.id, z1.id);
-    in2 = mkAssert(base, gt1.extra, gt1.id);
-    x3 = mkAtom(base, in2.extra, "x");
-    z2 = mkInt(base, x3.extra, 0);
-    gt2 = mkRel(base, z2.extra, 3, x3.id, z2.id);
-    out1 = mkAssert(base, gt2.extra, gt2.id);
-    nextRules = reg.rules; nextRules.insert(gtZeroName, ProofRule {
-        params: ["x"],
-        ins: [in1.id, in2.id],
-        outs: [out1.id],
-        hasBody: false,
-        body: []
-    });
-    return RuleRegistry { ok: true, extra: out1.extra, rules: nextRules };
-};
-
-fn addStdRules(base: &List<AstNode>, extra: List<AstNode>, rules: HashMap<String, ProofRule>) -> RuleRegistry ~ {
-    step1 = addEqToLtPlus1(base, RuleRegistry { ok: true, extra: extra, rules: rules });
-    return addEqToGtZero(base, step1);
-};
-
 fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
     let initRules: HashMap<String, ProofRule> = HashMap::new();
     let initSeen: HashSet<String> = HashSet::new();
@@ -222,7 +172,7 @@ fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
         acc = collectRulesInFunction(&prog.arena, fnValue, acc);
         if !acc.ok { return RuleRegistry { ok: false, extra: [], rules: acc.rules }; };
     };
-    return addStdRules(&prog.arena, [], acc.rules);
+    return RuleRegistry { ok: true, extra: [], rules: acc.rules };
 };
 
 fn exprToProofItem(base: &List<AstNode>, id: Int, acc: SubstList) -> SubstList ~ {
@@ -484,17 +434,17 @@ fn instantiate(base: &List<AstNode>, extra: List<AstNode>, subst: &HashMap<Strin
     return acc;
 };
 
-fn isKeptStep(name: &String) -> Bool ~ {
-    return name = "ExecutionStep::ApplyFresh"
-        || name = "ExecutionStep::Assume"
-        || name = "ExecutionStep::Havoc"
-        || name = "ExecutionStep::Assign"
-        || name = "ExecutionStep::AssumeForall"
-        || name = "ExecutionStep::Set"
-        || name = "ExecutionStep::Push"
-        || name = "ExecutionStep::Pop"
-        || name = "ExecutionStep::Last"
-        || name = "ExecutionStep::NewArray";
+fn isKeptStep(s: &ExecutionStep) -> Bool ~ {
+    return s is ExecutionStep::ApplyFresh
+        || s is ExecutionStep::Assume
+        || s is ExecutionStep::Havoc
+        || s is ExecutionStep::Assign
+        || s is ExecutionStep::AssumeForall
+        || s is ExecutionStep::Set
+        || s is ExecutionStep::Push
+        || s is ExecutionStep::Pop
+        || s is ExecutionStep::Last
+        || s is ExecutionStep::NewArray;
 };
 
 fn countSuffixBucket(own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>) -> Int ~ {
@@ -564,27 +514,26 @@ fn callsFunction(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I
     return false;
 };
 
-fn assumedSteps(out: List<WireVal>, prefix: &List<WireVal>, check: &WireVal, allowVariant: Bool, keepAllPrefix: Bool) -> AssumedSteps ~ {
+fn assumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncStep, allowVariant: Bool, keepAllPrefix: Bool) -> AssumedSteps ~ {
     if keepAllPrefix {
         out = appendSteps(out, prefix);
     } else {
         for part in prefix {
-            if !(part is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
-            data = part as WireVal::WData;
-            if isKeptStep(&data.name) { out.push(clone(part)); }
-            else if data.name != "ExecutionStep::Check" && data.name != "ExecutionStep::RequireVariant" {
+            if isKeptStep(&part.step) { out.push(clone(part)); }
+            else if !(part.step is ExecutionStep::Check) && !(part.step is ExecutionStep::RequireVariant) {
                 return AssumedSteps { ok: false, steps: out };
             };
         };
     };
-    if !(check is WireVal::WData) { return AssumedSteps { ok: false, steps: out }; };
-    data = check as WireVal::WData;
-    if allowVariant && data.name = "ExecutionStep::RequireVariant" {
-        p4t7 = clone(data.fields); p4t7.push(wBool(true)); fields = p4t7;
-        p4t8 = out; p4t8.push(step("AssumeVariant", fields)); return AssumedSteps { ok: true, steps: p4t8 };
+    if allowVariant && check.step is ExecutionStep::RequireVariant {
+        rv = check.step as ExecutionStep::RequireVariant;
+        p4t8 = out; p4t8.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true })); return AssumedSteps { ok: true, steps: p4t8 };
     };
-    if data.name != "ExecutionStep::Check" { return AssumedSteps { ok: false, steps: out }; };
-    p4t9 = out; p4t9.push(step("Assume", clone(data.fields))); return AssumedSteps { ok: true, steps: p4t9 };
+    if check.step is ExecutionStep::Check {
+        c = check.step as ExecutionStep::Check;
+        p4t9 = out; p4t9.push(encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right })); return AssumedSteps { ok: true, steps: p4t9 };
+    };
+    return AssumedSteps { ok: false, steps: out };
 };
 
 fn ruleAssertionNoted(penv: &ProgramEnv, assumeMode: Bool, proofId: Int, noteProofId: Int, input: RuleState) -> RuleState ~ {
@@ -637,10 +586,11 @@ fn ruleDefinition(penv: &ProgramEnv, nameId: Int, exprId: Int, input: RuleState)
     name = splitNameValue(&penv.baseArena, &converted.extra, nameId);
     rhs = proofOperand(penv, converted.extra, &inEnv, converted.id, inState);
     if !rhs.ok { return RuleState { ok: false, extra: rhs.extra, steps: inSteps, state: rhs.state, env: inEnv, nextLocal: inNextLocal }; };
-    local = inNextLocal;
-    p4t11 = appendSteps(inSteps, &rhs.steps); p4t11.push(step("Assign", [wInt(local), rhs.value])); steps = p4t11;
+    saved = freshLocal(rhs.state);
+    local = saved.id;
+    p4t11 = appendSteps(inSteps, &rhs.steps); p4t11.push(assignStep(local, rhs.value)); steps = p4t11;
     return RuleState {
-        ok: true, extra: rhs.extra, steps: steps, state: rhs.state, nextLocal: local + 1,
+        ok: true, extra: rhs.extra, steps: steps, state: saved.state, nextLocal: inNextLocal,
         env: bindSplitLocal(inEnv, name, local)
     };
 };
@@ -915,13 +865,10 @@ fn genericClauses(penv: &ProgramEnv, assumeMode: Bool, clauses: &List<Int>, inpu
     return input;
 };
 
-fn appendTermSteps(out: List<WireVal>, more: &List<WireVal>) -> List<WireVal> ~ {
+fn appendTermSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
     for part in more {
-        if part is WireVal::WData {
-            data = part as WireVal::WData;
-            if data.name = "ExecutionStep::ApplyFresh" || data.name = "ExecutionStep::Assign" {
-                out.push(clone(part));
-            };
+        if part.step is ExecutionStep::ApplyFresh || part.step is ExecutionStep::Assign {
+            out.push(clone(part));
         };
     };
     return out;
@@ -957,12 +904,12 @@ fn defineContractClause(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, cla
     resExtra = res.extra;
     resSteps = res.steps;
     resVal = res.value;
-    saved = fresh(res.state);
-    local = -1 - saved.id;
+    saved = freshLocal(res.state);
+    local = saved.id;
     prefixSteps = accSteps;
     if keepChecks { prefixSteps = appendSteps(prefixSteps, &resSteps); }
     else { prefixSteps = appendTermSteps(prefixSteps, &resSteps); };
-    steps = prefixSteps; steps.push(step("Assign", [wInt(local), resVal]));
+    steps = prefixSteps; steps.push(assignStep(local, resVal));
     st = saved.state;
     st.exports.insert(varName, [word("copy"), intToken(local)]);
     return ContractDefsAcc {
@@ -971,7 +918,7 @@ fn defineContractClause(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, cla
     };
 };
 
-fn defineContractClauses(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, clauses: &List<Int>, extra: List<AstNode>, steps: List<WireVal>, state: BuildState) -> ContractDefsAcc ~ {
+fn defineContractClauses(penv: &ProgramEnv, keepChecks: Bool, env: &SplitEnv, clauses: &List<Int>, extra: List<AstNode>, steps: List<EncStep>, state: BuildState) -> ContractDefsAcc ~ {
     let emptySubst: HashMap<String, Int> = HashMap::new();
     defs = ContractDefsAcc { ok: true, extra: extra, subst: emptySubst, steps: steps, state: state };
     for clauseId in clauses {

@@ -1,35 +1,36 @@
 import data::ast::ast { AstNode };
+import data::validator::validator { ExecutionStep, ForallTemplate, TemplateRelation };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { word, intToken };
 import mir::encode::proofs { forallFactSteps, proofCheck, proofValue };
 import mir::encode::sequencefacts { addFreeNames, binaryProof, indexedRead };
 import mir::encode::types { ProgramEnv, SharedEnvData, splitEnvLookup };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, SplitEnv, WireVal, fresh, isFnConstTokens,
-    splitImpliesParts, splitNameValue, splitTermItems, step, wData, wInt, wList
+    ArenaStepsResult, BuildState, EncStep, SplitEnv, assignStep, encStep, fresh, freshLocal,
+    isFnConstTokens, splitImpliesParts, splitNameValue, splitTermItems
 };
 import mir::encode::templatenodes { TemplateStep, templateStart, addTemplateStep, templateRelation };
 
-struct Capture { pub ok: Bool, pub state: BuildState, pub env: List<EnvEntry>, pub steps: List<WireVal> };
+struct Capture { pub ok: Bool, pub state: BuildState, pub env: List<EnvEntry>, pub steps: List<EncStep> };
 
 fn copyFreeName(penv: &ProgramEnv, env: &SplitEnv, name: &String, acc: Capture) -> Capture ~ {
     lu = splitEnvLookup(&penv.sharedData, env, name);
     if !lu.found { return Capture { ok: false, ..acc }; };
     value = proofValue(&lu.value, acc.state);
     if !value.ok { return Capture { ok: false, state: value.state, ..acc }; };
-    allocated = fresh(value.state);
-    local = -1 - allocated.id;
+    allocated = freshLocal(value.state);
+    local = allocated.id;
     binding = EnvEntry { name: clone(name), value: [word("copy"), intToken(local)] };
-    copied = step("Assign", [wInt(local), value.value]);
+    copied = assignStep(local, value.value);
     acc.env.push(binding); p4t0 = mem::replace(&mut acc.env, []); acc.steps.push(copied); p4t1 = mem::replace(&mut acc.steps, []); return Capture { ok: true, env: p4t0, steps: p4t1, state: allocated.state };
 };
 
-struct Relations { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<WireVal>, pub checks: List<WireVal> };
+struct Relations { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildState, pub steps: List<EncStep>, pub checks: List<EncStep> };
 
 fn addRelation(penv: &ProgramEnv, env: &SplitEnv, id: Int, acc: Relations) -> Relations ~ {
     result = proofCheck(penv, acc.extra, env, id, acc.state);
     if !result.ok { return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks }; };
-    if !(result.value is WireVal::WData) || (result.value as WireVal::WData).name != "ExecutionStep::Check" {
+    if !(result.value.step is ExecutionStep::Check) {
         return Relations { ok: false, extra: result.extra, state: result.state, steps: acc.steps, checks: acc.checks };
     };
     steps = acc.steps;
@@ -123,8 +124,8 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
         capture = copyFreeName(penv, env, key, capture);
         if !capture.ok { return unsupportedTemplate(extra, capture.state); };
     };
-    allocated = fresh(capture.state);
-    marker = -1 - allocated.id;
+    allocated = freshLocal(capture.state);
+    marker = allocated.id;
     bound = buildForallBoundEnv(penv, env, hasBinder, index, marker, &capture.env);
     checked = Relations { ok: true, extra: extra, state: allocated.state, steps: [], checks: [] };
     for id in guardIds {
@@ -136,14 +137,14 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
     return finishForall(result.extra, marker, capture.steps, &result.checks, &result.steps, result.state);
 };
 
-struct TemplateGuards { pub current: TemplateStep, pub guards: List<WireVal> };
+struct TemplateGuards { pub current: TemplateStep, pub guards: List<TemplateRelation> };
 
-fn putGuard(acc: TemplateGuards, check: &WireVal) -> TemplateGuards ~ {
+fn putGuard(acc: TemplateGuards, check: &EncStep) -> TemplateGuards ~ {
     relation = templateRelation(acc.current.state, check);
     acc.guards.push(relation.value); p4t3 = mem::replace(&mut acc.guards, []); return TemplateGuards { current: TemplateStep { ok: relation.ok, state: relation.state }, guards: p4t3 };
 };
 
-fn finishForall(extra: List<AstNode>, marker: Int, copies: List<WireVal>, checks: &List<WireVal>, apps: &List<WireVal>, state: BuildState) -> TemplateAttempt ~ {
+fn finishForall(extra: List<AstNode>, marker: Int, copies: List<EncStep>, checks: &List<EncStep>, apps: &List<EncStep>, state: BuildState) -> TemplateAttempt ~ {
     nodes = TemplateStep { ok: true, state: templateStart(marker) };
     for s in apps {
         nodes = addTemplateStep(nodes.state, s);
@@ -161,7 +162,7 @@ fn finishForall(extra: List<AstNode>, marker: Int, copies: List<WireVal>, checks
     body = templateRelation(guards.current.state, get(checks, count - 1));
     if !body.ok { return unsupportedTemplate(extra, state); };
     allocated = fresh(state);
-    template = wData("ForallTemplate", [wInt(allocated.id), wList(body.state.nodes), wList(guards.guards), body.value]);
-    p4t4 = copies; p4t4.push(step("AssumeForall", [template])); result = ArenaStepsResult { ok: true, extra: extra, steps: p4t4, state: allocated.state };
+    template = ForallTemplate { id: allocated.id, nodes: body.state.nodes, guards: guards.guards, body: body.value };
+    p4t4 = copies; p4t4.push(encStep(ExecutionStep::AssumeForall { template: template })); result = ArenaStepsResult { ok: true, extra: extra, steps: p4t4, state: allocated.state };
     return TemplateAttempt { omitted: false, result: result };
 };

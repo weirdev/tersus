@@ -1757,9 +1757,9 @@ Primitive rewrite rules:
 - `rewrite checkGtZero <proof>`: validates and inserts `<proof> > 0` when that proof is already entailed or when the proof term has a concrete positive integer value.
 - `rewrite checkRel <relation>`: validates and inserts a relation such as `i < size(l)` when it is already entailed or when both sides have concrete values and the relation holds between them. It fails otherwise. `get`'s contract uses it.
 
-The standard library also provides trusted axiom rules:
+The standard library (`std::core::types`, re-exported by `std::prelude`) also provides ordinary proved `proof` rules:
 
-- `rewrite eqToLtPlus1 <proof>`: assumes the argument is less than itself plus one.
+- `rewrite eqToLtPlus1 <proof>`: proves that the argument is less than itself plus one.
 - `rewrite eqToGtZero <proof>`: exports the argument as greater than zero after its input contract validates through `checkGtZero`.
 
 Unknown rule names parse as user rewrites and fail during validation if no matching rule has been defined.

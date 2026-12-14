@@ -1,44 +1,31 @@
+import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import mir::encode::wire { WireVal, step, termRef, wData, wInt, wList };
+import data::validator::validator { ApplicationTerm, ExecutionEnd, ExecutionStep, ValidatorBuiltin, ValidatorFn, ValueRef, isBuiltinFn };
+import mir::encode::wire { EncBlock, EncStep, encStep, termRef };
 
-struct LiteralFact { pub result: Int, pub symbol: Int, pub args: List<Int> };
+struct LiteralFact { pub result: Int, pub function: ValidatorFn, pub args: List<Int> };
 impl Clone for LiteralFact { };
 
-fn indexLiteralApp(index: HashMap<Int, List<LiteralFact>>, app: &WireVal) -> HashMap<Int, List<LiteralFact>> ~ {
-    if !(app is WireVal::WData) { return index; };
-    data = app as WireVal::WData;
-    if data.name != "ApplicationTerm" || size(&data.fields) != 3 { return index; };
-    result = get(&data.fields, 0);
-    symbol = get(&data.fields, 1);
-    args = get(&data.fields, 2);
-    if !(result is WireVal::WInt) || !(symbol is WireVal::WInt) || !(args is WireVal::WList) { return index; };
-    id = (result as WireVal::WInt).n;
-    fnId = (symbol as WireVal::WInt).n;
-    fields = args as WireVal::WList;
-    ids = [];
-    for item in &fields.items {
-        if !(item is WireVal::WInt) { return index; };
-        ids.push((item as WireVal::WInt).n);
+fn indexLiteralApp(index: HashMap<Int, List<LiteralFact>>, app: &ApplicationTerm) -> HashMap<Int, List<LiteralFact>> ~ {
+    owner = app.id;
+    if !isBuiltinFn(app.function, ValidatorBuiltin::ListLit) && !isBuiltinFn(app.function, ValidatorBuiltin::ArrayLit) {
+        if size(&app.arguments) = 0 { return index; };
+        owner = get(&app.arguments, 0);
     };
-    owner = id;
-    if fnId != -12 && fnId != -15 {
-        if size(&ids) = 0 { return index; };
-        owner = get(&ids, 0);
-    };
-    fact = LiteralFact { result: id, symbol: fnId, args: ids };
+    fact = LiteralFact { result: app.id, function: app.function, args: clone(app.arguments) };
     facts = index.lookup(&owner, []);
     p4t0 = facts; p4t0.push(fact); index.insert(owner, p4t0);
     return index;
 };
 
-fn indexLiteralApps(apps: &List<WireVal>) -> HashMap<Int, List<LiteralFact>> ~ {
+fn indexLiteralApps(apps: &List<ApplicationTerm>) -> HashMap<Int, List<LiteralFact>> ~ {
     let index: HashMap<Int, List<LiteralFact>> = HashMap::new();
     for app in apps { index = indexLiteralApp(index, app); };
     return index;
 };
 
-struct LiteralPrefix { pub seen: HashSet<Int>, pub steps: List<WireVal> };
+struct LiteralPrefix { pub seen: HashSet<Int>, pub steps: List<EncStep> };
 
 fn visitLiteral(index: &HashMap<Int, List<LiteralFact>>, term: Int, prefix: LiteralPrefix) -> LiteralPrefix ~ {
     if prefix.seen.contains(&term) || !index.contains(&term) { return prefix; };
@@ -47,59 +34,147 @@ fn visitLiteral(index: &HashMap<Int, List<LiteralFact>>, term: Int, prefix: Lite
     for fact in &facts {
         refs = [];
         for arg in &fact.args { refs.push(termRef(arg)); };
-        literal = step("Literal", [wInt(fact.result), wInt(fact.symbol), wList(refs)]);
+        literal = encStep(ExecutionStep::Literal { result: fact.result, function: fact.function, arguments: refs });
         prefix.steps.push(literal);
     };
     for fact in &facts {
-        if fact.symbol = -12 || fact.symbol = -15 {
+        if isBuiltinFn(fact.function, ValidatorBuiltin::ListLit) || isBuiltinFn(fact.function, ValidatorBuiltin::ArrayLit) {
             for child in &fact.args { prefix = visitLiteral(index, child, prefix); };
         };
     };
     return prefix;
 };
 
-fn visitLiteralRefs(index: &HashMap<Int, List<LiteralFact>>, value: &WireVal, prefix: LiteralPrefix) -> LiteralPrefix ~ {
-    if value is WireVal::WData {
-        record = value as WireVal::WData;
-        if record.name = "ValueRef::Term" && size(&record.fields) = 1 {
-            id = get(&record.fields, 0);
-            if id is WireVal::WInt { return visitLiteral(index, (id as WireVal::WInt).n, prefix); };
-        };
-        for child in &record.fields { prefix = visitLiteralRefs(index, child, prefix); };
-        return prefix;
-    };
-    if value is WireVal::WList {
-        list = value as WireVal::WList;
-        for child in &list.items { prefix = visitLiteralRefs(index, child, prefix); };
+fn visitLiteralRef(index: &HashMap<Int, List<LiteralFact>>, r: ValueRef, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    if r is ValueRef::Term {
+        return visitLiteral(index, (r as ValueRef::Term).term, prefix);
     };
     return prefix;
 };
 
-fn blockLiteralFacts(index: &HashMap<Int, List<LiteralFact>>, steps: &List<WireVal>, ending: &WireVal) -> List<WireVal> ~ {
+fn visitLiteralRefList(index: &HashMap<Int, List<LiteralFact>>, refs: &List<ValueRef>, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    for r in refs { prefix = visitLiteralRef(index, r, prefix); };
+    return prefix;
+};
+
+fn visitLiteralStep(index: &HashMap<Int, List<LiteralFact>>, s: &ExecutionStep, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    if s is ExecutionStep::Assign { return visitLiteralRef(index, (s as ExecutionStep::Assign).value, prefix); };
+    if s is ExecutionStep::Apply {
+        ap = s as ExecutionStep::Apply;
+        return visitLiteralRefList(index, &ap.arguments, prefix);
+    };
+    if s is ExecutionStep::ApplyFresh {
+        af = s as ExecutionStep::ApplyFresh;
+        return visitLiteralRefList(index, &af.arguments, prefix);
+    };
+    if s is ExecutionStep::Literal {
+        lit = s as ExecutionStep::Literal;
+        return visitLiteralRefList(index, &lit.arguments, prefix);
+    };
+    if s is ExecutionStep::Push {
+        p = s as ExecutionStep::Push;
+        prefix = visitLiteralRef(index, p.list, prefix);
+        prefix = visitLiteralRef(index, p.value, prefix);
+        return visitLiteralRef(index, p.zero, prefix);
+    };
+    if s is ExecutionStep::Last {
+        l = s as ExecutionStep::Last;
+        prefix = visitLiteralRef(index, l.list, prefix);
+        return visitLiteralRef(index, l.zero, prefix);
+    };
+    if s is ExecutionStep::Set {
+        st = s as ExecutionStep::Set;
+        prefix = visitLiteralRef(index, st.list, prefix);
+        prefix = visitLiteralRef(index, st.index, prefix);
+        return visitLiteralRef(index, st.value, prefix);
+    };
+    if s is ExecutionStep::Pop { return visitLiteralRef(index, (s as ExecutionStep::Pop).list, prefix); };
+    if s is ExecutionStep::NewArray {
+        na = s as ExecutionStep::NewArray;
+        prefix = visitLiteralRef(index, na.length, prefix);
+        return visitLiteralRef(index, na.value, prefix);
+    };
+    if s is ExecutionStep::RequireDefined { return visitLiteralRef(index, (s as ExecutionStep::RequireDefined).value, prefix); };
+    if s is ExecutionStep::Check {
+        c = s as ExecutionStep::Check;
+        prefix = visitLiteralRef(index, c.left, prefix);
+        return visitLiteralRef(index, c.right, prefix);
+    };
+    if s is ExecutionStep::Assume {
+        a = s as ExecutionStep::Assume;
+        prefix = visitLiteralRef(index, a.left, prefix);
+        return visitLiteralRef(index, a.right, prefix);
+    };
+    if s is ExecutionStep::AssumeVariant { return visitLiteralRef(index, (s as ExecutionStep::AssumeVariant).object, prefix); };
+    if s is ExecutionStep::RequireVariant { return visitLiteralRef(index, (s as ExecutionStep::RequireVariant).object, prefix); };
+    if s is ExecutionStep::CheckWithin {
+        cw = s as ExecutionStep::CheckWithin;
+        prefix = visitLiteralRef(index, cw.inner, prefix);
+        return visitLiteralRef(index, cw.outer, prefix);
+    };
+    if s is ExecutionStep::AssumeForall {
+        af = s as ExecutionStep::AssumeForall;
+        for nd in &af.template.nodes { prefix = visitLiteralRef(index, nd.value, prefix); };
+        return prefix;
+    };
+    if s is ExecutionStep::Scoped {
+        sc = s as ExecutionStep::Scoped;
+        for sub in &sc.steps { prefix = visitLiteralStep(index, sub, prefix); };
+        return prefix;
+    };
+    return prefix;
+};
+
+fn visitLiteralEnd(index: &HashMap<Int, List<LiteralFact>>, e: &ExecutionEnd, prefix: LiteralPrefix) -> LiteralPrefix ~ {
+    if e is ExecutionEnd::Branch {
+        b = e as ExecutionEnd::Branch;
+        for s in &b.yesSteps { prefix = visitLiteralStep(index, s, prefix); };
+        for s in &b.noSteps { prefix = visitLiteralStep(index, s, prefix); };
+        return prefix;
+    };
+    if e is ExecutionEnd::BooleanBranch {
+        bb = e as ExecutionEnd::BooleanBranch;
+        prefix = visitLiteralRef(index, bb.value, prefix);
+        prefix = visitLiteralRef(index, bb.trueValue, prefix);
+        return visitLiteralRef(index, bb.falseValue, prefix);
+    };
+    if e is ExecutionEnd::Loop {
+        lp = e as ExecutionEnd::Loop;
+        for s in &lp.checks { prefix = visitLiteralStep(index, s, prefix); };
+        for s in &lp.assumptions { prefix = visitLiteralStep(index, s, prefix); };
+        prefix = visitLiteralRef(index, lp.left, prefix);
+        prefix = visitLiteralRef(index, lp.right, prefix);
+        prefix = visitLiteralRef(index, lp.variant, prefix);
+        prefix = visitLiteralRef(index, lp.variantOther, prefix);
+        prefix = visitLiteralRef(index, lp.zero, prefix);
+        if lp.variantTest is Option::Some {
+            prefix = visitLiteralRef(index, (lp.variantTest as Option::Some).value.object, prefix);
+        };
+        for ot in &lp.orTests {
+            prefix = visitLiteralRef(index, ot.left, prefix);
+            prefix = visitLiteralRef(index, ot.right, prefix);
+        };
+        return prefix;
+    };
+    return prefix;
+};
+
+fn blockLiteralFacts(index: &HashMap<Int, List<LiteralFact>>, steps: &List<EncStep>, ending: &ExecutionEnd) -> List<EncStep> ~ {
     prefix = LiteralPrefix { seen: HashSet::new(), steps: [] };
-    for s in steps { prefix = visitLiteralRefs(index, s, prefix); };
-    prefix = visitLiteralRefs(index, ending, prefix);
+    for s in steps { prefix = visitLiteralStep(index, &s.step, prefix); };
+    prefix = visitLiteralEnd(index, ending, prefix);
     return prefix.steps;
 };
 
-struct LiteralBlockSet { pub ok: Bool, pub blocks: List<WireVal> };
+struct LiteralBlockSet { pub ok: Bool, pub blocks: List<EncBlock> };
 
-fn placeBlockLiterals(blocks: &List<WireVal>, apps: &List<WireVal>) -> LiteralBlockSet ~ {
-    // A literal's applications are all allocated on its first use, so the completed index also serves earlier blocks.
+fn placeBlockLiterals(blocks: &List<EncBlock>, apps: &List<ApplicationTerm>) -> LiteralBlockSet ~ {
     index = indexLiteralApps(apps);
     out = [];
     for block in blocks {
-        if !(block is WireVal::WData) { return LiteralBlockSet { ok: false, blocks: [] }; };
-        data = block as WireVal::WData;
-        if data.name != "ExecutionBlock" || size(&data.fields) != 3 { return LiteralBlockSet { ok: false, blocks: [] }; };
-        id = get(&data.fields, 0);
-        body = get(&data.fields, 1);
-        ending = get(&data.fields, 2);
-        if !(body is WireVal::WList) { return LiteralBlockSet { ok: false, blocks: [] }; };
-        bodyList = body as WireVal::WList;
-        steps = blockLiteralFacts(&index, &bodyList.items, ending);
-        for s in &bodyList.items { steps.push(clone(s)); };
-        out.push(wData("ExecutionBlock", [clone(id), wList(steps), clone(ending)]));
+        steps = blockLiteralFacts(&index, &block.steps, &block.end);
+        for s in &block.steps { steps.push(clone(s)); };
+        out.push(EncBlock { id: block.id, steps: steps, loopCheckNotes: clone(block.loopCheckNotes), end: clone(block.end) });
     };
     return LiteralBlockSet { ok: true, blocks: out };
 };

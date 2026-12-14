@@ -2,8 +2,9 @@ import validation::context { analyzeContext, integerValue };
 import validation::differences { canonicalDifferences, canonicalHasDifference };
 import validation::evaluation { addSumOrders, builtinFacts };
 import validation::execution { assumeBooleanFact, assumeRelation, existingApplication, localGoal };
-import validation::joins { constantTermWithValue, freshBelow };
-import validation::model { ApplicationTerm, BlockedGuard, ClosedFacts, DisequalityFact, DoneKey, ExecutionState, ForallTemplate, IntegerLookup, NodeTerms, RoundResult, SatInstance, SatWork, Saturation, SplitResult, StateTerm, TermRelation, ValidatorContext, ValueLookup };
+import validation::joins { constantTermWithValue, freshAlloc };
+import data::validator::validator { ApplicationTerm, DisequalityFact, ExecutionState, ForallTemplate, TemplateNodeKind, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, fnBuiltin, isBuiltinFn };
+import validation::model { BlockedGuard, ClosedFacts, DoneKey, IntegerLookup, NodeTerms, RoundResult, SatInstance, SatWork, Saturation, SplitResult, StateTerm, TermRelation, ValueLookup };
 import validation::relations { boolAt, containsValue, emptyIntMap, equalityRepresentatives, intAt, representativeOf };
 import validation::state { booleanCheck, resolveValue };
 import validation::validation { entailsGoal, indexFacts, noFactIndex };
@@ -38,14 +39,13 @@ fn keyDone(keys: &List<DoneKey>, closed: &ClosedFacts, kind: Int, owner: Int, in
     return false;
 };
 
-// Whether each node of a template is made of its index
 fn templateDepends(template: &ForallTemplate) -> List<Bool> {
     result = [];
     for nodePosition in 0..size(template.nodes) {
         node = get(template.nodes, nodePosition);
         d = false;
-        if node.kind = 0 { d = true; };
-        if node.kind = 2 {
+        if node.kind is TemplateNodeKind::Index { d = true; };
+        if node.kind is TemplateNodeKind::Call {
             for aPosition in 0..size(node.arguments) {
                 a = get(node.arguments, aPosition);
                 if a >= 0 && a < size(result) { if get(result, a) { d = true; }; };
@@ -56,22 +56,24 @@ fn templateDepends(template: &ForallTemplate) -> List<Bool> {
     return result;
 };
 
-fn applicationTerm(given: &ExecutionState, function: Int, args: List<Int>, next: Int) -> StateTerm {
+fn applicationTerm(given: &ExecutionState, function: ValidatorFn, args: List<Int>, alloc: TermAllocator) -> StateTerm {
     state = clone(given);
     existing = existingApplication(state.context, function, args);
     if existing is ValueLookup::Found {
-        return StateTerm { state: state, term: (existing as ValueLookup::Found).term, created: false, next: next };
+        return StateTerm { state: state, term: (existing as ValueLookup::Found).term, created: false, alloc: alloc };
     };
+    next = alloc.nextTerm;
+    nextAlloc = TermAllocator { hostLimit: alloc.hostLimit, nextTerm: next + 1 };
     apps = clone(state.context.applications); apps.push(ApplicationTerm { id: next, function: function, arguments: clone(args) });
     withApp = ValidatorContext { applications: apps, ..clone(state.context) };
     facts = indexFacts(noFactIndex(), withApp);
     context = builtinFacts(withApp, facts, function, next, args);
-    return StateTerm { state: ExecutionState { context: context, ..state }, term: next, created: true, next: next - 1 };
+    return StateTerm { state: ExecutionState { context: context, ..state }, term: next, created: true, alloc: nextAlloc };
 };
 
-fn templateTerms(state: &ExecutionState, template: &ForallTemplate, index: Int, given: &List<Int>, depends: &List<Bool>, dependent: Bool, next: Int, births: &HashMap<Int, Int>, generation: Int) -> NodeTerms {
+fn templateTerms(state: &ExecutionState, template: &ForallTemplate, index: Int, given: &List<Int>, depends: &List<Bool>, dependent: Bool, alloc: TermAllocator, births: &HashMap<Int, Int>, generation: Int) -> NodeTerms {
     current = clone(state);
-    counter = next;
+    counter = alloc;
     born = clone(births);
     terms = [];
     found = true;
@@ -79,34 +81,33 @@ fn templateTerms(state: &ExecutionState, template: &ForallTemplate, index: Int, 
         node = get(template.nodes, i);
         term = 0;
         if boolAt(depends, i, false) = dependent {
-            if node.kind = 0 { term = index; };
-            if node.kind = 1 {
+            if node.kind is TemplateNodeKind::Index { term = index; };
+            if node.kind is TemplateNodeKind::Value {
                 v = resolveValue(current, node.value);
                 if v is ValueLookup::Found { term = (v as ValueLookup::Found).term; } else { found = false; };
             };
-            if node.kind = 2 && found {
+            if (node.kind is TemplateNodeKind::Call) && found {
                 args = [];
                 for a in node.arguments { if a >= 0 && a < size(terms) { args.push(get(terms, a)); } else { found = false; }; };
                 if found {
                     made = applicationTerm(current, node.function, args, counter);
                     current = made.state;
-                    counter = made.next;
+                    counter = made.alloc;
                     term = made.term;
                     if made.created { born.insert(term, generation); };
                 };
             };
         } else {
-            // (the free pass leaves the dependent nodes for the index's pass)
             if dependent {
                 if i < size(given) { term = get(given, i); } else { found = false; };
             };
         };
         terms.push(term);
     };
-    return NodeTerms { state: current, terms: terms, found: found, next: counter, births: born };
+    return NodeTerms { state: current, terms: terms, found: found, alloc: counter, births: born };
 };
 
-fn saturationRound(given: &Saturation, floor: Int) -> RoundResult {
+fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
     state = clone(given.state);
     births = clone(given.births);
     done = clone(given.done);
@@ -115,22 +116,20 @@ fn saturationRound(given: &Saturation, floor: Int) -> RoundResult {
     writes = [];
     for appPosition in 0..size(state.context.applications) {
         app = get(state.context.applications, appPosition);
-        if app.function = -14 && size(app.arguments) = 2 {
+        if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
             if generationOf(births, get(app.arguments, 1)) <= 1 { gets.push(clone(app)); };
         };
-        if app.function = -17 && size(app.arguments) = 3 { writes.push(clone(app)); };
-        if app.function = -16 && size(app.arguments) = 2 { writes.push(clone(app)); };
+        if isBuiltinFn(app.function, ValidatorBuiltin::Set) && size(app.arguments) = 3 { writes.push(clone(app)); };
+        if isBuiltinFn(app.function, ValidatorBuiltin::Push) && size(app.arguments) = 2 { writes.push(clone(app)); };
     };
     pending = noDoneKeys();
     instances = [];
-    nextTerm = freshBelow(state, floor);
-    sat = SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm };
+    alloc = freshAlloc(state, alloc0);
+    sat = SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
     sat = saturateTemplates(sat, start, gets, writes, done);
     sat = saturateRangeFacts(sat, start, gets, writes, done);
     sat = saturateFrames(sat, start, gets, writes, done);
-    SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm } = sat;
-    // (a guard is asked of the closure of the facts alone, as a solver would:
-    // the slower heuristics of entailsGoal are for the goal)
+    SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
     closed = clone(start);
     context = clone(state.context);
     accepted = 0;
@@ -138,7 +137,7 @@ fn saturationRound(given: &Saturation, floor: Int) -> RoundResult {
     for instPosition in 0..size(instances) {
         inst = get(instances, instPosition);
         failing = 0;
-        missing = TermRelation { relation: 0, left: 0, right: 0 };
+        missing = TermRelation { relation: ValidatorRelation::Equal, left: 0, right: 0 };
         for grPosition in 0..size(inst.guards) {
             gr = get(inst.guards, grPosition);
             if failing < 2 {
@@ -147,7 +146,7 @@ fn saturationRound(given: &Saturation, floor: Int) -> RoundResult {
         };
         if failing = 0 {
             context = assumeRelation(context, inst.body.relation, inst.body.left, inst.body.right);
-            if inst.body.relation = 0 {
+            if inst.body.relation is ValidatorRelation::Equal {
                 facts = indexFacts(noFactIndex(), context);
                 context = assumeBooleanFact(context, facts, inst.body.left, inst.body.right);
             };
@@ -161,7 +160,7 @@ fn saturationRound(given: &Saturation, floor: Int) -> RoundResult {
         };
     };
     after = closedFacts(context);
-    next = Saturation { state: ExecutionState { context: context, ..state }, births: births, done: done, blocked: blocked, closed: [after] };
+    next = Saturation { state: ExecutionState { context: context, alloc: alloc, ..state }, births: births, done: done, blocked: blocked, closed: [after] };
     return RoundResult { saturation: next, accepted: accepted };
 };
 
@@ -175,7 +174,7 @@ fn templateUsesIndex(template: &ForallTemplate, depends: &List<Bool>) -> Bool {
 };
 
 fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {
-    SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm } = sat;
+    SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
     templates = clone(state.templates);
     count = size(templates);
     matchedTemplates = 0;
@@ -183,10 +182,10 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
         if matchedTemplates < 32 && size(instances) < 240 {
             template = clone(get(templates, count - 1 - back));
             depends = templateDepends(template);
-            free = templateTerms(state, template, 0, [], depends, false, nextTerm, births, 0);
+            free = templateTerms(state, template, 0, [], depends, false, alloc, births, 0);
             freeTerms = clone(free.terms);
             freeFound = free.found;
-            nextTerm = free.next;
+            alloc = free.alloc;
             state = free.state;
             births = free.births;
             if freeFound {
@@ -205,11 +204,11 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
                     templateMatched = false;
                     for i in 0..size(template.nodes) {
                         node = get(template.nodes, i);
-                        if node.kind = 2 && node.function = -14 && size(node.arguments) = 2 {
+                        if (node.kind is TemplateNodeKind::Call) && isBuiltinFn(node.function, ValidatorBuiltin::Get) && size(node.arguments) = 2 {
                             listNode = get(node.arguments, 0);
                             indexNode = get(node.arguments, 1);
                             indexIsTheIndex = false;
-                            if indexNode >= 0 && indexNode < size(template.nodes) { indexIsTheIndex = get(template.nodes, indexNode).kind = 0; };
+                            if indexNode >= 0 && indexNode < size(template.nodes) { indexIsTheIndex = get(template.nodes, indexNode).kind is TemplateNodeKind::Index; };
                             if indexIsTheIndex && boolAt(depends, listNode, true) = false {
                                 lt = intAt(freeTerms, listNode, 0);
                                 for gPosition in 0..size(gets) {
@@ -222,10 +221,10 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
                                         if keyDone(done, start, 0, template.id, k) = false && keyDone(pending, start, 0, template.id, k) = false {
                                             pending.push(DoneKey { kind: 0, owner: template.id, index: k });
                                             generation = generationOf(births, k) + 1;
-                                            made = templateTerms(state, template, k, freeTerms, depends, true, nextTerm, births, generation);
+                                            made = templateTerms(state, template, k, freeTerms, depends, true, alloc, births, generation);
                                             madeTerms = clone(made.terms);
                                             madeFound = made.found;
-                                            nextTerm = made.next;
+                                            alloc = made.alloc;
                                             state = made.state;
                                             births = made.births;
                                             if madeFound {
@@ -247,15 +246,13 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
             };
         };
     };
-    return SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm };
+    return SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
 };
 
 fn saturateRangeFacts(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {
-    SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm } = sat;
-    // (a fact that two lists agree over a range, get(a, base + j) = get(b, j)
-    // for lo <= j < hi, is used at the reads of either list like a forall)
+    SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
     for fact in state.context.applications {
-        if fact.function = -30 && size(fact.arguments) = 5 {
+        if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 {
             fa = get(fact.arguments, 0);
             fb = get(fact.arguments, 1);
             lo = get(fact.arguments, 2);
@@ -275,15 +272,14 @@ fn saturateRangeFacts(sat: SatWork, start: &ClosedFacts, gets: &List<Application
                         if keyDone(done, start, 2 + side, fact.id, k) = false && keyDone(pending, start, 2 + side, fact.id, k) = false {
                             pending.push(DoneKey { kind: 2 + side, owner: fact.id, index: k });
                             generation = generationOf(births, k) + 1;
-                            // (the index in the other list, and the index of the range)
                             otherIndex = k;
                             rangeIndex = k;
                             if baseZero = false {
-                                function = -1;
-                                if side = 1 { function = -2; };
-                                shifted = applicationTerm(state, function, [k, base], nextTerm);
+                                function = fnBuiltin(ValidatorBuiltin::Add);
+                                if side = 1 { function = fnBuiltin(ValidatorBuiltin::Sub); };
+                                shifted = applicationTerm(state, function, [k, base], alloc);
                                 if shifted.created { births.insert(shifted.term, generation); };
-                                nextTerm = shifted.next;
+                                alloc = shifted.alloc;
                                 if side = 0 { otherIndex = shifted.term; } else { rangeIndex = shifted.term; otherIndex = shifted.term; };
                                 state = shifted.state;
                                 if shifted.created {
@@ -297,26 +293,24 @@ fn saturateRangeFacts(sat: SatWork, start: &ClosedFacts, gets: &List<Application
                             };
                             otherList = fa;
                             if side = 1 { otherList = fb; };
-                            read = applicationTerm(state, -14, [otherList, otherIndex], nextTerm);
+                            read = applicationTerm(state, fnBuiltin(ValidatorBuiltin::Get), [otherList, otherIndex], alloc);
                             readTerm = read.term;
                             if read.created { births.insert(readTerm, generation); };
-                            nextTerm = read.next;
+                            alloc = read.alloc;
                             state = read.state;
-                            guards = [TermRelation { relation: 3, left: lo, right: rangeIndex }, TermRelation { relation: 2, left: rangeIndex, right: hi }];
-                            instances.push(SatInstance { key: DoneKey { kind: 2 + side, owner: fact.id, index: k }, guards: guards, body: TermRelation { relation: 0, left: g.id, right: readTerm } });
+                            guards = [TermRelation { relation: ValidatorRelation::AtMost, left: lo, right: rangeIndex }, TermRelation { relation: ValidatorRelation::Less, left: rangeIndex, right: hi }];
+                            instances.push(SatInstance { key: DoneKey { kind: 2 + side, owner: fact.id, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: g.id, right: readTerm } });
                         };
                     };
                 };
             };
         };
     };
-    return SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm };
+    return SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
 };
 
 fn saturateFrames(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {
-    SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm } = sat;
-    // (the frames: a read of set(l, p, v) at k is the read of l at k when
-    // 0 <= k < size(l) and k != p; of push(l, x), when 0 <= k < size(l))
+    SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
     zero = constantTermWithValue(state.context, 0);
     if zero is ValueLookup::Found {
         z = (zero as ValueLookup::Found).term;
@@ -332,28 +326,26 @@ fn saturateFrames(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm
                         pending.push(DoneKey { kind: 1, owner: w.id, index: k });
                         inner = intAt(w.arguments, 0, 0);
                         generation = generationOf(births, k) + 1;
-                        sized = applicationTerm(state, -13, [inner], nextTerm);
+                        sized = applicationTerm(state, fnBuiltin(ValidatorBuiltin::Size), [inner], alloc);
                         sizeTerm = sized.term;
                         if sized.created { births.insert(sizeTerm, generation); };
-                        sizedNext = sized.next;
-                        read = applicationTerm(sized.state, -14, [inner, k], sizedNext);
+                        sizedAlloc = sized.alloc;
+                        read = applicationTerm(sized.state, fnBuiltin(ValidatorBuiltin::Get), [inner, k], sizedAlloc);
                         readTerm = read.term;
                         if read.created { births.insert(readTerm, generation); };
-                        nextTerm = read.next;
+                        alloc = read.alloc;
                         state = read.state;
-                        guards = [TermRelation { relation: 3, left: z, right: k }, TermRelation { relation: 2, left: k, right: sizeTerm }];
-                        if w.function = -17 { guards.push(TermRelation { relation: 1, left: k, right: intAt(w.arguments, 1, 0) }); };
-                        instances.push(SatInstance { key: DoneKey { kind: 1, owner: w.id, index: k }, guards: guards, body: TermRelation { relation: 0, left: g.id, right: readTerm } });
+                        guards = [TermRelation { relation: ValidatorRelation::AtMost, left: z, right: k }, TermRelation { relation: ValidatorRelation::Less, left: k, right: sizeTerm }];
+                        if isBuiltinFn(w.function, ValidatorBuiltin::Set) { guards.push(TermRelation { relation: ValidatorRelation::Different, left: k, right: intAt(w.arguments, 1, 0) }); };
+                        instances.push(SatInstance { key: DoneKey { kind: 1, owner: w.id, index: k }, guards: guards, body: TermRelation { relation: ValidatorRelation::Equal, left: g.id, right: readTerm } });
                     };
                 };
             };
         };
     };
-    return SatWork { state: state, births: births, pending: pending, instances: instances, nextTerm: nextTerm };
+    return SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
 };
 
-// The closure of a context's facts, with its classes and its differences
-// between them made once, for the many questions a saturation round asks
 fn closedFacts(context: &ValidatorContext) -> ClosedFacts {
     analysis = analyzeContext(context);
     reps = equalityRepresentatives(analysis.equalities);
@@ -373,14 +365,14 @@ fn closedDifference(closed: &ClosedFacts, left: Int, right: Int, bound: Int) -> 
     return canonicalHasDifference(closed.edges, representativeOf(closed.reps, left), representativeOf(closed.reps, right), &b);
 };
 
-fn closedHolds(closed: &ClosedFacts, relation: Int, left: Int, right: Int) -> Bool {
+fn closedHolds(closed: &ClosedFacts, relation: ValidatorRelation, left: Int, right: Int) -> Bool {
     if closed.contradictory { return true; };
-    if relation = 0 {
+    if relation is ValidatorRelation::Equal {
         if sameClass(closed, left, right) { return true; };
         if closedDifference(closed, left, right, 0) { return closedDifference(closed, right, left, 0); };
         return false;
     };
-    if relation = 1 {
+    if relation is ValidatorRelation::Different {
         if closedDifference(closed, left, right, -1) { return true; };
         if closedDifference(closed, right, left, -1) { return true; };
         l = representativeOf(closed.reps, left);
@@ -392,31 +384,31 @@ fn closedHolds(closed: &ClosedFacts, relation: Int, left: Int, right: Int) -> Bo
         };
         return false;
     };
-    if relation = 2 { return closedDifference(closed, left, right, -1); };
+    if relation is ValidatorRelation::Less { return closedDifference(closed, left, right, -1); };
     return closedDifference(closed, left, right, 0);
 };
 
-// A case's context with the instances of the path's foralls that hold in it
-fn withInstances(state: &ExecutionState, context: ValidatorContext, floor: Int) -> ValidatorContext {
+fn withInstances(state: &ExecutionState, context: ValidatorContext, alloc: TermAllocator) -> ValidatorContext {
     if size(state.templates) = 0 { return context; };
-    saturated = saturate(Saturation { state: ExecutionState { context: context, ..clone(state) }, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, floor);
+    saturated = saturate(Saturation { state: ExecutionState { context: context, ..clone(state) }, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, alloc);
     return saturated.state.context;
 };
 
-fn saturate(given: &Saturation, floor: Int) -> Saturation {
+fn saturate(given: &Saturation, alloc: TermAllocator) -> Saturation {
     current = clone(given);
+    curAlloc = alloc;
     going = true;
     for round in 0..12 {
         if going {
-            outcome = saturationRound(current, floor);
+            outcome = saturationRound(current, curAlloc);
             current = outcome.saturation;
+            curAlloc = current.state.alloc;
             if outcome.accepted = 0 { going = false; };
         };
     };
     return current;
 };
 
-// The indexes of the reads a goal is made of, four levels down
 fn goalReadIndexes(context: &ValidatorContext, closed: &ClosedFacts, left: Int, right: Int) -> List<Int> {
     near = [left, right];
     indexes = [];
@@ -432,7 +424,7 @@ fn goalReadIndexes(context: &ValidatorContext, closed: &ClosedFacts, left: Int, 
                 };
                 if isNear {
                     for a in app.arguments { if containsValue(grown, a) = false { grown.push(a); }; };
-                    if app.function = -14 && size(app.arguments) = 2 {
+                    if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
                         if containsValue(indexes, get(app.arguments, 1)) = false { indexes.push(get(app.arguments, 1)); };
                     };
                 };
@@ -443,12 +435,10 @@ fn goalReadIndexes(context: &ValidatorContext, closed: &ClosedFacts, left: Int, 
     return indexes;
 };
 
-// relation(left, right) holds of the saturation, or of each case of a guard
-// that blocked an instance (one guard a level, those at the indexes the goal
-// reads first), within a depth and a budget of saturations
-fn proveBySaturation(given: &Saturation, relation: Int, left: Int, right: Int, depth: Int, budget: Int, splits: &List<BlockedGuard>, floor: Int) -> SplitResult [{ affirm depth >= 0; }] [{ }] shrinks depth {
+fn proveBySaturation(given: &Saturation, relation: ValidatorRelation, left: Int, right: Int, depth: Int, budget: Int, splits: &List<BlockedGuard>, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 0; }] [{ }] shrinks depth {
     if budget <= 0 { return SplitResult { holds: false, used: 0 }; };
-    saturated = saturate(given, floor);
+    saturated = saturate(given, alloc);
+    nextAlloc = saturated.state.alloc;
     used = 1;
     closed = knownClosure(saturated);
     if closed.contradictory { return SplitResult { holds: true, used: used }; };
@@ -477,10 +467,9 @@ fn proveBySaturation(given: &Saturation, relation: Int, left: Int, right: Int, d
         };
     };
     if chosen < 0 { chosen = firstFresh; };
-    // (where no case is left to split, the goal is asked with every heuristic)
     if chosen < 0 || depth <= 0 {
         if entailsGoal(saturated.state.context, localGoal(relation, left, right)) { return SplitResult { holds: true, used: used }; };
-        if relation <= 1 {
+        if (relation is ValidatorRelation::Equal) || (relation is ValidatorRelation::Different) {
             if booleanCheck(saturated.state.context, relation, left, right) { return SplitResult { holds: true, used: used }; };
         };
         return SplitResult { holds: false, used: used };
@@ -488,10 +477,13 @@ fn proveBySaturation(given: &Saturation, relation: Int, left: Int, right: Int, d
     if chosen >= size(saturated.blocked) { return SplitResult { holds: false, used: used }; };
     guard = clone(get(saturated.blocked, chosen));
     cases = [];
-    if guard.relation = 1 {
-        cases.push(TermRelation { relation: 0, left: guard.left, right: guard.right }); cases.push(TermRelation { relation: 1, left: guard.left, right: guard.right });
+    if guard.relation is ValidatorRelation::Different {
+        cases.push(TermRelation { relation: ValidatorRelation::Equal, left: guard.left, right: guard.right });
+        cases.push(TermRelation { relation: ValidatorRelation::Different, left: guard.left, right: guard.right });
     } else {
-        cases.push(TermRelation { relation: 2, left: guard.left, right: guard.right }); cases.push(TermRelation { relation: 0, left: guard.left, right: guard.right }); cases.push(TermRelation { relation: 2, left: guard.right, right: guard.left });
+        cases.push(TermRelation { relation: ValidatorRelation::Less, left: guard.left, right: guard.right });
+        cases.push(TermRelation { relation: ValidatorRelation::Equal, left: guard.left, right: guard.right });
+        cases.push(TermRelation { relation: ValidatorRelation::Less, left: guard.right, right: guard.left });
     };
     deeperSplits = clone(splits); deeperSplits.push(clone(guard));
     allHold = true;
@@ -499,12 +491,12 @@ fn proveBySaturation(given: &Saturation, relation: Int, left: Int, right: Int, d
         c = get(cases, cPosition);
         if allHold {
             caseContext = assumeRelation(clone(saturated.state.context), c.relation, c.left, c.right);
-            if c.relation = 0 {
+            if c.relation is ValidatorRelation::Equal {
                 facts = indexFacts(noFactIndex(), caseContext);
                 caseContext = assumeBooleanFact(caseContext, facts, c.left, c.right);
             };
             caseSat = Saturation { state: ExecutionState { context: caseContext, ..clone(saturated.state) }, births: clone(saturated.births), done: clone(saturated.done), blocked: noBlocked(), closed: noClosed() };
-            r = proveBySaturation(caseSat, relation, left, right, depth - 1, budget - used, deeperSplits, floor);
+            r = proveBySaturation(caseSat, relation, left, right, depth - 1, budget - used, deeperSplits, nextAlloc);
             used = used + r.used;
             if r.holds = false { allHold = false; };
         };

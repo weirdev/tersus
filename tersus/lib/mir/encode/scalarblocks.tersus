@@ -5,6 +5,10 @@ import data::ast::ast { AstNode, AstValidation };
 import data::codec::codec { Token, IntKind, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp };
 import data::meta::meta { FnKind };
 import data::defs::defs { defImplNameForCheckNameMap };
+import data::validator::validator {
+    ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
+    emptyValidatorContext, fnBuiltin, fnSymbol, isComparisonBuiltin
+};
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, word, wordIs };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
@@ -45,18 +49,24 @@ import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, bui
 import mir::instances::names { instanceNameAt };
 import mir::encode::variants { variantFamily, variantPredicate };
 import mir::encode::wire {
-    ArenaStepsResult, BuildState, FnInfo, FnTable, LoopInfo, ProofRule, RefResult, SplitEnv, StepsResult, StorageInfo, WireVal,
-    assumeStep, buildFnTable, checkStep, contextWithApps, emptyBuild, fresh, isModelBoxName, isModelSequenceName, literalBigInt, literalInt,
-    localRef, namedFunction, operandAt, parseFnInfo, protocolStorageOf,
-    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, step, termRef, wData, wInt, wList
+    ArenaStepsResult, BuildState, EncBlock, EncStep, FnInfo, FnTable, LoopInfo, ProofRule, RefResult,
+    SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps,
+    emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, isModelBoxName, isModelSequenceName,
+    literalBigInt, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
+    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, termRef
 };
 
-fn blockWire(id: Int, steps: List<WireVal>, ending: WireVal) -> WireVal ~ {
-    return wData("ExecutionBlock", [wInt(id), wList(steps), ending]);
+fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock ~ {
+    return EncBlock { id: id, steps: steps, loopCheckNotes: [], end: ending };
 };
 
-fn blockJump(target: Int) -> WireVal ~ {
-    return wData("ExecutionEnd::Jump", [wInt(target)]);
+fn blockWireLoop(id: Int, steps: List<EncStep>, checkNotes: List<String>, ending: ExecutionEnd) -> EncBlock ~ {
+    return EncBlock { id: id, steps: steps, loopCheckNotes: checkNotes, end: ending };
+};
+
+fn blockJump(target: Int) -> ExecutionEnd ~ {
+    return ExecutionEnd::Jump { target: target };
 };
 
 fn narrowOpRange(op: &String) -> WordRange ~ {
@@ -69,57 +79,62 @@ fn narrowOpRange(op: &String) -> WordRange ~ {
     return WordRange { isWord: false, low: 0, high: 0 };
 };
 
-fn binarySymbol(op: &String) -> Int ~ {
-    if op = "add" { return -1; };
-    if op = "sub" { return -2; };
-    if op = "mul" { return -3; };
-    if op = "div" { return -4; };
-    if op = "mod" { return -5; };
-    if op = "eq" { return -6; };
-    if op = "noteq" { return -7; };
-    if op = "lt" { return -8; };
-    if op = "lteq" { return -9; };
-    if op = "gt" { return -10; };
-    if op = "gteq" { return -11; };
-    return 0;
+fn binarySymbol(op: &String) -> Option<ValidatorBuiltin> ~ {
+    if op = "add" { return Option::Some { value: ValidatorBuiltin::Add }; };
+    if op = "sub" { return Option::Some { value: ValidatorBuiltin::Sub }; };
+    if op = "mul" { return Option::Some { value: ValidatorBuiltin::Mul }; };
+    if op = "div" { return Option::Some { value: ValidatorBuiltin::Div }; };
+    if op = "mod" { return Option::Some { value: ValidatorBuiltin::Mod }; };
+    if op = "eq" { return Option::Some { value: ValidatorBuiltin::Eq }; };
+    if op = "noteq" { return Option::Some { value: ValidatorBuiltin::Neq }; };
+    if op = "lt" { return Option::Some { value: ValidatorBuiltin::Lt }; };
+    if op = "lteq" { return Option::Some { value: ValidatorBuiltin::Le }; };
+    if op = "gt" { return Option::Some { value: ValidatorBuiltin::Gt }; };
+    if op = "gteq" { return Option::Some { value: ValidatorBuiltin::Ge }; };
+    return Option::None;
 };
 
-struct BinaryResult { pub ok: Bool, pub steps: List<WireVal>, pub state: BuildState, pub isCompare: Bool, pub rel: Int, pub leftLocal: Int, pub rightLocal: Int };
+fn isCompareBuiltin(op: ValidatorBuiltin) -> Bool ~ {
+    return isComparisonBuiltin(op);
+};
 
-fn badBinary(steps: List<WireVal>, state: BuildState) -> BinaryResult ~ {
+struct BinaryResult { pub ok: Bool, pub steps: List<EncStep>, pub state: BuildState, pub isCompare: Bool, pub rel: Int, pub leftLocal: Int, pub rightLocal: Int };
+
+fn badBinary(steps: List<EncStep>, state: BuildState) -> BinaryResult ~ {
     return BinaryResult { ok: false, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
 
 fn binaryAssignment(dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
     op = textAt(row, 3);
-    symbol = binarySymbol(&op);
+    symOpt = binarySymbol(&op);
     middle = operandEnd(row, 4);
     end = operandEnd(row, middle);
-    if symbol = 0 || end != size(row) || !validOperand(row, 4, middle) || !validOperand(row, middle, end) {
+    if symOpt is Option::None || end != size(row) || !validOperand(row, 4, middle) || !validOperand(row, middle, end) {
         return badBinary(acc.steps, acc.state);
     };
+    symbol = (symOpt as Option::Some).value;
     lhs = operandAt(row, 4, middle, acc.state);
     if !lhs.ok { return badBinary(acc.steps, lhs.state); };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return badBinary(acc.steps, rhs.state); };
-    if symbol <= -6 {
-        left = fresh(rhs.state);
-        right = fresh(left.state);
-        leftLocal = -1 - left.id;
-        rightLocal = -1 - right.id;
-        acc.steps.push(step("Assign", [wInt(leftLocal), clone(lhs.refVal)])); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
-        steps.push(step("Assign", [wInt(rightLocal), clone(rhs.refVal)]));
-        steps.push(applyStep(dest, symbol, [lhs.refVal, rhs.refVal]));
+    if isCompareBuiltin(symbol) {
+        left = freshLocal(rhs.state);
+        right = freshLocal(left.state);
+        leftLocal = left.id;
+        rightLocal = right.id;
+        acc.steps.push(assignStep(leftLocal, lhs.refVal)); p4t0 = mem::replace(&mut acc.steps, []); steps = p4t0;
+        steps.push(assignStep(rightLocal, rhs.refVal));
+        steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal]));
         return BinaryResult { ok: true, steps: steps, state: right.state, isCompare: true, rel: compareRel(&op), leftLocal: leftLocal, rightLocal: rightLocal };
     };
-    if symbol = -4 || symbol = -5 {
+    if symbol is ValidatorBuiltin::Div || symbol is ValidatorBuiltin::Mod {
         zero = literalInt(0, rhs.state);
         if !zero.ok { return badBinary(acc.steps, zero.state); };
-        acc.steps.push(checkStep(1, clone(rhs.refVal), termRef(zero.id))); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
-        steps.push(applyStep(dest, symbol, [lhs.refVal, rhs.refVal]));
+        acc.steps.push(checkStep(1, rhs.refVal, termRef(zero.id))); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
+        steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal]));
         return BinaryResult { ok: true, steps: steps, state: zero.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
-    acc.steps.push(applyStep(dest, symbol, [lhs.refVal, rhs.refVal])); p4t2 = mem::replace(&mut acc.steps, []); steps = p4t2;
+    acc.steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal])); p4t2 = mem::replace(&mut acc.steps, []); steps = p4t2;
     return BinaryResult { ok: true, steps: steps, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
 
@@ -166,13 +181,12 @@ fn scalarBitwiseOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: St
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
         return StepsResult { ok: false, ..acc };
     };
-    called = namedFunction(op, acc.state);
-    lhs = operandAt(row, 5, middle, called.state);
-    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
-    rhs = operandAt(row, middle, end, lhs.state);
-    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-    acc.steps.push(applyStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4t3 = mem::replace(&mut acc.steps, []); steps = p4t3;
     if op = "bitAnd" {
+        lhs = operandAt(row, 5, middle, acc.state);
+        if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+        rhs = operandAt(row, middle, end, lhs.state);
+        if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+        acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::BitAnd, [lhs.refVal, rhs.refVal])); p4t3 = mem::replace(&mut acc.steps, []); steps = p4t3;
         rk = constIntOperand(row, middle, end);
         lk = constIntOperand(row, 5, middle);
         hasMask = false;
@@ -196,6 +210,12 @@ fn scalarBitwiseOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: St
         zero = literalInt(0, rhs.state);
         return StepsResult { ok: zero.ok, steps: steps, state: zero.state };
     };
+    called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
+    lhs = operandAt(row, 5, middle, called.state);
+    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+    rhs = operandAt(row, middle, end, lhs.state);
+    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+    acc.steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
     return StepsResult { ok: true, steps: steps, state: rhs.state };
 };
 
@@ -206,7 +226,7 @@ fn scalarShiftOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: Step
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
         return StepsResult { ok: false, ..acc };
     };
-    called = namedFunction(op, acc.state);
+    called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
     lhs = operandAt(row, 5, middle, called.state);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
@@ -215,9 +235,9 @@ fn scalarShiftOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: Step
     if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
     limit = literalInt(64, zero.state);
     if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
-    acc.steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal))); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
-    steps.push(checkStep(2, clone(rhs.refVal), termRef(limit.id)));
-    steps.push(applyStep(dest, called.id, [lhs.refVal, rhs.refVal]));
+    acc.steps.push(checkStep(3, termRef(zero.id), rhs.refVal)); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
+    steps.push(checkStep(2, rhs.refVal, termRef(limit.id)));
+    steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal]));
     if op = "lshr" {
         rk = constIntOperand(row, middle, end);
         if rk.ok && rk.value >= 1 && rk.value < 64 {
@@ -231,15 +251,14 @@ fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ 
     return ArenaStepsResult { ok: res.ok, extra: extra, steps: res.steps, state: res.state };
 };
 
-fn atomicGhostCtxField(dest: Int, srcRef: &WireVal, fiName: &String, acc: StepsResult) -> StepsResult ~ {
-    fiKey = "field:".concat(fiName);
-    fiFn = namedFunction(&fiKey, acc.state);
-    dAlloc = fresh(fiFn.state);
-    dLoc = -1 - dAlloc.id;
-    sAlloc = fresh(dAlloc.state);
-    sLoc = -1 - sAlloc.id;
-    acc.steps.push(applyStep(dLoc, fiFn.id, [localRef(dest)]));
-    acc.steps.push(applyStep(sLoc, fiFn.id, [clone(srcRef)]));
+fn atomicGhostCtxField(dest: Int, srcRef: ValueRef, fiName: &String, acc: StepsResult) -> StepsResult ~ {
+    fiFn = internSymbol(ValidatorSymbol::Field { name: clone(fiName) }, acc.state);
+    dAlloc = freshLocal(fiFn.state);
+    dLoc = dAlloc.id;
+    sAlloc = freshLocal(dAlloc.state);
+    sLoc = sAlloc.id;
+    acc.steps.push(applySymStep(dLoc, fiFn.id, [localRef(dest)]));
+    acc.steps.push(applySymStep(sLoc, fiFn.id, [srcRef]));
     acc.steps.push(assumeStep(0, localRef(dLoc), localRef(sLoc)));
     p5t2 = mem::replace(&mut acc.steps, []);
     return StepsResult { ok: acc.ok, steps: p5t2, state: sAlloc.state };
@@ -249,10 +268,10 @@ fn atomicGhostStateSteps(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
     dest: Int,
-    srcRef: WireVal,
-    stateRef: WireVal,
+    srcRef: ValueRef,
+    stateRef: ValueRef,
     hasMin: Bool,
-    minRef: WireVal,
+    minRef: ValueRef,
     ctxCount: Int,
     extra: List<AstNode>,
     acc: StepsResult
@@ -275,17 +294,16 @@ fn atomicGhostStateSteps(
     if !hasDecl || !decl.isStruct || size(&decl.structFields) = 0 {
         return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
     };
-    acc.steps.push(step("Havoc", [wInt(dest)])); p5t0 = mem::replace(&mut acc.steps, []); steps = p5t0;
+    acc.steps.push(havocStep(dest)); p5t0 = mem::replace(&mut acc.steps, []); steps = p5t0;
     st = acc.state;
     if hasMin {
-        steps.push(assumeStep(3, minRef, clone(stateRef)));
+        steps.push(assumeStep(3, minRef, stateRef));
     };
     f0Name = get(&decl.structFields, 0).name;
-    f0Key = "field:".concat(&f0Name);
-    f0Fn = namedFunction(&f0Key, st);
-    f0Alloc = fresh(f0Fn.state);
-    f0Loc = -1 - f0Alloc.id;
-    steps.push(applyStep(f0Loc, f0Fn.id, [localRef(dest)]));
+    f0Fn = internSymbol(ValidatorSymbol::Field { name: clone(f0Name) }, st);
+    f0Alloc = freshLocal(f0Fn.state);
+    f0Loc = f0Alloc.id;
+    steps.push(applySymStep(f0Loc, f0Fn.id, [localRef(dest)]));
     steps.push(assumeStep(0, localRef(f0Loc), stateRef));
     curAcc = StepsResult { ok: true, steps: steps, state: f0Alloc.state };
     limit = 1 + ctxCount;
@@ -294,7 +312,7 @@ fn atomicGhostStateSteps(
     i = 1;
     while i < limit [{ affirm i >= 1; affirm i <= limit; affirm limit <= size(decl.structFields); }] ~ {
         fiName = get(&decl.structFields, i).name;
-        curAcc = atomicGhostCtxField(dest, &srcRef, &fiName, curAcc);
+        curAcc = atomicGhostCtxField(dest, srcRef, &fiName, curAcc);
         i = i + 1;
     };
     return ArenaStepsResult { ok: true, extra: extra, steps: curAcc.steps, state: curAcc.state };
@@ -309,7 +327,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
         zero = literalInt(0, val.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
-        acc.steps.push(step("Assign", [wInt(dest), termRef(zero.id)])); p5t1 = mem::replace(&mut acc.steps, []);
+        acc.steps.push(assignStep(dest, termRef(zero.id))); p5t1 = mem::replace(&mut acc.steps, []);
         return ArenaStepsResult { ok: true, extra: extra, steps: p5t1, state: zero.state };
     };
     if op = "atomicGhostSwap" {
@@ -326,7 +344,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !expVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
         ck = constIntOperand(row, e2, e3);
         if !ck.ok || ck.value < 0 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
-        return atomicGhostStateSteps(penv, fnInfo, dest, src.refVal, expVal.refVal, false, wInt(0), ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: expVal.state });
+        return atomicGhostStateSteps(penv, fnInfo, dest, src.refVal, expVal.refVal, false, termRef(0), ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: expVal.state });
     };
     if op = "atomicGhostRead" {
         if argc != 4 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
@@ -363,7 +381,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         limit = literalInt(256, zero.state);
         if !limit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: limit.state }; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t5 = mem::replace(&mut acc.steps, []); steps = p4t5;
+        acc.steps.push(havocStep(dest)); p4t5 = mem::replace(&mut acc.steps, []); steps = p4t5;
         steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
         steps.push(assumeStep(2, localRef(dest), termRef(limit.id)));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: limit.state };
@@ -374,23 +392,23 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         minVal = if op = "slotAlign" { 1 } else { 0 };
         bound = literalInt(minVal, args.state);
         if !bound.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: bound.state }; };
-        steps = clone(acc.steps); steps.push(step("Havoc", [wInt(dest)]));
+        steps = clone(acc.steps); steps.push(havocStep(dest));
         steps.push(assumeStep(3, termRef(bound.id), localRef(dest)));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: bound.state };
     };
     if isHavocSystemOp(op) {
         args = evalListOpArgs(row, 5, argc, acc.state);
         if !args.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: args.state }; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t6 = mem::replace(&mut acc.steps, []); return ArenaStepsResult { ok: true, extra: extra, steps: p4t6, state: args.state };
+        acc.steps.push(havocStep(dest)); p4t6 = mem::replace(&mut acc.steps, []); return ArenaStepsResult { ok: true, extra: extra, steps: p4t6, state: args.state };
     };
     if op = "readByte" {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = namedFunction("readByte", acc.state);
+        called = internSymbol(ValidatorSymbol::Op { name: "readByte" }, acc.state);
         minusOne = literalInt(0 - 1, called.state);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         limit = literalInt(256, minusOne.state);
         if !limit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: limit.state }; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t7 = mem::replace(&mut acc.steps, []); steps = p4t7;
+        acc.steps.push(havocStep(dest)); p4t7 = mem::replace(&mut acc.steps, []); steps = p4t7;
         steps.push(assumeStep(3, termRef(minusOne.id), localRef(dest)));
         steps.push(assumeStep(2, localRef(dest), termRef(limit.id)));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: limit.state };
@@ -401,26 +419,26 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         };
         val = operandAt(row, 5, size(row), acc.state);
         if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
-        acc.steps.push(step("Assign", [wInt(dest), clone(val.refVal)])); p4t8 = mem::replace(&mut acc.steps, []); steps = p4t8;
-        steps.push(assumeStep(3, clone(val.refVal), localRef(dest)));
+        acc.steps.push(assignStep(dest, val.refVal)); p4t8 = mem::replace(&mut acc.steps, []); steps = p4t8;
+        steps.push(assumeStep(3, val.refVal, localRef(dest)));
         steps.push(assumeStep(3, localRef(dest), val.refVal));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: val.state };
     };
     if op = "argCount" || op = "fileLoad" {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = namedFunction(op, acc.state);
+        called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
         minusOne = literalInt(0 - 1, called.state);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
         boundId = minusOne.id;
         if op = "argCount" { boundId = zero.id; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t9 = mem::replace(&mut acc.steps, []); steps = p4t9;
+        acc.steps.push(havocStep(dest)); p4t9 = mem::replace(&mut acc.steps, []); steps = p4t9;
         steps.push(assumeStep(3, termRef(boundId), localRef(dest)));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
     };
     if op = "argByte" || op = "pathByte" || op = "fileByte" || op = "storeByte" {
-        called = namedFunction(op, acc.state);
+        called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
         args = evalListOpArgs(row, 5, argc, called.state);
         if !args.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: args.state }; };
         lowVal = 0;
@@ -431,7 +449,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !high.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: high.state }; };
         zero = literalInt(0, high.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t10 = mem::replace(&mut acc.steps, []); steps = p4t10;
+        acc.steps.push(havocStep(dest)); p4t10 = mem::replace(&mut acc.steps, []); steps = p4t10;
         if op = "argByte" || op = "fileByte" {
             steps.push(assumeStep(3, termRef(low.id), localRef(dest)));
             steps.push(assumeStep(2, localRef(dest), termRef(high.id)));
@@ -442,12 +460,12 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
     };
     if op = "fileStore" {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = namedFunction("fileStore", acc.state);
+        called = internSymbol(ValidatorSymbol::Op { name: "fileStore" }, acc.state);
         minusOne = literalInt(0 - 1, called.state);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
-        acc.steps.push(step("Havoc", [wInt(dest)])); p4t11 = mem::replace(&mut acc.steps, []); steps = p4t11;
+        acc.steps.push(havocStep(dest)); p4t11 = mem::replace(&mut acc.steps, []); steps = p4t11;
         steps.push(assumeStep(3, termRef(minusOne.id), localRef(dest)));
         steps.push(assumeStep(3, localRef(dest), termRef(zero.id)));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
@@ -458,7 +476,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         };
         val = operandAt(row, 5, size(row), acc.state);
         if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
-        acc.steps.push(step("Assign", [wInt(dest), val.refVal])); p4t12 = mem::replace(&mut acc.steps, []); return ArenaStepsResult { ok: true, extra: extra, steps: p4t12, state: val.state };
+        acc.steps.push(assignStep(dest, val.refVal)); p4t12 = mem::replace(&mut acc.steps, []); return ArenaStepsResult { ok: true, extra: extra, steps: p4t12, state: val.state };
     };
     if op = "intCast" {
         if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
@@ -507,7 +525,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !high.ok { return ArenaStepsResult { ok: false, extra: extra, steps: steps, state: high.state }; };
         if needLo { steps.push(checkStep(3, termRef(low.id), clone(val.refVal))); };
         if needHi { steps.push(checkStep(2, clone(val.refVal), termRef(high.id))); };
-        steps.push(step("Assign", [wInt(dest), val.refVal]));
+        steps.push(assignStep(dest, val.refVal));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: high.state };
     };
     if op = "intBitCast" {
@@ -517,7 +535,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         val = operandAt(row, 5, size(row), acc.state);
         if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
         p4tBc = mem::replace(&mut acc.steps, []); steps = p4tBc;
-        steps.push(step("Havoc", [wInt(dest)]));
+        steps.push(havocStep(dest));
         dlt = localTypeOf(fnInfo, dest);
         if dlt is Option::Some {
             dty = (dlt as Option::Some).value;
@@ -551,18 +569,18 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         if !low.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: low.state }; };
         high = literalInt(nr.high, low.state);
         if !high.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: high.state }; };
-        acc.steps.push(checkStep(3, termRef(low.id), clone(val.refVal))); p4t13 = mem::replace(&mut acc.steps, []); steps = p4t13;
-        steps.push(checkStep(2, clone(val.refVal), termRef(high.id)));
-        steps.push(step("Assign", [wInt(dest), val.refVal]));
+        acc.steps.push(checkStep(3, termRef(low.id), val.refVal)); p4t13 = mem::replace(&mut acc.steps, []); steps = p4t13;
+        steps.push(checkStep(2, val.refVal, termRef(high.id)));
+        steps.push(assignStep(dest, val.refVal));
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: high.state };
     };
     result = pointerStatement(penv, op, dest, row, 5, argc, extra, acc.state);
     return ArenaStepsResult { ok: result.ok, extra: result.extra, steps: appendSteps(acc.steps, &result.steps), state: result.state };
 };
 
-struct BlockSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<WireVal>, pub state: BuildState, pub conditions: HashMap<Int, CondEntry> };
-struct BlockEncoding { pub ok: Bool, pub extra: List<AstNode>, pub value: WireVal, pub state: BuildState };
-struct ScalarBlocksAcc { pub ok: Bool, pub extra: List<AstNode>, pub blocks: List<WireVal>, pub state: BuildState };
+struct BlockSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState, pub conditions: HashMap<Int, CondEntry> };
+struct BlockEncoding { pub ok: Bool, pub extra: List<AstNode>, pub value: EncBlock, pub state: BuildState };
+struct ScalarBlocksAcc { pub ok: Bool, pub extra: List<AstNode>, pub blocks: List<EncBlock>, pub state: BuildState };
 
 struct ScalarContext {
     pub refs: RefContext,
@@ -571,6 +589,8 @@ struct ScalarContext {
     pub preds: HashMap<Int, Int>,
     pub liveness: HashMap<Int, LocalBlockLiveness>,
     pub reassigned: List<ReassignedParam>,
+    pub oldLocals: HashMap<Int, Int>,
+    pub reassignedLocals: HashMap<Int, Int>,
     pub trackDefined: Bool,
     pub trackLive: Bool
 };
@@ -663,14 +683,14 @@ fn scalarAssignment(
     };
     source = operandAt(row, 3, size(row), comp.state);
     if !source.ok { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: source.state, conditions: acc.conditions }; };
-    assign = step("Assign", [wInt(destId), source.refVal]);
+    assign = assignStep(destId, source.refVal);
     comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: source.state };
     conds = acc.conditions; conds.remove(&destId);
     return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, comp.extra, result, conds);
 };
 
 fn rejectedBlock(extra: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
-    return BlockEncoding { ok: false, extra: extra, value: wInt(0), state: state };
+    return BlockEncoding { ok: false, extra: extra, value: blockWire(0, [], ExecutionEnd::Unsupported), state: state };
 };
 
 fn scalarCall(
@@ -702,13 +722,19 @@ fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
     return operandAt([word("const"), word("bool"), word(text)], 0, 3, state);
 };
 
-fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<WireVal>) -> BlockEncoding ~ {
+fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<EncStep>) -> BlockEncoding ~ {
     yesRef = boolOperand(true, condition.state);
     if !yesRef.ok { return rejectedBlock(extra, yesRef.state); };
     noRef = boolOperand(false, yesRef.state);
     if !noRef.ok { return rejectedBlock(extra, noRef.state); };
-    requirement = step("RequireDefined", [clone(condition.refVal)]);
-    ending = wData("ExecutionEnd::BooleanBranch", [wInt(yes), wInt(no), condition.refVal, yesRef.refVal, noRef.refVal]);
+    requirement = encStep(ExecutionStep::RequireDefined { value: condition.refVal });
+    ending = ExecutionEnd::BooleanBranch {
+        yes: yes,
+        no: no,
+        value: condition.refVal,
+        trueValue: yesRef.refVal,
+        falseValue: noRef.refVal,
+    };
     p4t15 = steps; p4t15.push(requirement); return BlockEncoding { ok: true, extra: extra, value: blockWire(id, p4t15, ending), state: noRef.state };
 };
 
@@ -719,13 +745,14 @@ fn loopIndexAt(info: &FnInfo, blockId: Int) -> Int ~ {
     return 0 - 1;
 };
 
-fn finishLoopEncoding(blockId: Int, accSteps: List<WireVal>, loopRes: LoopEncoding) -> BlockEncoding ~ {
+fn finishLoopEncoding(blockId: Int, accSteps: List<EncStep>, loopRes: LoopEncoding) -> BlockEncoding ~ {
     if !loopRes.ok { return rejectedBlock(loopRes.extra, loopRes.state); };
     loopExtra = loopRes.extra;
     loopExtraSteps = loopRes.extraSteps;
+    loopCheckNotes = loopRes.checkNotes;
     loopEnding = loopRes.ending;
     loopState = loopRes.state;
-    return BlockEncoding { ok: true, extra: loopExtra, value: blockWire(blockId, appendSteps(accSteps, &loopExtraSteps), loopEnding), state: loopState };
+    return BlockEncoding { ok: true, extra: loopExtra, value: blockWireLoop(blockId, appendSteps(accSteps, &loopExtraSteps), loopCheckNotes, loopEnding), state: loopState };
 };
 
 fn finishLoopCall(
@@ -837,10 +864,8 @@ fn finishLoopSwitch(
         if vtest.found {
             obj = operandAt(&vtest.object, 0, size(&vtest.object), accState);
             if !obj.ok { return rejectedBlock(accExtra, obj.state); };
-            famKey = "enum:".concat(variantFamily(&vtest.variant));
-            fam = namedFunction(&famKey, obj.state);
-            varKey = "variant:".concat(&vtest.variant);
-            varFn = namedFunction(&varKey, fam.state);
+            fam = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(&vtest.variant) }, obj.state);
+            varFn = internSymbol(ValidatorSymbol::Variant { name: clone(vtest.variant) }, fam.state);
             trueRef = boolOperand(true, varFn.state);
             if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
             vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: fam.id, constructorId: varFn.id };
@@ -911,9 +936,9 @@ fn finishScalarBlock(
         accSteps = acc.steps;
         accState = acc.state;
         if fnInfo.hasReturn && (fnInfo.name != "main" || size(&fnInfo.params) != 0) {
-            accSteps.push(step("RequireDefined", [localRef(0)]));
+            accSteps.push(encStep(ExecutionStep::RequireDefined { value: localRef(0) }));
         };
-        env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &accState);
+        env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &ctx.oldLocals, &ctx.reassignedLocals, &accState);
         startLen = size(&accSteps);
         initial = RuleState { ok: true, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 };
         checked = functionContract(penv, fnInfo.ensuresNode, false, initial);
@@ -927,7 +952,7 @@ fn finishScalarBlock(
         };
         outCtx = "output contract";
         tagged = tagStepsContext(checked.state.keepNotes, checked.steps, startLen, &outCtx);
-        return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, tagged, wData("ExecutionEnd::Done", [])), state: checked.state };
+        return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, tagged, ExecutionEnd::Done), state: checked.state };
     };
     if size(row) = 2 && wordIs(row, 0, "goto") {
         target = integerAt(row, 1);
@@ -968,9 +993,9 @@ fn blockDefinition(penv: &ProgramEnv, env: &SplitEnv, name: Int, proofId: Int, a
     termExtra = term.extra;
     termSteps = term.steps;
     termValue = term.value;
-    saved = fresh(term.state);
-    local = -1 - saved.id;
-    assign = step("Assign", [wInt(local), termValue]);
+    saved = freshLocal(term.state);
+    local = saved.id;
+    assign = assignStep(local, termValue);
     state = saved.state;
     state.exports.insert(defName, [word("copy"), intToken(local)]);
     p4t16 = appendSteps(accSteps, &termSteps); p4t16.push(assign); return ArenaStepsResult { ok: true, extra: termExtra, steps: p4t16, state: state };
@@ -1335,11 +1360,13 @@ fn validEncodedFunction(storage: &StorageInfo, physical: Bool, info: &FnInfo) ->
     return true;
 };
 
-struct ParamBindAcc { pub bindings: List<WireVal>, pub state: BuildState };
+struct ParamBindAcc { pub bindings: List<LocalBindingPair>, pub state: BuildState };
 
 fn addParamBinding(param: Int, acc: ParamBindAcc) -> ParamBindAcc ~ {
     alloc = fresh(acc.state);
-    acc.bindings.push(wData("Entry", [wInt(param), wInt(alloc.id)])); p4t18 = mem::replace(&mut acc.bindings, []); return ParamBindAcc {
+    acc.bindings.push(LocalBindingPair { local: param, term: alloc.id });
+    p4t18 = mem::replace(&mut acc.bindings, []);
+    return ParamBindAcc {
         bindings: p4t18,
         state: alloc.state
     };
@@ -1376,6 +1403,8 @@ fn buildScalarContextFrom(
         candidates: candidates,
         parentsOfLocals: parentsOfLocals
     };
+    let emptyOld: HashMap<Int, Int> = HashMap::new();
+    let emptyReassigned: HashMap<Int, Int> = HashMap::new();
     return BuildCtxResult {
         ok: live.ok,
         ctx: ScalarContext {
@@ -1385,17 +1414,31 @@ fn buildScalarContextFrom(
             preds: preds,
             liveness: live.blocks,
             reassigned: reassigned,
+            oldLocals: emptyOld,
+            reassignedLocals: emptyReassigned,
             trackDefined: trackDefined,
             trackLive: trackLive
         }
     };
 };
 
-struct FunctionWireEncoding { pub ok: Bool, pub extra: List<AstNode>, pub entry: Int, pub initial: WireVal, pub blocks: WireVal };
+struct FunctionWireEncoding {
+    pub ok: Bool,
+    pub extra: List<AstNode>,
+    pub entry: Int,
+    pub ctx: ValidatorContext,
+    pub localBindings: List<LocalBindingPair>,
+    pub hostLimit: Int,
+    pub localLimit: Int,
+    pub blocks: List<EncBlock>
+};
 struct ScalarEncoding { pub ok: Bool, pub text: String };
 
 fn badFunctionWire(extra: List<AstNode>) -> FunctionWireEncoding ~ {
-    return FunctionWireEncoding { ok: false, extra: extra, entry: -1, initial: wInt(0), blocks: wInt(0) };
+    return FunctionWireEncoding {
+        ok: false, extra: extra, entry: -1, ctx: emptyValidatorContext(),
+        localBindings: [], hostLimit: 0, localLimit: 0, blocks: []
+    };
 };
 
 fn encodeFunctionWire(
@@ -1410,7 +1453,8 @@ fn encodeFunctionWire(
     builtCtx = buildScalarContextFrom(prog, penv, &extra, info);
     if !builtCtx.ok { return badFunctionWire(extra); };
     ctx = builtCtx.ctx;
-    baseState = emptyBuild();
+    progLocalLimit = maxLocalLimit(info);
+    baseState = emptyBuildWithLocals(progLocalLimit);
     initState = BuildState {
         physical: physical,
         isCopy: info.meta.isCopy && info.meta.kind != FnKind::TraitCheck,
@@ -1422,7 +1466,6 @@ fn encodeFunctionWire(
     for param in &info.params {
         pbind = addParamBinding(param, pbind);
     };
-    locals = wData("HashMap", [wList([wList(pbind.bindings)]), wInt(size(&info.params))]);
     paramFacts = TypedSteps { ok: true, extra: extra, steps: [], state: pbind.state };
     for param in &info.params {
         paramFacts = typeSteps(penv, info, param, paramFacts);
@@ -1469,9 +1512,11 @@ fn encodeFunctionWire(
     varSteps = variant.steps;
     varTermInfo = variant.termInfo;
     varState = variant.state;
-    oldAndEntry = entryOldAndReassignedSteps(info, &ctx.reassigned);
-    entrySteps = appendSteps(appendSteps(reqSteps, &varSteps), &oldAndEntry);
-    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: varState };
+    snaps = entryOldAndReassignedSteps(info, &ctx.reassigned, varState);
+    dOld = mem::replace(&mut ctx.oldLocals, snaps.oldLocals);
+    dReas = mem::replace(&mut ctx.reassignedLocals, snaps.reassignedLocals);
+    entrySteps = appendSteps(appendSteps(reqSteps, &varSteps), &snaps.steps);
+    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: snaps.state };
     for block in &info.blocks {
         acc = appendScalarBlock(penv, &ctx, info, &varTermInfo, block, acc);
     };
@@ -1484,8 +1529,16 @@ fn encodeFunctionWire(
         if !placed.ok { return badFunctionWire(accExtra); };
         blocks = placed.blocks;
     };
-    initial = wData("ExecutionState", [contextWithApps(&accState, []), locals, wList([]), wInt(0)]);
-    return FunctionWireEncoding { ok: true, extra: accExtra, entry: -1, initial: initial, blocks: wList(blocks) };
+    return FunctionWireEncoding {
+        ok: true,
+        extra: accExtra,
+        entry: -1,
+        ctx: contextWithApps(&accState, []),
+        localBindings: pbind.bindings,
+        hostLimit: accState.nextTerm,
+        localLimit: accState.nextTempLocal,
+        blocks: blocks
+    };
 };
 
 fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<String, ProofRule>, info: &FnInfo) -> ScalarEncoding ~ {
@@ -1521,7 +1574,7 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
     };
     res = encodeFunctionWire(prog, &penv, [], false, false, info);
     if !res.ok { return bad; };
-    return ScalarEncoding { ok: true, text: serializeFunction(res.entry, &res.initial, &res.blocks) };
+    return ScalarEncoding { ok: true, text: serializeFunction(res.entry, &res.ctx, &res.localBindings, res.hostLimit, res.localLimit, &res.blocks) };
 };
 
 fn encodeScalarFunction(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<String, ProofRule>, fnValue: &FullFunction) -> ScalarEncoding ~ {
