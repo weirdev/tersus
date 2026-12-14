@@ -66,6 +66,10 @@ fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
 
 // A call of a function, given its symbol or the address of it, the types of its parameters and of its result
 fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Gen ~ {
+    return callWithFree(g, cx, entry, f, target, argTypes, ptrs, returnType, args, dest, next, receiver, "");
+};
+
+fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Gen ~ {
     values = noStrings();
     g1 = g;
     i = 0;
@@ -136,6 +140,7 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
         g3 = ins(g2, "c", "call ".then(rt).then(" ").then(target).then("(").then(joinWith(", ", arguments)).then(")"));
         rv = clone(g3.last);
         g4 = emit(g3, "store ".then(rt).then(" ").then(rv).then(", ptr ").then(slot(dest)));
+        if size(freeEnv.bytes) > 0 { g4 = emit(g4, "call void @tersus_box_free(ptr ".then(freeEnv).then(")")); };
         if entry && dest = 0 { g4 = emit(g4, "store i1 true, ptr %returned"); };
         return emit(g4, "br label %".then(blockLabel(next)));
     };
@@ -164,12 +169,14 @@ fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: 
             for a in arguments { all.push(clone(a)); };
             g3 = emit(g3, "call void ".then(target).then("(").then(joinWith(", ", all)).then(")"));
         };
+        if size(freeEnv.bytes) > 0 { g3 = emit(g3, "call void @tersus_box_free(ptr ".then(freeEnv).then(")")); };
         if entry && dest = 0 { g3 = emit(g3, "store i1 true, ptr %returned"); };
         return emit(g3, "br label %".then(blockLabel(next)));
     };
     g3 = ins(g2, "c", "call ".then(result).then(" ").then(target).then("(").then(joinWith(", ", arguments)).then(")"));
     value = clone(g3.last);
     g4 = storeResult(g3, cx, entry, f, dest, value);
+    if size(freeEnv.bytes) > 0 { g4 = emit(g4, "call void @tersus_box_free(ptr ".then(freeEnv).then(")")); };
     return emit(g4, "br label %".then(blockLabel(next)));
 };
 
@@ -202,8 +209,15 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
         callees = [clone(callee)];
         ty = sharedType(cx, f, callees);
         owner = refTargetOf(ty);
-        if (ty is Type::TRef || ty is Type::TMutRef) && owner is Type::TBoxedClosure {
-            shape = Box::unbox((owner as Type::TBoxedClosure).signature);
+        if ((ty is Type::TRef || ty is Type::TMutRef) && owner is Type::TBoxedClosure)
+            || (ty is Type::TBoxedClosure && (ty as Type::TBoxedClosure).mode = 2) {
+            isOnce = ty is Type::TBoxedClosure;
+            shape = Type::TInt;
+            if ty is Type::TBoxedClosure {
+                shape = clone(Box::unbox((ty as Type::TBoxedClosure).signature));
+            } else if owner is Type::TBoxedClosure {
+                shape = clone(Box::unbox((owner as Type::TBoxedClosure).signature));
+            };
             params = noTypes();
             ret = Type::TInt;
             if shape is Type::TFn { params = clone((shape as Type::TFn).args); ret = clone(Box::unbox((shape as Type::TFn).ret)); }
@@ -218,14 +232,17 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
                 else { abi.push(clone(a)); };
             };
             g1 = operandValue(g, cx, f, ty, callee);
-            address = clone(g1.last);
-            g1 = loadAt(g1, owner, address);
             env = clone(g1.last);
+            if !isOnce {
+                g1 = loadAt(g1, owner, env);
+                env = clone(g1.last);
+            };
             g1 = ins(g1, "invoke", "load ptr, ptr ".then(env));
             thunk = clone(g1.last);
             g1 = ins(g1, "capture", "getelementptr ptr, ptr ".then(env).then(", i64 3"));
             capture = clone(g1.last);
-            return call(g1, cx, entry, f, thunk, abi, ptrs, ret, args, dest, next, capture);
+            freeEnv = if isOnce { env } else { "" };
+            return callWithFree(g1, cx, entry, f, thunk, abi, ptrs, ret, args, dest, next, capture, freeEnv);
         };
         if ty is Type::TFn {
             g1 = operandValue(g, cx, f, ty, callee);

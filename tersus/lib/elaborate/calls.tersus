@@ -5,7 +5,7 @@ import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinSc
 import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, isBoxTy, isListTy, splitVariantName, unrefOf };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
-import elaborate::traits { boxedNamedThunk, implFunctionName, isFnTrait };
+import elaborate::traits { boxedNamedThunk, boxedOnceAdapter, boxedTemplateThunk, implFunctionName, isFnTrait };
 import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData };
 import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, wordNameOfTy, zonk };
 
@@ -528,15 +528,65 @@ fn coerce(st: St, wanted: Int, arg: TE) -> St ~ {
     return copyExpressionOrigins(st, sourceNode, st.te.node);
 };
 
-fn boxedThunkFits(st: &St, thunk: &String, capture: Int, wanted: Int, mutable: Bool) -> Bool ~ {
+fn sameSubstTy(st: &St, a: Int, sizes: &List<String>, sizeArgs: &List<Int>, types: &List<String>, typeArgs: &List<Int>, b: Int) -> Bool ~ {
+    ax = tyAt(st, resolve(st, a));
+    if ax.kind = 12 {
+        ti = indexIn(types, &ax.name);
+        if ti >= 0 && ti < size(typeArgs) { return sameTy(st, get(typeArgs, ti), b); };
+    };
+    if ax.kind = 22 {
+        si = indexIn(sizes, &ax.name);
+        if si >= 0 && si < size(sizeArgs) { return sameTy(st, get(sizeArgs, si), b); };
+    };
+    bx = tyAt(st, resolve(st, b));
+    if ax.kind != bx.kind || ax.name != bx.name || ax.n != bx.n || ax.flag != bx.flag || size(&ax.args) != size(&bx.args) { return false; };
+    for i in 0..size(&ax.args) {
+        if !sameSubstTy(st, get(&ax.args, i), sizes, sizeArgs, types, typeArgs, get(&bx.args, i)) { return false; };
+    };
+    return true;
+};
+
+fn boxedThunkFits(st: &St, thunk: &String, capture: Int, wanted: Int, mode: Int) -> Bool ~ {
     ft = HashMap::lookup(&st.fns, thunk, 0 - 1);
     actual = tyAt(st, ft);
+    if actual.kind = 13 && size(actual.args) > 0 {
+        // Unbounded generic closure thunk (`TForall` in `st.fns`): match against `capture`'s args.
+        capX = tyAt(st, capture);
+        sizeArgs = [];
+        typeArgs = [];
+        for a in &capX.args {
+            ak = kindOf(st, a);
+            if ak = 20 || ak = 21 || ak = 22 || ak = 23 { sizeArgs.push(a); }
+            else { typeArgs.push(a); };
+        };
+        if size(&sizeArgs) != size(&actual.sizes) || size(&typeArgs) != size(&actual.types) { return false; };
+        inner = tyAt(st, nth(&actual.args, 0));
+        signature = tyAt(st, wanted);
+        if inner.kind != 14 || size(inner.args) != size(signature.args) + 1 { return false; };
+        selfTy = nth(&inner.args, 0);
+        selfX = tyAt(st, resolve(st, selfTy));
+        if mode = 2 {
+            if !sameSubstTy(st, selfTy, &actual.sizes, &sizeArgs, &actual.types, &typeArgs, capture) { return false; };
+        } else {
+            receiver = if mode = 1 { 11 } else { 10 };
+            if selfX.kind != receiver || !sameSubstTy(st, nth(&selfX.args, 0), &actual.sizes, &sizeArgs, &actual.types, &typeArgs, capture) { return false; };
+        };
+        for i in 0..size(signature.args) {
+            if !sameSubstTy(st, nth(&inner.args, i + 1), &actual.sizes, &sizeArgs, &actual.types, &typeArgs, nth(&signature.args, i)) { return false; };
+        };
+        return true;
+    };
     signature = tyAt(st, wanted);
     if actual.kind != 14 || size(actual.args) != size(signature.args) + 1 { return false; };
-    self = tyAt(st, nth(&actual.args, 0));
-    receiver = 10;
-    if mutable { receiver = 11; };
-    if self.kind != receiver || !sameTy(st, capture, nth(&self.args, 0)) { return false; };
+    selfTy = nth(&actual.args, 0);
+    self = tyAt(st, selfTy);
+    if mode = 2 {
+        if !sameTy(st, capture, selfTy) { return false; };
+    } else {
+        receiver = 10;
+        if mode = 1 { receiver = 11; };
+        if self.kind != receiver || !sameTy(st, capture, nth(&self.args, 0)) { return false; };
+    };
     for i in 0..size(signature.args) {
         if !sameTy(st, nth(&actual.args, i + 1), nth(&signature.args, i)) { return false; };
     };
@@ -597,11 +647,14 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         capture = clone(arg);
         captureTy = a;
         thunk = "";
+        targetType = 0 - 1;
+        fromTemplate = false;
         wantedFn = nth(&wx.args, 0);
+        boxMode = wx.n;
         if ax.kind = 14 && ex is AstExpression::Var {
             name = nameText(&st.nodes, (ex as AstExpression::Var).n);
             if !HashMap::contains(&st.fns, &name) || (inScope(st, &name) && size(st.current.bytes) > 0) { return typeError(st, "boxing a function value requires a named function"); };
-            st = boxedNamedThunk(st, &name, wx.flag);
+            st = boxedNamedThunk(st, &name, boxMode);
             if st.status != 0 { return st; };
             names0 = clone(st.names);
             if size(names0) = 0 { return typeError(st, "boxing a named function did not produce a thunk"); };
@@ -620,22 +673,75 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
             if st.status != 0 { return st; };
             esc = firstLocalRegionName(&st, a, 0 - 1);
             if size(esc.bytes) > 0 { return typeError(st, catStrings(catStrings("a boxed closure capture cannot contain a value in ", esc), "; clone it into another region first")); };
-            thunk = catStrings(clone(ax.name), "$body");
-            if !HashMap::contains(&st.fns, &thunk) {
+            bodyCand = catStrings(clone(ax.name), "$body");
+            if HashMap::contains(&st.fns, &bodyCand) {
+                thunk = bodyCand;
+            } else if HashMap::contains(&st.templates, &bodyCand) {
+                st = boxedTemplateThunk(st, &bodyCand, a, wantedFn, boxMode);
+                if st.status != 0 { return st; };
+                names1 = clone(st.names);
+                if st.ok && size(&names1) > 0 {
+                    thunk = clone(get(&names1, 0));
+                    targetType = st.ty;
+                    fromTemplate = true;
+                };
+            } else {
                 thunk = "";
                 for tr in HashMap::entries(&st.traitFns) {
                     if isFnTrait(&st, &tr.key) {
                         candidate = implFunctionName(&ax.name, &tr.key, "call");
-                        if boxedThunkFits(st, &candidate, a, wantedFn, wx.flag) {
+                        if boxedThunkFits(st, &candidate, a, wantedFn, boxMode) {
                             if size(thunk.bytes) > 0 { return typeError(st, "more than one function object impl matches the boxed closure"); };
                             thunk = candidate;
                         };
                     };
                 };
+                if size(thunk.bytes) = 0 && boxMode = 2 {
+                    // For ClosureOnce, also accept Fn(&mut self) or Fn(&self) function objects via an adapter thunk.
+                    for tr in HashMap::entries(&st.traitFns) {
+                        if isFnTrait(&st, &tr.key) {
+                            candidate = implFunctionName(&ax.name, &tr.key, "call");
+                            if boxedThunkFits(st, &candidate, a, wantedFn, 1) || boxedThunkFits(st, &candidate, a, wantedFn, 0) {
+                                if size(thunk.bytes) > 0 { return typeError(st, "more than one function object impl matches the boxed closure"); };
+                                thunk = candidate;
+                            };
+                        };
+                    };
+                };
             };
         };
-        if !boxedThunkFits(st, &thunk, captureTy, wantedFn, wx.flag) { return typeError(st, "no concrete closure thunk matches the boxed signature and receiver"); };
-        targetType = HashMap::lookup(&st.fns, &thunk, 0 - 1);
+        if !fromTemplate {
+            if !boxedThunkFits(st, &thunk, captureTy, wantedFn, boxMode) {
+                if boxMode = 2 && size(thunk.bytes) > 0 && HashMap::contains(&st.fns, &thunk) {
+                    adaptMode = 0 - 1;
+                    if boxedThunkFits(st, &thunk, captureTy, wantedFn, 1) { adaptMode = 1; }
+                    else if boxedThunkFits(st, &thunk, captureTy, wantedFn, 0) { adaptMode = 0; };
+                    if adaptMode >= 0 {
+                        st = boxedOnceAdapter(st, &thunk, captureTy, adaptMode);
+                        if st.status != 0 { return st; };
+                        names2 = clone(st.names);
+                        if size(&names2) = 0 { return typeError(st, "adapting a closure to ClosureOnce did not produce a thunk"); };
+                        thunk = clone(get(&names2, 0));
+                    };
+                };
+                if !boxedThunkFits(st, &thunk, captureTy, wantedFn, boxMode) { return typeError(st, "no concrete closure thunk matches the boxed signature and receiver"); };
+            };
+            targetType = HashMap::lookup(&st.fns, &thunk, 0 - 1);
+            if kindOf(&st, targetType) = 13 {
+                // Unbounded generic thunk (`TForall`): instantiate `targetType` with `captureTy`'s args.
+                tx13 = tyAt(&st, targetType);
+                capX = tyAt(&st, captureTy);
+                sizeArgs = [];
+                typeArgs = [];
+                for ca in &capX.args {
+                    cak = kindOf(&st, ca);
+                    if cak = 20 || cak = 21 || cak = 22 || cak = 23 { sizeArgs.push(ca); }
+                    else { typeArgs.push(ca); };
+                };
+                st = substitute(st, nth(&tx13.args, 0), &tx13.sizes, &sizeArgs, &tx13.types, &typeArgs);
+                targetType = st.ty;
+            };
+        };
         st = emitVar(st, thunk);
         target = TE { node: st.nid, types: [targetType] };
         st = emitVar(st, "$packClosure");

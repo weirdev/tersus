@@ -1,10 +1,10 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbolIn, internalFunctionSymbol, mangleFnSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbolIn, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
 import data::meta::meta { FnKind };
 import mir::emit::values { ConstPool, Gen, emptyConstPool, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, emitFunctionWithPool, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
-import mir::support::support { noStrings, showInt, renderType, isAggregate, sizedArray };
+import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, sizedArray };
 import data::codec::codec { Type, Token, Parsed, intKindOf, intKindBits, intKindSigned, intKindLlvmType, tokenize, isWord };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
@@ -423,6 +423,113 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     return out;
 };
 
+fn collectOnceTrampCalleesFn(f: &Function, acc: List<String>) -> List<String> ~ {
+    out = acc;
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::PackClosure {
+                a = st as Statement::Assign;
+                dty = Type::TInt;
+                for l in &f.locals { if l.id = a.local { dty = clone(l.ty); }; };
+                if dty is Type::TBoxedClosure && (dty as Type::TBoxedClosure).mode = 2 {
+                    cname = clone((a.rv as Rvalue::PackClosure).thunk);
+                    if !hasTrampCallee(&out, &cname) {
+                        out.push(cname);
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
+    idx = sigIndex(cx, callee);
+    if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
+    sig = get(cx.sigs, idx);
+    if size(sig.params) = 0 { return noStrings(); };
+    target = functionSymbolIn(cx, callee);
+    tramp = onceTrampolineSymbol(callee);
+    sret = sig.hasReturn && isAggregate(sig.returns) && !isRegAggregate(cx, sig.returns);
+    retTy = "void";
+    if sig.hasReturn && !sret {
+        if isRegAggregate(cx, sig.returns) { retTy = regAggregateText(cx, sig.returns); }
+        else { retTy = llvmType(sig.returns).text; };
+    };
+    hdrParams = noStrings();
+    if sret { hdrParams.push("ptr %sret"); };
+    hdrParams.push("ptr %payload");
+    fwdArgs = noStrings();
+    if sret { fwdArgs.push("ptr %sret"); };
+    capTy = get(sig.params, 0);
+    capIsPtr = size(sig.ptrs) > 0 && get(sig.ptrs, 0);
+    out = noStrings();
+    // Build remaining parameter list (params[1..])
+    restHdr = noStrings();
+    restFwd = noStrings();
+    for i in 1..size(sig.params) {
+        pty = get(sig.params, i);
+        isPtr = i < size(sig.ptrs) && get(sig.ptrs, i);
+        pname = "%a".then(showInt(i));
+        if isPtr {
+            restHdr.push("ptr ".then(pname));
+            restFwd.push("ptr ".then(pname));
+        } else if isRegAggregate(cx, pty) {
+            rt = regAggregateText(cx, pty);
+            restHdr.push(clone(rt).then(" ").then(pname));
+            restFwd.push(rt.then(" ").then(pname));
+        } else {
+            at = llvmType(pty).text;
+            restHdr.push(clone(at).then(" ").then(pname));
+            restFwd.push(at.then(" ").then(pname));
+        };
+    };
+    for h in &restHdr { hdrParams.push(clone(h)); };
+    out.push("define internal ".then(retTy).then(" ").then(tramp).then("(").then(joinWith(", ", hdrParams)).then(") nounwind {"));
+    out.push("entry:");
+    if capIsPtr {
+        fwdArgs.push("ptr %payload");
+    } else if isRegAggregate(cx, capTy) {
+        rt = regAggregateText(cx, capTy);
+        out.push("    %cval = load ".then(rt).then(", ptr %payload"));
+        fwdArgs.push(rt.then(" %cval"));
+    } else if isAggregate(capTy) {
+        ns = slotsIn(cx, capTy);
+        nb = bytesIn(cx, capTy);
+        out.push("    %cbuf = alloca [".then(showInt(ns)).then(" x i64]"));
+        if nb > 0 {
+            out.push("    call void @llvm.memcpy.p0.p0.i64(ptr %cbuf, ptr %payload, i64 ".then(showInt(nb)).then(", i1 false)"));
+        };
+        fwdArgs.push("ptr %cbuf");
+    } else {
+        at = llvmType(capTy).text;
+        out.push("    %cval = load ".then(at).then(", ptr %payload"));
+        fwdArgs.push(at.then(" %cval"));
+    };
+    for fa in &restFwd { fwdArgs.push(clone(fa)); };
+    if !sig.hasReturn || sret {
+        out.push("    call void ".then(target).then("(").then(joinWith(", ", fwdArgs)).then(")"));
+        out.push("    ret void");
+    } else {
+        out.push("    %rv = call ".then(retTy).then(" ").then(target).then("(").then(joinWith(", ", fwdArgs)).then(")"));
+        out.push("    ret ".then(retTy).then(" %rv"));
+    };
+    out.push("}");
+    out.push("");
+    return out;
+};
+
+fn onceTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
+    keys = noStrings();
+    for f in &program.functions { keys = collectOnceTrampCalleesFn(f, keys); };
+    keys = collectOnceTrampCalleesFn(&program.entry, keys);
+    out = noStrings();
+    for k in &keys {
+        for l in emitOnceTrampoline(cx, k) { out.push(clone(l)); };
+    };
+    return out;
+};
+
 fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
     keys = noStrings();
     for f in &program.functions { keys = collectTrampCalleesFn(f, keys); };
@@ -478,6 +585,7 @@ fn ir(programIn: &Program) -> EmitResult ~ {
     for l in cloneFunctions(cx, cloneClosed) { lines.push(clone(l)); };
     for l in printFunctions(opt.types, &cx.storage, printClosed) { lines.push(clone(l)); };
     for l in threadTrampolineFunctions(&cx, &opt) { lines.push(clone(l)); };
+    for l in onceTrampolineFunctions(&cx, &opt) { lines.push(clone(l)); };
     for l in e.lines { lines.push(clone(l)); };
     lines.push("");
     return EmitResult { ok: true, error: "", lines: lines, types: closed };
@@ -500,6 +608,7 @@ fn outline(program: &Program) -> EmitResult ~ {
     for l in cloneFunctions(cx, closed) { lines.push(clone(l)); };
     for l in printFunctions(program.types, &cx.storage, closed) { lines.push(clone(l)); };
     for l in threadTrampolineFunctions(&cx, program) { lines.push(clone(l)); };
+    for l in onceTrampolineFunctions(&cx, program) { lines.push(clone(l)); };
     for l in entry.lines { lines.push(clone(l)); };
     lines.push("");
     return EmitResult { ok: true, error: "", lines: lines, types: closed };

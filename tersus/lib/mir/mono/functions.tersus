@@ -72,7 +72,7 @@ fn monoMatchWith(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>,
     pw = full::tokens::textAt(pat, 0);
     aw = full::tokens::textAt(actual, 0);
     if pw != aw { return bs; };
-    if pw = "box" || pw = "list" || pw = "addr" || pw = "block" || pw = "blockr" || pw = "uninit" || pw = "array" || pw = "closure" || pw = "closuremut" {
+    if pw = "box" || pw = "list" || pw = "addr" || pw = "block" || pw = "blockr" || pw = "uninit" || pw = "array" || pw = "closure" || pw = "closuremut" || pw = "closureonce" {
         return monoMatchWith(bs, full::tokens::sliceTokens(pat, 1, full::tokens::typeEnd(pat, 1)), full::tokens::sliceTokens(actual, 1, full::tokens::typeEnd(actual, 1)), ignoreReg);
     };
     if pw = "named" { return monoMatchNamedWith(bs, pat, actual, ignoreReg); };
@@ -445,9 +445,21 @@ fn monoStorageCalleeAt(line: &List<Token>) -> Int ~ {
     return 8;
 };
 
+fn monoPackClosureCalleeAt(line: &List<Token>) -> Int ~ {
+    if size(line) >= 8 && full::tokens::wordIs(line, 0, "assign") && full::tokens::wordIs(line, 2, "packclosure")
+        && full::tokens::wordIs(line, 3, "move") && full::tokens::wordIs(line, 5, "const") && full::tokens::wordIs(line, 6, "fn") {
+        return 7;
+    };
+    return 0 - 1;
+};
+
 fn monoCallTarget(line: &List<Token>, genericIdx: &HashMap<String, Int>) -> Int ~ {
     if size(line) >= 5 && full::tokens::wordIs(line, 0, "call") && full::tokens::wordIs(line, 1, "const") && full::tokens::wordIs(line, 2, "fn") {
         return HashMap::lookup(genericIdx, &get(line, 3).text, 0 - 1);
+    };
+    pcat = monoPackClosureCalleeAt(line);
+    if pcat >= 0 && pcat < size(line) {
+        return HashMap::lookup(genericIdx, &get(line, pcat).text, 0 - 1);
     };
     at = monoStorageCalleeAt(line);
     if at < 0 || at >= size(line) { return 0 - 1; };
@@ -563,7 +575,62 @@ fn monoResolveCallerHandle(
     return hl;
 };
 
+fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int) -> MonoCall ~ {
+    if callee < 0 || callee >= size(line) { return MonoCall { line: clone(line), needs: [], error: "" }; };
+    capId = full::tokens::textAt(line, 4);
+    capTy = monoLocalIn(callerLocals, &capId);
+    params = monoSection(target.header, "params");
+    bs = [];
+    if size(&params) > 0 {
+        p0 = get(&params, 0);
+        p0Ty = monoLocal(target, &p0);
+        if full::tokens::wordIs(&p0Ty, 0, "ref") || full::tokens::wordIs(&p0Ty, 0, "mutref") {
+            p0Ty = full::tokens::sliceTokens(&p0Ty, 1, size(&p0Ty));
+        };
+        bs = monoMatchWith(bs, p0Ty, capTy, false);
+    };
+    destId = full::tokens::textAt(line, 1);
+    destTy = monoLocalIn(callerLocals, &destId);
+    if (full::tokens::wordIs(&destTy, 0, "closure") || full::tokens::wordIs(&destTy, 0, "closuremut") || full::tokens::wordIs(&destTy, 0, "closureonce"))
+        && (full::tokens::wordIs(&destTy, 1, "fn") || full::tokens::wordIs(&destTy, 1, "fnc")) {
+        argc = full::tokens::numberAt(&destTy, 2);
+        pos = 3;
+        if argc >= 0 {
+            for i in 0..argc {
+                e = full::tokens::typeEnd(&destTy, pos);
+                if i + 1 < size(&params) && e > pos {
+                    pi = get(&params, i + 1);
+                    bs = monoMatchWith(bs, monoLocal(target, &pi), full::tokens::sliceTokens(&destTy, pos, e), false);
+                };
+                pos = e;
+            };
+            re = full::tokens::typeEnd(&destTy, pos);
+            if re > pos {
+                bs = monoMatchWith(bs, monoReturn(target), full::tokens::sliceTokens(&destTy, pos, re), false);
+            };
+        };
+    };
+    outTypes = [];
+    err = "";
+    targetName = full::tokens::textAt(&target.header, 1);
+    for tname in monoSection(target.header, "typeparams") {
+        ty = monoLookup(bs, tname);
+        if size(&ty) = 0 {
+            if !tname.startsWith("..") && monoTargetUsesTypeParam(target, tname) && size(err.bytes) = 0 {
+                err = "MirMono: unresolved type parameter '".concat(tname).concat("' in packclosure thunk '").concat(&targetName).concat("'");
+            };
+            ty.push(full::tokens::word("int"));
+        };
+        outTypes.push(ty);
+    };
+    key = MonoKey { name: full::tokens::textAt(line, callee), types: outTypes, sizes: [] };
+    out = clone(line); out.set(callee, full::tokens::name(monoInstanceName(key)));
+    return MonoCall { line: out, needs: [key], error: err };
+};
+
 fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+    pcat = monoPackClosureCalleeAt(line);
+    if pcat >= 0 { return monoRedirectPackClosure(callerLocals, target, line, pcat); };
     callee = monoStorageCalleeAt(line);
     if callee >= 0 { return monoRedirectStorage(callerLocals, target, line, callee); };
     if size(line) < 5 { return MonoCall { line: clone(line), needs: [], error: "" }; };
