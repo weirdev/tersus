@@ -206,7 +206,7 @@ holds: `NamesEntry NAME NAMES` (types, trait parameters, companions),
 `FunctionEntry NAME NAMES SIGNATURE VALIDATIONS VALIDATIONS OPTTERMINATION
 PROOFS`, `PairEntry NAME NAME` (impls), `AssocEntry NAME NAME OPTNAMES`,
 `ImplArgsEntry NAME NAME TYPE ARGS`, `ImplBoundsEntry NAME NAME BOUNDS`,
-`ImplAssocTypeEntry TRAITSPEC OWNER NAME TYPE` (in the optional 28th `IMPLASSOCTYPES` slot on `Interface`), and
+`ImplAssocTypeEntry TRAITSPEC OWNER NAME TYPE` (in the optional 28th `IMPLASSOCTYPES` slot on `Interface`), `GenericBoundsEntry NAME WHEREPREDS` (in the optional 29th `GENERICBOUNDS` slot on `Interface`), and
 `TemplateEntry NAME BOUNDS TYPEENTRIES OPTTYPE NAMES SIGNATURE VALIDATIONS
 VALIDATIONS OPTTERMINATION STATEMENTS`, of which a call is checked against the
 name, bounds, return type, parameter names and signature: the elaborator writes

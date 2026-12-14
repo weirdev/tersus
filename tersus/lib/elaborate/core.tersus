@@ -1,6 +1,6 @@
 import data::codec::codec { catStrings, isRegionParamName, regionParamBase };
 import elaborate::builtins { substitute };
-import elaborate::state { CtorInfo, Generic, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, normalizeTy, nth, protocolName, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, tupleTy, tyAt, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { BoundInfo, CtorInfo, Generic, ProjEq, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, normalizeTy, nth, parameterOwner, projOwnerKey, protocolIs, protocolName, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, tupleTy, tyAt, tyContainsVar, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
 
 // The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
@@ -86,6 +86,106 @@ fn genericVariantIndex(g: &Generic, suffix: &String) -> Int ~ {
     return 0 - 1;
 };
 
+fn genericBoundSatisfied(st: &St, tname: &String, subj: Int) -> Bool ~ {
+    r = resolve(st, subj);
+    x = tyAt(st, r);
+    if tyContainsVar(st, r) { return true; };
+    if (protocolIs(st, "Eq", tname) || protocolIs(st, "Clone", tname)) && (x.kind = 0 || x.kind = 1 || x.kind = 2 || x.kind = 3 || x.kind = 7) { return true; };
+    if protocolIs(st, "Clone", tname) && (x.kind = 14 || x.kind = 15) { return true; };
+    if x.kind = 12 {
+        po = parameterOwner(&x.name);
+        if HashSet::contains(&st.impls, (clone(tname), clone(po))) { return true; };
+        for ab in &st.activeBounds {
+            if ab.p = x.name && ab.n = *tname { return true; };
+        };
+        return false;
+    };
+    if x.kind = 18 {
+        pk = projOwnerKey(st, r);
+        if HashSet::contains(&st.impls, (clone(tname), clone(pk))) { return true; };
+        for ab in &st.activeBounds {
+            if ab.p = pk && ab.n = *tname { return true; };
+        };
+        return false;
+    };
+    owner = headOwnerOfTy(st, r);
+    if size(owner.bytes) = 0 { return false; };
+    if HashSet::contains(&st.impls, (clone(tname), clone(owner))) { return true; };
+    specs = HashMap::lookup(&st.implSpecs, (clone(tname), clone(owner)), []);
+    for sp in &specs {
+        if HashSet::contains(&st.impls, (clone(sp), clone(owner))) { return true; };
+    };
+    return false;
+};
+
+fn findProjTyByKeyCore(st: &St, key: &String) -> Int ~ {
+    for i in 0..size(&st.tys) {
+        if get(&st.tys, i).kind = 18 && projOwnerKey(st, i) = *key { return i; };
+    };
+    return 0 - 1;
+};
+
+fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
+    if size(&g.bounds) = 0 && size(&g.projEqs) = 0 { return st; };
+    let sizeNames: List<String> = [];
+    let sizeVals: List<Int> = [];
+    let typeNames: List<String> = [];
+    let typeVals: List<Int> = [];
+    i = 0;
+    while i < size(&g.params) && i < size(args) [{ affirm i >= 0; }] ~ {
+        p = get(&g.params, i);
+        a = get(args, i);
+        if isSize(&st, a) || isRegion(&st, a) {
+            sizeNames.push(clone(p)); sizeVals.push(a);
+        } else {
+            typeNames.push(clone(p)); typeVals.push(a);
+        };
+        i = i + 1;
+    };
+    for b in &g.bounds {
+        subj = 0 - 1;
+        if b.p.startsWith("$proj ") {
+            pty = findProjTyByKeyCore(&st, &b.p);
+            if pty >= 0 {
+                st = substitute(st, pty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                subj = st.ty;
+            };
+        } else {
+            at = indexIn(&typeNames, &b.p);
+            if at >= 0 && at < size(&typeVals) { subj = get(&typeVals, at); };
+        };
+        if subj >= 0 {
+            if st.hasProjections {
+                st = normalizeTy(st, subj);
+                if st.status != 0 { return st; };
+                subj = st.ty;
+            };
+            if !genericBoundSatisfied(&st, &b.n, subj) {
+                return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(instName), " needs "), clone(b.p)), " to implement "), clone(b.n)), ", and "), render(&st, subj)), " does not"));
+            };
+        };
+    };
+    for pe in &g.projEqs {
+        st = substitute(st, pe.lhs, &sizeNames, &sizeVals, &typeNames, &typeVals);
+        lhsI = st.ty;
+        st = substitute(st, pe.rhs, &sizeNames, &sizeVals, &typeNames, &typeVals);
+        rhsI = st.ty;
+        st = normalizeTy(st, lhsI);
+        if st.status != 0 { return st; };
+        lhsN = st.ty;
+        st = normalizeTy(st, rhsI);
+        if st.status != 0 { return st; };
+        rhsN = st.ty;
+        if !tyContainsVar(&st, lhsN) && !tyContainsVar(&st, rhsN) {
+            st = unify(st, lhsN, rhsN);
+            if !st.ok {
+                return typeError(st, catStrings(catStrings(catStrings(clone(instName), ": associated type constraint not satisfied: "), catStrings(render(&st, lhsN), " != ")), render(&st, rhsN)));
+            };
+        };
+    };
+    return st;
+};
+
 // A struct or enum with sizes and types is a type for each list of them, declared the first time it is looked at (ensureInstance)
 fn ensureInstance(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
@@ -113,6 +213,8 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         if st.status != 0 { return st; };
         i = i + 1;
     };
+    st = checkGenericBounds(st, &name, &g, &x.args);
+    if st.status != 0 { return st; };
     if g.isEnum {
         instVariants = [];
         instFieldNames = [];
@@ -132,10 +234,32 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
                 };
                 return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " gives a size where "), catStrings(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")"));
             };
+            normVFields = clone(st.te.types);
+            if st.hasProjections {
+                let nvf: List<Int> = [];
+                for ft in &normVFields {
+                    st = normalizeTy(st, ft);
+                    if st.status != 0 { return st; };
+                    nvf.push(st.ty);
+                };
+                normVFields = nvf;
+            };
             instVariants.push(vname);
             instFieldNames.push(vFieldNames);
-            instFieldTypes.push(clone(st.te.types));
+            instFieldTypes.push(normVFields);
             vi = vi + 1;
+        };
+        if st.eqScopeId > 0 {
+            vi = 0;
+            while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
+                vname = get(&instVariants, vi);
+                vsk = catStrings(catStrings(intText(st.eqScopeId), " "), clone(vname));
+                vfNames = clone(get(&instFieldNames, vi));
+                st.scopedCtors.insert(vsk, CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
+                vi = vi + 1;
+            };
+            if !HashMap::contains(&st.types, &name) { st.types.insert(clone(name), instVariants); };
+            return St { storeCache: HashMap::new(), ..st };
         };
         if st.trialRound && !HashMap::contains(&st.types, &name) { st.trialTypes.push(clone(name)); };
         vi = 0;
