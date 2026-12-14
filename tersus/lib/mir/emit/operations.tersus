@@ -1,7 +1,7 @@
 import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, derefAddrElem, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, isListLayout, isNumberWord, isRegAggregate, layoutIn, localTypeOf, needsDropIn, onceTrampolineSymbol, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
-import data::codec::codec { Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey };
+import data::codec::codec { IntKind, Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 
@@ -26,23 +26,23 @@ fn checked(g: Gen, name: &String, x: &String, y: &String) -> Gen [{ }] [{ }] {
 };
 
 // Whether a remainder and the divisor have opposite signs and the remainder is not 0, which is when truncating and rounding down differ
-fn roundsTheOtherWay(g: Gen, r: &String, divisor: &String) -> Gen [{ }] [{ }] {
-    g1 = ins(g, "c", "icmp ne i64 ".then(r).then(", 0"));
+fn roundsTheOtherWay(g: Gen, dt: &String, r: &String, divisor: &String) -> Gen [{ }] [{ }] {
+    g1 = ins(g, "c", "icmp ne ".then(clone(dt)).then(" ").then(r).then(", 0"));
     nonZero = clone(g1.last);
-    g2 = ins(g1, "x", "xor i64 ".then(r).then(", ").then(divisor));
+    g2 = ins(g1, "x", "xor ".then(clone(dt)).then(" ").then(r).then(", ").then(divisor));
     signs = clone(g2.last);
-    g3 = ins(g2, "c", "icmp slt i64 ".then(signs).then(", 0"));
+    g3 = ins(g2, "c", "icmp slt ".then(clone(dt)).then(" ").then(signs).then(", 0"));
     differ = clone(g3.last);
     return ins(g3, "c", "and i1 ".then(nonZero).then(", ").then(differ));
 };
 
-fn predicate(op: MirBinOp) -> String [{ }] [{ }] {
+fn predicate(op: MirBinOp, signed: Bool) -> String [{ }] [{ }] {
     if op is MirBinOp::Eq { return "eq"; };
     if op is MirBinOp::NotEq { return "ne"; };
-    if op is MirBinOp::Lt { return "slt"; };
-    if op is MirBinOp::Gt { return "sgt"; };
-    if op is MirBinOp::LtEq { return "sle"; };
-    return "sge";
+    if op is MirBinOp::Lt { return if signed { "slt" } else { "ult" }; };
+    if op is MirBinOp::Gt { return if signed { "sgt" } else { "ugt" }; };
+    if op is MirBinOp::LtEq { return if signed { "sle" } else { "ule" }; };
+    return if signed { "sge" } else { "uge" };
 };
 
 fn intMin() -> String [{ }] [{ }] {
@@ -66,6 +66,60 @@ fn toWord(g: Gen, t: &Type, value: &String) -> Gen [{ }] [{ }] {
 };
 
 fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> Gen ~ {
+    ikOpt = intKindOf(ty);
+    isNonI64 = false;
+    signed = true;
+    dt = "i64";
+    if ikOpt is Option::Some {
+        dk = (ikOpt as Option::Some).value;
+        signed = intKindSigned(dk);
+        dt = intKindLlvmType(dk);
+        if !(dk is IntKind::I64) { isNonI64 = true; };
+    };
+    if isNonI64 {
+        flag = if signed { "nsw" } else { "nuw" };
+        if op is MirBinOp::Add || op is MirBinOp::AddNsw {
+            return ins(g, "r", "add ".then(flag).then(" ").then(dt).then(" ").then(x).then(", ").then(y));
+        };
+        if op is MirBinOp::Sub || op is MirBinOp::SubNsw {
+            return ins(g, "r", "sub ".then(flag).then(" ").then(dt).then(" ").then(x).then(", ").then(y));
+        };
+        if op is MirBinOp::Mul || op is MirBinOp::MulNsw {
+            return ins(g, "r", "mul ".then(flag).then(" ").then(dt).then(" ").then(x).then(", ").then(y));
+        };
+        if op is MirBinOp::Div || op is MirBinOp::UDiv {
+            if !signed {
+                return ins(g, "q", "udiv ".then(dt).then(" ").then(x).then(", ").then(y));
+            };
+            // Validator proved y != 0 and !(x = MIN && y = -1), so sdiv/srem cannot trap.
+            g1 = ins(g, "q", "sdiv ".then(clone(dt)).then(" ").then(x).then(", ").then(y));
+            q = clone(g1.last);
+            g2 = ins(g1, "r", "srem ".then(clone(dt)).then(" ").then(x).then(", ").then(y));
+            r = clone(g2.last);
+            g3 = roundsTheOtherWay(g2, &dt, r, y);
+            adjust = clone(g3.last);
+            g4 = ins(g3, "q", "sub ".then(clone(dt)).then(" ").then(clone(q)).then(", 1"));
+            lower = clone(g4.last);
+            return ins(g4, "q", "select i1 ".then(adjust).then(", ").then(clone(dt)).then(" ").then(lower).then(", ").then(dt).then(" ").then(q));
+        };
+        if op is MirBinOp::Mod || op is MirBinOp::URem {
+            if !signed {
+                return ins(g, "r", "urem ".then(dt).then(" ").then(x).then(", ").then(y));
+            };
+            g1 = ins(g, "c", "icmp eq ".then(clone(dt)).then(" ").then(y).then(", -1"));
+            isMinusOne = clone(g1.last);
+            g2 = ins(g1, "d", "select i1 ".then(isMinusOne).then(", ").then(clone(dt)).then(" 1, ").then(clone(dt)).then(" ").then(y));
+            divisor = clone(g2.last);
+            g3 = ins(g2, "r", "srem ".then(clone(dt)).then(" ").then(x).then(", ").then(divisor));
+            r = clone(g3.last);
+            g4 = roundsTheOtherWay(g3, &dt, r, y);
+            adjust = clone(g4.last);
+            g5 = ins(g4, "r", "add ".then(clone(dt)).then(" ").then(clone(r)).then(", ").then(y));
+            shifted = clone(g5.last);
+            return ins(g5, "r", "select i1 ".then(adjust).then(", ").then(clone(dt)).then(" ").then(shifted).then(", ").then(dt).then(" ").then(r));
+        };
+        return ins(g, "c", "icmp ".then(predicate(op, signed)).then(" ").then(dt).then(" ").then(x).then(", ").then(y));
+    };
     if op is MirBinOp::Add { return checked(g, "sadd", x, y); };
     if op is MirBinOp::Sub { return checked(g, "ssub", x, y); };
     if op is MirBinOp::Mul { return checked(g, "smul", x, y); };
@@ -88,7 +142,7 @@ fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> 
         q = clone(g5.last);
         g6 = ins(g5, "r", "srem i64 ".then(x).then(", ").then(y));
         r = clone(g6.last);
-        g7 = roundsTheOtherWay(g6, r, y);
+        g7 = roundsTheOtherWay(g6, "i64", r, y);
         adjust = clone(g7.last);
         g8 = ins(g7, "q", "sub i64 ".then(q).then(", 1"));
         lower = clone(g8.last);
@@ -103,7 +157,7 @@ fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> 
         g3 = ins(g2, "r", "srem i64 ".then(x).then(", ").then(divisor));
         r = clone(g3.last);
         // srem takes the sign of the dividend and `%` the sign of the divisor
-        g4 = roundsTheOtherWay(g3, r, y);
+        g4 = roundsTheOtherWay(g3, "i64", r, y);
         adjust = clone(g4.last);
         g5 = ins(g4, "r", "add i64 ".then(r).then(", ").then(y));
         shifted = clone(g5.last);
@@ -111,7 +165,7 @@ fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> 
     };
     g1 = typeText(g, ty);
     t = clone(g1.last);
-    return ins(g1, "c", "icmp ".then(predicate(op)).then(" ").then(t).then(" ").then(x).then(", ").then(y));
+    return ins(g1, "c", "icmp ".then(predicate(op, signed)).then(" ").then(t).then(" ").then(x).then(", ").then(y));
 };
 
 // An element of an array that is a word, or its length
