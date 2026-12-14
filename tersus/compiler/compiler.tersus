@@ -22,7 +22,7 @@ import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, 
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
-import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeDriverSource, statusErr, statusOk };
+import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeImportSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
 struct ParsedFull { pub ok: Bool, pub error: String, pub program: FullProgram };
@@ -1540,24 +1540,110 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) ->
     return ParsedFull { ok: true, error: "", program: cur };
 };
 
+struct EmitUnitOpts {
+    pub symbolPrefix: String,
+    pub entrySymbol: String,
+    pub externalRtState: Bool,
+    pub omitDecls: Bool,
+    pub runtimeUnit: Bool
+};
+impl Clone for EmitUnitOpts { };
+
+struct EmitOut {
+    pub ok: Bool,
+    pub error: String,
+    pub ir: String,
+    pub hosted: Bool
+};
+impl Clone for EmitOut { };
+
+fn defaultEmitUnitOpts() -> EmitUnitOpts ~ {
+    return EmitUnitOpts {
+        symbolPrefix: "",
+        entrySymbol: "",
+        externalRtState: false,
+        omitDecls: false,
+        runtimeUnit: false
+    };
+};
+
+fn bootstrapUnitEmitOpts(unit: &String) -> EmitUnitOpts ~ {
+    if unit = "compiler" {
+        return EmitUnitOpts { symbolPrefix: "c1_", entrySymbol: "__tersus_unit_compiler", externalRtState: false, omitDecls: false, runtimeUnit: false };
+    };
+    if unit = "frontend" {
+        return EmitUnitOpts { symbolPrefix: "f1_", entrySymbol: "__tersus_unit_frontend", externalRtState: true, omitDecls: true, runtimeUnit: false };
+    };
+    if unit = "emitter" {
+        return EmitUnitOpts { symbolPrefix: "e1_", entrySymbol: "__tersus_unit_emitter", externalRtState: true, omitDecls: true, runtimeUnit: false };
+    };
+    if unit = "runtime" {
+        return EmitUnitOpts { symbolPrefix: "", entrySymbol: "", externalRtState: false, omitDecls: false, runtimeUnit: true };
+    };
+    return defaultEmitUnitOpts();
+};
+
+fn emitErr(msg: String) -> EmitOut ~ {
+    return EmitOut { ok: false, error: msg, ir: "", hosted: false };
+};
+
+fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
+    out = " with-meta";
+    if size(&opts.symbolPrefix.bytes) > 0 {
+        qp = quoteWire(&opts.symbolPrefix);
+        out = out.concat(" symbol-prefix ").concat(&qp);
+    };
+    if size(&opts.entrySymbol.bytes) > 0 {
+        qe = quoteWire(&opts.entrySymbol);
+        out = out.concat(" entry-symbol ").concat(&qe);
+    };
+    if opts.externalRtState { out = out.concat(" external-rt-state"); };
+    if opts.omitDecls { out = out.concat(" no-decls"); };
+    if opts.runtimeUnit { out = out.concat(" runtime-unit"); };
+    return out;
+};
+
+fn parseEmitReply(raw: &String) -> EmitOut ~ {
+    nl = raw.find(toByte(10), 0);
+    if nl < 0 || nl >= size(&raw.bytes) {
+        return emitErr("emitter worker returned malformed emit metadata header");
+    };
+    hdr = strSlice(raw, 0, nl);
+    body = strSlice(raw, nl + 1, size(&raw.bytes));
+    if hdr = "tersus-emit 1 hosted 0" {
+        return EmitOut { ok: true, error: "", ir: body, hosted: false };
+    };
+    if hdr = "tersus-emit 1 hosted 1" {
+        return EmitOut { ok: true, error: "", ir: body, hosted: true };
+    };
+    return emitErr("emitter worker returned unexpected emit metadata header: ".concat(&hdr));
+};
+
 // Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
-fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
+fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts) -> EmitOut ~ {
     prof = profEnabled();
     post = lowerToPostStorage(e0, prog, skipGeneralErase);
-    if !post.ok { return statusErr(post.error); };
+    if !post.ok { return emitErr(post.error); };
     cur = post.program;
     tSer = monotonicMs();
     why2 = checkEraseScope(&cur);
-    if size(&why2.bytes) > 0 { return statusErr(why2); };
+    if size(&why2.bytes) > 0 { return emitErr(why2); };
     m = captureFullMir(&cur);
-    if !m.ok { return m; };
+    if !m.ok { return emitErr(m.error); };
     mode = if programHasPackClosure(&cur) { "verify-pack-pruned" } else { "verify-pruned" };
-    req = "pass mono-ownership-emit ".concat(&mode).concat("\n").concat(&m.value);
+    optSuffix = formatEmitWireOpts(opts);
+    req = "pass mono-ownership-emit ".concat(&mode).concat(&optSuffix).concat("\n").concat(&m.value);
     dpSer = profLog(prof, "emit_ser", tSer);
     tE0 = monotonicMs();
     out = runE0(e0, &req, "mono-ownership-emit");
     dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
-    return out;
+    if !out.ok { return emitErr(out.error); };
+    return parseEmitReply(&out.value);
+};
+
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> EmitOut ~ {
+    opts = defaultEmitUnitOpts();
+    return lowerAndEmitFusedWithOpts(e0, prog, skipGeneralErase, &opts);
 };
 
 fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
@@ -1697,7 +1783,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
 
     candName = "validator-unchecked-".concat(&key16);
     candPath = joinPath(&tc.cacheDir, &candName);
-    mat = materializeExecutable(tc, &valIr.value, &candPath, false, "-O2");
+    mat = materializeExecutable(tc, &valIr.ir, &candPath, valIr.hosted, false, "-O2");
     if !mat.ok { return ValInfo { error: "validator link/audit failed: ".concat(&mat.error), ..bad }; };
     candSha = sha256File(&candPath);
     if !candSha.ok { return ValInfo { error: "could not hash candidate validator", ..bad }; };
@@ -1710,7 +1796,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         return ValInfo { error: "validator self-check failed (side 1/2): ".concat(&s12.error), ..bad };
     };
 
-    // Side 3: freestanding runtime support (runtimeDriverSource, noPrelude = true).
+    // Side 3: freestanding runtime support (std::sys::runtime @export entry discovery, noPrelude = true).
     let rtNoRoots: List<PkgRoot> = [];
     rtOpts = CaptureOpts {
         noPrelude: true,
@@ -1718,7 +1804,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         pkgRoots: rtNoRoots,
         catalog: ""
     };
-    rtSrc = runtimeDriverSource();
+    rtSrc = runtimeImportSource();
     capRt = captureSourceText(&rtOpts, &rtSrc);
     if !capRt.ok {
         du = unlinkPath(&candPath);
@@ -1782,10 +1868,6 @@ fn renderAssumptions(p: &FullProgram) -> String ~ {
 fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
     wg = withoutGenericProgram(prog);
     if !wg.ok { return statusErr(wg.error); };
-    // Unsized refs are allowed by `check` (refused only at native codegen); only run `pass erase`
-    // to enforce Block::cast slot-size checks when erase scope holds.
-    why = checkEraseScope(&wg.program);
-    if size(&why.bytes) > 0 { return statusOk(""); };
     er = eraseProgram(e0, wg.program);
     if !er.ok { return statusErr(er.error); };
     return statusOk("");
@@ -1869,7 +1951,7 @@ fn runOneTestCase(
         if !proved.ok { return matchExpectedFail(c, &proved.error); };
         ir = lowerAndEmitFused(e0, linked.linkedProg, false);
         if !ir.ok { return matchExpectedFail(c, &ir.error); };
-        ran = buildAndRunIrCaptured(tc, &ir.value, &c.args, &c.stdinText, "", checked);
+        ran = buildAndRunIrCaptured(tc, &ir.ir, &c.args, &c.stdinText, "", ir.hosted, checked);
         if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
         if ran.code = 0 { return statusErr("expected runtime failure, but exited 0"); };
         return matchExpectedFail(c, &ran.stderr);
@@ -1918,7 +2000,7 @@ fn runOneTestCase(
                 };
             };
         };
-        ran = buildAndRunIrCaptured(tc, &ir.value, &c.args, &c.stdinText, &workDir, checked);
+        ran = buildAndRunIrCaptured(tc, &ir.ir, &c.args, &c.stdinText, &workDir, ir.hosted, checked);
         if size(&workDir.bytes) > 0 { dRm = removeTree(&workDir, 8); };
         if !ran.ok { return statusErr("run harness error: ".concat(&ran.stderr)); };
         if ran.code != 0 {
@@ -2050,7 +2132,7 @@ fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: 
                     "[FAIL] ".print(); fpath.print(); ": ".print(); ir.error.print(); "\n".print();
                 } else {
                     let noArgs: List<String> = [];
-                    ran = buildAndRunIrCaptured(tc, &ir.value, &noArgs, "", "", true);
+                    ran = buildAndRunIrCaptured(tc, &ir.ir, &noArgs, "", "", ir.hosted, true);
                     if !ran.ok || ran.code != 0 {
                         failed = failed + 1;
                         "[FAIL] ".print(); fpath.print(); ": ".print(); ran.stderr.print(); "\n".print();
@@ -2079,56 +2161,58 @@ fn compileEntryToIr(
     opts: &CaptureOpts,
     target: &String,
     skipCache: Bool
-) -> StatusOut ~ {
+) -> EmitOut ~ {
     cap = if target = "-" { captureStdin(opts) } else { captureFileEntry(opts, target) };
-    if !cap.ok { return statusErr(cap.error); };
+    if !cap.ok { return emitErr(cap.error); };
     linked = elaborateAndLink(f0, e0, &cap.request, cap.hasStd);
-    if !linked.ok { return statusErr(linked.error); };
+    if !linked.ok { return emitErr(linked.error); };
     proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
-    if !proved.ok { return statusErr(proved.error); };
+    if !proved.ok { return emitErr(proved.error); };
     return lowerAndEmitFused(e0, linked.linkedProg, false);
 };
 
-fn compileCapturedToIrIsolated(
+fn compileCapturedToIrIsolatedWithOpts(
     tc: &Toolchain,
     toolBin: &String,
     val: &ValInfo,
     cap: &CaptureOut,
-    skipCache: Bool
-) -> StatusOut ~ {
+    skipCache: Bool,
+    emitOpts: &EmitUnitOpts
+) -> EmitOut ~ {
     fW = startWorker(toolBin, true);
-    if !fW.ok { return statusErr("could not start frontend worker"); };
+    if !fW.ok { return emitErr("could not start frontend worker"); };
     eW = startWorker(toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return statusErr("could not start emitter worker"); };
+    if !eW.ok { d0 = closeWorker(fW); return emitErr("could not start emitter worker"); };
     linked = elaborateAndLink(&fW, &eW, &cap.request, cap.hasStd);
     // Close frontend worker immediately after elaboration to free its heap before validation/emission.
     dF = closeWorker(fW);
-    if !linked.ok { dE = closeWorker(eW); return statusErr(linked.error); };
+    if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
     proved = validateLinkedProgram(&eW, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
     // Recycle emitter worker after validation so link/validation-encode pooled heap is released before erase/emit.
     dE1 = closeWorker(eW);
-    if !proved.ok { return statusErr(proved.error); };
+    if !proved.ok { return emitErr(proved.error); };
     eW2 = startWorker(toolBin, false);
-    if !eW2.ok { return statusErr("could not restart emitter worker"); };
-    ir = lowerAndEmitFused(&eW2, linked.linkedProg, false);
+    if !eW2.ok { return emitErr("could not restart emitter worker"); };
+    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
     dE2 = closeWorker(eW2);
     return ir;
 };
 
-fn compileEntryToIrIsolated(
+fn compileEntryToIrIsolatedWithOpts(
     tc: &Toolchain,
     toolBin: &String,
     val: &ValInfo,
     opts: &CaptureOpts,
     target: &String,
-    skipCache: Bool
-) -> StatusOut ~ {
+    skipCache: Bool,
+    emitOpts: &EmitUnitOpts
+) -> EmitOut ~ {
     prof = profEnabled();
     tAll = monotonicMs();
     fW = startWorker(toolBin, true);
-    if !fW.ok { return statusErr("could not start frontend worker"); };
+    if !fW.ok { return emitErr("could not start frontend worker"); };
     eW = startWorker(toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return statusErr("could not start emitter worker"); };
+    if !eW.ok { d0 = closeWorker(fW); return emitErr("could not start emitter worker"); };
     sc = ensureStdCache(tc, toolBin, &fW, &eW, skipCache);
     ws = emptyWorkerCache();
     catStr = selectCatalogForF0(&sc, &ws, opts.noPrelude, target);
@@ -2142,18 +2226,18 @@ fn compileEntryToIrIsolated(
     tCap = monotonicMs();
     cap = if target = "-" { captureStdin(&effOpts) } else { captureFileEntry(&effOpts, target) };
     dpCap = profLog(prof, "capture", tCap);
-    if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return statusErr(cap.error); };
+    if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return emitErr(cap.error); };
     linked = elaborateAndLinkCached(&fW, &eW, &cap.request, cap.hasStd, &mut sc, &mut ws, usedCat);
     // Close frontend worker immediately after elaboration to free its heap before validation/emission.
     dF = closeWorker(fW);
-    if !linked.ok { dE = closeWorker(eW); return statusErr(linked.error); };
+    if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
     proved = validateLinkedProgram(&eW, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
     // Recycle emitter worker after validation so link/validation-encode pooled heap is released before erase/emit.
     dE1 = closeWorker(eW);
-    if !proved.ok { return statusErr(proved.error); };
+    if !proved.ok { return emitErr(proved.error); };
     eW2 = startWorker(toolBin, false);
-    if !eW2.ok { return statusErr("could not restart emitter worker"); };
-    ir = lowerAndEmitFused(&eW2, linked.linkedProg, false);
+    if !eW2.ok { return emitErr("could not restart emitter worker"); };
+    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
     dE2 = closeWorker(eW2);
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
@@ -2178,26 +2262,29 @@ fn emitBootstrapStageParallel(
     cOut = joinPath(&parDir, "compiler.ll");
     fOut = joinPath(&parDir, "frontend.ll");
     eOut = joinPath(&parDir, "emitter.ll");
+    cEmitOpts = bootstrapUnitEmitOpts("compiler");
+    fEmitOpts = bootstrapUnitEmitOpts("frontend");
+    eEmitOpts = bootstrapUnitEmitOpts("emitter");
 
     pC = intrinsic::syscall0(nrFork());
     if pC = 0 {
-        ir = compileEntryToIrIsolated(tc, toolBin, val, compOpts, compEntry, false);
+        ir = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, compOpts, compEntry, false, &cEmitOpts);
         if !ir.ok { dE = failLine("bootstrap compiler failed: ", &ir.error); dX = sysExit(1); };
-        if !writeFileAtomic(&cOut, &ir.value, 420) { dE2 = eprintLine("could not write compiler.ll"); dX = sysExit(1); };
+        if !writeFileAtomic(&cOut, &ir.ir, 420) { dE2 = eprintLine("could not write compiler.ll"); dX = sysExit(1); };
         dX0 = sysExit(0);
     };
     pF = intrinsic::syscall0(nrFork());
     if pF = 0 {
-        ir = compileEntryToIrIsolated(tc, toolBin, val, elabOpts, elabEntry, false);
+        ir = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, elabOpts, elabEntry, false, &fEmitOpts);
         if !ir.ok { dE = failLine("bootstrap frontend failed: ", &ir.error); dX = sysExit(1); };
-        if !writeFileAtomic(&fOut, &ir.value, 420) { dE2 = eprintLine("could not write frontend.ll"); dX = sysExit(1); };
+        if !writeFileAtomic(&fOut, &ir.ir, 420) { dE2 = eprintLine("could not write frontend.ll"); dX = sysExit(1); };
         dX0 = sysExit(0);
     };
     pE = intrinsic::syscall0(nrFork());
     if pE = 0 {
-        ir = compileEntryToIrIsolated(tc, toolBin, val, emitOpts, emitEntry, false);
+        ir = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, emitOpts, emitEntry, false, &eEmitOpts);
         if !ir.ok { dE = failLine("bootstrap emitter failed: ", &ir.error); dX = sysExit(1); };
-        if !writeFileAtomic(&eOut, &ir.value, 420) { dE2 = eprintLine("could not write emitter.ll"); dX = sysExit(1); };
+        if !writeFileAtomic(&eOut, &ir.ir, 420) { dE2 = eprintLine("could not write emitter.ll"); dX = sysExit(1); };
         dX0 = sysExit(0);
     };
     if pC < 0 || pF < 0 || pE < 0 {
@@ -2232,12 +2319,13 @@ fn compileRuntimeToIrIsolated(
         pkgRoots: rtNoRoots,
         catalog: ""
     };
-    rtSrc = runtimeDriverSource();
+    rtSrc = runtimeImportSource();
     cap = captureSourceText(&rtOpts, &rtSrc);
     if !cap.ok { return statusErr(cap.error); };
-    ir = compileCapturedToIrIsolated(tc, toolBin, val, &cap, skipCache);
-    if !ir.ok { return ir; };
-    return statusOk(assembleRuntimeCoreIr(&ir.value));
+    rtEmitOpts = bootstrapUnitEmitOpts("runtime");
+    ir = compileCapturedToIrIsolatedWithOpts(tc, toolBin, val, &cap, skipCache, &rtEmitOpts);
+    if !ir.ok { return statusErr(ir.error); };
+    return statusOk(assembleRuntimeCoreIr(&ir.ir));
 };
 
 fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String, modeTarget: &String, extra: &List<String>) -> Int ~ {
@@ -2261,16 +2349,23 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
     let compRoots: List<PkgRoot> = [PkgRoot { name: "data", path: dataDir.clone() }, PkgRoot { name: "mir", path: mirDir.clone() }];
     compOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: compRoots, catalog: "" };
 
+    cEmitOpts = bootstrapUnitEmitOpts("compiler");
+    fEmitOpts = bootstrapUnitEmitOpts("frontend");
+    eEmitOpts = bootstrapUnitEmitOpts("emitter");
+
     "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
 
     // Single-unit emission mode: `--emit-unit <compiler|frontend|emitter|runtime> <out.ll>`
     if modeTarget = "compiler" || modeTarget = "frontend" || modeTarget = "emitter" || modeTarget = "runtime" {
         uIr = if modeTarget = "compiler" {
-            compileEntryToIrIsolated(tc, &tc.e0Path, val, &compOpts, &compEntry, false)
+            er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &compOpts, &compEntry, false, &cEmitOpts);
+            if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
         } else if modeTarget = "frontend" {
-            compileEntryToIrIsolated(tc, &tc.e0Path, val, &elabOpts, &elabEntry, false)
+            er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &elabOpts, &elabEntry, false, &fEmitOpts);
+            if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
         } else if modeTarget = "emitter" {
-            compileEntryToIrIsolated(tc, &tc.e0Path, val, &emitOpts, &emitEntry, false)
+            er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &emitOpts, &emitEntry, false, &eEmitOpts);
+            if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
         } else {
             compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false)
         };
@@ -2311,7 +2406,7 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
         t1Rd = readFileAll(&t1Out);
         if !t1Rd.ok { dRm = removeTree(&bootTmp, 4); d = eprintLine("bootstrap could not read T1.ll"); return 1; };
         t1Bin = joinPath(&bootTmp, "T1");
-        mT1 = materializeExecutable(tc, &t1Rd.value, &t1Bin, false, "-O2");
+        mT1 = materializeExecutable(tc, &t1Rd.value, &t1Bin, false, false, "-O2");
         if !mT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
         t2Out = joinPath(&bootTmp, "T2.ll");
         dPre2 = prewarmStdCache(tc, &t1Bin);
@@ -2331,22 +2426,22 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
     };
 
     // Compile C1, F1, E1 with isolated/recycled workers per stage to keep peak RSS minimal.
-    c1Ir = compileEntryToIrIsolated(tc, &tc.e0Path, val, &compOpts, &compEntry, false);
+    c1Ir = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &compOpts, &compEntry, false, &cEmitOpts);
     if !c1Ir.ok { d = failLine("bootstrap C1 failed: ", &c1Ir.error); return 1; };
-    c1Sha = sha256String(&c1Ir.value);
+    c1Sha = sha256String(&c1Ir.ir);
     "C1.ll: ".print(); c1Sha.print(); "\n".print();
 
-    f1Ir = compileEntryToIrIsolated(tc, &tc.e0Path, val, &elabOpts, &elabEntry, false);
+    f1Ir = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &elabOpts, &elabEntry, false, &fEmitOpts);
     if !f1Ir.ok { d = failLine("bootstrap F1 failed: ", &f1Ir.error); return 1; };
-    f1Sha = sha256String(&f1Ir.value);
+    f1Sha = sha256String(&f1Ir.ir);
     "F1.ll: ".print(); f1Sha.print(); "\n".print();
 
-    e1Ir = compileEntryToIrIsolated(tc, &tc.e0Path, val, &emitOpts, &emitEntry, false);
+    e1Ir = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &emitOpts, &emitEntry, false, &eEmitOpts);
     if !e1Ir.ok { d = failLine("bootstrap E1 failed: ", &e1Ir.error); return 1; };
-    e1Sha = sha256String(&e1Ir.value);
+    e1Sha = sha256String(&e1Ir.ir);
     "E1.ll: ".print(); e1Sha.print(); "\n".print();
 
-    t1Ir = combineUnifiedSeed(&c1Ir.value, &f1Ir.value, &e1Ir.value);
+    t1Ir = combineUnifiedSeed(&c1Ir.ir, &f1Ir.ir, &e1Ir.ir);
     t1Sha = sha256String(&t1Ir);
     "T1.ll: ".print(); t1Sha.print(); "\n".print();
 
@@ -2372,19 +2467,19 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
     bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint");
     dMk = ensureDir(&bootTmp);
     t1Bin = joinPath(&bootTmp, "T1");
-    mT1 = materializeExecutable(tc, &t1Ir, &t1Bin, false, "-O2");
+    mT1 = materializeExecutable(tc, &t1Ir, &t1Bin, false, false, "-O2");
     if !mT1.ok { d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
 
-    c2Ir = compileEntryToIrIsolated(tc, &t1Bin, val, &compOpts, &compEntry, false);
+    c2Ir = compileEntryToIrIsolatedWithOpts(tc, &t1Bin, val, &compOpts, &compEntry, false, &cEmitOpts);
     if !c2Ir.ok { d = failLine("bootstrap C2 failed: ", &c2Ir.error); return 1; };
-    f2Ir = compileEntryToIrIsolated(tc, &t1Bin, val, &elabOpts, &elabEntry, false);
+    f2Ir = compileEntryToIrIsolatedWithOpts(tc, &t1Bin, val, &elabOpts, &elabEntry, false, &fEmitOpts);
     if !f2Ir.ok { d = failLine("bootstrap F2 failed: ", &f2Ir.error); return 1; };
-    e2Ir = compileEntryToIrIsolated(tc, &t1Bin, val, &emitOpts, &emitEntry, false);
+    e2Ir = compileEntryToIrIsolatedWithOpts(tc, &t1Bin, val, &emitOpts, &emitEntry, false, &eEmitOpts);
     if !e2Ir.ok { d = failLine("bootstrap E2 failed: ", &e2Ir.error); return 1; };
     r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
 
-    t2Ir = combineUnifiedSeed(&c2Ir.value, &f2Ir.value, &e2Ir.value);
+    t2Ir = combineUnifiedSeed(&c2Ir.ir, &f2Ir.ir, &e2Ir.ir);
     t2Sha = sha256String(&t2Ir);
     "T2.ll: ".print(); t2Sha.print(); "\n".print();
     r2Sha = sha256String(&r2Ir.value);
@@ -2951,19 +3046,19 @@ fn runMain() -> Int ~ {
     };
 
     if cli.cmd = "llvm" {
-        ir.value.print();
+        ir.ir.print();
         return 0;
     };
 
     if cli.cmd = "build" {
         outAbs = absPath(&cli.output);
-        built = materializeExecutable(&tc, &ir.value, &outAbs, cli.checked, "-O2");
+        built = materializeExecutable(&tc, &ir.ir, &outAbs, ir.hosted, cli.checked, "-O2");
         if !built.ok { d = eprintLine(&built.error); return 1; };
         return 0;
     };
 
     if cli.cmd = "run" {
-        ran = buildAndRunIr(&tc, &ir.value, &cli.extraArgs, cli.checked);
+        ran = buildAndRunIr(&tc, &ir.ir, &cli.extraArgs, ir.hosted, cli.checked);
         if !ran.ok { d = eprintLine(&ran.error); return 1; };
         // Parse integer exit code
         codeStr = ran.value;

@@ -60,7 +60,7 @@ Attributes are rejected on non-declaration statements (such as assignments or `r
 
 **Codegen & linkage attributes.** On functions, the compiler recognizes:
 - `@cold` and `@noinline` (plus `@inline`, `@inline(always)`, `@inline(never)`): preserved through monomorphization and generic copying (`FnMeta.attrs`), respected by the MIR small-function inliner (`lib/mir/opt/inline.tersus`), and emitted as LLVM function attributes (`cold`, `noinline`, `inlinehint`, `alwaysinline`).
-- `@export`: preserves the function as a root across reachability pruning (`lib/mir/reachability/prune.tersus`), prevents interprocedural parameter range narrowing (`lib/mir/opt/arith.tersus`) and read-only borrow promotion (`lib/mir/opt/inline.tersus`), and emits non-internal (`define`) LLVM linkage instead of `define internal`.
+- `@export`: preserves the function as a root across reachability pruning (`lib/mir/reachability/prune.tersus`, used directly to discover freestanding `std::sys::runtime` entry points for validation and `runtime.ll` emission), prevents interprocedural parameter range narrowing (`lib/mir/opt/arith.tersus`) and read-only borrow promotion (`lib/mir/opt/inline.tersus`), and emits non-internal (`define`) LLVM linkage instead of `define internal` (unless emitting a `runtime-unit` module whose ABI wrappers live in the same LLVM module).
 
 **Lang items (`@lang("...")`) and `@model(...)` attributes.** The compiler recognizes fifteen `@lang("...")` hooks on top-level `struct`, `enum`, and `trait` declarations:
 - Struct lang items: `@lang("list_literal")` (`List`), `@lang("box")` (`Box`), `@lang("string_literal")` (`String`, must be a non-generic struct with a single `List<Byte>` field; `"..."` string literals elaborate to it), `@lang("context")` (`Context`).

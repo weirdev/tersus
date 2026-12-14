@@ -1,7 +1,8 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, dropSymbol, functionSymbolIn, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import data::defs::defs { DefKind };
 import data::meta::meta { FnKind };
-import mir::emit::values { ConstPool, Gen, emptyConstPool, operandLocalType };
+import mir::emit::values { ConstPool, Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, emitFunctionWithPool, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, sizedArray };
@@ -39,6 +40,40 @@ import mir::erase::erase { isEraseRequest, runErase };
 // - A function that goes through the types of the program calls itself on parts that are not smaller as a value (a struct holds another by name), so these are `~`.
 // - An error is a result with `ok: false` and the message that the Haskell gives (`Native code does not support ... yet`).
 
+
+// Structured LLVM emission options: symbol prefixing for multi-unit seeds, custom entry symbol,
+// external @tersus_rt_state for secondary units, declaration omission, and runtime-unit mode.
+struct EmitOpts {
+    pub symbolPrefix: String,
+    pub entrySymbol: String,
+    pub externalRtState: Bool,
+    pub omitDecls: Bool,
+    pub runtimeUnit: Bool
+};
+
+impl Clone for EmitOpts { };
+
+fn defaultEmitOpts() -> EmitOpts [{ }] [{ }] {
+    return EmitOpts {
+        symbolPrefix: "",
+        entrySymbol: "",
+        externalRtState: false,
+        omitDecls: false,
+        runtimeUnit: false
+    };
+};
+
+// LLVM intrinsic declarations (shared by normal programs and the freestanding runtime unit)
+fn llvmIntrinsicDeclarations() -> List<String> [{ }] [{ }] {
+    out = noStrings();
+    out.push("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)");
+    out.push("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)");
+    out.push("declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)");
+    out.push("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+    out.push("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+    out.push("");
+    return out;
+};
 
 // The declarations of the runtime and of the intrinsics
 fn declarations() -> List<String> [{ }] [{ }] {
@@ -115,28 +150,48 @@ fn usesRuntimeState(program: &Program) -> Bool [{ }] [{ }] {
     return false;
 };
 
-fn declarationsFor(program: &Program) -> List<String> [{ }] [{ }] {
-    out = declarations();
+fn programHasExternFn(program: &Program) -> Bool [{ }] [{ }] {
+    for f in &program.functions {
+        if f.meta.kind = FnKind::ExternFn { return true; };
+        if f.defId >= 0 && f.defId < size(&program.defs) && get(&program.defs, f.defId).kind = DefKind::ExternFn {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn declarationsFor(program: &Program, opts: &EmitOpts) -> List<String> [{ }] [{ }] {
+    if opts.omitDecls { return noStrings(); };
+    out = if opts.runtimeUnit { llvmIntrinsicDeclarations() } else { declarations() };
     if usesRuntimeState(program) {
-        out.push("@tersus_rt_state = linkonce_odr global [2048 x i64] zeroinitializer, align 16");
+        if opts.externalRtState {
+            out.push("@tersus_rt_state = external global [2048 x i64], align 16");
+        } else {
+            out.push("@tersus_rt_state = linkonce_odr global [2048 x i64] zeroinitializer, align 16");
+        };
         out.push("");
     };
     return out;
 };
 
 // The C-level main: runs the program and prints its return value, if it returned one
-struct EmitResult { pub ok: Bool, pub error: String, pub lines: List<String>, pub types: List<Type> };
+struct EmitResult { pub ok: Bool, pub error: String, pub hosted: Bool, pub lines: List<String>, pub types: List<Type> };
 
 impl Clone for EmitResult { };
 
 fn failedEntry(message: &String) -> EmitResult [{ }] [{ }] {
-    return EmitResult { ok: false, error: clone(message), lines: noStrings(), types: noTypes() };
+    return EmitResult { ok: false, error: clone(message), hosted: false, lines: noStrings(), types: noTypes() };
 };
 
-// The lines of the body of `main`, with the indentation (a label has none)
-fn wrapMain(body: &List<String>) -> List<String> [{ }] [{ }] {
+// The lines of the body of `main` (or custom entry symbol), with the indentation (a label has none)
+fn wrapMain(entrySymbol: &String, body: &List<String>) -> List<String> [{ }] [{ }] {
     out = noStrings();
-    out.push("define i32 @main(i32 %argc, ptr %argv) nounwind {");
+    if size(&entrySymbol.bytes) = 0 || entrySymbol = "main" || entrySymbol = "@main" {
+        out.push("define i32 @main(i32 %argc, ptr %argv) nounwind {");
+    } else {
+        sym = if entrySymbol.startsWith("@") { entrySymbol.slice(1, size(&entrySymbol.bytes)) } else { clone(entrySymbol) };
+        out.push("define internal i32 @".then(&sym).then("(i32 %argc, ptr %argv) nounwind {"));
+    };
     out.push("    call void @tersus_init(i32 %argc, ptr %argv)");
     for l in body {
         if size(l.bytes) > 0 && get(l.bytes, size(l.bytes) - 1) = toByte(58) {
@@ -149,12 +204,12 @@ fn wrapMain(body: &List<String>) -> List<String> [{ }] [{ }] {
     return out;
 };
 
-fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function) -> EmitResult ~ {
+fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function, symPrefix: &String, entrySymbol: &String, mainSym: &String) -> EmitResult ~ {
     if !main.hasReturn {
         body = noStrings();
-        body.push("call void @tersus_main()");
+        body.push("call void ".then(mainSym).then("()"));
         body.push("ret i32 0");
-        return EmitResult { ok: true, error: "", lines: wrapMain(body), types: noTypes() };
+        return EmitResult { ok: true, error: "", hosted: false, lines: wrapMain(entrySymbol, body), types: noTypes() };
     };
     ty = main.returns;
     roots = noTypes();
@@ -163,19 +218,19 @@ fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function) -> EmitResul
     // a value held inline (an array, a struct, an enum) is made in a frame, so the program is given room for it, and prints it (and frees what it owns) from there
     if isAggregate(ty) {
         body.push("%out = alloca [".then(showInt(slotsOf(types, ty))).then(" x i64]"));
-        body.push("%ok = call i1 @tersus_main(ptr %out)");
+        body.push("%ok = call i1 ".then(mainSym).then("(ptr %out)"));
         body.push("br i1 %ok, label %print, label %done");
         body.push("print:");
         body.push("%w = ptrtoint ptr %out to i64");
-        body.push("call void ".then(printSymbol(types, ty)).then("(i64 %w)"));
+        body.push("call void ".then(printSymbol(symPrefix, types, ty)).then("(i64 %w)"));
         body.push("%nl = call i64 @tersus_writeByte(i64 10)");
         if needsDrop(types, p, ty) {
-            body.push("call void ".then(dropSymbol(types, ty)).then("(ptr %out)"));
+            body.push("call void ".then(dropSymbol(symPrefix, types, ty)).then("(ptr %out)"));
         };
         body.push("br label %done");
         body.push("done:");
         body.push("ret i32 0");
-        return EmitResult { ok: true, error: "", lines: wrapMain(body), types: roots };
+        return EmitResult { ok: true, error: "", hosted: false, lines: wrapMain(entrySymbol, body), types: roots };
     };
     t = llvmType(ty);
     if !t.ok { return failedEntry(t.text); };
@@ -205,23 +260,23 @@ fn entryPoint(types: &List<TypeDecl>, p: &Program, main: &Function) -> EmitResul
             word = "%w";
         };
     };
-    body.push("%r = call ".then(result).then(" @tersus_main()"));
+    body.push("%r = call ".then(result).then(" ").then(mainSym).then("()"));
     body.push("%ok = extractvalue ".then(result).then(" %r, 1"));
     body.push("br i1 %ok, label %print, label %done");
     body.push("print:");
     body.push("%v = extractvalue ".then(result).then(" %r, 0"));
     for c in convert { body.push(clone(c)); };
-    body.push("call void ".then(printSymbol(types, ty)).then("(i64 ").then(word).then(")"));
+    body.push("call void ".then(printSymbol(symPrefix, types, ty)).then("(i64 ").then(word).then(")"));
     body.push("%nl = call i64 @tersus_writeByte(i64 10)");
     if ty is Type::TBoxedClosure {
         body.push("%owner = alloca ptr");
         body.push("store ptr %v, ptr %owner");
-        body.push("call void ".then(dropSymbol(types, ty)).then("(ptr %owner)"));
+        body.push("call void ".then(dropSymbol(symPrefix, types, ty)).then("(ptr %owner)"));
     };
     body.push("br label %done");
     body.push("done:");
     body.push("ret i32 0");
-    return EmitResult { ok: true, error: "", lines: wrapMain(body), types: roots };
+    return EmitResult { ok: true, error: "", hosted: false, lines: wrapMain(entrySymbol, body), types: roots };
 };
 
 fn printLines(lines: &List<String>) -> Int [{ }] [{ }] {
@@ -382,7 +437,7 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     if idx < 0 || idx >= size(cx.sigs) { return noStrings(); };
     sig = get(cx.sigs, idx);
     target = functionSymbolIn(cx, callee);
-    tramp = threadTrampolineSymbol(callee);
+    tramp = threadTrampolineSymbol(&cx.symbolPrefix, callee);
     out = noStrings();
     out.push("define internal i64 ".then(tramp).then("(i64 %job_i64) nounwind {"));
     out.push("entry:");
@@ -468,7 +523,7 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     sig = get(cx.sigs, idx);
     if size(sig.params) = 0 { return noStrings(); };
     target = functionSymbolIn(cx, callee);
-    tramp = onceTrampolineSymbol(callee);
+    tramp = onceTrampolineSymbol(&cx.symbolPrefix, callee);
     sret = sig.hasReturn && isAggregate(sig.returns) && !isRegAggregate(cx, sig.returns);
     retTy = "void";
     if sig.hasReturn && !sret {
@@ -561,13 +616,14 @@ fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
 };
 
 // The whole IR of the program: the declarations, the functions in order,
-// main, and the entry point
-fn ir(programIn: &Program) -> EmitResult ~ {
+// main, and the entry point (configured by EmitOpts).
+fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
     opt = optimizeProgram(clone(programIn));
-    cx = contextOf(&opt);
-    lines = declarationsFor(&opt);
+    hosted = programHasExternFn(&opt);
+    cx = contextOfWithOpts(&opt, &opts.symbolPrefix, opts.runtimeUnit);
+    lines = declarationsFor(&opt, opts);
     fnLines = noStrings();
-    pool = emptyConstPool();
+    pool = emptyConstPoolWithPrefix(&opts.symbolPrefix);
     roots = noTypes();
     for f in &opt.functions {
         r = failedFn("");
@@ -575,7 +631,7 @@ fn ir(programIn: &Program) -> EmitResult ~ {
             r = externDeclaration(&cx, f);
             if !r.ok { return failedEntry(r.error); };
         } else {
-            r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opt.defs, f), f, pool, false);
+            r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, pool, false);
             if !r.ok { return failedEntry(r.error); };
             pool = r.constPool;
         };
@@ -583,36 +639,54 @@ fn ir(programIn: &Program) -> EmitResult ~ {
         fnLines.push("");
         for t in r.types { roots.push(clone(t)); };
     };
-    m = emitFunctionWithPool(cx, true, "@tersus_main", opt.entry, pool, false);
-    if !m.ok { return failedEntry(m.error); };
-    pool = m.constPool;
+    mainSym = if size(&opts.symbolPrefix.bytes) > 0 { globalWith(&opts.symbolPrefix, "", "tersus_main") } else { "@tersus_main" };
+    mLines = noStrings();
+    eLines = noStrings();
+    printRoots = noTypes();
+    if !opts.runtimeUnit {
+        m = emitFunctionWithPool(cx, true, &mainSym, opt.entry, pool, false);
+        if !m.ok { return failedEntry(m.error); };
+        pool = m.constPool;
+        mLines = m.lines;
+        for t in m.types { roots.push(clone(t)); };
+        e = entryPoint(opt.types, &opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym);
+        if !e.ok { return e; };
+        eLines = e.lines;
+        for t in e.types { roots.push(clone(t)); printRoots.push(clone(t)); };
+    };
     for l in &pool.lines { lines.push(clone(l)); };
     if size(&pool.lines) > 0 { lines.push(""); };
     for l in &fnLines { lines.push(clone(l)); };
-    for l in &m.lines { lines.push(clone(l)); };
-    lines.push("");
-    for t in m.types { roots.push(clone(t)); };
-    e = entryPoint(opt.types, &opt, opt.entry);
-    if !e.ok { return e; };
-    for t in e.types { roots.push(clone(t)); };
+    if !opts.runtimeUnit {
+        for l in &mLines { lines.push(clone(l)); };
+        lines.push("");
+    };
     closed = closeTypes(opt.types, roots);
     rangeClosed = closeTypes(opt.types, dropRangeRoots(&opt));
     cloneClosed = closeTypes(opt.types, cloneRoots(&opt));
-    printClosed = closeTypes(opt.types, e.types);
-    for l in dropOnlyFunctions(opt.types, &opt, closed) { lines.push(clone(l)); };
-    for l in dropRangeFunctions(opt.types, &opt, rangeClosed) { lines.push(clone(l)); };
+    printClosed = closeTypes(opt.types, printRoots);
+    for l in dropOnlyFunctions(&opts.symbolPrefix, opt.types, &opt, closed) { lines.push(clone(l)); };
+    for l in dropRangeFunctions(&opts.symbolPrefix, opt.types, &opt, rangeClosed) { lines.push(clone(l)); };
     for l in cloneFunctions(cx, cloneClosed) { lines.push(clone(l)); };
-    for l in printFunctions(opt.types, &cx.storage, printClosed) { lines.push(clone(l)); };
+    for l in printFunctions(&opts.symbolPrefix, opt.types, &cx.storage, printClosed) { lines.push(clone(l)); };
     for l in threadTrampolineFunctions(&cx, &opt) { lines.push(clone(l)); };
     for l in onceTrampolineFunctions(&cx, &opt) { lines.push(clone(l)); };
-    for l in e.lines { lines.push(clone(l)); };
-    lines.push("");
-    return EmitResult { ok: true, error: "", lines: lines, types: closed };
+    if !opts.runtimeUnit {
+        for l in &eLines { lines.push(clone(l)); };
+        lines.push("");
+    };
+    return EmitResult { ok: true, error: "", hosted: hosted, lines: lines, types: closed };
+};
+
+fn ir(programIn: &Program) -> EmitResult ~ {
+    opts = defaultEmitOpts();
+    return irWithOpts(programIn, &opts);
 };
 
 // The IR so far: the declarations, the made functions of the types of the locals and what they contain, and the entry point
 fn outline(program: &Program) -> EmitResult ~ {
-    entry = entryPoint(program.types, program, program.entry);
+    opts = defaultEmitOpts();
+    entry = entryPoint(program.types, program, program.entry, "", "", "@tersus_main");
     if !entry.ok { return entry; };
     roots = noTypes();
     for f in program.functions {
@@ -622,15 +696,87 @@ fn outline(program: &Program) -> EmitResult ~ {
     for t in entry.types { roots.push(clone(t)); };
     closed = closeTypes(program.types, roots);
     cx = contextOf(program);
-    lines = declarationsFor(program);
-    for l in dropFunctions(program.types, program, closed) { lines.push(clone(l)); };
+    lines = declarationsFor(program, &opts);
+    for l in dropFunctions("", program.types, program, closed) { lines.push(clone(l)); };
     for l in cloneFunctions(cx, closed) { lines.push(clone(l)); };
-    for l in printFunctions(program.types, &cx.storage, closed) { lines.push(clone(l)); };
+    for l in printFunctions("", program.types, &cx.storage, closed) { lines.push(clone(l)); };
     for l in threadTrampolineFunctions(&cx, program) { lines.push(clone(l)); };
     for l in onceTrampolineFunctions(&cx, program) { lines.push(clone(l)); };
     for l in entry.lines { lines.push(clone(l)); };
     lines.push("");
-    return EmitResult { ok: true, error: "", lines: lines, types: closed };
+    return EmitResult { ok: true, error: "", hosted: programHasExternFn(program), lines: lines, types: closed };
+};
+
+struct EmitWireOpts {
+    pub ok: Bool,
+    pub error: String,
+    pub emitOpts: EmitOpts,
+    pub withMeta: Bool
+};
+
+impl Clone for EmitWireOpts { };
+
+fn parseEmitWireOpts(header: &List<Token>, start: Int) -> EmitWireOpts ~ {
+    opts = defaultEmitOpts();
+    withMeta = false;
+    n = size(header);
+    i = if start < 0 { 0 } else if start > n { n } else { start };
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(header); }] ~ {
+        if isWord(header, i, "symbol-prefix") {
+            if i + 1 >= n { return EmitWireOpts { ok: false, error: "missing value for symbol-prefix", emitOpts: opts, withMeta: withMeta }; };
+            opts = EmitOpts { symbolPrefix: clone(get(header, i + 1).text), ..opts };
+            i = i + 2;
+        } else if isWord(header, i, "entry-symbol") {
+            if i + 1 >= n { return EmitWireOpts { ok: false, error: "missing value for entry-symbol", emitOpts: opts, withMeta: withMeta }; };
+            opts = EmitOpts { entrySymbol: clone(get(header, i + 1).text), ..opts };
+            i = i + 2;
+        } else if isWord(header, i, "external-rt-state") {
+            opts = EmitOpts { externalRtState: true, ..opts };
+            i = i + 1;
+        } else if isWord(header, i, "no-decls") {
+            opts = EmitOpts { omitDecls: true, ..opts };
+            i = i + 1;
+        } else if isWord(header, i, "runtime-unit") {
+            opts = EmitOpts { runtimeUnit: true, ..opts };
+            i = i + 1;
+        } else if isWord(header, i, "with-meta") {
+            withMeta = true;
+            i = i + 1;
+        } else {
+            return EmitWireOpts { ok: false, error: "unknown emit option: ".then(&get(header, i).text), emitOpts: opts, withMeta: withMeta };
+        };
+    };
+    return EmitWireOpts { ok: true, error: "", emitOpts: opts, withMeta: withMeta };
+};
+
+fn headerRowOf(rows: &List<List<Token>>) -> List<Token> [{ }] [{ }] {
+    if size(rows) = 0 { return []; };
+    return clone(get(rows, 0));
+};
+
+fn tailRowsOf(rows: &List<List<Token>>) -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    n = size(rows);
+    i = 1;
+    while i < n [{ affirm i >= 1; affirm n = size(rows); }] shrinks n - i {
+        out.push(clone(get(rows, i)));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn isEmitPassRequest(rows: &List<List<Token>>) -> Bool ~ {
+    if size(rows) = 0 { return false; };
+    header = get(rows, 0);
+    return size(header) >= 2 && isWord(&header, 0, "pass") && isWord(&header, 1, "emit");
+};
+
+fn emitWithMetaOutput(result: &EmitResult, withMeta: Bool) -> Int [{ }] [{ }] {
+    if withMeta {
+        hdr = if result.hosted { "tersus-emit 1 hosted 1\n" } else { "tersus-emit 1 hosted 0\n" };
+        hdr.print();
+    };
+    return printLines(&result.lines);
 };
 
 // The program is read from the standard input and its IR is written. The first argument says what: `ir` (or none) is all of it, `outline` the
@@ -705,13 +851,47 @@ if mode = "worker" {
                         "\n".printError();
                         code = prepared.status;
                     } else {
-                        result = ir(&prepared.program);
-                        if !result.ok {
-                            result.error.printError();
+                        hdr0 = headerRowOf(&rows);
+                        wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
+                        if !wOpts.ok {
+                            wOpts.error.printError();
                             "\n".printError();
-                            code = 3;
+                            code = 1;
                         } else {
-                            printLines(&result.lines);
+                            result = irWithOpts(&prepared.program, &wOpts.emitOpts);
+                            if !result.ok {
+                                result.error.printError();
+                                "\n".printError();
+                                code = 3;
+                            } else {
+                                emitWithMetaOutput(&result, wOpts.withMeta);
+                            };
+                        };
+                    };
+                } else { if isEmitPassRequest(&rows) {
+                    hdr0 = headerRowOf(&rows);
+                    wOpts = parseEmitWireOpts(&hdr0, 2);
+                    if !wOpts.ok {
+                        wOpts.error.printError();
+                        "\n".printError();
+                        code = 1;
+                    } else {
+                        mirRows = tailRowsOf(&rows);
+                        program = programAt(&mirRows);
+                        if program.out is Option::None {
+                            problem = storageProblemIn(&mirRows);
+                            if size(problem.bytes) > 0 { "the input is not the MIR as data: ".concat(&problem).concat("\n").printError(); } else { "the input is not the MIR as data\n".printError(); };
+                            code = 1;
+                        } else {
+                            progVal = (program.out as Option::Some).value;
+                            result = irWithOpts(&progVal, &wOpts.emitOpts);
+                            if !result.ok {
+                                result.error.printError();
+                                "\n".printError();
+                                code = 1;
+                            } else {
+                                emitWithMetaOutput(&result, wOpts.withMeta);
+                            };
                         };
                     };
                 } else {
@@ -726,7 +906,7 @@ if mode = "worker" {
                             code = 1;
                         } else {
                             progVal = (program.out as Option::Some).value;
-    result = ir(&progVal);
+                            result = ir(&progVal);
                             if !result.ok {
                                 result.error.printError();
                                 "\n".printError();
@@ -736,7 +916,7 @@ if mode = "worker" {
                             };
                         };
                     };
-                }; };
+                }; }; };
             };
             writeError(toByte(30));
             writeError(toByte(10));
@@ -746,6 +926,41 @@ if mode = "worker" {
         };
     };
 } else {
+// Parse optional CLI flags for standalone invocation (`--symbol-prefix`, `--entry-symbol`, `--external-rt-state`, `--no-decls`, `--runtime-unit`, `--meta`).
+cliMode = "";
+cliOpts = defaultEmitOpts();
+cliMeta = false;
+ai = 0;
+while ai < 32 [{ affirm ai >= 0; affirm ai <= 33; }] ~ {
+    a = String::arg(ai, 200);
+    if size(a.bytes) = 0 {
+        ai = 32;
+    } else if a = "--symbol-prefix" {
+        cliOpts = EmitOpts { symbolPrefix: String::arg(ai + 1, 200), ..cliOpts };
+        ai = ai + 2;
+    } else if a = "--entry-symbol" {
+        cliOpts = EmitOpts { entrySymbol: String::arg(ai + 1, 200), ..cliOpts };
+        ai = ai + 2;
+    } else if a = "--external-rt-state" {
+        cliOpts = EmitOpts { externalRtState: true, ..cliOpts };
+        ai = ai + 1;
+    } else if a = "--no-decls" {
+        cliOpts = EmitOpts { omitDecls: true, ..cliOpts };
+        ai = ai + 1;
+    } else if a = "--runtime-unit" {
+        cliOpts = EmitOpts { runtimeUnit: true, ..cliOpts };
+        ai = ai + 1;
+    } else if a = "--meta" {
+        cliMeta = true;
+        ai = ai + 1;
+    } else if size(cliMode.bytes) = 0 {
+        cliMode = a;
+        ai = ai + 1;
+    } else {
+        "unknown option: ".concat(&a).concat("\n").printError();
+        return 1;
+    };
+};
 read = readEmitterInput();
 if read.out is Option::None {
     "the input is not the MIR as data: a bad name\n".printError();
@@ -761,13 +976,43 @@ if isLinkRequest(&readVal) {
         "\n".printError();
         return prepared.status;
     };
-    result = ir(&prepared.program);
+    hdr0 = headerRowOf(&readVal);
+    wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
+    if !wOpts.ok {
+        wOpts.error.printError();
+        "\n".printError();
+        return 1;
+    };
+    result = irWithOpts(&prepared.program, &wOpts.emitOpts);
     if !result.ok {
         result.error.printError();
         "\n".printError();
         return 3;
     };
-    printLines(&result.lines);
+    emitWithMetaOutput(&result, wOpts.withMeta);
+} else { if isEmitPassRequest(&readVal) {
+    hdr0 = headerRowOf(&readVal);
+    wOpts = parseEmitWireOpts(&hdr0, 2);
+    if !wOpts.ok {
+        wOpts.error.printError();
+        "\n".printError();
+        return 1;
+    };
+    mirRows = tailRowsOf(&readVal);
+    program = programAt(&mirRows);
+    if program.out is Option::None {
+        problem = storageProblemIn(&mirRows);
+        if size(problem.bytes) > 0 { "the input is not the MIR as data: ".concat(&problem).concat("\n").printError(); } else { "the input is not the MIR as data\n".printError(); };
+        return 1;
+    };
+    progVal = (program.out as Option::Some).value;
+    result = irWithOpts(&progVal, &wOpts.emitOpts);
+    if !result.ok {
+        result.error.printError();
+        "\n".printError();
+        return 1;
+    };
+    emitWithMetaOutput(&result, wOpts.withMeta);
 } else {
     passCode = dispatchMirPass(&readVal);
     if passCode >= 0 {
@@ -780,23 +1025,23 @@ if isLinkRequest(&readVal) {
             return 1;
         };
         progVal2 = (program.out as Option::Some).value;
-        if mode = "bodies" {
+        if cliMode = "bodies" {
             printLines(bodies(&progVal2));
         } else {
-            if mode = "outline" || mode = "ir" || mode = "" {
+            if cliMode = "outline" || cliMode = "ir" || cliMode = "" {
                 result = failedEntry("");
-                if mode = "outline" { result = outline(&progVal2); } else { result = ir(&progVal2); };
+                if cliMode = "outline" { result = outline(&progVal2); } else { result = irWithOpts(&progVal2, &cliOpts); };
                 if !result.ok {
                     result.error.printError();
                     "\n".printError();
                     return 1;
                 };
-                printLines(&result.lines);
+                emitWithMetaOutput(&result, cliMeta);
             } else {
                 "the first argument is ir, outline or bodies\n".printError();
                 return 1;
             };
         };
     };
-}; };
+}; }; };
 };

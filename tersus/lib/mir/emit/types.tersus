@@ -19,8 +19,12 @@ fn noConstants() -> List<Constant> [{ }] [{ }] {
 };
 
 // The name of a global: quoted, so that any name will do
+fn globalWith(symPrefix: &String, prefix: &String, name: &String) -> String [{ }] [{ }] {
+    return "@\"".then(symPrefix).then(prefix).then(escaped(name)).then("\"");
+};
+
 fn global(prefix: &String, name: &String) -> String [{ }] [{ }] {
-    return "@\"".then(prefix).then(escaped(name)).then("\"");
+    return globalWith("", prefix, name);
 };
 
 // Types
@@ -113,43 +117,42 @@ fn slotsOf(types: &List<TypeDecl>, t: &Type) -> Int ~ {
     return (layoutOf(types, t).size + 7) / 8;
 };
 
-// One-way LLVM symbol mangling driven by DefTable (preserving @"fn."/@"drop."/@"print."/@"clone."/@"droprange."/@"type."
-// prefixes for combineUnifiedSeed until Phase 8).
-fn mangleDef(defs: &List<DefEntry>, defId: Int, prefix: &String, fallbackName: &String) -> String [{ }] [{ }] {
+// One-way LLVM symbol mangling driven by DefTable, with optional unit symbol prefix.
+fn mangleDef(symPrefix: &String, defs: &List<DefEntry>, defId: Int, prefix: &String, fallbackName: &String) -> String [{ }] [{ }] {
     if defId >= 0 && defId < size(defs) {
         d = get(defs, defId);
         if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 && prefix = "fn." {
             return "@\"".then(escaped(&d.externSymbol)).then("\"");
         };
         if size(&d.canonicalName.bytes) > 0 && (size(fallbackName.bytes) = 0 || d.canonicalName = fallbackName) {
-            return global(prefix, &d.canonicalName);
+            return globalWith(symPrefix, prefix, &d.canonicalName);
         };
     };
-    return global(prefix, fallbackName);
+    return globalWith(symPrefix, prefix, fallbackName);
 };
 
-fn mangleFnSymbol(defs: &List<DefEntry>, f: &Function) -> String [{ }] [{ }] {
+fn mangleFnSymbol(symPrefix: &String, defs: &List<DefEntry>, f: &Function) -> String [{ }] [{ }] {
     if f.meta.kind = FnKind::ExternFn {
         if f.defId >= 0 && f.defId < size(defs) && size(&get(defs, f.defId).externSymbol.bytes) > 0 {
-            return mangleDef(defs, f.defId, "fn.", &f.name);
+            return mangleDef(symPrefix, defs, f.defId, "fn.", &f.name);
         };
         return externSymbolOf(f);
     };
-    return mangleDef(defs, f.defId, "fn.", &f.name);
+    return mangleDef(symPrefix, defs, f.defId, "fn.", &f.name);
 };
 
-fn mangleTypeSymbol(defs: &List<DefEntry>, td: &TypeDecl, prefix: &String) -> String [{ }] [{ }] {
+fn mangleTypeSymbol(symPrefix: &String, defs: &List<DefEntry>, td: &TypeDecl, prefix: &String) -> String [{ }] [{ }] {
     if td is TypeDecl::DStruct {
         s = td as TypeDecl::DStruct;
-        return mangleDef(defs, s.defId, prefix, &s.name);
+        return mangleDef(symPrefix, defs, s.defId, prefix, &s.name);
     };
     e = td as TypeDecl::DEnum;
-    return mangleDef(defs, e.defId, prefix, &e.name);
+    return mangleDef(symPrefix, defs, e.defId, prefix, &e.name);
 };
 
 // The symbol of an internal Tersus function of the program. Quoted, since a lifted function is named outer::inner.
-fn internalFunctionSymbol(name: &String) -> String [{ }] [{ }] {
-    return global("fn.", name);
+fn internalFunctionSymbol(symPrefix: &String, name: &String) -> String [{ }] [{ }] {
+    return globalWith(symPrefix, "fn.", name);
 };
 
 // The C symbol of an extern function (`f.meta.kind == FnKind::ExternFn`).
@@ -173,19 +176,19 @@ fn isExternIn(cx: &Ctx, name: &String) -> Bool [{ }] [{ }] {
 fn functionSymbolIn(cx: &Ctx, name: &String) -> String [{ }] [{ }] {
     did = HashMap::lookup(&cx.fnDefIds, name, 0 - 1);
     if did >= 0 && did < size(&cx.defs) {
-        return mangleDef(&cx.defs, did, "fn.", name);
+        return mangleDef(&cx.symbolPrefix, &cx.defs, did, "fn.", name);
     };
     ext = externSymIn(cx, name);
     if ext.ok { return "@\"".then(escaped(&ext.text)).then("\""); };
-    return mangleDef(&cx.defs, 0 - 1, "fn.", name);
+    return mangleDef(&cx.symbolPrefix, &cx.defs, 0 - 1, "fn.", name);
 };
 
-fn threadTrampolineSymbol(callee: &String) -> String [{ }] [{ }] {
-    return global("fn.thread.tramp.", callee);
+fn threadTrampolineSymbol(symPrefix: &String, callee: &String) -> String [{ }] [{ }] {
+    return globalWith(symPrefix, "fn.thread.tramp.", callee);
 };
 
-fn onceTrampolineSymbol(callee: &String) -> String [{ }] [{ }] {
-    return global("fn.once.tramp.", callee);
+fn onceTrampolineSymbol(symPrefix: &String, callee: &String) -> String [{ }] [{ }] {
+    return globalWith(symPrefix, "fn.once.tramp.", callee);
 };
 
 fn containsName(names: &List<String>, n: &String) -> Bool [{ }] [{ }] {
@@ -283,24 +286,24 @@ fn needsDropSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: List<Strin
 };
 
 // The symbol of the function that frees what a value of the type owns, made for the type below
-fn dropSymbol(types: &List<TypeDecl>, t: &Type) -> String ~ {
-    return global("drop.", runtimeTypeKey(canonical(types, t)));
+fn dropSymbol(symPrefix: &String, types: &List<TypeDecl>, t: &Type) -> String ~ {
+    return globalWith(symPrefix, "drop.", runtimeTypeKey(canonical(types, t)));
 };
 
 // The symbol of the function that prints a value of the type, made for the type below
-fn printSymbol(types: &List<TypeDecl>, t: &Type) -> String ~ {
-    return global("print.", runtimeTypeKey(canonical(types, t)));
+fn printSymbol(symPrefix: &String, types: &List<TypeDecl>, t: &Type) -> String ~ {
+    return globalWith(symPrefix, "print.", runtimeTypeKey(canonical(types, t)));
 };
 
 // The symbol of the function that copies a value of the type into room of its own, made for the type below: the copy
 // that is made when the type has no `Clone` impl to call (a copy of a type that has one is that impl, called)
-fn cloneSymbol(types: &List<TypeDecl>, t: &Type) -> String ~ {
-    return global("clone.", runtimeTypeKey(canonical(types, t)));
+fn cloneSymbol(symPrefix: &String, types: &List<TypeDecl>, t: &Type) -> String ~ {
+    return globalWith(symPrefix, "clone.", runtimeTypeKey(canonical(types, t)));
 };
 
 // The symbol of the function that frees what each of a run of values of the type owns
-fn dropRangeSymbol(types: &List<TypeDecl>, t: &Type) -> String ~ {
-    return global("droprange.", runtimeTypeKey(canonical(types, t)));
+fn dropRangeSymbol(symPrefix: &String, types: &List<TypeDecl>, t: &Type) -> String ~ {
+    return globalWith(symPrefix, "droprange.", runtimeTypeKey(canonical(types, t)));
 };
 
 // Whether a value is a word that is a number: an Int, a Byte or a fixed-width integer (Addr is an LLVM ptr)
@@ -457,7 +460,7 @@ fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String
     return clone(vName);
 };
 
-struct Ctx { pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub names: List<String>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>> };
+struct Ctx { pub symbolPrefix: String, pub internalizeExports: Bool, pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub names: List<String>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>> };
 
 struct LT { pub ok: Bool, pub ty: Type };
 
@@ -835,7 +838,7 @@ fn cloneHelperCallExtraArgs(cx: &Ctx, f: &Function, t: &Type, l: Int) -> String 
     return out;
 };
 
-fn contextOf(program: &Program) -> Ctx ~ {
+fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExports: Bool) -> Ctx ~ {
     fns = functionNames(program);
     sigs = [];
     for f in program.functions { sigs.push(sigOf(f)); };
@@ -899,7 +902,7 @@ fn contextOf(program: &Program) -> Ctx ~ {
         cn = clone(get(&ctorNames, ci));
         if ctorIndexMap.lookupIndex(&cn) < 0 { ctorIndexMap.insert(cn, ci); };
     };
-    cx0 = Ctx { defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
+    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
     // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.
     let enumStart: HashMap<String, Int> = HashMap::new();
     for d in &cx0.types {
@@ -930,6 +933,10 @@ fn contextOf(program: &Program) -> Ctx ~ {
     };
     dOldCtors = mem::replace(&mut cx0.ctors, filledCtors);
     return cx0;
+};
+
+fn contextOf(program: &Program) -> Ctx ~ {
+    return contextOfWithOpts(program, "", false);
 };
 
 // The index of the declaration of a struct or an enum, or -1 (O(1) via Ctx.nameIndex)
