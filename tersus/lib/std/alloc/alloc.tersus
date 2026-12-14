@@ -1,19 +1,33 @@
 // Standard library local allocators (ALLOCATORS.md):
-//   - Arena: fast bump allocator over raw OS page chunks, freed all at once on Drop (BulkFree).
+//   - Arena: fast bump allocator over chained OS page chunks with geometric growth and mark/rewind (BulkFree).
 //   - Checked: per-instance guard-page checking allocator with leak detection on Drop (not BulkFree).
-//   - Fixed<n>: zero-syscall stack/inline bump allocator over an inline Byte array (BulkFree).
-import std::core::ownership { Allocator, BulkFree, Drop };
+//   - Fixed<n>: zero-syscall stack/inline bump allocator over an inline Int array (BulkFree).
+//   - LocalHeap: lock-free single-threaded 39-class slab allocator (not BulkFree; recycles freed slots in O(1)).
+//   - Pool: O(1) fixed-size slab pool with overflow chain (not BulkFree; recycles freed slots in O(1)).
+//   - StatsAlloc: instrumented allocator tracking alloc/resize/free counts, live/peak/total bytes (not BulkFree).
+import std::core::ownership { Allocator, BulkFree, Clone, Copy, Drop };
 import std::core::types { whole };
 import std::word { toByte };
 import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, memCopy, pageAlignDown };
 import std::sys::linux { pageAlloc, pageFree };
 import std::sys::console { rtFailOutOfMemory, rtMemoryLeakFailed };
-import std::sys::alloc { checkedAlloc, checkedResize, checkedFree };
+import std::sys::alloc { classForSize, classCapacity, systemAlloc, systemResize, systemFree, checkedAlloc, checkedResize, checkedFree };
 
 // ---------------- Arena (bump allocator over chained OS page chunks, BulkFree) ----------------
 
+struct ArenaMark {
+    chunk: Int,
+    next: Int,
+    end: Int,
+    totalUsed: Int,
+};
+
+impl Clone for ArenaMark { };
+impl Copy for ArenaMark { };
+
 // Field layout (8-byte slots via intrinsic::refAddr):
-//   +0: lastChunk, +8: next, +16: end, +24: lastPtr, +32: lastSize, +40: chunkSize, +48: totalUsed
+//   +0: lastChunk, +8: next, +16: end, +24: lastPtr, +32: lastSize,
+//   +40: chunkSize, +48: totalUsed, +56: maxChunk, +64: totalMapped
 struct Arena {
     lastChunk: Int,
     next: Int,
@@ -22,24 +36,32 @@ struct Arena {
     lastSize: Int,
     chunkSize: Int,
     totalUsed: Int,
+    maxChunk: Int,
+    totalMapped: Int,
 };
 
 impl Arena {
-    fn new(bytes: Int) -> Arena [{ affirm bytes >= 0; }] [{ }] ~ {
-        cs = if bytes < 4096 { 4096 } else { alignUp(bytes, 4096) };
+    fn withChunkSize(initial: Int, maxChunk: Int) -> Arena [{ affirm initial >= 0; affirm maxChunk >= 0; }] [{ }] ~ {
+        cs = if initial < 4096 { 4096 } else { alignUp(initial, 4096) };
         if cs <= 0 { cs = 65536; };
-        if bytes = 0 {
-            return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: cs, totalUsed: 0 };
+        mx = if maxChunk = 0 { 16777216 } else { alignUp(maxChunk, 4096) };
+        if mx < cs { mx = cs; };
+        if initial = 0 {
+            return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: cs, totalUsed: 0, maxChunk: mx, totalMapped: 0 };
         };
         chunk = pageAlloc(cs);
         if chunk = 0 { d = rtFailOutOfMemory(); };
         d0 = intrinsic::rawStoreInt(chunk, 0);
         d1 = intrinsic::rawStoreInt(chunk + 8, cs);
-        return Arena { lastChunk: chunk, next: chunk + 16, end: chunk + cs, lastPtr: 0, lastSize: 0, chunkSize: cs, totalUsed: 0 };
+        return Arena { lastChunk: chunk, next: chunk + 16, end: chunk + cs, lastPtr: 0, lastSize: 0, chunkSize: cs, totalUsed: 0, maxChunk: mx, totalMapped: cs };
+    };
+
+    fn new(bytes: Int) -> Arena [{ affirm bytes >= 0; }] [{ }] ~ {
+        return Arena::withChunkSize(bytes, 16777216);
     };
 
     fn unbounded() -> Arena [{ }] [{ }] ~ {
-        return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: 65536, totalUsed: 0 };
+        return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: 65536, totalUsed: 0, maxChunk: 16777216, totalMapped: 0 };
     };
 
     fn used(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
@@ -47,11 +69,43 @@ impl Arena {
         return self.totalUsed;
     };
 
+    fn capacity(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.totalMapped < 0 { return 0; };
+        return self.totalMapped;
+    };
+
+    fn mark(self: &Self) -> ArenaMark [{ }] [{ }] {
+        return ArenaMark { chunk: self.lastChunk, next: self.next, end: self.end, totalUsed: self.totalUsed };
+    };
+
+    // Rewind the arena back to an earlier mark, releasing any newer OS chunks.
+    fn rewind(self: &mut Self, m: ArenaMark) -> Int [{ }] [{ }] ~ {
+        cur = self.lastChunk;
+        mappedNow = self.totalMapped;
+        while cur != 0 && cur != m.chunk [{ }] ~ {
+            prev = intrinsic::rawLoadInt(cur);
+            mapped = intrinsic::rawLoadInt(cur + 8);
+            d0 = pageFree(cur, mapped);
+            mappedNow = mappedNow - mapped;
+            cur = prev;
+        };
+        if mappedNow < 0 { mappedNow = 0; };
+        (*self).lastChunk = m.chunk;
+        (*self).next = m.next;
+        (*self).end = m.end;
+        (*self).lastPtr = 0;
+        (*self).lastSize = 0;
+        (*self).totalUsed = m.totalUsed;
+        (*self).totalMapped = mappedNow;
+        return 0;
+    };
+
     // Keep the oldest chunk (if any), release all newer chunks back to the OS, and reset the cursor.
     fn reset(self: &mut Self) -> Int [{ }] [{ }] ~ {
         cur = self.lastChunk;
         if cur = 0 {
             (*self).totalUsed = 0;
+            (*self).totalMapped = 0;
             return 0;
         };
         prev = intrinsic::rawLoadInt(cur);
@@ -67,7 +121,9 @@ impl Arena {
         (*self).end = cur + mapped;
         (*self).lastPtr = 0;
         (*self).lastSize = 0;
+        (*self).chunkSize = mapped;
         (*self).totalUsed = 0;
+        (*self).totalMapped = mapped;
         return 0;
     };
 };
@@ -94,15 +150,25 @@ fn arenaAllocRaw(selfPtr: Int, bytes: Int, al: Int) -> Int [{ affirm bytes >= 1;
     if nextAddr = 0 || pAddr <= 0 || pAddr > endAddr || endAddr - pAddr < aligned {
         chunkSz = intrinsic::rawLoadInt(selfPtr + 40);
         if chunkSz < 4096 { chunkSz = 65536; };
+        maxCh = intrinsic::rawLoadInt(selfPtr + 56);
+        if maxCh < chunkSz { maxCh = chunkSz; };
+        oldChunk = intrinsic::rawLoadInt(selfPtr);
+        growSz = chunkSz;
+        if oldChunk != 0 && chunkSz < maxCh {
+            doubled = chunkSz + chunkSz;
+            growSz = if doubled > maxCh || doubled <= 0 { maxCh } else { doubled };
+        };
         need = alignUp(32 + al + aligned, 4096);
         if need <= 0 { d = rtFailOutOfMemory(); return 0; };
-        mapped = if need > chunkSz { need } else { chunkSz };
+        mapped = if need > growSz { need } else { growSz };
         chunk = pageAlloc(mapped);
         if chunk = 0 { d = rtFailOutOfMemory(); return 0; };
-        oldChunk = intrinsic::rawLoadInt(selfPtr);
         d0 = intrinsic::rawStoreInt(chunk, oldChunk);
         d1 = intrinsic::rawStoreInt(chunk + 8, mapped);
         d2 = intrinsic::rawStoreInt(selfPtr, chunk);
+        d2b = intrinsic::rawStoreInt(selfPtr + 40, growSz);
+        prevMapped = intrinsic::rawLoadInt(selfPtr + 64);
+        d2c = intrinsic::rawStoreInt(selfPtr + 64, prevMapped + mapped);
         nextAddr = chunk + 16;
         endAddr = chunk + mapped;
         d3 = intrinsic::rawStoreInt(selfPtr + 16, endAddr);
@@ -327,6 +393,17 @@ impl<cap> Fixed<cap> {
         return cap * 8 - self.cursor;
     };
 
+    fn canAllocBytes(self: &Self, bytes: Int, al: Int) -> Bool [{ affirm bytes >= 1; affirm al >= 16; }] [{ }] ~ {
+        aligned = alignUp(bytes, 16);
+        if aligned <= 0 { return false; };
+        selfPtr = intrinsic::refAddr(self);
+        cur = intrinsic::rawLoadInt(selfPtr);
+        bufBase = selfPtr + 8;
+        pAddr = alignUp(bufBase + cur + 16, al);
+        if pAddr <= 0 { return false; };
+        return (pAddr - bufBase) + aligned <= cap * 8;
+    };
+
     fn reset(self: &mut Self) -> Int [{ }] [{ }] {
         (*self).cursor = 0;
         return 0;
@@ -406,9 +483,650 @@ impl<cap> Allocator for Fixed<cap> {
         affirm base(b) = p;
         affirm whole(b);
         affirm count(b) = 0;
-    }] [{ }] {
+    }] [{ }] ~ {
         return Block::retire(b);
     };
 };
 
 impl<cap> BulkFree for Fixed<cap> { };
+
+// ---------------- LocalHeap (lock-free 39-class slab allocator; intentionally NOT BulkFree) ----------------
+//
+// Each LocalHeap owns 39 per-class intrusive free lists (sizes 16 B .. 64 KiB) backed by chained
+// OS page chunks, plus a doubly-linked list of direct OS-mapped large allocations (> 64 KiB).
+// Freed slots return to their size-class free list in O(1) without atomics or locks, so LocalHeap
+// deliberately does NOT implement BulkFree (per-value Drop frees recycle slots immediately).
+//
+// Block header immediately before userPtr (16 bytes for small, 32 bytes for large):
+//   Small (class 1..39): [userPtr - 16] = classId (1..39), [userPtr - 8] = reqBytes
+//   Large (class 0):     [userPtr - 32] = prev, [userPtr - 24] = next,
+//                        [userPtr - 16] = 0 (class 0), [userPtr - 8] = mappedBytes,
+//                        [userPtr - 40] = reqBytes (48-byte total header, 16-byte aligned)
+//
+// Field layout (8-byte slots via intrinsic::refAddr):
+//   +0: lastChunk, +8: chunkNext, +16: chunkEnd, +24: largeHead,
+//   +32: liveCount, +40: liveBytes, +48: totalMapped,
+//   +56: freeHeads (Array<Int, 39>, index c-1 at offset 56 + (c-1)*8)
+struct LocalHeap {
+    lastChunk: Int,
+    chunkNext: Int,
+    chunkEnd: Int,
+    largeHead: Int,
+    liveCount: Int,
+    liveBytes: Int,
+    totalMapped: Int,
+    freeHeads: Array<Int, 39>,
+};
+
+impl LocalHeap {
+    fn new() -> LocalHeap [{ }] [{ }] {
+        return LocalHeap {
+            lastChunk: 0,
+            chunkNext: 0,
+            chunkEnd: 0,
+            largeHead: 0,
+            liveCount: 0,
+            liveBytes: 0,
+            totalMapped: 0,
+            freeHeads: array(39, 0),
+        };
+    };
+
+    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.liveCount < 0 { return 0; };
+        return self.liveCount;
+    };
+
+    fn liveBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.liveBytes < 0 { return 0; };
+        return self.liveBytes;
+    };
+
+    fn mappedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.totalMapped < 0 { return 0; };
+        return self.totalMapped;
+    };
+};
+
+impl Drop for LocalHeap {
+    fn drop(self: Self) -> Int ~ {
+        cur = self.lastChunk;
+        while cur != 0 [{ }] ~ {
+            prev = intrinsic::rawLoadInt(cur);
+            mapped = intrinsic::rawLoadInt(cur + 8);
+            d0 = pageFree(cur, mapped);
+            cur = prev;
+        };
+        lg = self.largeHead;
+        while lg != 0 [{ }] ~ {
+            nxt = intrinsic::rawLoadInt(lg + 8);
+            mapped = intrinsic::rawLoadInt(lg + 24);
+            d1 = pageFree(lg, mapped);
+            lg = nxt;
+        };
+        return 0;
+    };
+};
+
+fn localHeapAllocRaw(selfPtr: Int, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
+    cls = classForSize(bytes);
+    if cls >= 1 && cls <= 39 {
+        slotAddr = selfPtr + 56 + (cls - 1) * 8;
+        head = intrinsic::rawLoadInt(slotAddr);
+        userPtr = 0;
+        if head != 0 {
+            nxt = intrinsic::rawLoadInt(head);
+            d0 = intrinsic::rawStoreInt(slotAddr, nxt);
+            userPtr = head;
+        } else {
+            capB = classCapacity(cls);
+            total = 16 + capB;
+            nextAddr = intrinsic::rawLoadInt(selfPtr + 8);
+            endAddr = intrinsic::rawLoadInt(selfPtr + 16);
+            if nextAddr = 0 || endAddr - nextAddr < total {
+                chunkSz = 262144;
+                need = alignUp(16 + total, 4096);
+                mapped = if need > chunkSz { need } else { chunkSz };
+                chunk = pageAlloc(mapped);
+                if chunk = 0 { d = rtFailOutOfMemory(); return 0; };
+                oldChunk = intrinsic::rawLoadInt(selfPtr);
+                d1 = intrinsic::rawStoreInt(chunk, oldChunk);
+                d2 = intrinsic::rawStoreInt(chunk + 8, mapped);
+                d3 = intrinsic::rawStoreInt(selfPtr, chunk);
+                prevMapped = intrinsic::rawLoadInt(selfPtr + 48);
+                d4 = intrinsic::rawStoreInt(selfPtr + 48, prevMapped + mapped);
+                nextAddr = chunk + 16;
+                endAddr = chunk + mapped;
+                d5 = intrinsic::rawStoreInt(selfPtr + 16, endAddr);
+            };
+            d6 = intrinsic::rawStoreInt(selfPtr + 8, nextAddr + total);
+            userPtr = nextAddr + 16;
+        };
+        d7 = intrinsic::rawStoreInt(userPtr - 16, cls);
+        d8 = intrinsic::rawStoreInt(userPtr - 8, bytes);
+        lc = intrinsic::rawLoadInt(selfPtr + 32);
+        lb = intrinsic::rawLoadInt(selfPtr + 40);
+        d9 = intrinsic::rawStoreInt(selfPtr + 32, lc + 1);
+        d10 = intrinsic::rawStoreInt(selfPtr + 40, lb + bytes);
+        return userPtr;
+    };
+    // Large allocation (> 64 KiB): dedicated pageAlloc with 48-byte header
+    // Header at base: +0: prev, +8: next, +16: reqBytes, +24: mapped, +32: 0 (cls=0), +40: mapped
+    mapped = alignUp(48 + bytes, 4096);
+    if mapped <= 0 || mapped > maxAllocBytes() { d = rtFailOutOfMemory(); return 0; };
+    base = pageAlloc(mapped);
+    if base = 0 { d = rtFailOutOfMemory(); return 0; };
+    oldHead = intrinsic::rawLoadInt(selfPtr + 24);
+    d0 = intrinsic::rawStoreInt(base, 0);
+    d1 = intrinsic::rawStoreInt(base + 8, oldHead);
+    d2 = intrinsic::rawStoreInt(base + 16, bytes);
+    d3 = intrinsic::rawStoreInt(base + 24, mapped);
+    d4 = intrinsic::rawStoreInt(base + 32, 0);
+    d5 = intrinsic::rawStoreInt(base + 40, mapped);
+    if oldHead != 0 { d6 = intrinsic::rawStoreInt(oldHead, base); };
+    d7 = intrinsic::rawStoreInt(selfPtr + 24, base);
+    lc = intrinsic::rawLoadInt(selfPtr + 32);
+    lb = intrinsic::rawLoadInt(selfPtr + 40);
+    tm = intrinsic::rawLoadInt(selfPtr + 48);
+    d8 = intrinsic::rawStoreInt(selfPtr + 32, lc + 1);
+    d9 = intrinsic::rawStoreInt(selfPtr + 40, lb + bytes);
+    d10 = intrinsic::rawStoreInt(selfPtr + 48, tm + mapped);
+    return base + 48;
+};
+
+fn localHeapFreeRaw(selfPtr: Int, userPtr: Int) -> Int [{ }] [{ }] ~ {
+    if userPtr = 0 { return 0; };
+    cls = intrinsic::rawLoadInt(userPtr - 16);
+    if cls >= 1 && cls <= 39 {
+        oldReq = intrinsic::rawLoadInt(userPtr - 8);
+        slotAddr = selfPtr + 56 + (cls - 1) * 8;
+        head = intrinsic::rawLoadInt(slotAddr);
+        d0 = intrinsic::rawStoreInt(userPtr, head);
+        d1 = intrinsic::rawStoreInt(slotAddr, userPtr);
+        lc = intrinsic::rawLoadInt(selfPtr + 32);
+        lb = intrinsic::rawLoadInt(selfPtr + 40);
+        d2 = intrinsic::rawStoreInt(selfPtr + 32, lc - 1);
+        d3 = intrinsic::rawStoreInt(selfPtr + 40, lb - oldReq);
+        return 0;
+    };
+    // Large allocation
+    base = userPtr - 48;
+    prev = intrinsic::rawLoadInt(base);
+    nxt = intrinsic::rawLoadInt(base + 8);
+    oldReq = intrinsic::rawLoadInt(base + 16);
+    mapped = intrinsic::rawLoadInt(base + 24);
+    if prev != 0 { d0 = intrinsic::rawStoreInt(prev + 8, nxt); }
+    else { d0 = intrinsic::rawStoreInt(selfPtr + 24, nxt); };
+    if nxt != 0 { d1 = intrinsic::rawStoreInt(nxt, prev); };
+    lc = intrinsic::rawLoadInt(selfPtr + 32);
+    lb = intrinsic::rawLoadInt(selfPtr + 40);
+    tm = intrinsic::rawLoadInt(selfPtr + 48);
+    d2 = intrinsic::rawStoreInt(selfPtr + 32, lc - 1);
+    d3 = intrinsic::rawStoreInt(selfPtr + 40, lb - oldReq);
+    d4 = intrinsic::rawStoreInt(selfPtr + 48, tm - mapped);
+    d5 = pageFree(base, mapped);
+    return 0;
+};
+
+fn localHeapResizeRaw(selfPtr: Int, oldAddr: Int, newBytes: Int) -> Int [{ affirm newBytes >= 1; }] [{ }] ~ {
+    cls = intrinsic::rawLoadInt(oldAddr - 16);
+    oldBytes = if cls >= 1 && cls <= 39 { intrinsic::rawLoadInt(oldAddr - 8) } else { intrinsic::rawLoadInt(oldAddr - 32) };
+    if cls >= 1 && cls <= 39 {
+        capB = classCapacity(cls);
+        if newBytes <= capB {
+            d0 = intrinsic::rawStoreInt(oldAddr - 8, newBytes);
+            lb = intrinsic::rawLoadInt(selfPtr + 40);
+            d1 = intrinsic::rawStoreInt(selfPtr + 40, lb - oldBytes + newBytes);
+            return oldAddr;
+        };
+    };
+    qAddr = localHeapAllocRaw(selfPtr, newBytes);
+    copyLen = if oldBytes < newBytes { oldBytes } else { newBytes };
+    if copyLen > 0 { d2 = memCopy(qAddr, oldAddr, copyLen); };
+    d3 = localHeapFreeRaw(selfPtr, oldAddr);
+    return qAddr;
+};
+
+impl Allocator for LocalHeap {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        let nullP: Addr<T> = Addr::null();
+        es = intrinsic::slotSize(nullP);
+        bytes = checkedSlotBytes(n, es);
+        if bytes <= 0 { d = rtFailOutOfMemory(); bytes = 16; };
+        selfPtr = intrinsic::refAddr(self);
+        pAddr = localHeapAllocRaw(selfPtr, bytes);
+        p = Addr::fromInt(pAddr);
+        return (p, Block::assumeRaw(p, n));
+    };
+
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        es = intrinsic::slotSize(p);
+        newBytes = checkedSlotBytes(n, es);
+        if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
+        selfPtr = intrinsic::refAddr(self);
+        qAddr = localHeapResizeRaw(selfPtr, Addr::toInt(p), newBytes);
+        q = Addr::fromInt(qAddr);
+        return (q, Block::assumeResized(b, q, n));
+    };
+
+    @noinline
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        selfPtr = intrinsic::refAddr(self);
+        d0 = localHeapFreeRaw(selfPtr, Addr::toInt(p));
+        return Block::retire(b);
+    };
+};
+
+// ---------------- Pool (O(1) fixed-slot slab pool + overflow chain, BulkFree) ----------------
+
+// Field layout (8-byte slots via intrinsic::refAddr):
+//   +0: slotSize, +8: chunkSlots, +16: freeHead, +24: slabs, +32: overflow, +40: liveCount, +48: totalMapped
+// Slot header (16 bytes before userPtr):
+//   Slab slot:     [userPtr - 16] = 1 (in-slab), [userPtr - 8] = reqBytes
+//   Overflow node: base = userPtr - 32; +0: next, +8: mapped, +16: 0 (overflow), +24: reqBytes
+struct Pool {
+    slotSize: Int,
+    chunkSlots: Int,
+    freeHead: Int,
+    slabs: Int,
+    overflow: Int,
+    liveCount: Int,
+    totalMapped: Int,
+};
+
+impl Pool {
+    fn new(slotBytes: Int, chunkSlots: Int) -> Pool [{ affirm slotBytes >= 1; affirm chunkSlots >= 1; }] [{ }] {
+        ss = alignUp(slotBytes, 16);
+        if ss < 16 { ss = 16; };
+        cs = if chunkSlots < 16 { 16 } else { chunkSlots };
+        return Pool { slotSize: ss, chunkSlots: cs, freeHead: 0, slabs: 0, overflow: 0, liveCount: 0, totalMapped: 0 };
+    };
+
+    fn slotBytes(self: &Self) -> Int [{ }] [{ affirm return >= 16; }] {
+        if self.slotSize < 16 { return 16; };
+        return self.slotSize;
+    };
+
+    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.liveCount < 0 { return 0; };
+        return self.liveCount;
+    };
+
+    fn mappedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.totalMapped < 0 { return 0; };
+        return self.totalMapped;
+    };
+
+    fn reset(self: &mut Self) -> Int [{ }] [{ }] ~ {
+        cur = self.slabs;
+        while cur != 0 [{ }] ~ {
+            prev = intrinsic::rawLoadInt(cur);
+            mapped = intrinsic::rawLoadInt(cur + 8);
+            d0 = pageFree(cur, mapped);
+            cur = prev;
+        };
+        ov = self.overflow;
+        while ov != 0 [{ }] ~ {
+            nxt = intrinsic::rawLoadInt(ov + 8);
+            mapped = intrinsic::rawLoadInt(ov + 24);
+            d1 = pageFree(ov, mapped);
+            ov = nxt;
+        };
+        (*self).freeHead = 0;
+        (*self).slabs = 0;
+        (*self).overflow = 0;
+        (*self).liveCount = 0;
+        (*self).totalMapped = 0;
+        return 0;
+    };
+};
+
+impl Drop for Pool {
+    fn drop(self: Self) -> Int ~ {
+        cur = self.slabs;
+        while cur != 0 [{ }] ~ {
+            prev = intrinsic::rawLoadInt(cur);
+            mapped = intrinsic::rawLoadInt(cur + 8);
+            d0 = pageFree(cur, mapped);
+            cur = prev;
+        };
+        ov = self.overflow;
+        while ov != 0 [{ }] ~ {
+            nxt = intrinsic::rawLoadInt(ov + 8);
+            mapped = intrinsic::rawLoadInt(ov + 24);
+            d1 = pageFree(ov, mapped);
+            ov = nxt;
+        };
+        return 0;
+    };
+};
+
+fn poolAllocRaw(selfPtr: Int, bytes: Int) -> Int [{ affirm bytes >= 1; }] [{ }] ~ {
+    ss = intrinsic::rawLoadInt(selfPtr);
+    if bytes <= ss {
+        head = intrinsic::rawLoadInt(selfPtr + 16);
+        if head = 0 {
+            cs = intrinsic::rawLoadInt(selfPtr + 8);
+            stride = 16 + ss;
+            mapped = alignUp(16 + cs * stride, 4096);
+            if mapped <= 0 || mapped > maxAllocBytes() { d = rtFailOutOfMemory(); return 0; };
+            slab = pageAlloc(mapped);
+            if slab = 0 { d = rtFailOutOfMemory(); return 0; };
+            oldSlabs = intrinsic::rawLoadInt(selfPtr + 24);
+            d0 = intrinsic::rawStoreInt(slab, oldSlabs);
+            d1 = intrinsic::rawStoreInt(slab + 8, mapped);
+            d2 = intrinsic::rawStoreInt(selfPtr + 24, slab);
+            tm = intrinsic::rawLoadInt(selfPtr + 48);
+            d3 = intrinsic::rawStoreInt(selfPtr + 48, tm + mapped);
+            // Push every slot in the new slab onto freeHead
+            slotPtr = slab + 16;
+            endPtr = slab + mapped;
+            while slotPtr + stride <= endPtr [{ }] ~ {
+                user = slotPtr + 16;
+                d4 = intrinsic::rawStoreInt(user, head);
+                head = user;
+                slotPtr = slotPtr + stride;
+            };
+        };
+        nxt = intrinsic::rawLoadInt(head);
+        d5 = intrinsic::rawStoreInt(selfPtr + 16, nxt);
+        d6 = intrinsic::rawStoreInt(head - 16, 1);
+        d7 = intrinsic::rawStoreInt(head - 8, bytes);
+        lc = intrinsic::rawLoadInt(selfPtr + 40);
+        d8 = intrinsic::rawStoreInt(selfPtr + 40, lc + 1);
+        return head;
+    };
+    // Oversized allocation: doubly-linked overflow chain (48-byte header at base)
+    // Header at base: +0: prev, +8: next, +16: reqBytes, +24: mapped, +32: 0 (tag=0), +40: reqBytes
+    mapped = alignUp(48 + bytes, 4096);
+    if mapped <= 0 || mapped > maxAllocBytes() { d = rtFailOutOfMemory(); return 0; };
+    base = pageAlloc(mapped);
+    if base = 0 { d = rtFailOutOfMemory(); return 0; };
+    oldOv = intrinsic::rawLoadInt(selfPtr + 32);
+    d0 = intrinsic::rawStoreInt(base, 0);
+    d1 = intrinsic::rawStoreInt(base + 8, oldOv);
+    d2 = intrinsic::rawStoreInt(base + 16, bytes);
+    d3 = intrinsic::rawStoreInt(base + 24, mapped);
+    d4 = intrinsic::rawStoreInt(base + 32, 0);
+    d5 = intrinsic::rawStoreInt(base + 40, bytes);
+    if oldOv != 0 { d6 = intrinsic::rawStoreInt(oldOv, base); };
+    d7 = intrinsic::rawStoreInt(selfPtr + 32, base);
+    lc = intrinsic::rawLoadInt(selfPtr + 40);
+    tm = intrinsic::rawLoadInt(selfPtr + 48);
+    d8 = intrinsic::rawStoreInt(selfPtr + 40, lc + 1);
+    d9 = intrinsic::rawStoreInt(selfPtr + 48, tm + mapped);
+    return base + 48;
+};
+
+fn poolFreeRaw(selfPtr: Int, userPtr: Int) -> Int [{ }] [{ }] ~ {
+    if userPtr = 0 { return 0; };
+    tag = intrinsic::rawLoadInt(userPtr - 16);
+    lc = intrinsic::rawLoadInt(selfPtr + 40);
+    if lc > 0 { d0 = intrinsic::rawStoreInt(selfPtr + 40, lc - 1); };
+    if tag = 1 {
+        head = intrinsic::rawLoadInt(selfPtr + 16);
+        d1 = intrinsic::rawStoreInt(userPtr, head);
+        d2 = intrinsic::rawStoreInt(selfPtr + 16, userPtr);
+        return 0;
+    };
+    base = userPtr - 48;
+    prev = intrinsic::rawLoadInt(base);
+    nxt = intrinsic::rawLoadInt(base + 8);
+    mapped = intrinsic::rawLoadInt(base + 24);
+    if prev != 0 { d3 = intrinsic::rawStoreInt(prev + 8, nxt); }
+    else { d3 = intrinsic::rawStoreInt(selfPtr + 32, nxt); };
+    if nxt != 0 { d4 = intrinsic::rawStoreInt(nxt, prev); };
+    tm = intrinsic::rawLoadInt(selfPtr + 48);
+    d5 = intrinsic::rawStoreInt(selfPtr + 48, tm - mapped);
+    d6 = pageFree(base, mapped);
+    return 0;
+};
+
+impl Allocator for Pool {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        let nullP: Addr<T> = Addr::null();
+        es = intrinsic::slotSize(nullP);
+        bytes = checkedSlotBytes(n, es);
+        if bytes <= 0 { d = rtFailOutOfMemory(); bytes = 16; };
+        selfPtr = intrinsic::refAddr(self);
+        pAddr = poolAllocRaw(selfPtr, bytes);
+        p = Addr::fromInt(pAddr);
+        return (p, Block::assumeRaw(p, n));
+    };
+
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        es = intrinsic::slotSize(p);
+        newBytes = checkedSlotBytes(n, es);
+        if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
+        oldAddr = Addr::toInt(p);
+        tag = intrinsic::rawLoadInt(oldAddr - 16);
+        oldBytes = intrinsic::rawLoadInt(oldAddr - 8);
+        selfPtr = intrinsic::refAddr(self);
+        ss = intrinsic::rawLoadInt(selfPtr);
+        if tag = 1 && newBytes <= ss {
+            d0 = intrinsic::rawStoreInt(oldAddr - 8, newBytes);
+            return (p, Block::assumeResized(b, p, n));
+        };
+        qAddr = poolAllocRaw(selfPtr, newBytes);
+        copyLen = if oldBytes < newBytes { oldBytes } else { newBytes };
+        if copyLen > 0 { d1 = memCopy(qAddr, oldAddr, copyLen); };
+        d2 = poolFreeRaw(selfPtr, oldAddr);
+        q = Addr::fromInt(qAddr);
+        return (q, Block::assumeResized(b, q, n));
+    };
+
+    @noinline
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        selfPtr = intrinsic::refAddr(self);
+        d0 = poolFreeRaw(selfPtr, Addr::toInt(p));
+        return Block::retire(b);
+    };
+};
+
+// Pool is intentionally not BulkFree so per-value Drop frees return slots to freeHead in O(1).
+
+// ---------------- StatsAlloc (instrumented system allocator; not BulkFree) ----------------
+
+// Field layout (8-byte slots via intrinsic::refAddr):
+//   +0: allocCount, +8: resizeCount, +16: freeCount, +24: liveCount,
+//   +32: liveBytes, +40: peakBytes, +48: totalAllocatedBytes
+// Allocation layout: 16-byte header at rawPtr (+0: reqBytes), userPtr = rawPtr + 16
+struct StatsAlloc {
+    allocCount: Int,
+    resizeCount: Int,
+    freeCount: Int,
+    liveCount: Int,
+    liveBytes: Int,
+    peakBytes: Int,
+    totalAllocatedBytes: Int,
+};
+
+impl StatsAlloc {
+    fn new() -> StatsAlloc [{ }] [{ }] {
+        return StatsAlloc {
+            allocCount: 0,
+            resizeCount: 0,
+            freeCount: 0,
+            liveCount: 0,
+            liveBytes: 0,
+            peakBytes: 0,
+            totalAllocatedBytes: 0,
+        };
+    };
+
+    fn allocCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.allocCount < 0 { return 0; };
+        return self.allocCount;
+    };
+
+    fn resizeCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.resizeCount < 0 { return 0; };
+        return self.resizeCount;
+    };
+
+    fn freeCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.freeCount < 0 { return 0; };
+        return self.freeCount;
+    };
+
+    fn liveCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.liveCount < 0 { return 0; };
+        return self.liveCount;
+    };
+
+    fn liveBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.liveBytes < 0 { return 0; };
+        return self.liveBytes;
+    };
+
+    fn peakBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.peakBytes < 0 { return 0; };
+        return self.peakBytes;
+    };
+
+    fn totalAllocatedBytes(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.totalAllocatedBytes < 0 { return 0; };
+        return self.totalAllocatedBytes;
+    };
+
+    fn resetStats(self: &mut Self) -> Int [{ }] [{ }] {
+        (*self).allocCount = 0;
+        (*self).resizeCount = 0;
+        (*self).freeCount = 0;
+        (*self).peakBytes = self.liveBytes;
+        (*self).totalAllocatedBytes = 0;
+        return 0;
+    };
+};
+
+impl Allocator for StatsAlloc {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        let nullP: Addr<T> = Addr::null();
+        es = intrinsic::slotSize(nullP);
+        bytes = checkedSlotBytes(n, es);
+        if bytes <= 0 { d = rtFailOutOfMemory(); bytes = 16; };
+        raw = systemAlloc(16 + bytes);
+        d0 = intrinsic::rawStoreInt(raw, bytes);
+        selfPtr = intrinsic::refAddr(self);
+        ac = intrinsic::rawLoadInt(selfPtr);
+        lc = intrinsic::rawLoadInt(selfPtr + 24);
+        lb = intrinsic::rawLoadInt(selfPtr + 32);
+        pk = intrinsic::rawLoadInt(selfPtr + 40);
+        tot = intrinsic::rawLoadInt(selfPtr + 48);
+        newLb = lb + bytes;
+        newPk = if newLb > pk { newLb } else { pk };
+        d1 = intrinsic::rawStoreInt(selfPtr, ac + 1);
+        d2 = intrinsic::rawStoreInt(selfPtr + 24, lc + 1);
+        d3 = intrinsic::rawStoreInt(selfPtr + 32, newLb);
+        d4 = intrinsic::rawStoreInt(selfPtr + 40, newPk);
+        d5 = intrinsic::rawStoreInt(selfPtr + 48, tot + bytes);
+        p = Addr::fromInt(raw + 16);
+        return (p, Block::assumeRaw(p, n));
+    };
+
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        es = intrinsic::slotSize(p);
+        newBytes = checkedSlotBytes(n, es);
+        if newBytes <= 0 { d = rtFailOutOfMemory(); newBytes = 16; };
+        oldRaw = Addr::toInt(p) - 16;
+        oldBytes = intrinsic::rawLoadInt(oldRaw);
+        newRaw = systemResize(oldRaw, 16 + newBytes);
+        d0 = intrinsic::rawStoreInt(newRaw, newBytes);
+        selfPtr = intrinsic::refAddr(self);
+        rc = intrinsic::rawLoadInt(selfPtr + 8);
+        lb = intrinsic::rawLoadInt(selfPtr + 32);
+        pk = intrinsic::rawLoadInt(selfPtr + 40);
+        tot = intrinsic::rawLoadInt(selfPtr + 48);
+        newLb = lb - oldBytes + newBytes;
+        newPk = if newLb > pk { newLb } else { pk };
+        d1 = intrinsic::rawStoreInt(selfPtr + 8, rc + 1);
+        d2 = intrinsic::rawStoreInt(selfPtr + 32, newLb);
+        d3 = intrinsic::rawStoreInt(selfPtr + 40, newPk);
+        if newBytes > oldBytes { d4 = intrinsic::rawStoreInt(selfPtr + 48, tot + (newBytes - oldBytes)); };
+        q = Addr::fromInt(newRaw + 16);
+        return (q, Block::assumeResized(b, q, n));
+    };
+
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        raw = Addr::toInt(p) - 16;
+        oldBytes = intrinsic::rawLoadInt(raw);
+        selfPtr = intrinsic::refAddr(self);
+        fc = intrinsic::rawLoadInt(selfPtr + 16);
+        lc = intrinsic::rawLoadInt(selfPtr + 24);
+        lb = intrinsic::rawLoadInt(selfPtr + 32);
+        d0 = intrinsic::rawStoreInt(selfPtr + 16, fc + 1);
+        d1 = intrinsic::rawStoreInt(selfPtr + 24, lc - 1);
+        d2 = intrinsic::rawStoreInt(selfPtr + 32, lb - oldBytes);
+        d3 = systemFree(raw);
+        return Block::retire(b);
+    };
+};
