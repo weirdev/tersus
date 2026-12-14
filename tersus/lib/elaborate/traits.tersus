@@ -1638,7 +1638,7 @@ fn closureForeignParam(st: &St, t: Int, scope: &List<String>) -> String ~ {
 fn closureTypeParamsOf(st: &St, tys: &List<Int>) -> List<String> ~ {
     out = [];
     for p in &st.sizeScope { for t in tys { if closureMentions(st, t, p) && indexIn(&out, p) < 0 { out.push(clone(p)); }; }; };
-    for p in &st.typeScope { if indexIn(&out, p) < 0 { for t in tys { if closureMentions(st, t, p) { out.push(clone(p)); }; }; }; };
+    for p in &st.typeScope { for t in tys { if closureMentions(st, t, p) && indexIn(&out, p) < 0 { out.push(clone(p)); }; }; };
     return out;
 };
 
@@ -2224,7 +2224,7 @@ fn closureAbsorb(st: St, stmt: Int) -> St ~ {
     return St { genericOut: genOut, genericTypes: genTypes, outs: outerOuts, te: outerTe, tes: outerTes, current: outerCurrent, names: outerNames, ..st };
 };
 
-fn boxedNamedThunk(st: St, name: &String, mutable: Bool) -> St ~ {
+fn boxedNamedThunk(st: St, name: &String, mode: Int) -> St ~ {
     rec = directFnArgRecord(&st, name);
     if !rec.ok || st.defChecking { return typeError(st, "boxing a named function needs its concrete declaration"); };
     st = fnSigOf(st, rec.ps, rec.sig);
@@ -2232,11 +2232,11 @@ fn boxedNamedThunk(st: St, name: &String, mutable: Bool) -> St ~ {
     sig = clone(st.fnSig);
     if size(sig.sizes) > 0 || size(sig.types) > 0 || size(sig.froms) > 0 || size(sig.writes) > 0 { return typeError(st, "unsupported boxed closure function signature"); };
     st = simpleTy(st, 0);
-    recv = 10;
-    if mutable { recv = 11; };
-    st = wrapTy(st, recv, st.ty);
+    capParamTy = st.ty;
+    if mode = 0 { st = wrapTy(st, 10, capParamTy); capParamTy = st.ty; }
+    else if mode = 1 { st = wrapTy(st, 11, capParamTy); capParamTy = st.ty; };
     ps = ["$boxedCapture"];
-    tys = [st.ty];
+    tys = [capParamTy];
     for p in &sig.params { ps.push(clone(p)); };
     for ty in &sig.ptys { tys.push(ty); };
     wrapper = FnSig { params: ps, ptys: tys, ..clone(sig) };
@@ -2266,6 +2266,104 @@ fn boxedNamedThunk(st: St, name: &String, mutable: Bool) -> St ~ {
     st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: expr } });
     st = closureAbsorb(st, st.nid);
     return St { names: [thunk], ..st };
+};
+
+// Adapts an Fn(&self) or Fn(&mut self) closure thunk into a by-value ClosureOnce thunk:
+// calls the inner thunk with a borrow of `self`, then lets MirOwnership drop `self` on return.
+fn boxedOnceAdapter(st: St, innerName: &String, captureTy: Int, innerMode: Int) -> St ~ {
+    rec = directFnArgRecord(&st, innerName);
+    if !rec.ok || st.defChecking { return typeError(st, "adapting a closure to ClosureOnce needs its concrete thunk"); };
+    st = fnSigOf(st, rec.ps, rec.sig);
+    if st.status != 0 { return st; };
+    sig = clone(st.fnSig);
+    if size(sig.params) = 0 || size(sig.ptys) != size(sig.params) { return typeError(st, "unsupported closure thunk for ClosureOnce"); };
+    if size(sig.sizes) > 0 || size(sig.types) > 0 || size(sig.froms) > 0 { return typeError(st, "unsupported generic closure adapter for ClosureOnce"); };
+    ps = [clone(get(&sig.params, 0))];
+    tys = [captureTy];
+    restParams = [];
+    for i in 1..size(sig.params) {
+        p = clone(get(&sig.params, i));
+        ps.push(clone(p));
+        restParams.push(p);
+        tys.push(get(&sig.ptys, i));
+    };
+    wrapper = FnSig { params: ps, ptys: tys, writes: [], ..clone(sig) };
+    st = emitVar(st, clone(innerName));
+    f = st.nid;
+    st = emitVar(st, clone(get(&sig.params, 0)));
+    borrowOp = if innerMode = 1 { "BorrowMutOf" } else { "BorrowOf" };
+    oneCap = [st.nid];
+    st = emitBuiltinCall(st, borrowOp, &oneCap);
+    args = [st.nid];
+    for p in &restParams { st = emitVar(st, clone(p)); args.push(st.nid); };
+    st = emitCall(st, f, &args);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    stmts = [st.nid];
+    st = emitStatements(st, &stmts);
+    body = st.nid;
+    st = emitSignature(st, &wrapper);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: st.nid, term: rec.term, stmts: body } });
+    bodyNode = st.nid;
+    st = emitNames(st, &wrapper.params);
+    params = st.nid;
+    st = emitProofs(st, []);
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: params, ins: rec.ins, outs: rec.outs, body: bodyNode, exports: st.nid } });
+    st = emitVal(st, st.nid);
+    expr = st.nid;
+    thunk = catStrings(catStrings(catStrings("$boxed$", &st.unitKey), "$"), intText(st.next));
+    st.defState.closureThunks.insert(clone(thunk));
+    st.defState.fnTargetName.insert(clone(thunk), clone(innerName));
+    st = St { next: st.next + 1, ..st };
+    st = emitName(st, clone(thunk));
+    st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: st.nid, e: expr } });
+    st = closureAbsorb(st, st.nid);
+    return St { names: [thunk], ..st };
+};
+
+// Matches a generic closure thunk in `st.templates` against `captureTy` and `wantedFn` for boxed mode `mode`,
+// returning the template's `templateReference` instance alias in `st.names[0]` and instantiated fn type in `st.ty`.
+fn boxedTemplateThunk(st: St, thunk: &String, captureTy: Int, wantedFn: Int, mode: Int) -> St ~ {
+    if !HashMap::contains(&st.templates, thunk) { return St { ok: false, ..st }; };
+    tm = HashMap::lookup(&st.templates, thunk, emptyTemplate());
+    capX = tyAt(&st, captureTy);
+    sizeArgs = [];
+    typeArgs = [];
+    for a in &capX.args {
+        ak = kindOf(&st, a);
+        if ak = 20 || ak = 21 || ak = 22 || ak = 23 { sizeArgs.push(a); }
+        else { typeArgs.push(a); };
+    };
+    if size(&sizeArgs) != size(&tm.sizes) || size(&typeArgs) != size(&tm.types) { return St { ok: false, ..st }; };
+    signature = tyAt(&st, wantedFn);
+    nSig = size(&signature.args);
+    if nSig = 0 || size(&tm.ptys) != nSig { return St { ok: false, ..st }; };
+    substPtys = [];
+    for p in &tm.ptys {
+        st = substitute(st, p, &tm.sizes, &sizeArgs, &tm.types, &typeArgs);
+        substPtys.push(st.ty);
+    };
+    st = substitute(st, tm.rty, &tm.sizes, &sizeArgs, &tm.types, &typeArgs);
+    substRty = st.ty;
+    if size(&substPtys) != nSig { return St { ok: false, ..st }; };
+    selfTy = nth(&substPtys, 0);
+    selfX = tyAt(&st, selfTy);
+    if mode = 2 {
+        if !sameTy(&st, captureTy, selfTy) { return St { ok: false, ..st }; };
+    } else {
+        receiver = if mode = 1 { 11 } else { 10 };
+        if selfX.kind != receiver || !sameTy(&st, captureTy, nth(&selfX.args, 0)) { return St { ok: false, ..st }; };
+    };
+    for i in 0..nSig - 1 {
+        if !sameTy(&st, nth(&substPtys, i + 1), nth(&signature.args, i)) { return St { ok: false, ..st }; };
+    };
+    if !sameTy(&st, substRty, nth(&signature.args, nSig - 1)) { return St { ok: false, ..st }; };
+    st = templateReference(st, thunk, &tm, &typeArgs, &tm.sizes, &sizeArgs);
+    if st.status != 0 { return st; };
+    names0 = clone(st.names);
+    if size(&names0) = 0 { return St { ok: false, ..st }; };
+    instName = clone(get(&names0, 0));
+    st = fnTy(st, substPtys, substRty);
+    return St { ok: true, names: [instName], ..st };
 };
 
 fn closureStructValue(st: St, structName: &String, structTy: Int, structArgs: &List<Int>, caps: &List<ClosureCap>, expected: Int, hasBound: Bool) -> St ~ {
@@ -2883,6 +2981,37 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     bodyNameNode = st.nid;
     st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: bodyNameNode, e: bodyExpr } });
     bodyStmt = st.nid;
+    // If synthesized inside a bounded generic function whose active bounds constrain `typeParams`,
+    // emit `$closure$N$body` as a `BoundedDef` so `MirCopies` specializes it per call site.
+    if st.defChecking && size(&st.activeBounds) > 0 && size(&bodyFs.types) > 0 {
+        bodyBounds = [];
+        for ab in &st.activeBounds {
+            if indexIn(&bodyFs.types, &ab.p) >= 0 { bodyBounds.push(clone(ab)); };
+        };
+        if size(&bodyBounds) > 0 {
+            st = emit(st, AstNode::Bounds { value: AstBounds::End });
+            bsTail = st.nid;
+            bi = size(&bodyBounds) - 1;
+            while bi >= 0 [{ affirm bi + 1 >= 0; affirm bi < size(bodyBounds); }] shrinks bi + 1 {
+                ab = get(&bodyBounds, bi);
+                st = emitName(st, clone(ab.p));
+                bpNode = st.nid;
+                st = emitName(st, clone(ab.n));
+                bnNode = st.nid;
+                st = emitTypes(st, &ab.ts);
+                btNode = st.nid;
+                st = emit(st, AstNode::AssocConstraints { value: AstAssocConstraints::End });
+                bcNode = st.nid;
+                st = emit(st, AstNode::Bound { value: AstBound { p: bpNode, n: bnNode, ts: btNode, cs: bcNode } });
+                bNode = st.nid;
+                st = emit(st, AstNode::Bounds { value: AstBounds::Cons { head: bNode, tail: bsTail } });
+                bsTail = st.nid;
+                bi = bi - 1;
+            };
+            st = emit(st, AstNode::Statement { value: AstStatement::BoundedDef { bs: bsTail, s: bodyStmt } });
+            bodyStmt = st.nid;
+        };
+    };
     outerOuts2 = clone(st.outs);
     outerTe2 = clone(st.te);
     outerTes2 = clone(st.tes);

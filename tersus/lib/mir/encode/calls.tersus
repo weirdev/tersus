@@ -530,18 +530,21 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
     };
 };
 
-// Matches SelfHostedMir.boxedLoan (TRef (TBoxedClosure False sig) | TMutRef (TBoxedClosure m sig)).
+// Matches SelfHostedMir.boxedLoan (TRef (TBoxedClosure 0 sig) | TMutRef (TBoxedClosure 0/1 sig) | TBoxedClosure 2 sig).
 fn boxedLoanRef(ty: &List<Token>) -> BoxedLoanInfo ~ {
     if wordIs(ty, 0, "ref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mutable: false, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: 0, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mutable: false, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: 0, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
-        return BoxedLoanInfo { found: true, mutable: true, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: 1, signature: sliceTokens(ty, 2, size(ty)) };
     };
-    return BoxedLoanInfo { found: false, mutable: false, signature: [] };
+    if wordIs(ty, 0, "closureonce") {
+        return BoxedLoanInfo { found: true, mode: 2, signature: sliceTokens(ty, 1, size(ty)) };
+    };
+    return BoxedLoanInfo { found: false, mode: 0, signature: [] };
 };
 
 fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
@@ -551,7 +554,7 @@ fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
         work.pop();
         tag = textAt(&t, 0);
         if tag = "param" || tag = "proj" { return true; };
-        if tag = "addr" || tag = "block" || tag = "blockr" || tag = "uninit" || tag = "ref" || tag = "mutref" || tag = "closure" || tag = "closuremut" || tag = "list" || tag = "box" {
+        if tag = "addr" || tag = "block" || tag = "blockr" || tag = "uninit" || tag = "ref" || tag = "mutref" || tag = "closure" || tag = "closuremut" || tag = "closureonce" || tag = "list" || tag = "box" {
             work.push(sliceTokens(&t, 1, size(&t)));
         } else if tag = "array" {
             ee = typeEnd(&t, 1);
@@ -924,6 +927,21 @@ fn indirectCall(
     postSteps = posts.steps;
     postState = posts.state;
     steps = [encStep(ExecutionStep::RequireDefined { value: localRef(calleeLocal) })];
+    if bl.found && bl.mode = 2 && !mayDivergeFn(&penv.baseArena, &postExtra, caller) {
+        zero = literalInt(0, postState);
+        if !zero.ok { return badCallProof(postExtra, zero.state); };
+        zState = zero.state;
+        divNote = "that a ClosureOnce call ends: it may diverge, and ".concat(&caller.name).concat(" may not");
+        steps.push(maybeWithNote(zState.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id))));
+        steps = appendSteps(steps, &snapSteps);
+        steps = appendSteps(steps, &chkSteps);
+        steps.push(havocStep(dest));
+        steps = appendSteps(steps, &postSteps);
+        return CallProofResult {
+            ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
+            state: zState, dest: dest, target: target, isDirect: false, calleeName: "", args: []
+        };
+    };
     steps = appendSteps(steps, &snapSteps);
     steps = appendSteps(steps, &chkSteps);
     steps.push(havocStep(dest));
@@ -1025,7 +1043,7 @@ fn conversionWitnessFor(
     conv: &FnConversion,
     sig: FnValueSigResult
 ) -> WitnessResult ~ {
-    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || mayDivergeFn(base, &sig.extra, callee) {
+    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && conv.mode = 2)) {
         return badWitness(sig.extra);
     };
     if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 || size(&callee.fromLocals) != 0 {
@@ -1035,7 +1053,7 @@ fn conversionWitnessFor(
     receiverTypes = [];
     if conv.isBoxed {
         if holdsRefStored(storage, table, &conv.captureType) { return badWitness(sig.extra); };
-        if conv.mutable {
+        if conv.mode = 1 {
             receiverTypes = [appendTokens([word("mutref")], &conv.captureType)];
             if size(&callee.params) > 0 {
                 p0 = get(&callee.params, 0);
@@ -1045,6 +1063,8 @@ fn conversionWitnessFor(
                     if d0.hasName { receiverNames = [d0.name]; };
                 };
             };
+        } else if conv.mode = 2 {
+            receiverTypes = [clone(conv.captureType)];
         } else {
             receiverTypes = [appendTokens([word("ref")], &conv.captureType)];
         };
@@ -1067,7 +1087,7 @@ fn conversionWitnessFor(
     specMut = [];
     if conv.isBoxed {
         receiverParams = [selfLocal];
-        if conv.mutable {
+        if conv.mode = 1 {
             mutations = [selfLocal];
             specMut = ["$capture"];
         };
@@ -1087,7 +1107,8 @@ fn conversionWitnessFor(
     localIds = [0];
     let locs: HashMap<Int, LocalInfo> = HashMap::new();
     locs.insert(0, LocalInfo { id: 0, kind: LocalKind::Return, hasName: false, name: "", ty: clone(sig.result) });
-    borrowed = clone(receiverParams);
+    borrowed = [];
+    if conv.isBoxed && conv.mode != 2 { borrowed = clone(receiverParams); };
     for i in 0..arity {
         if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
             pid = get(&params, i);
@@ -1128,10 +1149,16 @@ fn conversionWitnessFor(
         FullBlock { id: 0, lines: [callLine] },
         FullBlock { id: 1, lines: [[word("return")]] }
     ];
+    wHasTerm = false;
+    wTermNode = 0 - 1;
+    if conv.isBoxed && conv.mode = 2 && callee.hasTerm {
+        wHasTerm = true;
+        wTermNode = callee.termNode;
+    };
     wInfo = FnInfo {
         name: wName, isMain: false, meta: defaultFnMeta(FnKind::Fn), params: allParams, hasReturn: true, retType: sig.result,
         sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [],
-        requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
+        requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: wHasTerm, termNode: wTermNode,
         specWrites: [], specMutParams: specMut, specFrom: [], env: witnessEnv,
         localIds: localIds, locals: locs, loops: [], blocks: blocks
     };
@@ -1155,7 +1182,7 @@ fn conversionWitness(
 };
 
 fn sameConversion(a: &FnConversion, b: &FnConversion) -> Bool ~ {
-    return a.isBoxed = b.isBoxed && a.name = b.name && a.mutable = b.mutable
+    return a.isBoxed = b.isBoxed && a.name = b.name && a.mode = b.mode
         && sameTokens(&a.captureType, &b.captureType) && sameTokens(&a.targetType, &b.targetType);
 };
 
@@ -1176,7 +1203,7 @@ fn tokensBefore(a: &List<Token>, b: &List<Token>) -> Bool ~ {
 fn conversionBefore(a: &FnConversion, b: &FnConversion) -> Bool ~ {
     if a.isBoxed != b.isBoxed { return !a.isBoxed; };
     if a.name != b.name { return beforeText(&a.name, &b.name); };
-    if a.mutable != b.mutable { return !a.mutable; };
+    if a.mode != b.mode { return a.mode < b.mode; };
     if !sameTokens(&a.captureType, &b.captureType) { return tokensBefore(&a.captureType, &b.captureType); };
     return tokensBefore(&a.targetType, &b.targetType);
 };
