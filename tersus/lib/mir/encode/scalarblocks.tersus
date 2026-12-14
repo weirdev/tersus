@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode, AstValidation };
-import data::codec::codec { Token, IntKind, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp };
+import data::codec::codec { Token, IntKind, intKindBits, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp };
 import data::meta::meta { FnKind };
 import data::defs::defs { defImplNameForCheckNameMap };
 import data::validator::validator {
@@ -174,7 +174,46 @@ fn isHavocSystemOp(op: &String) -> Bool ~ {
     return op = "syscall0" || op = "syscall1" || op = "syscall2" || op = "syscall3" || op = "syscall4" || op = "syscall5" || op = "syscall6" || op = "runtimeState" || op = "rawLoadInt" || op = "rawStoreInt" || op = "rawStoreByte" || op = "writeBytes" || op = "writeErrorBytes" || op = "fileLoadBytes" || op = "fileWriteBytes" || op = "atomicLoad32" || op = "atomicStore32" || op = "atomicRmw32" || op = "atomicCmpXchg32" || op = "atomicLoad64" || op = "atomicStore64" || op = "atomicRmw64" || op = "atomicCmpXchg64" || op = "atomicFence" || op = "spinHint" || op = "refAddr" || op = "threadSpawn" || op = "threadJoin" || op = "joinTask";
 };
 
-fn scalarBitwiseOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn destIntKind(fnInfo: &FnInfo, dest: Int) -> Option<IntKind> ~ {
+    dlt = localTypeOf(fnInfo, dest);
+    if dlt is Option::None { return Option::None; };
+    dty = (dlt as Option::Some).value;
+    if size(&dty) != 1 || get(&dty, 0).quoted { return Option::None; };
+    t0 = get(&dty, 0).text;
+    return intKindFromWire(&t0);
+};
+
+fn assumeDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    dkOpt = destIntKind(fnInfo, dest);
+    if dkOpt is Option::Some {
+        dk = (dkOpt as Option::Some).value;
+        if !(dk is IntKind::I64) {
+            loDec = intKindMinDecimal(dk);
+            hiDec = intKindMaxPlusOneDecimal(dk);
+            low = literalBigInt(&loDec, state);
+            if !low.ok { return StepsResult { ok: false, steps: steps, state: low.state }; };
+            high = literalBigInt(&hiDec, low.state);
+            if !high.ok { return StepsResult { ok: false, steps: steps, state: high.state }; };
+            s2 = steps;
+            s2.push(assumeStep(3, termRef(low.id), localRef(dest)));
+            s2.push(assumeStep(2, localRef(dest), termRef(high.id)));
+            return StepsResult { ok: true, steps: s2, state: high.state };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: state };
+};
+
+fn typedIntOpKey(op: &String, kOpt: Option<IntKind>, alwaysTag: Bool) -> String ~ {
+    if kOpt is Option::Some {
+        k = (kOpt as Option::Some).value;
+        if alwaysTag || !(k is IntKind::I64) {
+            return clone(op).concat(":").concat(intKindSuffix(k));
+        };
+    };
+    return clone(op);
+};
+
+fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
@@ -205,46 +244,99 @@ fn scalarBitwiseOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: St
             if !maskRef.ok { return StepsResult { ok: false, steps: steps, state: maskRef.state }; };
             steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
             steps.push(assumeStep(3, localRef(dest), termRef(maskRef.id)));
-            return StepsResult { ok: true, steps: steps, state: maskRef.state };
+            return assumeDestIntRange(fnInfo, dest, steps, maskRef.state);
         };
         zero = literalInt(0, rhs.state);
-        return StepsResult { ok: zero.ok, steps: steps, state: zero.state };
+        if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
+        return assumeDestIntRange(fnInfo, dest, steps, zero.state);
     };
-    called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
+    opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), false);
+    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
     lhs = operandAt(row, 5, middle, called.state);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
     acc.steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
-    return StepsResult { ok: true, steps: steps, state: rhs.state };
+    return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
 };
 
-fn scalarShiftOp(op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
     if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
         return StepsResult { ok: false, ..acc };
     };
-    called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
+    width = 64;
+    dkOpt = destIntKind(fnInfo, dest);
+    if dkOpt is Option::Some { width = intKindBits((dkOpt as Option::Some).value); };
+    opKey = typedIntOpKey(op, dkOpt, false);
+    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
     lhs = operandAt(row, 5, middle, called.state);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
     zero = literalInt(0, rhs.state);
     if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
-    limit = literalInt(64, zero.state);
+    limit = literalInt(width, zero.state);
     if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
-    acc.steps.push(checkStep(3, termRef(zero.id), rhs.refVal)); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
-    steps.push(checkStep(2, rhs.refVal, termRef(limit.id)));
+    acc.steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal))); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
+    steps.push(checkStep(2, clone(rhs.refVal), termRef(limit.id)));
     steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal]));
     if op = "lshr" {
         rk = constIntOperand(row, middle, end);
-        if rk.ok && rk.value >= 1 && rk.value < 64 {
+        if rk.ok && rk.value >= 1 && rk.value < width {
             steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
         };
     };
-    return StepsResult { ok: true, steps: steps, state: limit.state };
+    return assumeDestIntRange(fnInfo, dest, steps, limit.state);
+};
+
+fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+    if argc != 2 { return StepsResult { ok: false, ..acc }; };
+    middle = operandEnd(row, 5);
+    end = operandEnd(row, middle);
+    if end != size(row) || !validOperand(row, 5, middle) || !validOperand(row, middle, end) {
+        return StepsResult { ok: false, ..acc };
+    };
+    opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), true);
+    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
+    lhs = operandAt(row, 5, middle, called.state);
+    if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
+    rhs = operandAt(row, middle, end, lhs.state);
+    if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
+    acc.steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4tWs = mem::replace(&mut acc.steps, []); steps = p4tWs;
+    return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+};
+
+fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+    if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
+        return StepsResult { ok: false, ..acc };
+    };
+    srcKind = Option::None;
+    if wordIs(row, 5, "copy") || wordIs(row, 5, "move") {
+        sloc = integerAt(row, 6);
+        if sloc is Option::Some { srcKind = destIntKind(fnInfo, (sloc as Option::Some).value); };
+    };
+    isBitCount = op = "ctlz" || op = "cttz" || op = "ctpop";
+    keyKind = if isBitCount { srcKind } else { destIntKind(fnInfo, dest) };
+    opKey = typedIntOpKey(op, keyKind, true);
+    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
+    val = operandAt(row, 5, size(row), called.state);
+    if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
+    acc.steps.push(applySymStep(dest, called.id, [val.refVal])); p4tUn = mem::replace(&mut acc.steps, []); steps = p4tUn;
+    if isBitCount {
+        srcBits = 128;
+        if srcKind is Option::Some { srcBits = intKindBits((srcKind as Option::Some).value); };
+        zero = literalInt(0, val.state);
+        if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
+        hi = literalInt(srcBits, zero.state);
+        if !hi.ok { return StepsResult { ok: false, steps: steps, state: hi.state }; };
+        steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
+        steps.push(assumeStep(3, localRef(dest), termRef(hi.id)));
+        return StepsResult { ok: true, steps: steps, state: hi.state };
+    };
+    return assumeDestIntRange(fnInfo, dest, steps, val.state);
 };
 
 fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ {
@@ -366,10 +458,16 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         return atomicGhostStateSteps(penv, fnInfo, dest, ctxVal.refVal, curVal.refVal, true, minVal.refVal, ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: minVal.state });
     };
     if op = "bitAnd" || op = "bitOr" || op = "bitXor" {
-        return withArenaSteps(extra, scalarBitwiseOp(op, dest, row, argc, acc));
+        return withArenaSteps(extra, scalarBitwiseOp(fnInfo, op, dest, row, argc, acc));
     };
-    if op = "shl" || op = "lshr" {
-        return withArenaSteps(extra, scalarShiftOp(op, dest, row, argc, acc));
+    if op = "shl" || op = "lshr" || op = "shr" {
+        return withArenaSteps(extra, scalarShiftOp(fnInfo, op, dest, row, argc, acc));
+    };
+    if op = "wrapAdd" || op = "wrapSub" || op = "wrapMul" || op = "satAdd" || op = "satSub" || op = "satMul" || op = "rotl" || op = "rotr" {
+        return withArenaSteps(extra, scalarIntBinNoCheckOp(fnInfo, op, dest, row, argc, acc));
+    };
+    if op = "wrapNeg" || op = "bitNot" || op = "bswap" || op = "ctlz" || op = "cttz" || op = "ctpop" {
+        return withArenaSteps(extra, scalarIntUnaryOp(fnInfo, op, dest, row, argc, acc));
     };
     if op = "rawLoadByte" {
         if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {

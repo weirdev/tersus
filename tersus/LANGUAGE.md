@@ -2258,22 +2258,23 @@ bs = push([], b);         // a List<Byte>, a Byte in a struct, a parameter, a re
 
 ## Fixed-width integers
 
-`I8`, `I16`, `I32`, `U16` and `U32` are integers of so many bits, signed (`I`) or not (`U`), beside `Byte` (which is `U8`) and `Int` (which is `I64`; both names are accepted). They are what a struct shared with C holds. Arithmetic and order stay on `Int`, as for a `Byte`:
+Tersus provides the full 12-type fixed-width integer matrix: signed `I8`, `I16`, `I32`, `I64` (`Int`), `I128`, `ISize` and unsigned `U8` (`Byte`), `U16`, `U32`, `U64`, `U128`, `USize` (`ISize` and `USize` are 64-bit on Linux x86-64 and nominally distinct from `I64` and `U64`). Integer literals support Rust-style radices (`0x`, `0b`, `0o`), `_` digit separators, type suffixes (`i8`..`usize`), and contextual coercion of unsuffixed literals up to 128 bits:
 
 ```tersus
 struct Header { kind: U16, flags: Byte, length: I32 };
 
-h = Header { kind: 7, flags: 1, length: -5 };    // a number written out is converted where the type is known, and refused out of range
-n = h.length.toInt() + 10;                        // each word type provides toInt (e.g. I32::toInt / h.length.toInt())
-x = I32::from(n);                                 // I32::from (and U16::from, Byte::from, ...) narrows an Int, whose range the validator proves
+h = Header { kind: 7, flags: 1, length: -5 };    // unsuffixed literals coerce where the target type is known, and are refused out of range
+n = h.length.toInt() + 10;                        // narrow word types provide from/toInt in std::word
+x = I32::from(n);                                 // narrows an Int; the validator proves the range
 return x.toInt() + h.kind.toInt();                // 12
 ```
 
-- **Each is a type of its own**: an `I32` is not an `Int` (`x + y` of two `I32`s is `expected Int, got I32`), and they are compared with `=` and `!=` as they are.
-- **Ordinary `std::word` helpers over explicit machine intrinsics**: `toByte`, `toInt` (on `Byte`), and inherent `from`/`toInt` methods on `Byte`, `I8`, `I16`, `I32`, `U16` and `U32` are ordinary Tersus functions in `lib/std/word/word.tersus` (exported by the default prelude; under `noPrelude = true`, import them explicitly from `std::word`). Their bodies call the explicit finite machine intrinsics `intrinsic::narrow{U8,I8,I16,I32,U16,U32}` and `intrinsic::widen{U8,I8,I16,I32,U16,U32}`, which have exact typed signatures and lower directly without external helper calls. Direct and indirect calls (`f = I8::from`, `g = I32::toInt`) obey the same ordinary contracts.
-- **Bitwise and freestanding OS intrinsics (`std::sys`)**: Pure bitwise machine intrinsics (`intrinsic::bitAnd`, `bitOr`, `bitXor`, `shl`, `lshr`, with `0 <= shift < 64` proved by the validator) and effectful freestanding kernel/memory intrinsics (`intrinsic::syscall0`..`syscall6`, `runtimeState`, `rawLoadInt`, `rawStoreInt`, `rawLoadByte`, `rawStoreByte`, refused in proofs and `eval`) back the ordinary `std::sys` modules (`lib/std/sys/{mem,linux,console,alloc,io,sha256,runtime}.tersus`). `std::sys` is not in the default prelude and allocates no `List` or `Box`; on Linux x86-64, `--freestanding` and `--freestanding-checked` link executables statically with `-nostdlib -static` and zero libc/CRT dependencies while other targets retain the portable C runtime.
-- **The validator knows the range of each** wherever it comes from (a parameter, a field, an element), as it does for a `Byte`, so `x.toInt() < 2147483648` needs no contract.
-- **Natively** each is as many bytes in memory as it has bits over 8 (see Layout), and a 64-bit word in a register: it is truncated when it is stored and widened (with its sign, for a signed one) when it is loaded. There is no `U64`, since it does not fit in an `Int`, and no arithmetic that wraps.
+- **Each is a type of its own**: an `I32` is not an `Int`, and `ISize` is not `I64`. Equality (`=` and `!=`) works on all 12 integer types, and `Hash` is implemented for all 12 (including `I128` and `U128`).
+- **Wrapping, saturating, bitwise, and compound-assignment operators**: All 12 integer types support Zig-style wrapping (`+%`, `-%`, `*%`, unary `-%`), saturating (`+|`, `-|`, `*|`), and bitwise (`&`, `|`, `^`, unary `!` overloaded with `Bool` logical NOT, `<<`, `>>` — arithmetic right shift on signed types and logical right shift on unsigned types) operators with bidirectional contextual literal coercion. Precedence (lowest to highest): `||` < `&&` < `= != < <= > >= is` < `|` < `^` < `&` < `<< >>` < `+ - +% -% +| -|` < `* / % *% *|` < unary `! -% & &mut *`. Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) works on variables, `&mut` derefs, direct struct fields, and tuple parts. Both `<<`/`<<=` and `>>`/`>>=` combine adjacent zero-whitespace `<`/`>` tokens in the parser so nested generics (`List<List<I32>>`) and nested projections (`<<X as Outer>::Mid as Inner>::Leaf`) never collide.
+- **Shift-count proofs and bit-manipulation methods**: Shifts (`<<`, `>>`, `intrinsic::shl`, `intrinsic::lshr`, `intrinsic::shr`) require the validator to prove `0 <= shift < width(T)` where `width(T)` is the bit width of the left operand (`8`, `16`, `32`, `64`, or `128`). All 12 integer types also provide `minValue`, `maxValue`, `leadingZeros`, `trailingZeros`, `countOnes`, `swapBytes`, `rotateLeft`, and `rotateRight` in `std::word` (backed by native LLVM intrinsics with zero libcalls), plus range-checked `intrinsic::cast*` and equal-width `intrinsic::bitCast*`.
+- **Freestanding OS intrinsics (`std::sys`)**: Effectful freestanding kernel/memory intrinsics (`intrinsic::syscall0`..`syscall6`, `runtimeState`, `rawLoadInt`, `rawStoreInt`, `rawLoadByte`, `rawStoreByte`, refused in proofs and `eval`) back `std::sys` (`lib/std/sys/{mem,linux,console,alloc,io,sha256,runtime}.tersus`). On Linux x86-64, `--freestanding` and `--freestanding-checked` link executables statically with `-nostdlib -static` and zero libc/libgcc/CRT dependencies (including pure-Tersus 128-bit division/remainder).
+- **The validator knows the exact range of each integer type** (`[MIN(T), MAX(T)]` using arbitrary-precision `ValInt`) wherever it comes from (a parameter, a field, an element, or a result), so `x.toInt() < 2147483648` needs no contract.
+- **Natively**, every integer type uses its native LLVM width (`i8`, `i16`, `i32`, `i64`, `i128`) in registers and memory (see Layout).
 
 ## Layout
 
