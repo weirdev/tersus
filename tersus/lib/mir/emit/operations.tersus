@@ -1,8 +1,8 @@
 import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, layoutIn, listElement, localTypeOf, needsDropIn, onceTrampolineSymbol, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
-import data::codec::codec { Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, typeNamedKey };
-import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity };
+import data::codec::codec { Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 
 // Goes to the overflow block when the flag is set, and carries on in a new block otherwise
@@ -456,6 +456,125 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
     return failG(g, "Native code does not support this atomic intrinsic");
 };
 
+fn convertIntWidth(g: Gen, srcBits: Int, srcSigned: Bool, dstBits: Int, val: &String) -> Gen [{ }] [{ }] {
+    if srcBits = dstBits { return giving(g, val); };
+    srcT = "i".then(showInt(srcBits));
+    dstT = "i".then(showInt(dstBits));
+    if srcBits > dstBits {
+        return ins(g, "cw", "trunc ".then(srcT).then(" ").then(val).then(" to ").then(dstT));
+    };
+    how = if srcSigned { "sext" } else { "zext" };
+    return ins(g, "cw", clone(how).then(" ").then(srcT).then(" ").then(val).then(" to ").then(dstT));
+};
+
+fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+    n = size(args);
+    if isIntBitCountMir(op) && n = 1 {
+        a = get(args, 0);
+        lt = operandLocalType(f, a);
+        srcTy = if lt.ok { lt.ty } else { Type::TInt };
+        g1 = operandValue(g, cx, f, &srcTy, a);
+        x = clone(g1.last);
+        skOpt = intKindOf(&srcTy);
+        if skOpt is Option::None { return failG(g1, "Bit-count intrinsic on non-integer"); };
+        sk = (skOpt as Option::Some).value;
+        sb = intKindBits(sk);
+        st = intKindLlvmType(sk);
+        callExpr = "call ".then(clone(st)).then(" @llvm.ctpop.").then(clone(st)).then("(").then(clone(st)).then(" ").then(clone(x)).then(")");
+        if op is MirIntrinsic::Ctlz {
+            callExpr = "call ".then(clone(st)).then(" @llvm.ctlz.").then(clone(st)).then("(").then(clone(st)).then(" ").then(clone(x)).then(", i1 false)");
+        } else if op is MirIntrinsic::Cttz {
+            callExpr = "call ".then(clone(st)).then(" @llvm.cttz.").then(clone(st)).then("(").then(clone(st)).then(" ").then(x).then(", i1 false)");
+        };
+        g2 = ins(g1, "bc", callExpr);
+        res = clone(g2.last);
+        return convertIntWidth(g2, sb, false, 32, &res);
+    };
+    dkOpt = intKindOf(destType);
+    if dkOpt is Option::None { return failG(g, "Integer intrinsic result is not an integer"); };
+    dk = (dkOpt as Option::Some).value;
+    db = intKindBits(dk);
+    ds = intKindSigned(dk);
+    dt = intKindLlvmType(dk);
+    if isIntUnaryMir(op) && n = 1 {
+        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        x = clone(g1.last);
+        if op is MirIntrinsic::WrapNeg { return ins(g1, "wn", "sub ".then(dt).then(" 0, ").then(x)); };
+        if op is MirIntrinsic::BitNot { return ins(g1, "bn", "xor ".then(dt).then(" ").then(x).then(", -1")); };
+        if db = 8 { return giving(g1, x); };
+        return ins(g1, "bs", "call ".then(clone(dt)).then(" @llvm.bswap.").then(clone(dt)).then("(").then(dt).then(" ").then(x).then(")"));
+    };
+    if isIntBinOpMir(op) && n = 2 {
+        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        x = clone(g1.last);
+        g2 = operandValue(g1, cx, f, destType, get(args, 1));
+        y = clone(g2.last);
+        if op is MirIntrinsic::WrapAdd { return ins(g2, "wa", "add ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::WrapSub { return ins(g2, "ws", "sub ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::WrapMul { return ins(g2, "wm", "mul ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::BitAnd { return ins(g2, "ba", "and ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::BitOr { return ins(g2, "bo", "or ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::BitXor { return ins(g2, "bx", "xor ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::SatAdd {
+            nm = if ds { "sadd" } else { "uadd" };
+            return ins(g2, "sa", "call ".then(clone(dt)).then(" @llvm.").then(nm).then(".sat.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(x).then(", ").then(dt).then(" ").then(y).then(")"));
+        };
+        if op is MirIntrinsic::SatSub {
+            nm = if ds { "ssub" } else { "usub" };
+            return ins(g2, "ss", "call ".then(clone(dt)).then(" @llvm.").then(nm).then(".sat.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(x).then(", ").then(dt).then(" ").then(y).then(")"));
+        };
+        // SatMul: overflow-checking multiply + clamp to MIN/MAX on overflow
+        pairT = "{".then(clone(dt)).then(", i1}");
+        if !ds {
+            g3 = ins(g2, "sm", "call ".then(clone(pairT)).then(" @llvm.umul.with.overflow.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(x).then(", ").then(clone(dt)).then(" ").then(y).then(")"));
+            m = clone(g3.last);
+            g4 = ins(g3, "sp", "extractvalue ".then(clone(pairT)).then(" ").then(clone(m)).then(", 0"));
+            p = clone(g4.last);
+            g5 = ins(g4, "so", "extractvalue ".then(pairT).then(" ").then(m).then(", 1"));
+            ov = clone(g5.last);
+            return ins(g5, "sr", "select i1 ".then(ov).then(", ").then(clone(dt)).then(" -1, ").then(dt).then(" ").then(p));
+        };
+        g3 = ins(g2, "sm", "call ".then(clone(pairT)).then(" @llvm.smul.with.overflow.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(clone(x)).then(", ").then(clone(dt)).then(" ").then(clone(y)).then(")"));
+        m = clone(g3.last);
+        g4 = ins(g3, "sp", "extractvalue ".then(clone(pairT)).then(" ").then(clone(m)).then(", 0"));
+        p = clone(g4.last);
+        g5 = ins(g4, "so", "extractvalue ".then(pairT).then(" ").then(m).then(", 1"));
+        ov = clone(g5.last);
+        g6 = ins(g5, "sx", "xor ".then(clone(dt)).then(" ").then(x).then(", ").then(y));
+        xr = clone(g6.last);
+        g7 = ins(g6, "sn", "icmp slt ".then(clone(dt)).then(" ").then(xr).then(", 0"));
+        neg = clone(g7.last);
+        g8 = ins(g7, "sc", "select i1 ".then(neg).then(", ").then(clone(dt)).then(" ").then(intKindMinDecimal(dk)).then(", ").then(clone(dt)).then(" ").then(intKindMaxDecimal(dk)));
+        clamp = clone(g8.last);
+        return ins(g8, "sr", "select i1 ".then(ov).then(", ").then(clone(dt)).then(" ").then(clamp).then(", ").then(dt).then(" ").then(p));
+    };
+    if (isIntShiftMir(op) || isIntRotateMir(op)) && n = 2 {
+        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        x = clone(g1.last);
+        rhsOp = get(args, 1);
+        rlt = operandLocalType(f, rhsOp);
+        rhsTy = if rlt.ok { rlt.ty } else { Type::TInt };
+        g2 = operandValue(g1, cx, f, &rhsTy, rhsOp);
+        rawY = clone(g2.last);
+        rkOpt = intKindOf(&rhsTy);
+        rb = if rkOpt is Option::Some { intKindBits((rkOpt as Option::Some).value) } else { 64 };
+        // Shift/rotate counts are non-negative (or reduced mod width for fshl/fshr), so zero-extend/trunc to dest width
+        g3 = convertIntWidth(g2, rb, false, db, &rawY);
+        y = clone(g3.last);
+        if op is MirIntrinsic::Shl { return ins(g3, "sh", "shl ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::Lshr { return ins(g3, "sh", "lshr ".then(dt).then(" ").then(x).then(", ").then(y)); };
+        if op is MirIntrinsic::Shr {
+            how = if ds { "ashr" } else { "lshr" };
+            return ins(g3, "sh", clone(how).then(" ").then(dt).then(" ").then(x).then(", ").then(y));
+        };
+        if op is MirIntrinsic::Rotl {
+            return ins(g3, "rl", "call ".then(clone(dt)).then(" @llvm.fshl.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(clone(x)).then(", ").then(clone(dt)).then(" ").then(x).then(", ").then(dt).then(" ").then(y).then(")"));
+        };
+        return ins(g3, "rr", "call ".then(clone(dt)).then(" @llvm.fshr.").then(clone(dt)).then("(").then(clone(dt)).then(" ").then(clone(x)).then(", ").then(clone(dt)).then(" ").then(x).then(", ").then(dt).then(" ").then(y).then(")"));
+    };
+    return failG(g, "Unsupported integer intrinsic arity");
+};
+
 fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     if op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint {
         return atomicIntrinsicOp(g, cx, f, op, args);
@@ -679,7 +798,10 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             };
             return g1;
         };
-        if op is MirIntrinsic::BitAnd || op is MirIntrinsic::BitOr || op is MirIntrinsic::BitXor || op is MirIntrinsic::Shl || op is MirIntrinsic::Lshr || syscallArity(op) > 0 || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SlotSize || op is MirIntrinsic::SlotAlign || op is MirIntrinsic::RefAddr || op is MirIntrinsic::BlockRetire {
+        if isIntBinOpMir(op) || isIntShiftMir(op) || isIntUnaryMir(op) || isIntBitCountMir(op) || isIntRotateMir(op) {
+            return intIntrinsicOp(g, cx, f, destType, op, args);
+        };
+        if syscallArity(op) > 0 || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SlotSize || op is MirIntrinsic::SlotAlign || op is MirIntrinsic::RefAddr || op is MirIntrinsic::BlockRetire {
             return machineIntrinsicOp(g, cx, f, op, args);
         };
         if op is MirIntrinsic::JoinTask && n = 2 {
