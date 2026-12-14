@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysExit };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime };
+import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
@@ -330,6 +330,7 @@ fn isUnknown(t: &Type) -> Bool ~ {
         Type::TVariant { name: name } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { kind: kind } => { },
+        Type::TFloat { kind: kind } => { },
         Type::TTuple { elems: elems } => { for e in elems { if isUnknown(e) { r = true; }; }; },
         Type::TProj { selfTy: selfTy, traitArgs: traitArgs, assocArgs: assocArgs } => {
             if isUnknown(Box::unbox(selfTy)) { r = true; };
@@ -378,6 +379,7 @@ fn hasProjection(t: &Type) -> Bool ~ {
         Type::TParam { name: name, kind: kind } => { },
         Type::TVar { n: n } => { },
         Type::TWord { kind: kind } => { },
+        Type::TFloat { kind: kind } => { },
     };
     return r;
 };
@@ -420,7 +422,7 @@ fn isListTy(p: &Program, t: &Type) -> Bool ~ {
 
 // An Int, a Byte, a Bool, a fixed-width integer or an address: the values that are compared as they are
 fn isWordType(t: &Type) -> Bool {
-    return t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TAddr;
+    return t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat || t is Type::TAddr;
 };
 
 fn sub(p: &Program, wanted: &Type, actual: &Type) -> Bool ~ {
@@ -595,6 +597,10 @@ fn constantFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, c: &Constant)
                 r = decimalInIntKindRange(s, k);
             };
         },
+        Constant::CFloat { kind: k, bits: b } => {
+            fk = floatKindOf(wanted);
+            if fk is Option::Some { r = (fk as Option::Some).value = k; };
+        },
         Constant::CBool { b: b } => { r = wanted is Type::TBool; },
         Constant::CArray { items: items } => {
             if wanted is Type::TArray {
@@ -712,6 +718,7 @@ fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             match c {
                 Constant::CInt { n: n } => { r = TyRes { ok: true, ty: Type::TInt }; },
                 Constant::CBigInt { text: s } => { r = TyRes { ok: true, ty: Type::TInt }; },
+                Constant::CFloat { kind: k, bits: b } => { r = TyRes { ok: true, ty: Type::TFloat { kind: k } }; },
                 Constant::CBool { b: b } => { r = TyRes { ok: true, ty: Type::TBool }; },
                 Constant::CData { name: name, fields: fields, values: values } => {
                     info = ctorInfo(p, name);
@@ -813,6 +820,7 @@ fn constantFunctions(c: &Constant) -> List<String> ~ {
         Constant::CData { name: name, fields: fields, values: values } => { for v in values { for n in constantFunctions(v) { out.push(clone(n)); }; }; },
         Constant::CInt { n: n } => { },
         Constant::CBigInt { text: s } => { },
+        Constant::CFloat { kind: k, bits: b } => { },
         Constant::CBool { b: b } => { },
     };
     return out;
@@ -1044,7 +1052,7 @@ fn exactOperandWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &Ha
 fn sharedScalarElement(elem: &Type) -> Bool ~ {
     if !(elem is Type::TRef) { return false; };
     inner = Box::unbox((elem as Type::TRef).inner);
-    return inner is Type::TInt || inner is Type::TByte || inner is Type::TBool || inner is Type::TWord;
+    return inner is Type::TInt || inner is Type::TByte || inner is Type::TBool || inner is Type::TWord || inner is Type::TFloat;
 };
 
 fn blockOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
@@ -1284,6 +1292,59 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         if op is MirIntrinsic::IntBitCast && intKindBits((srcKind as Option::Some).value) != intKindBits((dstKind as Option::Some).value) {
             return one("intBitCast requires equal bit widths");
         };
+        return [];
+    };
+    if op is MirIntrinsic::FloatNeg || op is MirIntrinsic::FloatAbs || op is MirIntrinsic::FloatSqrt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        if floatKindOf(d) is Option::None { return one(mirIntrinsicWord(op).concat(" result must be a float type")); };
+        if !fits(p, funcs, f, locals, d, argAt(args, 0)) { return expectedWhy(p, f, locals, d, argAt(args, 0)); };
+        return [];
+    };
+    if op is MirIntrinsic::FloatIsNan || op is MirIntrinsic::FloatIsInf || op is MirIntrinsic::FloatIsFinite {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        out = resultWhy(d, Type::TBool);
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { out.push(mirIntrinsicWord(op).concat(" expects a float operand")); };
+        return out;
+    };
+    if op is MirIntrinsic::FloatToBits {
+        if n != 1 { return one("floatToBits expects 1 operand"); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one("floatToBits expects a float operand"); };
+        wantDst = if floatKindBits((floatKindOf(&srcTy.ty) as Option::Some).value) = 32 { Type::TWord { kind: WordKind::U32 } } else { Type::TWord { kind: WordKind::U64 } };
+        return resultWhy(d, &wantDst);
+    };
+    if op is MirIntrinsic::FloatFromBits {
+        if n != 1 { return one("floatFromBits expects 1 operand"); };
+        dk = floatKindOf(d);
+        if dk is Option::None || !floatKindIsRaw((dk as Option::Some).value) { return one("floatFromBits result must be RawF32 or RawF64"); };
+        wantSrc = if floatKindBits((dk as Option::Some).value) = 32 { Type::TWord { kind: WordKind::U32 } } else { Type::TWord { kind: WordKind::U64 } };
+        if !fits(p, funcs, f, locals, &wantSrc, argAt(args, 0)) { return expectedWhy(p, f, locals, &wantSrc, argAt(args, 0)); };
+        return [];
+    };
+    if op is MirIntrinsic::FloatToRaw {
+        if n != 1 { return one("floatToRaw expects 1 operand"); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one("floatToRaw expects F32 or F64"); };
+        sk = (floatKindOf(&srcTy.ty) as Option::Some).value;
+        if floatKindIsRaw(sk) { return one("floatToRaw expects non-raw float"); };
+        return resultWhy(d, Type::TFloat { kind: floatKindToRaw(sk) });
+    };
+    if op is MirIntrinsic::FloatFromRaw {
+        if n != 1 { return one("floatFromRaw expects 1 operand"); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one("floatFromRaw expects RawF32 or RawF64"); };
+        sk = (floatKindOf(&srcTy.ty) as Option::Some).value;
+        if !floatKindIsRaw(sk) { return one("floatFromRaw expects raw float"); };
+        return resultWhy(d, Type::TFloat { kind: floatKindFromRaw(sk) });
+    };
+    if op is MirIntrinsic::FloatCast {
+        if n != 1 { return one("floatCast expects 1 operand"); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok { return one("floatCast operand has no type"); };
+        srcOk = intKindOf(&srcTy.ty) is Option::Some || floatKindOf(&srcTy.ty) is Option::Some;
+        dstOk = intKindOf(d) is Option::Some || floatKindOf(d) is Option::Some;
+        if !srcOk || !dstOk { return one("floatCast requires numeric source and destination"); };
         return [];
     };
     if op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32 {
@@ -1801,8 +1862,10 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 ta = operandTy(p, funcs, f, locals, a);
                 tb = operandTy(p, funcs, f, locals, b);
                 if ta.ok && tb.ok {
-                    if intKindOf(&ta.ty) is Option::None || intKindOf(&tb.ty) is Option::None {
-                        out.push("ordering requires integer operands, got ".concat(renderType(ta.ty)).concat(" and ").concat(renderType(tb.ty)));
+                    bothInt = intKindOf(&ta.ty) is Option::Some && intKindOf(&tb.ty) is Option::Some;
+                    bothFloat = floatKindOf(&ta.ty) is Option::Some && floatKindOf(&tb.ty) is Option::Some;
+                    if !bothInt && !bothFloat {
+                        out.push("ordering requires integer or float operands, got ".concat(renderType(ta.ty)).concat(" and ").concat(renderType(tb.ty)));
                     } else if !sub(p, ta.ty, tb.ty) && !sub(p, tb.ty, ta.ty)
                         && !(b is Operand::Const && fits(p, funcs, f, locals, ta.ty, b))
                         && !(a is Operand::Const && fits(p, funcs, f, locals, tb.ty, a)) {
@@ -1810,8 +1873,8 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                     };
                 };
             } else {
-                if intKindOf(d) is Option::None {
-                    out = one("arithmetic result must be an integer type, got ".concat(renderType(d)));
+                if intKindOf(d) is Option::None && floatKindOf(d) is Option::None {
+                    out = one("arithmetic result must be an integer or float type, got ".concat(renderType(d)));
                 } else {
                     if !fits(p, funcs, f, locals, clone(d), a) { for w in expectedWhy(p, f, locals, clone(d), a) { out.push(clone(w)); }; };
                     if !fits(p, funcs, f, locals, clone(d), b) { for w in expectedWhy(p, f, locals, clone(d), b) { out.push(clone(w)); }; };
@@ -2029,6 +2092,7 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
         Type::TVar { n: n } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { kind: kind } => { },
+        Type::TFloat { kind: kind } => { },
         Type::TTuple { elems: elems } => {
             ne = [];
             for e in elems { ne.push(substSizes(p, e, names, sizes)); };
