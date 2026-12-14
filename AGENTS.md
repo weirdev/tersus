@@ -20,8 +20,8 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `lib/data/`: shared token, type, and AST codecs.
   - `lib/parser/`: parser grammar (`syntax/`), imported in process by `lib/elaborate/`.
 - `tersus/bootstrap/`:
-  - `tersus.sha256`, `runtime.sha256`: SHA-256 pins of the 2 pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`). `tersus.ll` combines the separately compiled compiler CLI, elaborator/parser (`lib/elaborate/`), and MIR passes/emitter (`lib/mir/emit/`) into a single freestanding multi-mode binary that spawns itself for internal workers (`__tersus_fe`, `__tersus_em`); `runtime.ll` is the freestanding `@tersus_*` runtime linked into compiled programs.
-  - `entry_fast.ll`: freestanding Linux x86-64 `_start` entry shim.
+  - `tersus.sha256`, `runtime.sha256`: SHA-256 pins of the 2 pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`). `tersus.ll` combines the separately compiled compiler CLI (`c1_`, `@__tersus_unit_compiler`), elaborator/parser (`f1_`, `@__tersus_unit_frontend`), and MIR passes/emitter (`e1_`, `@__tersus_unit_emitter`) — each emitted natively by `mir/emit` with explicit `symbol-prefix`/`entry-symbol`/`external-rt-state`/`no-decls` options and concatenated directly with the `@tersus_get_argc`/`@tersus_get_argv`/`@tersus_set_args`-backed multi-mode dispatcher — into a single freestanding binary that spawns itself for internal workers (`__tersus_fe`, `__tersus_em`); `runtime.ll` is the freestanding `@tersus_*` runtime built from `std::sys::runtime` via `@export` entry discovery (`runtime-unit` emission).
+  - `entry_fast.ll`: single-source freestanding Linux x86-64 `_start` entry shim (`@tersus_entry_checked_flag = weak dso_local global i64 0`, overridden at link time by a 1-line strong flag object for `--freestanding-checked`).
   - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `tersus.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
 - `tersus/examples/`: example Tersus programs checked by `tests/corpus/examples.tests`.
 - `tersus/tests/`:

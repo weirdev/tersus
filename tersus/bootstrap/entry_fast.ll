@@ -1,5 +1,7 @@
 declare void @tersus_freestanding_start(i64, i64) noreturn
 
+@tersus_entry_checked_flag = weak dso_local global i64 0
+
 define void @_start() naked noreturn {
 entry:
     call void asm sideeffect "movq %rsp, %rdi\0Aandq $$-16, %rsp\0Acall tersus_entry_thunk", ""()
@@ -8,7 +10,8 @@ entry:
 
 define void @tersus_entry_thunk(i64 %sp) noreturn {
 entry:
-    call void @tersus_freestanding_start(i64 %sp, i64 0)
+    %chk = load i64, ptr @tersus_entry_checked_flag
+    call void @tersus_freestanding_start(i64 %sp, i64 %chk)
     unreachable
 }
 
