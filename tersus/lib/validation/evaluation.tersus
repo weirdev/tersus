@@ -7,7 +7,7 @@ import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm,
 import validation::model { FactIndex, IntegerLookup, Minted, ValueLookup };
 import validation::relations { hasDifferenceIn, hasOrderIn, intAt, leastClasses, sameIn, ufFind };
 import validation::validation { linkedWithin, nearApplications, nearFacts, rungFacts, termOfValue, valueNear };
-import validation::valint { viAdd, viAsSmall, viEq, viFloorDiv, viFloorMod, viGt, viIsNeg, viIsNonNeg, viIsPos, viIsSmall, viIsZero, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub };
+import validation::valint { viAdd, viAsSmall, viEq, viFloorDiv, viFloorMod, viGt, viIsNeg, viIsNonNeg, viIsPos, viIsSmall, viIsZero, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
 
 // The MIR bridge reserves function -1 for addition and -2 for subtraction.
 // For result = base + offset, record both exact difference bounds.
@@ -221,6 +221,76 @@ fn addScaleOrders(context: ValidatorContext, index: &FactIndex, result: Int, ope
     return ValidatorContext { orders: facts, ..context };
 };
 
+struct TermBounds {
+    hasLo: Bool,
+    lo: ValInt,
+    hasHi: Bool,
+    hi: ValInt,
+};
+
+fn termConstBounds(classes: &HashMap<Int, Int>, orders: &List<OrderFact>, constants: &List<ConstantTerm>, term: Int) -> TermBounds {
+    hasLo = false;
+    lo = viZero();
+    hasHi = false;
+    hi = viZero();
+    one = viOne();
+    tr = ufFind(classes, term);
+    for cPos in 0..size(constants) {
+        c = get(constants, cPos);
+        if c.kind is ConstantKind::IntConst {
+            cr = ufFind(classes, c.id);
+            if cr = tr {
+                return TermBounds { hasLo: true, lo: clone(c.value), hasHi: true, hi: clone(c.value) };
+            };
+            if hasOrderIn(classes, orders, c.id, term, true) {
+                cand = viAdd(&c.value, &one);
+                if !hasLo || viGt(&cand, &lo) { hasLo = true; lo = cand; };
+            } else if hasOrderIn(classes, orders, c.id, term, false) {
+                if !hasLo || viGt(&c.value, &lo) { hasLo = true; lo = clone(c.value); };
+            };
+            if hasOrderIn(classes, orders, term, c.id, true) {
+                cand = viSub(&c.value, &one);
+                if !hasHi || viLt(&cand, &hi) { hasHi = true; hi = cand; };
+            } else if hasOrderIn(classes, orders, term, c.id, false) {
+                if !hasHi || viLt(&c.value, &hi) { hasHi = true; hi = clone(c.value); };
+            };
+        };
+    };
+    return TermBounds { hasLo: hasLo, lo: lo, hasHi: hasHi, hi: hi };
+};
+
+fn pushIntervalDiffs(diffs: List<DifferenceFact>, result: Int, z: Int, lo: &ValInt, hi: &ValInt) -> List<DifferenceFact> {
+    out = diffs;
+    out.push(DifferenceFact { left: result, right: z, bound: clone(hi) });
+    out.push(DifferenceFact { left: z, right: result, bound: viNeg(lo) });
+    return out;
+};
+
+fn addIntervalMulBounds(context: ValidatorContext, index: &FactIndex, result: Int, a: Int, b: Int) -> ValidatorContext {
+    zero = termOfValue(index, 0);
+    if !(zero is ValueLookup::Found) { return context; };
+    z = (zero as ValueLookup::Found).term;
+    near = nearFacts(context, index, withZero(index, [a, b]));
+    equalitiesClasses = leastClasses(semanticFacts(near.equalities, near.applications, near.constants));
+    orders = refinedOrders(equalitiesClasses, constantOrders(near.orders, near.constants), near.different);
+    ba = termConstBounds(&equalitiesClasses, &orders, &near.constants, a);
+    bb = termConstBounds(&equalitiesClasses, &orders, &near.constants, b);
+    if !ba.hasLo || !ba.hasHi || !bb.hasLo || !bb.hasHi { return context; };
+    p1 = viMul(&ba.lo, &bb.lo);
+    p2 = viMul(&ba.lo, &bb.hi);
+    p3 = viMul(&ba.hi, &bb.lo);
+    p4 = viMul(&ba.hi, &bb.hi);
+    minP = clone(p1);
+    if viLt(&p2, &minP) { minP = clone(p2); };
+    if viLt(&p3, &minP) { minP = clone(p3); };
+    if viLt(&p4, &minP) { minP = clone(p4); };
+    maxP = p1;
+    if viGt(&p2, &maxP) { maxP = p2; };
+    if viGt(&p3, &maxP) { maxP = p3; };
+    if viGt(&p4, &maxP) { maxP = p4; };
+    return ValidatorContext { differences: pushIntervalDiffs(context.differences, result, z, &minP, &maxP), ..context };
+};
+
 // Integer remainder has the sign of its divisor and is strictly inside its
 // magnitude, even when the dividend is symbolic.
 fn addRemainderOrders(context: ValidatorContext, index: &FactIndex, result: Int, divisor: Int) -> ValidatorContext {
@@ -243,7 +313,12 @@ fn addRemainderOrders(context: ValidatorContext, index: &FactIndex, result: Int,
         facts.push(OrderFact { smaller: result, greater: z, strict: false });
         facts.push(OrderFact { smaller: divisor, greater: result, strict: true });
     };
-    return ValidatorContext { orders: facts, ..context };
+    diffs = context.differences;
+    bd = termConstBounds(&equalitiesClasses, &orders, &near.constants, divisor);
+    if bd.hasLo && bd.hasHi && !viIsPos(&bd.lo) && !viIsNeg(&bd.hi) {
+        diffs = pushIntervalDiffs(diffs, result, z, &bd.lo, &bd.hi);
+    };
+    return ValidatorContext { orders: facts, differences: diffs, ..context };
 };
 
 // Integer division by a proved positive divisor stays between the dividend
@@ -262,6 +337,7 @@ fn addDivisionOrders(context: ValidatorContext, index: &FactIndex, result: Int, 
     nonnegativeDividend = hasOrderIn(equalitiesClasses, orders, z, dividend, false);
     nonpositiveDividend = hasOrderIn(equalitiesClasses, orders, dividend, z, false);
     facts = context.orders;
+    diffs = context.differences;
     if positiveDivisor {
         if nonnegativeDividend {
             facts.push(OrderFact { smaller: z, greater: result, strict: false });
@@ -271,12 +347,35 @@ fn addDivisionOrders(context: ValidatorContext, index: &FactIndex, result: Int, 
             facts.push(OrderFact { smaller: dividend, greater: result, strict: false });
             facts.push(OrderFact { smaller: result, greater: z, strict: false });
         };
+        ba = termConstBounds(&equalitiesClasses, &orders, &near.constants, dividend);
+        if ba.hasLo && ba.hasHi {
+            loQ = if viIsNeg(&ba.lo) { ba.lo } else { viZero() };
+            hiQ = if viIsPos(&ba.hi) { ba.hi } else { viZero() };
+            diffs = pushIntervalDiffs(diffs, result, z, &loQ, &hiQ);
+        };
     };
     if negativeDivisor {
         if nonnegativeDividend { facts.push(OrderFact { smaller: result, greater: z, strict: false }); };
         if nonpositiveDividend { facts.push(OrderFact { smaller: z, greater: result, strict: false }); };
+        ba = termConstBounds(&equalitiesClasses, &orders, &near.constants, dividend);
+        bb = termConstBounds(&equalitiesClasses, &orders, &near.constants, divisor);
+        if ba.hasLo && ba.hasHi && bb.hasLo && bb.hasHi && viIsNeg(&bb.hi) && viIsNeg(&bb.lo) {
+            q1 = viFloorDiv(&ba.lo, &bb.lo);
+            q2 = viFloorDiv(&ba.lo, &bb.hi);
+            q3 = viFloorDiv(&ba.hi, &bb.lo);
+            q4 = viFloorDiv(&ba.hi, &bb.hi);
+            minQ = clone(q1);
+            if viLt(&q2, &minQ) { minQ = clone(q2); };
+            if viLt(&q3, &minQ) { minQ = clone(q3); };
+            if viLt(&q4, &minQ) { minQ = clone(q4); };
+            maxQ = q1;
+            if viGt(&q2, &maxQ) { maxQ = q2; };
+            if viGt(&q3, &maxQ) { maxQ = q3; };
+            if viGt(&q4, &maxQ) { maxQ = q4; };
+            diffs = pushIntervalDiffs(diffs, result, z, &minQ, &maxQ);
+        };
     };
-    return ValidatorContext { orders: facts, ..context };
+    return ValidatorContext { orders: facts, differences: diffs, ..context };
 };
 
 // The value of a term whose parts are all known: arithmetic on known
@@ -564,15 +663,18 @@ fn builtinFacts(context: ValidatorContext, index: &FactIndex, function: Validato
                 constant = ConstantTerm { id: result, kind: ConstantKind::IntConst, value: product };
                 context.constants.push(constant); return context;
             };
-            return addScaleOrders(context, index, result, b, &n);
+            c1 = addScaleOrders(context, index, result, b, &n);
+            return addIntervalMulBounds(c1, index, result, a, b);
         };
         bv = valueNear(context, index, b);
         if bv is IntegerLookup::Found {
             n = (bv as IntegerLookup::Found).value;
             if viIsZero(&n) { context.equalities.push(EqualityFact { left: result, right: b }); return context; };
             if viEq(&n, &one) { context.equalities.push(EqualityFact { left: result, right: a }); return context; };
-            return addScaleOrders(context, index, result, a, &n);
+            c1 = addScaleOrders(context, index, result, a, &n);
+            return addIntervalMulBounds(c1, index, result, a, b);
         };
+        return addIntervalMulBounds(context, index, result, a, b);
     };
     if op is ValidatorBuiltin::Div {
         bv = valueNear(context, index, b);
