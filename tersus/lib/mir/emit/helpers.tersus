@@ -1,7 +1,7 @@
-import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, emitStorageRegionKind, dropFnRegionKinds, dropRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isBoxDeclName, isListDeclName, isRegAggregate, isRegLayout, layoutOf, needsDrop, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, dropFnRegionKinds, dropRegionKindsWith, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
 import data::codec::codec { Type, wordKindSigned, wordKindBits };
-import mir::reader::reader { Field, Variant, TypeDecl, Program, dropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
+import mir::reader::reader { Field, Variant, TypeDecl, Program, ProgramDropTable, dropOf, computeProgramDropTable, isDropFnElidedIn, typeDeclDefId };
 
 fn dropParamIsPtr(p: &Program, name: &String) -> Bool ~ {
     for f in &p.functions {
@@ -53,11 +53,11 @@ fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
     return out;
 };
 
-fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, fields: &List<Field>) -> Int ~ {
+fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, fields: &List<Field>) -> Int ~ {
     total = 0;
     for f in fields {
-        if needsDrop(types, p, f.ty) {
-            fks = dropRegionKinds(types, p, f.ty);
+        if needsDropWith(p, tbl, f.ty) {
+            fks = dropRegionKindsWith(types, p, tbl, f.ty);
             total = total + size(&fks);
         };
     };
@@ -65,7 +65,7 @@ fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, fields: &List<Field
 };
 
 // The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
-fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
+fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
     out = noStrings();
     offset = 0;
     i = 0;
@@ -73,10 +73,10 @@ fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, varia
     for f in fields {
         l = layoutOf(types, f.ty);
         offset = roundUp(offset, l.align);
-        if needsDrop(types, p, f.ty) {
+        if needsDropWith(p, tbl, f.ty) {
             reg = "%df".then(showInt(variantIndex)).then(".").then(showInt(i));
             out.push("    ".then(reg).then(" = getelementptr i8, ptr %slot, i64 ").then(showInt(start + offset)));
-            fks = dropRegionKinds(types, p, f.ty);
+            fks = dropRegionKindsWith(types, p, tbl, f.ty);
             out.push("    call void ".then(dropSymbol(symPrefix, types, f.ty)).then("(ptr ").then(reg).then(dropRegSliceArgs(curReg, size(&fks))).then(")"));
             curReg = curReg + size(&fks);
         };
@@ -88,9 +88,9 @@ fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, varia
 
 // The function that frees what a value of the type owns: the drop of the type first when it has one, then what its fields
 // or its elements own. It is called only on a value that is whole: the ownership pass drops nothing that was moved out
-fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
     out = noStrings();
-    kinds = dropRegionKinds(types, p, t);
+    kinds = dropRegionKindsWith(types, p, tbl, t);
     out.push("define internal void ".then(dropSymbol(symPrefix, types, t)).then("(ptr %slot").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     arr = sizedArray(t);
@@ -124,7 +124,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
         out.push("abody:");
         out.push("    %aoff = mul i64 %ai, ".then(showInt(step)));
         out.push("    %ap = getelementptr i8, ptr %slot, i64 %aoff");
-        ek = dropRegionKinds(types, p, arr.elem);
+        ek = dropRegionKindsWith(types, p, tbl, arr.elem);
         out.push("    call void ".then(dropSymbol(symPrefix, types, arr.elem)).then("(ptr %ap").then(dropRegSliceArgs(0, size(&ek))).then(")"));
         out.push("    %anext = add i64 %ai, 1");
         out.push("    br label %ahead");
@@ -137,7 +137,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
         fields = [];
         es = (t as Type::TTuple).elems;
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
-        for l in dropFieldLines(symPrefix, types, p, 0, &fields, 0, 0) { out.push(clone(l)); };
+        for l in dropFieldLines(symPrefix, types, p, tbl, 0, &fields, 0, 0) { out.push(clone(l)); };
         out.push("    ret void");
         out.push("}");
         return out;
@@ -154,12 +154,8 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
     dropFn = dropOf(p, n.text);
-    diDrop = lookupDecl(types, n.text);
-    didDrop = if diDrop >= 0 && diDrop < size(types) { typeDeclDefId(get(types, diDrop)) } else { 0 - 1 };
-    rkDrop = emitStorageRegionKind(t);
-    isBulkFreeStorage = (isStorageListDef(p, didDrop, &n.text) || isStorageBoxDef(p, didDrop, &n.text)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
     selfRegCount = 0;
-    if size(dropFn.bytes) > 0 && !isBulkFreeStorage {
+    if size(dropFn.bytes) > 0 && !isDropFnElidedIn(p, tbl, &n.text) {
         dl = layoutOf(types, t);
         dfks = dropFnRegionKinds(p, &dropFn);
         selfRegCount = size(&dfks);
@@ -185,8 +181,8 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
         varOff = selfRegCount;
         for v in variants {
             out.push("v".then(showInt(j)).then(":"));
-            for l in dropFieldLines(symPrefix, types, p, j, v.fields, start, varOff) { out.push(clone(l)); };
-            varOff = varOff + variantDropKindCount(types, p, v.fields);
+            for l in dropFieldLines(symPrefix, types, p, tbl, j, v.fields, start, varOff) { out.push(clone(l)); };
+            varOff = varOff + variantDropKindCount(types, p, tbl, v.fields);
             out.push("    br label %done");
             j = j + 1;
         };
@@ -196,7 +192,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
         return out;
     };
     if size(variants) > 0 {
-        for l in dropFieldLines(symPrefix, types, p, 0, get(variants, 0).fields, start, selfRegCount) { out.push(clone(l)); };
+        for l in dropFieldLines(symPrefix, types, p, tbl, 0, get(variants, 0).fields, start, selfRegCount) { out.push(clone(l)); };
     };
     out.push("    ret void");
     out.push("}");
@@ -204,10 +200,10 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t:
 };
 
 // The function that frees what each of a run of values of the type owns (Addr::dropRange)
-fn dropRangeFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+fn dropRangeFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
     out = noStrings();
     step = layoutOf(types, t).size;
-    kinds = dropRegionKinds(types, p, t);
+    kinds = dropRegionKindsWith(types, p, tbl, t);
     out.push("define internal void ".then(dropRangeSymbol(symPrefix, types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     out.push("    br label %rhead");
@@ -229,11 +225,12 @@ fn dropRangeFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Progra
 
 // A drop function for every type that owns something to free, and the run function of each
 fn dropFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
+    tbl = computeProgramDropTable(p);
     out = noStrings();
     for t in closed {
-        if needsDrop(types, p, t) && hasDropHelper(t) {
-            for l in dropFunctionLines(symPrefix, types, p, t) { out.push(clone(l)); };
-            for l in dropRangeFunctionLines(symPrefix, types, p, t) { out.push(clone(l)); };
+        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
+            for l in dropFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
+            for l in dropRangeFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
             out.push("");
         };
     };
@@ -241,10 +238,11 @@ fn dropFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed
 };
 
 fn dropOnlyFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
+    tbl = computeProgramDropTable(p);
     out = noStrings();
     for t in closed {
-        if needsDrop(types, p, t) && hasDropHelper(t) {
-            for l in dropFunctionLines(symPrefix, types, p, t) { out.push(clone(l)); };
+        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
+            for l in dropFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
             out.push("");
         };
     };
@@ -252,10 +250,11 @@ fn dropOnlyFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, cl
 };
 
 fn dropRangeFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
+    tbl = computeProgramDropTable(p);
     out = noStrings();
     for t in closed {
-        if needsDrop(types, p, t) && hasDropHelper(t) {
-            for l in dropRangeFunctionLines(symPrefix, types, p, t) { out.push(clone(l)); };
+        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
+            for l in dropRangeFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
             out.push("");
         };
     };
@@ -374,7 +373,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
-    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isListDeclName(&cx.storage, &n.text) || isBoxDeclName(&cx.storage, &n.text)) {
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isSeqDeclName(&cx.storage, &n.text) || isDerefAddrDeclName(types, &cx.storage, &n.text)) {
         fields = get(variants, 0).fields;
         offset0 = 0;
         lenOffset = 0;
@@ -396,7 +395,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out.push("    %addrp = getelementptr i8, ptr %from, i64 ".then(showInt(offset0)));
             out.push("    %base = load ptr, ptr %addrp");
             out.push("    %has = icmp ne ptr %base, null");
-            if isListDeclName(&cx.storage, &n.text) {
+            if isSeqDeclName(&cx.storage, &n.text) {
                 step = layoutOf(types, elem).size;
                 out.push("    br i1 %has, label %lalloc, label %done");
                 out.push("lalloc:");
@@ -816,7 +815,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
     enumKind = isEnum(types, n.text);
     start = printFieldStart(types, variants, enumKind);
     out.push("    %slot = inttoptr i64 %w to ptr");
-    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isListDeclName(st, &n.text) || isBoxDeclName(st, &n.text)) {
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isSeqDeclName(st, &n.text) || isDerefAddrDeclName(types, st, &n.text)) {
         fields = get(variants, 0).fields;
         offset0 = 0;
         lenOffset = 0;
@@ -834,7 +833,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
         if held is Type::TAddr {
             elem = Box::unbox((held as Type::TAddr).inner);
             out.push("    %addrp = getelementptr i8, ptr %slot, i64 ".then(showInt(offset0)));
-            if isListDeclName(st, &n.text) {
+            if isSeqDeclName(st, &n.text) {
                 out.push("    %base = load ptr, ptr %addrp");
                 out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".then(showInt(lenOffset)));
                 out.push("    %count = load i64, ptr %lenp");

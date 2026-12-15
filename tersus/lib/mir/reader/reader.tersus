@@ -1,8 +1,8 @@
 import std::core::types { Option };
-import data::codec::codec { Token, Parsed, Type, GenericArg, FnContract, isValidSignedDecimal, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf, namedTypeName };
-import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpFromWord, mirIntrinsicFromWord };
+import data::codec::codec { Token, Parsed, Type, GenericArg, Region, FnContract, isValidSignedDecimal, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf, namedTypeName, typeNamedKey };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpFromWord, mirIntrinsicFromWord, isGhostIntrinsic };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromWord, fnMetaAt };
-import data::defs::defs { DefEntry, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName };
+import data::defs::defs { DefEntry, LangItem, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName, defBaseModelAttr, defBaseLangItem, defByLangItem, defNameByLangItem, bulkFreeTypeNames };
 
 // The MIR as data: its types, tokenizer and parsers, shared by the programs
 // that read it. This is a declarations-only module of the mir package; the
@@ -130,10 +130,6 @@ struct ProgramMeta {
     pub ownedIndex: HashMap<String, Int>,
     pub dropNames: HashSet<String>,
     pub typeIndex: HashMap<String, Int>,
-    pub listName: String,
-    pub boxName: String,
-    pub listDefId: Int,
-    pub boxDefId: Int,
     pub ghostTypes: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub allocators: HashSet<String>,
@@ -153,10 +149,6 @@ fn noMeta() -> ProgramMeta [{ }] [{ }] {
         ownedIndex: emptyNameIndex(),
         dropNames: HashSet::new(),
         typeIndex: emptyNameIndex(),
-        listName: "List",
-        boxName: "Box",
-        listDefId: 0 - 1,
-        boxDefId: 0 - 1,
         ghostTypes: HashSet::new(),
         ghostFns: HashSet::new(),
         allocators: HashSet::new(),
@@ -220,47 +212,431 @@ fn cloneOf(p: &Program, owner: &String) -> String ~ {
     return "";
 };
 
-// Whether a declaration's name, before its arguments, is that of native storage's List or Box
-fn isStorageList(p: &Program, base: &String) -> Bool [{ }] [{ }] { return base = p.meta.listName; };
-
-fn isStorageBox(p: &Program, base: &String) -> Bool [{ }] [{ }] { return base = p.meta.boxName; };
+// The checked Deref function of a type, or ""
+fn derefOf(p: &Program, owner: &String) -> String ~ {
+    i = HashMap::lookup(&p.meta.ownedIndex, owner, 0 - 1);
+    if i >= 0 && i < size(p.meta.owned) {
+        o = get(&p.meta.owned, i);
+        return factAt(&o.facts, 6);
+    };
+    return "";
+};
 
 fn typeDeclDefId(d: &TypeDecl) -> Int [{ }] [{ }] {
     if d is TypeDecl::DStruct { return (d as TypeDecl::DStruct).defId; };
     return (d as TypeDecl::DEnum).defId;
 };
 
-fn isStorageListDef(p: &Program, defId: Int, fallbackName: &String) -> Bool [{ }] [{ }] {
-    if p.meta.listDefId >= 0 && defId >= 0 { return defBaseDef(&p.defs, defId) = p.meta.listDefId; };
-    if defId >= 0 {
-        bn = defBaseName(&p.defs, defId);
-        if size(&bn.bytes) > 0 { return bn = p.meta.listName; };
-    };
-    return fallbackName = p.meta.listName;
+fn typeDeclName(d: &TypeDecl) -> String [{ }] [{ }] {
+    if d is TypeDecl::DStruct { return clone((d as TypeDecl::DStruct).name); };
+    return clone((d as TypeDecl::DEnum).name);
 };
 
-fn isStorageBoxDef(p: &Program, defId: Int, fallbackName: &String) -> Bool [{ }] [{ }] {
-    if p.meta.boxDefId >= 0 && defId >= 0 { return defBaseDef(&p.defs, defId) = p.meta.boxDefId; };
-    if defId >= 0 {
-        bn = defBaseName(&p.defs, defId);
-        if size(&bn.bytes) > 0 { return bn = p.meta.boxName; };
+fn findTypeDeclIndex(types: &List<TypeDecl>, name: &String) -> Int [{ }] [{ }] {
+    i = 0;
+    while i < size(types) [{ affirm i >= 0; affirm i <= size(types); }] shrinks size(types) - i {
+        if typeDeclName(get(types, i)) = *name { return i; };
+        i = i + 1;
     };
-    return fallbackName = p.meta.boxName;
+    return 0 - 1;
 };
 
-fn isStorageListType(p: &Program, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed {
-        nt = t as Type::TNamed;
-        return isStorageListDef(p, nt.defId, &nt.base);
+fn firstAddrInner(types: &List<TypeDecl>, t: &Type) -> Parsed<Type> ~ {
+    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    k = typeNamedKey(t);
+    i = findTypeDeclIndex(types, &k);
+    if i < 0 || i >= size(types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    d = get(types, i);
+    if d is TypeDecl::DStruct {
+        fields = (d as TypeDecl::DStruct).fields;
+        for f in &fields {
+            if !(f.ty is Type::TBlock) {
+                if f.ty is Type::TAddr {
+                    return done(clone(Box::unbox((f.ty as Type::TAddr).inner)), 1);
+                };
+                return Parsed<Type> { out: Option::None, pos: 0 };
+            };
+        };
+    };
+    return Parsed<Type> { out: Option::None, pos: 0 };
+};
+
+// Sole non-Block field is Addr<Inner> (works identically pre- and post-ghost-erasure).
+fn singleAddrInner(types: &List<TypeDecl>, t: &Type) -> Parsed<Type> ~ {
+    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    k = typeNamedKey(t);
+    i = findTypeDeclIndex(types, &k);
+    if i < 0 || i >= size(types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    d = get(types, i);
+    if d is TypeDecl::DStruct {
+        fields = (d as TypeDecl::DStruct).fields;
+        rtCount = 0;
+        hasAddr = false;
+        inner = Type::TInt;
+        for f in &fields {
+            if !(f.ty is Type::TBlock) {
+                rtCount = rtCount + 1;
+                if rtCount = 1 && f.ty is Type::TAddr {
+                    hasAddr = true;
+                    inner = clone(Box::unbox((f.ty as Type::TAddr).inner));
+                };
+            };
+        };
+        if rtCount = 1 && hasAddr { return done(inner, 1); };
+    };
+    return Parsed<Type> { out: Option::None, pos: 0 };
+};
+
+fn hasDerefDef(p: &Program, did: Int) -> Bool [{ }] [{ }] {
+    if did < 0 { return false; };
+    baseDid = defBaseDef(&p.defs, did);
+    if defBaseModelAttr(&p.defs, baseDid) = "box" { return true; };
+    derefTrait = defByLangItem(&p.defs, LangItem::Deref);
+    if derefTrait < 0 { return false; };
+    for de in &p.defs {
+        if de.traitDef = derefTrait && de.owner = baseDid { return true; };
     };
     return false;
 };
 
-fn isStorageBoxType(p: &Program, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed {
-        nt = t as Type::TNamed;
-        return isStorageBoxDef(p, nt.defId, &nt.base);
+fn findTypeDefIdByName(defs: &List<DefEntry>, name: &String) -> Int [{ }] [{ }] {
+    i = 0;
+    while i < size(defs) [{ affirm i >= 0; affirm i <= size(defs); }] shrinks size(defs) - i {
+        d = get(defs, i);
+        if d.originDef < 0 && d.canonicalName = *name { return i; };
+        i = i + 1;
     };
+    return 0 - 1;
+};
+
+fn derefAddrInner(p: &Program, t: &Type) -> Parsed<Type> ~ {
+    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    nt = t as Type::TNamed;
+    k = typeNamedKey(t);
+    i = declIndex(p, &k);
+    if i < 0 || i >= size(p.types) {
+        if !p.meta.checked && size(&nt.args) >= 1 && get(&nt.args, 0) is GenericArg::TypeArg {
+            bd = if nt.defId >= 0 { defBaseDef(&p.defs, nt.defId) } else { findTypeDefIdByName(&p.defs, &nt.base) };
+            if hasDerefDef(p, bd) {
+                return done(clone((get(&nt.args, 0) as GenericArg::TypeArg).ty), 1);
+            };
+        };
+        return Parsed<Type> { out: Option::None, pos: 0 };
+    };
+    d = get(&p.types, i);
+    hasDeref = size(derefOf(p, &k).bytes) > 0;
+    if !hasDeref && !p.meta.checked {
+        hasDeref = hasDerefDef(p, typeDeclDefId(d));
+    };
+    if !hasDeref { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    if d is TypeDecl::DStruct {
+        fields = (d as TypeDecl::DStruct).fields;
+        rtCount = 0;
+        hasAddr = false;
+        inner = Type::TInt;
+        for f in &fields {
+            if !(f.ty is Type::TBlock) {
+                rtCount = rtCount + 1;
+                if rtCount = 1 && f.ty is Type::TAddr {
+                    hasAddr = true;
+                    inner = clone(Box::unbox((f.ty as Type::TAddr).inner));
+                };
+            };
+        };
+        if rtCount = 1 && hasAddr { return done(inner, 1); };
+    };
+    return Parsed<Type> { out: Option::None, pos: 0 };
+};
+
+fn isStructuralCloneContainerDecl(p: &Program, d: &TypeDecl) -> Bool ~ {
+    if !(d is TypeDecl::DStruct) { return false; };
+    ds = d as TypeDecl::DStruct;
+    if ds.defId >= 0 {
+        bm = defBaseModelAttr(&p.defs, ds.defId);
+        if bm = "sequence" { return true; };
+        bl = defBaseLangItem(&p.defs, ds.defId);
+        if bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral { return true; };
+    };
+    hasDeref = size(derefOf(p, &ds.name).bytes) > 0;
+    if !hasDeref && !p.meta.checked { hasDeref = hasDerefDef(p, ds.defId); };
+    if hasDeref {
+        rtCount = 0;
+        hasAddr = false;
+        for f in &ds.fields {
+            if !(f.ty is Type::TBlock) {
+                rtCount = rtCount + 1;
+                if rtCount = 1 && f.ty is Type::TAddr { hasAddr = true; };
+            };
+        };
+        if rtCount = 1 && hasAddr { return true; };
+    };
+    return false;
+};
+
+fn isListLayoutStruct(types: &List<TypeDecl>, t: &Type) -> Bool ~ {
+    if !(t is Type::TNamed) { return false; };
+    k = typeNamedKey(t);
+    i = findTypeDeclIndex(types, &k);
+    if i < 0 || i >= size(types) { return false; };
+    d = get(types, i);
+    if !(d is TypeDecl::DStruct) { return false; };
+    fields = (d as TypeDecl::DStruct).fields;
+    rt = [];
+    for f in &fields {
+        if !(f.ty is Type::TBlock) { rt.push(clone(f.ty)); };
+    };
+    if size(&rt) < 3 { return false; };
+    return get(&rt, 0) is Type::TAddr && get(&rt, 1) is Type::TInt && get(&rt, 2) is Type::TInt;
+};
+
+fn isBulkFreeAllocatorName(bulkFree: &HashSet<String>, kName: &String) -> Bool [{ }] [{ }] {
+    if HashSet::contains(bulkFree, kName) { return true; };
+    lt = kName.find(toByte(60), 0);
+    if lt > 0 && lt < size(kName.bytes) {
+        base = kName.slice(0, lt);
+        return HashSet::contains(bulkFree, &base);
+    };
+    return false;
+};
+
+fn isBulkFreeAllocFreeCall(p: &Program, cname: &String) -> Bool ~ {
+    nlen = size(cname.bytes);
+    if nlen < 12 || get(cname.bytes, 0) != toByte(60) { return false; };
+    sp = 1;
+    while sp + 4 <= nlen && cname.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
+    if sp + 4 > nlen { return false; };
+    kName = cname.slice(1, sp);
+    if !isBulkFreeAllocatorName(&p.meta.bulkFree, &kName) { return false; };
+    rest = cname.slice(sp + 4, nlen);
+    rlen = size(rest.bytes);
+    gt = 0;
+    while gt + 3 <= rlen && rest.slice(gt, gt + 3) != ">::" [{ affirm gt >= 0; }] shrinks rlen - gt { gt = gt + 1; };
+    if gt + 3 > rlen { return false; };
+    traitPart = rest.slice(0, gt);
+    methPart = rest.slice(gt + 3, rlen);
+    allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
+    traitOk = if size(&allocTrait.bytes) > 0 { traitPart = allocTrait } else { traitPart.endsWith("Allocator") };
+    if !traitOk { return false; };
+    return methPart = "free" || methPart.startsWith("free<") || methPart.startsWith("free[");
+};
+
+fn fnLocalTypeById(f: &Function, l: Int) -> Parsed<Type> [{ }] [{ }] {
+    if l >= 0 && l < size(f.locals) {
+        d = get(f.locals, l);
+        if d.id = l { return done(clone(d.ty), 1); };
+    };
+    for d in &f.locals {
+        if d.id = l { return done(clone(d.ty), 1); };
+    };
+    return Parsed<Type> { out: Option::None, pos: 0 };
+};
+
+fn operandLocalIdOf(o: &Operand) -> Int [{ }] [{ }] {
+    if o is Operand::Copy { return (o as Operand::Copy).local; };
+    if o is Operand::Move { return (o as Operand::Move).local; };
+    return 0 - 1;
+};
+
+struct BulkFreeDropInfo { pub isPure: Bool, pub droppedTypes: List<Type> };
+impl Clone for BulkFreeDropInfo { };
+
+fn analyzeBulkFreeDropRv(f: &Function, rv: &Rvalue, dropped: &mut List<Type>) -> Bool ~ {
+    if rv is Rvalue::PackClosure { return false; };
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        if lo.op is MirIntrinsic::AddrDropValue || lo.op is MirIntrinsic::AddrDropRange {
+            if size(&lo.args) < 1 { return false; };
+            al = operandLocalIdOf(get(&lo.args, 0));
+            lt = fnLocalTypeById(f, al);
+            if lt.out is Option::Some {
+                aty = (lt.out as Option::Some).value;
+                if aty is Type::TAddr {
+                    dropped.push(clone(Box::unbox((aty as Type::TAddr).inner)));
+                    return true;
+                };
+                return false;
+            };
+            return false;
+        };
+        return isGhostIntrinsic(lo.op);
+    };
+    return true;
+};
+
+fn analyzeBulkFreeDropFn(p: &Program, fnName: &String) -> BulkFreeDropInfo ~ {
+    if size(fnName.bytes) = 0 { return BulkFreeDropInfo { isPure: false, droppedTypes: [] }; };
+    fi = 0 - 1;
+    i = 0;
+    while i < size(p.functions) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
+        if get(p.functions, i).name = *fnName { fi = i; i = size(p.functions); } else { i = i + 1; };
+    };
+    if fi < 0 || fi >= size(p.functions) { return BulkFreeDropInfo { isPure: false, droppedTypes: [] }; };
+    f = get(p.functions, fi);
+    if size(f.blocks) = 0 { return BulkFreeDropInfo { isPure: false, droppedTypes: [] }; };
+    hasBulkFree = false;
+    let dropped: List<Type> = [];
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Ghost {
+                // ghost statements have no runtime effect
+            } else if st is Statement::Drop {
+                dl = (st as Statement::Drop).local;
+                lt = fnLocalTypeById(f, dl);
+                if lt.out is Option::Some { dropped.push((lt.out as Option::Some).value); }
+                else { return BulkFreeDropInfo { isPure: false, droppedTypes: [] }; };
+            } else if st is Statement::AssignRef {
+                return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
+            } else if st is Statement::Assign {
+                if !analyzeBulkFreeDropRv(f, &(st as Statement::Assign).rv, &mut dropped) {
+                    return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
+                };
+            } else if st is Statement::Peek {
+                if !analyzeBulkFreeDropRv(f, &(st as Statement::Peek).rv, &mut dropped) {
+                    return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
+                };
+            };
+        };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if isBulkFreeAllocFreeCall(p, &cname) {
+                    hasBulkFree = true;
+                } else {
+                    return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
+                };
+            } else {
+                return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
+            };
+        };
+    };
+    if !hasBulkFree { return BulkFreeDropInfo { isPure: false, droppedTypes: [] }; };
+    // Include owned non-parameter locals whose implicit drops have not yet been inserted by ownership.
+    for d in &f.locals {
+        isParam = false;
+        for pid in &f.params { if pid = d.id { isParam = true; }; };
+        if d.id > 0 && !isParam {
+            if !(d.ty is Type::TRef) && !(d.ty is Type::TMutRef)
+                && !(d.ty is Type::TAddr) && !(d.ty is Type::TBlock)
+                && !(d.ty is Type::TInt) && !(d.ty is Type::TByte)
+                && !(d.ty is Type::TBool) && !(d.ty is Type::TWord) {
+                dropped.push(clone(d.ty));
+            };
+        };
+    };
+    return BulkFreeDropInfo { isPure: true, droppedTypes: dropped };
+};
+
+fn buildCtorOwnerMap(types: &List<TypeDecl>) -> HashMap<String, Int> ~ {
+    m = HashMap::new();
+    for i in 0..size(types) {
+        d = get(types, i);
+        if d is TypeDecl::DStruct {
+            m.insertIfAbsent(clone((d as TypeDecl::DStruct).name), i);
+        } else {
+            for v in (d as TypeDecl::DEnum).variants {
+                m.insertIfAbsent(clone(v.name), i);
+            };
+        };
+    };
+    return m;
+};
+
+fn typeNeedsDropWithFlags(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
+    if t is Type::TBoxedClosure { return true; };
+    if t is Type::TArray { return typeNeedsDropWithFlags(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if typeNeedsDropWithFlags(p, ctorOwner, flags, e) { return true; }; };
+        return false;
+    };
+    if t is Type::TNamed {
+        nm = typeNamedKey(t);
+        at = declIndex(p, &nm);
+        if at >= 0 && at < size(flags) { return get(flags, at); };
+        return size(dropOf(p, &nm).bytes) > 0;
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at >= 0 && at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    return false;
+};
+
+struct ProgramDropTable {
+    pub typeNeedsDrop: List<Bool>,
+    pub dropFnElided: List<Bool>,
+    pub ctorOwner: HashMap<String, Int>,
+};
+impl Clone for ProgramDropTable { };
+
+fn computeProgramDropTable(p: &Program) -> ProgramDropTable ~ {
+    ctorOwner = buildCtorOwnerMap(&p.types);
+    nt = size(p.types);
+    let bfInfos: List<BulkFreeDropInfo> = [];
+    let flags: List<Bool> = [];
+    for i in 0..nt {
+        d = get(&p.types, i);
+        dn = typeDeclName(d);
+        df = dropOf(p, &dn);
+        if size(df.bytes) > 0 {
+            info = analyzeBulkFreeDropFn(p, &df);
+            flags.push(!info.isPure);
+            bfInfos.push(info);
+        } else {
+            flags.push(false);
+            bfInfos.push(BulkFreeDropInfo { isPure: false, droppedTypes: [] });
+        };
+    };
+    changed = true;
+    while changed [{ affirm size(flags) = nt; affirm size(bfInfos) = nt; }] ~ {
+        changed = false;
+        for i in 0..nt [{ affirm size(flags) = nt; affirm size(bfInfos) = nt; }] {
+            if !get(&flags, i) {
+                need = false;
+                d = get(&p.types, i);
+                if d is TypeDecl::DStruct {
+                    for f in (d as TypeDecl::DStruct).fields {
+                        if typeNeedsDropWithFlags(p, &ctorOwner, &flags, &f.ty) { need = true; };
+                    };
+                } else {
+                    for v in (d as TypeDecl::DEnum).variants {
+                        for f in &v.fields {
+                            if typeNeedsDropWithFlags(p, &ctorOwner, &flags, &f.ty) { need = true; };
+                        };
+                    };
+                };
+                if !need {
+                    info = get(&bfInfos, i);
+                    if info.isPure {
+                        for dt in &info.droppedTypes {
+                            if typeNeedsDropWithFlags(p, &ctorOwner, &flags, dt) { need = true; };
+                        };
+                    };
+                };
+                if need { flags.set(i, true); changed = true; };
+            };
+        };
+    };
+    let elided: List<Bool> = [];
+    for i in 0..nt [{ affirm size(flags) = nt; affirm size(bfInfos) = nt; }] {
+        info = get(&bfInfos, i);
+        if info.isPure {
+            ok = true;
+            for dt in &info.droppedTypes {
+                if typeNeedsDropWithFlags(p, &ctorOwner, &flags, dt) { ok = false; };
+            };
+            elided.push(ok);
+        } else {
+            elided.push(false);
+        };
+    };
+    return ProgramDropTable { typeNeedsDrop: flags, dropFnElided: elided, ctorOwner: ctorOwner };
+};
+
+fn isDropFnElidedIn(p: &Program, tbl: &ProgramDropTable, ownerName: &String) -> Bool [{ }] [{ }] {
+    at = declIndex(p, ownerName);
+    if at >= 0 && at < size(&tbl.dropFnElided) { return get(&tbl.dropFnElided, at); };
     return false;
 };
 
@@ -1280,13 +1656,6 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         l = nameAt(ts, 1);
         b = nameAt(ts, 2);
         if l.out is Option::None || b.out is Option::None { return bad; };
-        lv = (l.out as Option::Some).value;
-        bv = (b.out as Option::Some).value;
-        problem = storageProblem(&types, &lv, &bv);
-        if size(problem.bytes) > 0 { return bad; };
-        ldid = HashMap::lookup(&defTypeIdx, &lv, 0 - 1);
-        bdid = HashMap::lookup(&defTypeIdx, &bv, 0 - 1);
-        meta = ProgramMeta { listName: lv, boxName: bv, listDefId: ldid, boxDefId: bdid, ..meta };
         j = j + 1;
     };
     if j < size(lines) && functionKeyword(lines, j) = "ownership" {
@@ -1389,28 +1758,25 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         };
     };
     if hasDefs { mv = resolveFunctionDefIds(mv, &defTypeIdx, &defFnIdx, &defAllIdx); };
-    // Auto-detect allocator types from `<K as ...Allocator>::alloc` and BulkFree from `<K as ...BulkFree>::` (and std BulkFree allocators)
+    // Auto-detect allocator types from `<K as ...Allocator>::alloc` and BulkFree from `@lang("bulk_free")` DefTable impls
     detectedAllocs = meta.allocators;
     detectedBulk = meta.bulkFree;
+    for bfn in bulkFreeTypeNames(&defs).elements() {
+        detectedBulk.insert(clone(bfn));
+    };
+    allocTraitName = defNameByLangItem(&defs, LangItem::Allocator);
+    allocMarker = if size(&allocTraitName.bytes) > 0 { " as ".concat(&allocTraitName).concat(">::alloc") } else { "Allocator>::alloc" };
     for f in &functions {
         nlen = size(f.name.bytes);
-        if nlen > 17 && get(f.name.bytes, 0) = toByte(60) && f.name.contains("Allocator>::alloc") {
+        if nlen > 12 && get(f.name.bytes, 0) = toByte(60) && f.name.contains(&allocMarker) {
             sp = 1;
             while sp + 4 <= nlen && f.name.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
             if sp + 4 <= nlen {
                 kName = f.name.slice(1, sp);
                 detectedAllocs.insert(clone(kName));
-                if kName = "std$alloc$alloc$Arena" || kName.startsWith("std$alloc$alloc$Fixed") {
+                if isBulkFreeAllocatorName(&detectedBulk, &kName) {
                     detectedBulk.insert(kName);
                 };
-            };
-        };
-        if nlen > 12 && get(f.name.bytes, 0) = toByte(60) {
-            sp = 1;
-            while sp + 4 <= nlen && f.name.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
-            if sp + 4 <= nlen {
-                rest = f.name.slice(sp + 4, nlen);
-                if rest.contains("BulkFree>::") { detectedBulk.insert(f.name.slice(1, sp)); };
             };
         };
     };
@@ -1418,65 +1784,6 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
     program = Program { defs: defs, types: types, functions: functions, entry: mv, meta: meta };
     if !ownershipComplete(&program) { return bad; };
     return done(program, m.pos);
-};
-
-// The declarations a storage record names have the layout native storage reads and writes: a List an address, then its
-// length and its room as Ints (the clone of a list reads the length and writes both), and a Box an address. A
-// declaration named for storage is a struct of one of them for each element type. What is wrong with them, or "".
-fn storageProblem(types: &List<TypeDecl>, listName: &String, boxName: &String) -> String [{ }] [{ }] {
-    for d in types {
-        name = "";
-        fields = [];
-        isStruct = false;
-        if d is TypeDecl::DStruct { name = clone((d as TypeDecl::DStruct).name); fields = clone((d as TypeDecl::DStruct).fields); isStruct = true; };
-        if d is TypeDecl::DEnum { name = clone((d as TypeDecl::DEnum).name); };
-        isList = storageNamed(&name, listName);
-        isBox = storageNamed(&name, boxName);
-        if isList || isBox {
-            if !isStruct { return "the storage declaration ".concat(&name).concat(" is not a struct"); };
-            if size(fields) < 1 || !(get(&fields, 0).ty is Type::TAddr) { return "the storage declaration ".concat(&name).concat(" does not start with an address"); };
-            if isList && (size(fields) < 3 || !(get(&fields, 1).ty is Type::TInt) || !(get(&fields, 2).ty is Type::TInt)) {
-                return "the storage list ".concat(&name).concat(" does not have its length and room as Ints after its address");
-            };
-        };
-    };
-    return "";
-};
-
-// What is wrong with the storage record of the lines of a program, or "" (the emitter says it when the program does not read)
-fn storageProblemIn(lines: &List<List<Token>>) -> String ~ {
-    if size(lines) < 1 { return ""; };
-    types = [];
-    j = 1;
-    if j < size(lines) && functionKeyword(lines, j) = "defs" {
-        j = j + 1;
-        while j < size(lines) && functionKeyword(lines, j) = "def" [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
-            j = j + 1;
-        };
-    };
-    while j < size(lines) && (functionKeyword(lines, j) = "struct" || functionKeyword(lines, j) = "enum") [{ affirm j >= 1; affirm j <= size(lines); }] shrinks size(lines) - j {
-        d = declAt(get(lines, j));
-        if d.out is Option::None { return ""; };
-        types.push((d.out as Option::Some).value);
-        j = j + 1;
-    };
-    if j >= size(lines) || functionKeyword(lines, j) != "storage" { return ""; };
-    ts = get(lines, j);
-    if size(ts) != 3 { return ""; };
-    l = nameAt(ts, 1);
-    b = nameAt(ts, 2);
-    if l.out is Option::None || b.out is Option::None { return ""; };
-    lv = (l.out as Option::Some).value;
-    bv = (b.out as Option::Some).value;
-    return storageProblem(&types, &lv, &bv);
-};
-
-// A declaration of the name, or of an instance of it (`List<Int>`)
-fn storageNamed(name: &String, storage: &String) -> Bool [{ }] [{ }] {
-    if clone(name) = clone(storage) { return true; };
-    n = size(name.bytes);
-    k = size(storage.bytes);
-    return n > k && name.slice(0, k) = clone(storage) && toInt(get(&name.bytes, k)) = 60;
 };
 
 // `owned "T"` and the seven names of its facts

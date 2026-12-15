@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, globalWith, isArray, isBoxStruct, isListStruct, isNumberWord, isRegAggregate, listElement, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
+import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate };
 import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
@@ -437,24 +437,20 @@ fn dataBase(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
         at = clone(g1.last);
         curTy = refTargetOf(&curTy);
     };
-    if !isBoxStruct(&cx.storage, ty) {
-        unwrapping = isBoxStruct(&cx.storage, &curTy);
-        while unwrapping ~ {
-            h = listElement(cx, &curTy);
-            if h.ok {
-                g1 = ins(g1, "b", "load ptr, ptr ".then(at));
-                at = clone(g1.last);
-                curTy = h.ty;
-                unwrapping = isBoxStruct(&cx.storage, &curTy);
-            } else { unwrapping = false; };
+    if !derefAddrElem(cx, ty).ok {
+        h = derefAddrElem(cx, &curTy);
+        while h.ok ~ {
+            g1 = ins(g1, "b", "load ptr, ptr ".then(at));
+            at = clone(g1.last);
+            curTy = h.ty;
+            h = derefAddrElem(cx, &curTy);
         };
     };
     return giving(g1, at);
 };
 
 fn isBoxOfArray(cx: &Ctx, t: &Type) -> Bool ~ {
-    if !isBoxStruct(&cx.storage, t) { return false; };
-    h = listElement(cx, t);
+    h = derefAddrElem(cx, t);
     return h.ok && isArray(&h.ty);
 };
 
@@ -463,14 +459,14 @@ fn isArrayOperand(cx: &Ctx, f: &Function, o: &Operand) -> Bool ~ {
     if o is Operand::Const { return (o as Operand::Const).value is Constant::CArray; };
     lt = operandLocalType(f, o);
     if !lt.ok { return false; };
-    if isArray(lt.ty) || isListStruct(&cx.storage, lt.ty) || isBoxOfArray(cx, &lt.ty) { return true; };
+    if isArray(lt.ty) || isListLayout(cx, &lt.ty) || isBoxOfArray(cx, &lt.ty) { return true; };
     if lt.ty is Type::TRef {
         inner = Box::unbox((lt.ty as Type::TRef).inner);
-        return isListStruct(&cx.storage, &inner) || isBoxOfArray(cx, &inner);
+        return isListLayout(cx, &inner) || isBoxOfArray(cx, &inner);
     };
     if lt.ty is Type::TMutRef {
         inner = Box::unbox((lt.ty as Type::TMutRef).inner);
-        return isListStruct(&cx.storage, &inner) || isBoxOfArray(cx, &inner);
+        return isListLayout(cx, &inner) || isBoxOfArray(cx, &inner);
     };
     return false;
 };
@@ -487,15 +483,14 @@ fn arrayPtr(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Ge
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
     if !lt.ok { return failG(g, "Undeclared local ".then(showInt(l))); };
-    // (a list or Box of native code holds the address of the elements in its first word)
-    if isListStruct(&cx.storage, lt.ty) || isBoxStruct(&cx.storage, lt.ty) { return ins(g, "a", "load ptr, ptr ".then(slot(l))); };
+    if isListLayout(cx, &lt.ty) || derefAddrElem(cx, &lt.ty).ok { return ins(g, "a", "load ptr, ptr ".then(slot(l))); };
     if lt.ty is Type::TRef || lt.ty is Type::TMutRef {
         g1 = ins(g, "a", "load ptr, ptr ".then(slot(l)));
         at = clone(g1.last);
         inner = Type::TInt;
         if lt.ty is Type::TRef { inner = Box::unbox((lt.ty as Type::TRef).inner); }
         else if lt.ty is Type::TMutRef { inner = Box::unbox((lt.ty as Type::TMutRef).inner); };
-        if isListStruct(&cx.storage, inner) || isBoxStruct(&cx.storage, inner) { return ins(g1, "a", "load ptr, ptr ".then(at)); };
+        if isListLayout(cx, &inner) || derefAddrElem(cx, &inner).ok { return ins(g1, "a", "load ptr, ptr ".then(at)); };
         return g1;
     };
     return giving(g, slot(l));
@@ -540,12 +535,10 @@ fn arrayLength(g: Gen, cx: &Ctx, f: &Function, o: &Operand) -> Gen ~ {
     inner = refTargetOf(&lt.ty);
     arr = sizedArray(&inner);
     if arr.ok { return giving(g, showInt(arr.length)); };
-    if isBoxStruct(&cx.storage, &inner) {
-        h = listElement(cx, &inner);
-        if h.ok {
-            arrB = sizedArray(&h.ty);
-            if arrB.ok { return giving(g, showInt(arrB.length)); };
-        };
+    h = derefAddrElem(cx, &inner);
+    if h.ok {
+        arrB = sizedArray(&h.ty);
+        if arrB.ok { return giving(g, showInt(arrB.length)); };
     };
     return failG(g, "Not an array: Local ".then(showInt(l)));
 };
@@ -581,15 +574,12 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
         if step is RefStep::Field {
             ctorName = (step as RefStep::Field).ctor;
             fieldName = (step as RefStep::Field).field;
-            unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty);
-            while unwrapping ~ {
-                h = listElement(cx, &ty);
-                if h.ok {
-                    g1 = ins(g1, "p", "load ptr, ptr ".then(at));
-                    at = clone(g1.last);
-                    ty = h.ty;
-                    unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty);
-                } else { unwrapping = false; };
+            h = derefAddrElem(cx, &ty);
+            while h.ok && ctorName != typeNamedKey(&ty) ~ {
+                g1 = ins(g1, "p", "load ptr, ptr ".then(at));
+                at = clone(g1.last);
+                ty = h.ty;
+                h = derefAddrElem(cx, &ty);
             };
             k = constructorG(g1, cx, ctorName);
             if size(k.g.error.bytes) > 0 { return k.g; };
@@ -602,15 +592,12 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
         };
         if step is RefStep::TupleIndex {
             idx = (step as RefStep::TupleIndex).index;
-            unwrappingT = isBoxStruct(&cx.storage, &ty);
-            while unwrappingT ~ {
-                h = listElement(cx, &ty);
-                if h.ok {
-                    g1 = ins(g1, "p", "load ptr, ptr ".then(at));
-                    at = clone(g1.last);
-                    ty = h.ty;
-                    unwrappingT = isBoxStruct(&cx.storage, &ty);
-                } else { unwrappingT = false; };
+            h = derefAddrElem(cx, &ty);
+            while h.ok ~ {
+                g1 = ins(g1, "p", "load ptr, ptr ".then(at));
+                at = clone(g1.last);
+                ty = h.ty;
+                h = derefAddrElem(cx, &ty);
             };
             if !(ty is Type::TTuple) { return failG(g1, "Tuple index on non-tuple"); };
             es = (ty as Type::TTuple).elems;
@@ -622,15 +609,26 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
         if step is RefStep::Index {
             o = (step as RefStep::Index).o;
             elem = Held { ok: false, ty: Type::TInt };
-            if isListStruct(&cx.storage, ty) { elem = listElement(cx, ty); };
-            if isBoxStruct(&cx.storage, ty) { elem = listElement(cx, ty); };
+            loadAddr = false;
             arr = sizedArray(ty);
-            if arr.ok { elem = Held { ok: true, ty: clone(arr.elem) }; };
+            if arr.ok {
+                elem = Held { ok: true, ty: clone(arr.elem) };
+            } else {
+                da = derefAddrElem(cx, &ty);
+                if da.ok {
+                    loadAddr = true;
+                    arrD = sizedArray(&da.ty);
+                    if arrD.ok { elem = Held { ok: true, ty: clone(arrD.elem) }; } else { elem = da; };
+                } else {
+                    fa = firstAddrElem(cx, &ty);
+                    if fa.ok { loadAddr = true; elem = fa; };
+                };
+            };
             if !elem.ok { return failG(g1, "A reference to an element of this is not made by native code"); };
             g1 = operandValue(g1, cx, f, Type::TInt, o);
             index = clone(g1.last);
             base = clone(at);
-            if isListStruct(&cx.storage, ty) || isBoxStruct(&cx.storage, ty) {
+            if loadAddr {
                 g1 = ins(g1, "a", "load ptr, ptr ".then(at));
                 base = clone(g1.last);
             };

@@ -1,7 +1,8 @@
 import std::core::types { Option };
 import std::word { toByte };
 import data::codec::codec { Token, parseInt, isUpperName, isRegionParamName };
-import data::defs::defs { DefEntry, defTypeIndexMap, registerMonoTypeDef };
+import data::intrinsics::intrinsics { mirIntrinsicFromWord, isGhostIntrinsic };
+import data::defs::defs { DefEntry, LangItem, defTypeIndexMap, registerMonoTypeDef, defNameByLangItem, bulkFreeTypeNames };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLastColons, monoLookup, monoBind, monoSubstitute, monoInstanceTypeName, monoRenameVariantTokens };
@@ -308,20 +309,95 @@ struct MonoDropCtx {
     pub cloneFns: HashMap<String, String>,
     pub genericFns: List<FullFunction>,
     pub genericFnIdx: HashMap<String, Int>,
-    pub storageBases: HashSet<String>,
+    pub skipTypeRegs: HashSet<String>,
+    pub derefTypes: HashSet<String>,
+    pub pureBulkFreeDrops: HashSet<String>,
     pub bulkFree: HashSet<String>,
 };
 
+fn monoIsBulkFreeKind(bulkFree: &HashSet<String>, kName: &String) -> Bool ~ {
+    if HashSet::contains(bulkFree, kName) { return true; };
+    lt = kName.find(toByte(60), 0);
+    if lt > 0 && lt < size(kName.bytes) {
+        base = kName.slice(0, lt);
+        return HashSet::contains(bulkFree, &base);
+    };
+    return false;
+};
+
+fn monoIsAllocFreeCall(allocTrait: &String, bulkFree: &HashSet<String>, cname: &String) -> Bool ~ {
+    nlen = size(cname.bytes);
+    if nlen < 12 || get(cname.bytes, 0) != toByte(60) { return false; };
+    sp = 1;
+    while sp + 4 <= nlen && cname.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
+    if sp + 4 > nlen { return false; };
+    kName = cname.slice(1, sp);
+    kOk = kName.startsWith("@") || monoIsBulkFreeKind(bulkFree, &kName);
+    if !kOk { return false; };
+    rest = cname.slice(sp + 4, nlen);
+    rlen = size(rest.bytes);
+    gt = 0;
+    while gt + 3 <= rlen && rest.slice(gt, gt + 3) != ">::" [{ affirm gt >= 0; }] shrinks rlen - gt { gt = gt + 1; };
+    if gt + 3 > rlen { return false; };
+    traitPart = rest.slice(0, gt);
+    methPart = rest.slice(gt + 3, rlen);
+    traitOk = if size(allocTrait.bytes) > 0 { traitPart = *allocTrait } else { traitPart.endsWith("Allocator") };
+    if !traitOk { return false; };
+    return methPart = "free" || methPart.startsWith("free<") || methPart.startsWith("free[");
+};
+
+fn monoIsBulkFreePureDropFn(allocTrait: &String, bulkFree: &HashSet<String>, f: &FullFunction) -> Bool ~ {
+    if size(&f.blocks) = 0 { return false; };
+    hasFree = false;
+    for b in &f.blocks {
+        for line in &b.lines {
+            if full::tokens::wordIs(line, 0, "ghost") || full::tokens::wordIs(line, 0, "scope") || full::tokens::wordIs(line, 0, "scopeend")
+                || full::tokens::wordIs(line, 0, "goto") || full::tokens::wordIs(line, 0, "switch")
+                || full::tokens::wordIs(line, 0, "return") || full::tokens::wordIs(line, 0, "unreachable") {
+                // pure control or ghost
+            } else if full::tokens::wordIs(line, 0, "assignref") {
+                return false;
+            } else if full::tokens::wordIs(line, 0, "assign") || full::tokens::wordIs(line, 0, "peek") {
+                if full::tokens::wordIs(line, 2, "packclosure")
+                    || full::tokens::wordIs(line, 2, "makedata")
+                    || full::tokens::wordIs(line, 2, "makeenum") {
+                    return false;
+                };
+                if full::tokens::wordIs(line, 2, "listop") {
+                    opw = full::tokens::textAt(line, 3);
+                    if opw != "addrDropValue" && opw != "addrDropRange" {
+                        mi = mirIntrinsicFromWord(&opw);
+                        if !(mi is Option::Some && isGhostIntrinsic((mi as Option::Some).value)) { return false; };
+                    };
+                };
+            } else if full::tokens::wordIs(line, 0, "call") {
+                if full::tokens::wordIs(line, 1, "const") && full::tokens::wordIs(line, 2, "fn") {
+                    cn = full::tokens::textAt(line, 3);
+                    if monoIsAllocFreeCall(allocTrait, bulkFree, &cn) { hasFree = true; } else { return false; };
+                } else {
+                    return false;
+                };
+            } else if full::tokens::wordIs(line, 0, "drop") {
+                // checked against element drops by caller
+            };
+        };
+    };
+    return hasFree;
+};
+
 fn monoBuildDropCtx(
+    defs: &List<DefEntry>,
     generics: &List<FullRecord>,
     types: &List<FullRecord>,
     ownership: &List<FullRecord>,
     genericFns: &List<FullFunction>,
     genericFnIdx: &HashMap<String, Int>,
+    skipTypeRegs: &HashSet<String>,
     trailer: &List<List<Token>>
 ) -> MonoDropCtx ~ {
     dropFns = HashMap::new();
     cloneFns = HashMap::new();
+    derefTypes = HashSet::new();
     for r in ownership {
         dropFn = full::tokens::textAt(&r.tokens, 4);
         if size(dropFn.bytes) > 0 {
@@ -335,22 +411,30 @@ fn monoBuildDropCtx(
             lt2 = r.name.find(toByte(60), 0);
             if lt2 > 0 { cloneFns.insertIfAbsent(r.name.slice(0, lt2), clone(cloneFn)); };
         };
+        derefFn = full::tokens::textAt(&r.tokens, 8);
+        if size(derefFn.bytes) > 0 {
+            derefTypes.insert(clone(r.name));
+            lt3 = r.name.find(toByte(60), 0);
+            if lt3 > 0 { derefTypes.insert(r.name.slice(0, lt3)); };
+        };
     };
-    storageBases = HashSet::new();
-    storageBases.insert("List");
-    storageBases.insert("Box");
-    bulkFree = HashSet::new();
+    bulkFree = bulkFreeTypeNames(defs);
     for row in trailer {
-        if size(row) >= 3 && full::tokens::wordIs(row, 0, "storage") {
-            storageBases.insert(full::tokens::textAt(row, 1));
-            storageBases.insert(full::tokens::textAt(row, 2));
-        } else if size(row) >= 2 && full::tokens::wordIs(row, 0, "bulkfree") {
+        if size(row) >= 2 && full::tokens::wordIs(row, 0, "bulkfree") {
             c = full::tokens::numberAt(row, 1);
             if c > 0 {
                 for bi in 0..c {
                     if 2 + bi < size(row) { bulkFree.insert(full::tokens::textAt(row, 2 + bi)); };
                 };
             };
+        };
+    };
+    allocTrait = defNameByLangItem(defs, LangItem::Allocator);
+    pureBulkFreeDrops = HashSet::new();
+    for gf in genericFns {
+        gfn = full::tokens::textAt(&gf.header, 1);
+        if monoIsBulkFreePureDropFn(&allocTrait, &bulkFree, gf) {
+            pureBulkFreeDrops.insert(gfn);
         };
     };
     return MonoDropCtx {
@@ -360,12 +444,15 @@ fn monoBuildDropCtx(
         cloneFns: cloneFns,
         genericFns: clone(genericFns),
         genericFnIdx: clone(genericFnIdx),
-        storageBases: storageBases,
+        skipTypeRegs: clone(skipTypeRegs),
+        derefTypes: derefTypes,
+        pureBulkFreeDrops: pureBulkFreeDrops,
         bulkFree: bulkFree,
     };
 };
 
 fn monoEmitImplParamVars(
+    skipTypeRegs: &HashSet<String>,
     implFn: &FullFunction,
     implFnName: &String,
     ty: &List<Token>,
@@ -386,7 +473,7 @@ fn monoEmitImplParamVars(
             };
         };
     };
-    if !monoSkipTypeRegionHandles(implFnName) {
+    if !monoSkipTypeRegionHandles(skipTypeRegs, implFnName) {
         for tp in monoSection(&implFn.header, "typeparams") {
             bt = monoLookup(&bs, &tp);
             ti = 0;
@@ -407,6 +494,106 @@ fn monoEmitImplParamVars(
 
 fn monoDropSeenHas(seen: &List<String>, s: &String) -> Bool ~ {
     for x in seen { if x = s { return true; }; };
+    return false;
+};
+
+fn monoTypeNeedsDrop(ty: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDropCtx, seen: &List<String>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    if full::tokens::wordIs(ty, 0, "closure") || full::tokens::wordIs(ty, 0, "closuremut") { return true; };
+    if full::tokens::wordIs(ty, 0, "array") {
+        e = full::tokens::typeEnd(ty, 1);
+        if e > 1 && e <= size(ty) {
+            elemTy = full::tokens::sliceTokens(ty, 1, e);
+            return monoTypeNeedsDrop(&elemTy, fLocals, ctx, seen);
+        };
+        return false;
+    };
+    if full::tokens::wordIs(ty, 0, "tuple") {
+        n = full::tokens::numberAt(ty, 1);
+        if n <= 0 { return false; };
+        at = 2;
+        for i in 0..n {
+            e = full::tokens::typeEnd(ty, at);
+            if e <= at || e > size(ty) { return false; };
+            elemTy = full::tokens::sliceTokens(ty, at, e);
+            if monoTypeNeedsDrop(&elemTy, fLocals, ctx, seen) { return true; };
+            at = e;
+        };
+        return false;
+    };
+    if !full::tokens::wordIs(ty, 0, "named") { return false; };
+    base = full::tokens::textAt(ty, 1);
+    argc = full::tokens::numberAt(ty, 2);
+    if argc < 0 { return false; };
+    instName = monoInstanceTypeName(ty, 0);
+    if monoDropSeenHas(seen, &instName) { return false; };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(instName));
+    directRegKinds = [];
+    hasAnyReg = false;
+    allRegBulkFree = true;
+    at = 3;
+    for ai in 0..argc {
+        ae = full::tokens::argEnd(ty, at);
+        if ae <= at || ae > size(ty) { return false; };
+        if full::tokens::wordIs(ty, at, "region") {
+            hasAnyReg = true;
+            if at + 3 < ae && full::tokens::wordIs(ty, at + 1, "rlocal") {
+                vn = full::tokens::textAt(ty, at + 3);
+                kn = monoLocalKindByName(fLocals, &vn);
+                if size(kn.bytes) = 0 || !monoIsBulkFreeKind(&ctx.bulkFree, &kn) { allRegBulkFree = false; };
+                directRegKinds.push(kn);
+            } else if at + 2 < ae && full::tokens::wordIs(ty, at + 1, "rkind") {
+                kn = full::tokens::textAt(ty, at + 2);
+                if !monoIsBulkFreeKind(&ctx.bulkFree, &kn) { allRegBulkFree = false; };
+                directRegKinds.push(kn);
+            } else {
+                allRegBulkFree = false;
+            };
+        };
+        at = ae;
+    };
+    dropFnName = HashMap::lookup(&ctx.dropFns, &instName, "");
+    if size(dropFnName.bytes) = 0 { dropFnName = HashMap::lookup(&ctx.dropFns, &base, ""); };
+    hasDrop = size(dropFnName.bytes) > 0;
+    isPureBf = hasDrop && hasAnyReg && allRegBulkFree && HashSet::contains(&ctx.pureBulkFreeDrops, &dropFnName);
+    if hasDrop && !isPureBf { return true; };
+    rec = FullRecord { name: "", defId: 0 - 1, tokens: [] };
+    if argc > 0 {
+        nb = MonoBinding { name: clone(instName), tokens: clone(ty) };
+        rec = monoInstanceDecl(&ctx.generics, &nb);
+    };
+    if size(&rec.tokens) = 0 {
+        ti = monoRecordIndex(&ctx.types, &instName);
+        if ti < 0 { ti = monoRecordIndex(&ctx.types, &base); };
+        if ti >= 0 { rec = clone(get(&ctx.types, ti)); };
+    };
+    if size(&rec.tokens) > 0 {
+        if full::tokens::wordIs(&rec.tokens, 0, "struct") {
+            fc = full::tokens::numberAt(&rec.tokens, 2);
+            for fd in monoFields(&rec.tokens, 3, fc) {
+                if monoTypeNeedsDrop(&fd.tokens, fLocals, ctx, &nextSeen) { return true; };
+                if isPureBf && full::tokens::wordIs(&fd.tokens, 0, "addr") && size(&fd.tokens) > 1 {
+                    elemTy = full::tokens::sliceTokens(&fd.tokens, 1, size(&fd.tokens));
+                    if monoTypeNeedsDrop(&elemTy, fLocals, ctx, &nextSeen) { return true; };
+                };
+            };
+        } else if full::tokens::wordIs(&rec.tokens, 0, "enum") {
+            vc = full::tokens::numberAt(&rec.tokens, 2);
+            vp = 3;
+            if vc > 0 {
+                for vi in 0..vc {
+                    fc = full::tokens::numberAt(&rec.tokens, vp + 1);
+                    fields = monoFields(&rec.tokens, vp + 2, fc);
+                    for fd in &fields {
+                        if monoTypeNeedsDrop(&fd.tokens, fLocals, ctx, &nextSeen) { return true; };
+                    };
+                    vp = vp + 2;
+                    for fd in &fields { vp = full::tokens::typeEnd(&rec.tokens, vp + 1); };
+                };
+            };
+        };
+    };
     return false;
 };
 
@@ -442,34 +629,31 @@ fn monoDropVarsInto(ty: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDrop
     nextSeen = clone(seen);
     nextSeen.push(clone(instName));
     directRegVars = [];
-    directRegKinds = [];
+    hasAnyReg = false;
+    allRegBulkFree = true;
     at = 3;
     for ai in 0..argc {
         ae = full::tokens::argEnd(ty, at);
         if ae <= at || ae > size(ty) { return out; };
-        if full::tokens::wordIs(ty, at, "region") && at + 3 < ae && full::tokens::wordIs(ty, at + 1, "rlocal") {
-            vn = full::tokens::textAt(ty, at + 3);
-            kn = monoLocalKindByName(fLocals, &vn);
-            if size(kn.bytes) > 0 {
-                directRegVars.push(vn);
-                directRegKinds.push(kn);
+        if full::tokens::wordIs(ty, at, "region") {
+            hasAnyReg = true;
+            if at + 3 < ae && full::tokens::wordIs(ty, at + 1, "rlocal") {
+                vn = full::tokens::textAt(ty, at + 3);
+                kn = monoLocalKindByName(fLocals, &vn);
+                if size(kn.bytes) > 0 {
+                    directRegVars.push(vn);
+                    if !monoIsBulkFreeKind(&ctx.bulkFree, &kn) { allRegBulkFree = false; };
+                } else {
+                    allRegBulkFree = false;
+                };
+            } else if at + 2 < ae && full::tokens::wordIs(ty, at + 1, "rkind") {
+                kn = full::tokens::textAt(ty, at + 2);
+                if !monoIsBulkFreeKind(&ctx.bulkFree, &kn) { allRegBulkFree = false; };
+            } else {
+                allRegBulkFree = false;
             };
         };
         at = ae;
-    };
-    dropFnName = HashMap::lookup(&ctx.dropFns, &instName, "");
-    if size(dropFnName.bytes) = 0 { dropFnName = HashMap::lookup(&ctx.dropFns, &base, ""); };
-    hasDrop = size(dropFnName.bytes) > 0;
-    isBulkFreeStorage = HashSet::contains(&ctx.storageBases, &base)
-        && size(&directRegKinds) > 0
-        && HashSet::contains(&ctx.bulkFree, get(&directRegKinds, size(&directRegKinds) - 1));
-    if hasDrop && !isBulkFreeStorage {
-        fIdx = HashMap::lookup(&ctx.genericFnIdx, &dropFnName, 0 - 1);
-        if fIdx >= 0 && fIdx < size(&ctx.genericFns) {
-            out = monoEmitImplParamVars(get(&ctx.genericFns, fIdx), &dropFnName, ty, fLocals, out);
-        } else {
-            for vn in &directRegVars { out.push(clone(vn)); };
-        };
     };
     rec = FullRecord { name: "", defId: 0 - 1, tokens: [] };
     if argc > 0 {
@@ -480,6 +664,31 @@ fn monoDropVarsInto(ty: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDrop
         ti = monoRecordIndex(&ctx.types, &instName);
         if ti < 0 { ti = monoRecordIndex(&ctx.types, &base); };
         if ti >= 0 { rec = clone(get(&ctx.types, ti)); };
+    };
+    dropFnName = HashMap::lookup(&ctx.dropFns, &instName, "");
+    if size(dropFnName.bytes) = 0 { dropFnName = HashMap::lookup(&ctx.dropFns, &base, ""); };
+    hasDrop = size(dropFnName.bytes) > 0;
+    dropElided = false;
+    if hasDrop && hasAnyReg && allRegBulkFree && HashSet::contains(&ctx.pureBulkFreeDrops, &dropFnName) {
+        elemNeeds = false;
+        if size(&rec.tokens) > 0 && full::tokens::wordIs(&rec.tokens, 0, "struct") {
+            fc0 = full::tokens::numberAt(&rec.tokens, 2);
+            for fd0 in monoFields(&rec.tokens, 3, fc0) {
+                if full::tokens::wordIs(&fd0.tokens, 0, "addr") && size(&fd0.tokens) > 1 {
+                    eTy0 = full::tokens::sliceTokens(&fd0.tokens, 1, size(&fd0.tokens));
+                    if monoTypeNeedsDrop(&eTy0, fLocals, ctx, &nextSeen) { elemNeeds = true; };
+                };
+            };
+        };
+        dropElided = !elemNeeds;
+    };
+    if hasDrop && !dropElided {
+        fIdx = HashMap::lookup(&ctx.genericFnIdx, &dropFnName, 0 - 1);
+        if fIdx >= 0 && fIdx < size(&ctx.genericFns) {
+            out = monoEmitImplParamVars(&ctx.skipTypeRegs, get(&ctx.genericFns, fIdx), &dropFnName, ty, fLocals, out);
+        } else {
+            for vn in &directRegVars { out.push(clone(vn)); };
+        };
     };
     if size(&rec.tokens) > 0 {
         if full::tokens::wordIs(&rec.tokens, 0, "struct") {
@@ -550,7 +759,7 @@ fn monoCloneVarsInto(
     if !skipOwnImpl && size(cloneFnName.bytes) > 0 {
         fIdx = HashMap::lookup(&ctx.genericFnIdx, &cloneFnName, 0 - 1);
         if fIdx >= 0 && fIdx < size(&ctx.genericFns) {
-            return monoEmitImplParamVars(get(&ctx.genericFns, fIdx), &cloneFnName, ty, fLocals, out);
+            return monoEmitImplParamVars(&ctx.skipTypeRegs, get(&ctx.genericFns, fIdx), &cloneFnName, ty, fLocals, out);
         };
         return out;
     };
@@ -568,7 +777,23 @@ fn monoCloneVarsInto(
         if full::tokens::wordIs(&rec.tokens, 0, "struct") {
             fc = full::tokens::numberAt(&rec.tokens, 2);
             fields = monoFields(&rec.tokens, 3, fc);
-            if HashSet::contains(&ctx.storageBases, &base) && size(&fields) > 0 {
+            isAddrWrap = false;
+            if size(&fields) = 1 {
+                f0t = get(&fields, 0).tokens;
+                if full::tokens::wordIs(&f0t, 0, "addr") && HashSet::contains(&ctx.derefTypes, &base) {
+                    isAddrWrap = true;
+                };
+            } else if size(&fields) >= 3 {
+                f0t = get(&fields, 0).tokens;
+                f1t = get(&fields, 1).tokens;
+                f2t = get(&fields, 2).tokens;
+                if full::tokens::wordIs(&f0t, 0, "addr")
+                    && full::tokens::wordIs(&f1t, 0, "int")
+                    && full::tokens::wordIs(&f2t, 0, "int") {
+                    isAddrWrap = true;
+                };
+            };
+            if isAddrWrap && size(&fields) > 0 {
                 f0 = clone(get(&fields, 0).tokens);
                 if full::tokens::wordIs(&f0, 0, "addr") && size(&f0) > 1 {
                     elemTy = full::tokens::sliceTokens(&f0, 1, size(&f0));
