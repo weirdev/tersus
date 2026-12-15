@@ -59,6 +59,7 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 ```sh
 ./tersus test tests/corpus
 ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
+./tersus --freestanding-checked run tests/integration/fs_freestanding.tersus
 ./tersus --freestanding-checked run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads_posix.tersus

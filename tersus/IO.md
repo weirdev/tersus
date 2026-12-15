@@ -25,3 +25,20 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 - `BufReader<R: Read>`: buffered `Read`, `readUntil(delim, out, limit)`, `readLine(limit)`
 - `BufWriter<W: Write>`: buffered `Write` with explicit `flush()` and checked `intoInner(self) -> Result<W, (W, IoError)>` (callers flush or call `intoInner` before dropping so buffered bytes and flush errors are handled explicitly).
 - `Stdin`, `Stdout`, `Stderr` (`stdin()`, `stdout()`, `stderr()`): zero-copy console handles backed by locked `std::sys::console::{rtReadStdinRange, rtWriteStdoutRange, rtWriteStderrRange}` and `std::core::storage::listByteFillFrom` (`Addr::fillRaw`) so output and input stay ordered with `print` and `String::readLine`.
+
+# Synchronous Filesystem (`std::fs`)
+
+`std::fs` builds on `std::io` and `std::sys::linux` with per-call NUL-terminated path buffers (rejecting interior NULs and paths > 4095 bytes) and `O_CLOEXEC` on every `openat`.
+
+## Handles
+
+- **Affine `File`**: closes its fd automatically on `Drop` (calling `close(2)` once without `EINTR` retry) or explicitly via `File::close(self) -> Result<Int, IoError>` (destructuring `self` to suppress `Drop` and return any `close(2)` error). Implements `Read`, `Write`, `Seek`, plus `readAt`, `writeAt`, `syncAll`, `syncData`, `setLen`, `metadata`, and `intoChecked`.
+- **Linear `CheckedFile`**: `linear struct CheckedFile` wrapping `File` (via `file.intoChecked()` / `CheckedFile::fromFile(file)`); compile-time linear checking guarantees every handle is consumed via `close(self)`, `syncAndClose(self)`, or `intoFile(self)`.
+- **`OpenOptions`**: builder for `read`, `write`, `append`, `truncate`, `create`, `createNew`, `mode`, `open`.
+
+## Metadata, Directories & Hardened Helpers
+
+- `FileType`, `Metadata` (32-bit masked `st_mode`, `size`, `mtimeSec`), `DirEntry`, `metadata`, `symlinkMetadata`, `exists`, `readDir` (uses `newfstatat(..., AT_SYMLINK_NOFOLLOW)` so symlinks and dangling symlinks report `FileType::Symlink`).
+- One-shot helpers: `read(path, limit)`, `readToString(path, limit)`, `write`, `writeString`, `rename`, `removeFile`, `symlink`, `createDir`, `createDirAll`, `removeDir`.
+- `writeAtomic(path, data, mode)`: atomic temp-file sequence word (`slotFsTmpSeq`) + `O_CREAT|O_EXCL|O_CLOEXEC` retry, `fchmod`, `writeAll`, `fsync`, `close`, `renameat` (replacing symlinks without following them), and parent-directory `fsync`.
+- `removeDirAll(path)` / `removeDirAllBounded(path, maxDepth)`: non-following (`O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` + `AT_SYMLINK_NOFOLLOW`), re-scanning after unlinks, bounded recursion depth (default 256).
