@@ -344,7 +344,7 @@ fn hasProjection(t: &Type) -> Bool ~ {
 fn storageArgument(t: &Type) -> TyRes ~ {
     if !(t is Type::TNamed) { return noTy(); };
     named = t as Type::TNamed;
-    if size(named.args) = 1 && get(&named.args, 0) is GenericArg::TypeArg {
+    if size(named.args) >= 1 && size(named.args) <= 2 && get(&named.args, 0) is GenericArg::TypeArg {
         return TyRes { ok: true, ty: clone((get(&named.args, 0) as GenericArg::TypeArg).ty) };
     };
     return noTy();
@@ -684,16 +684,23 @@ fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
     return r;
 };
 
+fn refLayoutFits(p: &Program, wanted: &Type, actual: &Type) -> Bool ~ {
+    if wanted is Type::TRef && actual is Type::TRef {
+        return sameErasedNamedLayout(p, Box::unbox((wanted as Type::TRef).inner), Box::unbox((actual as Type::TRef).inner));
+    };
+    return false;
+};
+
 fn fits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, wanted: &Type, o: &Operand) -> Bool ~ {
     r = false;
     match o {
         Operand::Copy { local: l } => {
             lt = localTy(f, locals, l);
-            r = lt.ok && sub(p, wanted, lt.ty);
+            r = lt.ok && (sub(p, wanted, lt.ty) || refLayoutFits(p, wanted, &lt.ty));
         },
         Operand::Move { local: l } => {
             lt = localTy(f, locals, l);
-            r = lt.ok && sub(p, wanted, lt.ty);
+            r = lt.ok && (sub(p, wanted, lt.ty) || refLayoutFits(p, wanted, &lt.ty));
         },
         Operand::Const { value: c } => { r = constantFits(p, funcs, wanted, c); },
     };
@@ -1762,7 +1769,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             out = listOpWhy(p, funcs, f, locals, d, op, args, false);
         },
         Rvalue::MakeData { name: name, fields: fields, values: values } => {
-            info = ctorInfo(p, name);
+            info = specializedCtorInfo(p, name, d);
             if !info.ok { out = one("there is no constructor ".concat(name)); }
             else {
                 namesOk = size(fields) = size(info.fields);
@@ -1777,7 +1784,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 };
                 if !namesOk { out = one(clone(name).concat(" is built with the wrong fields")); }
                 else {
-                    if !typeEq(d, Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] }) { out = one("the result is ".concat(renderType(d)).concat(", not ").concat(info.typeName)); };
+                    if !sub(p, d, Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] }) { out = one("the result is ".concat(renderType(d)).concat(", not ").concat(info.typeName)); };
                     i = 0;
                     while i < size(values) && i < size(info.fields) [{ affirm i >= 0; affirm i <= size(values); affirm i <= size(info.fields); }] ~ {
                         if i < size(info.fields) {
@@ -1828,13 +1835,14 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             out = rvalueWhy(p, funcs, f, locals, d, Rvalue::TupleIndex { o: Operand::Copy { local: l }, index: index });
         },
         Rvalue::ReadField { o: o, name: name, field: field } => {
-            info = ctorInfo(p, name);
+            otRf = operandTy(p, funcs, f, locals, o);
+            info = if otRf.ok { specializedCtorInfo(p, name, &otRf.ty) } else { ctorInfo(p, name) };
             if !info.ok { out = one("there is no constructor ".concat(name)); }
             else {
                 if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(name)); };
                 ft = fieldType(info.fields, field);
                 if !ft.ok { out.push(clone(name).concat(" has no field ").concat(field)); }
-                else if !sub(p, d, ft.ty) { out.push("the field is ".concat(renderType(ft.ty)).concat(", not ").concat(renderType(d))); };
+                else if !sub(p, d, ft.ty) && !refLayoutFits(p, d, &ft.ty) { out.push("the field is ".concat(renderType(ft.ty)).concat(", not ").concat(renderType(d))); };
             };
         },
         Rvalue::IsVariant { o: o, name: name } => {
@@ -1868,13 +1876,13 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             wanted = noTy();
             if d is Type::TRef { wanted = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TRef).inner)) }; };
             if d is Type::TMutRef { wanted = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TMutRef).inner)) }; };
-            if pt.ok && held.ok && wanted.ok && typeEq(wanted.ty, held.ty) {
+            if pt.ok && held.ok && wanted.ok && (typeEq(wanted.ty, held.ty) || sub(p, wanted.ty, held.ty)) {
                 pt = held;
             };
             if !pt.ok { out = one("a reference is to a place that is not there"); }
             else if d is Type::TRef {
                 inner = Box::unbox((d as Type::TRef).inner);
-                if !sub(p, inner, pt.ty) && !sub(p, pt.ty, inner) { out = one("a reference to ".concat(renderType(pt.ty)).concat(" is not ").concat(renderType(d))); };
+                if !sub(p, inner, pt.ty) && !sub(p, pt.ty, inner) && !sameErasedNamedLayout(p, &inner, &pt.ty) { out = one("a reference to ".concat(renderType(pt.ty)).concat(" is not ").concat(renderType(d))); };
             } else if d is Type::TMutRef {
                 inner = Box::unbox((d as Type::TMutRef).inner);
                 if !m { out = one("a read reference is not an update reference"); };
@@ -2018,20 +2026,91 @@ fn verifyTypeStem(name: &String) -> String ~ {
     return clone(name);
 };
 
-fn sameErasedNamedLayout(p: &Program, a: &Type, b: &Type) -> Bool ~ {
+fn sameErasedFieldList(p: &Program, af: &List<Field>, bf: &List<Field>, seen: &mut HashSet<String>) -> Bool ~ {
+    if size(af) != size(bf) { return false; };
+    for i in 0..size(af) {
+        fa = get(af, i);
+        fb = get(bf, i);
+        if fa.name != fb.name || !sameErasedNamedLayoutSeen(p, fa.ty, fb.ty, seen) { return false; };
+    };
+    return true;
+};
+
+fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet<String>) -> Bool ~ {
+    if typeEq(a, b) { return true; };
+    if a is Type::TAddr && b is Type::TAddr {
+        return sameErasedNamedLayoutSeen(p, Box::unbox((a as Type::TAddr).inner), Box::unbox((b as Type::TAddr).inner), seen);
+    };
+    if a is Type::TArray && b is Type::TArray {
+        aa = a as Type::TArray; ba = b as Type::TArray;
+        return aa.size = ba.size && sameErasedNamedLayoutSeen(p, Box::unbox(aa.elem), Box::unbox(ba.elem), seen);
+    };
+    if a is Type::TTuple && b is Type::TTuple {
+        ae = (a as Type::TTuple).elems; be = (b as Type::TTuple).elems;
+        if size(&ae) != size(&be) { return false; };
+        for i in 0..size(&ae) {
+            if !sameErasedNamedLayoutSeen(p, get(&ae, i), get(&be, i), seen) { return false; };
+        };
+        return true;
+    };
     if !(a is Type::TNamed) || !(b is Type::TNamed) { return false; };
     an = typeNamedKey(a);
     bn = typeNamedKey(b);
+    if an = bn { return true; };
     if verifyTypeStem(&an) != verifyTypeStem(&bn) { return false; };
-    af = ctorFields(p, &an);
-    bf = ctorFields(p, &bn);
-    if size(&af) != size(&bf) || size(&af) = 0 { return false; };
-    for i in 0..size(&af) {
-        fa = get(&af, i);
-        fb = get(&bf, i);
-        if fa.name != fb.name || !typeEq(fa.ty, fb.ty) { return false; };
+    pk = clone(an).concat("\n").concat(&bn);
+    if HashSet::contains(seen, &pk) { return true; };
+    seen.insert(pk);
+    ia = lookupDecl(&p.types, &an);
+    ib = lookupDecl(&p.types, &bn);
+    if ia < 0 || ib < 0 || ia >= size(&p.types) || ib >= size(&p.types) { return false; };
+    da = get(&p.types, ia);
+    db = get(&p.types, ib);
+    if da is TypeDecl::DStruct && db is TypeDecl::DStruct {
+        faS = (da as TypeDecl::DStruct).fields; fbS = (db as TypeDecl::DStruct).fields;
+        return sameErasedFieldList(p, &faS, &fbS, seen);
     };
-    return true;
+    if da is TypeDecl::DEnum && db is TypeDecl::DEnum {
+        va = (da as TypeDecl::DEnum).variants;
+        vb = (db as TypeDecl::DEnum).variants;
+        if size(&va) != size(&vb) { return false; };
+        for i in 0..size(&va) {
+            fva = get(&va, i).fields; fvb = get(&vb, i).fields;
+            if !sameErasedFieldList(p, &fva, &fvb, seen) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn sameErasedNamedLayout(p: &Program, a: &Type, b: &Type) -> Bool ~ {
+    seen = HashSet::new();
+    return sameErasedNamedLayoutSeen(p, a, b, &mut seen);
+};
+
+fn specializedCtorInfo(p: &Program, name: &String, ownerTy: &Type) -> CtorInfo ~ {
+    base = ctorInfo(p, name);
+    ot = clone(ownerTy);
+    if ot is Type::TRef { ot = Box::unbox((ot as Type::TRef).inner); }
+    else if ot is Type::TMutRef { ot = Box::unbox((ot as Type::TMutRef).inner); };
+    if !(ot is Type::TNamed) { return base; };
+    dKey = typeNamedKey(&ot);
+    if dKey = *name { return base; };
+    if verifyTypeStem(&dKey) = verifyTypeStem(name) {
+        di = ctorInfo(p, &dKey);
+        if di.ok { return di; };
+    };
+    colPat = "::"; col = name.findStr(&colPat, 0);
+    if col > 0 && col + 2 < size(&name.bytes) {
+        vStem = name.slice(0, col);
+        vSuf = name.slice(col, size(&name.bytes));
+        if verifyTypeStem(&dKey) = verifyTypeStem(&vStem) {
+            cand = dKey.concat(&vSuf);
+            di2 = ctorInfo(p, &cand);
+            if di2.ok { return di2; };
+        };
+    };
+    return base;
 };
 
 fn callArgFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, wanted: &Type, o: &Operand) -> Bool ~ {
@@ -2080,7 +2159,13 @@ fn callWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<In
     };
     dt = localTy(f, locals, dest);
     if dt.ok && !sub(p, dt.ty, result) {
-        out.push("the result is ".concat(renderType(result)).concat(", not ").concat(renderType(dt.ty)));
+        refOk = false;
+        if dt.ty is Type::TRef && result is Type::TRef {
+            refOk = sameErasedNamedLayout(p, Box::unbox((dt.ty as Type::TRef).inner), Box::unbox((result as Type::TRef).inner));
+        };
+        if !refOk {
+            out.push("the result is ".concat(renderType(result)).concat(", not ").concat(renderType(dt.ty)));
+        };
     };
     return out;
 };

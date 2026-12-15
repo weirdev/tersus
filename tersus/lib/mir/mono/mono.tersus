@@ -5,8 +5,8 @@ import data::defs::defs { DefEntry, defFnIndexMap, defKindFromFnKind, registerMo
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssoc, normalizeRecordAssoc };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind, monoStripLifetimesOnly };
-import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWith, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind };
-import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoCompleteWithDefs, monoFilterTypes };
+import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWith, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind, normalizeRlocalTokens };
+import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoStripImplicitRegionTokens, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoCompleteWithDefs, monoFilterTypes };
 
 struct MonoInstance { pub key: MonoKey, pub function: FullFunction };
 impl Clone for MonoInstance { };
@@ -513,7 +513,20 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     };
     erasedGenerics = monoEraseGenerics(&program.generics);
     genericMap = monoBuildGenericMap(&erasedGenerics);
-    erasedTypes = monoEraseDecls(&program.types);
+    rawErasedTypes = monoEraseDecls(&program.types);
+    erasedTypes = [];
+    seenET = HashSet::new();
+    let noLocs: List<FullRecord> = [];
+    for td in &rawErasedTypes {
+        nt0 = normalizeRlocalTokens(&noLocs, &td.tokens);
+        nt1 = monoStripImplicitRegionTokens(&nt0);
+        etName = full::tokens::textAt(&nt1, 1);
+        if size(etName.bytes) = 0 { etName = clone(td.name); };
+        if !HashSet::contains(&seenET, &etName) {
+            seenET.insert(clone(etName));
+            erasedTypes.push(FullRecord { name: etName, defId: td.defId, tokens: nt1 });
+        };
+    };
     skipTypeRegs = monoBuildSkipTypeRegions(&program.defs, &genericsOnly, &genericIdx);
     dropCtx = monoBuildDropCtx(&program.defs, &erasedGenerics, &erasedTypes, &program.ownership, &genericsOnly, &genericIdx, &skipTypeRegs, &program.trailer);
     monoErr = "";
@@ -555,7 +568,8 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         completedTypes = monoCompleteFromNamed(acc, &erasedGenerics, &genericMap, &erasedTypes);
         filteredTypes = monoFilterTypes(&completedTypes, &origNamedMap);
         keys = [];
-        ownership = monoEnsureRegionOwnership(ownership, &filteredTypes);
+        let noFns: List<FullFunction> = [];
+        ownership = monoEnsureRegionOwnership(ownership, &filteredTypes, &noFns);
         ownershipIdx = emptyIntMap();
         for oi in 0..size(&ownership) {
             ownershipIdx.insertIfAbsent(clone(get(&ownership, oi).name), oi);
@@ -637,7 +651,7 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         for t in &finalTypes { normFinalTypes.push(normalizeRecordAssoc(clone(t), &rewritten.assocTypes)); };
         finalTypes = normFinalTypes;
     };
-    finalOwnership = monoEnsureRegionOwnership(clone(rewritten.ownership), &finalTypes);
+    finalOwnership = monoEnsureRegionOwnership(clone(rewritten.ownership), &finalTypes, &finalFns);
     if size(done.error.bytes) > 0 { return MonoResult { ok: false, error: done.error, program: rewritten }; };
     outProg = monoStripProgramLifetimes(FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten });
     return MonoResult { ok: true, error: "", program: normalizeProgramAssoc(outProg) };
@@ -649,7 +663,10 @@ fn monoBaseOf(name: &String) -> String ~ {
     return clone(name);
 };
 
-fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecord>) -> List<FullRecord> ~ {
+fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecord>, fns: &List<FullFunction>) -> List<FullRecord> ~ {
+    scrub = size(fns) > 0;
+    fnSet = HashSet::new();
+    for f in fns { fnSet.insert(full::tokens::textAt(&f.header, 1)); };
     seen = HashSet::new();
     let byBase: HashMap<String, List<Token>> = HashMap::new();
     for r in &ownership {
@@ -657,7 +674,22 @@ fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecor
         b = monoBaseOf(&r.name);
         if r.name = b || !HashMap::contains(&byBase, &b) { byBase.insert(b, clone(r.tokens)); };
     };
-    out = ownership;
+    out = [];
+    for r in &ownership {
+        row = clone(r.tokens);
+        if scrub && size(&row) >= 9 {
+            for slot in [4, 6, 8] {
+                if slot >= 1 && slot < size(&row) {
+                    fnm = full::tokens::textAt(&row, slot);
+                    if size(fnm.bytes) > 0 && !HashSet::contains(&fnSet, &fnm) {
+                        row.set(slot - 1, full::tokens::name(""));
+                        row.set(slot, full::tokens::name(""));
+                    };
+                };
+            };
+        };
+        out.push(FullRecord { name: clone(r.name), defId: r.defId, tokens: row });
+    };
     for d in types {
         if !HashSet::contains(&seen, &d.name) {
             seen.insert(clone(d.name));
@@ -665,6 +697,17 @@ fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecor
             tmpl = HashMap::lookup(&byBase, &b, []);
             if size(tmpl) >= 2 {
                 row = clone(tmpl); row.set(1, full::tokens::name(clone(d.name)));
+                if scrub && size(&row) >= 9 {
+                    for slot in [4, 6, 8] {
+                        if slot >= 1 && slot < size(&row) {
+                            fnm = full::tokens::textAt(&row, slot);
+                            if size(fnm.bytes) > 0 && !HashSet::contains(&fnSet, &fnm) {
+                                row.set(slot - 1, full::tokens::name(""));
+                                row.set(slot, full::tokens::name(""));
+                            };
+                        };
+                    };
+                };
                 out.push(FullRecord { name: clone(d.name), defId: 0 - 1, tokens: row });
             } else {
                 row = [

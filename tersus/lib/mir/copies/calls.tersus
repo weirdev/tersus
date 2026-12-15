@@ -4,7 +4,7 @@ import mir::full::read { fieldsEnd };
 import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, name, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import std::core::types { Option };
 import data::defs::defs { defCanonicalName };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, copyFind };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, copyFind, stripRegionsInKeyTy };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
 
@@ -181,11 +181,68 @@ fn copyRoleHelper(program: &FullProgram, role: &String, local: &String) -> Strin
     };
     return found;
 };
+fn stripImplicitRegionCopy(s0: &String) -> String ~ {
+    s = clone(s0);
+    changed = true;
+    while changed [{ }] ~ {
+        changed = false;
+        for pat in ["<$r>", "<ctx>", ", $r", ", ctx"] {
+            at = s.findStr(&pat, 0);
+            if at >= 0 && at + size(pat.bytes) <= size(s.bytes) {
+                s = s.slice(0, at).concat(s.slice(at + size(pat.bytes), size(s.bytes)));
+                changed = true;
+            };
+        };
+        for rpat in [", ?r", "<?r"] {
+            at = s.findStr(&rpat, 0);
+            if at >= 0 && at + size(rpat.bytes) <= size(s.bytes) {
+                end = at + size(rpat.bytes);
+                while end < size(s.bytes) && toInt(get(s.bytes, end)) >= 48 && toInt(get(s.bytes, end)) <= 57 [{ affirm end >= 0; affirm end <= size(s.bytes); }] shrinks size(s.bytes) - end {
+                    end = end + 1;
+                };
+                if rpat = "<?r" && end < size(s.bytes) && get(s.bytes, end) = toByte(62) {
+                    s = s.slice(0, at).concat(s.slice(end + 1, size(s.bytes)));
+                    changed = true;
+                } else if rpat = ", ?r" {
+                    s = s.slice(0, at).concat(s.slice(end, size(s.bytes)));
+                    changed = true;
+                };
+            };
+        };
+    };
+    return s;
+};
+
 fn checkedClone(program: &FullProgram, ty: &List<Token>) -> String ~ {
     owner = "";
     if wordIs(ty, 0, "named") { owner = instanceNameAt(ty, 0); };
     if wordIs(ty, 0, "variant") { owner = variantOwner(program, textAt(ty, 1)); };
-    for row in &program.ownership { if row.name = owner { return textAt(&row.tokens, 6); }; };
+    for row in &program.ownership {
+        if row.name = owner {
+            cl = textAt(&row.tokens, 6);
+            if size(cl.bytes) > 0 { return cl; };
+        };
+    };
+    stripped = stripImplicitRegionCopy(&owner);
+    if stripped != owner {
+        for row in &program.ownership {
+            if row.name = stripped {
+                cl = textAt(&row.tokens, 6);
+                if size(cl.bytes) > 0 { return cl; };
+            };
+        };
+    };
+    if wordIs(ty, 0, "named") {
+        ob = textAt(ty, 1);
+        if ob != owner {
+            for row in &program.ownership {
+                if row.name = ob {
+                    cl = textAt(&row.tokens, 6);
+                    if size(cl.bytes) > 0 { return cl; };
+                };
+            };
+        };
+    };
     return "";
 };
 fn inlineClone(ty: &List<Token>) -> Bool ~ {
@@ -480,7 +537,8 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
     };
     owner = ownerOfType(program, &base);
     if owner != "" {
-        subSpec = substTraitSpec(program, cx, traitName);
+        rawSubSpec = substTraitSpec(program, cx, traitName);
+        subSpec = stripImplicitRegionCopy(&rawSubSpec);
         callee = "<".concat(&owner).concat(" as ").concat(&subSpec).concat(">::").concat(method);
         if functionIndex(program, &callee) < 0 {
             alt = "<".concat(&owner).concat(" as ").concat(&baseTrait).concat(">::").concat(method);
@@ -552,7 +610,8 @@ fn wordType(ty: &List<Token>) -> Bool ~ {
 };
 
 fn unaryNominal(ty: &List<Token>, base: &String) -> Bool ~ {
-    return wordIs(ty, 0, "named") && textAt(ty, 1) = base && numberAt(ty, 2) = 1 && wordIs(ty, 3, "type");
+    argc = numberAt(ty, 2);
+    return wordIs(ty, 0, "named") && textAt(ty, 1) = base && (argc = 1 || argc = 2) && wordIs(ty, 3, "type");
 };
 
 fn boxedArray(program: &FullProgram, ty: &List<Token>) -> List<Token> ~ {
@@ -789,7 +848,9 @@ fn callingWithSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,
             boundSizes.push(textAt(&value, 1));
         };
     };
-    return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, callee, 0 - 1), function: clone(callee), types: tys, sizes: boundSizes }, extras);
+    normTys = [];
+    for t in &tys { normTys.push(stripRegionsInKeyTy(t)); };
+    return namedCopy(cx, CopyKey { defId: HashMap::lookup(&cx.fnDefs, callee, 0 - 1), function: clone(callee), types: normTys, sizes: boundSizes }, extras);
 };
 
 fn matchTy(pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ { return matchBindings([], pat, actual, false); };
@@ -833,9 +894,14 @@ fn matchTuple(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>, si
 
 fn matchNamed(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>, sizes: Bool) -> List<CopyBinding> ~ {
     n = numberAt(pat, 2);
-    if n < 0 || n != numberAt(actual, 2) || textAt(pat, 1) != textAt(actual, 1) { return bs; };
+    na = numberAt(actual, 2);
+    if n < 0 || na < 0 || textAt(pat, 1) != textAt(actual, 1) { return bs; };
+    if n != na {
+        if n + 1 != na && na + 1 != n { return bs; };
+    };
+    limit = if n < na { n } else { na };
     p = 3; a = 3;
-    for i in 0..n {
+    for i in 0..limit {
         pe = argEnd(pat, p); ae = argEnd(actual, a);
         if pe < 0 || ae < 0 { return bs; };
         if wordIs(pat, p, "type") && wordIs(actual, a, "type") { bs = matchBindings(bs, sliceTokens(pat, p + 1, pe), sliceTokens(actual, a + 1, ae), sizes); };

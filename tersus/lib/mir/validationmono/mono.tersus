@@ -1,7 +1,7 @@
 import std::word { toByte, toInt };
 import std::core::types { Option };
 import data::arena::arena { remapNode };
-import data::ast::ast { AstBuiltin, AstNode };
+import data::ast::ast { AstBuiltin, AstName, AstNode };
 import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta, hasMirModelAttr };
 import data::defs::defs { LangItem, defFnIndexMap, defIsModelStruct, defKindFromFnKind, defNameByLangItem, parseRegionAllocCall, registerMonoFnDef };
@@ -697,6 +697,53 @@ fn valNextLocalId(locals: &List<FullRecord>) -> Int ~ {
     return mx;
 };
 
+fn valStripImplicitRegionText(s0: &String) -> String ~ {
+    s = clone(s0);
+    changed = true;
+    while changed [{ }] ~ {
+        changed = false;
+        for pat in ["<$r>", "<ctx>", ", $r", ", ctx"] {
+            at = s.findStr(&pat, 0);
+            if at >= 0 && at + size(pat.bytes) <= size(s.bytes) {
+                s = s.slice(0, at).concat(s.slice(at + size(pat.bytes), size(s.bytes)));
+                changed = true;
+            };
+        };
+    };
+    return s;
+};
+
+fn valStripImplicitRegionTokens(ts: &List<Token>) -> List<Token> ~ {
+    if wordIs(ts, 0, "ghost") && wordIs(ts, 1, "function") { return clone(ts); };
+    hasAny = false;
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        t = get(ts, i);
+        isFnConst = i >= 2 && wordIs(ts, i - 2, "const") && wordIs(ts, i - 1, "fn");
+        isFnDecl = i = 1 && (wordIs(ts, 0, "function") || wordIs(ts, 0, "main"));
+        if t.quoted && !isFnConst && !isFnDecl && (t.text.contains("<ctx>") || t.text.contains("<$r>") || t.text.contains(", ctx") || t.text.contains(", $r")) {
+            hasAny = true;
+        };
+        i = i + 1;
+    };
+    if !hasAny { return clone(ts); };
+    out = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        t = get(ts, i);
+        isFnConst = i >= 2 && wordIs(ts, i - 2, "const") && wordIs(ts, i - 1, "fn");
+        isFnDecl = i = 1 && (wordIs(ts, 0, "function") || wordIs(ts, 0, "main"));
+        if t.quoted && !isFnConst && !isFnDecl && (t.text.contains("<ctx>") || t.text.contains("<$r>") || t.text.contains(", ctx") || t.text.contains(", $r")) {
+            out.push(name(valStripImplicitRegionText(&t.text)));
+        } else {
+            out.push(clone(t));
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
 fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ {
     // Strip region tokens from header & locals and collect type-name renames (e.g. Slab<Int, a> -> Slab<Int>)
     named = namedTypes(monoReturn(&f), 0, collectLocals(&f, []));
@@ -706,10 +753,12 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
         newName = instanceNameAt(&er, 0);
         if newName != b.name { renames = monoBind(renames, clone(b.name), [name(newName)]); };
     };
-    header = monoRenameVariantTokens(eraseRegionTokens(&f.header), &renames);
+    header0 = monoRenameVariantTokens(eraseRegionTokens(&f.header), &renames);
+    header = valStripImplicitRegionTokens(&header0);
     locals = [];
     for d in &f.locals {
-        locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: monoRenameVariantTokens(eraseRegionTokens(&d.tokens), &renames) });
+        lt0 = monoRenameVariantTokens(eraseRegionTokens(&d.tokens), &renames);
+        locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: valStripImplicitRegionTokens(&lt0) });
     };
     nextLid = valNextLocalId(&locals);
     blocks = [];
@@ -717,7 +766,8 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
         newLines = [];
         for line in &b.lines {
             el = eraseRegionTokens(line);
-            l = monoRenameLine(&el, [], &renames);
+            l0 = monoRenameLine(&el, [], &renames);
+            l = valStripImplicitRegionTokens(&l0);
             handled = false;
             if wordIs(&l, 0, "call") && wordIs(&l, 1, "const") && wordIs(&l, 2, "fn") {
                 callee = textAt(&l, 3);
@@ -793,7 +843,15 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     if !any { return p; };
     entry = eraseRegionCallsInFn(&allocTrait, clone(p.entry));
     fs = [];
-    for f in &p.functions { fs.push(eraseRegionCallsInFn(&allocTrait, clone(f))); };
+    seenFnNames = HashSet::new();
+    for f in &p.functions {
+        ef = eraseRegionCallsInFn(&allocTrait, clone(f));
+        fnm = textAt(&ef.header, 1);
+        if !HashSet::contains(&seenFnNames, &fnm) {
+            seenFnNames.insert(fnm);
+            fs.push(ef);
+        };
+    };
     tys = [];
     for d in &p.types {
         et = eraseRegionTokens(&d.tokens);
@@ -831,7 +889,25 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     for gf in &p.ghostFns {
         gfs.push(FullRecord { name: stripLifetimeFromName(&gf.name), defId: gf.defId, tokens: eraseRegionTokens(&gf.tokens) });
     };
-    return completeInstances(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ghostFns: gfs, ..p });
+    arenaOut = [];
+    for nd in &p.arena {
+        if nd is AstNode::Name {
+            nv = (nd as AstNode::Name).value;
+            if nv is AstName::Part {
+                np = nv as AstName::Part;
+                if !np.text.contains(" as ") && !np.text.contains("[") && (np.text.contains("<ctx>") || np.text.contains("<$r>") || np.text.contains(", ctx") || np.text.contains(", $r")) {
+                    arenaOut.push(AstNode::Name { value: AstName::Part { text: valStripImplicitRegionText(&np.text), tail: np.tail } });
+                } else {
+                    arenaOut.push(clone(nd));
+                };
+            } else {
+                arenaOut.push(clone(nd));
+            };
+        } else {
+            arenaOut.push(clone(nd));
+        };
+    };
+    return completeInstances(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ghostFns: gfs, arena: arenaOut, ..p });
 };
 
 fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {

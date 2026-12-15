@@ -14,6 +14,7 @@ import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
 import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, boundCallOf, companionCheckOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, nameOf, renderCopyType, typeBigness, withPackBoundCallDefs };
 import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, DispatchEdge, appendDispatch, copyFind };
+import mir::copies::calls { stripImplicitRegionCopy };
 import mir::copies::transform { transformFunction };
 import mir::copies::finish { finishCopies, usedNames };
 import mir::copies::frame { boxedArraySizeAt, frameRefusal };
@@ -588,20 +589,184 @@ fn bindPackIndexes(indexes: &HashMap<Int, HashMap<String, String>>, types: &List
     };
     return out;
 };
-fn plainCopyBody(fun: FullFunction, params: &List<String>, key: &CopyKey, arena: List<AstNode>) -> CopyBody ~ {
-    bindings = [];
-    for i in 0..size(params) {
-        if i < size(key.types) { bindings.push(CopyBinding { name: clone(get(params, i)), tokens: clone(get(&key.types, i)) }); };
+fn trailingRegionGenericSet(program: &FullProgram) -> HashSet<String> ~ {
+    out = HashSet::new();
+    for g in &program.generics {
+        ts = &g.tokens;
+        n = numberAt(ts, 2);
+        if n > 0 && 3 + 2 * n <= size(ts) {
+            lastP = textAt(ts, 3 + 2 * (n - 1));
+            if wordIs(ts, 4 + 2 * (n - 1), "region") || isRegionParamName(&lastP) {
+                out.insert(clone(g.name));
+            };
+        };
     };
-    return CopyBody { fun: fun, arena: arena, types: bindings, blocks: HashMap::new(), locals: HashMap::new(), spreads: [], error: "" };
+    return out;
+};
+
+fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, Int> ~ {
+    out = HashMap::new();
+    for g in &program.generics {
+        ts = &g.tokens;
+        n = numberAt(ts, 2);
+        if n > 0 && 3 + 2 * n <= size(ts) {
+            lastP = textAt(ts, 3 + 2 * (n - 1));
+            if wordIs(ts, 4 + 2 * (n - 1), "region") || isRegionParamName(&lastP) {
+                out.insert(clone(g.name), n);
+            };
+        };
+    };
+    return out;
+};
+
+fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<String, Int>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(ts, i, "named") && i + 2 < n {
+            nm = textAt(ts, i + 1);
+            argc = numberAt(ts, i + 2);
+            ga = HashMap::lookup(regArity, &nm, 0);
+            if argc >= 0 && ga = argc + 1 {
+                p = i + 3;
+                kept = [];
+                for k in 0..argc {
+                    ae = argEnd(ts, p);
+                    if ae > p && ae <= n {
+                        sl = sliceTokens(ts, p, ae);
+                        sub = bindRegionInCopyTy(&sl, rname, regArity);
+                        kept = appendTokens(kept, &sub);
+                        p = ae;
+                    };
+                };
+                out.push(word("named"));
+                out.push(clone(get(ts, i + 1)));
+                out.push(intToken(ga));
+                out = appendTokens(out, &kept);
+                out.push(word("region"));
+                out.push(word("rparam"));
+                out.push(name(clone(rname)));
+                if p > i && p <= n { i = p; } else { i = i + 1; };
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else if !get(ts, i).quoted && get(ts, i).text = "rsys" {
+            out.push(word("rparam"));
+            out.push(name(clone(rname)));
+            i = i + 1;
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn singleRegionParamOfFn(fun: &FullFunction) -> String ~ {
+    h = &fun.header;
+    i = 0;
+    n = size(h);
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(h, i, "sizeparams") {
+            cnt = numberAt(h, i + 1);
+            if cnt = 1 && i + 2 < n {
+                sn = textAt(h, i + 2);
+                if isRegionParamName(&sn) && size(&sn.bytes) > 1 {
+                    return sn.slice(1, size(&sn.bytes));
+                };
+            };
+            return "";
+        };
+        i = i + 1;
+    };
+    return "";
+};
+
+fn addRegionSizeParamToHeader(header: &List<Token>, rparam: &String) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    n = size(header);
+    done = false;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if !done && wordIs(header, i, "sizeparams") && i + 1 < n {
+            cnt = numberAt(header, i + 1);
+            if cnt >= 0 {
+                out.push(clone(get(header, i)));
+                out.push(intToken(cnt + 1));
+                for k in 0..cnt {
+                    if i + 2 + k < n { out.push(clone(get(header, i + 2 + k))); };
+                };
+                out.push(name(clone(rparam)));
+                done = true;
+                step = 2 + cnt;
+                if step > 0 && i + step <= n { i = i + step; } else { i = i + 1; };
+            } else {
+                out.push(clone(get(header, i)));
+                i = i + 1;
+            };
+        } else {
+            out.push(clone(get(header, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+fn copyTypeHasFnOrClosure(ts: &List<Token>) -> Bool ~ {
+    for t in ts {
+        if !t.quoted && (t.text = "fn" || t.text = "fnc" || t.text = "closure" || t.text = "closuremut") { return true; };
+    };
+    return false;
+};
+
+fn headerHasZeroSizeParams(header: &List<Token>) -> Bool ~ {
+    i = 0;
+    n = size(header);
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(header, i, "sizeparams") { return numberAt(header, i + 1) = 0; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn plainCopyBody(program: &FullProgram, fun: FullFunction, params: &List<String>, key: &CopyKey, arena: List<AstNode>) -> CopyBody ~ {
+    regParam = singleRegionParamOfFn(&fun);
+    synthReg = false;
+    hasFnKey = false;
+    for kt0 in &key.types { if copyTypeHasFnOrClosure(kt0) { hasFnKey = true; }; };
+    if size(&regParam.bytes) = 0 && !hasFnKey && headerHasZeroSizeParams(&fun.header) {
+        regParam = "$r";
+        synthReg = true;
+    };
+    regArity = if size(&regParam.bytes) > 0 { trailingRegionGenericArity(program) } else { HashMap::new() };
+    bindings = [];
+    anyChanged = false;
+    for i in 0..size(params) {
+        if i < size(key.types) {
+            orig = get(&key.types, i);
+            kt = clone(orig);
+            if size(&regParam.bytes) > 0 {
+                kt = bindRegionInCopyTy(&kt, &regParam, &regArity);
+                if kt != orig { anyChanged = true; };
+            };
+            bindings.push(CopyBinding { name: clone(get(params, i)), tokens: kt });
+        };
+    };
+    rpTag = "@$r";
+    funOut = if synthReg && anyChanged {
+        FullFunction { header: addRegionSizeParamToHeader(&fun.header, &rpTag), ..fun }
+    } else { fun };
+    return CopyBody { fun: funOut, arena: arena, types: bindings, blocks: HashMap::new(), locals: HashMap::new(), spreads: [], error: "" };
 };
 fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, fixed: &List<String>, packs: &List<String>, key: &CopyKey, arena: List<AstNode>) -> CopyBody ~ {
     m = size(packs);
-    if m = 0 { return plainCopyBody(fun, fixed, key, arena); };
+    if m = 0 { return plainCopyBody(program, fun, fixed, key, arena); };
     pack = get(packs, 0);
     count = (size(key.types) - size(fixed)) / m;
     expanded = expandPack(&program.defs, bounded, pack, count, fun, arena);
-    body = plainCopyBody(expanded.fun, fixed, key, expanded.arena);
+    body = plainCopyBody(program, expanded.fun, fixed, key, expanded.arena);
     if expanded.error != "" { return CopyBody { error: expanded.error, ..body }; };
     entries = expanded.spreads.entries();
     names = []; for e in &entries { names.push(clone(e.key)); };
@@ -701,7 +866,7 @@ fn copyOne(program: &FullProgram, sources: &CopySources, named: &HashMap<String,
     body = if size(packs) >= 1 {
         packCopyBody(program, bounded, clone(generic), &fixed, &packs, &key, arena)
     } else {
-        plainCopyBody(clone(generic), &params, &key, arena)
+        plainCopyBody(program, clone(generic), &params, &key, arena)
     };
     if body.error != "" { return failedCopyStep(program, body.error); };
     lifted = boundedLifted(bounded); liftedNames = HashMap::new();
@@ -815,8 +980,28 @@ fn stripProjTraitName(ts: &List<Token>) -> List<Token> ~ {
     };
     return out;
 };
+
+fn stripRegionsInCopyTy(ts: &List<Token>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if i + 2 < n && wordIs(ts, i, "rlocal") {
+            out.push(word("rsys"));
+            i = i + 3;
+        } else if i + 1 < n && (wordIs(ts, i, "rparam") || wordIs(ts, i, "rvar") || wordIs(ts, i, "rkind")) {
+            out.push(word("rsys"));
+            i = i + 2;
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
 fn factTypeOccurs(fun: &FullFunction, ty: &List<Token>) -> Bool ~ {
     tyNorm = stripProjTraitName(ty);
+    tyS = stripRegionsInCopyTy(&tyNorm);
     candidates = [monoReturn(fun)];
     for local in &fun.locals {
         at = 4; if wordIs(&local.tokens, 3, "some") { at = 5; };
@@ -828,6 +1013,8 @@ fn factTypeOccurs(fun: &FullFunction, ty: &List<Token>) -> Bool ~ {
             if sameCopyType(ty, &cand) { return true; };
             candNorm = stripProjTraitName(&cand);
             if sameCopyType(&tyNorm, &candNorm) { return true; };
+            candS = stripRegionsInCopyTy(&candNorm);
+            if sameCopyType(&tyS, &candS) { return true; };
         };
     };
     return false;
@@ -848,8 +1035,9 @@ fn copyBodyFacts(program: &FullProgram, sources: &CopySources, cx: &CopyCx, key:
                     if i >= 0 && i < size(program.functions) && factTypeOccurs(get(program.functions, i), &shape) { held = true; };
                 };
                 if !held { return CopiedFacts { rows: [], needs: [], error: "internal compiler error: the checked facts of ".concat(&key.function).concat(" name a type its body does not have") }; };
-                ty = substituteType(&shape, &cx.sizes, &cx.types);
-                ty = normalizeProjType(&ty, &program.assocTypes, 64);
+                ty0 = substituteType(&shape, &cx.sizes, &cx.types);
+                ty1 = normalizeProjType(&ty0, &program.assocTypes, 64);
+                ty = stripRegionsInCopyTy(&ty1);
                 if wordIs(&ty, 0, "named") && copyGround(&ty) {
                     owner = instanceNameAt(&ty, 0);
                     owned = appendTokens([word("owned"), name(clone(owner))], sliceTokens(ts, end, size(*ts)));
@@ -1009,9 +1197,11 @@ fn initCopyBuild(program: &FullProgram, arena: List<AstNode>) -> CopyBuild ~ {
 fn ownershipRowsAgree(existing: &List<Token>, candidate: &List<Token>) -> Bool ~ {
     if size(existing) != 9 || size(candidate) != 9 { return *existing = *candidate; };
     if textAt(existing, 0) != textAt(candidate, 0) || textAt(existing, 1) != textAt(candidate, 1) { return false; };
-    // Drop (3, 4) and Deref (7, 8) must always match exactly.
-    if textAt(existing, 3) != textAt(candidate, 3) || textAt(existing, 4) != textAt(candidate, 4) { return false; };
-    if textAt(existing, 7) != textAt(candidate, 7) || textAt(existing, 8) != textAt(candidate, 8) { return false; };
+    // Drop (3, 4) and Deref (7, 8) must always match up to erased implicit regions.
+    ed4 = textAt(existing, 4); cd4 = textAt(candidate, 4);
+    if textAt(existing, 3) != textAt(candidate, 3) || stripImplicitRegionCopy(&ed4) != stripImplicitRegionCopy(&cd4) { return false; };
+    ed8 = textAt(existing, 8); cd8 = textAt(candidate, 8);
+    if textAt(existing, 7) != textAt(candidate, 7) || stripImplicitRegionCopy(&ed8) != stripImplicitRegionCopy(&cd8) { return false; };
     // Copy (2) and Clone (5, 6) may be unset in a template whose bounds did not prove them.
     ec = textAt(existing, 2);
     cc = textAt(candidate, 2);
@@ -1020,7 +1210,7 @@ fn ownershipRowsAgree(existing: &List<Token>, candidate: &List<Token>) -> Bool ~
     cclP = textAt(candidate, 5);
     eclF = textAt(existing, 6);
     cclF = textAt(candidate, 6);
-    if (eclP != cclP || eclF != cclF) && size(eclF.bytes) > 0 && size(cclF.bytes) > 0 { return false; };
+    if (eclP != cclP || stripImplicitRegionCopy(&eclF) != stripImplicitRegionCopy(&cclF)) && size(eclF.bytes) > 0 && size(cclF.bytes) > 0 { return false; };
     return true;
 };
 

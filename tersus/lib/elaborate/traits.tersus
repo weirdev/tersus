@@ -92,11 +92,28 @@ fn implFunctionPart(name: &String) -> String ~ {
     return name.slice(at + 3, n);
 };
 
+fn stripImplicitRegionSuffix(s: String) -> String ~ {
+    out = s;
+    for pat in [", ctx>", ", $r>", "<ctx>", "<$r>"] {
+        rep = if pat.startsWith(",") { ">" } else { "" };
+        at = out.findStr(&pat, 0);
+        while at >= 0 [{ }] ~ {
+            if at + size(&pat.bytes) <= size(&out.bytes) {
+                out = catStrings(catStrings(out.slice(0, at), clone(rep)), out.slice(at + size(&pat.bytes), size(&out.bytes)));
+                at = out.findStr(&pat, 0);
+            } else {
+                at = 0 - 1;
+            };
+        };
+    };
+    return out;
+};
+
 fn traitSpecOf(st: &St, tname: &String, traitArgs: &List<Int>) -> String ~ {
     if size(tname.bytes) = 0 || size(traitArgs) = 0 || fnTraitKindOf(st, tname) is Option::Some { return clone(tname); };
     parts = [];
     for a in traitArgs {
-        if isSize(st, a) { parts.push(sizeText(st, a, false)); } else { parts.push(typeNameText(st, a, false)); };
+        if isSize(st, a) { parts.push(sizeText(st, a, false)); } else { parts.push(stripImplicitRegionSuffix(typeNameText(st, a, false))); };
     };
     return catStrings(catStrings(catStrings(clone(tname), "<"), joinWith(&parts, ", ")), ">");
 };
@@ -191,14 +208,30 @@ fn substTraitArgs(st: St, params: &List<String>, args: &List<Int>, t: Int) -> St
     return substitute(st, t, &noSizeNames, &noSizes, &names, &given);
 };
 
+fn hasNonRegionSize(ss: &List<String>) -> Bool ~ {
+    for s in ss { if !isRegionParamName(s) { return true; }; };
+    return false;
+};
+
 // The type as it is written, its unknowns not looked up: Haskell's == on types
 fn rawSame(st: &St, a: Int, b: Int) -> Bool ~ {
     x = tyAt(st, a);
     y = tyAt(st, b);
-    if x.kind != y.kind || x.name != y.name || x.n != y.n || x.flag != y.flag || size(x.args) != size(y.args) { return false; };
+    if isRegion(st, a) && isRegion(st, b) {
+        if x.kind = 31 && y.kind = 31 && (x.name = "ctx" || x.name = "$r") && (y.name = "ctx" || y.name = "$r") { return true; };
+        if (x.kind = 30 && y.kind = 31 && (y.name = "ctx" || y.name = "$r")) || (y.kind = 30 && x.kind = 31 && (x.name = "ctx" || x.name = "$r")) { return true; };
+    };
+    if x.kind != y.kind || x.name != y.name || x.n != y.n || x.flag != y.flag { return false; };
     if x.sizes != y.sizes || x.types != y.types { return false; };
+    nx = size(x.args);
+    ny = size(y.args);
+    if nx != ny {
+        if x.kind = 4 && nx + 1 = ny && isRegion(st, get(y.args, nx)) { ny = nx; }
+        else if x.kind = 4 && ny + 1 = nx && isRegion(st, get(x.args, ny)) { nx = ny; }
+        else { return false; };
+    };
     i = 0;
-    while i < size(x.args) [{ affirm i >= 0; affirm size(x.args) = size(y.args); }] ~ {
+    while i < nx [{ affirm i >= 0; affirm nx <= size(x.args); affirm nx <= size(y.args); }] ~ {
         if !rawSame(st, get(x.args, i), get(y.args, i)) { return false; };
         i = i + 1;
     };
@@ -1868,6 +1901,7 @@ fn closureCapMoved(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
                             } else if HashMap::contains(&st.fns, &fname) {
                                 ft = HashMap::lookup(&st.fns, &fname, 0 - 1);
                                 fx = tyAt(&st, ft);
+                                if fx.kind = 13 && size(&fx.args) > 0 { fx = tyAt(&st, nth(&fx.args, 0)); };
                                 if fx.kind = 14 && ai < size(fx.args) - 1 && kindOf(&st, get(fx.args, ai)) != 10 && kindOf(&st, get(fx.args, ai)) != 11 { return true; };
                             };
                         };
@@ -2480,7 +2514,13 @@ fn closureAbsorb(st: St, stmt: Int) -> St ~ {
     outerTes = clone(st.tes);
     outerCurrent = clone(st.current);
     outerNames = clone(st.names);
+    outerAbsorbReg = st.currentRegion;
+    if st.currentRegion < 0 {
+        st = rSystem(st);
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = checkItem(st, true, stmt);
+    st = St { currentRegion: outerAbsorbReg, ..st };
     if st.status != 0 { return st; };
     genOut = clone(st.genericOut);
     genTypes = clone(st.genericTypes);
@@ -2492,10 +2532,16 @@ fn closureAbsorb(st: St, stmt: Int) -> St ~ {
 fn boxedNamedThunk(st: St, name: &String, mode: Int) -> St ~ {
     rec = directFnArgRecord(&st, name);
     if !rec.ok || st.defChecking { return typeError(st, "boxing a named function needs its concrete declaration"); };
+    outerBoxReg = st.currentRegion;
+    if st.currentRegion < 0 {
+        st = rSystem(st);
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = fnSigOf(st, rec.ps, rec.sig);
+    st = St { currentRegion: outerBoxReg, ..st };
     if st.status != 0 { return st; };
     sig = clone(st.fnSig);
-    if size(sig.sizes) > 0 || size(sig.types) > 0 || size(sig.froms) > 0 || size(sig.writes) > 0 { return typeError(st, "unsupported boxed closure function signature"); };
+    if hasNonRegionSize(&sig.sizes) || size(sig.types) > 0 || size(sig.froms) > 0 || size(sig.writes) > 0 { return typeError(st, "unsupported boxed closure function signature"); };
     st = simpleTy(st, 0);
     capParamTy = st.ty;
     if mode = 0 { st = wrapTy(st, 10, capParamTy); capParamTy = st.ty; }
@@ -2685,17 +2731,23 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     if !HashMap::contains(&st.fns, &bodyName) { return St { ok: false, ..st }; };
     rec = namedFnRecord(&st, &bodyName);
     if !rec.ok { return St { ok: false, ..st }; };
+    outerMakeReg = st.currentRegion;
+    if st.currentRegion < 0 {
+        st = rSystem(st);
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = fnSigOf(st, rec.ps, rec.sig);
-    if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
+    if st.status != 0 { return St { ok: false, status: 0, msg: "", currentRegion: outerMakeReg, ..st }; };
     bodyFs = clone(st.fnSig);
     traitFnsList = HashMap::lookup(&st.traitFns, &b.n, []);
     tfAt = traitFnNamed(&st, &traitFnsList, "call");
-    if tfAt < 0 { return St { ok: false, ..st }; };
+    if tfAt < 0 { return St { ok: false, currentRegion: outerMakeReg, ..st }; };
     tf = traitFnOf(&st, tfAt);
     traitParams = HashMap::lookup(&st.traitParams, &b.n, []);
     st = fnSigOf(st, tf.ps, tf.sig);
-    if st.status != 0 { return St { ok: false, status: 0, msg: "", ..st }; };
+    if st.status != 0 { return St { ok: false, status: 0, msg: "", currentRegion: outerMakeReg, ..st }; };
     callFs = clone(st.fnSig);
+    st = St { currentRegion: outerMakeReg, ..st };
     if size(bodyFs.ptys) != size(callFs.ptys) { return St { ok: false, ..st }; };
     st = ctorInfo(st, structName);
     emptyCaps = size(&st.ctor.names) = 0;
@@ -2950,24 +3002,31 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     rec = nativeFn(&st.nodes, v);
     if !rec.ok { return notModelled(st, "a closure the data does not give"); };
     isMove = closureMarker(&st, rec.exports, "$move");
+    outerClosReg = st.currentRegion;
+    if st.currentRegion < 0 {
+        st = rSystem(st);
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = fnSigOf(st, rec.ps, rec.sig);
-    if st.status != 0 { return st; };
+    if st.status != 0 { return St { currentRegion: outerClosReg, ..st }; };
     fs0 = clone(st.fnSig);
     callFs = FnSig { params: [], ptys: [], rty: 0 - 1, sizes: [], types: [], writes: [], froms: [] };
     traitParams = [];
     if hasBound {
         traitFnsList = HashMap::lookup(&st.traitFns, &b.n, []);
         tfAt = traitFnNamed(&st, &traitFnsList, "call");
-        if tfAt < 0 { return typeError(st, catStrings("unknown trait ", clone(b.n))); };
+        if tfAt < 0 { return typeError(St { currentRegion: outerClosReg, ..st }, catStrings("unknown trait ", clone(b.n))); };
         tf = traitFnOf(&st, tfAt);
         traitParams = HashMap::lookup(&st.traitParams, &b.n, []);
         st = fnSigOf(st, tf.ps, tf.sig);
-        if st.status != 0 { return st; };
+        if st.status != 0 { return St { currentRegion: outerClosReg, ..st }; };
         callFs = clone(st.fnSig);
         if size(callFs.ptys) != size(fs0.ptys) + 1 {
-            return typeError(st, catStrings(catStrings(catStrings(catStrings("this closure takes ", intText(size(fs0.ptys))), " arguments, but "), fnTraitDisplay(&st, &b.n)), catStrings(" takes ", intText(size(callFs.ptys) - 1))));
+            disp = fnTraitDisplay(&st, &b.n);
+            return typeError(St { currentRegion: outerClosReg, ..st }, catStrings(catStrings(catStrings(catStrings("this closure takes ", intText(size(fs0.ptys))), " arguments, but "), disp), catStrings(" takes ", intText(size(callFs.ptys) - 1))));
         };
     };
+    st = St { currentRegion: outerClosReg, ..st };
     // the parameter and result types the bound gives, where the closure leaves them out
     ptys = [];
     i = 0;
@@ -3282,7 +3341,13 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     outerTes2 = clone(st.tes);
     outerCurrent2 = clone(st.current);
     outerNames2 = clone(st.names);
+    outerBodyReg = st.currentRegion;
+    if st.currentRegion < 0 {
+        st = rSystem(st);
+        st = St { currentRegion: st.ty, ..st };
+    };
     st = checkItem(st, true, bodyStmt);
+    st = St { currentRegion: outerBodyReg, ..st };
     if st.status != 0 { return st; };
     checkedAssign = st.te.node;
     checkerFs = clone(st.fnSig);
@@ -3465,8 +3530,9 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     if x.kind != 14 { return typeError(st, catStrings(clone(name), " is not a function")); };
     pts = argsOfFn(&x);
     result = nth(&x.args, size(x.args) - 1);
-    if size(pts) - realSizeCount(&tm.sizes) != size(inferred) {
-        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - realSizeCount(&tm.sizes))), " arguments, got "), intText(size(inferred))));
+    nRealTmSz = realSizeCount(&tm.sizes);
+    if size(pts) - nRealTmSz != size(inferred) {
+        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - nRealTmSz)), " arguments, got "), intText(size(inferred))));
     };
     st = wrapFnArgs(st, &tm, &pts, inferred);
     if st.status != 0 { return st; };
@@ -4001,7 +4067,9 @@ fn boundedSizes(st: St, name: &String, tm: &Template, sizeVars: &List<Int>) -> S
     while i < size(tm.sizes) && i < size(sizeVars) [{ affirm i >= 0; }] ~ {
         n = get(tm.sizes, i);
         inBound = false;
-        for b in &tm.bounds { for t in &b.ts { if mentionsSize(&st, t, &n) { inBound = true; }; }; };
+        if !isRegionParamName(&n) {
+            for b in &tm.bounds { for t in &b.ts { if mentionsSize(&st, t, &n) { inBound = true; }; }; };
+        };
         if inBound {
             sz = resolve(&st, get(sizeVars, i));
             if kindOf(&st, sz) != 20 && !(st.defChecking && kindOf(&st, sz) = 22) { return typeError(st, catStrings(catStrings(catStrings(catStrings("the size ", clone(n)), " in a bound of "), clone(name)), " cannot be worked out from its arguments")); };
@@ -4402,6 +4470,8 @@ fn sameArgShape(st: &St, pt: Int, at: Int) -> Bool ~ {
             aa = get(&ax.args, i);
             if isSize(st, pa) && isSize(st, aa) {
                 if !sameSizeShape(st, pa, aa) { return false; };
+            } else if isRegion(st, pa) && isRegion(st, aa) {
+                // regions do not distinguish overloaded trait impls
             } else if !isSize(st, pa) && !isSize(st, aa) {
                 if !sameArgShape(st, resolve(st, pa), resolve(st, aa)) { return false; };
             };
@@ -4415,6 +4485,7 @@ fn candidateFitsArgs(st: &St, name: &String, argTys: &List<Int>) -> Bool ~ {
     if HashMap::contains(&st.fns, name) {
         ft = HashMap::lookup(&st.fns, name, 0 - 1);
         fx = tyAt(st, ft);
+        if fx.kind = 13 && size(&fx.args) > 0 { fx = tyAt(st, nth(&fx.args, 0)); };
         if fx.kind != 14 { return false; };
         if size(&fx.args) != size(argTys) + 1 { return false; };
         for i in 0..size(argTys) {
@@ -4755,7 +4826,11 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
                         hv = st.ty;
                         st = zonk(st, get(wantedArgs, wi));
                         wv = st.ty;
-                        if kindOf(&st, wv) != 15 && kindOf(&st, hv) != 15 && !sameTy(&st, hv, wv) { allMatch = false; };
+                        if kindOf(&st, wv) != 15 && kindOf(&st, hv) != 15 && !sameTy(&st, hv, wv) {
+                            st = St { ignoreRegions: true, ..st };
+                            if !sameTy(&st, hv, wv) { allMatch = false; };
+                            st = St { ignoreRegions: false, ..st };
+                        };
                         wi = wi + 1;
                     };
                     if allMatch { return St { ok: true, te: TE { node: 0 - 1, types: found }, names: [clone(spec)], ..st }; };
@@ -4891,7 +4966,13 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
         return St { ok: true, te: TE { node: 0 - 1, types: givenTypes }, names: [], tes: [], ..st };
     };
     selfArgs = clone(sx.args);
-    if size(selfArgs) != size(args) { return St { ok: false, ..st }; };
+    nSelf = size(selfArgs);
+    nGiven = size(args);
+    if nSelf != nGiven {
+        okDiff = (nSelf + 1 = nGiven && isRegion(st, get(args, nSelf)))
+            || (nGiven + 1 = nSelf && isRegion(st, get(&selfArgs, nGiven)));
+        if !okDiff { return St { ok: false, ..st }; };
+    };
     sizeNames = [];
     sizeVals = [];
     typeNames = [];
@@ -4916,7 +4997,7 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
             if px.kind = 31 {
                 sizeNames = concatFront([catStrings("@", clone(px.name))], sizeNames);
                 sizeVals = concatInts([a], sizeVals);
-            } else if !rawSame(st, p, a) {
+            } else if px.kind != 30 && px.kind != 33 && !rawSame(st, p, a) {
                 return St { ok: false, ..st };
             };
         } else if isLifetime(st, p) {
@@ -5070,7 +5151,28 @@ fn selfOf(st: St, typeName: &String, selfInput: Int) -> St ~ {
         if typeName = "Int" { st = simpleTy(st, 0); } else {
             if typeName = "Byte" { st = simpleTy(st, 1); } else {
                 if typeName = "Bool" { st = simpleTy(st, 2); } else {
-                    if isWordTypeName(typeName) { st = wordTyOfName(st, typeName); } else { st = withTy(st, selfInput); };
+                    if isWordTypeName(typeName) { st = wordTyOfName(st, typeName); } else if x.kind = 4 && HashMap::contains(&st.generics, &x.name) {
+                        gSelf = HashMap::lookup(&st.generics, &x.name, noGeneric());
+                        gn = size(&gSelf.params);
+                        xn = size(&x.args);
+                        if xn + 1 = gn {
+                            pSelfL = get(&gSelf.params, xn);
+                            if isRegionParamName(&pSelfL) {
+                                st = rParam(st, "$r");
+                                sArgs = clone(x.args); sArgs.push(st.ty);
+                                st = namedTy(st, clone(x.name), sArgs);
+                            } else { st = withTy(st, selfInput); };
+                        } else if xn = gn && xn > 0 {
+                            pSelfL2 = get(&gSelf.params, xn - 1);
+                            if isRegionParamName(&pSelfL2) && kindOf(&st, get(&x.args, xn - 1)) = 30 && HashSet::contains(&st.implicitRegions, &x.name) {
+                                st = rParam(st, "$r");
+                                sArgs = clone(x.args); sArgs.set(xn - 1, st.ty);
+                                st = namedTy(st, clone(x.name), sArgs);
+                            } else { st = withTy(st, selfInput); };
+                        } else {
+                            st = withTy(st, selfInput);
+                        };
+                    } else { st = withTy(st, selfInput); };
                 };
             };
         };
@@ -5082,9 +5184,27 @@ fn selfOf(st: St, typeName: &String, selfInput: Int) -> St ~ {
 // anything was replaced
 fn implFnSig(st: St, v: Int, selfName: &String, selfType: Int) -> St ~ {
     value = nativeFn(&st.nodes, v);
+    selfReg = 0 - 1;
+    selfRegName = "";
+    sx = tyAt(st, resolve(st, selfType));
+    if sx.kind = 4 && size(sx.args) > 0 {
+        lastA = get(&sx.args, size(sx.args) - 1);
+        if isRegion(st, lastA) {
+            selfReg = resolve(st, lastA);
+            srx = tyAt(st, selfReg);
+            if srx.kind = 31 { selfRegName = catStrings("@", &srx.name); };
+        };
+    };
+    outerImplFnReg = st.currentRegion;
+    if selfReg >= 0 { st = St { currentRegion: selfReg, ..st }; };
     st = fnSigOf(st, value.ps, value.sig);
+    st = St { currentRegion: outerImplFnReg, ..st };
     fs = clone(st.fnSig);
-    changed = false;
+    sizes = clone(fs.sizes);
+    if size(selfRegName.bytes) > 0 && indexIn(&sizes, &selfRegName) < 0 {
+        sizes.push(selfRegName);
+    };
+    changed = size(&sizes) != size(&fs.sizes);
     ptys = [];
     for p in &fs.ptys {
         st = substSelfAs(st, selfName, selfType, p);
@@ -5093,7 +5213,7 @@ fn implFnSig(st: St, v: Int, selfName: &String, selfType: Int) -> St ~ {
     };
     st = substSelfAs(st, selfName, selfType, fs.rty);
     if st.ty != fs.rty { changed = true; };
-    return St { fnSig: FnSig { ptys: ptys, rty: st.ty, ..fs }, ok: changed, ..st };
+    return St { fnSig: FnSig { ptys: ptys, rty: st.ty, sizes: sizes, ..fs }, ok: changed, ..st };
 };
 
 fn isMayDiverge(st: &St, term: Int) -> Bool ~ {
@@ -5689,12 +5809,21 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
     if size(extra) > 0 { return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(here), " has a function "), clone(get(extra, 0))), ", which "), catStrings(clone(tname), " does not declare"))); };
     missing = listMinus(&wantedReq, &definedNames);
     if size(missing) > 0 { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), clone(get(missing, 0)))); };
+    selfRegTy = 0 - 1;
+    stx = tyAt(st, resolve(st, selfType));
+    if stx.kind = 4 && size(stx.args) > 0 {
+        la = get(&stx.args, size(stx.args) - 1);
+        if isRegion(st, la) { selfRegTy = resolve(st, la); };
+    };
     for f in required {
         tf = traitFnOf(st, f);
         fname = nameText(&st.nodes, tf.n);
         at = indexIn(&definedNames, &fname);
         if at >= 0 && at < size(defined) {
+        outerTrReg = st.currentRegion;
+        if selfRegTy >= 0 { st = St { currentRegion: selfRegTy, ..st }; };
         st = fnSigOf(st, tf.ps, tf.sig);
+        st = St { currentRegion: outerTrReg, ..st };
         fs = clone(st.fnSig);
         expected = [];
         for p in &fs.ptys {
@@ -6315,7 +6444,7 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 };
                 asyncStructM = 0 - 1;
                 if isAsyncM {
-                    if size(fs.sizes) > 0 || size(fs.types) > 0 {
+                    if hasNonRegionSize(&fs.sizes) || size(fs.types) > 0 {
                         st = emit(st, AstNode::Bounds { value: AstBounds::End });
                         emptyBsM = st.nid;
                         noBsM = [];
@@ -6483,8 +6612,10 @@ fn rewrittenSignature(st: St, sigNode: Int, fs: &FnSig) -> St ~ {
     tsNode = st.nid;
     st = emitType(st, fs.rty);
     retNode = st.nid;
+    st = emitNames(st, &fs.sizes);
+    ssNode = st.nid;
     sig = signatureOf(&st.nodes, sigNode);
-    return emit(st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: sig.ss, ps: sig.ps, ws: sig.ws, fs: sig.fs } });
+    return emit(st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: sig.ps, ws: sig.ws, fs: sig.fs } });
 };
 
 fn concatWhereNodes(st: St, a: Int, b: Int) -> St ~ {

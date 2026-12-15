@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstEntries, AstEntry, AstInterface, AstNode, AstStatement, AstExpression, AstProgram };
-import data::codec::codec { catStrings };
+import data::codec::codec { catStrings, isRegionParamName };
 import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName, wireOwnershipRole };
 import data::reader::reader { entryKey, transportNames };
 import elaborate::check { readAstAttrs, stmtOf, mentionsParameter };
@@ -8,7 +8,8 @@ import elaborate::core { baseNameOf, isBoxTy };
 import elaborate::out { emit, emitName, emitNames, quotedName, typeTokenText };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::builtins { substitute };
-import elaborate::state { beginTry, endTry, undoTry, DeclAttr, GenericCall, St, TE, Ty, Way, addTy, argAt, firstText, indexIn, intText, isSize, joinWith, kindOf, listTy, namedTy, notModelled, nth, rawInstanceName, protocolIs, protocolName, resolve, simpleTy, tyAt, typeError, zonk };
+import elaborate::state { beginTry, endTry, undoTry, DeclAttr, GenericCall, St, TE, Ty, Way, addTy, argAt, firstText, indexIn, intText, isSize, joinWith, kindOf, listTy, namedTy, notModelled, nth, rawInstanceName, protocolIs, protocolName, resolve, simpleTy, tyAt, typeError, zonk, rSystem, noGeneric };
+import elaborate::expr { providerHelper };
 import elaborate::traits { emptyTemplate, implFunctionName, implSpecsOf, pairKey, sortTexts, templateCall, traitArguments, unknownIn };
 
 fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -> St ~ {
@@ -262,7 +263,7 @@ fn wireFactRoles(st: St, copyProvider: String, dropProvider: String, cloneProvid
 // (a size no use decided is kept by the lowering as it is, which the type's facts can name)
 fn wireDeferred(st: &St, t: Int) -> Bool ~ {
     ty = tyAt(st, resolve(st, t));
-    if ty.kind = 12 || ty.kind = 15 || ty.kind = 22 { return true; };
+    if ty.kind = 12 || ty.kind = 15 || ty.kind = 22 || ty.kind = 31 || ty.kind = 32 || ty.kind = 33 { return true; };
     for a in &ty.args { if wireDeferred(st, a) { return true; }; };
     return false;
 };
@@ -279,6 +280,7 @@ fn wireDefaulted(st: St, t: Int) -> St ~ {
     r = resolve(&st, t);
     ty = tyAt(&st, r);
     if ty.kind = 15 { return simpleTy(st, 0); };
+    if ty.kind = 31 || ty.kind = 32 || ty.kind = 33 { return rSystem(st); };
     if size(ty.args) = 0 { return St { ty: r, ..st }; };
     args = [];
     for a in &ty.args {
@@ -320,6 +322,20 @@ fn wireComplete(st: St) -> St ~ {
         // (the facts are of declared types: the language's own, an array among them, have none)
         // (a generic's name alone is its declaration, whose row is its candidate impls, not an instance's selection)
         if ty.kind = 4 && !wireDeferred(&st, t) && wireDeclared(&st, &ty.name) && !(size(ty.args) = 0 && st.generics.contains(&ty.name)) {
+            if st.generics.contains(&ty.name) {
+                gw = HashMap::lookup(&st.generics, &ty.name, noGeneric());
+                if size(ty.args) + 1 = size(gw.params) {
+                    pLastW = get(&gw.params, size(ty.args));
+                    if isRegionParamName(&pLastW) {
+                        st = rSystem(st);
+                        paddedArgs = clone(ty.args);
+                        paddedArgs.push(st.ty);
+                        st = addTy(st, Ty { args: paddedArgs, ..ty });
+                        t = st.ty;
+                        ty = tyAt(&st, t);
+                    };
+                };
+            };
             owner = rawInstanceName(&st, t);
             if !seen.contains(&owner) && !checked.contains(&owner) {
                 seen.insert(clone(owner));
@@ -374,9 +390,33 @@ fn wireInstantiations(st: St) -> St ~ {
                     // (a frame is of sizes that are known numbers: a copy is made of nothing else)
                     known = true;
                     q = 0;
-                    for v in &values { if q < size(c.sizeNames) && kindOf(&st, resolve(&st, v)) != 20 { known = false; }; q = q + 1; };
+                    for v in &values {
+                        if q >= 0 && q < size(c.sizeNames) {
+                            snm = get(&c.sizeNames, q);
+                            if !isRegionParamName(&snm) && kindOf(&st, resolve(&st, v)) != 20 { known = false; };
+                        };
+                        q = q + 1;
+                    };
                     // (a frame names a function this unit declares at its top, whose body it has: genericBodies)
-                    if known && !st.templates.contains(&c.callee) { st = wireFrame(st, &c.callee, &values, size(c.sizeNames), &texts); };
+                    if known && !st.templates.contains(&c.callee) {
+                        frameVals = [];
+                        frameTexts = [];
+                        frameSizeCount = 0;
+                        fq = 0;
+                        for v in &values {
+                            skipReg = false;
+                            if fq >= 0 && fq < size(c.sizeNames) {
+                                fsnm = get(&c.sizeNames, fq);
+                                if isRegionParamName(&fsnm) { skipReg = true; } else { frameSizeCount = frameSizeCount + 1; };
+                            };
+                            if !skipReg {
+                                frameVals.push(v);
+                                if fq >= 0 && fq < size(&texts) { frameTexts.push(clone(get(&texts, fq))); };
+                            };
+                            fq = fq + 1;
+                        };
+                        if size(&frameVals) > 0 { st = wireFrame(st, &c.callee, &frameVals, frameSizeCount, &frameTexts); };
+                    };
                     sizes = [];
                     types = [];
                     j = 0;
