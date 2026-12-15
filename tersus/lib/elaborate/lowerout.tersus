@@ -1,4 +1,6 @@
+import std::alloc { Arena };
 import data::arena::arena { reorderArena };
+import data::ast::ast { printAst };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnMeta, Span, fnMetaLine, localKindWord, mirModelAttr };
 import data::defs::defs { DefKind, DefEntry, FnTraitKind, defKindTag, defKindFromFnKind, defKindIsType, defKindIsFn, defLine, langItemFromMirAttrs, splitDefPath };
@@ -20,22 +22,28 @@ struct MirOut { pub ok: Bool, pub msg: String, pub lines: List<String>, pub payl
 
 fn noMir(msg: String) -> MirOut ~ { return MirOut { ok: false, msg: msg, lines: [], payload: AstProgram { stage: "mir", nodes: [], root: 0 } }; };
 
-// The lowering of an accepted module (its elaborated program, out) against the interfaces it is lowered with, in their
-// order
-fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> MirOut ~ {
+struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int> };
+
+fn noLoweredUnit(msg: String) -> LoweredUnit ~ {
+    return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, ""), baseNodes: [], declared: [], nested: [], assumes: [] };
+};
+
+// Prepare a lowered unit on System (long-lived LowSt + node arena); MIR text formatting and
+// payload reordering then run in the caller's active region via writeLoweredOutputInCtx.
+fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
     problem = arenasProblem(out, ifaces, table);
-    if size(problem.bytes) > 0 { return noMir(lwCat("Lowering: ", &problem)); };
+    if size(problem.bytes) > 0 { return noLoweredUnit(lwCat("Lowering: ", &problem)); };
     src = joinArena(out, ifaces, table);
     root = nodeIn(&src.nodes, out.root);
-    if !(root is AstNode::Elaborated) { return noMir("Lowering: the elaborated program is not one"); };
+    if !(root is AstNode::Elaborated) { return noLoweredUnit("Lowering: the elaborated program is not one"); };
     e = (root as AstNode::Elaborated).value;
     stmts = listItems(&src.nodes, e.statements);
     ls = newLowSt(size(src.nodes), clone(unitKey));
     ls = LowSt { unitMeta: clone(unitMeta), ..ls };
-    for e in HashMap::entries(&ls.unitMeta.declAttrs) {
-        mt = mirModelAttr(&e.value);
+    for de in HashMap::entries(&ls.unitMeta.declAttrs) {
+        mt = mirModelAttr(&de.value);
         if size(&mt.bytes) > 0 && mt != "sequence" && mt != "box" {
-            ls.modelFns.insert(mt, clone(e.key));
+            ls.modelFns.insert(mt, clone(de.key));
         };
     };
     if size(storage) >= 3 { ls = LowSt { listName: clone(get(storage, 0)), boxName: clone(get(storage, 1)), copyName: clone(get(storage, 2)), ..ls }; };
@@ -55,9 +63,9 @@ fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, st
     ls = seedBuiltins(ls, &src, table);
     ls = seedModule(ls, &src, &stmts, ifaces);
     ls = lowerProgram(ls, &src.nodes, &stmts, storage);
-    if !ls.ok { return noMir(clone(ls.msg)); };
+    if !ls.ok { return noLoweredUnit(clone(ls.msg)); };
     ls = lowerCoroutines(ls, &src.nodes, &stmts, storage);
-    if !ls.ok { return noMir(clone(ls.msg)); };
+    if !ls.ok { return noLoweredUnit(clone(ls.msg)); };
     declared = topNames(&src.nodes, &stmts, HashSet::new());
     declared = lwDefinedNames(&src.nodes, &stmts, declared);
     for fnKey in functionNames(&ls) { declared.insert(clone(fnKey)); };
@@ -70,15 +78,142 @@ fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, st
         stmt = stmtAt(&src.nodes, s);
         if !(stmt is AstStatement::StructDef) && !(stmt is AstStatement::EnumDef) && !(stmt is AstStatement::GenericEnumDef) && !(stmt is AstStatement::TraitDef) { nested = lwDeclaredNames(&src.nodes, [s], nested); };
     };
-    assumes = assumesIn(&src.nodes, &stmts, []);
-    // (the types a generic function is copied at, through the calls that reach it: the copier keeps their facts' functions)
+    assumesRaw = assumesIn(&src.nodes, &stmts, []);
+    assumes = [];
+    for a in &assumesRaw {
+        if a >= 0 {
+            assumes.push(a);
+        } else {
+            ls = addNode(ls, AstNode::Statement { value: AstStatement::Return { e: 0 - 1 - a } });
+            assumes.push(ls.id);
+        };
+    };
     i = 0;
     while i + 1 < size(ordinaryFrames) [{ affirm i >= 0; }] shrinks size(ordinaryFrames) - i {
         frame = clone(get(ordinaryFrames, i));
         ls.instances.insertIfAbsent(frame, clone(get(ordinaryFrames, i + 1)));
         i = i + 2;
     };
-    return writeLowered(ls, &src, setTexts(&declared), setTexts(&nested), assumes, templateFacts, storage);
+    baseNodes = clone(src.nodes);
+    for node in &ls.pn { baseNodes.push(clone(node)); };
+    return LoweredUnit { ok: true, msg: "", ls: ls, baseNodes: baseNodes, declared: setTexts(&declared), nested: setTexts(&nested), assumes: assumes };
+};
+
+// The lowering of an accepted module (its elaborated program, out) against the interfaces it is lowered with, in their
+// order
+fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> MirOut ~ {
+    u = lowerUnitReady(out, ifaces, table, storage, unitKey, ordinaryFrames, unitMeta);
+    if !u.ok { return noMir(clone(u.msg)); };
+    return writeLoweredOutputInCtx(&u.ls, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts, storage);
+};
+
+fn writeLoweredOutputInCtx(ls: &LowSt, baseNodes: &List<AstNode>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, templateFacts: &List<String>, storage: &List<String>) -> MirOut ~ {
+    names = functionNames(ls);
+    all = clone(names); all.push("");
+    shared = sharedOf(ls, &all);
+    ud = buildUnitDefs(ls, &names, storage);
+    o = Out { lines: ["tersus-mir 3"], payloads: [], bad: false };
+    if size(&ud.defs) > 0 {
+        o = outLine(o, lwSp("defs", intText(size(&ud.defs))));
+        for d in &ud.defs { o = outLine(o, defLine(d)); };
+    };
+    for n in lwSort(keysOf(&ls.types)) { o = outLine(o, typeLine(ls, &n)); };
+    for n in lwSort(genericKeys(ls)) { o = outLine(o, genericLine(ls, &n)); };
+    for n in lwSort(invariantKeys(ls)) {
+        o = outLine(o, lwSp(lwSp("invariant", quote(&n)), nextPayload(&o)));
+        o = payloadRef(o, HashMap::lookup(&ls.invariants, &n, 0 - 1));
+    };
+    for n in lwSort(boundedKeys(ls)) {
+        b = lwBoundedOf(ls, &n);
+        line = lwSp(lwSp(lwSp(lwSp(lwSp("bounded", quote(&n)), countedNames(&b.sizes)), countedNames(&b.copyParams)), countedNames(&b.lifted)), intText(size(b.packLoops)));
+        for l in &b.packLoops { line = lwSp(line, packLoopText(l)); };
+        o = outLine(o, line);
+    };
+    i = 0;
+    while i + 9 <= size(templateFacts) [{ affirm i >= 0; }] shrinks size(templateFacts) - i {
+        name = get(templateFacts, i);
+        owner = get(templateFacts, i + 1);
+        line = lwCat(lwSp("boundedfacts", quote(&name)), &owner);
+        for k in 2..9 {
+            v = get(templateFacts, i + k);
+            line = lwSp(line, quote(&v));
+        };
+        o = outLine(o, line);
+        i = i + 9;
+    };
+    for n in lwSort(instanceKeys(ls)) { o = outLine(o, lwSp(lwSp("instance", quote(&n)), HashMap::lookup(&ls.instances, &n, noText()))); };
+    for n in lwSort(setTexts(&ls.ghostTypes)) { o = outLine(o, lwSp("ghosttype", quote(&n))); };
+    for n in lwSort(setTexts(&ls.ghostFns)) { o = outLine(o, lwSp("ghostfn", quote(&n))); };
+    for al in &ls.unitMeta.assocTypeLines { o = outLine(o, clone(al)); };
+    for c in &shared.order { o = outLine(o, sharedLine(ls, c)); };
+    for name in &names {
+        if HashMap::contains(&ls.functions, name) {
+            fref = HashMap::lookupRef(&ls.functions, name);
+            fd = HashMap::lookup(&ud.fnDefIds, &(*fref).name, 0 - 1);
+            o = functionLines(o, ls, &shared, "function", fref, fd);
+        };
+    };
+    mainKey = "";
+    if HashMap::contains(&ls.functions, &mainKey) {
+        mref = HashMap::lookupRef(&ls.functions, &mainKey);
+        md = HashMap::lookup(&ud.fnDefIds, &(*mref).name, 0 - 1);
+        o = functionLines(o, ls, &shared, "main", mref, md);
+    };
+    o = outLine(o, namesLine("copies", setTexts(&ls.copies)));
+    o = outLine(o, namesLine("linear", setTexts(&ls.linears)));
+    o = outLine(o, namesLine("drops", setTexts(&ls.drops)));
+    o = outLine(o, namesLine("stubs", setTexts(&ls.stubs)));
+    o = outLine(o, namesLine("declared", declared));
+    o = outLine(o, namesLine("nested", nested));
+    text = lwSp("assumes", intText(size(assumes)));
+    for a in assumes {
+        text = lwSp(text, nextPayload(&o));
+        o = payloadRef(o, a);
+    };
+    o = outLine(o, text);
+    if o.bad { return noMir("Lowering: a block holds a statement the function does not"); };
+    nodes = clone(baseNodes);
+    tailId = size(&nodes);
+    nodes.push(AstNode::Statements { value: AstStatements::End });
+    pi = size(&o.payloads);
+    while pi > 0 [{ affirm pi >= 0; affirm pi <= size(o.payloads); }] shrinks pi {
+        pi = pi - 1;
+        headId = get(&o.payloads, pi);
+        nextId = size(&nodes);
+        nodes.push(AstNode::Statements { value: AstStatements::Cons { head: headId, tail: tailId } });
+        tailId = nextId;
+    };
+    return MirOut { ok: true, msg: "", lines: o.lines, payload: reorderArena(&nodes, tailId, "mir") };
+};
+
+fn lowerUnitAndPrint(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, storage: &List<String>, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
+    u = lowerUnitReady(out, ifaces, table, storage, unitKey, ordinaryFrames, unitMeta);
+    if !u.ok {
+        dErr = "mir refused ".print();
+        dQ = quote(&u.msg).print();
+        dNl = "\n".print();
+        return ar;
+    };
+    with ar {
+        m = writeLoweredOutputInCtx(&u.ls, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts, storage);
+        if !m.ok {
+            d4 = "mir refused ".print();
+            dQ4 = quote(&m.msg).print();
+            dN4 = "\n".print();
+        } else {
+            count = size(m.payload.nodes) + 2;
+            d5 = "mir ".print();
+            d5b = intText(size(m.lines) + 1 + count).print();
+            d5c = "\n".print();
+            for l in &m.lines { d6 = l.print(); d6b = "\n".print(); };
+            d7 = "data ".print();
+            d7b = intText(count).print();
+            d7c = "\n".print();
+            d7d = printAst(&m.payload);
+        };
+    };
+    dRst = ar.reset();
+    return ar;
 };
 
 // Why the arenas the lowering reads (the elaborated program, the interfaces and the builtin table, each on its own before
@@ -862,87 +997,6 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, storage: &List<String>) -> 
         defs.push(DefEntry { id: i, owner: ownerId, traitDef: traitId, targetDef: targetId, ..clone(d.entry) });
     };
     return UnitDefs { defs: defs, fnDefIds: fnIdx };
-};
-
-fn writeLowered(ls: LowSt, src: &Src, declared: List<String>, nested: List<String>, assumes: List<Int>, templateFacts: &List<String>, storage: &List<String>) -> MirOut ~ {
-    names = functionNames(&ls);
-    all = clone(names); all.push("");
-    shared = sharedOf(&ls, &all);
-    ud = buildUnitDefs(&ls, &names, storage);
-    o = Out { lines: ["tersus-mir 3"], payloads: [], bad: false };
-    if size(&ud.defs) > 0 {
-        o = outLine(o, lwSp("defs", intText(size(&ud.defs))));
-        for d in &ud.defs { o = outLine(o, defLine(d)); };
-    };
-    for n in lwSort(keysOf(&ls.types)) { o = outLine(o, typeLine(&ls, &n)); };
-    for n in lwSort(genericKeys(&ls)) { o = outLine(o, genericLine(&ls, &n)); };
-    for n in lwSort(invariantKeys(&ls)) {
-        o = outLine(o, lwSp(lwSp("invariant", quote(&n)), nextPayload(&o)));
-        o = payloadRef(o, HashMap::lookup(&ls.invariants, &n, 0 - 1));
-    };
-    for n in lwSort(boundedKeys(&ls)) {
-        b = lwBoundedOf(&ls, &n);
-        line = lwSp(lwSp(lwSp(lwSp(lwSp("bounded", quote(&n)), countedNames(&b.sizes)), countedNames(&b.copyParams)), countedNames(&b.lifted)), intText(size(b.packLoops)));
-        for l in &b.packLoops { line = lwSp(line, packLoopText(l)); };
-        o = outLine(o, line);
-    };
-    // (the checked facts of the types a function with bounds' body has that name its type parameters, each row complete under its bounds)
-    i = 0;
-    while i + 9 <= size(templateFacts) [{ affirm i >= 0; }] shrinks size(templateFacts) - i {
-        name = get(templateFacts, i);
-        owner = get(templateFacts, i + 1);
-        line = lwCat(lwSp("boundedfacts", quote(&name)), &owner);
-        for k in 2..9 {
-            v = get(templateFacts, i + k);
-            line = lwSp(line, quote(&v));
-        };
-        o = outLine(o, line);
-        i = i + 9;
-    };
-    for n in lwSort(instanceKeys(&ls)) { o = outLine(o, lwSp(lwSp("instance", quote(&n)), HashMap::lookup(&ls.instances, &n, noText()))); };
-    for n in lwSort(setTexts(&ls.ghostTypes)) { o = outLine(o, lwSp("ghosttype", quote(&n))); };
-    for n in lwSort(setTexts(&ls.ghostFns)) { o = outLine(o, lwSp("ghostfn", quote(&n))); };
-    for al in &ls.unitMeta.assocTypeLines { o = outLine(o, clone(al)); };
-    for c in &shared.order { o = outLine(o, sharedLine(&ls, c)); };
-    for name in &names {
-        if HashMap::contains(&ls.functions, name) {
-            fref = HashMap::lookupRef(&ls.functions, name);
-            fd = HashMap::lookup(&ud.fnDefIds, &(*fref).name, 0 - 1);
-            o = functionLines(o, &ls, &shared, "function", fref, fd);
-        };
-    };
-    mainKey = "";
-    if HashMap::contains(&ls.functions, &mainKey) {
-        mref = HashMap::lookupRef(&ls.functions, &mainKey);
-        md = HashMap::lookup(&ud.fnDefIds, &(*mref).name, 0 - 1);
-        o = functionLines(o, &ls, &shared, "main", mref, md);
-    };
-    o = outLine(o, namesLine("copies", setTexts(&ls.copies)));
-    o = outLine(o, namesLine("linear", setTexts(&ls.linears)));
-    o = outLine(o, namesLine("drops", setTexts(&ls.drops)));
-    o = outLine(o, namesLine("stubs", setTexts(&ls.stubs)));
-    o = outLine(o, namesLine("declared", &declared));
-    o = outLine(o, namesLine("nested", &nested));
-    text = lwSp("assumes", intText(size(assumes)));
-    for a in &assumes {
-        text = lwSp(text, nextPayload(&o));
-        if a >= 0 {
-            o = payloadRef(o, a);
-        } else {
-            // (a trusted call's payload is a Return of it, the statement record that holds one expression)
-            ls = addNode(ls, AstNode::Statement { value: AstStatement::Return { e: 0 - 1 - a } });
-            o = payloadRef(o, ls.id);
-        };
-    };
-    o = outLine(o, text);
-    if o.bad { return noMir("Lowering: a block holds a statement the function does not"); };
-    nodes = clone(src.nodes);
-    for node in &ls.pn { nodes.push(clone(node)); };
-    tail = LowSt { pn: [], pbase: size(nodes), ..ls };
-    tail = statementsList(tail, &o.payloads);
-    rootId = tail.id;
-    for node in &tail.pn { nodes.push(clone(node)); };
-    return MirOut { ok: true, msg: "", lines: o.lines, payload: reorderArena(&nodes, rootId, "mir") };
 };
 
 fn noBounded() -> BoundedRec ~ { return BoundedRec { sizes: [], copyParams: [], lifted: [], packLoops: [] }; };

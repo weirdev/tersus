@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropRangeSymbol, dropSymbol, dropFnRegionKinds, dropRegionKindsWith, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropKindsIn, dropRangeSymbol, dropSymbol, lookupFnRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
 import data::codec::codec { Type, wordKindSigned, wordKindBits };
 import mir::reader::reader { Field, Variant, TypeDecl, Program, ProgramDropTable, dropOf, computeProgramDropTable, isDropFnElidedIn, typeDeclDefId };
@@ -53,11 +53,11 @@ fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
     return out;
 };
 
-fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, fields: &List<Field>) -> Int ~ {
+fn variantDropKindCount(cx: &Ctx, fields: &List<Field>) -> Int ~ {
     total = 0;
     for f in fields {
-        if needsDropWith(p, tbl, f.ty) {
-            fks = dropRegionKindsWith(types, p, tbl, f.ty);
+        if needsDropIn(cx, &f.ty) {
+            fks = dropKindsIn(cx, &f.ty);
             total = total + size(&fks);
         };
     };
@@ -65,19 +65,21 @@ fn variantDropKindCount(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTa
 };
 
 // The lines that free the fields of one variant of a value at %slot, the fields from the byte `start`
-fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
+fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int, regOffset: Int) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     out = noStrings();
     offset = 0;
     i = 0;
     curReg = regOffset;
     for f in fields {
-        l = layoutOf(types, f.ty);
+        l = layoutOf(types, &f.ty);
         offset = roundUp(offset, l.align);
-        if needsDropWith(p, tbl, f.ty) {
+        if needsDropIn(cx, &f.ty) {
             reg = "%df".then(showInt(variantIndex)).then(".").then(showInt(i));
             out.push("    ".then(reg).then(" = getelementptr i8, ptr %slot, i64 ").then(showInt(start + offset)));
-            fks = dropRegionKindsWith(types, p, tbl, f.ty);
-            out.push("    call void ".then(dropSymbol(symPrefix, types, f.ty)).then("(ptr ").then(reg).then(dropRegSliceArgs(curReg, size(&fks))).then(")"));
+            fks = dropKindsIn(cx, &f.ty);
+            out.push("    call void ".then(dropSymbol(symPrefix, types, &f.ty)).then("(ptr ").then(reg).then(dropRegSliceArgs(curReg, size(&fks))).then(")"));
             curReg = curReg + size(&fks);
         };
         offset = offset + l.size;
@@ -88,9 +90,11 @@ fn dropFieldLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: 
 
 // The function that frees what a value of the type owns: the drop of the type first when it has one, then what its fields
 // or its elements own. It is called only on a value that is whole: the ownership pass drops nothing that was moved out
-fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     out = noStrings();
-    kinds = dropRegionKindsWith(types, p, tbl, t);
+    kinds = dropKindsIn(cx, t);
     out.push("define internal void ".then(dropSymbol(symPrefix, types, t)).then("(ptr %slot").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     arr = sizedArray(t);
@@ -124,7 +128,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
         out.push("abody:");
         out.push("    %aoff = mul i64 %ai, ".then(showInt(step)));
         out.push("    %ap = getelementptr i8, ptr %slot, i64 %aoff");
-        ek = dropRegionKindsWith(types, p, tbl, arr.elem);
+        ek = dropKindsIn(cx, arr.elem);
         out.push("    call void ".then(dropSymbol(symPrefix, types, arr.elem)).then("(ptr %ap").then(dropRegSliceArgs(0, size(&ek))).then(")"));
         out.push("    %anext = add i64 %ai, 1");
         out.push("    br label %ahead");
@@ -137,7 +141,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
         fields = [];
         es = (t as Type::TTuple).elems;
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
-        for l in dropFieldLines(symPrefix, types, p, tbl, 0, &fields, 0, 0) { out.push(clone(l)); };
+        for l in dropFieldLines(cx, 0, &fields, 0, 0) { out.push(clone(l)); };
         out.push("    ret void");
         out.push("}");
         return out;
@@ -157,7 +161,7 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
     selfRegCount = 0;
     if size(dropFn.bytes) > 0 && !isDropFnElidedIn(p, tbl, &n.text) {
         dl = layoutOf(types, t);
-        dfks = dropFnRegionKinds(p, &dropFn);
+        dfks = lookupFnRegionKinds(&cx.fnRegKinds, &dropFn);
         selfRegCount = size(&dfks);
         dfExtra = dropRegSliceArgs(0, selfRegCount);
         if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
@@ -172,17 +176,17 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
         out.push("    %tag = load i32, ptr %slot");
         cases = "";
         j = 0;
-        for v in variants {
+        for v in &variants {
             cases = cases.then(" i32 ").then(showInt(j)).then(", label %v").then(showInt(j));
             j = j + 1;
         };
         out.push("    switch i32 %tag, label %done [".then(cases).then(" ]"));
         j = 0;
         varOff = selfRegCount;
-        for v in variants {
+        for v in &variants {
             out.push("v".then(showInt(j)).then(":"));
-            for l in dropFieldLines(symPrefix, types, p, tbl, j, v.fields, start, varOff) { out.push(clone(l)); };
-            varOff = varOff + variantDropKindCount(types, p, tbl, v.fields);
+            for l in dropFieldLines(cx, j, &v.fields, start, varOff) { out.push(clone(l)); };
+            varOff = varOff + variantDropKindCount(cx, &v.fields);
             out.push("    br label %done");
             j = j + 1;
         };
@@ -191,8 +195,9 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
         out.push("}");
         return out;
     };
-    if size(variants) > 0 {
-        for l in dropFieldLines(symPrefix, types, p, tbl, 0, get(variants, 0).fields, start, selfRegCount) { out.push(clone(l)); };
+    if size(&variants) > 0 {
+        v0 = get(&variants, 0);
+        for l in dropFieldLines(cx, 0, &v0.fields, start, selfRegCount) { out.push(clone(l)); };
     };
     out.push("    ret void");
     out.push("}");
@@ -200,10 +205,12 @@ fn dropFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tb
 };
 
 // The function that frees what each of a run of values of the type owns (Addr::dropRange)
-fn dropRangeFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+fn dropRangeFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     out = noStrings();
     step = layoutOf(types, t).size;
-    kinds = dropRegionKindsWith(types, p, tbl, t);
+    kinds = dropKindsIn(cx, t);
     out.push("define internal void ".then(dropRangeSymbol(symPrefix, types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     out.push("    br label %rhead");
@@ -224,38 +231,58 @@ fn dropRangeFunctionLines(symPrefix: &String, types: &List<TypeDecl>, p: &Progra
 };
 
 // A drop function for every type that owns something to free, and the run function of each
-fn dropFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
+fn dropFunctions(cx: &Ctx, p: &Program, closed: &List<Type>) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     tbl = computeProgramDropTable(p);
     out = noStrings();
+    seen = HashSet::new();
     for t in closed {
-        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
-            for l in dropFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
-            for l in dropRangeFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
-            out.push("");
+        if needsDropIn(cx, t) && hasDropHelper(t) {
+            sym = dropSymbol(symPrefix, types, t);
+            if !HashSet::contains(&seen, &sym) {
+                seen.insert(sym);
+                for l in dropFunctionLines(cx, p, &tbl, t) { out.push(clone(l)); };
+                for l in dropRangeFunctionLines(cx, t) { out.push(clone(l)); };
+                out.push("");
+            };
         };
     };
     return out;
 };
 
-fn dropOnlyFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
+fn dropOnlyFunctions(cx: &Ctx, p: &Program, closed: &List<Type>) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     tbl = computeProgramDropTable(p);
     out = noStrings();
+    seen = HashSet::new();
     for t in closed {
-        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
-            for l in dropFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
-            out.push("");
+        if needsDropIn(cx, t) && hasDropHelper(t) {
+            sym = dropSymbol(symPrefix, types, t);
+            if !HashSet::contains(&seen, &sym) {
+                seen.insert(sym);
+                for l in dropFunctionLines(cx, p, &tbl, t) { out.push(clone(l)); };
+                out.push("");
+            };
         };
     };
     return out;
 };
 
-fn dropRangeFunctions(symPrefix: &String, types: &List<TypeDecl>, p: &Program, closed: &List<Type>) -> List<String> ~ {
-    tbl = computeProgramDropTable(p);
+fn dropRangeFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     out = noStrings();
+    seen = HashSet::new();
     for t in closed {
-        if needsDropWith(p, &tbl, t) && hasDropHelper(t) {
-            for l in dropRangeFunctionLines(symPrefix, types, p, &tbl, t) { out.push(clone(l)); };
-            out.push("");
+        if needsDropIn(cx, t) && hasDropHelper(t) {
+            sym = dropRangeSymbol(symPrefix, types, t);
+            if !HashSet::contains(&seen, &sym) {
+                seen.insert(sym);
+                for l in dropRangeFunctionLines(cx, t) { out.push(clone(l)); };
+                out.push("");
+            };
         };
     };
     return out;
@@ -494,10 +521,15 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
 // A copy function for every type that is a value held inline, for a copy of one that has no `Clone` impl to call
 fn cloneFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
     out = noStrings();
+    seen = HashSet::new();
     for t in closed {
         if (t is Type::TNamed || t is Type::TTuple || sizedArray(t).ok) && !structuralCloneCopiesBoxedOwner(cx, t, [], false, true) {
-            for l in cloneFunctionLines(cx, t) { out.push(clone(l)); };
-            out.push("");
+            sym = cloneSymbol(&cx.symbolPrefix, &cx.types, t);
+            if !HashSet::contains(&seen, &sym) {
+                seen.insert(sym);
+                for l in cloneFunctionLines(cx, t) { out.push(clone(l)); };
+                out.push("");
+            };
         };
     };
     return out;
@@ -892,9 +924,14 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
 // A print function for every type the program holds a value of
 fn printFunctions(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, closed: &List<Type>) -> List<String> ~ {
     out = noStrings();
+    seen = HashSet::new();
     for t in closed {
-        for l in printFunctionLines(symPrefix, types, st, t) { out.push(clone(l)); };
-        out.push("");
+        sym = printSymbol(symPrefix, types, t);
+        if !HashSet::contains(&seen, &sym) {
+            seen.insert(sym);
+            for l in printFunctionLines(symPrefix, types, st, t) { out.push(clone(l)); };
+            out.push("");
+        };
     };
     return out;
 };

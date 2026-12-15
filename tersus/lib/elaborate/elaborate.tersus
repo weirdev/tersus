@@ -1,3 +1,4 @@
+import std::alloc { Arena };
 import std::core::types { Option };
 import data::arena::arena { remapNode, reorderArena };
 import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
@@ -7,7 +8,7 @@ import elaborate::asyncfn { attrsHaveAsync, preRegisterAsyncFn };
 import elaborate::builtintable { defaultBuiltinTable };
 import elaborate::builtins { loadBuiltins };
 import elaborate::check { checkStatements, fnSigOf, functionValue, localScopes, readAstAttrs, stmtOf };
-import elaborate::exports { checkOwnFinite, extractInterface, predeclareOwn };
+import elaborate::exports { checkOwnFinite, computeImplicitRegions, extractInterface, predeclareOwn };
 import elaborate::libraries { Blocks, entryOf, localName, readBlockWith, readBuiltinsWith };
 import elaborate::resolve { Line, Pkg, countAt, moduleKey, noPackage, readLine, wordIs };
 import elaborate::rewrite { Prepared, declaredTypeNames, prepareModule, storageBound };
@@ -17,14 +18,15 @@ import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { Span };
 import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::state { Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, emptyDefState, enumGeneric, indexIn, intText, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, structGeneric, structGenericWith };
+import elaborate::state { Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, emptyDefState, enumGeneric, indexIn, intText, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
+import data::codec::codec { isRegionParamName, regionParamBase };
 import data::reader::reader { before };
 import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
 import elaborate::traits { argListOf, boundsOf, checkDefinitions, emitInstances, isClosureValue, wherePredsOf };
 import elaborate::units { answerLoad, answerLoadWith };
 import elaborate::load { StdCache, newStdCache };
 import elaborate::lowerstate { UnitMeta, declAttrsToMir, emptyUnitMeta };
-import elaborate::lowerout { MirOut, lowerUnit, noMir };
+import elaborate::lowerout { MirOut, lowerUnit, noMir, lowerUnitAndPrint };
 import parser::syntax::syntax { runRequest };
 
 // The elaborator written in Tersus: a `tersus-elaborate 1` request on standard input, a `tersus-elaborated 1`
@@ -79,6 +81,39 @@ fn appendInterface(st: St, iface: &AstProgram) -> St ~ {
     return St { n: base, ..st };
 };
 
+fn seedInterfaceGenerics(st: St, iface: &AstProgram) -> St ~ {
+    root = nodeIn(&iface.nodes, iface.root);
+    st = wireLoad(st, iface, &root, true);
+    if st.status != 0 { return st; };
+    if !(root is AstNode::OwnershipInterface) { return st; };
+    root = nodeIn(&iface.nodes, (root as AstNode::OwnershipInterface).base);
+    if !(root is AstNode::Interface) { return st; };
+    v = (root as AstNode::Interface).value;
+    nodes = &iface.nodes;
+    for e in listItems(nodes, v.generics) {
+        entry = entryOf(nodes, e);
+        if entry is AstEntry::GenericEntry {
+            ge = entry as AstEntry::GenericEntry;
+            name = nameText(nodes, ge.n);
+            if !HashMap::contains(&st.generics, &name) {
+                gPs = namesText(nodes, ge.ps);
+                for gp in &gPs { if gp = "@$r" { st.implicitRegions.insert(clone(name)); }; };
+                st.generics.insert(name, structGenericWith(gPs, fieldNames(nodes, ge.fs), [], fieldPubs(nodes, ge.fs), true));
+            };
+        };
+        if entry is AstEntry::GenericEnumEntry {
+            gee = entry as AstEntry::GenericEnumEntry;
+            name = nameText(nodes, gee.n);
+            if !HashMap::contains(&st.generics, &name) {
+                gPs = namesText(nodes, gee.ps);
+                for gp in &gPs { if gp = "@$r" { st.implicitRegions.insert(clone(name)); }; };
+                st.generics.insert(name, enumGeneric(gPs, [], [], []));
+            };
+        };
+    };
+    return st;
+};
+
 // What an interface whose records start at base gives the checker (Interface.interfaceImportEnv, merged so that the first
 // interface wins a name)
 fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -> St ~ {
@@ -121,16 +156,47 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         if entry is AstEntry::GenericEntry {
             ge = entry as AstEntry::GenericEntry;
             name = nameText(nodes, ge.n);
-            if !HashMap::contains(&st.generics, &name) {
+            needsFill = !HashMap::contains(&st.generics, &name);
+            if !needsFill {
+                prevG = HashMap::lookup(&st.generics, &name, noGeneric());
+                if size(&prevG.types) = 0 && size(&prevG.names) > 0 { needsFill = true; };
+            };
+            if needsFill {
+                gPs = namesText(nodes, ge.ps);
+                outerGeReg = st.currentRegion;
+                geReg = "";
+                for gp in &gPs { if isRegionParamName(gp) && size(geReg.bytes) = 0 { geReg = regionParamBase(gp); }; };
+                if geReg = "$r" { st.implicitRegions.insert(clone(name)); };
+                st.generics.insert(clone(name), structGenericWith(clone(gPs), fieldNames(nodes, ge.fs), [], fieldPubs(nodes, ge.fs), true));
+                if size(geReg.bytes) > 0 {
+                    st = rParam(st, geReg);
+                    st = St { currentRegion: st.ty, ..st };
+                };
                 tycs = fieldCodecTypes(nodes, ge.fs); st = fromCodecs(st, &tycs);
                 fieldTypes = clone(st.te.types);
-                st = St { storeCache: HashMap::new(), ..st }; st.generics.insert(name, structGenericWith(namesText(nodes, ge.ps), fieldNames(nodes, ge.fs), fieldTypes, fieldPubs(nodes, ge.fs), true));
+                st = St { currentRegion: outerGeReg, storeCache: HashMap::new(), ..st };
+                st.generics.insert(name, structGenericWith(gPs, fieldNames(nodes, ge.fs), fieldTypes, fieldPubs(nodes, ge.fs), true));
             };
         };
         if entry is AstEntry::GenericEnumEntry {
             gee = entry as AstEntry::GenericEnumEntry;
             name = nameText(nodes, gee.n);
-            if !HashMap::contains(&st.generics, &name) {
+            needsFillE = !HashMap::contains(&st.generics, &name);
+            if !needsFillE {
+                prevGE = HashMap::lookup(&st.generics, &name, noGeneric());
+                if size(&prevGE.variantNames) = 0 { needsFillE = true; };
+            };
+            if needsFillE {
+                gPs = namesText(nodes, gee.ps);
+                outerGeeReg = st.currentRegion;
+                geeReg = "";
+                for gp in &gPs { if isRegionParamName(gp) && size(geeReg.bytes) = 0 { geeReg = regionParamBase(gp); }; };
+                if geeReg = "$r" { st.implicitRegions.insert(clone(name)); };
+                st.generics.insert(clone(name), enumGeneric(clone(gPs), [], [], []));
+                if size(geeReg.bytes) > 0 {
+                    st = rParam(st, geeReg);
+                    st = St { currentRegion: st.ty, ..st };
+                };
                 variantNames = [];
                 variantFieldNames = [];
                 variantFieldTypes = [];
@@ -144,7 +210,8 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                         variantFieldTypes.push(clone(st.te.types));
                     };
                 };
-                st = St { storeCache: HashMap::new(), ..st }; st.generics.insert(name, enumGeneric(namesText(nodes, gee.ps), variantNames, variantFieldNames, variantFieldTypes));
+                st = St { currentRegion: outerGeeReg, storeCache: HashMap::new(), ..st };
+                st.generics.insert(name, enumGeneric(gPs, variantNames, variantFieldNames, variantFieldTypes));
             };
         };
     };
@@ -397,6 +464,17 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             if !HashMap::contains(&st.templates, &name) {
                 // (a call of an imported function with bounds is checked against its signature and bounds alone, so what
                 // else an interface written by an older elaborator carries is not read)
+                st = fnSigOf(st, base + tme.ps, base + tme.sig);
+                fs = clone(st.fnSig);
+                outerTmReg = st.currentRegion;
+                tmRegName = "";
+                for s in &fs.sizes {
+                    if isRegionParamName(s) && size(tmRegName.bytes) = 0 { tmRegName = regionParamBase(s); };
+                };
+                if size(tmRegName.bytes) > 0 {
+                    st = rParam(st, tmRegName);
+                    st = St { currentRegion: st.ty, ..st };
+                };
                 st = boundsOf(st, base + tme.bs);
                 bounds = clone(st.boundsOut);
                 tEqs = clone(st.projEqsOut);
@@ -407,12 +485,11 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     st = St { activeBounds: clone(bounds), ..st };
                     st = wherePredsOf(st, tWhNode);
                     st = St { activeBounds: outerAB, ..st };
-                    if st.status != 0 { return st; };
+                    if st.status != 0 { return St { currentRegion: outerTmReg, ..st }; };
                     for wb in clone(st.boundsOut) { bounds.push(clone(wb)); };
                     for we in clone(st.projEqsOut) { tEqs.push(clone(we)); };
                 };
-                st = fnSigOf(st, base + tme.ps, base + tme.sig);
-                fs = clone(st.fnSig);
+                st = St { currentRegion: outerTmReg, ..st };
                 tm = Template { bounds: bounds, projEqs: tEqs, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
                 if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
                 st.templates.insert(name, tm);
@@ -548,7 +625,7 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     refResultParams = st.refResultParams;
     refResultFroms = st.refResultFroms;
     ownerViews = st.ownerViews;
-    st = St { types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(), linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(), traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(), traitWhere: HashMap::new(), traitAssocTypes: HashMap::new(), implAssocTypes: HashMap::new(), consts: HashMap::new(), traitAssocConsts: HashMap::new(), implAssocConsts: HashMap::new(), assoc: HashMap::new(), impls: HashSet::new(), implArgs: HashMap::new(), implBounds: HashMap::new(), implBoundsNodes: HashMap::new(), implWhereNodes: HashMap::new(), implProjEqs: HashMap::new(), implSpecs: HashMap::new(), templates: HashMap::new(), fns: HashMap::new(), refResultNames: [], refResultParams: [], refResultFroms: [], ownerViews: [], ..st };
+    st = St { types: HashMap::new(), ctors: HashMap::new(), generics: clone(generics), linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(), traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(), traitWhere: HashMap::new(), traitAssocTypes: HashMap::new(), implAssocTypes: HashMap::new(), consts: HashMap::new(), traitAssocConsts: HashMap::new(), implAssocConsts: HashMap::new(), assoc: HashMap::new(), impls: HashSet::new(), implArgs: HashMap::new(), implBounds: HashMap::new(), implBoundsNodes: HashMap::new(), implWhereNodes: HashMap::new(), implProjEqs: HashMap::new(), implSpecs: HashMap::new(), templates: HashMap::new(), fns: HashMap::new(), refResultNames: [], refResultParams: [], refResultFroms: [], ownerViews: [], ..st };
     // (its types are read with its own checked role providers)
     st = wireOwnerBindings(st, iface); if st.status != 0 { return st; };
     st = loadInterface(st, iface, base, false);
@@ -627,7 +704,9 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
                     st = fnSigOf(st, value.ps, value.sig);
                     if st.status != 0 { return st; };
                     fs = clone(st.fnSig);
-                    if size(fs.sizes) = 0 && size(fs.types) = 0 {
+                    hasRealSzPre = false;
+                    for s in &fs.sizes { if !isRegionParamName(s) { hasRealSzPre = true; }; };
+                    if !hasRealSzPre && size(fs.types) = 0 {
                         div = false;
                         tn = nodeIn(&st.nodes, value.term);
                         if tn is AstNode::OptTermination && (tn as AstNode::OptTermination).value is AstOptTermination::SomeTermination {
@@ -875,6 +954,11 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     nIfaceKeys = size(&ifaceKeys);
     k = 0;
     while k < nIfaces && k < nIfaceKeys [{ affirm k >= 0; affirm nIfaces = size(ifaces); affirm nIfaceKeys = size(ifaceKeys); }] shrinks nIfaces - k {
+        st = seedInterfaceGenerics(st, get(&ifaces, k));
+        k = k + 1;
+    };
+    k = 0;
+    while k < nIfaces && k < nIfaceKeys [{ affirm k >= 0; affirm nIfaces = size(ifaces); affirm nIfaceKeys = size(ifaceKeys); }] shrinks nIfaces - k {
         st = appendInterface(st, get(&ifaces, k));
         bases.insert(clone(get(&ifaceKeys, k)), st.n);
         st = loadInterface(st, get(&ifaces, k), st.n, true);
@@ -910,11 +994,15 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     if st.status = 0 {
         st = wireOwnLangBindings(st, &stmts);
         if st.status = 0 { st = wireValidateBindings(st); };
-        if st.status = 0 { st = gatherSignatures(st, &stmts); };
-        if st.status = 0 && unit.predeclaring {
-            st = predeclareOwn(st, &stmts);
-            st = checkOwnFinite(st, &stmts);
+        if st.status = 0 {
+            if unit.predeclaring {
+                st = predeclareOwn(st, &stmts);
+                st = checkOwnFinite(st, &stmts);
+            } else {
+                st = computeImplicitRegions(st, &stmts);
+            };
         };
+        if st.status = 0 { st = gatherSignatures(st, &stmts); };
         if st.status = 0 { st = checkStatements(st, true, &scopedStmts); };
     };
     out = noProgram("elaborated");
@@ -1023,6 +1111,26 @@ fn printMir(a: &Answer) -> Int ~ {
     return n + "data".print() + printIntWord(count) + "\n".print() + printAst(&a.mir.payload);
 };
 
+fn printAnswerBodyWithMir(a: &Answer, ifaces: &List<AstProgram>, table: &AstProgram, ar: Arena) -> Arena ~ {
+    if a.status = 0 {
+        d0 = "accepted\n".print();
+        if !a.extracting { d1 = "interface none\n".print(); } else {
+            d2 = "interface\ndata".print() + printIntWord(size(a.iface.nodes) + 2) + "\n".print();
+            d3 = printAst(&a.iface);
+        };
+        plain = [];
+        for iface in ifaces {
+            root = nodeIn(&iface.nodes, iface.root);
+            if root is AstNode::OwnershipInterface { plain.push(reorderArena(&iface.nodes, (root as AstNode::OwnershipInterface).base, "interface")); } else { plain.push(clone(iface)); };
+        };
+        ar = lowerUnitAndPrint(&a.out, &plain, table, &a.storage, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta, ar);
+        if size(a.facts.nodes) > 0 { d9 = "ownership\ndata".print() + printIntWord(size(a.facts.nodes) + 2) + "\n".print() + printAst(&a.facts); };
+        return ar;
+    };
+    d10 = printAnswerBody(a);
+    return ar;
+};
+
 // An accepted module lowered against the interfaces it is lowered with, in their order
 fn withMir(a: Answer, ifaces: &List<AstProgram>, table: &AstProgram) -> Answer ~ {
     if a.status != 0 { return a; };
@@ -1123,8 +1231,9 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
     tableVal = (table.out as Option::Some).value;
     answer = elaborateUnit(&tableVal, &sections.pkg, unit);
     if answer.status < 0 { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
-    answer = withMir(answer, &loweringIfaces, &tableVal);
-    printAnswer(&answer);
+    mirAr = Arena::withChunkSize(262144, 16777216);
+    dHdr = "tersus-elaborated 1\n".print();
+    mirAr = printAnswerBodyWithMir(&answer, &loweringIfaces, &tableVal, mirAr);
     return ModuleOutcome { code: 0, seen: seenBlocks };
 };
 

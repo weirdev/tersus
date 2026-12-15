@@ -337,7 +337,8 @@ fn monoFilterTypes(types: &List<FullRecord>, origNamedMap: &HashMap<String, List
     for d in types {
         rawTy = HashMap::lookup(origNamedMap, &d.name, []);
         ty = monoStripOnlyLifetimes(&rawTy);
-        if !monoSymbolic(&ty) { kept.push(clone(d)); };
+        dtNorm = monoStripOnlyLifetimes(&d.tokens);
+        if !monoSymbolic(&ty) && !monoSymbolic(&dtNorm) { kept.push(clone(d)); };
     };
     return kept;
 };
@@ -353,7 +354,7 @@ fn monoComplete(program: FullProgram) -> FullProgram ~ {
 
 fn monoFiltered(program: FullProgram, originalNamed: &List<MonoBinding>) -> FullProgram ~ {
     program = monoComplete(program); kept = [];
-    for d in program.types { ty = monoLookup(originalNamed, d.name); if !monoSymbolic(ty) { kept.push(clone(d)); }; };
+    for d in program.types { ty = monoLookup(originalNamed, d.name); if !monoSymbolic(ty) && !monoSymbolic(&d.tokens) { kept.push(clone(d)); }; };
     return FullProgram { types: kept, ..program };
 };
 
@@ -909,11 +910,66 @@ fn monoDropSlotTag(declTokens: &List<Token>, fLocals: &List<FullRecord>, ctx: &M
     return dTag.concat("~").concat(&cTag);
 };
 
+fn monoStripImplicitRegionText(s0: &String) -> String ~ {
+    s = clone(s0);
+    changed = true;
+    while changed [{ }] ~ {
+        changed = false;
+        for pat in ["<$r>", "<ctx>", ", $r", ", ctx"] {
+            at = s.findStr(&pat, 0);
+            if at >= 0 && at + size(pat.bytes) <= size(s.bytes) {
+                s = s.slice(0, at).concat(s.slice(at + size(pat.bytes), size(s.bytes)));
+                changed = true;
+            };
+        };
+    };
+    return s;
+};
+
+fn tokensHaveImplicitRegionName(ts: &List<Token>) -> Bool ~ {
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        t = get(ts, i);
+        if t.quoted && (t.text.contains("<ctx>") || t.text.contains("<$r>") || t.text.contains(", ctx") || t.text.contains(", $r")) {
+            isFnConst = i >= 2 && full::tokens::wordIs(ts, i - 2, "const") && full::tokens::wordIs(ts, i - 1, "fn");
+            isFnDecl = i = 1 && (full::tokens::wordIs(ts, 0, "function") || full::tokens::wordIs(ts, 0, "main"));
+            if !isFnConst && !isFnDecl { return true; };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn monoStripImplicitRegionTokens(ts: &List<Token>) -> List<Token> ~ {
+    if !tokensHaveImplicitRegionName(ts) { return clone(ts); };
+    out = [];
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        t = get(ts, i);
+        isFnConst = i >= 2 && full::tokens::wordIs(ts, i - 2, "const") && full::tokens::wordIs(ts, i - 1, "fn");
+        isFnDecl = i = 1 && (full::tokens::wordIs(ts, 0, "function") || full::tokens::wordIs(ts, 0, "main"));
+        if t.quoted && !isFnConst && !isFnDecl && (t.text.contains("<ctx>") || t.text.contains("<$r>") || t.text.contains(", ctx") || t.text.contains(", $r")) {
+            out.push(full::tokens::name(monoStripImplicitRegionText(&t.text)));
+        } else {
+            out.push(clone(t));
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
 // Normalize every `rlocal id "ar"` in a function to `rkind "<AllocatorKind>"` while tagging each local with
 // the exact positional drop-helper (`@`) and clone-helper (`~`) allocator variable names.
 fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx) -> FullFunction ~ {
-    hasAny = tokensHaveRlocal(&f.header);
-    if !hasAny { for d in &f.locals { if tokensHaveRlocal(&d.tokens) { hasAny = true; }; }; };
+    hasAny = tokensHaveRlocal(&f.header) || tokensHaveImplicitRegionName(&f.header);
+    if !hasAny { for d in &f.locals { if tokensHaveRlocal(&d.tokens) || tokensHaveImplicitRegionName(&d.tokens) { hasAny = true; }; }; };
+    if !hasAny {
+        for b in &f.blocks {
+            for line in &b.lines { if tokensHaveRlocal(line) || tokensHaveImplicitRegionName(line) { hasAny = true; }; };
+        };
+    };
     if !hasAny { return f; };
     fnName = full::tokens::textAt(&f.header, 1);
     namedAcc = monoNamedTypesInto(monoReturn(&f), monoNamedEmpty());
@@ -924,18 +980,20 @@ fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx) -> Full
         newName = monoInstanceTypeName(&nt, 0);
         if newName != b.name { renames = monoBind(renames, clone(b.name), [full::tokens::name(newName)]); };
     };
-    header = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &f.header), &renames);
+    header0 = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &f.header), &renames);
+    header = monoStripImplicitRegionTokens(&header0);
     locals = [];
     for d in &f.locals {
         rv = monoDropSlotTag(&d.tokens, &f.locals, dropCtx, &fnName);
-        norm = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &d.tokens), &renames);
+        norm0 = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &d.tokens), &renames);
+        norm = monoStripImplicitRegionTokens(&norm0);
         if size(rv.bytes) > 0 { norm = tagLocalRegionVar(&norm, &rv); };
         locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: norm });
     };
     blocks = [];
     for b in &f.blocks {
         lines = [];
-        for line in &b.lines { lines.push(monoRenameLine(line, [], &renames)); };
+        for line in &b.lines { line0 = monoRenameLine(line, [], &renames); lines.push(monoStripImplicitRegionTokens(&line0)); };
         blocks.push(FullBlock { id: b.id, lines: lines });
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
