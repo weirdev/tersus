@@ -21,7 +21,11 @@ import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByt
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
     node = nodeIn(&st.nodes, id);
     if node is AstNode::TraitFn { return clone((node as AstNode::TraitFn).value); };
-    return AstTraitFn { n: 0 - 1, ps: 0 - 1, sig: 0 - 1, ins: 0 - 1, outs: 0 - 1 };
+    return AstTraitFn { n: 0 - 1, ps: 0 - 1, sig: 0 - 1, ins: 0 - 1, outs: 0 - 1, wh: 0 - 1, term: 0 - 1, body: 0 - 1, hasDefault: false, isGhost: false };
+};
+
+fn defaultFnName(tname: &String, method: &String) -> String ~ {
+    return catStrings(catStrings(clone(tname), "::$default::"), clone(method));
 };
 
 fn traitFnName(st: &St, id: Int) -> String ~ { return nameText(&st.nodes, traitFnOf(st, id).n); };
@@ -146,11 +150,12 @@ fn listMinus(xs: &List<String>, ys: &List<String>) -> List<String> ~ {
     return left;
 };
 
-// Self as a type: the type an impl is for (substSelfAs)
+// Self as a type: the type an impl is for (substSelfAs) — descends recursively into all generic named types (Option<Self>, List<Self>, etc.)
 fn substSelfAs(st: St, selfName: &String, selfType: Int, t: Int) -> St ~ {
     x = tyAt(st, t);
     if (x.kind = 4 || x.kind = 12) && x.name = "Self" { return withTy(st, selfType); };
     if x.kind = 4 && rawInstanceName(st, t) = clone(selfName) { return withTy(st, selfType); };
+    if x.kind = 4 && size(x.args) = 0 { return withTy(st, t); };
     if x.kind = 4 || x.kind = 6 || x.kind = 7 || x.kind = 8 || x.kind = 9 || x.kind = 10 || x.kind = 11 || x.kind = 14 || x.kind = 17 || x.kind = 18 {
         args = [];
         changed = false;
@@ -455,6 +460,16 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     refFroms = [];
     for f in &fns {
         tf = traitFnOf(st, f);
+        tfName = nameText(&st.nodes, tf.n);
+        if tf.isGhost {
+            return typeError(st, catStrings(catStrings(clone(name), "::"), catStrings(tfName, ": ghost fn in traits is not yet supported (Diff 4)")));
+        };
+        if size(listItems(&st.nodes, tf.wh)) > 0 {
+            return typeError(st, catStrings(catStrings(clone(name), "::"), catStrings(tfName, ": method-level where clauses on trait methods are not yet supported (Diff 5)")));
+        };
+        if tf.hasDefault && traitMethodIsAsync(&st, &name, &tfName) {
+            return typeError(st, catStrings(catStrings(clone(name), "::"), catStrings(tfName, ": async fn default trait methods are not yet supported (Diff 6)")));
+        };
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
         fname = catStrings(catStrings(clone(name), "::"), traitFnName(st, f));
@@ -515,9 +530,60 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         if !traitMethodIsAsync(&st, &name, &sfName) {
             st = traitStub(st, &name, &stubParams, f);
             if st.status != 0 { return st; };
+            if traitFnOf(&st, f).hasDefault {
+                st = traitDefaultTemplate(st, &name, &stubParams, f);
+                if st.status != 0 { return st; };
+            };
         };
     };
     return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
+};
+
+// Modular validate-once template `Trait::$default::m` for a sync default trait method (H1: never traitStub / never inTrait).
+fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
+    tf = traitFnOf(&st, f);
+    fname = nameText(&st.nodes, tf.n);
+    dname = defaultFnName(tname, &fname);
+    st = addTy(st, Ty { kind: 12, name: "Self", args: [], n: 0, flag: false, sizes: [], types: [] });
+    selfTy = st.ty;
+    targs = [];
+    for q in tparams {
+        st = addTy(st, Ty { kind: 12, name: clone(q), args: [], n: 0, flag: false, sizes: [], types: [] });
+        targs.push(st.ty);
+    };
+    st = fnSigOf(st, tf.ps, tf.sig);
+    fs = clone(st.fnSig);
+    ptys = [];
+    for q in &fs.ptys {
+        st = substTraitArgs(st, tparams, &targs, q);
+        st = substSelfAs(st, "Self", selfTy, st.ty);
+        ptys.push(st.ty);
+    };
+    st = substTraitArgs(st, tparams, &targs, fs.rty);
+    st = substSelfAs(st, "Self", selfTy, st.ty);
+    rty = st.ty;
+    allTypes = ["Self"];
+    for q in tparams { allTypes.push(clone(q)); };
+    for mt in &fs.types { if indexIn(&allTypes, mt) < 0 { allTypes.push(clone(mt)); }; };
+    defFs = FnSig { params: clone(fs.params), ptys: clone(ptys), rty: rty, sizes: clone(fs.sizes), types: clone(allTypes), writes: clone(fs.writes), froms: clone(fs.froms) };
+    st = emitSignature(st, &defFs);
+    sigNode = st.nid;
+    bounds = [BoundInfo { p: "Self", n: clone(tname), ts: clone(targs), fnKind: fnTraitKindOf(&st, tname) }];
+    st = boundsNodeFromInfos(st, 0 - 1, &bounds);
+    boundsNode = st.nid;
+    tm = Template {
+        bounds: bounds, projEqs: [], params: clone(defFs.params), ptys: ptys, rty: rty,
+        sizes: clone(defFs.sizes), types: allTypes, from: clone(defFs.froms),
+        ins: tf.ins, outs: tf.outs, term: tf.term, body: tf.body,
+        boundsNode: boundsNode, whereNode: 0 - 1, paramsNode: tf.ps, sigNode: sigNode, retNode: 0 - 1
+    };
+    st.templates.insert(clone(dname), tm);
+    st.defQueue.push(clone(dname));
+    st.derivedFns.push(clone(dname));
+    st.defState.fnTraitName.insert(clone(dname), clone(tname));
+    st.defState.fnTargetName.insert(clone(dname), catStrings(catStrings(clone(tname), "::"), clone(fname)));
+    if size(defFs.froms) > 0 { st = putRefResult(st, clone(dname), clone(defFs.params), clone(defFs.froms)); };
+    return st;
 };
 
 // The names a trait function's contracts call or read (contractNames)
@@ -600,8 +666,11 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
     params = namesText(&st.nodes, tf.ps);
     st = emitNames(st, &params);
     paramsNode = st.nid;
-    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
-    termNode = st.nid;
+    termNode = tf.term;
+    if termNode < 0 {
+        st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        termNode = st.nid;
+    };
     st = addTy(st, Ty { kind: 12, name: "Self", args: [], n: 0, flag: false, sizes: [], types: [] });
     selfTy = st.ty;
     targs = [];
@@ -3332,6 +3401,11 @@ fn synthesizeClosureArgs(st: St, tm: &Template, sizeVars: &List<Int>, typeVars: 
 // the call names the copy of the function for them (templateReference), which the copy step makes (MirCopies): the call
 // is checked against the function's signature and bounds alone. st.te: the call.
 fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St ~ {
+    let noSeeds: List<Int> = [];
+    return templateCallSeeded(st, name, tm0, inferred, &noSeeds);
+};
+
+fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, seedTys: &List<Int>) -> St ~ {
     tm = tm0;
     packAt = packParameter(&st, &tm);
     // (a call that forwards the caller's pack as its last argument: one element of it stands for the elements it fills the
@@ -3379,6 +3453,14 @@ fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St 
     while i < size(vars) [{ affirm i >= 0; }] shrinks size(vars) - i {
         if i < size(tm.sizes) { sizeVars.push(get(vars, i)); } else { typeVars.push(get(vars, i)); };
         i = i + 1;
+    };
+    si = 0;
+    while si < size(seedTys) && si < size(&typeVars) [{ affirm si >= 0; }] shrinks size(seedTys) - si {
+        sv = get(seedTys, si);
+        if sv >= 0 {
+            st = unify(st, get(&typeVars, si), sv);
+        };
+        si = si + 1;
     };
     x = tyAt(st, instantiated);
     if x.kind != 14 { return typeError(st, catStrings(clone(name), " is not a function")); };
@@ -4113,6 +4195,90 @@ fn checkBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<Int>,
     return St { ok: true, ..st };
 };
 
+// Parse "<Owner as TraitSpec>::method" into [Owner, TraitSpec, method], or [] if not an impl method path.
+fn parseImplFnParts(name: &String) -> List<String> ~ {
+    n = size(name.bytes);
+    if n < 10 || get(&name.bytes, 0) != toByte(60) { return []; };
+    depth = 0;
+    asAt = 0 - 1;
+    gtAt = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] shrinks n - i {
+        b = get(&name.bytes, i);
+        if b = toByte(60) { depth = depth + 1; }
+        else if b = toByte(62) {
+            depth = depth - 1;
+            if depth = 0 && gtAt < 0 { gtAt = i; };
+        } else if depth = 1 && asAt < 0 && i + 4 <= n && name.slice(i, i + 4) = " as " {
+            asAt = i;
+        };
+        i = i + 1;
+    };
+    if asAt > 1 && gtAt > asAt + 4 && gtAt + 3 < n && name.slice(gtAt + 1, gtAt + 3) = "::" {
+        return [name.slice(1, asAt), name.slice(asAt + 4, gtAt), name.slice(gtAt + 3, n)];
+    };
+    return [];
+};
+
+// If `name` is an inherited default method `<Owner as TraitSpec>::method`, return `BaseTrait::$default::method`; else "".
+fn lookupInheritedDefault(st: &St, name: &String) -> String ~ {
+    if HashMap::contains(&st.fns, name) || HashMap::contains(&st.templates, name) { return ""; };
+    parts = parseImplFnParts(name);
+    if size(&parts) != 3 { return ""; };
+    owner = get(&parts, 0);
+    traitSpec = get(&parts, 1);
+    method = get(&parts, 2);
+    if !HashSet::contains(&st.impls, pairKey(&traitSpec, &owner)) { return ""; };
+    baseTr = baseNameOf(&traitSpec);
+    defName = defaultFnName(&baseTr, &method);
+    if HashMap::contains(&st.templates, &defName) { return defName; };
+    return "";
+};
+
+fn collectTyParamNames(st: &St, t: Int, out: List<String>) -> List<String> ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 12 {
+        if indexIn(&out, &x.name) < 0 { out.push(clone(x.name)); };
+        return out;
+    };
+    for a in &x.args { out = collectTyParamNames(st, a, out); };
+    return out;
+};
+
+fn defaultTemplateCall(st: St, defName: String, owner: &String, traitSpec: &String, inferred: &List<TE>) -> St ~ {
+    tm = HashMap::lookup(&st.templates, &defName, emptyTemplate());
+    key = pairKey(traitSpec, owner);
+    let seedTys: List<Int> = [];
+    if HashMap::contains(&st.implArgs, &key) {
+        ia = HashMap::lookup(&st.implArgs, &key, ImplArgs { ty: 0 - 1, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
+        st = selfOf(st, owner, ia.ty);
+        selfT = st.ty;
+        let tps: List<String> = [];
+        tps = collectTyParamNames(&st, selfT, tps);
+        for a in &ia.args { tps = collectTyParamNames(&st, a, tps); };
+        if size(&tps) > 0 {
+            let freshVals: List<Int> = [];
+            for tp in &tps {
+                st = freshVar(st);
+                freshVals.push(st.ty);
+            };
+            let noSN: List<String> = [];
+            let noSV: List<Int> = [];
+            st = substitute(st, selfT, &noSN, &noSV, &tps, &freshVals);
+            seedTys.push(st.ty);
+            for a in &ia.args {
+                st = substitute(st, a, &noSN, &noSV, &tps, &freshVals);
+                seedTys.push(st.ty);
+            };
+        } else {
+            seedTys.push(selfT);
+            for a in &ia.args { seedTys.push(a); };
+        };
+    };
+    return templateCallSeeded(st, defName, tm, inferred, &seedTys);
+};
+
 // The call of a function of the program by name, with arguments checked already (callResolved). st.te: the call.
 fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
     if st.status != 0 { return st; };
@@ -4127,6 +4293,15 @@ fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
     if HashMap::contains(&st.templates, &name) {
         tm = HashMap::lookup(&st.templates, &name, emptyTemplate());
         return templateCall(st, name, tm, inferred);
+    };
+    defName = lookupInheritedDefault(&st, &name);
+    if size(&defName.bytes) > 0 {
+        parts = parseImplFnParts(&name);
+        if size(&parts) = 3 {
+            p0 = get(&parts, 0);
+            p1 = get(&parts, 1);
+            return defaultTemplateCall(st, defName, &p0, &p1, inferred);
+        };
     };
     if !HashMap::contains(&st.fns, &name) {
         return typeError(st, catStrings(clone(name), " is not defined before this call (there is no such function, or its impl comes later)"));
@@ -5318,15 +5493,23 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
     here = catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName));
     definedNames = [];
     for d in defined { definedNames.push(clone(d.name)); };
-    wanted = [];
-    for f in required { wanted.push(traitFnName(st, f)); };
-    extra = listMinus(&definedNames, &wanted);
+    wantedAll = [];
+    wantedReq = [];
+    for f in required {
+        tf0 = traitFnOf(st, f);
+        fn0 = nameText(&st.nodes, tf0.n);
+        wantedAll.push(clone(fn0));
+        if !tf0.hasDefault { wantedReq.push(fn0); };
+    };
+    extra = listMinus(&definedNames, &wantedAll);
     if size(extra) > 0 { return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(here), " has a function "), clone(get(extra, 0))), ", which "), catStrings(clone(tname), " does not declare"))); };
-    missing = listMinus(&wanted, &definedNames);
+    missing = listMinus(&wantedReq, &definedNames);
     if size(missing) > 0 { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), clone(get(missing, 0)))); };
     for f in required {
         tf = traitFnOf(st, f);
         fname = nameText(&st.nodes, tf.n);
+        at = indexIn(&definedNames, &fname);
+        if at >= 0 && at < size(defined) {
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
         expected = [];
@@ -5338,8 +5521,6 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
         st = substSelfAs(st, selfName, selfType, fs.rty);
         st = substTraitArgs(st, traitParams, traitArgs, st.ty);
         expectedRet = st.ty;
-        at = indexIn(&definedNames, &fname);
-        if at < 0 || at >= size(defined) { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), fname)); };
         d = get(defined, at);
         // If trait method declares its own type parameters (e.g. `fn alloc<T>`), map them to the impl method's type parameters
         if size(fs.types) > 0 && d.sigNode >= 0 {
@@ -5407,6 +5588,7 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
         };
         st = checkTraitEffects(st, &here, &fname, &fs, &d);
         if st.status != 0 { return st; };
+        };
     };
     return st;
 };
@@ -5420,6 +5602,35 @@ fn wrapperParams(st: &St, tf: &AstTraitFn, d: &Defined) -> List<String> ~ {
     while i < size(d.params) [{ affirm i >= 0; }] shrinks size(d.params) - i {
         out.push(clone(get(d.params, i)));
         i = i + 1;
+    };
+    return out;
+};
+
+fn afterLastColons(s: &String) -> String ~ {
+    n = size(s.bytes);
+    i = n - 2;
+    while i >= 0 [{ affirm i + 2 <= n; }] shrinks i + 1 {
+        if get(&s.bytes, i) = toByte(58) && get(&s.bytes, i + 1) = toByte(58) {
+            return s.slice(i + 2, n);
+        };
+        i = i - 1;
+    };
+    return clone(s);
+};
+
+fn explicitImplFnNames(st: &St, functions: &List<Int>) -> List<String> ~ {
+    out = [];
+    for fid in functions {
+        cur = fid;
+        stmt = stmtOf(st, cur);
+        if stmt is AstStatement::AttrDef { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        if stmt is AstStatement::WhereDef { stmt = stmtOf(st, (stmt as AstStatement::WhereDef).s); };
+        if stmt is AstStatement::AttrDef { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        if stmt is AstStatement::BoundedDef { stmt = stmtOf(st, (stmt as AstStatement::BoundedDef).s); };
+        if stmt is AstStatement::Assign {
+            raw = nameText(&st.nodes, (stmt as AstStatement::Assign).n);
+            out.push(afterLastColons(&raw));
+        };
     };
     return out;
 };
@@ -5441,6 +5652,15 @@ fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, name
         if st.status != 0 { return st; };
         required = HashMap::lookup(&st.traitFns, &tname, []);
         traitParams = HashMap::lookup(&st.traitParams, &tname, []);
+        // Register inherited default methods BEFORE checking explicit impl method bodies so impl methods can call self.defaultMethod()
+        explicitNames = explicitImplFnNames(&st, &functions);
+        for rf in &required {
+            rtf = traitFnOf(&st, rf);
+            rfn = nameText(&st.nodes, rtf.n);
+            if rtf.hasDefault && indexIn(&explicitNames, &rfn) < 0 {
+                st = addAssoc(st, &typeName, &rfn, &traitSpec);
+            };
+        };
     };
     st = checkImplFunctions(st, &traitSpec, &typeName, &selfName, selfType, &functions);
     if st.status != 0 { return st; };
@@ -5949,17 +6169,22 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
         names = [];
         for d in defined { names.push(clone(d.name)); };
         at = indexIn(&names, &fname);
-        if at < 0 || at >= size(defined) { return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), " lacks the function "), fname)); };
-        d = get(defined, at);
-        if !traitMethodIsAsync(&st, tname, &fname) {
-            params = wrapperParams(st, &tf, &d);
-            st = traitCheckWrapper(st, tname, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
-            valueNode = st.nid;
-            wrapperName = nameText(&st.nodes, st.n);
-            st = checkFunctionDef(st, true, wrapperName, st.n, valueNode);
-            if st.status != 0 { return st; };
-            checks.push(st.nid);
-            for t in &st.te.types { types.push(t); };
+        if at < 0 || at >= size(defined) {
+            if !tf.hasDefault {
+                return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), " lacks the function "), fname));
+            };
+        } else {
+            d = get(defined, at);
+            if !traitMethodIsAsync(&st, tname, &fname) {
+                params = wrapperParams(st, &tf, &d);
+                st = traitCheckWrapper(st, tname, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
+                valueNode = st.nid;
+                wrapperName = nameText(&st.nodes, st.n);
+                st = checkFunctionDef(st, true, wrapperName, st.n, valueNode);
+                if st.status != 0 { return st; };
+                checks.push(st.nid);
+                for t in &st.te.types { types.push(t); };
+            };
         };
     };
     return St { outs: checks, te: TE { node: 0 - 1, types: types }, ..st };
@@ -5980,7 +6205,18 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
     };
     st = St { activeBounds: savedImplBoundAB, ..st };
     traitSpec = "";
-    if size(tname.bytes) > 0 { traitSpec = traitSpecOf(&st, &tname, &traitArgs); };
+    if size(tname.bytes) > 0 {
+        traitSpec = traitSpecOf(&st, &tname, &traitArgs);
+        bReq = HashMap::lookup(&st.traitFns, &tname, []);
+        bExp = explicitImplFnNames(&st, &functions);
+        for rf in &bReq {
+            rtf = traitFnOf(&st, rf);
+            rfn = nameText(&st.nodes, rtf.n);
+            if rtf.hasDefault && indexIn(&bExp, &rfn) < 0 {
+                st = addAssoc(st, &typeName, &rfn, &traitSpec);
+            };
+        };
+    };
     if size(tname.bytes) > 0 {
         for s in &functions {
             ms = s;
@@ -6177,12 +6413,19 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
         tf = traitFnOf(st, f);
         fname = nameText(&st.nodes, tf.n);
         at = indexIn(&names, &fname);
-        if at < 0 || at >= size(parts.defined) { return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), fname)); };
-        d = get(parts.defined, at);
-        if !traitMethodIsAsync(&st, tname, &fname) {
-            params = wrapperParams(st, &tf, &d);
-            st = traitCheckWrapper(st, traitSpec, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
-            parts.wrapperOf.push(implFunctionName(typeName, traitSpec, &fname)); parts.wrapperValues.push(st.nid); parts.wrapperNames.push(nameText(&st.nodes, st.n));
+        if at < 0 || at >= size(parts.defined) {
+            if tf.hasDefault {
+                st = addAssoc(st, typeName, &fname, traitSpec);
+            } else {
+                return typeError(st, catStrings(catStrings(clone(here), " lacks the function "), fname));
+            };
+        } else {
+            d = get(parts.defined, at);
+            if !traitMethodIsAsync(&st, tname, &fname) {
+                params = wrapperParams(st, &tf, &d);
+                st = traitCheckWrapper(st, traitSpec, typeName, &tf, &params, d.sigNode, isMayDiverge(st, d.term));
+                parts.wrapperOf.push(implFunctionName(typeName, traitSpec, &fname)); parts.wrapperValues.push(st.nid); parts.wrapperNames.push(nameText(&st.nodes, st.n));
+            };
         };
     };
     return St { boundedParts: parts, ..st };
@@ -6289,6 +6532,27 @@ fn checkQueued(st: St, name: &String) -> St ~ {
 };
 
 
+fn bodyMentionsName(nodes: &List<AstNode>, id: Int, target: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 || id < 0 || id >= size(nodes) { return false; };
+    node = get(nodes, id);
+    if node is AstNode::Expression {
+        ev = (node as AstNode::Expression).value;
+        if ev is AstExpression::Var {
+            if nameText(nodes, (ev as AstExpression::Var).n) = *target { return true; };
+        };
+    };
+    if node is AstNode::Value {
+        vv = (node as AstNode::Value).value;
+        if vv is AstValue::VFnRef {
+            if nameText(nodes, (vv as AstValue::VFnRef).n) = *target { return true; };
+        };
+    };
+    for c in childRefs(&node) {
+        if bodyMentionsName(nodes, c, target, depth - 1) { return true; };
+    };
+    return false;
+};
+
 // The body of a function with bounds with its type parameters opaque: a value of one has what any type has, and what its
 // bounds give it, which are impls of their traits whose functions are <T as Trait>::f. What the check adds is taken back,
 // and the checked body is given to the program as it is (a BoundedDef after the module's statements), with the
@@ -6340,16 +6604,44 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     st = St { packBounds: packBounds, ..st };
     writes = namesText(&st.nodes, signatureOf(&st.nodes, tm.sigNode).ws);
     fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: tm.rty, sizes: clone(tm.sizes), types: clone(tm.types), writes: writes, froms: clone(tm.from) };
-    // (a trait's stub is checked as the trait's functions are, whose contracts may be over the trait's type parameters)
+    // (a trait's stub is checked as the trait's functions are, whose contracts may be over the trait's type parameters;
+    // a default trait method `Trait::$default::m` is checked in modular defaultBody mode: inTrait = false, rigid Self, currentTrait set)
     stub = HashSet::contains(&st.defState.traitStubs, name);
+    isDefBody = !stub && !HashSet::contains(&st.defState.traitImplFns, name) && size(HashMap::lookup(&st.defState.fnTraitName, name, "").bytes) > 0;
     outerCurTrait = clone(st.currentTrait);
     if stub {
         stubTr = HashMap::lookup(&st.defState.fnTraitName, name, "");
         st = St { inTrait: true, currentTrait: stubTr, ..st };
+    } else if isDefBody {
+        defTr = HashMap::lookup(&st.defState.fnTraitName, name, "");
+        st = St { currentTrait: defTr, ..st };
     };
     st = checkFunction(st, name, clone(fs), tm.ins, tm.outs, tm.term, tm.body);
-    if stub { st = St { inTrait: false, currentTrait: outerCurTrait, ..st }; };
+    if stub { st = St { inTrait: false, currentTrait: outerCurTrait, ..st }; }
+    else if isDefBody { st = St { currentTrait: outerCurTrait, ..st }; };
     if st.status != 0 { return st; };
+    if isDefBody {
+        termNod = nodeIn(&st.nodes, tm.term);
+        if termNod is AstNode::OptTermination {
+            if (termNod as AstNode::OptTermination).value is AstOptTermination::NoTermination {
+                // Early diagnostic for direct unguarded self-recursion in a default method body (mutual cycles checked by Diff 0 SCC check)
+                if size(&tm.bounds) > 0 {
+                    sb0 = get(&tm.bounds, 0);
+                    selfSpec0 = traitSpecOf(&st, &sb0.n, &sb0.ts);
+                    defTarget = HashMap::lookup(&st.defState.fnTargetName, name, "");
+                    prefLen = size(sb0.n.bytes) + 12;
+                    if size(name.bytes) > prefLen {
+                        mPart = name.slice(prefLen, size(name.bytes));
+                        selfPO = parameterOwner("Self");
+                        selfBoundFn = implFunctionName(&selfPO, &selfSpec0, &mPart);
+                        if bodyMentionsName(&st.nodes, nth(&st.outs, 3), &selfBoundFn, 32) {
+                            return typeError(st, catStrings(catStrings("default method ", defTarget), " calls itself recursively without shrinks or ~"));
+                        };
+                    };
+                };
+            };
+        };
+    };
     if isAsyncDecl(&st, name) || templateUsesAsyncTrait(&st, &tm) {
         // Elaborator-time specialized at each concrete call site; do not emit a polymorphic BoundedDef.
         return St { defChecking: outerDefChecking, activeBounds: outerActiveBounds, projEqs: outerProjEqs, eqScopeId: outerEqScopeId, scopedCtors: outerScopedCtors, impls: impls, implArgs: implArgs, implSpecs: implSpecs, assoc: assoc, fns: fns, refResultNames: refResultNames, refResultParams: refResultParams, refResultFroms: refResultFroms, packBounds: outerPackBounds, ..st };

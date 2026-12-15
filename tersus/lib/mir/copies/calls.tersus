@@ -191,6 +191,68 @@ fn checkedClone(program: &FullProgram, ty: &List<Token>) -> String ~ {
 fn inlineClone(ty: &List<Token>) -> Bool ~ {
     return wordType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") || isReference(ty);
 };
+fn specArgsOf(spec: &String) -> List<String> ~ {
+    lt = copyFind(spec, "<", 0);
+    n = size(spec.bytes);
+    if lt < 0 || n = 0 || lt + 1 > n - 1 || get(spec.bytes, n - 1) != toByte(62) { return []; };
+    inner = spec.slice(lt + 1, n - 1);
+    return splitAngleComma(&inner);
+};
+
+fn specAtomToTokens(atom: &String, depth: Int) -> List<Token> ~ {
+    if depth <= 0 { return []; };
+    s = trimSpaces(clone(atom));
+    n = size(s.bytes);
+    if n = 0 { return []; };
+    if s = "Int" { return [word("int")]; };
+    if s = "Byte" { return [word("byte")]; };
+    if s = "Bool" { return [word("bool")]; };
+    if s = "Addr" { return [word("addr")]; };
+    if s = "i8" || s = "i16" || s = "i32" || s = "i128" || s = "isize" || s = "u16" || s = "u32" || s = "u64" || s = "u128" || s = "usize" { return [word(s)]; };
+    if n > 5 && s.slice(0, 5) = "&mut " {
+        sub = s.slice(5, n);
+        inner = specAtomToTokens(&sub, depth - 1);
+        if size(&inner) = 0 { return []; };
+        out = [word("mutref")];
+        for t in &inner { out.push(clone(t)); };
+        return out;
+    };
+    if n > 1 && get(&s.bytes, 0) = toByte(38) {
+        sub = s.slice(1, n);
+        inner = specAtomToTokens(&sub, depth - 1);
+        if size(&inner) = 0 { return []; };
+        out = [word("ref")];
+        for t in &inner { out.push(clone(t)); };
+        return out;
+    };
+    if n >= 2 && get(&s.bytes, 0) = toByte(40) && get(&s.bytes, n - 1) = toByte(41) {
+        inner = s.slice(1, n - 1);
+        parts = splitAngleComma(&inner);
+        out = [word("tuple"), intToken(size(&parts))];
+        for p in &parts {
+            pt = specAtomToTokens(p, depth - 1);
+            if size(&pt) = 0 { return []; };
+            for t in &pt { out.push(clone(t)); };
+        };
+        return out;
+    };
+    lt = copyFind(&s, "<", 0);
+    if lt > 0 && lt + 1 <= n - 1 && get(&s.bytes, n - 1) = toByte(62) {
+        base = s.slice(0, lt);
+        inner = s.slice(lt + 1, n - 1);
+        parts = splitAngleComma(&inner);
+        out = [word("named"), word(base), intToken(size(&parts))];
+        for p in &parts {
+            pt = specAtomToTokens(p, depth - 1);
+            if size(&pt) = 0 { return []; };
+            out.push(word("type"));
+            for t in &pt { out.push(clone(t)); };
+        };
+        return out;
+    };
+    return [word("named"), word(s), intToken(0)];
+};
+
 fn substTraitSpec(program: &FullProgram, cx: &CopyCx, spec: &String) -> String ~ {
     return substTraitSpecDepth(program, cx, spec, 16);
 };
@@ -432,6 +494,15 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
             witness = Option::Some { value: clone(ty) };
             return callingCheck(program, cx, constants, caller, witness, &callee, args, dest);
         };
+        defCallee = baseTrait.concat("::$default::").concat(method);
+        if functionIndex(program, &defCallee) >= 0 {
+            witness = Option::Some { value: clone(ty) };
+            specSeeds = [];
+            for sa in specArgsOf(&subSpec) {
+                specSeeds.push(specAtomToTokens(&sa, 16));
+            };
+            return callingWithSeeds(program, cx, constants, caller, witness, &defCallee, args, dest, &specSeeds);
+        };
     };
     return callError("internal compiler error: ".concat(traitName).concat("::").concat(method).concat(" is called on a ").concat(renderCopyType(ty)).concat(" in ").concat(&cx.copy).concat(", which has no impl of it"));
 };
@@ -658,6 +729,11 @@ fn missingArg(cx: &CopyCx, callee: &String, kind: &String, variable: &String) ->
 };
 
 fn calling(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    let noSeeds: List<List<Token>> = [];
+    return callingWithSeeds(program, cx, constants, caller, witness, callee, args, dest, &noSeeds);
+};
+
+fn callingWithSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>, seedTypes: &List<List<Token>>) -> CopyCall ~ {
     idx = functionIndex(program, callee);
     if idx < 0 || idx >= size(program.functions) {
         return callError("internal compiler error: ".concat(callee).concat(", which a copy of ").concat(&cx.copy).concat(" calls, is not a function of the program"));
@@ -680,8 +756,23 @@ fn calling(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>,
     if bounded < 0 || bounded >= size(program.bounded) { return resolved(CopyTarget::Named { name: clone(callee), extras: extras }); };
     types = [];
     for pair in &pairs { types = matchBindings(types, &pair.param, &pair.actual, false); };
+    if witness is Option::Some && size(copyLookup(&types, "Self")) = 0 {
+        types.push(CopyBinding { name: "Self", tokens: unref(&(witness as Option::Some).value) });
+    };
+    genTps = typeParams(&generic.header);
+    if size(seedTypes) > 0 && size(&genTps) > 1 {
+        sk = 0;
+        while sk < size(seedTypes) && sk + 1 < size(&genTps) [{ affirm sk >= 0; }] shrinks size(seedTypes) - sk {
+            tpName = get(&genTps, sk + 1);
+            seedTok = get(seedTypes, sk);
+            if size(seedTok) > 0 && size(copyLookup(&types, &tpName)) = 0 {
+                types.push(CopyBinding { name: clone(tpName), tokens: clone(seedTok) });
+            };
+            sk = sk + 1;
+        };
+    };
     tys = [];
-    for v in typeParams(&generic.header) {
+    for v in genTps {
         ty = copyLookup(&types, &v);
         if size(ty) = 0 { return missingArg(cx, callee, "type", &v); };
         tys.push(ty);
