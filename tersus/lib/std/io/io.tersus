@@ -1,0 +1,727 @@
+// Synchronous byte-stream IO traits, error types, adapters, and locked console handles.
+import std::core::types { List, Option, Result };
+import std::core::ownership { Clone, Copy };
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::word { Byte, toByte, toInt };
+import std::eq { Eq };
+import std::string { String, Format };
+import std::sys::linux {
+    errPerm, errNoEnt, errIntr, errAgain, errAcces, errExist, errNotDir, errIsDir,
+    errInval, errNoSpc, errPipe, errNotEmpty, errLoop, errNameTooLong, errXdev
+};
+import std::sys::console {
+    rtFlushStdout, rtFlushStderr, rtWriteStdoutRange, rtWriteStderrRange, rtReadStdinRange
+};
+
+enum IoErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    WouldBlock,
+    InvalidInput,
+    Interrupted,
+    BrokenPipe,
+    UnexpectedEof,
+    WriteZero,
+    IsADirectory,
+    NotADirectory,
+    DirectoryNotEmpty,
+    OutOfSpace,
+    Other,
+};
+
+impl Clone for IoErrorKind { };
+impl Copy for IoErrorKind { };
+impl Eq for IoErrorKind { };
+
+fn ioErrorKindName(k: IoErrorKind) -> String [{ }] [{ }] {
+    out = "other";
+    match k {
+        IoErrorKind::NotFound => { out = "not found"; },
+        IoErrorKind::PermissionDenied => { out = "permission denied"; },
+        IoErrorKind::AlreadyExists => { out = "already exists"; },
+        IoErrorKind::WouldBlock => { out = "would block"; },
+        IoErrorKind::InvalidInput => { out = "invalid input"; },
+        IoErrorKind::Interrupted => { out = "interrupted"; },
+        IoErrorKind::BrokenPipe => { out = "broken pipe"; },
+        IoErrorKind::UnexpectedEof => { out = "unexpected eof"; },
+        IoErrorKind::WriteZero => { out = "write zero"; },
+        IoErrorKind::IsADirectory => { out = "is a directory"; },
+        IoErrorKind::NotADirectory => { out = "not a directory"; },
+        IoErrorKind::DirectoryNotEmpty => { out = "directory not empty"; },
+        IoErrorKind::OutOfSpace => { out = "out of space"; },
+        IoErrorKind::Other => { out = "other"; },
+    };
+    return out;
+};
+
+impl Format for IoErrorKind {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        s = ioErrorKindName(*self);
+        return out.pushStr(&s);
+    };
+};
+
+struct IoError {
+    pub kind: IoErrorKind,
+    pub osCode: Int,
+};
+
+impl Clone for IoError { };
+impl Copy for IoError { };
+impl Eq for IoError { };
+
+impl IoError {
+    fn new(kind: IoErrorKind) -> Self [{ }] [{ affirm return.kind = kind; affirm return.osCode = 0; }] {
+        return Self { kind: kind, osCode: 0 };
+    };
+
+    // Map a negative Linux -errno (or positive errno) to an IoError with positive osCode.
+    fn fromErrno(raw: Int) -> Self [{ }] [{ }] {
+        neg = if raw < 0 { raw } else { 0 - raw };
+        code = if raw < 0 { 0 - raw } else { raw };
+        kind = IoErrorKind::Other;
+        if neg = errNoEnt() { kind = IoErrorKind::NotFound; }
+        else if neg = errPerm() || neg = errAcces() { kind = IoErrorKind::PermissionDenied; }
+        else if neg = errExist() { kind = IoErrorKind::AlreadyExists; }
+        else if neg = errAgain() { kind = IoErrorKind::WouldBlock; }
+        else if neg = errInval() || neg = errNameTooLong() || neg = errLoop() || neg = errXdev() { kind = IoErrorKind::InvalidInput; }
+        else if neg = errIntr() { kind = IoErrorKind::Interrupted; }
+        else if neg = errPipe() { kind = IoErrorKind::BrokenPipe; }
+        else if neg = errIsDir() { kind = IoErrorKind::IsADirectory; }
+        else if neg = errNotDir() { kind = IoErrorKind::NotADirectory; }
+        else if neg = errNotEmpty() { kind = IoErrorKind::DirectoryNotEmpty; }
+        else if neg = errNoSpc() { kind = IoErrorKind::OutOfSpace; };
+        return Self { kind: kind, osCode: code };
+    };
+};
+
+impl Format for IoError {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        s = ioErrorKindName(self.kind);
+        d0 = out.pushStr(&s);
+        if self.osCode != 0 {
+            d1 = out.pushStr(" (os error ");
+            cs = String::fromInt(self.osCode);
+            d2 = out.pushStr(&cs);
+            d3 = out.pushStr(")");
+        };
+        return 0;
+    };
+};
+
+enum SeekFrom {
+    Start { pos: Int },
+    Current { delta: Int },
+    End { delta: Int },
+};
+
+impl Clone for SeekFrom { };
+impl Copy for SeekFrom { };
+impl Eq for SeekFrom { };
+
+// ---------------- Sync IO traits ----------------
+
+trait Read {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }];
+};
+
+trait Write {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }];
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }];
+};
+
+trait Seek {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }];
+};
+
+// ---------------- Generic helpers ----------------
+
+fn readAll<R: Read>(r: &mut R, limit: Int) -> Result<List<Byte>, IoError>
+    writes(r)
+    [{ affirm limit >= 0; }]
+    [{ }] ~
+{
+    let out: List<Byte> = [];
+    while size(&out) < limit [{ affirm size(out) <= limit; }] ~ {
+        rem = limit - size(&out);
+        chunk = rem;
+        if chunk > 4096 { chunk = 4096; };
+        if chunk <= 0 {
+            return Result::Ok { value: out };
+        };
+        before = size(&out);
+        res = r.read(&mut out, chunk);
+        if res is Result::Err {
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        got = size(&out) - before;
+        if got <= 0 {
+            return Result::Ok { value: out };
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+fn readExact<R: Read>(r: &mut R, dst: &mut List<Byte>, n: Int) -> Result<Int, IoError>
+    writes(r, dst)
+    [{ affirm n >= 0; }]
+    [{ affirm size(*dst) >= old(size(*dst));
+       affirm size(*dst) <= old(size(*dst)) + n; }] ~
+{
+    startLen = size(dst);
+    done = 0;
+    while done < n [{ affirm done >= 0; affirm done <= n; affirm size(*dst) = startLen + done; }] ~ {
+        need = n - done;
+        before = size(dst);
+        res = r.read(dst, need);
+        if res is Result::Err {
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        got = size(dst) - before;
+        if got <= 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::UnexpectedEof) };
+        };
+        done = done + got;
+    };
+    return Result::Ok { value: n };
+};
+
+fn writeSliceAll<W: Write>(w: &mut W, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    writes(w)
+    [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+    [{ }] ~
+{
+    done = 0;
+    while done < len [{ affirm done >= 0; affirm done <= len; affirm off + done <= size(src); }] ~ {
+        rem = len - done;
+        res = w.write(src, off + done, rem);
+        if res is Result::Err {
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        nw = (res as Result::Ok).value;
+        if nw <= 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::WriteZero) };
+        };
+        if nw > rem {
+            done = len;
+        } else {
+            done = done + nw;
+        };
+    };
+    return Result::Ok { value: len };
+};
+
+fn writeAll<W: Write>(w: &mut W, src: &List<Byte>) -> Result<Int, IoError>
+    writes(w)
+    [{ }]
+    [{ }] ~
+{
+    return writeSliceAll(w, src, 0, size(src));
+};
+
+fn writeStr<W: Write>(w: &mut W, s: &String) -> Result<Int, IoError>
+    writes(w)
+    [{ }]
+    [{ }] ~
+{
+    return writeAll(w, &s.bytes);
+};
+
+fn copy<R: Read, W: Write>(src: &mut R, dst: &mut W, limit: Int) -> Result<Int, IoError>
+    writes(src, dst)
+    [{ affirm limit >= 0; }]
+    [{ }] ~
+{
+    copied = 0;
+    while copied < limit [{ affirm copied >= 0; affirm copied <= limit; }] ~ {
+        rem = limit - copied;
+        chunk = rem;
+        if chunk > 4096 { chunk = 4096; };
+        if chunk <= 0 {
+            return Result::Ok { value: copied };
+        };
+        let buf: List<Byte> = [];
+        rres = src.read(&mut buf, chunk);
+        if rres is Result::Err {
+            return Result::Err { error: (rres as Result::Err).error };
+        };
+        got = size(&buf);
+        if got <= 0 {
+            return Result::Ok { value: copied };
+        };
+        wres = writeAll(dst, &buf);
+        if wres is Result::Err {
+            return Result::Err { error: (wres as Result::Err).error };
+        };
+        copied = copied + got;
+    };
+    return Result::Ok { value: copied };
+};
+
+// ---------------- In-memory Cursor ----------------
+
+struct Cursor {
+    data: List<Byte>,
+    pos: Int,
+} invariant [{
+    affirm pos >= 0;
+}];
+
+impl Clone for Cursor { };
+
+impl Cursor {
+    fn new(data: List<Byte>) -> Self [{ }] [{ affirm return.pos = 0; }] {
+        return Self { data: data, pos: 0 };
+    };
+
+    fn position(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return = self.pos; }] {
+        return self.pos;
+    };
+
+    fn setPosition(self: &mut Self, pos: Int) -> Int writes(self) [{ affirm pos >= 0; }] [{ affirm (*self).pos = pos; }] {
+        self.pos = pos;
+        return pos;
+    };
+
+    fn asBytes(self: &Self) -> &List<Byte> from self [{ }] [{ }] {
+        return &self.data;
+    };
+
+    fn intoInner(self: Self) -> List<Byte> [{ }] [{ }] {
+        return self.data;
+    };
+};
+
+impl Read for Cursor {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }]
+    {
+        n = size(&self.data);
+        if self.pos >= n || maxBytes = 0 {
+            return Result::Ok { value: 0 };
+        };
+        avail = n - self.pos;
+        take = if maxBytes < avail { maxBytes } else { avail };
+        if take <= 0 {
+            return Result::Ok { value: 0 };
+        };
+        start = self.pos;
+        startLen = size(dst);
+        i = 0;
+        while i < take [{
+            affirm i >= 0; affirm i <= take;
+            affirm start + take <= size(self.data);
+            affirm size(*dst) = startLen + i;
+        }] shrinks take - i {
+            dst.push(get(&self.data, start + i));
+            i = i + 1;
+        };
+        self.pos = start + take;
+        return Result::Ok { value: take };
+    };
+};
+
+impl Write for Cursor {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
+    {
+        if len = 0 {
+            return Result::Ok { value: 0 };
+        };
+        while size(&self.data) < self.pos [{ affirm self.pos >= 0; }] shrinks self.pos - size(self.data) {
+            self.data.push(toByte(0));
+        };
+        i = 0;
+        while i < len [{
+            affirm i >= 0; affirm i <= len;
+            affirm off + len <= size(src);
+            affirm self.pos <= size(self.data);
+        }] shrinks len - i {
+            b = get(src, off + i);
+            p = self.pos;
+            if p < size(&self.data) {
+                self.data.set(p, b);
+            } else {
+                self.data.push(b);
+            };
+            self.pos = p + 1;
+            i = i + 1;
+        };
+        return Result::Ok { value: len };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Seek for Cursor {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        target = match pos {
+            SeekFrom::Start { pos: p } => p,
+            SeekFrom::Current { delta: d } => self.pos + d,
+            SeekFrom::End { delta: d } => size(&self.data) + d,
+        };
+        if target < 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        self.pos = target;
+        return Result::Ok { value: target };
+    };
+};
+
+// ---------------- Buffered Reader ----------------
+
+struct BufReader<R: Read> {
+    inner: R,
+    buf: List<Byte>,
+    pos: Int,
+    cap: Int,
+} invariant [{
+    affirm pos >= 0;
+    affirm pos <= size(buf);
+    affirm cap >= 1;
+}];
+
+impl<R: Read> BufReader<R> {
+    fn withCapacity(cap: Int, inner: R) -> Self [{ affirm cap >= 1; }] [{ affirm return.cap = cap; }] {
+        return Self { inner: inner, buf: [], pos: 0, cap: cap };
+    };
+
+    fn new(inner: R) -> Self [{ }] [{ affirm return.cap = 4096; }] {
+        return Self::withCapacity(4096, inner);
+    };
+
+    fn intoInner(self: Self) -> R [{ }] [{ }] {
+        return self.inner;
+    };
+
+    fn fillBuf(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        if self.pos < size(&self.buf) {
+            return Result::Ok { value: size(&self.buf) - self.pos };
+        };
+        self.pos = 0;
+        let fresh: List<Byte> = [];
+        d0 = mem::replace(&mut self.buf, fresh);
+        cap = self.cap;
+        res = self.inner.read(&mut self.buf, cap);
+        if res is Result::Err {
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        return Result::Ok { value: size(&self.buf) };
+    };
+
+    // Read bytes into `out` up to and including `delim`, stopping at EOF or `limit` bytes appended.
+    fn readUntil(self: &mut Self, delim: Byte, out: &mut List<Byte>, limit: Int) -> Result<Int, IoError>
+        writes(self, out)
+        [{ affirm limit >= 0; }]
+        [{ affirm size(*out) >= old(size(*out));
+           affirm size(*out) <= old(size(*out)) + limit; }] ~
+    {
+        startLen = size(out);
+        total = 0;
+        while total < limit [{ affirm total >= 0; affirm total <= limit; affirm size(*out) = startLen + total; }] ~ {
+            fres = self.fillBuf();
+            if fres is Result::Err {
+                return Result::Err { error: (fres as Result::Err).error };
+            };
+            avail = size(&self.buf) - self.pos;
+            if avail <= 0 {
+                return Result::Ok { value: total };
+            };
+            rem = limit - total;
+            stepMax = avail;
+            if stepMax > rem { stepMax = rem; };
+            if stepMax <= 0 {
+                return Result::Ok { value: total };
+            };
+            found = false;
+            k = 0;
+            while k < stepMax && !found [{
+                affirm k >= 0; affirm k <= stepMax;
+                affirm self.pos + (stepMax - k) <= size(self.buf);
+                affirm total <= limit;
+                affirm size(*out) = startLen + total;
+            }] shrinks stepMax - k {
+                b = get(&self.buf, self.pos);
+                self.pos = self.pos + 1;
+                out.push(b);
+                total = total + 1;
+                k = k + 1;
+                if b = delim { found = true; };
+            };
+            if found {
+                return Result::Ok { value: total };
+            };
+        };
+        return Result::Ok { value: total };
+    };
+
+    // Read a single line (stripping trailing `\n` and optional `\r`), bounded by `limit` raw bytes.
+    // Returns `Option::None` on clean EOF (0 bytes read).
+    fn readLine(self: &mut Self, limit: Int) -> Result<Option<String>, IoError>
+        writes(self)
+        [{ affirm limit >= 0; }]
+        [{ }] ~
+    {
+        let raw: List<Byte> = [];
+        rres = self.readUntil(toByte(10), &mut raw, limit);
+        if rres is Result::Err {
+            return Result::Err { error: (rres as Result::Err).error };
+        };
+        if size(&raw) = 0 {
+            return Result::Ok { value: Option::None };
+        };
+        end = size(&raw);
+        if end > 0 && toInt(get(&raw, end - 1)) = 10 {
+            end = end - 1;
+        };
+        if end > 0 && toInt(get(&raw, end - 1)) = 13 {
+            end = end - 1;
+        };
+        let line: List<Byte> = [];
+        i = 0;
+        while i < end [{ affirm i >= 0; affirm i <= end; affirm end <= size(raw); }] shrinks end - i {
+            line.push(get(&raw, i));
+            i = i + 1;
+        };
+        return Result::Ok { value: Option::Some { value: String { bytes: line } } };
+    };
+};
+
+impl<R: Read> Read for BufReader<R> {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        if maxBytes = 0 {
+            return Result::Ok { value: 0 };
+        };
+        if self.pos = size(&self.buf) && maxBytes >= self.cap {
+            return self.inner.read(dst, maxBytes);
+        };
+        fres = self.fillBuf();
+        if fres is Result::Err {
+            return Result::Err { error: (fres as Result::Err).error };
+        };
+        avail = size(&self.buf) - self.pos;
+        if avail <= 0 {
+            return Result::Ok { value: 0 };
+        };
+        take = if maxBytes < avail { maxBytes } else { avail };
+        if take <= 0 {
+            return Result::Ok { value: 0 };
+        };
+        start = self.pos;
+        startLen = size(dst);
+        i = 0;
+        while i < take [{
+            affirm i >= 0; affirm i <= take;
+            affirm start + take <= size(self.buf);
+            affirm size(*dst) = startLen + i;
+        }] shrinks take - i {
+            dst.push(get(&self.buf, start + i));
+            i = i + 1;
+        };
+        self.pos = start + take;
+        return Result::Ok { value: take };
+    };
+};
+
+// ---------------- Buffered Writer ----------------
+
+struct BufWriter<W: Write> {
+    inner: W,
+    buf: List<Byte>,
+    cap: Int,
+};
+
+impl<W: Write> BufWriter<W> {
+    fn withCapacity(cap: Int, inner: W) -> Self [{ affirm cap >= 1; }] [{ affirm return.cap = cap; }] {
+        return Self { inner: inner, buf: [], cap: cap };
+    };
+
+    fn new(inner: W) -> Self [{ }] [{ affirm return.cap = 4096; }] {
+        return Self::withCapacity(4096, inner);
+    };
+
+    fn flushBuf(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        if size(&self.buf) = 0 {
+            return Result::Ok { value: 0 };
+        };
+        let empty: List<Byte> = [];
+        pending = mem::replace(&mut self.buf, empty);
+        res = writeAll(&mut self.inner, &pending);
+        if res is Result::Err {
+            d0 = mem::replace(&mut self.buf, pending);
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        return Result::Ok { value: size(&pending) };
+    };
+
+    fn intoInner(self: Self) -> Result<W, (W, IoError)> [{ }] [{ }] ~ {
+        BufWriter { inner: w, buf: pending, cap: c } = self;
+        if size(&pending) > 0 {
+            res = writeAll(&mut w, &pending);
+            if res is Result::Err {
+                return Result::Err { error: (w, (res as Result::Err).error) };
+            };
+        };
+        fres = w.flush();
+        if fres is Result::Err {
+            return Result::Err { error: (w, (fres as Result::Err).error) };
+        };
+        return Result::Ok { value: w };
+    };
+};
+
+impl<W: Write> Write for BufWriter<W> {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        if len = 0 {
+            return Result::Ok { value: 0 };
+        };
+        if size(&self.buf) + len > self.cap {
+            fres = self.flushBuf();
+            if fres is Result::Err {
+                return Result::Err { error: (fres as Result::Err).error };
+            };
+        };
+        if len >= self.cap {
+            return self.inner.write(src, off, len);
+        };
+        i = 0;
+        while i < len [{ affirm i >= 0; affirm i <= len; affirm off + len <= size(src); }] shrinks len - i {
+            self.buf.push(get(src, off + i));
+            i = i + 1;
+        };
+        return Result::Ok { value: len };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        fres = self.flushBuf();
+        if fres is Result::Err {
+            return Result::Err { error: (fres as Result::Err).error };
+        };
+        return self.inner.flush();
+    };
+};
+
+// ---------------- Locked Console Handles ----------------
+
+struct Stdin { };
+struct Stdout { };
+struct Stderr { };
+
+fn stdin() -> Stdin [{ }] [{ }] { return Stdin { }; };
+fn stdout() -> Stdout [{ }] [{ }] { return Stdout { }; };
+fn stderr() -> Stderr [{ }] [{ }] { return Stderr { }; };
+
+impl Read for Stdin {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        if maxBytes = 0 {
+            return Result::Ok { value: 0 };
+        };
+        startLen = size(dst);
+        let empty: List<Byte> = [];
+        cur = mem::replace(dst, empty);
+        (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { rtReadStdinRange(ptr, cap) });
+        d0 = mem::replace(dst, updated);
+        newLen = size(dst);
+        if newLen < startLen || newLen > startLen + maxBytes {
+            while size(dst) < startLen [{ affirm startLen >= 0; }] ~ {
+                dst.push(toByte(0));
+            };
+            while size(dst) > startLen + maxBytes [{ affirm startLen >= 0; affirm maxBytes >= 0; }] ~ {
+                dp = dst.pop();
+            };
+            return Result::Err { error: IoError::new(IoErrorKind::Other) };
+        };
+        if got < 0 {
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        return Result::Ok { value: newLen - startLen };
+    };
+};
+
+impl Write for Stdout {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        if len = 0 {
+            return Result::Ok { value: 0 };
+        };
+        ptr = listByteSlicePtr(src, off, len);
+        got = rtWriteStdoutRange(ptr, len);
+        if got < 0 {
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        if got > len {
+            return Result::Ok { value: len };
+        };
+        return Result::Ok { value: got };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        r = rtFlushStdout();
+        if r < 0 {
+            return Result::Err { error: IoError::fromErrno(r) };
+        };
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Write for Stderr {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        if len = 0 {
+            return Result::Ok { value: 0 };
+        };
+        ptr = listByteSlicePtr(src, off, len);
+        got = rtWriteStderrRange(ptr, len);
+        if got < 0 {
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        if got > len {
+            return Result::Ok { value: len };
+        };
+        return Result::Ok { value: got };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        r = rtFlushStderr();
+        if r < 0 {
+            return Result::Err { error: IoError::fromErrno(r) };
+        };
+        return Result::Ok { value: 0 };
+    };
+};
