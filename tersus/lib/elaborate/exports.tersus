@@ -1,4 +1,4 @@
-import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstValidations };
+import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstValidations, AstWherePreds };
 import data::codec::codec { GenericArg, Region, Type, catStrings, isRegionParamName };
 import data::meta::meta { Span, localExternSymbol };
 import data::defs::defs { DefKind, DefEntry, FnTraitKind, LangItem, defKindTag, defFlagsPackFull, langItemFromAttrName, splitDefPath };
@@ -498,6 +498,7 @@ fn declaredIn(st: &St, s: Int) -> List<String> ~ {
         return out;
     };
     if (stmt is AstStatement::AttrDef) { return declaredIn(st, (stmt as AstStatement::AttrDef).s); };
+    if (stmt is AstStatement::WhereDef) { return declaredIn(st, (stmt as AstStatement::WhereDef).s); };
     if (stmt is AstStatement::BoundedDef) { return declaredIn(st, (stmt as AstStatement::BoundedDef).s); };
     return [];
 };
@@ -659,10 +660,16 @@ fn boundedOf(st: &St, original: &List<Int>) -> List<String> ~ {
     bounded = [];
     for s in original {
         stmt = stmtOf(st, s);
+        hasWhere = false;
+        if (stmt is AstStatement::AttrDef) { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        if (stmt is AstStatement::WhereDef) { hasWhere = true; stmt = stmtOf(st, (stmt as AstStatement::WhereDef).s); };
         if (stmt is AstStatement::AttrDef) { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
         if (stmt is AstStatement::BoundedDef) {
             inner = stmtOf(st, (stmt as AstStatement::BoundedDef).s);
             if (inner is AstStatement::Assign) { bounded.push(nameText(&st.nodes, (inner as AstStatement::Assign).n)); };
+        } else if hasWhere && (stmt is AstStatement::Assign) {
+            a = stmt as AstStatement::Assign;
+            if functionValue(st, a.e) >= 0 { bounded.push(nameText(&st.nodes, a.n)); };
         };
     };
     return bounded;
@@ -853,16 +860,27 @@ fn invariantsSection(st: St, elaborated: &List<Int>) -> St ~ {
     return emitEntries(st, &invariants);
 };
 
+fn unwrapDeclStmt(st: &St, s: Int) -> AstStatement ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef { return unwrapDeclStmt(st, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { return unwrapDeclStmt(st, (stmt as AstStatement::WhereDef).s); };
+    return stmt;
+};
+
 fn traitsSection(st: St, original: &List<Int>) -> St ~ {
     traits = [];
     for s in original {
-        stmt = stmtOf(st, s);
-        if (stmt is AstStatement::AttrDef) { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        stmt = unwrapDeclStmt(&st, s);
         if (stmt is AstStatement::TraitDef) {
             td = stmt as AstStatement::TraitDef;
             name = nameText(&st.nodes, td.n);
+            whNode = HashMap::lookup(&st.traitWhere, &name, 0 - 1);
+            if whNode < 0 {
+                st = emit(st, AstNode::WherePreds { value: AstWherePreds::End });
+                whNode = st.nid;
+            };
             st = emitName(st, clone(name));
-            st = emit(st, AstNode::Entry { value: AstEntry::TraitEntry { n: st.nid, supers: td.supers, fs: td.fs, items: td.items } });
+            st = emit(st, AstNode::Entry { value: AstEntry::TraitEntry { n: st.nid, supers: td.supers, wh: whNode, fs: td.fs, items: td.items } });
             traits = replaceKeyed(traits, Keyed { a: name, b: "", node: st.nid });
         };
     };
@@ -872,8 +890,7 @@ fn traitsSection(st: St, original: &List<Int>) -> St ~ {
 fn traitParamsSection(st: St, original: &List<Int>) -> St ~ {
     traitParams = [];
     for s in original {
-        stmt = stmtOf(st, s);
-        if (stmt is AstStatement::AttrDef) { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        stmt = unwrapDeclStmt(&st, s);
         if (stmt is AstStatement::TraitDef) {
             td = stmt as AstStatement::TraitDef;
             name = nameText(&st.nodes, td.n);
@@ -1071,10 +1088,15 @@ fn implBoundsSection(st: St, sc: &Scope) -> St ~ {
     implBounds = [];
     for e in HashMap::entries(&st.implBoundsNodes) {
         if implVisible(sc, &e.key.0, &e.key.1) {
+            whNode = HashMap::lookup(&st.implWhereNodes, &e.key, 0 - 1);
+            if whNode < 0 {
+                st = emit(st, AstNode::WherePreds { value: AstWherePreds::End });
+                whNode = st.nid;
+            };
             st = emitName(st, clone(e.key.0));
             an = st.nid;
             st = emitName(st, clone(e.key.1));
-            st = emit(st, AstNode::Entry { value: AstEntry::ImplBoundsEntry { a: an, b: st.nid, bs: e.value } });
+            st = emit(st, AstNode::Entry { value: AstEntry::ImplBoundsEntry { a: an, b: st.nid, bs: e.value, wh: whNode } });
             implBounds.push(Keyed { a: clone(e.key.0), b: clone(e.key.1), node: st.nid });
         };
     };
@@ -1132,8 +1154,13 @@ fn templateEntry(st: St, name: &String, tm: &Template) -> St ~ {
         st = emit(st, AstNode::OptType { value: AstOptType::NoType });
         retNode = st.nid;
     };
+    whNode = tm.whereNode;
+    if whNode < 0 {
+        st = emit(st, AstNode::WherePreds { value: AstWherePreds::End });
+        whNode = st.nid;
+    };
     st = emitName(st, clone(name));
-    return emit(st, AstNode::Entry { value: AstEntry::TemplateEntry { n: st.nid, bs: tm.boundsNode, fns: fnsNode, ret: retNode, ps: tm.paramsNode, sig: tm.sigNode, ins: insNode, outs: outsNode, term: termNode, body: bodyNode } });
+    return emit(st, AstNode::Entry { value: AstEntry::TemplateEntry { n: st.nid, bs: tm.boundsNode, wh: whNode, fns: fnsNode, ret: retNode, ps: tm.paramsNode, sig: tm.sigNode, ins: insNode, outs: outsNode, term: termNode, body: bodyNode } });
 };
 
 fn emitDeclAttrList(st: St, attrs: &List<DeclAttr>) -> St ~ {
@@ -1331,7 +1358,7 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
     // Traits and trait methods from original
     for s in original {
         stmt = stmtOf(&st, s);
-        if stmt is AstStatement::AttrDef { stmt = stmtOf(&st, (stmt as AstStatement::AttrDef).s); };
+        stmt = unwrapDeclStmt(&st, s);
         if stmt is AstStatement::TraitDef {
             td = stmt as AstStatement::TraitDef;
             name = nameText(&st.nodes, td.n);

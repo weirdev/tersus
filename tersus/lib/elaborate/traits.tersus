@@ -1,4 +1,4 @@
-import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
 import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isRegionParamName, regionParamBase };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord };
 import elaborate::asyncfn { asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
@@ -201,13 +201,45 @@ fn rawSame(st: &St, a: Int, b: Int) -> Bool ~ {
     return true;
 };
 
-fn hasSuperCycle(traitSupers: &HashMap<String, List<TraitSuper>>, target: &String, cur: &String, seen: &HashSet<String>) -> Bool ~ {
+fn whereSelfSuperNames(nodes: &List<AstNode>, whNode: Int) -> List<String> ~ {
+    out = [];
+    if whNode < 0 { return out; };
+    for pid in listItems(nodes, whNode) {
+        pnode = nodeIn(nodes, pid);
+        if pnode is AstNode::WherePred {
+            wp = (pnode as AstNode::WherePred).value;
+            if wp is AstWherePred::TypeBound {
+                tb = wp as AstWherePred::TypeBound;
+                tn = nodeIn(nodes, tb.ty);
+                isSelf = false;
+                if tn is AstNode::Type {
+                    tv = (tn as AstNode::Type).value;
+                    if tv is Type::TNamed && (tv as Type::TNamed).base = "Self" { isSelf = true; };
+                    if tv is Type::TParam && (tv as Type::TParam).name = "Self" { isSelf = true; };
+                };
+                if isSelf {
+                    for b in listItems(nodes, tb.bs) {
+                        bn = nodeIn(nodes, b);
+                        if bn is AstNode::Bound { out.push(nameText(nodes, (bn as AstNode::Bound).value.n)); };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn hasSuperCycle(nodes: &List<AstNode>, traitSupers: &HashMap<String, List<TraitSuper>>, traitWhere: &HashMap<String, Int>, target: &String, cur: &String, seen: &HashSet<String>) -> Bool ~ {
     if cur = target { return true; };
     if HashSet::contains(seen, cur) { return false; };
     nextSeen = clone(seen);
     nextSeen.insert(clone(cur));
     for sup in HashMap::lookup(traitSupers, cur, []) {
-        if hasSuperCycle(traitSupers, target, &sup.name, &nextSeen) { return true; };
+        if hasSuperCycle(nodes, traitSupers, traitWhere, target, &sup.name, &nextSeen) { return true; };
+    };
+    wh = HashMap::lookup(traitWhere, cur, 0 - 1);
+    for wsup in whereSelfSuperNames(nodes, wh) {
+        if hasSuperCycle(nodes, traitSupers, traitWhere, target, &wsup, &nextSeen) { return true; };
     };
     return false;
 };
@@ -220,14 +252,18 @@ fn collectSuperFns(st: &St, supers: &List<TraitSuper>, seen: &mut HashSet<String
             for f in HashMap::lookup(&st.traitFns, &sup.name, []) { out.push(f); };
             parentSupers = HashMap::lookup(&st.traitSupers, &sup.name, []);
             out = collectSuperFns(st, &parentSupers, seen, out, depth - 1);
+            wh = HashMap::lookup(&st.traitWhere, &sup.name, 0 - 1);
+            let wrefs: List<TraitSuper> = [];
+            for wn in whereSelfSuperNames(&st.nodes, wh) { wrefs.push(TraitSuper { name: clone(wn), argsNode: 0 - 1, csNode: 0 - 1 }); };
+            if size(&wrefs) > 0 { out = collectSuperFns(st, &wrefs, seen, out, depth - 1); };
         };
     };
     return out;
 };
 
-// trait Name<params>[: Super1 + Super2] { functions }: the functions' types and contracts are checked with Self a type that has no
+// trait Name<params>[: Super1 + Super2] [where ...] { functions }: the functions' types and contracts are checked with Self a type that has no
 // constructors, and with no function of the program in sight (checkTrait)
-fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSuper>, fns: List<Int>, items: List<Int>, fnKind: Option<FnTraitKind>) -> St ~ {
+fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSuper>, fns: List<Int>, items: List<Int>, fnKind: Option<FnTraitKind>, whNode: Int) -> St ~ {
     if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     if !(fnKind is Option::None) && HashSet::contains(&st.traits, &name) && size(HashMap::lookup(&st.traitParams, &name, [])) = size(params) { return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st }; };
     wasPredeclared = HashSet::contains(&st.predeclared, &name);
@@ -235,11 +271,21 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     if HashMap::contains(&st.types, &name) || (HashSet::contains(&st.traits, &name) && !wasPredeclared) { return typeError(st, catStrings(clone(name), " is already defined")); };
     for sup in &supers {
         let seenCycle: HashSet<String> = HashSet::new();
-        if sup.name = name || hasSuperCycle(&st.traitSupers, &name, &sup.name, &seenCycle) {
+        if sup.name = name || hasSuperCycle(&st.nodes, &st.traitSupers, &st.traitWhere, &name, &sup.name, &seenCycle) {
             return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": cyclic supertrait dependency through "), clone(sup.name)));
         };
         if !HashSet::contains(&st.traits, &sup.name) {
             return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": unknown supertrait "), clone(sup.name)));
+        };
+    };
+    whereSelfSupers = whereSelfSuperNames(&st.nodes, whNode);
+    for wsup in &whereSelfSupers {
+        let seenCycle2: HashSet<String> = HashSet::new();
+        if wsup = name || hasSuperCycle(&st.nodes, &st.traitSupers, &st.traitWhere, &name, &wsup, &seenCycle2) {
+            return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": cyclic supertrait dependency through "), clone(wsup)));
+        };
+        if !HashSet::contains(&st.traits, &wsup) {
+            return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": unknown supertrait "), clone(wsup)));
         };
     };
     // Parse and validate associated type declarations on the trait
@@ -281,12 +327,15 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     if size(&assocTypes) > 0 { st.traitAssocTypes.insert(clone(name), clone(assocTypes)); };
     st.traitSupers.insert(clone(name), clone(supers));
+    if whNode >= 0 { st.traitWhere.insert(clone(name), whNode); };
     st.traits.insert(clone(name));
     selfFns = clone(fns);
-    if size(&supers) > 0 {
+    if size(&supers) > 0 || size(&whereSelfSupers) > 0 {
         let supSeen: HashSet<String> = HashSet::new();
         supSeen.insert(clone(name));
-        selfFns = collectSuperFns(&st, &supers, &mut supSeen, selfFns, 16);
+        allSuperRefs = clone(supers);
+        for wn in &whereSelfSupers { allSuperRefs.push(TraitSuper { name: clone(wn), argsNode: 0 - 1, csNode: 0 - 1 }); };
+        selfFns = collectSuperFns(&st, &allSuperRefs, &mut supSeen, selfFns, 16);
     } else {
         keys = [];
         for e in HashMap::entries(&st.traitFns) { keys.push(clone(e.key)); };
@@ -348,6 +397,37 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
                     },
                 };
             };
+        };
+    };
+    // Validate trait-level where predicates (keep Self + supers + parsed where bounds active through equalities, defaults, and method signatures)
+    outerTraitAB = clone(st.activeBounds);
+    if whNode >= 0 {
+        let trParamTys: List<Int> = [];
+        for tp in &params {
+            st = addTy(st, Ty { kind: 12, name: clone(tp), args: [], n: 0, flag: false, sizes: [], types: [] });
+            trParamTys.push(st.ty);
+        };
+        let trAB: List<BoundInfo> = [BoundInfo { p: "Self", n: clone(name), ts: trParamTys, fnKind: fnTraitKindOf(&st, &name) }];
+        for sup in &supers {
+            st = argListOf(st, sup.argsNode);
+            trAB.push(BoundInfo { p: "Self", n: clone(sup.name), ts: clone(st.te.types), fnKind: fnTraitKindOf(&st, &sup.name) });
+        };
+        st = St { activeBounds: clone(trAB), ..st };
+        st = wherePredsOf(st, whNode);
+        if st.status != 0 { return St { activeBounds: outerTraitAB, ..st }; };
+        wBounds = clone(st.boundsOut);
+        wEqs = clone(st.projEqsOut);
+        for wb in &wBounds { trAB.push(clone(wb)); };
+        st = St { activeBounds: trAB, ..st };
+        for wb in &wBounds {
+            st = checkBoundTrait(st, wb, catStrings(" of trait ", clone(name)), catStrings(" of trait ", clone(name)), catStrings(" of trait ", clone(name)));
+            if st.status != 0 { return St { activeBounds: outerTraitAB, ..st }; };
+        };
+        for we in &wEqs {
+            st = checkType(st, we.lhs);
+            if st.status != 0 { return St { activeBounds: outerTraitAB, ..st }; };
+            st = checkType(st, we.rhs);
+            if st.status != 0 { return St { activeBounds: outerTraitAB, ..st }; };
         };
     };
     // Validate any default associated types (checkType + NoRef) and associated type bounds
@@ -425,7 +505,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     stubFns = clone(fns);
     stubParams = clone(params);
-    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, traitSelf: [], inTrait: false, currentTrait: outerCurrentTrait, ..st }; st.types.remove("Self"); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
+    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, activeBounds: outerTraitAB, traitSelf: [], inTrait: false, currentTrait: outerCurrentTrait, ..st }; st.types.remove("Self"); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
     if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
@@ -756,7 +836,21 @@ fn wherePredsOf(st: St, whNode: Int) -> St ~ {
                     };
                     rc = codecTypeAt(&st.nodes, rNode);
                     st = fromCodec(st, &rc);
-                    eqs.push(ProjEq { lhs: lTy, rhs: st.ty });
+                    rTy = st.ty;
+                    if kindOf(&st, rTy) = 18 {
+                        combAB2 = clone(outerAB);
+                        for ob in &out { combAB2.push(clone(ob)); };
+                        st = St { activeBounds: combAB2, ..st };
+                        st = normalizeTy(st, rTy);
+                        st = St { activeBounds: clone(outerAB), ..st };
+                        if st.status != 0 { return St { boundsOut: out, projEqsOut: eqs, ..st }; };
+                        rTy = st.ty;
+                    };
+                    if kindOf(&st, lTy) != 18 && kindOf(&st, rTy) = 18 {
+                        eqs.push(ProjEq { lhs: rTy, rhs: lTy });
+                    } else {
+                        eqs.push(ProjEq { lhs: lTy, rhs: rTy });
+                    };
                 },
                 AstWherePred::ConstEq { lhs: lNode, rhs: rNode } => {
                     st = typeError(st, "const where predicates are parsed but not yet supported in elaboration (Phase 5)");
@@ -913,7 +1007,7 @@ fn templateOf(st: &St, v: Int, bounds: &List<BoundInfo>, boundsNode: Int, fs: &F
     value = nativeFn(&st.nodes, v);
     sig = sigNode;
     if sig < 0 { sig = value.sig; };
-    return Template { bounds: clone(bounds), projEqs: [], params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: value.ins, outs: value.outs, term: value.term, body: value.stmts, boundsNode: boundsNode, paramsNode: value.ps, sigNode: sig, retNode: 0 - 1 };
+    return Template { bounds: clone(bounds), projEqs: [], params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: value.ins, outs: value.outs, term: value.term, body: value.stmts, boundsNode: boundsNode, whereNode: 0 - 1, paramsNode: value.ps, sigNode: sig, retNode: 0 - 1 };
 };
 
 // Whether a type still has an unknown in it (templateCall's unknown)
@@ -4002,7 +4096,7 @@ fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
 };
 
 fn emptyTemplate() -> Template ~ {
-    return Template { bounds: [], projEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
+    return Template { bounds: [], projEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
 };
 
 fn resolveAssociatedForArgs(st: St, owner: &String, function: &String, argTys: &List<Int>) -> St ~ {
@@ -5091,7 +5185,7 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
         };
     };
     if size(bounds) > 0 {
-        st = checkBoundedImpl(st, tname, traitArgs, typeName, selfInput, bounds, clone(st.projEqs), functions, tyNode, argsNode, boundsNode);
+        st = checkBoundedImpl(st, tname, traitArgs, typeName, selfInput, bounds, clone(st.projEqs), functions, tyNode, argsNode, boundsNode, whereNode);
     } else {
         st = checkImpl(st, tname, traitArgs, typeName, nameNode, selfInput, functions, tyNode, argsNode);
     };
@@ -5305,9 +5399,25 @@ fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, name
     return St { outs: out, te: TE { node: 0 - 1, types: types }, implDefined: [], ..st };
 };
 
+fn resolveWhereSubjTy(st: St, key: &String, tparams: &List<String>, traitArgs: &List<Int>, selfType: Int) -> St ~ {
+    if clone(key) = "Self" { return withTy(st, selfType); };
+    idx = indexIn(tparams, key);
+    if idx >= 0 && idx < size(traitArgs) { return withTy(st, get(traitArgs, idx)); };
+    if key.startsWith("$proj ") {
+        pt = findProjTyByKey(&st, key);
+        if pt >= 0 {
+            st = substTraitArgs(st, tparams, traitArgs, pt);
+            st = substSelfAs(st, "Self", selfType, st.ty);
+            return st;
+        };
+    };
+    return addTy(st, Ty { kind: 12, name: clone(key), args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
 fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
     supers = HashMap::lookup(&st.traitSupers, tname, []);
-    if size(&supers) = 0 { return st; };
+    whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
+    if size(&supers) = 0 && whNode < 0 { return st; };
     tparams = HashMap::lookup(&st.traitParams, tname, []);
     savedImpls = clone(st.impls);
     savedImplArgs = clone(st.implArgs);
@@ -5510,6 +5620,96 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             };
         };
     };
+    // Verify trait-level where predicates
+    if size(&errMsg.bytes) = 0 && whNode >= 0 {
+        outerWAB = clone(st.activeBounds);
+        trWAB = clone(outerWAB);
+        trWAB.push(BoundInfo { p: "Self", n: clone(tname), ts: clone(traitArgs), fnKind: fnTraitKindOf(&st, tname) });
+        for sup in &supers {
+            st = argListOf(st, sup.argsNode);
+            sAs = [];
+            for sa in clone(st.te.types) {
+                st = substTraitArgs(st, &tparams, traitArgs, sa);
+                st = substSelfAs(st, "Self", selfType, st.ty);
+                sAs.push(st.ty);
+            };
+            trWAB.push(BoundInfo { p: "Self", n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
+        };
+        st = St { activeBounds: trWAB, ..st };
+        st = wherePredsOf(st, whNode);
+        st = St { activeBounds: outerWAB, ..st };
+        if st.status != 0 { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }
+        else {
+            wBounds = clone(st.boundsOut);
+            wEqs = clone(st.projEqsOut);
+            for wb in &wBounds {
+                if size(&errMsg.bytes) = 0 {
+                    st = resolveWhereSubjTy(st, &wb.p, &tparams, traitArgs, selfType);
+                    subjTy = st.ty;
+                    if st.hasProjections { st = normalizeTy(st, subjTy); if st.status = 0 { subjTy = st.ty; } else { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }; };
+                    wbArgs = [];
+                    for wba in &wb.ts {
+                        if size(&errMsg.bytes) = 0 {
+                            st = substTraitArgs(st, &tparams, traitArgs, wba);
+                            st = substSelfAs(st, "Self", selfType, st.ty);
+                            if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }; };
+                            wbArgs.push(st.ty);
+                        };
+                    };
+                    wbSpec = traitSpecOf(&st, &wb.n, &wbArgs);
+                    if size(&errMsg.bytes) = 0 {
+                        st = traitArgumentsMatching(st, clone(wb.n), subjTy, &wbArgs);
+                        if st.status != 0 { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }
+                        else if !st.ok {
+                            errMsg = catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": trait where bound ", render(&st, subjTy)), catStrings(": ", catStrings(clone(wbSpec), " not satisfied"))));
+                        } else {
+                            actualWbArgs = clone(st.te.types);
+                            if size(&actualWbArgs) != size(&wbArgs) {
+                                errMsg = catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": trait where bound ", render(&st, subjTy)), catStrings(": ", catStrings(clone(wbSpec), " not satisfied"))));
+                            } else {
+                                wai = 0;
+                                while size(&errMsg.bytes) = 0 && wai < size(&actualWbArgs) && wai < size(&wbArgs) [{ affirm wai >= 0; }] ~ {
+                                    st = zonk(st, get(&actualWbArgs, wai));
+                                    hv = st.ty;
+                                    if st.hasProjections { st = normalizeTy(st, hv); if st.status = 0 { hv = st.ty; } else { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }; };
+                                    st = zonk(st, get(&wbArgs, wai));
+                                    wv = st.ty;
+                                    if st.hasProjections && size(&errMsg.bytes) = 0 { st = normalizeTy(st, wv); if st.status = 0 { wv = st.ty; } else { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }; };
+                                    if size(&errMsg.bytes) = 0 && !sameTy(&st, hv, wv) {
+                                        errMsg = catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": trait where bound ", render(&st, subjTy)), catStrings(": ", catStrings(clone(wbSpec), " not satisfied"))));
+                                    };
+                                    wai = wai + 1;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            for we in &wEqs {
+                if size(&errMsg.bytes) = 0 {
+                    st = substTraitArgs(st, &tparams, traitArgs, we.lhs);
+                    st = substSelfAs(st, "Self", selfType, st.ty);
+                    st = normalizeTy(st, st.ty);
+                    if st.status != 0 { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }
+                    else {
+                        lhsN = st.ty;
+                        st = substTraitArgs(st, &tparams, traitArgs, we.rhs);
+                        st = substSelfAs(st, "Self", selfType, st.ty);
+                        st = normalizeTy(st, st.ty);
+                        if st.status != 0 { errMsg = clone(st.msg); st = St { status: 0, msg: "", ..st }; }
+                        else {
+                            rhsN = st.ty;
+                            st = zonk(st, lhsN); lhsZ = st.ty;
+                            st = zonk(st, rhsN); rhsZ = st.ty;
+                            if !sameTy(&st, lhsZ, rhsZ) {
+                                errMsg = catStrings(catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), clone(typeName)), catStrings(catStrings(": trait where equality ", render(&st, lhsZ)), catStrings(" = ", catStrings(render(&st, rhsZ), " not satisfied"))));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     st.defState.boundCalls = savedBoundCalls;
     st = St {
         impls: savedImpls, implArgs: savedImplArgs, implSpecs: savedImplSpecs,
@@ -5597,8 +5797,11 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
             stmt = stmtOf(st, curS);
         };
         v = 0 - 1;
-        bounded = stmt is AstStatement::BoundedDef;
-        if bounded { st = boundedMethod(st, tname, typeName, selfName, selfType, curS, &noBounds, 0 - 1); };
+        bounded = (stmt is AstStatement::BoundedDef) || (stmt is AstStatement::WhereDef);
+        if bounded {
+            let noEqs: List<ProjEq> = [];
+            st = boundedMethod(st, tname, typeName, selfName, selfType, curS, &noBounds, &noEqs, 0 - 1, 0 - 1);
+        };
         if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             name = nameText(&st.nodes, a.n);
@@ -5695,7 +5898,7 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
 
 // An impl with bounds implements its trait for the types that meet them: its functions, and the checks of them against
 // the trait, are templates (checkImpl with bounds)
-fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, selfInput: Int, bounds: List<BoundInfo>, projEqs: List<ProjEq>, functions: List<Int>, tyNode: Int, argsNode: Int, boundsNode: Int) -> St ~ {
+fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, selfInput: Int, bounds: List<BoundInfo>, projEqs: List<ProjEq>, functions: List<Int>, tyNode: Int, argsNode: Int, boundsNode: Int, whereNode: Int) -> St ~ {
     st = selfOf(st, &typeName, selfInput);
     selfName = firstText(&st.names);
     selfType = st.ty;
@@ -5711,17 +5914,19 @@ fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: Strin
             ms = s;
             st0 = stmtOf(st, ms);
             if st0 is AstStatement::AttrDef { ms = (st0 as AstStatement::AttrDef).s; };
-            if stmtOf(st, ms) is AstStatement::BoundedDef { return boundedMethod(st, &traitSpec, &typeName, &selfName, selfType, ms, &bounds, boundsNode); };
+            msStmt = stmtOf(st, ms);
+            if (msStmt is AstStatement::BoundedDef) || (msStmt is AstStatement::WhereDef) { return boundedMethod(st, &traitSpec, &typeName, &selfName, selfType, ms, &bounds, &projEqs, boundsNode, whereNode); };
         };
     };
     st = boundedImplSignatures(st, &selfName, selfType, &functions);
     if size(tname.bytes) > 0 {
         st = registerBoundedImpl(st, &tname, &traitSpec, &traitArgs, &typeName, selfInput, &bounds, &projEqs, tyNode, argsNode, boundsNode, &selfName, selfType);
         if st.status != 0 { return st; };
+        if whereNode >= 0 { st.implWhereNodes.insert(pairKey(&traitSpec, &typeName), whereNode); };
     };
-    st = boundedImplTemplates(st, &traitSpec, &typeName, &selfName, selfType, &bounds, &projEqs, boundsNode, &functions);
+    st = boundedImplTemplates(st, &traitSpec, &typeName, &selfName, selfType, &bounds, &projEqs, boundsNode, whereNode, &functions);
     if st.status != 0 { return st; };
-    st = boundedWrapperTemplates(st, &bounds, &projEqs, boundsNode);
+    st = boundedWrapperTemplates(st, &bounds, &projEqs, boundsNode, whereNode);
     return St { outs: [], te: TE { node: 0 - 1, types: [] }, boundedParts: noBoundedParts(), ..st };
 };
 
@@ -5766,34 +5971,89 @@ fn rewrittenSignature(st: St, sigNode: Int, fs: &FnSig) -> St ~ {
     return emit(st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: sig.ss, ps: sig.ps, ws: sig.ws, fs: sig.fs } });
 };
 
-// A function with bounds of its own in an impl of a type (impl X { fn f<T: B>(...) }): a template whose bounds are the
-// impl's and then its own, called as X::f and x.f(...) through the association. A function of an impl of a trait has the
-// types the trait declares, so it has no bounds of its own.
-fn boundedMethod(st: St, tname: &String, typeName: &String, selfName: &String, selfType: Int, s: Int, implBounds: &List<BoundInfo>, implBoundsNode: Int) -> St ~ {
+fn concatWhereNodes(st: St, a: Int, b: Int) -> St ~ {
+    if a < 0 { return St { nid: b, ..st }; };
+    if b < 0 { return St { nid: a, ..st }; };
+    ids = [];
+    for x in listItems(&st.nodes, a) { ids.push(x); };
+    for x in listItems(&st.nodes, b) { ids.push(x); };
+    st = emit(st, AstNode::WherePreds { value: AstWherePreds::End });
+    i = size(ids);
+    while i > 0 [{ affirm i <= size(ids); }] shrinks i {
+        i = i - 1;
+        st = emit(st, AstNode::WherePreds { value: AstWherePreds::Cons { head: get(&ids, i), tail: st.nid } });
+    };
+    return st;
+};
+
+// A function with bounds or where clauses of its own in an impl of a type (impl X { fn f<T: B>(...) where ... })
+fn boundedMethod(st: St, tname: &String, typeName: &String, selfName: &String, selfType: Int, s: Int, implBounds: &List<BoundInfo>, implProjEqs: &List<ProjEq>, implBoundsNode: Int, implWhereNode: Int) -> St ~ {
     stmt = stmtOf(st, s);
-    if !(stmt is AstStatement::BoundedDef) { return st; };
-    bd = stmt as AstStatement::BoundedDef;
-    inner = stmtOf(st, bd.s);
+    mWhNode = 0 - 1;
+    mBsNode = 0 - 1;
+    innerId = s;
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        mWhNode = wd.wh;
+        innerId = wd.s;
+        stmt = stmtOf(st, innerId);
+    };
+    if stmt is AstStatement::BoundedDef {
+        bd = stmt as AstStatement::BoundedDef;
+        mBsNode = bd.bs;
+        innerId = bd.s;
+        stmt = stmtOf(st, innerId);
+    };
     v = 0 - 1;
     name = "";
-    if inner is AstStatement::Assign { a = inner as AstStatement::Assign; v = functionValue(st, a.e); name = nameText(&st.nodes, a.n); };
+    if stmt is AstStatement::Assign { a = stmt as AstStatement::Assign; v = functionValue(st, a.e); name = nameText(&st.nodes, a.n); };
     if v < 0 { return fail(st, "Type error: only a function can have bounds on its types"); };
     if size(tname.bytes) > 0 {
+        if mWhNode >= 0 {
+            return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(implFunctionPart(&name)), " in impl "), clone(tname)), " for "), catStrings(clone(typeName), ": method-level where clauses on trait impl methods are not yet supported")));
+        };
         return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(catStrings(clone(implFunctionPart(&name)), " in impl "), clone(tname)), " for "), clone(typeName)), " has bounds on its types, but a function of an impl of a trait has the types the trait declares"), ": put the bounds on the impl"));
     };
-    st = boundsOf(st, bd.bs);
     bounds = clone(implBounds);
-    for b in &st.boundsOut { bounds.push(clone(b)); };
+    allEqs = clone(implProjEqs);
+    if mBsNode >= 0 {
+        st = boundsWithEqsOf(st, mBsNode);
+        if st.status != 0 { return st; };
+        for b in clone(st.boundsOut) { bounds.push(clone(b)); };
+        for eq in clone(st.projEqsOut) { allEqs.push(clone(eq)); };
+    };
+    let mWBounds: List<BoundInfo> = [];
+    if mWhNode >= 0 {
+        outerAB = clone(st.activeBounds);
+        st = St { activeBounds: clone(bounds), ..st };
+        st = wherePredsOf(st, mWhNode);
+        st = St { activeBounds: outerAB, ..st };
+        if st.status != 0 { return st; };
+        mWBounds = clone(st.boundsOut);
+        for wb in &mWBounds { bounds.push(clone(wb)); };
+        for we in clone(st.projEqsOut) { allEqs.push(clone(we)); };
+    };
     st = implFnSig(st, v, selfName, selfType);
     fs = clone(st.fnSig);
     st = rewrittenSignature(st, nativeFn(&st.nodes, v).sig, &fs);
     sigNode = st.nid;
-    boundsNode = bd.bs;
-    if size(implBounds) > 0 {
-        st = boundsListNode(st, [listItems(&st.nodes, implBoundsNode), listItems(&st.nodes, bd.bs)]);
+    boundsNode = mBsNode;
+    if size(implBounds) > 0 && implBoundsNode >= 0 {
+        if mBsNode >= 0 {
+            st = boundsListNode(st, [listItems(&st.nodes, implBoundsNode), listItems(&st.nodes, mBsNode)]);
+            boundsNode = st.nid;
+        } else {
+            boundsNode = implBoundsNode;
+        };
+    };
+    if size(&mWBounds) > 0 || boundsNode < 0 {
+        st = boundsNodeFromInfos(st, boundsNode, &mWBounds);
         boundsNode = st.nid;
     };
+    st = concatWhereNodes(st, implWhereNode, mWhNode);
+    combinedWh = st.nid;
     tm = templateOf(st, v, &bounds, boundsNode, &fs, sigNode);
+    tm = Template { projEqs: allEqs, whereNode: combinedWh, ..tm };
     st = declareTemplate(st, clone(name), bounds, tm);
     if st.status != 0 { return st; };
     part = implFunctionPart(&name);
@@ -5858,15 +6118,15 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
 
 // Each function of an impl with bounds made a template (anything else in the impl is refused where it stands among
 // the functions)
-fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, boundsNode: Int, functions: &List<Int>) -> St ~ {
+fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, boundsNode: Int, whereNode: Int, functions: &List<Int>) -> St ~ {
     parts = clone(st.boundedParts);
     i = 0;
     for s in functions {
         curS = s; stmt = stmtOf(st, curS); if stmt is AstStatement::AttrDef { curS = (stmt as AstStatement::AttrDef).s; stmt = stmtOf(st, curS); };
         isFunction = false;
         if stmt is AstStatement::Assign { isFunction = functionValue(st, (stmt as AstStatement::Assign).e) >= 0; };
-        if stmt is AstStatement::BoundedDef {
-            st = boundedMethod(st, tname, typeName, selfName, selfType, curS, bounds, boundsNode);
+        if (stmt is AstStatement::BoundedDef) || (stmt is AstStatement::WhereDef) {
+            st = boundedMethod(st, tname, typeName, selfName, selfType, curS, bounds, projEqs, boundsNode, whereNode);
             if st.status != 0 { return st; };
         } else {
             if !isFunction { return fail(st, "Type error: an impl with bounds can only hold functions"); };
@@ -5882,7 +6142,7 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
             st = checkTemplateSignature(st, &name, &fs, bounds);
             if st.status != 0 { return st; };
             tm = templateOf(st, get(parts.values, i), bounds, boundsNode, &fs, get(parts.defined, i).sigNode);
-            tm = Template { projEqs: clone(projEqs), ..tm };
+            tm = Template { projEqs: clone(projEqs), whereNode: whereNode, ..tm };
             part = implFunctionPart(&name);
             if size(tname.bytes) > 0 {
                 isAsyncBm = isAsyncDecl(&st, &name);
@@ -5911,7 +6171,7 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
 };
 
 // The check of each function against the trait made a template too (the copy step makes it with each copy of the function)
-fn boundedWrapperTemplates(st: St, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, boundsNode: Int) -> St ~ {
+fn boundedWrapperTemplates(st: St, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, boundsNode: Int, whereNode: Int) -> St ~ {
     parts = clone(st.boundedParts);
     i = 0;
     while i < size(parts.wrapperOf) && i < size(parts.wrapperValues) && i < size(parts.wrapperNames) [{ affirm i >= 0; }] shrinks size(parts.wrapperOf) - i {
@@ -5920,7 +6180,7 @@ fn boundedWrapperTemplates(st: St, bounds: &List<BoundInfo>, projEqs: &List<Proj
         st = fnSigOf(st, value.ps, value.sig);
         fs = clone(st.fnSig);
         tm = templateOf(st, v, bounds, boundsNode, &fs, 0 - 1);
-        tm = Template { projEqs: clone(projEqs), ..tm };
+        tm = Template { projEqs: clone(projEqs), whereNode: whereNode, ..tm };
         wname = clone(get(parts.wrapperNames, i));
         if size(tm.from) > 0 { st = putRefResult(st, clone(wname), clone(tm.params), clone(tm.from)); };
         st.templates.insert(clone(wname), tm);
@@ -6146,6 +6406,51 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
         };
         st = collectImpliedProjEqs(st, p, pty, &sup.name, &supArgs, visited, depth - 1);
     };
+    whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
+    if whNode >= 0 {
+        outerWAB = clone(st.activeBounds);
+        trWAB = clone(outerWAB);
+        trWAB.push(BoundInfo { p: "Self", n: clone(tname), ts: clone(args), fnKind: fnTraitKindOf(&st, tname) });
+        for sup in HashMap::lookup(&st.traitSupers, tname, []) {
+            st = argListOf(st, sup.argsNode);
+            sAs = [];
+            for sa in clone(st.te.types) {
+                st = substTraitArgs(st, &tparams, args, sa);
+                st = substSelfAs(st, "Self", pty, st.ty);
+                sAs.push(st.ty);
+            };
+            trWAB.push(BoundInfo { p: "Self", n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
+        };
+        st = St { activeBounds: trWAB, ..st };
+        st = wherePredsOf(st, whNode);
+        st = St { activeBounds: outerWAB, ..st };
+        if st.status != 0 { st = St { status: 0, msg: "", ..st }; }
+        else {
+            wBounds = clone(st.boundsOut);
+            wEqs = clone(st.projEqsOut);
+            for we in &wEqs {
+                st = substTraitArgs(st, &tparams, args, we.lhs);
+                st = substSelfAs(st, "Self", pty, st.ty);
+                l2 = st.ty;
+                st = substTraitArgs(st, &tparams, args, we.rhs);
+                st = substSelfAs(st, "Self", pty, st.ty);
+                st.projEqs.push(ProjEq { lhs: l2, rhs: st.ty });
+                if st.eqScopeId = 0 { st = St { eqScopeId: 1, ..st }; };
+            };
+            for wb in &wBounds {
+                st = resolveWhereSubjTy(st, &wb.p, &tparams, args, pty);
+                subjTy = st.ty;
+                subjKey = projOwnerKey(&st, subjTy);
+                wbArgs = [];
+                for wba in &wb.ts {
+                    st = substTraitArgs(st, &tparams, args, wba);
+                    st = substSelfAs(st, "Self", pty, st.ty);
+                    wbArgs.push(st.ty);
+                };
+                st = collectImpliedProjEqs(st, &subjKey, subjTy, &wb.n, &wbArgs, visited, depth - 1);
+            };
+        };
+    };
     return st;
 };
 
@@ -6198,6 +6503,44 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                     AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => { },
                     AstAssocConstraint::ConstEq { n: an, e: eNode } => { },
                 };
+            };
+        };
+    };
+    whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
+    if whNode >= 0 {
+        outerWAB = clone(st.activeBounds);
+        trWAB = clone(outerWAB);
+        trWAB.push(BoundInfo { p: "Self", n: clone(tname), ts: clone(args), fnKind: fnTraitKindOf(&st, tname) });
+        for sup in HashMap::lookup(&st.traitSupers, tname, []) {
+            st = argListOf(st, sup.argsNode);
+            sAs = [];
+            for sa in clone(st.te.types) {
+                st = substTraitArgs(st, &tparams, args, sa);
+                st = substSelfAs(st, "Self", pty, st.ty);
+                sAs.push(st.ty);
+            };
+            trWAB.push(BoundInfo { p: "Self", n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
+        };
+        st = St { activeBounds: trWAB, ..st };
+        st = wherePredsOf(st, whNode);
+        st = St { activeBounds: outerWAB, ..st };
+        if st.status != 0 { st = St { status: 0, msg: "", ..st }; }
+        else {
+            wBounds = clone(st.boundsOut);
+            for wb in &wBounds {
+                st = resolveWhereSubjTy(st, &wb.p, &tparams, args, pty);
+                subjTy = st.ty;
+                if st.hasProjections { st = normalizeTy(st, subjTy); if st.status = 0 { subjTy = st.ty; } else { st = St { status: 0, msg: "", ..st }; }; };
+                subjKey = projOwnerKey(&st, subjTy);
+                wbArgs = [];
+                for wba in &wb.ts {
+                    st = substTraitArgs(st, &tparams, args, wba);
+                    st = substSelfAs(st, "Self", pty, st.ty);
+                    if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st = St { status: 0, msg: "", ..st }; }; };
+                    wbArgs.push(st.ty);
+                };
+                st.activeBounds.push(BoundInfo { p: clone(subjKey), n: clone(wb.n), ts: clone(wbArgs), fnKind: wb.fnKind });
+                st = expandImpliedBound(st, &subjKey, subjTy, &wb.n, &wbArgs, visited, depth - 1);
             };
         };
     };
