@@ -1,8 +1,8 @@
 import std::core::types { Option };
-import data::ast::ast { AstNode };
+import data::ast::ast { AstBounds, AstName, AstNode, AstWherePred, AstWherePreds };
 import data::meta::meta { Span };
 import data::defs::defs { DefEntry, FnTraitKind };
-import data::codec::codec { FnContract, Token, Region, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindBits, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, intKindBits, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isRegionParamName, regionParamBase };
+import data::codec::codec { FnContract, Token, Region, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindBits, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, intKindBits, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, quoteName, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isRegionParamName, regionParamBase };
 import elaborate::out { typeTokenText };
 import elaborate::calls { BoundCallInfo, teHead };
 
@@ -141,7 +141,7 @@ impl Clone for ImplArgs { };
 struct Template {
     pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
     pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
-    pub boundsNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
+    pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
 };
 impl Clone for Template { };
 
@@ -241,6 +241,7 @@ struct St {
     pub traitFns: HashMap<String, List<Int>>,
     pub traitParams: HashMap<String, List<String>>,
     pub traitSupers: HashMap<String, List<TraitSuper>>,
+    pub traitWhere: HashMap<String, Int>,
     pub traitAssocTypes: HashMap<String, List<TraitAssocType>>,
     pub implAssocTypes: HashMap<(String, String), List<ImplAssocType>>,
     pub projEqs: List<ProjEq>,
@@ -265,6 +266,7 @@ struct St {
     pub implArgs: HashMap<(String, String), ImplArgs>,
     pub implBounds: HashMap<(String, String), List<BoundInfo>>,
     pub implBoundsNodes: HashMap<(String, String), Int>,
+    pub implWhereNodes: HashMap<(String, String), Int>,
     pub implProjEqs: HashMap<(String, String), List<ProjEq>>,
     pub implSpecs: HashMap<(String, String), List<String>>,
     pub ownerViews: List<String>,
@@ -397,6 +399,7 @@ fn copyState(st: &St) -> St ~ {
         traitFns: clone(st.traitFns),
         traitParams: clone(st.traitParams),
         traitSupers: clone(st.traitSupers),
+        traitWhere: clone(st.traitWhere),
         traitAssocTypes: clone(st.traitAssocTypes),
         implAssocTypes: clone(st.implAssocTypes),
         projEqs: clone(st.projEqs),
@@ -421,6 +424,7 @@ fn copyState(st: &St) -> St ~ {
         implArgs: clone(st.implArgs),
         implBounds: clone(st.implBounds),
         implBoundsNodes: clone(st.implBoundsNodes),
+        implWhereNodes: clone(st.implWhereNodes),
         implProjEqs: clone(st.implProjEqs),
         implSpecs: clone(st.implSpecs),
         ownerViews: clone(st.ownerViews),
@@ -1224,6 +1228,97 @@ fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
     return false;
 };
 
+fn stateNameText(nodes: &List<AstNode>, id: Int) -> String ~ {
+    out = "";
+    cur = id;
+    going = cur >= 0 && cur < size(nodes);
+    while going [{ }] ~ {
+        if cur < 0 || cur >= size(nodes) { going = false; }
+        else {
+            nn = get(nodes, cur);
+            if nn is AstNode::Name {
+                match (nn as AstNode::Name).value {
+                    AstName::End => { going = false; },
+                    AstName::Part { text: t, tail: tl } => {
+                        out = catStrings(out, clone(t));
+                        cur = tl;
+                        going = cur >= 0 && cur < size(nodes);
+                    },
+                };
+            } else { going = false; };
+        };
+    };
+    return out;
+};
+
+fn stateWhereSelfSupers(nodes: &List<AstNode>, whNode: Int) -> List<String> ~ {
+    out = [];
+    cur = whNode;
+    going = cur >= 0 && cur < size(nodes);
+    while going [{ }] ~ {
+        if cur < 0 || cur >= size(nodes) { going = false; }
+        else {
+            node = get(nodes, cur);
+            if node is AstNode::WherePreds {
+                v = (node as AstNode::WherePreds).value;
+                match v {
+                    AstWherePreds::End => { going = false; },
+                    AstWherePreds::Cons { head: h, tail: t } => {
+                        if h >= 0 && h < size(nodes) {
+                            pn = get(nodes, h);
+                            if pn is AstNode::WherePred {
+                                wp = (pn as AstNode::WherePred).value;
+                                if wp is AstWherePred::TypeBound {
+                                    tb = wp as AstWherePred::TypeBound;
+                                    isSelf = false;
+                                    if tb.ty >= 0 && tb.ty < size(nodes) {
+                                        tn = get(nodes, tb.ty);
+                                        if tn is AstNode::Type {
+                                            tv = (tn as AstNode::Type).value;
+                                            if tv is Type::TNamed && (tv as Type::TNamed).base = "Self" { isSelf = true; };
+                                            if tv is Type::TParam && (tv as Type::TParam).name = "Self" { isSelf = true; };
+                                        };
+                                    };
+                                    if isSelf {
+                                        bcur = tb.bs;
+                                        bgo = bcur >= 0 && bcur < size(nodes);
+                                        while bgo [{ }] ~ {
+                                            if bcur < 0 || bcur >= size(nodes) { bgo = false; }
+                                            else {
+                                                bn = get(nodes, bcur);
+                                                if bn is AstNode::Bounds {
+                                                    match (bn as AstNode::Bounds).value {
+                                                        AstBounds::End => { bgo = false; },
+                                                        AstBounds::Cons { head: bh, tail: bt } => {
+                                                            if bh >= 0 && bh < size(nodes) {
+                                                                bitem = get(nodes, bh);
+                                                                if bitem is AstNode::Bound {
+                                                                    nid = (bitem as AstNode::Bound).value.n;
+                                                                    sname = stateNameText(nodes, nid);
+                                                                    if size(&sname.bytes) > 0 { out.push(sname); };
+                                                                };
+                                                            };
+                                                            bcur = bt;
+                                                            bgo = bcur >= 0 && bcur < size(nodes);
+                                                        },
+                                                    };
+                                                } else { bgo = false; };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                        cur = t;
+                        going = cur >= 0 && cur < size(nodes);
+                    },
+                };
+            } else { going = false; };
+        };
+    };
+    return out;
+};
+
 fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> Bool ~ {
     if depth <= 0 { return false; };
     for ta in HashMap::lookup(&st.traitAssocTypes, trName, []) {
@@ -1231,6 +1326,12 @@ fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> B
     };
     for sup in HashMap::lookup(&st.traitSupers, trName, []) {
         if traitDeclaresAssoc(st, &sup.name, assoc, depth - 1) { return true; };
+    };
+    wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
+    if wh >= 0 {
+        for wsup in stateWhereSelfSupers(&st.nodes, wh) {
+            if traitDeclaresAssoc(st, &wsup, assoc, depth - 1) { return true; };
+        };
     };
     return false;
 };
@@ -1246,6 +1347,16 @@ fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -
         if size(sub.bytes) > 0 {
             if size(found.bytes) = 0 { found = sub; }
             else if found != sub { return "$ambig"; };
+        };
+    };
+    wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
+    if wh >= 0 {
+        for wsup in stateWhereSelfSupers(&st.nodes, wh) {
+            sub = findAssocTraitInSuper(st, &wsup, assoc, depth - 1);
+            if size(sub.bytes) > 0 {
+                if size(found.bytes) = 0 { found = sub; }
+                else if found != sub { return "$ambig"; };
+            };
         };
     };
     return found;
@@ -1340,8 +1451,8 @@ fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
             if size(found.bytes) > 0 { return found; };
         };
     };
-    if sx.kind = 12 || sx.kind = 18 {
-        okKey = projOwnerKey(st, sr);
+    if sx.kind = 12 || sx.kind = 18 || (sx.kind = 4 && sx.name = "Self") {
+        okKey = if sx.kind = 4 { "Self" } else { projOwnerKey(st, sr) };
         found = "";
         for b in &st.activeBounds {
             if b.p = okKey {

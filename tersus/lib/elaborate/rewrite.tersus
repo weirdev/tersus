@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::ast::ast { AstArg, AstAssocConstraint, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue, AstWherePred };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName };
 import elaborate::core { baseNameOf };
-import elaborate::records { listItems, nameText, nodeIn };
+import elaborate::records { listItems, nameText, nativeFn, nodeIn };
 import elaborate::check { indexOfByte };
 import elaborate::resolve { Maps, PFile, Pkg, TypeTarget, colonsAt, mapsFor, noMaps, startsWithByte };
 import elaborate::state { indexIn, intText, joinWith };
@@ -534,7 +534,15 @@ fn canonStatement(rw: Rw, s: Int) -> Rw ~ {
     };
     if stmt is AstStatement::Assign { return canonFunction(rw, s); };
     if stmt is AstStatement::AttrDef { return canonStatement(rw, (stmt as AstStatement::AttrDef).s); };
-    if stmt is AstStatement::WhereDef { wd = stmt as AstStatement::WhereDef; rw = rwWhereAt(rw, wd.wh); return canonStatement(rw, wd.s); };
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        savedParams = clone(rw.params);
+        wps = whereParamNames(&rw.nodes, wd.s);
+        rw = withParams(rw, &wps);
+        rw = rwWhereAt(rw, wd.wh);
+        rw = Rw { params: savedParams, ..rw };
+        return canonStatement(rw, wd.s);
+    };
     if stmt is AstStatement::PredDef { return rw; };
     if stmt is AstStatement::BoundedDef { a = stmt as AstStatement::BoundedDef; rw = rwBoundsAt(rw, a.bs); return canonFunction(rw, a.s); };
     if stmt is AstStatement::AxiomDef { return canonAt(rw, (stmt as AstStatement::AxiomDef).n); };
@@ -608,6 +616,15 @@ fn canonImplMethod(rw: Rw, s: Int, canonOwner: &String, canonTrait: &String) -> 
         icd = stmt as AstStatement::ImplConstDef;
         rw = rwTypeAt(rw, icd.ty);
         return rwExpr(rw, icd.e);
+    };
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        savedParams = clone(rw.params);
+        wps = whereParamNames(&rw.nodes, wd.s);
+        rw = withParams(rw, &wps);
+        rw = rwWhereAt(rw, wd.wh);
+        rw = Rw { params: savedParams, ..rw };
+        return canonImplMethod(rw, wd.s, canonOwner, canonTrait);
     };
     if stmt is AstStatement::BoundedDef {
         b = stmt as AstStatement::BoundedDef;
@@ -703,11 +720,71 @@ fn rwScoped(rw: Rw, list: Int) -> Rw ~ {
     return Rw { bound: bound, ..rw };
 };
 
+fn whereParamNames(nodes: &List<AstNode>, s: Int) -> List<String> ~ {
+    stmt = statementOf(nodes, s);
+    if stmt is AstStatement::AttrDef { return whereParamNames(nodes, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { return whereParamNames(nodes, (stmt as AstStatement::WhereDef).s); };
+    if stmt is AstStatement::TraitDef {
+        ps = namesAt(nodes, (stmt as AstStatement::TraitDef).ps);
+        ps.push("Self");
+        return ps;
+    };
+    if stmt is AstStatement::StructDef { return namesAt(nodes, (stmt as AstStatement::StructDef).ps); };
+    if stmt is AstStatement::GenericEnumDef { return namesAt(nodes, (stmt as AstStatement::GenericEnumDef).ps); };
+    if stmt is AstStatement::ImplDef {
+        a = stmt as AstStatement::ImplDef;
+        ps = [];
+        for b in listItems(nodes, a.bs) {
+            bn = nodeIn(nodes, b);
+            if bn is AstNode::Bound { ps.push(nameText(nodes, (bn as AstNode::Bound).value.p)); };
+        };
+        for stp in listItems(nodes, a.xs) {
+            sn = statementOf(nodes, stp);
+            if sn is AstStatement::AttrDef { sn = statementOf(nodes, (sn as AstStatement::AttrDef).s); };
+            if sn is AstStatement::WhereDef { sn = statementOf(nodes, (sn as AstStatement::WhereDef).s); };
+            if sn is AstStatement::BoundedDef { sn = statementOf(nodes, (sn as AstStatement::BoundedDef).s); };
+            if sn is AstStatement::Assign {
+                fv = functValue(nodes, (sn as AstStatement::Assign).e);
+                if fv >= 0 {
+                    sg = nodeIn(nodes, nativeFn(nodes, fv).sig);
+                    if sg is AstNode::Signature {
+                        for p in namesAt(nodes, (sg as AstNode::Signature).value.ps) { ps.push(clone(p)); };
+                    };
+                };
+            };
+        };
+        ps.push("Self");
+        return ps;
+    };
+    if stmt is AstStatement::BoundedDef { stmt = statementOf(nodes, (stmt as AstStatement::BoundedDef).s); };
+    if stmt is AstStatement::Assign {
+        fv = functValue(nodes, (stmt as AstStatement::Assign).e);
+        if fv >= 0 {
+            sg = nodeIn(nodes, nativeFn(nodes, fv).sig);
+            if sg is AstNode::Signature {
+                v = (sg as AstNode::Signature).value;
+                ps = namesAt(nodes, v.ps);
+                for ss in namesAt(nodes, v.ss) { ps.push(clone(ss)); };
+                return ps;
+            };
+        };
+    };
+    return [];
+};
+
 fn rwStatement(rw: Rw, s: Int) -> Rw ~ {
     if !rw.ok { return rw; };
     stmt = statementOf(&rw.nodes, s);
     if stmt is AstStatement::AttrDef { return rwStatement(rw, (stmt as AstStatement::AttrDef).s); };
-    if stmt is AstStatement::WhereDef { wd = stmt as AstStatement::WhereDef; rw = rwWhereAt(rw, wd.wh); return rwStatement(rw, wd.s); };
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        savedParams = clone(rw.params);
+        wps = whereParamNames(&rw.nodes, wd.s);
+        rw = withParams(rw, &wps);
+        rw = rwWhereAt(rw, wd.wh);
+        rw = Rw { params: savedParams, ..rw };
+        return rwStatement(rw, wd.s);
+    };
     if stmt is AstStatement::TraitTypeDef {
         ttd = stmt as AstStatement::TraitTypeDef;
         rw = rwBoundsAt(rw, ttd.bs);
@@ -868,6 +945,15 @@ fn rwImplMethod(rw: Rw, s: Int, rwOwner: &String, rwTrait: &String) -> Rw ~ {
     if !rw.ok { return rw; };
     stmt = statementOf(&rw.nodes, s);
     if stmt is AstStatement::AttrDef { return rwImplMethod(rw, (stmt as AstStatement::AttrDef).s, rwOwner, rwTrait); };
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        savedParams = clone(rw.params);
+        wps = whereParamNames(&rw.nodes, wd.s);
+        rw = withParams(rw, &wps);
+        rw = rwWhereAt(rw, wd.wh);
+        rw = Rw { params: savedParams, ..rw };
+        return rwImplMethod(rw, wd.s, rwOwner, rwTrait);
+    };
     if stmt is AstStatement::BoundedDef {
         a = stmt as AstStatement::BoundedDef;
         rw = rwBoundsAt(rw, a.bs);
