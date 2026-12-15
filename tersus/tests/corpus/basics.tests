@@ -1699,3 +1699,316 @@ ys = listPushReserved(xs, 1);
 return size(ys);
 
 END
+CASE testPhase9 / bulk_free / user struct drop elided under custom BulkFree allocator
+KIND run-eq
+EXPECT 4
+420
+
+SOURCE 2433
+struct CountBulk { freed: Int };
+impl Allocator for CountBulk {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        (p, b) = Addr::alloc(n);
+        d = Block::retire(b);
+        return (p, Block::assumeRaw(p, n));
+    };
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        (q, b2) = Addr::resize(p, n, Block::assumeRaw(p, 0));
+        d = Block::retire(b2);
+        return (q, Block::assumeResized(b, q, n));
+    };
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        base = intrinsic::refAddr(self);
+        cur = intrinsic::rawLoadInt(base);
+        d0 = intrinsic::rawStoreInt(base, cur + 1);
+        d1 = Block::retire(b);
+        return 0;
+    };
+};
+impl BulkFree for CountBulk { };
+
+struct CustomBuf<a: Alloc> {
+    ptr: Addr<Int>,
+    ghost blk: Block<Int, a>,
+} invariant [{
+    affirm base(blk) = ptr;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+}];
+
+impl<a: Alloc> Drop for CustomBuf<a> {
+    fn drop(self: Self) -> Int ~ {
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.blk));
+    };
+};
+
+fn runBulkElide() -> Int ~ {
+    al = CountBulk { freed: 0 };
+    ans = 0;
+    with al {
+        (p, b) = al.alloc(1);
+        b = Addr::write(p, 0, 42, b);
+        buf = CustomBuf<al> { ptr: p, blk: b };
+        ans = Addr::get(buf.ptr, 0, buf.blk);
+    };
+    return ans * 10 + al.freed;
+};
+return runBulkElide();
+
+END
+CASE testPhase9 / lang / custom no-prelude @lang(from,into,as_ref,as_mut)
+KIND run-eq
+OPT no-prelude
+EXPECT 3
+52
+
+SOURCE 1200
+@lang("from")
+trait MyFrom<T> {
+    fn from(value: T) -> Self [{ }] [{ }];
+};
+@lang("into")
+trait MyInto<T> {
+    fn into(self: Self) -> T [{ }] [{ }];
+};
+@lang("as_ref")
+trait MyAsRef<T> {
+    fn asRef(self: &Self) -> &T from self [{ }] [{ }];
+};
+@lang("as_mut")
+trait MyAsMut<T> {
+    fn asMut(self: &mut Self) -> &mut T from self [{ }] [{ }];
+};
+
+struct Meter { v: Int };
+impl MyFrom<Int> for Meter {
+    fn from(value: Int) -> Self [{ }] [{ affirm return.v = value; }] {
+        return Self { v: value };
+    };
+};
+impl MyAsRef<Int> for Meter {
+    fn asRef(self: &Self) -> &Int from self [{ }] [{ affirm *return = self.v; }] {
+        return &self.v;
+    };
+};
+impl MyAsMut<Int> for Meter {
+    fn asMut(self: &mut Self) -> &mut Int from self [{ }] [{ }] {
+        return &mut (*self).v;
+    };
+};
+
+fn takeMeter(m: Meter) -> Int [{ }] [{ affirm return = m.v; }] {
+    return m.v;
+};
+fn readRef(r: &Int) -> Int [{ }] [{ affirm return = *r; }] {
+    return *r;
+};
+fn bumpMut(r: &mut Int) -> Int writes(r) [{ }] [{ }] {
+    *r = *r + 10;
+    return *r;
+};
+
+let m: Meter = (21).into();
+let r: &Int = m.asRef();
+a = readRef(r);
+let mr: &mut Int = m.asMut();
+b = bumpMut(mr);
+return a + takeMeter(m);
+
+END
+CASE testPhase9 / deref / custom single-Addr Deref wrapper projects fields and borrows
+KIND run-eq
+EXPECT 3
+99
+
+SOURCE 951
+struct OwnPtr<T> {
+    addr: Addr<T>,
+    ghost blk: Block<T>,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+}];
+
+impl<T> Drop for OwnPtr<T> {
+    fn drop(self: Self) -> Int {
+        return Addr::free(self.addr, Addr::dropValue(self.addr, 0, self.blk));
+    };
+};
+
+impl<T> Deref<T> for OwnPtr<T> {
+    fn deref(self: &Self) -> &T from self [{ }] [{ affirm *return = at(self.blk, 0); }] {
+        return Addr::getRef(self.addr, 0, self.blk);
+    };
+};
+
+struct Pair { a: Int, b: Int };
+
+fn makeOwn(x: Pair) -> OwnPtr<Pair> [{ }] [{ affirm at(return.blk, 0) = x; }] {
+    (p, b) = Addr::alloc(1);
+    b = Addr::write(p, 0, x, b);
+    return OwnPtr<Pair> { addr: p, blk: b };
+};
+
+fn sumPair(p: &Pair) -> Int [{ }] [{ affirm return = p.a + p.b; }] {
+    return p.a + p.b;
+};
+
+op = makeOwn(Pair { a: 40, b: 59 });
+r = op.deref();
+return sumPair(r);
+
+END
+CASE testPhase9 / bulk_free / custom destructor with nontrivial local Drop is not elided
+KIND run-eq
+EXPECT 5
+O421
+
+SOURCE 2615
+struct CountBulk { freed: Int };
+impl Allocator for CountBulk {
+    fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = 0;
+        affirm forall j in 0..n: filled(return.1, j) = false;
+    }] ~ {
+        (p, b) = Addr::alloc(n);
+        d = Block::retire(b);
+        return (p, Block::assumeRaw(p, n));
+    };
+    fn resize<T>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, ghost Block<T, Self>) [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm n >= 0;
+        affirm forall j where j >= n, j < cap(b): filled(b, j) = false;
+    }] [{
+        affirm base(return.1) = return.0;
+        affirm whole(return.1);
+        affirm cap(return.1) = n;
+        affirm count(return.1) = count(b);
+        affirm forall j where j >= 0, j < cap(b), j < n: filled(return.1, j) = filled(b, j);
+        affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) = at(b, j);
+        affirm forall j in cap(b)..n: filled(return.1, j) = false;
+    }] ~ {
+        (q, b2) = Addr::resize(p, n, Block::assumeRaw(p, 0));
+        d = Block::retire(b2);
+        return (q, Block::assumeResized(b, q, n));
+    };
+    fn free<T>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
+        affirm base(b) = p;
+        affirm whole(b);
+        affirm count(b) = 0;
+    }] [{ }] ~ {
+        base = intrinsic::refAddr(self);
+        cur = intrinsic::rawLoadInt(base);
+        d0 = intrinsic::rawStoreInt(base, cur + 1);
+        d1 = Block::retire(b);
+        return 0;
+    };
+};
+impl BulkFree for CountBulk { };
+
+struct LoudGuard { tag: String };
+impl Drop for LoudGuard {
+    fn drop(self: Self) -> Int {
+        self.tag.print();
+        return 0;
+    };
+};
+
+struct LoudBuf<a: Alloc> {
+    ptr: Addr<Int>,
+    ghost blk: Block<Int, a>,
+} invariant [{
+    affirm base(blk) = ptr;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+}];
+
+impl<a: Alloc> Drop for LoudBuf<a> {
+    fn drop(self: Self) -> Int ~ {
+        g = LoudGuard { tag: "O" };
+        return a.free(self.ptr, Addr::dropValue(self.ptr, 0, self.blk));
+    };
+};
+
+fn runBulkNoElide() -> Int ~ {
+    al = CountBulk { freed: 0 };
+    ans = 0;
+    with al {
+        (p, b) = al.alloc(1);
+        b = Addr::write(p, 0, 42, b);
+        buf = LoudBuf<al> { ptr: p, blk: b };
+        ans = Addr::get(buf.ptr, 0, buf.blk);
+    };
+    return ans * 10 + al.freed;
+};
+return runBulkNoElide();
+
+END
+CASE testPhase9 / moves / heap-container struct preserves loans in additional borrowed fields
+KIND check-fail
+EXPECT 47
+x cannot be assigned while it is borrowed by tp
+SOURCE 585
+struct TaggedPtr {
+    addr: Addr<Int>,
+    ghost blk: Block<Int>,
+    extra: &Int,
+} invariant [{
+    affirm base(blk) = addr;
+    affirm whole(blk);
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm filled(blk, 0) = true;
+}];
+
+impl Drop for TaggedPtr {
+    fn drop(self: Self) -> Int {
+        return Addr::free(self.addr, Addr::dropValue(self.addr, 0, self.blk));
+    };
+};
+
+fn bad() -> Int {
+    x = 10;
+    (p, b) = Addr::alloc(1);
+    b = Addr::write(p, 0, 1, b);
+    tp = TaggedPtr { addr: p, blk: b, extra: &x };
+    x = 20;
+    return *tp.extra;
+};
+return bad();
+
+END

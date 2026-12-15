@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, parseInt };
-import data::defs::defs { DefEntry, DefKind, defHasPath, defOwner, defCanonicalName, defTypeIndexMap };
+import data::defs::defs { DefEntry, DefKind, LangItem, defHasPath, defOwner, defCanonicalName, defTypeIndexMap, defBaseModelAttr, defBaseLangItem };
 import mir::full::full { FullProgram, FullFunction, FullRecord };
 import mir::full::records { beforeText, keyOrder };
 import mir::full::tokens { textAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, sizeEnd };
@@ -15,7 +15,7 @@ import mir::encode::wire {
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, VariantSpec,
     buildTypeTable, parseFieldList, baseNameOf, referenceType, isMutRef,
-    listElement, boxContent, typeKey, listHasString
+    typeKey, listHasString
 };
 
 enum Step {
@@ -465,6 +465,7 @@ struct MoveProgram {
     pub boundedNames: HashSet<String>,
     pub ownership: List<OwnershipRow>,
     pub dropOwnerByFn: HashMap<String, String>,
+    pub derefTypes: HashSet<String>,
     pub cloned: HashSet<String>
 };
 
@@ -561,6 +562,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     };
     ownership = [];
     let dropOwnerByFn: HashMap<String, String> = HashMap::new();
+    let derefTypes: HashSet<String> = HashSet::new();
     // Program.ownership is kept in sorted owner order (matching Map.toList).
     ownerKeys = [];
     for rec in &program.ownership { ownerKeys.push(clone(rec.name)); };
@@ -569,6 +571,10 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
             row = parseOwnershipRow(get(&program.ownership, idx));
             if size(row.dropFn.bytes) > 0 && !dropOwnerByFn.contains(&row.dropFn) {
                 dropOwnerByFn.insert(clone(row.dropFn), clone(row.owner));
+            };
+            if size(row.derefFn.bytes) > 0 {
+                derefTypes.insert(clone(row.owner));
+                derefTypes.insert(baseNameOf(&row.owner));
             };
             ownership.push(row);
         };
@@ -636,6 +642,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         boundedNames: boundedNames,
         ownership: ownership,
         dropOwnerByFn: dropOwnerByFn,
+        derefTypes: derefTypes,
         cloned: cloned
     };
 };
@@ -680,10 +687,89 @@ fn tupleElementTypes(ty: &List<Token>) -> List<List<Token>> ~ {
     return out;
 };
 
+fn singleAddrDerefInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    if !HashSet::contains(&mp.derefTypes, &inst) && !HashSet::contains(&mp.derefTypes, &base) {
+        return Option::None;
+    };
+    ld = loanDeclaration(mp, ty, &inst);
+    if ld.found {
+        rtCount = 0;
+        hasAddr = false;
+        let inner: List<Token> = [];
+        for ft in &ld.fields {
+            ftag = textAt(ft, 0);
+            if ftag != "block" && ftag != "blockr" {
+                rtCount = rtCount + 1;
+                if rtCount = 1 && ftag = "addr" {
+                    hasAddr = true;
+                    inner = sliceTokens(ft, 1, size(ft));
+                };
+            };
+        };
+        if rtCount = 1 && hasAddr { return Option::Some { value: inner }; };
+    };
+    return Option::None;
+};
+
+fn firstAddrElemOf(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    inst = instanceNameAt(ty, 0);
+    ld = loanDeclaration(mp, ty, &inst);
+    if ld.found {
+        for ft in &ld.fields {
+            ftag = textAt(ft, 0);
+            if ftag != "block" && ftag != "blockr" {
+                if ftag = "addr" { return Option::Some { value: sliceTokens(ft, 1, size(ft)) }; };
+                return Option::None;
+            };
+        };
+    };
+    return Option::None;
+};
+
+fn heapContainerElemOf(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
+    hasAddrFirst = false;
+    hasBlock = false;
+    sawNonBlock = false;
+    let inner: List<Token> = [];
+    for ft in fields {
+        ftag = textAt(ft, 0);
+        if ftag = "block" || ftag = "blockr" {
+            hasBlock = true;
+        } else if !sawNonBlock {
+            sawNonBlock = true;
+            if ftag = "addr" {
+                hasAddrFirst = true;
+                inner = sliceTokens(ft, 1, size(ft));
+            };
+        };
+    };
+    if hasAddrFirst && hasBlock { return Option::Some { value: inner }; };
+    return Option::None;
+};
+
+fn isHeapContainerFields(fields: &List<FieldSpec>) -> Bool ~ {
+    hasAddrFirst = false;
+    hasBlock = false;
+    sawNonBlock = false;
+    for f in fields {
+        ftag = textAt(&f.ty, 0);
+        if ftag = "block" || ftag = "blockr" {
+            hasBlock = true;
+        } else if !sawNonBlock {
+            sawNonBlock = true;
+            if ftag = "addr" { hasAddrFirst = true; };
+        };
+    };
+    return hasAddrFirst && hasBlock;
+};
+
 fn ownsHeapGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    if listElement(&mp.storage, ty) is Option::Some { return true; };
-    if boxContent(&mp.storage, ty) is Option::Some { return true; };
     tag = textAt(ty, 0);
+    if tag = "block" || tag = "blockr" || tag = "closure" || tag = "closuremut" { return true; };
     if tag = "array" {
         return ownsHeapGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
@@ -700,6 +786,13 @@ fn ownsHeapGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> Bool
         inst = instanceNameAt(ty, 0);
         if HashSet::contains(&seen, &inst) { return false; };
         seen.insert(clone(inst));
+        ld = loanDeclaration(mp, ty, &inst);
+        if ld.found {
+            for ft in &ld.fields {
+                if ownsHeapGo(mp, clone(seen), ft) { return true; };
+            };
+            return false;
+        };
         return ownsHeapDecl(mp, seen, &inst);
     };
     if tag = "variant" {
@@ -819,8 +912,7 @@ fn isCopyType(copies: &HashSet<String>, mp: &MoveProgram, ty: &List<Token>) -> B
 };
 
 fn ownDrop(drops: &HashSet<String>, storage: &StorageInfo, base: &String) -> Bool ~ {
-    if !HashSet::contains(drops, base) { return false; };
-    return base != &storage.listName && base != &storage.boxName;
+    return HashSet::contains(drops, base);
 };
 
 fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
@@ -840,6 +932,17 @@ fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
         };
     };
     return out;
+};
+
+fn isStructuralCloneContainerMove(mp: &MoveProgram, ty: &List<Token>, base: &String) -> Bool ~ {
+    did = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if did >= 0 {
+        bm = defBaseModelAttr(&mp.defs, did);
+        if bm = "sequence" { return true; };
+        bl = defBaseLangItem(&mp.defs, did);
+        if bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral { return true; };
+    };
+    return singleAddrDerefInner(mp, ty) is Option::Some;
 };
 
 fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
@@ -868,7 +971,7 @@ fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>,
             };
             if !argHolds { return false; };
         };
-        if ownDrop(drops, &mp.storage, &base) { return true; };
+        if ownDrop(drops, &mp.storage, &base) && !isStructuralCloneContainerMove(mp, ty, &base) { return true; };
         if HashSet::contains(&seen, &inst) { return false; };
         if mp.table.decls.contains(&inst) {
             seen.insert(clone(inst));
@@ -1064,20 +1167,10 @@ fn referenceReach(query: Int, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~
                 ld = loanDeclaration(mp, t, &inst);
                 if ld.found {
                     for ft in &ld.fields { work.push(ReachItem { reach: r, ty: clone(ft) }); };
-                } else {
-                    le = listElement(&mp.storage, t);
-                    if le is Option::Some {
-                        work.push(ReachItem { reach: r, ty: (le as Option::Some).value });
-                    } else {
-                        be = boxContent(&mp.storage, t);
-                        if be is Option::Some {
-                            work.push(ReachItem { reach: r, ty: (be as Option::Some).value });
-                        } else if r != 3 && textAt(t, 1) != "$packtuple" {
-                            stSuf = "$State";
-                            isCoroState = size(inst.bytes) >= size(stSuf.bytes) && inst.slice(size(inst.bytes) - size(stSuf.bytes), size(inst.bytes)) = stSuf;
-                            if !isCoroState { return true; };
-                        };
-                    };
+                } else if r != 3 && textAt(t, 1) != "$packtuple" {
+                    stSuf = "$State";
+                    isCoroState = size(inst.bytes) >= size(stSuf.bytes) && inst.slice(size(inst.bytes) - size(stSuf.bytes), size(inst.bytes)) = stSuf;
+                    if !isCoroState { return true; };
                 };
             };
         } else if tag = "variant" {
@@ -1170,7 +1263,7 @@ fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
     if tag = "ref" || tag = "mutref" {
         return referenceFields(mp, sliceTokens(ty, 1, size(ty)));
     };
-    if listElement(&mp.storage, ty) is Option::Some || boxContent(&mp.storage, ty) is Option::Some || tag = "array" {
+    if tag = "array" {
         return [];
     };
     if tag = "tuple" {
@@ -1184,7 +1277,20 @@ fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
         p5i101 = mp.table.decls.lookupIndex(&inst);
         if p5i101 < 0 { return []; };
         d = mp.table.decls.valueRefAt(p5i101);
-        if (*d).isStruct { return clone((*d).structFields); };
+        if (*d).isStruct {
+            if isHeapContainerFields(&(*d).structFields) {
+                extra = [];
+                loopListsf = clone((*d).structFields);
+                for f in &loopListsf {
+                    ftag = textAt(&f.ty, 0);
+                    if ftag != "addr" && ftag != "block" && ftag != "blockr" && referenceContentsBy(false, mp, &f.ty) {
+                        extra.push(clone(f));
+                    };
+                };
+                return extra;
+            };
+            return clone((*d).structFields);
+        };
         out = [];
         loopListvr = clone((*d).enumVariants); for vr in &loopListvr {
             for f in &vr.fields { out.push(clone(f)); };
@@ -1221,10 +1327,6 @@ fn refQualsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> RefQ
     tag = textAt(ty, 0);
     if tag = "ref" { return RefQuals { hasRead: true, hasMut: false }; };
     if tag = "mutref" { return RefQuals { hasRead: false, hasMut: true }; };
-    le = listElement(&mp.storage, ty);
-    if le is Option::Some { lv = (le as Option::Some).value; return refQualsGo(mp, seen, &lv); };
-    be = boxContent(&mp.storage, ty);
-    if be is Option::Some { bv = (be as Option::Some).value; return refQualsGo(mp, seen, &bv); };
     if tag = "array" {
         return refQualsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
@@ -1244,13 +1346,23 @@ fn refQualsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> RefQ
     if tag = "named" {
         key = instanceNameAt(ty, 0);
         if HashSet::contains(&seen, &key) { return RefQuals { hasRead: false, hasMut: false }; };
-        nextSeen = seen; nextSeen.insert(key);
+        nextSeen = seen; nextSeen.insert(clone(key));
         hr = false;
         hm = false;
-        for f in referenceFields(mp, ty) {
-            q = refQualsGo(mp, clone(nextSeen), &f.ty);
-            if q.hasRead { hr = true; };
-            if q.hasMut { hm = true; };
+        ld = loanDeclaration(mp, ty, &key);
+        if ld.found {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                qh = refQualsGo(mp, clone(nextSeen), &hv);
+                if qh.hasRead { hr = true; };
+                if qh.hasMut { hm = true; };
+            };
+            for ft in &ld.fields {
+                q = refQualsGo(mp, clone(nextSeen), ft);
+                if q.hasRead { hr = true; };
+                if q.hasMut { hm = true; };
+            };
         };
         return RefQuals { hasRead: hr, hasMut: hm };
     };
@@ -1286,35 +1398,32 @@ fn referenceContentsBy(mutableOnly: Bool, mp: &MoveProgram, startTy: &List<Token
             work.push(sliceTokens(&t, 1, size(&t)));
         } else if tag = "mutref" {
             return true;
-        } else {
-            le = listElement(&mp.storage, &t);
-            if le is Option::Some {
-                work.push((le as Option::Some).value);
-            } else {
-                be = boxContent(&mp.storage, &t);
-                if be is Option::Some {
-                    work.push((be as Option::Some).value);
-                } else if tag = "array" {
-                    work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
-                } else if tag = "tuple" {
-                    for et in tupleElementTypes(&t) { work.push(clone(et)); };
-                } else if tag = "uninit" {
-                    work.push(sliceTokens(&t, 1, size(&t)));
-                } else if tag = "block" || tag = "blockr" {
-                    if !mutableOnly { work.push(sliceTokens(&t, 1, typeEnd(&t, 1))); };
-                } else if tag = "named" {
-                    key = instanceNameAt(&t, 0);
-                    if !HashSet::contains(&seen, &key) {
-                        seen.insert(key);
-                        for f in referenceFields(mp, &t) { work.push(clone(f.ty)); };
+        } else if tag = "array" {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag = "tuple" {
+            for et in tupleElementTypes(&t) { work.push(clone(et)); };
+        } else if tag = "uninit" {
+            work.push(sliceTokens(&t, 1, size(&t)));
+        } else if tag = "block" || tag = "blockr" {
+            if !mutableOnly { work.push(sliceTokens(&t, 1, typeEnd(&t, 1))); };
+        } else if tag = "named" {
+            key = instanceNameAt(&t, 0);
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(clone(key));
+                ld = loanDeclaration(mp, &t, &key);
+                if ld.found {
+                    hc = heapContainerElemOf(&ld.fields);
+                    if hc is Option::Some {
+                        work.push((hc as Option::Some).value);
                     };
-                } else if tag = "variant" {
-                    key = textAt(&t, 1);
-                    if !HashSet::contains(&seen, &key) {
-                        seen.insert(key);
-                        for f in referenceFields(mp, &t) { work.push(clone(f.ty)); };
-                    };
+                    for ft in &ld.fields { work.push(clone(ft)); };
                 };
+            };
+        } else if tag = "variant" {
+            key = textAt(&t, 1);
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                for f in referenceFields(mp, &t) { work.push(clone(f.ty)); };
             };
         };
     };
@@ -1350,10 +1459,6 @@ fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> 
     if tag = "ref" || tag = "mutref" {
         return PointeeResult { ok: true, types: [sliceTokens(ty, 1, size(ty))] };
     };
-    le = listElement(&mp.storage, ty);
-    if le is Option::Some { lv = (le as Option::Some).value; return pointeeTypesGo(mp, seen, &lv); };
-    be = boxContent(&mp.storage, ty);
-    if be is Option::Some { bv = (be as Option::Some).value; return pointeeTypesGo(mp, seen, &bv); };
     if tag = "array" { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1))); };
     if tag = "tuple" {
         out = [];
@@ -1365,6 +1470,7 @@ fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> 
         return PointeeResult { ok: true, types: out };
     };
     if tag = "uninit" { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, size(ty))); };
+    if tag = "addr" || tag = "block" || tag = "blockr" { return PointeeResult { ok: true, types: [] }; };
     if isPrimitiveScalarTag(&tag) || tag = "fn" || tag = "fnc" {
         return PointeeResult { ok: true, types: [] };
     };
@@ -1376,9 +1482,18 @@ fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> 
         if HashSet::contains(&seen, &name) { return PointeeResult { ok: true, types: [] }; };
         if !mp.table.decls.contains(&name) { return PointeeResult { ok: false, types: [] }; };
         d = mp.table.decls.lookupRef(&name);
-        nextSeen = seen; nextSeen.insert(name);
+        nextSeen = seen; nextSeen.insert(clone(name));
         out = [];
         if (*d).isStruct {
+            if isHeapContainerFields(&(*d).structFields) {
+                fa = firstAddrElemOf(mp, ty);
+                if fa is Option::Some {
+                    fv = (fa as Option::Some).value;
+                    subH = pointeeTypesGo(mp, clone(nextSeen), &fv);
+                    if !subH.ok { return subH; };
+                    for t in &subH.types { out.push(clone(t)); };
+                };
+            };
             loopListf = clone((*d).structFields); for f in &loopListf {
                 sub = pointeeTypesGo(mp, clone(nextSeen), &f.ty);
                 if !sub.ok { return sub; };
@@ -1443,10 +1558,6 @@ fn mutableReferenceReferentsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &Lis
     if tag = "ref" {
         return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
     };
-    le = listElement(&mp.storage, ty);
-    if le is Option::Some { lv = (le as Option::Some).value; return mutableReferenceReferentsGo(mp, seen, &lv); };
-    be = boxContent(&mp.storage, ty);
-    if be is Option::Some { bv = (be as Option::Some).value; return mutableReferenceReferentsGo(mp, seen, &bv); };
     if tag = "array" {
         return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
@@ -1463,10 +1574,18 @@ fn mutableReferenceReferentsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &Lis
     if tag = "named" {
         key = instanceNameAt(ty, 0);
         if HashSet::contains(&seen, &key) { return []; };
-        nextSeen = seen; nextSeen.insert(key);
+        nextSeen = seen; nextSeen.insert(clone(key));
         out = [];
-        for f in referenceFields(mp, ty) {
-            for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &f.ty) { out.push(clone(r)); };
+        ld = loanDeclaration(mp, ty, &key);
+        if ld.found {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &hv) { out.push(clone(r)); };
+            };
+            for ft in &ld.fields {
+                for r in mutableReferenceReferentsGo(mp, clone(nextSeen), ft) { out.push(clone(r)); };
+            };
         };
         return out;
     };
@@ -1624,7 +1743,7 @@ fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed:
             if sf.owner = "$tuple" {
                 cv = (cur as Option::Some).value;
                 if wordIs(&cv, 0, "ref") || wordIs(&cv, 0, "mutref") { cv = sliceTokens(&cv, 1, size(&cv)); };
-                bc = boxContent(&mp.storage, &cv);
+                bc = singleAddrDerefInner(mp, &cv);
                 if bc is Option::Some { cv = (bc as Option::Some).value; };
                 ets = tupleElementTypes(&cv);
                 pidx = parseInt(&sf.field);
@@ -1637,7 +1756,7 @@ fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed:
             };
         } else if indexed && s is Step::SElem {
             cv = (cur as Option::Some).value;
-            cur = indexedElementType(&mp.storage, &cv);
+            cur = indexedElementType(mp, &cv);
         } else {
             return Option::None;
         };
@@ -1645,16 +1764,14 @@ fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed:
     return cur;
 };
 
-fn indexedElementType(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~ {
-    elem = listElement(storage, ty);
-    if elem is Option::Some { return elem; };
+fn indexedElementType(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
     if wordIs(ty, 0, "array") { return Option::Some { value: sliceTokens(ty, 1, typeEnd(ty, 1)) }; };
-    boxed = boxContent(storage, ty);
+    boxed = singleAddrDerefInner(mp, ty);
     if boxed is Option::Some {
         bv = (boxed as Option::Some).value;
         if wordIs(&bv, 0, "array") {
             return Option::Some { value: sliceTokens(&bv, 1, typeEnd(&bv, 1)) };
         };
     };
-    return Option::None;
+    return firstAddrElemOf(mp, ty);
 };

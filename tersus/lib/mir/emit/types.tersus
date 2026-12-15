@@ -1,8 +1,8 @@
 import mir::support::support { Res, Layout, noStrings, showInt, joinWith, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, intKindOf, intKindLlvmType, wordKindBits, typeNamedKey };
 import data::meta::meta { FnKind };
-import data::defs::defs { DefEntry, DefKind, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseName };
-import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, cloneOf, dropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, typeDeclDefId };
+import data::defs::defs { DefEntry, DefKind, LangItem, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseName, defBaseModelAttr, defBaseLangItem };
+import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, ProgramDropTable, cloneOf, dropOf, derefOf, isListLayoutStruct, computeProgramDropTable, typeNeedsDropWithFlags, isDropFnElidedIn, typeDeclDefId };
 
 impl String {
     fn then(self: Self, other: &String) -> Self [{ }] [{ }] {
@@ -201,88 +201,13 @@ fn containsName(names: &List<String>, n: &String) -> Bool [{ }] [{ }] {
 fn ownsHeapWord(t: &Type) -> Bool { return t is Type::TBoxedClosure; };
 fn hasDropHelper(t: &Type) -> Bool { return isAggregate(t) || t is Type::TBoxedClosure; };
 
-fn emitStorageRegionKind(t: &Type) -> String ~ {
-    if !(t is Type::TNamed) { return ""; };
-    nm = t as Type::TNamed;
-    args = &nm.args;
-    if size(args) != 2 { return ""; };
-    arg1 = get(args, 1);
-    if arg1 is GenericArg::RegionArg {
-        rv = (arg1 as GenericArg::RegionArg).rg;
-        if rv is Region::RKind { return clone((rv as Region::RKind).name); };
-    };
-    return "";
-};
-
-fn emitStorageElemType(t: &Type) -> Parsed<Type> ~ {
-    if t is Type::TNamed {
-        nm = t as Type::TNamed;
-        args = &nm.args;
-        if size(args) >= 1 && size(args) <= 2 {
-            a0 = get(args, 0);
-            if a0 is GenericArg::TypeArg {
-                return Parsed<Type> { out: Option::Some { value: clone((a0 as GenericArg::TypeArg).ty) }, pos: 1 };
-            };
-        };
-    };
-    return Parsed<Type> { out: Option::None, pos: 0 };
-};
-
-fn emitNameSeen(seen: &List<String>, s: &String) -> Bool ~ {
-    for x in seen { if x = s { return true; }; };
-    return false;
+fn needsDropWith(p: &Program, tbl: &ProgramDropTable, t: &Type) -> Bool ~ {
+    return typeNeedsDropWithFlags(p, &tbl.ctorOwner, &tbl.typeNeedsDrop, t);
 };
 
 fn needsDrop(types: &List<TypeDecl>, p: &Program, t: &Type) -> Bool ~ {
-    return needsDropSeen(types, p, t, []);
-};
-
-fn needsDropSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
-    if ownsHeapWord(t) { return true; };
-    if t is Type::TArray { return needsDropSeen(types, p, Box::unbox((t as Type::TArray).elem), seen); };
-    if t is Type::TTuple {
-        for e in (t as Type::TTuple).elems { if needsDropSeen(types, p, e, clone(seen)) { return true; }; };
-        return false;
-    };
-    n = declaredName(types, t);
-    if !n.ok { return false; };
-    // (the struct that a list or box is made of owns the memory at its address — unless its allocator is BulkFree, in which case only its elements' drops matter)
-    i = lookupDecl(types, n.text);
-    did = if i >= 0 && i < size(types) { typeDeclDefId(get(types, i)) } else { 0 - 1 };
-    if isStorageListDef(p, did, &n.text) || isStorageBoxDef(p, did, &n.text) {
-        rk = emitStorageRegionKind(t);
-        if size(rk.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rk) {
-            held = emitStorageElemType(t);
-            if held.out is Option::Some {
-                hv = (held.out as Option::Some).value;
-                return needsDropSeen(types, p, &hv, seen);
-            };
-            return false;
-        };
-        return true;
-    };
-    if emitNameSeen(&seen, &n.text) { return false; };
-    // (a struct or an enum with a drop has something to do when it is freed, whatever its fields are)
-    if size(dropOf(p, n.text).bytes) > 0 { return true; };
-    if i < 0 { return false; };
-    d = get(types, i);
-    nextSeen = clone(seen); nextSeen.push(clone(n.text));
-    r = false;
-    match d {
-        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
-            for f in fields {
-                if needsDropSeen(types, p, f.ty, clone(nextSeen)) { r = true; };
-            };
-        },
-        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-            for v in variants {
-                for f in v.fields {
-                    if needsDropSeen(types, p, f.ty, clone(nextSeen)) { r = true; };
-                };
-            };
-        },
-    };
-    return r;
+    tbl = computeProgramDropTable(p);
+    return needsDropWith(p, &tbl, t);
 };
 
 // The symbol of the function that frees what a value of the type owns, made for the type below
@@ -417,40 +342,50 @@ impl Clone for Ctor { };
 
 // The types of the program and the signatures of its functions, and for each type what is asked of it again and again, worked out once: the names, to look one up without
 // copying the declarations, whether a value of it owns something and the words it takes, and the constructors
-// The List and Box declarations native storage is (the host's `storage` record; MIR.md, "Ownership and storage")
 struct Storage {
-    pub listName: String,
-    pub boxName: String,
-    pub listTypes: HashSet<String>,
-    pub boxTypes: HashSet<String>,
     pub printBases: HashMap<String, String>,
+    pub derefTypes: HashSet<String>,
+    pub seqTypes: HashSet<String>,
 };
 
 impl Clone for Storage { };
 
 fn storageOf(p: &Program) -> Storage ~ {
-    listTypes = HashSet::new();
-    boxTypes = HashSet::new();
     printBases = HashMap::new();
+    derefTypes = HashSet::new();
+    seqTypes = HashSet::new();
     for d in &p.types {
         dn = declName(d);
         did = typeDeclDefId(d);
-        if isStorageListDef(p, did, &dn) { listTypes.insert(clone(dn)); };
-        if isStorageBoxDef(p, did, &dn) { boxTypes.insert(clone(dn)); };
-        if did >= 0 && defOrigin(&p.defs, did) >= 0 {
-            bn = defBaseName(&p.defs, did);
-            if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
+        if size(derefOf(p, &dn).bytes) > 0 { derefTypes.insert(clone(dn)); };
+        if did >= 0 {
+            bm = defBaseModelAttr(&p.defs, did);
+            bl = defBaseLangItem(&p.defs, did);
+            isSeq = bm = "sequence" || (bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral);
+            if isSeq { seqTypes.insert(clone(dn)); };
+            if defOrigin(&p.defs, did) >= 0 {
+                bn = defBaseName(&p.defs, did);
+                if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
+            };
         };
     };
-    return Storage { listName: clone(p.meta.listName), boxName: clone(p.meta.boxName), listTypes: listTypes, boxTypes: boxTypes, printBases: printBases };
+    return Storage { printBases: printBases, derefTypes: derefTypes, seqTypes: seqTypes };
 };
 
-fn isListDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
-    return HashSet::contains(&st.listTypes, name) || (size(&st.listName.bytes) > 0 && name = st.listName);
+fn isSeqDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.seqTypes, name);
 };
 
-fn isBoxDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
-    return HashSet::contains(&st.boxTypes, name) || (size(&st.boxName.bytes) > 0 && name = st.boxName);
+fn isDerefAddrDeclName(types: &List<TypeDecl>, st: &Storage, name: &String) -> Bool ~ {
+    if !HashSet::contains(&st.derefTypes, name) { return false; };
+    i = lookupDecl(types, name);
+    if i < 0 || i >= size(types) { return false; };
+    d = get(types, i);
+    if d is TypeDecl::DStruct {
+        fs = (d as TypeDecl::DStruct).fields;
+        return size(&fs) = 1 && get(&fs, 0).ty is Type::TAddr;
+    };
+    return false;
 };
 
 fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String [{ }] [{ }] {
@@ -559,14 +494,14 @@ fn dropFnRegionKinds(p: &Program, name: &String) -> List<String> ~ {
     return out;
 };
 
-fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &List<String>) -> List<String> ~ {
+fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type, seen: &List<String>) -> List<String> ~ {
     out = noStrings();
     arr = sizedArray(t);
-    if arr.ok { return dropRegionKindsSeen(types, p, arr.elem, seen); };
+    if arr.ok { return dropRegionKindsSeen(types, p, tbl, arr.elem, seen); };
     if t is Type::TTuple {
         for e in (t as Type::TTuple).elems {
-            if needsDrop(types, p, e) {
-                for k in dropRegionKindsSeen(types, p, e, seen) { out.push(clone(k)); };
+            if needsDropWith(p, tbl, e) {
+                for k in dropRegionKindsSeen(types, p, tbl, e, seen) { out.push(clone(k)); };
             };
         };
         return out;
@@ -576,19 +511,15 @@ fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Lis
     nextSeen = clone(seen);
     nextSeen.push(clone(n.text));
     dropFn = dropOf(p, n.text);
-    diDrop = lookupDecl(types, n.text);
-    didDrop = if diDrop >= 0 && diDrop < size(types) { typeDeclDefId(get(types, diDrop)) } else { 0 - 1 };
-    rkDrop = emitStorageRegionKind(t);
-    isBulkFreeStorage = (isStorageListDef(p, didDrop, &n.text) || isStorageBoxDef(p, didDrop, &n.text)) && size(rkDrop.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rkDrop);
-    if size(dropFn.bytes) > 0 && !isBulkFreeStorage {
+    if size(dropFn.bytes) > 0 && !isDropFnElidedIn(p, tbl, &n.text) {
         for k in dropFnRegionKinds(p, &dropFn) {
             out.push(clone(k));
         };
     };
     for v in variantsOf(types, n.text) {
         for fd in v.fields {
-            if needsDrop(types, p, fd.ty) {
-                for k in dropRegionKindsSeen(types, p, fd.ty, &nextSeen) {
+            if needsDropWith(p, tbl, fd.ty) {
+                for k in dropRegionKindsSeen(types, p, tbl, fd.ty, &nextSeen) {
                     out.push(clone(k));
                 };
             };
@@ -597,9 +528,14 @@ fn dropRegionKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Lis
     return out;
 };
 
-fn dropRegionKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+fn dropRegionKindsWith(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
     empty = noStrings();
-    return dropRegionKindsSeen(types, p, t, &empty);
+    return dropRegionKindsSeen(types, p, tbl, t, &empty);
+};
+
+fn dropRegionKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+    tbl = computeProgramDropTable(p);
+    return dropRegionKindsWith(types, p, &tbl, t);
 };
 
 fn dropKindsIn(cx: &Ctx, t: &Type) -> List<String> ~ {
@@ -705,17 +641,17 @@ fn dropCallExtraArgs(cx: &Ctx, f: &Function, t: &Type, l: Int) -> String ~ {
     return out;
 };
 
-fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &List<String>) -> List<String> ~ {
+fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, st: &Storage, t: &Type, seen: &List<String>) -> List<String> ~ {
     out = noStrings();
     arr = sizedArray(t);
     if arr.ok {
-        if !needsDrop(types, p, arr.elem) { return out; };
+        if !needsDropWith(p, tbl, arr.elem) { return out; };
         en = declaredName(types, arr.elem);
         if en.ok {
             cf = cloneOf(p, en.text);
             if size(cf.bytes) > 0 { return dropFnRegionKinds(p, &cf); };
         };
-        return cloneHelperKindsSeen(types, p, arr.elem, seen);
+        return cloneHelperKindsSeen(types, p, tbl, st, arr.elem, seen);
     };
     if t is Type::TTuple {
         for e in (t as Type::TTuple).elems {
@@ -726,7 +662,7 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Li
                 if size(cf.bytes) > 0 {
                     for k in dropFnRegionKinds(p, &cf) { out.push(clone(k)); };
                 } else {
-                    for k in cloneHelperKindsSeen(types, p, &ct, seen) { out.push(clone(k)); };
+                    for k in cloneHelperKindsSeen(types, p, tbl, st, &ct, seen) { out.push(clone(k)); };
                 };
             };
         };
@@ -737,22 +673,20 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Li
     nextSeen = clone(seen);
     nextSeen.push(clone(n.text));
     variants = variantsOf(types, n.text);
-    diCl = lookupDecl(types, n.text);
-    didCl = if diCl >= 0 && diCl < size(types) { typeDeclDefId(get(types, diCl)) } else { 0 - 1 };
-    isStList = isStorageListDef(p, didCl, &n.text);
-    isStBox = isStorageBoxDef(p, didCl, &n.text);
-    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isStList || isStBox) {
+    isSeq = isSeqDeclName(st, &n.text);
+    isDerefAddr = isDerefAddrDeclName(types, st, &n.text);
+    if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isSeq || isDerefAddr) {
         held = get(get(variants, 0).fields, 0).ty;
         if held is Type::TAddr {
             elem = Box::unbox((held as Type::TAddr).inner);
-            want = if isStList { needsDrop(types, p, &elem) } else { isAggregate(&elem) };
+            want = if isSeq { needsDropWith(p, tbl, &elem) } else { isAggregate(&elem) };
             if want {
                 en = declaredName(types, &elem);
                 if en.ok {
                     cf = cloneOf(p, en.text);
                     if size(cf.bytes) > 0 { return dropFnRegionKinds(p, &cf); };
                 };
-                return cloneHelperKindsSeen(types, p, &elem, &nextSeen);
+                return cloneHelperKindsSeen(types, p, tbl, st, &elem, &nextSeen);
             };
             return out;
         };
@@ -766,7 +700,7 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Li
                 if size(cf.bytes) > 0 {
                     for k in dropFnRegionKinds(p, &cf) { out.push(clone(k)); };
                 } else {
-                    for k in cloneHelperKindsSeen(types, p, &ct, &nextSeen) { out.push(clone(k)); };
+                    for k in cloneHelperKindsSeen(types, p, tbl, st, &ct, &nextSeen) { out.push(clone(k)); };
                 };
             };
         };
@@ -774,9 +708,9 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, t: &Type, seen: &Li
     return out;
 };
 
-fn cloneHelperKinds(types: &List<TypeDecl>, p: &Program, t: &Type) -> List<String> ~ {
+fn cloneHelperKindsWith(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTable, st: &Storage, t: &Type) -> List<String> ~ {
     empty = noStrings();
-    return cloneHelperKindsSeen(types, p, t, &empty);
+    return cloneHelperKindsSeen(types, p, tbl, st, t, &empty);
 };
 
 fn cloneImplKindsIn(cx: &Ctx, implName: &String) -> List<String> ~ {
@@ -845,10 +779,12 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
     names = noStrings();
     drops = noBools();
     sizes = noInts2();
+    dropTbl = computeProgramDropTable(program);
+    storage = storageOf(program);
     aligns = noInts2();
     for d in program.types {
         names.push(declName(d));
-        drops.push(needsDrop(program.types, program, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] }));
+        drops.push(needsDropWith(program, &dropTbl, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] }));
         l = declLayout(program.types, d);
         sizes.push(l.size);
         aligns.push(l.align);
@@ -877,9 +813,9 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
     for d in program.types {
         dn = declName(d);
         dt = Type::TNamed { defId: typeDeclDefId(d), base: clone(dn), args: [] };
-        ks = dropRegionKinds(program.types, program, &dt);
+        ks = dropRegionKindsWith(program.types, program, &dropTbl, &dt);
         if size(&ks) > 0 { dropKinds.insert(clone(dn), ks); };
-        cks = cloneHelperKinds(program.types, program, &dt);
+        cks = cloneHelperKindsWith(program.types, program, &dropTbl, &storage, &dt);
         if size(&cks) > 0 { cloneKinds.insert(clone(dn), cks); };
         cf = cloneOf(program, clone(dn));
         if size(cf.bytes) > 0 && cloneImplKinds.lookupIndex(&cf) < 0 {
@@ -902,7 +838,7 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
         cn = clone(get(&ctorNames, ci));
         if ctorIndexMap.lookupIndex(&cn) < 0 { ctorIndexMap.insert(cn, ci); };
     };
-    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storageOf(program), types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
+    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds };
     // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.
     let enumStart: HashMap<String, Int> = HashMap::new();
     for d in &cx0.types {
@@ -1174,12 +1110,12 @@ fn structuralCloneCopiesBoxedOwner(cx: &Ctx, t: &Type, seen: &List<String>, memb
     };
     n = declaredIn(cx, t);
     if !n.ok || containsName(seen, n.text) { return false; };
-    storage = isListDeclName(&cx.storage, &n.text) || isBoxDeclName(&cx.storage, &n.text);
+    addrContainer = isSeqDeclName(&cx.storage, &n.text) || isDerefAddrDeclName(&cx.types, &cx.storage, &n.text);
     next = clone(seen); next.push(clone(n.text));
     for v in variantsOf(cx.types, n.text) {
         for f in v.fields {
             if structuralCloneCopiesBoxedOwner(cx, f.ty, &next, true, useMemberClone) { return !member || !useMemberClone || !cloneCandidate(cx, t, true).ok; };
-            if storage && f.ty is Type::TAddr && structuralCloneCopiesBoxedOwner(cx, Box::unbox((f.ty as Type::TAddr).inner), &next, true, useMemberClone) { return !member || !useMemberClone || !cloneCandidate(cx, t, true).ok; };
+            if addrContainer && f.ty is Type::TAddr && structuralCloneCopiesBoxedOwner(cx, Box::unbox((f.ty as Type::TAddr).inner), &next, true, useMemberClone) { return !member || !useMemberClone || !cloneCandidate(cx, t, true).ok; };
         };
     };
     return false;
@@ -1195,25 +1131,20 @@ fn constructedType(cx: &Ctx, name: &String) -> Type [{ }] [{ }] {
     return Type::TVariant { name: clone(name) };
 };
 
-// An array of a size that is a constant or not, and a Box of an array of any size (the arrays that a Box holds are on the heap)
 fn isArray(t: &Type) -> Bool [{ }] [{ }] {
     return isSizedArray(t);
 };
 
-// A list of native code: the struct List of lib/std/core/types.tersus (operated by lib/std/core/storage.tersus), whose first field is the address of the elements, so that an element is read from the address that the struct
-// starts with
-fn isListStruct(st: &Storage, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed {
-        k = typeNamedKey(t);
-        return isListDeclName(st, &k) || isListDeclName(st, (t as Type::TNamed).base);
-    };
-    return false;
+// Structural { addr: Addr<T>, len: Int, cap: Int } layout
+fn isListLayout(cx: &Ctx, t: &Type) -> Bool ~ {
+    return isListLayoutStruct(&cx.types, t);
 };
 
-// The type of the elements of a list of native code: what the address that is its first field is of
-fn listElement(cx: &Ctx, t: &Type) -> Held ~ {
+// Element type behind a struct's leading Addr<T> field
+fn firstAddrElem(cx: &Ctx, t: &Type) -> Held ~ {
     if !(t is Type::TNamed) { return Held { ok: false, ty: Type::TInt }; };
-    i = lookupDecl(&cx.types, typeNamedKey(t));
+    k = typeNamedKey(t);
+    i = declIndex(cx, &k);
     if i < 0 || i >= size(&cx.types) { return Held { ok: false, ty: Type::TInt }; };
     d = get(&cx.types, i);
     if d is TypeDecl::DStruct {
@@ -1226,13 +1157,21 @@ fn listElement(cx: &Ctx, t: &Type) -> Held ~ {
     return Held { ok: false, ty: Type::TInt };
 };
 
-// A Box of native code: the struct Box of lib/std/core/types.tersus (operated by lib/std/core/storage.tersus), whose one word is the address of what it holds, as a Box's is
-fn isBoxStruct(st: &Storage, t: &Type) -> Bool [{ }] [{ }] {
-    if t is Type::TNamed {
-        k = typeNamedKey(t);
-        return isBoxDeclName(st, &k) || isBoxDeclName(st, (t as Type::TNamed).base);
+// Pointee of a 1-field Addr<T> struct with Deref
+fn derefAddrElem(cx: &Ctx, t: &Type) -> Held ~ {
+    if !(t is Type::TNamed) { return Held { ok: false, ty: Type::TInt }; };
+    k = typeNamedKey(t);
+    if !HashSet::contains(&cx.storage.derefTypes, &k) { return Held { ok: false, ty: Type::TInt }; };
+    i = declIndex(cx, &k);
+    if i < 0 || i >= size(&cx.types) { return Held { ok: false, ty: Type::TInt }; };
+    d = get(&cx.types, i);
+    if d is TypeDecl::DStruct {
+        fields = (d as TypeDecl::DStruct).fields;
+        if size(fields) = 1 && get(fields, 0).ty is Type::TAddr {
+            return Held { ok: true, ty: clone(Box::unbox((get(fields, 0).ty as Type::TAddr).inner)) };
+        };
     };
-    return false;
+    return Held { ok: false, ty: Type::TInt };
 };
 
 // Whether the contents of a constant say what it is made of
@@ -1386,10 +1325,10 @@ fn assignRefType(cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Ty
         if step is RefStep::Field {
             ctorName = (step as RefStep::Field).ctor;
             fieldName = (step as RefStep::Field).field;
-            unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty);
-            while unwrapping ~ {
-                h = listElement(cx, &ty);
-                if h.ok { ty = h.ty; unwrapping = isBoxStruct(&cx.storage, &ty) && ctorName != typeNamedKey(&ty); } else { unwrapping = false; };
+            h = derefAddrElem(cx, &ty);
+            while h.ok && ctorName != typeNamedKey(&ty) ~ {
+                ty = h.ty;
+                h = derefAddrElem(cx, &ty);
             };
             k = 0;
             while k < size(cx.ctors) [{ affirm k >= 0; affirm k <= size(cx.ctors); }] ~ {
@@ -1403,10 +1342,10 @@ fn assignRefType(cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Ty
         };
         if step is RefStep::TupleIndex {
             idx = (step as RefStep::TupleIndex).index;
-            unwrappingT = isBoxStruct(&cx.storage, &ty);
-            while unwrappingT ~ {
-                h = listElement(cx, &ty);
-                if h.ok { ty = h.ty; unwrappingT = isBoxStruct(&cx.storage, &ty); } else { unwrappingT = false; };
+            h = derefAddrElem(cx, &ty);
+            while h.ok ~ {
+                ty = h.ty;
+                h = derefAddrElem(cx, &ty);
             };
             if ty is Type::TTuple {
                 es = (ty as Type::TTuple).elems;
@@ -1415,10 +1354,18 @@ fn assignRefType(cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Ty
         };
         if step is RefStep::Index {
             elem = Held { ok: false, ty: Type::TInt };
-            if isListStruct(&cx.storage, ty) { elem = listElement(cx, ty); };
-            if isBoxStruct(&cx.storage, ty) { elem = listElement(cx, ty); };
             arr = sizedArray(ty);
-            if arr.ok { elem = Held { ok: true, ty: clone(arr.elem) }; };
+            if arr.ok {
+                elem = Held { ok: true, ty: clone(arr.elem) };
+            } else {
+                da = derefAddrElem(cx, &ty);
+                if da.ok {
+                    arrD = sizedArray(&da.ty);
+                    if arrD.ok { elem = Held { ok: true, ty: clone(arrD.elem) }; } else { elem = da; };
+                } else {
+                    elem = firstAddrElem(cx, &ty);
+                };
+            };
             if elem.ok { ty = clone(elem.ty); };
         };
         i = i + 1;

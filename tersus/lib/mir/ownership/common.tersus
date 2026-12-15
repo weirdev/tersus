@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::codec::codec { GenericArg, Region, Type, Size, Token, Parsed, namedTypeName, typeNamedKey };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { LocalKind };
-import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, isStorageBox, isStorageList, isStorageListDef, isStorageBoxDef, isStorageListType, isStorageBoxType, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
+import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, firstAddrInner, isStructuralCloneContainerDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
 import mir::support::support { ownerOf, lookupDecl, variantsOf, declName };
 
 fn noOwnershipBlocks() -> List<MirBlock> { return []; };
@@ -57,6 +57,7 @@ struct OwnIndex {
     pub fnIdx: HashMap<String, Int>,
     pub ctorOwner: HashMap<String, Int>,
     pub typeNeedsDrop: List<Bool>,
+    pub dropFnElided: List<Bool>,
     pub typeHasRef: List<Bool>,
 };
 struct LocalInfo {
@@ -430,11 +431,6 @@ fn holdsOwnDrop(p: &Program, holders: &List<String>, t: &Type) -> Bool ~ {
     if t is Type::TArray { return holdsOwnDrop(p, holders, Box::unbox((t as Type::TArray).elem)); };
     if t is Type::TAddr { return holdsOwnDrop(p, holders, Box::unbox((t as Type::TAddr).inner)); };
     if t is Type::TNamed {
-        base = (t as Type::TNamed).base;
-        if isStorageList(p, &base) || isStorageBox(p, &base) {
-            held = soleTypeArgument(t);
-            return held.out is Option::Some && holdsOwnDrop(p, holders, (held.out as Option::Some).value);
-        };
         nm = typeNamedKey(t);
         for h in holders { if h = nm { return true; }; };
         return false;
@@ -477,8 +473,7 @@ fn dropHolders(p: &Program) -> List<String> ~ {
     dropped = false;
     for d in p.types {
         name = declName(d);
-        did = typeDeclDefId(d);
-        if !isStorageListDef(p, did, &name) && !isStorageBoxDef(p, did, &name) && hasDrop(p, name) { dropped = true; };
+        if !isStructuralCloneContainerDecl(p, d) && hasDrop(p, name) { dropped = true; };
     };
     if !dropped {
         for d in p.types {
@@ -500,10 +495,9 @@ fn dropHolders(p: &Program) -> List<String> ~ {
         next = [];
         for d in p.types {
             name = declName(d);
-            did = typeDeclDefId(d);
             own = false; for k in cloned { if k = name { own = true; }; };
-            if !isStorageListDef(p, did, &name) && !isStorageBoxDef(p, did, &name) && !own {
-                holds = hasDrop(p, name);
+            if !own {
+                holds = hasDrop(p, name) && !isStructuralCloneContainerDecl(p, d);
                 if !holds {
                     if d is TypeDecl::DStruct { for f in (d as TypeDecl::DStruct).fields { if holdsOwnDrop(p, holders, f.ty) { holds = true; }; }; }
                     else { for v in (d as TypeDecl::DEnum).variants { for f in v.fields { if holdsOwnDrop(p, holders, f.ty) { holds = true; }; }; }; };
@@ -516,12 +510,10 @@ fn dropHolders(p: &Program) -> List<String> ~ {
     };
     return holders;
 };
-// The type whose fields a value of the type has: what a library Box holds, or the type itself
+// The type whose fields a value of the type has: what a single-Addr Deref wrapper holds, or the type itself
 fn heldThrough(p: &Program, t: &Type) -> Type ~ {
-    if t is Type::TNamed {
-        held = soleTypeArgument(t);
-        if isStorageBoxType(p, t) && held.out is Option::Some { return (held.out as Option::Some).value; };
-    };
+    held = derefAddrInner(p, t);
+    if held.out is Option::Some { return (held.out as Option::Some).value; };
     return clone(t);
 };
 // The local a statement takes apart, or -1: the erasure writes `dissolve L` as a peek of UninitEmpty, and a program's Uninit::empty() is always assigned, never peeked (emitStatement relies on this too)
@@ -567,47 +559,8 @@ fn stringInList(xs: &List<String>, s: &String) -> Bool ~ {
 };
 
 fn needsDrop(p: &Program, t: &Type) -> Bool ~ {
-    return needsDropSeen(p, t, []);
-};
-
-fn needsDropSeen(p: &Program, t: &Type, seen: List<String>) -> Bool ~ {
-    if t is Type::TBoxedClosure { return true; };
-    if t is Type::TArray { return needsDropSeen(p, Box::unbox((t as Type::TArray).elem), seen); };
-    if t is Type::TTuple {
-        for e in (t as Type::TTuple).elems { if needsDropSeen(p, e, clone(seen)) { return true; }; };
-        return false;
-    };
-    if t is Type::TNamed {
-        if isStorageBoxType(p, t) || isStorageListType(p, t) {
-            rk = storageRegionKind(t);
-            if size(rk.bytes) > 0 && HashSet::contains(&p.meta.bulkFree, &rk) {
-                held = soleTypeArgument(t);
-                if held.out is Option::Some {
-                    hv = (held.out as Option::Some).value;
-                    return needsDropSeen(p, &hv, seen);
-                };
-                return false;
-            };
-            return true;
-        };
-    };
-    name = ""; did = 0 - 1; found = false;
-    if t is Type::TNamed { name = typeNamedKey(t); did = (t as Type::TNamed).defId; found = true; };
-    if t is Type::TVariant { owner = ownerOf(p.types, (t as Type::TVariant).name); name = owner.text; found = owner.ok; };
-    if !found { return false; };
-    if stringInList(&seen, &name) { return false; };
-    at = declIndex(p, &name);
-    if did < 0 && at >= 0 && at < size(p.types) { did = typeDeclDefId(get(p.types, at)); };
-    if isStorageListDef(p, did, &name) || hasDrop(p, name) { return true; };
-    if at < 0 { return false; };
-    seen2 = clone(seen); seen2.push(clone(name));
-    return fieldsNeedDropSeen(p, get(p.types, at), seen2);
-};
-// (read where they are, not copied out as variantsOf would)
-fn fieldsNeedDropSeen(p: &Program, d: &TypeDecl, seen: List<String>) -> Bool ~ {
-    if d is TypeDecl::DStruct { for f in (d as TypeDecl::DStruct).fields { if needsDropSeen(p, f.ty, clone(seen)) { return true; }; }; return false; };
-    for v in (d as TypeDecl::DEnum).variants { for f in v.fields { if needsDropSeen(p, f.ty, clone(seen)) { return true; }; }; };
-    return false;
+    tbl = computeProgramDropTable(p);
+    return typeNeedsDropWithFlags(p, &tbl.ctorOwner, &tbl.typeNeedsDrop, t);
 };
 fn fieldsOf(p: &Program, ctor: &String) -> List<Field> ~ {
     owner = ownerOf(p.types, ctor);
@@ -627,12 +580,9 @@ fn stepsType(p: &Program, start: &Type, steps: &List<RefStep>) -> Type ~ {
             cur = clone(ty);
             unwrapping = true;
             while unwrapping ~ {
-                if cur is Type::TNamed {
-                    named = cur as Type::TNamed;
-                    argument = soleTypeArgument(&cur);
-                    if argument.out is Option::Some && isStorageBox(p, &named.base) {
-                        cur = clone((argument.out as Option::Some).value);
-                    } else { unwrapping = false; };
+                da = derefAddrInner(p, &cur);
+                if da.out is Option::Some {
+                    cur = (da.out as Option::Some).value;
                 } else { unwrapping = false; };
             };
             if cur is Type::TTuple {
@@ -642,17 +592,16 @@ fn stepsType(p: &Program, start: &Type, steps: &List<RefStep>) -> Type ~ {
             ty = result;
         } else {
             result = Type::TInt;
-            if ty is Type::TArray { result = clone(Box::unbox((ty as Type::TArray).elem)); };
-            // (an index of a Box is an element of the array it holds, or else the slot of its payload, which native places follow)
-            boxed = false; inner = Type::TInt;
-            if ty is Type::TNamed {
-                named = ty as Type::TNamed;
-                argument = soleTypeArgument(ty);
-                if argument.out is Option::Some && isStorageList(p, &named.base) { result = clone((argument.out as Option::Some).value); };
-                if argument.out is Option::Some && isStorageBox(p, &named.base) { boxed = true; inner = clone((argument.out as Option::Some).value); };
-            };
-            if boxed {
-                if inner is Type::TArray { result = clone(Box::unbox((inner as Type::TArray).elem)); } else { result = inner; };
+            if ty is Type::TArray { result = clone(Box::unbox((ty as Type::TArray).elem)); }
+            else if ty is Type::TNamed {
+                da = derefAddrInner(p, ty);
+                if da.out is Option::Some {
+                    inner = (da.out as Option::Some).value;
+                    if inner is Type::TArray { result = clone(Box::unbox((inner as Type::TArray).elem)); } else { result = inner; };
+                } else {
+                    fa = firstAddrInner(&p.types, ty);
+                    if fa.out is Option::Some { result = (fa.out as Option::Some).value; };
+                };
             };
             ty = result;
         };
@@ -743,51 +692,18 @@ fn sortedOrder(keys: &List<Int>) -> List<Int> ~ {
 };
 fn emptyOwnIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
 fn typeNeedsDropStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
-    if t is Type::TBoxedClosure { return true; };
-    if t is Type::TArray { return typeNeedsDropStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
-    if t is Type::TTuple {
-        for e in (t as Type::TTuple).elems { if typeNeedsDropStep(p, ctorOwner, flags, e) { return true; }; };
-        return false;
-    };
-    if t is Type::TNamed {
-        n = t as Type::TNamed;
-        if isStorageBox(p, &n.base) && size(n.args) = 1 { return true; };
-        nm = namedTypeName(&n.base, &n.args);
-        if isStorageList(p, &n.base) || hasDrop(p, &nm) { return true; };
-        at = declIndex(p, &nm);
-        if at >= 0 && at < size(flags) { return get(flags, at); };
-        return false;
-    };
-    if t is Type::TVariant {
-        at = HashMap::lookup(ctorOwner, (t as Type::TVariant).name, 0 - 1);
-        if at >= 0 && at < size(flags) { return get(flags, at); };
-        return false;
-    };
-    return false;
-};
-fn declNeedsDropStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
-    if d is TypeDecl::DStruct {
-        for f in (d as TypeDecl::DStruct).fields { if typeNeedsDropStep(p, ctorOwner, flags, &f.ty) { return true; }; };
-        return false;
-    };
-    for v in (d as TypeDecl::DEnum).variants {
-        for f in &v.fields { if typeNeedsDropStep(p, ctorOwner, flags, &f.ty) { return true; }; };
-    };
-    return false;
+    return typeNeedsDropWithFlags(p, ctorOwner, flags, t);
 };
 fn typeHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
     if t is Type::TRef || t is Type::TMutRef || t is Type::TParam || t is Type::TVar { return true; };
     if t is Type::TArray { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TAddr { return typeHasRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TAddr).inner)); };
     if t is Type::TTuple {
         for e in (t as Type::TTuple).elems { if typeHasRefStep(p, ctorOwner, flags, e) { return true; }; };
         return false;
     };
     if t is Type::TNamed {
         n = t as Type::TNamed;
-        if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
-            arg = soleTypeArgument(t);
-            if arg.out is Option::Some { av = (arg.out as Option::Some).value; return typeHasRefStep(p, ctorOwner, flags, &av); };
-        };
         at = declIndex(p, namedTypeName(&n.base, &n.args));
         if at < 0 { return true; };
         if at < size(flags) { return get(flags, at); };
@@ -812,7 +728,7 @@ fn declHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bo
     return false;
 };
 fn needsDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
-    return typeNeedsDropStep(p, &ix.ctorOwner, &ix.typeNeedsDrop, t);
+    return typeNeedsDropWithFlags(p, &ix.ctorOwner, &ix.typeNeedsDrop, t);
 };
 fn referenceTypeFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     return typeHasRefStep(p, &ix.ctorOwner, &ix.typeHasRef, t);
@@ -828,11 +744,6 @@ fn holdsOwnDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     };
     if t is Type::TNamed {
         n = t as Type::TNamed;
-        if isStorageList(p, &n.base) || isStorageBox(p, &n.base) {
-            held = soleTypeArgument(t);
-            if held.out is Option::Some { hv = (held.out as Option::Some).value; return holdsOwnDropFast(p, ix, &hv); };
-return false;
-        };
         return HashSet::contains(&ix.holderSet, namedTypeName(&n.base, &n.args));
     };
     if t is Type::TVariant {
@@ -894,25 +805,10 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
             };
         };
     };
+    dropTbl = computeProgramDropTable(p);
     nt = size(p.types);
-    typeNeedsDrop = makeBools(nt, false);
-    for i in 0..nt [{ affirm size(typeNeedsDrop) = nt; }] {
-        d = get(&p.types, i);
-        dn = declName(d);
-        if isStorageListDef(p, typeDeclDefId(d), &dn) || hasDrop(p, &dn) { typeNeedsDrop.set(i, true); };
-    };
-    changed = true;
-    while changed [{ affirm size(typeNeedsDrop) = nt; }] ~ {
-        changed = false;
-        for i in 0..nt [{ affirm size(typeNeedsDrop) = nt; }] {
-            if !get(&typeNeedsDrop, i) {
-                if declNeedsDropStep(p, &ctorOwner, &typeNeedsDrop, get(&p.types, i)) {
-                    typeNeedsDrop.set(i, true);
-                    changed = true;
-                };
-            };
-        };
-    };
+    typeNeedsDrop = dropTbl.typeNeedsDrop;
+    dropFnElided = dropTbl.dropFnElided;
     typeHasRef = makeBools(nt, false);
     changed = true;
     while changed [{ affirm size(typeHasRef) = nt; }] ~ {
@@ -936,6 +832,7 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
         fnIdx: fnIdx,
         ctorOwner: ctorOwner,
         typeNeedsDrop: typeNeedsDrop,
+        dropFnElided: dropFnElided,
         typeHasRef: typeHasRef,
     };
 };

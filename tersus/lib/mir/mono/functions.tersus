@@ -1,5 +1,6 @@
 import data::codec::codec { Token, isRegionParamName, regionParamBase };
-import data::meta::meta { FnMeta };
+import data::meta::meta { FnMeta, mirModelAttr };
+import data::defs::defs { DefEntry, LangItem, defIsLangTraitImpl };
 import mir::full::full { FullRecord, FullBlock, FullFunction };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoBind, monoTypeName, monoInstanceTypeName, monoSubstitute, monoCompareText, monoCompareNames, monoCompareTypeLists , monoArgumentName };
@@ -168,7 +169,7 @@ fn monoArgumentType(function: &FullFunction, arg: &List<Token>) -> List<Token> ~
     return monoArgumentTypeIn(&function.locals, arg);
 };
 
-// Look up a local's type name by its source variable name (e.g. `ar` -> `std$alloc$alloc$Arena`)
+// Look up a local's type name by its source variable name (e.g. `ar` -> allocator type name)
 fn monoLocalKindByName(locals: &List<FullRecord>, varName: &String) -> String ~ {
     for d in locals {
         if full::tokens::wordIs(&d.tokens, 3, "some") && full::tokens::textAt(&d.tokens, 4) = varName {
@@ -552,8 +553,51 @@ fn monoRewriteHintLine(line: &List<Token>, regionSnames: &List<String>, regionHa
     return out;
 };
 
-fn monoSkipTypeRegionHandles(name: &String) -> Bool ~ {
-    return name.contains("Deref>::deref") || name.startsWith("std$core$storage$");
+fn monoFnBodyNeedsTypeRegionHandles(f: &FullFunction, genericIdx: &HashMap<String, Int>, skip: &HashSet<String>) -> Bool ~ {
+    for b in &f.blocks {
+        for line in &b.lines {
+            if full::tokens::wordIs(line, 0, "drop") { return true; };
+            if full::tokens::wordIs(line, 0, "assign") || full::tokens::wordIs(line, 0, "peek") {
+                if full::tokens::wordIs(line, 2, "copy") { return true; };
+                if full::tokens::wordIs(line, 2, "listop") {
+                    opw = full::tokens::textAt(line, 3);
+                    if opw = "addrDropValue" || opw = "addrDropRange" { return true; };
+                };
+            };
+            if full::tokens::wordIs(line, 0, "call") && full::tokens::wordIs(line, 1, "const") && full::tokens::wordIs(line, 2, "fn") {
+                cn = full::tokens::textAt(line, 3);
+                if HashMap::contains(genericIdx, &cn) && !HashSet::contains(skip, &cn) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn monoBuildSkipTypeRegions(defs: &List<DefEntry>, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>) -> HashSet<String> ~ {
+    skip = HashSet::new();
+    for f in genericsOnly {
+        fnName = full::tokens::textAt(&f.header, 1);
+        isDeref = defIsLangTraitImpl(defs, f.defId, LangItem::Deref);
+        mAttr = mirModelAttr(&f.meta.attrs);
+        hasModel = size(&mAttr.bytes) > 0;
+        if isDeref || hasModel { skip.insert(fnName); };
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for f in genericsOnly {
+            fnName = full::tokens::textAt(&f.header, 1);
+            if !HashSet::contains(&skip, &fnName) && !monoFnBodyNeedsTypeRegionHandles(f, genericIdx, &skip) {
+                skip.insert(fnName);
+                changed = true;
+            };
+        };
+    };
+    return skip;
+};
+
+fn monoSkipTypeRegionHandles(skipTypeRegs: &HashSet<String>, name: &String) -> Bool ~ {
+    return HashSet::contains(skipTypeRegs, name);
 };
 
 fn monoResolveCallerHandle(
@@ -628,7 +672,7 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
     return MonoCall { line: out, needs: [key], error: err };
 };
 
-fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, skipTypeRegs: &HashSet<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
     pcat = monoPackClosureCalleeAt(line);
     if pcat >= 0 { return monoRedirectPackClosure(callerLocals, target, line, pcat); };
     callee = monoStorageCalleeAt(line);
@@ -691,7 +735,7 @@ fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBindi
     };
     normTypes = [];
     for rawTy in &matched.types {
-        if !monoSkipTypeRegionHandles(&name) {
+        if !monoSkipTypeRegionHandles(skipTypeRegs, &name) {
             ti = 0;
             while ti < size(rawTy) [{ affirm ti >= 0; affirm ti <= size(rawTy); }] ~ {
                 if ti + 2 < size(rawTy) && full::tokens::wordIs(rawTy, ti, "rlocal") {
@@ -737,7 +781,7 @@ fn blockHasRegionHint(b: &FullBlock) -> Bool ~ {
     return false;
 };
 
-fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
+fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>) -> MonoRedirect ~ {
     hasAny = false;
     for b in &function.blocks { if blockHasGenericCall(b, genericIdx) || blockHasRegionHint(b) { hasAny = true; }; };
     if !hasAny { return MonoRedirect { function: function, needs: [], error: "" }; };
@@ -781,7 +825,7 @@ fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, g
                 if hasCall {
                     idx = monoCallTarget(line, genericIdx);
                     if idx >= 0 && idx < size(genericsOnly) {
-                        result = monoRedirectCallAt(&locals, &varStack, &handleStack, &pendingHints, get(genericsOnly, idx), line);
+                        result = monoRedirectCallAt(&locals, &varStack, &handleStack, &pendingHints, skipTypeRegs, get(genericsOnly, idx), line);
                         if size(err.bytes) = 0 && size(result.error.bytes) > 0 { err = clone(result.error); };
                         for key in result.needs { needs.push(clone(key)); };
                         lines.push(result.line);
@@ -1133,6 +1177,11 @@ fn monoNextLocalId(locals: &List<FullRecord>) -> Int ~ {
 };
 
 fn monoInstantiate(function: FullFunction, key: &MonoKey) -> FullFunction ~ {
+    emptySkip = HashSet::new();
+    return monoInstantiateWith(function, key, &emptySkip);
+};
+
+fn monoInstantiateWith(function: FullFunction, key: &MonoKey, skipTypeRegs: &HashSet<String>) -> FullFunction ~ {
     types = []; sizes = []; values = []; removed = [];
     names = monoSection(function.header, "typeparams");
     for i in 0..size(names) { if i < size(key.types) { p4v1 = MonoBinding { name: clone(get(names, i)), tokens: clone(get(key.types, i)) }; types.push(p4v1); }; };
@@ -1192,7 +1241,7 @@ fn monoInstantiate(function: FullFunction, key: &MonoKey) -> FullFunction ~ {
         regIdx = regIdx + 1;
     };
     // Thread hidden allocator handles for any non-System `rkind` nested inside `key.types` (e.g. `dup<T: Clone>` on `Slab<Checked>`).
-    if !monoSkipTypeRegionHandles(&key.name) {
+    if !monoSkipTypeRegionHandles(skipTypeRegs, &key.name) {
         tregIdx = 0;
         rewrittenTypes = [];
         for tb in &types {
