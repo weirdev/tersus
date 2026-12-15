@@ -1276,6 +1276,29 @@ fn stepOwnerHolderUpdate(
     return TypedStepsAcc { ok: true, extra: hu.extra, steps: appendSteps(acc.steps, &hu.steps), state: hu.state };
 };
 
+fn isCellOrPermStorageTy(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    if size(ty) < 2 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    rcLen = size(&penv.storage.rawCellName.bytes);
+    cpLen = size(&penv.storage.cellPermName.bytes);
+    return (rcLen > 0 && base = penv.storage.rawCellName) || (cpLen > 0 && base = penv.storage.cellPermName);
+};
+
+fn isCellInnerMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, root: Int) -> Bool ~ {
+    lt = localTypeOf(fnInfo, root);
+    if lt is Option::None { return false; };
+    rty = (lt as Option::Some).value;
+    if !wordIs(&rty, 0, "mutref") || size(&rty) < 2 { return false; };
+    inner = sliceTokens(&rty, 1, size(&rty));
+    return !isCellOrPermStorageTy(penv, &inner);
+};
+
+fn isCellOrPermLocal(penv: &ProgramEnv, fnInfo: &FnInfo, l: Int) -> Bool ~ {
+    lt = localTypeOf(fnInfo, l);
+    if lt is Option::None { return false; };
+    return isCellOrPermStorageTy(penv, &(lt as Option::Some).value);
+};
+
 fn afterChangeChecked(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -1288,14 +1311,27 @@ fn afterChangeChecked(
     extra: List<AstNode>,
     b0: BuildState
 ) -> TypedStepsAcc ~ {
-    stale = staleAfter(&ctx.alias, placed, root);
+    rawStale = staleAfter(&ctx.alias, placed, root);
+    cellInnerWrite = isCellInnerMutRef(penv, fnInfo, root);
+    stale = [];
+    for sl in &rawStale {
+        if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, sl)) { stale.push(sl); };
+    };
     reach = [root];
     if !placed {
         ct = completeTargets(ctx, root);
         if ct.ok {
-            for p in &ct.points { reach = pushUniqueInt(reach, p.root); };
+            for p in &ct.points {
+                if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, p.root)) {
+                    reach = pushUniqueInt(reach, p.root);
+                };
+            };
         } else {
-            for e in sortedIntSet(&ctx.alias.mutEscaped) { reach = pushUniqueInt(reach, e); };
+            for e in sortedIntSet(&ctx.alias.mutEscaped) {
+                if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, e)) {
+                    reach = pushUniqueInt(reach, e);
+                };
+            };
         };
     };
     affected = clone(reach);
@@ -1412,8 +1448,9 @@ fn writeVia(
     extra: List<AstNode>,
     b0: BuildState
 ) -> TypedStepsAcc ~ {
+    cellInnerRoot = isCellInnerMutRef(penv, fnInfo, root);
     ct = completeTargets(ctx, root);
-    if ct.ok && size(&ct.points) = 1 {
+    if ct.ok && size(&ct.points) = 1 && !(cellInnerRoot && isCellOrPermLocal(penv, fnInfo, get(&ct.points, 0).root)) {
         p0 = get(&ct.points, 0);
         fullPath = concatRefPaths(&p0.steps, place);
         if !(hasIndexStep(&fullPath) && !ctx.alias.borrows.places.contains(&root)) {
@@ -1438,20 +1475,30 @@ fn writeVia(
     top = wt.place.root;
     above = wt.place.steps;
     placed = wt.placed;
+    if cellInnerRoot && isCellOrPermLocal(penv, fnInfo, top) {
+        top = root;
+        above = [];
+        placed = false;
+    };
     altSteps = [];
     checkedLocals = [];
     ex3 = extra;
     b3 = b0;
     if ct.ok {
-        if size(&ct.points) >= 2 {
-            alt = alternativeWrites(penv, ctx, fnInfo, false, &ct.points, place, valueRef, ex3, b3);
+        cellInnerW = isCellInnerMutRef(penv, fnInfo, root);
+        pts = [];
+        for pt in &ct.points {
+            if !(cellInnerW && isCellOrPermLocal(penv, fnInfo, pt.root)) { pts.push(clone(pt)); };
+        };
+        if size(&pts) >= 2 {
+            alt = alternativeWrites(penv, ctx, fnInfo, false, &pts, place, valueRef, ex3, b3);
             if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
             altSteps = alt.steps;
             checkedLocals = alt.checked;
             ex3 = alt.extra;
             b3 = alt.state;
-        } else if size(&ct.points) = 1 {
-            alt = alternativeWrites(penv, ctx, fnInfo, true, &ct.points, place, valueRef, ex3, b3);
+        } else if size(&pts) = 1 {
+            alt = alternativeWrites(penv, ctx, fnInfo, true, &pts, place, valueRef, ex3, b3);
             if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
             altSteps = alt.steps;
             checkedLocals = alt.checked;
@@ -1998,9 +2045,16 @@ fn finishCallEffects(
     };
     parsedCall = parseCallTerm(row);
     rawStale = heldStale(&penv.functions, &ctx.alias, &parsedCall);
+    hasCellInnerMutArg = false;
+    for aTok in &parsedCall.args {
+        if size(aTok) = 2 && (wordIs(aTok, 0, "copy") || wordIs(aTok, 0, "move")) {
+            al = integerAt(aTok, 1).unwrapOr(0 - 1);
+            if al >= 0 && isCellInnerMutRef(penv, caller, al) { hasCellInnerMutArg = true; };
+        };
+    };
     stale = [];
     for l in &rawStale {
-        if l != callDest { stale.push(l); };
+        if l != callDest && !(hasCellInnerMutArg && isCellOrPermLocal(penv, caller, l)) { stale.push(l); };
     };
     staleRoots = sortedIntSet(&ctx.alias.mutEscaped);
     for w in &checked { staleRoots.push(w); };

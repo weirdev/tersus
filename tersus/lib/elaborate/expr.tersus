@@ -10,7 +10,7 @@ import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInf
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, futureUsesAssocOutput, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
+import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, futureUsesAssocOutput, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
 import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
@@ -1182,12 +1182,86 @@ fn inferCallRest(st: St, funct: Int, args: &List<Int>) -> St ~ {
     return inferCallDispatch(st, funct, args);
 };
 
+fn matchesExactMethod(callee: &String, prefix: &String, method: &String) -> Bool ~ {
+    exact = catStrings(clone(prefix), clone(method));
+    if *callee = exact { return true; };
+    gen = catStrings(exact, "<");
+    return callee.startsWith(&gen);
+};
+
+fn isAllowedInLocalOpen(st: &St, callee: &String) -> Bool ~ {
+    n = size(&callee.bytes);
+    if n >= 19 && callee.slice(n - 19, n) = "::localOpenInternal" { return false; };
+    if n >= 20 && callee.slice(n - 20, n) = "::localCloseInternal" { return false; };
+    if n >= 19 && callee.slice(n - 19, n) = "::localPeekInternal" { return false; };
+    if n >= 18 && callee.slice(n - 18, n) = "::localRefInternal" { return false; };
+    if HashSet::contains(&st.ghostFns, callee) { return true; };
+    rc = protocolName(st, "RawCell");
+    cp = protocolName(st, "CellPerm");
+    if size(&rc.bytes) > 0 {
+        rcPref = catStrings(catStrings("<", rc), ">::");
+        if callee.startsWith(&rcPref) {
+            return matchesExactMethod(callee, &rcPref, "new")
+                || matchesExactMethod(callee, &rcPref, "tag")
+                || matchesExactMethod(callee, &rcPref, "borrow")
+                || matchesExactMethod(callee, &rcPref, "get")
+                || matchesExactMethod(callee, &rcPref, "borrowMut")
+                || matchesExactMethod(callee, &rcPref, "replace")
+                || matchesExactMethod(callee, &rcPref, "intoInner");
+        };
+    };
+    if size(&cp.bytes) > 0 {
+        cpPref = catStrings(catStrings("<", cp), ">::");
+        if callee.startsWith(&cpPref) {
+            return matchesExactMethod(callee, &cpPref, "share")
+                || matchesExactMethod(callee, &cpPref, "unshare");
+        };
+    };
+    return false;
+};
+
 fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
     fex = exprOf(st, funct);
-    if headKey(st, funct) = "CloneOf" { return cloneCall(st, args); };
+    hk = headKey(st, funct);
+    if hk = "CloneOf" {
+        if st.inLocalOpen { return typeError(st, "clone cannot be called inside a local(...) invariant block (must be non-reentrant)"); };
+        return cloneCall(st, args);
+    };
+    if hk = "LocalRef" && size(args) = 1 {
+        st = inferExpr(st, nth(args, 0));
+        if st.status != 0 { return st; };
+        tgtTe = clone(st.te);
+        st = zonk(st, teHead(&tgtTe));
+        tgtK = kindOf(st, st.ty);
+        if tgtK = 10 || tgtK = 11 {
+            return St { te: tgtTe, ..st };
+        };
+        st = requireBorrowPlace(st, tgtTe.node);
+        if st.status != 0 { return st; };
+        st = borrowTypedPlace(st, false, tgtTe.node, tgtTe);
+        if st.status != 0 { return st; };
+        borrowed = clone(st.te);
+        return captureExpression(st, &borrowed);
+    };
+    if hk = "LocalOpenBody" && size(args) = 1 {
+        if st.inLocalOpen { return typeError(st, "local(...) invariant blocks cannot be nested (must be non-reentrant)"); };
+        st = St { inLocalOpen: true, ..st };
+        st = inferExpr(st, nth(args, 0));
+        st = St { inLocalOpen: false, ..st };
+        if st.status != 0 { return st; };
+        inner = clone(st.te);
+        innerTy = head(&inner.types);
+        innerNodes = [inner.node];
+        st = emitBuiltinCall(st, "LocalOpenBody", &innerNodes);
+        parts = [inner];
+        return typed(st, st.nid, innerTy, &parts);
+    };
     if fex is AstExpression::Var {
         fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
-        if fname = "clone" && !HashMap::contains(&st.fns, "clone") && !inScope(st, "clone") { return cloneCall(st, args); };
+        if fname = "clone" && !HashMap::contains(&st.fns, "clone") && !inScope(st, "clone") {
+            if st.inLocalOpen { return typeError(st, "clone cannot be called inside a local(...) invariant block (must be non-reentrant)"); };
+            return cloneCall(st, args);
+        };
         if HashMap::contains(&st.ghostNames, &fname) && !inScope(st, &fname) && !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
             index = HashMap::lookup(&st.ghostNames, &fname, 0 - 1);
             key = builtinKindAt(st, index);
@@ -1580,9 +1654,22 @@ fn permissionType(st: St, key: &String, t0: Int) -> St ~ {
     k = kindOf(st, t);
     inner = t;
     if k = 10 || k = 11 { inner = argAt(st, t, 0); };
+    st = zonk(st, inner);
+    inner = st.ty;
     ik = kindOf(st, inner);
     if ik = 8 { return St { ok: true, ..st }; };
     if ik = 9 { return St { ok: key = "BlockFilled" || key = "BlockContents", ..st }; };
+    if ik = 4 {
+        nm = tyAt(st, inner).name;
+        cp = protocolName(&st, "CellPerm");
+        rc = protocolName(&st, "RawCell");
+        if size(cp.bytes) > 0 && nm = cp {
+            return St { ok: key = "CellId" || key = "BlockFrac" || key = "BlockFull" || key = "BlockContents", ..st };
+        };
+        if size(rc.bytes) > 0 && nm = rc {
+            return St { ok: key = "CellId", ..st };
+        };
+    };
     return St { ok: false, ..st };
 };
 
@@ -1600,12 +1687,52 @@ fn ghostExpr(st: St, name: String, index: Int, key: String, funct: Int, args: &L
         st = permissionType(st, &key, first);
         if !st.ok { return general(st, funct, args); };
     };
-    if !st.inGhost && key != "BlockFrac" && key != "BlockFull" {
+    if !st.inGhost && key != "BlockFrac" && key != "BlockFull" && key != "CellId" {
         return typeError(st, catStrings(clone(name), " is what the validator knows of a permission, and is not a value the program has: it is written in an affirm, a contract, an invariant or a define"));
     };
     st = inferAll(st, args);
     if st.status != 0 { return st; };
     inferred = clone(st.tes);
+    if size(inferred) = 1 {
+        inf0 = clone(get(&inferred, 0));
+        st = zonk(st, teHead(&inf0));
+        a0 = st.ty;
+        a0k = kindOf(st, a0);
+        inner0 = if a0k = 10 || a0k = 11 { argAt(st, a0, 0) } else { a0 };
+        st = zonk(st, inner0);
+        inner0 = st.ty;
+        if kindOf(st, inner0) = 4 {
+            nm0 = tyAt(st, inner0).name;
+            cp = protocolName(&st, "CellPerm");
+            rc = protocolName(&st, "RawCell");
+            isCP = size(cp.bytes) > 0 && nm0 = cp;
+            isRC = size(rc.bytes) > 0 && nm0 = rc;
+            if (isCP && (key = "BlockFrac" || key = "BlockFull" || key = "BlockContents" || key = "CellId")) || (isRC && key = "CellId") {
+                cellKey = if key = "BlockFrac" { "CellPermFrac" }
+                    else if key = "BlockFull" { "CellPermFull" }
+                    else if key = "BlockContents" { "CellPermAt" }
+                    else { "CellId" };
+                arg0Te = clone(get(&inferred, 0));
+                if a0k = 10 || a0k = 11 {
+                    dn = [arg0Te.node];
+                    st = emitBuiltinCall(st, "DerefOf", &dn);
+                    dParts = [arg0Te];
+                    st = typed(st, st.nid, inner0, &dParts);
+                    arg0Te = clone(st.te);
+                };
+                dTys = [inner0];
+                st = keyType(st, clone(cellKey));
+                if st.status != 0 { return st; };
+                st = checkCall(st, &name, st.ty, &dTys);
+                if st.status != 0 { return st; };
+                resultT = st.ty;
+                dNodes = [arg0Te.node];
+                st = emitBuiltinCall(st, cellKey, &dNodes);
+                cParts = [arg0Te];
+                return typed(st, st.nid, resultT, &cParts);
+            };
+        };
+    };
     st = builtinIndexType(st, index);
     if st.status != 0 { return st; };
     ft = st.ty;
@@ -1894,12 +2021,44 @@ fn requireBorrowPlace(st: St, place: Int) -> St ~ {
     return fail(st, "Type error: & is to a place (a variable, a field of one, an element of one, or through a reference, as in &p.x, &get(xs, 0) or &*r): bind the value to a variable first if it needs borrowing");
 };
 
+fn placeMutatesLocalInvField(st: &St, placeT: &TE, e: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || e < 0 { return false; };
+    ex = exprOf(st, e);
+    if ex is AstExpression::TupleIndex {
+        return placeMutatesLocalInvField(st, placeT, (ex as AstExpression::TupleIndex).target, depth + 1);
+    };
+    c = callOf(st, e);
+    if c.ok && size(&c.args) >= 1 {
+        if c.key = "Field" && size(&c.args) = 1 {
+            baseNode = nth(&c.args, 0);
+            baseTe = typedChild(st, placeT, baseNode);
+            if baseTe.node >= 0 && size(&baseTe.types) > 0 {
+                bt = resolve(st, teHead(&baseTe));
+                bx = tyAt(st, bt);
+                if (bx.kind = 10 || bx.kind = 11) && size(&bx.args) > 0 {
+                    bt = resolve(st, nth(&bx.args, 0));
+                    bx = tyAt(st, bt);
+                };
+                if bx.kind = 4 && (typeHasLocalInvAttr(st, &bx.name) || typeHasLocalInvObsAttr(st, &bx.name)) { return true; };
+            };
+            return placeMutatesLocalInvField(st, placeT, baseNode, depth + 1);
+        };
+        if c.key = "Cast" || c.key = "DerefOf" || c.key = "Project" || c.key = "Get" {
+            return placeMutatesLocalInvField(st, placeT, nth(&c.args, 0), depth + 1);
+        };
+    };
+    return false;
+};
+
 fn borrowTypedPlace(st: St, mutable: Bool, place: Int, placeT: TE) -> St ~ {
     st = zonk(st, teHead(&placeT));
     ptz = st.ty;
     pk = kindOf(st, ptz);
     if pk = 10 || pk = 11 { return fail(st, "Type error: a reference to a reference is not in the language: write &*r to borrow what a reference is to"); };
     if mutable {
+        if placeMutatesLocalInvField(&st, &placeT, placeT.node, 0) {
+            return typeError(st, "fields of a local_invariant are immutable and cannot be borrowed with &mut");
+        };
         root = placeRoot(st, place);
         if size(root.bytes) > 0 && indexIn(&st.readOnly, &root) >= 0 {
             return typeError(st, catStrings(root, " is lent (&T) to this function and can only be read, so it cannot be borrowed for updating (&mut)"));
@@ -2279,6 +2438,15 @@ fn inferAssignField(st: St, funct: Int, owner: String, name: String, structExpr:
     t = st.ty;
     st = zonk(st, head(&s.types));
     ty = st.ty;
+    st = zonk(st, curTy);
+    cxAssign = tyAt(st, st.ty);
+    if (cxAssign.kind = 10 || cxAssign.kind = 11) && size(&cxAssign.args) > 0 {
+        st = zonk(st, nth(&cxAssign.args, 0));
+        cxAssign = tyAt(st, st.ty);
+    };
+    if cxAssign.kind = 4 && (typeHasLocalInvAttr(&st, &cxAssign.name) || typeHasLocalInvObsAttr(&st, &cxAssign.name)) {
+        return typeError(st, catStrings(catStrings("fields of local_invariant ", clone(cxAssign.name)), " are immutable"));
+    };
     f = funct;
     if size(owner.bytes) = 0 && kindOf(st, ty) = 4 && size(tyAt(st, ty).args) = 0 {
         st = zonk(st, t);
@@ -2409,6 +2577,31 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     hasVariant = size(vparts) = 2;
     base = baseNameOf(&name);
     if hasVariant { base = baseNameOf(get(&vparts, 0)); };
+    rcProv = protocolName(&st, "RawCell");
+    cpProv = protocolName(&st, "CellPerm");
+    if (size(&rcProv.bytes) > 0 && base = rcProv) || (size(&cpProv.bytes) > 0 && base = cpProv) {
+        return typeError(st, catStrings(clone(base), " cannot be constructed directly; use RawCell::new"));
+    };
+    if typeHasLocalInvAttr(&st, &base) {
+        newExact = catStrings(catStrings("<", clone(base)), ">::new");
+        newGen = catStrings(clone(newExact), "<");
+        if st.current != newExact && !st.current.startsWith(&newGen) {
+            return typeError(st, catStrings(clone(base), " is a local_invariant and cannot be constructed directly; use ::new"));
+        };
+    };
+    if typeHasLocalInvObsAttr(&st, &base) {
+        okObsCtor = false;
+        bLen = size(&base.bytes);
+        if bLen > 3 && base.slice(bLen - 3, bLen) = "Obs" {
+            invOwner = base.slice(0, bLen - 3);
+            obsExact = catStrings(catStrings("<", invOwner), ">::observe");
+            obsGen = catStrings(clone(obsExact), "<");
+            if st.current = obsExact || st.current.startsWith(&obsGen) { okObsCtor = true; };
+        };
+        if !okObsCtor {
+            return typeError(st, catStrings(clone(base), " is a local_invariant observation and cannot be constructed directly; use ::observe"));
+        };
+    };
     st = ctorArgTypes(st, ctor.args);
     ctorArgs = clone(st.te.types);
     tyName = clone(base);
@@ -2712,6 +2905,50 @@ fn forwardMethodCall(st: St, callNode: Int, method: String, allArgs: &List<Int>)
     return st;
 };
 
+fn typeHasLocalInvAttr(st: &St, name: &String) -> Bool ~ {
+    attrs = HashMap::lookup(&st.declAttrs, name, []);
+    for a in &attrs { if a.name = "localInvariant" { return true; }; };
+    return false;
+};
+
+fn typeHasLocalInvObsAttr(st: &St, name: &String) -> Bool ~ {
+    attrs = HashMap::lookup(&st.declAttrs, name, []);
+    for a in &attrs { if a.name = "localInvariantObs" { return true; }; };
+    return false;
+};
+
+fn isInteriorMutElab(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth > 8 || t0 < 0 { return false; };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    if x.kind = 10 || x.kind = 11 { return isInteriorMutElab(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = 4 {
+        rc = protocolName(st, "RawCell");
+        if size(&rc.bytes) > 0 && x.name = rc { return true; };
+        if typeHasLocalInvAttr(st, &x.name) { return true; };
+        cs = HashMap::lookup(&st.types, &x.name, []);
+        if size(&cs) = 1 {
+            cName = get(&cs, 0);
+            ciIdx = st.ctors.lookupIndex(cName);
+            if ciIdx >= 0 {
+                ftList = clone((*st.ctors.valueRefAt(ciIdx)).types);
+                for ft in &ftList {
+                    if isInteriorMutElab(st, ft, depth + 1) { return true; };
+                };
+            };
+        };
+        inst = rawInstanceName(st, t);
+        instIdx = st.ctors.lookupIndex(&inst);
+        if instIdx >= 0 {
+            ftList2 = clone((*st.ctors.valueRefAt(instIdx)).types);
+            for ft in &ftList2 {
+                if isInteriorMutElab(st, ft, depth + 1) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
 fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     if size(args) > 0 && isVar(&st, nth(args, 0)) {
         rname = varName(&st, nth(args, 0));
@@ -2773,6 +3010,13 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
         receiver = clone(st.te);
         st = checkCallWrites(st, receiver.node);
         if st.status != 0 { return st; };
+    } else if methodReceiverKind(st, &name) = 10 && receiverKind != 10 && receiverKind != 11 && isInteriorMutElab(&st, receiverTy, 0) && placeForm(&st, receiver.node) {
+        st = borrowTypedPlace(st, false, receiver.node, receiver);
+        if st.status != 0 { return st; };
+        borrowed = clone(st.te);
+        st = captureExpression(st, &borrowed);
+        if st.status != 0 { return st; };
+        receiver = clone(st.te);
     };
     st = inferDotArgs(st, receiver, args, HashMap::contains(&st.templates, &name) || size(lookupInheritedDefault(&st, &name).bytes) > 0);
     if st.status != 0 { return st; };
@@ -3077,6 +3321,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
 
 // x.clone(): the impl's clone when the value's type has one of its own, and clone(x) otherwise
 fn cloneMethod(st: St, args: &List<Int>) -> St ~ {
+    if st.inLocalOpen { return typeError(st, "clone cannot be called inside a local(...) invariant block (must be non-reentrant)"); };
     st = inferExpr(st, nth(args, 0));
     if st.status != 0 { return st; };
     receiver = clone(st.te);
@@ -3103,6 +3348,7 @@ fn cloneMethod(st: St, args: &List<Int>) -> St ~ {
 
 // clone(x): a copy of x, which has its value (cloneCall)
 fn cloneCall(st: St, args: &List<Int>) -> St ~ {
+    if st.inLocalOpen { return typeError(st, "clone cannot be called inside a local(...) invariant block (must be non-reentrant)"); };
     if size(args) != 1 { return typeError(st, catStrings("clone takes 1 argument, got ", intText(size(args)))); };
     st = inferExpr(st, nth(args, 0));
     if st.status != 0 { return st; };
@@ -3505,11 +3751,17 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     functT = TE { node: funct, types: [] };
     if isVar(st, funct) && builtinHead(st, funct) < 0 {
         name = varName(st, funct);
+        if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
+            return typeError(st, catStrings(catStrings("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
+        };
         st = lookupVar(st, &name);
         if st.status != 0 { return st; };
         ft = st.ty;
         functT = TE { node: funct, types: [ft] };
     } else {
+        if st.inLocalOpen && builtinHead(st, funct) < 0 {
+            return typeError(st, "cannot make an indirect or closure call inside a local(...) invariant block (must be non-reentrant)");
+        };
         st = inferExpr(st, funct);
         if st.status != 0 { return st; };
         functT = clone(st.te);

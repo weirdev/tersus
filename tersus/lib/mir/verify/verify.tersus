@@ -19,7 +19,7 @@ import data::defs::defs { defBaseName };
 // over the owned MIR go through again before native code is made of a program (MirVerify.verifyProgram
 // in Haskell, which has to agree with this on every program the format can carry).
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, derefAddrInner, firstAddrInner, isListLayoutStruct, typeDeclDefId, programAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, dropOf, derefAddrInner, firstAddrInner, isListLayoutStruct, typeDeclDefId, programAt, readLines };
 
 
 // ---- the emitter ----
@@ -1507,6 +1507,45 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         return resultWhy(d, Type::TInt);
     };
+    if op is MirIntrinsic::CellNew {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellPermNew || op is MirIntrinsic::CellPermReplaced
+        || op is MirIntrinsic::CellPermShareLo || op is MirIntrinsic::CellPermShareHi
+        || op is MirIntrinsic::CellPermUnshare {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellId || op is MirIntrinsic::CellPermFrac || op is MirIntrinsic::CellPermFull {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::CellPermAt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellBorrow {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        if !(d is Type::TRef) { return one("cellBorrow result must be a shared reference"); };
+        return [];
+    };
+    if op is MirIntrinsic::CellBorrowMut {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        if !(d is Type::TMutRef) { return one("cellBorrowMut result must be a mutable reference"); };
+        return [];
+    };
+    if op is MirIntrinsic::CellReplace {
+        if n != 2 && n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        if !fits(p, funcs, f, locals, d, argAt(args, 1)) {
+            out.push(renderOperand(p, f, locals, argAt(args, 1)).concat(" is not ").concat(renderType(d)));
+        };
+        return out;
+    };
+    if op is MirIntrinsic::CellIntoInner {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
+        return [];
+    };
     if op is MirIntrinsic::BlockRetire {
         if n != 0 && n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         return resultWhy(d, Type::TInt);
@@ -2169,7 +2208,7 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         for st in b.stmts {
             match st {
                 Statement::Assign { local: dl, rv: rv } => { dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
-                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure cannot be peeked")); }; if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef { out.push(clone(bp).concat("swapRef cannot be peeked")); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
+                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure cannot be peeked")); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) { out.push(clone(bp).concat("swapRef/cellReplace cannot be peeked")); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
                     dst = placeWhy(p, f, locals, dl, steps);
                     if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure needs a local destination")); };
@@ -2216,6 +2255,140 @@ fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>)
 };
 
 // The first problem of the program, or the empty string when it is well formed
+fn containsSubstr(hay: &String, needle: &String) -> Bool ~ {
+    n = size(needle.bytes);
+    m = size(hay.bytes);
+    if n = 0 { return true; };
+    if n > m { return false; };
+    for i in 0..(m - n + 1) {
+        if hay.slice(i, i + n) = *needle { return true; };
+    };
+    return false;
+};
+
+fn isLocalOpenCallName(name: &String) -> Bool ~ {
+    n = size(name.bytes);
+    if n >= 19 && name.slice(n - 19, n) = "::localOpenInternal" { return true; };
+    return containsSubstr(name, "::localOpenInternal<");
+};
+
+fn isLocalCloseCallName(name: &String) -> Bool ~ {
+    n = size(name.bytes);
+    if n >= 20 && name.slice(n - 20, n) = "::localCloseInternal" { return true; };
+    return containsSubstr(name, "::localCloseInternal<");
+};
+
+fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) -> Bool ~ {
+    if depth > 16 { return true; };
+    if t is Type::TArray { return typeHasUserDropGo(p, Box::unbox((t as Type::TArray).elem), seen, depth + 1); };
+    if t is Type::TUninit { return typeHasUserDropGo(p, Box::unbox((t as Type::TUninit).inner), seen, depth + 1); };
+    if t is Type::TAddr { return typeHasUserDropGo(p, Box::unbox((t as Type::TAddr).inner), seen, depth + 1); };
+    if t is Type::TBlock { return typeHasUserDropGo(p, Box::unbox((t as Type::TBlock).inner), seen, depth + 1); };
+    if t is Type::TTuple {
+        for e in &(t as Type::TTuple).elems {
+            if typeHasUserDropGo(p, e, seen, depth + 1) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed {
+        nm = typeNamedKey(t);
+        base = (t as Type::TNamed).base;
+        isStorage = isListLayoutStruct(&p.types, t) || (derefAddrInner(p, t).out is Option::Some);
+        if !isStorage && size(dropOf(p, &nm).bytes) > 0 { return true; };
+        if isStorage {
+            for ga in &(t as Type::TNamed).args {
+                if ga is GenericArg::TypeArg {
+                    if typeHasUserDropGo(p, &(ga as GenericArg::TypeArg).ty, seen, depth + 1) { return true; };
+                };
+            };
+            return false;
+        };
+        if HashSet::contains(seen, &nm) { return false; };
+        nextSeen = clone(seen);
+        nextSeen.insert(clone(nm));
+        idx = lookupDecl(&p.types, nm);
+        if idx >= 0 && idx < size(&p.types) {
+            td = get(&p.types, idx);
+            if td is TypeDecl::DStruct {
+                for fld in &(td as TypeDecl::DStruct).fields {
+                    if typeHasUserDropGo(p, &fld.ty, &nextSeen, depth + 1) { return true; };
+                };
+            } else if td is TypeDecl::DEnum {
+                for vr in &(td as TypeDecl::DEnum).variants {
+                    for fld in &vr.fields {
+                        if typeHasUserDropGo(p, &fld.ty, &nextSeen, depth + 1) { return true; };
+                    };
+                };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
+    let openBlocks: HashSet<Int> = HashSet::new();
+    hasOpen = false;
+    for b in &f.blocks {
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if isLocalOpenCallName(&cname) {
+                    openBlocks.insert(c.next);
+                    hasOpen = true;
+                };
+            };
+        };
+    };
+    if !hasOpen { return false; };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for b in &f.blocks {
+            if HashSet::contains(&openBlocks, &b.id) {
+                match b.term {
+                    Terminator::Goto { block: tgt } => {
+                        if !HashSet::contains(&openBlocks, &tgt) { openBlocks.insert(tgt); changed = true; };
+                    },
+                    Terminator::Switch { cond: cond, yes: y, no: n } => {
+                        if !HashSet::contains(&openBlocks, &y) { openBlocks.insert(y); changed = true; };
+                        if !HashSet::contains(&openBlocks, &n) { openBlocks.insert(n); changed = true; };
+                    },
+                    Terminator::Call { callee: callee, args: args, dest: dest, next: tgt } => {
+                        closes = false;
+                        if callee is Operand::Const && (callee as Operand::Const).value is Constant::CFn {
+                            cname = ((callee as Operand::Const).value as Constant::CFn).name;
+                            if isLocalCloseCallName(&cname) { closes = true; };
+                        };
+                        if !closes && !HashSet::contains(&openBlocks, &tgt) { openBlocks.insert(tgt); changed = true; };
+                    },
+                    Terminator::Return => { },
+                    Terminator::Unreachable => { },
+                };
+            };
+        };
+    };
+    let seen0: HashSet<String> = HashSet::new();
+    for b in &f.blocks {
+        if HashSet::contains(&openBlocks, &b.id) {
+            for st in &b.stmts {
+                if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Copy { return true; };
+                if st is Statement::Peek && (st as Statement::Peek).rv is Rvalue::Copy { return true; };
+                if st is Statement::Drop {
+                    dl = (st as Statement::Drop).local;
+                    li = HashMap::lookup(locals, &dl, 0 - 1);
+                    if li >= 0 && li < size(&f.locals) {
+                        ty = get(&f.locals, li).ty;
+                        if typeHasUserDropGo(p, &ty, &seen0, 0) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
 fn verifyProgram(p: &Program) -> String ~ {
     names = [];
     indexes = [];
@@ -2241,6 +2414,13 @@ fn verifyProgram(p: &Program) -> String ~ {
     i = 0;
     while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
         if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i)) { return "boxed capture effects require source provenance"; };
+        i = i + 1;
+    };
+    // Reject user Drop destructors executing inside an open local(...) invariant block.
+    if localOpenHasUserDrop(p, &p.entry, &funcs.entry) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
+    i = 0;
+    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
+        if localOpenHasUserDrop(p, &get(p.functions, i), &get(funcs.locals, i)) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
         i = i + 1;
     };
     return "";

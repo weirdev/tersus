@@ -1,7 +1,7 @@
 import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, derefAddrElem, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, isListLayout, isNumberWord, isRegAggregate, layoutIn, localTypeOf, needsDropIn, onceTrampolineSymbol, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
 import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
-import data::codec::codec { IntKind, Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey };
+import data::codec::codec { GenericArg, IntKind, Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, noOperand };
 
@@ -821,6 +821,11 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             return giving(g1, zeroOf(t));
         };
         if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 { return operandValue(g, cx, f, destType, get(args, 0)); };
+        if op is MirIntrinsic::CellIntoInner && n = 1 {
+            g1 = operandPointer(g, cx, f, get(args, 0));
+            return loadAt(g1, destType, clone(g1.last));
+        };
+        if (op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut) && n = 1 { return operandPointer(g, cx, f, get(args, 0)); };
         if op is MirIntrinsic::UninitDiscard && n = 1 { return giving(g, "0"); };
         if (op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32) && n = 1 {
             g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
@@ -1118,8 +1123,33 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g1 = freeOld(g, cx, f, dropsOld, ty, dest);
             return zeroWords(g1, target, bytes);
         };
-        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 {
+        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake || op is MirIntrinsic::CellIntoInner) && n = 1 {
             g1 = operandAddress(g, cx, f, ty, get(args, 0));
+            src = clone(g1.last);
+            return fromPart(g1, cx, f, dropsOld, ty, dest, src);
+        };
+        if op is MirIntrinsic::CellNew && n = 1 {
+            elemTy = Type::TInt;
+            hasElem = false;
+            if ty is Type::TNamed && size(&(ty as Type::TNamed).args) >= 1 {
+                a0 = get(&(ty as Type::TNamed).args, 0);
+                if a0 is GenericArg::TypeArg {
+                    elemTy = clone((a0 as GenericArg::TypeArg).ty);
+                    hasElem = true;
+                };
+            };
+            if !hasElem {
+                lt0 = operandLocalType(f, get(args, 0));
+                if lt0.ok { elemTy = lt0.ty; hasElem = true; };
+            };
+            if hasElem && !isAggregate(&elemTy) {
+                g1 = operandValue(g, cx, f, &elemTy, get(args, 0));
+                val = clone(g1.last);
+                g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
+                return storeAt(g2, &elemTy, target, val);
+            };
+            cellTy = if hasElem { elemTy } else { clone(ty) };
+            g1 = operandAddress(g, cx, f, &cellTy, get(args, 0));
             src = clone(g1.last);
             return fromPart(g1, cx, f, dropsOld, ty, dest, src);
         };
@@ -1680,7 +1710,7 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
         if returned { return emit(g1, "store i1 true, ptr %returned"); };
         return g1;
     };
-    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef {
+    if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) {
         return emitSwapRef(g, cx, entry, f, dest, lt.ty, (rv as Rvalue::ListOp).args);
     };
     if isAggregate(lt.ty) {
