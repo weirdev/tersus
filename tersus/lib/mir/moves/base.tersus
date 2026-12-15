@@ -1258,6 +1258,136 @@ fn mayHoldThreadHandle(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
     return false;
 };
 
+fn isCellOrPermDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = get(defs, tid);
+    if d.langItem is Option::Some {
+        li = (d.langItem as Option::Some).value;
+        return li = LangItem::RawCell || li = LangItem::CellPerm;
+    };
+    return false;
+};
+
+fn isCellOrPermType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isCellOrPermDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isCellOrPermDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+
+fn isDropMovableType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && (isCellOrPermDef(&mp.defs, tid) || isLocalCellDef(&mp.defs, tid)) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && (isCellOrPermDef(&mp.defs, tid2) || isLocalCellDef(&mp.defs, tid2)) { return true; };
+    return false;
+};
+
+fn isLocalCellDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = get(defs, tid);
+    if d.langItem is Option::Some {
+        li = (d.langItem as Option::Some).value;
+        if li = LangItem::RawCell { return true; };
+    };
+    for a in &d.attrs {
+        if a.name = "localInvariant" { return true; };
+    };
+    return false;
+};
+
+fn isLocalCellType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid >= 0 && isLocalCellDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if tid2 >= 0 && isLocalCellDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+
+fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "named") {
+                base = textAt(&ty, 1);
+                inst = instanceNameAt(&ty, 0);
+                if isLocalCellType(mp, &base, &inst) { return true; };
+                if !HashSet::contains(&seen, &inst) {
+                    seen.insert(clone(inst));
+                    if mp.table.decls.contains(&inst) {
+                        d = mp.table.decls.lookupRef(&inst);
+                        if (*d).isStruct {
+                            fs = clone((*d).structFields);
+                            for f in &fs { queue.push(clone(f.ty)); };
+                        } else {
+                            vs = clone((*d).enumVariants);
+                            for v in &vs {
+                                for f in &v.fields { queue.push(clone(f.ty)); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+// Whether a type (e.g. a Thread::spawn closure capture) shares a reference to a !Sync
+// RawCell or local_invariant type.
+fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") {
+                inner = sliceTokens(&ty, 1, size(&ty));
+                if mayHoldLocalCell(mp, &inner) { return true; };
+            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "named") {
+                inst = instanceNameAt(&ty, 0);
+                if !HashSet::contains(&seen, &inst) {
+                    seen.insert(clone(inst));
+                    if mp.table.decls.contains(&inst) {
+                        d = mp.table.decls.lookupRef(&inst);
+                        if (*d).isStruct {
+                            fs = clone((*d).structFields);
+                            for f in &fs { queue.push(clone(f.ty)); };
+                        } else {
+                            vs = clone((*d).enumVariants);
+                            for v in &vs {
+                                for f in &v.fields { queue.push(clone(f.ty)); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
 fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
     tag = textAt(ty, 0);
     if tag = "ref" || tag = "mutref" {

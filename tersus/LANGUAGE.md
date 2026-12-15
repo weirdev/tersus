@@ -609,6 +609,27 @@ fn total() -> Int {
 
 `mem::replace(&mut target, value)` moves `value` into the place referenced by `target` and returns the previous value without requiring `Clone`. The destination must be an explicit mutable reference or reborrowed `&mut` parameter of a type known not to hold references; it checks `writes(...)` and enclosing struct invariants and cannot appear in proofs or `shrinks` clauses.
 
+## Interior Mutability (`std::cell` and `local_invariant`)
+
+Verified zero-assumption inline interior mutability splits inline storage from its fractional ghost permission, mirroring `(Addr<T>, ghost Block<T>)` without heap allocation:
+
+- **`std::cell`** (opt-in `import std::cell { RawCell, CellPerm, CellTag };`):
+  - `@lang("raw_cell") linear struct RawCell<T>`: inline storage laid out identically to `T`, opaque to direct struct construction or field reads, linear so it cannot be dropped without consuming its full permission, and `!Sync` (cannot be shared by `&` across `Thread::spawn`).
+  - `@lang("cell_perm") ghost linear struct CellPerm<T>`: zero-cost fractional permission token (`cellId`, `frac`, `full = 1073741824`, `at`) erased before ownership and native codegen.
+  - `ghost struct CellTag { pub id: Int }`: zero-cost ghost identity tag (`c.tag()` ensures `return.id = cellId(*c)`) for binding a `RawCell<T>` to a `local_invariant` via `pub ghost tag: CellTag`.
+  - Operations: `RawCell::new(v) -> (RawCell<T>, ghost CellPerm<T>)`, `c.borrow(&p) -> &T`, `c.get(&p) -> T` (`T: Copy`), `c.borrowMut(&mut p) -> &mut T`, `c.replace(v, ghost p) -> (T, ghost CellPerm<T>)`, `c.intoInner(ghost p) -> T`, `p.share(k) -> (CellPerm<T>, CellPerm<T>)`, and `CellPerm::unshare(p1, p2) -> CellPerm<T>`.
+- **`local_invariant` and `local(...)`**: single-threaded (`!Sync`), inline, non-atomic state-transition invariants with optional generic type parameters, `pub ghost` immutable context fields, and optional `[monotonic] step`:
+  ```tersus
+  local_invariant CellInv<T>(state: Int, pub ghost tag: CellTag, ghost perm: CellPerm<T>) {
+      invariant [{
+          affirm state = 0;
+          affirm cellId(perm) = tag.id;
+          affirm frac(perm) = full(perm);
+      }];
+  };
+  ```
+  Open with `local(inv) |cur, ghost st| { ... }` (binding runtime `cur: Int` and `ghost st: <Name>State<T>`) or `local(inv) |ghost st| { ... }`, returning `(outVal, nextState, ghost newSt)`. The body is checked to be non-reentrant (no nested `local(...)`, no runtime user/closure calls, no `return`, and no loops) and compiles to plain non-atomic loads/stores with zero assumptions.
+
 ## Assumptions
 
 What the validator cannot prove, a program says explicitly:

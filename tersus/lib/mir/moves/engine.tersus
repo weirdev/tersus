@@ -19,7 +19,7 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner,
+    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isDropMovableType,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
     localTypeOf, placeTypeOf, projectedPlaceType
@@ -149,6 +149,8 @@ fn isPassThroughListOp(op: &String) -> Bool ~ {
     if op = "blockCast" { return true; };
     if op = "spawnTask" { return true; };
     if op = "atomicGhostDeposit" || op = "atomicGhostSwap" { return true; };
+    if op = "cellNew" || op = "cellPermNew" || op = "cellReplace" || op = "cellPermReplaced"
+        || op = "cellIntoInner" || op = "cellPermShareLo" || op = "cellPermShareHi" || op = "cellPermUnshare" { return true; };
     return false;
 };
 
@@ -292,6 +294,45 @@ fn listOpRoles(op: MirIntrinsic, ops: &List<List<Token>>) -> List<OpRole> ~ {
     if (op is MirIntrinsic::AtomicGhostDeposit || op is MirIntrinsic::AtomicGhostSwap) && n >= 1 {
         out = [OpRole { op: clone(get(ops, 0)), consume: true }];
         for i in 1..n { out.push(OpRole { op: clone(get(ops, i)), consume: false }); };
+        return out;
+    };
+    if op is MirIntrinsic::CellNew && n = 1 {
+        return [OpRole { op: clone(get(ops, 0)), consume: false }];
+    };
+    if op is MirIntrinsic::CellPermNew && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::CellReplace && n = 3 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: false }
+        ];
+    };
+    if op is MirIntrinsic::CellReplace && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::CellPermReplaced && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: true },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::CellPermShareHi && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: true },
+            OpRole { op: clone(get(ops, 1)), consume: false }
+        ];
+    };
+    if (op is MirIntrinsic::CellIntoInner || op is MirIntrinsic::CellPermUnshare) && n >= 1 {
+        out = [];
+        for o in ops { out.push(OpRole { op: clone(o), consume: true }); };
         return out;
     };
     out = [];
@@ -475,6 +516,13 @@ fn sharedTransfer(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnC
             if size(&ops) > 0 { return throughOps(fnInfo, st, [clone(last(&ops))]); };
             return false;
         };
+        if op = "cellBorrowMut" {
+            if size(&ops) >= 2 { return throughOps(fnInfo, st, [clone(get(&ops, 1))]); };
+            return false;
+        };
+        if op = "cellReplace" || op = "cellIntoInner" {
+            return false;
+        };
         if isCarryListOp(&op) {
             return carriesOps(mp, cache, fnInfo, cx, st, moved, &ops);
         };
@@ -631,8 +679,13 @@ fn accessMoveErrorOne(
     };
     pt = placeTypeOf(mp, fnInfo, q);
     isPerm = false;
-    if pt is Option::Some { pv = (pt as Option::Some).value; isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr"); };
-    dropsPerm = isPerm && cx.hasDropSelf && q.root = cx.dropSelf;
+    isDropMov = false;
+    if pt is Option::Some {
+        pv = (pt as Option::Some).value;
+        isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr");
+        isDropMov = isDropMovableType(mp, &pv);
+    };
+    dropsPerm = (isPerm || isDropMov) && cx.hasDropSelf && q.root = cx.dropSelf;
     rootLent = HashSet::contains(&cx.lent, &q.root);
 
     if stepsHasDeref(&q.steps) {
@@ -1353,6 +1406,32 @@ fn assignListLoans(
         };
         return noneRule;
     };
+    if (op = "cellBorrow" || op = "cellBorrowMut") && size(&ops) >= 2 {
+        ps = [];
+        firstIdx = if op = "cellBorrowMut" { 1 } else { 0 };
+        secondIdx = if op = "cellBorrowMut" { 0 } else { 1 };
+        ol1 = operandLocalTok(get(&ops, firstIdx));
+        if ol1 is Option::Some {
+            for rp in placesOf(st1, (ol1 as Option::Some).value) {
+                res = resolvePlaceChain(fnInfo, st1, clone(rp));
+                ps.push(res.place);
+            };
+            if size(&ps) = 0 { ps.push(Place { root: (ol1 as Option::Some).value, steps: [] }); };
+        };
+        ol2 = operandLocalTok(get(&ops, secondIdx));
+        if ol2 is Option::Some {
+            before2 = size(&ps);
+            for rp in placesOf(st1, (ol2 as Option::Some).value) {
+                res = resolvePlaceChain(fnInfo, st1, clone(rp));
+                ps.push(res.place);
+            };
+            if size(&ps) = before2 { ps.push(Place { root: (ol2 as Option::Some).value, steps: [] }); };
+        };
+        if size(&ps) > 0 {
+            return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, loansPrime, &base.extraLoans, clearedFields, &ps);
+        };
+        return noneRule;
+    };
     if isSlotReadOp(&op) {
         ros = readOutSourceOf(line, rvPos);
         if (ros is Option::Some) {
@@ -1565,6 +1644,17 @@ fn assignParents(
                 for rp in placesOf(st1, (bl as Option::Some).value) {
                     res = resolvePlaceChain(fnInfo, st1, clone(rp));
                     for c in &res.chain { rawParents.push(c); };
+                };
+            };
+        } else if (op = "cellBorrow" || op = "cellBorrowMut") && size(&ops) >= 2 && isReferenceLocal(fnInfo, d) {
+            for ai in 0..2 {
+                bl = operandLocalTok(get(&ops, ai));
+                if bl is Option::Some {
+                    rawParents.push((bl as Option::Some).value);
+                    for rp in placesOf(st1, (bl as Option::Some).value) {
+                        res = resolvePlaceChain(fnInfo, st1, clone(rp));
+                        for c in &res.chain { rawParents.push(c); };
+                    };
                 };
             };
         } else if isReadOutListOp(&op) && size(&ops) > 0 && isReferenceLocal(fnInfo, d) {
@@ -2155,12 +2245,23 @@ fn updatePlaceErrors(
         };
     };
 
+    rootTy = localTypeOf(fnInfo, root);
+    rootIsMutRef = isMutRef(rootTy);
+    rootRefInner = if rootIsMutRef && size(rootTy) > 1 { sliceTokens(rootTy, 1, size(rootTy)) } else { [] };
     for h in sortedHeldEntries(st1) {
         hitLost = false;
         for t in targets {
             if !hitLost {
                 if containsPlace(t, &h.place) {
-                    hitLost = true;
+                    // Writing through `&mut T` obtained from `RawCell::borrowMut` overwrites the
+                    // inner `T`, not the linear `RawCell<T>` or `CellPerm<T>` wrapper itself.
+                    tTyOpt = placeTypeOf(mp, fnInfo, t);
+                    cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermType(mp, &rootRefInner);
+                    if cellWrite {
+                        if size(cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner)) > 0 { hitLost = true; };
+                    } else {
+                        hitLost = true;
+                    };
                 } else if overlaps(t, &h.place) {
                     tTy = placeTypeOf(mp, fnInfo, t);
                     if tTy is Option::Some {

@@ -11,7 +11,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
 import elaborate::traits { boundAsImpl, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -710,6 +710,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return checkStatementLet(st, n, e);
         },
         AstStatement::Return { e: e } => {
+            if st.inLocalOpen { return typeError(st, "return is not allowed inside a local(...) invariant block"); };
             return checkStatementReturn(st, s, e);
         },
         AstStatement::ValidationStatement { v: v } => {
@@ -731,6 +732,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return checkStatementIf(st, e, a, b);
         },
         AstStatement::While { e: e, vs: vs, t: t, xs: xs } => {
+            if st.inLocalOpen { return typeError(st, "loops are not allowed inside a local(...) invariant block"); };
             return checkStatementWhile(st, e, vs, t, xs);
         },
         AstStatement::AxiomDef { n: n, ps: ps, ins: ins, outs: outs } => { return St { nid: s, te: TE { node: s, types: [] }, ..st }; },
@@ -801,6 +803,42 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
     return st;
 };
 
+fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth > 12 || t0 < 0 { return true; };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    if x.kind = 12 { return true; };
+    if x.kind = 6 || x.kind = 9 { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = 14 {
+        for a in &x.args { if typeMayHaveUserDrop(st, a, depth + 1) { return true; }; };
+        return false;
+    };
+    if isListTy(st, t) || isBoxTy(st, t) {
+        if size(&x.args) > 0 { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth + 1); };
+        return false;
+    };
+    if x.kind = 4 {
+        if HashSet::contains(&st.drops, &x.name) { return true; };
+        inst = rawInstanceName(st, t);
+        if HashSet::contains(&st.drops, &inst) { return true; };
+        cs = HashMap::lookup(&st.types, &x.name, []);
+        for cName in &cs {
+            ciIdx = st.ctors.lookupIndex(cName);
+            if ciIdx >= 0 {
+                ftList = clone((*st.ctors.valueRefAt(ciIdx)).types);
+                for ft in &ftList { if typeMayHaveUserDrop(st, ft, depth + 1) { return true; }; };
+            };
+        };
+        if size(&x.args) > 0 {
+            for a in &x.args {
+                if !isSize(st, a) && !isRegion(st, a) && typeMayHaveUserDrop(st, a, depth + 1) { return true; };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+
 fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     if !isClosureExpr(&st, e) {
@@ -817,6 +855,9 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     texpr = clone(inferred);
     existing = scopeLookup(st, &name);
     if existing >= 0 {
+        if st.inLocalOpen && typeMayHaveUserDrop(&st, existing, 0) {
+            return typeError(st, catStrings(catStrings("cannot overwrite ", clone(name)), " inside a local(...) invariant block because its type has a Drop destructor (must be non-reentrant)"));
+        };
         st = coerce(st, existing, inferred);
         texpr = clone(st.te);
         // Check that assigning into an outer variable does not escape a local `with` region
@@ -2262,6 +2303,9 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
     st = inferAssignLhs(st, lhs);
     if st.status != 0 { return st; };
     targetTy = teHead(&st.te);
+    if st.inLocalOpen && typeMayHaveUserDrop(&st, targetTy, 0) {
+        return typeError(st, "cannot overwrite a value with a Drop destructor inside a local(...) invariant block (must be non-reentrant)");
+    };
     st = withRefs(st, beforeRefs);
     st = inferExpected(st, "expression result", targetTy, value, false);
     if st.status != 0 { return st; };
@@ -2457,7 +2501,7 @@ fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
     if depth > 16 || t < 0 { return false; };
     x = tyAt(st, resolve(st, t));
     if x.kind = 8 { return true; };
-    if x.kind = 10 { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = 10 || x.kind = 11 { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
     if x.kind = 17 {
         if size(&x.args) = 0 { return false; };
         for a in &x.args { if !isGhostTyAt(st, a, depth + 1) { return false; }; };
@@ -2507,6 +2551,7 @@ fn isImpureGhostKey(k: &String) -> Bool ~ {
         || k = "ThreadSpawn" || k = "ThreadJoin" || k = "SpawnTask" || k = "JoinTask"
         || k = "AddrAlloc" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange"
         || k = "AddrResize" || k = "AddrFree" || k = "AllocPair" || k = "TakePair" || k = "ResizePair"
+        || k = "CellNewPair" || k = "CellNew" || k = "CellReplacePair" || k = "CellReplace" || k = "CellIntoInner"
         || k = "PushMut" || k = "SetMut" || k = "PopMut" || k = "AddrCopy";
 };
 
@@ -2535,13 +2580,18 @@ fn isBlockResultKey(k: &String) -> Bool ~ {
         || k = "AtomicGhostDeposit" || k = "AtomicGhostSwap" || k = "AtomicGhostRead"
         || k = "BlockAssume" || k = "BlockAssumeShared" || k = "BlockCast"
         || k = "BlockAllocator" || k = "BlockFresh"
-        || k = "BlockEmpty" || k = "BlockDiscardEmpty" || k = "AddrFillRaw";
+        || k = "BlockEmpty" || k = "BlockDiscardEmpty" || k = "AddrFillRaw"
+        || k = "CellPermNew" || k = "CellPermReplaced" || k = "CellPermSharePair"
+        || k = "CellPermShareLo" || k = "CellPermShareHi" || k = "CellPermUnshare"
+        || k = "CellId" || k = "CellPermFrac" || k = "CellPermFull" || k = "CellPermAt";
 };
 
 fn isAddrPermKey(k: &String) -> Bool ~ {
     return k = "AddrGet" || k = "AddrGetRef" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange" || k = "AddrFillRaw"
         || k = "AddrResize" || k = "AddrFree" || k = "AddrAlloc" || k = "AllocPair" || k = "TakePair"
-        || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy" || k = "BlockRetire";
+        || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy" || k = "BlockRetire"
+        || k = "CellNewPair" || k = "CellBorrow" || k = "CellBorrowMut" || k = "CellReplacePair" || k = "CellIntoInner"
+        || k = "LocalOpenBody";
 };
 
 struct GhostRes { pub err: String, pub isGhost: Bool, pub gVars: HashSet<String>, pub rVars: HashSet<String> };
@@ -2592,7 +2642,7 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
                     aex = exprOf(st, a.e);
                     if aex is AstExpression::F {
                         ahk = headKey(st, (aex as AstExpression::F).f);
-                        if ahk = "AllocPair" || ahk = "TakePair" || ahk = "ResizePair" {
+                        if ahk = "AllocPair" || ahk = "TakePair" || ahk = "ResizePair" || ahk = "CellNewPair" || ahk = "CellReplacePair" {
                             gVars.insert(catStrings("$pair:", vname));
                         };
                     };
