@@ -1,0 +1,87 @@
+// Freestanding integration test for std::fs:
+// verifies /proc/self/fd count stays invariant (zero fd leaks across Drop, File::close,
+// CheckedFile::syncAndClose, readDir, writeAtomic, removeDirAll) and passes --freestanding-checked.
+import std::io { writeStr };
+import std::fs {
+    File, CheckedFile, FileType,
+    symlinkMetadata, readDir, exists,
+    readToString, writeString, writeAtomic, symlink,
+    createDirAll, removeDirAll
+};
+import std::sys::linux { sysGetPid };
+import std::sys::mem { rtWordAddr, slotFsTmpSeq };
+
+fn countOpenFds() -> Int ~ {
+    r = readDir("/proc/self/fd");
+    if r is Result::Err { return 0 - 1; };
+    entries = r.unwrap();
+    return size(&entries);
+};
+
+fn makeTempDir(tag: &String) -> String ~ {
+    pid = String::fromInt(sysGetPid());
+    seq = String::fromInt(intrinsic::atomicRmw64(rtWordAddr(slotFsTmpSeq()), 1, 1, 0));
+    return "/tmp/tersus_fs_int_".concat(tag).concat("_").concat(&pid).concat("_").concat(&seq);
+};
+
+fn exerciseAffineDrop(p: &String) -> Int ~ {
+    f = File::create(p);
+    if f is Result::Err { return 1; };
+    fh = f.unwrap();
+    d = writeStr(&mut fh, "dropped-cleanly");
+    return 0;
+};
+
+fdsBefore = countOpenFds();
+if fdsBefore < 0 { return 10; };
+
+root = makeTempDir("main");
+if createDirAll(&root) is Result::Err { return 11; };
+
+// 1. Affine File with Drop auto-close
+p1 = clone(root).concat("/drop.txt");
+if exerciseAffineDrop(&p1) != 0 { return 12; };
+if readToString(&p1, 64).unwrapOr("") != "dropped-cleanly" { return 13; };
+
+// 2. Linear CheckedFile with syncAndClose + positioned writeAt
+p2 = clone(root).concat("/checked.txt");
+cfr = File::create(&p2);
+if cfr is Result::Err { return 14; };
+cf = cfr.unwrap().intoChecked();
+dw = cf.writeStr("hello world");
+let patch: List<Byte> = "TERSUS".bytes;
+dwa = cf.writeAt(6, &patch, 0, size(&patch));
+if cf.syncAndClose() is Result::Err { return 15; };
+if readToString(&p2, 64).unwrapOr("") != "hello TERSUS" { return 16; };
+
+// 3. writeAtomic replaces symlink without writing through it
+outside = clone(root).concat("/outside.txt");
+if writeString(&outside, "untouched") is Result::Err { return 17; };
+linkPath = clone(root).concat("/link.txt");
+if symlink(&outside, &linkPath) is Result::Err { return 18; };
+let atomicData: List<Byte> = "atomic-payload".bytes;
+if writeAtomic(&linkPath, &atomicData, 384) is Result::Err { return 19; };
+if readToString(&outside, 64).unwrapOr("") != "untouched" { return 20; };
+if readToString(&linkPath, 64).unwrapOr("") != "atomic-payload" { return 21; };
+lm = symlinkMetadata(&linkPath);
+if lm is Result::Err { return 22; };
+lmd = lm.unwrap();
+if lmd.fileType != FileType::File || intrinsic::bitAnd(lmd.mode, 511) != 384 { return 23; };
+
+// 4. removeDirAll removes nested tree without leaking fds
+sub = clone(root).concat("/a/b/c");
+if createDirAll(&sub) is Result::Err { return 24; };
+leaf = clone(sub).concat("/leaf.txt");
+if writeString(&leaf, "leaf") is Result::Err { return 25; };
+if removeDirAll(&root) is Result::Err { return 26; };
+if exists(&root) { return 27; };
+
+// 5. Verify zero leaked file descriptors!
+fdsAfter = countOpenFds();
+if fdsAfter != fdsBefore {
+    "FD_LEAK: before=".print(); String::fromInt(fdsBefore).print(); " after=".print(); String::fromInt(fdsAfter).print(); "\n".print();
+    return 28;
+};
+
+"FS_FREESTANDING_OK\n".print();
+return 0;

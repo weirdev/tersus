@@ -1,0 +1,916 @@
+// Synchronous filesystem APIs: affine File, linear CheckedFile, OpenOptions,
+// Metadata/DirEntry/readDir, hardened writeAtomic, and bounded non-following removeDirAll.
+import std::core::types { List, Option, Result };
+import std::core::ownership { Clone, Copy, Drop };
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::word { Byte, toByte, toInt };
+import std::eq { Eq };
+import std::string { String };
+import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, readAll, writeAll };
+import std::sys::mem { rtWordAddr, slotFsTmpSeq };
+import std::sys::directory { readDirectoryBatch, directoryNameLength, directoryBufferTooSmall };
+import std::sys::linux {
+    atFdcwd, atSymlinkNofollow, atRemovedir,
+    oRdonly, oWronly, oRdwr, oCreat, oExcl, oTrunc, oAppend, oDirectory, oNofollow, oCloexec,
+    seekSet, seekCur, seekEnd,
+    statOffMode, statOffSize, statOffMtimeSec, sIfmt, sIfdir, sIfreg, sIflnk,
+    errExist, errNoEnt,
+    pageAlloc, pageFree,
+    sysRead, sysWrite, sysPread, sysPwrite, sysOpenAt, sysOpenAtDir, sysClose,
+    sysStat, sysFstat, sysFstatat, sysLseek, sysFsync, sysFdatasync, sysFtruncate,
+    sysFchmod, sysGetPid, sysUnlink, sysUnlinkAt, sysRename, sysMkdir, sysSymlink
+};
+
+// ---------------- Path buffer helper (per-call, zero global lock) ----------------
+
+fn makeCPath(path: &String) -> Result<List<Byte>, IoError> [{ }] [{ }] {
+    n = size(&path.bytes);
+    if n = 0 || n > 4095 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    let out: List<Byte> = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(path.bytes); }] shrinks n - i {
+        b = get(&path.bytes, i);
+        if toInt(b) = 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        out.push(b);
+        i = i + 1;
+    };
+    out.push(toByte(0));
+    return Result::Ok { value: out };
+};
+
+fn cpathPtr(cp: &List<Byte>) -> Int [{ }] [{ }] {
+    return listByteSlicePtr(cp, 0, size(cp));
+};
+
+// ---------------- Metadata & Directory Entry types ----------------
+
+enum FileType {
+    File,
+    Directory,
+    Symlink,
+    Other,
+};
+
+impl Clone for FileType { };
+impl Copy for FileType { };
+impl Eq for FileType { };
+
+struct Metadata {
+    pub fileType: FileType,
+    pub size: Int,
+    pub mode: Int,
+    pub mtimeSec: Int,
+};
+
+impl Clone for Metadata { };
+impl Copy for Metadata { };
+impl Eq for Metadata { };
+
+struct DirEntry {
+    pub name: String,
+    pub fileType: FileType,
+};
+
+impl Clone for DirEntry { };
+impl Eq for DirEntry { };
+
+fn parseStatBuf(stMem: Int) -> Metadata [{ }] [{ }] {
+    mode32 = intrinsic::bitAnd(intrinsic::rawLoadInt(stMem + statOffMode()), 4294967295);
+    kindBits = intrinsic::bitAnd(mode32, sIfmt());
+    ft = FileType::Other;
+    if kindBits = sIfreg() { ft = FileType::File; }
+    else if kindBits = sIfdir() { ft = FileType::Directory; }
+    else if kindBits = sIflnk() { ft = FileType::Symlink; };
+    sz = intrinsic::rawLoadInt(stMem + statOffSize());
+    mt = intrinsic::rawLoadInt(stMem + statOffMtimeSec());
+    return Metadata { fileType: ft, size: sz, mode: mode32, mtimeSec: mt };
+};
+
+fn metadata(path: &String) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    stMem = pageAlloc(4096);
+    if stMem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    rc = sysStat(cpathPtr(&cp), stMem);
+    if rc < 0 {
+        df = pageFree(stMem, 4096);
+        return Result::Err { error: IoError::fromErrno(rc) };
+    };
+    md = parseStatBuf(stMem);
+    df = pageFree(stMem, 4096);
+    return Result::Ok { value: md };
+};
+
+fn symlinkMetadata(path: &String) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    stMem = pageAlloc(4096);
+    if stMem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    rc = sysFstatat(atFdcwd(), cpathPtr(&cp), stMem, atSymlinkNofollow());
+    if rc < 0 {
+        df = pageFree(stMem, 4096);
+        return Result::Err { error: IoError::fromErrno(rc) };
+    };
+    md = parseStatBuf(stMem);
+    df = pageFree(stMem, 4096);
+    return Result::Ok { value: md };
+};
+
+fn exists(path: &String) -> Bool [{ }] [{ }] ~ {
+    r = metadata(path);
+    return r is Result::Ok;
+};
+
+// ---------------- Affine File & Linear CheckedFile ----------------
+
+struct File {
+    fd: Int,
+} invariant [{
+    affirm fd >= 0;
+}];
+
+impl Drop for File {
+    fn drop(self: Self) -> Int {
+        // Close once; never retry close(2) on EINTR on Linux.
+        d = sysClose(self.fd);
+        return 0;
+    };
+};
+
+linear struct CheckedFile {
+    file: File,
+};
+
+struct OpenOptions {
+    pub readFlag: Bool,
+    pub writeFlag: Bool,
+    pub appendFlag: Bool,
+    pub truncateFlag: Bool,
+    pub createFlag: Bool,
+    pub createNewFlag: Bool,
+    pub modeVal: Int,
+};
+
+impl Clone for OpenOptions { };
+impl Copy for OpenOptions { };
+
+impl OpenOptions {
+    fn new() -> Self [{ }] [{ }] {
+        return Self {
+            readFlag: false,
+            writeFlag: false,
+            appendFlag: false,
+            truncateFlag: false,
+            createFlag: false,
+            createNewFlag: false,
+            modeVal: 420,
+        };
+    };
+
+    fn read(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { readFlag: v, ..self };
+    };
+
+    fn write(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { writeFlag: v, ..self };
+    };
+
+    fn append(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { appendFlag: v, ..self };
+    };
+
+    fn truncate(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { truncateFlag: v, ..self };
+    };
+
+    fn create(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { createFlag: v, ..self };
+    };
+
+    fn createNew(self: Self, v: Bool) -> Self [{ }] [{ }] {
+        return Self { createNewFlag: v, ..self };
+    };
+
+    fn mode(self: Self, m: Int) -> Self [{ }] [{ }] {
+        return Self { modeVal: m, ..self };
+    };
+
+    fn open(self: &Self, path: &String) -> Result<File, IoError> [{ }] [{ }] ~ {
+        wantWrite = self.writeFlag || self.appendFlag;
+        if !self.readFlag && !wantWrite {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        if (self.createFlag || self.createNewFlag || self.truncateFlag) && !wantWrite {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        flags = oCloexec();
+        if self.readFlag && wantWrite {
+            flags = intrinsic::bitOr(flags, oRdwr());
+        } else if wantWrite {
+            flags = intrinsic::bitOr(flags, oWronly());
+        } else {
+            flags = intrinsic::bitOr(flags, oRdonly());
+        };
+        if self.appendFlag { flags = intrinsic::bitOr(flags, oAppend()); };
+        if self.createNewFlag {
+            flags = intrinsic::bitOr(flags, intrinsic::bitOr(oCreat(), oExcl()));
+        } else {
+            if self.createFlag { flags = intrinsic::bitOr(flags, oCreat()); };
+            if self.truncateFlag { flags = intrinsic::bitOr(flags, oTrunc()); };
+        };
+        cpr = makeCPath(path);
+        if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+        cp = (cpr as Result::Ok).value;
+        fd = sysOpenAt(cpathPtr(&cp), flags, self.modeVal);
+        if fd < 0 {
+            return Result::Err { error: IoError::fromErrno(fd) };
+        };
+        return Result::Ok { value: File { fd: fd } };
+    };
+};
+
+impl File {
+    fn open(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
+        opts = OpenOptions::new().read(true);
+        return opts.open(path);
+    };
+
+    fn create(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
+        opts = OpenOptions::new().write(true).create(true).truncate(true);
+        return opts.open(path);
+    };
+
+    fn createNew(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
+        opts = OpenOptions::new().write(true).createNew(true);
+        return opts.open(path);
+    };
+
+    // Destructure self to suppress Drop and surface close(2) errors cleanly.
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        File { fd: fd } = self;
+        rc = sysClose(fd);
+        if rc < 0 {
+            return Result::Err { error: IoError::fromErrno(rc) };
+        };
+        return Result::Ok { value: 0 };
+    };
+
+    fn intoChecked(self: Self) -> CheckedFile [{ }] [{ }] {
+        return CheckedFile { file: self };
+    };
+
+    fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(dst)
+        [{ affirm offset >= 0; affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        if maxBytes = 0 {
+            return Result::Ok { value: 0 };
+        };
+        fd = self.fd;
+        startLen = size(dst);
+        let empty: List<Byte> = [];
+        cur = mem::replace(dst, empty);
+        (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 || offset < 0 { 0 } else { sysPread(fd, ptr, cap, offset) });
+        d0 = mem::replace(dst, updated);
+        newLen = size(dst);
+        if newLen < startLen || newLen > startLen + maxBytes {
+            while size(dst) < startLen [{ affirm startLen >= 0; }] ~ { dst.push(toByte(0)); };
+            while size(dst) > startLen + maxBytes [{ affirm startLen >= 0; affirm maxBytes >= 0; }] ~ { dp = dst.pop(); };
+            return Result::Err { error: IoError::new(IoErrorKind::Other) };
+        };
+        if got < 0 {
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        return Result::Ok { value: newLen - startLen };
+    };
+
+    fn writeAt(self: &Self, offset: Int, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        [{ affirm offset >= 0; affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        if len = 0 { return Result::Ok { value: 0 }; };
+        ptr = listByteSlicePtr(src, off, len);
+        got = sysPwrite(self.fd, ptr, len, offset);
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        if got > len { return Result::Ok { value: len }; };
+        return Result::Ok { value: got };
+    };
+
+    fn syncAll(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+        rc = sysFsync(self.fd);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    fn syncData(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+        rc = sysFdatasync(self.fd);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{ }] ~ {
+        rc = sysFtruncate(self.fd, newSize);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    fn metadata(self: &Self) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+        stMem = pageAlloc(4096);
+        if stMem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+        rc = sysFstat(self.fd, stMem);
+        if rc < 0 {
+            df = pageFree(stMem, 4096);
+            return Result::Err { error: IoError::fromErrno(rc) };
+        };
+        md = parseStatBuf(stMem);
+        df = pageFree(stMem, 4096);
+        return Result::Ok { value: md };
+    };
+};
+
+impl Read for File {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        if maxBytes = 0 {
+            return Result::Ok { value: 0 };
+        };
+        fd = self.fd;
+        startLen = size(dst);
+        let empty: List<Byte> = [];
+        cur = mem::replace(dst, empty);
+        (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
+        d0 = mem::replace(dst, updated);
+        newLen = size(dst);
+        if newLen < startLen || newLen > startLen + maxBytes {
+            while size(dst) < startLen [{ affirm startLen >= 0; }] ~ { dst.push(toByte(0)); };
+            while size(dst) > startLen + maxBytes [{ affirm startLen >= 0; affirm maxBytes >= 0; }] ~ { dp = dst.pop(); };
+            return Result::Err { error: IoError::new(IoErrorKind::Other) };
+        };
+        if got < 0 {
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        return Result::Ok { value: newLen - startLen };
+    };
+};
+
+impl Write for File {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        if len = 0 { return Result::Ok { value: 0 }; };
+        ptr = listByteSlicePtr(src, off, len);
+        got = sysWrite(self.fd, ptr, len);
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        if got > len { return Result::Ok { value: len }; };
+        return Result::Ok { value: got };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Seek for File {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        rc = match pos {
+            SeekFrom::Start { pos: p } => sysLseek(self.fd, p, seekSet()),
+            SeekFrom::Current { delta: d } => sysLseek(self.fd, d, seekCur()),
+            SeekFrom::End { delta: d } => sysLseek(self.fd, d, seekEnd()),
+        };
+        if rc < 0 {
+            return Result::Err { error: IoError::fromErrno(rc) };
+        };
+        return Result::Ok { value: rc };
+    };
+};
+
+impl CheckedFile {
+    fn fromFile(f: File) -> Self [{ }] [{ }] {
+        return Self { file: f };
+    };
+
+    fn intoFile(self: Self) -> File [{ }] [{ }] {
+        CheckedFile { file: f } = self;
+        return f;
+    };
+
+    fn asFile(self: &Self) -> &File from self [{ }] [{ }] {
+        return &self.file;
+    };
+
+    fn asFileMut(self: &mut Self) -> &mut File from self [{ }] [{ }] {
+        return &mut self.file;
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        CheckedFile { file: f } = self;
+        return f.close();
+    };
+
+    fn syncAndClose(self: Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+        CheckedFile { file: f } = self;
+        sr = f.syncAll();
+        cr = f.close();
+        if sr is Result::Err { return sr; };
+        return cr;
+    };
+
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        return self.file.read(dst, maxBytes);
+    };
+
+    fn readAll(self: &mut Self, limit: Int) -> Result<List<Byte>, IoError>
+        writes(self)
+        [{ affirm limit >= 0; }]
+        [{ }] ~
+    {
+        return readAll(&mut self.file, limit);
+    };
+
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        return self.file.write(src, off, len);
+    };
+
+    fn writeAll(self: &mut Self, src: &List<Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        return writeAll(&mut self.file, src);
+    };
+
+    fn writeStr(self: &mut Self, s: &String) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        return writeAll(&mut self.file, &s.bytes);
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.file.flush();
+    };
+
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.file.seek(pos);
+    };
+
+    fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(dst)
+        [{ affirm offset >= 0; affirm maxBytes >= 0; }]
+        [{ affirm size(*dst) >= old(size(*dst));
+           affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~
+    {
+        return self.file.readAt(offset, dst, maxBytes);
+    };
+
+    fn writeAt(self: &Self, offset: Int, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        [{ affirm offset >= 0; affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        return self.file.writeAt(offset, src, off, len);
+    };
+
+    fn syncAll(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ { return self.file.syncAll(); };
+    fn syncData(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ { return self.file.syncData(); };
+    fn setLen(self: &Self, newSize: Int) -> Result<Int, IoError> [{ affirm newSize >= 0; }] [{ }] ~ { return self.file.setLen(newSize); };
+    fn metadata(self: &Self) -> Result<Metadata, IoError> [{ }] [{ }] ~ { return self.file.metadata(); };
+};
+
+// ---------------- One-shot convenience helpers ----------------
+
+fn read(path: &String, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+    fr = File::open(path);
+    if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
+    f = fr.unwrap();
+    out = readAll(&mut f, limit);
+    dc = f.close();
+    return out;
+};
+
+fn readToString(path: &String, limit: Int) -> Result<String, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+    r = read(path, limit);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+    return Result::Ok { value: String { bytes: r.unwrap() } };
+};
+
+fn write(path: &String, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fr = File::create(path);
+    if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
+    f = fr.unwrap();
+    wr = writeAll(&mut f, data);
+    cr = f.close();
+    if wr is Result::Err { return wr; };
+    if cr is Result::Err { return cr; };
+    return Result::Ok { value: size(data) };
+};
+
+fn writeString(path: &String, s: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    return write(path, &s.bytes);
+};
+
+fn rename(from: &String, to: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fcr = makeCPath(from);
+    if fcr is Result::Err { return Result::Err { error: (fcr as Result::Err).error }; };
+    tcr = makeCPath(to);
+    if tcr is Result::Err { return Result::Err { error: (tcr as Result::Err).error }; };
+    fc = (fcr as Result::Ok).value;
+    tc = (tcr as Result::Ok).value;
+    rc = sysRename(cpathPtr(&fc), cpathPtr(&tc));
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn removeFile(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    rc = sysUnlink(cpathPtr(&cp));
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn symlink(target: &String, linkpath: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    tcr = makeCPath(target);
+    if tcr is Result::Err { return Result::Err { error: (tcr as Result::Err).error }; };
+    lcr = makeCPath(linkpath);
+    if lcr is Result::Err { return Result::Err { error: (lcr as Result::Err).error }; };
+    tc = (tcr as Result::Ok).value;
+    lc = (lcr as Result::Ok).value;
+    rc = sysSymlink(cpathPtr(&tc), cpathPtr(&lc));
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn createDir(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    rc = sysMkdir(cpathPtr(&cp), 493);
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn createDirAll(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    n = size(&path.bytes);
+    if n = 0 || n > 4095 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    i = 1;
+    while i <= n [{ affirm i >= 1; affirm i <= n + 1; affirm n = size(path.bytes); }] ~ {
+        atSlash = i = n || toInt(get(&path.bytes, i)) = 47;
+        if atSlash {
+            sub = path.slice(0, i);
+            if size(&sub.bytes) > 0 {
+                r = createDir(&sub);
+                if r is Result::Err {
+                    err = (r as Result::Err).error;
+                    if err.kind = IoErrorKind::AlreadyExists {
+                        md = metadata(&sub);
+                        if md is Result::Err || (md as Result::Ok).value.fileType != FileType::Directory {
+                            return Result::Err { error: err };
+                        };
+                    } else {
+                        return Result::Err { error: err };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return Result::Ok { value: 0 };
+};
+
+fn removeDir(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    rc = sysUnlinkAt(atFdcwd(), cpathPtr(&cp), atRemovedir());
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+// ---------------- Directory reading (does not follow symlinks; dangling symlinks -> Symlink) ----------------
+
+fn copyRawName(ptr: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] {
+    let bs: List<Byte> = [];
+    i = 0;
+    while i < len [{ affirm i >= 0; affirm i <= len; }] shrinks len - i {
+        bs.push(intrinsic::rawLoadByte(ptr + i));
+        i = i + 1;
+    };
+    return String { bytes: bs };
+};
+
+fn readDir(path: &String) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    dfd = sysOpenAt(cpathPtr(&cp), intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), oCloexec())), 0);
+    if dfd < 0 { return Result::Err { error: IoError::fromErrno(dfd) }; };
+    mem = pageAlloc(16384);
+    if mem = 0 {
+        dc = sysClose(dfd);
+        return Result::Err { error: IoError::new(IoErrorKind::Other) };
+    };
+    batch = mem;
+    batchCap = 12288;
+    stMem = mem + 12288;
+    let out: List<DirEntry> = [];
+    done = false;
+    while !done [{ }] ~ {
+        got = readDirectoryBatch(dfd, batch, batchCap);
+        if got < 0 {
+            df = pageFree(mem, 16384);
+            dc = sysClose(dfd);
+            return Result::Err { error: IoError::fromErrno(got) };
+        };
+        if got = 0 {
+            done = true;
+        } else {
+            pos = 0;
+            while pos < got [{ affirm pos >= 0; affirm pos <= got; }] shrinks got - pos {
+                if got - pos < 24 {
+                    df = pageFree(mem, 16384);
+                    dc = sysClose(dfd);
+                    return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                };
+                rec = batch + pos;
+                lo = toInt(intrinsic::rawLoadByte(rec + 16));
+                hi = toInt(intrinsic::rawLoadByte(rec + 17));
+                reclen = lo + hi * 256;
+                if reclen < 24 || reclen > got - pos || reclen % 8 != 0 {
+                    df = pageFree(mem, 16384);
+                    dc = sysClose(dfd);
+                    return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                };
+                recName = rec + 19;
+                nlen = directoryNameLength(recName, reclen - 19);
+                if nlen <= 0 {
+                    df = pageFree(mem, 16384);
+                    dc = sysClose(dfd);
+                    return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                };
+                isDot = nlen <= 2 && toInt(intrinsic::rawLoadByte(recName)) = 46
+                    && (nlen = 1 || toInt(intrinsic::rawLoadByte(recName + 1)) = 46);
+                pos = pos + reclen;
+                if !isDot {
+                    sr = sysFstatat(dfd, recName, stMem, atSymlinkNofollow());
+                    ft = FileType::Other;
+                    if sr = 0 {
+                        md = parseStatBuf(stMem);
+                        ft = md.fileType;
+                    };
+                    out.push(DirEntry { name: copyRawName(recName, nlen), fileType: ft });
+                };
+            };
+        };
+    };
+    df = pageFree(mem, 16384);
+    dc = sysClose(dfd);
+    return Result::Ok { value: out };
+};
+
+// ---------------- Hardened writeAtomic(path, data, mode) ----------------
+
+fn splitParentBase(path: &String) -> (String, String) [{ }] [{ }] {
+    n = size(&path.bytes);
+    lastSlash = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(path.bytes); affirm lastSlash < n; }] shrinks n - i {
+        if toInt(get(&path.bytes, i)) = 47 { lastSlash = i; };
+        i = i + 1;
+    };
+    if lastSlash < 0 {
+        return (".", clone(path));
+    };
+    parent = if lastSlash = 0 { "/" } else { path.slice(0, lastSlash) };
+    base = path.slice(lastSlash + 1, n);
+    return (parent, base);
+};
+
+fn writeAtomic(path: &String, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    targetCr = makeCPath(path);
+    if targetCr is Result::Err { return Result::Err { error: (targetCr as Result::Err).error }; };
+    targetCp = (targetCr as Result::Ok).value;
+
+    (parent, base) = splitParentBase(path);
+    baseLen = size(&base.bytes);
+    if baseLen = 0 || baseLen > 255 {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    prefixLen = if baseLen > 180 { 180 } else { baseLen };
+    prefix = base.slice(0, prefixLen);
+    pidStr = String::fromInt(sysGetPid());
+
+    fd = 0 - 1;
+    tmpPath = "";
+    attempt = 0;
+    while attempt < 64 && fd < 0 [{ affirm attempt >= 0; affirm attempt <= 64; }] ~ {
+        seq = intrinsic::atomicRmw64(rtWordAddr(slotFsTmpSeq()), 1, 1, 0);
+        seqStr = String::fromInt(seq);
+        candName = ".".concat(&prefix).concat(".tmp.").concat(&pidStr).concat(".").concat(&seqStr);
+        candPath = if parent = "/" { "/".concat(&candName) } else { clone(parent).concat("/").concat(&candName) };
+        tmpCr = makeCPath(&candPath);
+        if tmpCr is Result::Err { return Result::Err { error: (tmpCr as Result::Err).error }; };
+        tmpCp = (tmpCr as Result::Ok).value;
+        oFlags = intrinsic::bitOr(oWronly(), intrinsic::bitOr(oCreat(), intrinsic::bitOr(oExcl(), oCloexec())));
+        gotFd = sysOpenAt(cpathPtr(&tmpCp), oFlags, mode);
+        if gotFd >= 0 {
+            fd = gotFd;
+            tmpPath = candPath;
+        } else if gotFd != errExist() {
+            return Result::Err { error: IoError::fromErrno(gotFd) };
+        };
+        attempt = attempt + 1;
+    };
+    if fd < 0 {
+        return Result::Err { error: IoError::new(IoErrorKind::AlreadyExists) };
+    };
+
+    cm = sysFchmod(fd, mode);
+    if cm < 0 {
+        dc = sysClose(fd);
+        du = removeFile(&tmpPath);
+        return Result::Err { error: IoError::fromErrno(cm) };
+    };
+
+    f = File { fd: fd };
+    wr = writeAll(&mut f, data);
+    if wr is Result::Err {
+        dc = f.close();
+        du = removeFile(&tmpPath);
+        return wr;
+    };
+    sr = f.syncAll();
+    if sr is Result::Err {
+        dc = f.close();
+        du = removeFile(&tmpPath);
+        return sr;
+    };
+    cr = f.close();
+    if cr is Result::Err {
+        du = removeFile(&tmpPath);
+        return cr;
+    };
+
+    rr = rename(&tmpPath, path);
+    if rr is Result::Err {
+        du = removeFile(&tmpPath);
+        return rr;
+    };
+
+    parentCr = makeCPath(&parent);
+    if parentCr is Result::Err { return Result::Err { error: (parentCr as Result::Err).error }; };
+    parentCp = (parentCr as Result::Ok).value;
+    dfd = sysOpenAt(cpathPtr(&parentCp), intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), oCloexec())), 0);
+    if dfd < 0 {
+        return Result::Err { error: IoError::fromErrno(dfd) };
+    };
+    dsr = sysFsync(dfd);
+    dcr = sysClose(dfd);
+    if dsr < 0 {
+        return Result::Err { error: IoError::fromErrno(dsr) };
+    };
+    if dcr < 0 {
+        return Result::Err { error: IoError::fromErrno(dcr) };
+    };
+    return Result::Ok { value: size(data) };
+};
+
+// ---------------- Hardened removeDirAll(path) / removeDirAllBounded(path, maxDepth) ----------------
+
+fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError> [{ affirm depthLeft >= 0; }] [{ }] ~ {
+    mem = pageAlloc(16384);
+    if mem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    batch = mem;
+    batchCap = 12288;
+    stMem = mem + 12288;
+
+    keepScanning = true;
+    while keepScanning [{ }] ~ {
+        ds = sysLseek(dfd, 0, seekSet());
+        sawAny = false;
+        passDone = false;
+        while !passDone [{ }] ~ {
+            got = readDirectoryBatch(dfd, batch, batchCap);
+            if got < 0 {
+                df = pageFree(mem, 16384);
+                return Result::Err { error: IoError::fromErrno(got) };
+            };
+            if got = 0 {
+                passDone = true;
+            } else {
+                pos = 0;
+                while pos < got [{ affirm pos >= 0; affirm pos <= got; }] shrinks got - pos {
+                    if got - pos < 24 {
+                        df = pageFree(mem, 16384);
+                        return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                    };
+                    rec = batch + pos;
+                    lo = toInt(intrinsic::rawLoadByte(rec + 16));
+                    hi = toInt(intrinsic::rawLoadByte(rec + 17));
+                    reclen = lo + hi * 256;
+                    if reclen < 24 || reclen > got - pos || reclen % 8 != 0 {
+                        df = pageFree(mem, 16384);
+                        return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                    };
+                    recName = rec + 19;
+                    nlen = directoryNameLength(recName, reclen - 19);
+                    if nlen <= 0 {
+                        df = pageFree(mem, 16384);
+                        return Result::Err { error: IoError::new(IoErrorKind::Other) };
+                    };
+                    isDot = nlen <= 2 && toInt(intrinsic::rawLoadByte(recName)) = 46
+                        && (nlen = 1 || toInt(intrinsic::rawLoadByte(recName + 1)) = 46);
+                    pos = pos + reclen;
+                    if !isDot {
+                        sawAny = true;
+                        sr = sysFstatat(dfd, recName, stMem, atSymlinkNofollow());
+                        if sr < 0 {
+                            if sr != errNoEnt() {
+                                df = pageFree(mem, 16384);
+                                return Result::Err { error: IoError::fromErrno(sr) };
+                            };
+                        } else {
+                            md = parseStatBuf(stMem);
+                            if md.fileType = FileType::Directory {
+                                if depthLeft = 0 {
+                                    df = pageFree(mem, 16384);
+                                    return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+                                };
+                                subFlags = intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), intrinsic::bitOr(oNofollow(), oCloexec())));
+                                subFd = sysOpenAtDir(dfd, recName, subFlags, 0);
+                                if subFd < 0 {
+                                    if subFd != errNoEnt() {
+                                        df = pageFree(mem, 16384);
+                                        return Result::Err { error: IoError::fromErrno(subFd) };
+                                    };
+                                } else {
+                                    subRes = removeDirFdContents(subFd, depthLeft - 1);
+                                    dc = sysClose(subFd);
+                                    if subRes is Result::Err {
+                                        df = pageFree(mem, 16384);
+                                        return subRes;
+                                    };
+                                    ur = sysUnlinkAt(dfd, recName, atRemovedir());
+                                    if ur < 0 && ur != errNoEnt() {
+                                        df = pageFree(mem, 16384);
+                                        return Result::Err { error: IoError::fromErrno(ur) };
+                                    };
+                                };
+                            } else {
+                                ur = sysUnlinkAt(dfd, recName, 0);
+                                if ur < 0 && ur != errNoEnt() {
+                                    df = pageFree(mem, 16384);
+                                    return Result::Err { error: IoError::fromErrno(ur) };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if !sawAny { keepScanning = false; };
+    };
+    df = pageFree(mem, 16384);
+    return Result::Ok { value: 0 };
+};
+
+fn removeDirAllBounded(path: &String, maxDepth: Int) -> Result<Int, IoError> [{ affirm maxDepth >= 0; }] [{ }] ~ {
+    mdr = symlinkMetadata(path);
+    if mdr is Result::Err { return Result::Err { error: (mdr as Result::Err).error }; };
+    md = (mdr as Result::Ok).value;
+    if md.fileType != FileType::Directory {
+        return removeFile(path);
+    };
+    cpr = makeCPath(path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    flags = intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), intrinsic::bitOr(oNofollow(), oCloexec())));
+    dfd = sysOpenAt(cpathPtr(&cp), flags, 0);
+    if dfd < 0 { return Result::Err { error: IoError::fromErrno(dfd) }; };
+    res = removeDirFdContents(dfd, maxDepth);
+    dc = sysClose(dfd);
+    if res is Result::Err { return res; };
+    return removeDir(path);
+};
+
+fn removeDirAll(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    return removeDirAllBounded(path, 256);
+};
