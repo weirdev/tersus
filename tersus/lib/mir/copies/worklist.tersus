@@ -3,10 +3,10 @@ import data::ast::ast { AstNode, AstTermination, AstOptTermination, AstStatement
 import data::codec::codec { Token, parseInt, utf8Point, isRegionParamName };
 import data::meta::meta { FnKind, FnMeta };
 import data::defs::defs { DefEntry, DefKind, defAt, defCanonicalName, defBoundCallMap, defCheckNameForImplNameMap, defFnIndexMap };
-import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, rowIndex };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, normalizeProjType, rowIndex };
 import mir::full::environments { baseIndex, functionEntry };
 import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, name, namesEnd, numberAt, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, name, namesEnd, numberAt, operandEnd, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt };
 import mir::pack::body { PackSpread, movesClosureCaptures, operandLocal };
@@ -302,8 +302,9 @@ fn stringListHas(xs: &List<String>, x: &String) -> Bool ~ {
 };
 
 fn isPackTupleTyTok(ty: &List<Token>) -> Option<String> ~ {
-    if size(ty) >= 6 && wordIs(ty, 0, "named") && textAt(ty, 1) = "$packtuple" && wordIs(ty, 2, "1") && wordIs(ty, 3, "type") && wordIs(ty, 4, "param") {
-        return Option::Some { value: textAt(ty, 5) };
+    if size(ty) >= 6 && wordIs(ty, 0, "named") && textAt(ty, 1) = "$packtuple" && wordIs(ty, 2, "1") && wordIs(ty, 3, "type") {
+        if wordIs(ty, 4, "param") { return Option::Some { value: textAt(ty, 5) }; };
+        if wordIs(ty, 4, "proj") && size(ty) >= 7 && wordIs(ty, 5, "param") { return Option::Some { value: textAt(ty, 6) }; };
     };
     return Option::None;
 };
@@ -321,6 +322,33 @@ fn packTupleConcreteTy(rp: &String, lo: Int, hi: Int) -> List<Token> ~ {
         };
     };
     return out;
+};
+
+fn packTupleConcreteTyFrom(retTy: &List<Token>, rp: &String, lo: Int, hi: Int) -> List<Token> ~ {
+    if size(retTy) >= 7 && wordIs(retTy, 4, "proj") && wordIs(retTy, 5, "param") {
+        n = hi - lo;
+        if n < 0 { n = 0; };
+        out = [word("tuple"), intToken(n)];
+        projTail = sliceTokens(retTy, 7, size(retTy));
+        if lo < hi {
+            for k in lo..hi {
+                out.push(word("proj"));
+                out.push(word("param"));
+                out.push(name(clone(rp).concat("#").concat(String::fromInt(k))));
+                out = appendTokens(out, &projTail);
+            };
+        };
+        return out;
+    };
+    return packTupleConcreteTy(rp, lo, hi);
+};
+
+fn resolveSpreadPackTy(localTypes: &HashMap<Int, List<Token>>, d: Int, rp: &String, lo: Int, hi: Int) -> List<Token> ~ {
+    if localTypes.contains(&d) {
+        dTy = clone(*localTypes.lookupRef(&d));
+        return packTupleConcreteTyFrom(&dTy, rp, lo, hi);
+    };
+    return packTupleConcreteTy(rp, lo, hi);
 };
 
 fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
@@ -351,7 +379,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
         if rpRet is Option::Some {
             hasAny = true;
             rpv = (rpRet as Option::Some).value;
-            newRet = packTupleConcreteTy(&rpv, 0, count);
+            newRet = packTupleConcreteTyFrom(&retTy, &rpv, 0, count);
             header = appendTokens(appendTokens(sliceTokens(&header, 0, retAt + 1), &newRet), sliceTokens(&header, retEnd, size(&header)));
             resolved.insert(0, newRet);
         };
@@ -429,7 +457,7 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
                         if !resolved.contains(&d) && packTupleLocals.contains(&d) {
                             sp = spreads.lookupRef(&callee);
                             rp = packTupleLocals.lookupRef(&d);
-                            resolved.insert(d, packTupleConcreteTy(rp, (*sp).lo, (*sp).hi));
+                            resolved.insert(d, resolveSpreadPackTy(&localTypes, d, rp, (*sp).lo, (*sp).hi));
                             changed = true;
                         };
                     };
@@ -759,7 +787,35 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
     return CopyStep { facts: facts.rows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copyFun, lifted: liftedFuns, liftedOrigNames: clone(lifted) }, needs: facts.needs, dispatch: appendDispatch(result.dispatch, &liftedDone.dispatch), arena: liftedDone.arena, error: "" };
 };
 struct CopiedFacts { pub rows: List<FullRecord>, pub needs: List<CopyNeed>, pub error: String };
+fn stripProjTraitName(ts: &List<Token>) -> List<Token> ~ {
+    hasP = false;
+    for i in 0..size(ts) { if !quotedAt(ts, i) && wordIs(ts, i, "proj") { hasP = true; }; };
+    if !hasP { return clone(ts); };
+    out = [];
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
+        if !quotedAt(ts, i) && wordIs(ts, i, "proj") {
+            se = typeEnd(ts, i + 1);
+            if se > i + 1 && se < size(ts) {
+                out.push(word("proj"));
+                inner = sliceTokens(ts, i + 1, se);
+                subInner = stripProjTraitName(&inner);
+                out = appendTokens(out, &subInner);
+                out.push(name(""));
+                i = se + 1;
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
 fn factTypeOccurs(fun: &FullFunction, ty: &List<Token>) -> Bool ~ {
+    tyNorm = stripProjTraitName(ty);
     candidates = [monoReturn(fun)];
     for local in &fun.locals {
         at = 4; if wordIs(&local.tokens, 3, "some") { at = 5; };
@@ -767,7 +823,10 @@ fn factTypeOccurs(fun: &FullFunction, ty: &List<Token>) -> Bool ~ {
     };
     for tokens in &candidates {
         for at in typePositions(tokens, 0) {
-            if sameCopyType(ty, sliceTokens(tokens, at, typeEnd(tokens, at))) { return true; };
+            cand = sliceTokens(tokens, at, typeEnd(tokens, at));
+            if sameCopyType(ty, &cand) { return true; };
+            candNorm = stripProjTraitName(&cand);
+            if sameCopyType(&tyNorm, &candNorm) { return true; };
         };
     };
     return false;
@@ -789,6 +848,7 @@ fn copyBodyFacts(program: &FullProgram, sources: &CopySources, cx: &CopyCx, key:
                 };
                 if !held { return CopiedFacts { rows: [], needs: [], error: "internal compiler error: the checked facts of ".concat(&key.function).concat(" name a type its body does not have") }; };
                 ty = substituteType(&shape, &cx.sizes, &cx.types);
+                ty = normalizeProjType(&ty, &program.assocTypes, 64);
                 if wordIs(&ty, 0, "named") && copyGround(&ty) {
                     owner = instanceNameAt(&ty, 0);
                     owned = appendTokens([word("owned"), name(clone(owner))], sliceTokens(ts, end, size(*ts)));

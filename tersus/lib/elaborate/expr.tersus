@@ -10,8 +10,8 @@ import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInf
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
-import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
+import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, futureUsesAssocOutput, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter };
+import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     return St { te: TE { node: node, types: [t] }, ..st };
@@ -725,7 +725,37 @@ fn elementTypeNamedAs(st: St, name: String, text: String) -> St ~ {
                     bts.push(st.ty);
                 };
             };
+            st.activeBounds.push(BoundInfo { p: clone(name), n: clone(b.n), ts: clone(bts), fnKind: b.fnKind });
             st = expandImpliedBound(st, &name, t, &b.n, &bts, &mut elemVis, 16);
+        };
+    };
+    if size(suffix.bytes) > 0 {
+        packSelfList = [clone(st.packType)];
+        for pe in clone(st.projEqs) {
+            st = substResultPackTy(st, pe.lhs, &packSelfList, &suffix);
+            el = st.ty;
+            st = substResultPackTy(st, pe.rhs, &packSelfList, &suffix);
+            er = st.ty;
+            if el != pe.lhs || er != pe.rhs {
+                st = normalizeTy(st, el);
+                el = st.ty;
+                st.projEqs.push(ProjEq { lhs: el, rhs: er });
+            };
+        };
+        for ab in clone(st.activeBounds) {
+            if ab.p.startsWith("$proj ") {
+                pty = findProjTyByKey(&st, &ab.p);
+                if pty >= 0 {
+                    st = substResultPackTy(st, pty, &packSelfList, &suffix);
+                    if st.ty != pty {
+                        st = normalizeTy(st, st.ty);
+                        eProj = st.ty;
+                        eKey = projOwnerKey(&st, eProj);
+                        st.activeBounds.push(BoundInfo { p: clone(eKey), ..clone(ab) });
+                        st = boundAsImpl(st, &eKey, eProj, &ab.n, &ab.ts);
+                    };
+                };
+            };
         };
     };
     return withTy(st, t);
@@ -1066,16 +1096,28 @@ fn inferTupleCons(st: St, args: &List<Int>) -> St ~ {
     st = zonk(st, teHead(&headTE));
     headTy = st.ty;
     hx = tyAt(&st, headTy);
-    hashPrefix = catStrings(clone(rpName), "#");
-    if hx.kind != 12 || !hx.name.startsWith(&hashPrefix) || size(hashPrefix.bytes) > size(hx.name.bytes) {
-        return typeError(st, catStrings("the leading element of (e, ..t) must come from a fixed numeric index of ", rpName));
+    headIdxStr = "";
+    if rpTy.kind = 18 && hx.kind = 18 && rpTy.name = hx.name && size(&rpTy.args) > 0 && size(&hx.args) > 0 {
+        rpSelf = tyAt(&st, resolve(&st, get(&rpTy.args, 0)));
+        hxSelf = tyAt(&st, resolve(&st, get(&hx.args, 0)));
+        hp = catStrings(clone(rpSelf.name), "#");
+        if rpSelf.kind = 12 && hxSelf.kind = 12 && hxSelf.name.startsWith(&hp) && size(hp.bytes) <= size(hxSelf.name.bytes) {
+            headIdxStr = hxSelf.name.slice(size(hp.bytes), size(hxSelf.name.bytes));
+        } else {
+            return typeError(st, catStrings("the leading element of (e, ..t) must come from a fixed numeric index of ", render(&st, resolve(&st, argAt(&st, tailTy, 0)))));
+        };
+    } else {
+        hashPrefix = catStrings(clone(rpName), "#");
+        if hx.kind != 12 || !hx.name.startsWith(&hashPrefix) || size(hashPrefix.bytes) > size(hx.name.bytes) {
+            return typeError(st, catStrings("the leading element of (e, ..t) must come from a fixed numeric index of ", rpName));
+        };
+        headIdxStr = hx.name.slice(size(hashPrefix.bytes), size(hx.name.bytes));
     };
     tailLo = packTupleNodeLo(&st, tailTE.node);
     if size(tailLo.bytes) = 0 && isVar(&st, tailTE.node) { tvn = varName(&st, tailTE.node); tailLo = packTupleVarLo(&st, &tvn); };
     if size(tailLo.bytes) = 0 {
         return typeError(st, "the tail ..t of (e, ..t) must come from () or a slice with a fixed starting index");
     };
-    headIdxStr = hx.name.slice(size(hashPrefix.bytes), size(hx.name.bytes));
     headLo = clone(headIdxStr);
     if tailLo != "$empty" {
         // Check exact numeric alignment: head index k must immediately precede tail start k + 1
@@ -1777,11 +1819,28 @@ fn awaitCall(st: St, inner: Int) -> St ~ {
     st = traitArguments(st, clone(futureProto), futTy);
     if st.status != 0 { return st; };
     targs = clone(st.te.types);
-    if !st.ok || size(targs) != 1 {
-        return typeError(st, catStrings(render(st, futTy), " does not implement Future<T>"));
+    outTy = 0 - 1;
+    if futureUsesAssocOutput(&st, &futureProto) {
+        if !st.ok {
+            return typeError(st, catStrings(render(st, futTy), " does not implement Future"));
+        };
+        fx0 = tyAt(&st, futTy);
+        if fx0.kind = 4 && baseNameOf(&fx0.name) = "$AsyncFuture" && size(&fx0.args) = 1 {
+            st = zonk(st, get(&fx0.args, 0));
+            outTy = st.ty;
+        } else {
+            st = projTy(st, futTy, clone(futureProto), 0 - 1, [], "Output", []);
+            st = normalizeTy(st, st.ty);
+            if st.status != 0 { return st; };
+            outTy = st.ty;
+        };
+    } else {
+        if !st.ok || size(targs) != 1 {
+            return typeError(st, catStrings(render(st, futTy), " does not implement Future<T>"));
+        };
+        st = zonk(st, get(&targs, 0));
+        outTy = st.ty;
     };
-    st = zonk(st, get(&targs, 0));
-    outTy = st.ty;
     fx = tyAt(&st, futTy);
     if st.defChecking && (fx.kind = 12 || (fx.kind = 4 && baseNameOf(&fx.name) = "$AsyncFuture")) {
         // Inside generic definition checking, F: Future<outTy> or $AsyncFuture<outTy> is verified by traitArguments above;

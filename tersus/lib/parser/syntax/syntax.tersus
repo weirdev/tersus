@@ -133,7 +133,7 @@ struct ClosureParamOut { pub names: List<String>, pub types: List<Type>, pub sel
 impl Clone for ClosureParamOut { };
 struct OneParam { pub name: String, pub ty: Type };
 impl Clone for OneParam { };
-struct FnShape { pub kind: String, pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub canonical: String, pub traitParams: List<String> };
+struct FnShape { pub kind: String, pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub canonical: String, pub traitParams: List<String>, pub traitArgTys: List<Type> };
 impl Clone for FnShape { };
 struct GenParam { pub name: String, pub boundTraits: List<String>, pub boundArgs: List<List<Type>>, pub boundShapes: List<FnShape>, pub boundConstraints: List<List<Int>> };
 impl Clone for GenParam { };
@@ -1804,10 +1804,14 @@ fn typeInner(sourceText: &lex::LexedSource, st: St, allowContract: Bool) -> Res<
     s = st;
     if atKind(sourceText, s, lex::TokenKind::DotDot) {
         pv = parseVariable(sourceText, St { pos: s.pos + 1, ..s }); Res { st: resultPartspvState, out: resultPartspvOk } = pv;
-        if s.inPackBound && resultPartspvOk is Option::Some {
+        if resultPartspvOk is Option::Some && (s.inPackBound || atKind(sourceText, &resultPartspvState, lex::TokenKind::ColonColon)) {
             rp = catStrings("..", (resultPartspvOk as Option::Some).value);
             if !isTypeParamName(&rp) { return fail(resultPartspvState, cat3("a pack of types is named as a type is, with a capital letter: ", rp, " is not")); };
-            return ok(resultPartspvState, Type::TParam { name: rp, kind: ParamKind::PackParam });
+            basePack = Type::TParam { name: rp, kind: ParamKind::PackParam };
+            if atKind(sourceText, &resultPartspvState, lex::TokenKind::ColonColon) {
+                return chainTypeProjections(sourceText, resultPartspvState, basePack);
+            };
+            return ok(resultPartspvState, basePack);
         };
         resultPartspvValue = resultPartspvOk.unwrapOr("");
         return fail(resultPartspvState, catStrings(catStrings("..", resultPartspvValue), " is a pack of types: only the pack parameter has it"));
@@ -1894,9 +1898,16 @@ fn nonRefTypeAnnotation(sourceText: &lex::LexedSource, st: St, allowContract: Bo
             rp = catStrings("..", (resultPartspvOk as Option::Some).value);
             if !isTypeParamName(&rp) { return fail(resultPartspvState, cat3("a pack of types is named as a type is, with a capital letter: ", rp, " is not")); };
             s2 = resultPartspvState;
+            ptElem = Type::TParam { name: rp, kind: ParamKind::PackParam };
+            if atKind(sourceText, &s2, lex::TokenKind::ColonColon) {
+                cp = chainTypeProjections(sourceText, s2, ptElem); Res { st: cpState, out: cpOk } = cp;
+                if cpOk is Option::None { return Res<Type> { st: cpState, out: Option::None }; };
+                ptElem = (cpOk as Option::Some).value;
+                s2 = cpState;
+            };
             if !atKind(sourceText, s2, lex::TokenKind::RParen) { return fail(s2, "expected ) after pack tuple type"); };
             s2 = St { pos: s2.pos + 1, ..s2 };
-            return ok(s2, namedTypeOf("$packtuple", [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: Type::TParam { name: rp, kind: ParamKind::PackParam } }]));
+            return ok(s2, namedTypeOf("$packtuple", [ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: ptElem }]));
         };
         parts = [];
         // (a trailing comma makes one part a tuple: plain parentheses only group)
@@ -9157,7 +9168,7 @@ fn parseTraitBoundList(sourceText: &lex::LexedSource, st: St, targetName: &Strin
             if mOk is Option::None { return Res<List<Int>> { st: mState, out: Option::None }; };
             s = mState;
             trName = clone(shVal.canonical);
-            for tp in &shVal.traitParams { targs.push(Type::TParam { name: clone(tp), kind: ParamKind::TypeParam }); };
+            for ta in &shVal.traitArgTys { targs.push(clone(ta)); };
         } else {
             ba = parseBoundArgList(sourceText, s); Res { st: baState, out: baOk } = ba;
             if baOk is Option::None { return Res<List<Int>> { st: baState, out: Option::None }; };
@@ -9774,7 +9785,7 @@ fn retiredFnKindError(name: &String) -> String ~ {
     return "";
 };
 
-fn emptyFnShape() -> FnShape ~ { return FnShape { kind: "", names: [], types: [], ret: Type::TInt, ins: [], outs: [], canonical: "", traitParams: [] }; };
+fn emptyFnShape() -> FnShape ~ { return FnShape { kind: "", names: [], types: [], ret: Type::TInt, ins: [], outs: [], canonical: "", traitParams: [], traitArgTys: [] }; };
 
 fn sanitizeFnName(s: &String) -> String ~ {
     out = [];
@@ -9866,6 +9877,61 @@ fn collectTypeParams(t: Type, acc: List<String>) -> List<String> ~ {
     return out;
 };
 
+struct LiftFnOut { pub ty: Type, pub params: List<String>, pub args: List<Type> };
+
+fn liftFnProjType(t: Type, params: List<String>, args: List<Type>) -> LiftFnOut ~ {
+    if t is Type::TProj {
+        i = 0;
+        while i < size(&args) && i < size(&params) [{ affirm i >= 0; }] ~ {
+            if get(&args, i) = t {
+                return LiftFnOut { ty: Type::TParam { name: clone(get(&params, i)), kind: ParamKind::TypeParam }, params: params, args: args };
+            };
+            i = i + 1;
+        };
+        pname = catStrings("FP$", String::fromInt(size(&params)));
+        params.push(clone(pname));
+        args.push(t);
+        return LiftFnOut { ty: Type::TParam { name: pname, kind: ParamKind::TypeParam }, params: params, args: args };
+    };
+    if t is Type::TRef {
+        r = liftFnProjType(Box::unbox((t as Type::TRef).inner), params, args);
+        return LiftFnOut { ty: Type::TRef { inner: Box::new(r.ty) }, params: r.params, args: r.args };
+    };
+    if t is Type::TMutRef {
+        r = liftFnProjType(Box::unbox((t as Type::TMutRef).inner), params, args);
+        return LiftFnOut { ty: Type::TMutRef { inner: Box::new(r.ty) }, params: r.params, args: r.args };
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        newG = [];
+        ps = params;
+        as0 = args;
+        for ga in &nt.args {
+            if ga is GenericArg::TypeArg {
+                r = liftFnProjType(clone((ga as GenericArg::TypeArg).ty), ps, as0);
+                ps = r.params; as0 = r.args;
+                newG.push(GenericArg::TypeArg { ty: r.ty });
+            } else {
+                newG.push(clone(ga));
+            };
+        };
+        return LiftFnOut { ty: Type::TNamed { defId: nt.defId, base: clone(nt.base), args: newG }, params: ps, args: as0 };
+    };
+    if t is Type::TTuple {
+        tt = t as Type::TTuple;
+        newE = [];
+        ps = params;
+        as0 = args;
+        for e in &tt.elems {
+            r = liftFnProjType(clone(e), ps, as0);
+            ps = r.params; as0 = r.args;
+            newE.push(r.ty);
+        };
+        return LiftFnOut { ty: Type::TTuple { elems: newE }, params: ps, args: as0 };
+    };
+    return LiftFnOut { ty: t, params: params, args: args };
+};
+
 fn fnTraitParams(st: &St, types: &List<Type>, ret: Type) -> List<String> ~ {
     out = [];
     for t in types { out = collectTypeParams(clone(t), out); };
@@ -9944,14 +10010,41 @@ fn fnShape(sourceText: &lex::LexedSource, st: St, kind: String) -> Res<FnShape> 
     if resultPartsoutsOk is Option::None { return Res<FnShape> { st: resultPartsoutsState, out: Option::None }; };
     resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
     s = resultPartsoutsState;
-    tps = fnTraitParams(&s, &tys, clone(resultPartsrtValue));
+    liftParams = [];
+    liftArgs = [];
+    liftedTys = [];
+    for t0 in &tys {
+        lr = liftFnProjType(clone(t0), liftParams, liftArgs);
+        liftedTys.push(lr.ty);
+        liftParams = lr.params;
+        liftArgs = lr.args;
+    };
+    lrRet = liftFnProjType(clone(resultPartsrtValue), liftParams, liftArgs);
+    liftedRet = lrRet.ty;
+    liftParams = lrRet.params;
+    liftArgs = lrRet.args;
+    tps = fnTraitParams(&s, &liftedTys, clone(liftedRet));
+    traitArgTys = [];
+    for tp in &tps {
+        foundIdx = 0 - 1;
+        li = 0;
+        while li < size(&liftParams) [{ affirm li >= 0; }] ~ {
+            if get(&liftParams, li) = tp { foundIdx = li; };
+            li = li + 1;
+        };
+        if foundIdx >= 0 && foundIdx < size(&liftArgs) {
+            traitArgTys.push(clone(get(&liftArgs, foundIdx)));
+        } else {
+            traitArgTys.push(Type::TParam { name: clone(tp), kind: ParamKind::TypeParam });
+        };
+    };
     canonical = cat3("Fn$", clone(recvTag), "");
     i = 0;
-    for t in &tys { renderedTy = canonicalTypeName(clone(t), &tps); canonical = catStrings(canonical, cat3("$", String::fromInt(i), "")); canonical = catStrings(canonical, cat3("=", renderedTy, "")); i = i + 1; };
-    renderedRet = canonicalTypeName(clone(resultPartsrtValue), &tps);
+    for t in &liftedTys { renderedTy = canonicalTypeName(clone(t), &tps); canonical = catStrings(canonical, cat3("$", String::fromInt(i), "")); canonical = catStrings(canonical, cat3("=", renderedTy, "")); i = i + 1; };
+    renderedRet = canonicalTypeName(clone(liftedRet), &tps);
     canonical = catStrings(canonical, cat3("$to$", renderedRet, ""));
     if contractStart >= 0 { contractText = strSlice(&sourceText.text, contractStart, lex::tokEndAt(sourceText, s.pos - 1)); canonical = catStrings(canonical, cat3("$c", fnContractHash(&contractText), "")); };
-    return ok( s, FnShape { kind: recvTag, names: names, types: tys, ret: resultPartsrtValue, ins: resultPartsinsValue, outs: resultPartsoutsValue, canonical: canonical, traitParams: tps });
+    return ok( s, FnShape { kind: recvTag, names: names, types: liftedTys, ret: liftedRet, ins: resultPartsinsValue, outs: resultPartsoutsValue, canonical: canonical, traitParams: tps, traitArgTys: traitArgTys });
 };
 
 fn mintFnTrait(st: St, shape: &FnShape) -> Res<Int> ~ {
@@ -10065,7 +10158,7 @@ fn oneGenericParam(sourceText: &lex::LexedSource, st: St) -> Res<GenParam> ~ {
                 s = resultPartsshState;
                 traits.push(clone(resultPartsshValue.canonical));
                 targs = [];
-                for tp in &resultPartsshValue.traitParams { targs.push(Type::TParam { name: clone(tp), kind: ParamKind::TypeParam }); };
+                for ta in &resultPartsshValue.traitArgTys { targs.push(clone(ta)); };
                 argss.push(targs);
                 shapes.push(resultPartsshValue);
                 conss.push([]);
@@ -10555,7 +10648,7 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         resultPartsshValue = (resultPartsshOk as Option::Some).value;
         s = resultPartsshState;
         fnTraitName = clone(resultPartsshValue.canonical);
-        for tp in &resultPartsshValue.traitParams { firstArgs.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: Type::TParam { name: clone(tp), kind: ParamKind::TypeParam } }); };
+        for ta in &resultPartsshValue.traitArgTys { firstArgs.push(ArgV { isSize: false, isRegion: false, size: Size::SAny, region: Region::RSystem, ty: clone(ta) }); };
         if size(firstArgs) > 0 { hasFirstArgs = true; };
         m = mintFnTrait( s, &resultPartsshValue); Res { st: resultPartsmState, out: resultPartsmOk } = m;
         if resultPartsmOk is Option::None { return Res<Int> { st: resultPartsmState, out: Option::None }; };
