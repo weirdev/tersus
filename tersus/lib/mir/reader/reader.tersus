@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::codec::codec { Token, Parsed, Type, GenericArg, Region, FnContract, isValidSignedDecimal, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf, namedTypeName, typeNamedKey };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpFromWord, mirIntrinsicFromWord, isGhostIntrinsic };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromWord, fnMetaAt };
-import data::defs::defs { DefEntry, LangItem, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName, defBaseModelAttr, defBaseLangItem, defByLangItem, defNameByLangItem, bulkFreeTypeNames };
+import data::defs::defs { DefEntry, LangItem, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName, defBaseModelAttr, defBaseLangItem, defByLangItem, defCanonicalName, defIsLangTraitMethod, defNameByLangItem, defOwner, allocatorTypeNames, bulkFreeTypeNames };
 
 // The MIR as data: its types, tokenizer and parsers, shared by the programs
 // that read it. This is a declarations-only module of the mir package; the
@@ -399,25 +399,13 @@ fn isBulkFreeAllocatorName(bulkFree: &HashSet<String>, kName: &String) -> Bool [
     return false;
 };
 
-fn isBulkFreeAllocFreeCall(p: &Program, cname: &String) -> Bool ~ {
-    nlen = size(cname.bytes);
-    if nlen < 12 || get(cname.bytes, 0) != toByte(60) { return false; };
-    sp = 1;
-    while sp + 4 <= nlen && cname.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
-    if sp + 4 > nlen { return false; };
-    kName = cname.slice(1, sp);
-    if !isBulkFreeAllocatorName(&p.meta.bulkFree, &kName) { return false; };
-    rest = cname.slice(sp + 4, nlen);
-    rlen = size(rest.bytes);
-    gt = 0;
-    while gt + 3 <= rlen && rest.slice(gt, gt + 3) != ">::" [{ affirm gt >= 0; }] shrinks rlen - gt { gt = gt + 1; };
-    if gt + 3 > rlen { return false; };
-    traitPart = rest.slice(0, gt);
-    methPart = rest.slice(gt + 3, rlen);
-    allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
-    traitOk = if size(&allocTrait.bytes) > 0 { traitPart = allocTrait } else { traitPart.endsWith("Allocator") };
-    if !traitOk { return false; };
-    return methPart = "free" || methPart.startsWith("free<") || methPart.startsWith("free[");
+fn isBulkFreeAllocFreeCall(p: &Program, fnDefId: Int) -> Bool ~ {
+    if !defIsLangTraitMethod(&p.defs, fnDefId, LangItem::Allocator, "free") { return false; };
+    ownerId = defOwner(&p.defs, fnDefId);
+    if ownerId < 0 { ownerId = defOwner(&p.defs, defBaseDef(&p.defs, fnDefId)); };
+    if ownerId < 0 { return false; };
+    ownerName = defCanonicalName(&p.defs, ownerId);
+    return isBulkFreeAllocatorName(&p.meta.bulkFree, &ownerName);
 };
 
 fn fnLocalTypeById(f: &Function, l: Int) -> Parsed<Type> [{ }] [{ }] {
@@ -499,8 +487,8 @@ fn analyzeBulkFreeDropFn(p: &Program, fnName: &String) -> BulkFreeDropInfo ~ {
         if b.term is Terminator::Call {
             c = b.term as Terminator::Call;
             if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
-                cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
-                if isBulkFreeAllocFreeCall(p, &cname) {
+                cfn = (c.callee as Operand::Const).value as Constant::CFn;
+                if isBulkFreeAllocFreeCall(p, cfn.defId) {
                     hasBulkFree = true;
                 } else {
                     return BulkFreeDropInfo { isPure: false, droppedTypes: [] };
@@ -1764,26 +1752,16 @@ fn programFor(lines: &List<List<Token>>, ghosts: Bool, version: &String) -> Pars
         };
     };
     if hasDefs { mv = resolveFunctionDefIds(mv, &defTypeIdx, &defFnIdx, &defAllIdx); };
-    // Auto-detect allocator types from `<K as ...Allocator>::alloc` and BulkFree from `@lang("bulk_free")` DefTable impls
+    // Auto-detect allocator types from `@lang("allocator")` and BulkFree from `@lang("bulk_free")` DefTable impls
     detectedAllocs = meta.allocators;
     detectedBulk = meta.bulkFree;
     for bfn in bulkFreeTypeNames(&defs).elements() {
         detectedBulk.insert(clone(bfn));
     };
-    allocTraitName = defNameByLangItem(&defs, LangItem::Allocator);
-    allocMarker = if size(&allocTraitName.bytes) > 0 { " as ".concat(&allocTraitName).concat(">::alloc") } else { "Allocator>::alloc" };
-    for f in &functions {
-        nlen = size(f.name.bytes);
-        if nlen > 12 && get(f.name.bytes, 0) = toByte(60) && f.name.contains(&allocMarker) {
-            sp = 1;
-            while sp + 4 <= nlen && f.name.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
-            if sp + 4 <= nlen {
-                kName = f.name.slice(1, sp);
-                detectedAllocs.insert(clone(kName));
-                if isBulkFreeAllocatorName(&detectedBulk, &kName) {
-                    detectedBulk.insert(kName);
-                };
-            };
+    for an in allocatorTypeNames(&defs).elements() {
+        detectedAllocs.insert(clone(an));
+        if isBulkFreeAllocatorName(&detectedBulk, &an) {
+            detectedBulk.insert(clone(an));
         };
     };
     meta = ProgramMeta { allocators: detectedAllocs, bulkFree: detectedBulk, ..meta };

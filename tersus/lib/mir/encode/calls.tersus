@@ -4,12 +4,13 @@ import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
-import data::codec::codec { Token, parseInt };
+import data::codec::codec { ClosureMode, Token, closureModeTag, parseInt };
+import data::defs::defs { parseRegionAllocCall };
 import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { EnvEntry, beforeText, entryAt };
 import mir::full::tokens {
-    appendTokens, argEnd, integerAt, intToken, name, normalizeType, numberAt, operandEnd,
+    appendTokens, argEnd, integerAt, intToken, isUnaryTypeTag, name, normalizeType, numberAt, operandEnd,
     quotedAt, sliceTokens, textAt, typeEnd, word, wordIs
 };
 import mir::copies::keys { copyFind, sameTokens };
@@ -533,18 +534,18 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
 // Matches SelfHostedMir.boxedLoan (TRef (TBoxedClosure 0 sig) | TMutRef (TBoxedClosure 0/1 sig) | TBoxedClosure 2 sig).
 fn boxedLoanRef(ty: &List<Token>) -> BoxedLoanInfo ~ {
     if wordIs(ty, 0, "ref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mode: 0, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mode: 0, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
-        return BoxedLoanInfo { found: true, mode: 1, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "closureonce") {
-        return BoxedLoanInfo { found: true, mode: 2, signature: sliceTokens(ty, 1, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Once, signature: sliceTokens(ty, 1, size(ty)) };
     };
-    return BoxedLoanInfo { found: false, mode: 0, signature: [] };
+    return BoxedLoanInfo { found: false, mode: ClosureMode::Ref, signature: [] };
 };
 
 fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
@@ -554,7 +555,7 @@ fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
         work.pop();
         tag = textAt(&t, 0);
         if tag = "param" || tag = "proj" { return true; };
-        if tag = "addr" || tag = "block" || tag = "blockr" || tag = "uninit" || tag = "ref" || tag = "mutref" || tag = "closure" || tag = "closuremut" || tag = "closureonce" || tag = "list" || tag = "box" {
+        if isUnaryTypeTag(&tag) || tag = "blockr" {
             work.push(sliceTokens(&t, 1, size(&t)));
         } else if tag = "array" {
             ee = typeEnd(&t, 1);
@@ -929,7 +930,7 @@ fn indirectCall(
     postSteps = posts.steps;
     postState = posts.state;
     steps = [encStep(ExecutionStep::RequireDefined { value: localRef(calleeLocal) })];
-    if bl.found && bl.mode = 2 && !mayDivergeFn(&penv.baseArena, &postExtra, caller) {
+    if bl.found && bl.mode = ClosureMode::Once && !mayDivergeFn(&penv.baseArena, &postExtra, caller) {
         zero = literalInt(0, postState);
         if !zero.ok { return badCallProof(postExtra, zero.state); };
         zState = zero.state;
@@ -1045,7 +1046,7 @@ fn conversionWitnessFor(
     conv: &FnConversion,
     sig: FnValueSigResult
 ) -> WitnessResult ~ {
-    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && conv.mode = 2)) {
+    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && conv.mode = ClosureMode::Once)) {
         return badWitness(sig.extra);
     };
     if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 || size(&callee.fromLocals) != 0 {
@@ -1055,7 +1056,7 @@ fn conversionWitnessFor(
     receiverTypes = [];
     if conv.isBoxed {
         if holdsRefStored(storage, table, &conv.captureType) { return badWitness(sig.extra); };
-        if conv.mode = 1 {
+        if conv.mode = ClosureMode::Mut {
             receiverTypes = [appendTokens([word("mutref")], &conv.captureType)];
             if size(&callee.params) > 0 {
                 p0 = get(&callee.params, 0);
@@ -1065,7 +1066,7 @@ fn conversionWitnessFor(
                     if d0.hasName { receiverNames = [d0.name]; };
                 };
             };
-        } else if conv.mode = 2 {
+        } else if conv.mode = ClosureMode::Once {
             receiverTypes = [clone(conv.captureType)];
         } else {
             receiverTypes = [appendTokens([word("ref")], &conv.captureType)];
@@ -1089,7 +1090,7 @@ fn conversionWitnessFor(
     specMut = [];
     if conv.isBoxed {
         receiverParams = [selfLocal];
-        if conv.mode = 1 {
+        if conv.mode = ClosureMode::Mut {
             mutations = [selfLocal];
             specMut = ["$capture"];
         };
@@ -1110,7 +1111,7 @@ fn conversionWitnessFor(
     let locs: HashMap<Int, LocalInfo> = HashMap::new();
     locs.insert(0, LocalInfo { id: 0, kind: LocalKind::Return, hasName: false, name: "", ty: clone(sig.result) });
     borrowed = [];
-    if conv.isBoxed && conv.mode != 2 { borrowed = clone(receiverParams); };
+    if conv.isBoxed && conv.mode != ClosureMode::Once { borrowed = clone(receiverParams); };
     for i in 0..arity {
         if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
             pid = get(&params, i);
@@ -1153,7 +1154,7 @@ fn conversionWitnessFor(
     ];
     wHasTerm = false;
     wTermNode = 0 - 1;
-    if conv.isBoxed && conv.mode = 2 && callee.hasTerm {
+    if conv.isBoxed && conv.mode = ClosureMode::Once && callee.hasTerm {
         wHasTerm = true;
         wTermNode = callee.termNode;
     };
@@ -1205,7 +1206,7 @@ fn tokensBefore(a: &List<Token>, b: &List<Token>) -> Bool ~ {
 fn conversionBefore(a: &FnConversion, b: &FnConversion) -> Bool ~ {
     if a.isBoxed != b.isBoxed { return !a.isBoxed; };
     if a.name != b.name { return beforeText(&a.name, &b.name); };
-    if a.mode != b.mode { return a.mode < b.mode; };
+    if a.mode != b.mode { return closureModeTag(a.mode) < closureModeTag(b.mode); };
     if !sameTokens(&a.captureType, &b.captureType) { return tokensBefore(&a.captureType, &b.captureType); };
     return tokensBefore(&a.targetType, &b.targetType);
 };
@@ -2075,6 +2076,9 @@ fn callProof(
             calleeFn = &get(penv.functions.items, fi);
             if !state.physical {
                 mtag = mirModelAttr(&(*calleeFn).meta.attrs);
+                if size(&mtag.bytes) = 0 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &(*calleeFn).name)) {
+                    mtag = "boxDeref";
+                };
                 if size(&mtag.bytes) > 0 {
                     return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
@@ -2082,15 +2086,13 @@ fn callProof(
             rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
             return directCall(penv, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
-        // Generic region allocator call `<@r as ...Allocator>::alloc|resize|free`: encode with Allocator's trait contract via System's impl
-        if cname.startsWith("<@") && size(&penv.storage.allocTraitName.bytes) > 0 && size(&penv.storage.sysAllocName.bytes) > 0
-            && cname.contains(" as ".concat(&penv.storage.allocTraitName).concat(">::")) {
-            method = "";
-            if cname.endsWith("::alloc") { method = "alloc"; }
-            else if cname.endsWith("::resize") { method = "resize"; }
-            else if cname.endsWith("::free") { method = "free"; };
-            if size(method.bytes) > 0 {
-                sysFn = "<".concat(&penv.storage.sysAllocName).concat(" as ").concat(&penv.storage.allocTraitName).concat(">::").concat(&method);
+        // Generic region allocator call `<@r as <allocTrait>>::alloc|resize|free`: encode with Allocator's trait contract via System's impl
+        rac = parseRegionAllocCall(&penv.storage.allocTraitName, &cname);
+        if rac.ok && size(&penv.storage.sysAllocName.bytes) > 0 {
+            sysFn = if rac.method = "alloc" { clone(penv.storage.sysAllocFn) }
+                else if rac.method = "resize" { clone(penv.storage.sysResizeFn) }
+                else { clone(penv.storage.sysFreeFn) };
+            if size(&sysFn.bytes) > 0 {
                 sfi = fnTableIndex(&penv.functions, &sysFn);
                 if sfi >= 0 && sfi < size(&penv.functions.items) {
                     sysSelf = [word("const"), word("data"), name(clone(penv.storage.sysAllocName)), word("0")];

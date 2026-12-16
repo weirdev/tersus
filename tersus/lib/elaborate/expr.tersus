@@ -1,7 +1,7 @@
 import data::ast::ast { AstArg, AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstStatement, AstValue };
 import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, astPrimCastTarget, astPrimBitCastTarget, isIntBinOpPrim, isIntShiftPrim, isIntUnaryPrim, isIntBitCountPrim, isIntRotatePrim };
-import data::codec::codec { IntKind, catStrings, intKindBits, wireOwnershipRole, isRegionParamName, isLifetimeParamName };
-import data::defs::defs { FnTraitKind };
+import data::codec::codec { IntKind, catStrings, intKindBits, isRegionParamName, isLifetimeParamName };
+import data::defs::defs { FnTraitKind, regionAllocCallName, wireOwnershipRole };
 import elaborate::asyncfn { isAsyncDecl };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin };
 import elaborate::calls { scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
@@ -1572,10 +1572,6 @@ fn inferUnbox(st: St, args: &List<Int>) -> St ~ {
     t = st.ty;
     if isBoxTy(st, t) {
         inner = argAt(st, t, 0);
-        ix = tyAt(st, inner);
-        if ix.kind = 6 && kindOf(st, nth(&ix.args, 1)) = 21 {
-            return fail(st, "Type error: Box::unbox cannot take an array of no size out of its Box, since it would not know how much to take: read its elements with get and size");
-        };
         callArgs = [x.node];
         st = emitBuiltinCall(st, "UnBox", &callArgs);
         parts = [x];
@@ -2832,7 +2828,7 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
     retTy = nth(&x.args, size(x.args) - 1);
     st = zonk(st, retTy);
     retZ = st.ty;
-    calleeName = catStrings(catStrings(catStrings("<@", clone(rname)), catStrings(" as ", clone(allocTrait))), catStrings(">::", clone(method)));
+    calleeName = regionAllocCallName(&allocTrait, &rname, &method);
     st = emitVar(st, calleeName);
     calleeNode = st.nid;
     argNodes = [];
@@ -3381,28 +3377,6 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
         if !st.defChecking || k = 12 || k = 15 || !boundedByClone(&st, xtz) { return cloneWrap(st, x, xt); };
     };
     xx = tyAt(st, xtz);
-    if isBoxTy(st, xtz) && kindOf(st, nth(&xx.args, 0)) = 6 && kindOf(st, argAt(st, nth(&xx.args, 0), 1)) = 21 {
-        helper = providerHelper(&st, "Clone", "cloneBoxedArray");
-        if HashMap::contains(&st.templates, &helper) || HashMap::contains(&st.fns, &helper) {
-            params = [];
-            if HashMap::contains(&st.templates, &helper) {
-                params = HashMap::lookup(&st.templates, &helper, emptyTemplate()).ptys;
-            } else {
-                ft = tyAt(st, HashMap::lookup(&st.fns, &helper, 0));
-                if ft.kind = 13 { ft = tyAt(st, nth(&ft.args, 0)); };
-                if ft.kind = 14 { params = argsOfFn(&ft); };
-            };
-            input = clone(x);
-            if size(params) > 0 && kindOf(st, get(params, 0)) = 10 {
-                st = cloneInput(st, x);
-                input = clone(st.te);
-            };
-            inputs = [input];
-            return callResolved(st, helper, &inputs);
-        };
-        cloneProvider = protocolName(&st, "Clone");
-        return traitCall(st, 0 - 1, cloneProvider, "clone", args);
-    };
     // (a tuple is cloned part by part)
     if xx.kind = 17 {
         arity = size(xx.args);
@@ -4211,7 +4185,7 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         atz = st.ty;
         pk = kindOf(st, ptz);
         ak = kindOf(st, atz);
-        preserveRefReg = HashSet::contains(&st.defState.traitWrappers, &st.current) || (name.endsWith("::clone") && name.contains("Clone"));
+        preserveRefReg = HashSet::contains(&st.defState.traitWrappers, &st.current) || isCloneImplFn(&st, &name);
         if pk = 10 && (ak = 10 || ak = 11) {
             if !preserveRefReg {
                 prevIg = st.ignoreRegions;
@@ -4316,29 +4290,19 @@ fn usesParam(st: &St, scope: &List<String>, t: Int) -> Bool ~ {
     return false;
 };
 
-// The function `local` of the module of the role's provider, which the language calls for a Box of an array of no size:
-// the provider's own package and module, as its canonical name says, declare it (a provider of no package names it bare)
-fn providerHelper(st: &St, role: &String, local: &String) -> String ~ {
-    provider = protocolName(st, role);
-    marks = 0;
-    end = 0 - 1;
-    i = 0;
-    for b in &provider.bytes {
-        if toInt(b) = 36 { marks = marks + 1; if marks = 2 && end < 0 { end = i + 1; }; };
-        i = i + 1;
+fn isCloneImplFn(st: &St, name: &String) -> Bool ~ {
+    cloneProto = protocolName(st, "Clone");
+    if size(&cloneProto.bytes) = 0 { return false; };
+    tr = HashMap::lookup(&st.defState.fnTraitName, name, "");
+    if tr = cloneProto {
+        tgt = HashMap::lookup(&st.defState.fnTargetName, name, "");
+        return tgt = catStrings(clone(cloneProto), "::clone");
     };
-    if end < 0 || end > size(provider.bytes) { return clone(local); };
-    prefix = provider.slice(0, end);
-    for e in st.templates.entries() { if e.key.startsWith(&prefix) && afterLastDollar(&e.key) = clone(local) { return clone(e.key); }; };
-    for e in st.fns.entries() { if e.key.startsWith(&prefix) && afterLastDollar(&e.key) = clone(local) { return clone(e.key); }; };
-    return clone(local);
-};
-
-fn afterLastDollar(name: &String) -> String ~ {
-    start = 0;
-    i = 0;
-    for b in &name.bytes { if toInt(b) = 36 { start = i + 1; }; i = i + 1; };
-    return name.slice(start, size(name.bytes));
+    if HashMap::contains(&st.defState.boundCalls, name) {
+        bc = HashMap::lookupRef(&st.defState.boundCalls, name);
+        return baseNameOf(&(*bc).traitName) = cloneProto && (*bc).method = "clone";
+    };
+    return false;
 };
 
 // A copy is made of a type that implements Clone (requireClone, implementsMarker)

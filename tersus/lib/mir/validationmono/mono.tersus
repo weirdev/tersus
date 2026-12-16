@@ -4,7 +4,7 @@ import data::arena::arena { remapNode };
 import data::ast::ast { AstBuiltin, AstNode };
 import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta, hasMirModelAttr };
-import data::defs::defs { defFnIndexMap, defIsModelStruct, defKindFromFnKind, registerMonoFnDef };
+import data::defs::defs { LangItem, defFnIndexMap, defIsModelStruct, defKindFromFnKind, defNameByLangItem, parseRegionAllocCall, registerMonoFnDef };
 import data::reader::reader { nameValue, nodeRefs };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeFunctionAssoc, normalizeRecordAssoc };
 import mir::full::environments { baseIndex, replaceEnvBase };
@@ -560,19 +560,19 @@ fn completed(p: FullProgram, named: &HashMap<String, List<Token>>) -> FullProgra
     return FullProgram { types: types, ..p };
 };
 
-fn tokensHaveRegionOrAllocCall(ts: &List<Token>) -> Bool ~ {
+fn tokensHaveRegionOrAllocCall(allocTrait: &String, ts: &List<Token>) -> Bool ~ {
     for t in ts {
         if !t.quoted && (t.text = "region" || t.text = "blockr" || t.text = "lifetime" || t.text = "sref" || t.text = "lref") { return true; };
         if t.quoted && stripLifetimeFromName(&t.text) != t.text { return true; };
-        if t.quoted && (t.text.startsWith("@") || (t.text.startsWith("<@") && t.text.contains("Allocator>::"))) { return true; };
+        if t.quoted && (t.text.startsWith("@") || parseRegionAllocCall(allocTrait, &t.text).ok) { return true; };
     };
     return false;
 };
 
-fn fnHasRegionOrAllocCall(f: &FullFunction) -> Bool ~ {
-    if tokensHaveRegionOrAllocCall(&f.header) { return true; };
-    for l in &f.locals { if tokensHaveRegionOrAllocCall(&l.tokens) { return true; }; };
-    for b in &f.blocks { for ln in &b.lines { if tokensHaveRegionOrAllocCall(ln) { return true; }; }; };
+fn fnHasRegionOrAllocCall(allocTrait: &String, f: &FullFunction) -> Bool ~ {
+    if tokensHaveRegionOrAllocCall(allocTrait, &f.header) { return true; };
+    for l in &f.locals { if tokensHaveRegionOrAllocCall(allocTrait, &l.tokens) { return true; }; };
+    for b in &f.blocks { for ln in &b.lines { if tokensHaveRegionOrAllocCall(allocTrait, ln) { return true; }; }; };
     return false;
 };
 
@@ -697,7 +697,7 @@ fn valNextLocalId(locals: &List<FullRecord>) -> Int ~ {
     return mx;
 };
 
-fn eraseRegionCallsInFn(f: FullFunction) -> FullFunction ~ {
+fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ {
     // Strip region tokens from header & locals and collect type-name renames (e.g. Slab<Int, a> -> Slab<Int>)
     named = namedTypes(monoReturn(&f), 0, collectLocals(&f, []));
     renames = [];
@@ -721,7 +721,8 @@ fn eraseRegionCallsInFn(f: FullFunction) -> FullFunction ~ {
             handled = false;
             if wordIs(&l, 0, "call") && wordIs(&l, 1, "const") && wordIs(&l, 2, "fn") {
                 callee = textAt(&l, 3);
-                if callee.startsWith("<@") && callee.contains("Allocator>::") {
+                rac = parseRegionAllocCall(allocTrait, &callee);
+                if rac.ok {
                     argc = numberAt(&l, 4);
                     if argc >= 1 {
                         ops = [];
@@ -735,9 +736,9 @@ fn eraseRegionCallsInFn(f: FullFunction) -> FullFunction ~ {
                         if okOps && at + 2 = size(&l) {
                             destStr = textAt(&l, at);
                             nextStr = textAt(&l, at + 1);
-                            isAlloc = callee.endsWith("::alloc");
-                            isResize = callee.endsWith("::resize");
-                            isFree = callee.endsWith("::free");
+                            isAlloc = rac.method = "alloc";
+                            isResize = rac.method = "resize";
+                            isFree = rac.method = "free";
                             if isFree && size(&ops) = 2 {
                                 freeLine = appendTokens(appendTokens([word("assign"), word(destStr), word("listop"), word("addrFree"), intToken(2)], get(&ops, 0)), get(&ops, 1));
                                 newLines.push(freeLine);
@@ -784,14 +785,15 @@ fn eraseRegionCallsInFn(f: FullFunction) -> FullFunction ~ {
 };
 
 fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
-    any = fnHasRegionOrAllocCall(&p.entry);
-    if !any { for f in &p.functions { if fnHasRegionOrAllocCall(f) { any = true; }; }; };
-    if !any { for d in &p.types { if tokensHaveRegionOrAllocCall(&d.tokens) { any = true; }; }; };
-    if !any { for g in &p.generics { if tokensHaveRegionOrAllocCall(&g.tokens) { any = true; }; }; };
+    allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
+    any = fnHasRegionOrAllocCall(&allocTrait, &p.entry);
+    if !any { for f in &p.functions { if fnHasRegionOrAllocCall(&allocTrait, f) { any = true; }; }; };
+    if !any { for d in &p.types { if tokensHaveRegionOrAllocCall(&allocTrait, &d.tokens) { any = true; }; }; };
+    if !any { for g in &p.generics { if tokensHaveRegionOrAllocCall(&allocTrait, &g.tokens) { any = true; }; }; };
     if !any { return p; };
-    entry = eraseRegionCallsInFn(clone(p.entry));
+    entry = eraseRegionCallsInFn(&allocTrait, clone(p.entry));
     fs = [];
-    for f in &p.functions { fs.push(eraseRegionCallsInFn(clone(f))); };
+    for f in &p.functions { fs.push(eraseRegionCallsInFn(&allocTrait, clone(f))); };
     tys = [];
     for d in &p.types {
         et = eraseRegionTokens(&d.tokens);

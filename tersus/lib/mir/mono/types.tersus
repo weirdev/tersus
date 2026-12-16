@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::word { toByte };
 import data::codec::codec { Token, parseInt, isUpperName, isRegionParamName, isLifetimeParamName };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isGhostIntrinsic };
-import data::defs::defs { DefEntry, LangItem, defTypeIndexMap, registerMonoTypeDef, defNameByLangItem, bulkFreeTypeNames };
+import data::defs::defs { DefEntry, LangItem, defBaseDef, defCanonicalName, defFnIndexMap, defIsLangTraitMethod, defOwner, defTypeIndexMap, registerMonoTypeDef, defNameByLangItem, bulkFreeTypeNames, parseRegionAllocCall };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLastColons, monoLookup, monoBind, monoSubstitute, monoInstanceTypeName, monoRenameVariantTokens, monoStripSystemRegions };
@@ -380,28 +380,19 @@ fn monoIsBulkFreeKind(bulkFree: &HashSet<String>, kName: &String) -> Bool ~ {
     return false;
 };
 
-fn monoIsAllocFreeCall(allocTrait: &String, bulkFree: &HashSet<String>, cname: &String) -> Bool ~ {
-    nlen = size(cname.bytes);
-    if nlen < 12 || get(cname.bytes, 0) != toByte(60) { return false; };
-    sp = 1;
-    while sp + 4 <= nlen && cname.slice(sp, sp + 4) != " as " [{ affirm sp >= 1; }] shrinks nlen - sp { sp = sp + 1; };
-    if sp + 4 > nlen { return false; };
-    kName = cname.slice(1, sp);
-    kOk = kName.startsWith("@") || monoIsBulkFreeKind(bulkFree, &kName);
-    if !kOk { return false; };
-    rest = cname.slice(sp + 4, nlen);
-    rlen = size(rest.bytes);
-    gt = 0;
-    while gt + 3 <= rlen && rest.slice(gt, gt + 3) != ">::" [{ affirm gt >= 0; }] shrinks rlen - gt { gt = gt + 1; };
-    if gt + 3 > rlen { return false; };
-    traitPart = rest.slice(0, gt);
-    methPart = rest.slice(gt + 3, rlen);
-    traitOk = if size(allocTrait.bytes) > 0 { traitPart = *allocTrait } else { traitPart.endsWith("Allocator") };
-    if !traitOk { return false; };
-    return methPart = "free" || methPart.startsWith("free<") || methPart.startsWith("free[");
+fn monoIsAllocFreeCall(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, allocTrait: &String, bulkFree: &HashSet<String>, cname: &String) -> Bool ~ {
+    rac = parseRegionAllocCall(allocTrait, cname);
+    if rac.ok && rac.method = "free" { return true; };
+    fid = HashMap::lookup(fnDefIdx, cname, 0 - 1);
+    if !defIsLangTraitMethod(defs, fid, LangItem::Allocator, "free") { return false; };
+    ownerId = defOwner(defs, fid);
+    if ownerId < 0 { ownerId = defOwner(defs, defBaseDef(defs, fid)); };
+    if ownerId < 0 { return false; };
+    ownerName = defCanonicalName(defs, ownerId);
+    return monoIsBulkFreeKind(bulkFree, &ownerName);
 };
 
-fn monoIsBulkFreePureDropFn(allocTrait: &String, bulkFree: &HashSet<String>, f: &FullFunction) -> Bool ~ {
+fn monoIsBulkFreePureDropFn(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, allocTrait: &String, bulkFree: &HashSet<String>, f: &FullFunction) -> Bool ~ {
     if size(&f.blocks) = 0 { return false; };
     hasFree = false;
     for b in &f.blocks {
@@ -428,7 +419,7 @@ fn monoIsBulkFreePureDropFn(allocTrait: &String, bulkFree: &HashSet<String>, f: 
             } else if full::tokens::wordIs(line, 0, "call") {
                 if full::tokens::wordIs(line, 1, "const") && full::tokens::wordIs(line, 2, "fn") {
                     cn = full::tokens::textAt(line, 3);
-                    if monoIsAllocFreeCall(allocTrait, bulkFree, &cn) { hasFree = true; } else { return false; };
+                    if monoIsAllocFreeCall(defs, fnDefIdx, allocTrait, bulkFree, &cn) { hasFree = true; } else { return false; };
                 } else {
                     return false;
                 };
@@ -485,10 +476,11 @@ fn monoBuildDropCtx(
         };
     };
     allocTrait = defNameByLangItem(defs, LangItem::Allocator);
+    fnDefIdx = defFnIndexMap(defs);
     pureBulkFreeDrops = HashSet::new();
     for gf in genericFns {
         gfn = full::tokens::textAt(&gf.header, 1);
-        if monoIsBulkFreePureDropFn(&allocTrait, &bulkFree, gf) {
+        if monoIsBulkFreePureDropFn(defs, &fnDefIdx, &allocTrait, &bulkFree, gf) {
             pureBulkFreeDrops.insert(gfn);
         };
     };

@@ -1,6 +1,6 @@
 import data::codec::codec { Token, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::meta::meta { FnMeta, mirModelAttr };
-import data::defs::defs { DefEntry, LangItem, defIsLangTraitImpl };
+import data::defs::defs { DefEntry, LangItem, defIsLangTraitImpl, defIsLangTraitMethod };
 import mir::full::full { FullRecord, FullBlock, FullFunction };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoBind, monoTypeName, monoInstanceTypeName, monoSubstitute, monoCompareText, monoCompareNames, monoCompareTypeLists , monoArgumentName };
@@ -73,7 +73,7 @@ fn monoMatchWith(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>,
     pw = full::tokens::textAt(pat, 0);
     aw = full::tokens::textAt(actual, 0);
     if pw != aw { return bs; };
-    if pw = "box" || pw = "list" || pw = "addr" || pw = "block" || pw = "blockr" || pw = "uninit" || pw = "array" || pw = "closure" || pw = "closuremut" || pw = "closureonce" {
+    if full::tokens::isWrapperTypeTag(&pw) {
         return monoMatchWith(bs, full::tokens::sliceTokens(pat, 1, full::tokens::typeEnd(pat, 1)), full::tokens::sliceTokens(actual, 1, full::tokens::typeEnd(actual, 1)), ignoreReg);
     };
     if pw = "named" { return monoMatchNamedWith(bs, pat, actual, ignoreReg); };
@@ -377,13 +377,13 @@ fn monoTargetUsesTypeParam(target: &FullFunction, name: &String) -> Bool ~ {
     return false;
 };
 
-fn monoCallMatchIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> CallMatchOut ~ {
+fn monoCallMatchIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> CallMatchOut ~ {
     bs = [];
     params = monoSection(target.header, "params");
     borr = monoSection(target.header, "borrowed");
     mBorr = monoSection(target.header, "mutborrowed");
     targetName = full::tokens::textAt(&target.header, 1);
-    preserveReg = targetName.endsWith("::clone") && targetName.contains("Clone");
+    preserveReg = defIsLangTraitMethod(defs, target.defId, LangItem::Clone, "clone");
     for i in 0..size(params) {
         if i < size(args) {
             pid = get(params, i);
@@ -418,12 +418,12 @@ fn monoCallMatchIn(callerLocals: &List<FullRecord>, target: &FullFunction, args:
     return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs, error: err };
 };
 
-fn monoCallTypesIn(callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
-    return monoCallMatchIn(callerLocals, target, args, dest).types;
+fn monoCallTypesIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+    return monoCallMatchIn(defs, callerLocals, target, args, dest).types;
 };
 
-fn monoCallTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
-    return monoCallTypesIn(&caller.locals, target, args, dest);
+fn monoCallTypes(defs: &List<DefEntry>, caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
+    return monoCallTypesIn(defs, &caller.locals, target, args, dest);
 };
 
 fn monoInstanceName(key: &MonoKey) -> String ~ {
@@ -478,7 +478,7 @@ fn blockHasGenericCall(b: &FullBlock, genericIdx: &HashMap<String, Int>) -> Bool
     return false;
 };
 
-fn monoRedirectStorage(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int) -> MonoCall ~ {
+fn monoRedirectStorage(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int) -> MonoCall ~ {
     count = full::tokens::numberAt(line, 5);
     if callee < 0 || callee >= size(line) || count < 1 { return MonoCall { line: clone(line), needs: [], error: "" }; };
     root = full::tokens::textAt(line, 1);
@@ -491,7 +491,7 @@ fn monoRedirectStorage(callerLocals: &List<FullRecord>, target: &FullFunction, l
         at = end;
     };
     if at != size(line) { return MonoCall { line: clone(line), needs: [], error: "" }; };
-    matched = monoCallMatchIn(callerLocals, target, &args, &root);
+    matched = monoCallMatchIn(defs, callerLocals, target, &args, &root);
     key = MonoKey { name: full::tokens::textAt(line, callee), types: matched.types, sizes: [] };
     out = clone(line); out.set(callee, full::tokens::name(monoInstanceName(key)));
     return MonoCall { line: out, needs: [key], error: matched.error };
@@ -676,11 +676,11 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
     return MonoCall { line: out, needs: [key], error: err };
 };
 
-fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, skipTypeRegs: &HashSet<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, skipTypeRegs: &HashSet<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
     pcat = monoPackClosureCalleeAt(line);
     if pcat >= 0 { return monoRedirectPackClosure(callerLocals, target, line, pcat); };
     callee = monoStorageCalleeAt(line);
-    if callee >= 0 { return monoRedirectStorage(callerLocals, target, line, callee); };
+    if callee >= 0 { return monoRedirectStorage(defs, callerLocals, target, line, callee); };
     if size(line) < 5 { return MonoCall { line: clone(line), needs: [], error: "" }; };
     count = full::tokens::numberAt(line, 4);
     if count < 0 { return MonoCall { line: clone(line), needs: [], error: "" }; };
@@ -696,7 +696,7 @@ fn monoRedirectCallAt(callerLocals: &List<FullRecord>, varStack: &List<MonoBindi
         at = end;
     };
     name = full::tokens::textAt(line, 3);
-    matched = monoCallMatchIn(callerLocals, target, &args, full::tokens::textAt(line, at));
+    matched = monoCallMatchIn(defs, callerLocals, target, &args, full::tokens::textAt(line, at));
     effKinds = [];
     effVars = [];
     for ri in 0..size(&matched.regionKinds) {
@@ -785,7 +785,7 @@ fn blockHasRegionHint(b: &FullBlock) -> Bool ~ {
     return false;
 };
 
-fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>) -> MonoRedirect ~ {
+fn monoRedirectWith(defs: &List<DefEntry>, function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>) -> MonoRedirect ~ {
     hasAny = false;
     for b in &function.blocks { if blockHasGenericCall(b, genericIdx) || blockHasRegionHint(b) { hasAny = true; }; };
     if !hasAny { return MonoRedirect { function: function, needs: [], error: "" }; };
@@ -829,7 +829,7 @@ fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, g
                 if hasCall {
                     idx = monoCallTarget(line, genericIdx);
                     if idx >= 0 && idx < size(genericsOnly) {
-                        result = monoRedirectCallAt(&locals, &varStack, &handleStack, &pendingHints, skipTypeRegs, get(genericsOnly, idx), line);
+                        result = monoRedirectCallAt(defs, &locals, &varStack, &handleStack, &pendingHints, skipTypeRegs, get(genericsOnly, idx), line);
                         if size(err.bytes) = 0 && size(result.error.bytes) > 0 { err = clone(result.error); };
                         for key in result.needs { needs.push(clone(key)); };
                         lines.push(result.line);
@@ -849,14 +849,14 @@ fn monoRedirectWith(function: FullFunction, genericsOnly: &List<FullFunction>, g
     return MonoRedirect { function: FullFunction { locals: locals, blocks: newBlocks, ..function }, needs: needs, error: err };
 };
 
-fn monoRedirect(function: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
+fn monoRedirect(defs: &List<DefEntry>, function: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
     blocks = [];
     needs = [];
     err = "";
     for b in function.blocks {
         lines = [];
         for line in b.lines {
-            result = monoRedirectCall(function, originals, line);
+            result = monoRedirectCall(defs, function, originals, line);
             if size(err.bytes) = 0 && size(result.error.bytes) > 0 { err = clone(result.error); };
             for key in result.needs { needs.push(clone(key)); };
             lines.push(result.line);
@@ -866,7 +866,7 @@ fn monoRedirect(function: FullFunction, originals: &List<FullFunction>) -> MonoR
     return MonoRedirect { function: FullFunction { blocks: blocks, ..function }, needs: needs, error: err };
 };
 
-fn monoRedirectCall(function: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
+fn monoRedirectCall(defs: &List<DefEntry>, function: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], error: "" };
     if !full::tokens::wordIs(line, 0, "call") || !full::tokens::wordIs(line, 1, "const") || !full::tokens::wordIs(line, 2, "fn") { return unchanged; };
     name = full::tokens::textAt(line, 3);
@@ -887,7 +887,7 @@ fn monoRedirectCall(function: &FullFunction, originals: &List<FullFunction>, lin
         else { if !full::tokens::wordIs(line, at, "const") || !full::tokens::wordIs(line, at + 1, "int") { return unchanged; }; sizes.push(full::tokens::textAt(line, at + 2)); };
         at = end;
     };
-    matched = monoCallMatchIn(&function.locals, target, &args, full::tokens::textAt(line, at));
+    matched = monoCallMatchIn(defs, &function.locals, target, &args, full::tokens::textAt(line, at));
     key = MonoKey { name: name, types: matched.types, sizes: sizes };
     out = [full::tokens::word("call")]; out.push(full::tokens::word("const")); out.push(full::tokens::word("fn"));
     out.push(full::tokens::name(monoInstanceName(key))); out.push(full::tokens::word(String::fromInt(kept)));
