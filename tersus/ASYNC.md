@@ -9,14 +9,14 @@ Tersus's MIR already represents every function as a graph of basic blocks ending
 This design adapts Rust's `core::task` and `core::future` stack:
 
 - **`std::task`** (`lib/std/task/task.tersus`): `Poll<T>`, `RawWakerVTable`, `RawWaker`, `Waker`, `Context`.
-- **`std::future`** (`lib/std/future/future.tersus`): the `Future<T>` trait, leaf futures (`Ready<T>`, `Pending<T>`, `PollFn<T, F>`), and drivers (`pollOnce`, parking `blockOn` over `std::sync::park` + `std::atomic`).
+- **`std::future`** (`lib/std/future/future.tersus`): the `Future` trait (`type Output;`), leaf futures (`Ready<T>`, `Pending<T>`, `PollFn<T, F>`), and drivers (`pollOnce`, parking `blockOn` over `std::sync::park` + `std::atomic`).
 
 It adapts four details where Tersus's borrow checker, proof model, and current type system differ from Rust:
 
 1. **No `Pin` in `Future::poll` for v1**: `poll` takes `self: &mut Self` directly.
 2. **`Context` owns its `Waker`** instead of holding `&Waker`, avoiding a `MirMoves` restriction on mutable reference-holders passed into bounded trait calls.
 3. **Handle-preserving, inline `RawWakerVTable`**: keeps `RawWaker` `Copy` without `&'static` references and lets `impl Clone for Waker` prove `affirm return = self;` without `assume`.
-4. **Type-parameterized `Future<T>` and total `poll`**: matches Tersus's existing trait system (no associated types) and total execution model (no `panic!`).
+4. **Associated-type `Future` (`type Output;`) and total `poll`**: matches Tersus's associated-type trait system (`ASSOC_TYPES_CONSTS.md`) and total execution model (no `panic!`).
 
 Modules remain explicit imports initially (`import std::task::task { Poll, Context, Waker };`, `import std::future::future { Future };`). Because the native compiler discovers `lib/std/` submodules dynamically, adding these modules needs no compiler or manifest changes. Once `async` / `await` syntax lands, `Future`, `Poll`, and `Context` move into the default prelude and register as protocol roles in `lib/std/package.tersus` alongside `List`, `Box`, `Clone`, `Copy`, `Drop`, `Deref`, and `Eq`.
 
@@ -241,7 +241,7 @@ Rust's `Ready::poll` panics if polled after returning `Poll::Ready`. Tersus has 
 
 Once conditional output contracts (roadmap step 16: `affirm return is Poll::Ready => ...`) land, we can revisit adding a `fn isDone(self: &Self) -> Bool` method and contract on `Future<T>` (or a stricter sub-trait) so re-polling a completed future is rejected at compile time.
 
-### 5. Type-parameterized `Future<T>`, termination (`~`), and linearity
+### 5. Associated-type `Future`, termination (`~`), and linearity
 
 - **Type parameter instead of associated type**: Tersus traits have type parameters (`Sequence<E>`, `Deref<T>`) and no associated types yet (roadmap step 22). Because Tersus already forbids implementing the same trait twice for one type (`LANGUAGE.md`, Traits And Impls), each future type still has at most one output type `T`.
 - **Termination (`~`)**: `poll` itself is synchronous and terminating in normal futures (one non-blocking state step). An impl that may diverge declares `~`, and Tersus's generic copy pass propagates `~` automatically to callers. `blockOn` loops until `Poll::Ready` without a static step bound, so `blockOn` is `~`.
