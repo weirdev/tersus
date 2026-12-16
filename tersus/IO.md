@@ -42,3 +42,22 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 - One-shot helpers: `read(path, limit)`, `readToString(path, limit)`, `write`, `writeString`, `rename`, `removeFile`, `symlink`, `createDir`, `createDirAll`, `removeDir`.
 - `writeAtomic(path, data, mode)`: atomic temp-file sequence word (`slotFsTmpSeq`) + `O_CREAT|O_EXCL|O_CLOEXEC` retry, `fchmod`, `writeAll`, `fsync`, `close`, `renameat` (replacing symlinks without following them), and parent-directory `fsync`.
 - `removeDirAll(path)` / `removeDirAllBounded(path, maxDepth)`: non-following (`O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` + `AT_SYMLINK_NOFOLLOW`), re-scanning after unlinks, bounded recursion depth (default 256).
+
+# Asynchronous IO & Filesystem (`std::async::io`, `std::async::fs`)
+
+## `std::async::io`
+
+- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int)`) and `trait AsyncWrite` (`pollWrite`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
+- Adapters: `AsyncCursor`, `AsyncBufReader<R: AsyncRead>`, `AsyncBufWriter<W: AsyncWrite>` (explicit `flushAsync` / `intoInner`).
+- Owned-stream `Future` combinators: `readChunkAsync`, `readExactAsync` (`UnexpectedEof`), `readAllAsync(r, limit)` (proves `size(out) <= limit`), `writeAllAsync`, `writeStrAsync`, `flushAsync`, `copyAsync(src, dst, limit)`.
+
+## `std::async::fs`
+
+- **`SharedFd` (3-rule ABA-safe close)**:
+  1. Every worker syscall holds a counted `SharedFd` ref for the entire duration of the syscall.
+  2. `sysClose(fd)` runs only once no other worker holds a ref (last decrement or `refs == 1` in `AsyncCloseFuture`).
+  3. A failed `sysClose` marks `closed = 1` and is never retried.
+- **Positioned `AsyncFile`**: non-`Clone`, safe for concurrent positioned `readAt`/`writeAt` via `join2`. Every operation has both a default-pool entry point (`ioThreadPool()`) and an explicit-pool `*On<P: ThreadPool>(pool: &P, ...)` helper returning an owned `AsyncIoFuture<V>` that does not borrow `pool`.
+- **Cancellable `AsyncFile::close(self) -> AsyncCloseFuture`**: waits for in-flight workers (`refs == 1`) via `RawWaitQueue`, then runs `sysClose` on the pool; if cancelled (`Drop`), releases the final `SharedFd` ref so the last worker (or `Drop`) still closes the fd without leaking.
+- **`AsyncFileStream`**: sequential `AsyncRead` + `AsyncWrite` over `AsyncFile`; advances `offset` only on `Poll::Ready(Ok(n))`, preserves leftover bytes if re-polled with a smaller `maxBytes`, uses `write(2)` in `appendMode`, and offers `seekEndAsync`.
+- **One-shot helpers** (default pool + `*On`): `read`, `readToString`, `write`, `writeString`, `writeAtomic`, `rename`, `removeFile`, `createDir`, `createDirAll`, `removeDir`, `removeDirAll`, `removeDirAllBounded`, `readDir`, `metadata`, `symlinkMetadata`, `exists`.
