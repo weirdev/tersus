@@ -1,5 +1,5 @@
 import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue, AstVariant, AstVariants };
-import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase };
+import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { Span };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn };
@@ -11,7 +11,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
 import elaborate::traits { boundAsImpl, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -1067,7 +1067,7 @@ fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
         for p in &params {
             if isTypeName(p) { types.push(clone(p)); }
             else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
-            else { sizes.push(clone(p)); };
+            else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
         };
         outerSizes = clone(st.sizeScope);
         outerTypes = clone(st.typeScope);
@@ -1704,7 +1704,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
     isRefResult = false;
     if rk = 10 || rk = 11 {
         st = checkType(st, argAt(st, rty, 0));
-        isRefResult = true;
+        isRefResult = !(rk = 10 && isStaticRefTy(&st, rty));
     } else {
         st = holdsRef(st, rty);
         isRefResult = st.ok;
@@ -1741,7 +1741,12 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
             for p in froms {
                 at = indexIn(params, p);
                 ok = false;
-                if at >= 0 && at < size(ptys) { pk = kindOf(st, get(ptys, at)); ok = pk = 10 || pk = 11; };
+                if at >= 0 && at < size(ptys) {
+                    pt = get(ptys, at);
+                    pk = kindOf(st, pt);
+                    if (pk = 10 && !isStaticRefTy(&st, pt)) || pk = 11 { ok = true; }
+                    else { st = holdsRef(st, pt); if st.status != 0 { return st; }; ok = st.ok; };
+                };
                 if !ok { return typeError(st, catStrings(catStrings(catStrings(clone(name), " is written from "), clone(p)), ", which is not a reference parameter of it")); };
             };
             from = clone(froms);
@@ -1749,8 +1754,11 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
             refParams = [];
             i = 0;
             while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
-                pk = kindOf(st, get(ptys, i));
-                if pk = 10 || pk = 11 { refParams.push(clone(get(params, i))); };
+                pt = get(ptys, i);
+                pk = kindOf(st, pt);
+                isRefParam = (pk = 10 && !isStaticRefTy(&st, pt)) || pk = 11;
+                if !isRefParam { st = holdsRef(st, pt); if st.status != 0 { return st; }; isRefParam = st.ok; };
+                if isRefParam { refParams.push(clone(get(params, i))); };
                 i = i + 1;
             };
             if size(refParams) = 0 {
@@ -1822,7 +1830,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     realRegions = ["ctx"];
     for s in &sizes {
         if isRegionParamName(s) { realRegions.push(regionParamBase(s)); }
-        else { realSizes.push(clone(s)); };
+        else if !isLifetimeParamName(s) { realSizes.push(clone(s)); };
     };
     st = St { sizeScope: clone(realSizes), typeScope: clone(types), regionScope: realRegions, activeLocals: [], withTargets: [], withLocals: [], escapedLocals: HashMap::new(), current: clone(name), ..st };
     lpBody = protocolName(&st, "List");
@@ -2195,7 +2203,7 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     for p in params {
         if isTypeName(p) { typeNames.push(clone(p)); }
         else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
-        else { sizes.push(clone(p)); };
+        else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
     };
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
@@ -2244,7 +2252,7 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
     for p in params {
         if isTypeName(p) { typeNames.push(clone(p)); }
         else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
-        else { sizes.push(clone(p)); };
+        else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
     };
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
@@ -2275,7 +2283,7 @@ fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
 
 fn mentionsParameter(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, t);
-    if x.kind = 12 { return true; };
+    if x.kind = 12 || x.kind = 42 { return true; };
     if x.kind = 6 { return mentionsParameter(st, nth(&x.args, 0)) || kindOf(st, nth(&x.args, 1)) = 22; };
     if x.kind = 4 {
         for a in x.args {
@@ -2587,7 +2595,7 @@ fn isBlockResultKey(k: &String) -> Bool ~ {
 };
 
 fn isAddrPermKey(k: &String) -> Bool ~ {
-    return k = "AddrGet" || k = "AddrGetRef" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange" || k = "AddrFillRaw"
+    return k = "AddrGet" || k = "AddrGetRef" || k = "AddrGetAt" || k = "AddrWrite" || k = "AddrTake" || k = "AddrDropValue" || k = "AddrDropRange" || k = "AddrFillRaw"
         || k = "AddrResize" || k = "AddrFree" || k = "AddrAlloc" || k = "AllocPair" || k = "TakePair"
         || k = "ResizePair" || k = "SplitPair" || k = "AddrCopy" || k = "BlockRetire"
         || k = "CellNewPair" || k = "CellBorrow" || k = "CellBorrowMut" || k = "CellReplacePair" || k = "CellIntoInner"

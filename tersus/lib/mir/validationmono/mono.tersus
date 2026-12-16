@@ -1,7 +1,8 @@
+import std::word { toByte, toInt };
 import std::core::types { Option };
 import data::arena::arena { remapNode };
 import data::ast::ast { AstBuiltin, AstNode };
-import data::codec::codec { Token, isRegionParamName };
+import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta, hasMirModelAttr };
 import data::defs::defs { defFnIndexMap, defIsModelStruct, defKindFromFnKind, registerMonoFnDef };
 import data::reader::reader { nameValue, nodeRefs };
@@ -40,7 +41,7 @@ fn headerTail(header: &List<Token>) -> List<Token> ~ {
 
 fn valRealSizeCount(snames: &List<String>) -> Int ~ {
     n = 0;
-    for s in snames { if !isRegionParamName(s) { n = n + 1; }; };
+    for s in snames { if !isRegionParamName(s) && !isLifetimeParamName(s) { n = n + 1; }; };
     return n;
 };
 
@@ -397,10 +398,14 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
     sizeParams = []; regionParams = [];
     for sp in &sizeParamsAll {
         if isRegionParamName(sp) { regionParams.push(clone(sp)); }
+        else if isLifetimeParamName(sp) { regionParams.push(clone(sp)); }
         else { sizeParams.push(clone(sp)); };
     };
     kept = []; removed = []; types = []; sizes = []; values = [];
-    for rp in &regionParams { sizes.push(MonoBinding { name: clone(rp), tokens: [word("rsys")] }); };
+    for rp in &regionParams {
+        if isLifetimeParamName(rp) { sizes.push(MonoBinding { name: clone(rp), tokens: [word("lscoped")] }); }
+        else { sizes.push(MonoBinding { name: clone(rp), tokens: [word("rsys")] }); };
+    };
     for i in 0..size(params) {
         if i < size(params) - size(sizeParams) { kept.push(clone(get(&params, i))); }
         else { removed.push(clone(get(&params, i))); };
@@ -502,7 +507,7 @@ fn roleKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, owned: 
     };
     sizes = [];
     for s in monoSection(&tail, "sizeparams") {
-        if !isRegionParamName(&s) {
+        if !isRegionParamName(&s) && !isLifetimeParamName(&s) {
             k = monoLookup(&sizeBindings, s); if size(k) = 0 { return []; };
             sizes.push(textAt(&k, 0));
         };
@@ -557,7 +562,8 @@ fn completed(p: FullProgram, named: &HashMap<String, List<Token>>) -> FullProgra
 
 fn tokensHaveRegionOrAllocCall(ts: &List<Token>) -> Bool ~ {
     for t in ts {
-        if !t.quoted && (t.text = "region" || t.text = "blockr") { return true; };
+        if !t.quoted && (t.text = "region" || t.text = "blockr" || t.text = "lifetime" || t.text = "sref" || t.text = "lref") { return true; };
+        if t.quoted && stripLifetimeFromName(&t.text) != t.text { return true; };
         if t.quoted && (t.text.startsWith("@") || (t.text.startsWith("<@") && t.text.contains("Allocator>::"))) { return true; };
     };
     return false;
@@ -570,11 +576,52 @@ fn fnHasRegionOrAllocCall(f: &FullFunction) -> Bool ~ {
     return false;
 };
 
+fn stripLifetimeFromName(s: &String) -> String ~ {
+    n = size(s.bytes);
+    if n < 4 { return clone(s); };
+    pos = 0 - 1;
+    i = 0;
+    while i + 2 < n && pos < 0 [{ affirm i >= 0; affirm pos < n; }] ~ {
+        if get(&s.bytes, i) = toByte(60) && get(&s.bytes, i + 1) = toByte(39) {
+            c2 = toInt(get(&s.bytes, i + 2));
+            if (c2 >= 97 && c2 <= 122) || c2 = 95 { pos = i; };
+        };
+        i = i + 1;
+    };
+    if pos < 0 { return clone(s); };
+    end2 = pos + 2;
+    scanning = true;
+    while end2 < n && scanning [{ affirm end2 >= 0; }] ~ {
+        cb = toInt(get(&s.bytes, end2));
+        if (cb >= 97 && cb <= 122) || (cb >= 65 && cb <= 90) || (cb >= 48 && cb <= 57) || cb = 95 { end2 = end2 + 1; }
+        else { scanning = false; };
+    };
+    if end2 < n && get(&s.bytes, end2) = toByte(62) {
+        head = s.slice(0, pos);
+        tail = s.slice(end2 + 1, n);
+        combined = head.concat(&tail);
+        return stripLifetimeFromName(&combined);
+    };
+    if end2 + 1 < n && get(&s.bytes, end2) = toByte(44) && get(&s.bytes, end2 + 1) = toByte(32) {
+        head = s.slice(0, pos + 1);
+        tail = s.slice(end2 + 2, n);
+        combined = head.concat(&tail);
+        return stripLifetimeFromName(&combined);
+    };
+    return clone(s);
+};
+
 fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
     out = [];
     i = 0;
     while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
-        if wordIs(ts, i, "blockr") {
+        if wordIs(ts, i, "sref") {
+            out.push(word("ref"));
+            i = i + 1;
+        } else if wordIs(ts, i, "lref") && i + 1 < size(ts) {
+            out.push(word("ref"));
+            i = i + 2;
+        } else if wordIs(ts, i, "blockr") {
             innerEnd = typeEnd(ts, i + 1);
             regEnd = regionEnd(ts, innerEnd);
             if innerEnd > i + 1 && regEnd > innerEnd && regEnd <= size(ts) {
@@ -592,7 +639,7 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
                 hasReg = false;
                 nonReg = 0;
                 for k in 0..n {
-                    if wordIs(ts, scan, "region") { hasReg = true; } else { nonReg = nonReg + 1; };
+                    if wordIs(ts, scan, "region") || wordIs(ts, scan, "lifetime") { hasReg = true; } else { nonReg = nonReg + 1; };
                     scan = argEnd(ts, scan);
                 };
                 if hasReg && scan > i + 2 && scan <= size(ts) {
@@ -602,7 +649,7 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
                     p = i + 3;
                     for k in 0..n {
                         end = argEnd(ts, p);
-                        if !wordIs(ts, p, "region") && end > p && end <= size(ts) {
+                        if !wordIs(ts, p, "region") && !wordIs(ts, p, "lifetime") && end > p && end <= size(ts) {
                             out = appendTokens(out, eraseRegionTokens(sliceTokens(ts, p, end)));
                         };
                         p = end;
@@ -622,7 +669,7 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
                 kept = [];
                 for k in 0..c {
                     sn = textAt(ts, i + 2 + k);
-                    if !isRegionParamName(&sn) { kept.push(clone(get(ts, i + 2 + k))); };
+                    if !isRegionParamName(&sn) && !isLifetimeParamName(&sn) { kept.push(clone(get(ts, i + 2 + k))); };
                 };
                 out.push(word("sizeparams")); out.push(intToken(size(kept)));
                 for kt in &kept { out.push(clone(kt)); };
@@ -632,7 +679,9 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
                 i = i + 1;
             };
         } else {
-            out.push(clone(get(ts, i)));
+            tok = clone(get(ts, i));
+            if tok.quoted { tok = Token { quoted: true, text: stripLifetimeFromName(&tok.text) }; };
+            out.push(tok);
             i = i + 1;
         };
     };
@@ -667,7 +716,8 @@ fn eraseRegionCallsInFn(f: FullFunction) -> FullFunction ~ {
     for b in &f.blocks {
         newLines = [];
         for line in &b.lines {
-            l = monoRenameLine(line, [], &renames);
+            el = eraseRegionTokens(line);
+            l = monoRenameLine(&el, [], &renames);
             handled = false;
             if wordIs(&l, 0, "call") && wordIs(&l, 1, "const") && wordIs(&l, 2, "fn") {
                 callee = textAt(&l, 3);
@@ -758,7 +808,7 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
                 keptCount = 0;
                 for k in 0..gc {
                     pn = textAt(ts, 3 + 2 * k);
-                    if !wordIs(ts, 4 + 2 * k, "region") && !isRegionParamName(&pn) {
+                    if !wordIs(ts, 4 + 2 * k, "region") && !isRegionParamName(&pn) && !wordIs(ts, 4 + 2 * k, "lifetime") && !isLifetimeParamName(&pn) {
                         keptPs.push(clone(get(ts, 3 + 2 * k)));
                         keptPs.push(clone(get(ts, 4 + 2 * k)));
                         keptCount = keptCount + 1;
@@ -775,7 +825,11 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
             gens.push(FullRecord { name: clone(g.name), defId: g.defId, tokens: eraseRegionTokens(ts) });
         };
     };
-    return completeInstances(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ..p });
+    gfs = [];
+    for gf in &p.ghostFns {
+        gfs.push(FullRecord { name: stripLifetimeFromName(&gf.name), defId: gf.defId, tokens: eraseRegionTokens(&gf.tokens) });
+    };
+    return completeInstances(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ghostFns: gfs, ..p });
 };
 
 fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {

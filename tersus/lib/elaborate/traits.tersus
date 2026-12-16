@@ -1,5 +1,5 @@
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
-import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isRegionParamName, regionParamBase };
+import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, wireOwnershipRole, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord };
 import elaborate::asyncfn { asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
@@ -10,7 +10,7 @@ import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInf
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, providerHelper };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
-import elaborate::records { NativeFn, childRefs, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName };
+import elaborate::records { NativeFn, childRefs, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, codecLifetime, codecLifetimeAt };
 import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
@@ -479,7 +479,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         mRegScope = ["Self"];
         for ms in &fs.sizes {
             if isRegionParamName(ms) { mRegScope.push(regionParamBase(ms)); }
-            else { mSizeScope.push(clone(ms)); };
+            else if !isLifetimeParamName(ms) { mSizeScope.push(clone(ms)); };
         };
         st = St { typeScope: mTypeScope, sizeScope: mSizeScope, regionScope: mRegScope, ..st };
         st = checkType(st, fs.rty);
@@ -965,6 +965,7 @@ fn argListOf(st: St, id: Int) -> St ~ {
                 AstArg::ArgSize { s: s } => { sz = codecSizeAt(&st.nodes, s); st = codecSize(st, &sz); out.push(st.ty); },
                 AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); st = fromCodec(st, &tyc); out.push(st.ty); },
                 AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); st = codecRegion(st, &rg); out.push(st.ty); },
+                AstArg::ArgLifetime { l: l } => { lt = codecLifetimeAt(&st.nodes, l); st = codecLifetime(st, &lt); out.push(st.ty); },
             };
         };
     };
@@ -1052,7 +1053,7 @@ fn checkTemplateSignature(st: St, name: &String, fs: &FnSig, bounds: &List<Bound
     realRegions = ["ctx", "Self"];
     for s in &fs.sizes {
         if isRegionParamName(s) { realRegions.push(regionParamBase(s)); }
-        else { realSizes.push(clone(s)); };
+        else if !isLifetimeParamName(s) { realSizes.push(clone(s)); };
     };
     isStub = HashSet::contains(&st.defState.traitStubs, name);
     nextInTrait = if isStub { true } else { st.inTrait };
@@ -1234,7 +1235,9 @@ fn sameCodecTypeModParams(a: &Type, aParams: &List<String>, b: &Type, bParams: &
         return an = bn;
     };
     if a is Type::TRef && b is Type::TRef {
-        return sameCodecTypeModParams(Box::unbox((a as Type::TRef).inner), aParams, Box::unbox((b as Type::TRef).inner), bParams);
+        ar = a as Type::TRef; br = b as Type::TRef;
+        if ar.lt != br.lt { return false; };
+        return sameCodecTypeModParams(Box::unbox(ar.inner), aParams, Box::unbox(br.inner), bParams);
     };
     if a is Type::TMutRef && b is Type::TMutRef {
         return sameCodecTypeModParams(Box::unbox((a as Type::TMutRef).inner), aParams, Box::unbox((b as Type::TMutRef).inner), bParams);
@@ -2396,7 +2399,7 @@ fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &Stri
     if !HashMap::contains(&st.fns, &instFn) {
         cParams = [];
         cPtys = [];
-        nReal = size(tm.params) - size(tm.sizes);
+        nReal = size(tm.params) - realSizeCount(&tm.sizes);
         i = 0;
         while i < nReal && i < size(tm.params) && i < size(pts) [{ affirm i >= 0; }] ~ {
             cParams.push(clone(get(tm.params, i)));
@@ -3440,7 +3443,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     calleeLent = false;
     if forwardAt >= 0 {
         if packAt < 0 || packAt >= size(tm.params) || packAt >= size(tm.ptys) { return typeError(st, catStrings(catStrings(clone(name), " has no pack: "), catStrings(clone(st.pack), " is forwarded only to the pack parameter of a variadic function"))); };
-        before = size(tm.params) - size(tm.sizes) - 1;
+        before = size(tm.params) - realSizeCount(&tm.sizes) - 1;
         if forwardAt < before {
             return typeError(st, catStrings(catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(before)), " arguments before its pack, and "), catStrings(clone(st.pack), " comes after ")), catStrings(intText(forwardAt), ": a forwarded pack fills only the pack")));
         };
@@ -3453,7 +3456,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         st = St { forwardRep: repName, ..st };
     };
     if packAt >= 0 {
-        fixed = size(tm.params) - size(tm.sizes) - 1;
+        fixed = size(tm.params) - realSizeCount(&tm.sizes) - 1;
         if size(inferred) < fixed {
             return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes at least "), intText(fixed)), " arguments, got "), intText(size(inferred))));
         };
@@ -3487,8 +3490,8 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     if x.kind != 14 { return typeError(st, catStrings(clone(name), " is not a function")); };
     pts = argsOfFn(&x);
     result = nth(&x.args, size(x.args) - 1);
-    if size(pts) - size(tm.sizes) != size(inferred) {
-        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - size(tm.sizes))), " arguments, got "), intText(size(inferred))));
+    if size(pts) - realSizeCount(&tm.sizes) != size(inferred) {
+        return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(name), " takes "), intText(size(pts) - realSizeCount(&tm.sizes))), " arguments, got "), intText(size(inferred))));
     };
     st = wrapFnArgs(st, &tm, &pts, inferred);
     if st.status != 0 { return st; };
@@ -4154,7 +4157,7 @@ fn templateSizeArguments(st: St, name: &String, tm: &Template, sizeVars: &List<I
     i = 0;
     while i < size(tm.sizes) && i < size(sizeVars) [{ affirm i >= 0; }] ~ {
         sizeName = clone(get(tm.sizes, i));
-        if !isRegionParamName(&sizeName) {
+        if !isRegionParamName(&sizeName) && !isLifetimeParamName(&sizeName) {
             sz = resolve(st, get(sizeVars, i));
             st = sizeArgument(st, name, &sizeName, sz);
             if st.status != 0 { return st; };
@@ -4929,6 +4932,7 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
         a = get(args, i);
         if isSize(st, p) != isSize(st, a) { return St { ok: false, ..st }; };
         if isRegion(st, p) != isRegion(st, a) { return St { ok: false, ..st }; };
+        if isLifetime(st, p) != isLifetime(st, a) { return St { ok: false, ..st }; };
         if isSize(st, p) {
             px = tyAt(st, p);
             if px.kind = 22 {
@@ -4943,6 +4947,14 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
                 sizeNames = concatFront([catStrings("@", clone(px.name))], sizeNames);
                 sizeVals = concatInts([a], sizeVals);
             } else if !rawSame(st, p, a) {
+                return St { ok: false, ..st };
+            };
+        } else if isLifetime(st, p) {
+            px = tyAt(st, p);
+            if px.kind = 42 {
+                sizeNames = concatFront([clone(px.name)], sizeNames);
+                sizeVals = concatInts([a], sizeVals);
+            } else if px.kind != 43 && !rawSame(st, p, a) {
                 return St { ok: false, ..st };
             };
         } else {
@@ -5056,6 +5068,7 @@ fn parameterOk(st: St, tname: &String, t: Int) -> St ~ {
     st = zonk(st, t);
     x = tyAt(st, st.ty);
     if x.kind = 12 { return St { ok: true, ..st }; };
+    if x.kind = 10 && (protocolIs(&st, "Copy", tname) || protocolIs(&st, "Clone", tname)) { return St { ok: true, ..st }; };
     if protocolIs(&st, "Clone", tname) && (isListTy(st, st.ty) || isBoxTy(st, st.ty)) { return parameterOk(st, tname, nth(&x.args, 0)); };
     if x.kind = 6 { return parameterOk(st, tname, nth(&x.args, 0)); };
     if x.kind = 17 {
@@ -5525,7 +5538,7 @@ fn checkTraitEffects(st: St, here: &String, fname: &String, fs: &FnSig, d: &Defi
 // missing, and st.names the wrappers' parameter lists are made from
 fn realSizeCount(ss: &List<String>) -> Int ~ {
     n = 0;
-    for s in ss { if !isRegionParamName(s) { n = n + 1; }; };
+    for s in ss { if !isRegionParamName(s) && !isLifetimeParamName(s) { n = n + 1; }; };
     return n;
 };
 

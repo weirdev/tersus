@@ -708,3 +708,17 @@ how much footprint inference to expose, finer origin relationships for aggregate
 fields, and which shared-mutation library to build first. The safety contract,
 explicit distinction from value views and versioned proof semantics constrain
 those choices.
+
+---
+
+## `'static` Lifetimes and Borrowed Fat-Pointer Views
+
+Shared references and borrowed view structs support a 2-state compile-time lifetime (`'static` vs scoped `'_`, parameterized with `<'a>`):
+
+- **Syntax:** `&'static T`, `&'a T`, `struct Slice<'a, T>`, `struct Str<'a>`. Omitting a leading lifetime argument at use sites (`Str`, `Slice<T>`) defaults to scoped `'_` (never `'static`). Update references (`&mut T`) do not take explicit lifetimes.
+- **Erasure and layout:** Lifetimes and borrowed ghost blocks (`&'a Block<T>`) are erased before codegen, so `Slice<'a, T>` and `Str<'a>` compile to a single monomorphic 16-byte `{ ptr, i64 }` fat pointer shared by `'static` and scoped values.
+- **Soundness rules:**
+  - **Variance:** `&'static T` and structurally covariant read-only view structs (whose fields use `'a` only in covariant shared-reference / covariant-view positions) may shorten to scoped `'_` at top-level value positions. `&mut T`, containers (`List`, `Box`, `BoxSlice`, `HashMap`, `HashSet`), function types (`fn(&'a T) -> ...`), and any struct with invariant/contravariant uses of `'a` remain strictly invariant.
+  - **Interior mutability:** `&'static T` is refused for types with interior mutability (`Atomic*` and structs transitively containing them).
+  - **Escape and `from`:** Returning `&'static T` or a `'static`-only view needs no `from` clause and may escape across `Thread::spawn`; scoped by-value reference-holding parameters may be named in `from` clauses (`fn sub(self: &Self, ...) -> Slice<'a, T> from self`).
+- **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: Int, pub end: Int }` with `struct Str<'a> { pub bytes: Slice<'a, Byte> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.

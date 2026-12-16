@@ -1,8 +1,8 @@
 import std::core::types { Option };
 import data::ast::ast { AstBody, AstExpression, AstName, AstNode, AstProof, AstSignature, AstTraitRef, AstValue };
-import data::codec::codec { GenericArg, Region, Size, Type, isRegionParamName };
+import data::codec::codec { GenericArg, Region, Size, Type, isRegionParamName, Lifetime, isLifetimeParamName };
 import data::reader::reader { nameValue, nodeKind, nodeRefs };
-import elaborate::state { St, TE, TraitSuper, Ty, addTy, activeContextRegion, arrayTy, boxTy, cellPermTy, fnContractSuffix, fnTy, fnTyWithContract, listTy, namedTy, noGeneric, notModelled, nth, rKind, rLocal, rParam, rSystem, rawCellTy, simpleTy, sizeConst, tupleTy, wordTy, wrapTy };
+import elaborate::state { St, TE, TraitSuper, Ty, addTy, activeContextRegion, arrayTy, boxTy, cellPermTy, fnContractSuffix, fnTy, fnTyWithContract, isLifetime, lParam, lScoped, lStatic, listTy, namedTy, noGeneric, notModelled, nth, rKind, rLocal, rParam, rSystem, rawCellTy, simpleTy, sizeConst, tupleTy, wordTy, wrapTy };
 
 // The elements of a list record of an arena, in order
 fn listItems(nodes: &List<AstNode>, start: Int) -> List<Int> ~ {
@@ -61,10 +61,25 @@ fn codecSizeAt(nodes: &List<AstNode>, id: Int) -> Size ~ {
     return Size::SAny;
 };
 
+fn codecLifetimeAt(nodes: &List<AstNode>, id: Int) -> Lifetime ~ {
+    node = nodeIn(nodes, id);
+    if node is AstNode::Lifetime { return clone((node as AstNode::Lifetime).value); };
+    return Lifetime::LScoped;
+};
+
 fn codecRegionAt(nodes: &List<AstNode>, id: Int) -> Region ~ {
     node = nodeIn(nodes, id);
     if node is AstNode::Region { return clone((node as AstNode::Region).value); };
     return Region::RSystem;
+};
+
+fn codecLifetime(st: St, lt: &Lifetime) -> St ~ {
+    match lt {
+        Lifetime::LScoped => { return lScoped(st); },
+        Lifetime::LStatic => { return lStatic(st); },
+        Lifetime::LParam { name: name } => { return lParam(st, clone(name)); },
+        Lifetime::LVar { n: n } => { return addTy(st, Ty { kind: 43, name: "", args: [], n: n, flag: false, sizes: [], types: [] }); },
+    };
 };
 
 fn codecRegion(st: St, r: &Region) -> St ~ {
@@ -151,6 +166,10 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
                         st = codecRegion(st, rgv);
                         args.push(st.ty);
                     },
+                    GenericArg::LifetimeArg { lt: ltv } => {
+                        st = codecLifetime(st, ltv);
+                        args.push(st.ty);
+                    },
                     GenericArg::TypeArg { ty: av } => {
                         st = fromCodec(st, av);
                         args.push(st.ty);
@@ -165,6 +184,31 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
             };
             if base = "Box" && size(&args) = 1 && !HashMap::contains(&st.generics, base) {
                 return boxTy(st, get(&args, 0));
+            };
+            if HashMap::contains(&st.generics, base) {
+                gParams0 = HashMap::lookup(&st.generics, base, noGeneric()).params;
+                leadLt = 0;
+                scanningLt = true;
+                while leadLt < size(gParams0) && scanningLt [{ affirm leadLt >= 0; }] ~ {
+                    if isLifetimeParamName(get(&gParams0, leadLt)) { leadLt = leadLt + 1; }
+                    else { scanningLt = false; };
+                };
+                needsLt = false;
+                if leadLt > 0 {
+                    if size(args) = 0 { needsLt = true; }
+                    else if !isLifetime(&st, get(args, 0)) { needsLt = true; };
+                };
+                if needsLt {
+                    prefixed = [];
+                    li = 0;
+                    while li < leadLt [{ affirm li >= 0; }] shrinks leadLt - li {
+                        st = lScoped(st);
+                        prefixed.push(st.ty);
+                        li = li + 1;
+                    };
+                    for a in &args { prefixed.push(a); };
+                    args = prefixed;
+                };
             };
             // Fill any omitted trailing region parameter(s) from the active context region
             if HashMap::contains(&st.generics, base) {
@@ -195,7 +239,13 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
             return addTy(st, Ty { kind: 13, name: "", args: [st.ty], n: 0, flag: false, sizes: clone(sizes), types: clone(types) });
         },
         Type::TParam { name: name, kind: kind } => { return addTy(st, Ty { kind: 12, name: clone(name), args: [], n: 0, flag: false, sizes: [], types: [] }); },
-        Type::TRef { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 10, st.ty); },
+        Type::TRef { inner: e, lt: lt } => {
+            st = fromCodec(st, &*e);
+            inner = st.ty;
+            if lt is Lifetime::LScoped { return wrapTy(st, 10, inner); };
+            st = codecLifetime(st, lt);
+            return addTy(st, Ty { kind: 10, name: "", args: [inner, st.ty], n: 0, flag: false, sizes: [], types: [] });
+        },
         Type::TMutRef { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 11, st.ty); },
         Type::TAddr { inner: e } => { st = fromCodec(st, &*e); return wrapTy(st, 7, st.ty); },
         Type::TBlock { inner: e, region: rg } => {
@@ -217,6 +267,7 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
                 match arg {
                     GenericArg::SizeArg { sz: sz } => { st = codecSize(st, sz); allArgs.push(st.ty); },
                     GenericArg::RegionArg { rg: rg } => { st = codecRegion(st, rg); allArgs.push(st.ty); },
+                    GenericArg::LifetimeArg { lt: lt } => { st = codecLifetime(st, lt); allArgs.push(st.ty); },
                     GenericArg::TypeArg { ty: ty } => { st = fromCodec(st, ty); allArgs.push(st.ty); },
                 };
             };
@@ -224,6 +275,7 @@ fn fromCodec(st: St, t: &Type) -> St ~ {
                 match arg {
                     GenericArg::SizeArg { sz: sz } => { st = codecSize(st, sz); allArgs.push(st.ty); },
                     GenericArg::RegionArg { rg: rg } => { st = codecRegion(st, rg); allArgs.push(st.ty); },
+                    GenericArg::LifetimeArg { lt: lt } => { st = codecLifetime(st, lt); allArgs.push(st.ty); },
                     GenericArg::TypeArg { ty: ty } => { st = fromCodec(st, ty); allArgs.push(st.ty); },
                 };
             };

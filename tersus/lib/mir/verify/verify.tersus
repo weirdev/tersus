@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey };
+import data::codec::codec { GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
@@ -466,6 +466,8 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
                     if ws != asz && !(ws is Size::SParam || asz is Size::SParam) { ok = false; };
                 } else if wa is GenericArg::RegionArg && aa is GenericArg::RegionArg {
                     if (wa as GenericArg::RegionArg).rg != (aa as GenericArg::RegionArg).rg { ok = false; };
+                } else if wa is GenericArg::LifetimeArg && aa is GenericArg::LifetimeArg {
+                    if (wa as GenericArg::LifetimeArg).lt != (aa as GenericArg::LifetimeArg).lt { ok = false; };
                 } else if wa is GenericArg::TypeArg && aa is GenericArg::TypeArg {
                     wt = (wa as GenericArg::TypeArg).ty;
                     at = (aa as GenericArg::TypeArg).ty;
@@ -519,7 +521,7 @@ fn functionTypeOf(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Type
             mutable = false;
             for b in f.mutBorrowed { if b = pid { mutable = true; }; };
             if mutable { ty = Type::TMutRef { inner: Box::new(ty) }; }
-            else { ty = Type::TRef { inner: Box::new(ty) }; };
+            else { ty = Type::TRef { inner: Box::new(ty), lt: Lifetime::LScoped }; };
         };
         args.push(ty);
     };
@@ -926,7 +928,7 @@ fn pointerWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap
         if !(d is Type::TAddr) { out.push("the result is ".concat(renderType(d)).concat(", not an address")); };
         return out;
     };
-    if op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrTake {
+    if op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrTake {
         if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concat(" operands")); };
         out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 2);
         for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
@@ -937,7 +939,7 @@ fn pointerWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap
         ot = operandTy(p, funcs, f, locals, argAt(args, 0));
         if !ot.ok || !(ot.ty is Type::TAddr) { return one(renderOperand(p, f, locals, argAt(args, 0)).concat(" is not an address")); };
         elem = Box::unbox((ot.ty as Type::TAddr).inner);
-        wantRef = Type::TRef { inner: Box::new(clone(elem)) };
+        wantRef = Type::TRef { inner: Box::new(clone(elem)), lt: Lifetime::LScoped };
         if !sub(p, d, &wantRef) { out = one("the result is ".concat(renderType(&wantRef)).concat(", not ").concat(renderType(d))); };
         for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
         return out;
@@ -1258,7 +1260,7 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         if d is Type::TAddr { return []; };
         return one("the result is ".concat(renderType(d)).concat(", not an address"));
     };
-    if op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrFillRaw || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree {
+    if op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrFillRaw || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree {
         return pointerWhy(p, funcs, f, locals, d, op, args);
     };
     if op is MirIntrinsic::UninitEmpty || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake {
@@ -1923,7 +1925,7 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
             r = Type::TArray { elem: Box::new(substSizes(p, Box::unbox(e), names, sizes)), size: ns };
         },
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
-        Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
+        Type::TRef { inner: e, lt: lt } => { r = Type::TRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)), lt: clone(lt) }; },
         Type::TMutRef { inner: e } => { r = Type::TMutRef { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
         Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)), region: clone(rg) }; },
         Type::TUninit { inner: e } => { r = Type::TUninit { inner: Box::new(substSizes(p, Box::unbox(e), names, sizes)) }; },
@@ -1962,6 +1964,7 @@ fn substSizes(p: &Program, t: &Type, names: &List<String>, sizes: &List<Size>) -
                         newArgs.push(GenericArg::SizeArg { sz: ns });
                     },
                     GenericArg::RegionArg { rg: rg } => { newArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
+                    GenericArg::LifetimeArg { lt: lt } => { newArgs.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
                 };
             };
             r = Type::TNamed { defId: defId, base: clone(base), args: newArgs };
