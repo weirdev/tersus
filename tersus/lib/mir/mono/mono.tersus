@@ -1,11 +1,11 @@
 import std::core::types { Option };
-import data::codec::codec { Token, isRegionParamName };
+import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta };
 import data::defs::defs { defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssoc, normalizeRecordAssoc };
 import mir::full as full;
-import mir::mono::tokens { MonoBinding, monoLookup, monoBind };
-import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWith, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind };
+import mir::mono::tokens { MonoBinding, monoLookup, monoBind, monoStripLifetimesOnly };
+import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWith, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind };
 import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoCompleteWithDefs, monoFilterTypes };
 
 struct MonoInstance { pub key: MonoKey, pub function: FullFunction };
@@ -160,7 +160,7 @@ fn monoRoleKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, own
     regKinds = [];
     hasNonSysReg = false;
     for s in monoSection(target.header, "sizeparams") {
-        if !isRegionParamName(&s) {
+        if !isRegionParamName(&s) && !isLifetimeParamName(&s) {
             k = monoLookup(sbs, s); if size(k) = 0 { return []; }; sizes.push(full::tokens::textAt(k, 0));
         } else {
             rt = monoLookup(bs, &s);
@@ -425,6 +425,61 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
     return FullProgram { entry: entry2, functions: fns2, ..program };
 };
 
+fn monoQuotedHasLifetime(s: &String) -> Bool ~ {
+    return s.contains("<'") && (s.contains("'_") || s.contains("'static") || s.contains("'a") || s.contains("'b") || s.contains("'c") || s.contains("'d") || s.contains("'e") || s.contains("'l") || s.contains("'s"));
+};
+
+fn monoTokensHaveLifetime(ts: &List<Token>) -> Bool ~ {
+    for tk in ts {
+        if !tk.quoted && (tk.text = "sref" || tk.text = "lref" || tk.text = "lifetime" || tk.text = "lparam") { return true; };
+        if tk.quoted && monoQuotedHasLifetime(&tk.text) { return true; };
+    };
+    return false;
+};
+
+fn monoFnHasLifetime(f: &FullFunction) -> Bool ~ {
+    for sp in monoSection(&f.header, "sizeparams") {
+        if isLifetimeParamName(&sp) { return true; };
+    };
+    if monoTokensHaveLifetime(&f.header) { return true; };
+    for d in &f.locals { if monoTokensHaveLifetime(&d.tokens) { return true; }; };
+    for b in &f.blocks {
+        for ln in &b.lines {
+            if monoTokensHaveLifetime(ln) { return true; };
+        };
+    };
+    return false;
+};
+
+fn monoStripFnLifetimes(f: FullFunction) -> FullFunction ~ {
+    if !monoFnHasLifetime(&f) { return f; };
+    header = monoStripLifetimesOnly(&f.header);
+    locals = [];
+    for d in &f.locals {
+        locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: monoStripLifetimesOnly(&d.tokens) });
+    };
+    blocks = [];
+    for b in &f.blocks {
+        newLines = [];
+        for ln in &b.lines { newLines.push(monoStripLifetimesOnly(ln)); };
+        blocks.push(FullBlock { id: b.id, lines: newLines });
+    };
+    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
+};
+
+fn monoStripProgramLifetimes(p: FullProgram) -> FullProgram ~ {
+    anyLt = monoFnHasLifetime(&p.entry);
+    if !anyLt {
+        for f in &p.functions { if monoFnHasLifetime(f) { anyLt = true; }; };
+    };
+    if !anyLt { return p; };
+    entry = monoStripFnLifetimes(p.entry);
+    fns = [];
+    for f in &p.functions { fns.push(monoStripFnLifetimes(clone(f))); };
+    return FullProgram { entry: entry, functions: fns, ..p };
+};
+
+
 fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
     if size(&program.assocTypes) = 0 { return program; };
     assoc = clone(program.assocTypes);
@@ -439,7 +494,7 @@ fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
 fn monomorphize(program: FullProgram) -> MonoResult ~ {
     anyGeneric = false;
     for f in &program.functions { if monoGeneric(f) { anyGeneric = true; }; };
-    if !anyGeneric { return MonoResult { ok: true, error: "", program: normalizeProgramAssoc(program) }; };
+    if !anyGeneric { return MonoResult { ok: true, error: "", program: monoStripProgramLifetimes(normalizeProgramAssoc(program)) }; };
     program = clearFunctionMetadata(program);
     program = monoLiftFreeRegions(program);
     originalNamed = monoProgramNamed(program, true);
@@ -541,10 +596,39 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         monoItems.push(MonoInstance { key: clone(inst.key), function: FullFunction { defId: did, meta: fm, ..clone(inst.function) } });
     };
     finalFns = monoFinalFunctions(plain, &monoItems);
-    finalAcc = monoNamedAddFnLocals(&rewritten.entry, monoNamedEmpty());
-    for f in &finalFns { finalAcc = monoNamedAddFnLocals(f, finalAcc); };
-    finalAcc = monoNamedAddFnReturn(&rewritten.entry, finalAcc);
-    for f in &finalFns { finalAcc = monoNamedAddFnReturn(f, finalAcc); };
+    finalAcc = monoNamedEmpty();
+    if monoFnHasLifetime(&rewritten.entry) {
+        for d in &rewritten.entry.locals {
+            st = monoStripLifetimesOnly(&d.tokens);
+            finalAcc = monoNamedTypesInto(&st, finalAcc);
+        };
+    } else {
+        finalAcc = monoNamedAddFnLocals(&rewritten.entry, finalAcc);
+    };
+    for f in &finalFns {
+        if monoFnHasLifetime(f) {
+            for d in &f.locals {
+                st = monoStripLifetimesOnly(&d.tokens);
+                finalAcc = monoNamedTypesInto(&st, finalAcc);
+            };
+        } else {
+            finalAcc = monoNamedAddFnLocals(f, finalAcc);
+        };
+    };
+    if monoFnHasLifetime(&rewritten.entry) {
+        re0 = monoReturn(&rewritten.entry); ret = monoStripLifetimesOnly(&re0);
+        finalAcc = monoNamedTypesInto(&ret, finalAcc);
+    } else {
+        finalAcc = monoNamedAddFnReturn(&rewritten.entry, finalAcc);
+    };
+    for f in &finalFns {
+        if monoFnHasLifetime(f) {
+            r0 = monoReturn(f); rt = monoStripLifetimesOnly(&r0);
+            finalAcc = monoNamedTypesInto(&rt, finalAcc);
+        } else {
+            finalAcc = monoNamedAddFnReturn(f, finalAcc);
+        };
+    };
     finalAcc = monoNamedAddTypes(&rewritten.types, finalAcc);
     finalCompleted = monoCompleteWithDefs(finalAcc, &erasedGenerics, &genericMap, &erasedTypes, defs);
     finalTypes = monoFilterTypes(&finalCompleted.types, &origNamedMap);
@@ -555,7 +639,7 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     };
     finalOwnership = monoEnsureRegionOwnership(clone(rewritten.ownership), &finalTypes);
     if size(done.error.bytes) > 0 { return MonoResult { ok: false, error: done.error, program: rewritten }; };
-    outProg = FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten };
+    outProg = monoStripProgramLifetimes(FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten });
     return MonoResult { ok: true, error: "", program: normalizeProgramAssoc(outProg) };
 };
 

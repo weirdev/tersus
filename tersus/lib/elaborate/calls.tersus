@@ -1,13 +1,13 @@
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue, AstValues };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
-import data::codec::codec { IntKind, catStrings, isRegionParamName, intKindName, intKindMinDecimal, intKindMaxDecimal, decimalInIntKindRange };
+import data::codec::codec { IntKind, catStrings, isRegionParamName, intKindName, intKindMinDecimal, intKindMaxDecimal, decimalInIntKindRange, isLifetimeParamName };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinSchemeType, schemeType, substitute };
 import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, isBoxTy, isListTy, splitVariantName, unrefOf };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
 import elaborate::traits { boxedNamedThunk, boxedOnceAdapter, boxedTemplateThunk, implFunctionName, isFnTrait };
-import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData };
-import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, wordNameOfTy, zonk };
+import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData, codecLifetime };
+import elaborate::state { GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, argAt, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, render, resolve, sameTy, simpleTy, tyAt, typeError, unify, withTy, wordName, wordNameOfTy, zonk, beginTry, endTry, freshLifetime, isLifetime, isStaticRefTy, undoTry, unifyArg };
 
 struct BoundCallInfo {
     pub param: String,
@@ -208,6 +208,10 @@ fn ctorArgTypes(st: St, args: Int) -> St ~ {
                     rg = nodeIn(&st.nodes, r);
                     if rg is AstNode::Region { rgv = (rg as AstNode::Region).value; st = codecRegion(st, &rgv); ids.push(st.ty); };
                 },
+                AstArg::ArgLifetime { l: l } => {
+                    lt = nodeIn(&st.nodes, l);
+                    if lt is AstNode::Lifetime { ltv = (lt as AstNode::Lifetime).value; st = codecLifetime(st, &ltv); ids.push(st.ty); };
+                },
             };
         };
     };
@@ -375,7 +379,7 @@ fn checkArgument(st: St, name: &String, i: Int, pt: Int, at: Int) -> St ~ {
 fn instantiateGenerics(st: St, sizeNames: &List<String>, typeNames: &List<String>, t: Int) -> St ~ {
     sizes = [];
     for n in sizeNames {
-        if isRegionParamName(n) { st = freshRegion(st); } else { st = freshSize(st); };
+        if isRegionParamName(n) { st = freshRegion(st); } else if isLifetimeParamName(n) { st = freshLifetime(st); } else { st = freshSize(st); };
         sizes.push(st.ty);
     };
     types = [];
@@ -589,6 +593,66 @@ fn boxedThunkFits(st: &St, thunk: &String, capture: Int, wanted: Int, mode: Int)
     };
     for i in 0..size(signature.args) {
         if !sameTy(st, nth(&actual.args, i + 1), nth(&signature.args, i)) { return false; };
+    };
+    return true;
+};
+
+fn mentionsLifetimeParam(st: &St, t: Int, ltName: &String, depth: Int) -> Bool ~ {
+    if depth > 16 || t < 0 { return true; };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = 42 { return x.name = *ltName; };
+    for a in &x.args {
+        if mentionsLifetimeParam(st, a, ltName, depth + 1) { return true; };
+    };
+    return false;
+};
+
+// A type is structurally covariant in lifetime parameter `ltName` only when every occurrence of `ltName`
+// sits in read-only shared-reference or verified-covariant view positions (never under &mut, fn, closures,
+// or mutable/invariant containers such as List, Array, Box, or non-leading generic arguments).
+fn tyCovariantInLt(st: &St, t: Int, ltName: &String, depth: Int) -> Bool ~ {
+    if depth > 16 || t < 0 { return false; };
+    if !mentionsLifetimeParam(st, t, ltName, 0) { return true; };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = 10 {
+        if size(&x.args) = 0 { return false; };
+        return tyCovariantInLt(st, nth(&x.args, 0), ltName, depth + 1);
+    };
+    if x.kind = 17 {
+        for a in &x.args {
+            if !tyCovariantInLt(st, a, ltName, depth + 1) { return false; };
+        };
+        return true;
+    };
+    if x.kind = 4 {
+        if size(&x.args) = 0 { return true; };
+        for i in 1..size(&x.args) {
+            if mentionsLifetimeParam(st, get(&x.args, i), ltName, 0) { return false; };
+        };
+        if mentionsLifetimeParam(st, nth(&x.args, 0), ltName, 0) {
+            return namedCovariantInFirstLifetime(st, &x.name, depth + 1);
+        };
+        return true;
+    };
+    return false;
+};
+
+fn namedCovariantInFirstLifetime(st: &St, baseName: &String, depth: Int) -> Bool ~ {
+    if depth > 16 || !HashMap::contains(&st.generics, baseName) { return false; };
+    g = clone(*HashMap::lookupRef(&st.generics, baseName));
+    if size(&g.params) = 0 { return false; };
+    ltName = clone(get(&g.params, 0));
+    if !isLifetimeParamName(&ltName) { return false; };
+    if g.isEnum {
+        for vfts in &g.variantFieldTypes {
+            for ft in vfts {
+                if !tyCovariantInLt(st, ft, &ltName, depth + 1) { return false; };
+            };
+        };
+        return true;
+    };
+    for ft in &g.types {
+        if !tyCovariantInLt(st, ft, &ltName, depth + 1) { return false; };
     };
     return true;
 };
@@ -832,6 +896,36 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
                 nm = intKindName(tk);
                 return fail(st, catStrings(catStrings(catStrings(catStrings(catStrings("Type error: a list of ", nm), " is written with numbers from "), intKindMinDecimal(tk)), " to "), intKindMaxDecimal(tk)));
             };
+        };
+    };
+    // Covariant lifetime shortening ('static -> scoped) ONLY at top-level value positions (never under &mut or containers).
+    if wx.kind = 10 && ax.kind = 10 && !isStaticRefTy(&st, w) && isStaticRefTy(&st, a) {
+        savedNext = st.next;
+        st = beginTry(st);
+        prev = st.ignoreRegions;
+        st = unify(St { ignoreRegions: true, ..st }, nth(&wx.args, 0), nth(&ax.args, 0));
+        st = St { ignoreRegions: prev, ..st };
+        if st.ok { st = endTry(st); return St { te: withResultType(&st, &arg, w), ..st }; };
+        st = undoTry(st, savedNext);
+    };
+    if wx.kind = 4 && ax.kind = 4 && wx.name = ax.name && size(&wx.args) = size(&ax.args) && size(&wx.args) > 0 && isLifetime(&st, nth(&wx.args, 0)) && isLifetime(&st, nth(&ax.args, 0)) {
+        wl = kindOf(&st, resolve(&st, nth(&wx.args, 0)));
+        al = kindOf(&st, resolve(&st, nth(&ax.args, 0)));
+        if wl = 40 && al = 41 && namedCovariantInFirstLifetime(&st, &wx.name, 0) {
+            savedNext = st.next;
+            st = beginTry(st);
+            okRest = true;
+            ci = 1;
+            while ci < size(&wx.args) && okRest [{ affirm ci >= 1; }] ~ {
+                st = unifyArg(st, get(&wx.args, ci), get(&ax.args, ci));
+                if !st.ok { okRest = false; };
+                ci = ci + 1;
+            };
+            if okRest {
+                st = endTry(st);
+                return St { te: withResultType(&st, &arg, w), ..st };
+            };
+            st = undoTry(st, savedNext);
         };
     };
     return St { te: arg, ..st };

@@ -4,7 +4,7 @@ import data::ast::ast {
     AstProof, AstProofs, AstRule, AstScheme, AstTypes, AstValidation, AstValidations, AstValue
 };
 import std::core::types { Option };
-import data::codec::codec { GenericArg, ParamKind, Region, Type, WordKind, IntKind, wordKindFromSpec, wordKindToType, intKindToType, intKindName, catStrings, wordSpecName };
+import data::codec::codec { GenericArg, ParamKind, Region, Type, WordKind, IntKind, wordKindFromSpec, wordKindToType, intKindToType, intKindName, catStrings, wordSpecName, Lifetime };
 
 // The compiler's builtin registry and `tersus-ast 1 builtins` table builder.
 // Produces the exact canonical `AstProgram` consumed by elaboration, lowering, and `frontend-seed builtins`.
@@ -250,7 +250,7 @@ fn btU() -> Type ~ { return btParam("U"); };
 fn btList(elem: Type) -> Type ~ { return Type::TNamed { defId: 0 - 1, base: "$lang_list", args: [GenericArg::TypeArg { ty: elem }] }; };
 fn btRawCell(elem: Type) -> Type ~ { return Type::TNamed { defId: 0 - 1, base: "$lang_raw_cell", args: [GenericArg::TypeArg { ty: elem }] }; };
 fn btCellPerm(elem: Type) -> Type ~ { return Type::TNamed { defId: 0 - 1, base: "$lang_cell_perm", args: [GenericArg::TypeArg { ty: elem }] }; };
-fn btRef(inner: Type) -> Type ~ { return Type::TRef { inner: Box::new(inner) }; };
+fn btRef(inner: Type) -> Type ~ { return Type::TRef { inner: Box::new(inner), lt: Lifetime::LScoped }; };
 fn btMutRef(inner: Type) -> Type ~ { return Type::TMutRef { inner: Box::new(inner) }; };
 fn btAddr(inner: Type) -> Type ~ { return Type::TAddr { inner: Box::new(inner) }; };
 fn btBlock(inner: Type) -> Type ~ { return Type::TBlock { inner: Box::new(inner), region: Region::RParam { name: "$b" } }; };
@@ -335,6 +335,8 @@ fn pDeref(x: BtProof) -> BtProof ~ { return pApp1(pSym(primB(AstPrim::DerefOf), 
 fn pAddrToInt(x: BtProof) -> BtProof ~ { return pApp1(pSym(primB(AstPrim::AddrToInt), ["p"]), x); };
 fn pAddrCast(x: BtProof) -> BtProof ~ { return pApp1(pSym(primB(AstPrim::AddrCast), ["p"]), x); };
 fn pAddrOffset(p: BtProof, i: BtProof) -> BtProof ~ { return pApp2(pSym(primB(AstPrim::AddrOffset), ["p", "i"]), p, i); };
+fn pAddrBase(p: BtProof) -> BtProof ~ { return pApp1(pSym(primB(AstPrim::AddrBase), ["p"]), p); };
+fn pAddrIdx(p: BtProof) -> BtProof ~ { return pApp1(pSym(primB(AstPrim::AddrIdx), ["p"]), p); };
 fn pBlockSplitLo(b: BtProof, i: BtProof) -> BtProof ~ { return pApp2(pSym(primB(AstPrim::BlockSplitLo), ["b", "i"]), b, i); };
 fn vAssert(p: BtProof) -> BtVal ~ { return BtVal::Assert { p: p }; };
 fn vCheck(p: BtProof) -> BtVal ~ { return BtVal::CheckRel { p: p }; };
@@ -410,10 +412,13 @@ fn cAddrFromInt() -> BtContract ~ {
     return BtContract { ins: [], outs: [pEq(pAddrToInt(pA("return")), pA("n"))] };
 };
 fn cAddrAlloc() -> BtContract ~ {
-    return BtContract { ins: [vAssert(pGe(pA("n"), pI(0)))], outs: [] };
+    return BtContract { ins: [vAssert(pGe(pA("n"), pI(0)))], outs: [pEq(pAddrBase(pA("return")), pA("return")), pEq(pAddrIdx(pA("return")), pI(0))] };
 };
 fn cBlockNew() -> BtContract ~ {
     return BtContract { ins: [], outs: newBlockProofs(pA("p"), pA("n")) };
+};
+fn cAddrOffset() -> BtContract ~ {
+    return BtContract { ins: [], outs: [pEq(pAddrBase(pA("return")), pAddrBase(pA("p"))), pEq(pAddrIdx(pA("return")), pPlus(pAddrIdx(pA("p")), pA("i")))] };
 };
 fn cAddrGet() -> BtContract ~ {
     ins = slotOfVals("b"); ins.push(vAssert(pEq(pFilled(pA("b"), pA("i")), pBool(true))));
@@ -451,6 +456,11 @@ fn cBlockDiscardEmpty() -> BtContract ~ {
     ins.push(vAssert(pEq(pCap(pA("b")), pI(0))));
     ins.push(vAssert(pEq(pCount(pA("b")), pI(0))));
     return BtContract { ins: ins, outs: [pEq(pA("return"), pI(0))] };
+};
+fn cAddrGetAt() -> BtContract ~ {
+    idx = pPlus(pAddrIdx(pA("p")), pA("i"));
+    ins = [vAssert(pEq(pAddrBase(pA("p")), pBase(pA("b")))), vAssert(pGe(pAddrIdx(pA("p")), pI(0))), vAssert(pGe(pA("i"), pI(0))), vAssert(pLt(clone(idx), pCap(pA("b")))), vAssert(pEq(pFilled(pA("b"), clone(idx)), pBool(true))), vAssert(pGt(pFrac(pA("b")), pI(0)))];
+    return BtContract { ins: ins, outs: [pEq(pA("return"), pAt(pA("b"), idx))] };
 };
 fn cAddrTake() -> BtContract ~ {
     ins = slotOfVals("b"); ins.push(vAssert(pEq(pFilled(pA("b"), pA("i")), pBool(true))));
@@ -521,7 +531,7 @@ fn cAddrResize() -> BtContract ~ {
     ins = [vAssert(pEq(pBase(pA("b")), pA("p"))), vAssert(pGe(pA("n"), pI(0)))];
     ins = appendVals(ins, isWholeVals("b"));
     ins.push(vAssert(pIndexIn("j", pA("n"), pCap(pA("b")), pEq(pFilled(pA("b"), pB("j")), pBool(false)))));
-    return BtContract { ins: ins, outs: [] };
+    return BtContract { ins: ins, outs: [pEq(pAddrBase(pA("return")), pA("return")), pEq(pAddrIdx(pA("return")), pI(0))] };
 };
 fn cBlockResized() -> BtContract ~ {
     gs = [pGe(pB("j"), pI(0)), pLt(pB("j"), pA("n")), pLt(pB("j"), pCap(pA("b")))];
@@ -745,14 +755,17 @@ fn arrayIoLangEntries() -> List<BtEntry> ~ {
 
 fn addrBlockEntries() -> List<BtEntry> ~ {
     out = [];
-    out.push(mkEntry(primB(AstPrim::AddrNull), [sf("pointer", "Addr::null"), sf("ghost", "Addr::null")], [], fnScheme([], btAddr(btT())), noContract()));
-    out.push(mkEntry(primB(AstPrim::AddrOffset), [sf("pointer", "Addr::offset"), sf("ghost", "Addr::offset")], ["p", "i"], fnScheme([btAddr(btT()), Type::TInt], btAddr(btT())), noContract()));
+    out.push(mkEntry(primB(AstPrim::AddrNull), [sf("pointer", "Addr::null"), sf("ghost", "Addr::null")], [], fnScheme([], btAddr(btT())), BtContract { ins: [], outs: [pEq(pAddrBase(pA("return")), pA("return")), pEq(pAddrIdx(pA("return")), pI(0))] }));
+    out.push(mkEntry(primB(AstPrim::AddrOffset), [sf("pointer", "Addr::offset"), sf("ghost", "Addr::offset")], ["p", "i"], fnScheme([btAddr(btT()), Type::TInt], btAddr(btT())), cAddrOffset()));
+    out.push(mkEntry(primB(AstPrim::AddrBase), [sf("ghost", "addrBase")], ["p"], fnScheme([btAddr(btT())], btAddr(btT())), noContract()));
+    out.push(mkEntry(primB(AstPrim::AddrIdx), [sf("ghost", "addrIdx")], ["p"], fnScheme([btAddr(btT())], Type::TInt), noContract()));
     out.push(mkEntry(primB(AstPrim::AddrCast), [sf("pointer", "Addr::cast"), sf("ghost", "Addr::cast")], ["p"], fnScheme([btAddr(btT())], btAddr(btU())), noContract()));
     out.push(mkEntry(primB(AstPrim::AddrToInt), [sf("pointer", "Addr::toInt"), sf("ghost", "Addr::toInt")], ["p"], fnScheme([btAddr(btT())], Type::TInt), noContract()));
     out.push(mkEntry(primB(AstPrim::AddrFromInt), [sf("pointer", "Addr::fromInt"), sf("ghost", "Addr::fromInt")], ["n"], fnScheme([Type::TInt], btAddr(btT())), cAddrFromInt()));
     out.push(mkEntry(primB(AstPrim::AddrAlloc), [], ["n"], fnScheme([Type::TInt], btAddr(btT())), cAddrAlloc()));
     out.push(mkEntry(primB(AstPrim::AddrGet), [sf("pointer", "Addr::get")], ["p", "i", "b"], fnScheme([btAddr(btT()), Type::TInt, btBlock(btT())], btT()), cAddrGet()));
     out.push(mkEntry(primB(AstPrim::AddrGetRef), [sf("pointer", "Addr::getRef")], ["p", "i", "b"], fnScheme([btAddr(btT()), Type::TInt, btBlock(btT())], btRef(btT())), cAddrGetRef()));
+    out.push(mkEntry(primB(AstPrim::AddrGetAt), [sf("pointer", "Addr::getAt")], ["p", "i", "b"], fnScheme([btAddr(btT()), Type::TInt, btBlock(btT())], btT()), cAddrGetAt()));
     out.push(mkEntry(primB(AstPrim::AddrWrite), [sf("pointer", "Addr::write")], ["p", "i", "x", "b"], fnScheme([btAddr(btT()), Type::TInt, btT(), btBlock(btT())], btBlock(btT())), cAddrWrite()));
     out.push(mkEntry(primB(AstPrim::AddrTake), [], ["p", "i", "b"], fnScheme([btAddr(btT()), Type::TInt, btBlock(btT())], btT()), cAddrTake()));
     out.push(mkEntry(primB(AstPrim::AddrDropValue), [sf("pointer", "Addr::dropValue")], ["p", "i", "b"], fnScheme([btAddr(btT()), Type::TInt, btBlock(btT())], btBlock(btT())), cAddrDropValue()));

@@ -1,6 +1,6 @@
-import data::codec::codec { catStrings, isRegionParamName, regionParamBase };
+import data::codec::codec { catStrings, isRegionParamName, regionParamBase, isLifetimeParamName };
 import elaborate::builtins { substitute };
-import elaborate::state { BoundInfo, CtorInfo, Generic, ProjEq, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, normalizeTy, nth, parameterOwner, projOwnerKey, protocolIs, protocolName, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, tupleTy, tyAt, tyContainsVar, typeError, typesChanged, unify, withTy, zonk, zonkChanges };
+import elaborate::state { BoundInfo, CtorInfo, Generic, ProjEq, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isTypeName, joinWith, kindOf, namedTy, noGeneric, normalizeTy, nth, parameterOwner, projOwnerKey, protocolIs, protocolName, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, tupleTy, tyAt, tyContainsVar, typeError, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
 
 // The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
@@ -22,14 +22,17 @@ fn instanceFields(st: St, params: &List<String>, args: &List<Int>, types: &List<
     while i < size(params) [{ affirm i >= 0; affirm size(params) = size(args); }] shrinks size(params) - i {
         p = get(params, i);
         a = get(args, i);
-        if isSize(st, a) && !isTypeName(p) && !isRegionParamName(p) {
+        if isSize(st, a) && !isTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) {
             sizeNames.push(clone(p));
             sizes.push(a);
         } else if isRegion(st, a) && isRegionParamName(p) {
             sizeNames.push(clone(p));
             sizes.push(a);
+        } else if isLifetime(st, a) && isLifetimeParamName(p) {
+            sizeNames.push(clone(p));
+            sizes.push(a);
         } else {
-            if !isSize(st, a) && !isRegion(st, a) && isTypeName(p) {
+            if !isSize(st, a) && !isRegion(st, a) && !isLifetime(st, a) && isTypeName(p) {
                 typeNames.push(clone(p));
                 given.push(a);
             } else {
@@ -438,6 +441,16 @@ fn matchType(st: &St, bs: Bindings, pattern: Int, actual: Int) -> Bindings ~ {
     p = tyAt(st, pattern);
     a = tyAt(st, actual);
     if p.kind = 12 { return Bindings { typeNames: concatFront([clone(p.name)], bs.typeNames), types: concatInts([actual], bs.types), ..bs }; };
+    if p.kind = 10 && a.kind = 10 {
+        out = matchType(st, bs, nth(&p.args, 0), nth(&a.args, 0));
+        if size(&p.args) >= 2 && kindOf(st, nth(&p.args, 1)) = 42 {
+            ltName = clone(tyAt(st, nth(&p.args, 1)).name);
+            actLt = 0 - 1;
+            if size(&a.args) >= 2 { actLt = nth(&a.args, 1); };
+            return Bindings { sizeNames: concatFront([ltName], out.sizeNames), sizes: concatInts([actLt], out.sizes), ..out };
+        };
+        return out;
+    };
     if p.kind = 10 { return matchType(st, bs, nth(&p.args, 0), actual); };
     if a.kind = 10 { return matchType(st, bs, pattern, nth(&a.args, 0)); };
     if p.kind = 4 && a.kind = 4 && p.name = a.name {
@@ -478,6 +491,11 @@ fn matchType(st: &St, bs: Bindings, pattern: Int, actual: Int) -> Bindings ~ {
 };
 
 fn matchArg(st: &St, bs: Bindings, x: Int, y: Int) -> Bindings ~ {
+    if isLifetime(st, x) && isLifetime(st, y) {
+        px = tyAt(st, x);
+        if px.kind = 42 { return Bindings { sizeNames: concatFront([clone(px.name)], bs.sizeNames), sizes: concatInts([y], bs.sizes), ..bs }; };
+        return bs;
+    };
     if !isSize(st, x) && !isSize(st, y) { return matchType(st, bs, x, y); };
     px = tyAt(st, x);
     if px.kind = 22 && isSize(st, y) { return Bindings { sizeNames: concatFront([clone(px.name)], bs.sizeNames), sizes: concatInts([y], bs.sizes), ..bs }; };
@@ -510,6 +528,10 @@ fn solveInstanceArgs(st: St, params: &List<String>, template: &List<Int>, actual
         if isTypeName(p) {
             j = indexIn(&bs.typeNames, p);
             if j >= 0 && j < size(bs.types) { args.push(get(bs.types, j)); } else { st = addTy(st, Ty { kind: 12, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
+        } else if isLifetimeParamName(p) {
+            j = indexIn(&bs.sizeNames, p);
+            if j >= 0 && j < size(bs.sizes) && get(bs.sizes, j) >= 0 { args.push(get(bs.sizes, j)); }
+            else { st = lScoped(st); args.push(st.ty); };
         } else {
             j = indexIn(&bs.sizeNames, p);
             if j >= 0 && j < size(bs.sizes) { args.push(get(bs.sizes, j)); } else { st = addTy(st, Ty { kind: 22, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] }); args.push(st.ty); };
@@ -566,6 +588,10 @@ fn instanceTypeWithFields(st: St, base: &String, params: &List<String>, fieldTys
             types.push(st.ty);
         } else if isRegionParamName(p) {
             st = freshRegion(st);
+            sizeNames.push(clone(p));
+            sizes.push(st.ty);
+        } else if isLifetimeParamName(p) {
+            st = freshLifetime(st);
             sizeNames.push(clone(p));
             sizes.push(st.ty);
         } else {
@@ -962,10 +988,69 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = 10 || x.kind = 11 {
+        if x.kind = 10 && isStaticRefTy(&st, t) {
+            st = checkNoInteriorMutability(st, nth(&x.args, 0));
+            if st.status != 0 { return st; };
+        };
         inner = tyAt(st, nth(&x.args, 0));
         if inner.kind = 6 && kindOf(st, nth(&inner.args, 1)) = 21 { return checkType(st, nth(&inner.args, 0)); };
         return checkType(st, nth(&x.args, 0));
     };
+    return st;
+};
+
+fn endsWithAtomic(s: &String, suffix: &String) -> Bool ~ {
+    n = size(s.bytes); m = size(suffix.bytes);
+    if n < m { return false; };
+    return s.slice(n - m, n) = *suffix;
+};
+
+fn hasInteriorMutabilityGo(st: St, t0: Int) -> St ~ {
+    if st.status != 0 { return St { ok: false, ..st }; };
+    st = zonk(st, t0);
+    t = st.ty;
+    x = tyAt(st, t);
+    if x.kind = 4 {
+        if x.name = "AtomicU32" || x.name = "AtomicU64" || x.name = "AtomicI32" || x.name = "AtomicI64" || x.name = "AtomicInt" || x.name = "AtomicBool"
+            || endsWithAtomic(&x.name, "$AtomicU32") || endsWithAtomic(&x.name, "$AtomicU64") || endsWithAtomic(&x.name, "$AtomicI32")
+            || endsWithAtomic(&x.name, "$AtomicI64") || endsWithAtomic(&x.name, "$AtomicInt") || endsWithAtomic(&x.name, "$AtomicBool") {
+            return St { ok: true, ..st };
+        };
+        n = instanceName(&st, t);
+        if indexIn(&st.seen, &n) >= 0 { return St { ok: false, ..st }; };
+        st.seen.push(clone(n));
+        if size(x.args) > 0 && !HashMap::contains(&st.types, &n) { st = ensureInstance(st, t); };
+        ctors = HashMap::lookup(&st.types, &n, []);
+        for c in &ctors {
+            p5i = st.ctors.lookupIndex(c);
+            if p5i >= 0 {
+                fts = clone((*st.ctors.valueRefAt(p5i)).types);
+                for ft in &fts {
+                    st = hasInteriorMutabilityGo(st, ft);
+                    if st.ok { return st; };
+                };
+            };
+        };
+        return St { ok: false, ..st };
+    };
+    if x.kind = 6 || x.kind = 17 || isListTy(&st, t) || isBoxTy(&st, t) {
+        for a in x.args {
+            if !isSize(&st, a) && !isRegion(&st, a) && !isLifetime(&st, a) {
+                st = hasInteriorMutabilityGo(st, a);
+                if st.ok { return st; };
+            };
+        };
+    };
+    return St { ok: false, ..st };
+};
+
+fn checkNoInteriorMutability(st: St, t: Int) -> St ~ {
+    outer = clone(st.seen);
+    st = St { seen: [], ..st };
+    st = hasInteriorMutabilityGo(st, t);
+    found = st.ok;
+    st = St { seen: outer, ..st };
+    if found { return typeError(st, catStrings("&'static reference cannot point to a type with interior mutability: ", render(st, t))); };
     return st;
 };
 
@@ -1009,7 +1094,10 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         if st.ok { return St { ok: true, ..st }; };
         return ghostGo(st, nth(&x.args, 0));
     };
-    if x.kind = 10 { return ghostGo(st, nth(&x.args, 0)); };
+    if x.kind = 10 {
+        if kindOf(st, nth(&x.args, 0)) = 8 { return St { ok: false, ..st }; };
+        return ghostGo(st, nth(&x.args, 0));
+    };
     if isListTy(st, t) || isBoxTy(st, t) { return ghostGo(st, nth(&x.args, 0)); };
     if x.kind = 6 { return ghostGo(st, nth(&x.args, 0)); };
     if x.kind = 17 {
@@ -1102,7 +1190,11 @@ fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
     };
     if t < 0 || t >= size(st.tys) { return St { ok: false, ..st }; };
     k = get(st.tys, t).kind;
-    if k = 10 || k = 11 || (unknownCanHoldRef && (k = 12 || k = 15)) { return St { ok: true, ..st }; };
+    if k = 10 {
+        if isStaticRefTy(&st, t) { return St { ok: false, ..st }; };
+        return St { ok: true, ..st };
+    };
+    if k = 11 || (unknownCanHoldRef && (k = 12 || k = 15)) { return St { ok: true, ..st }; };
     if isListTy(&st, t) || isBoxTy(&st, t) || k = 6 || k = 9 || (unknownCanHoldRef && k = 8) {
         firstArg = nth(&get(st.tys, t).args, 0);
         return refGo(st, firstArg, unknownCanHoldRef);

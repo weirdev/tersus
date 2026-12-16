@@ -214,6 +214,7 @@ struct St {
     pub subst: HashMap<Int, Int>,
     pub sizeSubst: HashMap<Int, Int>,
     pub regionSubst: HashMap<Int, Int>,
+    pub lifetimeSubst: HashMap<Int, Int>,
     pub next: Int,
     pub unitKey: String,
     pub wireProtocols: HashMap<String, List<String>>,
@@ -280,6 +281,7 @@ struct St {
     pub undo: List<Int>,
     pub sizeUndo: List<Int>,
     pub regionUndo: List<Int>,
+    pub lifetimeUndo: List<Int>,
     pub templates: HashMap<String, Template>,
     pub references: HashMap<String, Int>,
     pub referenceList: List<Reference>,
@@ -373,6 +375,7 @@ fn copyState(st: &St) -> St ~ {
         subst: clone(st.subst),
         sizeSubst: clone(st.sizeSubst),
         regionSubst: clone(st.regionSubst),
+        lifetimeSubst: clone(st.lifetimeSubst),
         next: clone(st.next),
         unitKey: clone(st.unitKey),
         wireProtocols: clone(st.wireProtocols),
@@ -439,6 +442,7 @@ fn copyState(st: &St) -> St ~ {
         undo: clone(st.undo),
         sizeUndo: clone(st.sizeUndo),
         regionUndo: clone(st.regionUndo),
+        lifetimeUndo: clone(st.lifetimeUndo),
         templates: clone(st.templates),
         references: clone(st.references),
         referenceList: clone(st.referenceList),
@@ -888,6 +892,46 @@ fn isRegion(st: &St, t: Int) -> Bool ~ {
     return k >= 30 && k <= 34;
 };
 
+fn isLifetime(st: &St, t: Int) -> Bool ~ {
+    k = kindOf(st, t);
+    return k >= 40 && k <= 43;
+};
+
+fn lScoped(st: St) -> St ~ {
+    return addTy(st, Ty { kind: 40, name: "'_", args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn lStatic(st: St) -> St ~ {
+    return addTy(st, Ty { kind: 41, name: "'static", args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn lParam(st: St, name: String) -> St ~ {
+    return addTy(st, Ty { kind: 42, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
+};
+
+fn freshLifetime(st: St) -> St ~ {
+    n = st.next;
+    st = St { next: n + 1, ..st };
+    return addTy(st, Ty { kind: 43, name: "", args: [], n: n, flag: false, sizes: [], types: [] });
+};
+
+fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind != 10 || size(&x.args) < 2 { return false; };
+    return kindOf(st, resolve(st, nth(&x.args, 1))) = 41;
+};
+
+fn lifetimeText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = t;
+    if deep { r = resolve(st, t); };
+    x = tyAt(st, r);
+    if x.kind = 40 { return "'_"; };
+    if x.kind = 41 { return "'static"; };
+    if x.kind = 42 { return clone(x.name); };
+    return catStrings("?l", intText(x.n));
+};
+
 fn rSystem(st: St) -> St ~ {
     return addTy(st, Ty { kind: 30, name: "System", args: [], n: 0, flag: false, sizes: [], types: [] });
 };
@@ -1045,7 +1089,7 @@ fn regionKeyText(st: &St, t: Int, deep: Bool) -> String ~ {
 
 // What an unknown or an unknown size or region has come to, followed to the end
 fn resolve(st: &St, t: Int) -> Int ~ {
-    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 { return t; };
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 && st.lifetimeSubst.size() = 0 { return t; };
     r = t;
     going = true;
     while going [{ }] ~ {
@@ -1060,6 +1104,9 @@ fn resolve(st: &St, t: Int) -> Int ~ {
         } else if k = 33 && st.regionSubst.size() > 0 {
             next = HashMap::lookup(&st.regionSubst, get(st.tys, r).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
+        } else if k = 43 && st.lifetimeSubst.size() > 0 {
+            next = HashMap::lookup(&st.lifetimeSubst, get(st.tys, r).n, 0 - 1);
+            if next >= 0 { r = next; } else { going = false; };
         } else {
             going = false;
         };
@@ -1070,7 +1117,7 @@ fn resolve(st: &St, t: Int) -> Int ~ {
 // Whether zonk would give another type than t (most types it is given are already resolved, and finding that out
 // needs no new state)
 fn zonkChanges(st: &St, t: Int) -> Bool ~ {
-    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 { return false; };
+    if st.subst.size() = 0 && st.sizeSubst.size() = 0 && st.regionSubst.size() = 0 && st.lifetimeSubst.size() = 0 { return false; };
     if resolve(st, t) != t { return true; };
     if t < 0 || t >= size(st.tys) { return false; };
     i = 0;
@@ -1107,6 +1154,19 @@ fn sameTy(st: &St, a: Int, b: Int) -> Bool ~ {
         x = tyAt(st, ra);
         y = tyAt(st, rb);
         return x.kind = y.kind && x.name = y.name && x.n = y.n && x.flag = y.flag && size(x.args) = size(y.args) && x.sizes = y.sizes && x.types = y.types;
+    };
+    if get(st.tys, ra).kind = 10 && get(st.tys, rb).kind = 10 {
+        na = size(get(st.tys, ra).args);
+        nb = size(get(st.tys, rb).args);
+        if na = 0 || nb = 0 { return na = nb; };
+        if !sameTy(st, get(&get(st.tys, ra).args, 0), get(&get(st.tys, rb).args, 0)) { return false; };
+        la = 40;
+        if na >= 2 { la = kindOf(st, resolve(st, get(&get(st.tys, ra).args, 1))); };
+        lb = 40;
+        if nb >= 2 { lb = kindOf(st, resolve(st, get(&get(st.tys, rb).args, 1))); };
+        if la != lb { return false; };
+        if (la = 42 || la = 43) && na >= 2 && nb >= 2 { return sameTy(st, get(&get(st.tys, ra).args, 1), get(&get(st.tys, rb).args, 1)); };
+        return true;
     };
     if get(st.tys, ra).kind != get(st.tys, rb).kind || get(st.tys, ra).n != get(st.tys, rb).n || get(st.tys, ra).flag != get(st.tys, rb).flag || size(get(st.tys, ra).args) != size(get(st.tys, rb).args) || get(st.tys, ra).name != get(st.tys, rb).name { return false; };
     if get(st.tys, ra).sizes != get(st.tys, rb).sizes || get(st.tys, ra).types != get(st.tys, rb).types { return false; };
@@ -1190,6 +1250,31 @@ fn unifyRegion(st: St, a: Int, b: Int) -> St ~ {
     return St { ok: nameOf(st, x) = nameOf(st, y), ..st };
 };
 
+fn unifyLifetime(st: St, a: Int, b: Int) -> St ~ {
+    x = resolve(st, a);
+    y = resolve(st, b);
+    kx = kindOf(st, x);
+    ky = kindOf(st, y);
+    if kx = 43 && ky = 43 && numberOf(st, x) = numberOf(st, y) { return St { ok: true, ..st }; };
+    if kx = 43 {
+        nx = numberOf(st, x);
+        if st.logging { st.lifetimeUndo.push(nx); };
+        st = clearStoreCacheOk(st);
+        st.lifetimeSubst.insert(nx, y);
+        return st;
+    };
+    if ky = 43 {
+        ny = numberOf(st, y);
+        if st.logging { st.lifetimeUndo.push(ny); };
+        st = clearStoreCacheOk(st);
+        st.lifetimeSubst.insert(ny, x);
+        return st;
+    };
+    if kx != ky { return St { ok: false, ..st }; };
+    if kx = 42 { return St { ok: nameOf(st, x) = nameOf(st, y), ..st }; };
+    return St { ok: true, ..st };
+};
+
 fn unifyArg(st: St, a: Int, b: Int) -> St ~ {
     sa = isSize(st, a);
     sb = isSize(st, b);
@@ -1197,7 +1282,10 @@ fn unifyArg(st: St, a: Int, b: Int) -> St ~ {
     ra = isRegion(st, a);
     rb = isRegion(st, b);
     if ra && rb { return unifyRegion(st, a, b); };
-    if !sa && !sb && !ra && !rb { return unify(st, a, b); };
+    la = isLifetime(st, a);
+    lb = isLifetime(st, b);
+    if la && lb { return unifyLifetime(st, a, b); };
+    if !sa && !sb && !ra && !rb && !la && !lb { return unify(st, a, b); };
     return St { ok: false, ..st };
 };
 
@@ -1731,8 +1819,9 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         return St { ok: indexIn(&variants, &variant) >= 0, ..st };
     };
     if kx != ky {
-        // (&mut T and &T unify as their referents do; immutable borrow erases regions)
+        // (&mut T and &T unify as their referents do; &'static T never unifies with &mut T)
         if (kx = 10 || kx = 11) && (ky = 10 || ky = 11) {
+            if (kx = 10 && isStaticRefTy(&st, x)) || (ky = 10 && isStaticRefTy(&st, y)) { return St { ok: false, ..st }; };
             prev = st.ignoreRegions;
             ax0 = argAt(st, x, 0);
             ay0 = argAt(st, y, 0);
@@ -1770,7 +1859,14 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         ax0 = argAt(st, x, 0);
         ay0 = argAt(st, y, 0);
         st = unify(St { ignoreRegions: true, ..st }, ax0, ay0);
-        return St { ignoreRegions: prev, ..st };
+        st = St { ignoreRegions: prev, ..st };
+        if !st.ok { return st; };
+        ax = argsOf(st, x);
+        ay = argsOf(st, y);
+        if size(ax) >= 2 && size(ay) >= 2 { return unifyLifetime(st, get(ax, 1), get(ay, 1)); };
+        if size(ax) >= 2 { st = lScoped(st); return unifyLifetime(st, get(ax, 1), st.ty); };
+        if size(ay) >= 2 { st = lScoped(st); return unifyLifetime(st, st.ty, get(ay, 1)); };
+        return St { ok: true, ..st };
     };
     if kx = 7 || kx = 9 || kx = 11 { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
     if kx = 16 {
@@ -1956,6 +2052,7 @@ fn instanceTextWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String
                 else { parts.push(regionText(st, a, deep)); };
             };
         }
+        else if isLifetime(st, a) { parts.push(lifetimeText(st, a, deep)); }
         else { parts.push(instanceArgNameWith(st, a, deep, includeLocalId)); };
     };
     if size(parts) = 0 { return clone(x.name); };
@@ -2213,7 +2310,7 @@ fn expect(st: St, context: String, expected: Int, actual: Int) -> St ~ {
 };
 
 // A try (tryTc): what follows is undone if it fails. The bindings it makes are logged, so they can be taken back.
-fn beginTry(st: St) -> St ~ { return St { logging: true, undo: [], sizeUndo: [], regionUndo: [], ..st }; };
+fn beginTry(st: St) -> St ~ { return St { logging: true, undo: [], sizeUndo: [], regionUndo: [], lifetimeUndo: [], ..st }; };
 
 // The try failed: its bindings and fresh variables are taken back, and its failure forgotten
 fn undoTry(st: St, next: Int) -> St ~ {
@@ -2223,11 +2320,13 @@ fn undoTry(st: St, next: Int) -> St ~ {
     for n in &sizeUndo { st.sizeSubst.remove(n); };
     regionUndo = mem::replace(&mut st.regionUndo, []);
     for n in &regionUndo { st.regionSubst.remove(n); };
+    lifetimeUndo = mem::replace(&mut st.lifetimeUndo, []);
+    for n in &lifetimeUndo { st.lifetimeSubst.remove(n); };
     st.storeCache.clear();
     return St { next: next, status: 0, msg: "", logging: false, ..st };
 };
 
-fn endTry(st: St) -> St ~ { return St { logging: false, undo: [], sizeUndo: [], regionUndo: [], ..st }; };
+fn endTry(st: St) -> St ~ { return St { logging: false, undo: [], sizeUndo: [], regionUndo: [], lifetimeUndo: [], ..st }; };
 
 fn indexOfByteIn(text: &String, b: Int) -> Int ~ {
     i = 0;

@@ -1,7 +1,9 @@
+import data::reader::reader { nodeRefs };
+import data::intrinsics::intrinsics { AstPrim };
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::ast::ast { AstNode, AstValidation };
+import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
 import data::codec::codec { Token, IntKind, intKindBits, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp };
 import data::meta::meta { FnKind };
 import data::defs::defs { defImplNameForCheckNameMap };
@@ -1559,6 +1561,79 @@ fn badFunctionWire(extra: List<AstNode>) -> FunctionWireEncoding ~ {
     };
 };
 
+fn nodeUsesAddrAlgebra(arena: &List<AstNode>, rootId: Int) -> Bool ~ {
+    if rootId < 0 || rootId >= size(arena) { return false; };
+    let seen: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [rootId];
+    while size(&work) > 0 ~ {
+        id = get(&work, size(&work) - 1);
+        work.pop();
+        if id >= 0 && id < size(arena) && !seen.contains(id) {
+            seen.insert(id);
+            nd = get(arena, id);
+            if nd is AstNode::Builtin {
+                bv = (nd as AstNode::Builtin).value;
+                if bv is AstBuiltin::Primitive {
+                    op = (bv as AstBuiltin::Primitive).op;
+                    if op is AstPrim::AddrBase || op is AstPrim::AddrIdx || op is AstPrim::AddrGetAt { return true; };
+                };
+            };
+            if nd is AstNode::Value && (nd as AstNode::Value).value is AstValue::VFunct {
+                vfBody = ((nd as AstNode::Value).value as AstValue::VFunct).body;
+                if !seen.contains(vfBody) { work.push(vfBody); };
+            } else {
+                for ch in nodeRefs(&nd) {
+                    if !seen.contains(ch) { work.push(ch); };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn tokensMentionAddrAlgebraType(penv: &ProgramEnv, ts: &List<Token>) -> Bool ~ {
+    i = 0;
+    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
+        if wordIs(ts, i, "named") {
+            bn = textAt(ts, i + 1);
+            clauses = penv.invariants.lookup(&bn, []);
+            for cid in &clauses {
+                if nodeUsesAddrAlgebra(&penv.baseArena, cid) { return true; };
+            };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn fnUsesAddrAlgebra(penv: &ProgramEnv, physical: Bool, info: &FnInfo) -> Bool ~ {
+    if physical { return true; };
+    if info.requiresNode >= 0 && nodeUsesAddrAlgebra(&penv.baseArena, info.requiresNode) { return true; };
+    if info.ensuresNode >= 0 && nodeUsesAddrAlgebra(&penv.baseArena, info.ensuresNode) { return true; };
+    if tokensMentionAddrAlgebraType(penv, &info.retType) { return true; };
+    for lid in &info.localIds {
+        li = info.locals.lookupIndex(&lid);
+        if li >= 0 {
+            if tokensMentionAddrAlgebraType(penv, &(*info.locals.valueRefAt(li)).ty) { return true; };
+        };
+    };
+    for lp in &info.loops {
+        if lp.invariantNode >= 0 && nodeUsesAddrAlgebra(&penv.baseArena, lp.invariantNode) { return true; };
+    };
+    for blk in &info.blocks {
+        for ln in &blk.lines {
+            for tok in ln {
+                if !tok.quoted && tok.text = "addrGetAt" { return true; };
+            };
+            if wordIs(ln, 0, "ghost") && wordIs(ln, 1, "validation") {
+                nid = ghostValidationAt(ln);
+                if nid >= 0 && nid < size(&penv.baseArena) && nodeUsesAddrAlgebra(&penv.baseArena, nid) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
 fn encodeFunctionWire(
     prog: &FullProgram,
     penv: &ProgramEnv,
@@ -1575,6 +1650,7 @@ fn encodeFunctionWire(
     baseState = emptyBuildWithLocals(progLocalLimit);
     initState = BuildState {
         physical: physical,
+        useAddrAlgebra: fnUsesAddrAlgebra(penv, physical, info),
         isCopy: info.meta.isCopy && info.meta.kind != FnKind::TraitCheck,
         isGeneric: info.meta.isGeneric,
         keepNotes: keepNotes,

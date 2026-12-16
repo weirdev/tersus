@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
-import data::codec::codec { GenericArg, ParamKind, Region, Size, Token, Type, WordKind, wordKindSigned, wordKindName, wordKindWire, wordKindTag, paramKindText, tokenize, boxedClosureKey, renderRegionForName };
+import data::codec::codec { GenericArg, ParamKind, Region, Size, Token, Type, WordKind, wordKindSigned, wordKindName, wordKindWire, wordKindTag, paramKindText, tokenize, boxedClosureKey, renderRegionForName, Lifetime, renderLifetimeForName };
 import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta };
 import data::defs::defs { DefEntry, FnTraitKind };
 import elaborate::out { quotedName };
@@ -464,6 +464,20 @@ fn lwRegionTokens(r: &Region) -> String ~ {
     };
 };
 
+fn lwLifetimeTokens(l: &Lifetime) -> String ~ {
+    match l {
+        Lifetime::LScoped => { return "lscoped"; },
+        Lifetime::LStatic => { return "lstatic"; },
+        Lifetime::LParam { name: name } => { return lwSp("lparam", quote(name)); },
+        Lifetime::LVar { n: n } => { return lwSp("lvar", intText(n)); },
+    };
+};
+
+fn lwLifetimeArg(ls: LowSt, l: Lifetime) -> LowSt ~ {
+    t = lwBlank(21, lwSp("lifetime", lwLifetimeTokens(&l)), renderLifetimeForName(&l));
+    return intern(ls, t);
+};
+
 fn lwRegionArg(ls: LowSt, r: Region) -> LowSt ~ {
     t = lwBlank(21, lwSp("region", lwRegionTokens(&r)), renderRegionForName(&r));
     return intern(ls, t);
@@ -596,7 +610,22 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
         Type::TVar { n: n } => { return varType(ls, n); },
         Type::TForall { sizes: sizes, types: types, body: body } => { ls = fromCodecTy(ls, &*body); return forallType(ls, clone(sizes), clone(types), ls.ty); },
         Type::TParam { name: name, kind: kind } => { return paramType(ls, clone(name), kind); },
-        Type::TRef { inner: e } => { return fromCodecWrap(ls, 10, e); },
+        Type::TRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LScoped { return fromCodecWrap(ls, 10, e); };
+            inner = Box::unbox(clone(e));
+            ls = fromCodecTy(ls, &inner);
+            elem = ls.ty;
+            if lt is Lifetime::LStatic {
+                bt = lwBlank(10, lwSp("sref", tyText(&ls, elem)), lwCat("&'static ", forNameOf(&ls, elem)));
+                return intern(ls, LTy { args: [elem], ..bt });
+            };
+            if lt is Lifetime::LParam {
+                ln = (lt as Lifetime::LParam).name;
+                bt = lwBlank(10, lwSp(lwSp("lref", quote(&ln)), tyText(&ls, elem)), lwCat3("&", lwCat(clone(ln), " "), forNameOf(&ls, elem)));
+                return intern(ls, LTy { args: [elem], ..bt });
+            };
+            return wrapType(ls, 10, elem);
+        },
         Type::TMutRef { inner: e } => { return fromCodecWrap(ls, 11, e); },
         Type::TAddr { inner: e } => { return fromCodecWrap(ls, 7, e); },
         Type::TBlock { inner: e, region: rg } => {
@@ -624,6 +653,7 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
                 match ta {
                     GenericArg::SizeArg { sz: sz } => { tok = lwCat3(tok, " size ", lwSizeTokens(sz)); },
                     GenericArg::RegionArg { rg: rg } => { tok = lwCat3(tok, " region ", lwRegionTokens(rg)); },
+                    GenericArg::LifetimeArg { lt: lt } => { tok = lwCat3(tok, " lifetime ", lwLifetimeTokens(lt)); },
                     GenericArg::TypeArg { ty: ty } => {
                         ls = fromCodecTy(ls, ty);
                         tok = lwCat3(tok, " type ", tyText(&ls, ls.ty));
@@ -635,6 +665,7 @@ fn fromCodecTy(ls: LowSt, t: &Type) -> LowSt ~ {
                 match aa {
                     GenericArg::SizeArg { sz: sz } => { tok = lwCat3(tok, " size ", lwSizeTokens(sz)); },
                     GenericArg::RegionArg { rg: rg } => { tok = lwCat3(tok, " region ", lwRegionTokens(rg)); },
+                    GenericArg::LifetimeArg { lt: lt } => { tok = lwCat3(tok, " lifetime ", lwLifetimeTokens(lt)); },
                     GenericArg::TypeArg { ty: ty } => {
                         ls = fromCodecTy(ls, ty);
                         tok = lwCat3(tok, " type ", tyText(&ls, ls.ty));
@@ -673,6 +704,10 @@ fn fromCodecNamed(ls: LowSt, base: &String, gargs: &List<GenericArg<Type>>) -> L
                 },
                 GenericArg::RegionArg { rg: rg } => {
                     ls = lwRegionArg(ls, clone(rg));
+                    args.push(ls.ty);
+                },
+                GenericArg::LifetimeArg { lt: lt } => {
+                    ls = lwLifetimeArg(ls, clone(lt));
                     args.push(ls.ty);
                 },
                 GenericArg::TypeArg { ty: ty } => {
