@@ -1,6 +1,10 @@
-import std::core::types { List };
-import std::atomic::atomic { AtomicU32, Ordering };
-import std::sys::linux { errTimedOut };
+// Synchronized bounded MPMC channels and linear oneshot channels.
+// MpmcChannel<T> uses generic refcounted atomic_invariant RingSlot<T> for zero-assumption
+// multi-thread ownership handoff of arbitrary non-Copy T (including ClosureOnce and List<Byte>).
+import std::core::types { List, Option, whole };
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::linux { errTimedOut, pageAlloc, pageFree };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
 import std::sync::locks { MutexToken, mutexLockAddr, unlockMutex };
 
@@ -167,55 +171,238 @@ impl<T> OneshotTx<T> {
     };
 };
 
-// ---- Channel<T> (bounded MPMC ring buffer, O(1) move-only via replace) ----
+// ---- Shared multi-thread MPMC RingSlot<T> & MpmcChannel<T> ----
+//
+// Each ring slot owns its 1-element Block<T> inside a generic refcounted atomic_invariant:
+//   state 0 = Empty  (invariant holds unfilled 1-slot Block<T> at p)
+//   state 1 = Busy   (invariant holds Block::empty() while caller writes/takes/frees p)
+//   state 2 = Filled (invariant holds filled 1-slot Block<T> at p)
 
-fn makeEmptySlots<T>(cap: Int) -> List<ChannelSlot<T>> [{ affirm cap > 0; }] [{ affirm size(return) = cap; }] {
-    let out: List<ChannelSlot<T>> = [];
+ghost linear struct RingSlotBlk<T> {
+    pub blk: Block<T>,
+};
+
+atomic_invariant shared RingSlot<T>(state: Int, p: Addr<T>, ghost slot: RingSlotBlk<T>) {
+    invariant [{
+        affirm state >= 0; affirm state <= 2;
+        affirm whole(slot.blk);
+        affirm state = 0 => base(slot.blk) = p;
+        affirm state = 0 => cap(slot.blk) = 1;
+        affirm state = 0 => count(slot.blk) = 0;
+        affirm state = 0 => filled(slot.blk, 0) = false;
+        affirm state = 1 => base(slot.blk) = Addr::null();
+        affirm state = 1 => cap(slot.blk) = 0;
+        affirm state = 1 => count(slot.blk) = 0;
+        affirm state = 2 => base(slot.blk) = p;
+        affirm state = 2 => cap(slot.blk) = 1;
+        affirm state = 2 => count(slot.blk) = 1;
+        affirm state = 2 => filled(slot.blk, 0) = true;
+    }];
+    step [{ affirm new >= 0; affirm new <= 2; }];
+};
+
+fn ringSlotNew<T>() -> RingSlot<T> [{ }] [{ }] {
+    (p, ghost b) = Addr::alloc(1);
+    ghost st = RingSlotState<T> { state: 0, p: p, slot: RingSlotBlk<T> { blk: b } };
+    return RingSlot::new(0, p, st);
+};
+
+fn ringSlotPublishFilled<T>(rs: &RingSlot<T>, ghost blk: Block<T>) -> Int
+    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 1; affirm filled(blk, 0) = true; }]
+    [{ }]
+{
+    ghost dep = RingSlotState<T> { state: 2, p: rs.p, slot: RingSlotBlk<T> { blk: blk } };
+    (ok, cur, ghost prev) = atomic(rs) { rs.cas(1, 2, dep) };
+    RingSlotState { state: ps, p: pp, slot: got } = prev;
+    RingSlotBlk { blk: b2 } = got;
+    if ok {
+        d0 = Block::discardEmpty(b2);
+        return 1;
+    };
+    ghost b2 = Addr::dropValue(rs.p, 0, b2);
+    d1 = Addr::free(rs.p, b2);
+    return 0;
+};
+
+fn ringSlotPut<T>(rs: &RingSlot<T>, val: T) -> SendResult<T> [{ }] [{ }] {
+    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
+    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(0, 1, dep1) };
+    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
+    RingSlotBlk { blk: blk } = got1;
+    if !ok1 {
+        ghost d0 = Block::discardEmpty(blk);
+        return SendResult::Closed { value: val };
+    };
+    ghost blk = Addr::write(rs.p, 0, val, blk);
+    dp = ringSlotPublishFilled(rs, blk);
+    return SendResult::Sent;
+};
+
+fn ringSlotPublishEmpty<T>(rs: &RingSlot<T>, ghost blk: Block<T>) -> Int
+    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }]
+    [{ }]
+{
+    ghost dep = RingSlotState<T> { state: 0, p: rs.p, slot: RingSlotBlk<T> { blk: blk } };
+    (ok, cur, ghost prev) = atomic(rs) { rs.cas(1, 0, dep) };
+    RingSlotState { state: ps, p: pp, slot: got } = prev;
+    RingSlotBlk { blk: b2 } = got;
+    if ok {
+        d0 = Block::discardEmpty(b2);
+        return 1;
+    };
+    d1 = Addr::free(rs.p, b2);
+    return 0;
+};
+
+fn ringSlotTake<T>(rs: &RingSlot<T>) -> RecvResult<T> [{ }] [{ }] {
+    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
+    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(2, 1, dep1) };
+    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
+    RingSlotBlk { blk: blk } = got1;
+    if !ok1 {
+        ghost d0 = Block::discardEmpty(blk);
+        return RecvResult::Closed;
+    };
+    (val, ghost blk) = Addr::take(rs.p, 0, blk);
+    dp = ringSlotPublishEmpty(rs, blk);
+    return RecvResult::Value { value: val };
+};
+
+fn ringSlotTryDropFilled<T>(rs: &RingSlot<T>) -> Bool [{ }] [{ }] {
+    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
+    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(2, 1, dep1) };
+    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
+    RingSlotBlk { blk: b1 } = got1;
+    if ok1 {
+        ghost b1 = Addr::dropValue(rs.p, 0, b1);
+        df = Addr::free(rs.p, b1);
+        return true;
+    };
+    ghost d0 = Block::discardEmpty(b1);
+    return false;
+};
+
+fn ringSlotTryFreeEmpty<T>(rs: &RingSlot<T>) -> Int [{ }] [{ }] {
+    ghost dep2 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
+    (ok2, cur2, ghost prev2) = atomic(rs) { rs.cas(0, 1, dep2) };
+    RingSlotState { state: ps2, p: pp2, slot: got2 } = prev2;
+    RingSlotBlk { blk: b2 } = got2;
+    if ok2 {
+        return Addr::free(rs.p, b2);
+    };
+    ghost d1 = Block::discardEmpty(b2);
+    return 0;
+};
+
+fn ringSlotDrainFree<T>(rs: &RingSlot<T>) -> Int [{ }] [{ }] {
+    if ringSlotTryDropFilled(rs) { return 0; };
+    return ringSlotTryFreeEmpty(rs);
+};
+
+// Control page layout (4096 bytes):
+//   +0 : lock (u32 futex mutex)
+//   +8 : notEmptySeq (u32 futex condvar)
+//   +16: notFullSeq (u32 futex condvar)
+//   +24: head (i64, guarded by lock)
+//   +32: tail (i64, guarded by lock)
+//   +40: len (i64, guarded by lock)
+//   +48: closed (i64, guarded by lock: 0 = open, 1 = closed)
+//   +56: cap (i64, immutable)
+//   +64: refs (i64 atomic handle refcount)
+
+fn makeRingSlots<T>(cap: Int) -> List<RingSlot<T>> [{ affirm cap > 0; }] [{ affirm size(return) = cap; }] {
+    let out: List<RingSlot<T>> = [];
     i = 0;
     while i < cap [{ affirm i >= 0; affirm i <= cap; affirm size(out) = i; }] shrinks cap - i {
-        out.push(ChannelSlot::Empty);
+        out.push(ringSlotNew());
         i = i + 1;
     };
     return out;
 };
 
-struct Channel<T> {
-    lock: AtomicU32,
-    notEmptySeq: AtomicU32,
-    notFullSeq: AtomicU32,
-    slots: List<ChannelSlot<T>>,
-    head: Int,
-    tail: Int,
-    len: Int,
+fn shareRingSlots<T>(src: &List<RingSlot<T>>) -> List<RingSlot<T>> [{ }] [{ affirm size(return) = size(src); }] {
+    n = size(src);
+    let out: List<RingSlot<T>> = [];
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(src); affirm size(out) = i; }] shrinks n - i {
+        out.push(get(src, i).share());
+        i = i + 1;
+    };
+    return out;
+};
+
+struct MpmcChannel<T> {
+    ctrl: Int,
+    slots: List<RingSlot<T>>,
     cap: Int,
-    closed: Bool,
     backend: WaitBackend,
 } invariant [{
     affirm cap > 0;
     affirm size(slots) = cap;
-    affirm len >= 0; affirm len <= cap;
-    affirm head >= 0; affirm head < cap;
-    affirm tail >= 0; affirm tail < cap;
 }];
 
-impl<T> Channel<T> {
-    fn boundedWithBackend(cap: Int, backend: WaitBackend) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; affirm return.len = 0; }] {
+impl<T> Drop for MpmcChannel<T> {
+    fn drop(self: Self) -> Int {
+        prev = rmw64Sub(self.ctrl + 64, 1, Ordering::Release);
+        if prev = 1 {
+            dF = fence(Ordering::Acquire);
+            n = size(&self.slots);
+            i = 0;
+            while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(self.slots); }] shrinks n - i {
+                dd = ringSlotDrainFree(&get(self.slots, i));
+                i = i + 1;
+            };
+            dp = pageFree(self.ctrl, 4096);
+        };
+        return 0;
+    };
+};
+
+impl<T> MpmcChannel<T> {
+    fn boundedWithBackend(cap: Int, backend: WaitBackend) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; }] {
+        ctrl = pageAlloc(4096);
+        d0 = intrinsic::atomicStore32(ctrl, 0, 0);
+        d1 = intrinsic::atomicStore32(ctrl + 8, 0, 0);
+        d2 = intrinsic::atomicStore32(ctrl + 16, 0, 0);
+        d3 = store64Ord(ctrl + 24, 0, Ordering::Relaxed);
+        d4 = store64Ord(ctrl + 32, 0, Ordering::Relaxed);
+        d5 = store64Ord(ctrl + 40, 0, Ordering::Relaxed);
+        d6 = store64Ord(ctrl + 48, 0, Ordering::Relaxed);
+        d7 = store64Ord(ctrl + 56, cap, Ordering::Relaxed);
+        d8 = store64Ord(ctrl + 64, 1, Ordering::Relaxed);
+        return Self { ctrl: ctrl, slots: makeRingSlots(cap), cap: cap, backend: backend };
+    };
+
+    fn bounded(cap: Int) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; }] {
+        return Self::boundedWithBackend(cap, defaultBackend());
+    };
+
+    // Clone an owned NoRef handle sharing the same underlying MPMC channel across threads.
+    fn share(self: &Self) -> Self [{ }] [{ affirm return.cap = self.cap; }] {
+        d0 = rmw64Add(self.ctrl + 64, 1, Ordering::Relaxed);
         return Self {
-            lock: AtomicU32::new(0),
-            notEmptySeq: AtomicU32::new(0),
-            notFullSeq: AtomicU32::new(0),
-            slots: makeEmptySlots(cap),
-            head: 0,
-            tail: 0,
-            len: 0,
-            cap: cap,
-            closed: false,
-            backend: backend,
+            ctrl: self.ctrl,
+            slots: shareRingSlots(&self.slots),
+            cap: self.cap,
+            backend: self.backend,
         };
     };
 
-    fn bounded(cap: Int) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; affirm return.len = 0; }] {
-        return Self::boundedWithBackend(cap, defaultBackend());
+    fn ctrlAddr(self: &Self) -> Int [{ }] [{ }] {
+        return self.ctrl;
+    };
+
+    fn slotRawParts(self: &Self, idx: Int) -> (Int, Int) [{ affirm idx >= 0; }] [{ }] {
+        if idx >= size(&self.slots) { return (0, 0); };
+        s = &get(self.slots, idx);
+        return (Addr::toInt((*s).rawWordAddr()), Addr::toInt((*s).p));
+    };
+
+    fn fromAttached(ctrl: Int, slots: List<RingSlot<T>>, cap: Int, backend: WaitBackend) -> Self
+        [{ affirm cap > 0; affirm size(slots) = cap; }]
+        [{ affirm return.cap = cap; }]
+    {
+        return Self { ctrl: ctrl, slots: slots, cap: cap, backend: backend };
     };
 
     fn capacity(self: &Self) -> Int [{ }] [{ affirm return = self.cap; affirm return > 0; }] {
@@ -223,188 +410,292 @@ impl<T> Channel<T> {
     };
 
     fn len(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return <= self.cap; }] ~ {
-        tok = mutexLockAddr(self.lock.rawAddr(), self.backend);
-        n = self.len;
-        d = unlockMutex(tok);
-        return n;
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+        du = unlockMutex(tok);
+        if ln < 0 { return 0; };
+        if ln > self.cap { return self.cap; };
+        return ln;
     };
 
-    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] ~ {
-        return self.len() = 0;
-    };
-
-    fn isFull(self: &Self) -> Bool [{ }] [{ }] ~ {
-        return self.len() = self.cap;
-    };
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] ~ { return self.len() = 0; };
+    fn isFull(self: &Self) -> Bool [{ }] [{ }] ~ { return self.len() = self.cap; };
 
     fn isClosed(self: &Self) -> Bool [{ }] [{ }] ~ {
-        tok = mutexLockAddr(self.lock.rawAddr(), self.backend);
-        c = self.closed;
-        d = unlockMutex(tok);
-        return c;
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+        du = unlockMutex(tok);
+        return cl != 0;
     };
 
+    fn close(self: &Self) -> Int [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        d0 = store64Ord(self.ctrl + 48, 1, Ordering::Release);
+        d1 = intrinsic::atomicRmw32(self.ctrl + 8, 1, 1, 2);
+        d2 = intrinsic::atomicRmw32(self.ctrl + 16, 1, 1, 2);
+        du = unlockMutex(tok);
+        w1 = wakeAllWith(self.backend, self.ctrl + 8);
+        w2 = wakeAllWith(self.backend, self.ctrl + 16);
+        return 0;
+    };
+
+    fn trySend(self: &Self, value: T) -> TrySendResult<T> [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+        if cl != 0 {
+            du = unlockMutex(tok);
+            return TrySendResult::Closed { value: value };
+        };
+        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+        if ln >= self.cap {
+            du = unlockMutex(tok);
+            return TrySendResult::Full { value: value };
+        };
+        tl = load64Ord(self.ctrl + 32, Ordering::Relaxed);
+        if tl < 0 || tl >= self.cap {
+            du = unlockMutex(tok);
+            return TrySendResult::Full { value: value };
+        };
+        back = ringSlotPut(&get(self.slots, tl), value);
+        match back {
+            SendResult::Closed { value: v } => {
+                du = unlockMutex(tok);
+                return TrySendResult::Full { value: v };
+            },
+            SendResult::Sent => {
+                nextTail = tl + 1;
+                if nextTail >= self.cap { nextTail = 0; };
+                dT = store64Ord(self.ctrl + 32, nextTail, Ordering::Relaxed);
+                dL = store64Ord(self.ctrl + 40, ln + 1, Ordering::Release);
+                dS = intrinsic::atomicRmw32(self.ctrl + 8, 1, 1, 2);
+                du = unlockMutex(tok);
+                dw = wakeOneWith(self.backend, self.ctrl + 8);
+                return TrySendResult::Sent;
+            },
+        };
+        return TrySendResult::Sent;
+    };
+
+    fn send(self: &Self, value: T) -> SendResult<T> [{ }] [{ }] ~ {
+        v = value;
+        while true [{ }] ~ {
+            tok = mutexLockAddr(self.ctrl, self.backend);
+            cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+            if cl != 0 {
+                du = unlockMutex(tok);
+                return SendResult::Closed { value: v };
+            };
+            ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+            if ln < self.cap {
+                tl = load64Ord(self.ctrl + 32, Ordering::Relaxed);
+                if tl >= 0 && tl < self.cap {
+                    back = ringSlotPut(&get(self.slots, tl), v);
+                    match back {
+                        SendResult::Sent => {
+                            nextTail = tl + 1;
+                            if nextTail >= self.cap { nextTail = 0; };
+                            dT = store64Ord(self.ctrl + 32, nextTail, Ordering::Relaxed);
+                            dL = store64Ord(self.ctrl + 40, ln + 1, Ordering::Release);
+                            dS = intrinsic::atomicRmw32(self.ctrl + 8, 1, 1, 2);
+                            du = unlockMutex(tok);
+                            dw = wakeOneWith(self.backend, self.ctrl + 8);
+                            return SendResult::Sent;
+                        },
+                        SendResult::Closed { value: vBack } => {
+                            v = vBack;
+                            du = unlockMutex(tok);
+                        },
+                    };
+                } else {
+                    du = unlockMutex(tok);
+                };
+            } else {
+                seq = intrinsic::atomicLoad32(self.ctrl + 16, 1);
+                du = unlockMutex(tok);
+                dw = waitWordWith(self.backend, self.ctrl + 16, seq);
+            };
+        };
+        return SendResult::Sent;
+    };
+
+    fn sendTimeout(self: &Self, value: T, timeoutNs: Int) -> TrySendResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ {
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+        if cl != 0 {
+            du = unlockMutex(tok);
+            return TrySendResult::Closed { value: value };
+        };
+        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+        if ln >= self.cap {
+            seq = intrinsic::atomicLoad32(self.ctrl + 16, 1);
+            du = unlockMutex(tok);
+            r = waitWordTimeoutWith(self.backend, self.ctrl + 16, seq, timeoutNs);
+            return self.trySend(value);
+        };
+        du = unlockMutex(tok);
+        return self.trySend(value);
+    };
+
+    fn tryRecv(self: &Self) -> TryRecvResult<T> [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+        if ln <= 0 {
+            cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+            du = unlockMutex(tok);
+            if cl != 0 { return TryRecvResult::Closed; };
+            return TryRecvResult::Empty;
+        };
+        hd = load64Ord(self.ctrl + 24, Ordering::Relaxed);
+        if hd < 0 || hd >= self.cap {
+            du = unlockMutex(tok);
+            return TryRecvResult::Empty;
+        };
+        got = ringSlotTake(&get(self.slots, hd));
+        match got {
+            RecvResult::Closed => {
+                du = unlockMutex(tok);
+                return TryRecvResult::Empty;
+            },
+            RecvResult::Value { value: v } => {
+                nextHead = hd + 1;
+                if nextHead >= self.cap { nextHead = 0; };
+                dH = store64Ord(self.ctrl + 24, nextHead, Ordering::Relaxed);
+                dL = store64Ord(self.ctrl + 40, ln - 1, Ordering::Release);
+                dS = intrinsic::atomicRmw32(self.ctrl + 16, 1, 1, 2);
+                du = unlockMutex(tok);
+                dw = wakeOneWith(self.backend, self.ctrl + 16);
+                return TryRecvResult::Value { value: v };
+            },
+        };
+        return TryRecvResult::Empty;
+    };
+
+    fn recv(self: &Self) -> RecvResult<T> [{ }] [{ }] ~ {
+        while true [{ }] ~ {
+            tok = mutexLockAddr(self.ctrl, self.backend);
+            ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+            if ln > 0 {
+                hd = load64Ord(self.ctrl + 24, Ordering::Relaxed);
+                if hd >= 0 && hd < self.cap {
+                    got = ringSlotTake(&get(self.slots, hd));
+                    match got {
+                        RecvResult::Value { value: v } => {
+                            nextHead = hd + 1;
+                            if nextHead >= self.cap { nextHead = 0; };
+                            dH = store64Ord(self.ctrl + 24, nextHead, Ordering::Relaxed);
+                            dL = store64Ord(self.ctrl + 40, ln - 1, Ordering::Release);
+                            dS = intrinsic::atomicRmw32(self.ctrl + 16, 1, 1, 2);
+                            du = unlockMutex(tok);
+                            dw = wakeOneWith(self.backend, self.ctrl + 16);
+                            return RecvResult::Value { value: v };
+                        },
+                        RecvResult::Closed => {
+                            du = unlockMutex(tok);
+                        },
+                    };
+                } else {
+                    du = unlockMutex(tok);
+                };
+            } else {
+                cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+                if cl != 0 {
+                    du = unlockMutex(tok);
+                    return RecvResult::Closed;
+                };
+                seq = intrinsic::atomicLoad32(self.ctrl + 8, 1);
+                du = unlockMutex(tok);
+                dw = waitWordWith(self.backend, self.ctrl + 8, seq);
+            };
+        };
+        return RecvResult::Closed;
+    };
+
+    fn recvTimeout(self: &Self, timeoutNs: Int) -> TryRecvResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ {
+        tok = mutexLockAddr(self.ctrl, self.backend);
+        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+        if ln <= 0 {
+            cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+            if cl != 0 {
+                du = unlockMutex(tok);
+                return TryRecvResult::Closed;
+            };
+            seq = intrinsic::atomicLoad32(self.ctrl + 8, 1);
+            du = unlockMutex(tok);
+            r = waitWordTimeoutWith(self.backend, self.ctrl + 8, seq, timeoutNs);
+            return self.tryRecv();
+        };
+        du = unlockMutex(tok);
+        return self.tryRecv();
+    };
+};
+
+// ---- Channel<T> (bounded MPMC channel with both shared &self and move-style APIs) ----
+
+struct Channel<T> {
+    inner: MpmcChannel<T>,
+};
+
+impl<T> Channel<T> {
+    fn boundedWithBackend(cap: Int, backend: WaitBackend) -> Self [{ affirm cap > 0; }] [{ }] {
+        return Self { inner: MpmcChannel::boundedWithBackend(cap, backend) };
+    };
+
+    fn bounded(cap: Int) -> Self [{ affirm cap > 0; }] [{ }] {
+        return Self { inner: MpmcChannel::bounded(cap) };
+    };
+
+    fn share(self: &Self) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.share() };
+    };
+
+    fn capacity(self: &Self) -> Int [{ }] [{ affirm return > 0; }] { return self.inner.capacity(); };
+    fn len(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] ~ { return self.inner.len(); };
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] ~ { return self.inner.isEmpty(); };
+    fn isFull(self: &Self) -> Bool [{ }] [{ }] ~ { return self.inner.isFull(); };
+    fn isClosed(self: &Self) -> Bool [{ }] [{ }] ~ { return self.inner.isClosed(); };
+
+    // Shared multi-thread &self API (never deadlocks when shared across threads)
+    fn sendRef(self: &Self, value: T) -> SendResult<T> [{ }] [{ }] ~ { return self.inner.send(value); };
+    fn trySendRef(self: &Self, value: T) -> TrySendResult<T> [{ }] [{ }] ~ { return self.inner.trySend(value); };
+    fn sendTimeoutRef(self: &Self, value: T, timeoutNs: Int) -> TrySendResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ { return self.inner.sendTimeout(value, timeoutNs); };
+    fn recvRef(self: &Self) -> RecvResult<T> [{ }] [{ }] ~ { return self.inner.recv(); };
+    fn tryRecvRef(self: &Self) -> TryRecvResult<T> [{ }] [{ }] ~ { return self.inner.tryRecv(); };
+    fn recvTimeoutRef(self: &Self, timeoutNs: Int) -> TryRecvResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ { return self.inner.recvTimeout(timeoutNs); };
+    fn closeRef(self: &Self) -> Int [{ }] [{ }] ~ { return self.inner.close(); };
+
+    // Move-style convenience API (backwards compatible with single-handle callers)
     fn close(self: Self) -> Self [{ }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: ignoredCl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        d1 = nes.fetchAdd(1, Ordering::Release);
-        d2 = nfs.fetchAdd(1, Ordering::Release);
-        d3 = unlockMutex(tok);
-        w1 = wakeAllWith(bk, nes.rawAddr());
-        w2 = wakeAllWith(bk, nfs.rawAddr());
-        return Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: true, backend: bk };
+        d = self.inner.close();
+        return self;
     };
 
     fn trySend(self: Self, value: T) -> (Self, TrySendResult<T>) [{ }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if cl {
-            d = unlockMutex(tok);
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TrySendResult::Closed { value: value });
-        };
-        if ln >= cp {
-            d = unlockMutex(tok);
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TrySendResult::Full { value: value });
-        };
-        (newSlots, ignoredOld) = replace(sl, tl, ChannelSlot::Item { value: value });
-        nextTail = tl + 1;
-        if nextTail >= cp { nextTail = 0; };
-        d1 = nes.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nes.rawAddr());
-        return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: hd, tail: nextTail, len: ln + 1, cap: cp, closed: cl, backend: bk }, TrySendResult::Sent);
+        r = self.inner.trySend(value);
+        return (self, r);
     };
 
     fn send(self: Self, value: T) -> (Self, SendResult<T>) [{ }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if cl {
-            d = unlockMutex(tok);
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, SendResult::Closed { value: value });
-        };
-        while ln >= cp [{ }] ~ {
-            seq = nfs.load(Ordering::Relaxed);
-            d0 = unlockMutex(tok);
-            d1 = waitWordWith(bk, nfs.rawAddr(), seq);
-            tok = mutexLockAddr(lk.rawAddr(), bk);
-        };
-        (newSlots, ignoredOld) = replace(sl, tl, ChannelSlot::Item { value: value });
-        nextTail = tl + 1;
-        if nextTail >= cp { nextTail = 0; };
-        d1 = nes.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nes.rawAddr());
-        return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: hd, tail: nextTail, len: ln + 1, cap: cp, closed: cl, backend: bk }, SendResult::Sent);
+        r = self.inner.send(value);
+        return (self, r);
     };
 
     fn sendTimeout(self: Self, value: T, timeoutNs: Int) -> (Self, TrySendResult<T>) [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if cl {
-            d = unlockMutex(tok);
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TrySendResult::Closed { value: value });
-        };
-        if ln >= cp {
-            seq = nfs.load(Ordering::Relaxed);
-            d0 = unlockMutex(tok);
-            r = waitWordTimeoutWith(bk, nfs.rawAddr(), seq, timeoutNs);
-            tok = mutexLockAddr(lk.rawAddr(), bk);
-            if cl {
-                d1 = unlockMutex(tok);
-                return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TrySendResult::Closed { value: value });
-            };
-            if ln >= cp {
-                d1 = unlockMutex(tok);
-                return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TrySendResult::Full { value: value });
-            };
-        };
-        (newSlots, ignoredOld) = replace(sl, tl, ChannelSlot::Item { value: value });
-        nextTail = tl + 1;
-        if nextTail >= cp { nextTail = 0; };
-        d1 = nes.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nes.rawAddr());
-        return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: hd, tail: nextTail, len: ln + 1, cap: cp, closed: cl, backend: bk }, TrySendResult::Sent);
+        r = self.inner.sendTimeout(value, timeoutNs);
+        return (self, r);
     };
 
     fn tryRecv(self: Self) -> (Self, TryRecvResult<T>) [{ }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if ln = 0 {
-            d = unlockMutex(tok);
-            if cl {
-                return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TryRecvResult::Closed);
-            };
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TryRecvResult::Empty);
-        };
-        (newSlots, taken) = replace(sl, hd, ChannelSlot::Empty);
-        nextHead = hd + 1;
-        if nextHead >= cp { nextHead = 0; };
-        d1 = nfs.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nfs.rawAddr());
-        outCh = Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: nextHead, tail: tl, len: ln - 1, cap: cp, closed: cl, backend: bk };
-        match taken {
-            ChannelSlot::Item { value: v } => { return (outCh, TryRecvResult::Value { value: v }); },
-            ChannelSlot::Empty => { return (outCh, TryRecvResult::Empty); },
-        };
-        return (outCh, TryRecvResult::Empty);
+        r = self.inner.tryRecv();
+        return (self, r);
     };
 
     fn recv(self: Self) -> (Self, RecvResult<T>) [{ }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if ln = 0 && cl {
-            d = unlockMutex(tok);
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, RecvResult::Closed);
-        };
-        while ln = 0 [{ }] ~ {
-            seq = nes.load(Ordering::Relaxed);
-            d0 = unlockMutex(tok);
-            d1 = waitWordWith(bk, nes.rawAddr(), seq);
-            tok = mutexLockAddr(lk.rawAddr(), bk);
-        };
-        (newSlots, taken) = replace(sl, hd, ChannelSlot::Empty);
-        nextHead = hd + 1;
-        if nextHead >= cp { nextHead = 0; };
-        d1 = nfs.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nfs.rawAddr());
-        outCh = Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: nextHead, tail: tl, len: ln - 1, cap: cp, closed: cl, backend: bk };
-        match taken {
-            ChannelSlot::Item { value: v } => { return (outCh, RecvResult::Value { value: v }); },
-            ChannelSlot::Empty => { return (outCh, RecvResult::Closed); },
-        };
-        return (outCh, RecvResult::Closed);
+        r = self.inner.recv();
+        return (self, r);
     };
 
     fn recvTimeout(self: Self, timeoutNs: Int) -> (Self, TryRecvResult<T>) [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        Channel { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk } = self;
-        tok = mutexLockAddr(lk.rawAddr(), bk);
-        if ln = 0 && cl = false {
-            seq = nes.load(Ordering::Relaxed);
-            d0 = unlockMutex(tok);
-            r = waitWordTimeoutWith(bk, nes.rawAddr(), seq, timeoutNs);
-            tok = mutexLockAddr(lk.rawAddr(), bk);
-        };
-        if ln = 0 {
-            d = unlockMutex(tok);
-            if cl {
-                return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TryRecvResult::Closed);
-            };
-            return (Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: sl, head: hd, tail: tl, len: ln, cap: cp, closed: cl, backend: bk }, TryRecvResult::Empty);
-        };
-        (newSlots, taken) = replace(sl, hd, ChannelSlot::Empty);
-        nextHead = hd + 1;
-        if nextHead >= cp { nextHead = 0; };
-        d1 = nfs.fetchAdd(1, Ordering::Release);
-        d2 = unlockMutex(tok);
-        w = wakeOneWith(bk, nfs.rawAddr());
-        outCh = Self { lock: lk, notEmptySeq: nes, notFullSeq: nfs, slots: newSlots, head: nextHead, tail: tl, len: ln - 1, cap: cp, closed: cl, backend: bk };
-        match taken {
-            ChannelSlot::Item { value: v } => { return (outCh, TryRecvResult::Value { value: v }); },
-            ChannelSlot::Empty => { return (outCh, TryRecvResult::Empty); },
-        };
-        return (outCh, TryRecvResult::Empty);
+        r = self.inner.recvTimeout(timeoutNs);
+        return (self, r);
     };
 };

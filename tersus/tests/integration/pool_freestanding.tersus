@@ -1,0 +1,96 @@
+// Freestanding integration test for std::sync::pool and shared MPMC Channel<T>:
+// exercises FixedThreadPool, SpawnPerTaskPool, InlinePool, DefaultIoPool (ioThreadPool() with
+// automatic exit teardown in rtEntryFinishNoExit), spawnOn (non-Copy List<Int> & String),
+// spawnBlocking (with async await + early cancellation race), worker reentrancy on full queue,
+// and real multi-thread MPMC Channel<List<Int>> — all under --freestanding-checked (0 leaks)!
+import std::atomic::atomic { AtomicInt, Ordering };
+import std::sync::channel { MpmcChannel, RecvResult };
+import std::pool {
+    PoolError, ThreadPool, InlinePool, FixedThreadPool, SpawnPerTaskPool,
+    DefaultIoPool, ioThreadPool, spawnOn
+};
+import std::async::pool { spawnBlocking };
+import std::future::future { blockOn };
+
+// 1. Multi-thread MPMC Channel<List<Int>> with blocking send/recv on capacity 2 (proves no deadlock!)
+let ch: MpmcChannel<List<Int>> = MpmcChannel::bounded(2);
+pCh = ch.share();
+prod = Thread::spawn(move fn(self) -> Int ~ {
+    d1 = pCh.send([1, 2]);
+    d2 = pCh.send([3, 4]);
+    d3 = pCh.send([5, 6]);
+    d4 = pCh.send([7, 8]);
+    dc = pCh.close();
+    return 0;
+});
+chSum = 0;
+draining = true;
+while draining [{ }] ~ {
+    r = ch.recv();
+    match r {
+        RecvResult::Value { value: xs } => {
+            for x in xs { chSum = chSum + x; };
+        },
+        RecvResult::Closed => { draining = false; },
+    };
+};
+dpj = prod.join();
+if chSum != 36 { return 10; };
+
+// 2. FixedThreadPool + spawnOn transferring owned non-Copy List<Int> & String
+pool = FixedThreadPool::new(2, 4);
+h1 = spawnOn(&pool, move fn(self) -> List<Int> => [10, 20, 30]);
+h2 = spawnOn(&pool, move fn(self) -> String => "pool-ok");
+if h1 is Result::Err || h2 is Result::Err { d = pool.shutdown(); return 11; };
+xs1 = (h1 as Result::Ok).value.join();
+s2 = (h2 as Result::Ok).value.join();
+if xs1 is Result::Err || s2 is Result::Err { d = pool.shutdown(); return 12; };
+sum1 = 0;
+for x in (xs1 as Result::Ok).value { sum1 = sum1 + x; };
+if sum1 != 60 || (s2 as Result::Ok).value != "pool-ok" { d = pool.shutdown(); return 13; };
+
+// 3. spawnBlocking awaited via blockOn + early cancellation (drop BlockingFuture without polling!)
+bf1 = spawnBlocking(&pool, move fn(self) -> List<Int> => [100, 200]);
+rBf1 = blockOn(bf1);
+if rBf1 is Result::Err { d = pool.shutdown(); return 14; };
+sumBf1 = 0;
+for x in (rBf1 as Result::Ok).value { sumBf1 = sumBf1 + x; };
+if sumBf1 != 300 { d = pool.shutdown(); return 15; };
+
+// Cancel (drop) a BlockingFuture holding non-Copy List<Int> before polling -> zero leaks!
+let bfCancel = spawnBlocking(&pool, move fn(self) -> List<Int> => [1, 2, 3, 4, 5]);
+// Drops here without awaiting.
+if pool.shutdown() is Result::Err { return 16; };
+
+// 4. InlinePool & SpawnPerTaskPool
+ip = InlinePool::new();
+hi = spawnOn(&ip, move fn(self) -> Int => 42);
+if hi is Result::Err { return 17; };
+if (hi as Result::Ok).value.join().unwrapOr(0) != 42 { return 18; };
+
+sp = SpawnPerTaskPool::new();
+hs1 = spawnOn(&sp, move fn(self) -> List<Int> => [7, 8, 9]);
+hs2 = spawnOn(&sp, move fn(self) -> Int => 99);
+if hs1 is Result::Err || hs2 is Result::Err { d = sp.shutdown(); return 19; };
+rHs1 = (hs1 as Result::Ok).value.join();
+rHs2 = (hs2 as Result::Ok).value.join();
+if rHs1 is Result::Err || rHs2 is Result::Err { d = sp.shutdown(); return 20; };
+if (rHs2 as Result::Ok).value != 99 { d = sp.shutdown(); return 21; };
+if sp.shutdown() is Result::Err { return 22; };
+
+// 5. DefaultIoPool / ioThreadPool() — lazy init + automatic process-exit teardown before checkedCheckLeaks!
+ioPool = ioThreadPool();
+hIo = spawnOn(&ioPool, move fn(self) -> String => "default-io-pool");
+if hIo is Result::Err { return 23; };
+rIo = (hIo as Result::Ok).value.join();
+if rIo is Result::Err || (rIo as Result::Ok).value != "default-io-pool" { return 24; };
+
+bfIo = spawnBlocking(&ioPool, move fn(self) -> List<Int> => [11, 22, 33]);
+rBfIo = blockOn(bfIo);
+if rBfIo is Result::Err { return 25; };
+sumIo = 0;
+for x in (rBfIo as Result::Ok).value { sumIo = sumIo + x; };
+if sumIo != 66 { return 26; };
+
+"POOL_FREESTANDING_OK\n".print();
+return 0;

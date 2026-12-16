@@ -1,8 +1,8 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
 import std::word { toByte, toInt };
-import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysExit, sysFutexWaitShared };
+import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend, rtWordAddr, slotIoPoolState };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysExit, sysFutexWaitShared, sysFutexWakeAll };
 import std::sys::console { rtFlushStdout, rtFlushStderr, rtWriteByte, rtWriteBytes, rtWriteError, rtWriteErrorBytes, rtReadByte, rtFailOverflow };
 import std::sys::alloc { setCheckedMode, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtAllocBytes, rtAllocSlots, rtResizeSlots, rtFreePtr };
 import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes, rtCleanupIoBuffers };
@@ -36,8 +36,54 @@ fn rtSetCheckedMode(checked: Int) -> Int [{ }] [{ }] {
     return setCheckedMode(checked != 0);
 };
 
+// Raw process-exit teardown for DefaultIoPool (ioThreadPool()):
+// closes the queue control page, wakes all sleeping workers, joins every OS thread handle
+// stored in the pool metadata page, frees each spawnTask result slot, and releases the metadata page
+// — all BEFORE rtFlushStdout and checkedCheckLeaks, with zero std::sync imports in runtime.ll.
+fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
+    slotAddr = rtWordAddr(slotIoPoolState());
+    meta = intrinsic::atomicLoad64(slotAddr, 1);
+    if meta <= 1 { return 0; };
+    prev = intrinsic::atomicCmpXchg64(slotAddr, meta, 0, 3, 1);
+    if prev != meta { return 0; };
+
+    qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
+    if qCtrl != 0 {
+        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{ }] ~ {
+            dh = intrinsic::spinHint();
+        };
+        dCl = intrinsic::atomicStore64(qCtrl + 48, 1, 2);
+        dS1 = intrinsic::atomicRmw32(qCtrl + 8, 1, 1, 2);
+        dS2 = intrinsic::atomicRmw32(qCtrl + 16, 1, 1, 2);
+        oldLock = intrinsic::atomicRmw32(qCtrl, 0, 0, 2);
+        if oldLock = 2 { dwL = sysFutexWakeAll(qCtrl); };
+        dw1 = sysFutexWakeAll(qCtrl + 8);
+        dw2 = sysFutexWakeAll(qCtrl + 16);
+    };
+
+    n = intrinsic::atomicLoad64(meta + 64, 1);
+    bkMode = intrinsic::atomicLoad64(meta + 72, 1);
+    if n < 0 { n = 0; };
+    if n > 48 { n = 48; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        h = intrinsic::atomicLoad64(meta + 128 + i * 8, 1);
+        sPtr = intrinsic::atomicLoad64(meta + 904 + i * 8, 1);
+        if h != 0 && bkMode = 0 {
+            dj = rtSymLinuxThreadJoin(h);
+        };
+        if sPtr != 0 {
+            ds = rtFreePtr(sPtr);
+        };
+        i = i + 1;
+    };
+    dp = pageFree(meta, 4096);
+    return 0;
+};
+
 @export
 fn rtEntryFinishNoExit() -> Int [{ }] [{ }] ~ {
+    dPool = rtShutdownDefaultIoPool();
     d0 = rtFlushStdout();
     de = rtFlushStderr();
     d1 = rtCleanupIoBuffers();
