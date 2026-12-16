@@ -1,9 +1,11 @@
 import std::sys::console { rtFlushStdout, rtFlushStderr };
-import std::sys::directory { directoryStatBytes, openDirectory, readDirectoryBatch, readDirectoryEntry };
 import std::sys::io { rtEnvLookup, slotEnvp };
 import std::sys::mem { rtLoadWord };
-import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, oWronlyCreatTrunc, pageAlloc, pageFree, sysClose, sysExit, sysGetPid, sysMkdir, sysOpenAt, sysRead, sysRename, sysUnlink, sysWrite, sysWriteAll };
+import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, sysClose, sysExit, sysGetPid, sysGetcwd, sysOpenAt, sysRead, sysWrite, sysWriteAll };
 import std::sys::sha256 { sha256BufferHex, sha256FileHex, sha256FinalHex, sha256Init, sha256UpdateRaw };
+import std::io::io { IoErrorKind, writeStr };
+import std::fs::fs;
+import std::fs::fs { FileType, OpenOptions };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
@@ -23,17 +25,14 @@ impl Clone for Worker { };
 struct DirListing { pub ok: Bool, pub dirs: List<String>, pub files: List<String> };
 impl Clone for DirListing { };
 
-fn nrStat() -> Int [{ }] [{ }] { return 4; };
 fn nrFstat() -> Int [{ }] [{ }] { return 5; };
 fn nrPoll() -> Int [{ }] [{ }] { return 7; };
 fn nrLseek() -> Int [{ }] [{ }] { return 8; };
 fn nrDup2() -> Int [{ }] [{ }] { return 33; };
 fn nrFcntl() -> Int [{ }] [{ }] { return 72; };
-fn nrGetcwd() -> Int [{ }] [{ }] { return 79; };
 fn nrChdir() -> Int [{ }] [{ }] { return 80; };
 fn nrReadlink() -> Int [{ }] [{ }] { return 89; };
 fn nrClockGettime() -> Int [{ }] [{ }] { return 228; };
-fn nrUnlinkat() -> Int [{ }] [{ }] { return 263; };
 fn nrPipe2() -> Int [{ }] [{ }] { return 293; };
 fn nrPrlimit64() -> Int [{ }] [{ }] { return 302; };
 fn nrMemfdCreate() -> Int [{ }] [{ }] { return 319; };
@@ -41,7 +40,6 @@ fn nrExecveat() -> Int [{ }] [{ }] { return 322; };
 
 fn oCloexec() -> Int [{ }] [{ }] { return 524288; };
 fn oNonblock() -> Int [{ }] [{ }] { return 2048; };
-fn oCreateExclWronly() -> Int [{ }] [{ }] { return 1 + 64 + 128 + 524288; };
 fn fGetfl() -> Int [{ }] [{ }] { return 3; };
 fn fSetfl() -> Int [{ }] [{ }] { return 4; };
 fn fDupfdCloexec() -> Int [{ }] [{ }] { return 1030; };
@@ -51,8 +49,6 @@ fn allSeals() -> Int [{ }] [{ }] { return 15; };
 fn mfdCloexec() -> Int [{ }] [{ }] { return 1; };
 fn mfdSealable() -> Int [{ }] [{ }] { return 3; };
 fn atEmptyPath() -> Int [{ }] [{ }] { return 4096; };
-fn atFdcwd() -> Int [{ }] [{ }] { return 0 - 100; };
-fn atRemovedir() -> Int [{ }] [{ }] { return 512; };
 fn rlimitStack() -> Int [{ }] [{ }] { return 3; };
 fn errAgain() -> Int [{ }] [{ }] { return 0 - 11; };
 
@@ -163,7 +159,7 @@ fn getEnv(name: &String) -> MaybeString ~ {
 fn getCwd() -> MaybeString ~ {
     buf = pageAlloc(4096);
     if buf = 0 { return MaybeString { ok: false, value: "" }; };
-    rc = intrinsic::syscall2(nrGetcwd(), buf, 4095);
+    rc = sysGetcwd(buf, 4095);
     if rc <= 0 || rc > 4095 {
         d0 = pageFree(buf, 4096);
         return MaybeString { ok: false, value: "" };
@@ -286,38 +282,23 @@ fn absPath(path: &String) -> String ~ {
 };
 
 fn statMode(path: &String) -> Int ~ {
-    buf = pageAlloc(8192);
-    if buf = 0 { return 0 - 1; };
-    n = copyStrToBuf(path, buf, 4096);
-    if n <= 0 {
-        d0 = pageFree(buf, 8192);
-        return 0 - 1;
-    };
-    rc = intrinsic::syscall2(nrStat(), buf, buf + 4096);
-    if rc != 0 {
-        d1 = pageFree(buf, 8192);
-        return 0 - 1;
-    };
-    // x86-64 struct stat: st_mode is u32 at offset 24
-    lo = toInt(intrinsic::rawLoadByte(buf + 4096 + 24)) + toInt(intrinsic::rawLoadByte(buf + 4096 + 25)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 4096 + 26)) + toInt(intrinsic::rawLoadByte(buf + 4096 + 27)) * 256;
-    mode = lo + hi * 65536;
-    d2 = pageFree(buf, 8192);
-    return mode;
+    r = fs::metadata(path);
+    if r is Result::Err { return 0 - 1; };
+    return (r as Result::Ok).value.mode;
 };
 
-fn pathExists(path: &String) -> Bool ~ { return statMode(path) >= 0; };
+fn pathExists(path: &String) -> Bool ~ { return fs::exists(path); };
 
 fn isDir(path: &String) -> Bool ~ {
-    m = statMode(path);
-    if m < 0 { return false; };
-    return intrinsic::bitAnd(m, 61440) = 16384;
+    r = fs::metadata(path);
+    if r is Result::Err { return false; };
+    return (r as Result::Ok).value.fileType is FileType::Directory;
 };
 
 fn isFile(path: &String) -> Bool ~ {
-    m = statMode(path);
-    if m < 0 { return false; };
-    return intrinsic::bitAnd(m, 61440) = 32768;
+    r = fs::metadata(path);
+    if r is Result::Err { return false; };
+    return (r as Result::Ok).value.fileType is FileType::File;
 };
 
 fn ensureDir(path: &String) -> Bool ~ {
@@ -325,59 +306,24 @@ fn ensureDir(path: &String) -> Bool ~ {
     norm = normalizePath(path);
     n = size(&norm.bytes);
     if n = 0 || norm = "/" || norm = "." { return true; };
-    buf = pageAlloc(4096);
-    if buf = 0 { return false; };
-    i = 1;
-    while i <= n [{ affirm i >= 1; affirm i <= n + 1; }] shrinks n + 1 - i {
-        atEnd = i = n;
-        isSep = if i < n { toInt(get(&norm.bytes, i)) = 47 } else { false };
-        if atEnd || isSep {
-            sub = norm.slice(0, i);
-            k = copyStrToBuf(&sub, buf, 4096);
-            if k > 0 {
-                rc = sysMkdir(buf, 448);
-                // ignore EEXIST (-17)
-                if rc < 0 && rc != 0 - 17 {
-                    d0 = pageFree(buf, 4096);
-                    return false;
-                };
-            };
-        };
-        i = i + 1;
-    };
-    d1 = pageFree(buf, 4096);
-    return isDir(&norm);
+    r = fs::createDirAll(&norm);
+    return r is Result::Ok && isDir(&norm);
 };
 
 fn unlinkPath(path: &String) -> Bool ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return false; };
-    k = copyStrToBuf(path, buf, 4096);
-    if k <= 0 { d0 = pageFree(buf, 4096); return false; };
-    rc = sysUnlink(buf);
-    d1 = pageFree(buf, 4096);
-    return rc = 0 || rc = 0 - 2;
+    r = fs::removeFile(path);
+    if r is Result::Ok { return true; };
+    return (r as Result::Err).error.kind = IoErrorKind::NotFound;
 };
 
 fn rmdirPath(path: &String) -> Bool ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return false; };
-    k = copyStrToBuf(path, buf, 4096);
-    if k <= 0 { d0 = pageFree(buf, 4096); return false; };
-    rc = intrinsic::syscall3(nrUnlinkat(), atFdcwd(), buf, atRemovedir());
-    d1 = pageFree(buf, 4096);
-    return rc = 0 || rc = 0 - 2;
+    r = fs::removeDir(path);
+    if r is Result::Ok { return true; };
+    return (r as Result::Err).error.kind = IoErrorKind::NotFound;
 };
 
 fn renamePath(oldP: &String, newP: &String) -> Bool ~ {
-    buf = pageAlloc(8192);
-    if buf = 0 { return false; };
-    k1 = copyStrToBuf(oldP, buf, 4096);
-    k2 = copyStrToBuf(newP, buf + 4096, 4096);
-    if k1 <= 0 || k2 <= 0 { d0 = pageFree(buf, 8192); return false; };
-    rc = sysRename(buf, buf + 4096);
-    d1 = pageFree(buf, 8192);
-    return rc = 0;
+    return fs::rename(oldP, newP) is Result::Ok;
 };
 
 fn sortStrings(xs: List<String>) -> List<String> ~ {
@@ -400,49 +346,22 @@ fn sortStrings(xs: List<String>) -> List<String> ~ {
 
 fn listDirectory(path: &String) -> DirListing ~ {
     bad = DirListing { ok: false, dirs: [], files: [] };
-    mem = pageAlloc(32768);
-    if mem = 0 { return bad; };
-    pathBuf = mem;
-    batchBuf = mem + 4096;
-    nameBuf = mem + 20480;
-    statBuf = mem + 24576;
-    k = copyStrToBuf(path, pathBuf, 4096);
-    if k <= 0 { d0 = pageFree(mem, 32768); return bad; };
-    fd = openDirectory(pathBuf);
-    if fd < 0 { d1 = pageFree(mem, 32768); return bad; };
+    rr = fs::readDir(path);
+    if rr is Result::Err { return bad; };
+    entries = (rr as Result::Ok).value;
     let dirs: List<String> = [];
     let files: List<String> = [];
-    ok = true;
-    reading = true;
-    while reading [{ }] ~ {
-        used = readDirectoryBatch(fd, batchBuf, 16384);
-        if used < 0 {
-            ok = false;
-            reading = false;
-        } else if used = 0 {
-            reading = false;
+    for ent in &entries {
+        nm = clone(ent.name);
+        if ent.fileType is FileType::Directory {
+            dirs.push(nm);
+        } else if ent.fileType is FileType::Symlink {
+            full = joinPath(path, &nm);
+            if isDir(&full) { dirs.push(nm); } else { files.push(nm); };
         } else {
-            off = 0;
-            while off >= 0 && off < used && ok [{ }] ~ {
-                ent = readDirectoryEntry(fd, batchBuf, used, &mut off, nameBuf, 4095, statBuf);
-                if ent.nameBytes < 0 {
-                    ok = false;
-                } else if ent.exists && ent.nameBytes > 0 {
-                    nm = bufToString(nameBuf, ent.nameBytes);
-                    if nm != "." && nm != ".." {
-                        if ent.isDirectory {
-                            dirs.push(nm);
-                        } else {
-                            files.push(nm);
-                        };
-                    };
-                };
-            };
+            files.push(nm);
         };
     };
-    d2 = sysClose(fd);
-    d3 = pageFree(mem, 32768);
-    if !ok { return bad; };
     return DirListing { ok: true, dirs: sortStrings(dirs), files: sortStrings(files) };
 };
 
@@ -482,16 +401,9 @@ fn readFdAll(fd: Int, cap: Int) -> ReadBytes [{ affirm cap > 0; }] [{ }] ~ {
 };
 
 fn readFileAll(path: &String) -> ReadBytes ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return ReadBytes { ok: false, value: "" }; };
-    k = copyStrToBuf(path, buf, 4096);
-    if k <= 0 { d0 = pageFree(buf, 4096); return ReadBytes { ok: false, value: "" }; };
-    fd = sysOpenAt(buf, oRdonly(), 0);
-    d1 = pageFree(buf, 4096);
-    if fd < 0 { return ReadBytes { ok: false, value: "" }; };
-    res = readFdAll(fd, 536870912);
-    d2 = sysClose(fd);
-    return res;
+    r = fs::readToString(path, 536870912);
+    if r is Result::Err { return ReadBytes { ok: false, value: "" }; };
+    return ReadBytes { ok: true, value: (r as Result::Ok).value };
 };
 
 fn writeFdString(fd: Int, data: &String) -> Bool ~ {
@@ -517,35 +429,19 @@ fn writeFdString(fd: Int, data: &String) -> Bool ~ {
 };
 
 fn writeFileMode(path: &String, data: &String, mode: Int) -> Bool ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return false; };
-    k = copyStrToBuf(path, buf, 4096);
-    if k <= 0 { d0 = pageFree(buf, 4096); return false; };
-    fd = sysOpenAt(buf, oWronlyCreatTrunc() + oCloexec(), mode);
-    d1 = pageFree(buf, 4096);
-    if fd < 0 { return false; };
-    ok = writeFdString(fd, data);
-    c = sysClose(fd);
-    return ok && c = 0;
+    opts = OpenOptions::new().write(true).create(true).truncate(true).mode(mode);
+    fr = opts.open(path);
+    if fr is Result::Err { return false; };
+    f = fr.unwrap();
+    wr = writeStr(&mut f, data);
+    cr = f.close();
+    return wr is Result::Ok && cr is Result::Ok;
 };
 
 fn writeFileAtomic(path: &String, data: &String, mode: Int) -> Bool ~ {
     parent = dirName(path);
     if !ensureDir(&parent) { return false; };
-    pid = sysGetPid();
-    t = monotonicMs();
-    pidStr = String::fromInt(pid);
-    tStr = String::fromInt(t);
-    tmp = clone(path).concat(".tmp.").concat(&pidStr).concat(".").concat(&tStr);
-    if !writeFileMode(&tmp, data, mode) {
-        d0 = unlinkPath(&tmp);
-        return false;
-    };
-    if !renamePath(&tmp, path) {
-        d1 = unlinkPath(&tmp);
-        return false;
-    };
-    return true;
+    return fs::writeAtomic(path, &data.bytes, mode) is Result::Ok;
 };
 
 fn sha256String(data: &String) -> String ~ {
@@ -894,17 +790,7 @@ fn removeTree(path: &String, depth: Int) -> Bool ~ {
     if depth <= 0 { return false; };
     if isFile(path) { return unlinkPath(path); };
     if !isDir(path) { return true; };
-    listing = listDirectory(path);
-    if !listing.ok { return false; };
-    for f in &listing.files {
-        fp = joinPath(path, f);
-        d = unlinkPath(&fp);
-    };
-    for sub in &listing.dirs {
-        sp = joinPath(path, sub);
-        d = removeTree(&sp, depth - 1);
-    };
-    return rmdirPath(path);
+    return fs::removeDirAllBounded(path, depth) is Result::Ok;
 };
 
 fn setNonblock(fd: Int) -> Bool ~ {
