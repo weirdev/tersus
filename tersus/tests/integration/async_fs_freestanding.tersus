@@ -1,0 +1,152 @@
+// Freestanding integration test for std::async::io and std::async::fs:
+// verifies SharedFd 3-rule ABA-safe close, concurrent join2 positioned readAt,
+// cancellable close(), custom FixedThreadPool *On entry points, AsyncFileStream
+// (sequential + O_APPEND + leftover bytes), AsyncBufReader/AsyncBufWriter/copyAsync,
+// one-shot async fs helpers, zero memory leaks under --freestanding-checked, and
+// exact /proc/self/fd conservation (fdsAfter == fdsBefore).
+import std::sys::linux { sysGetPid };
+import std::io::io { IoErrorKind };
+import std::pool { FixedThreadPool };
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::async::io {
+    AsyncCursor, AsyncBufReader, AsyncBufWriter,
+    readChunkAsync, readExactAsync, readAllAsync, writeAllAsync, writeStrAsync, flushAsync, copyAsync
+};
+import std::async::fs {
+    AsyncFile, AsyncOpenOptions, AsyncFileStream,
+    asyncCreateOn, asyncOpenOn, asyncWriteAtOn, asyncReadAtOn, asyncOptionsOpen,
+    read, readToString, write, writeString, writeAtomic, rename, removeFile,
+    createDirAll, removeDirAll, readDir, metadata, exists
+};
+
+fn countOpenFds() -> Int [{ }] [{ }] ~ {
+    r = blockOn(readDir("/proc/self/fd"));
+    if r is Result::Err { return 0 - 1; };
+    return size(&(r as Result::Ok).value);
+};
+
+fn testCancelledClose(path: String) -> Int [{ }] [{ }] ~ {
+    f3r = blockOn(AsyncFile::open(path));
+    if f3r is Result::Err { return 1; };
+    let droppedClose = (f3r as Result::Ok).value.close();
+    // droppedClose drops cleanly on return from this function (unpolled!) -> SharedFd::drop closes fd!
+    return 0;
+};
+
+fdsBefore = countOpenFds();
+if fdsBefore < 0 { return 1; };
+
+root = "/tmp/tersus_async_fs_test_".concat(String::fromInt(sysGetPid()));
+dClean0 = blockOn(removeDirAll(clone(root)));
+if blockOn(createDirAll(clone(root))) is Result::Err { return 2; };
+
+// 1. Default ioThreadPool() AsyncFile create, writeAt, concurrent join2 readAt, metadata, syncData, setLen, close
+p1 = clone(root).concat("/positioned.bin");
+f1r = blockOn(AsyncFile::create(clone(p1)));
+if f1r is Result::Err { d = blockOn(removeDirAll(root)); return 3; };
+f1 = (f1r as Result::Ok).value;
+w1 = blockOn(f1.writeAt(0, "ABCDEFGHIJ0123456789".bytes));
+if w1 is Result::Err || (w1 as Result::Ok).value != 20 { d = blockOn(f1.close()); d2 = blockOn(removeDirAll(root)); return 4; };
+if blockOn(f1.syncData()) is Result::Err { d = blockOn(f1.close()); d2 = blockOn(removeDirAll(root)); return 5; };
+if blockOn(f1.close()) is Result::Err { d2 = blockOn(removeDirAll(root)); return 6; };
+
+// Re-open read-only and run two concurrent positioned readAt calls via join2!
+f2r = blockOn(AsyncFile::open(clone(p1)));
+if f2r is Result::Err { d2 = blockOn(removeDirAll(root)); return 7; };
+f2 = (f2r as Result::Ok).value;
+(ra, rb) = blockOn(join2(f2.readAt(0, 10), f2.readAt(10, 10)));
+if ra is Result::Err || rb is Result::Err { d = blockOn(f2.close()); d2 = blockOn(removeDirAll(root)); return 8; };
+sa = String { bytes: (ra as Result::Ok).value };
+sb = String { bytes: (rb as Result::Ok).value };
+if sa != "ABCDEFGHIJ" || sb != "0123456789" { d = blockOn(f2.close()); d2 = blockOn(removeDirAll(root)); return 9; };
+mr = blockOn(f2.metadata());
+if mr is Result::Err || (mr as Result::Ok).value.size != 20 { d = blockOn(f2.close()); d2 = blockOn(removeDirAll(root)); return 10; };
+if blockOn(f2.close()) is Result::Err { d2 = blockOn(removeDirAll(root)); return 11; };
+
+// 2. Cancelled AsyncCloseFuture (dropped without polling) still closes fd cleanly via SharedFd!
+if testCancelledClose(clone(p1)) != 0 { d2 = blockOn(removeDirAll(root)); return 12; };
+
+// 3. Explicit custom FixedThreadPool (*On API)
+customPool = FixedThreadPool::new(2, 8);
+p2 = clone(root).concat("/custom_pool.txt");
+fcR = blockOn(asyncCreateOn(&customPool, clone(p2)));
+if fcR is Result::Err { d0 = customPool.shutdown(); d2 = blockOn(removeDirAll(root)); return 13; };
+fc = (fcR as Result::Ok).value;
+wCustom = blockOn(asyncWriteAtOn(&customPool, fc.shareFd(), 0, "custom-pool-io".bytes));
+cCustom = blockOn(fc.close());
+if wCustom is Result::Err || cCustom is Result::Err {
+    d0 = customPool.shutdown(); d2 = blockOn(removeDirAll(root)); return 14;
+};
+foR = blockOn(asyncOpenOn(&customPool, clone(p2)));
+if foR is Result::Err { d0 = customPool.shutdown(); d2 = blockOn(removeDirAll(root)); return 16; };
+fo = (foR as Result::Ok).value;
+frC = blockOn(asyncReadAtOn(&customPool, fo.shareFd(), 0, 64));
+dCloseFo = blockOn(fo.close());
+dShut = customPool.shutdown();
+if frC is Result::Err || String { bytes: (frC as Result::Ok).value } != "custom-pool-io" {
+    d2 = blockOn(removeDirAll(root)); return 17;
+};
+
+// 4. AsyncFileStream + AsyncBufWriter + AsyncBufReader + copyAsync + O_APPEND
+p3 = clone(root).concat("/stream.txt");
+fsW = blockOn(AsyncFile::create(clone(p3)));
+if fsW is Result::Err { d2 = blockOn(removeDirAll(root)); return 18; };
+bw = AsyncBufWriter::withCapacity((fsW as Result::Ok).value.intoStream(), 8);
+bw1 = blockOn(writeStrAsync(bw, "line1\nline2\n"));
+if bw1 is Result::Err { d2 = blockOn(removeDirAll(root)); return 19; };
+bw2 = blockOn(flushAsync((bw1 as Result::Ok).value));
+if bw2 is Result::Err { d2 = blockOn(removeDirAll(root)); return 20; };
+if blockOn((bw2 as Result::Ok).value.intoInner().intoFile().close()) is Result::Err {
+    d2 = blockOn(removeDirAll(root)); return 21;
+};
+
+// Append via AsyncOpenOptions::append + AsyncFileStream::newAppend
+optsApp = AsyncOpenOptions::new().write(true).append(true);
+faR = blockOn(asyncOptionsOpen(&optsApp, clone(p3)));
+if faR is Result::Err { d2 = blockOn(removeDirAll(root)); return 22; };
+appStream = AsyncFileStream::newAppend((faR as Result::Ok).value);
+aw1 = blockOn(writeStrAsync(appStream, "line3\n"));
+if aw1 is Result::Err { d2 = blockOn(removeDirAll(root)); return 23; };
+if blockOn((aw1 as Result::Ok).value.intoFile().close()) is Result::Err {
+    d2 = blockOn(removeDirAll(root)); return 24;
+};
+
+// Stream-copy from AsyncBufReader<AsyncFileStream> -> AsyncCursor via copyAsync!
+fsR = blockOn(AsyncFile::open(clone(p3)));
+if fsR is Result::Err { d2 = blockOn(removeDirAll(root)); return 25; };
+br = AsyncBufReader::withCapacity((fsR as Result::Ok).value.intoStream(), 5);
+cpR = blockOn(copyAsync(br, AsyncCursor::empty(), 1024));
+if cpR is Result::Err { d2 = blockOn(removeDirAll(root)); return 26; };
+(brDone, dstCur, copiedN) = (cpR as Result::Ok).value;
+dCloseBr = blockOn(brDone.intoInner().intoFile().close());
+if copiedN != 18 || String { bytes: dstCur.intoInner() } != "line1\nline2\nline3\n" {
+    d2 = blockOn(removeDirAll(root)); return 27;
+};
+
+// 5. One-shot async fs helpers: writeAtomic, readToString, readDir, removeDirAll
+pAtom = clone(root).concat("/atomic.txt");
+if blockOn(writeAtomic(clone(pAtom), "atomic-async-v1".bytes, 420)) is Result::Err {
+    d2 = blockOn(removeDirAll(root)); return 28;
+};
+sAtom = blockOn(readToString(clone(pAtom), 1024));
+if sAtom is Result::Err || (sAtom as Result::Ok).value != "atomic-async-v1" {
+    d2 = blockOn(removeDirAll(root)); return 29;
+};
+dr = blockOn(readDir(clone(root)));
+if dr is Result::Err || size(&(dr as Result::Ok).value) != 4 {
+    d2 = blockOn(removeDirAll(root)); return 30;
+};
+if blockOn(removeDirAll(clone(root))) is Result::Err { return 31; };
+if blockOn(exists(root)).unwrapOr(true) { return 32; };
+
+// 6. Verify exact /proc/self/fd conservation!
+fdsAfter = countOpenFds();
+if fdsAfter != fdsBefore {
+    d1 = "FD_LEAK: before=".print(); d2 = String::fromInt(fdsBefore).print();
+    d3 = " after=".print(); d4 = String::fromInt(fdsAfter).print(); d5 = "\n".print();
+    return 33;
+};
+
+dOk = "ASYNC_FS_FREESTANDING_OK\n".print();
+return 0;

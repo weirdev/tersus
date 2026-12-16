@@ -61,6 +61,7 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
 ./tersus --freestanding-checked run tests/integration/fs_freestanding.tersus
 ./tersus --freestanding-checked run tests/integration/pool_freestanding.tersus
+./tersus --freestanding-checked run tests/integration/async_fs_freestanding.tersus
 ./tersus --freestanding-checked run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads_posix.tersus

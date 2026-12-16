@@ -1,0 +1,698 @@
+// Asynchronous poll-based IO traits (AsyncRead, AsyncWrite), hand-written Future combinators,
+// AsyncCursor, AsyncBufReader, and AsyncBufWriter.
+import std::core::types { List, Option, Result };
+import std::word { toByte };
+import std::string { String };
+import std::core::ownership { Clone, Copy, Drop, NoRef };
+import std::io::io { IoErrorKind, IoError, SeekFrom };
+import std::task::task { Poll, Context };
+import std::future::future { Future };
+
+// ---- AsyncRead & AsyncWrite traits ----
+// No `~` on trait method declarations; impls over syscalls/pools may be `~`.
+
+trait AsyncRead {
+    fn pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int) -> Poll<Result<Int, IoError>>
+        writes(self, dst, cx)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size((*dst)) >= old(size((*dst))); affirm size((*dst)) <= old(size((*dst))) + maxBytes; }];
+};
+
+trait AsyncWrite {
+    fn pollWrite(self: &mut Self, cx: &mut Context, src: &List<Byte>, off: Int, len: Int) -> Poll<Result<Int, IoError>>
+        writes(self, cx)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }];
+
+    fn pollFlush(self: &mut Self, cx: &mut Context) -> Poll<Result<Int, IoError>>
+        writes(self, cx)
+        [{ }]
+        [{ }];
+};
+
+// ---- AsyncCursor (in-memory AsyncRead + AsyncWrite over List<Byte>) ----
+
+struct AsyncCursor {
+    data: List<Byte>,
+    pos: Int,
+} invariant [{
+    affirm pos >= 0;
+}];
+
+impl AsyncCursor {
+    fn new(data: List<Byte>) -> Self [{ }] [{ affirm return.pos = 0; }] {
+        return Self { data: data, pos: 0 };
+    };
+
+    fn empty() -> Self [{ }] [{ affirm return.pos = 0; }] {
+        let b: List<Byte> = [];
+        return Self { data: b, pos: 0 };
+    };
+
+    fn position(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return self.pos; };
+    fn len(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return size(&self.data); };
+    fn getRef(self: &Self) -> &List<Byte> [{ }] [{ }] { return &self.data; };
+    fn intoInner(self: Self) -> List<Byte> [{ }] [{ }] { return self.data; };
+
+    fn setPosition(self: &mut Self, p: Int) -> Int writes(self) [{ affirm p >= 0; }] [{ affirm self.pos = p; }] {
+        self.pos = p;
+        return p;
+    };
+
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        target = match pos {
+            SeekFrom::Start { pos: p } => p,
+            SeekFrom::Current { delta: d } => self.pos + d,
+            SeekFrom::End { delta: d } => size(&self.data) + d,
+        };
+        if target < 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        self.pos = target;
+        return Result::Ok { value: target };
+    };
+};
+
+impl AsyncRead for AsyncCursor {
+    fn pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int) -> Poll<Result<Int, IoError>>
+        writes(self, dst, cx)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size((*dst)) >= old(size((*dst))); affirm size((*dst)) <= old(size((*dst))) + maxBytes; }]
+    {
+        n = size(&self.data);
+        if self.pos >= n || maxBytes = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        avail = n - self.pos;
+        take = avail;
+        if maxBytes < take { take = maxBytes; };
+        if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+        start = self.pos;
+        i = 0;
+        baseLen = size(dst);
+        while i < take
+            [{ affirm i >= 0; affirm i <= take; affirm take <= maxBytes; affirm start + take <= size(self.data);
+               affirm size((*dst)) = baseLen + i; }]
+            shrinks take - i
+        {
+            dst.push(get(&self.data, start + i));
+            i = i + 1;
+        };
+        self.pos = start + take;
+        return Poll::Ready { value: Result::Ok { value: take } };
+    };
+};
+
+impl AsyncWrite for AsyncCursor {
+    fn pollWrite(self: &mut Self, cx: &mut Context, src: &List<Byte>, off: Int, len: Int) -> Poll<Result<Int, IoError>>
+        writes(self, cx)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
+    {
+        if len = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        // Zero-pad if position is past current end
+        while size(&self.data) < self.pos [{ affirm self.pos >= 0; }] shrinks self.pos - size(self.data) {
+            self.data.push(toByte(0));
+        };
+        i = 0;
+        while i < len [{ affirm i >= 0; affirm i <= len; affirm off + i <= size(src); }] shrinks len - i {
+            b = get(src, off + i);
+            idx = self.pos + i;
+            if idx < size(&self.data) {
+                self.data.set(idx, b);
+            } else {
+                self.data.push(b);
+            };
+            i = i + 1;
+        };
+        self.pos = self.pos + len;
+        return Poll::Ready { value: Result::Ok { value: len } };
+    };
+
+    fn pollFlush(self: &mut Self, cx: &mut Context) -> Poll<Result<Int, IoError>> writes(self, cx) [{ }] [{ }] {
+        return Poll::Ready { value: Result::Ok { value: 0 } };
+    };
+};
+
+// ---- AsyncBufReader<R: AsyncRead> ----
+
+struct AsyncBufReader<R: AsyncRead> {
+    inner: R,
+    buf: List<Byte>,
+    pos: Int,
+    cap: Int,
+} invariant [{
+    affirm pos >= 0;
+    affirm pos <= size(buf);
+    affirm cap > 0;
+}];
+
+impl<R: AsyncRead> AsyncBufReader<R> {
+    fn withCapacity(inner: R, cap: Int) -> Self [{ affirm cap > 0; }] [{ }] {
+        let b: List<Byte> = [];
+        return Self { inner: inner, buf: b, pos: 0, cap: cap };
+    };
+
+    fn new(inner: R) -> Self [{ }] [{ }] {
+        return Self::withCapacity(inner, 8192);
+    };
+
+    fn intoInner(self: Self) -> R [{ }] [{ }] { return self.inner; };
+    fn getRef(self: &Self) -> &R [{ }] [{ }] { return &self.inner; };
+    fn getMut(self: &mut Self) -> &mut R writes(self) [{ }] [{ }] { return &mut self.inner; };
+};
+
+impl<R: AsyncRead> AsyncRead for AsyncBufReader<R> {
+    fn pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int) -> Poll<Result<Int, IoError>>
+        writes(self, dst, cx)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size((*dst)) >= old(size((*dst))); affirm size((*dst)) <= old(size((*dst))) + maxBytes; }]
+    ~ {
+        if maxBytes = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        bufLen = size(&self.buf);
+        start = self.pos;
+        if start < bufLen {
+            avail = bufLen - start;
+            take = avail;
+            if maxBytes < take { take = maxBytes; };
+            if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+            i = 0;
+            baseLen = size(dst);
+            while i < take
+                [{ affirm i >= 0; affirm i <= take; affirm take <= maxBytes; affirm start + take <= size(self.buf);
+                   affirm size((*dst)) = baseLen + i; }]
+                shrinks take - i
+            {
+                dst.push(get(&self.buf, start + i));
+                i = i + 1;
+            };
+            self.pos = start + take;
+            return Poll::Ready { value: Result::Ok { value: take } };
+        };
+        // Refill internal buffer from inner
+        self.pos = 0;
+        self.buf = [];
+        pr = self.inner.pollRead(cx, &mut self.buf, self.cap);
+        match pr {
+            Poll::Pending => { return Poll::Pending; },
+            Poll::Ready { value: res } => {
+                if res is Result::Err {
+                    return Poll::Ready { value: res };
+                };
+                if size(&self.buf) = 0 {
+                    return Poll::Ready { value: Result::Ok { value: 0 } };
+                };
+                avail = size(&self.buf);
+                take = avail;
+                if maxBytes < take { take = maxBytes; };
+                if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+                i = 0;
+                baseLen = size(dst);
+                while i < take
+                    [{ affirm i >= 0; affirm i <= take; affirm take <= maxBytes; affirm take <= size(self.buf);
+                       affirm size((*dst)) = baseLen + i; }]
+                    shrinks take - i
+                {
+                    dst.push(get(&self.buf, i));
+                    i = i + 1;
+                };
+                self.pos = take;
+                return Poll::Ready { value: Result::Ok { value: take } };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// ---- AsyncBufWriter<W: AsyncWrite> ----
+// Note: Drop impls cannot carry type-parameter bounds, so call flushAsync() / intoInner() explicitly.
+
+struct AsyncBufWriter<W: AsyncWrite> {
+    inner: W,
+    buf: List<Byte>,
+    flushedPos: Int,
+    cap: Int,
+} invariant [{
+    affirm cap > 0;
+    affirm flushedPos >= 0;
+    affirm flushedPos <= size(buf);
+}];
+
+impl<W: AsyncWrite> AsyncBufWriter<W> {
+    fn withCapacity(inner: W, cap: Int) -> Self [{ affirm cap > 0; }] [{ }] {
+        let b: List<Byte> = [];
+        return Self { inner: inner, buf: b, flushedPos: 0, cap: cap };
+    };
+
+    fn new(inner: W) -> Self [{ }] [{ }] {
+        return Self::withCapacity(inner, 8192);
+    };
+
+    fn bufferedLen(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        return size(&self.buf) - self.flushedPos;
+    };
+
+    fn intoInner(self: Self) -> W [{ }] [{ }] { return self.inner; };
+    fn getRef(self: &Self) -> &W [{ }] [{ }] { return &self.inner; };
+    fn getMut(self: &mut Self) -> &mut W writes(self) [{ }] [{ }] { return &mut self.inner; };
+};
+
+impl<W: AsyncWrite> AsyncWrite for AsyncBufWriter<W> {
+    fn pollWrite(self: &mut Self, cx: &mut Context, src: &List<Byte>, off: Int, len: Int) -> Poll<Result<Int, IoError>>
+        writes(self, cx)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
+    ~ {
+        if len = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        // If buffer is full (or would exceed cap), flush buffered bytes first.
+        pending = size(&self.buf) - self.flushedPos;
+        if pending > 0 && pending + len > self.cap {
+            fl = self.pollFlush(cx);
+            match fl {
+                Poll::Pending => { return Poll::Pending; },
+                Poll::Ready { value: fres } => {
+                    if fres is Result::Err { return Poll::Ready { value: fres }; };
+                },
+            };
+        };
+        if self.cap <= 0 {
+            return Poll::Ready { value: Result::Err { error: IoError::new(IoErrorKind::InvalidInput) } };
+        };
+        // Large write past empty buffer goes straight through to inner
+        if size(&self.buf) = self.flushedPos && len >= self.cap {
+            return self.inner.pollWrite(cx, src, off, len);
+        };
+        space = self.cap - (size(&self.buf) - self.flushedPos);
+        take = len;
+        if space < take { take = space; };
+        if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+        i = 0;
+        while i < take [{ affirm i >= 0; affirm i <= take; affirm off + take <= size(src); }] shrinks take - i {
+            self.buf.push(get(src, off + i));
+            i = i + 1;
+        };
+        return Poll::Ready { value: Result::Ok { value: take } };
+    };
+
+    fn pollFlush(self: &mut Self, cx: &mut Context) -> Poll<Result<Int, IoError>> writes(self, cx) [{ }] [{ }] ~ {
+        while self.flushedPos < size(&self.buf) [{ affirm self.flushedPos >= 0; affirm self.flushedPos <= size(self.buf); }] ~ {
+            rem = size(&self.buf) - self.flushedPos;
+            pw = self.inner.pollWrite(cx, &self.buf, self.flushedPos, rem);
+            match pw {
+                Poll::Pending => { return Poll::Pending; },
+                Poll::Ready { value: res } => {
+                    if res is Result::Err { return Poll::Ready { value: res }; };
+                    n = (res as Result::Ok).value;
+                    if n <= 0 {
+                        return Poll::Ready { value: Result::Err { error: IoError::new(IoErrorKind::WriteZero) } };
+                    };
+                    step = if n > rem { rem } else { n };
+                    self.flushedPos = self.flushedPos + step;
+                },
+            };
+        };
+        self.flushedPos = 0;
+        self.buf = [];
+        return self.inner.pollFlush(cx);
+    };
+};
+
+// ---- Hand-written Future combinators for AsyncRead / AsyncWrite ----
+// These own the stream (`R` / `W`) and return it on completion (`(R, Result<..., IoError>)`),
+// so they compose cleanly with `await`, `join2`, `select2`, and `blockOn` without lifetime issues!
+
+struct ReadChunkFuture<R: AsyncRead> {
+    reader: Option<R>,
+    dst: List<Byte>,
+    maxBytes: Int,
+} invariant [{
+    affirm maxBytes >= 0;
+}];
+
+fn readChunkAsync<R: AsyncRead>(reader: R, maxBytes: Int) -> ReadChunkFuture<R> [{ affirm maxBytes >= 0; }] [{ }] {
+    let b: List<Byte> = [];
+    return ReadChunkFuture<R> { reader: Option::Some { value: reader }, dst: b, maxBytes: maxBytes };
+};
+
+impl<R: AsyncRead> Future<Result<(R, List<Byte>), (R, IoError)>> for ReadChunkFuture<R> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<(R, List<Byte>), (R, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        rOpt = mem::replace(&mut self.reader, Option::None);
+        match rOpt {
+            Option::None => { return Poll::Pending; },
+            Option::Some { value: rVal } => {
+                r = rVal;
+                pr = r.pollRead(cx, &mut self.dst, self.maxBytes);
+                match pr {
+                    Poll::Pending => {
+                        self.reader = Option::Some { value: r };
+                        return Poll::Pending;
+                    },
+                    Poll::Ready { value: res } => {
+                        if res is Result::Err {
+                            return Poll::Ready { value: Result::Err { error: (r, (res as Result::Err).error) } };
+                        };
+                        let empty: List<Byte> = [];
+                        buf = mem::replace(&mut self.dst, empty);
+                        return Poll::Ready { value: Result::Ok { value: (r, buf) } };
+                    },
+                };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// Poll-driven helpers usable inside any Future or with &mut R / &mut W via `pollFn` / Future structs!
+// Owned-stream ReadAllFuture<R>: reads up to `limit` bytes from `R`, proving `size(out) <= limit`.
+// Stores reader in Option<R> so `mem::replace` moves `R` out cleanly on Poll::Ready!
+
+struct ReadAllFuture<R: AsyncRead> {
+    reader: Option<R>,
+    out: List<Byte>,
+    limit: Int,
+} invariant [{
+    affirm limit >= 0;
+    affirm size(out) <= limit;
+}];
+
+fn readAllAsync<R: AsyncRead>(reader: R, limit: Int) -> ReadAllFuture<R> [{ affirm limit >= 0; }] [{ }] {
+    let b: List<Byte> = [];
+    return ReadAllFuture<R> { reader: Option::Some { value: reader }, out: b, limit: limit };
+};
+
+impl<R: AsyncRead> Future<Result<(R, List<Byte>), (R, IoError)>> for ReadAllFuture<R> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<(R, List<Byte>), (R, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        rOpt = mem::replace(&mut self.reader, Option::None);
+        match rOpt {
+            Option::None => { return Poll::Pending; },
+            Option::Some { value: rVal } => {
+                r = rVal;
+                while size(&self.out) < self.limit [{ affirm size(self.out) <= self.limit; }] ~ {
+                    cur = size(&self.out);
+                    if cur >= self.limit {
+                        let emptyDone: List<Byte> = [];
+                        dataDone = mem::replace(&mut self.out, emptyDone);
+                        return Poll::Ready { value: Result::Ok { value: (r, dataDone) } };
+                    };
+                    rem = self.limit - cur;
+                    chunk = rem;
+                    if chunk > 8192 { chunk = 8192; };
+                    if chunk <= 0 {
+                        let emptyZero: List<Byte> = [];
+                        dataZero = mem::replace(&mut self.out, emptyZero);
+                        return Poll::Ready { value: Result::Ok { value: (r, dataZero) } };
+                    };
+                    pr = r.pollRead(cx, &mut self.out, chunk);
+                    match pr {
+                        Poll::Pending => {
+                            self.reader = Option::Some { value: r };
+                            return Poll::Pending;
+                        },
+                        Poll::Ready { value: res } => {
+                            if res is Result::Err {
+                                return Poll::Ready { value: Result::Err { error: (r, (res as Result::Err).error) } };
+                            };
+                            n = (res as Result::Ok).value;
+                            if n <= 0 {
+                                let empty: List<Byte> = [];
+                                data = mem::replace(&mut self.out, empty);
+                                return Poll::Ready { value: Result::Ok { value: (r, data) } };
+                            };
+                        },
+                    };
+                };
+                let empty2: List<Byte> = [];
+                data2 = mem::replace(&mut self.out, empty2);
+                return Poll::Ready { value: Result::Ok { value: (r, data2) } };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// Owned-stream ReadExactFuture<R>: reads exactly `n` bytes or returns UnexpectedEof.
+struct ReadExactFuture<R: AsyncRead> {
+    reader: Option<R>,
+    out: List<Byte>,
+    target: Int,
+} invariant [{
+    affirm target >= 0;
+    affirm size(out) <= target;
+}];
+
+fn readExactAsync<R: AsyncRead>(reader: R, n: Int) -> ReadExactFuture<R> [{ affirm n >= 0; }] [{ }] {
+    let b: List<Byte> = [];
+    return ReadExactFuture<R> { reader: Option::Some { value: reader }, out: b, target: n };
+};
+
+impl<R: AsyncRead> Future<Result<(R, List<Byte>), (R, IoError)>> for ReadExactFuture<R> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<(R, List<Byte>), (R, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        rOpt = mem::replace(&mut self.reader, Option::None);
+        match rOpt {
+            Option::None => { return Poll::Pending; },
+            Option::Some { value: rVal } => {
+                r = rVal;
+                while size(&self.out) < self.target [{ affirm size(self.out) <= self.target; }] ~ {
+                    cur = size(&self.out);
+                    if cur >= self.target {
+                        let emptyDone: List<Byte> = [];
+                        dataDone = mem::replace(&mut self.out, emptyDone);
+                        return Poll::Ready { value: Result::Ok { value: (r, dataDone) } };
+                    };
+                    rem = self.target - cur;
+                    chunk = rem;
+                    if chunk > 8192 { chunk = 8192; };
+                    if chunk <= 0 {
+                        let emptyZero: List<Byte> = [];
+                        dataZero = mem::replace(&mut self.out, emptyZero);
+                        return Poll::Ready { value: Result::Ok { value: (r, dataZero) } };
+                    };
+                    pr = r.pollRead(cx, &mut self.out, chunk);
+                    match pr {
+                        Poll::Pending => {
+                            self.reader = Option::Some { value: r };
+                            return Poll::Pending;
+                        },
+                        Poll::Ready { value: res } => {
+                            if res is Result::Err {
+                                return Poll::Ready { value: Result::Err { error: (r, (res as Result::Err).error) } };
+                            };
+                            got = (res as Result::Ok).value;
+                            if got <= 0 {
+                                return Poll::Ready { value: Result::Err { error: (r, IoError::new(IoErrorKind::UnexpectedEof)) } };
+                            };
+                        },
+                    };
+                };
+                let empty: List<Byte> = [];
+                data = mem::replace(&mut self.out, empty);
+                return Poll::Ready { value: Result::Ok { value: (r, data) } };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// Owned-stream WriteAllFuture<W>: writes all bytes of `data` then returns `W`.
+struct WriteAllFuture<W: AsyncWrite> {
+    writer: Option<W>,
+    data: List<Byte>,
+    pos: Int,
+} invariant [{
+    affirm pos >= 0;
+    affirm pos <= size(data);
+}];
+
+fn writeAllAsync<W: AsyncWrite>(writer: W, data: List<Byte>) -> WriteAllFuture<W> [{ }] [{ }] {
+    return WriteAllFuture<W> { writer: Option::Some { value: writer }, data: data, pos: 0 };
+};
+
+fn writeStrAsync<W: AsyncWrite>(writer: W, s: String) -> WriteAllFuture<W> [{ }] [{ }] {
+    return writeAllAsync(writer, s.bytes);
+};
+
+impl<W: AsyncWrite> Future<Result<W, (W, IoError)>> for WriteAllFuture<W> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<W, (W, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        wOpt = mem::replace(&mut self.writer, Option::None);
+        match wOpt {
+            Option::None => { return Poll::Pending; },
+            Option::Some { value: wVal } => {
+                w = wVal;
+                while self.pos < size(&self.data) [{ affirm self.pos >= 0; affirm self.pos <= size(self.data); }] ~ {
+                    rem = size(&self.data) - self.pos;
+                    pw = w.pollWrite(cx, &self.data, self.pos, rem);
+                    match pw {
+                        Poll::Pending => {
+                            self.writer = Option::Some { value: w };
+                            return Poll::Pending;
+                        },
+                        Poll::Ready { value: res } => {
+                            if res is Result::Err {
+                                return Poll::Ready { value: Result::Err { error: (w, (res as Result::Err).error) } };
+                            };
+                            n = (res as Result::Ok).value;
+                            if n <= 0 {
+                                return Poll::Ready { value: Result::Err { error: (w, IoError::new(IoErrorKind::WriteZero)) } };
+                            };
+                            step = if n > rem { rem } else { n };
+                            self.pos = self.pos + step;
+                        },
+                    };
+                };
+                return Poll::Ready { value: Result::Ok { value: w } };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// Owned-stream FlushFuture<W>: flushes `W` and returns it.
+struct FlushFuture<W: AsyncWrite> {
+    writer: Option<W>,
+};
+
+fn flushAsync<W: AsyncWrite>(writer: W) -> FlushFuture<W> [{ }] [{ }] {
+    return FlushFuture<W> { writer: Option::Some { value: writer } };
+};
+
+impl<W: AsyncWrite> Future<Result<W, (W, IoError)>> for FlushFuture<W> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<W, (W, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        wOpt = mem::replace(&mut self.writer, Option::None);
+        match wOpt {
+            Option::None => { return Poll::Pending; },
+            Option::Some { value: wVal } => {
+                w = wVal;
+                pf = w.pollFlush(cx);
+                match pf {
+                    Poll::Pending => {
+                        self.writer = Option::Some { value: w };
+                        return Poll::Pending;
+                    },
+                    Poll::Ready { value: res } => {
+                        if res is Result::Err {
+                            return Poll::Ready { value: Result::Err { error: (w, (res as Result::Err).error) } };
+                        };
+                        return Poll::Ready { value: Result::Ok { value: w } };
+                    },
+                };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// Owned-stream CopyFuture<R, W>: copies up to `limit` bytes from `R` to `W`.
+struct CopyFuture<R: AsyncRead, W: AsyncWrite> {
+    reader: Option<R>,
+    writer: Option<W>,
+    buf: List<Byte>,
+    bufPos: Int,
+    copied: Int,
+    limit: Int,
+} invariant [{
+    affirm bufPos >= 0;
+    affirm bufPos <= size(buf);
+    affirm copied >= 0;
+    affirm limit >= 0;
+    affirm copied <= limit;
+}];
+
+fn copyAsync<R: AsyncRead, W: AsyncWrite>(src: R, dst: W, limit: Int) -> CopyFuture<R, W> [{ affirm limit >= 0; }] [{ }] {
+    let b: List<Byte> = [];
+    return CopyFuture<R, W> {
+        reader: Option::Some { value: src },
+        writer: Option::Some { value: dst },
+        buf: b,
+        bufPos: 0,
+        copied: 0,
+        limit: limit,
+    };
+};
+
+impl<R: AsyncRead, W: AsyncWrite> Future<Result<(R, W, Int), (R, W, IoError)>> for CopyFuture<R, W> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<(R, W, Int), (R, W, IoError)>> writes(self, cx) [{ }] [{ }] ~ {
+        rOpt = mem::replace(&mut self.reader, Option::None);
+        wOpt = mem::replace(&mut self.writer, Option::None);
+        match rOpt {
+            Option::None => {
+                self.writer = wOpt;
+                return Poll::Pending;
+            },
+            Option::Some { value: rVal } => {
+                match wOpt {
+                    Option::None => {
+                        self.reader = Option::Some { value: rVal };
+                        return Poll::Pending;
+                    },
+                    Option::Some { value: wVal } => {
+                        r = rVal;
+                        w = wVal;
+                        while true [{ affirm self.bufPos >= 0; affirm self.bufPos <= size(self.buf); affirm self.copied >= 0; affirm self.copied <= self.limit; }] ~ {
+                            while self.bufPos < size(&self.buf) [{ affirm self.bufPos >= 0; affirm self.bufPos <= size(self.buf); }] ~ {
+                                rem = size(&self.buf) - self.bufPos;
+                                pw = w.pollWrite(cx, &self.buf, self.bufPos, rem);
+                                match pw {
+                                    Poll::Pending => {
+                                        self.reader = Option::Some { value: r };
+                                        self.writer = Option::Some { value: w };
+                                        return Poll::Pending;
+                                    },
+                                    Poll::Ready { value: wres } => {
+                                        if wres is Result::Err {
+                                            return Poll::Ready { value: Result::Err { error: (r, w, (wres as Result::Err).error) } };
+                                        };
+                                        wn = (wres as Result::Ok).value;
+                                        if wn <= 0 {
+                                            return Poll::Ready { value: Result::Err { error: (r, w, IoError::new(IoErrorKind::WriteZero)) } };
+                                        };
+                                        step = if wn > rem { rem } else { wn };
+                                        self.bufPos = self.bufPos + step;
+                                    },
+                                };
+                            };
+                            self.bufPos = 0;
+                            self.buf = [];
+                            curCopied = self.copied;
+                            if curCopied >= self.limit {
+                                return Poll::Ready { value: Result::Ok { value: (r, w, curCopied) } };
+                            };
+                            remLimit = self.limit - curCopied;
+                            chunk = remLimit;
+                            if chunk > 8192 { chunk = 8192; };
+                            if chunk <= 0 {
+                                return Poll::Ready { value: Result::Ok { value: (r, w, curCopied) } };
+                            };
+                            pr = r.pollRead(cx, &mut self.buf, chunk);
+                            match pr {
+                                Poll::Pending => {
+                                    self.reader = Option::Some { value: r };
+                                    self.writer = Option::Some { value: w };
+                                    return Poll::Pending;
+                                },
+                                Poll::Ready { value: rres } => {
+                                    if rres is Result::Err {
+                                        return Poll::Ready { value: Result::Err { error: (r, w, (rres as Result::Err).error) } };
+                                    };
+                                    rn = size(&self.buf);
+                                    if rn = 0 {
+                                        return Poll::Ready { value: Result::Ok { value: (r, w, self.copied) } };
+                                    };
+                                    stepR = if rn > remLimit { remLimit } else { rn };
+                                    self.copied = self.copied + stepR;
+                                },
+                            };
+                        };
+                        return Poll::Ready { value: Result::Ok { value: (r, w, self.copied) } };
+                    },
+                };
+            },
+        };
+        return Poll::Pending;
+    };
+};

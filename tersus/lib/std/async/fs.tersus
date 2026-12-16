@@ -1,0 +1,1080 @@
+// Asynchronous filesystem IO: ABA-safe SharedFd, positioned AsyncFile (default ioThreadPool()
+// and explicit *On<P: ThreadPool> entry points), cancellable AsyncCloseFuture, sequential
+// AsyncFileStream (AsyncRead + AsyncWrite + seek), and one-shot async fs helpers.
+import std::core::types { List, Option, Result };
+import std::string { String };
+import std::core::ownership { Clone, Copy, Drop, NoRef };
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::sys::linux {
+    pageAlloc, pageFree, isSysError, errIntr,
+    oRdonly, oWronly, oRdwr, oCreat, oExcl, oTrunc, oAppend, oCloexec,
+    sysOpenAt, sysClose, sysPread, sysPwrite, sysWrite, sysFstat, sysFsync, sysFdatasync, sysFtruncate
+};
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+import std::io::io { IoErrorKind, IoError, SeekFrom };
+import std::fs::fs;
+import std::fs::fs { Metadata, DirEntry, makeCPath, cpathPtr, parseStatBuf };
+import std::pool { PoolError, ThreadPool, DefaultIoPool, ioThreadPool };
+import std::async::blocking { BlockingFuture, spawnBlocking };
+import std::async::io { AsyncRead, AsyncWrite };
+import std::async::waiter { rawSpinLock, rawSpinUnlock, rawWqAlloc, rawWqFree, rawWqRegister, rawWqCancel, rawWqDrainAll, wakeAllWakers };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future };
+
+// ---------------- SharedFd (Strict 3-Rule ABA-Safe Close) ----------------
+//
+// Control page (`cell`, 4096 bytes):
+//   +0 : spinlock (u32)
+//   +8 : refs (i64 atomic, starts at 1)
+//   +16: fd (i64, immutable while refs > 0)
+//   +24: closeWq (i64 RawWaitQueue page, woken when refs drops to 1)
+//   +32: closed (i64: 0 = not yet closed, 1 = sysClose already invoked; never retried)
+//
+// Rules:
+//   1. Every worker syscall holds a SharedFd ref for the entire duration of the syscall.
+//   2. sysClose(fd) runs only when no other worker holds a ref (last decrement or refs == 1 in close).
+//   3. A failed sysClose marks closed = 1 and is never retried.
+
+struct SharedFd {
+    cell: Int,
+};
+
+struct AsyncFile {
+    sfd: SharedFd,
+};
+
+fn sharedFdNew(fd: Int) -> SharedFd [{ }] [{ }] {
+    cell = pageAlloc(4096);
+    wq = rawWqAlloc();
+    d0 = store32Ord(cell, 0, Ordering::Relaxed);
+    d1 = store64Ord(cell + 8, 1, Ordering::Relaxed);
+    d2 = store64Ord(cell + 16, fd, Ordering::Relaxed);
+    d3 = store64Ord(cell + 24, wq, Ordering::Relaxed);
+    d4 = store64Ord(cell + 32, 0, Ordering::Relaxed);
+    return SharedFd { cell: cell };
+};
+
+fn sharedFdRelease(cell: Int) -> Int [{ }] [{ }] ~ {
+    if cell = 0 { return 0; };
+    dL = rawSpinLock(cell);
+    prev = rmw64Sub(cell + 8, 1, Ordering::AcqRel);
+    if prev = 2 {
+        // Exactly 1 ref remains (e.g. AsyncCloseFuture waiting for in-flight workers to drain).
+        wq = load64Ord(cell + 24, Ordering::Relaxed);
+        let ws: List<Waker> = if wq != 0 { rawWqDrainAll(wq) } else { [] };
+        dU = rawSpinUnlock(cell);
+        dW = wakeAllWakers(ws);
+        return 0;
+    };
+    if prev = 1 {
+        alreadyClosed = load64Ord(cell + 32, Ordering::Relaxed);
+        fd = load64Ord(cell + 16, Ordering::Relaxed);
+        wq = load64Ord(cell + 24, Ordering::Relaxed);
+        if alreadyClosed = 0 {
+            dCl = store64Ord(cell + 32, 1, Ordering::Release);
+        };
+        dU = rawSpinUnlock(cell);
+        if alreadyClosed = 0 && fd >= 0 {
+            // Rule 2 & 3: close once on last ref; never retry on error.
+            dc = sysClose(fd);
+        };
+        if wq != 0 { dw = rawWqFree(wq); };
+        dp = pageFree(cell, 4096);
+        return 0;
+    };
+    dU = rawSpinUnlock(cell);
+    return 0;
+};
+
+impl Drop for SharedFd {
+    fn drop(self: Self) -> Int ~ {
+        return sharedFdRelease(self.cell);
+    };
+};
+
+impl SharedFd {
+    fn share(self: &Self) -> Self [{ }] [{ }] {
+        d = rmw64Add(self.cell + 8, 1, Ordering::Relaxed);
+        return Self { cell: self.cell };
+    };
+
+    fn fd(self: &Self) -> Int [{ }] [{ }] {
+        return load64Ord(self.cell + 16, Ordering::Relaxed);
+    };
+
+    fn refs(self: &Self) -> Int [{ }] [{ }] {
+        return load64Ord(self.cell + 8, Ordering::Acquire);
+    };
+
+    // Claim the single close syscall if not already closed; returns fd (>= 0) if this caller owns close, else -1.
+    fn claimClose(self: &Self) -> Int [{ }] [{ }] ~ {
+        dL = rawSpinLock(self.cell);
+        already = load64Ord(self.cell + 32, Ordering::Relaxed);
+        if already != 0 {
+            dU = rawSpinUnlock(self.cell);
+            return 0 - 1;
+        };
+        dCl = store64Ord(self.cell + 32, 1, Ordering::Release);
+        fd = load64Ord(self.cell + 16, Ordering::Relaxed);
+        dU = rawSpinUnlock(self.cell);
+        return fd;
+    };
+};
+
+// ---------------- Pool-result unwrap helper ----------------
+
+fn mapPoolIoErr(pe: PoolError) -> IoError [{ }] [{ }] {
+    return match pe {
+        PoolError::Shutdown => IoError::new(IoErrorKind::BrokenPipe),
+        PoolError::SpawnFailed => IoError::new(IoErrorKind::Other),
+    };
+};
+
+fn flattenIoResult<V>(r: Result<Result<V, IoError>, PoolError>) -> Result<V, IoError> [{ }] [{ }] {
+    return match r {
+        Result::Ok { value: inner } => inner,
+        Result::Err { error: pe } => Result::Err { error: mapPoolIoErr(pe) },
+    };
+};
+
+// Wrapper future flattening BlockingFuture<Result<V, IoError>> -> Future<Result<V, IoError>>.
+struct AsyncIoFuture<V> {
+    inner: BlockingFuture<Result<V, IoError>>,
+};
+
+impl<V: NoRef> Future<Result<V, IoError>> for AsyncIoFuture<V> {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<V, IoError>> writes(self, cx) [{ }] [{ }] ~ {
+        pr = self.inner.poll(cx);
+        return match pr {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready { value: r } => Poll::Ready { value: flattenIoResult(r) },
+        };
+    };
+};
+
+// ---------------- Low-level worker syscalls (always holding SharedFd guard!) ----------------
+
+fn workerOpenPath(path: String, flags: Int, mode: Int) -> Result<AsyncFile, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(&path);
+    if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
+    cp = (cpr as Result::Ok).value;
+    ptr = cpathPtr(&cp);
+    fd = sysOpenAt(ptr, flags + oCloexec(), mode);
+    while fd = errIntr() [{ }] ~ {
+        fd = sysOpenAt(ptr, flags + oCloexec(), mode);
+    };
+    if isSysError(fd) {
+        return Result::Err { error: IoError::fromErrno(0 - fd) };
+    };
+    return Result::Ok { value: AsyncFile { sfd: sharedFdNew(fd) } };
+};
+
+fn workerReadAt(guard: SharedFd, off: Int, maxBytes: Int) -> Result<List<Byte>, IoError> [{ }] [{ }] ~ {
+    let out: List<Byte> = [];
+    if off < 0 || maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    if maxBytes = 0 { return Result::Ok { value: out }; };
+    fd = guard.fd();
+    (out, n) = listByteFillFrom(out, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ {
+        if cap <= 0 || off < 0 { return 0; };
+        r = sysPread(fd, ptr, cap, off);
+        while r = errIntr() [{ }] ~ {
+            r = sysPread(fd, ptr, cap, off);
+        };
+        return r;
+    });
+    if n < 0 {
+        return Result::Err { error: IoError::fromErrno(0 - n) };
+    };
+    return Result::Ok { value: out };
+};
+
+fn workerReadAtBuf(guard: SharedFd, off: Int, buf: List<Byte>, maxBytes: Int) -> Result<(List<Byte>, Int), IoError> [{ }] [{ }] ~ {
+    out = buf;
+    if off < 0 || maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    if maxBytes = 0 { return Result::Ok { value: (out, 0) }; };
+    fd = guard.fd();
+    (out, n) = listByteFillFrom(out, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ {
+        if cap <= 0 || off < 0 { return 0; };
+        r = sysPread(fd, ptr, cap, off);
+        while r = errIntr() [{ }] ~ {
+            r = sysPread(fd, ptr, cap, off);
+        };
+        return r;
+    });
+    if n < 0 {
+        return Result::Err { error: IoError::fromErrno(0 - n) };
+    };
+    return Result::Ok { value: (out, n) };
+};
+
+fn workerWriteAt(guard: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    if off < 0 || offInBuf < 0 || len < 0 || offInBuf + len > size(&data) {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    if len = 0 { return Result::Ok { value: 0 }; };
+    fd = guard.fd();
+    ptr = listByteSlicePtr(&data, offInBuf, len);
+    r = sysPwrite(fd, ptr, len, off);
+    while r = errIntr() [{ }] ~ {
+        r = sysPwrite(fd, ptr, len, off);
+    };
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: r };
+};
+
+fn workerWriteAtBuf(guard: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> Result<(List<Byte>, Int), IoError> [{ }] [{ }] ~ {
+    if off < 0 || offInBuf < 0 || len < 0 || offInBuf + len > size(&data) {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    if len = 0 { return Result::Ok { value: (data, 0) }; };
+    fd = guard.fd();
+    ptr = listByteSlicePtr(&data, offInBuf, len);
+    r = sysPwrite(fd, ptr, len, off);
+    while r = errIntr() [{ }] ~ {
+        r = sysPwrite(fd, ptr, len, off);
+    };
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: (data, r) };
+};
+
+fn workerAppendWrite(guard: SharedFd, data: List<Byte>, offInBuf: Int, len: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    if offInBuf < 0 || len < 0 || offInBuf + len > size(&data) {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    if len = 0 { return Result::Ok { value: 0 }; };
+    fd = guard.fd();
+    ptr = listByteSlicePtr(&data, offInBuf, len);
+    r = sysWrite(fd, ptr, len);
+    while r = errIntr() [{ }] ~ {
+        r = sysWrite(fd, ptr, len);
+    };
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: r };
+};
+
+fn workerFstat(guard: SharedFd) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    stMem = rtAllocBytes(144);
+    r = sysFstat(guard.fd(), stMem);
+    if isSysError(r) {
+        df = rtFreePtr(stMem);
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    m = parseStatBuf(stMem);
+    df = rtFreePtr(stMem);
+    return Result::Ok { value: m };
+};
+
+fn workerFsync(guard: SharedFd, dataOnly: Bool) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fd = guard.fd();
+    r = if dataOnly { sysFdatasync(fd) } else { sysFsync(fd) };
+    while r = errIntr() [{ }] ~ {
+        r = if dataOnly { sysFdatasync(fd) } else { sysFsync(fd) };
+    };
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: 0 };
+};
+
+fn workerFtruncate(guard: SharedFd, newLen: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    if newLen < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    fd = guard.fd();
+    r = sysFtruncate(fd, newLen);
+    while r = errIntr() [{ }] ~ {
+        r = sysFtruncate(fd, newLen);
+    };
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: 0 };
+};
+
+fn workerCloseFd(fd: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    if fd < 0 { return Result::Ok { value: 0 }; };
+    // Rule 3: never retry sysClose on EINTR or error.
+    r = sysClose(fd);
+    if isSysError(r) {
+        return Result::Err { error: IoError::fromErrno(0 - r) };
+    };
+    return Result::Ok { value: 0 };
+};
+
+// ---------------- Cancellable AsyncCloseFuture ----------------
+// Waits until in-flight worker refs drop to 1 (using SharedFd's closeWq), then runs sysClose
+// on the target pool. If dropped early (e.g. select2 cancellation), Drop cancels the waiter
+// and releases the final SharedFd ref so the last worker (or Drop itself) closes the fd cleanly.
+
+struct AsyncCloseFuture {
+    sfd: Option<SharedFd>,
+    closeFut: Option<BlockingFuture<Result<Int, IoError>>>,
+    waiterId: Int,
+    finished: Bool,
+};
+
+impl Drop for AsyncCloseFuture {
+    fn drop(self: Self) -> Int ~ {
+        wid = self.waiterId;
+        match self.sfd {
+            Option::Some { value: sfdVal } => {
+                if wid > 0 && sfdVal.cell != 0 {
+                    dL = rawSpinLock(sfdVal.cell);
+                    wq = load64Ord(sfdVal.cell + 24, Ordering::Relaxed);
+                    if wq != 0 { dC = rawWqCancel(wq, wid); };
+                    dU = rawSpinUnlock(sfdVal.cell);
+                };
+            },
+            Option::None => { },
+        };
+        return 0;
+    };
+};
+
+fn spawnCloseOnIoPool(fd: Int) -> BlockingFuture<Result<Int, IoError>> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return spawnBlocking(&p, move fn(self) -> Result<Int, IoError> ~ => workerCloseFd(fd));
+};
+
+impl Future<Result<Int, IoError>> for AsyncCloseFuture {
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<Int, IoError>> writes(self, cx) [{ }] [{ }] ~ {
+        if self.finished { return Poll::Pending; };
+        cfOpt = mem::replace(&mut self.closeFut, Option::None);
+        match cfOpt {
+            Option::Some { value: cfVal } => {
+                cf = cfVal;
+                pr = cf.poll(cx);
+                match pr {
+                    Poll::Pending => {
+                        self.closeFut = Option::Some { value: cf };
+                        return Poll::Pending;
+                    },
+                    Poll::Ready { value: res } => {
+                        self.finished = true;
+                        // Release SharedFd cell now (closed=1 so Drop frees cell without closing again)
+                        self.sfd = Option::None;
+                        return Poll::Ready { value: flattenIoResult(res) };
+                    },
+                };
+            },
+            Option::None => { },
+        };
+        // Wait until all in-flight worker refs drain (refs == 1)
+        sfdOpt = mem::replace(&mut self.sfd, Option::None);
+        match sfdOpt {
+            Option::None => {
+                self.finished = true;
+                return Poll::Ready { value: Result::Ok { value: 0 } };
+            },
+            Option::Some { value: sfd } => {
+                cell = sfd.cell;
+                dL = rawSpinLock(cell);
+                r = load64Ord(cell + 8, Ordering::Acquire);
+                if r > 1 {
+                    wq = load64Ord(cell + 24, Ordering::Relaxed);
+                    wid = if wq != 0 { rawWqRegister(wq, self.waiterId, cx.cloneWaker()) } else { 0 };
+                    self.waiterId = wid;
+                    dU = rawSpinUnlock(cell);
+                    self.sfd = Option::Some { value: sfd };
+                    if wid = 0 { dw = cx.wakeByRef(); };
+                    return Poll::Pending;
+                };
+                if self.waiterId > 0 {
+                    wq = load64Ord(cell + 24, Ordering::Relaxed);
+                    if wq != 0 { dC = rawWqCancel(wq, self.waiterId); };
+                    self.waiterId = 0;
+                };
+                dU = rawSpinUnlock(cell);
+                fd = sfd.claimClose();
+                self.sfd = Option::Some { value: sfd };
+                if fd < 0 {
+                    self.finished = true;
+                    self.sfd = Option::None;
+                    return Poll::Ready { value: Result::Ok { value: 0 } };
+                };
+                cfNew = spawnCloseOnIoPool(fd);
+                self.closeFut = Option::Some { value: cfNew };
+                // Poll immediately once so the waker is registered on cfNew
+                cfOpt2 = mem::replace(&mut self.closeFut, Option::None);
+                match cfOpt2 {
+                    Option::Some { value: cf2Val } => {
+                        cf2 = cf2Val;
+                        pr2 = cf2.poll(cx);
+                        match pr2 {
+                            Poll::Pending => {
+                                self.closeFut = Option::Some { value: cf2 };
+                                return Poll::Pending;
+                            },
+                            Poll::Ready { value: res2 } => {
+                                self.finished = true;
+                                self.sfd = Option::None;
+                                return Poll::Ready { value: flattenIoResult(res2) };
+                            },
+                        };
+                    },
+                    Option::None => { return Poll::Pending; },
+                };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+// ---------------- AsyncOpenOptions & Positioned AsyncFile ----------------
+
+struct AsyncOpenOptions {
+    pub readFlag: Bool,
+    pub writeFlag: Bool,
+    pub appendFlag: Bool,
+    pub createFlag: Bool,
+    pub createNewFlag: Bool,
+    pub truncateFlag: Bool,
+    pub mode: Int,
+};
+
+impl AsyncOpenOptions {
+    fn new() -> Self [{ }] [{ }] {
+        return Self {
+            readFlag: false, writeFlag: false, appendFlag: false,
+            createFlag: false, createNewFlag: false, truncateFlag: false,
+            mode: 420,
+        };
+    };
+
+    fn read(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { readFlag: v, ..self }; };
+    fn write(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { writeFlag: v, ..self }; };
+    fn append(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { appendFlag: v, ..self }; };
+    fn create(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { createFlag: v, ..self }; };
+    fn createNew(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { createNewFlag: v, ..self }; };
+    fn truncate(self: Self, v: Bool) -> Self [{ }] [{ }] { return Self { truncateFlag: v, ..self }; };
+    fn mode(self: Self, m: Int) -> Self [{ }] [{ }] { return Self { mode: m, ..self }; };
+
+    fn computeFlags(self: &Self) -> Result<Int, IoError> [{ }] [{ }] {
+        wantWrite = self.writeFlag || self.appendFlag;
+        if !self.readFlag && !wantWrite {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        flags = if self.readFlag && wantWrite { oRdwr() } else if wantWrite { oWronly() } else { oRdonly() };
+        if self.appendFlag { flags = flags + oAppend(); };
+        if self.createNewFlag {
+            flags = flags + oCreat() + oExcl();
+        } else {
+            if self.createFlag { flags = flags + oCreat(); };
+            if self.truncateFlag { flags = flags + oTrunc(); };
+        };
+        return Result::Ok { value: flags };
+    };
+};
+
+// Top-level *On<P: ThreadPool> helpers (keeps all spawnBlocking closures top-level!)
+
+fn asyncImmediateOpenErrOn<P: ThreadPool>(pool: &P, err: IoError) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    return AsyncIoFuture<AsyncFile> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<AsyncFile, IoError> => Result::Err { error: err }),
+    };
+};
+
+fn asyncOpenRawOn<P: ThreadPool>(pool: &P, path: String, flags: Int, mode: Int) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    return AsyncIoFuture<AsyncFile> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<AsyncFile, IoError> ~ => workerOpenPath(path, flags, mode)),
+    };
+};
+
+fn asyncOptionsOpenOn<P: ThreadPool>(opts: &AsyncOpenOptions, pool: &P, path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    fr = opts.computeFlags();
+    if fr is Result::Err {
+        err = (fr as Result::Err).error;
+        return asyncImmediateOpenErrOn(pool, err);
+    };
+    return asyncOpenRawOn(pool, path, (fr as Result::Ok).value, opts.mode);
+};
+
+fn asyncOptionsOpen(opts: &AsyncOpenOptions, path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return asyncOptionsOpenOn(opts, &p, path);
+};
+
+fn asyncOpenOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    return asyncOpenRawOn(pool, path, oRdonly(), 0);
+};
+
+fn asyncCreateOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    return asyncOpenRawOn(pool, path, oWronly() + oCreat() + oTrunc(), 420);
+};
+
+fn asyncCreateNewOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    return asyncOpenRawOn(pool, path, oWronly() + oCreat() + oExcl(), 420);
+};
+
+fn asyncReadAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, maxBytes: Int) -> AsyncIoFuture<List<Byte>>
+    [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~
+{
+    return AsyncIoFuture<List<Byte>> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<List<Byte>, IoError> ~ => workerReadAt(fd, off, maxBytes)),
+    };
+};
+
+fn asyncReadAtBufOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)>
+    [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~
+{
+    return AsyncIoFuture<(List<Byte>, Int)> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<(List<Byte>, Int), IoError> ~ => workerReadAtBuf(fd, off, buf, maxBytes)),
+    };
+};
+
+fn asyncWriteAtOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<Byte>) -> AsyncIoFuture<Int>
+    [{ affirm off >= 0; }] [{ }] ~
+{
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ {
+            ln = size(&data);
+            return workerWriteAt(fd, off, data, 0, ln);
+        }),
+    };
+};
+
+fn asyncWriteAtBufOn<P: ThreadPool>(pool: &P, fd: SharedFd, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
+    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+{
+    return AsyncIoFuture<(List<Byte>, Int)> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<(List<Byte>, Int), IoError> ~ => workerWriteAtBuf(fd, off, data, offInBuf, len)),
+    };
+};
+
+fn asyncAppendWriteOn<P: ThreadPool>(pool: &P, fd: SharedFd, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ {
+            ln = size(&data);
+            return workerAppendWrite(fd, data, 0, ln);
+        }),
+    };
+};
+
+fn asyncSyncAllOn<P: ThreadPool>(pool: &P, fd: SharedFd) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => workerFsync(fd, false)),
+    };
+};
+
+fn asyncSyncDataOn<P: ThreadPool>(pool: &P, fd: SharedFd) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => workerFsync(fd, true)),
+    };
+};
+
+fn asyncSetLenOn<P: ThreadPool>(pool: &P, fd: SharedFd, newLen: Int) -> AsyncIoFuture<Int> [{ affirm newLen >= 0; }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => workerFtruncate(fd, newLen)),
+    };
+};
+
+fn asyncFileMetadataOn<P: ThreadPool>(pool: &P, fd: SharedFd) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Metadata> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Metadata, IoError> ~ => workerFstat(fd)),
+    };
+};
+
+fn asyncOpenDefault(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncOpenOn(&p, path);
+};
+fn asyncCreateDefault(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncCreateOn(&p, path);
+};
+fn asyncCreateNewDefault(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncCreateNewOn(&p, path);
+};
+fn asyncReadAtDefault(f: &AsyncFile, off: Int, maxBytes: Int) -> AsyncIoFuture<List<Byte>> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
+    p = ioThreadPool(); return asyncReadAtOn(&p, f.sfd.share(), off, maxBytes);
+};
+fn asyncReadAtBufDefault(f: &AsyncFile, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
+    p = ioThreadPool(); return asyncReadAtBufOn(&p, f.sfd.share(), off, buf, maxBytes);
+};
+fn asyncWriteAtDefault(f: &AsyncFile, off: Int, data: List<Byte>) -> AsyncIoFuture<Int> [{ affirm off >= 0; }] [{ }] ~ {
+    p = ioThreadPool(); return asyncWriteAtOn(&p, f.sfd.share(), off, data);
+};
+fn asyncWriteAtBufDefault(f: &AsyncFile, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
+    [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+{
+    p = ioThreadPool(); return asyncWriteAtBufOn(&p, f.sfd.share(), off, data, offInBuf, len);
+};
+fn asyncAppendWriteDefault(f: &AsyncFile, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncAppendWriteOn(&p, f.sfd.share(), data);
+};
+fn asyncSyncAllDefault(f: &AsyncFile) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncSyncAllOn(&p, f.sfd.share());
+};
+fn asyncSyncDataDefault(f: &AsyncFile) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncSyncDataOn(&p, f.sfd.share());
+};
+fn asyncSetLenDefault(f: &AsyncFile, newLen: Int) -> AsyncIoFuture<Int> [{ affirm newLen >= 0; }] [{ }] ~ {
+    p = ioThreadPool(); return asyncSetLenOn(&p, f.sfd.share(), newLen);
+};
+fn asyncFileMetadataDefault(f: &AsyncFile) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    p = ioThreadPool(); return asyncFileMetadataOn(&p, f.sfd.share());
+};
+
+impl AsyncFile {
+    fn open(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ { return asyncOpenDefault(path); };
+    fn create(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ { return asyncCreateDefault(path); };
+    fn createNew(path: String) -> AsyncIoFuture<AsyncFile> [{ }] [{ }] ~ { return asyncCreateNewDefault(path); };
+    fn readAt(self: &Self, off: Int, maxBytes: Int) -> AsyncIoFuture<List<Byte>> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
+        return asyncReadAtDefault(self, off, maxBytes);
+    };
+    fn readAtBuf(self: &Self, off: Int, buf: List<Byte>, maxBytes: Int) -> AsyncIoFuture<(List<Byte>, Int)> [{ affirm off >= 0; affirm maxBytes >= 0; }] [{ }] ~ {
+        return asyncReadAtBufDefault(self, off, buf, maxBytes);
+    };
+    fn writeAt(self: &Self, off: Int, data: List<Byte>) -> AsyncIoFuture<Int> [{ affirm off >= 0; }] [{ }] ~ {
+        return asyncWriteAtDefault(self, off, data);
+    };
+    fn writeAtBuf(self: &Self, off: Int, data: List<Byte>, offInBuf: Int, len: Int) -> AsyncIoFuture<(List<Byte>, Int)>
+        [{ affirm off >= 0; affirm offInBuf >= 0; affirm len >= 0; affirm offInBuf + len <= size(data); }] [{ }] ~
+    {
+        return asyncWriteAtBufDefault(self, off, data, offInBuf, len);
+    };
+    fn syncAll(self: &Self) -> AsyncIoFuture<Int> [{ }] [{ }] ~ { return asyncSyncAllDefault(self); };
+    fn syncData(self: &Self) -> AsyncIoFuture<Int> [{ }] [{ }] ~ { return asyncSyncDataDefault(self); };
+    fn setLen(self: &Self, newLen: Int) -> AsyncIoFuture<Int> [{ affirm newLen >= 0; }] [{ }] ~ { return asyncSetLenDefault(self, newLen); };
+    fn metadata(self: &Self) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ { return asyncFileMetadataDefault(self); };
+    fn shareFd(self: &Self) -> SharedFd [{ }] [{ }] { return self.sfd.share(); };
+
+    fn close(self: Self) -> AsyncCloseFuture [{ }] [{ }] {
+        return AsyncCloseFuture {
+            sfd: Option::Some { value: self.sfd },
+            closeFut: Option::None,
+            waiterId: 0,
+            finished: false,
+        };
+    };
+
+    fn intoStream(self: Self) -> AsyncFileStream [{ }] [{ }] {
+        let lo: List<Byte> = [];
+        return AsyncFileStream {
+            file: self,
+            offset: 0,
+            appendMode: false,
+            leftover: lo,
+            leftoverPos: 0,
+            readFut: Option::None,
+            writeFut: Option::None,
+        };
+    };
+};
+
+// ---------------- AsyncFileStream (sequential AsyncRead + AsyncWrite over AsyncFile) ----------------
+//
+// - Advances `offset` ONLY on Poll::Ready(Ok(n)) so select2 cancellation never silently loses bytes.
+// - Uses sysWrite when `appendMode = true` (Linux pwrite(2) ignores offset on O_APPEND files).
+// - Preserves leftover bytes in `leftover` if re-polled with a smaller `maxBytes` after Pending.
+
+struct AsyncFileStream {
+    file: AsyncFile,
+    offset: Int,
+    appendMode: Bool,
+    leftover: List<Byte>,
+    leftoverPos: Int,
+    readFut: Option<AsyncIoFuture<List<Byte>>>,
+    writeFut: Option<AsyncIoFuture<Int>>,
+} invariant [{
+    affirm offset >= 0;
+    affirm leftoverPos >= 0;
+    affirm leftoverPos <= size(leftover);
+}];
+
+impl AsyncFileStream {
+    fn new(file: AsyncFile) -> Self [{ }] [{ affirm return.offset = 0; }] {
+        let lo: List<Byte> = [];
+        return Self {
+            file: file,
+            offset: 0,
+            appendMode: false,
+            leftover: lo,
+            leftoverPos: 0,
+            readFut: Option::None,
+            writeFut: Option::None,
+        };
+    };
+
+    fn newAppend(file: AsyncFile) -> Self [{ }] [{ affirm return.offset = 0; }] {
+        let lo: List<Byte> = [];
+        return Self {
+            file: file,
+            offset: 0,
+            appendMode: true,
+            leftover: lo,
+            leftoverPos: 0,
+            readFut: Option::None,
+            writeFut: Option::None,
+        };
+    };
+
+    fn position(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return self.offset; };
+
+    fn setPosition(self: &mut Self, pos: Int) -> Int writes(self) [{ affirm pos >= 0; }] [{ affirm self.offset = pos; }] {
+        self.offset = pos;
+        self.leftoverPos = 0;
+        self.leftover = [];
+        self.readFut = Option::None;
+        return pos;
+    };
+
+    fn intoFile(self: Self) -> AsyncFile [{ }] [{ }] { return self.file; };
+
+    fn seekEndAsync(self: &Self, delta: Int) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+        return asyncSeekEndRaw(self.file.sfd.share(), delta);
+    };
+};
+
+fn asyncSeekEndRaw(g: SharedFd, delta: Int) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(&p, move fn(self) -> Result<Int, IoError> ~ {
+            mr = workerFstat(g);
+            if mr is Result::Err { return Result::Err { error: (mr as Result::Err).error }; };
+            target = (mr as Result::Ok).value.size + delta;
+            if target < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+            return Result::Ok { value: target };
+        }),
+    };
+};
+
+fn sliceBytesCopy(src: &List<Byte>, off: Int, len: Int) -> List<Byte>
+    [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+    [{ affirm size(return) = len; }]
+{
+    let out: List<Byte> = [];
+    i = 0;
+    while i < len [{ affirm i >= 0; affirm i <= len; affirm off + i <= size(src); affirm size(out) = i; }] shrinks len - i {
+        out.push(get(src, off + i));
+        i = i + 1;
+    };
+    return out;
+};
+
+impl AsyncRead for AsyncFileStream {
+    fn pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int) -> Poll<Result<Int, IoError>>
+        writes(self, dst, cx)
+        [{ affirm maxBytes >= 0; }]
+        [{ affirm size((*dst)) >= old(size((*dst))); affirm size((*dst)) <= old(size((*dst))) + maxBytes; }]
+    ~ {
+        if maxBytes = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        // Drain any preserved leftover bytes first
+        loLen = size(&self.leftover);
+        start = self.leftoverPos;
+        if start < loLen {
+            avail = loLen - start;
+            take = avail;
+            if maxBytes < take { take = maxBytes; };
+            if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+            i = 0;
+            baseLen = size(dst);
+            while i < take
+                [{ affirm i >= 0; affirm i <= take; affirm take <= maxBytes; affirm start + take <= size(self.leftover);
+                   affirm size((*dst)) = baseLen + i; }]
+                shrinks take - i
+            {
+                dst.push(get(&self.leftover, start + i));
+                i = i + 1;
+            };
+            self.leftoverPos = start + take;
+            if self.leftoverPos >= size(&self.leftover) {
+                self.leftoverPos = 0;
+                self.leftover = [];
+            };
+            return Poll::Ready { value: Result::Ok { value: take } };
+        };
+
+        rfOpt = mem::replace(&mut self.readFut, Option::None);
+        rf = match rfOpt {
+            Option::Some { value: existing } => existing,
+            Option::None => self.file.readAt(self.offset, maxBytes),
+        };
+        pr = rf.poll(cx);
+        match pr {
+            Poll::Pending => {
+                self.readFut = Option::Some { value: rf };
+                return Poll::Pending;
+            },
+            Poll::Ready { value: res } => {
+                if res is Result::Err {
+                    return Poll::Ready { value: Result::Err { error: (res as Result::Err).error } };
+                };
+                got = (res as Result::Ok).value;
+                n = size(&got);
+                self.offset = self.offset + n;
+                if n = 0 {
+                    return Poll::Ready { value: Result::Ok { value: 0 } };
+                };
+                take = n;
+                if maxBytes < take { take = maxBytes; };
+                if take <= 0 { return Poll::Ready { value: Result::Ok { value: 0 } }; };
+                i = 0;
+                baseLen = size(dst);
+                while i < take
+                    [{ affirm i >= 0; affirm i <= take; affirm take <= maxBytes; affirm take <= size(got);
+                       affirm size((*dst)) = baseLen + i; }]
+                    shrinks take - i
+                {
+                    dst.push(get(&got, i));
+                    i = i + 1;
+                };
+                if take < n {
+                    self.leftoverPos = 0;
+                    self.leftover = got;
+                    self.leftoverPos = take;
+                };
+                return Poll::Ready { value: Result::Ok { value: take } };
+            },
+        };
+        return Poll::Pending;
+    };
+};
+
+impl AsyncWrite for AsyncFileStream {
+    fn pollWrite(self: &mut Self, cx: &mut Context, src: &List<Byte>, off: Int, len: Int) -> Poll<Result<Int, IoError>>
+        writes(self, cx)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }]
+    ~ {
+        if len = 0 {
+            return Poll::Ready { value: Result::Ok { value: 0 } };
+        };
+        wfOpt = mem::replace(&mut self.writeFut, Option::None);
+        wf = match wfOpt {
+            Option::Some { value: existing } => existing,
+            Option::None => {
+                chunk = sliceBytesCopy(src, off, len);
+                if self.appendMode {
+                    asyncAppendWriteDefault(&self.file, chunk)
+                } else {
+                    self.file.writeAt(self.offset, chunk)
+                }
+            },
+        };
+        pw = wf.poll(cx);
+        match pw {
+            Poll::Pending => {
+                self.writeFut = Option::Some { value: wf };
+                return Poll::Pending;
+            },
+            Poll::Ready { value: res } => {
+                if res is Result::Ok {
+                    n = (res as Result::Ok).value;
+                    if n > 0 { self.offset = self.offset + n; };
+                };
+                return Poll::Ready { value: res };
+            },
+        };
+        return Poll::Pending;
+    };
+
+    fn pollFlush(self: &mut Self, cx: &mut Context) -> Poll<Result<Int, IoError>> writes(self, cx) [{ }] [{ }] ~ {
+        wfOpt = mem::replace(&mut self.writeFut, Option::None);
+        match wfOpt {
+            Option::None => { return Poll::Ready { value: Result::Ok { value: 0 } }; },
+            Option::Some { value: wfVal } => {
+                wf = wfVal;
+                pw = wf.poll(cx);
+                match pw {
+                    Poll::Pending => {
+                        self.writeFut = Option::Some { value: wf };
+                        return Poll::Pending;
+                    },
+                    Poll::Ready { value: res } => {
+                        if res is Result::Err { return Poll::Ready { value: res }; };
+                        n = (res as Result::Ok).value;
+                        if n > 0 { self.offset = self.offset + n; };
+                        return Poll::Ready { value: Result::Ok { value: 0 } };
+                    },
+                };
+            },
+        };
+        return Poll::Ready { value: Result::Ok { value: 0 } };
+    };
+};
+
+// ---------------- One-shot async fs helpers (default ioThreadPool() + *On<P: ThreadPool>) ----------------
+
+fn readOn<P: ThreadPool>(pool: &P, path: String, limit: Int) -> AsyncIoFuture<List<Byte>> [{ affirm limit >= 0; }] [{ }] ~ {
+    return AsyncIoFuture<List<Byte>> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<List<Byte>, IoError> ~ {
+            lim = if limit < 0 { 0 } else { limit };
+            return fs::read(&path, lim);
+        }),
+    };
+};
+
+fn read(path: String, limit: Int) -> AsyncIoFuture<List<Byte>> [{ affirm limit >= 0; }] [{ }] ~ {
+    p = ioThreadPool();
+    return readOn(&p, path, limit);
+};
+
+fn readToStringOn<P: ThreadPool>(pool: &P, path: String, limit: Int) -> AsyncIoFuture<String> [{ affirm limit >= 0; }] [{ }] ~ {
+    return AsyncIoFuture<String> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<String, IoError> ~ {
+            lim = if limit < 0 { 0 } else { limit };
+            return fs::readToString(&path, lim);
+        }),
+    };
+};
+
+fn readToString(path: String, limit: Int) -> AsyncIoFuture<String> [{ affirm limit >= 0; }] [{ }] ~ {
+    p = ioThreadPool();
+    return readToStringOn(&p, path, limit);
+};
+
+fn writeOn<P: ThreadPool>(pool: &P, path: String, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::write(&path, &data)),
+    };
+};
+
+fn write(path: String, data: List<Byte>) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return writeOn(&p, path, data);
+};
+
+fn writeStringOn<P: ThreadPool>(pool: &P, path: String, s: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::writeString(&path, &s)),
+    };
+};
+
+fn writeString(path: String, s: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return writeStringOn(&p, path, s);
+};
+
+fn writeAtomicOn<P: ThreadPool>(pool: &P, path: String, data: List<Byte>, mode: Int) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::writeAtomic(&path, &data, mode)),
+    };
+};
+
+fn writeAtomic(path: String, data: List<Byte>, mode: Int) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return writeAtomicOn(&p, path, data, mode);
+};
+
+fn renameOn<P: ThreadPool>(pool: &P, from: String, to: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::rename(&from, &to)),
+    };
+};
+
+fn rename(from: String, to: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return renameOn(&p, from, to);
+};
+
+fn removeFileOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::removeFile(&path)),
+    };
+};
+
+fn removeFile(path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return removeFileOn(&p, path);
+};
+
+fn createDirOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::createDir(&path)),
+    };
+};
+
+fn createDir(path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return createDirOn(&p, path);
+};
+
+fn createDirAllOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::createDirAll(&path)),
+    };
+};
+
+fn createDirAll(path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return createDirAllOn(&p, path);
+};
+
+fn removeDirOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::removeDir(&path)),
+    };
+};
+
+fn removeDir(path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return removeDirOn(&p, path);
+};
+
+fn removeDirAllBoundedOn<P: ThreadPool>(pool: &P, path: String, maxDepth: Int) -> AsyncIoFuture<Int> [{ affirm maxDepth >= 0; }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ {
+            md = if maxDepth < 0 { 0 } else { maxDepth };
+            return fs::removeDirAllBounded(&path, md);
+        }),
+    };
+};
+
+fn removeDirAllOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Int> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Int, IoError> ~ => fs::removeDirAll(&path)),
+    };
+};
+
+fn removeDirAll(path: String) -> AsyncIoFuture<Int> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return removeDirAllOn(&p, path);
+};
+
+fn readDirOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<List<DirEntry>> [{ }] [{ }] ~ {
+    return AsyncIoFuture<List<DirEntry>> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<List<DirEntry>, IoError> ~ => fs::readDir(&path)),
+    };
+};
+
+fn readDir(path: String) -> AsyncIoFuture<List<DirEntry>> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return readDirOn(&p, path);
+};
+
+fn metadataOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Metadata> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Metadata, IoError> ~ => fs::metadata(&path)),
+    };
+};
+
+fn metadata(path: String) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return metadataOn(&p, path);
+};
+
+fn symlinkMetadataOn<P: ThreadPool>(pool: &P, path: String) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    return AsyncIoFuture<Metadata> {
+        inner: spawnBlocking(pool, move fn(self) -> Result<Metadata, IoError> ~ => fs::symlinkMetadata(&path)),
+    };
+};
+
+fn symlinkMetadata(path: String) -> AsyncIoFuture<Metadata> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return symlinkMetadataOn(&p, path);
+};
+
+fn existsOn<P: ThreadPool>(pool: &P, path: String) -> BlockingFuture<Bool> [{ }] [{ }] ~ {
+    return spawnBlocking(pool, move fn(self) -> Bool ~ => fs::exists(&path));
+};
+
+fn exists(path: String) -> BlockingFuture<Bool> [{ }] [{ }] ~ {
+    p = ioThreadPool();
+    return existsOn(&p, path);
+};
