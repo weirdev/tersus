@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import data::ast::ast { AstEntries, AstEntry, AstInterface, AstNode, AstStatement, AstExpression, AstProgram };
-import data::codec::codec { catStrings, wireOwnershipRole };
-import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName };
+import data::codec::codec { catStrings };
+import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName, wireOwnershipRole };
 import data::reader::reader { entryKey, transportNames };
 import elaborate::check { readAstAttrs, stmtOf, mentionsParameter };
 import elaborate::core { baseNameOf, isBoxTy };
@@ -9,7 +9,6 @@ import elaborate::out { emit, emitName, emitNames, quotedName, typeTokenText };
 import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::builtins { substitute };
 import elaborate::state { beginTry, endTry, undoTry, DeclAttr, GenericCall, St, TE, Ty, Way, addTy, argAt, firstText, indexIn, intText, isSize, joinWith, kindOf, listTy, namedTy, notModelled, nth, rawInstanceName, protocolIs, protocolName, resolve, simpleTy, tyAt, typeError, zonk };
-import elaborate::expr { providerHelper };
 import elaborate::traits { emptyTemplate, implFunctionName, implSpecsOf, pairKey, sortTexts, templateCall, traitArguments, unknownIn };
 
 fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -> St ~ {
@@ -214,7 +213,6 @@ fn wireBaseFacts(st: &St, owner: &String) -> List<String> [{ }] [{ affirm size(r
 
 fn wireSelect(st: St, t: Int, provider: &String, function0: &String) -> St ~ {
     if size(function0.bytes) = 0 { return St { names: ["", ""], ..st }; };
-    // (the clone of a Box of an array of no size is the Clone provider's cloneBoxedArray, traitArgumentsOf)
     function = clone(function0);
     hasTemplate = st.templates.contains(&function);
     tm = st.templates.lookup(&function, emptyTemplate());
@@ -313,23 +311,11 @@ fn wireComplete(st: St) -> St ~ {
         st = zonk(st, i);
         t = st.ty;
         ty = tyAt(&st, t);
-        // (an unknown is lowered as an Int, so the type lowered is that one; and a Box of an array is a list of its
-        // elements in native code, so that list has facts too)
+        // (an unknown is lowered as an Int, so the type lowered is that one)
         if ty.kind = 4 && wireDeferred(&st, t) && !wireGenericIn(&st, t) {
             st = wireDefaulted(st, t);
             t = st.ty;
             ty = tyAt(&st, t);
-        };
-        if ty.kind = 4 && !wireDeferred(&st, t) && size(protocolName(&st, "List").bytes) > 0 {
-            wasOk = st.ok;
-            st = wirePhysical(st, t);
-            st = St { ok: wasOk, ..st };
-        };
-        if ty.kind = 4 && !wireDeferred(&st, t) {
-            wasOk = st.ok;
-            st = wireUnsized(st, t);
-            if st.ok { t = st.ty; ty = tyAt(&st, t); };
-            st = St { ok: wasOk, ..st };
         };
         // (the facts are of declared types: the language's own, an array among them, have none)
         // (a generic's name alone is its declaration, whose row is its candidate impls, not an instance's selection)
@@ -518,64 +504,6 @@ fn wireGround(st: &St, t: Int) -> Bool ~ {
     return true;
 };
 
-// The type as it is lowered, a Box of an array whose size no use decided holding an array of any size
-// (lowerstate.defaultNamed): st.ty, made only when it differs, which st.ok says
-fn wireUnsized(st: St, t: Int) -> St ~ {
-    r = resolve(&st, t);
-    ty = tyAt(&st, r);
-    if ty.kind = 4 && isBoxTy(&st, r) && size(ty.args) = 1 && kindOf(&st, nth(&ty.args, 0)) = 6 {
-        array = tyAt(&st, resolve(&st, nth(&ty.args, 0)));
-        if size(array.args) = 2 && kindOf(&st, resolve(&st, get(array.args, 1))) = 23 {
-            st = wireUnsized(st, get(array.args, 0));
-            element = st.ty;
-            st = simpleTy(st, 21);
-            st = addTy(st, Ty { args: [element, st.ty], ..array });
-            st = addTy(st, Ty { args: [st.ty], ..ty });
-            return St { ok: true, ..st };
-        };
-    };
-    changed = false;
-    args = [];
-    if ty.kind = 4 || ty.kind = 6 || ty.kind = 17 {
-        for a in &ty.args {
-            if isSize(&st, a) { args.push(a); } else {
-                st = wireUnsized(st, a);
-                if st.ok { changed = true; };
-                args.push(st.ty);
-            };
-        };
-    };
-    if !changed { return St { ty: r, ok: false, ..st }; };
-    st = addTy(st, Ty { args: args, ..ty });
-    return St { ok: true, ..st };
-};
-
-// The type native code holds a value of the type as, a Box of an array being a list of its elements wherever it is
-// (MirLists.listType): st.ty, made only when it differs, which st.ok says
-fn wirePhysical(st: St, t: Int) -> St ~ {
-    r = resolve(&st, t);
-    ty = tyAt(&st, r);
-    if ty.kind = 4 && isBoxTy(&st, r) && size(ty.args) = 1 && kindOf(&st, nth(&ty.args, 0)) = 6 {
-        st = wirePhysical(st, argAt(&st, nth(&ty.args, 0), 0));
-        st = listTy(st, st.ty);
-        return St { ok: true, ..st };
-    };
-    changed = false;
-    args = [];
-    if ty.kind = 4 || ty.kind = 6 || ty.kind = 17 {
-        for a in &ty.args {
-            if isSize(&st, a) { args.push(a); } else {
-                st = wirePhysical(st, a);
-                if st.ok { changed = true; };
-                args.push(st.ty);
-            };
-        };
-    };
-    if !changed { return St { ty: r, ok: false, ..st }; };
-    st = addTy(st, Ty { kind: ty.kind, name: clone(ty.name), args: args, n: ty.n, flag: ty.flag, sizes: clone(ty.sizes), types: clone(ty.types) });
-    return St { ok: true, ..st };
-};
-
 // The checked facts of a type (st.names, seven names), each role selected as its declaration's candidate impl gives it;
 // st.ok is whether every role with a candidate impl was selected
 fn wireFactsOf(st: St, t: Int) -> St ~ {
@@ -622,10 +550,6 @@ fn wireTemplateFacts(st: St, template: &String, types: &List<Int>) -> St ~ {
         // (an impl of a role is in the role's module or in the owner's, so the owner's facts are whole only from the module
         // that declares it: its checked row, or this unit's own declaration)
         if ty.kind = 4 && wireGenericIn(&st, t) && !wireUnknownIn(&st, t) && (st.wireOwnership.contains(&ty.name) || st.ownTypes.contains(&ty.name)) {
-            ok0 = st.ok;
-            st = wireUnsized(st, t);
-            if st.ok { t = st.ty; };
-            st = St { ok: ok0, ..st };
             owner = typeTokenText(&st, t);
             known = false;
             i = 0;

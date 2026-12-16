@@ -1,17 +1,63 @@
 import std::core::types { Option };
 import data::unicode::unicode { parserUnicodeUpper };
 
-fn wireRoles() -> List<String> {
-    return ["Allocator", "AsMut", "AsRef", "Box", "BulkFree", "CellPerm", "Clone", "Context", "Copy", "Deref", "DerefMut", "Drop", "Eq", "From", "Future", "Into", "List", "NoRef", "Poll", "RawCell", "StringLiteral", "SystemAllocator", "Thread"];
+enum ClosureMode {
+    Ref,
+    Mut,
+    Once,
+};
+impl Clone for ClosureMode {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === self; }] {
+        return *self;
+    };
+};
+impl Copy for ClosureMode { };
+impl Eq for ClosureMode { };
+
+fn closureModeTag(m: ClosureMode) -> Int [{ }] [{ affirm return >= 0; affirm return < 3; }] {
+    match m {
+        ClosureMode::Ref => { return 0; },
+        ClosureMode::Mut => { return 1; },
+        ClosureMode::Once => { return 2; },
+    };
 };
 
-fn wireOwnershipRole(role: &String) -> Bool ~ {
-    return indexOf(wireRoles(), clone(role)) >= 0
-        && role != "List" && role != "Box" && role != "StringLiteral"
-        && role != "Allocator" && role != "BulkFree" && role != "Context" && role != "Poll"
-        && role != "From" && role != "Into" && role != "AsRef" && role != "AsMut"
-        && role != "SystemAllocator" && role != "Thread"
-        && role != "RawCell" && role != "CellPerm";
+fn closureModeFromTag(tag: Int) -> Option<ClosureMode> [{ }] [{ }] {
+    if tag = 0 { return Option::Some { value: ClosureMode::Ref }; };
+    if tag = 1 { return Option::Some { value: ClosureMode::Mut }; };
+    if tag = 2 { return Option::Some { value: ClosureMode::Once }; };
+    return Option::None;
+};
+
+fn closureModeWord(m: ClosureMode) -> String [{ }] [{ }] {
+    match m {
+        ClosureMode::Ref => { return "closure"; },
+        ClosureMode::Mut => { return "closuremut"; },
+        ClosureMode::Once => { return "closureonce"; },
+    };
+};
+
+fn closureModeFromWord(w: &String) -> Option<ClosureMode> [{ }] [{ }] {
+    if w = "closure" { return Option::Some { value: ClosureMode::Ref }; };
+    if w = "closuremut" { return Option::Some { value: ClosureMode::Mut }; };
+    if w = "closureonce" { return Option::Some { value: ClosureMode::Once }; };
+    return Option::None;
+};
+
+fn closureModePrefix(m: ClosureMode) -> String [{ }] [{ }] {
+    match m {
+        ClosureMode::Ref => { return "Closure<"; },
+        ClosureMode::Mut => { return "ClosureMut<"; },
+        ClosureMode::Once => { return "ClosureOnce<"; },
+    };
+};
+
+fn closureModeKeyPrefix(m: ClosureMode) -> String [{ }] [{ }] {
+    match m {
+        ClosureMode::Ref => { return "B0:"; },
+        ClosureMode::Mut => { return "B1:"; },
+        ClosureMode::Once => { return "B2:"; },
+    };
 };
 
 struct Token { pub quoted: Bool, pub text: String };
@@ -129,7 +175,7 @@ enum Type {
     TUninit { inner: Box<Type> },
     TWord { kind: WordKind },
     TFnContract { args: List<Type>, ret: Box<Type>, contract: Box<FnContract> },
-    TBoxedClosure { mode: Int, signature: Box<Type>, key: String },
+    TBoxedClosure { mode: ClosureMode, signature: Box<Type>, key: String },
     TTuple { elems: List<Type> },
     TProj { selfTy: Box<Type>, traitDef: Int, traitName: String, traitArgs: List<GenericArg<Type>>, assoc: String, assocArgs: List<GenericArg<Type>> },
 };
@@ -1802,9 +1848,7 @@ fn typeToTokensWith(t: &Type, fuel: Int) -> List<Token> [{ affirm fuel >= 0; }] 
             out = pushTokens(out, typeToTokensWith(Box::unbox(r), fuel - 1));
         },
         Type::TBoxedClosure { mode: mode, signature: signature } => {
-            tag = "closure";
-            if mode = 1 { tag = "closuremut"; } else if mode = 2 { tag = "closureonce"; };
-            out = pushTokens([Token { quoted: false, text: tag }], typeToTokensWith(Box::unbox(signature), fuel - 1));
+            out = pushTokens([Token { quoted: false, text: closureModeWord(mode) }], typeToTokensWith(Box::unbox(signature), fuel - 1));
         },
         Type::TFnContract { args: args, ret: r, contract: contract } => {
             out = [Token { quoted: false, text: "fnc" }, Token { quoted: false, text: String::fromInt(size(args)) }];
@@ -2240,15 +2284,14 @@ fn typeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; affirm
         if r.out is Option::None { return failed(ts); };
         return done(Type::TFn { args: args, ret: Box::new((r.out as Option::Some).value) }, r.pos);
     };
-    if kw = "closure" || kw = "closuremut" || kw = "closureonce" {
+    cmOpt = closureModeFromWord(&kw);
+    if cmOpt is Option::Some {
         if next >= size(ts) { return failed(ts); };
         if !isWord(ts, next, "fn") && !isWord(ts, next, "fnc") { return failed(ts); };
         signature = typeAt(ts, next);
         if signature.out is Option::None { return failed(ts); };
         key = boxedClosureKey(ts, pos, signature.pos);
-        mode = 0;
-        if kw = "closuremut" { mode = 1; } else if kw = "closureonce" { mode = 2; };
-        return done(Type::TBoxedClosure { mode: mode, signature: Box::new((signature.out as Option::Some).value), key: key }, signature.pos);
+        return done(Type::TBoxedClosure { mode: (cmOpt as Option::Some).value, signature: Box::new((signature.out as Option::Some).value), key: key }, signature.pos);
     };
     if kw = "fnc" {
         c = countAt(ts, next);
@@ -2599,9 +2642,7 @@ fn printTypeWith(t: &Type, listTokens: Bool) -> Int ~ {
             n = n + printFnClauses(&c.ensures);
         },
         Type::TBoxedClosure { mode: mode, signature: signature } => {
-            tag = " closure";
-            if mode = 1 { tag = " closuremut"; } else if mode = 2 { tag = " closureonce"; };
-            n = tag.print() + printTypeWith(Box::unbox(signature), listTokens);
+            n = printWord(closureModeWord(mode)) + printTypeWith(Box::unbox(signature), listTokens);
         },
         Type::TNamed { base: base, args: args } => {
             n = " named".print() + printName(base) + printInt(size(args));
