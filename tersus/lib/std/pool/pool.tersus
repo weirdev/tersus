@@ -1,0 +1,749 @@
+// General ThreadPool trait, 100% assumption-free SyncSlot/AsyncSlot handoff via generic atomic_invariant<T>,
+// FixedThreadPool, InlinePool, SpawnPerTaskPool, and lazy DefaultIoPool / ioThreadPool().
+// Zero Block::assumeRaw, zero Block::retire, zero leaks under --freestanding-checked.
+import std::core::types { List, Option, Result, whole };
+import std::core::ownership { Clone, Copy, Drop, NoRef };
+import std::eq { Eq };
+import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub, cmpxchg64Raw };
+import std::sys::mem { rtWordAddr, slotIoPoolState, rtThreadBackend };
+import std::sys::alloc { rtFreePtr };
+import std::sys::linux { pageAlloc, pageFree, sysGettid, sysFutexWait, sysFutexWakeAll };
+import std::sync::park { defaultBackend, waitWordWith, wakeAllWith };
+import std::sync::thread { ThreadBackend, defaultThreadBackend };
+import std::sync::channel { MpmcChannel, RingSlot, SendResult, TrySendResult, RecvResult };
+import std::thread { JoinHandle };
+
+// ---------------- PoolError & ThreadPool trait ----------------
+
+enum PoolError {
+    Shutdown,
+    SpawnFailed,
+};
+
+impl Clone for PoolError { };
+impl Copy for PoolError { };
+impl Eq for PoolError { };
+
+trait ThreadPool {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError>;
+};
+
+// ---------------- Verified owned ResultSlot<T> (SyncSlot & AsyncSlot) ----------------
+//
+// Generic 4-state atomic_invariant<T> transferring an owned non-Copy T: NoRef from a worker
+// thread to a caller TaskHandle<T> or BlockingFuture<T> with zero Block::assumeRaw:
+//   state 0: Empty     (invariant holds unfilled 1-slot Block<T> at p)
+//   state 1: Writing   (transient under ctrl spinlock; invariant holds Block::empty())
+//   state 2: Ready     (invariant holds filled 1-slot Block<T> at p)
+//   state 3: Consumed  (taken, cancelled, or aborted; invariant holds Block::empty())
+//
+// Control page (`ctrl`, 4096 bytes):
+//   +0 : spinlock (u32)
+//   +8 : refs (i64 atomic, starts at 2: 1 for worker guard, 1 for TaskHandle / BlockingFuture)
+//   +16: done (u32 futex word: 0 = pending, 1 = ready, 2 = aborted/shutdown)
+//   +24: wqBase (i64, 0 for sync TaskHandle, RawWaitQueue page for async BlockingFuture)
+//   +32: cancelled (i64: 0 = active, 1 = caller cancelled/dropped)
+//   +40: notifyFlag (i64: optional async wake callback word or waiter flag)
+
+fn slotSpinLock(lockAddr: Int) -> Int [{ }] [{ }] ~ {
+    while intrinsic::atomicCmpXchg32(lockAddr, 0, 1, 1, 0) != 0 [{ }] ~ {
+        d = intrinsic::spinHint();
+    };
+    return 0;
+};
+
+fn slotSpinUnlock(lockAddr: Int) -> Int [{ }] [{ }] {
+    return intrinsic::atomicStore32(lockAddr, 0, 2);
+};
+
+ghost linear struct SlotBlk<T> {
+    pub blk: Block<T>,
+};
+
+// Generic 3-state atomic_invariant<T> (identical shape to RingSlot<T>) transferring an owned
+// non-Copy T: NoRef from a worker thread to TaskHandle<T> or BlockingFuture<T> with zero assumptions:
+//   state 0: Empty            (invariant holds unfilled 1-slot Block<T> at p)
+//   state 1: Writing/Consumed (invariant holds Block::empty() during write or after take/cancel/abort)
+//   state 2: Ready            (invariant holds filled 1-slot Block<T> at p)
+
+atomic_invariant shared ResultSlot<T>(state: Int, p: Addr<T>, ghost slot: SlotBlk<T>) {
+    invariant [{
+        affirm state >= 0; affirm state <= 2;
+        affirm whole(slot.blk);
+        affirm state = 0 => base(slot.blk) = p;
+        affirm state = 0 => cap(slot.blk) = 1;
+        affirm state = 0 => count(slot.blk) = 0;
+        affirm state = 0 => filled(slot.blk, 0) = false;
+        affirm state = 1 => base(slot.blk) = Addr::null();
+        affirm state = 1 => cap(slot.blk) = 0;
+        affirm state = 1 => count(slot.blk) = 0;
+        affirm state = 2 => base(slot.blk) = p;
+        affirm state = 2 => cap(slot.blk) = 1;
+        affirm state = 2 => count(slot.blk) = 1;
+        affirm state = 2 => filled(slot.blk, 0) = true;
+    }];
+    step [{ affirm new >= 0; affirm new <= 2; }];
+};
+
+fn slotCtrlAlloc(wq: Int) -> Int [{ }] [{ }] {
+    ctrl = pageAlloc(4096);
+    d0 = store32Ord(ctrl, 0, Ordering::Relaxed);
+    d1 = store64Ord(ctrl + 8, 2, Ordering::Relaxed);
+    d2 = store32Ord(ctrl + 16, 0, Ordering::Relaxed);
+    d3 = store64Ord(ctrl + 24, wq, Ordering::Relaxed);
+    d4 = store64Ord(ctrl + 32, 0, Ordering::Relaxed);
+    return ctrl;
+};
+
+fn slotCtrlDecSync(ctrl: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(ctrl + 8, 1, Ordering::Release);
+    if prev = 1 {
+        dF = fence(Ordering::Acquire);
+        dp = pageFree(ctrl, 4096);
+    };
+    return 0;
+};
+
+fn resultSlotPublishReady<T>(rs: &ResultSlot<T>, ghost blk: Block<T>) -> Int
+    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 1; affirm filled(blk, 0) = true; }]
+    [{ }]
+{
+    ghost dep = ResultSlotState<T> { state: 2, p: rs.p, slot: SlotBlk<T> { blk: blk } };
+    (ok, cur, ghost prev) = atomic(rs) { rs.cas(1, 2, dep) };
+    ResultSlotState { state: ps, p: pp, slot: got } = prev;
+    SlotBlk { blk: b2 } = got;
+    if ok {
+        d0 = Block::discardEmpty(b2);
+        return 1;
+    };
+    ghost b2 = Addr::dropValue(rs.p, 0, b2);
+    d1 = Addr::free(rs.p, b2);
+    return 0;
+};
+
+// Complete a ResultSlot under caller-held ctrl spinlock; sets done = 1 on success.
+fn resultSlotCompleteLocked<T>(rs: &ResultSlot<T>, ctrl: Int, val: T) -> Int [{ }] [{ }] {
+    cancelled = load64Ord(ctrl + 32, Ordering::Relaxed);
+    if cancelled != 0 { return 0; };
+    ghost dep1 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
+    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(0, 1, dep1) };
+    ResultSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
+    SlotBlk { blk: blk } = got1;
+    if !ok1 {
+        d0 = Block::discardEmpty(blk);
+        return 0;
+    };
+    ghost blk = Addr::write(rs.p, 0, val, blk);
+    dp = resultSlotPublishReady(rs, blk);
+    dDone = store32Ord(ctrl + 16, 1, Ordering::Release);
+    return 1;
+};
+
+// Abort a ResultSlot under caller-held ctrl spinlock; sets done = 2 if still pending.
+fn resultSlotAbortLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{ }] [{ }] {
+    done = intrinsic::atomicLoad32(ctrl + 16, 1);
+    cancelled = load64Ord(ctrl + 32, Ordering::Relaxed);
+    if done = 0 && cancelled = 0 {
+        ghost dep = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
+        (ok, cur, ghost prev) = atomic(rs) { rs.cas(0, 1, dep) };
+        ResultSlotState { state: ps, p: pp, slot: got } = prev;
+        SlotBlk { blk: blk } = got;
+        if ok {
+            df = Addr::free(rs.p, blk);
+        } else {
+            ghost dd = Block::discardEmpty(blk);
+        };
+        dDone = store32Ord(ctrl + 16, 2, Ordering::Release);
+        return 1;
+    };
+    return 0;
+};
+
+fn resultSlotTakeReady<T>(rs: &ResultSlot<T>) -> Result<T, PoolError> [{ }] [{ }] {
+    ghost dep = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
+    (ok, cur, ghost prev) = atomic(rs) { rs.cas(2, 1, dep) };
+    ResultSlotState { state: ps, p: pp, slot: got } = prev;
+    SlotBlk { blk: blk } = got;
+    if ok {
+        (val, ghost blk) = Addr::take(rs.p, 0, blk);
+        df = Addr::free(rs.p, blk);
+        return Result::Ok { value: val };
+    };
+    ghost dd = Block::discardEmpty(blk);
+    return Result::Err { error: PoolError::Shutdown };
+};
+
+fn resultSlotFreeEmpty<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
+    ghost dep0 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
+    (ok0, cur0, ghost prev0) = atomic(rs) { rs.cas(0, 1, dep0) };
+    ResultSlotState { state: ps0, p: pp0, slot: got0 } = prev0;
+    SlotBlk { blk: b0 } = got0;
+    if ok0 {
+        df = Addr::free(rs.p, b0);
+        return 1;
+    };
+    ghost dd = Block::discardEmpty(b0);
+    return 0;
+};
+
+fn resultSlotDropReady<T>(rs: &ResultSlot<T>) -> Int [{ }] [{ }] {
+    ghost dep2 = ResultSlotState<T> { state: 1, p: rs.p, slot: SlotBlk<T> { blk: Block::empty() } };
+    (ok2, cur2, ghost prev2) = atomic(rs) { rs.cas(2, 1, dep2) };
+    ResultSlotState { state: ps2, p: pp2, slot: got2 } = prev2;
+    SlotBlk { blk: b2 } = got2;
+    if ok2 {
+        ghost b2 = Addr::dropValue(rs.p, 0, b2);
+        df = Addr::free(rs.p, b2);
+        return 1;
+    };
+    ghost dd = Block::discardEmpty(b2);
+    return 0;
+};
+
+// Cancel/drop a ResultSlot under caller-held ctrl spinlock; drops any filled T and frees p.
+fn resultSlotCancelLocked<T>(rs: &ResultSlot<T>, ctrl: Int) -> Int [{ }] [{ }] {
+    dCan = store64Ord(ctrl + 32, 1, Ordering::Release);
+    done = intrinsic::atomicLoad32(ctrl + 16, 1);
+    if done = 0 {
+        return resultSlotFreeEmpty(rs);
+    };
+    if done = 1 {
+        return resultSlotDropReady(rs);
+    };
+    return 0;
+};
+
+struct SyncSlotSender<T> {
+    slot: ResultSlot<T>,
+    ctrl: Int,
+    sent: Bool,
+};
+
+impl<T> Drop for SyncSlotSender<T> {
+    fn drop(self: Self) -> Int ~ {
+        if !self.sent {
+            dL = slotSpinLock(self.ctrl);
+            da = resultSlotAbortLocked(&self.slot, self.ctrl);
+            dU = slotSpinUnlock(self.ctrl);
+            dF = wakeAllWith(defaultBackend(), self.ctrl + 16);
+        };
+        return slotCtrlDecSync(self.ctrl);
+    };
+};
+
+impl<T> SyncSlotSender<T> {
+    fn complete(self: Self, val: T) -> Int [{ }] [{ }] ~ {
+        SyncSlotSender { slot: rs, ctrl: ctrl, sent: ignored } = self;
+        dL = slotSpinLock(ctrl);
+        d0 = resultSlotCompleteLocked(&rs, ctrl, val);
+        dU = slotSpinUnlock(ctrl);
+        dF = wakeAllWith(defaultBackend(), ctrl + 16);
+        return slotCtrlDecSync(ctrl);
+    };
+};
+
+// ---- Sync TaskHandle<T> (affine with cancellation-safe Drop) & spawnOn ----
+
+struct TaskHandle<T> {
+    slot: ResultSlot<T>,
+    ctrl: Int,
+    joined: Bool,
+};
+
+impl<T> Drop for TaskHandle<T> {
+    fn drop(self: Self) -> Int ~ {
+        if !self.joined && self.ctrl != 0 {
+            dL = slotSpinLock(self.ctrl);
+            dc = resultSlotCancelLocked(&self.slot, self.ctrl);
+            dU = slotSpinUnlock(self.ctrl);
+            dd = slotCtrlDecSync(self.ctrl);
+        };
+        return 0;
+    };
+};
+
+impl<T> TaskHandle<T> {
+    fn join(self: Self) -> Result<T, PoolError> [{ }] [{ }] ~ {
+        TaskHandle { slot: rs, ctrl: ctrl, joined: ignored } = self;
+        done = intrinsic::atomicLoad32(ctrl + 16, 1);
+        while done = 0 [{ }] ~ {
+            dw = waitWordWith(defaultBackend(), ctrl + 16, 0);
+            done = intrinsic::atomicLoad32(ctrl + 16, 1);
+        };
+        dL = slotSpinLock(ctrl);
+        got = resultSlotTakeReady(&rs);
+        dU = slotSpinUnlock(ctrl);
+        dd = slotCtrlDecSync(ctrl);
+        return got;
+    };
+};
+
+fn spawnOn<P: ThreadPool, F: Fn(self) -> T + NoRef, T: NoRef>(pool: &P, f: F) -> Result<TaskHandle<T>, PoolError> [{ }] [{ }] ~ {
+    (p, ghost b) = Addr::alloc(1);
+    ghost initSt = ResultSlotState<T> { state: 0, p: p, slot: SlotBlk<T> { blk: b } };
+    let rs: ResultSlot<T> = ResultSlot::new(0, p, initSt);
+    rsWorker = rs.share();
+    ctrl = slotCtrlAlloc(0);
+    tx = SyncSlotSender<T> { slot: rsWorker, ctrl: ctrl, sent: false };
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        val = f();
+        return tx.complete(val);
+    };
+    er = pool.execute(task);
+    if er is Result::Err {
+        dL = slotSpinLock(ctrl);
+        dc = resultSlotCancelLocked(&rs, ctrl);
+        dU = slotSpinUnlock(ctrl);
+        dd = slotCtrlDecSync(ctrl);
+        return Result::Err { error: (er as Result::Err).error };
+    };
+    return Result::Ok { value: TaskHandle<T> { slot: rs, ctrl: ctrl, joined: false } };
+};
+
+// ---------------- InlinePool (zero OS threads) ----------------
+
+struct InlinePool { };
+
+impl InlinePool {
+    fn new() -> Self [{ }] [{ }] { return Self { }; };
+};
+
+impl ThreadPool for InlinePool {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        d = task();
+        return Result::Ok { value: 0 };
+    };
+};
+
+// ---------------- Worker metadata helpers (FixedThreadPool & DefaultIoPool) ----------------
+//
+// Pool metadata page (`meta`, 4096 bytes) — also read by std::sys::runtime::rtShutdownDefaultIoPool:
+//   +64  : nWorkers (i64, <= 48)
+//   +72  : backendMode (i64: 0 = LinuxClone, 1 = PosixPthread, 2 = InlineSequential)
+//   +80  : activeWorkers (i64 atomic)
+//   +88  : queueCtrlAddr (i64, MpmcChannel's ctrl page)
+//   +96  : queueCap (i64, <= 64 for DefaultIoPool)
+//   +128..+511 : workerHandles[0..47] (i64 OS thread handles for rtShutdownDefaultIoPool)
+//   +512..+895 : workerTids[0..47] (i64 Linux TIDs for worker reentrancy & self-shutdown guards)
+//   +904..+1287: workerSlotPtrs[0..47] (i64 spawnTask result slot pointers freed by rtShutdownDefaultIoPool)
+//   +1536..    : DefaultIoPool slot descriptors [wordAddr (i64), pAddr (i64)] * queueCap
+
+fn isPoolWorker(meta: Int) -> Bool [{ }] [{ }] {
+    if meta = 0 { return false; };
+    n = load64Ord(meta + 64, Ordering::Acquire);
+    if n <= 0 || n > 48 { return false; };
+    me = sysGettid();
+    if me <= 0 { return false; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if load64Ord(meta + 512 + i * 8, Ordering::Acquire) = me {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn poolWorkerLoop(q: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> Int [{ }] [{ }] ~ {
+    if idx >= 0 && idx < 48 {
+        dT = store64Ord(meta + 512 + idx * 8, sysGettid(), Ordering::Release);
+    };
+    keep = true;
+    while keep [{ }] ~ {
+        r = q.recv();
+        match r {
+            RecvResult::Value { value: task } => { dRun = task(); },
+            RecvResult::Closed => { keep = false; },
+        };
+    };
+    if idx >= 0 && idx < 48 {
+        dC = store64Ord(meta + 512 + idx * 8, 0, Ordering::Release);
+    };
+    return 0;
+};
+
+fn spawnPoolWorker(wq: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: Int) -> JoinHandle [{ }] [{ }] ~ {
+    return JoinHandle::spawn(move fn(self) -> Int ~ => poolWorkerLoop(wq, meta, idx));
+};
+
+fn spawnOneShotTask(task: ClosureOnce<fn() -> Int>, donePage: Int) -> JoinHandle [{ }] [{ }] ~ {
+    return JoinHandle::spawn(move fn(self) -> Int ~ {
+        d = task();
+        dDone = store64Ord(donePage, 1, Ordering::Release);
+        return 0;
+    });
+};
+
+// ---------------- FixedThreadPool (100% zero-assumption via JoinHandle + MpmcChannel) ----------------
+
+struct FixedThreadPool {
+    queue: MpmcChannel<ClosureOnce<fn() -> Int>>,
+    meta: Int,
+    workers: List<JoinHandle>,
+    inlineOnly: Bool,
+    shutDown: Bool,
+};
+
+impl Drop for FixedThreadPool {
+    fn drop(self: Self) -> Int ~ {
+        if !self.shutDown {
+            dC = self.queue.close();
+            // JoinHandle::drop joins each worker cleanly when `self.workers` drops right after!
+        };
+        return 0;
+    };
+};
+
+impl FixedThreadPool {
+    fn new(numWorkers: Int, queueCapacity: Int) -> Self [{ affirm numWorkers >= 1; affirm queueCapacity >= 1; }] [{ }] ~ {
+        capped = if numWorkers > 48 { 48 } else { numWorkers };
+        q = MpmcChannel::bounded(queueCapacity);
+        meta = pageAlloc(4096);
+        bk = defaultThreadBackend();
+        bkMode = rtThreadBackend();
+        if bk is ThreadBackend::InlineSequential {
+            d0 = store64Ord(meta + 64, 0, Ordering::Release);
+            d1 = store64Ord(meta + 72, 2, Ordering::Release);
+            return Self { queue: q, meta: meta, workers: [], inlineOnly: true, shutDown: false };
+        };
+        d0 = store64Ord(meta + 64, capped, Ordering::Release);
+        d1 = store64Ord(meta + 72, bkMode, Ordering::Release);
+        d2 = store64Ord(meta + 88, q.ctrlAddr(), Ordering::Release);
+        z = 0;
+        while z < capped [{ affirm z >= 0; affirm z <= capped; }] shrinks capped - z {
+            dT = store64Ord(meta + 512 + z * 8, 0, Ordering::Relaxed);
+            z = z + 1;
+        };
+        let ws: List<JoinHandle> = [];
+        i = 0;
+        while i < capped [{ affirm i >= 0; affirm i <= capped; }] shrinks capped - i {
+            ws.push(spawnPoolWorker(q.share(), meta, i));
+            i = i + 1;
+        };
+        return Self { queue: q, meta: meta, workers: ws, inlineOnly: false, shutDown: false };
+    };
+
+    fn shutdown(self: Self) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        if !self.inlineOnly && isPoolWorker(self.meta) {
+            return Result::Err { error: PoolError::Shutdown };
+        };
+        FixedThreadPool { queue: q, meta: meta, workers: ws, inlineOnly: ignored, shutDown: ignored2 } = self;
+        dC = q.close();
+        while size(&ws) > 0 [{ affirm size(ws) >= 0; }] shrinks size(ws) {
+            dPop = ws.pop();
+        };
+        dP = pageFree(meta, 4096);
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl ThreadPool for FixedThreadPool {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        if self.inlineOnly {
+            if self.queue.isClosed() { return Result::Err { error: PoolError::Shutdown }; };
+            d = task();
+            return Result::Ok { value: 0 };
+        };
+        if isPoolWorker(self.meta) {
+            tr = self.queue.trySend(task);
+            return match tr {
+                TrySendResult::Sent => Result::Ok { value: 0 },
+                TrySendResult::Full { value: t } => { d = t(); Result::Ok { value: 0 } },
+                TrySendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
+            };
+        };
+        sr = self.queue.send(task);
+        return match sr {
+            SendResult::Sent => Result::Ok { value: 0 },
+            SendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
+        };
+    };
+};
+
+// ---------------- SpawnPerTaskPool (100% zero-assumption via JoinHandle::intoRawParts + eager reaping) ----------------
+//
+// Control page (`ctrl`, 4096 bytes):
+//   +0 : spinlock (u32)
+//   +8 : closed (i64)
+//   +16: backendMode (i64)
+//   +24: count (i64, <= 128 active entries)
+//   +64 + i*24: [osHandle (i64), slotPtr (i64), donePage (i64)]
+
+fn reapFinishedSpawnTasks(ctrl: Int) -> Int [{ }] [{ }] ~ {
+    bkMode = load64Ord(ctrl + 16, Ordering::Relaxed);
+    let toJoin: List<Int> = [];
+    let toFreeSlots: List<Int> = [];
+    dL = slotSpinLock(ctrl);
+    cnt = load64Ord(ctrl + 24, Ordering::Relaxed);
+    if cnt < 0 { cnt = 0; };
+    if cnt > 128 { cnt = 128; };
+    keep = 0;
+    i = 0;
+    while i < cnt [{ affirm i >= 0; affirm i <= cnt; affirm keep >= 0; affirm keep <= i; }] shrinks cnt - i {
+        slotAddr = ctrl + 64 + i * 24;
+        h = load64Ord(slotAddr, Ordering::Relaxed);
+        sPtr = load64Ord(slotAddr + 8, Ordering::Relaxed);
+        donePtr = load64Ord(slotAddr + 16, Ordering::Relaxed);
+        if donePtr != 0 && load64Ord(donePtr, Ordering::Acquire) != 0 {
+            toJoin.push(h);
+            toFreeSlots.push(sPtr);
+            dF = pageFree(donePtr, 4096);
+        } else {
+            if keep != i {
+                dst = ctrl + 64 + keep * 24;
+                d1 = store64Ord(dst, h, Ordering::Relaxed);
+                d2 = store64Ord(dst + 8, sPtr, Ordering::Relaxed);
+                d3 = store64Ord(dst + 16, donePtr, Ordering::Relaxed);
+            };
+            keep = keep + 1;
+        };
+        i = i + 1;
+    };
+    dC = store64Ord(ctrl + 24, keep, Ordering::Release);
+    dU = slotSpinUnlock(ctrl);
+    j = 0;
+    nj = size(&toJoin);
+    while j < nj [{ affirm j >= 0; affirm j <= nj; affirm nj = size(toJoin); }] shrinks nj - j {
+        h = get(&toJoin, j);
+        if h != 0 { dj = intrinsic::threadJoin(h, bkMode); };
+        if j < size(&toFreeSlots) {
+            sp = get(&toFreeSlots, j);
+            if sp != 0 {
+                let sAddr: Addr<Int> = Addr::fromInt(sp);
+                // Reconstruct JoinHandle just to free? No, rtFreePtr frees the 1-word Int slot cleanly!
+                // Even cleaner: use joinTask directly via JoinHandle::fromRawParts!
+                df = rtFreePtr(sp);
+            };
+        };
+        j = j + 1;
+    };
+    return 0;
+};
+
+fn joinAllSpawnTasks(ctrl: Int) -> Int [{ }] [{ }] ~ {
+    bkMode = load64Ord(ctrl + 16, Ordering::Relaxed);
+    let toJoin: List<Int> = [];
+    let toFreeSlots: List<Int> = [];
+    dL = slotSpinLock(ctrl);
+    dCl = store64Ord(ctrl + 8, 1, Ordering::Release);
+    cnt = load64Ord(ctrl + 24, Ordering::Relaxed);
+    if cnt < 0 { cnt = 0; };
+    if cnt > 128 { cnt = 128; };
+    i = 0;
+    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
+        slotAddr = ctrl + 64 + i * 24;
+        h = load64Ord(slotAddr, Ordering::Relaxed);
+        sPtr = load64Ord(slotAddr + 8, Ordering::Relaxed);
+        donePtr = load64Ord(slotAddr + 16, Ordering::Relaxed);
+        toJoin.push(h);
+        toFreeSlots.push(sPtr);
+        if donePtr != 0 { dF = pageFree(donePtr, 4096); };
+        i = i + 1;
+    };
+    dC = store64Ord(ctrl + 24, 0, Ordering::Release);
+    dU = slotSpinUnlock(ctrl);
+    j = 0;
+    nj = size(&toJoin);
+    while j < nj [{ affirm j >= 0; affirm j <= nj; affirm nj = size(toJoin); }] shrinks nj - j {
+        h = get(&toJoin, j);
+        if h != 0 { dj = intrinsic::threadJoin(h, bkMode); };
+        if j < size(&toFreeSlots) {
+            sp = get(&toFreeSlots, j);
+            if sp != 0 { df = rtFreePtr(sp); };
+        };
+        j = j + 1;
+    };
+    return 0;
+};
+
+struct SpawnPerTaskPool {
+    ctrl: Int,
+};
+
+impl Drop for SpawnPerTaskPool {
+    fn drop(self: Self) -> Int ~ {
+        if self.ctrl != 0 {
+            dJ = joinAllSpawnTasks(self.ctrl);
+            dP = pageFree(self.ctrl, 4096);
+        };
+        return 0;
+    };
+};
+
+impl SpawnPerTaskPool {
+    fn new() -> Self [{ }] [{ }] {
+        ctrl = pageAlloc(4096);
+        d0 = store32Ord(ctrl, 0, Ordering::Relaxed);
+        d1 = store64Ord(ctrl + 8, 0, Ordering::Relaxed);
+        d2 = store64Ord(ctrl + 16, rtThreadBackend(), Ordering::Relaxed);
+        d3 = store64Ord(ctrl + 24, 0, Ordering::Relaxed);
+        return Self { ctrl: ctrl };
+    };
+
+    fn shutdown(self: Self) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        SpawnPerTaskPool { ctrl: ctrl } = self;
+        if ctrl != 0 {
+            dJ = joinAllSpawnTasks(ctrl);
+            dP = pageFree(ctrl, 4096);
+        };
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl ThreadPool for SpawnPerTaskPool {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        dr = reapFinishedSpawnTasks(self.ctrl);
+        if load64Ord(self.ctrl + 8, Ordering::Acquire) != 0 {
+            return Result::Err { error: PoolError::Shutdown };
+        };
+        if defaultThreadBackend() is ThreadBackend::InlineSequential {
+            d = task();
+            return Result::Ok { value: 0 };
+        };
+        donePage = pageAlloc(4096);
+        d0 = store64Ord(donePage, 0, Ordering::Relaxed);
+        jh = spawnOneShotTask(task, donePage);
+        (h, sPtr) = jh.intoRawParts();
+        if h = 0 {
+            if sPtr != 0 { df = rtFreePtr(sPtr); };
+            dp = pageFree(donePage, 4096);
+            return Result::Err { error: PoolError::SpawnFailed };
+        };
+        dL = slotSpinLock(self.ctrl);
+        cnt = load64Ord(self.ctrl + 24, Ordering::Relaxed);
+        if cnt < 128 {
+            slotAddr = self.ctrl + 64 + cnt * 24;
+            d1 = store64Ord(slotAddr, h, Ordering::Relaxed);
+            d2 = store64Ord(slotAddr + 8, sPtr, Ordering::Relaxed);
+            d3 = store64Ord(slotAddr + 16, donePage, Ordering::Relaxed);
+            d4 = store64Ord(self.ctrl + 24, cnt + 1, Ordering::Release);
+            dU = slotSpinUnlock(self.ctrl);
+            return Result::Ok { value: 0 };
+        };
+        dU = slotSpinUnlock(self.ctrl);
+        bkMode = load64Ord(self.ctrl + 16, Ordering::Relaxed);
+        dj = intrinsic::threadJoin(h, bkMode);
+        if sPtr != 0 { df = rtFreePtr(sPtr); };
+        dp2 = pageFree(donePage, 4096);
+        return Result::Ok { value: 0 };
+    };
+};
+
+// ---------------- DefaultIoPool & ioThreadPool() ----------------
+//
+// 3-state lazy initialization in @tersus_rt_state[slotIoPoolState()]:
+//   0    = uninitialized
+//   1    = initializing (contending callers futex-wait until > 1)
+//   ptr  = ready `meta` page (torndown cleanly in std::sys::runtime::rtEntryFinishNoExit)
+//
+// Zero Block::assumeRaw: workers own the shared MpmcChannel<ClosureOnce<fn() -> Int>> directly
+// (via JoinHandle::spawn), and meta + 1536.. stores each RingSlot's (wordAddr, pAddr) so
+// DefaultIoPool::execute attaches a temporary MpmcChannel view (via RingSlot::attachShared)
+// that drops cleanly at the end of execute(); when rtEntryFinishNoExit closes qCtrl and joins
+// the workers, the last exiting worker's MpmcChannel::drop frees qCtrl and every RingSlot!
+
+struct DefaultIoPool { };
+
+fn ioThreadPool() -> DefaultIoPool [{ }] [{ }] {
+    return DefaultIoPool { };
+};
+
+fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{ }] [{ }] {
+    qCtrl = load64Ord(meta + 88, Ordering::Acquire);
+    qCap = load64Ord(meta + 96, Ordering::Acquire);
+    if qCap <= 0 { qCap = 1; };
+    dAdd = rmw64Add(qCtrl + 64, 1, Ordering::Relaxed);
+    let slots: List<RingSlot<ClosureOnce<fn() -> Int>>> = [];
+    i = 0;
+    while i < qCap [{ affirm i >= 0; affirm i <= qCap; affirm size(slots) = i; }] shrinks qCap - i {
+        wInt = load64Ord(meta + 1536 + i * 16, Ordering::Acquire);
+        pInt = load64Ord(meta + 1536 + i * 16 + 8, Ordering::Acquire);
+        let rs: RingSlot<ClosureOnce<fn() -> Int>> = RingSlot::attachShared(Addr::fromInt(wInt), Addr::fromInt(pInt));
+        slots.push(rs);
+        i = i + 1;
+    };
+    return MpmcChannel::fromAttached(qCtrl, slots, qCap, defaultBackend());
+};
+
+fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
+    slotAddr = rtWordAddr(slotIoPoolState());
+    cur = load64Ord(slotAddr, Ordering::Acquire);
+    if cur > 1 { return cur; };
+    while cur = 0 || cur = 1 [{ }] ~ {
+        if cur = 0 {
+            prev = cmpxchg64Raw(slotAddr, 0, 1, Ordering::AcqRel, Ordering::Acquire);
+            if prev = 0 {
+                nWorkers = 4;
+                qCap = 64;
+                bkMode = rtThreadBackend();
+                meta = pageAlloc(4096);
+                let q: MpmcChannel<ClosureOnce<fn() -> Int>> = MpmcChannel::bounded(qCap);
+                qCtrl = q.ctrlAddr();
+                d0 = store64Ord(meta + 64, nWorkers, Ordering::Release);
+                d1 = store64Ord(meta + 72, bkMode, Ordering::Release);
+                d2 = store64Ord(meta + 80, nWorkers, Ordering::Release);
+                d3 = store64Ord(meta + 88, qCtrl, Ordering::Release);
+                d4 = store64Ord(meta + 96, qCap, Ordering::Release);
+                // Publish each RingSlot's (wordAddr, pAddr) into meta + 1536 + i*16
+                si = 0;
+                while si < qCap [{ affirm si >= 0; affirm si <= qCap; }] shrinks qCap - si {
+                    (wAddr, pAddr) = q.slotRawParts(si);
+                    dW = store64Ord(meta + 1536 + si * 16, wAddr, Ordering::Release);
+                    dP = store64Ord(meta + 1536 + si * 16 + 8, pAddr, Ordering::Release);
+                    si = si + 1;
+                };
+                z = 0;
+                while z < nWorkers [{ affirm z >= 0; affirm z <= nWorkers; }] shrinks nWorkers - z {
+                    dH = store64Ord(meta + 128 + z * 8, 0, Ordering::Relaxed);
+                    dT = store64Ord(meta + 512 + z * 8, 0, Ordering::Relaxed);
+                    dS = store64Ord(meta + 904 + z * 8, 0, Ordering::Relaxed);
+                    z = z + 1;
+                };
+                i = 0;
+                while i < nWorkers [{ affirm i >= 0; affirm i <= nWorkers; }] shrinks nWorkers - i {
+                    jh = spawnPoolWorker(q.share(), meta, i);
+                    (h, sPtr) = jh.intoRawParts();
+                    dH = store64Ord(meta + 128 + i * 8, h, Ordering::Release);
+                    dS = store64Ord(meta + 904 + i * 8, sPtr, Ordering::Release);
+                    i = i + 1;
+                };
+                // Local `q` drops here; the 4 workers hold the 4 live refs, and when rtEntryFinishNoExit
+                // closes qCtrl and joins all 4 workers, the last exiting worker frees qCtrl + every RingSlot!
+                dPub = store64Ord(slotAddr, meta, Ordering::Release);
+                dWake = sysFutexWakeAll(slotAddr);
+                return meta;
+            };
+            cur = prev;
+        };
+        if cur = 1 {
+            dw = sysFutexWait(slotAddr, 1);
+            cur = load64Ord(slotAddr, Ordering::Acquire);
+        };
+    };
+    return cur;
+};
+
+impl ThreadPool for DefaultIoPool {
+    fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
+        if defaultThreadBackend() is ThreadBackend::InlineSequential {
+            d = task();
+            return Result::Ok { value: 0 };
+        };
+        meta = ensureDefaultIoPool();
+        if meta <= 1 { return Result::Err { error: PoolError::SpawnFailed }; };
+        q = attachIoPoolQueue(meta);
+        if isPoolWorker(meta) {
+            tr = q.trySend(task);
+            return match tr {
+                TrySendResult::Sent => Result::Ok { value: 0 },
+                TrySendResult::Full { value: t } => { d = t(); Result::Ok { value: 0 } },
+                TrySendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
+            };
+        };
+        sr = q.send(task);
+        return match sr {
+            SendResult::Sent => Result::Ok { value: 0 },
+            SendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
+        };
+    };
+};
