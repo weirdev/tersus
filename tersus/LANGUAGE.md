@@ -507,7 +507,7 @@ return x + y + Addr::free(p, b);    // free gives 0
 |---|---|
 | `base(b)` | the address of slot 0 |
 | `cap(b)` | the number of slots |
-| `filled(b, i)` | whether slot `i` holds a value (`filled(b, i) = false` says it is empty: a proof has no `!`) |
+| `filled(b, i)` | whether slot `i` holds a value (`filled(b, i) = false` or `!filled(b, i)` says it is empty) |
 | `at(b, i)` | the value in slot `i`, when it is filled |
 | `count(b)` | how many slots are filled |
 | `origin(b)` | the allocation the block is part of |
@@ -796,7 +796,7 @@ if Point { x: 1, y: 2 } != Point { x: 1, y: 3 } { ... }      // !Eq::eq(...)
 - **An impl with a body is checked against the trait like any impl**: whatever it does, its answer has to be the equality of the two values, so it can compare in a cheaper order or by another route, but not decide that values which differ are equal (`impl Eq for P: eq does not meet what Eq declares`). Its body proves the contract most easily by returning `true` and `false` in branches, as the impl the compiler writes does.
 - **What the validator knows**: the contract is what makes `if a = b` say `a = b` in the branch and `a != b` in the other, for any type with Eq, as it does for an `Int`. It proves the contract of an impl by the parts of the values (see Structs and Enums: two values built by one constructor from equal fields are equal, and two values with a part that differs are different, a list's or an array's size and elements included).
 - **A type parameter is compared only with a bound**: `fn same<T: Eq>(a: &T, b: &T) -> Bool { return a = b; }`. Without it, `=` on a `T` is `T is compared with =, which needs it to implement Eq: bound it, as in <T: Eq>`.
-- **In a proof, `=` is the validator's equality**, not a call: `affirm`, contracts, invariants, `define` and rewrite rules compare any two values of one type, whether the type implements Eq or not, and that equality is what `eq` promises. What it should mean for a type that compares in its own way (or for one that has no Eq) is an open question, recorded in README.md (roadmap, step 34).
+- **In a proof, `===` and `!==` are the validator's value identity**, total over every non-function, non-`Uninit`, non-permission type whether or not it implements `Eq`; they are allowed only in proofs (`affirm`, `assume`, contracts, invariants, `forall`) and `define` expressions (rejected in runtime expressions). Unary `!` is also accepted on boolean proof terms (desugared to `= false`, with prefix precedence so `!a = b` parses as `(!a) = b` and `!(a = b)` negates the comparison), and bare boolean calls such as `affirm Eq::eq(a, b);` are accepted in proofs. Proof `=` currently still denotes the validator's equality until the follow-up `ExactEq` / `Eq` separation steps complete (see README.md, roadmap step 34).
 
 ### Bounded types
 
