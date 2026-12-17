@@ -30,51 +30,37 @@ The historical slices below describe the original implementation.
 
 ## Bootstrap and seed regeneration
 
-The pinned seed is a release asset selected by `bootstrap/emitter.sha256`.
-Stage 0 runs the ownership passes on every program the host builds for itself
-(the emitter, checker, eraser, parser and validator) and emits the emitter to
-build stage 1. Stage 1 emits the other tools and runs the passes on user
-programs. The fixpoint below makes the two stages own alike.
-Native `pass mono` specializes programs between list lowering and ownership,
-using the same emitter selected for the build. `MirMono` retains only the
-validation specialization; `MirOwnershipData` retains ownership metadata outside
-runtime serialization.
+The compiler now cold-bootstraps from **two** pinned GitHub release assets:
+- `tersus.ll` (`bootstrap/tersus.sha256`, overridden by `TERSUS_SEED_FILE` or local `bootstrap/tersus.ll`): combines the separately compiled compiler CLI (`c1_`, `@__tersus_unit_compiler`), frontend/parser (`f1_`, `@__tersus_unit_frontend`), and MIR passes/emitter (`e1_`, `@__tersus_unit_emitter`) with the multi-mode `@main` dispatcher (`__tersus_fe`, `__tersus_em`).
+- `runtime.ll` (`bootstrap/runtime.sha256`, overridden by `TERSUS_RUNTIME_SEED_FILE` or local `bootstrap/runtime.ll`): the freestanding `@tersus_*` runtime built from `std::sys::runtime`.
 
-`TestBootstrap` compares stage-0-owned and stage-1-owned emitter MIR produced
-independently from the same raw source. It then compares both stages' emitted
-LLVM and checks that the resulting digest matches the pin. Comparing two
-emitters over one already-owned program alone would miss ownership divergence.
+The earlier separate `bootstrap/emitter.sha256`, `bootstrap/frontend.sha256`,
+`bootstrap/compiler.sha256`, and `dev/emitter-seed` / `dev/frontend-seed`
+Haskell drivers are retired.
 
-From `tersus/`, regenerate into a new temporary file:
+From `tersus/`, cold-build `./tersus` from verified seeds:
 
 ```sh
-stack run emitter-seed -- emit /tmp/emitter-l1.ll
+sh bootstrap/build.sh ./tersus
 ```
 
-`emit` requires stage 0 and stage 1 to own the emitter alike, so it cannot
-cross a change in what ownership writes. For that, first run
-`stack run emitter-seed -- advance /tmp/emitter-candidate.ll` with the current
-pin: stage 1 owns and emits the emitter. Then pin the candidate and run `emit`
-from it; the result is the seed only if it equals the candidate byte for byte.
+Regenerate and verify the unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`)
+into temporary files (never overwrite a seed file the running compiler is using):
 
-`advance` builds the host's tools on the way, owned by stage 0 and emitted by
-stage 1. When the emitter as it is now relies on what the new ownership writes,
-the tools the old seed owns are wrong under it, and `advance` fails building
-them (removing the zero test before a drop was such a change: the old pass
-dropped values whose fields had been moved out). Cross it in two seeds: advance
-with the ownership change and the emitter as it was, pin that candidate and
-check it with `emit`, then advance from it with the emitter change.
+```sh
+./tersus bootstrap --parallel --check-fixpoints --emit-seed /tmp/tersus.ll
+./tersus bootstrap --emit-unit runtime /tmp/runtime.ll
+```
 
-For a new candidate, put its digest in `bootstrap/emitter.sha256`, rebuild the
-host, and set `TERSUS_SEED_FILE` to its verified local bytes. Emit to another
-temporary file and require `cmp` to succeed against the candidate. Do not write
-over a seed file that the running compiler is using. Run `stack test` and
-`testBootstrap`, then upload the matching `emitter.ll` release asset tagged
-`bootstrap-<first 12 digits of the digest>` with the pin committed alongside it.
-The frontend seed (`bootstrap/frontend.sha256`, `TERSUS_FRONTEND_SEED_FILE`)
-serves both elaboration and `parse` mode.
+For a new candidate, publish `tersus.ll` (and `runtime.ll` if changed) under
+release `bootstrap-<first 12 hex digits of the digest>` and commit the matching
+SHA-256 in `bootstrap/tersus.sha256` (and `bootstrap/runtime.sha256`). CI
+rebuilds `C1`, `F1`, `E1`, and `R1` in parallel and verifies `T1 == T0` and
+`R1 == R0`.
 
-### The build association
+### The build association (historical, retired with the Haskell host)
+
+*(Historical record: this GHC/Cabal/Stack build-profile association mechanism and `stack run emitter-seed -- certify` were retired when the Haskell host was removed.)*
 
 The pin record may carry a second word: the association of the published seed
 with the build that made it. An ordinary Cabal or Stack build observes the
@@ -279,8 +265,12 @@ Slices 5 to 7 are the bulk of the work. Slice 1 is the one that may change the p
    (`bootstrap/emitter.ll`). It is deleted in slice 10: the tests now stand on the emitter in Tersus, and the seed alone builds it.
 3. **Where the Tersus emitter lives at run time**: built lazily on first use from the seed and cached under a hash of what it is made of, so that
    `stack build` still does not need clang.
-4. **Where the seed lives** (supersedes the checked-in seed of slice 9): the seed IR is a GitHub release asset, one release per seed, and the repository
-   keeps only its SHA-256 (`bootstrap/emitter.sha256`). It stays portable IR (not a platform binary), and clang builds the exact bytes checked
-   against that pin. The parser, frontend and runtime seeds use the same handoff. The seed is checked by the same fixpoint; a seed at
-   `$TERSUS_SEED_FILE` or `bootstrap/emitter.ll` is used instead when present, so a machine with no
-   network keeps working. `stack build` needs neither clang nor a network for the seed; only the first `llvm`, `build` or `run` fetches it.
+4. **Where the seed lives** (supersedes the checked-in seed of slice 9 and the
+   earlier separate emitter/parser/frontend seeds): the seed IRs live as GitHub
+   release assets, one release per seed, and the repository keeps only their
+   SHA-256 pins (`bootstrap/tersus.sha256` for `tersus.ll` and
+   `bootstrap/runtime.sha256` for `runtime.ll`). They stay portable LLVM IR (not
+   platform binaries), and `bootstrap/build.sh` compiles the exact bytes verified
+   against those pins with `clang`. Local files at `$TERSUS_SEED_FILE` /
+   `bootstrap/tersus.ll` and `$TERSUS_RUNTIME_SEED_FILE` / `bootstrap/runtime.ll`
+   are used when present, so a machine with no network keeps working.
