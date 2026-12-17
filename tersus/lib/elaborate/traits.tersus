@@ -1,7 +1,7 @@
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
-import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
+import data::codec::codec { GenericArg, Lifetime, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
-import elaborate::asyncfn { asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
+import elaborate::asyncfn { asyncFutureName, asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
@@ -530,8 +530,8 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         if tf.isGhost && isMayDiverge(&st, tf.term) {
             return typeError(st, catStrings(catStrings(catStrings("ghost function ", clone(name)), "::"), catStrings(tfName, " must terminate and cannot be marked ~")));
         };
-        if tf.hasDefault && traitMethodIsAsync(&st, &name, &tfName) {
-            return typeError(st, catStrings(catStrings(clone(name), "::"), catStrings(tfName, ": async fn default trait methods are not yet supported (Diff 6)")));
+        if traitMethodIsAsync(&st, &name, &tfName) && size(listItems(&st.nodes, tf.outs)) > 0 {
+            return typeError(st, catStrings(catStrings(clone(name), "::"), catStrings(tfName, ": postcondition contracts on async fn trait methods are not yet supported")));
         };
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
@@ -602,10 +602,10 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         if !traitMethodIsAsync(&st, &name, &sfName) {
             st = traitStub(st, &name, &stubParams, f);
             if st.status != 0 { return st; };
-            if traitFnOf(&st, f).hasDefault {
-                st = traitDefaultTemplate(st, &name, &stubParams, f);
-                if st.status != 0 { return st; };
-            };
+        };
+        if traitFnOf(&st, f).hasDefault {
+            st = traitDefaultTemplate(st, &name, &stubParams, f);
+            if st.status != 0 { return st; };
         };
     };
     return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
@@ -668,8 +668,23 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int) 
     };
     st.templates.insert(clone(dname), tm);
     st.defQueue.push(clone(dname));
-    st.derivedFns.push(clone(dname));
+    isAsyncDef = traitMethodIsAsync(&st, tname, &fname);
+    if !isAsyncDef { st.derivedFns.push(clone(dname)); };
     if tf.isGhost { st.ghostFns.insert(clone(dname)); };
+    if isAsyncDef {
+        for pt in &defFs.ptys {
+            if kindOf(&st, pt) = 11 {
+                return typeError(st, "async fn cannot take &mut parameters yet; pass owned values or &T borrows");
+            };
+        };
+        existingDAttrs = HashMap::lookup(&st.declAttrs, &dname, []);
+        hasAsyncMark = false;
+        for a in &existingDAttrs { if a.name = "$async" { hasAsyncMark = true; }; };
+        if !hasAsyncMark {
+            existingDAttrs.push(DeclAttr { name: "$async", argKind: 0, arg: "" });
+            st.declAttrs.insert(clone(dname), existingDAttrs);
+        };
+    };
     st.defState.fnTraitName.insert(clone(dname), clone(tname));
     st.defState.fnTargetName.insert(clone(dname), catStrings(catStrings(clone(tname), "::"), clone(fname)));
     if size(defFs.froms) > 0 { st = putRefResult(st, clone(dname), clone(defFs.params), clone(defFs.froms)); };
@@ -2475,8 +2490,8 @@ fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &Stri
             st.fns.insert(clone(instFn), st.ty);
         };
 
-        // Temporarily substitute AstNode::Type nodes inside tm.body with concrete type arguments, then restore.
-        bodyRoots = [tm.body];
+        // Temporarily substitute AstNode::Type nodes inside tm.ins, tm.outs, and tm.body with concrete type arguments, then restore.
+        bodyRoots = [tm.ins, tm.outs, tm.body];
         bodyIds = closureNodes(&st, &bodyRoots);
         let savedNodes: List<SavedTypeNode> = [];
         if size(tm.types) > 0 && size(concrete) > 0 {
@@ -2509,9 +2524,7 @@ fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &Stri
         outerDefChecking = st.defChecking;
         st = St { scopes: oneScope(), defChecking: false, ..st };
 
-        st = emit(st, AstNode::Validations { value: AstValidations::End });
-        emptyV = st.nid;
-        st = checkFunction(st, &instFn, clone(fsConcrete), emptyV, emptyV, tm.term, tm.body);
+        st = checkFunction(st, &instFn, clone(fsConcrete), tm.ins, tm.outs, tm.term, tm.body);
 
         // Always restore original tm.body AstNode::Type nodes before returning or handling errors.
         for sv in &savedNodes {
@@ -5418,6 +5431,71 @@ fn isMayDiverge(st: &St, term: Int) -> Bool ~ {
 };
 
 // The function that checks a function of an impl against its trait: the trait's contracts, and a call of the impl's
+fn asyncDefaultMissingCrossModule(st: &St, tname: &String, fname: &String) -> Bool ~ {
+    if !traitMethodIsAsync(st, tname, fname) { return false; };
+    baseTr = baseNameOf(tname);
+    dname = defaultFnName(&baseTr, fname);
+    return !HashMap::contains(&st.templates, &dname);
+};
+
+fn asyncTraitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, params: &List<String>, sigNode: Int) -> St ~ {
+    fname = nameText(&st.nodes, tf.n);
+    implFn = implFunctionName(owner, tname, &fname);
+    futName = asyncFutureName(&implFn);
+    st = emitNames(st, params);
+    paramsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    termNode = st.nid;
+    implementation = signatureOf(&st.nodes, sigNode);
+    implParamTypes = codecTypesAt(&st.nodes, implementation.ts);
+    let refFroms: List<String> = [];
+    argNodes = [];
+    ai = 0;
+    for p in namesText(&st.nodes, tf.ps) {
+        st = emitVar(st, clone(p));
+        argNode = st.nid;
+        if ai < size(&implParamTypes) && get(&implParamTypes, ai) is Type::TRef {
+            if !((get(&implParamTypes, ai) as Type::TRef).lt is Lifetime::LStatic) {
+                refFroms.push(clone(p));
+            };
+        };
+        argNodes.push(argNode);
+        ai = ai + 1;
+    };
+    st = namedTy(st, futName, []);
+    futTy = st.ty;
+    st = emitType(st, futTy);
+    futTyNode = st.nid;
+    st = emitNames(st, &refFroms);
+    fromsNode = st.nid;
+    noWrites = [];
+    st = emitNames(st, &noWrites);
+    writesNode = st.nid;
+    st = emit(st, AstNode::Signature { value: AstSignature { ret: futTyNode, ws: writesNode, fs: fromsNode, ..implementation } });
+    wrapperSig = st.nid;
+    st = emitVar(st, clone(implFn));
+    functNode = st.nid;
+    st = emitCall(st, functNode, &argNodes);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    bodyStmts = [st.nid];
+    st = emitStatements(st, &bodyStmts);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: wrapperSig, term: termNode, stmts: st.nid } });
+    bodyNode = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    emptyOuts = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: tf.ins, outs: emptyOuts, body: bodyNode, exports: st.nid } });
+    valueNode = st.nid;
+    wrapperName = catStrings(catStrings(catStrings(catStrings(clone(tname), " for "), clone(owner)), "::"), fname);
+    st = emitName(st, clone(wrapperName));
+    st.defState.traitWrappers.insert(clone(wrapperName));
+    st.defState.fnOwnerName.insert(clone(wrapperName), clone(owner));
+    st.defState.fnTraitName.insert(clone(wrapperName), clone(tname));
+    st.defState.fnTargetName.insert(clone(wrapperName), implFn);
+    return St { n: st.nid, nid: valueNode, ..st };
+};
+
 // function (traitCheckWrapper). st.nid is the VFunct value, st.n its name record.
 fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, params: &List<String>, sigNode: Int, diverges: Bool) -> St ~ {
     fname = nameText(&st.nodes, tf.n);
@@ -6000,7 +6078,10 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
         tf0 = traitFnOf(st, f);
         fn0 = nameText(&st.nodes, tf0.n);
         wantedAll.push(clone(fn0));
-        if !tf0.hasDefault { wantedReq.push(fn0); };
+        if !tf0.hasDefault { wantedReq.push(fn0); }
+        else if indexIn(&definedNames, &fn0) < 0 && asyncDefaultMissingCrossModule(&st, tname, &fn0) {
+            return typeError(st, catStrings(catStrings(clone(here), ": cross-module inheritance of async fn default method "), catStrings(fn0, " is not supported; implement it explicitly in this module")));
+        };
     };
     extra = listMinus(&definedNames, &wantedAll);
     if size(extra) > 0 { return typeError(st, catStrings(catStrings(catStrings(catStrings(clone(here), " has a function "), clone(get(extra, 0))), ", which "), catStrings(clone(tname), " does not declare"))); };
@@ -6725,6 +6806,19 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
                         st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: wrapperNameNode } });
                         checks.push(st.nid);
                     };
+                    for t in &st.te.types { types.push(t); };
+                };
+            } else if size(listItems(&st.nodes, tf.ins)) > 0 {
+                implFullA = implFunctionName(typeName, tname, &fname);
+                if !HashMap::contains(&st.templates, &implFullA) {
+                    paramsA = wrapperParams(st, &tf, &d);
+                    st = asyncTraitCheckWrapper(st, tname, typeName, &tf, &paramsA, d.sigNode);
+                    valueNodeA = st.nid;
+                    wrapperNameNodeA = st.n;
+                    wrapperNameA = nameText(&st.nodes, wrapperNameNodeA);
+                    st = checkFunctionDef(st, true, wrapperNameA, wrapperNameNodeA, valueNodeA);
+                    if st.status != 0 { return st; };
+                    checks.push(st.nid);
                     for t in &st.te.types { types.push(t); };
                 };
             };

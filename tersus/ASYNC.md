@@ -298,7 +298,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - **Forms (phased)**:
   1. `async fn` (top-level functions, inherent `impl` methods, and generic `async fn<T, ...>`), with contracts, `writes(...)`, and optional `~`.
   2. `async { ... }` / `async move { ... }` blocks (phase 2, reusing closure capture analysis).
-  - Out of v1: `async` trait methods, `async` closures, and unboxed direct recursion in `async fn`.
+  - Trait support: required `async fn` trait methods work across concrete, bounded, generic, and sub-trait bounds; same-module `async fn` default trait methods are supported (cross-module impls must implement `async fn` defaults explicitly), and `async fn` trait input (`[{ ... }]`) preconditions are enforced against impls and specialized defaults (postcondition contracts on `async fn` trait methods are refused cleanly until coroutine `poll` postcondition lowering is added). Out of v1: `async` closures and unboxed direct recursion in `async fn`.
 
 ### 2. Return type & module boundary
 
