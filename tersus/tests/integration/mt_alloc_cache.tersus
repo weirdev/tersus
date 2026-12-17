@@ -1,0 +1,122 @@
+// Multithreaded allocator per-thread cache integration test:
+// 1. Concurrent 4-thread alloc/resize/free across size classes 1..39
+// 2. Cross-thread producer -> consumer transfer over MpmcChannel (refill + drain)
+// 3. Repeated short-lived thread waves verifying clean ThreadCache teardown on thread exit
+// 4. Main-thread heavy allocation after threads started (exercises TLS fast path)
+import std::sync::channel { MpmcChannel, RecvResult };
+
+fn makePayload(seed: Int, sz: Int) -> List<Byte> ~ {
+    let b: List<Byte> = [];
+    i = 0;
+    while i < sz ~ {
+        b.push(toByte((seed + i * 7) % 251));
+        i = i + 1;
+    };
+    return b;
+};
+
+fn verifyPayload(b: &List<Byte>, seed: Int, sz: Int) -> Bool ~ {
+    if size(b) != sz { return false; };
+    if sz = 0 { return true; };
+    b0 = toInt(get(b, 0));
+    bLast = toInt(get(b, sz - 1));
+    return b0 = (seed % 251) && bLast = ((seed + (sz - 1) * 7) % 251);
+};
+
+fn runWorker(tid: Int) -> Int ~ {
+    acc = 0;
+    iter = 0;
+    tStr = String::fromInt(tid);
+    while iter < 1500 ~ {
+        sz = 16 + ((iter * 37 + tid * 13) % 700);
+        p = makePayload(iter + tid * 10000, sz);
+        if !verifyPayload(&p, iter + tid * 10000, sz) { return 0 - 1; };
+        iStr = String::fromInt(iter);
+        s = "thr-".concat(&tStr).concat("-").concat(&iStr);
+        acc = acc + size(&s.bytes) + size(&p);
+        iter = iter + 1;
+    };
+    return acc;
+};
+
+fn runProducer(chProd: MpmcChannel<String>) -> Int ~ {
+    i = 0;
+    while i < 1200 ~ {
+        iStr = String::fromInt(i);
+        msg = "xthread-msg-payload-".concat(&iStr);
+        sr = chProd.send(msg);
+        i = i + 1;
+    };
+    dc = chProd.close();
+    return 1200;
+};
+
+fn runWave(wid: Int) -> Int ~ {
+    let bag: List<String> = [];
+    wStr = String::fromInt(wid);
+    k = 0;
+    while k < 200 ~ {
+        kStr = String::fromInt(k);
+        bag.push("wave-".concat(&wStr).concat("-").concat(&kStr));
+        k = k + 1;
+    };
+    return size(&bag);
+};
+
+fn runWaveOnce(wid: Int) -> Int ~ {
+    hw = Thread::spawn(move fn() -> Int ~ { return runWave(wid); });
+    return hw.join();
+};
+
+// 1. Concurrent 4-thread alloc/resize/free across multiple size classes
+t0 = Thread::spawn(move fn() -> Int ~ { return runWorker(0); });
+t1 = Thread::spawn(move fn() -> Int ~ { return runWorker(1); });
+t2 = Thread::spawn(move fn() -> Int ~ { return runWorker(2); });
+t3 = Thread::spawn(move fn() -> Int ~ { return runWorker(3); });
+r0 = t0.join();
+r1 = t1.join();
+r2 = t2.join();
+r3 = t3.join();
+if r0 <= 0 || r1 <= 0 || r2 <= 0 || r3 <= 0 { return 1; };
+
+// 2. Cross-thread producer -> consumer over MpmcChannel (forces refill & drain)
+let ch: MpmcChannel<String> = MpmcChannel::bounded(64);
+chProd = ch.share();
+hP = Thread::spawn(move fn() -> Int ~ { return runProducer(chProd); });
+got = 0;
+bad = false;
+going = true;
+while going [{ }] ~ {
+    rr = ch.recv();
+    match rr {
+        RecvResult::Value { value: s } => {
+            if !s.startsWith("xthread-msg-payload-") { bad = true; };
+            got = got + 1;
+        },
+        RecvResult::Closed => { going = false; },
+    };
+};
+rp = hP.join();
+if rp != 1200 { return 5; };
+if bad || got != 1200 { return 6; };
+
+// 3. Wave of 12 short-lived threads verifying ThreadCache cleanup on thread exit
+w = 0;
+while w < 12 ~ {
+    if runWaveOnce(w) != 200 { return 7; };
+    w = w + 1;
+};
+
+// 4. Main-thread heavy small+medium+large allocations after threads have started
+m = 0;
+totalBytes = 0;
+while m < 3000 ~ {
+    mStr = String::fromInt(m);
+    s1 = "main-fast-path-".concat(&mStr);
+    totalBytes = totalBytes + size(&s1.bytes);
+    m = m + 1;
+};
+if totalBytes <= 0 { return 8; };
+
+d = "MT_ALLOC_CACHE_OK\n".print();
+return 0;
