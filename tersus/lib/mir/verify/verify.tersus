@@ -136,7 +136,7 @@ fn noTy() -> TyRes [{ }] [{ }] {
 
 // Per-function positions are built once and shared by local typing and callee signatures.
 // Preserve the first declaration of duplicate IDs; never put recursive Type values in the index.
-struct FunctionIndex { pub names: List<String>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int> };
+struct FunctionIndex { pub names: List<String>, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int> };
 
 fn emptyLocalIndex() -> HashMap<Int, Int> [{ }] [{ }] {
     return HashMap::new();
@@ -173,11 +173,8 @@ fn localTy(f: &Function, locals: &HashMap<Int, Int>, id: Int) -> TyRes [{ }] [{ 
 // the function at a place with `get` copies the whole function there, so a search of the functions themselves copies
 // most of the program for every name it looks up, and a program the size of the emitter took minutes for that alone.
 fn findFunction(funcs: &FunctionIndex, name: &String) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(funcs.names); }] {
-    i = 0;
-    while i < size(funcs.names) [{ affirm i >= 0; affirm i <= size(funcs.names); }] shrinks size(funcs.names) - i {
-        if get(funcs.names, i) = name { return i; };
-        i = i + 1;
-    };
+    i = funcs.byName.lookup(name, 0 - 1);
+    if i >= 0 && i < size(funcs.names) { return i; };
     return 0 - 1;
 };
 
@@ -192,6 +189,49 @@ impl Clone for CtorInfo { };
 
 fn noCtor() -> CtorInfo [{ }] [{ }] {
     return CtorInfo { ok: false, typeName: "", fields: [] };
+};
+
+fn ctorInfoFast(p: &Program, funcs: &FunctionIndex, name: &String) -> CtorInfo [{ }] [{ }] {
+    di = funcs.ctorToDecl.lookup(name, 0 - 1);
+    if di >= 0 && di < size(&p.types) {
+        return ctorInDecl(&get(p.types, di), name);
+    };
+    return noCtor();
+};
+
+fn ctorOwnerName(p: &Program, funcs: &FunctionIndex, name: &String) -> String [{ }] [{ }] {
+    di = funcs.ctorToDecl.lookup(name, 0 - 1);
+    if di >= 0 && di < size(&p.types) {
+        d = &get(p.types, di);
+        if (*d) is TypeDecl::DStruct {
+            if ((*d) as TypeDecl::DStruct).name = name { return clone(((*d) as TypeDecl::DStruct).name); };
+        } else {
+            return clone(((*d) as TypeDecl::DEnum).name);
+        };
+    };
+    return "";
+};
+
+fn ctorFieldTyFast(p: &Program, funcs: &FunctionIndex, ctor: &String, field: &String) -> TyRes [{ }] [{ }] {
+    di = funcs.ctorToDecl.lookup(ctor, 0 - 1);
+    if di >= 0 && di < size(&p.types) {
+        d = &get(p.types, di);
+        if (*d) is TypeDecl::DStruct {
+            for fd in &((*d) as TypeDecl::DStruct).fields {
+                if fd.name = field { return TyRes { ok: true, ty: clone(fd.ty) }; };
+            };
+        } else {
+            for v in &((*d) as TypeDecl::DEnum).variants {
+                if v.name = ctor {
+                    for fd in &v.fields {
+                        if fd.name = field { return TyRes { ok: true, ty: clone(fd.ty) }; };
+                    };
+                    return noTy();
+                };
+            };
+        };
+    };
+    return noTy();
 };
 
 fn ctorInfo(p: &Program, name: &String) -> CtorInfo [{ }] [{ }] {
@@ -1584,7 +1624,7 @@ fn valueOf(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<In
 };
 
 fn ctorFields(p: &Program, ctor: &String) -> List<Field> ~ {
-    for d in p.types {
+    for d in &p.types {
         if d is TypeDecl::DStruct {
             if (d as TypeDecl::DStruct).name = ctor { return clone((d as TypeDecl::DStruct).fields); };
         };
@@ -1781,7 +1821,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             out = listOpWhy(p, funcs, f, locals, d, op, args, false);
         },
         Rvalue::MakeData { name: name, fields: fields, values: values } => {
-            info = specializedCtorInfo(p, name, d);
+            info = specializedCtorInfoFast(p, funcs, name, d);
             if !info.ok { out = one("there is no constructor ".concat(name)); }
             else {
                 namesOk = size(fields) = size(info.fields);
@@ -1848,20 +1888,21 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         },
         Rvalue::ReadField { o: o, name: name, field: field } => {
             otRf = operandTy(p, funcs, f, locals, o);
-            info = if otRf.ok { specializedCtorInfo(p, name, &otRf.ty) } else { ctorInfo(p, name) };
-            if !info.ok { out = one("there is no constructor ".concat(name)); }
+            effCtor = if otRf.ok { specializedCtorName(funcs, name, &otRf.ty) } else { clone(name) };
+            owner = ctorOwnerName(p, funcs, &effCtor);
+            if size(&owner.bytes) = 0 { out = one("there is no constructor ".concat(name)); }
             else {
-                if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(name)); };
-                ft = fieldType(info.fields, field);
+                if !valueOf(p, funcs, f, locals, &owner, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(name)); };
+                ft = ctorFieldTyFast(p, funcs, &effCtor, field);
                 if !ft.ok { out.push(clone(name).concat(" has no field ").concat(field)); }
-                else if !sub(p, d, ft.ty) && !refLayoutFits(p, d, &ft.ty) { out.push("the field is ".concat(renderType(ft.ty)).concat(", not ").concat(renderType(d))); };
+                else if !sub(p, d, &ft.ty) && !refLayoutFits(p, d, &ft.ty) { out.push("the field is ".concat(renderType(&ft.ty)).concat(", not ").concat(renderType(d))); };
             };
         },
         Rvalue::IsVariant { o: o, name: name } => {
-            info = ctorInfo(p, name);
-            if !info.ok { out = one("there is no constructor ".concat(name)); }
+            owner = ctorOwnerName(p, funcs, name);
+            if size(&owner.bytes) = 0 { out = one("there is no constructor ".concat(name)); }
             else {
-                if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(info.typeName)); };
+                if !valueOf(p, funcs, f, locals, &owner, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(&owner)); };
                 for w in resultWhy(d, Type::TBool) { out.push(clone(w)); };
             };
         },
@@ -1871,10 +1912,10 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 ub = boxInnerOf(p, &ot.ty);
                 if !ot.ok || !ub.ok || !sub(p, d, &ub.ty) { out = one(renderOperand(p, f, locals, o).concat(" is not a Box of ").concat(renderType(d))); };
             } else {
-                info = ctorInfo(p, name);
-                if !info.ok { out = one("there is no constructor ".concat(name)); }
+                owner = ctorOwnerName(p, funcs, name);
+                if size(&owner.bytes) = 0 { out = one("there is no constructor ".concat(name)); }
                 else {
-                    if !valueOf(p, funcs, f, locals, info.typeName, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(info.typeName)); };
+                    if !valueOf(p, funcs, f, locals, &owner, o) { out = one(renderOperand(p, f, locals, o).concat(" is not a ").concat(&owner)); };
                     if !sub(p, d, Type::TVariant { name: clone(name) }) { out.push("the result is ".concat(renderType(d)).concat(", not ").concat(name)); };
                 };
             };
@@ -2100,6 +2141,33 @@ fn sameErasedNamedLayout(p: &Program, a: &Type, b: &Type) -> Bool ~ {
     return sameErasedNamedLayoutSeen(p, a, b, &mut seen);
 };
 
+fn specializedCtorName(funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> String ~ {
+    ot = clone(ownerTy);
+    if ot is Type::TRef { ot = Box::unbox((ot as Type::TRef).inner); }
+    else if ot is Type::TMutRef { ot = Box::unbox((ot as Type::TMutRef).inner); };
+    if !(ot is Type::TNamed) { return clone(name); };
+    dKey = typeNamedKey(&ot);
+    if dKey = *name { return clone(name); };
+    if verifyTypeStem(&dKey) = verifyTypeStem(name) {
+        if funcs.ctorToDecl.contains(&dKey) { return dKey; };
+    };
+    colPat = "::"; col = name.findStr(&colPat, 0);
+    if col > 0 && col + 2 < size(&name.bytes) {
+        vStem = name.slice(0, col);
+        vSuf = name.slice(col, size(&name.bytes));
+        if verifyTypeStem(&dKey) = verifyTypeStem(&vStem) {
+            cand = dKey.concat(&vSuf);
+            if funcs.ctorToDecl.contains(&cand) { return cand; };
+        };
+    };
+    return clone(name);
+};
+
+fn specializedCtorInfoFast(p: &Program, funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> CtorInfo ~ {
+    eff = specializedCtorName(funcs, name, ownerTy);
+    return ctorInfoFast(p, funcs, &eff);
+};
+
 fn specializedCtorInfo(p: &Program, name: &String, ownerTy: &Type) -> CtorInfo ~ {
     base = ctorInfo(p, name);
     ot = clone(ownerTy);
@@ -2134,6 +2202,7 @@ fn callArgFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMa
         aInner = clone(actual.ty);
         if aInner is Type::TRef { aInner = Box::unbox((aInner as Type::TRef).inner); }
         else if aInner is Type::TMutRef { aInner = Box::unbox((aInner as Type::TMutRef).inner); };
+        if typeEq(&wInner, &aInner) { return true; };
         if sameErasedNamedLayout(p, &wInner, &aInner) { return true; };
         if actual.ty is Type::TMutRef { return subType(p, &wInner, &aInner, true); };
     };
@@ -2245,14 +2314,14 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
     out = [];
     prefix = "In ".concat(f.name).concat(": ");
     if findBlock(f, 0) < 0 { out.push(clone(prefix).concat("no entry block bb0")); };
-    for d in f.locals {
-        if isUnknown(d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has no known type")); };
-        if size(f.typeParams) = 0 && hasProjection(d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has unnormalized projection type ").concat(renderType(d.ty))); };
-        if d.ty is Type::TArray && slotsOf(types, d.ty) > 8192 {
-            out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" is ").concat(renderType(d.ty)).concat(", which takes ").concat(String::fromInt(slotsOf(types, d.ty))).concat(" words, more than the 8192 that an array held in a frame can have"));
+    for d in &f.locals {
+        if isUnknown(&d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has no known type")); };
+        if size(f.typeParams) = 0 && hasProjection(&d.ty) { out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" has unnormalized projection type ").concat(renderType(&d.ty))); };
+        if d.ty is Type::TArray && slotsOf(types, &d.ty) > 8192 {
+            out.push(clone(prefix).concat("_").concat(String::fromInt(d.id)).concat(" is ").concat(renderType(&d.ty)).concat(", which takes ").concat(String::fromInt(slotsOf(types, &d.ty))).concat(" words, more than the 8192 that an array held in a frame can have"));
         };
     };
-    for pid in f.params {
+    for pid in &f.params {
         if !declared(locals, pid) { out.push(clone(prefix).concat("parameter _").concat(String::fromInt(pid)).concat(" is not declared")); };
     };
     if f.hasReturn {
@@ -2262,30 +2331,30 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
             out.push(clone(prefix).concat("_0 is ").concat(renderType(z.ty)).concat(" but the function returns ").concat(renderType(f.returns)));
         };
     };
-    for b in f.blocks {
+    for b in &f.blocks {
         bp = clone(prefix).concat("bb").concat(String::fromInt(b.id)).concat(": ");
         used = [];
-        for st in b.stmts { for l in statementLocals(st) { used.push(l); }; };
-        for l in terminatorLocals(b.term) { used.push(l); };
-        for l in used {
+        for st in &b.stmts { for l in statementLocals(st) { used.push(l); }; };
+        for l in terminatorLocals(&b.term) { used.push(l); };
+        for l in &used {
             if !declared(locals, l) { out.push(clone(bp).concat("uses the undeclared _").concat(String::fromInt(l))); };
         };
         fnames = [];
-        for st in b.stmts {
+        for st in &b.stmts {
             rvOps = [];
             match st {
-                Statement::Assign { local: dl, rv: rv } => { rvOps = rvalueOperands(rv); },
-                Statement::Peek { local: dl, rv: rv } => { rvOps = rvalueOperands(rv); },
+                Statement::Assign { local: dl, rv: rv } => { rvOps = rvalueOperands(&rv); },
+                Statement::Peek { local: dl, rv: rv } => { rvOps = rvalueOperands(&rv); },
                 Statement::Drop { local: dl } => { },
                 Statement::Ghost => { },
                 Statement::Dissolve { local: dl } => { },
                 Statement::ScopeEnd { guard: sg, locals: sls } => { },
-                Statement::AssignRef { local: dl, steps: steps, rv: rv } => { rvOps = rvalueOperands(rv); },
+                Statement::AssignRef { local: dl, steps: steps, rv: rv } => { rvOps = rvalueOperands(&rv); },
             };
-            for o in rvOps { for n in operandFunctions(o) { fnames.push(clone(n)); }; };
+            for o in &rvOps { for n in operandFunctions(o) { fnames.push(clone(n)); }; };
         };
-        for n in terminatorFunctions(b.term) { fnames.push(clone(n)); };
-        for n in fnames {
+        for n in terminatorFunctions(&b.term) { fnames.push(clone(n)); };
+        for n in &fnames {
             if !functionKnown(funcs, n) { out.push(clone(bp).concat("names the function ").concat(n).concat(", which is not there")); };
         };
         targets = [];
@@ -2296,23 +2365,23 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
             Terminator::Return => { },
             Terminator::Unreachable => { },
         };
-        for t in targets {
+        for t in &targets {
             if findBlock(f, t) < 0 { out.push(clone(bp).concat("jumps to bb").concat(String::fromInt(t)).concat(", which is not there")); };
         };
-        for st in b.stmts {
+        for st in &b.stmts {
             match st {
-                Statement::Assign { local: dl, rv: rv } => { dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
-                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure cannot be peeked")); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) { out.push(clone(bp).concat("swapRef/cellReplace cannot be peeked")); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
+                Statement::Assign { local: dl, rv: rv } => { dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
+                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure cannot be peeked")); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) { out.push(clone(bp).concat("swapRef/cellReplace cannot be peeked")); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); }; }; },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
-                    dst = placeWhy(p, f, locals, dl, steps);
+                    dst = placeWhy(p, f, locals, dl, &steps);
                     if rv is Rvalue::PackClosure { out.push(clone(bp).concat("packclosure needs a local destination")); };
                     if rv is Rvalue::ListOp && isListMutationIntrinsic((rv as Rvalue::ListOp).op) {
                         list = rv as Rvalue::ListOp;
-                        for w in listMutationWhy(p, funcs, f, locals, dl, steps, list.op, list.args) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
+                        for w in listMutationWhy(p, funcs, f, locals, dl, &steps, list.op, &list.args) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
                     } else if dst.ok {
-                        for w in rvalueWhy(p, funcs, f, locals, dst.ty, rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
-                        held = heldTy(p, f, locals, dl, steps);
-                        if size(steps) > 0 && held.ok && isReferenceType(held.ty) && writesNonReference(p, funcs, f, locals, rv) { out.push(clone(bp).concat("is ill typed: a value that is not a reference is written where a reference is held")); };
+                        for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
+                        held = heldTy(p, f, locals, dl, &steps);
+                        if size(&steps) > 0 && held.ok && isReferenceType(&held.ty) && writesNonReference(p, funcs, f, locals, &rv) { out.push(clone(bp).concat("is ill typed: a value that is not a reference is written where a reference is held")); };
                     };
                 },
                 Statement::Drop { local: dl } => { },
@@ -2323,10 +2392,10 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         };
         match b.term {
             Terminator::Switch { cond: c, yes: yes, no: no } => {
-                if !fits(p, funcs, f, locals, Type::TBool, c) { out.push(clone(bp).concat("is ill typed: the test is not a Bool")); };
+                if !fits(p, funcs, f, locals, Type::TBool, &c) { out.push(clone(bp).concat("is ill typed: the test is not a Bool")); };
             },
             Terminator::Call { callee: callee, args: args, dest: dest, next: next } => {
-                for w in callWhy(p, funcs, f, locals, callee, args, dest) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
+                for w in callWhy(p, funcs, f, locals, &callee, &args, dest) { out.push(clone(bp).concat("is ill typed: ").concat(w)); };
             },
             Terminator::Goto { block: t } => { },
             Terminator::Return => { },
@@ -2337,7 +2406,7 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
 };
 
 fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
-    for block in f.blocks { for st in block.stmts {
+    for block in &f.blocks { for st in &block.stmts {
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::PackClosure {
             pack = (st as Statement::Assign).rv as Rvalue::PackClosure;
             if !(pack.env is Operand::Move) { return true; };
@@ -2485,16 +2554,34 @@ fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -
 
 fn verifyProgram(p: &Program) -> String ~ {
     names = [];
+    let byName: HashMap<String, Int> = HashMap::new();
     indexes = [];
     i = 0;
     while i < size(p.functions) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
         f = &get(p.functions, i);
-        names.push(clone((*f).name));
+        nm = clone((*f).name);
+        if !byName.contains(&nm) { byName.insert(clone(nm), i); };
+        names.push(nm);
         indexes.push(indexLocals(f));
         i = i + 1;
     };
-    names.push(clone(p.entry.name));
-    funcs = FunctionIndex { names: names, locals: indexes, entry: indexLocals(&p.entry) };
+    entryNm = clone(p.entry.name);
+    if !byName.contains(&entryNm) { byName.insert(clone(entryNm), size(names)); };
+    names.push(entryNm);
+    let ctorToDecl: HashMap<String, Int> = HashMap::new();
+    for di in 0..size(&p.types) {
+        td = &get(p.types, di);
+        if (*td) is TypeDecl::DStruct {
+            sn = clone(((*td) as TypeDecl::DStruct).name);
+            if !ctorToDecl.contains(&sn) { ctorToDecl.insert(sn, di); };
+        } else {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                vn = clone(v.name);
+                if !ctorToDecl.contains(&vn) { ctorToDecl.insert(vn, di); };
+            };
+        };
+    };
+    funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry) };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
     i = 0;

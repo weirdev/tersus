@@ -21,7 +21,7 @@ import mir::moves::base {
     MoveProgram, MoveCache,
     isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
-    cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
+    cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeOf, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
@@ -1020,55 +1020,73 @@ fn placeReads(
 };
 
 fn defineState(st: MoveState, d: Int, view0: &List<Place>) -> MoveState ~ {
-    let newMoved: HashMap<String, MovedEntry> = HashMap::new();
+    hasMovedD = false;
     for e in st.moved.entries() {
-        if e.value.place.root != d { newMoved.insert(clone(e.key), clone(e.value)); };
+        if e.value.place.root = d { hasMovedD = true; };
     };
-    newViews = mem::replace(&mut st.views, HashMap::new());
-    newMay = mem::replace(&mut st.may, HashMap::new());
+    if hasMovedD {
+        let newMoved: HashMap<String, MovedEntry> = HashMap::new();
+        for e in st.moved.entries() {
+            if e.value.place.root != d { newMoved.insert(clone(e.key), clone(e.value)); };
+        };
+        dMv = mem::replace(&mut st.moved, newMoved);
+    };
     if size(view0) = 0 {
-        newViews.remove(&d);
-        newMay.remove(&d);
+        st.views.remove(&d);
+        st.may.remove(&d);
     } else {
         trimmed = [];
         for p in view0 {
             trimmed.push(Place { root: p.root, steps: takeSteps(&p.steps, 6) });
         };
         sorted = sortPlaces(&trimmed);
-        newViews.insert(d, clone(sorted));
-        newMay.insert(d, sorted);
+        st.views.insert(d, clone(sorted));
+        st.may.insert(d, sorted);
     };
-    let newReb: HashMap<Int, List<Int>> = HashMap::new();
-    for e in st.reborrowedThrough.entries() {
-        if e.key != d {
-            filtered = [];
-            for x in &e.value { if x != d { filtered.push(x); }; };
-            newReb.insert(e.key, filtered);
+    if st.reborrowedThrough.size() > 0 {
+        hasRebD = st.reborrowedThrough.contains(&d);
+        if !hasRebD {
+            for e in st.reborrowedThrough.entries() {
+                if !hasRebD && intListContains(&e.value, d) { hasRebD = true; };
+            };
+        };
+        if hasRebD {
+            let newReb: HashMap<Int, List<Int>> = HashMap::new();
+            for e in st.reborrowedThrough.entries() {
+                if e.key != d {
+                    filtered = [];
+                    for x in &e.value { if x != d { filtered.push(x); }; };
+                    newReb.insert(e.key, filtered);
+                };
+            };
+            dRb = mem::replace(&mut st.reborrowedThrough, newReb);
         };
     };
     st.exact.remove(&d);
     st.shared.remove(&d);
-    return MoveState {
-        moved: newMoved,
-        views: newViews,
-        may: newMay,
-        reborrowedThrough: newReb,
-        ..st
-    };
+    return st;
 };
 
 fn holdState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, pos: &Pos, st: MoveState, d: Int, view: &List<Place>) -> MoveState ~ {
-    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
-    for e in st.held.entries() {
-        if e.value.place.root != d { newHeld.insert(clone(e.key), clone(e.value)); };
+    if st.held.size() > 0 {
+        hasHeldD = false;
+        for e in st.held.entries() {
+            if e.value.place.root = d { hasHeldD = true; };
+        };
+        if hasHeldD {
+            let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+            for e in st.held.entries() {
+                if e.value.place.root != d { newHeld.insert(clone(e.key), clone(e.value)); };
+            };
+            dHeld = mem::replace(&mut st.held, newHeld);
+        };
     };
     if size(view) = 0 {
         for steps in cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, localTypeOf(fnInfo, d)) {
             p = Place { root: d, steps: clone(steps) };
-            newHeld.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
+            st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
         };
     };
-    dHeld = mem::replace(&mut st.held, newHeld);
     return st;
 };
 
@@ -1447,6 +1465,16 @@ fn assignListLoans(
     return noneRule;
 };
 
+fn makeNoneRule(
+    base: &MoveState,
+    loansPrime: &HashMap<Int, Loan>,
+    clearedFields: &HashMap<String, FieldLoanEntry>,
+    d: Int
+) -> LoanRuleOut ~ {
+    exR = clone(base.extraLoans); exR.remove(&d);
+    return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exR, fields: clone(clearedFields) };
+};
+
 fn assignLoanRule(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1462,10 +1490,8 @@ fn assignLoanRule(
     rvPos: Int
 ) -> LoanRuleOut ~ {
     tag = textAt(line, rvPos);
-    exR = clone(base.extraLoans); exR.remove(&d);
-    noneRule = LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exR, fields: clone(clearedFields) };
     if tag = "use" {
-        if wordIs(line, rvPos + 1, "const") { return noneRule; };
+        if wordIs(line, rvPos + 1, "const") { return makeNoneRule(base, loansPrime, clearedFields, d); };
         if wordIs(line, rvPos + 1, "move") {
             src = integerAt(line, rvPos + 2).unwrapOr(0);
             ex = clone(base.extraLoans);
@@ -1483,14 +1509,14 @@ fn assignLoanRule(
     };
     if tag = "clone" || tag = "asvariant" {
         ol = operandLocalAt(line, rvPos + 1);
-        if (ol is Option::None) { return noneRule; };
+        if (ol is Option::None) { return makeNoneRule(base, loansPrime, clearedFields, d); };
         src = (ol as Option::Some).value;
         ex = clone(base.extraLoans);
         if st1.extraLoans.contains(&src) { ex.insert(d, clone(*st1.extraLoans.lookupRef(&src))); }
         else { ex.remove(&d); };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: ex, fields: transferFieldsMap(st1, clone(clearedFields), d, src, false) };
     };
-    if tag = "binary" || tag = "isvariant" || tag = "packclosure" { return noneRule; };
+    if tag = "binary" || tag = "isvariant" || tag = "packclosure" { return makeNoneRule(base, loansPrime, clearedFields, d); };
     if tag = "maketuple" {
         n = numberAt(line, rvPos + 1);
         p = rvPos + 2;
@@ -1538,7 +1564,7 @@ fn assignLoanRule(
         oe = operandEnd(line, rvPos + 1);
         field = if tag = "tupleindex" { textAt(line, oe) } else { textAt(line, oe + 1) };
         ol = operandLocalAt(line, rvPos + 1);
-        if (ol is Option::None) { return noneRule; };
+        if (ol is Option::None) { return makeNoneRule(base, loansPrime, clearedFields, d); };
         src = (ol as Option::Some).value;
         rfNames = cachedRefFieldNames(mp, cache, ty);
         if !referenceType(ty) && fieldLoansHas(st1, src, &field) && size(&rfNames) > 0 {
@@ -1571,11 +1597,11 @@ fn assignLoanRule(
             };
             return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, derefLoansOf(st1, (ol as Option::Some).value)), fields: fl };
         };
-        return noneRule;
+        return makeNoneRule(base, loansPrime, clearedFields, d);
     };
     if tag = "borrow" || tag = "borrowmut" {
         root = integerAt(line, rvPos + 1).unwrapOr(0);
-        if !referenceType(localTypeOf(fnInfo, root)) { return noneRule; };
+        if !referenceType(localTypeOf(fnInfo, root)) { return makeNoneRule(base, loansPrime, clearedFields, d); };
         pr = parseRefSteps(line, rvPos + 2);
         mappedSteps = mapRefStepsConst(&st1.consts, &pr.steps);
         hasPrim = loansPrime.contains(&d);
@@ -2002,9 +2028,8 @@ fn assignStmt(
         borrowParents = nubInts(&bp);
     };
 
-    base = holdState(mp, cache, fnInfo, cx, pos, defineState(clone(st1), d, &view), d, &view);
-
-    loansPrime = clone(base.loans);
+    // Compute all reads of &st1 BEFORE moving st1 into defineState/holdState (avoids cloning the entire 14-map MoveState on every statement!).
+    loansPrime = clone(st1.loans);
     if hasBorrow {
         loansPrime.insert(d, Loan { place: clone(borrowTarget), mutable: borrowMut, pos: clone(pos) });
     } else if (tag = "use" || tag = "clone") && referenceType(&ty) {
@@ -2019,16 +2044,78 @@ fn assignStmt(
         loansPrime.remove(&d);
     };
 
-    clearedFields = removeFieldLoansFor(&base.fieldLoans, d);
-    lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &base, &loansPrime, &clearedFields, d, &ty, line, rvPos);
-    loansOut = clone(loansPrime);
-    extrasOut = clone(base.extraLoans); extrasOut.remove(&d);
-    fieldsOut = clone(clearedFields);
-    if lr.modelled {
-        loansOut = lr.loans;
-        extrasOut = lr.extras;
-        fieldsOut = lr.fields;
+    clearedFields = if st1.fieldLoans.size() = 0 { HashMap::new() } else { removeFieldLoansFor(&st1.fieldLoans, d) };
+    lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &st1, &loansPrime, &clearedFields, d, &ty, line, rvPos);
+    lrModelled = lr.modelled;
+    loansOut = if lrModelled { lr.loans } else { loansPrime };
+    extrasOut = if lrModelled { lr.extras } else {
+        exTmp = clone(st1.extraLoans);
+        exTmp.remove(&d);
+        exTmp
     };
+    fieldsOut = if lrModelled { lr.fields } else { clearedFields };
+
+    parentsOut = assignParents(fnInfo, &st1, clone(st1.parents), d, &borrowParents, line, rvPos);
+    throughOut = assignThrough(fnInfo, cx, &st1, clone(st1.through), d, &view, line, rvPos);
+
+    let rebOut: Option<List<Int>> = Option::None;
+    if hasBorrow && size(&borrowChain) > 0 {
+        ch = clone(borrowChain);
+        for link in &borrowChain {
+            p5i174 = st1.reborrowedThrough.lookupIndex(&link);
+            if p5i174 >= 0 {
+                loopListx = clone(*st1.reborrowedThrough.valueRefAt(p5i174)); for x in &loopListx { ch.push(x); };
+            };
+        };
+        rebOut = Option::Some { value: sortInts(&ch) };
+    } else if !hasBorrow && (tag = "use" || tag = "clone") && referenceType(&ty) {
+        ol = operandLocalAt(line, rvPos + 1);
+        if ol is Option::Some {
+            ridx = st1.reborrowedThrough.lookupIndex((ol as Option::Some).value);
+            if ridx >= 0 { rebOut = Option::Some { value: clone(*st1.reborrowedThrough.valueRefAt(ridx)) }; };
+        };
+    };
+
+    let exactOut: Option<Place> = Option::None;
+    if tag = "use" || tag = "clone" {
+        ol = operandLocalAt(line, rvPos + 1);
+        if ol is Option::Some {
+            eidx = st1.exact.lookupIndex((ol as Option::Some).value);
+            if eidx >= 0 { exactOut = Option::Some { value: clone(*st1.exact.valueRefAt(eidx)) }; };
+        };
+    };
+
+    markSharedD = !dIsCopy && sharedTransfer(mp, cache, fnInfo, cx, &st1, &consumedLocals, line, rvPos);
+
+    outErrs = errs;
+    let swapSharedRoots: List<Int> = [];
+    if tag = "listop" && textAt(line, rvPos + 1) = "swapRef" {
+        sr = operandLocalAt(line, rvPos + 3);
+        if sr is Option::Some {
+            srId = (sr as Option::Some).value;
+            swapTargets = assignRefTargets(fnInfo, &st1, srId, []);
+            if sharedTransfer(mp, cache, fnInfo, cx, &st1, &consumedLocals, line, rvPos) {
+                for t in &swapTargets {
+                    if !isCopyLocal(mp, cache, fnInfo, cx, t.root) { swapSharedRoots.push(t.root); };
+                };
+            };
+            if collectErrs {
+                if cachedRefContents(mp, cache, &ty) {
+                    outErrs.push(message(fnInfo, pos, "mem::replace requires a value type known not to hold references"));
+                };
+                let noSrc: Option<Int> = Option::None;
+                outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, srId, &swapTargets, &used, &noSrc, line, rvPos));
+            };
+        };
+    };
+    if collectErrs {
+        outErrs = appendErrs(outErrs, lostErrors(mp, fnInfo, pos, &st1, d));
+        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, &ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos));
+        outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, &ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
+    };
+
+    // Move st1 directly without cloning!
+    base = holdState(mp, cache, fnInfo, cx, pos, defineState(st1, d, &view), d, &view);
 
     if tag = "use" {
         ci = constIntOf(sliceTokens(line, rvPos + 1, operandEnd(line, rvPos + 1)));
@@ -2051,63 +2138,10 @@ fn assignStmt(
         base.fnAlias.insert(d, textAt(line, rvPos + 3));
     };
 
-    parentsOut = assignParents(fnInfo, &st1, mem::replace(&mut base.parents, HashMap::new()), d, &borrowParents, line, rvPos);
-    throughOut = assignThrough(fnInfo, cx, &st1, mem::replace(&mut base.through, HashMap::new()), d, &view, line, rvPos);
-
-    if hasBorrow && size(&borrowChain) > 0 {
-        ch = clone(borrowChain);
-        for link in &borrowChain {
-            p5i174 = st1.reborrowedThrough.lookupIndex(&link);
-            if p5i174 >= 0 {
-                loopListx = clone(*st1.reborrowedThrough.valueRefAt(p5i174)); for x in &loopListx { ch.push(x); };
-            };
-        };
-        base.reborrowedThrough.insert(d, sortInts(&ch));
-    } else if !hasBorrow && (tag = "use" || tag = "clone") && referenceType(&ty) {
-        ol = operandLocalAt(line, rvPos + 1);
-        if ol is Option::Some {
-            ridx = st1.reborrowedThrough.lookupIndex((ol as Option::Some).value);
-            if ridx >= 0 { base.reborrowedThrough.insert(d, clone(*st1.reborrowedThrough.valueRefAt(ridx))); };
-        };
-    };
-
-    if tag = "use" || tag = "clone" {
-        ol = operandLocalAt(line, rvPos + 1);
-        if ol is Option::Some {
-            eidx = st1.exact.lookupIndex((ol as Option::Some).value);
-            if eidx >= 0 { base.exact.insert(d, clone(*st1.exact.valueRefAt(eidx))); };
-        };
-    };
-
-    if !dIsCopy && sharedTransfer(mp, cache, fnInfo, cx, &st1, &consumedLocals, line, rvPos) {
-        base.shared.insert(d);
-    };
-
-    outErrs = errs;
-    if tag = "listop" && textAt(line, rvPos + 1) = "swapRef" {
-        sr = operandLocalAt(line, rvPos + 3);
-        if sr is Option::Some {
-            srId = (sr as Option::Some).value;
-            swapTargets = assignRefTargets(fnInfo, &st1, srId, []);
-            if sharedTransfer(mp, cache, fnInfo, cx, &st1, &consumedLocals, line, rvPos) {
-                for t in &swapTargets {
-                    if !isCopyLocal(mp, cache, fnInfo, cx, t.root) { base.shared.insert(t.root); };
-                };
-            };
-            if collectErrs {
-                if cachedRefContents(mp, cache, &ty) {
-                    outErrs.push(message(fnInfo, pos, "mem::replace requires a value type known not to hold references"));
-                };
-                let noSrc: Option<Int> = Option::None;
-                outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, srId, &swapTargets, &used, &noSrc, line, rvPos));
-            };
-        };
-    };
-    if collectErrs {
-        outErrs = appendErrs(outErrs, lostErrors(mp, fnInfo, pos, &st1, d));
-        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, &ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos));
-        outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, &ty, hasBorrow, borrowMut, &borrowTarget, &view, lr.modelled, line, rvPos));
-    };
+    if rebOut is Option::Some { base.reborrowedThrough.insert(d, (rebOut as Option::Some).value); };
+    if exactOut is Option::Some { base.exact.insert(d, (exactOut as Option::Some).value); };
+    if markSharedD { base.shared.insert(d); };
+    for srRoot in &swapSharedRoots { base.shared.insert(srRoot); };
 
     nextSt = MoveState {
         loans: loansOut, extraLoans: extrasOut, fieldLoans: fieldsOut,
@@ -2641,7 +2675,7 @@ fn callApplyResultState(
             oldEx = mem::replace(&mut loaned.extraLoans, HashMap::new());
             dEx = mem::replace(&mut loaned.extraLoans, keepExtrasMap(oldEx, dest, more));
             loaned.loans.insert(dest, Loan { place: p0, mutable: isMutRef(resultType), pos: clone(pos) });
-        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || mayHoldThreadHandle(mp, resultType) {
+        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || cachedMayHoldThreadHandle(mp, cache, resultType) {
             loaned.loans.remove(&dest); loaned.extraLoans.insert(dest, clone(resultPlaces));
         } else {
             loaned.loans.remove(&dest); loaned.extraLoans.remove(&dest);
@@ -2713,8 +2747,8 @@ fn calleeModelTag(mp: &MoveProgram, callName: &Option<String>) -> String ~ {
         cn = (callName as Option::Some).value;
         cfi = fnTableIndex(&mp.fns, &cn);
         if cfi >= 0 && cfi < size(&mp.fns.items) {
-            fi = get(&mp.fns.items, cfi);
-            return mirModelAttr(&fi.meta.attrs);
+            fi = &get(mp.fns.items, cfi);
+            return mirModelAttr(&(*fi).meta.attrs);
         };
     };
     return "";
@@ -2956,7 +2990,7 @@ fn checkCallTerminator(
             ol = operandLocalTok(aOp);
             if (ol is Option::Some) {
                 argTy = localTypeOf(fnInfo, (ol as Option::Some).value);
-                if b || cachedMayHoldRef(mp, cache, &argTy) || mayHoldThreadHandle(mp, &argTy) {
+                if b || cachedMayHoldRef(mp, cache, &argTy) || cachedMayHoldThreadHandle(mp, cache, &argTy) {
                     defaultSources.push(SourceArg { op: clone(aOp), borrowed: b });
                 };
             };
@@ -2964,7 +2998,7 @@ fn checkCallTerminator(
     };
     sources = [];
     for da in &declared { sources.push(clone(da)); };
-    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, &resultType) || mayHoldThreadHandle(mp, &resultType))) || holdsPermissionReferences(mp, &resultType) {
+    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, &resultType) || cachedMayHoldThreadHandle(mp, cache, &resultType))) || cachedHoldsPermRefs(mp, cache, &resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
 
@@ -3332,7 +3366,7 @@ fn checkFunction(
         for bid in sortInts(&changed) {
             idx = blockById.lookup(&bid, 0 - 1);
             if idx >= 0 && idx < size(&fnInfo.blocks) && known.contains(&bid) {
-                blk = get(&fnInfo.blocks, idx);
+                blk = &get(fnInfo.blocks, idx);
                 res = StateErrs { st: clone(*known.lookupRef(&bid)), errs: [] };
                 p5i184 = liveMap.lookupIndex(&bid);
                 if p5i184 >= 0 {
@@ -3392,7 +3426,7 @@ fn checkFunction(
     for bid in sortInts(&knownIds) {
         idx = blockById.lookup(&bid, 0 - 1);
         if idx >= 0 && idx < size(&fnInfo.blocks) && known.contains(&bid) {
-            blk = get(&fnInfo.blocks, idx);
+            blk = &get(fnInfo.blocks, idx);
             res = StateErrs { st: clone(*known.lookupRef(&bid)), errs: [] };
             p5i185 = liveMap.lookupIndex(&bid);
             if p5i185 >= 0 {
