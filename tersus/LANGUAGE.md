@@ -2,7 +2,7 @@
 
 Tersus is a small imperative language for writing ordinary computations next to proof and validation statements. The current implementation supports integers, booleans, lists, user-defined functions, nested blocks, and a validator written in Tersus itself, reasoning over equality, simple rewrites, and builtin function contracts.
 
-This guide describes the implementation in this package. Production source and module files use native P1 (`lib/parser/parser.tersus`), built from the pinned native P0 seed and the exact prepared parser package. The first build needs clang and verified parser/emitter seeds; subsequent runs use the fingerprinted cache. Native tool failures are errors, not a parser fallback. `TERSUS_PARSER=interpreted` explicitly selects the reference parser interpreter; there is no Haskell grammar backend. Parser diagnostics retain the Tersus parser's wording. Runnable programs are in [`examples/`](examples/README.md).
+This guide describes the implementation in this package. Production source and module files are parsed in-process by the native Tersus parser (`lib/parser/syntax/`) inside the unified freestanding `tersus` binary, which cold-builds with `clang` from the two verified seeds (`bootstrap/tersus.sha256` for `tersus.ll` and `bootstrap/runtime.sha256` for `runtime.ll`, see `bootstrap/build.sh`). Native tool failures are errors, not a parser fallback; there is no Haskell grammar backend or interpreted parser mode. Parser diagnostics retain the Tersus parser's wording. Runnable programs are in [`examples/`](examples/README.md).
 
 The parser bootstrap uses the embedded `parser` package and its shared
 `data::codec` / `data::ast` imports, including generated Unicode predicates.

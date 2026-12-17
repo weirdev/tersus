@@ -39,8 +39,7 @@ checks frozen canonical MIR3 fingerprints and exact refusals, and verifies
 metadata preservation on compiler inputs.
 
 - **LLVM emission:** `lib/mir/emit/` is the production emitter.
-  `LlvmEmit.hs` is deleted. Bootstrap uses the release asset pinned by
-  `bootstrap/emitter.sha256`.
+  `LlvmEmit.hs` is deleted. *(Historically bootstrapped via `bootstrap/emitter.sha256`; now part of unified `bootstrap/tersus.sha256`, see status banner above.)*
 - **Validation and proof encoding:** the `lib/validation/` package is the only
   validator, and `lib/mir/encode/` (dispatched from `lib/mir/emit/emit.tersus`
   via `pass validation-encode` / `pass validation-mono-encode`, with on-demand
@@ -487,13 +486,12 @@ split again, the writer reads back only the type and size records it wrote,
 and numbers are read digit by digit rather than with `reads` (which also took
 forms such as `0x1F` and `(5)` that no writer of the data writes).
 
-#### The frontend seed
+#### The frontend seed *(historical; superseded by unified `bootstrap/tersus.sha256`)*
 
-Built: the elaborator written in Tersus bootstraps from a pinned seed, as the
-emitter and the parser do. F0 is the elaborator built with clang from seed IR
-(`bootstrap/frontend.sha256`, the `frontend.ll` asset of release
-`bootstrap-d4fde7289e78`; `TERSUS_FRONTEND_SEED_FILE` or an ignored
-`bootstrap/frontend.ll` supplies local bytes, verified against the same pin).
+Built: the elaborator written in Tersus originally bootstrapped from its own
+pinned seed, as the emitter and the parser did (`bootstrap/frontend.sha256`, the
+`frontend.ll` asset of release `bootstrap-d4fde7289e78`, later unified into
+`tersus.ll` / `bootstrap/tersus.sha256` in PR #384).
 F1 is the elaborator as it is now, its modules and the compiler libraries
 elaborated by F0 and the rest of the build done by the host as for its other
 programs (`ElaboratorNative.frontendStage`); F2 is the same elaborated by F1.
@@ -754,14 +752,15 @@ returns the exact verified bytes for private LLVM staging (`--snapshot`) or
 links a verified seed directly (`--link-seed`); the production bootstrap does
 not use it. `dev/install-seeds.sh` takes an already trusted verifier, checks
 staged downloads against the checkout's pins, and installs them in
-`bootstrap/`. To use those files from another project, point the compiler at
-absolute paths:
+`bootstrap/`. To point the compiler at verified local seeds from another project, set the two
+seed environment variables to absolute paths (the earlier separate `emitter.ll`
+and `frontend.ll` / `TERSUS_FRONTEND_SEED_FILE` layout was retired when the
+toolchain unified into `tersus.ll`):
 
 ```sh
 seeds=/absolute/path/to/tersus/bootstrap
 export TERSUS_RUNTIME_SEED_FILE="$seeds/runtime.ll"
-export TERSUS_SEED_FILE="$seeds/emitter.ll"
-export TERSUS_FRONTEND_SEED_FILE="$seeds/frontend.ll"
+export TERSUS_SEED_FILE="$seeds/tersus.ll"
 ```
 
 The current host bootstrap passes the bytes it checked to LLVM without

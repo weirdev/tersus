@@ -28,7 +28,7 @@ readMirPayloadBytes  :: [ByteString] -> Result [Statement] String
 `Interface.ModuleInterface` through `InterfaceRecord`, its plain-syntax form
 (`AstData` stays below the checker). The builtin table lives in Tersus
 (`lib/elaborate/builtintable.tersus`), used in-process via `"builtins default"`
-on elaboration requests and printed by `frontend-seed builtins`.
+on elaboration requests.
 
 `writeParsed` writes the supplied syntax, including `Mark`s when the parser
 kept locations.
@@ -230,11 +230,9 @@ value the checker writes for it (its parameter names and, for a primitive
 contract, its contract). It is built directly by `lib/elaborate/builtintable.tersus`
 (used in-process via `"builtins default"` on elaboration requests); the
 parameterized constructors, fields, projections, `is` tests and casts are made
-from a program's declarations. `lib/data/builtins.ast` is the checked-in
-snapshot; `testAstData` checks that it matches `frontend-seed builtins`, and
-`stack run frontend-seed -- builtins lib/data/builtins.ast` writes it again.
+from a program's declarations.
 
-The expression tags also include `MethodCall TARGET METHOD ARGS`, `TupleLit ITEMS`, `TupleIndex TARGET INDEX`, `StringLit VALUE`, `IfExpr CONDITION THEN ELSE`, `BlockExpr STATEMENTS RESULT` and `Ascribed EXPRESSION TYPE`. Dot-method calls (`x.m(a, b)`) are represented structurally by `MethodCall` (receiver expression, method name, extra argument expressions list) and lowered to resolved calls during elaboration. Tuple literals (`()`, `(a,)`, `(a, b)`) and positional tuple projections (`t.0`) are represented structurally by `TupleLit` (`AstExpression::TupleLit`), `TupleIndex` (`AstExpression::TupleIndex`), and `ProofTupleIndex TARGET INDEX` (`AstProof::TupleIndex`), with `Type::TTuple` (`tuple N T0 ... TN-1`) in the shared codec. String literals (`"..."`) are represented structurally by `StringLit VALUE` (`AstExpression::StringLit`) and `ProofStringLit VALUE` (`AstProof::StringLit`, where `VALUE` is a `VList` of byte `VInt`s) and elaborated via `@lang("string_literal")` instead of hardcoding `"String"`/`"bytes"` in the parser. Proof implications (`A => B`) are represented structurally by `Implies LHS RHS` (`AstProof::Implies`) instead of a synthetic `Forall`, and parser-minted function traits (`Fn`, `FnMut`, `FnOnce`) are written `FnTraitDef KIND NAME PARAMS FNS` (with `KIND` one of `fn`, `fn_mut`, `fn_once`), preserving structured `FnTraitKind` and `LangItem` into `DefEntry` (packed in `DefEntryNode.flags`). Conditional results remain syntax until CFG lowering; a block keeps its statements, lexical bindings and final result. An annotation is checked and erased during elaboration. The compiler's own code does not use these three tags (or `let`) yet: it is parsed by the pinned parser seed and elaborated by the pinned seed F0, which do not read them, so its text keeps to statement `match` and plain assignments until a seed that reads them is pinned. `Let NAME EXPRESSION` is both an explicit local declaration and the binding form used for patterns. The strict single-use and kind checks apply to every new child reference. Per-yield reference provenance is checker metadata, not another wire node; it is consumed during checking and the resulting syntax/type stream remains the lowering boundary.
+The expression tags also include `MethodCall TARGET METHOD ARGS`, `TupleLit ITEMS`, `TupleIndex TARGET INDEX`, `StringLit VALUE`, `IfExpr CONDITION THEN ELSE`, `BlockExpr STATEMENTS RESULT` and `Ascribed EXPRESSION TYPE`. Dot-method calls (`x.m(a, b)`) are represented structurally by `MethodCall` (receiver expression, method name, extra argument expressions list) and lowered to resolved calls during elaboration. Tuple literals (`()`, `(a,)`, `(a, b)`) and positional tuple projections (`t.0`) are represented structurally by `TupleLit` (`AstExpression::TupleLit`), `TupleIndex` (`AstExpression::TupleIndex`), and `ProofTupleIndex TARGET INDEX` (`AstProof::TupleIndex`), with `Type::TTuple` (`tuple N T0 ... TN-1`) in the shared codec. String literals (`"..."`) are represented structurally by `StringLit VALUE` (`AstExpression::StringLit`) and `ProofStringLit VALUE` (`AstProof::StringLit`, where `VALUE` is a `VList` of byte `VInt`s) and elaborated via `@lang("string_literal")` instead of hardcoding `"String"`/`"bytes"` in the parser. Proof implications (`A => B`) are represented structurally by `Implies LHS RHS` (`AstProof::Implies`) instead of a synthetic `Forall`, and parser-minted function traits (`Fn`, `FnMut`, `FnOnce`) are written `FnTraitDef KIND NAME PARAMS FNS` (with `KIND` one of `fn`, `fn_mut`, `fn_once`), preserving structured `FnTraitKind` and `LangItem` into `DefEntry` (packed in `DefEntryNode.flags`). Conditional results remain syntax until CFG lowering; a block keeps its statements, lexical bindings and final result. An annotation is checked and erased during elaboration. The compiler's own code is parsed and elaborated by the frontend unit (`F0`) inside the pinned `tersus.ll` seed (`bootstrap/tersus.sha256`), so new syntax forms enter compiler source only after a seed that reads them is pinned. `Let NAME EXPRESSION` is both an explicit local declaration and the binding form used for patterns. The strict single-use and kind checks apply to every new child reference. Per-yield reference provenance is checker metadata, not another wire node; it is consumed during checking and the resulting syntax/type stream remains the lowering boundary.
 
 A contract-carrying function type is written `fnc`, beside the unchanged
 `fn` of a plain function type:
@@ -488,7 +486,7 @@ so a consumer that calls a selected callee inserts the call before the copy
 step. Version-1 checking and output remain unchanged. This prerequisite does not
 relocate the standard library or activate the strict schema. The next PR
 removes the legacy version and makes complete selected facts mandatory.
-Its bootstrap must use the regenerated frontend seed: that seed accepts
+Its bootstrap must use the regenerated bootstrap seed (`bootstrap/tersus.sha256`): that seed accepts
 version-2 requests and produces real checked facts, including conditional
 ineligibility, before compiling the next frontend stage.
 
@@ -502,7 +500,7 @@ snapshot so its Unicode predicates match the serving Haskell compiler.
 
 | Entry | What it does | With no input |
 | --- | --- | --- |
-| `parser/parser.tersus` | Native source/file parser: the driver of `parser/syntax/` (the grammar, also imported by the elaborator), which builds exact AST arenas and reads imports plus declaration state. `PreludeSource.parserPackageFiles` embeds the parser package, the generated Unicode file of `parser::syntax` and shared data dependencies; ordinary source does not receive those helpers. `TERSUS_PARSER=haskell` is refused; a pinned native LLVM parser seed bootstraps the current parser | |
+| `parser/syntax/` | Native source/file parser grammar imported in-process by the elaborator (`lib/elaborate/`), building exact AST arenas and reading imports plus declaration state alongside the checked-in Unicode classifier (`lib/data/unicode/unicode.tersus`). Compiled into the frontend unit (`f1_`) of the unified `tersus.ll` bootstrap seed (`bootstrap/tersus.sha256`) | |
 | `ast_reader/ast_reader.tersus` | Parsed, elaborated, interface and builtin-table data, read into typed syntax arena payloads and written again, including contracts, proofs, builtin arguments and metadata, source marks and ordered occurrence types. Reuses the MIR type/size codec; `mutate` changes `Plus` to `Minus` as a semantic edit demonstration | returns `1` with no input and reports that the input is not AST data |
 
 ## The parser written in Tersus
@@ -521,27 +519,17 @@ shared `catStrings` helper still borrows both arguments.
 The arena is built in parse order and renumbered at the end into the emission
 order above; nodes a failed speculation built are unreachable and dropped.
 
-The parser's grammar is a library module, `lib/parser/syntax/syntax.tersus`, with
-`parser.tersus` a driver of three lines that runs its request loop: the elaborator
-imports the library, parses in process (Loading, above), and also dispatches the
-file protocol below when invoked with the `parse` argument. The host
-(`src/TersusParser.hs`) runs the current packaged parser as a native executable
-(P1) for parser tests, while `ParserSeed` invokes the pinned frontend seed F0
-(`bootstrap/frontend.sha256`, `TERSUS_FRONTEND_SEED_FILE`) with `parse` for
-snapshot import prefixes; there is no separate parser seed.
-The embedded snapshot includes package markers, shared data modules and
-`lib/data/unicode/unicode.tersus`, the classifiers of code points from 128 up,
-pinned to Unicode 15.0. The emitter seed builds current E1, which emits P1.
-`Native.cachedProgram` supplies the existing caches and build locks; imported
-source, frontend pin, compiler and runtime changes rekey them.
-
-`TERSUS_PARSER` unset or `native` selects P1. `interpreted` explicitly runs the
-current parser's linked, type-checked bootstrap MIR, but still requires verified
-native P0 to read that parser's source. `haskell` is refused; `Parse.hs` and its grammar are gone.
-Build, process and protocol failures never select another parser. Building the
-Haskell package still requires neither clang nor network access; the first
-language parse now requires clang and verified P0. Native P1 also requires the
-emitter seed.
+The parser's grammar is a library module, `lib/parser/syntax/syntax.tersus`:
+the elaborator (`lib/elaborate/`) imports it and parses in-process inside the
+`__tersus_fe` worker mode of the unified freestanding `tersus` binary. There is
+no separate parser or frontend seed — compiler, frontend (with parser), and
+emitter are combined into the single `tersus.ll` seed pinned by
+`bootstrap/tersus.sha256` (`TERSUS_SEED_FILE` or local `bootstrap/tersus.ll`),
+alongside `runtime.ll` (`bootstrap/runtime.sha256`, `TERSUS_RUNTIME_SEED_FILE`).
+The parser package uses the checked-in `lib/data/unicode/unicode.tersus`
+classifier (Unicode 15.0). Cold-building `./tersus` via `bootstrap/build.sh`
+requires only `clang` and those two verified seeds; there is no Haskell or
+interpreted parser fallback.
 
 Runtime entry points preflight verified seeds before forcing immutable library
 or tool compilation values. Transient IO failures are not cached as tools;
@@ -644,7 +632,7 @@ validates. `dev/parser-unicode/generate.py` writes it and refuses to run on a
 Python whose `unicodedata` is not Unicode 15.0, so a regeneration cannot change
 the tables unnoticed; moving to another Unicode version is a change of that
 script. P1, the elaborator's in-process parser and the frontend fingerprint all
-include the file, so a classifier change needs a new frontend seed. P0 retains
+include the file, so a classifier change needs a re-pinned `tersus.ll` seed (`bootstrap/tersus.sha256`). P0 retains
 the classifier recorded in its authenticated LLVM asset (made with GHC 8.10's
 tables). The ASCII identifiers of the bootstrap corpus let P0 read the sources
 without requiring the two Unicode versions to agree. New bootstrap
@@ -710,25 +698,22 @@ before the executable is published. A missing executable or sidecar rebuilds
 both from the prepared input, rather than treating regenerated IR as the
 previous build's output.
 
-## Refreshing the parser seed
+## Refreshing the bootstrap seed
 
-Use the development seed driver, not `llvm lib/parser/parser.tersus`: it emits
-The parser's grammar lives inside the frontend seed (`bootstrap/frontend.sha256`),
-which serves parser requests via `parse` mode. Regenerate and certify it with
-`dev/frontend-seed`:
+The parser's grammar (`lib/parser/syntax/`) is compiled inside the frontend unit
+of the unified `tersus.ll` bootstrap seed (`bootstrap/tersus.sha256`). Regenerate
+and verify fixpoints (`T1 == T2`, `R1 == R2`) from `tersus/` with:
 
 ```sh
-stack run frontend-seed -- emit /tmp/frontend.ll.new "$(git rev-parse HEAD)"
-sha256sum /tmp/frontend.ll.new
+./tersus bootstrap --parallel --check-fixpoints --emit-seed /tmp/tersus.ll
+sha256sum /tmp/tersus.ll
 ```
 
-Publish the verified bytes as `frontend.ll` under release
-`bootstrap-<first 12 digest characters>` and update `bootstrap/frontend.sha256`
-with the digest and `frontend-seed sources` fingerprint. `TERSUS_FRONTEND_SEED_FILE`
-or the ignored `bootstrap/frontend.ll` supplies local bytes instead; the same pin
-is verified. Frontend pin changes invalidate F0, E1, and downstream tool caches;
-the F0/F1/F2 fixpoint (`testFrontendBootstrap`) and cold/refusal/reuse/repair
-gates (`testParserBootstrap`) must pass before release.
+Publish the verified bytes as `tersus.ll` under release
+`bootstrap-<first 12 digest characters>` and update `bootstrap/tersus.sha256`
+with the SHA-256 digest. `TERSUS_SEED_FILE` or the ignored `bootstrap/tersus.ll`
+supplies local bytes instead (verified against the same pin). CI verifies cold
+reproducibility (`C1 + F1 + E1 == T0` and `R1 == R0`) before merge.
 
 
 `testAstReader` checks small interpreted round trips and the `Plus` to `Minus`
