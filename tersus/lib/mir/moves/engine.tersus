@@ -19,7 +19,7 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType,
+    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeOf, placeTypeOf, projectedPlaceType
@@ -1951,6 +1951,8 @@ fn assignStmt(
     pos: &Pos,
     collectErrs: Bool,
     st0: MoveState,
+    bid: Int,
+    stmtIdx: Int,
     d: Int,
     line: &List<Token>,
     rvPos: Int
@@ -1972,8 +1974,9 @@ fn assignStmt(
     };
     dKind = localKindOf(fnInfo, d);
     forLoopList = dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee;
-    tuplePart = false;
-    if tag = "readfield" || tag = "tupleindex" {
+    siteKey = takeSiteKey(bid, stmtIdx);
+    tuplePart = HashSet::contains(&cx.takes, &siteKey);
+    if !tuplePart && (tag = "readfield" || tag = "tupleindex") {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) {
             if localKindOf(fnInfo, (ol as Option::Some).value) = LocalKind::Destructure { tuplePart = true; };
@@ -3324,9 +3327,9 @@ fn runBlock(
                 d = integerAt(row, 1).unwrapOr(0);
                 res = StateErrs { st: st, errs: [] };
                 if i < size(&liveInfo.afters) {
-                    res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, d, row, 2);
+                    res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2);
                 } else {
-                    res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, d, row, 2);
+                    res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2);
                 };
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
@@ -3354,6 +3357,769 @@ fn runBlock(
 
     termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, st, term);
     return StateErrs { st: termRes.st, errs: appendErrs(errs, &termRes.errs) };
+};
+
+fn takeSiteKey(bid: Int, idx: Int) -> String ~ {
+    return String::fromInt(bid).concat(":").concat(String::fromInt(idx));
+};
+
+fn takeWholeKey(l: Int) -> String ~ {
+    return "w:".concat(String::fromInt(l));
+};
+
+fn takeFieldKey(l: Int, ctor: &String, fld: &String) -> String ~ {
+    return "f:".concat(String::fromInt(l)).concat(":").concat(ctor).concat(":").concat(fld);
+};
+
+fn takeVariantKey(l: Int) -> String ~ {
+    return "v:".concat(String::fromInt(l));
+};
+
+fn takeKeyIsLocal(k: &String, l: Int) -> Bool ~ {
+    p = String::fromInt(l);
+    if *k = "w:".concat(&p) || *k = "v:".concat(&p) { return true; };
+    return k.startsWith("f:".concat(&p).concat(":"));
+};
+
+fn takeBorrowKey(root: Int, steps: &List<RefStepVal>) -> String ~ {
+    if size(steps) > 0 {
+        s0 = get(steps, 0);
+        if s0 is RefStepVal::RefField {
+            f = s0 as RefStepVal::RefField;
+            return takeFieldKey(root, &f.owner, &f.field);
+        };
+        if s0 is RefStepVal::RefTupleIndex {
+            idxStr = String::fromInt((s0 as RefStepVal::RefTupleIndex).index);
+            return takeFieldKey(root, "$tuple", &idxStr);
+        };
+    };
+    return takeWholeKey(root);
+};
+
+fn hasOwnDropType(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if wordIs(ty, 0, "named") {
+        bn = baseNameOf(textAt(ty, 1));
+        return HashSet::contains(drops, &bn);
+    };
+    if wordIs(ty, 0, "variant") {
+        ow = ownerOf(mp, textAt(ty, 1));
+        bn = baseNameOf(&ow);
+        return HashSet::contains(drops, &bn);
+    };
+    return false;
+};
+
+fn dissolvedAfterMoves(lines: &List<List<Token>>, from: Int, local: Int) -> Bool ~ {
+    n = size(lines);
+    if from < 0 || from >= n { return false; };
+    stmtEnd = n - 1;
+    if from >= stmtEnd { return false; };
+    for j in from..stmtEnd {
+        row = get(lines, j);
+        if wordIs(row, 0, "ghost") {
+            // skip ghost markers
+        } else if wordIs(row, 0, "peek") && integerAt(row, 1).unwrapOr(0 - 1) = local && wordIs(row, 2, "listop") && textAt(row, 3) = "uninitEmpty" {
+            return true;
+        } else {
+            readsField = false;
+            if wordIs(row, 0, "assign") && (wordIs(row, 2, "readfield") || wordIs(row, 2, "tupleindex")) {
+                ol = operandLocalAt(row, 3);
+                if ol is Option::Some && (ol as Option::Some).value = local { readsField = true; };
+            };
+            if !readsField {
+                if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = local { return false; };
+                if wordIs(row, 0, "assignref") && integerAt(row, 1).unwrapOr(0 - 1) = local { return false; };
+                if wordIs(row, 0, "assign") {
+                    for op in rvalueOperands(row, 2) {
+                        ol = operandLocalTok(&op);
+                        if ol is Option::Some && (ol as Option::Some).value = local { return false; };
+                    };
+                } else if wordIs(row, 0, "assignref") {
+                    pr = parseRefSteps(row, 2);
+                    for stp in &pr.steps {
+                        if stp is RefStepVal::RefIndex {
+                            ol = operandLocalTok((stp as RefStepVal::RefIndex).op);
+                            if ol is Option::Some && (ol as Option::Some).value = local { return false; };
+                        };
+                    };
+                    for op in rvalueOperands(row, pr.next) {
+                        ol = operandLocalTok(&op);
+                        if ol is Option::Some && (ol as Option::Some).value = local { return false; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn takeRvalueUses(row: &List<Token>, rvPos: Int, rel: &HashSet<Int>) -> List<String> ~ {
+    tag = textAt(row, rvPos);
+    if tag = "readfield" && wordIs(row, rvPos + 1, "copy") {
+        ol = operandLocalAt(row, rvPos + 1);
+        if ol is Option::Some {
+            sv = (ol as Option::Some).value;
+            if !rel.contains(&sv) { return []; };
+            oe = operandEnd(row, rvPos + 1);
+            cNm = textAt(row, oe);
+            fNm = textAt(row, oe + 1);
+            return [takeFieldKey(sv, &cNm, &fNm)];
+        };
+    };
+    if tag = "tupleindex" && wordIs(row, rvPos + 1, "copy") {
+        ol = operandLocalAt(row, rvPos + 1);
+        if ol is Option::Some {
+            sv = (ol as Option::Some).value;
+            if !rel.contains(&sv) { return []; };
+            oe = operandEnd(row, rvPos + 1);
+            iNm = textAt(row, oe);
+            return [takeFieldKey(sv, "$tuple", &iNm)];
+        };
+    };
+    if tag = "isvariant" && wordIs(row, rvPos + 1, "copy") {
+        ol = operandLocalAt(row, rvPos + 1);
+        if ol is Option::Some {
+            sv = (ol as Option::Some).value;
+            if !rel.contains(&sv) { return []; };
+            return [takeVariantKey(sv)];
+        };
+    };
+    if tag = "borrow" || tag = "borrowmut" {
+        root = integerAt(row, rvPos + 1).unwrapOr(0);
+        pr = parseRefSteps(row, rvPos + 2);
+        out = [];
+        if rel.contains(&root) { out.push(takeBorrowKey(root, &pr.steps)); };
+        for s in &pr.steps {
+            if s is RefStepVal::RefIndex {
+                ol = operandLocalTok((s as RefStepVal::RefIndex).op);
+                if ol is Option::Some {
+                    lv = (ol as Option::Some).value;
+                    if rel.contains(&lv) { out.push(takeWholeKey(lv)); };
+                };
+            };
+        };
+        return out;
+    };
+    out = [];
+    for op in rvalueOperands(row, rvPos) {
+        ol = operandLocalTok(&op);
+        if ol is Option::Some {
+            lv = (ol as Option::Some).value;
+            if rel.contains(&lv) { out.push(takeWholeKey(lv)); };
+        };
+    };
+    return out;
+};
+
+fn takeStmtUses(row: &List<Token>, rel: &HashSet<Int>) -> List<String> ~ {
+    if wordIs(row, 0, "assign") { return takeRvalueUses(row, 2, rel); };
+    if wordIs(row, 0, "assignref") {
+        root = integerAt(row, 1).unwrapOr(0);
+        pr = parseRefSteps(row, 2);
+        out = [];
+        if rel.contains(&root) { out.push(takeWholeKey(root)); };
+        for s in &pr.steps {
+            if s is RefStepVal::RefIndex {
+                ol = operandLocalTok((s as RefStepVal::RefIndex).op);
+                if ol is Option::Some {
+                    lv = (ol as Option::Some).value;
+                    if rel.contains(&lv) { out.push(takeWholeKey(lv)); };
+                };
+            };
+        };
+        for u in takeRvalueUses(row, pr.next, rel) { out.push(clone(u)); };
+        return out;
+    };
+    return [];
+};
+
+fn takeTermUses(term: &List<Token>, rel: &HashSet<Int>) -> List<String> ~ {
+    if wordIs(term, 0, "return") {
+        if rel.contains(0) { return [takeWholeKey(0)]; };
+        return [];
+    };
+    if wordIs(term, 0, "switch") {
+        ol = operandLocalAt(term, 1);
+        if ol is Option::Some {
+            lv = (ol as Option::Some).value;
+            if rel.contains(&lv) { return [takeWholeKey(lv)]; };
+        };
+        return [];
+    };
+    if wordIs(term, 0, "call") {
+        call = parseCallTerm(term);
+        out = [];
+        cl = operandLocalTok(&call.calleeOp);
+        if cl is Option::Some {
+            cv = (cl as Option::Some).value;
+            if rel.contains(&cv) { out.push(takeWholeKey(cv)); };
+        };
+        for a in &call.args {
+            ol = operandLocalTok(a);
+            if ol is Option::Some {
+                av = (ol as Option::Some).value;
+                if rel.contains(&av) { out.push(takeWholeKey(av)); };
+            };
+        };
+        return out;
+    };
+    return [];
+};
+
+fn addKeySetStrings(dst: &mut HashMap<Int, HashSet<String>>, k: Int, items: &List<String>) -> Bool ~ {
+    changed = false;
+    di = (*dst).lookupIndex(&k);
+    cur = if di >= 0 { clone(*(*dst).valueRefAt(di)) } else { HashSet::new() };
+    for s in items {
+        if !cur.contains(s) { cur.insert(clone(s)); changed = true; };
+    };
+    if changed { (*dst).insert(k, cur); };
+    return changed;
+};
+
+fn takeBorrowTargets(
+    fnInfo: &FnInfo,
+    owners: &HashSet<Int>,
+    refs: &HashMap<Int, HashSet<String>>,
+    views: &HashMap<Int, HashSet<String>>,
+    root: Int,
+    steps: &List<RefStepVal>
+) -> List<String> ~ {
+    ri = refs.lookupIndex(&root);
+    if isReferenceLocal(fnInfo, root) {
+        if ri >= 0 { return (*refs.valueRefAt(ri)).elements(); };
+        return [];
+    };
+    out = [];
+    if ri >= 0 { for k in (*refs.valueRefAt(ri)).elements() { out.push(clone(k)); }; };
+    vi = views.lookupIndex(&root);
+    if vi >= 0 {
+        for k in (*views.valueRefAt(vi)).elements() { out.push(clone(k)); };
+        return out;
+    };
+    if owners.contains(&root) { out.push(takeBorrowKey(root, steps)); };
+    return out;
+};
+
+fn takeRefStepAssign(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx,
+    owners: &HashSet<Int>,
+    skip: &HashSet<String>,
+    noSteps: &List<RefStepVal>,
+    bid: Int,
+    i: Int,
+    row: &List<Token>,
+    refs: &mut HashMap<Int, HashSet<String>>,
+    views: &mut HashMap<Int, HashSet<String>>
+) -> Bool ~ {
+    changed = false;
+    d = integerAt(row, 1).unwrapOr(0);
+    tag = textAt(row, 2);
+    dTy = localTypeOf(fnInfo, d);
+    if cachedMayHoldRef(mp, cache, &dTy) {
+        items = [];
+        if tag = "borrow" || tag = "borrowmut" {
+            root = integerAt(row, 3).unwrapOr(0);
+            pr = parseRefSteps(row, 4);
+            items = takeBorrowTargets(fnInfo, owners, &*refs, &*views, root, &pr.steps);
+        } else {
+            for op in rvalueOperands(row, 2) {
+                ol = operandLocalTok(&op);
+                if ol is Option::Some {
+                    lv = (ol as Option::Some).value;
+                    ri = (*refs).lookupIndex(&lv);
+                    if ri >= 0 {
+                        for k in (*(*refs).valueRefAt(ri)).elements() { items.push(clone(k)); };
+                    };
+                };
+            };
+        };
+        if size(&items) > 0 && addKeySetStrings(&mut *refs, d, &items) { changed = true; };
+    };
+    sk = takeSiteKey(bid, i);
+    if !skip.contains(&sk) && !isCopyLocal(mp, cache, fnInfo, cx, d) {
+        vItems = [];
+        if tag = "readfield" && wordIs(row, 3, "copy") {
+            ol = operandLocalAt(row, 3);
+            if ol is Option::Some {
+                oe = operandEnd(row, 3);
+                rfSteps = [RefStepVal::RefField { owner: textAt(row, oe), field: textAt(row, oe + 1) }];
+                vItems = takeBorrowTargets(fnInfo, owners, &*refs, &*views, (ol as Option::Some).value, &rfSteps);
+            };
+        } else if tag = "tupleindex" && wordIs(row, 3, "copy") {
+            ol = operandLocalAt(row, 3);
+            if ol is Option::Some {
+                oe = operandEnd(row, 3);
+                tiSteps = [RefStepVal::RefTupleIndex { index: integerAt(row, oe).unwrapOr(0) }];
+                vItems = takeBorrowTargets(fnInfo, owners, &*refs, &*views, (ol as Option::Some).value, &tiSteps);
+            };
+        } else if tag = "deref" || tag = "asvariant" {
+            ol = operandLocalAt(row, 3);
+            if ol is Option::Some { vItems = takeBorrowTargets(fnInfo, owners, &*refs, &*views, (ol as Option::Some).value, noSteps); };
+        } else if tag = "use" {
+            dKind = localKindOf(fnInfo, d);
+            if dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee {
+                ol = operandLocalAt(row, 3);
+                if ol is Option::Some { vItems = takeBorrowTargets(fnInfo, owners, &*refs, &*views, (ol as Option::Some).value, noSteps); };
+            };
+        } else if tag = "listop" && (textAt(row, 3) = "first" || textAt(row, 3) = "last" || textAt(row, 3) = "get") {
+            ops = rvalueOperands(row, 2);
+            if size(&ops) > 0 {
+                ol = operandLocalTok(get(&ops, 0));
+                if ol is Option::Some { vItems = takeBorrowTargets(fnInfo, owners, &*refs, &*views, (ol as Option::Some).value, noSteps); };
+            };
+        };
+        if size(&vItems) > 0 && addKeySetStrings(&mut *views, d, &vItems) { changed = true; };
+    };
+    return changed;
+};
+
+fn takeRefStepAssignRef(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    owners: &HashSet<Int>,
+    row: &List<Token>,
+    refs: &mut HashMap<Int, HashSet<String>>,
+    views: &HashMap<Int, HashSet<String>>
+) -> Bool ~ {
+    root = integerAt(row, 1).unwrapOr(0);
+    pr = parseRefSteps(row, 2);
+    incoming = [];
+    for op in rvalueOperands(row, pr.next) {
+        ol = operandLocalTok(&op);
+        if ol is Option::Some {
+            lv = (ol as Option::Some).value;
+            ri = (*refs).lookupIndex(&lv);
+            if ri >= 0 {
+                for k in (*(*refs).valueRefAt(ri)).elements() { incoming.push(clone(k)); };
+            };
+        };
+    };
+    if size(&incoming) = 0 { return false; };
+    changed = false;
+    for targetKey in takeBorrowTargets(fnInfo, owners, &*refs, views, root, &pr.steps) {
+        if targetKey.startsWith("w:") {
+            rTy = localTypeOf(fnInfo, root);
+            if cachedMayHoldRef(mp, cache, &rTy) && addKeySetStrings(&mut *refs, root, &incoming) { changed = true; };
+        };
+    };
+    return changed;
+};
+
+fn takeRefStepCall(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    owners: &HashSet<Int>,
+    term: &List<Token>,
+    refs: &mut HashMap<Int, HashSet<String>>,
+    views: &HashMap<Int, HashSet<String>>
+) -> Bool ~ {
+    call = parseCallTerm(term);
+    dTy = localTypeOf(fnInfo, call.dest);
+    if !cachedMayHoldRef(mp, cache, &dTy) { return false; };
+    items = [];
+    for a in &call.args {
+        ol = operandLocalTok(a);
+        if ol is Option::Some {
+            al = (ol as Option::Some).value;
+            ri = (*refs).lookupIndex(&al);
+            vi = views.lookupIndex(&al);
+            if ri >= 0 { for k in (*(*refs).valueRefAt(ri)).elements() { items.push(clone(k)); }; }
+            else if vi >= 0 { for k in (*views.valueRefAt(vi)).elements() { items.push(clone(k)); }; }
+            else if owners.contains(&al) { items.push(takeWholeKey(al)); };
+        };
+    };
+    return size(&items) > 0 && addKeySetStrings(&mut *refs, call.dest, &items);
+};
+
+fn computeTakeRefMap(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx,
+    owners: &HashSet<Int>,
+    skip: &HashSet<String>
+) -> HashMap<Int, List<String>> ~ {
+    let refs: HashMap<Int, HashSet<String>> = HashMap::new();
+    let views: HashMap<Int, HashSet<String>> = HashMap::new();
+    let noSteps: List<RefStepVal> = [];
+    for l in &fnInfo.borrowed { if owners.contains(&l) { wl = [takeWholeKey(l)]; addKeySetStrings(&mut refs, l, &wl); }; };
+    for l in &fnInfo.mutBorrowed { if owners.contains(&l) { wl = [takeWholeKey(l)]; addKeySetStrings(&mut refs, l, &wl); }; };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for blk in &fnInfo.blocks {
+            n = size(&blk.lines);
+            if n > 0 {
+                stmtCount = n - 1;
+                if stmtCount > 0 {
+                    for i in 0..stmtCount {
+                        row = get(&blk.lines, i);
+                        if wordIs(row, 0, "assign") {
+                            if takeRefStepAssign(mp, cache, fnInfo, cx, owners, skip, &noSteps, blk.id, i, row, &mut refs, &mut views) { changed = true; };
+                        } else if wordIs(row, 0, "assignref") {
+                            if takeRefStepAssignRef(mp, cache, fnInfo, owners, row, &mut refs, &views) { changed = true; };
+                        };
+                    };
+                };
+                term = get(&blk.lines, n - 1);
+                if wordIs(term, 0, "call") {
+                    if takeRefStepCall(mp, cache, fnInfo, owners, term, &mut refs, &views) { changed = true; };
+                };
+            };
+        };
+    };
+    let out: HashMap<Int, List<String>> = HashMap::new();
+    for e in refs.entries() { out.insert(e.key, e.value.elements()); };
+    for e in views.entries() {
+        oi = out.lookupIndex(&e.key);
+        cur = if oi >= 0 { clone(*out.valueRefAt(oi)) } else { [] };
+        for k in e.value.elements() { cur.push(clone(k)); };
+        out.insert(e.key, cur);
+    };
+    return out;
+};
+
+fn takeLiveHasLocal(live: &HashSet<String>, l: Int) -> Bool ~ {
+    wk = takeWholeKey(l);
+    if live.contains(&wk) { return true; };
+    vk = takeVariantKey(l);
+    if live.contains(&vk) { return true; };
+    fp = "f:".concat(String::fromInt(l)).concat(":");
+    for k in live.elements() {
+        if k.startsWith(&fp) { return true; };
+    };
+    return false;
+};
+
+fn expandTakeLive(live: HashSet<String>, refMap: &HashMap<Int, List<String>>, refLocals: &List<Int>) -> HashSet<String> ~ {
+    if live.size() = 0 || size(refLocals) = 0 { return live; };
+    for r in refLocals {
+        if takeLiveHasLocal(&live, r) {
+            ri = refMap.lookupIndex(&r);
+            if ri >= 0 {
+                ks = clone(*refMap.valueRefAt(ri));
+                for k in &ks { live.insert(clone(k)); };
+            };
+        };
+    };
+    return live;
+};
+
+fn forgetTakeLocal(live: HashSet<String>, l: Int, rel: &HashSet<Int>) -> HashSet<String> ~ {
+    if live.size() = 0 || !rel.contains(&l) { return live; };
+    let out: HashSet<String> = HashSet::new();
+    for k in live.elements() {
+        if !takeKeyIsLocal(&k, l) { out.insert(clone(k)); };
+    };
+    return out;
+};
+
+struct TakeCandidates {
+    pub cands: HashSet<String>,
+    pub owners: HashSet<Int>,
+    pub projected: HashSet<Int>
+};
+
+fn localConsumedInFn(mp: &MoveProgram, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if local = 0 { return true; };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            if n > 1 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        for a in rvalueAccesses(row, 2) {
+                            if a.local = local && a.consume { return true; };
+                        };
+                    } else if wordIs(row, 0, "assignref") {
+                        if integerAt(row, 1).unwrapOr(0 - 1) = local { return true; };
+                        pr = parseRefSteps(row, 2);
+                        for a in rvalueAccesses(row, pr.next) {
+                            if a.local = local && a.consume { return true; };
+                        };
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                cl = operandLocalTok(&call.calleeOp);
+                if cl is Option::Some && (cl as Option::Some).value = local { return true; };
+                lent = lentArguments(mp, fnInfo, &call.calleeOp, size(&call.args));
+                for j in 0..size(&call.args) {
+                    al = operandLocalTok(get(&call.args, j));
+                    if al is Option::Some && (al as Option::Some).value = local && (j >= size(&lent) || !get(&lent, j)) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn isAnonReadOnlyTemp(mp: &MoveProgram, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if localKindOf(fnInfo, local) != LocalKind::Temp { return false; };
+    li = fnInfo.locals.lookupIndex(&local);
+    if li >= 0 && (*fnInfo.locals.valueRefAt(li)).hasName { return false; };
+    return !localConsumedInFn(mp, fnInfo, local);
+};
+
+fn collectTakeCandidates(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx
+) -> TakeCandidates ~ {
+    let candSet: HashSet<String> = HashSet::new();
+    let owners: HashSet<Int> = HashSet::new();
+    let projected: HashSet<Int> = HashSet::new();
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            if n > 1 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1).unwrapOr(0);
+                        dIsCopy = isCopyLocal(mp, cache, fnInfo, cx, d);
+                        tag = textAt(row, 2);
+                        dKind = localKindOf(fnInfo, d);
+                        if !dIsCopy && (isProjection(row, 2) || tag = "asvariant" || dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee) {
+                            projected.insert(d);
+                        };
+                        if !dIsCopy && (tag = "readfield" || tag = "tupleindex") && wordIs(row, 3, "copy") {
+                            dTy = localTypeOf(fnInfo, d);
+                            dNeedsDrop = ownsHeap(mp, &dTy) || cachedHoldsDrop(mp, cache, &cx.drops, &dTy);
+                            if dNeedsDrop && dKind != LocalKind::ForLoopSource && dKind != LocalKind::MatchScrutinee && !isAnonReadOnlyTemp(mp, fnInfo, d) {
+                                ol = operandLocalAt(row, 3);
+                                if ol is Option::Some {
+                                    s = (ol as Option::Some).value;
+                                    if !HashSet::contains(&cx.lent, &s) && !isReferenceLocal(fnInfo, s) {
+                                        sTy = localTypeOf(fnInfo, s);
+                                        if !hasOwnDropType(mp, &cx.drops, &sTy) || dissolvedAfterMoves(&blk.lines, i + 1, s) {
+                                            candSet.insert(takeSiteKey(blk.id, i));
+                                            owners.insert(s);
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                if wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") {
+                    cnOpt = Option::Some { value: textAt(&call.calleeOp, 2) };
+                    if calleeModelTag(mp, &cnOpt) = "boxUnbox" && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) {
+                        projected.insert(call.dest);
+                    };
+                };
+            };
+        };
+    };
+    return TakeCandidates { cands: candSet, owners: owners, projected: projected };
+};
+
+fn takeBlockLiveBack(
+    blk: &FullBlock,
+    outSet: HashSet<String>,
+    rel: &HashSet<Int>,
+    refMap: &HashMap<Int, List<String>>,
+    refLocals: &List<Int>
+) -> HashSet<String> ~ {
+    n = size(&blk.lines);
+    if n = 0 { return outSet; };
+    term = get(&blk.lines, n - 1);
+    live = outSet;
+    if wordIs(term, 0, "call") {
+        call = parseCallTerm(term);
+        live = forgetTakeLocal(live, call.dest, rel);
+    };
+    for u in takeTermUses(term, rel) { live.insert(clone(u)); };
+    live = expandTakeLive(live, refMap, refLocals);
+    si = n - 1;
+    while si > 0 [{ affirm si >= 0; affirm si <= n - 1; }] ~ {
+        si = si - 1;
+        row = get(&blk.lines, si);
+        if wordIs(row, 0, "assign") {
+            d = integerAt(row, 1).unwrapOr(0);
+            live = forgetTakeLocal(live, d, rel);
+        };
+        for u in takeStmtUses(row, rel) { live.insert(clone(u)); };
+        live = expandTakeLive(live, refMap, refLocals);
+    };
+    return live;
+};
+
+fn computeTakeLiveOut(
+    fnInfo: &FnInfo,
+    rel: &HashSet<Int>,
+    refMap: &HashMap<Int, List<String>>,
+    refLocals: &List<Int>
+) -> HashMap<Int, HashSet<String>> ~ {
+    let liveIn: HashMap<Int, HashSet<String>> = HashMap::new();
+    let liveOut: HashMap<Int, HashSet<String>> = HashMap::new();
+    for blk in &fnInfo.blocks {
+        liveIn.insert(blk.id, HashSet::new());
+        liveOut.insert(blk.id, HashSet::new());
+    };
+    lChanged = true;
+    while lChanged ~ {
+        lChanged = false;
+        nb = size(&fnInfo.blocks);
+        bi = nb;
+        while bi > 0 [{ affirm bi >= 0; affirm bi <= nb; }] ~ {
+            bi = bi - 1;
+            blk = get(&fnInfo.blocks, bi);
+            n = size(&blk.lines);
+            if n > 0 {
+                term = get(&blk.lines, n - 1);
+                let outSet: HashSet<String> = HashSet::new();
+                for succ in termSuccessors(term) {
+                    si = liveIn.lookupIndex(&succ);
+                    if si >= 0 {
+                        for k in (*liveIn.valueRefAt(si)).elements() { outSet.insert(clone(k)); };
+                    };
+                };
+                liveOut.insert(blk.id, clone(outSet));
+                live = takeBlockLiveBack(blk, outSet, rel, refMap, refLocals);
+                oi = liveIn.lookupIndex(&blk.id);
+                if oi < 0 {
+                    liveIn.insert(blk.id, live);
+                    lChanged = true;
+                } else {
+                    oldIn = liveIn.valueRefAt(oi);
+                    if (*oldIn).size() != live.size() {
+                        liveIn.insert(blk.id, live);
+                        lChanged = true;
+                    } else {
+                        diff = false;
+                        for k in live.elements() { if !(*oldIn).contains(&k) { diff = true; }; };
+                        if diff { liveIn.insert(blk.id, live); lChanged = true; };
+                    };
+                };
+            };
+        };
+    };
+    return liveOut;
+};
+
+fn collectBlockTakes(
+    blk: &FullBlock,
+    cx: &FnCx,
+    skip: &HashSet<String>,
+    projected: &HashSet<Int>,
+    rel: &HashSet<Int>,
+    liveOut: &HashMap<Int, HashSet<String>>,
+    refMap: &HashMap<Int, List<String>>,
+    refLocals: &List<Int>,
+    nextTakes: &mut HashSet<String>,
+    takenLocals: &mut HashSet<Int>
+) -> Int ~ {
+    n = size(&blk.lines);
+    if n <= 1 { return 0; };
+    stmtCount = n - 1;
+    hasHere = false;
+    for i in 0..stmtCount {
+        sk0 = takeSiteKey(blk.id, i);
+        if skip.contains(&sk0) { hasHere = true; };
+    };
+    if !hasHere { return 0; };
+    term = get(&blk.lines, n - 1);
+    loIdx = liveOut.lookupIndex(&blk.id);
+    live = if loIdx >= 0 { clone(*liveOut.valueRefAt(loIdx)) } else { HashSet::new() };
+    if wordIs(term, 0, "call") {
+        call = parseCallTerm(term);
+        live = forgetTakeLocal(live, call.dest, rel);
+    };
+    for u in takeTermUses(term, rel) { live.insert(clone(u)); };
+    live = expandTakeLive(live, refMap, refLocals);
+    afters = [];
+    for k in 0..stmtCount [{ affirm size(afters) = k; }] { afters.push(HashSet::new()); };
+    si = stmtCount;
+    while si > 0 [{ affirm si >= 0; affirm si <= stmtCount; affirm size(afters) = stmtCount; }] ~ {
+        si = si - 1;
+        afters.set(si, clone(live));
+        row = get(&blk.lines, si);
+        if wordIs(row, 0, "assign") {
+            d = integerAt(row, 1).unwrapOr(0);
+            live = forgetTakeLocal(live, d, rel);
+        };
+        for u in takeStmtUses(row, rel) { live.insert(clone(u)); };
+        live = expandTakeLive(live, refMap, refLocals);
+    };
+    for i in 0..stmtCount {
+        sk = takeSiteKey(blk.id, i);
+        if skip.contains(&sk) {
+            row = get(&blk.lines, i);
+            d = integerAt(row, 1).unwrapOr(0);
+            tag = textAt(row, 2);
+            ol = operandLocalAt(row, 3);
+            if ol is Option::Some {
+                s = (ol as Option::Some).value;
+                if !(projected.contains(&s) && !(*takenLocals).contains(&s)) {
+                    oe = operandEnd(row, 3);
+                    fk = "";
+                    if tag = "readfield" {
+                        cNm = textAt(row, oe);
+                        fNm = textAt(row, oe + 1);
+                        fk = takeFieldKey(s, &cNm, &fNm);
+                    } else {
+                        iNm = textAt(row, oe);
+                        fk = takeFieldKey(s, "$tuple", &iNm);
+                    };
+                    wk = takeWholeKey(s);
+                    aft = get(&afters, i);
+                    ok = if d != s { !aft.contains(&wk) && !aft.contains(&fk) } else { aft2 = forgetTakeLocal(clone(aft), d, rel); !aft2.contains(&wk) && !aft2.contains(&fk) };
+                    if ok {
+                        (*nextTakes).insert(sk);
+                        if cx.defsCount.lookup(&d, 0) = 1 { (*takenLocals).insert(d); };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn computeTakes(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx
+) -> HashSet<String> ~ {
+    tc = collectTakeCandidates(mp, cache, fnInfo, cx);
+    if tc.cands.size() = 0 { return HashSet::new(); };
+    skip = clone(tc.cands);
+    let takes: HashSet<String> = HashSet::new();
+    converged = false;
+    while !converged ~ {
+        refMap = computeTakeRefMap(mp, cache, fnInfo, cx, &tc.owners, &skip);
+        refLocals = [];
+        rel = clone(tc.owners);
+        for e in refMap.entries() {
+            refLocals.push(e.key);
+            rel.insert(e.key);
+        };
+        liveOut = computeTakeLiveOut(fnInfo, &rel, &refMap, &refLocals);
+        let nextTakes: HashSet<String> = HashSet::new();
+        let takenLocals: HashSet<Int> = HashSet::new();
+        for blk in &fnInfo.blocks {
+            d0 = collectBlockTakes(blk, cx, &skip, &tc.projected, &rel, &liveOut, &refMap, &refLocals, &mut nextTakes, &mut takenLocals);
+        };
+        same = nextTakes.size() = skip.size();
+        takes = nextTakes;
+        if same { converged = true; } else { skip = clone(takes); };
+    };
+    return takes;
 };
 
 fn computeDefsCount(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
@@ -3633,7 +4399,7 @@ fn checkFunction(
     if hasDropSelf { lent.insert(dropSelf); };
 
     liveMap = localLiveness(&fnInfo.blocks);
-    cx = FnCx {
+    cx0 = FnCx {
         copies: clone(copies),
         baseCopies: baseCopies,
         linearTypes: clone(linearTypes),
@@ -3641,8 +4407,11 @@ fn checkFunction(
         lent: lent,
         hasDropSelf: hasDropSelf,
         dropSelf: dropSelf,
-        defsCount: computeDefsCount(fnInfo)
+        defsCount: computeDefsCount(fnInfo),
+        takes: HashSet::new()
     };
+    fnTakes = computeTakes(mp, cache, fnInfo, &cx0);
+    cx = FnCx { takes: fnTakes, ..cx0 };
     entry = buildEntryState(mp, cache, linearTypes, drops, fnInfo, &cx, hasDropSelf, dropSelf, &dropOwnerBase);
 
     let blockById: HashMap<Int, Int> = HashMap::new();
