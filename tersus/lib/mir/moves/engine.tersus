@@ -19,7 +19,7 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isDropMovableType,
+    isCopyType, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames,
     localTypeOf, placeTypeOf, projectedPlaceType
@@ -324,13 +324,13 @@ fn listOpRoles(op: MirIntrinsic, ops: &List<List<Token>>) -> List<OpRole> ~ {
             OpRole { op: clone(get(ops, 1)), consume: true }
         ];
     };
-    if op is MirIntrinsic::CellPermShareHi && n = 2 {
+    if (op is MirIntrinsic::CellPermShareHi || op is MirIntrinsic::CellPermDisjoint || op is MirIntrinsic::BlockDisjoint) && n = 2 {
         return [
             OpRole { op: clone(get(ops, 0)), consume: true },
             OpRole { op: clone(get(ops, 1)), consume: false }
         ];
     };
-    if (op is MirIntrinsic::CellIntoInner || op is MirIntrinsic::CellPermUnshare) && n >= 1 {
+    if (op is MirIntrinsic::CellIntoInner || op is MirIntrinsic::CellPermUnshare || op is MirIntrinsic::CellPermDiscardEmpty) && n >= 1 {
         out = [];
         for o in ops { out.push(OpRole { op: clone(o), consume: true }); };
         return out;
@@ -2234,7 +2234,13 @@ fn updatePlaceErrors(
             if HashSet::contains(liveNow, &row.refLocal) && overlaps(place, &row.place) && !HashSet::contains(&anc, &row.refLocal) {
                 selfOwn = row.refLocal = root && row.mutable && containsPlace(&row.place, place);
                 viaMut = row.hasVia && mutableHolderLoan(mp, fnInfo, st1, row.via, place);
-                if !selfOwn && !viaMut {
+                viaCellGuard = false;
+                if isMutRef(localTypeOf(fnInfo, root)) && isCellOrPermOrGuardType(mp, localTypeOf(fnInfo, row.refLocal)) {
+                    for tg in targets {
+                        if tg.root = row.refLocal { viaCellGuard = true; };
+                    };
+                };
+                if !selfOwn && !viaMut && !viaCellGuard {
                     refDesc = describeLocal(fnInfo, row.refLocal);
                     how = if isReferenceLocal(fnInfo, root) || intListContains(&fnInfo.mutBorrowed, root) { "changed through another reference" } else { "changed" };
                     txt = describePlace(fnInfo, place).concat(" is borrowed by ").concat(&refDesc)
@@ -2256,7 +2262,7 @@ fn updatePlaceErrors(
                     // Writing through `&mut T` obtained from `RawCell::borrowMut` overwrites the
                     // inner `T`, not the linear `RawCell<T>` or `CellPerm<T>` wrapper itself.
                     tTyOpt = placeTypeOf(mp, fnInfo, t);
-                    cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermType(mp, &rootRefInner);
+                    cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInner);
                     if cellWrite {
                         if size(cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner)) > 0 { hitLost = true; };
                     } else {
@@ -2510,13 +2516,22 @@ fn callPreCheckErrors(
                 anc = ancestorsOrSelf(st, [l]);
                 reb = [];
                 if st.reborrowedThrough.contains(&l) { reb = clone(*st.reborrowedThrough.lookupRef(&l)); };
-                for place in argPlacesOf(st, l) {
+                lArgPlaces = argPlacesOf(st, l);
+                for place in &lArgPlaces {
                     for row in &lrows {
                         if HashSet::contains(&activeBorrowLoans, &row.refLocal) && !HashSet::contains(&anc, &row.refLocal) && !intListContains(&reb, row.refLocal) && overlaps(place, &row.place) {
-                            refDesc = describeLocal(fnInfo, row.refLocal);
-                            txt = describePlace(fnInfo, place).concat(" is borrowed by ").concat(&refDesc)
-                                .concat(", so it cannot be lent for updating to this call: the borrow ends at the last use of ").concat(&refDesc);
-                            updErrs.push(message(fnInfo, pos, &txt));
+                            viaCellGuard = false;
+                            if isMutRef(localTypeOf(fnInfo, l)) && isCellOrPermOrGuardType(mp, localTypeOf(fnInfo, row.refLocal)) {
+                                for ap in &lArgPlaces {
+                                    if ap.root = row.refLocal { viaCellGuard = true; };
+                                };
+                            };
+                            if !viaCellGuard {
+                                refDesc = describeLocal(fnInfo, row.refLocal);
+                                txt = describePlace(fnInfo, place).concat(" is borrowed by ").concat(&refDesc)
+                                    .concat(", so it cannot be lent for updating to this call: the borrow ends at the last use of ").concat(&refDesc);
+                                updErrs.push(message(fnInfo, pos, &txt));
+                            };
                         };
                     };
                 };
@@ -2784,7 +2799,10 @@ fn callPostErrors(
 
     callersHolderErrs = [];
     for bh in boundary {
-        if size(&callersHolderErrs) = 0 && callersPlace(fnInfo, cx, st, Place { root: bh.holder, steps: [] }) {
+        bhTy = localTypeOf(fnInfo, bh.holder);
+        bhInner = if isMutRef(bhTy) && size(bhTy) > 1 { sliceTokens(bhTy, 1, size(bhTy)) } else { clone(bhTy) };
+        bhIsGhostPerm = isCellOrPermType(mp, &bhInner) || wordIs(&bhInner, 0, "block") || wordIs(&bhInner, 0, "blockr");
+        if size(&callersHolderErrs) = 0 && !bhIsGhostPerm && callersPlace(fnInfo, cx, st, Place { root: bh.holder, steps: [] }) {
             heldP = incomingRoot();
             foundNonInc = false;
             for p in &bh.places {

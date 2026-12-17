@@ -69,7 +69,7 @@ impl Drop for Logged {
 **When it runs.**
 
 1. When a local that holds the value is assigned over: before the new value is stored.
-2. When the function returns, for every local that still holds one, in the reverse order of the locals (the highest local number first). Nested blocks share the function's scope, so this is the end of the function and not the end of the block. This is the order `insertOwnership` has to emit; it is ascending today, and only becomes visible once a drop has an effect.
+2. When the function or an `if`/`else`/`with` block exits, for every local bound in that scope that still holds one, in the reverse (LIFO) order of the locals (the highest local number first), so RAII guards (such as `Ref` / `RefMut`) drop before the owners they borrow.
 3. When what contains it is dropped: the `drop` of the value first, then its fields in declaration order (as Rust does), and a `Box` drops what it holds before it frees.
 4. Never on a trap. `fail` exits the process; nothing unwinds. A program that wants a file closed on every path uses a linear type (Part 2), which cannot reach the end without closing it.
 5. A value that `main` returns is dropped after it is printed.
