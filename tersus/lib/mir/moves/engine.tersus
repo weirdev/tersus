@@ -19,7 +19,7 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType,
+    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
     cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeOf, placeTypeOf, projectedPlaceType
@@ -786,18 +786,64 @@ fn accessLoanErrors(
     l: Int,
     places: &List<Place>,
     checkFwd: Bool,
-    fwdArgs: &List<List<Token>>
+    fwdArgs: &List<List<Token>>,
+    allowGhostTransfer: Bool
 ) -> List<String> ~ {
     lrows = loanRows(mp, cache, fnInfo, st);
+    lTy = localTypeOf(fnInfo, l);
+    lIsGhostPerm = allowGhostTransfer && isGhostPermType(mp, &lTy);
     out = [];
     for q in places {
         for row in &lrows {
             if HashSet::contains(liveNow, &row.refLocal) && row.refLocal != l && overlaps(q, &row.place) {
-                skip = checkFwd && forwardedOutside(fnInfo, fwdArgs, l, &row.place);
+                skip = (checkFwd && forwardedOutside(fnInfo, fwdArgs, l, &row.place))
+                    || (lIsGhostPerm && !row.mutable);
                 if !skip {
                     refDesc = describeLocal(fnInfo, row.refLocal);
                     txt = describePlace(fnInfo, q).concat(" is borrowed by ").concat(&refDesc).concat(", so it cannot be moved while that borrow is live: the borrow ends at the last use of ").concat(&refDesc);
                     out.push(message(fnInfo, pos, &txt));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+// Transfer live shared loans from moved ghost-permission operands onto `dest` so
+// pure ghost steps (Block::unshare, ghost structs, ghost fns) never drop a live
+// borrow: any subsequent freeing op (Addr::free / Addr::dropValue) still sees the loan.
+fn transferGhostPermLoans(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    liveNow: &HashSet<Int>,
+    stBefore: &MoveState,
+    stAfter: MoveState,
+    movedLocals: &List<Int>,
+    dest: Int
+) -> MoveState ~ {
+    hasAny = false;
+    for ml in movedLocals {
+        mlTy = localTypeOf(fnInfo, ml);
+        if isGhostPermType(mp, &mlTy) { hasAny = true; };
+    };
+    if !hasAny { return stAfter; };
+    lrows = loanRows(mp, cache, fnInfo, stBefore);
+    out = stAfter;
+    for ml in movedLocals {
+        mlTy = localTypeOf(fnInfo, ml);
+        if isGhostPermType(mp, &mlTy) {
+            mPlaces = placesOf(stBefore, ml);
+            for q in &mPlaces {
+                for row in &lrows {
+                    if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && row.refLocal != dest && overlaps(q, &row.place) {
+                        dp = Place { root: dest, steps: [] };
+                        curEx = if out.extraLoans.contains(&row.refLocal) { clone(*out.extraLoans.lookupRef(&row.refLocal)) } else { [] };
+                        if !placeListHas(&curEx, &dp) {
+                            curEx.push(dp);
+                            out.extraLoans.insert(row.refLocal, curEx);
+                        };
+                    };
                 };
             };
         };
@@ -863,6 +909,7 @@ fn accessStep(
     collectErrs: Bool,
     checkFwd: Bool,
     fwdArgs: &List<List<Token>>,
+    allowGhostTransfer: Bool,
     acc: StateErrs,
     item: &AccessItem
 ) -> StateErrs ~ {
@@ -890,7 +937,7 @@ fn accessStep(
         if size(&moveErrs) = 0 && sharedHeld(mp, cache, fnInfo, cx, &st, l) {
             errs.push(sharedPathError(fnInfo, pos, l, "given on"));
         };
-        loanErrs = accessLoanErrors(mp, cache, fnInfo, liveNow, pos, &st, l, &places, checkFwd, fwdArgs);
+        loanErrs = accessLoanErrors(mp, cache, fnInfo, liveNow, pos, &st, l, &places, checkFwd, fwdArgs, allowGhostTransfer);
         errs = appendErrs(errs, &loanErrs);
         rawDist = [];
         for q in &places {
@@ -2002,8 +2049,17 @@ fn assignStmt(
         sameStmt = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, "borrowed in this expression", loanPlacesOf(mp, cache, fnInfo, &st0, rvalueUseLocals(line, rvPos)), &consumedLocals, false, []));
     };
 
-    acc = StateErrs { st: st0, errs: sameStmt };
-    for a in &used { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, a); };
+    mdGhost = false;
+    if tag = "makedata" && size(line) > rvPos + 1 {
+        mdRaw = textAt(line, rvPos + 1);
+        mdBase = baseNameOf(&mdRaw);
+        mdGhost = HashSet::contains(&mp.ghostStructs, &mdBase);
+    };
+    isGhostMerge = (tag = "listop" && size(line) > rvPos + 1 && textAt(line, rvPos + 1) = "blockUnshare")
+        || mdGhost
+        || tag = "maketuple" || tag = "use" || tag = "tupleindex" || tag = "takefield" || tag = "taketupleindex";
+    acc = StateErrs { st: clone(st0), errs: sameStmt };
+    for a in &used { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], isGhostMerge, acc, a); };
     st1 = assignTakenApart(mp, fnInfo, cx, acc.st, line, rvPos);
     errs = acc.errs;
 
@@ -2218,6 +2274,9 @@ fn assignStmt(
     nextSt = MoveState {
         loans: slowLoansOut, extraLoans: slowExtrasOut, fieldLoans: slowFieldsOut,
         ..base
+    };
+    if isGhostMerge {
+        nextSt = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st0, nextSt, &consumedLocals, d);
     };
     return StateErrs { st: nextSt, errs: outErrs };
 };
@@ -2483,11 +2542,11 @@ fn updatePlace(
     acc = StateErrs { st: st0, errs: same };
     if mutation {
         rhsLive = clone(liveNow); rhsLive.insert(root);
-        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, &rhsLive, pos, collectErrs, false, [], acc, a); };
+        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, &rhsLive, pos, collectErrs, false, [], false, acc, a); };
     } else {
-        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, a); };
+        for a in &rvAcc { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], false, acc, a); };
     };
-    acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], acc, AccessItem { local: root, steps: clone(mappedSteps), consume: false });
+    acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], false, acc, AccessItem { local: root, steps: clone(mappedSteps), consume: false });
     st1 = acc.st;
     targets = assignRefTargets(fnInfo, &st1, root, &mappedSteps);
     sharedOut = clone(st1.shared);
@@ -2584,12 +2643,19 @@ fn callPreCheckErrors(
     lentPlaces = [];
     allArgLocalIds = [];
     nonBorrowedLocals = [];
-    for al in argLocals {
+    callNamePre = knownCallee(st, &call.calleeOp).unwrapOr("");
+    skipLocalCloseState = isLocalCloseCallee(mp, &callNamePre);
+    nArgs = size(argLocals);
+    for ai in 0..nArgs {
+        al = get(argLocals, ai);
         allArgLocalIds.push(al.local);
         if al.borrowed {
             for q in mayPlacesOf(st, al.local) { lentPlaces.push(clone(q)); };
         } else {
-            nonBorrowedLocals.push(al.local);
+            alTy = localTypeOf(fnInfo, al.local);
+            if !(skipLocalCloseState && ai = nArgs - 1 && isGhostPermType(mp, &alTy)) {
+                nonBorrowedLocals.push(al.local);
+            };
         };
     };
     for lp in loanPlacesOf(mp, cache, fnInfo, st, &allArgLocalIds) { lentPlaces.push(clone(lp)); };
@@ -3043,6 +3109,8 @@ fn checkCallTerminator(
         accItems.push(AccessItem { local: al.local, steps: [], consume: !al.borrowed });
     };
     callName = callName0;
+    callNameEarly = clone(callName).unwrapOr("");
+    isGhostCallee = isGhostFnName(mp, &callNameEarly);
     noBoundaryModel = modelTag = "seqPush" || modelTag = "seqSet"
         || modelTag = "seqReplace" || modelTag = "seqNew" || modelTag = "seqWithCapacity"
         || modelTag = "boxNew" || modelTag = "boxUnbox" || modelTag = "seqLen"
@@ -3058,11 +3126,11 @@ fn checkCallTerminator(
 
     isReadOutModel = modelTag = "boxUnbox" || modelTag = "seqGet" || modelTag = "seqFirst" || modelTag = "seqLast";
     isRefOutModel = modelTag = "seqGetRef" || modelTag = "seqFirstRef" || modelTag = "seqLastRef";
-    needPreSt = collectErrs || isReadOutModel || isRefOutModel;
+    needPreSt = collectErrs || isReadOutModel || isRefOutModel || isGhostCallee;
 
     if !needPreSt {
         accF = StateErrs { st: st, errs: [] };
-        for a in &accItems { accF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, accF, a); };
+        for a in &accItems { accF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, false, accF, a); };
         stPrimeF = accF.st;
         declaredF = resultFromArgs(mp, &stPrimeF, &call.calleeOp, &call.args);
         resultTypeF = localTypeOf(fnInfo, call.dest);
@@ -3104,9 +3172,8 @@ fn checkCallTerminator(
         finalStF = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFieldsF, call.dest, &resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
         return StateErrs { st: finalStF, errs: [] };
     };
-
     acc = StateErrs { st: clone(st), errs: [] };
-    for a in &accItems { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, acc, a); };
+    for a in &accItems { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, isGhostCallee, acc, a); };
     stPrime = acc.st;
 
     declared = resultFromArgs(mp, &stPrime, &call.calleeOp, &call.args);
@@ -3206,6 +3273,11 @@ fn checkCallTerminator(
             };
         };
     };
+    if isGhostCallee {
+        movedCallArgs = [];
+        for al in &argLocals { if !al.borrowed { movedCallArgs.push(al.local); }; };
+        finalSt = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st, finalSt, &movedCallArgs, call.dest);
+    };
     return StateErrs { st: finalSt, errs: outErrs };
 };
 
@@ -3222,7 +3294,7 @@ fn checkReturnTerminator(
     if !collectErrs { return StateErrs { st: st, errs: [] }; };
     acc = StateErrs { st: clone(st), errs: [] };
     if fnInfo.locals.contains(0) {
-        acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], acc, AccessItem { local: 0, steps: [], consume: true });
+        acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, acc, AccessItem { local: 0, steps: [], consume: true });
     };
     ownReturned = [];
     if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, 0)) || st.extraLoans.contains(0)) {
@@ -3267,7 +3339,7 @@ fn checkTerminator(
         if !collectErrs { return StateErrs { st: st, errs: [] }; };
         ol = operandLocalAt(term, 1);
         if (ol is Option::None) { return StateErrs { st: st, errs: [] }; };
-        res = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], StateErrs { st: clone(st), errs: [] }, AccessItem { local: (ol as Option::Some).value, steps: [], consume: false });
+        res = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, StateErrs { st: clone(st), errs: [] }, AccessItem { local: (ol as Option::Some).value, steps: [], consume: false });
         prErrs = placeReads(mp, cache, fnInfo, liveNow, pos, &st, [], [PlaceReadReq { local: (ol as Option::Some).value, steps: [], whole: true }]);
         return StateErrs { st: res.st, errs: appendErrs(res.errs, &prErrs) };
     };
