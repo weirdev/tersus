@@ -5,14 +5,15 @@ import data::codec::codec { Token, isRegionParamName, regionParamBase };
 import data::meta::meta { FnKind };
 import data::reader::reader { tokenizeMir };
 import data::validator::validator { LimitHints, ValidationOutcome };
-import mir::full::full { FullProgram, fullAt, printFull };
+import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
+import mir::full::records { envEnd };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { emitFull, outputFull };
 import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
-import mir::reachability::prune { pruneProgram };
+import mir::reachability::prune { payloadRefs, pruneProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { printProgramWithGhosts };
 
@@ -751,6 +752,84 @@ fn prewarmStdCache(tc: &Toolchain, toolBin: &String) -> Int ~ {
     return 0;
 };
 
+fn scanTokenTextStdMods(text: &String, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
+    n = size(&text.bytes);
+    if n < 6 { return 0; };
+    if text.contains("std$core$types$Slice") || text.contains("std$core$types$MutSlice") {
+        if HashSet::contains(stdMods, "slice") { out.insert("slice"); };
+    };
+    pos = 0;
+    while pos + 5 < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        found = text.findStr("std$", pos);
+        if found < 0 || found + 4 >= n { return 0; };
+        start = found + 4;
+        end = start;
+        while end < n && toInt(get(&text.bytes, end)) != 36 [{ affirm end >= start; affirm end <= n; }] shrinks n - end {
+            end = end + 1;
+        };
+        if end < n && end > start {
+            modu = strSlice(text, start, end);
+            if HashSet::contains(stdMods, &modu) { out.insert(modu); };
+        };
+        if end >= n { return 0; };
+        pos = end + 1;
+    };
+    return 0;
+};
+
+fn scanRowStdMods(row: &List<Token>, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
+    for tok in row {
+        d = scanTokenTextStdMods(&tok.text, stdMods, out);
+    };
+    return 0;
+};
+
+fn scanFnStdMods(p: &FullProgram, fun: &FullFunction, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
+    d1 = scanRowStdMods(&fun.header, stdMods, out);
+    d2 = scanRowStdMods(&fun.spec, stdMods, out);
+    for r in payloadRefs(&p.arena, integerAt(&fun.spec, 2).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
+    for r in payloadRefs(&p.arena, integerAt(&fun.spec, 4).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
+    for l in &fun.locals { d3 = scanRowStdMods(&l.tokens, stdMods, out); };
+    for lp in &fun.loops {
+        d4 = scanRowStdMods(&lp.tokens, stdMods, out);
+        for r in payloadRefs(&p.arena, integerAt(&lp.tokens, 5).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
+    };
+    for b in &fun.blocks {
+        for row in &b.lines {
+            d5 = scanRowStdMods(row, stdMods, out);
+            if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) {
+                for r in payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true) {
+                    d0 = scanTokenTextStdMods(&r, stdMods, out);
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn scanProgramStdMods(p: &FullProgram, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
+    d0 = scanFnStdMods(p, &p.entry, stdMods, out);
+    for f in &p.functions { d1 = scanFnStdMods(p, f, stdMods, out); };
+    for r in &p.types {
+        if !r.name.startsWith("std$") { d2 = scanRowStdMods(&r.tokens, stdMods, out); };
+    };
+    for r in &p.invariants {
+        if !r.name.startsWith("std$") {
+            d3 = scanRowStdMods(&r.tokens, stdMods, out);
+            for pr in payloadRefs(&p.arena, integerAt(&r.tokens, 2).unwrapOr(0), false) {
+                d4 = scanTokenTextStdMods(&pr, stdMods, out);
+            };
+        };
+    };
+    for r in &p.bounded {
+        if !r.name.startsWith("std$") && !r.name.startsWith("<std$") { d5 = scanRowStdMods(&r.tokens, stdMods, out); };
+    };
+    for r in &p.instances {
+        if !r.name.startsWith("std$") && !r.name.startsWith("<std$") { d6 = scanRowStdMods(&r.tokens, stdMods, out); };
+    };
+    return 0;
+};
+
 fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, targetPath: &String) -> String ~ {
     if !sc.ready || noPrelude { return ""; };
     if size(&targetPath.bytes) > 0 && targetPath != "-" {
@@ -838,6 +917,22 @@ fn elaborateAndLinkCached(
     };
 
     if usedCatalog && hasCompilerStd && sc.ready {
+        // When prelude was loaded, u.loweringStd already contains all 14 transitive std modules from prelude.
+        // Rebuild neededStd from `core` plus only std modules actually referenced in user/non-cached function
+        // code, proofs, and user-declared types/invariants/instances, then close transitively over std deps.
+        if HashSet::contains(&neededStd, "prelude") {
+            let stdMods: HashSet<String> = HashSet::new();
+            for ui in 0..size(&sc.units) {
+                m = get(&sc.units, ui).modu.clone();
+                if m != "prelude" { stdMods.insert(m); };
+            };
+            let trimmed: HashSet<String> = HashSet::new();
+            trimmed.insert("core");
+            if HashSet::contains(&stdMods, "word") { trimmed.insert("word"); };
+            for u in &userUnits { d = scanProgramStdMods(&u.program, &stdMods, &mut trimmed); };
+            for u in &libUnits { d = scanProgramStdMods(&u.program, &stdMods, &mut trimmed); };
+            neededStd = trimmed;
+        };
         // Close neededStd transitively over cached std module dependencies.
         changed = true;
         while changed [{ }] ~ {
@@ -916,7 +1011,8 @@ fn elaborateAndLinkCached(
     // Build pass link merge-copies request (library units first, counted by libCount)
     nStr = String::fromInt(nUnits);
     libStr = String::fromInt(libCount);
-    linkReq = "pass link\nmerge-copies ".concat(&nStr).concat(" ").concat(&libStr).concat(" record\n");
+    pruneFlag = if usedCatalog && libCount > 0 && libCount < nUnits { " prune-libs\n" } else { "\n" };
+    linkReq = "pass link\nmerge-copies ".concat(&nStr).concat(" ").concat(&libStr).concat(" record").concat(&pruneFlag);
     for i in 0..nUnits {
         if i < size(&linkUnits) && i < size(&finMirs) && i < size(&finKeys) {
             lu = get(&linkUnits, i);

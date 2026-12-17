@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::codec::codec { Token, Type, catStrings, typeAt, typeNamedKey, primitiveFromWire, primitiveName };
-import data::defs::defs { DefKind, defAt, defCanonicalName, defBaseName };
+import data::defs::defs { DefKind, defAt, defCanonicalName, defBaseName, defFnIndexMap };
 import data::meta::meta { hasMirAttr };
 import data::ast::ast { AstNode, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeKind, nodeRefs, nameValue };
@@ -141,13 +141,15 @@ struct ReachIndex {
 };
 fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
     fns = emptyIndexMap(); exactImpls = emptyListMap(); baseImpls = emptyListMap();
+    defFnIdx = defFnIndexMap(&p.defs);
     i = 0;
     for f in &p.functions {
         if size(f.header) > 1 {
             n = textAt(&f.header, 1);
             fns.insertIfAbsent(clone(n), i);
-            if f.defId >= 0 && f.defId < size(&p.defs) {
-                d = defAt(&p.defs, f.defId);
+            did = if f.defId >= 0 && f.defId < size(&p.defs) { f.defId } else { HashMap::lookup(&defFnIdx, &n, 0 - 1) };
+            if did >= 0 && did < size(&p.defs) {
+                d = defAt(&p.defs, did);
                 if d.kind = DefKind::TraitImpl && d.owner >= 0 {
                     owner = defCanonicalName(&p.defs, d.owner);
                     if size(&owner.bytes) > 0 {
@@ -686,14 +688,19 @@ fn unseenFunctions(n: Int) -> List<Bool> ~ {
     if n > 0 { for i in 0..n { out.push(false); }; };
     return out;
 };
-fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
+fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> LiveRoots ~ {
     nFns = size(&p.functions);
     nInvs = size(&p.invariants);
     nTypes = size(&p.types);
     entryFns = functionRefsWith(p, idx, &p.entry);
     for i in 0..nFns {
         fun = &get(p.functions, i);
-        if hasMirAttr(&(*fun).meta.attrs, "export") {
+        isRoot = includeExports && hasMirAttr(&(*fun).meta.attrs, "export");
+        if !isRoot && size(&(*fun).header) > 1 {
+            fname = textAt(&(*fun).header, 1);
+            if HashSet::contains(extraFnRoots, &fname) { isRoot = true; };
+        };
+        if isRoot {
             entryFns.push(i);
         };
     };
@@ -704,6 +711,8 @@ fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
     tyQ = enqueueNames(WorkQueue { seen: HashSet::new(), items: [] }, &entryTys);
     tyQ = enqueueNames(tyQ, &entryImgs);
     tyQ = enqueueNames(tyQ, &entryConsts);
+    extraTys = extraTypeRoots.elements();
+    if size(&extraTys) > 0 { tyQ = enqueueNames(tyQ, &extraTys); };
     fi = 0; ti = 0;
     more = fi < size(&fnQ.items) || ti < size(&tyQ.items);
     while more [{ affirm fi >= 0; affirm ti >= 0; affirm nFns = size(p.functions); affirm nInvs = size(p.invariants); affirm nTypes = size(p.types); }] ~ {
@@ -748,13 +757,18 @@ fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
     };
     return LiveRoots { functions: liveFunctionNames(p, &fnQ.seen), types: tyQ.seen };
 };
+fn liveRootsWith(p: &FullProgram, idx: &ReachIndex) -> LiveRoots ~ {
+    let emptyFns: HashSet<String> = HashSet::new();
+    let emptyTys: HashSet<String> = HashSet::new();
+    return liveRootsWithExtra(p, idx, &emptyFns, &emptyTys, true);
+};
 fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
     idx = buildReachIndex(p);
     return liveRootsWith(p, &idx);
 };
-fn pruneProgram(p: FullProgram) -> FullProgram ~ {
+fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> FullProgram ~ {
     idx = buildReachIndex(&p);
-    live = liveRootsWith(&p, &idx); fns = live.functions; types = live.types;
+    live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports); fns = live.functions; types = live.types;
     functions = keptFunctions(&p.functions, &fns); decls = []; invariants = [];
     for r in &p.types { if HashSet::contains(&types, &r.name) { decls.push(clone(r)); }; };
     baseTypes = HashSet::new();
@@ -766,4 +780,9 @@ fn pruneProgram(p: FullProgram) -> FullProgram ~ {
         shared.push(envTokens(&kept));
     };
     return FullProgram { shared: shared, functions: functions, types: decls, invariants: invariants, entry: scrubFunction(p.entry, &fns), ..p };
+};
+fn pruneProgram(p: FullProgram) -> FullProgram ~ {
+    let emptyFns: HashSet<String> = HashSet::new();
+    let emptyTys: HashSet<String> = HashSet::new();
+    return pruneProgramWithRoots(p, &emptyFns, &emptyTys, true);
 };
