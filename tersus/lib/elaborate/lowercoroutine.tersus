@@ -602,9 +602,10 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
 
     resumeStartB = 1 + numBlocks;
     doneB = 2 + numBlocks;
-    dispatchBodyB = 3 + numBlocks;
+    dispatchHeaderB = 3 + numBlocks;
+    dispatchBodyB = 4 + numBlocks;
     extraDisp = 0;
-    if useDispatchLoop { extraDisp = 1; };
+    if useDispatchLoop { extraDisp = 2; };
     baseAwaitB = 3 + numBlocks + extraDisp;
     baseLoopB = baseAwaitB + 6 * numAwaits;
     totalPollBlocks = baseLoopB + 3 * numLoopHeaders;
@@ -642,7 +643,10 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
     firstMissB = doneB;
     if numAwaits > 0 { firstMissB = baseAwaitB; } else if numLoopHeaders > 0 { firstMissB = baseLoopB; };
     if useDispatchLoop {
-        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: [], term: Term { k: 1, text: "const bool true", x: dispatchBodyB, y: doneB } });
+        // Keep block 0 as a single-entry preheader so MirOwnership drop-flag
+        // initializers run once on poll() entry instead of on every loop backedge.
+        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: [], term: gotoTerm(dispatchHeaderB) });
+        pollBlocks = setPollBlock(pollBlocks, dispatchHeaderB, LBlock { present: true, stmts: [], term: Term { k: 1, text: "const bool true", x: dispatchBodyB, y: doneB } });
         pollBlocks = setPollBlock(pollBlocks, dispatchBodyB, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat("copy ", intText(condL)), x: resumeStartB, y: firstMissB } });
     } else {
         pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat("copy ", intText(condL)), x: resumeStartB, y: firstMissB } });
@@ -652,12 +656,17 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
     if size(ownedParams) > 0 {
         for p in ownedParams {
             pfield = lwCat("p", intText(p));
-            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(p), " readfield copy "), lwSp(intText(curL), lwSp(quote(startVariant), quote(&pfield)))));
+            pty = localTyAt(&f.locals, p);
+            tmpP = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: pty, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpP), " readfield copy "), lwSp(intText(curL), lwSp(quote(startVariant), quote(&pfield)))));
+            rsStmts.push(ls.id);
+            ls = addRawStmt(ls, lwCat3("assign ", intText(p), lwCat(" use copy ", intText(tmpP))));
             rsStmts.push(ls.id);
         };
     };
     if size(refParams) > 0 {
-        ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+        svStart = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: "" });
+        ls = addRawStmt(ls, lwCat3("assign ", intText(svStart), lwCat(" deref copy ", intText(selfL))));
         rsStmts.push(ls.id);
         rk = 0;
         while rk < size(refParams) && rk < size(refFieldTys) [{ affirm rk >= 0; }] ~ {
@@ -665,7 +674,7 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
             rty = get(refFieldTys, rk);
             rname = localDisplayName(&f.locals, rp);
             tmpRef = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
-            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef), " readfield copy "), lwSp(intText(svStart), lwSp(quote(futName), quote(&rname)))));
             rsStmts.push(ls.id);
             ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef))));
             rsStmts.push(ls.id);
@@ -753,13 +762,21 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
         resStmts = [];
         for v in &saved {
             vfield = lwCat("l", intText(v));
-            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(v), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote(&vfield)))));
+            vty = localTyAt(&f.locals, v);
+            tmpV = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: vty, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpV), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote(&vfield)))));
+            resStmts.push(ls.id);
+            ls = addRawStmt(ls, lwCat3("assign ", intText(v), lwCat(" use copy ", intText(tmpV))));
             resStmts.push(ls.id);
         };
-        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(site.fut), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote("fut")))));
+        tmpFut = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: site.futTy, hasName: false, name: "" });
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpFut), " readfield copy "), lwSp(intText(curL), lwSp(quote(&avName), quote("fut")))));
+        resStmts.push(ls.id);
+        ls = addRawStmt(ls, lwCat3("assign ", intText(site.fut), lwCat(" use copy ", intText(tmpFut))));
         resStmts.push(ls.id);
         if size(refParams) > 0 {
-            ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+            svRes = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwCat3("assign ", intText(svRes), lwCat(" deref copy ", intText(selfL))));
             resStmts.push(ls.id);
             rk2 = 0;
             while rk2 < size(refParams) && rk2 < size(refFieldTys) [{ affirm rk2 >= 0; }] ~ {
@@ -767,7 +784,7 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
                 rty = get(refFieldTys, rk2);
                 rname = localDisplayName(&f.locals, rp);
                 tmpRef2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
-                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef2), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef2), " readfield copy "), lwSp(intText(svRes), lwSp(quote(futName), quote(&rname)))));
                 resStmts.push(ls.id);
                 ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef2))));
                 resStmts.push(ls.id);
@@ -797,7 +814,11 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
         pollBlocks = setPollBlock(pollBlocks, aftB, LBlock { present: true, stmts: aftStmts, term: Term { k: 1, text: lwCat("copy ", intText(aftCondL)), x: rdyB, y: pndB } });
 
         rdyStmts = [];
-        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(site.dest), " readfield copy "), lwSp(intText(pollResL), lwSp(quote(&innerReadyName), quote("value")))));
+        destTy = localTyAt(&f.locals, site.dest);
+        tmpDest = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: destTy, hasName: false, name: "" });
+        ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpDest), " readfield copy "), lwSp(intText(pollResL), lwSp(quote(&innerReadyName), quote("value")))));
+        rdyStmts.push(ls.id);
+        ls = addRawStmt(ls, lwCat3("assign ", intText(site.dest), lwCat(" use copy ", intText(tmpDest))));
         rdyStmts.push(ls.id);
         rdyTarget = ca.nextBlock + 1;
         if intAt(&blockToLoop, ca.nextBlock) >= 0 { rdyTarget = baseLoopB + 3 * intAt(&blockToLoop, ca.nextBlock) + 2; };
@@ -839,11 +860,16 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
         resLStmts = [];
         for v in &savedL {
             vfield = lwCat("l", intText(v));
-            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(v), " readfield copy "), lwSp(intText(curL), lwSp(quote(&lpName), quote(&vfield)))));
+            vtyL = localTyAt(&f.locals, v);
+            tmpVL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: vtyL, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpVL), " readfield copy "), lwSp(intText(curL), lwSp(quote(&lpName), quote(&vfield)))));
+            resLStmts.push(ls.id);
+            ls = addRawStmt(ls, lwCat3("assign ", intText(v), lwCat(" use copy ", intText(tmpVL))));
             resLStmts.push(ls.id);
         };
         if size(refParams) > 0 {
-            ls = addRawStmt(ls, lwCat3("assign ", intText(selfValL), lwCat(" deref copy ", intText(selfL))));
+            svLoop = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: "" });
+            ls = addRawStmt(ls, lwCat3("assign ", intText(svLoop), lwCat(" deref copy ", intText(selfL))));
             resLStmts.push(ls.id);
             rk3 = 0;
             while rk3 < size(refParams) && rk3 < size(refFieldTys) [{ affirm rk3 >= 0; }] ~ {
@@ -851,7 +877,7 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
                 rty = get(refFieldTys, rk3);
                 rname = localDisplayName(&f.locals, rp);
                 tmpRef3 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: "" });
-                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef3), " readfield copy "), lwSp(intText(selfValL), lwSp(quote(futName), quote(&rname)))));
+                ls = addRawStmt(ls, lwSp(lwCat3("assign ", intText(tmpRef3), " readfield copy "), lwSp(intText(svLoop), lwSp(quote(futName), quote(&rname)))));
                 resLStmts.push(ls.id);
                 ls = addRawStmt(ls, lwCat3("assign ", intText(rp), lwCat(" deref copy ", intText(tmpRef3))));
                 resLStmts.push(ls.id);
@@ -871,7 +897,7 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
         trampStmts.push(ls.id);
         ls = addRawStmt(ls, lwSp(lwSp(lwCat3("assignref ", intText(selfL), " 1 field "), lwSp(quote(futName), quote("state"))), lwCat("use copy ", intText(trampL))));
         trampStmts.push(ls.id);
-        pollBlocks = setPollBlock(pollBlocks, trampLB, LBlock { present: true, stmts: trampStmts, term: gotoTerm(0) });
+        pollBlocks = setPollBlock(pollBlocks, trampLB, LBlock { present: true, stmts: trampStmts, term: gotoTerm(dispatchHeaderB) });
     };
 
     pollLoops = [];
@@ -881,7 +907,7 @@ fn coroEmitPoll(ls: LowSt, futureProto: &String, futName: &String, stateName: &S
         dispInv = ls.id;
         ls = mayDivergePayload(ls);
         dispTerm = ls.id;
-        pollLoops.push(LoopRec { header: 0, body: dispatchBodyB, inv: dispInv, term: dispTerm, env: f.env });
+        pollLoops.push(LoopRec { header: dispatchHeaderB, body: dispatchBodyB, inv: dispInv, term: dispTerm, env: f.env });
         if pollTerm < 0 { pollTerm = dispTerm; };
     } else {
         for lp in &f.loops {

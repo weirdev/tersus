@@ -1,4 +1,8 @@
-import compiler::os { DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName, isDir, isFile, joinPath, listDirectory, normalizePath, readFdAll, readFileAll, sortStrings };
+import compiler::os {
+    DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName,
+    isDir, isFileAsync, joinPath, listDirectoryAsync, normalizePath, readFdAll,
+    readFileAllAsync, sortStrings
+};
 
 struct PkgRoot { pub name: String, pub path: String };
 impl Clone for PkgRoot { };
@@ -83,42 +87,64 @@ fn validUtf8(s: &String) -> Bool ~ {
 struct TreeAccum { pub ok: Bool, pub error: String, pub dirs: HashMap<String, DirNode>, pub files: HashMap<String, String> };
 impl Clone for TreeAccum { };
 
-fn collectTersusTree(acc: TreeAccum, realDir: &String, logicalDir: &String, depth: Int) -> TreeAccum
-[{ affirm depth >= 0; }] [{ }] ~ {
-    if !acc.ok { return acc; };
-    listing = listDirectory(realDir);
-    if !listing.ok {
-        return TreeAccum { ok: false, error: "could not list directory: ".concat(realDir), ..acc };
-    };
-    let tersusFiles: List<String> = [];
-    for f in &listing.files {
-        if f.endsWith(".tersus") {
-            tersusFiles.push(f.clone());
-            fp = joinPath(realDir, f);
-            rd = readFileAll(&fp);
-            if !rd.ok {
-                return TreeAccum { ok: false, error: "could not read source file: ".concat(&fp), ..acc };
+struct TreeWorkItem { pub realDir: String, pub logicalDir: String, pub depth: Int };
+impl Clone for TreeWorkItem { };
+
+async fn collectTersusTree(acc0: TreeAccum, realDir0: String, logicalDir0: String, depth0: Int) -> TreeAccum ~ {
+    acc = acc0;
+    if !acc.ok || depth0 < 0 { return acc; };
+    let stack: List<TreeWorkItem> = [TreeWorkItem { realDir: realDir0, logicalDir: logicalDir0, depth: depth0 }];
+    while size(&stack) > 0 ~ {
+        sLen = size(&stack);
+        if sLen > 0 {
+            item = clone(get(&stack, sLen - 1));
+            dPop = stack.pop();
+            listing = await listDirectoryAsync(clone(item.realDir));
+            if !listing.ok {
+                return TreeAccum { ok: false, error: "could not list directory: ".concat(&item.realDir), ..acc };
             };
-            if !validUtf8(&rd.value) {
-                return TreeAccum { ok: false, error: "invalid UTF-8 in source file: ".concat(&fp), ..acc };
+            let tersusFiles: List<String> = [];
+            nf = size(&listing.files);
+            fi = 0;
+            while fi < nf ~ {
+                if fi >= 0 && fi < size(&listing.files) {
+                    f = clone(get(&listing.files, fi));
+                    if f.endsWith(".tersus") {
+                        tersusFiles.push(clone(f));
+                        fp = joinPath(&item.realDir, &f);
+                        rd = await readFileAllAsync(clone(fp));
+                        if !rd.ok {
+                            return TreeAccum { ok: false, error: "could not read source file: ".concat(&fp), ..acc };
+                        };
+                        if !validUtf8(&rd.value) {
+                            return TreeAccum { ok: false, error: "invalid UTF-8 in source file: ".concat(&fp), ..acc };
+                        };
+                        acc.files.insert(joinPath(&item.logicalDir, &f), rd.value);
+                    };
+                };
+                fi = fi + 1;
             };
-            acc.files.insert(joinPath(logicalDir, f), rd.value);
+            let keptSubdirs: List<String> = [];
+            if item.depth > 0 {
+                nd = size(&listing.dirs);
+                di = 0;
+                while di < nd ~ {
+                    if di >= 0 && di < size(&listing.dirs) {
+                        sub = clone(get(&listing.dirs, di));
+                        if !sub.startsWith(".") {
+                            keptSubdirs.push(clone(sub));
+                            subReal = joinPath(&item.realDir, &sub);
+                            subLog = joinPath(&item.logicalDir, &sub);
+                            stack.push(TreeWorkItem { realDir: subReal, logicalDir: subLog, depth: item.depth - 1 });
+                        };
+                    };
+                    di = di + 1;
+                };
+            };
+            node = DirNode { subdirs: keptSubdirs, files: tersusFiles };
+            acc.dirs.insert(clone(item.logicalDir), node);
         };
     };
-    let keptSubdirs: List<String> = [];
-    if depth > 0 {
-        for sub in &listing.dirs {
-            if !sub.startsWith(".") {
-                keptSubdirs.push(sub.clone());
-                subReal = joinPath(realDir, sub);
-                subLog = joinPath(logicalDir, sub);
-                acc = collectTersusTree(acc, &subReal, &subLog, depth - 1);
-                if !acc.ok { return acc; };
-            };
-        };
-    };
-    node = DirNode { subdirs: keptSubdirs, files: tersusFiles };
-    acc.dirs.insert(logicalDir.clone(), node);
     return acc;
 };
 
@@ -142,12 +168,12 @@ fn addAncestorDirs(acc: TreeAccum, path: &String) -> TreeAccum ~ {
     return acc;
 };
 
-fn findPackageRoot(startDir: &String) -> MaybeString ~ {
-    cur = normalizePath(startDir);
+async fn findPackageRoot(startDir: String) -> MaybeString ~ {
+    cur = normalizePath(&startDir);
     steps = 0;
-    while steps < 32 [{ affirm steps >= 0; affirm steps <= 32; }] shrinks 32 - steps {
+    while steps < 32 ~ {
         marker = joinPath(&cur, "package.tersus");
-        if isFile(&marker) {
+        if await isFileAsync(marker) {
             return MaybeString { ok: true, value: cur };
         };
         parent = dirName(&cur);
@@ -254,11 +280,12 @@ struct StdSnapshot {
     pub dirs: HashMap<String, DirNode>,
     pub files: HashMap<String, String>
 };
+impl Clone for StdSnapshot { };
 
-fn buildStdSnapshot(stdRoot: &String) -> StdSnapshot ~ {
-    stdAbs = absPath(stdRoot);
+async fn buildStdSnapshot(stdRoot: String) -> StdSnapshot ~ {
+    stdAbs = absPath(&stdRoot);
     acc = TreeAccum { ok: true, error: "", dirs: HashMap::new(), files: HashMap::new() };
-    acc = mountStd(acc, &stdAbs);
+    acc = await mountStd(acc, clone(stdAbs));
     return StdSnapshot { ok: acc.ok, error: acc.error, stdAbs: stdAbs, dirs: acc.dirs, files: acc.files };
 };
 
@@ -266,9 +293,8 @@ fn emptyStdSnapshot() -> StdSnapshot ~ {
     return StdSnapshot { ok: false, error: "", stdAbs: "", dirs: HashMap::new(), files: HashMap::new() };
 };
 
-fn mountStd(acc: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
-    acc = collectTersusTree(acc, stdRoot, "<std>", 4);
-    if !acc.ok { return acc; };
+fn mirrorStdEntries(acc0: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
+    acc = acc0;
     stdTag = "<std>";
     tagLen = size(&stdTag.bytes);
     let dirEntries = acc.dirs.entries();
@@ -292,51 +318,74 @@ fn mountStd(acc: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
     return acc;
 };
 
-fn captureSourceTextWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, sourceText: &String) -> CaptureOut ~ {
+async fn mountStd(acc0: TreeAccum, stdRoot: String) -> TreeAccum ~ {
+    acc = await collectTersusTree(acc0, clone(stdRoot), "<std>", 4);
+    if !acc.ok { return acc; };
+    return mirrorStdEntries(acc, &stdRoot);
+};
+
+fn captureSourceTextFromSnap(opts: &CaptureOpts, stdSnap: &StdSnapshot, sourceText: &String) -> CaptureOut ~ {
     if !validUtf8(sourceText) {
+        return captureErr("invalid UTF-8 in source input");
+    };
+    let cKeys: List<String> = [stdSnap.stdAbs.clone(), "<std>"];
+    let cVals: List<String> = ["<std>", "<std>"];
+    let files = stdSnap.files.clone();
+    files.insert("<source>", sourceText.clone());
+    return serializeRequest(opts, true, "<source>", true, &cKeys, &cVals, &stdSnap.dirs, &files);
+};
+
+async fn captureSourceTextWithStd(opts: CaptureOpts, stdSnap: StdSnapshot, sourceText: String) -> CaptureOut ~ {
+    if !validUtf8(&sourceText) {
         return captureErr("invalid UTF-8 in source input");
     };
     stdAbs = if stdSnap.ok { stdSnap.stdAbs.clone() } else { absPath(&opts.stdRoot) };
     acc = if stdSnap.ok {
         TreeAccum { ok: true, error: "", dirs: stdSnap.dirs.clone(), files: stdSnap.files.clone() }
     } else {
-        mountStd(TreeAccum { ok: true, error: "", dirs: HashMap::new(), files: HashMap::new() }, &stdAbs)
+        await mountStd(TreeAccum { ok: true, error: "", dirs: HashMap::new(), files: HashMap::new() }, clone(stdAbs))
     };
     if !acc.ok { return captureErr(acc.error); };
 
     let cKeys: List<String> = [stdAbs.clone(), "<std>"];
     let cVals: List<String> = ["<std>", "<std>"];
-    for r in &opts.pkgRoots {
-        rAbs = absPath(&r.path);
-        acc = collectTersusTree(acc, &rAbs, &rAbs, 3);
-        if !acc.ok { return captureErr(acc.error); };
-        cKeys.push(rAbs.clone());
-        cVals.push(rAbs);
+    nr = size(&opts.pkgRoots);
+    ri = 0;
+    while ri < nr ~ {
+        if ri >= 0 && ri < size(&opts.pkgRoots) {
+            rItem = get(&opts.pkgRoots, ri);
+            rAbs = absPath(&rItem.path);
+            acc = await collectTersusTree(acc, clone(rAbs), clone(rAbs), 3);
+            if !acc.ok { return captureErr(acc.error); };
+            cKeys.push(rAbs.clone());
+            cVals.push(rAbs);
+        };
+        ri = ri + 1;
     };
 
-    acc.files.insert("<source>", sourceText.clone());
-    return serializeRequest(opts, true, "<source>", true, &cKeys, &cVals, &acc.dirs, &acc.files);
+    acc.files.insert("<source>", sourceText);
+    return serializeRequest(&opts, true, "<source>", true, &cKeys, &cVals, &acc.dirs, &acc.files);
 };
 
-fn captureSourceText(opts: &CaptureOpts, sourceText: &String) -> CaptureOut ~ {
+async fn captureSourceText(opts: CaptureOpts, sourceText: String) -> CaptureOut ~ {
     empty = emptyStdSnapshot();
-    return captureSourceTextWithStd(opts, &empty, sourceText);
+    return await captureSourceTextWithStd(opts, empty, sourceText);
 };
 
-fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: &String) -> CaptureOut ~ {
-    entryAbs = absPath(rawEntry);
-    if !isFile(&entryAbs) {
-        return captureErr("could not open file: ".concat(rawEntry));
+async fn captureFileEntryWithStd(opts: CaptureOpts, stdSnap: StdSnapshot, rawEntry: String) -> CaptureOut ~ {
+    entryAbs = absPath(&rawEntry);
+    if !(await isFileAsync(clone(entryAbs))) {
+        return captureErr("could not open file: ".concat(&rawEntry));
     };
     stdAbs = if stdSnap.ok { stdSnap.stdAbs.clone() } else { absPath(&opts.stdRoot) };
     entryDir = dirName(&entryAbs);
-    pkgRoot = findPackageRoot(&entryDir);
+    pkgRoot = await findPackageRoot(clone(entryDir));
     hasUserStd = false;
     if pkgRoot.ok {
         parentDir0 = dirName(&pkgRoot.value);
         userStdDir = joinPath(&parentDir0, "std");
         userStdMarker = joinPath(&userStdDir, "package.tersus");
-        if userStdDir != stdAbs && isFile(&userStdMarker) {
+        if userStdDir != stdAbs && (await isFileAsync(userStdMarker)) {
             hasUserStd = true;
         };
     };
@@ -348,7 +397,7 @@ fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: 
         acc = if stdSnap.ok {
             TreeAccum { ok: true, error: "", dirs: stdSnap.dirs.clone(), files: stdSnap.files.clone() }
         } else {
-            mountStd(acc, &stdAbs)
+            await mountStd(acc, clone(stdAbs))
         };
         if !acc.ok { return captureErr(acc.error); };
         cKeys.push(stdAbs.clone()); cKeys.push("<std>");
@@ -358,32 +407,37 @@ fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: 
     };
 
     if pkgRoot.ok {
-        acc = collectTersusTree(acc, &pkgRoot.value, &pkgRoot.value, 3);
+        acc = await collectTersusTree(acc, clone(pkgRoot.value), clone(pkgRoot.value), 3);
         if !acc.ok { return captureErr(acc.error); };
         cKeys.push(pkgRoot.value.clone());
         cVals.push(pkgRoot.value.clone());
-        // Discover sibling packages beside pkgRoot (matching Modules.hs sibling package resolution).
         parentDir = dirName(&pkgRoot.value);
-        sibs = listDirectory(&parentDir);
+        sibs = await listDirectoryAsync(clone(parentDir));
         if sibs.ok {
             let sibNames: List<String> = [];
-            for sd in &sibs.dirs {
-                sibPath = joinPath(&parentDir, sd);
-                sibMarker = joinPath(&sibPath, "package.tersus");
-                if isFile(&sibMarker) {
-                    sibNames.push(sd.clone());
-                    if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
-                        acc = collectTersusTree(acc, &sibPath, &sibPath, 3);
-                        if !acc.ok { return captureErr(acc.error); };
-                        cKeys.push(sibPath.clone());
-                        cVals.push(sibPath);
+            ns = size(&sibs.dirs);
+            si = 0;
+            while si < ns ~ {
+                if si >= 0 && si < size(&sibs.dirs) {
+                    sd = clone(get(&sibs.dirs, si));
+                    sibPath = joinPath(&parentDir, &sd);
+                    sibMarker = joinPath(&sibPath, "package.tersus");
+                    if await isFileAsync(sibMarker) {
+                        sibNames.push(clone(sd));
+                        if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
+                            acc = await collectTersusTree(acc, clone(sibPath), clone(sibPath), 3);
+                            if !acc.ok { return captureErr(acc.error); };
+                            cKeys.push(sibPath.clone());
+                            cVals.push(sibPath);
+                        };
                     };
                 };
+                si = si + 1;
             };
             acc.dirs.insert(parentDir.clone(), DirNode { subdirs: sibNames, files: [] });
         };
     } else {
-        rd = readFileAll(&entryAbs);
+        rd = await readFileAllAsync(clone(entryAbs));
         if !rd.ok { return captureErr("could not read file: ".concat(&entryAbs)); };
         if !validUtf8(&rd.value) { return captureErr("invalid UTF-8 in file: ".concat(&entryAbs)); };
         acc.files.insert(entryAbs.clone(), rd.value);
@@ -392,24 +446,30 @@ fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: 
         cVals.push(entryDir.clone());
     };
 
-    for r in &opts.pkgRoots {
-        rAbs = absPath(&r.path);
-        acc = collectTersusTree(acc, &rAbs, &rAbs, 3);
-        if !acc.ok { return captureErr(acc.error); };
-        cKeys.push(rAbs.clone());
-        cVals.push(rAbs);
+    nr = size(&opts.pkgRoots);
+    ri = 0;
+    while ri < nr ~ {
+        if ri >= 0 && ri < size(&opts.pkgRoots) {
+            rItem = get(&opts.pkgRoots, ri);
+            rAbs = absPath(&rItem.path);
+            acc = await collectTersusTree(acc, clone(rAbs), clone(rAbs), 3);
+            if !acc.ok { return captureErr(acc.error); };
+            cKeys.push(rAbs.clone());
+            cVals.push(rAbs);
+        };
+        ri = ri + 1;
     };
 
-    return serializeRequest(opts, !hasUserStd, &entryAbs, false, &cKeys, &cVals, &acc.dirs, &acc.files);
+    return serializeRequest(&opts, !hasUserStd, &entryAbs, false, &cKeys, &cVals, &acc.dirs, &acc.files);
 };
 
-fn captureFileEntry(opts: &CaptureOpts, rawEntry: &String) -> CaptureOut ~ {
+async fn captureFileEntry(opts: CaptureOpts, rawEntry: String) -> CaptureOut ~ {
     empty = emptyStdSnapshot();
-    return captureFileEntryWithStd(opts, &empty, rawEntry);
+    return await captureFileEntryWithStd(opts, empty, rawEntry);
 };
 
-fn captureStdin(opts: &CaptureOpts) -> CaptureOut ~ {
+async fn captureStdin(opts: CaptureOpts) -> CaptureOut ~ {
     rd = readFdAll(0, 16777216);
     if !rd.ok { return captureErr("could not read source from standard input"); };
-    return captureSourceText(opts, &rd.value);
+    return await captureSourceText(opts, rd.value);
 };
