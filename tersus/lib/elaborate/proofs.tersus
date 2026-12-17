@@ -9,7 +9,7 @@ import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { callOf };
 import elaborate::state { isPrimitiveTypeName, intKindOfTy, isPureIntrinsicKey, stubTraitParameter, forwardInProofText, intText, St, TE, Ty, addTy, argAt, arrayTy, beginTry, builtinKindAt, endTry, expect, fail, firstText, freshVar, indexIn, instanceName, kindOf, listTy, namedTy, normalizeTy, notModelled, nth, parameterOwner, render, simpleTy, sizeConst, tyAt, typeError, undoTry, zonk, builtinValueAt , protocolIs, protocolName };
-import elaborate::traits { bareRelValue, emptyTemplate, implFunctionName, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, secondTextOr, templateCall, traitFnName, traitFnOf };
+import elaborate::traits { bareRelValue, emptyTemplate, implFunctionName, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
 
 fn proofOf(st: &St, p: Int) -> AstProof ~ {
     node = nodeIn(&st.nodes, p);
@@ -778,9 +778,13 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
                 at = unrefOf(&st, st.ty);
                 st = zonk(st, nth(&argTys, 1));
                 bt = unrefOf(&st, st.ty);
-                if primitiveEq(&st, at) && primitiveEq(&st, bt) {
-                    st = expect(st, "argument 2 of Eq::eq", at, bt);
-                    if st.status != 0 { return st; };
+                st = expect(st, "argument 2 of Eq::eq", at, bt);
+                if st.status != 0 { return st; };
+                st = zonk(st, at);
+                t = st.ty;
+                st = satisfiesExactEq(st, t);
+                if st.status != 0 { return st; };
+                if st.ok {
                     st = bareRelValue(st, "Rel 0");
                     if st.status != 0 { return st; };
                     st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
@@ -919,14 +923,114 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
     return St { ty: t, ..st };
 };
 
+fn inferProofEquality(st: St, funct: Int, negated: Bool, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
+    st = zonk(st, nth(argTys, 0));
+    if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; st = zonk(st, st.ty); };
+    t0 = st.ty;
+    st = zonk(st, nth(argTys, 1));
+    if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; st = zonk(st, st.ty); };
+    t1 = st.ty;
+    x0 = tyAt(&st, t0);
+    x1 = tyAt(&st, t1);
+    if intKindOfTy(&x0) is Option::Some && intKindOfTy(&x1) is Option::Some {
+        st = emitFApp(st, funct, argNodes);
+        relNode = st.nid;
+        st = simpleTy(st, 2);
+        return St { nid: relNode, ..st };
+    };
+    at = unrefOf(&st, t0);
+    bt = unrefOf(&st, t1);
+    st = expect(st, "argument 2 of the comparison", at, bt);
+    if st.status != 0 { return st; };
+    st = zonk(st, at);
+    if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; st = zonk(st, st.ty); };
+    t = st.ty;
+    n0 = nth(argNodes, 0);
+    n1 = nth(argNodes, 1);
+    unboxing = true;
+    while unboxing [{ }] ~ {
+        unboxing = false;
+        if isBoxTy(st, t) {
+            inner = argAt(st, t, 0);
+            ix = tyAt(st, inner);
+            if !(ix.kind = 6 && kindOf(st, nth(&ix.args, 1)) = 21) {
+                st = derefStepProof(st, t, n0);
+                if st.status != 0 { return st; };
+                if st.ok {
+                    n0 = st.nid;
+                    st = derefStepProof(st, t, n1);
+                    if st.status != 0 { return st; };
+                    if st.ok {
+                        n1 = st.nid;
+                        st = zonk(st, inner);
+                        t = st.ty;
+                        unboxing = true;
+                    };
+                };
+            };
+        };
+    };
+    compared = [t];
+    st = comparingProof(st, funct, &compared);
+    if st.status != 0 { return st; };
+    st = satisfiesExactEq(st, t);
+    if st.status != 0 { return st; };
+    if st.ok {
+        pairNodes = [n0, n1];
+        st = emitFApp(st, funct, &pairNodes);
+        relNode = st.nid;
+        st = simpleTy(st, 2);
+        return St { nid: relNode, ..st };
+    };
+    eqProto = protocolName(&st, "Eq");
+    if size(&eqProto.bytes) = 0 || !HashSet::contains(&st.traits, &eqProto) {
+        return typeError(st, catStrings(render(&st, t), " is compared with = in a proof, which needs Eq (or use === for value identity)"));
+    };
+    st = traitArguments(st, "Eq", t);
+    if st.status != 0 { return st; };
+    if !st.ok {
+        tx = tyAt(&st, t);
+        if tx.kind = 12 {
+            return typeError(st, catStrings(catStrings(clone(tx.name), " is compared with = in a proof, which needs it to implement Eq: bound it as <"), catStrings(clone(tx.name), ": Eq>, or use === for value identity")));
+        };
+        return typeError(st, catStrings(render(&st, t), " is compared with = in a proof, which needs it to implement Eq (or use === for value identity)"));
+    };
+    st = traitOwner(st, "eq", t);
+    if st.status != 0 { return st; };
+    owner = firstText(&st.names);
+    pairTys = [t, t];
+    pairNodes = [n0, n1];
+    st = ghostCall(st, 0 - 1, implFunctionName(&owner, &eqProto, "eq"), &pairTys, &pairNodes);
+    if st.status != 0 || !negated { return st; };
+    eqNode = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: false } });
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    falseNode = st.nid;
+    st = bareRelValue(st, "Rel 0");
+    if st.status != 0 { return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    relHead = st.nid;
+    relArgs = [eqNode, falseNode];
+    st = emitFApp(st, relHead, &relArgs);
+    relNode = st.nid;
+    st = simpleTy(st, 2);
+    return St { nid: relNode, ..st };
+};
+
 fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
+    b = proofBuiltin(st, funct);
+    if b >= 0 && size(argTys) = 2 {
+        bkey = builtinKey(st, b);
+        if bkey = "Rel 0" || bkey = "Rel 1" {
+            return inferProofEquality(st, funct, bkey = "Rel 1", argTys, argNodes);
+        };
+    };
     st = inferProof(st, funct);
     if st.status != 0 { return st; };
     ft = st.ty;
     st = checkProofBuiltinCall(st, funct, ft, argTys);
     if st.status != 0 { return st; };
     t = st.ty;
-    b = proofBuiltin(st, funct);
     if b >= 0 && builtinKey(st, b) = "Not" && size(argNodes) = 1 {
         st = emit(st, AstNode::Value { value: AstValue::VBool { b: false } });
         st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
@@ -958,7 +1062,7 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
         if isBoxTy(st, t) && kindOf(st, nth(&x.args, 0)) = 6 { return arrayCall(st, &key, "call", true, argAt(st, nth(&x.args, 0), 1), ats); };
         return checkCall(st, "call", ft, ats);
     };
-    if size(ats) = 2 && (key = "Plus" || key = "Minus" || key = "Times" || key = "Div" || key = "Mod" || key = "Rel 0" || key = "Rel 1" || key = "Rel 2" || key = "Rel 3" || key = "Rel 4" || key = "Rel 5") {
+    if size(ats) = 2 && (key = "Plus" || key = "Minus" || key = "Times" || key = "Div" || key = "Mod" || key = "Rel 0" || key = "Rel 1" || key = "Rel 2" || key = "Rel 3" || key = "Rel 4" || key = "Rel 5" || key = "Rel 6" || key = "Rel 7") {
         st = zonk(st, nth(ats, 0));
         if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; st = zonk(st, st.ty); };
         t0 = st.ty;
@@ -966,7 +1070,7 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
         if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; st = zonk(st, st.ty); };
         t1 = st.ty;
         x0 = tyAt(&st, t0); x1 = tyAt(&st, t1);
-        isRelEq = key = "Rel 0" || key = "Rel 1";
+        isRelEq = key = "Rel 0" || key = "Rel 1" || key = "Rel 6" || key = "Rel 7";
         isRelOrd = key = "Rel 2" || key = "Rel 3" || key = "Rel 4" || key = "Rel 5";
         ok0 = intKindOfTy(&x0) is Option::Some || x0.kind = 15 || x0.kind = 12;
         ok1 = intKindOfTy(&x1) is Option::Some || x1.kind = 15 || x1.kind = 12;

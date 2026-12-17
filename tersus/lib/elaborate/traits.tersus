@@ -6,7 +6,7 @@ import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinVa
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
-import elaborate::derive { ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
+import elaborate::derive { DeriveShape, ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, deriveEqFnWith, resolveDeriveShape };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, ensureInstance, hasFunction, holdsGhost, isBoxTy, isListTy, tupleType, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads };
@@ -16,7 +16,7 @@ import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::calls { BoundCallInfo };
-import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundMethodWhere, BoundedParts, ConstEq, ConstInfo, DeclAttr, Defined, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noConstInfo, noGeneric, normalizeSize, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
+import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundMethodWhere, BoundedParts, ConstEq, ConstInfo, DeclAttr, Defined, EqImplBody, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noConstInfo, noGeneric, normalizeSize, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
@@ -306,6 +306,9 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     wasPredeclared = HashSet::contains(&st.predeclared, &name);
     if wasPredeclared { st.predeclared.remove(&name); };
     if HashMap::contains(&st.types, &name) || (HashSet::contains(&st.traits, &name) && !wasPredeclared) { return typeError(st, catStrings(clone(name), " is already defined")); };
+    if protocolIs(&st, "ExactEq", &name) && (size(&fns) > 0 || size(&items) > 0) {
+        return typeError(st, "@lang(\"exact_eq\") trait must be a marker trait with no methods or associated items");
+    };
     for sup in &supers {
         let seenCycle: HashSet<String> = HashSet::new();
         if sup.name = name || hasSuperCycle(&st.nodes, &st.traitSupers, &st.traitWhere, &name, &sup.name, &seenCycle) {
@@ -4530,8 +4533,136 @@ fn checkBoundMethodWhere(st: St, name: &String, bmw: &BoundMethodWhere, mArgTys:
     return st;
 };
 
+fn isLangEqCallName(st: &St, name: &String) -> Bool ~ {
+    eqTrait = protocolName(st, "Eq");
+    if size(eqTrait.bytes) = 0 { return false; };
+    suffix = catStrings(catStrings(" as ", &eqTrait), ">::eq");
+    return size(name.bytes) >= size(suffix.bytes) && name.slice(size(name.bytes) - size(suffix.bytes), size(name.bytes)) = suffix;
+};
+
+fn proofIsEqRel(st: &St, f: Int) -> Bool ~ {
+    n = nodeIn(&st.nodes, f);
+    if !(n is AstNode::Proof) { return false; };
+    pr = (n as AstNode::Proof).value;
+    if !(pr is AstProof::CTerm) { return false; };
+    b = builtinOfValue(st, (pr as AstProof::CTerm).v);
+    if b < 0 { return false; };
+    k = builtinKey(st, b);
+    return k = "Rel 0" || k = "Rel 6";
+};
+
+fn proofIsIdentityRel(st: &St, f: Int) -> Bool ~ {
+    n = nodeIn(&st.nodes, f);
+    if !(n is AstNode::Proof) { return false; };
+    pr = (n as AstNode::Proof).value;
+    if !(pr is AstProof::CTerm) { return false; };
+    b = builtinOfValue(st, (pr as AstProof::CTerm).v);
+    if b < 0 { return false; };
+    return builtinKey(st, b) = "Rel 6";
+};
+
+fn proofIsIdentName(st: &St, p: Int, target: &String) -> Bool ~ {
+    n = nodeIn(&st.nodes, p);
+    if !(n is AstNode::Proof) { return false; };
+    pr = (n as AstNode::Proof).value;
+    if !(pr is AstProof::ATerm) { return false; };
+    return nameText(&st.nodes, (pr as AstProof::ATerm).n) = clone(target);
+};
+
+fn proofIsPairEq(st: &St, p: Int, p0: &String, p1: &String) -> Bool ~ {
+    n = nodeIn(&st.nodes, p);
+    if !(n is AstNode::Proof) { return false; };
+    pr = (n as AstNode::Proof).value;
+    if !(pr is AstProof::FApp) { return false; };
+    fa = pr as AstProof::FApp;
+    if !proofIsIdentityRel(st, fa.f) { return false; };
+    xs = listItems(&st.nodes, fa.xs);
+    if size(&xs) != 2 { return false; };
+    a = nth(&xs, 0);
+    b = nth(&xs, 1);
+    return (proofIsIdentName(st, a, p0) && proofIsIdentName(st, b, p1))
+        || (proofIsIdentName(st, a, p1) && proofIsIdentName(st, b, p0));
+};
+
+fn outsDeclaresIdentity(st: &St, outsNode: Int, p0: &String, p1: &String) -> Bool ~ {
+    if outsNode < 0 { return false; };
+    for vid in listItems(&st.nodes, outsNode) {
+        vn = nodeIn(&st.nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::AssignProofVar || vv is AstValidation::Assume { return false; };
+            if vv is AstValidation::ProofAssert {
+                p = (vv as AstValidation::ProofAssert).p;
+                pn = nodeIn(&st.nodes, p);
+                if pn is AstNode::Proof {
+                    pr = (pn as AstNode::Proof).value;
+                    if pr is AstProof::FApp {
+                        fa = pr as AstProof::FApp;
+                        if proofIsEqRel(st, fa.f) {
+                            xs = listItems(&st.nodes, fa.xs);
+                            if size(&xs) = 2 {
+                                lhs = nth(&xs, 0);
+                                rhs = nth(&xs, 1);
+                                if (proofIsIdentName(st, lhs, "return") && proofIsPairEq(st, rhs, p0, p1))
+                                    || (proofIsIdentName(st, rhs, "return") && proofIsPairEq(st, lhs, p0, p1)) {
+                                    return true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn eqTraitDeclaresIdentity(st: &St) -> Bool ~ {
+    eqProto = protocolName(st, "Eq");
+    if size(&eqProto.bytes) = 0 || !HashMap::contains(&st.traitFns, &eqProto) { return false; };
+    for fid in HashMap::lookup(&st.traitFns, &eqProto, []) {
+        tf = traitFnOf(st, fid);
+        if nameText(&st.nodes, tf.n) = "eq" {
+            if tf.ins >= 0 && size(listItems(&st.nodes, tf.ins)) > 0 { return false; };
+            pnames = namesText(&st.nodes, tf.ps);
+            p0 = if size(&pnames) >= 1 { clone(get(&pnames, 0)) } else { "self" };
+            p1 = if size(&pnames) >= 2 { clone(get(&pnames, 1)) } else { "other" };
+            return outsDeclaresIdentity(st, tf.outs, &p0, &p1);
+        };
+    };
+    return false;
+};
+
+fn satisfiesExactEq(st: St, t0: Int) -> St ~ {
+    st = zonk(st, t0);
+    t = unrefOf(st, st.ty);
+    if primitiveEq(st, t) { return St { ok: true, ..st }; };
+    exactProto = protocolName(&st, "ExactEq");
+    if size(&exactProto.bytes) > 0 && HashSet::contains(&st.traits, &exactProto) {
+        return traitArguments(st, exactProto, t);
+    };
+    if !eqTraitDeclaresIdentity(&st) { return St { ok: false, ..st }; };
+    return traitArguments(st, "Eq", t);
+};
+
 // The call of a function of the program by name, with arguments checked already (callResolved). st.te: the call.
 fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
+    st = callResolvedCore(st, clone(name), inferred);
+    if st.status != 0 { return st; };
+    exactProto = protocolName(&st, "ExactEq");
+    if size(&exactProto.bytes) > 0 && HashSet::contains(&st.traits, &exactProto) && !HashSet::contains(&st.defState.traitWrappers, &st.current) && size(inferred) = 2 && isLangEqCallName(&st, &name) {
+        savedTe = clone(st.te);
+        st = zonk(st, teHeadAt(inferred, 0));
+        recvTy = unrefOf(st, st.ty);
+        st = satisfiesExactEq(st, recvTy);
+        exactOk = st.ok;
+        st = St { te: savedTe, ..st };
+        if exactOk { st.exactEqCalls.insert(st.te.node); };
+    };
+    return st;
+};
+
+fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     if st.status != 0 { return st; };
     if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
         return typeError(st, catStrings(catStrings("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
@@ -4973,7 +5104,7 @@ fn gives(st: St, ok: Bool, ts: List<Int>) -> St ~ { return St { ok: ok, te: TE {
 
 fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St ~ {
     x = tyAt(st, t);
-    if (protocolIs(&st, "Eq", &tname) || protocolIs(&st, "Clone", &tname)) && primitiveEqRaw(&x) { return gives(st, true, []); };
+    if (protocolIs(&st, "Eq", &tname) || protocolIs(&st, "ExactEq", &tname) || protocolIs(&st, "Clone", &tname)) && primitiveEqRaw(&x) { return gives(st, true, []); };
     if protocolIs(&st, "Clone", &tname) && x.kind = 12 { return gives(st, parametersClone(&st, t), []); };
     if protocolIs(&st, "Clone", &tname) && (x.kind = 3 || x.kind = 14 || x.kind = 7 || x.kind = 15) { return gives(st, true, []); };
     if x.kind = 12 && st.defChecking && !stubTraitParameter(&st, &x.name) { return parameterTraitArguments(st, &tname, &x.name, wantedArgs); };
@@ -5905,6 +6036,248 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
     return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
 };
 
+fn emptyEqImplBody() -> EqImplBody ~ {
+    return EqImplBody {
+        fnNode: 0 - 1, traitSpec: "", selfInput: 0 - 1, tyNode: 0 - 1, argsNode: 0 - 1,
+        bounds: [], projEqs: [], boundsNode: 0 - 1, whereNode: 0 - 1,
+        hasIdentityContract: false, isDiverging: false
+    };
+};
+
+fn recordEqImplBody(
+    st: St,
+    typeName: &String,
+    traitSpec: &String,
+    selfInput: Int,
+    tyNode: Int,
+    argsNode: Int,
+    bounds: &List<BoundInfo>,
+    projEqs: &List<ProjEq>,
+    boundsNode: Int,
+    whereNode: Int,
+    functions: &List<Int>
+) -> St ~ {
+    for s0 in functions {
+        cur = s0;
+        st0 = stmtOf(&st, cur);
+        if st0 is AstStatement::AttrDef { cur = (st0 as AstStatement::AttrDef).s; st0 = stmtOf(&st, cur); };
+        if st0 is AstStatement::Assign {
+            a = st0 as AstStatement::Assign;
+            aname = nameText(&st.nodes, a.n);
+            part = implFunctionPart(&aname);
+            if part = "eq" || aname = "eq" {
+                v = functionValue(&st, a.e);
+                if v >= 0 {
+                    vn = nodeIn(&st.nodes, v);
+                    if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                        vf = (vn as AstNode::Value).value as AstValue::VFunct;
+                        pnames = namesText(&st.nodes, vf.ps);
+                        p0 = if size(&pnames) >= 1 { clone(get(&pnames, 0)) } else { "self" };
+                        p1 = if size(&pnames) >= 2 { clone(get(&pnames, 1)) } else { "other" };
+                        hasId = outsDeclaresIdentity(&st, vf.outs, &p0, &p1);
+                        nat = nativeFn(&st.nodes, v);
+                        isDiv = isMayDiverge(&st, nat.term);
+                        st.eqImplBodies.insert(clone(typeName), EqImplBody {
+                            fnNode: cur,
+                            traitSpec: clone(traitSpec),
+                            selfInput: selfInput,
+                            tyNode: tyNode,
+                            argsNode: argsNode,
+                            bounds: clone(bounds),
+                            projEqs: clone(projEqs),
+                            boundsNode: boundsNode,
+                            whereNode: whereNode,
+                            hasIdentityContract: hasId,
+                            isDiverging: isDiv
+                        });
+                        return st;
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn buildExactEqCheckVFn(st: St, eqBody: &EqImplBody) -> St ~ {
+    st0 = stmtOf(&st, eqBody.fnNode);
+    if !(st0 is AstStatement::Assign) { return typeError(st, "internal error: ExactEq target is not a function"); };
+    a = st0 as AstStatement::Assign;
+    v = functionValue(&st, a.e);
+    if v < 0 { return typeError(st, "internal error: ExactEq target has no function value"); };
+    vn = nodeIn(&st.nodes, v);
+    if !(vn is AstNode::Value) || !((vn as AstNode::Value).value is AstValue::VFunct) {
+        return typeError(st, "internal error: ExactEq target is not a VFunct");
+    };
+    vf = (vn as AstNode::Value).value as AstValue::VFunct;
+    pnames = namesText(&st.nodes, vf.ps);
+    p0 = if size(&pnames) >= 1 { clone(get(&pnames, 0)) } else { "self" };
+    p1 = if size(&pnames) >= 2 { clone(get(&pnames, 1)) } else { "other" };
+    st = bareRelValue(st, "Rel 6");
+    if st.status != 0 { return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    innerRelHead = st.nid;
+    st = bareRelValue(st, "Rel 6");
+    if st.status != 0 { return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    outerRelHead = st.nid;
+    st = emitName(st, "return");
+    st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+    retP = st.nid;
+    st = emitName(st, p0);
+    st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+    p0P = st.nid;
+    st = emitName(st, p1);
+    st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+    p1P = st.nid;
+    innerArgs = [p0P, p1P];
+    st = emitProofs(st, &innerArgs);
+    st = emit(st, AstNode::Proof { value: AstProof::FApp { f: innerRelHead, xs: st.nid } });
+    innerP = st.nid;
+    outerArgs = [retP, innerP];
+    st = emitProofs(st, &outerArgs);
+    st = emit(st, AstNode::Proof { value: AstProof::FApp { f: outerRelHead, xs: st.nid } });
+    st = emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } });
+    idAssert = st.nid;
+    emptyVals = [];
+    st = emitValidations(st, &emptyVals);
+    emptyIns = st.nid;
+    onlyIdVals = [idAssert];
+    st = emitValidations(st, &onlyIdVals);
+    newOuts = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: vf.ps, ins: emptyIns, outs: newOuts, body: vf.body, exports: vf.exports } });
+    return St { n: newOuts, ..st };
+};
+
+fn addExactEqCheckAttr(st: St, checkerName: &String) -> St ~ {
+    cur = HashMap::lookup(&st.declAttrs, checkerName, []);
+    cur.push(DeclAttr { name: "exact_eq_check", argKind: 0, arg: "" });
+    st.declAttrs.insert(clone(checkerName), cur);
+    return st;
+};
+
+fn emitBoundedExactEqChecker(
+    st: St,
+    typeName: &String,
+    selfName: &String,
+    selfType: Int,
+    bounds: &List<BoundInfo>,
+    projEqs: &List<ProjEq>,
+    boundsNode: Int,
+    whereNode: Int,
+    eqBody: &EqImplBody
+) -> St ~ {
+    st = buildExactEqCheckVFn(st, eqBody);
+    if st.status != 0 { return st; };
+    vCheck = st.nid;
+    st = implFnSig(st, vCheck, selfName, selfType);
+    if st.status != 0 { return st; };
+    fs = clone(st.fnSig);
+    nat = nativeFn(&st.nodes, vCheck);
+    st = rewrittenSignature(st, nat.sig, &fs);
+    sigNode = st.nid;
+    checkerName = catStrings("$exact_eq$", clone(typeName));
+    tm = templateOf(st, vCheck, bounds, boundsNode, &fs, sigNode);
+    tm = Template { projEqs: clone(projEqs), whereNode: whereNode, ..tm };
+    st.templates.insert(clone(checkerName), tm);
+    st.defQueue.push(clone(checkerName));
+    st.ghostFns.insert(clone(checkerName));
+    st = addExactEqCheckAttr(st, &checkerName);
+    return St { te: TE { node: 0 - 1, types: [] }, ..st };
+};
+
+fn emitConcreteExactEqChecker(st: St, typeName: &String, selfName: &String, selfType: Int, eqBody: &EqImplBody) -> St ~ {
+    st = buildExactEqCheckVFn(st, eqBody);
+    if st.status != 0 { return st; };
+    vCheck = st.nid;
+    newOuts = st.n;
+    st = implFnSig(st, vCheck, selfName, selfType);
+    if st.status != 0 { return st; };
+    fs = clone(st.fnSig);
+    vn = nodeIn(&st.nodes, vCheck);
+    if !(vn is AstNode::Value) || !((vn as AstNode::Value).value is AstValue::VFunct) {
+        return typeError(st, "internal error: ExactEq checker is not a VFunct");
+    };
+    vf = (vn as AstNode::Value).value as AstValue::VFunct;
+    nat = nativeFn(&st.nodes, vCheck);
+    checkerName = catStrings("$exact_eq$", clone(typeName));
+    st.ghostFns.insert(clone(checkerName));
+    st = addExactEqCheckAttr(st, &checkerName);
+    st = checkFunction(st, &checkerName, clone(fs), vf.ins, newOuts, nat.term, nat.stmts);
+    if st.status != 0 { return st; };
+    parts = clone(st.outs);
+    bodyTypes = clone(st.te.types);
+    from = clone(st.names);
+    st = emitName(st, clone(checkerName));
+    nameNode = st.nid;
+    st = emitNames(st, &fs.params);
+    paramsNode = st.nid;
+    checkedSig = FnSig { froms: from, ..fs };
+    st = emitSignature(st, &checkedSig);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: st.nid, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
+    bodyNode = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: nth(&parts, 0), outs: nth(&parts, 1), body: bodyNode, exports: st.nid } });
+    st = emitVal(st, st.nid);
+    st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: nameNode, e: st.nid } });
+    assignStmt = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: nameNode } });
+    ghostStmt = st.nid;
+    return St { outs: [ghostStmt, assignStmt], te: TE { node: 0 - 1, types: bodyTypes }, ..st };
+};
+
+fn checkDerivedFieldsExactEq(st: St, shape: &DeriveShape, exactBounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
+    savedImpls = clone(st.impls);
+    savedImplArgs = clone(st.implArgs);
+    savedImplSpecs = clone(st.implSpecs);
+    savedAssoc = clone(st.assoc);
+    savedFns = clone(st.fns);
+    savedBoundCalls = clone(st.defState.boundCalls);
+    savedBoundStubs = clone(st.boundStubs);
+    savedBoundStubSigs = clone(st.boundStubSigs);
+    savedRefNames = clone(st.refResultNames);
+    savedRefParams = clone(st.refResultParams);
+    savedRefFroms = clone(st.refResultFroms);
+    savedDefChecking = st.defChecking;
+    savedActiveBounds = clone(st.activeBounds);
+    savedProjEqs = clone(st.projEqs);
+    savedEqScopeId = st.eqScopeId;
+    if size(exactBounds) > 0 {
+        nextEq = if size(projEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
+        st = St { defChecking: true, activeBounds: clone(exactBounds), projEqs: clone(projEqs), eqScopeId: nextEq, ..st };
+        let impliedVis: HashSet<String> = HashSet::new();
+        for b in exactBounds {
+            if !isPackTypeName(&b.p) && !b.p.startsWith("$proj ") {
+                st = addTy(st, Ty { kind: 12, name: clone(b.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                pty = st.ty;
+                st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16);
+            };
+        };
+    };
+    allExact = true;
+    for v in &shape.variants {
+        for ft in &v.fieldTypes {
+            if allExact {
+                st = satisfiesExactEq(st, ft);
+                if st.status != 0 { allExact = false; st = St { status: 0, msg: "", ..st }; }
+                else if !st.ok { allExact = false; };
+            };
+        };
+    };
+    st.defState.boundCalls = savedBoundCalls;
+    return St {
+        ok: allExact,
+        impls: savedImpls, implArgs: savedImplArgs, implSpecs: savedImplSpecs,
+        assoc: savedAssoc, fns: savedFns,
+        boundStubs: savedBoundStubs, boundStubSigs: savedBoundStubSigs,
+        refResultNames: savedRefNames, refResultParams: savedRefParams, refResultFroms: savedRefFroms,
+        defChecking: savedDefChecking, activeBounds: savedActiveBounds,
+        projEqs: savedProjEqs, eqScopeId: savedEqScopeId,
+        ..st
+    };
+};
+
 fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int, tyNode: Int, boundsNode: Int, fnsNode: Int) -> St ~ {
     return checkImplDefWithWhere(st, top, traitNode, argsNode, nameNode, tyNode, boundsNode, fnsNode, 0 - 1);
 };
@@ -5985,6 +6358,10 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     curAB = clone(bounds);
     st = St { currentImplTrait: curIT, currentImplOwner: curIO, projEqs: projEqs, activeBounds: curAB, eqScopeId: nextEqId, ..st };
     isBuiltinTarget = typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(&typeName) || typeName = "Array" || isTupleOwnerKey(&typeName) || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
+    autoExactGeneric = false;
+    autoExactFnNode = 0 - 1;
+    autoExactBounds = [];
+    autoExactBoundsNode = 0 - 1;
     if size(&functions) = 0 && !isBuiltinTarget && size(tname.bytes) > 0 && size(HashMap::lookup(&st.traitFns, &tname, [])) > 0 {
         isDerivedEq = protocolIs(&st, "Eq", &tname);
         isDerivedClone = protocolIs(&st, "Clone", &tname);
@@ -5998,7 +6375,51 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
                 if isDerivedEq { methodName = "eq"; };
                 fullName = implFunctionName(&typeName, &tname, &methodName);
                 if isDerivedEq {
-                    st = deriveEqFn(st, clone(fullName), &typeName, selfInput, &shape, &dp);
+                    exactProto = protocolName(&st, "ExactEq");
+                    hasExactTrait = size(&exactProto.bytes) > 0 && HashSet::contains(&st.traits, &exactProto);
+                    withIdentityPost = !hasExactTrait && eqTraitDeclaresIdentity(&st);
+                    if hasExactTrait && !HashSet::contains(&st.explicitExactEqTypes, &typeName) && !HashSet::contains(&st.impls, pairKey(&exactProto, &typeName)) {
+                        exactBounds = [];
+                        for b in &bounds {
+                            if protocolIs(&st, "Eq", &b.n) {
+                                exactBounds.push(BoundInfo { p: clone(b.p), n: clone(exactProto), ts: clone(b.ts), fnKind: b.fnKind });
+                            } else {
+                                exactBounds.push(clone(b));
+                            };
+                        };
+                        ekey = pairKey(&exactProto, &typeName);
+                        savedImpls = clone(st.impls);
+                        savedImplArgs = clone(st.implArgs);
+                        savedImplBounds = clone(st.implBounds);
+                        savedImplProjEqs = clone(st.implProjEqs);
+                        savedImplSpecs = clone(st.implSpecs);
+                        st.impls.insert(clone(ekey));
+                        st.implArgs.insert(clone(ekey), ImplArgs { ty: selfInput, args: [], tyNode: tyNode, argsNode: argsNode });
+                        if size(&exactBounds) > 0 { st.implBounds.insert(clone(ekey), clone(exactBounds)); };
+                        implProjEqs0 = clone(st.projEqs);
+                        if size(&implProjEqs0) > 0 { st.implProjEqs.insert(clone(ekey), clone(implProjEqs0)); };
+                        st = recordImplSpec(st, &exactProto, &exactProto, &typeName);
+                        st = checkDerivedFieldsExactEq(st, &shape, &exactBounds, &implProjEqs0);
+                        if st.ok {
+                            if size(&exactBounds) > 0 {
+                                st = boundsNodeFromInfos(st, 0 - 1, &exactBounds);
+                                autoExactBoundsNode = st.nid;
+                                st.implBoundsNodes.insert(clone(ekey), autoExactBoundsNode);
+                                if whereNode >= 0 { st.implWhereNodes.insert(clone(ekey), whereNode); };
+                                autoExactGeneric = true;
+                                autoExactBounds = exactBounds;
+                            } else {
+                                withIdentityPost = true;
+                            };
+                        } else {
+                            st = St { impls: savedImpls, implArgs: savedImplArgs, implBounds: savedImplBounds, implProjEqs: savedImplProjEqs, implSpecs: savedImplSpecs, ..st };
+                        };
+                    };
+                    if autoExactGeneric {
+                        st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, true);
+                        autoExactFnNode = st.nid;
+                    };
+                    st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, withIdentityPost);
                 } else {
                     st = deriveCloneFn(st, clone(fullName), &typeName, selfInput, &shape, &dp);
                 };
@@ -6007,10 +6428,23 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
             };
         };
     };
+    implProjEqs = clone(st.projEqs);
+    if size(tname.bytes) > 0 && protocolIs(&st, "Eq", &tname) && size(&functions) > 0 {
+        eqSpec = traitSpecOf(&st, &tname, &traitArgs);
+        st = recordEqImplBody(st, &typeName, &eqSpec, selfInput, tyNode, argsNode, &bounds, &implProjEqs, boundsNode, whereNode, &functions);
+    };
     if size(bounds) > 0 {
-        st = checkBoundedImpl(st, tname, traitArgs, typeName, selfInput, bounds, clone(st.projEqs), functions, tyNode, argsNode, boundsNode, whereNode);
+        st = checkBoundedImpl(st, tname, traitArgs, clone(typeName), selfInput, bounds, clone(implProjEqs), functions, tyNode, argsNode, boundsNode, whereNode);
     } else {
-        st = checkImpl(st, tname, traitArgs, typeName, nameNode, selfInput, functions, tyNode, argsNode);
+        st = checkImpl(st, tname, traitArgs, clone(typeName), nameNode, selfInput, functions, tyNode, argsNode);
+    };
+    if st.status = 0 && autoExactGeneric && HashMap::contains(&st.eqImplBodies, &typeName) {
+        st = selfOf(st, &typeName, selfInput);
+        aeSelfName = firstText(&st.names);
+        aeSelfType = st.ty;
+        eqBody = HashMap::lookup(&st.eqImplBodies, &typeName, emptyEqImplBody());
+        if autoExactFnNode >= 0 { eqBody = EqImplBody { fnNode: autoExactFnNode, ..eqBody }; };
+        st = emitBoundedExactEqChecker(st, &typeName, &aeSelfName, aeSelfType, &autoExactBounds, &implProjEqs, autoExactBoundsNode, whereNode, &eqBody);
     };
     return St { currentImplTrait: outerIT, currentImplOwner: outerIO, projEqs: outerPE, activeBounds: outerAB, eqScopeId: outerEqId, ..st };
 };
@@ -6283,6 +6717,19 @@ fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, name
     if protocolIs(&st, "Drop", &tname) {
         st = emit(st, AstNode::Statement { value: AstStatement::DropDef { n: nameNode } });
         out.push(st.nid);
+    };
+    if protocolIs(&st, "ExactEq", &tname) {
+        if !HashMap::contains(&st.eqImplBodies, &typeName) {
+            return typeError(st, catStrings(catStrings("impl ExactEq for ", clone(typeName)), catStrings(" must be in the same module as impl Eq for ", clone(typeName))));
+        };
+        eqBody = HashMap::lookup(&st.eqImplBodies, &typeName, emptyEqImplBody());
+        if eqBody.isDiverging {
+            return typeError(st, catStrings(catStrings("impl ExactEq for ", clone(typeName)), " cannot be implemented for a diverging (~) Eq impl"));
+        };
+        st = emitConcreteExactEqChecker(st, &typeName, &selfName, selfType, &eqBody);
+        if st.status != 0 { return st; };
+        for ec in &st.outs { out.push(ec); };
+        for et in &st.te.types { types.push(et); };
     };
     for c in &checked { out.push(c); };
     for w in &checks { out.push(w); };
@@ -6632,7 +7079,7 @@ fn registerImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &List<Int
 };
 
 fn wordEq(st: &St, tname: &String, typeName: &String) -> Bool ~ {
-    return protocolIs(st, "Eq", tname) && (typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(typeName));
+    return (protocolIs(st, "Eq", tname) || protocolIs(st, "ExactEq", tname)) && (typeName = "Int" || typeName = "Byte" || typeName = "Bool" || isWordTypeName(typeName));
 };
 
 fn implMarks(st: St, tname: &String, typeName: &String, marker: Bool) -> St ~ {
@@ -7244,6 +7691,21 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
     if protocolIs(&st, "Deref", tname) && size(implSpecsOf(&st, tname, typeName)) > 0 { return typeError(st, catStrings(catStrings(clone(typeName), " already implements "), clone(tname))); };
     st = verifyImplSupers(st, tname, traitArgs, typeName, selfType, bounds, projEqs);
     if st.status != 0 { return st; };
+    if protocolIs(&st, "ExactEq", tname) {
+        if !HashMap::contains(&st.eqImplBodies, typeName) {
+            return typeError(st, catStrings(catStrings("impl ExactEq for ", clone(typeName)), catStrings(" must be in the same module as impl Eq for ", clone(typeName))));
+        };
+        eqBody = HashMap::lookup(&st.eqImplBodies, typeName, emptyEqImplBody());
+        if eqBody.isDiverging {
+            return typeError(st, catStrings(catStrings("impl ExactEq for ", clone(typeName)), " cannot be implemented for a diverging (~) Eq impl"));
+        };
+        ekey = pairKey(traitSpec, typeName);
+        st.impls.insert(clone(ekey)); st.implArgs.insert(clone(ekey), ImplArgs { ty: selfInput, args: clone(traitArgs), tyNode: tyNode, argsNode: argsNode }); st.implBounds.insert(clone(ekey), clone(bounds)); st.implBoundsNodes.insert(clone(ekey), boundsNode);
+        if size(projEqs) > 0 { st.implProjEqs.insert(clone(ekey), clone(projEqs)); };
+        st = recordImplSpec(st, tname, traitSpec, typeName);
+        st = emitBoundedExactEqChecker(st, typeName, selfName, selfType, bounds, projEqs, boundsNode, 0 - 1, &eqBody);
+        return st;
+    };
     if size(required) = 0 { return typeError(st, catStrings(catStrings(catStrings(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
     if protocolIs(&st, "Drop", tname) { return typeError(st, catStrings(here, " has bounds: a Drop impl cannot have bounds on its type parameters")); };
     key = pairKey(traitSpec, typeName);
@@ -7546,9 +8008,10 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     st = emitVal(st, st.nid);
     st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: nameNode, e: st.nid } });
     st = emit(st, AstNode::Statement { value: AstStatement::BoundedDef { bs: emitBs, s: st.nid } });
+    boundedStmt = st.nid;
     genericTypes = clone(st.genericTypes);
     for t in &bodyTypes { genericTypes.push(t); };
-    st.genericOut.push(st.nid);
+    st.genericOut.push(boundedStmt);
     if HashSet::contains(&savedGhostFns, name) {
         st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: nameNode } });
         st.genericOut.push(st.nid);

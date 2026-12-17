@@ -1,6 +1,6 @@
 import std::alloc { Arena };
 import std::core::types { Option };
-import data::arena::arena { remapNode, reorderArena };
+import data::arena::arena { remapNode, reorderArena, reorderArenaMapped };
 import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
 import data::codec::codec { Parsed, Token, Type, catStrings, done, intAt, tokenize };
 import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRecords };
@@ -45,7 +45,7 @@ fn newState() -> St ~ {
         gen: noGeneric(), ctor: CtorInfo { owner: "", ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false }, names: [],
         fnSig: FnSig { params: [], ptys: [], rty: 0, sizes: [], types: [], writes: [], froms: [] }, sigNode: 0 - 1, boundsOut: [], projEqsOut: [],
         seen: [], defQueue: [], defChecking: false,
-        pack: "", packType: "", packLent: false, packBounds: [], packTuples: noPackTuples(), packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], packCounter: 0, packCallOffset: 0, forwardNode: 0 - 1, forwardUsed: false, forwardLo: 0 - 1, forwardHi: 0 - 1, forwardRep: "", status: 0, msg: ""
+        pack: "", packType: "", packLent: false, packBounds: [], packTuples: noPackTuples(), packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], packCounter: 0, packCallOffset: 0, forwardNode: 0 - 1, forwardUsed: false, forwardLo: 0 - 1, forwardHi: 0 - 1, forwardRep: "", eqImplBodies: HashMap::new(), exactEqCalls: HashSet::new(), explicitExactEqTypes: HashSet::new(), status: 0, msg: ""
     };
 };
 
@@ -918,7 +918,35 @@ fn unitMetaOf(st: &St) -> UnitMeta ~ {
         importedDefs: clone(st.defState.importedDefs),
         fnTraitKinds: clone(st.defState.fnTraitKinds),
         assocTypeLines: assocLines,
+        exactEqCalls: clone(st.exactEqCalls),
     };
+};
+
+fn collectExplicitExactEq(st: St, stmts: &List<Int>) -> St ~ {
+    exactProto = protocolName(&st, "ExactEq");
+    if size(&exactProto.bytes) = 0 { return st; };
+    for s0 in stmts {
+        cur = s0;
+        unwrapping = true;
+        while unwrapping [{ }] ~ {
+            unwrapping = false;
+            st0 = stmtOf(&st, cur);
+            if st0 is AstStatement::AttrDef { cur = (st0 as AstStatement::AttrDef).s; unwrapping = true; }
+            else if st0 is AstStatement::WhereDef { cur = (st0 as AstStatement::WhereDef).s; unwrapping = true; };
+        };
+        st1 = stmtOf(&st, cur);
+        if st1 is AstStatement::ImplDef {
+            im = st1 as AstStatement::ImplDef;
+            tn = nodeIn(&st.nodes, im.traitName);
+            if tn is AstNode::OptName && (tn as AstNode::OptName).value is AstOptName::SomeName {
+                tname = nameText(&st.nodes, ((tn as AstNode::OptName).value as AstOptName::SomeName).n);
+                if tname = exactProto {
+                    st.explicitExactEqTypes.insert(nameText(&st.nodes, im.n));
+                };
+            };
+        };
+    };
+    return st;
 };
 
 fn unitAnswer(st: &St, out: AstProgram, iface: AstProgram, facts: AstProgram, extracting: Bool) -> Answer ~ {
@@ -1016,6 +1044,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
             };
         };
         if st.status = 0 { st = gatherSignatures(st, &stmts); };
+        if st.status = 0 { st = collectExplicitExactEq(st, &scopedStmts); };
         if st.status = 0 { st = checkStatements(st, true, &scopedStmts); };
     };
     out = noProgram("elaborated");
@@ -1048,7 +1077,16 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         st = emitTypes(st, &types);
         if st.status = 0 {
             st = emit(st, AstNode::Elaborated { value: AstElaborated { statements: programNode, types: st.nid } });
-            out = reorderArena(&st.nodes, st.nid, "elaborated");
+            reordered = reorderArenaMapped(&st.nodes, st.nid, "elaborated");
+            out = reordered.program;
+            remappedExact = HashSet::new();
+            for oldCall in HashSet::elements(&st.exactEqCalls) {
+                if oldCall >= 0 && oldCall < size(&reordered.map) {
+                    newCall = get(&reordered.map, oldCall);
+                    if newCall >= 0 { remappedExact.insert(newCall); };
+                };
+            };
+            st = St { exactEqCalls: remappedExact, ..st };
             roles = clone(st.wireProtocols);
             st = wireEntries(st, &roles);
             protocolNode = st.nid;
