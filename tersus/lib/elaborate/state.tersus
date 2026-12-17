@@ -208,6 +208,23 @@ fn noPackTuples() -> PackTupleInfo ~ {
     return PackTupleInfo { results: [], varNames: [], varLos: [], nodeIds: [], nodeLos: [] };
 };
 
+struct ConstInfo { pub ty: Int, pub tyNode: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub isPub: Bool };
+impl Clone for ConstInfo { };
+
+fn noConstInfo() -> ConstInfo ~ { return ConstInfo { ty: 0 - 1, tyNode: 0 - 1, valNode: 0 - 1, hasInt: false, intVal: 0, isPub: false }; };
+
+struct ConstFnInfo { pub params: List<String>, pub body: Int };
+impl Clone for ConstFnInfo { };
+
+struct TraitAssocConst { pub name: String, pub tyNode: Int, pub insNode: Int, pub hasDefault: Bool, pub defaultExprNode: Int };
+impl Clone for TraitAssocConst { };
+
+struct ImplAssocConst { pub name: String, pub selfPatTy: Int, pub ty: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub symSize: Int };
+impl Clone for ImplAssocConst { };
+
+struct ConstEq { pub lhs: Int, pub rhs: Int };
+impl Clone for ConstEq { };
+
 struct St {
     pub nodes: List<AstNode>,
     pub tys: List<Ty>,
@@ -245,6 +262,13 @@ struct St {
     pub traitWhere: HashMap<String, Int>,
     pub traitAssocTypes: HashMap<String, List<TraitAssocType>>,
     pub implAssocTypes: HashMap<(String, String), List<ImplAssocType>>,
+    pub consts: HashMap<String, ConstInfo>,
+    pub constFns: HashSet<String>,
+    pub constFnDefs: HashMap<String, ConstFnInfo>,
+    pub traitAssocConsts: HashMap<String, List<TraitAssocConst>>,
+    pub implAssocConsts: HashMap<(String, String), List<ImplAssocConst>>,
+    pub constEqs: List<ConstEq>,
+    pub constEvalStack: List<String>,
     pub projEqs: List<ProjEq>,
     pub pendingProjEqs: List<ProjEq>,
     pub activeBounds: List<BoundInfo>,
@@ -406,6 +430,13 @@ fn copyState(st: &St) -> St ~ {
         traitWhere: clone(st.traitWhere),
         traitAssocTypes: clone(st.traitAssocTypes),
         implAssocTypes: clone(st.implAssocTypes),
+        consts: clone(st.consts),
+        constFns: clone(st.constFns),
+        constFnDefs: clone(st.constFnDefs),
+        traitAssocConsts: clone(st.traitAssocConsts),
+        implAssocConsts: clone(st.implAssocConsts),
+        constEqs: clone(st.constEqs),
+        constEvalStack: clone(st.constEvalStack),
         projEqs: clone(st.projEqs),
         pendingProjEqs: clone(st.pendingProjEqs),
         activeBounds: clone(st.activeBounds),
@@ -1436,6 +1467,149 @@ fn stateWhereSelfSupers(nodes: &List<AstNode>, whNode: Int) -> List<String> ~ {
     return out;
 };
 
+fn traitDeclaresConst(st: &St, trName: &String, cname: &String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    for tc in HashMap::lookup(&st.traitAssocConsts, trName, []) {
+        if tc.name = cname { return true; };
+    };
+    for sup in HashMap::lookup(&st.traitSupers, trName, []) {
+        if traitDeclaresConst(st, &sup.name, cname, depth - 1) { return true; };
+    };
+    return false;
+};
+
+fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -> String ~ {
+    if depth <= 0 { return ""; };
+    for tc in HashMap::lookup(&st.traitAssocConsts, trName, []) {
+        if tc.name = cname { return clone(trName); };
+    };
+    found = "";
+    for sup in HashMap::lookup(&st.traitSupers, trName, []) {
+        sub = findConstTraitInSuper(st, &sup.name, cname, depth - 1);
+        if size(sub.bytes) > 0 {
+            if size(found.bytes) = 0 { found = sub; }
+            else if found != sub { return "$ambig"; };
+        };
+    };
+    return found;
+};
+
+fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ {
+    sr = resolve(st, selfTy);
+    sx = tyAt(st, sr);
+    if st.inTrait && ((sx.kind = 12 && sx.name = "Self") || (sx.kind = 4 && sx.name = "Self")) {
+        if size(st.currentTrait.bytes) > 0 {
+            found = findConstTraitInSuper(st, &st.currentTrait, cname, 16);
+            if size(found.bytes) > 0 { return found; };
+        };
+    };
+    if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
+        h = headOwnerOfTy(st, sr);
+        if h = st.currentImplOwner || (sx.kind = 4 && sx.name = "Self") {
+            found = findConstTraitInSuper(st, &st.currentImplTrait, cname, 16);
+            if size(found.bytes) > 0 { return found; };
+        };
+    };
+    if sx.kind = 12 || sx.kind = 18 {
+        okKey = projOwnerKey(st, sr);
+        found = "";
+        for b in &st.activeBounds {
+            if b.p = okKey {
+                sub = findConstTraitInSuper(st, &b.n, cname, 16);
+                if size(sub.bytes) > 0 {
+                    if size(found.bytes) = 0 { found = sub; }
+                    else if found != sub { return "$ambig"; };
+                };
+            };
+        };
+        if size(found.bytes) > 0 { return found; };
+    };
+    h2 = headOwnerOfTy(st, sr);
+    if size(h2.bytes) > 0 {
+        found = "";
+        for e in HashMap::entries(&st.implAssocConsts) {
+            if e.key.1 = h2 {
+                for ic in &e.value {
+                    if ic.name = cname {
+                        if size(found.bytes) = 0 { found = clone(e.key.0); }
+                        else if found != e.key.0 { return "$ambig"; };
+                    };
+                };
+            };
+        };
+        if size(found.bytes) > 0 { return found; };
+    };
+    return "";
+};
+
+fn normalizeSize(st: St, s: Int) -> St ~ {
+    r = resolve(&st, s);
+    x = tyAt(&st, r);
+    if x.kind = 22 {
+        if HashMap::contains(&st.consts, &x.name) {
+            ci = HashMap::lookup(&st.consts, &x.name, noConstInfo());
+            if ci.hasInt && ci.intVal >= 0 {
+                return sizeConst(st, ci.intVal);
+            };
+        };
+        return withTy(st, r);
+    };
+    if x.kind != 24 { return withTy(st, r); };
+    if size(&x.args) = 0 { return withTy(st, r); };
+    st = normalizeTy(st, get(&x.args, 0));
+    if st.status != 0 { return st; };
+    selfN = st.ty;
+    trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { "" };
+    cname = clone(x.name);
+    if size(trName.bytes) = 0 {
+        resTr = resolveShorthandConstTrait(&st, selfN, &cname);
+        if resTr = "$ambig" {
+            return typeError(st, catStrings(catStrings("ambiguous associated constant ", render(&st, selfN)), catStrings("::", clone(cname))));
+        };
+        if size(resTr.bytes) > 0 { trName = resTr; };
+    };
+    for ce in clone(st.constEqs) {
+        cl = resolve(&st, ce.lhs);
+        cx = tyAt(&st, cl);
+        if cx.kind = 24 && cx.name = cname && size(&cx.args) > 0 && sameTy(&st, get(&cx.args, 0), selfN) {
+            ctr = if size(&cx.types) > 0 { clone(get(&cx.types, 0)) } else { "" };
+            if size(ctr.bytes) = 0 || size(trName.bytes) = 0 || ctr = trName {
+                return normalizeSize(st, ce.rhs);
+            };
+        };
+    };
+    ownerHead = headOwnerOfTy(&st, selfN);
+    if size(ownerHead.bytes) > 0 {
+        inhKey = catStrings(catStrings(clone(ownerHead), "::"), clone(cname));
+        if size(trName.bytes) = 0 && HashMap::contains(&st.consts, &inhKey) {
+            ci = HashMap::lookup(&st.consts, &inhKey, noConstInfo());
+            if ci.hasInt && ci.intVal >= 0 { return sizeConst(st, ci.intVal); };
+        };
+        if size(trName.bytes) > 0 {
+            specs = HashMap::lookup(&st.implSpecs, (clone(trName), clone(ownerHead)), []);
+            if size(&specs) = 0 { specs = [clone(trName)]; };
+            for spec in &specs {
+                ics = HashMap::lookup(&st.implAssocConsts, (clone(spec), clone(ownerHead)), []);
+                for ic in &ics {
+                    if ic.name = cname {
+                        m = matchTyPat(&st, ic.selfPatTy, selfN, [], []);
+                        if m.ok {
+                            if ic.hasInt && ic.intVal >= 0 { return sizeConst(st, ic.intVal); };
+                            if ic.symSize >= 0 { return normalizeSize(st, ic.symSize); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if selfN != get(&x.args, 0) || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
+        newArgs = clone(x.args);
+        newArgs.set(0, selfN);
+        return addTy(st, Ty { args: newArgs, types: [trName], ..x });
+    };
+    return withTy(st, r);
+};
+
 fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> Bool ~ {
     if depth <= 0 { return false; };
     for ta in HashMap::lookup(&st.traitAssocTypes, trName, []) {
@@ -1629,8 +1803,14 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         newArgs = [];
         changed = false;
         for a in &x.args {
-            if kindOf(&st, a) < 20 {
+            ak = kindOf(&st, a);
+            if ak < 20 {
                 st = normalizeTyGo(st, a, clone(stack), fuel);
+                if st.status != 0 { return st; };
+                if st.ty != a { changed = true; };
+                newArgs.push(st.ty);
+            } else if ak = 22 || ak = 24 {
+                st = normalizeSize(st, a);
                 if st.status != 0 { return st; };
                 if st.ty != a { changed = true; };
                 newArgs.push(st.ty);

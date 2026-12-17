@@ -1,10 +1,11 @@
-import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
 import data::codec::codec { GenericArg, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
 import elaborate::asyncfn { asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
-import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
+import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
 import elaborate::derive { collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, resolveDeriveShape };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, ensureInstance, hasFunction, holdsGhost, isBoxTy, isListTy, tupleType, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
@@ -15,7 +16,7 @@ import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::calls { BoundCallInfo };
-import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundedParts, DeclAttr, Defined, FnSig, Generic, ImplArgs, ImplAssocType, ProjEq, St, TE, Template, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noGeneric, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeText, traitDeclaresAssoc, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
+import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundedParts, ConstEq, ConstInfo, DeclAttr, Defined, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, firstText, fnTy, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noConstInfo, noGeneric, normalizeSize, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, withTy, wrapTy, zonk, stubTraitParameter, GenericCall };
 
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
@@ -294,12 +295,33 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     // Parse and validate associated type declarations on the trait
     let assocTypes: List<TraitAssocType> = [];
     let assocNames: List<String> = [];
+    let assocConsts: List<TraitAssocConst> = [];
+    let constNames: List<String> = [];
     let methodNames: List<String> = [];
     for f in &fns { methodNames.push(traitFnName(st, f)); };
     for itemId in &items {
         isStmt = stmtOf(st, itemId);
         if isStmt is AstStatement::TraitConstDef {
-            return typeError(st, catStrings(catStrings("trait ", clone(name)), ": associated constants are parsed but not yet supported in elaboration (Phase 5)"));
+            tcd = isStmt as AstStatement::TraitConstDef;
+            cname = nameText(&st.nodes, tcd.n);
+            if indexIn(&constNames, &cname) >= 0 {
+                return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), " repeats associated constant "), clone(cname)));
+            };
+            if indexIn(&methodNames, &cname) >= 0 || indexIn(&assocNames, &cname) >= 0 {
+                return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), ": associated constant "), catStrings(clone(cname), " collides with another trait item")));
+            };
+            deNode = nodeIn(&st.nodes, tcd.defExpr);
+            hasDe = false;
+            deId = 0 - 1;
+            if deNode is AstNode::OptExpr {
+                dev = (deNode as AstNode::OptExpr).value;
+                if dev is AstOptExpr::SomeExpr {
+                    hasDe = true;
+                    deId = (dev as AstOptExpr::SomeExpr).e;
+                };
+            };
+            constNames.push(clone(cname));
+            assocConsts.push(TraitAssocConst { name: cname, tyNode: tcd.ty, insNode: tcd.ins, hasDefault: hasDe, defaultExprNode: deId });
         };
         if isStmt is AstStatement::TraitTypeDef {
             ttd = isStmt as AstStatement::TraitTypeDef;
@@ -329,6 +351,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         };
     };
     if size(&assocTypes) > 0 { st.traitAssocTypes.insert(clone(name), clone(assocTypes)); };
+    if size(&assocConsts) > 0 { st.traitAssocConsts.insert(clone(name), clone(assocConsts)); };
     st.traitSupers.insert(clone(name), clone(supers));
     if whNode >= 0 { st.traitWhere.insert(clone(name), whNode); };
     st.traits.insert(clone(name));
@@ -450,6 +473,16 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         for ab in clone(st.boundsOut) {
             st = checkBoundTrait(st, &ab, catStrings(" of associated type ", clone(ta.name)), catStrings(" of associated type ", clone(ta.name)), catStrings(" of associated type ", clone(ta.name)));
             if st.status != 0 { return st; };
+        };
+    };
+    for tc in &assocConsts {
+        tcc = codecTypeAt(&st.nodes, tc.tyNode);
+        st = fromCodec(st, &tcc);
+        cty = st.ty;
+        st = checkType(st, cty);
+        if st.status != 0 { return st; };
+        if kindOf(&st, cty) = 10 || kindOf(&st, cty) = 11 {
+            return typeError(st, catStrings(catStrings(catStrings("trait ", clone(name)), "::"), catStrings(clone(tc.name), ": borrowed types are not allowed in associated constants")));
         };
     };
     outerReadOnly = clone(st.readOnly);
@@ -759,8 +792,17 @@ fn boundsWithEqsOf(st: St, id: Int) -> St ~ {
                             };
                         },
                         AstAssocConstraint::ConstEq { n: an, e: eNode } => {
-                            st = typeError(st, "associated constant constraints in bounds are parsed but not yet supported in elaboration (Phase 5)");
-                            return St { boundsOut: out, projEqsOut: eqs, ..st };
+                            cName = nameText(&st.nodes, an);
+                            st = addTy(st, Ty { kind: 12, name: clone(pName), args: [], n: 0, flag: false, sizes: [], types: [] });
+                            pTyC = st.ty;
+                            st = addTy(st, Ty { kind: 24, name: cName, args: [pTyC], n: 0 - 1, flag: false, sizes: [], types: [clone(bTraitName)] });
+                            cLhs = st.ty;
+                            evC = evalConstExpr(&st, eNode);
+                            if evC.ok && evC.val is ConstVal::CVInt {
+                                st = sizeConst(st, (evC.val as ConstVal::CVInt).v);
+                                st.constEqs.push(ConstEq { lhs: cLhs, rhs: st.ty });
+                                st = St { hasProjections: true, ..st };
+                            };
                         },
                     };
                 };
@@ -832,8 +874,29 @@ fn wherePredsOf(st: St, whNode: Int) -> St ~ {
                     };
                 },
                 AstWherePred::ConstEq { lhs: lNode, rhs: rNode } => {
-                    st = typeError(st, "const where predicates are parsed but not yet supported in elaboration (Phase 5)");
-                    return St { activeBounds: outerAB, boundsOut: out, projEqsOut: eqs, ..st };
+                    lEx = exprOf(&st, lNode);
+                    evR = evalConstExpr(&st, rNode);
+                    if lEx is AstExpression::Var && evR.ok && evR.val is ConstVal::CVInt {
+                        lTxt = nameText(&st.nodes, (lEx as AstExpression::Var).n);
+                        // Parse `T::CONST`
+                        col = 0 - 1;
+                        ci = 0;
+                        while ci + 1 < size(lTxt.bytes) [{ affirm ci >= 0; }] shrinks size(lTxt.bytes) - ci {
+                            if get(&lTxt.bytes, ci) = toByte(58) && get(&lTxt.bytes, ci + 1) = toByte(58) { col = ci; };
+                            ci = ci + 1;
+                        };
+                        if col > 0 && col + 2 < size(lTxt.bytes) {
+                            lp = lTxt.slice(0, col);
+                            lc = lTxt.slice(col + 2, size(lTxt.bytes));
+                            st = addTy(st, Ty { kind: 12, name: lp, args: [], n: 0, flag: false, sizes: [], types: [] });
+                            lpTy = st.ty;
+                            st = addTy(st, Ty { kind: 24, name: lc, args: [lpTy], n: 0 - 1, flag: false, sizes: [], types: [""] });
+                            cLhsW = st.ty;
+                            st = sizeConst(st, (evR.val as ConstVal::CVInt).v);
+                            st.constEqs.push(ConstEq { lhs: cLhsW, rhs: st.ty });
+                            st = St { hasProjections: true, ..st };
+                        };
+                    };
                 },
             };
         };
@@ -5092,6 +5155,15 @@ fn traitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, pa
     return St { n: st.nid, nid: valueNode, ..st };
 };
 
+fn emitImplConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes: &List<Int>, cv: &ConstVal) -> St ~ {
+    noEns = [];
+    st = emitConstInitFn(st, initName, cty, exprNode, exprTypes, cv, &noEns);
+    st.genericOut.push(st.nid);
+    gTypes = clone(st.te.types);
+    for gt in &gTypes { st.genericTypes.push(gt); };
+    return st;
+};
+
 // impl [Trait<args> for] Type { functions } (checkItem's ImplDef)
 fn withCurrentRegion(st: St, r: Int) -> St ~ {
     return St { currentRegion: r, ..st };
@@ -5144,10 +5216,11 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
     };
     // Separate ImplTypeDef / ImplConstDef from function items
     let typeDefs: List<AstStatement> = [];
+    let constDefs: List<AstStatement> = [];
     for s in items {
         st0 = stmtOf(&st, s);
         if st0 is AstStatement::ImplConstDef {
-            return typeError(st, "associated constant impls are parsed but not yet supported in elaboration (Phase 5)");
+            constDefs.push(st0);
         } else if st0 is AstStatement::ImplTypeDef {
             typeDefs.push(st0);
         } else {
@@ -5158,11 +5231,48 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
         if size(&typeDefs) > 0 {
             return typeError(st, catStrings("inherent impl for ", catStrings(clone(typeName), " cannot define associated types")));
         };
+        for cdStmt in &constDefs {
+            if cdStmt is AstStatement::ImplConstDef {
+                icd = cdStmt as AstStatement::ImplConstDef;
+                cname = nameText(&st.nodes, icd.n);
+                fullK = catStrings(catStrings(clone(typeName), "::"), clone(cname));
+                if HashMap::contains(&st.consts, &fullK) {
+                    return typeError(st, catStrings(catStrings("inherent impl for ", clone(typeName)), catStrings(" repeats const ", cname)));
+                };
+                tyC = codecTypeAt(&st.nodes, icd.ty);
+                st = fromCodec(st, &tyC);
+                st = substSelfAs(st, selfName, selfType, st.ty);
+                cty = st.ty;
+                st = checkType(st, cty);
+                if st.status != 0 { return st; };
+                st = normalizeTy(st, cty);
+                if st.status != 0 { return st; };
+                cty = st.ty;
+                if kindOf(&st, cty) = 10 || kindOf(&st, cty) = 11 {
+                    return typeError(st, catStrings(catStrings("const ", fullK), ": borrowed reference types are not allowed in const"));
+                };
+                st = inferExpr(st, icd.e);
+                if st.status != 0 { return st; };
+                texpr = clone(st.te);
+                st = expect(st, "const initializer", cty, nth(&texpr.types, 0));
+                if st.status != 0 { return st; };
+                ev = evalConstExpr(&st, texpr.node);
+                if !ev.ok { return typeError(st, catStrings(catStrings("const ", fullK), catStrings(": ", ev.err))); };
+                st = emitConstValExpr(st, &ev.val);
+                valNode = st.nid;
+                hasI = ev.val is ConstVal::CVInt;
+                iv = if hasI { (ev.val as ConstVal::CVInt).v } else { 0 };
+                st.consts.insert(clone(fullK), ConstInfo { ty: cty, tyNode: icd.ty, valNode: valNode, hasInt: hasI, intVal: iv, isPub: true });
+                initN = catStrings("$const_init$", clone(fullK));
+                st = emitImplConstInitFn(st, initN, cty, texpr.node, &texpr.types, &ev.val);
+            };
+        };
         return St { outs: fns, ..st };
     };
-    // Trait's own associated types (supertrait associated types belong to the supertrait's own impl)
+    // Trait's own associated types and constants
     reqAssocs = HashMap::lookup(&st.traitAssocTypes, tname, []);
-    if size(&typeDefs) = 0 && size(&reqAssocs) = 0 {
+    reqConsts = HashMap::lookup(&st.traitAssocConsts, tname, []);
+    if size(&typeDefs) = 0 && size(&reqAssocs) = 0 && size(&constDefs) = 0 && size(&reqConsts) = 0 {
         return St { outs: fns, ..st };
     };
     outerTS = clone(st.typeScope);
@@ -5249,6 +5359,120 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
     };
     if size(&definedAssocs) > 0 {
         st.implAssocTypes.insert((clone(traitSpec), clone(typeName)), clone(definedAssocs));
+        st = St { hasProjections: true, ..st };
+    };
+    // Process associated constants for this trait impl
+    let definedConsts: List<ImplAssocConst> = [];
+    let definedConstNames: List<String> = [];
+    for cdStmt in &constDefs {
+        if cdStmt is AstStatement::ImplConstDef {
+            icd = cdStmt as AstStatement::ImplConstDef;
+            cname = nameText(&st.nodes, icd.n);
+            if !traitDeclaresConst(&st, tname, &cname, 16) {
+                st = typeError(st, catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrings(": trait has no associated constant ", cname))));
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            if indexIn(&definedConstNames, &cname) >= 0 {
+                st = typeError(st, catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrings(" repeats associated constant ", cname))));
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            tyC = codecTypeAt(&st.nodes, icd.ty);
+            st = fromCodec(st, &tyC);
+            st = substSelfAs(st, selfName, selfType, st.ty);
+            cty = st.ty;
+            st = checkType(st, cty);
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            st = normalizeTy(st, cty);
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            cty = st.ty;
+            // Check against trait's declared constant type
+            for rc in &reqConsts {
+                if rc.name = cname {
+                    rcc = codecTypeAt(&st.nodes, rc.tyNode);
+                    st = fromCodec(st, &rcc);
+                    st = substSelfAs(st, selfName, selfType, st.ty);
+                    st = substTraitArgs(st, &traitParams, traitArgs, st.ty);
+                    st = normalizeTy(st, st.ty);
+                    if st.status != 0 {
+                        return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+                    };
+                    if !sameTy(&st, cty, st.ty) {
+                        st = typeError(st, catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrings(": associated constant ", catStrings(clone(cname), catStrings(" has type ", catStrings(render(&st, cty), catStrings(", expected ", render(&st, st.ty)))))))));
+                        return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+                    };
+                };
+            };
+            st = inferExpr(st, icd.e);
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            texpr = clone(st.te);
+            st = expect(st, "associated constant initializer", cty, nth(&texpr.types, 0));
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            ev = evalConstExpr(&st, texpr.node);
+            if !ev.ok {
+                st = typeError(st, catStrings(catStrings("associated constant ", clone(cname)), catStrings(": ", ev.err)));
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            st = emitConstValExpr(st, &ev.val);
+            valNode = st.nid;
+            hasI = ev.val is ConstVal::CVInt;
+            iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
+            definedConstNames.push(clone(cname));
+            definedConsts.push(ImplAssocConst { name: clone(cname), selfPatTy: selfType, ty: cty, valNode: valNode, hasInt: hasI, intVal: iv, symSize: 0 - 1 });
+            cMethod = catStrings("$const$", clone(cname));
+            cImplFn = implFunctionName(typeName, traitSpec, &cMethod);
+            st = emitImplConstInitFn(st, cImplFn, cty, texpr.node, &texpr.types, &ev.val);
+        };
+    };
+    for rc in &reqConsts {
+        if indexIn(&definedConstNames, &rc.name) < 0 {
+            if !rc.hasDefault {
+                st = typeError(st, catStrings(catStrings(catStrings("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrings(" lacks associated constant ", clone(rc.name)))));
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            rcc = codecTypeAt(&st.nodes, rc.tyNode);
+            st = fromCodec(st, &rcc);
+            st = substSelfAs(st, selfName, selfType, st.ty);
+            st = substTraitArgs(st, &traitParams, traitArgs, st.ty);
+            st = normalizeTy(st, st.ty);
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            cty = st.ty;
+            st = inferExpr(st, rc.defaultExprNode);
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            texpr = clone(st.te);
+            st = expect(st, "default associated constant", cty, nth(&texpr.types, 0));
+            if st.status != 0 {
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            ev = evalConstExpr(&st, texpr.node);
+            if !ev.ok {
+                st = typeError(st, catStrings(catStrings("default associated constant ", clone(rc.name)), catStrings(": ", ev.err)));
+                return St { typeScope: outerTS, sizeScope: outerSS, currentRegion: outerReg, activeBounds: outerAB, projEqs: outerPE, outs: fns, ..st };
+            };
+            st = emitConstValExpr(st, &ev.val);
+            valNode = st.nid;
+            hasI = ev.val is ConstVal::CVInt;
+            iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
+            definedConstNames.push(clone(rc.name));
+            definedConsts.push(ImplAssocConst { name: clone(rc.name), selfPatTy: selfType, ty: cty, valNode: valNode, hasInt: hasI, intVal: iv, symSize: 0 - 1 });
+            cMethod = catStrings("$const$", clone(rc.name));
+            cImplFn = implFunctionName(typeName, traitSpec, &cMethod);
+            st = emitImplConstInitFn(st, cImplFn, cty, texpr.node, &texpr.types, &ev.val);
+        };
+    };
+    if size(&definedConsts) > 0 {
+        st.implAssocConsts.insert((clone(traitSpec), clone(typeName)), clone(definedConsts));
         st = St { hasProjections: true, ..st };
     };
     for ta in &reqAssocs {
@@ -6951,6 +7175,24 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         traitKey = catStrings(catStrings(clone(tname), "::"), clone(fname));
         traitFrom = fromsOf(&st, &traitKey);
         if traitFrom.ok { st = putRefResult(st, bname, traitFrom.params, traitFrom.froms); };
+    };
+    for tc in HashMap::lookup(&st.traitAssocConsts, tname, []) {
+        tcc = codecTypeAt(&st.nodes, tc.tyNode);
+        st = fromCodec(st, &tcc);
+        st = substTraitArgs(st, &params, args, st.ty);
+        st = substSelfAs(st, "Self", pty, st.ty);
+        if st.hasProjections { st = normalizeTy(st, st.ty); };
+        cRetTy = st.ty;
+        cMethod = catStrings("$const$", clone(tc.name));
+        cSig = FnSig { params: [], ptys: [], rty: cRetTy, sizes: [], types: [], writes: [], froms: [] };
+        st = fnTypeOf(st, &cSig);
+        cFty = st.ty;
+        cbName = implFunctionName(&owner, &traitSpec, &cMethod);
+        cStubN = catStrings(catStrings(clone(tname), " for $Self::"), clone(cMethod));
+        st.defState.boundCalls.insert(clone(cbName), BoundCallInfo { param: clone(p), traitName: clone(traitSpec), method: clone(cMethod), stubName: cStubN });
+        st = addAssoc(st, &owner, &cMethod, &traitSpec);
+        if !HashMap::contains(&st.boundStubs, &cbName) { st.boundStubs.insert(clone(cbName), size(st.boundStubSigs)); st.boundStubSigs.push(clone(cSig)); };
+        st.fns.insert(clone(cbName), cFty);
     };
     return st;
 };
