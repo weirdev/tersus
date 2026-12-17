@@ -1,0 +1,882 @@
+// Single-threaded, verified, zero-assumption reference-counted smart pointers:
+// `Rc<T>` (strong handle) and `Weak<T>` (non-owning weak handle).
+//
+// Packed single-word control block (`RcInner<T>`):
+// - `RcInv` packs both refcounts into one 64-bit `Int` word:
+//     `state = counts.s * 1073741824 + counts.w` (for live states `state >= 1`),
+//     `state = -1` during fresh `Rc::new` initialization and final teardown.
+// - `data: RawCell<Option<T>>` holds `Option::Some { value: T }` while `s > 0`,
+//   and is eagerly replaced with `Option::None` (dropping `T`) when `s` hits `0`
+//   even if `Weak<T>` handles remain alive.
+// - Both `Rc<T>` and `Weak<T>` are `@notSend` (cannot cross `Thread::spawn`).
+
+import std::core::ownership { Clone, Copy, Drop, Deref };
+import std::core::types { Option, Result };
+import std::cell { RawCell, CellPerm };
+
+ghost struct RcTag {
+    pub allocOrigin: Int,
+    pub dataId: Int,
+};
+impl Clone for RcTag { };
+impl Copy for RcTag { };
+
+ghost fn makeRcTag<S>(blk: &Block<S>, dataId: Int) -> RcTag
+    [{ }]
+    [{ affirm return.allocOrigin = origin(*blk); affirm return.dataId = dataId; }]
+{
+    return RcTag { allocOrigin: origin(*blk), dataId: dataId };
+};
+
+ghost struct RcCounts {
+    pub s: Int,
+    pub w: Int,
+} invariant [{
+    affirm s >= 0;
+    affirm w >= 0;
+    affirm s + w < 1073741824;
+}];
+impl Clone for RcCounts { };
+impl Copy for RcCounts { };
+
+ghost fn lemmaDecode(cur: Int, sc: Int, wc: Int, cnt: RcCounts) -> Int
+    [{ affirm cur = cnt.s * 1073741824 + cnt.w; affirm sc = cur / 1073741824; affirm wc = cur - sc * 1073741824; }]
+    [{ affirm sc = cnt.s; affirm wc = cnt.w; }]
+{
+    return 0;
+};
+
+ghost fn lemmaIncStrong(cur: Int, cnt: RcCounts, newCnt: RcCounts) -> Int
+    [{ affirm cur = cnt.s * 1073741824 + cnt.w; affirm newCnt.s = cnt.s + 1; affirm newCnt.w = cnt.w; }]
+    [{ affirm cur + 1073741824 = newCnt.s * 1073741824 + newCnt.w; }]
+{
+    return 0;
+};
+
+ghost fn lemmaWeakDropGe2(cur: Int, cnt: RcCounts) -> Int
+    [{ affirm cur > 1; affirm cnt.w >= 1; affirm cur = cnt.s * 1073741824 + cnt.w; }]
+    [{ affirm cnt.s + cnt.w >= 2; }]
+{
+    if cnt.s = 0 { affirm cnt.w >= 2; };
+    return 0;
+};
+
+local_invariant RcInv<S, T>(state: Int, pub ghost tag: RcTag, pub allocBase: Addr<S>, ghost counts: RcCounts, ghost dataPerm: CellPerm<Option<T> >, ghost blk: Block<S>) {
+    invariant [{
+        affirm state >= -1;
+        affirm state != 0;
+        affirm cellId(dataPerm) = tag.dataId;
+        affirm frac(dataPerm) = full(dataPerm) - counts.s;
+        affirm start(blk) = 0;
+        affirm cap(blk) = count(blk);
+        affirm cap(blk) = extent(origin(blk));
+        affirm frac(blk) = full(blk) - (counts.s + counts.w);
+        affirm state = -1 => counts.s = 0;
+        affirm state = -1 => counts.w = 0;
+        affirm state = -1 => cap(blk) = 0;
+        affirm state = -1 => base(blk) === Addr::null();
+        affirm state >= 1 => state = counts.s * 1073741824 + counts.w;
+        affirm state >= 1 => counts.s + counts.w >= 1;
+        affirm state >= 1 => origin(blk) = tag.allocOrigin;
+        affirm state >= 1 => base(blk) === allocBase;
+        affirm state >= 1 => cap(blk) = 1;
+        affirm state >= 1 => filled(blk, 0) = true;
+    }];
+};
+
+struct RcInner<T> {
+    pub inv: RcInv<RcInner<T>, T>,
+    pub data: RawCell<Option<T>>,
+} invariant [{
+    affirm inv.tag.dataId = cellId(data);
+}];
+
+impl<T> Drop for RcInner<T> {
+    fn drop(self: Self) -> Int {
+        (s, ghost st) = self.inv.intoInner();
+        RcInvState { state: s0, tag: tg, allocBase: ab, counts: cnt, dataPerm: dp, blk: b } = st;
+        if s = 0 - 1 {
+            affirm s0 = 0 - 1;
+            ghost d0 = Block::discardEmpty(b);
+            opt = self.data.intoInner(ghost dp);
+            return 0;
+        };
+        return intrinsic::trap(102);
+    };
+};
+
+// ---- Branchless ghost transition helpers ----
+
+ghost fn mkLiveState<S, T>(
+    ns: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    cnt: RcCounts,
+    dp: CellPerm<Option<T>>,
+    b: Block<S>
+) -> RcInvState<S, T>
+    [{
+        affirm ns >= 1;
+        affirm ns = cnt.s * 1073741824 + cnt.w;
+        affirm cnt.s + cnt.w >= 1;
+        affirm cellId(dp) = tg.dataId;
+        affirm frac(dp) = full(dp) - cnt.s;
+        affirm origin(b) = tg.allocOrigin;
+        affirm base(b) === ab;
+        affirm start(b) = 0;
+        affirm cap(b) = 1;
+        affirm count(b) = 1;
+        affirm extent(origin(b)) = 1;
+        affirm filled(b, 0) = true;
+        affirm frac(b) = full(b) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm return.state = ns;
+        affirm return.tag === tg;
+        affirm return.allocBase === ab;
+    }]
+{
+    affirm ns != 0 - 1;
+    return RcInvState { state: ns, tag: tg, allocBase: ab, counts: cnt, dataPerm: dp, blk: b };
+};
+
+ghost fn ghostRcInitOk<S, T>(
+    tg: RcTag,
+    ab: Addr<S>,
+    st: RcInvState<S, T>,
+    remBlk: Block<S>
+) -> (CellPerm<Option<T>>, RcInvState<S, T>)
+    [{
+        affirm st.state = -1;
+        affirm st.tag === tg;
+        affirm st.allocBase === ab;
+        affirm origin(remBlk) = tg.allocOrigin;
+        affirm base(remBlk) === ab;
+        affirm start(remBlk) = 0;
+        affirm cap(remBlk) = 1;
+        affirm count(remBlk) = 1;
+        affirm extent(origin(remBlk)) = 1;
+        affirm filled(remBlk, 0) = true;
+        affirm frac(remBlk) = full(remBlk) - 1;
+    }]
+    [{
+        affirm return.1.state = 1073741824;
+        affirm return.1.tag === tg;
+        affirm return.1.allocBase === ab;
+        affirm cellId(return.0) = tg.dataId;
+        affirm frac(return.0) = 1;
+    }]
+{
+    RcInvState { state: s0, tag: tg0, allocBase: ab0, counts: cnt, dataPerm: dp, blk: oldBlk } = st;
+    affirm s0 = 0 - 1;
+    d0 = Block::discardEmpty(oldBlk);
+    (myD, remD) = dp.share(1);
+    ns = 1073741824;
+    affirm ns != 0 - 1;
+    next = RcInvState { state: ns, tag: tg, allocBase: ab, counts: RcCounts { s: 1, w: 0 }, dataPerm: remD, blk: remBlk };
+    return (myD, next);
+};
+
+ghost linear struct StrongShare<S, T> {
+    pub ghost tg: RcTag,
+    pub ab: Addr<S>,
+    pub ghost blk: Block<S>,
+    pub ghost dp: CellPerm<Option<T>>,
+} invariant [{
+    affirm origin(blk) = tg.allocOrigin;
+    affirm base(blk) === ab;
+    affirm start(blk) = 0;
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm extent(origin(blk)) = 1;
+    affirm filled(blk, 0) = true;
+    affirm frac(blk) = 1;
+    affirm cellId(dp) = tg.dataId;
+    affirm frac(dp) = 1;
+}];
+
+ghost fn ghostAddStrongOk<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    st: RcInvState<S, T>
+) -> (StrongShare<S, T>, RcInvState<S, T>)
+    [{
+        affirm cur >= 1073741824;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc + wc < 1073741823;
+        affirm st.state = cur;
+        affirm st.tag === tg;
+        affirm st.allocBase === ab;
+    }]
+    [{
+        affirm return.0.tg === tg;
+        affirm return.0.ab === ab;
+        affirm return.1.state = cur + 1073741824;
+        affirm return.1.tag === tg;
+        affirm return.1.allocBase === ab;
+    }]
+{
+    RcInvState { state: s0, tag: tg0, allocBase: ab0, counts: cnt, dataPerm: dp, blk: b } = st;
+    affirm s0 >= 1;
+    dDec = lemmaDecode(cur, sc, wc, cnt);
+    affirm cnt.s >= 1;
+    affirm cnt.s + cnt.w < 1073741823;
+    affirm frac(b) = full(b) - (cnt.s + cnt.w);
+    (shB, remB) = Block::share(b, 1);
+    affirm filled(shB, 0) = true;
+    (shD, remD) = dp.share(1);
+    ns = cur + 1073741824;
+    newCnt = RcCounts { s: cnt.s + 1, w: cnt.w };
+    dInc = lemmaIncStrong(cur, cnt, newCnt);
+    affirm full(remB) = full(b);
+    affirm frac(remB) = full(remB) - (newCnt.s + newCnt.w);
+    next = mkLiveState(ns, tg, ab, newCnt, remD, remB);
+    sh = StrongShare { tg: tg, ab: ab, blk: shB, dp: shD };
+    return (sh, next);
+};
+
+ghost fn ghostAddWeakOk<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    st: RcInvState<S, T>
+) -> (Block<S>, RcInvState<S, T>)
+    [{
+        affirm cur >= 1;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc + wc < 1073741823;
+        affirm st.state = cur;
+        affirm st.tag === tg;
+        affirm st.allocBase === ab;
+    }]
+    [{
+        affirm return.1.state = cur + 1;
+        affirm return.1.tag === tg;
+        affirm return.1.allocBase === ab;
+        affirm origin(return.0) = tg.allocOrigin;
+        affirm base(return.0) === ab;
+        affirm start(return.0) = 0;
+        affirm cap(return.0) = 1;
+        affirm count(return.0) = 1;
+        affirm extent(origin(return.0)) = 1;
+        affirm filled(return.0, 0) = true;
+        affirm frac(return.0) = 1;
+    }]
+{
+    RcInvState { state: s0, tag: tg0, allocBase: ab0, counts: cnt, dataPerm: dp, blk: b } = st;
+    affirm s0 >= 1;
+    dDec = lemmaDecode(cur, sc, wc, cnt);
+    affirm cnt.s + cnt.w < 1073741823;
+    affirm frac(b) = full(b) - (cnt.s + cnt.w);
+    (shB, remB) = Block::share(b, 1);
+    ns = cur + 1;
+    newCnt = RcCounts { s: cnt.s, w: cnt.w + 1 };
+    affirm ns = newCnt.s * 1073741824 + newCnt.w;
+    affirm full(remB) = full(b);
+    affirm frac(remB) = full(remB) - (newCnt.s + newCnt.w);
+    next = mkLiveState(ns, tg, ab, newCnt, dp, remB);
+    return (shB, next);
+};
+
+ghost fn ghostWeakDropDec<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    st: RcInvState<S, T>,
+    myBlk: Block<S>
+) -> RcInvState<S, T>
+    [{
+        affirm cur > 1;
+        affirm wc >= 1;
+        affirm st.state = cur;
+        affirm st.tag === tg;
+        affirm st.allocBase === ab;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm origin(myBlk) = tg.allocOrigin;
+        affirm base(myBlk) === ab;
+        affirm start(myBlk) = 0;
+        affirm cap(myBlk) = 1;
+        affirm count(myBlk) = 1;
+        affirm extent(origin(myBlk)) = 1;
+        affirm filled(myBlk, 0) = true;
+        affirm frac(myBlk) = 1;
+    }]
+    [{
+        affirm return.state = cur - 1;
+        affirm return.tag === tg;
+        affirm return.allocBase === ab;
+    }]
+{
+    RcInvState { state: s0, tag: tg0, allocBase: ab0, counts: cnt, dataPerm: dp, blk: b } = st;
+    affirm s0 >= 1;
+    dDec = lemmaDecode(cur, sc, wc, cnt);
+    dGe2 = lemmaWeakDropGe2(cur, cnt);
+    mergedB = Block::unshare(b, myBlk);
+    newCnt = RcCounts { s: cnt.s, w: cnt.w - 1 };
+    affirm frac(mergedB) = full(mergedB) - (newCnt.s + newCnt.w);
+    return RcInvState { state: cur - 1, tag: tg, allocBase: ab, counts: newCnt, dataPerm: dp, blk: mergedB };
+};
+
+ghost fn ghostWeakDropLast<S, T>(
+    tg: RcTag,
+    ab: Addr<S>,
+    st: RcInvState<S, T>,
+    myBlk: Block<S>
+) -> (Block<S>, RcInvState<S, T>)
+    [{
+        affirm st.state = 1;
+        affirm st.tag === tg;
+        affirm st.allocBase === ab;
+        affirm origin(myBlk) = tg.allocOrigin;
+        affirm base(myBlk) === ab;
+        affirm start(myBlk) = 0;
+        affirm cap(myBlk) = 1;
+        affirm count(myBlk) = 1;
+        affirm extent(origin(myBlk)) = 1;
+        affirm filled(myBlk, 0) = true;
+        affirm frac(myBlk) = 1;
+    }]
+    [{
+        affirm return.1.state = -1;
+        affirm return.1.tag === tg;
+        affirm return.1.allocBase === ab;
+        affirm origin(return.0) = tg.allocOrigin;
+        affirm base(return.0) === ab;
+        affirm start(return.0) = 0;
+        affirm cap(return.0) = 1;
+        affirm count(return.0) = 1;
+        affirm extent(origin(return.0)) = 1;
+        affirm filled(return.0, 0) = true;
+        affirm frac(return.0) = full(return.0);
+    }]
+{
+    RcInvState { state: s0, tag: tg0, allocBase: ab0, counts: cnt, dataPerm: dp, blk: b } = st;
+    affirm s0 = 1;
+    affirm cnt.s = 0;
+    affirm cnt.w = 1;
+    affirm frac(b) = full(b) - 1;
+    mergedB = Block::unshare(b, myBlk);
+    affirm frac(mergedB) = full(mergedB);
+    emptyB = Block::empty();
+    next = RcInvState { state: 0 - 1, tag: tg, allocBase: ab, counts: RcCounts { s: 0, w: 0 }, dataPerm: dp, blk: emptyB };
+    return (mergedB, next);
+};
+
+ghost fn ghostReleaseLast<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    cnt: RcCounts,
+    fullD2: CellPerm<Option<T>>,
+    b: Block<S>
+) -> RcInvState<S, T>
+    [{
+        affirm cur >= 1073741824;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc = 1;
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm cellId(fullD2) = tg.dataId;
+        affirm frac(fullD2) = full(fullD2);
+        affirm origin(b) = tg.allocOrigin;
+        affirm base(b) === ab;
+        affirm start(b) = 0;
+        affirm cap(b) = 1;
+        affirm count(b) = 1;
+        affirm extent(origin(b)) = 1;
+        affirm filled(b, 0) = true;
+        affirm frac(b) = full(b) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm return.state = cur - 1073741824 + 1;
+        affirm return.tag === tg;
+        affirm return.allocBase === ab;
+    }]
+{
+    dDec = lemmaDecode(cur, sc, wc, cnt);
+    affirm cnt.s = 1;
+    ns = cur - 1073741824 + 1;
+    newCnt = RcCounts { s: 0, w: cnt.w + 1 };
+    affirm ns = newCnt.s * 1073741824 + newCnt.w;
+    return RcInvState { state: ns, tag: tg, allocBase: ab, counts: newCnt, dataPerm: fullD2, blk: b };
+};
+
+ghost fn ghostReleaseDec<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: RcTag,
+    ab: Addr<S>,
+    cnt: RcCounts,
+    dp: CellPerm<Option<T>>,
+    myData: CellPerm<Option<T>>,
+    b: Block<S>
+) -> RcInvState<S, T>
+    [{
+        affirm cur >= 1073741824;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc > 1;
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm cellId(dp) = tg.dataId;
+        affirm frac(dp) = full(dp) - cnt.s;
+        affirm cellId(myData) = tg.dataId;
+        affirm frac(myData) = 1;
+        affirm origin(b) = tg.allocOrigin;
+        affirm base(b) === ab;
+        affirm start(b) = 0;
+        affirm cap(b) = 1;
+        affirm count(b) = 1;
+        affirm extent(origin(b)) = 1;
+        affirm filled(b, 0) = true;
+        affirm frac(b) = full(b) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm return.state = cur - 1073741824 + 1;
+        affirm return.tag === tg;
+        affirm return.allocBase === ab;
+    }]
+{
+    dDec = lemmaDecode(cur, sc, wc, cnt);
+    affirm cnt.s > 1;
+    mergedD = CellPerm::unshare(dp, myData);
+    ns = cur - 1073741824 + 1;
+    newCnt = RcCounts { s: cnt.s - 1, w: cnt.w + 1 };
+    affirm ns = newCnt.s * 1073741824 + newCnt.w;
+    return RcInvState { state: ns, tag: tg, allocBase: ab, counts: newCnt, dataPerm: mergedD, blk: b };
+};
+
+// ---- RcInner<T> methods ----
+
+impl<T> RcInner<T> {
+    fn fromAddr(p: Addr<RcInner<T>>, ghost blk: &Block<RcInner<T>>) -> &RcInner<T> from blk
+        [{
+            affirm base(*blk) === p;
+            affirm start(*blk) = 0;
+            affirm cap(*blk) = 1;
+            affirm count(*blk) = 1;
+            affirm filled(*blk, 0) = true;
+            affirm frac(*blk) > 0;
+        }]
+        [{ affirm *return === at(*blk, 0); }]
+    {
+        return Addr::getRef(p, 0, *blk);
+    };
+
+    fn borrowValue(self: &Self, ghost dataPerm: &CellPerm<Option<T>>) -> &T from (self, dataPerm)
+        [{
+            affirm cellId(*dataPerm) = cellId((*self).data);
+            affirm frac(*dataPerm) > 0;
+        }]
+        [{ }]
+    {
+        optRef = (*self).data.borrow(dataPerm);
+        if *optRef is Option::Some {
+            return &((*optRef) as Option::Some).value;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn initBlk(self: &Self, ghost remBlk: Block<RcInner<T>>) -> ghost CellPerm<Option<T>>
+        [{
+            affirm origin(remBlk) = (*self).inv.tag.allocOrigin;
+            affirm base(remBlk) === (*self).inv.allocBase;
+            affirm start(remBlk) = 0;
+            affirm cap(remBlk) = 1;
+            affirm count(remBlk) = 1;
+            affirm extent(origin(remBlk)) = 1;
+            affirm filled(remBlk, 0) = true;
+            affirm frac(remBlk) = full(remBlk) - 1;
+        }]
+        [{
+            affirm cellId(return) = (*self).inv.tag.dataId;
+            affirm frac(return) = 1;
+        }]
+    {
+        return local(self.inv) |cur, ghost st| {
+            ghost tg = self.inv.tag;
+            ab = self.inv.allocBase;
+            if cur = 0 - 1 {
+                (ghost myD, ghost nSt) = ghostRcInitOk(tg, ab, st, remBlk);
+                (ghost myD, 1073741824, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+    };
+
+    fn addStrong(self: &Self) -> ghost StrongShare<RcInner<T>, T>
+        [{ }]
+        [{
+            affirm return.tg === (*self).inv.tag;
+            affirm return.ab === (*self).inv.allocBase;
+        }]
+    {
+        return local(self.inv) |cur, ghost st| {
+            ghost tg = self.inv.tag;
+            ab = self.inv.allocBase;
+            sc = cur / 1073741824;
+            wc = cur - sc * 1073741824;
+            if cur >= 1073741824 && sc + wc < 1073741823 {
+                (ghost sh, ghost nSt) = ghostAddStrongOk(cur, sc, wc, tg, ab, st);
+                (ghost sh, cur + 1073741824, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+    };
+
+    fn addWeak(self: &Self) -> ghost Block<RcInner<T>>
+        [{ }]
+        [{
+            affirm origin(return) = (*self).inv.tag.allocOrigin;
+            affirm base(return) === (*self).inv.allocBase;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm extent(origin(return)) = 1;
+            affirm filled(return, 0) = true;
+            affirm frac(return) = 1;
+        }]
+    {
+        return local(self.inv) |cur, ghost st| {
+            ghost tg = self.inv.tag;
+            ab = self.inv.allocBase;
+            sc = cur / 1073741824;
+            wc = cur - sc * 1073741824;
+            if cur >= 1 && sc + wc < 1073741823 {
+                (ghost shB, ghost nSt) = ghostAddWeakOk(cur, sc, wc, tg, ab, st);
+                (ghost shB, cur + 1, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+    };
+
+    fn readState(self: &Self) -> Int [{ }] [{ }] {
+        return local(self.inv) |cur, ghost st| {
+            (cur, cur, ghost st)
+        };
+    };
+
+    fn readStrong(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        cur = self.readState();
+        return if cur >= 1 { cur / 1073741824 } else { 0 };
+    };
+
+    fn readWeak(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        cur = self.readState();
+        if cur >= 1 {
+            sc = cur / 1073741824;
+            return cur - sc * 1073741824;
+        };
+        return 0;
+    };
+
+    fn takeLastStrong(self: &Self, ghost myData: CellPerm<Option<T>>) -> Option<T>
+        [{
+            affirm cellId(myData) = (*self).inv.tag.dataId;
+            affirm frac(myData) = 1;
+        }]
+        [{ }]
+    {
+        return local(self.inv) |cur, ghost st| {
+            RcInvState { state: s0, tag: tg, allocBase: ab, counts: cnt, dataPerm: dp, blk: b } = st;
+            sc = cur / 1073741824;
+            wc = cur - sc * 1073741824;
+            if cur >= 1073741824 && sc = 1 {
+                affirm s0 >= 1;
+                ghost dDec = lemmaDecode(cur, sc, wc, cnt);
+                affirm cnt.s = 1;
+                ghost fullD = CellPerm::unshare(dp, myData);
+                (oldOpt, ghost fullD2) = self.data.replace(Option::None, ghost fullD);
+                ns = cur - 1073741824 + 1;
+                ghost nSt = ghostReleaseLast(cur, sc, wc, tg, ab, cnt, fullD2, b);
+                (oldOpt, ns, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+    };
+
+    // Convert one strong reference to a weak reference (`s -> s - 1, w -> w + 1`,
+    // total `s + w` unchanged). When `s == 1`, eagerly replaces `data` with `None`
+    // and returns `Option::Some { value: T }` to drop immediately.
+    fn releaseStrong(self: &Self, ghost myData: CellPerm<Option<T>>) -> Option<T>
+        [{
+            affirm cellId(myData) = (*self).inv.tag.dataId;
+            affirm frac(myData) = 1;
+        }]
+        [{ }]
+    {
+        if self.readStrong() = 1 {
+            return self.takeLastStrong(ghost myData);
+        };
+        d = local(self.inv) |cur, ghost st| {
+            RcInvState { state: s0, tag: tg, allocBase: ab, counts: cnt, dataPerm: dp, blk: b } = st;
+            sc = cur / 1073741824;
+            wc = cur - sc * 1073741824;
+            if cur >= 1073741824 && sc > 1 {
+                affirm s0 >= 1;
+                ns = cur - 1073741824 + 1;
+                ghost nSt = ghostReleaseDec(cur, sc, wc, tg, ab, cnt, dp, myData, b);
+                (0, ns, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+        return Option::None;
+    };
+};
+
+// ---- Public types: Rc<T> and Weak<T> ----
+
+@notSend
+struct Weak<T> {
+    ptr: Addr<RcInner<T>>,
+    ghost blk: Block<RcInner<T>>,
+} invariant [{
+    affirm base(blk) === ptr;
+    affirm start(blk) = 0;
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm extent(origin(blk)) = 1;
+    affirm filled(blk, 0) = true;
+    affirm frac(blk) = 1;
+    affirm at(blk, 0).inv.tag.allocOrigin = origin(blk);
+    affirm at(blk, 0).inv.allocBase === ptr;
+}];
+
+@notSend
+struct Rc<T> {
+    ptr: Addr<RcInner<T>>,
+    ghost blk: Block<RcInner<T>>,
+    ghost dataPerm: CellPerm<Option<T>>,
+} invariant [{
+    affirm base(blk) === ptr;
+    affirm start(blk) = 0;
+    affirm cap(blk) = 1;
+    affirm count(blk) = 1;
+    affirm extent(origin(blk)) = 1;
+    affirm filled(blk, 0) = true;
+    affirm frac(blk) = 1;
+    affirm at(blk, 0).inv.tag.allocOrigin = origin(blk);
+    affirm at(blk, 0).inv.allocBase === ptr;
+    affirm cellId(dataPerm) = cellId(at(blk, 0).data);
+    affirm frac(dataPerm) = 1;
+}];
+
+impl<T> Deref for Rc<T> {
+    type Target = T;
+    fn deref(self: &Self) -> &T from self [{ }] [{ }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        return (*inner).borrowValue(&self.dataPerm);
+    };
+};
+
+fn freeRcInner<T>(p: Addr<RcInner<T>>, ghost fullBlk: Block<RcInner<T>>) -> Int
+    [{
+        affirm base(fullBlk) === p;
+        affirm start(fullBlk) = 0;
+        affirm cap(fullBlk) = 1;
+        affirm count(fullBlk) = 1;
+        affirm extent(origin(fullBlk)) = 1;
+        affirm filled(fullBlk, 0) = true;
+        affirm frac(fullBlk) = full(fullBlk);
+    }]
+    [{ }]
+{
+    ghost fb1 = Addr::dropValue(p, 0, fullBlk);
+    return Addr::free(p, fb1);
+};
+
+impl<T> Drop for Weak<T> {
+    fn drop(self: Self) -> Int {
+        p = self.ptr;
+        ghost myBlk = self.blk;
+        inner0 = RcInner::fromAddr(p, &myBlk);
+        curState = (*inner0).readState();
+        if curState = 1 {
+            inner = RcInner::fromAddr(p, &myBlk);
+            ghost fullBlk = local((*inner).inv) |cur, ghost st| {
+                ghost tg = (*inner).inv.tag;
+                ab = (*inner).inv.allocBase;
+                if cur = 1 {
+                    (ghost fullB, ghost nSt) = ghostWeakDropLast(tg, ab, st, myBlk);
+                    (ghost fullB, 0 - 1, ghost nSt)
+                } else {
+                    intrinsic::trap(102)
+                }
+            };
+            return freeRcInner(p, ghost fullBlk);
+        };
+        inner = RcInner::fromAddr(p, &myBlk);
+        dDec = local((*inner).inv) |cur, ghost st| {
+            ghost tg = (*inner).inv.tag;
+            ab = (*inner).inv.allocBase;
+            sc = cur / 1073741824;
+            wc = cur - sc * 1073741824;
+            if cur > 1 && wc >= 1 {
+                ghost nSt = ghostWeakDropDec(cur, sc, wc, tg, ab, st, myBlk);
+                (0, cur - 1, ghost nSt)
+            } else {
+                intrinsic::trap(102)
+            }
+        };
+        return 0;
+    };
+};
+
+impl<T> Drop for Rc<T> {
+    fn drop(self: Self) -> Int {
+        p = self.ptr;
+        ghost myBlk = self.blk;
+        ghost myData = self.dataPerm;
+        inner = RcInner::fromAddr(p, &myBlk);
+        droppedVal = (*inner).releaseStrong(ghost myData);
+        w = Weak { ptr: p, blk: myBlk };
+        return 0;
+    };
+};
+
+fn finishRcNew<T>(p: Addr<RcInner<T>>, ghost blk1: Block<RcInner<T>>) -> Rc<T>
+    [{
+        affirm base(blk1) === p;
+        affirm start(blk1) = 0;
+        affirm cap(blk1) = 1;
+        affirm count(blk1) = 1;
+        affirm extent(origin(blk1)) = 1;
+        affirm filled(blk1, 0) = true;
+        affirm frac(blk1) = full(blk1);
+        affirm at(blk1, 0).inv.tag.allocOrigin = origin(blk1);
+        affirm at(blk1, 0).inv.allocBase === p;
+    }]
+    [{ }]
+{
+    (ghost myBlk, ghost remBlk) = Block::share(blk1, 1);
+    inner = RcInner::fromAddr(p, &myBlk);
+    ghost myData = (*inner).initBlk(ghost remBlk);
+    return Rc { ptr: p, blk: myBlk, dataPerm: myData };
+};
+
+fn makeRcInner<T>(value: T, p: Addr<RcInner<T>>, ghost blk0: &Block<RcInner<T>>) -> RcInner<T>
+    [{ }]
+    [{
+        affirm return.inv.tag.allocOrigin = origin(*blk0);
+        affirm return.inv.allocBase === p;
+    }]
+{
+    (dataCell, ghost dataPerm0) = RawCell::new(Option::Some { value: value });
+    ghost dtTag = dataCell.tag();
+    ghost tg = makeRcTag(blk0, dtTag.id);
+    ghost st0 = RcInvState {
+        state: 0 - 1,
+        tag: tg,
+        allocBase: p,
+        counts: RcCounts { s: 0, w: 0 },
+        dataPerm: dataPerm0,
+        blk: Block::empty(),
+    };
+    inv = RcInv::new(0 - 1, ghost tg, p, ghost st0);
+    return RcInner { inv: inv, data: dataCell };
+};
+
+impl<T> Rc<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        (p, ghost blk0) = Addr::alloc(1);
+        affirm extent(origin(blk0)) = 1;
+        innerVal = makeRcInner(value, p, &blk0);
+        ghost blk1 = Addr::write(p, 0, innerVal, blk0);
+        affirm extent(origin(blk1)) = 1;
+        return finishRcNew(p, ghost blk1);
+    };
+
+    fn clone(self: &Self) -> Self [{ }] [{ }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        ghost sh = (*inner).addStrong();
+        StrongShare { tg: tg, ab: ab, blk: shBlk, dp: shData } = sh;
+        ghost shBlk = Block::disjoint(shBlk, &self.blk);
+        return Self { ptr: self.ptr, blk: shBlk, dataPerm: shData };
+    };
+
+    fn downgrade(self: &Self) -> Weak<T> [{ }] [{ }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        ghost shBlk = (*inner).addWeak();
+        ghost shBlk = Block::disjoint(shBlk, &self.blk);
+        return Weak { ptr: self.ptr, blk: shBlk };
+    };
+
+    fn strongCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        return (*inner).readStrong();
+    };
+
+    fn weakCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        return (*inner).readWeak();
+    };
+
+    fn ptrEq(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        return Addr::toInt(self.ptr) = Addr::toInt(other.ptr);
+    };
+
+    fn tryUnwrap(self: Self) -> Result<T, Self> [{ }] [{ }] {
+        if self.strongCount() != 1 {
+            return Result::Err { error: self };
+        };
+        Rc { ptr: p, blk: myBlk, dataPerm: myData } = self;
+        inner = RcInner::fromAddr(p, &myBlk);
+        takenOpt = (*inner).takeLastStrong(ghost myData);
+        w = Weak { ptr: p, blk: myBlk };
+        if takenOpt is Option::Some {
+            return Result::Ok { value: takenOpt.unwrap() };
+        };
+        return intrinsic::trap(102);
+    };
+};
+
+impl<T> Weak<T> {
+    fn upgrade(self: &Self) -> Option<Rc<T>> [{ }] [{ }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        if (*inner).readStrong() = 0 {
+            return Option::None;
+        };
+        ghost sh = (*inner).addStrong();
+        StrongShare { tg: tg, ab: ab, blk: shBlk, dp: shData } = sh;
+        ghost shBlk = Block::disjoint(shBlk, &self.blk);
+        return Option::Some { value: Rc { ptr: self.ptr, blk: shBlk, dataPerm: shData } };
+    };
+
+    fn clone(self: &Self) -> Self [{ }] [{ }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        ghost shBlk = (*inner).addWeak();
+        ghost shBlk = Block::disjoint(shBlk, &self.blk);
+        return Self { ptr: self.ptr, blk: shBlk };
+    };
+
+    fn strongCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        return (*inner).readStrong();
+    };
+
+    fn weakCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = RcInner::fromAddr(self.ptr, &self.blk);
+        return (*inner).readWeak();
+    };
+
+    fn ptrEq(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        return Addr::toInt(self.ptr) = Addr::toInt(other.ptr);
+    };
+};

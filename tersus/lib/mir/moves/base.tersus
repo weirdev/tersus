@@ -452,6 +452,9 @@ impl Clone for InstanceInfo { };
 struct MoveProgram {
     pub defs: List<DefEntry>,
     pub boundCalls: HashSet<String>,
+    pub ghostFns: HashSet<String>,
+    pub ghostStructs: HashSet<String>,
+    pub localCloseFns: HashSet<String>,
     pub typeDefIds: HashMap<String, Int>,
     pub storage: StorageInfo,
     pub table: TypeTable,
@@ -622,13 +625,34 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
     };
     let boundCalls: HashSet<String> = HashSet::new();
+    let ghostFns: HashSet<String> = HashSet::new();
+    let ghostStructs: HashSet<String> = HashSet::new();
+    let localCloseFns: HashSet<String> = HashSet::new();
+    typeDefIds = defTypeIndexMap(&program.defs);
     for d in &program.defs {
         if d.kind = DefKind::BoundCall { boundCalls.insert(clone(d.canonicalName)); };
+        if d.isGhost {
+            if d.kind = DefKind::Fn { ghostFns.insert(clone(d.canonicalName)); }
+            else if d.kind = DefKind::Struct { ghostStructs.insert(clone(d.canonicalName)); };
+        };
+        if d.kind = DefKind::Fn {
+            cn = clone(d.canonicalName);
+            nCn = size(&cn.bytes);
+            if nCn > 20 && cn.slice(nCn - 20, nCn) = "::localCloseInternal" {
+                own = cn.slice(0, nCn - 20);
+                tid = HashMap::lookup(&typeDefIds, &own, 0 - 1);
+                if tid >= 0 && isLocalCellDef(&program.defs, tid) {
+                    localCloseFns.insert(cn);
+                };
+            };
+        };
     };
-    typeDefIds = defTypeIndexMap(&program.defs);
     return MoveProgram {
         defs: clone(program.defs),
         boundCalls: boundCalls,
+        ghostFns: ghostFns,
+        ghostStructs: ghostStructs,
+        localCloseFns: localCloseFns,
         typeDefIds: typeDefIds,
         storage: storage,
         table: table,
@@ -1422,6 +1446,145 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 if !HashSet::contains(&seen, &inst) {
                     seen.insert(clone(inst));
                     if mp.table.decls.contains(&inst) {
+                        d = mp.table.decls.lookupRef(&inst);
+                        if (*d).isStruct {
+                            fs = clone((*d).structFields);
+                            for f in &fs { queue.push(clone(f.ty)); };
+                        } else {
+                            vs = clone((*d).enumVariants);
+                            for v in &vs {
+                                for f in &v.fields { queue.push(clone(f.ty)); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn isGhostPermType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    if wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") { return true; };
+    if wordIs(ty, 0, "named") && size(ty) >= 2 {
+        base = textAt(ty, 1);
+        cpLen = size(&mp.storage.cellPermName.bytes);
+        if cpLen > 0 && base = mp.storage.cellPermName { return true; };
+        if HashSet::contains(&mp.ghostStructs, &base) { return true; };
+        inst = instanceNameAt(ty, 0);
+        if HashSet::contains(&mp.ghostStructs, &inst) { return true; };
+    };
+    if wordIs(ty, 0, "tuple") {
+        ets = tupleElementTypes(ty);
+        if size(&ets) = 0 { return false; };
+        hasGhost = false;
+        for et in &ets {
+            if isGhostPermType(mp, et) {
+                hasGhost = true;
+            } else if !(size(et) = 1 && (wordIs(et, 0, "int") || wordIs(et, 0, "bool") || wordIs(et, 0, "byte"))) {
+                return false;
+            };
+        };
+        return hasGhost;
+    };
+    return false;
+};
+
+fn isGhostFnName(mp: &MoveProgram, name: &String) -> Bool ~ {
+    if size(&name.bytes) = 0 { return false; };
+    if HashSet::contains(&mp.ghostFns, name) { return true; };
+    p = mp.instances.lookupIndex(name);
+    if p >= 0 {
+        gen = clone((*mp.instances.valueRefAt(p)).generic);
+        if HashSet::contains(&mp.ghostFns, &gen) { return true; };
+    };
+    bn = baseNameOf(name);
+    return HashSet::contains(&mp.ghostFns, &bn);
+};
+
+// Strictly identifies parser-synthesized `localCloseInternal` on a genuine `@localInvariant`
+// owner struct (recorded in `mp.localCloseFns` from `program.defs` — immune to user suffix spoofing).
+fn isLocalCloseCallee(mp: &MoveProgram, name: &String) -> Bool ~ {
+    if size(&name.bytes) = 0 { return false; };
+    if HashSet::contains(&mp.localCloseFns, name) { return true; };
+    p = mp.instances.lookupIndex(name);
+    if p >= 0 {
+        gen = clone((*mp.instances.valueRefAt(p)).generic);
+        if HashSet::contains(&mp.localCloseFns, &gen) { return true; };
+    };
+    bn = baseNameOf(name);
+    return HashSet::contains(&mp.localCloseFns, &bn);
+};
+
+fn isNotSendDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = get(defs, tid);
+    for a in &d.attrs {
+        if a.name = "notSend" { return true; };
+    };
+    return false;
+};
+
+fn isNotSendType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid >= 0 && isNotSendDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if tid2 >= 0 && isNotSendDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+
+// Whether a type directly or transitively contains a @notSend struct or enum
+// (cannot be moved into, shared with, boxed for, or returned from Thread::spawn).
+fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "sref") {
+                queue.push(sliceTokens(&ty, 1, size(&ty)));
+            } else if wordIs(&ty, 0, "lref") {
+                queue.push(sliceTokens(&ty, 2, size(&ty)));
+            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "proj") {
+                return true;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isNotSendType(mp, &ownBase, &own) { return true; };
+                };
+                if !HashSet::contains(&seen, &v) {
+                    seen.insert(clone(v));
+                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
+                        d = mp.table.decls.lookupRef(&own);
+                        if !(*d).isStruct {
+                            vs = clone((*d).enumVariants);
+                            for vr in &vs {
+                                if vr.name = v {
+                                    for f in &vr.fields { queue.push(clone(f.ty)); };
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if wordIs(&ty, 0, "named") {
+                base = textAt(&ty, 1);
+                inst = instanceNameAt(&ty, 0);
+                if isNotSendType(mp, &base, &inst) { return true; };
+                if !HashSet::contains(&seen, &inst) {
+                    seen.insert(clone(inst));
+                    ld = loanDeclaration(mp, &ty, &inst);
+                    if ld.found {
+                        for ft in &ld.fields { queue.push(clone(ft)); };
+                    } else if mp.table.decls.contains(&inst) {
                         d = mp.table.decls.lookupRef(&inst);
                         if (*d).isStruct {
                             fs = clone((*d).structFields);

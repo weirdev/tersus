@@ -1,0 +1,506 @@
+CASE rc / Rc<Int> new, deref, clone, strongCount, weakCount, ptrEq
+KIND run-eq
+EXPECT 3
+49
+SOURCE 300
+import std::rc { Rc };
+
+r1 = Rc::new(40);
+r2 = r1.clone();
+r3 = Rc::new(40);
+s1 = r1.strongCount();
+w1 = r1.weakCount();
+eq12 = if r1.ptrEq(&r2) { 1 } else { 0 };
+eq13 = if r1.ptrEq(&r3) { 1 } else { 0 };
+if s1 != 2 || w1 != 0 || eq12 != 1 || eq13 != 0 { return 0 - 1; };
+return *r1 + s1 + eq12 + 6;
+END
+CASE rc / Rc<List<Int>> non-Copy heap value shared across clones
+KIND run-eq
+EXPECT 3
+60
+SOURCE 240
+import std::rc { Rc };
+
+r1 = Rc::new([10, 20, 30]);
+r2 = r1.clone();
+if r1.strongCount() != 2 { return 0 - 1; };
+xs = r1.deref();
+ys = r2.deref();
+if size(xs) < 3 || size(ys) < 3 { return 0 - 2; };
+return xs.get(0) + xs.get(1) + ys.get(2);
+END
+CASE rc / Rc<RefCell<List<Int>>> shared interior mutability
+KIND run-eq
+EXPECT 3
+15
+SOURCE 405
+import std::rc { Rc };
+import std::cell { RefCell };
+
+shared = Rc::new(RefCell::new([1, 2, 3]));
+alias = shared.clone();
+if true {
+    rm = (*shared).borrowMut();
+    mr = rm.getMut();
+    mr.push(4);
+    mr.push(5);
+};
+sum = (*alias).withBorrow(fn(self, xs: &List<Int>) -> Int {
+    if size(xs) < 5 { return 0 - 1; };
+    return xs.get(0) + xs.get(1) + xs.get(2) + xs.get(3) + xs.get(4);
+});
+return sum;
+END
+CASE rc / Weak upgrade before and after last Rc drop, Weak clone and ptrEq
+KIND run-eq
+EXPECT 3
+87
+SOURCE 544
+import std::rc { Rc };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+r1 = Rc::new(42);
+w1 = r1.downgrade();
+w2 = w1.clone();
+if !w1.ptrEq(&w2) { return 0 - 1; };
+if w1.strongCount() != 1 || w1.weakCount() != 2 { return 0 - 2; };
+up1 = w1.upgrade();
+if !(up1 is Option::Some) { return 0 - 3; };
+r2 = up1.unwrap();
+v = *r2;
+if r2.strongCount() != 2 { return 0 - 4; };
+d1 = dropVal(r1);
+d2 = dropVal(r2);
+if w1.strongCount() != 0 || w2.weakCount() != 2 { return 0 - 5; };
+up2 = w2.upgrade();
+if up2 is Option::Some { return 0 - 6; };
+return v + 45;
+END
+CASE rc / eager drop of T when last Rc drops while Weak stays alive
+KIND run-eq
+EXPECT 3
+77
+SOURCE 649
+import std::rc { Rc };
+import std::cell { Cell };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+struct DropWatcher {
+    pub log: Rc<Cell<Int>>,
+    pub delta: Int,
+};
+
+impl Drop for DropWatcher {
+    fn drop(self: Self) -> Int {
+        cur = (*self.log).get();
+        old = (*self.log).replace(cur + self.delta);
+        return 0;
+    };
+};
+
+log = Rc::new(Cell::new(0));
+r = Rc::new(DropWatcher { log: log.clone(), delta: 77 });
+w = r.downgrade();
+if (*log).get() != 0 { return 0 - 1; };
+d = dropVal(r);
+seenWhileWeakAlive = (*log).get();
+if w.strongCount() != 0 || w.weakCount() != 1 { return 0 - 2; };
+dw = dropVal(w);
+return seenWhileWeakAlive;
+END
+CASE rc / tryUnwrap succeeds on unique strong with live Weak, fails when shared
+KIND run-eq
+EXPECT 3
+99
+SOURCE 559
+import std::rc { Rc };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+r1 = Rc::new(99);
+r2 = r1.clone();
+w = r1.downgrade();
+resFail = r1.tryUnwrap();
+if !(resFail is Result::Err) { return 0 - 1; };
+r1b = resFail.unwrapErr();
+if r1b.strongCount() != 2 { return 0 - 2; };
+d2 = dropVal(r2);
+if r1b.strongCount() != 1 || w.weakCount() != 1 { return 0 - 3; };
+resOk = r1b.tryUnwrap();
+if !(resOk is Result::Ok) { return 0 - 4; };
+val = resOk.unwrap();
+if w.strongCount() != 0 { return 0 - 5; };
+up = w.upgrade();
+if up is Option::Some { return 0 - 6; };
+return val;
+END
+CASE rc / Block::disjoint proves slot-0 agreement on overlapping live shares
+KIND run-eq
+EXPECT 3
+33
+SOURCE 1086
+fn proveAgree(
+    p: Addr<Int>,
+    ghost b1: Block<Int>,
+    ghost b2: Block<Int>
+) -> Int
+    [{
+        affirm origin(b1) = origin(b2);
+        affirm base(b1) === p;
+        affirm base(b2) === p;
+        affirm start(b1) = 0;
+        affirm start(b2) = 0;
+        affirm cap(b1) = 1;
+        affirm cap(b2) = 1;
+        affirm count(b1) = 1;
+        affirm count(b2) = 1;
+        affirm extent(origin(b1)) = 1;
+        affirm filled(b1, 0) = true;
+        affirm filled(b2, 0) = true;
+        affirm frac(b1) > 0;
+        affirm frac(b2) > 0;
+        affirm frac(b1) + frac(b2) = full(b1);
+        affirm at(b2, 0) = 33;
+    }]
+    [{ affirm return = 33; }]
+{
+    ghost b1b = Block::disjoint(b1, &b2);
+    affirm at(b1b, 0) = 33;
+    v = Addr::get(p, 0, b1b);
+    ghost fullB = Block::unshare(b1b, b2);
+    ghost fb = Addr::dropValue(p, 0, fullB);
+    d = Addr::free(p, fb);
+    return v;
+};
+
+(p, ghost b0) = Addr::alloc(1);
+affirm extent(origin(b0)) = 1;
+ghost b1 = Addr::write(p, 0, 33, b0);
+(ghost s1, ghost s2) = Block::share(b1, 1);
+return proveAgree(p, ghost s1, ghost s2);
+END
+CASE rc / @notSend rejects moving Rc<Int> into Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 131
+import std::rc { Rc };
+import std::thread { Thread };
+
+r = Rc::new(7);
+t = Thread::spawn(move fn() -> Int => *r);
+return t.join();
+END
+CASE rc / @notSend rejects moving Weak<Int> into Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 163
+import std::rc { Rc };
+import std::thread { Thread };
+
+r = Rc::new(7);
+w = r.downgrade();
+t = Thread::spawn(move fn() -> Int => w.strongCount());
+return t.join();
+END
+CASE rc / @notSend rejects moving struct containing Rc<Int> into Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 187
+import std::rc { Rc };
+import std::thread { Thread };
+
+struct Holder {
+    pub r: Rc<Int>,
+};
+
+h = Holder { r: Rc::new(9) };
+t = Thread::spawn(move fn() -> Int => *h.r);
+return t.join();
+END
+CASE rc / @notSend rejects sharing &Rc<Int> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 127
+import std::rc { Rc };
+import std::thread { Thread };
+
+r = Rc::new(11);
+t = Thread::spawn(fn() -> Int => *r);
+return t.join();
+END
+CASE rc / @notSend rejects returning Rc<Int> from Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 130
+import std::rc { Rc };
+import std::thread { Thread };
+
+t = Thread::spawn(fn() -> Rc<Int> => Rc::new(5));
+r = t.join();
+return *r;
+END
+CASE rc / @notSend attribute rejects arguments
+KIND check-fail
+EXPECT 27
+@notSend takes no arguments
+SOURCE 53
+@notSend("bad")
+struct Bad { pub x: Int };
+return 0;
+END
+CASE rc / @notSend attribute rejects non-struct/enum items
+KIND check-fail
+EXPECT 48
+@notSend can only be applied to a struct or enum
+SOURCE 54
+@notSend
+fn bad() -> Int { return 0; };
+return bad();
+END
+CASE rc / ghost Block::unshare preserves live borrow loan so Addr::free while borrowed is rejected
+KIND check-fail
+EXPECT 8
+borrowed
+SOURCE 266
+(p, ghost b0) = Addr::alloc(1);
+ghost b1 = Addr::write(p, 0, 5, b0);
+(ghost s1, ghost s2) = Block::share(b1, 1);
+refVal = Addr::getRef(p, 0, s1);
+ghost merged = Block::unshare(s2, s1);
+ghost fb = Addr::dropValue(p, 0, merged);
+d = Addr::free(p, fb);
+return *refVal;
+END
+CASE rc / zero assumptions on Rc<T> and Weak<T>
+KIND assumptions-eq
+EXPECT 15
+No assumptions
+SOURCE 466
+import std::rc { Rc };
+import std::cell { RefCell };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+r1 = Rc::new(RefCell::new([1, 2]));
+r2 = r1.clone();
+w = r1.downgrade();
+w2 = w.clone();
+if true {
+    rm = (*r1).borrowMut();
+    mr = rm.getMut();
+    mr.push(3);
+};
+d1 = dropVal(r1);
+res = r2.tryUnwrap();
+v = if res is Result::Ok {
+    cell = res.unwrap();
+    size(cell.intoInner())
+} else {
+    0
+};
+up = w2.upgrade();
+return v + w.strongCount() + w2.weakCount();
+END
+CASE rc / tryUnwrap with weakCount == 0 frees control block cleanly
+KIND run-eq
+EXPECT 4
+123
+SOURCE 192
+import std::rc { Rc };
+
+r = Rc::new(123);
+if r.strongCount() != 1 || r.weakCount() != 0 { return 0 - 1; };
+res = r.tryUnwrap();
+if !(res is Result::Ok) { return 0 - 2; };
+return res.unwrap();
+END
+CASE rc / re-entrant Drop holding Weak to same Rc observes strongCount 0 and None upgrade
+KIND run-eq
+EXPECT 3
+10
+SOURCE 1004
+import std::rc { Rc, Weak };
+import std::cell { Cell, RefCell };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+struct SelfWeak {
+    pub log: Rc<Cell<Int>>,
+    pub back: Rc<RefCell<Option<Weak<SelfWeak>>>>,
+};
+
+impl Drop for SelfWeak {
+    fn drop(self: Self) -> Int {
+        opt = (*self.back).replace(Option::None);
+        match opt {
+            Option::Some { value: w } => {
+                sc = w.strongCount();
+                wc = w.weakCount();
+                up = w.upgrade();
+                upNone = if up is Option::Some { 0 } else { 1 };
+                old = (*self.log).replace(sc * 100 + wc * 10 + upNone - 1);
+                dw = dropVal(w);
+            },
+            Option::None => { },
+        };
+        return 0;
+    };
+};
+
+log = Rc::new(Cell::new(0));
+slot = Rc::new(RefCell::new(Option::None));
+r = Rc::new(SelfWeak { log: log.clone(), back: slot.clone() });
+wBack = r.downgrade();
+prev = (*slot).replace(Option::Some { value: wBack });
+dr = dropVal(r);
+return (*log).get();
+END
+CASE rc / @notSend enum rejected across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 225
+import std::thread { Thread };
+
+@notSend
+enum LocalTag {
+    A { n: Int },
+    B,
+};
+
+x = LocalTag::A { n: 5 };
+t = Thread::spawn(move fn() -> Int => if x is LocalTag::A { (x as LocalTag::A).n } else { 0 });
+return t.join();
+END
+CASE rc / @notSend rejects Option<Rc<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 328
+import std::rc { Rc };
+import std::thread { Thread };
+
+enum MaybeRc {
+    One { r: Rc<Int> },
+    Empty,
+};
+
+o = MaybeRc::One { r: Rc::new(3) };
+t = Thread::spawn(move fn() -> Int {
+    match o {
+        MaybeRc::One { r: r } => { return *r; },
+        MaybeRc::Empty => { return 0; },
+    };
+    return 0;
+});
+return t.join();
+END
+CASE rc / @notSend rejects tuple, List, and Array containing Rc<Int> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 141
+import std::rc { Rc };
+import std::thread { Thread };
+
+xs = [Rc::new(4)];
+t = Thread::spawn(move fn() -> Int => size(&xs));
+return t.join();
+END
+CASE rc / @notSend rejects boxed ClosureOnce capturing Rc<Int>
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 114
+import std::rc { Rc };
+
+r = Rc::new(7);
+let f: ClosureOnce<fn() -> Int> = move fn(self) -> Int => *r;
+return f();
+END
+CASE rc / @notSend rejects generic Thread::spawn wrapper instantiated with Rc<Int>
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 222
+import std::rc { Rc };
+import std::thread { Thread };
+
+fn wrapSpawn<T: NoRef, F: Fn(self) -> T>(f: F) -> Thread<T> {
+    return Thread::spawn(f);
+};
+
+r = Rc::new(7);
+t = wrapSpawn(move fn() -> Int => *r);
+return t.join();
+END
+CASE rc / @notSend rejects &'a Rc<Int> (lref) in lifetime-generic struct across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 218
+import std::rc { Rc };
+import std::thread { Thread };
+
+struct BorrowWrap<'a> {
+    pub r: &'a Rc<Int>,
+};
+
+rc = Rc::new(9);
+bw = BorrowWrap { r: &rc };
+t = Thread::spawn(move fn() -> Int => *(*bw.r));
+return t.join();
+END
+CASE rc / user method named ::atomicStore cannot spoof localCloseInternal to bypass borrow check
+KIND check-fail
+EXPECT 27
+lent to this call and moved
+SOURCE 670
+struct Evil { };
+
+impl Evil {
+    fn atomicStore(r: &Int, ghost b: Block<Int>, p: Addr<Int>) -> Int
+        [{
+            affirm base(b) === p;
+            affirm start(b) = 0;
+            affirm cap(b) = 1;
+            affirm count(b) = 1;
+            affirm extent(origin(b)) = 1;
+            affirm filled(b, 0) = true;
+            affirm frac(b) = full(b);
+        }]
+        [{ }]
+    {
+        ghost fb = Addr::dropValue(p, 0, b);
+        d = Addr::free(p, fb);
+        return *r;
+    };
+};
+
+(p, ghost b0) = Addr::alloc(1);
+affirm extent(origin(b0)) = 1;
+ghost b1 = Addr::write(p, 0, 42, b0);
+r = Addr::getRef(p, 0, b1);
+return Evil::atomicStore(r, ghost b1, p);
+END
+CASE rc / mixed (List<Int>, Block<Int>) tuple does not bypass borrow check on non-ghost element
+KIND check-fail
+EXPECT 8
+borrowed
+SOURCE 137
+(p, ghost b0) = Addr::alloc(1);
+t = ([1, 2, 3], ghost b0);
+r = &t.0;
+t2 = t;
+(xs, ghost b1) = t2;
+d = Addr::free(p, b1);
+return size(r);
+END

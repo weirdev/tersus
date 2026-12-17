@@ -7,11 +7,12 @@ import mir::full::records { keyOrder };
 import mir::full::tokens { integerAt, numberAt, sliceTokens, textAt, wordIs };
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::mono::mono { monomorphize };
 import mir::encode::wire { FnInfo, parseFnInfo, parseNameList };
 import mir::encode::types { listHasString };
 import mir::moves::base {
     MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
-    parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, localTypeOf
+    parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, localTypeOf
 };
 import mir::moves::engine { checkFunction };
 
@@ -308,11 +309,34 @@ fn spawnResultType(destTy: &List<Token>) -> List<Token> ~ {
     return [];
 };
 
+fn rowIsSpawnOrPack(row: &List<Token>) -> Bool ~ {
+    if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
+        return true;
+    };
+    return wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure");
+};
+
+fn programHasSpawnOrPack(program: &FullProgram) -> Bool ~ {
+    for f in &program.functions {
+        for b in &f.blocks {
+            for row in &b.lines {
+                if rowIsSpawnOrPack(row) { return true; };
+            };
+        };
+    };
+    for b in &program.entry.blocks {
+        for row in &b.lines {
+            if rowIsSpawnOrPack(row) { return true; };
+        };
+    };
+    return false;
+};
+
 fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> List<String> ~ {
     hasSpawn = false;
     for b in &f.blocks {
         for row in &b.lines {
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
+            if rowIsSpawnOrPack(row) {
                 hasSpawn = true;
             };
         };
@@ -321,6 +345,20 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
     fnInfo = parseFnInfo(f);
     for b in &f.blocks {
         for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
+                capLocal = 0 - 1;
+                if size(row) >= 5 && (wordIs(row, 3, "move") || wordIs(row, 3, "copy")) {
+                    capLocal = integerAt(row, 4).unwrapOr(0 - 1);
+                } else if size(row) >= 4 {
+                    capLocal = integerAt(row, 3).unwrapOr(0 - 1);
+                };
+                if capLocal >= 0 && fnInfo.locals.contains(&capLocal) {
+                    capTy = localTypeOf(&fnInfo, capLocal);
+                    if mayHoldNotSend(mp, &capTy) {
+                        errs.push("cannot box a closure capturing a @notSend type into Closure/ClosureMut/ClosureOnce (boxed closures may cross threads)");
+                    };
+                };
+            };
             if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                 dest = integerAt(row, 1).unwrapOr(0 - 1);
                 argLocal = 0 - 1;
@@ -338,6 +376,9 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
                     if mayHoldSharedLocalCell(mp, &argTy) {
                         errs.push("Thread::spawn cannot share a reference to RawCell or local_invariant across threads (single-threaded only)");
                     };
+                    if mayHoldNotSend(mp, &argTy) {
+                        errs.push("Thread::spawn cannot capture or share a @notSend type across threads (single-threaded only)");
+                    };
                 };
                 if dest >= 0 && fnInfo.locals.contains(&dest) {
                     destTy = localTypeOf(&fnInfo, dest);
@@ -348,6 +389,9 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
                     if size(&resTy) > 0 && mayHoldNonSystemRegion(mp, &resTy) {
                         errs.push("Thread::spawn cannot return a value in a custom allocator region");
                     };
+                    if size(&resTy) > 0 && mayHoldNotSend(mp, &resTy) {
+                        errs.push("Thread::spawn cannot return a @notSend type across threads (single-threaded only)");
+                    };
                 };
             };
         };
@@ -356,22 +400,7 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
 };
 
 fn programNeedsSpawnCheckInMoves(program: &FullProgram) -> Bool ~ {
-    for f in &program.functions {
-        for b in &f.blocks {
-            for row in &b.lines {
-                if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
-                    return true;
-                };
-            };
-        };
-    };
-    for b in &program.entry.blocks {
-        for row in &b.lines {
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
-                return true;
-            };
-        };
-    };
+    if programHasSpawnOrPack(program) { return true; };
     entryInfo = parseFnInfo(&program.entry);
     if !entryInfo.hasReturn { return false; };
     if size(&entryInfo.retType) = 1 && (wordIs(&entryInfo.retType, 0, "int") || wordIs(&entryInfo.retType, 0, "bool") || wordIs(&entryInfo.retType, 0, "byte")) {
@@ -380,11 +409,15 @@ fn programNeedsSpawnCheckInMoves(program: &FullProgram) -> Bool ~ {
     return true;
 };
 
-fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
-    if !programNeedsSpawnCheckInMoves(&program) {
-        return MoveCheckResult { ok: true, program: program, error: "" };
+fn hasGenericFunctionInMoves(fns: &List<FullFunction>) -> Bool ~ {
+    for f in fns {
+        if size(&f.header) >= 3 && wordIs(&f.header, 2, "generics") { return true; };
     };
-    mp = buildMoveProgram(&program);
+    return false;
+};
+
+fn checkSpawnsOnProgram(program: &FullProgram) -> List<String> ~ {
+    mp = buildMoveProgram(program);
     names = [];
     for fi in 0..size(&program.functions) { names.push(textAt(&(*(&get(program.functions, fi))).header, 1)); };
     errs = [];
@@ -397,6 +430,20 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     entryInfo = parseFnInfo(&program.entry);
     if entryInfo.hasReturn && mayHoldThreadHandle(&mp, &entryInfo.retType) {
         errs.push("The program cannot return a live thread handle; join it before returning");
+    };
+    return errs;
+};
+
+fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
+    if !programNeedsSpawnCheckInMoves(&program) {
+        return MoveCheckResult { ok: true, program: program, error: "" };
+    };
+    errs = checkSpawnsOnProgram(&program);
+    if size(&errs) = 0 && programHasSpawnOrPack(&program) && hasGenericFunctionInMoves(&program.functions) {
+        monoRes = monomorphize(clone(program));
+        if monoRes.ok {
+            errs = checkSpawnsOnProgram(&monoRes.program);
+        };
     };
     if size(&errs) = 0 {
         return MoveCheckResult { ok: true, program: program, error: "" };
