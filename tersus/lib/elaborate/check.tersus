@@ -3,6 +3,7 @@ import data::codec::codec { Type, catStrings, isRegionParamName, regionParamBase
 import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, isImpureGhostPrim, isCollectionPrim, isPureOpPrim, isBlockResultPrim, isAddrPermPrim };
 import data::meta::meta { Span };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn };
+import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
@@ -11,7 +12,7 @@ import elaborate::out { emit, emitExpressions, emitName, emitNames, emitProofs, 
 import elaborate::proofs { inferProof, rewriteOldStatements };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noGeneric, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
+import elaborate::state { ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
 import elaborate::traits { boundAsImpl, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -662,10 +663,12 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
         return fail(st, "Type error: where clauses are only supported on functions, traits, impls, structs, and enums");
     };
     if stmt is AstStatement::ConstDef {
-        return fail(st, "Type error: const declarations are parsed but not yet supported in elaboration (Phase 5)");
+        cd = stmt as AstStatement::ConstDef;
+        return checkConstDefItem(st, top, cd.n, cd.ty, cd.e, cd.isPub);
     };
     if stmt is AstStatement::ConstFnDef {
-        return fail(st, "Type error: const fn declarations are parsed but not yet supported in elaboration (Phase 5)");
+        cfd = stmt as AstStatement::ConstFnDef;
+        return checkConstFnDefItem(st, cfd.n);
     };
     if stmt is AstStatement::ImplDef {
         d = stmt as AstStatement::ImplDef;
@@ -837,6 +840,148 @@ fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
         return false;
     };
     return false;
+};
+
+// Emit a hidden terminating function `$const_init$<name>() -> ty [{ }] [{ affirm return = <val>; <extraEns> }] { return <expr>; }`
+// so `lib/validation/` formally re-proves every compile-time evaluated constant (zero TCB expansion).
+fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes: &List<Int>, cv: &ConstVal, extraEnsIds: &List<Int>) -> St ~ {
+    st = emitName(st, clone(initName));
+    fnNameNode = st.nid;
+    noNames = [];
+    st = emitNames(st, &noNames);
+    emptyNames = st.nid;
+    noTys = [];
+    st = emitTypes(st, &noTys);
+    emptyTys = st.nid;
+    st = emitType(st, cty);
+    retTyNode = st.nid;
+    st = emit(st, AstNode::Signature { value: AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames } });
+    sigNode = st.nid;
+    noIns = [];
+    st = emitValidations(st, &noIns);
+    emptyIns = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    emptyExports = st.nid;
+    ensIds = [];
+    st = emitConstValProof(st, cv);
+    valProof = st.nid;
+    if valProof >= 0 {
+        st = emitName(st, "return");
+        retTerm = st.nid;
+        st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
+        retProof = st.nid;
+        st = emit(st, AstNode::Builtin { value: AstBuiltin::Rel { r: 0 } });
+        relB = st.nid;
+        st = emit(st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
+        relBody = st.nid;
+        pnames = ["a", "b"];
+        st = emitNames(st, &pnames);
+        relPs = st.nid;
+        st = emitValidations(st, &noIns);
+        relIns = st.nid;
+        st = emitValidations(st, &noIns);
+        relOuts = st.nid;
+        st = emitProofs(st, &noProofs);
+        relExports = st.nid;
+        st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports } });
+        st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+        relHead = st.nid;
+        pargs = [retProof, valProof];
+        st = emitProofs(st, &pargs);
+        st = emit(st, AstNode::Proof { value: AstProof::FApp { f: relHead, xs: st.nid } });
+        st = emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } });
+        ensIds.push(st.nid);
+    };
+    for eid in extraEnsIds { ensIds.push(eid); };
+    st = emitValidations(st, &ensIds);
+    outsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    noTerm = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: exprNode } });
+    retStmt = st.nid;
+    bodyStmts = [retStmt];
+    st = emitStatements(st, &bodyStmts);
+    bodyNode = st.nid;
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
+    bodyRef = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
+    st = emitVal(st, st.nid);
+    fnExpr = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    assignNode = st.nid;
+    st = fnTy(st, [], cty);
+    fnTyId = st.ty;
+    st.fns.insert(initName, fnTyId);
+    allTypes = [];
+    for t in exprTypes { allTypes.push(t); };
+    return St { nid: assignNode, te: TE { node: assignNode, types: allTypes }, ..st };
+};
+
+fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: Bool) -> St ~ {
+    if !top { return fail(st, "Type error: const declarations are only allowed at the top level or in an impl"); };
+    cname = nameText(&st.nodes, n);
+    if HashMap::contains(&st.consts, &cname) {
+        return typeError(st, catStrings(catStrings("const ", cname), " is already defined"));
+    };
+    if indexIn(&st.constEvalStack, &cname) >= 0 {
+        return typeError(st, catStrings("cycle while evaluating const ", cname));
+    };
+    st.constEvalStack.push(clone(cname));
+    tyC = codecTypeAt(&st.nodes, tyNode);
+    st = fromCodec(st, &tyC);
+    cty = st.ty;
+    st = checkType(st, cty);
+    if st.status != 0 { return st; };
+    st = normalizeTy(st, cty);
+    if st.status != 0 { return st; };
+    cty = st.ty;
+    if kindOf(&st, cty) = 10 || kindOf(&st, cty) = 11 {
+        return typeError(st, catStrings(catStrings("const ", cname), ": borrowed reference types are not allowed in const"));
+    };
+    st = inferExpected(st, "const initializer", cty, eNode, false);
+    if st.status != 0 { return st; };
+    texpr = clone(st.te);
+    ev = evalConstExpr(&st, texpr.node);
+    if !ev.ok {
+        return typeError(st, catStrings(catStrings("const ", cname), catStrings(": ", ev.err)));
+    };
+    st = emitConstValExpr(st, &ev.val);
+    valNode = st.nid;
+    hasI = ev.val is ConstVal::CVInt;
+    iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
+    st.consts.insert(clone(cname), ConstInfo { ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
+    if hasI && iv >= 0 { st = St { hasProjections: true, ..st }; };
+    if size(&st.constEvalStack) > 0 { st.constEvalStack.pop(); };
+    initName = catStrings("$const_init$", clone(cname));
+    noEns = [];
+    st = emitConstInitFn(st, initName, cty, texpr.node, &texpr.types, &ev.val, &noEns);
+    return St { outs: [st.nid], te: clone(st.te), ..st };
+};
+
+fn checkConstFnDefItem(st: St, n: Int) -> St ~ {
+    fname = nameText(&st.nodes, n);
+    if !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
+        return typeError(st, catStrings(catStrings("const fn ", fname), " has no matching function definition"));
+    };
+    if HashMap::contains(&st.fns, &fname) {
+        ft = HashMap::lookup(&st.fns, &fname, 0 - 1);
+        fx = tyAt(&st, resolve(&st, ft));
+        if fx.kind = 14 {
+            i = 0;
+            while i + 1 < size(&fx.args) [{ affirm i >= 0; }] shrinks size(fx.args) - i {
+                if kindOf(&st, get(&fx.args, i)) = 11 {
+                    return typeError(st, catStrings(catStrings("const fn ", fname), " cannot take &mut parameters"));
+                };
+                i = i + 1;
+            };
+        };
+    };
+    if !HashMap::contains(&st.constFnDefs, &fname) && !HashMap::contains(&st.templates, &fname) {
+        return typeError(st, catStrings(catStrings("const fn ", fname), " must terminate; remove ~"));
+    };
+    st.constFns.insert(fname);
+    return St { outs: [], te: TE { node: 0 - 1, types: [] }, ..st };
 };
 
 fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
@@ -1095,6 +1240,11 @@ fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
         };
         st = St { sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, ..st };
     } else {
+        if st.hasProjections {
+            st = rewriteFieldsWithNormalizedTypes(st, fs, &fieldTys);
+            if st.status != 0 { return st; };
+            outFs = st.nid;
+        };
         st = declareTypeWith(st, &name, [clone(name)]);
         for t in &fieldTys { st = checkFieldType(st, t); };
         ctorNames = [clone(name)];
@@ -1647,6 +1797,9 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
         st = emitNames(st, &from);
         st = emit(st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: sig.ss, ps: sig.ps, ws: sig.ws, fs: st.nid } });
         sigNode = st.nid;
+    };
+    if !isMayDiverge(&st, nth(&parts, 2)) {
+        st.constFnDefs.insert(clone(name), ConstFnInfo { params: clone(fs.params), body: nth(&parts, 3) });
     };
     st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
     st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports } });

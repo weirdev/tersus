@@ -10,7 +10,7 @@ import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInf
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
-import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, maxInt, namedTy, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime };
+import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, ConstInfo, ImplAssocConst, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, headOwnerOfTy, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, matchTyPat, maxInt, namedTy, noConstInfo, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, resolveShorthandConstTrait, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime };
 import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
@@ -582,6 +582,107 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     if HashMap::contains(&st.intrinsics, &name) && !inScope(st, &name) && !HashMap::contains(&st.fns, &name) {
         return typeError(st, catStrings(clone(name), " is a machine intrinsic and must be called directly, not used as a value"));
+    };
+    if !inScope(&st, &name) && HashMap::contains(&st.consts, &name) {
+        ci = HashMap::lookup(&st.consts, &name, noConstInfo());
+        if ci.valNode >= 0 {
+            cex = exprOf(&st, ci.valNode);
+            if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, ci.valNode); };
+            return leaf(st, ci.ty, ci.valNode);
+        };
+    };
+    if !inScope(&st, &name) && !HashMap::contains(&st.fns, &name) && (traitPath(&name) || (size(name.bytes) > 0 && get(&name.bytes, 0) = toByte(60))) {
+        // Qualified `<Self as Tr>::CONST` or shorthand `Owner::CONST`
+        qOwner = "";
+        qTrait = "";
+        qItem = "";
+        if size(name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
+            asPos = 0 - 1;
+            gtPos = 0 - 1;
+            k = 1;
+            while k + 3 < size(name.bytes) [{ affirm k >= 0; }] shrinks size(name.bytes) - k {
+                if asPos < 0 && get(&name.bytes, k) = toByte(32) && get(&name.bytes, k + 1) = toByte(97) && get(&name.bytes, k + 2) = toByte(115) && get(&name.bytes, k + 3) = toByte(32) {
+                    asPos = k;
+                };
+                if get(&name.bytes, k) = toByte(62) && get(&name.bytes, k + 1) = toByte(58) && get(&name.bytes, k + 2) = toByte(58) {
+                    gtPos = k;
+                };
+                k = k + 1;
+            };
+            if asPos > 1 && gtPos > asPos + 4 && gtPos + 3 < size(name.bytes) {
+                qOwner = name.slice(1, asPos);
+                qTrait = name.slice(asPos + 4, gtPos);
+                qItem = name.slice(gtPos + 3, size(name.bytes));
+            };
+        } else {
+            qOwner = pathOf(&name);
+            qItem = functionOf(&name);
+        };
+        if size(qOwner.bytes) > 0 && size(qItem.bytes) > 0 {
+            if qOwner = "Self" && size(st.currentImplOwner.bytes) > 0 {
+                qOwner = clone(st.currentImplOwner);
+                if size(qTrait.bytes) = 0 && size(st.currentImplTrait.bytes) > 0 {
+                    qTrait = clone(st.currentImplTrait);
+                };
+            };
+            // Inherent constant `Owner::CONST`
+            inhKey = catStrings(catStrings(clone(qOwner), "::"), clone(qItem));
+            if size(qTrait.bytes) = 0 && HashMap::contains(&st.consts, &inhKey) {
+                ci = HashMap::lookup(&st.consts, &inhKey, noConstInfo());
+                if ci.valNode >= 0 {
+                    cex = exprOf(&st, ci.valNode);
+                    if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, ci.valNode); };
+                    return leaf(st, ci.ty, ci.valNode);
+                };
+            };
+            // Generic type-parameter associated constant `T::CONST` / `<T as Tr>::CONST` / `Self::CONST` (in trait)
+            isTp = indexIn(&st.typeScope, &qOwner) >= 0 || (qOwner = "Self" && st.inTrait);
+            if isTp {
+                st = addTy(st, Ty { kind: 12, name: clone(qOwner), args: [], n: 0, flag: false, sizes: [], types: [] });
+                tpId = st.ty;
+                trRes = clone(qTrait);
+                if size(trRes.bytes) = 0 {
+                    trRes = resolveShorthandConstTrait(&st, tpId, &qItem);
+                    if trRes = "$ambig" { return typeError(st, catStrings("ambiguous associated constant ", clone(name))); };
+                };
+                if size(trRes.bytes) > 0 {
+                    stubOwner = parameterOwner(&qOwner);
+                    constMName = catStrings("$const$", clone(qItem));
+                    constStubFn = implFunctionName(&stubOwner, &trRes, &constMName);
+                    if HashMap::contains(&st.fns, &constStubFn) {
+                        st = emitVar(st, clone(constStubFn));
+                        emptyArgs = [];
+                        st = emitCall(st, st.nid, &emptyArgs);
+                        ft = HashMap::lookup(&st.fns, &constStubFn, 0 - 1);
+                        fx = tyAt(&st, resolve(&st, ft));
+                        rty = if fx.kind = 14 && size(&fx.args) > 0 { get(&fx.args, size(&fx.args) - 1) } else { ft };
+                        return leaf(st, rty, st.nid);
+                    };
+                };
+            };
+            // Concrete type associated constant `Foo::CONST` / `<Foo as Tr>::CONST`
+            ownerBase = baseNameOf(&qOwner);
+            trRes2 = clone(qTrait);
+            if size(trRes2.bytes) = 0 {
+                st = namedTy(st, clone(ownerBase), []);
+                trRes2 = resolveShorthandConstTrait(&st, st.ty, &qItem);
+                if trRes2 = "$ambig" { return typeError(st, catStrings("ambiguous associated constant ", clone(name))); };
+            };
+            if size(trRes2.bytes) > 0 {
+                specs = implSpecsOf(&st, &trRes2, &ownerBase);
+                if size(&specs) = 0 { specs = [clone(trRes2)]; };
+                for sp in &specs {
+                    ics = HashMap::lookup(&st.implAssocConsts, (clone(sp), clone(ownerBase)), []);
+                    for ic in &ics {
+                        if ic.name = qItem && ic.valNode >= 0 {
+                            cex = exprOf(&st, ic.valNode);
+                            if cex is AstExpression::TupleLit || cex is AstExpression::F { return inferExpr(st, ic.valNode); };
+                            return leaf(st, ic.ty, ic.valNode);
+                        };
+                    };
+                };
+            };
+        };
     };
     if traitPath(&name) && !inScope(st, &name) && !HashMap::contains(&st.fns, &name) {
         path = pathOf(&name);
