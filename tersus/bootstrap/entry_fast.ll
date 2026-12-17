@@ -69,6 +69,18 @@ declare i64 @tersus_rt_mark_threads_started() nounwind
 declare i64 @tersus_linux_thread_alloc_stack() nounwind
 declare i64 @tersus_linux_thread_free_stack(i64) nounwind
 declare i64 @tersus_linux_thread_join(i64) nounwind
+define weak dso_local void @tersus_alloc_thread_exit() nounwind {
+entry:
+    ret void
+}
+
+define ptr @tersus_tls_cache_slot() nounwind {
+entry:
+    %self = call i64 asm "movq %fs:0, %rax", "={rax}"()
+    %slot = add i64 %self, 8
+    %p = inttoptr i64 %slot to ptr
+    ret ptr %p
+}
 
 define internal void @tersus_linux_thread_trampoline(i64 %ctrl) nounwind {
 entry:
@@ -78,6 +90,7 @@ entry:
     %p_arg = getelementptr i64, ptr %p, i64 2
     %arg = load i64, ptr %p_arg, align 8
     %res = call i64 %fn(i64 %arg)
+    call void @tersus_alloc_thread_exit()
     %p_res = getelementptr i64, ptr %p, i64 3
     store atomic i64 %res, ptr %p_res release, align 8
     ret void
@@ -105,7 +118,8 @@ launch:
     store ptr @tersus_linux_thread_trampoline, ptr %sp_ptr, align 8
     %sp_arg = getelementptr i64, ptr %sp_ptr, i64 1
     store i64 %ctrl, ptr %sp_arg, align 8
-    %tid = call i64 asm sideeffect "syscall\0Atestq %rax, %rax\0Ajnz 1f\0Axorl %ebp, %ebp\0Apopq %rax\0Apopq %rdi\0Acall *%rax\0Axorl %edi, %edi\0Amovl $$60, %eax\0Asyscall\0Aud2\0A1:", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 56, i64 2428672, i64 %sp0, i64 0, i64 %ctrl, i64 0)
+    %tls = add i64 %ctrl, 48
+    %tid = call i64 asm sideeffect "syscall\0Atestq %rax, %rax\0Ajnz 1f\0Axorl %ebp, %ebp\0Apopq %rax\0Apopq %rdi\0Acall *%rax\0Axorl %edi, %edi\0Amovl $$60, %eax\0Asyscall\0Aud2\0A1:", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 56, i64 2952960, i64 %sp0, i64 0, i64 %ctrl, i64 %tls)
     %bad = icmp slt i64 %tid, 0
     br i1 %bad, label %clone_failed, label %done
 clone_failed:

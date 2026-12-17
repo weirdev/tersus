@@ -1,15 +1,23 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
 import std::word { toByte, toInt };
-import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend, rtWordAddr, slotIoPoolState };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysExit, sysFutexWaitShared, sysFutexWakeAll };
+import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotIoPoolState, slotMainTlsSelf, slotMainTlsCache };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysArchSetFs, sysExit, sysFutexWaitShared, sysFutexWakeAll };
 import std::sys::console { rtFlushStdout, rtFlushStderr, rtWriteByte, rtWriteBytes, rtWriteError, rtWriteErrorBytes, rtReadByte, rtFailOverflow };
-import std::sys::alloc { setCheckedMode, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtAllocBytes, rtAllocSlots, rtResizeSlots, rtFreePtr };
+import std::sys::alloc { setCheckedMode, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, allocThreadExit, rtAllocBytes, rtAllocBytesTls, rtAllocSlots, rtAllocSlotsTls, rtResizeSlots, rtResizeSlotsTls, rtFreePtr, rtFreePtrTls };
 import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes, rtCleanupIoBuffers };
+
+fn rtInitMainTls() -> Int [{ }] [{ }] {
+    selfAddr = rtWordAddr(slotMainTlsSelf());
+    d0 = rtStoreWord(slotMainTlsSelf(), selfAddr);
+    d1 = rtStoreWord(slotMainTlsCache(), 0);
+    return sysArchSetFs(selfAddr);
+};
 
 // Entry initialization and teardown (called by freestanding _start shim and hosted FFI ctors/dtors)
 @export
 fn rtEntryStart(sp: Int, checked: Int) -> Int [{ }] [{ }] {
+    dt = rtInitMainTls();
     db = rtSetThreadBackend(0);
     d0 = setCheckedMode(checked != 0);
     return rtInitFromStack(sp);
@@ -145,6 +153,18 @@ fn rtSymAddrResize(addr: Int, count: Int, bytes: Int) -> Int [{ }] [{ }] ~ { ret
 @export
 fn rtSymAddrFree(addr: Int) -> Int [{ }] [{ }] ~ { return rtFreePtr(addr); };
 @export
+fn rtSymBoxNewTls(bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtAllocBytesTls(bytes, tlsSlot); };
+@export
+fn rtSymBoxFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtFreePtrTls(addr, tlsSlot); };
+@export
+fn rtSymAddrAllocTls(count: Int, bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtAllocSlotsTls(count, bytes, tlsSlot); };
+@export
+fn rtSymAddrResizeTls(addr: Int, count: Int, bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtResizeSlotsTls(addr, count, bytes, tlsSlot); };
+@export
+fn rtSymAddrFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtFreePtrTls(addr, tlsSlot); };
+@export
+fn rtSymAllocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ { return allocThreadExit(tlsSlot); };
+@export
 fn rtSymMemCopy(dst: Int, src: Int, n: Int) -> Int [{ }] [{ }] {
     if n > 0 { d = memCopy(dst, src, n); };
     return dst;
@@ -172,18 +192,22 @@ fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
         df = pageFree(base, total);
         return 0;
     };
-    // 48-byte control block in the top 64 bytes of the mapped region (64-byte aligned):
+    // 64-byte control block in the top 64 bytes of the mapped region (64-byte aligned):
     //   +0  tid (u32 futex word cleared by CLONE_CHILD_CLEARTID)
     //   +8  entry fn ptr
     //   +16 arg (i64)
     //   +24 result (i64, release-stored by trampoline)
     //   +32 stackBase
     //   +40 stackTotal
+    //   +48 tlsSelf (ctrl + 48; %fs:0 points here via CLONE_SETTLS)
+    //   +56 tlsCache (i64 per-thread allocator cache page ptr, initialized to 0)
     ctrl = base + total - 64;
     d0 = intrinsic::atomicStore32(ctrl, 1, 0);
     d1 = intrinsic::rawStoreInt(ctrl + 24, 0);
     d2 = intrinsic::rawStoreInt(ctrl + 32, base);
     d3 = intrinsic::rawStoreInt(ctrl + 40, total);
+    d4 = intrinsic::rawStoreInt(ctrl + 48, ctrl + 48);
+    d5 = intrinsic::rawStoreInt(ctrl + 56, 0);
     return ctrl;
 };
 
