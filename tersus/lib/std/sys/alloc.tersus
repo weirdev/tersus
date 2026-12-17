@@ -11,7 +11,7 @@
 //   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, slotAllocLock };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtThreadsStarted, slotAllocLock, slotAllocCacheList };
 import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
 
@@ -70,14 +70,199 @@ fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
     return rtFailOutOfMemory();
 };
 
+// ---------------- Per-thread size-class cache (lock-free fast path in multithreaded processes) ----------------
+//
+// Each thread lazily acquires one 4 KiB page via pageAlloc(4096):
+//   +0  prevCache (doubly-linked list anchored at slotAllocCacheList(), guarded by slotAllocLock())
+//   +8  nextCache
+//   +16 tlsSlotAddr (back-pointer zeroed on process-exit teardown)
+//   +64 + sizeClass * 16: { head: i64, count: i64 } for sizeClass 1..39 (bytes 80..703).
+// Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-32x.
+
+fn batchForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 4; affirm return <= 32; }] {
+    if c <= 24 { return 32; };
+    if c <= 32 { return 16; };
+    if c <= 38 { return 8; };
+    return 4;
+};
+
+fn maxForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 8; affirm return <= 64; }] {
+    return batchForClass(c) * 2;
+};
+
+fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if tlsSlot = 0 { return 0; };
+    cache = pageAlloc(4096);
+    if cache = 0 { return 0; };
+    dT = intrinsic::rawStoreInt(cache + 16, tlsSlot);
+    dl0 = rtLockAcquire(slotAllocLock());
+    oldHead = rtLoadWord(slotAllocCacheList());
+    d0 = intrinsic::rawStoreInt(cache, 0);
+    d1 = intrinsic::rawStoreInt(cache + 8, oldHead);
+    if oldHead != 0 {
+        d2 = intrinsic::rawStoreInt(oldHead, cache);
+    };
+    d3 = rtStoreWord(slotAllocCacheList(), cache);
+    du0 = rtLockRelease(slotAllocLock());
+    d4 = intrinsic::rawStoreInt(tlsSlot, cache);
+    return cache;
+};
+
+fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+    batch = batchForClass(sizeClass);
+    slot = classSlot(sizeClass);
+    bin = cache + 64 + sizeClass * 16;
+    localHead = 0;
+    localCount = 0;
+
+    dl0 = rtLockAcquire(slotAllocLock());
+    gHead = rtLoadWord(slot);
+    while gHead != 0 && localCount < batch [{ affirm localCount >= 0; affirm localCount <= batch; }] shrinks batch - localCount {
+        nxt = intrinsic::rawLoadInt(gHead);
+        dL = intrinsic::rawStoreInt(gHead, localHead);
+        localHead = gHead;
+        localCount = localCount + 1;
+        gHead = nxt;
+    };
+    dG = rtStoreWord(slot, gHead);
+
+    if localCount < batch {
+        total = 16 + classCapacity(sizeClass);
+        cnext = rtLoadWord(slotChunkNext());
+        cend = rtLoadWord(slotChunkEnd());
+        if cnext = 0 || cend - cnext < total {
+            chunk = pageAlloc(chunkBytes());
+            if chunk != 0 {
+                prevChunk = rtLoadWord(slotLastChunk());
+                d1 = intrinsic::rawStoreInt(chunk, prevChunk);
+                d2 = rtStoreWord(slotLastChunk(), chunk);
+                cnext = chunk + 16;
+                cend = chunk + chunkBytes();
+                d3 = rtStoreWord(slotChunkEnd(), cend);
+            };
+        };
+        if cnext != 0 && cend - cnext >= total {
+            while localCount < batch && cend - cnext >= total [{ affirm localCount >= 0; affirm localCount <= batch; }] shrinks batch - localCount {
+                hdr = cnext;
+                cnext = cnext + total;
+                d5 = intrinsic::rawStoreInt(hdr, sizeClass);
+                blk = hdr + 16;
+                dL2 = intrinsic::rawStoreInt(blk, localHead);
+                localHead = blk;
+                localCount = localCount + 1;
+            };
+            d4 = rtStoreWord(slotChunkNext(), cnext);
+        };
+    };
+    du0 = rtLockRelease(slotAllocLock());
+
+    if localHead = 0 { return 0; };
+    rest = intrinsic::rawLoadInt(localHead);
+    dB0 = intrinsic::rawStoreInt(bin, rest);
+    dB1 = intrinsic::rawStoreInt(bin + 8, localCount - 1);
+    dR = intrinsic::rawStoreInt(localHead - 8, req);
+    return localHead;
+};
+
+fn drainThreadBin(bin: Int, sizeClass: Int) -> Int [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+    batch = batchForClass(sizeClass);
+    head = intrinsic::rawLoadInt(bin);
+    if head = 0 { return 0; };
+    cnt = intrinsic::rawLoadInt(bin + 8);
+    cur = head;
+    moved = 1;
+    while moved < batch [{ affirm moved >= 1; affirm moved <= batch; }] shrinks batch - moved {
+        nxt = intrinsic::rawLoadInt(cur);
+        if nxt = 0 {
+            moved = batch;
+        } else {
+            cur = nxt;
+            moved = moved + 1;
+        };
+    };
+    remHead = intrinsic::rawLoadInt(cur);
+    remCnt = if cnt > batch { cnt - batch } else { 0 };
+    if remHead = 0 { remCnt = 0; };
+    dB0 = intrinsic::rawStoreInt(bin, remHead);
+    dB1 = intrinsic::rawStoreInt(bin + 8, remCnt);
+
+    dl0 = rtLockAcquire(slotAllocLock());
+    slot = classSlot(sizeClass);
+    gHead = rtLoadWord(slot);
+    dT = intrinsic::rawStoreInt(cur, gHead);
+    dG = rtStoreWord(slot, head);
+    du0 = rtLockRelease(slotAllocLock());
+    return 0;
+};
+
+fn allocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if tlsSlot = 0 { return 0; };
+    cache = intrinsic::rawLoadInt(tlsSlot);
+    if cache = 0 { return 0; };
+    dZ = intrinsic::rawStoreInt(tlsSlot, 0);
+
+    dl0 = rtLockAcquire(slotAllocLock());
+    c = 1;
+    while c <= 39 [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
+        bin = cache + 64 + c * 16;
+        head = intrinsic::rawLoadInt(bin);
+        if head != 0 {
+            cur = head;
+            nxt = intrinsic::rawLoadInt(cur);
+            while nxt != 0 [{ }] ~ {
+                cur = nxt;
+                nxt = intrinsic::rawLoadInt(cur);
+            };
+            slot = classSlot(c);
+            gHead = rtLoadWord(slot);
+            dT = intrinsic::rawStoreInt(cur, gHead);
+            dG = rtStoreWord(slot, head);
+        };
+        c = c + 1;
+    };
+    prevC = intrinsic::rawLoadInt(cache);
+    nextC = intrinsic::rawLoadInt(cache + 8);
+    if prevC != 0 {
+        dP = intrinsic::rawStoreInt(prevC + 8, nextC);
+    } else {
+        dH = rtStoreWord(slotAllocCacheList(), nextC);
+    };
+    if nextC != 0 {
+        dN = intrinsic::rawStoreInt(nextC, prevC);
+    };
+    du0 = rtLockRelease(slotAllocLock());
+
+    df = pageFree(cache, 4096);
+    return 0;
+};
+
 // ---------------- System allocator (raw pages + pooled size-class free lists up to 64 KiB) ----------------
 
-fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
     req = if size = 0 { 1 } else { size };
     if req <= 0 { return 0; };
     sizeClass = classForSize(req);
     if sizeClass >= 1 && sizeClass <= 39 {
+        if tlsSlot != 0 && rtThreadsStarted() {
+            cache = intrinsic::rawLoadInt(tlsSlot);
+            if cache = 0 {
+                cache = allocThreadCache(tlsSlot);
+            };
+            if cache != 0 {
+                bin = cache + 64 + sizeClass * 16;
+                head = intrinsic::rawLoadInt(bin);
+                if head != 0 {
+                    nextFree = intrinsic::rawLoadInt(head);
+                    cnt = intrinsic::rawLoadInt(bin + 8);
+                    d0 = intrinsic::rawStoreInt(bin, nextFree);
+                    d1 = intrinsic::rawStoreInt(bin + 8, if cnt > 0 { cnt - 1 } else { 0 });
+                    d2 = intrinsic::rawStoreInt(head - 8, req);
+                    return head;
+                };
+                return refillThreadBin(cache, sizeClass, req);
+            };
+        };
         dl0 = rtLockAcquire(slotAllocLock());
         slot = classSlot(sizeClass);
         head = rtLoadWord(slot);
@@ -120,13 +305,21 @@ fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] ~ {
     return page + 16;
 };
 
-fn systemAlloc(size: Int) -> Int [{ }] [{ }] ~ {
-    p = systemTryAlloc(size);
+fn systemTryAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+    return systemTryAllocTls(size, 0);
+};
+
+fn systemAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    p = systemTryAllocTls(size, tlsSlot);
     if p = 0 { return failOutOfMemory(); };
     return p;
 };
 
-fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
+fn systemAlloc(size: Int) -> Int [{ }] [{ }] ~ {
+    return systemAllocTls(size, 0);
+};
+
+fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if addr = 0 { return 0; };
     header = addr - 16;
     sizeClass = intrinsic::rawLoadInt(header);
@@ -139,6 +332,25 @@ fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
         return 0;
     };
     if sizeClass >= 1 && sizeClass <= 39 {
+        if tlsSlot != 0 && rtThreadsStarted() {
+            cache = intrinsic::rawLoadInt(tlsSlot);
+            if cache = 0 {
+                cache = allocThreadCache(tlsSlot);
+            };
+            if cache != 0 {
+                bin = cache + 64 + sizeClass * 16;
+                head = intrinsic::rawLoadInt(bin);
+                cnt = intrinsic::rawLoadInt(bin + 8);
+                d0 = intrinsic::rawStoreInt(addr, head);
+                d1 = intrinsic::rawStoreInt(bin, addr);
+                newCnt = cnt + 1;
+                d2 = intrinsic::rawStoreInt(bin + 8, newCnt);
+                if newCnt >= maxForClass(sizeClass) {
+                    dd = drainThreadBin(bin, sizeClass);
+                };
+                return 0;
+            };
+        };
         dl0 = rtLockAcquire(slotAllocLock());
         slot = classSlot(sizeClass);
         prev = rtLoadWord(slot);
@@ -149,9 +361,13 @@ fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
     return 0;
 };
 
-fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+fn systemFree(addr: Int) -> Int [{ }] [{ }] ~ {
+    return systemFreeTls(addr, 0);
+};
+
+fn systemTryResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
-    if addr = 0 { return systemTryAlloc(newSize); };
+    if addr = 0 { return systemTryAllocTls(newSize, tlsSlot); };
     req = if newSize = 0 { 1 } else { newSize };
     header = addr - 16;
     sizeClass = intrinsic::rawLoadInt(header);
@@ -162,11 +378,11 @@ fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
             return addr;
         };
         oldReq = intrinsic::rawLoadInt(header + 8);
-        grown = systemTryAlloc(req);
+        grown = systemTryAllocTls(req, tlsSlot);
         if grown = 0 { return 0; };
         copyBytes = if oldReq >= 0 && oldReq < room { oldReq } else { room };
         d1 = memCopy(grown, addr, copyBytes);
-        d2 = systemFree(addr);
+        d2 = systemFreeTls(addr, tlsSlot);
         return grown;
     };
     oldReq = intrinsic::rawLoadInt(header + 8);
@@ -186,23 +402,42 @@ fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
             };
         };
     };
-    grown = systemTryAlloc(req);
+    grown = systemTryAllocTls(req, tlsSlot);
     if grown = 0 { return 0; };
     copyBytes = if oldReq < req { oldReq } else { req };
     d4 = memCopy(grown, addr, copyBytes);
-    d5 = systemFree(addr);
+    d5 = systemFreeTls(addr, tlsSlot);
     return grown;
 };
 
-fn systemResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
-    p = systemTryResize(addr, newSize);
+fn systemTryResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+    return systemTryResizeTls(addr, newSize, 0);
+};
+
+fn systemResizeTls(addr: Int, newSize: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    p = systemTryResizeTls(addr, newSize, tlsSlot);
     if p = 0 { return failOutOfMemory(); };
     return p;
 };
 
-// Release all 4 MiB System pooled chunks back to the OS.
+fn systemResize(addr: Int, newSize: Int) -> Int [{ }] [{ }] ~ {
+    return systemResizeTls(addr, newSize, 0);
+};
+
+// Release all per-thread cache pages and 4 MiB System pooled chunks back to the OS.
 fn systemReleaseChunks() -> Int [{ }] [{ }] ~ {
     dl0 = rtLockAcquire(slotAllocLock());
+    cache = rtLoadWord(slotAllocCacheList());
+    while cache != 0 [{ }] ~ {
+        nxt = intrinsic::rawLoadInt(cache + 8);
+        ts = intrinsic::rawLoadInt(cache + 16);
+        if ts != 0 {
+            dz = intrinsic::rawStoreInt(ts, 0);
+        };
+        df = pageFree(cache, 4096);
+        cache = nxt;
+    };
+    dc0 = rtStoreWord(slotAllocCacheList(), 0);
     cur = rtLoadWord(slotLastChunk());
     while cur != 0 [{ }] ~ {
         prev = intrinsic::rawLoadInt(cur);
@@ -348,30 +583,46 @@ fn checkedCheckLeaks() -> Int [{ }] [{ }] ~ {
 };
 
 // Dispatching entry points used by runtime.tersus (respecting check_mode)
-fn rtAllocBytes(bytes: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocBytesTls(bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if bytes < 0 || bytes > maxAllocBytes() - 16384 { return failOutOfMemory(); };
     req = if bytes < 1 { 1 } else { bytes };
     if isCheckedMode() { return checkedAlloc(req); };
-    return systemAlloc(req);
+    return systemAllocTls(req, tlsSlot);
 };
 
-fn rtAllocSlots(count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocBytes(bytes: Int) -> Int [{ }] [{ }] ~ {
+    return rtAllocBytesTls(bytes, 0);
+};
+
+fn rtAllocSlotsTls(count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     total = checkedSlotBytes(count, elemBytes);
     if total < 0 { return failOutOfMemory(); };
     if isCheckedMode() { return checkedAlloc(total); };
-    return systemAlloc(total);
+    return systemAllocTls(total, tlsSlot);
 };
 
-fn rtResizeSlots(addr: Int, count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+fn rtAllocSlots(count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+    return rtAllocSlotsTls(count, elemBytes, 0);
+};
+
+fn rtResizeSlotsTls(addr: Int, count: Int, elemBytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     total = checkedSlotBytes(count, elemBytes);
     if total < 0 { return failOutOfMemory(); };
     if isCheckedMode() { return checkedResize(addr, total); };
-    return systemResize(addr, total);
+    return systemResizeTls(addr, total, tlsSlot);
+};
+
+fn rtResizeSlots(addr: Int, count: Int, elemBytes: Int) -> Int [{ }] [{ }] ~ {
+    return rtResizeSlotsTls(addr, count, elemBytes, 0);
+};
+
+fn rtFreePtrTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    if isCheckedMode() { return checkedFree(addr); };
+    return systemFreeTls(addr, tlsSlot);
 };
 
 fn rtFreePtr(addr: Int) -> Int [{ }] [{ }] ~ {
-    if isCheckedMode() { return checkedFree(addr); };
-    return systemFree(addr);
+    return rtFreePtrTls(addr, 0);
 };
 
 // ---------------- Local Arena bump allocator (ALLOCATORS.md, raw OS pages) ----------------
