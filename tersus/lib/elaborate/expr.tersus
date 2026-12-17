@@ -11,7 +11,7 @@ import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitNa
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
 import elaborate::state { isPrimitiveTypeName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, ConstInfo, ImplAssocConst, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, headOwnerOfTy, indexIn, indexOfByteIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isWholePackName, joinWith, kindOf, listTy, listTyIn, matchTyPat, maxInt, namedTy, noConstInfo, noGeneric, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, resolveShorthandConstTrait, sameTy, simpleTy, sizeConst, teHeadAt, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, unifyRegion, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime };
-import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
+import elaborate::traits { boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, satisfiesExactEq, secondTextOr, synthesizeAsyncBlock, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitFnNamed, traitFnOf, traitOwner };
 
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     return St { te: TE { node: node, types: [t] }, ..st };
@@ -1447,7 +1447,7 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
     if fex is AstExpression::Val && size(args) = 2 {
         key = headKey(st, funct);
         if key = "Rel 0" || key = "Rel 1" {
-            if st.inGhost { return general(st, funct, args); };
+            if st.inGhost { return inferGhostEquality(st, funct, key = "Rel 1", args); };
             return inferEquality(st, funct, key = "Rel 1", args);
         };
         if key = "Rel 2" || key = "Rel 3" || key = "Rel 4" || key = "Rel 5" {
@@ -3363,6 +3363,84 @@ fn inferEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
     parts = [callT];
     st = simpleTy(st, 2);
     return typed(st, st.nid, st.ty, &parts);
+};
+
+// a = b and a != b in ghost define expressions: primitive words and ExactEq types emit Rel 0/Rel 1,
+// non-ExactEq Eq types dispatch to Eq::eq (with != desugared to Rel 0(eq, false) for exprToProof),
+// and non-Eq types are refused pointing to ===.
+fn inferGhostEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
+    st = inferAll(st, args);
+    if st.status != 0 { return st; };
+    inferred = clone(st.tes);
+    st = zonkNorm(st, teHeadAt(&inferred, 0));
+    if st.status != 0 { return st; };
+    t0 = st.ty;
+    st = zonkNorm(st, teHeadAt(&inferred, 1));
+    if st.status != 0 { return st; };
+    t1 = st.ty;
+    x0 = tyAt(&st, t0);
+    x1 = tyAt(&st, t1);
+    if intKindOfTy(&x0) is Option::Some && intKindOfTy(&x1) is Option::Some {
+        st = inferExpr(st, funct);
+        if st.status != 0 { return st; };
+        functT = clone(st.te);
+        return ordinaryBuiltin(st, funct, functT, head(&functT.types), &inferred);
+    };
+    at = unrefOf(st, t0);
+    bt = unrefOf(st, t1);
+    st = expect(st, "argument 2 of the comparison", at, bt);
+    if st.status != 0 { return st; };
+    st = zonk(st, at);
+    st = defaultUnknown(st, st.ty);
+    st = zonk(st, at);
+    t = st.ty;
+    operands = clone(inferred);
+    unboxing = true;
+    while unboxing [{ }] ~ {
+        unboxing = false;
+        if isBoxTy(st, t) {
+            inner = argAt(st, t, 0);
+            ix = tyAt(st, inner);
+            if !(ix.kind = 6 && kindOf(st, nth(&ix.args, 1)) = 21) {
+                unboxed = [];
+                for e in &operands {
+                    callArgs = [e.node];
+                    st = emitBuiltinCall(st, "UnBox", &callArgs);
+                    parts = [clone(e)];
+                    st = typed(st, st.nid, inner, &parts);
+                    unboxed.push(clone(st.te));
+                };
+                operands = unboxed;
+                t = inner;
+                st = zonk(st, t);
+                t = st.ty;
+                unboxing = true;
+            };
+        };
+    };
+    compared = [t];
+    st = comparing(st, funct, &compared);
+    if st.status != 0 { return st; };
+    st = satisfiesExactEq(st, t);
+    if st.status != 0 { return st; };
+    if st.ok {
+        st = inferExpr(st, funct);
+        if st.status != 0 { return st; };
+        functT = clone(st.te);
+        return ordinaryBuiltin(st, funct, functT, head(&functT.types), &operands);
+    };
+    st = equalityCall(st, t, &operands);
+    if st.status != 0 || !negated { return st; };
+    callT = clone(st.te);
+    st = simpleTy(st, 2);
+    boolTy = st.ty;
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: false } });
+    st = emitVal(st, st.nid);
+    falseNode = st.nid;
+    relArgs = [callT.node, falseNode];
+    parts = [callT, TE { node: falseNode, types: [boolTy] }];
+    st = emitBuiltinCall(st, "Rel 0", &relArgs);
+    return typed(st, st.nid, boolTy, &parts);
 };
 
 // A comparison of values of a type that implements Eq: a call of its eq (equalityCall)
