@@ -1,9 +1,11 @@
 import std::core::types { Option };
+import std::sys::console { rtFlushStdout };
+import std::sys::linux { nrFork, sysClose, sysExit };
 import mir::support::support { Layout, showInt, joinWith, renderSize, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout };
-import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, parseInt, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime };
+import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, parseInt, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
 import data::meta::meta { LocalKind };
-import data::defs::defs { DefEntry, defIsGhost, defBaseName };
+import data::defs::defs { DefEntry, defIsGhost, defBaseName, printDefs };
 
 // The ghosts of a program, erased by a program in Tersus. The host runs this on every program (MirHousekeeping) after validation and before anything else. It is checked against the erasure it replaced by TestMirErase.
 // It reads the MIR as data before its ghosts are erased (`tersus mir --ghost-data`, version 2 of the data in MirData: the types
@@ -28,7 +30,7 @@ import data::defs::defs { DefEntry, defIsGhost, defBaseName };
 // 48 (for `uninitEmpty`) and 42 (for `blockCast`), which are 46 to 53, 35 and 53 in the shared table.
 
 import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ProgramMeta, ghostProgramAt, readLines };
-import mir::writer::writer { printProgramAsRead };
+import mir::writer::writer { printProgramAsRead, printDecl, printMeta, printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder };
 
 
 
@@ -429,36 +431,52 @@ fn refTargetIsGhost(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Ha
 };
 
 fn eraseRefSteps(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
+    hasTupleIdx = false;
+    for si in 0..size(steps) {
+        if (*(&get(*steps, si))) is RefStep::TupleIndex { hasTupleIdx = true; };
+    };
+    if !hasTupleIdx { return clone(steps); };
     ty = clone(rootTy);
     out = [];
-    for s in steps {
+    for si in 0..size(steps) {
+        s = &get(*steps, si);
         if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); };
         if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
-        if s is RefStep::TupleIndex {
-            idx = (s as RefStep::TupleIndex).index;
+        if (*s) is RefStep::TupleIndex {
+            idx = ((*s) as RefStep::TupleIndex).index;
             newIdx = remapTupleIndex(defs, meta, ghostStructs, types, &ty, idx);
             out.push(RefStep::TupleIndex { index: newIdx });
             cur = unwrapTupleProjectionType(types, &ty);
             if cur is Type::TTuple {
                 es = (cur as Type::TTuple).elems;
-                if idx >= 0 && idx < size(&es) { ty = clone(get(&es, idx)); } else { ty = Type::TInt; };
+                if idx >= 0 && idx < size(&es) { ty = clone(*(&get(es, idx))); } else { ty = Type::TInt; };
             } else { ty = Type::TInt; };
-        } else if s is RefStep::Field {
-            sf = s as RefStep::Field;
-            out.push(clone(s));
+        } else if (*s) is RefStep::Field {
+            sf = (*s) as RefStep::Field;
+            out.push(clone(*s));
             nextTy = Type::TInt;
             di = lookupDecl(types, &sf.ctor);
             if di >= 0 && di < size(types) {
-                d = get(types, di);
-                if d is TypeDecl::DStruct {
-                    for fd in (d as TypeDecl::DStruct).fields { if fd.name = sf.field { nextTy = clone(fd.ty); }; };
+                d = &get(*types, di);
+                if (*d) is TypeDecl::DStruct {
+                    fs = &((*d) as TypeDecl::DStruct).fields;
+                    for fi in 0..size(fs) {
+                        fd = &get(*fs, fi);
+                        if (*fd).name = sf.field { nextTy = clone((*fd).ty); };
+                    };
                 };
             } else {
-                for d in types {
-                    if d is TypeDecl::DEnum {
-                        for v in (d as TypeDecl::DEnum).variants {
-                            if v.name = sf.ctor {
-                                for fd in &v.fields { if fd.name = sf.field { nextTy = clone(fd.ty); }; };
+                for ti in 0..size(types) {
+                    d = &get(*types, ti);
+                    if (*d) is TypeDecl::DEnum {
+                        vs = &((*d) as TypeDecl::DEnum).variants;
+                        for vi in 0..size(vs) {
+                            v = &get(*vs, vi);
+                            if (*v).name = sf.ctor {
+                                for fi in 0..size(&(*v).fields) {
+                                    fd = &get((*v).fields, fi);
+                                    if (*fd).name = sf.field { nextTy = clone((*fd).ty); };
+                                };
                             };
                         };
                     };
@@ -466,13 +484,13 @@ fn eraseRefSteps(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashS
             };
             ty = nextTy;
         } else {
-            out.push(clone(s));
+            out.push(clone(*s));
             cur = clone(ty);
             if cur is Type::TArray { ty = Box::unbox((cur as Type::TArray).elem); }
             else if cur is Type::TNamed {
                 nt = cur as Type::TNamed;
-                if size(&nt.args) >= 1 && get(&nt.args, 0) is GenericArg::TypeArg {
-                    inner = clone((get(&nt.args, 0) as GenericArg::TypeArg).ty);
+                if size(&nt.args) >= 1 && (*(&get(nt.args, 0))) is GenericArg::TypeArg {
+                    inner = clone(((*(&get(nt.args, 0))) as GenericArg::TypeArg).ty);
                     if inner is Type::TArray { ty = Box::unbox((inner as Type::TArray).elem); } else { ty = inner; };
                 } else { ty = Type::TInt; };
             } else { ty = Type::TInt; };
@@ -639,6 +657,11 @@ fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet
     };
     if rv is Rvalue::Borrow {
         b = rv as Rvalue::Borrow;
+        hasTup = false;
+        for si in 0..size(&b.steps) {
+            if (*(&get(b.steps, si))) is RefStep::TupleIndex { hasTup = true; };
+        };
+        if !hasTup { return clone(rv); };
         lty = unErasedLocalType(f, locals, b.root);
         return Rvalue::Borrow { root: b.root, steps: eraseRefSteps(defs, meta, ghostStructs, types, &lty, &b.steps), mutable: b.mutable };
     };
@@ -1256,11 +1279,12 @@ fn plainFunction(f: &Function) -> Function ~ {
     };
 };
 
-fn plainProgram(p: &Program) -> Program ~ {
+fn plainDecls(decls: &List<TypeDecl>) -> List<TypeDecl> ~ {
     types = [];
     seenTypes = HashSet::new();
-    for d in p.types {
-        match clone(d) {
+    for di in 0..size(decls) {
+        d = &get(*decls, di);
+        match clone(*d) {
             TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
                 pn = plainName(name);
                 if !seenTypes.contains(&pn) {
@@ -1285,8 +1309,13 @@ fn plainProgram(p: &Program) -> Program ~ {
             },
         };
     };
+    return types;
+};
+
+fn plainProgram(p: &Program) -> Program ~ {
+    types = plainDecls(&p.types);
     functions = [];
-    for f in &p.functions { functions.push(plainFunction(f)); };
+    for fi in 0..size(&p.functions) { functions.push(plainFunction(&get(p.functions, fi))); };
     return Program { defs: clone(p.defs), types: types, functions: functions, entry: plainFunction(&p.entry), meta: clone(p.meta) };
 };
 
@@ -1298,9 +1327,9 @@ fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<Hash
     lim = if nFns < nIdx { nFns } else { nIdx };
     i = 0;
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
-        f = get(&p.functions, i);
-        if !isGhostFnName(&p.defs, &p.meta, f.defId, &f.name) {
-            functions.push(eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, f, get(indexes, i)));
+        f = &get(p.functions, i);
+        if !isGhostFnName(&p.defs, &p.meta, (*f).defId, &(*f).name) {
+            functions.push(eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, f, &get(*indexes, i)));
         };
         i = i + 1;
     };
@@ -1419,11 +1448,148 @@ fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex:
     lim = if nFns < nIdx { nFns } else { nIdx };
     i = 0;
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
-        r = castProblemIn(&p.types, get(&p.functions, i), get(indexes, i));
+        r = castProblemIn(&p.types, &get(p.functions, i), &get(*indexes, i));
         if r != "" { return r; };
         i = i + 1;
     };
     return "";
+};
+
+fn parseErasedSlotChunks(raw: &String, outTexts: &mut List<String>, outHas: &mut List<Bool>) -> Bool ~ {
+    nRaw = size(&raw.bytes);
+    pos = 0;
+    curSlot = 0 - 1;
+    bodyStart = 0;
+    while pos < nRaw [{ affirm pos >= 0; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
+        lineStart = pos;
+        while pos < nRaw && toInt(get(&raw.bytes, pos)) != 10 [{ affirm pos >= lineStart; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
+            pos = pos + 1;
+        };
+        lineEnd = pos;
+        if pos < nRaw { pos = pos + 1; };
+        if lineEnd - lineStart >= 4
+            && toInt(get(&raw.bytes, lineStart)) = 64
+            && toInt(get(&raw.bytes, lineStart + 1)) = 83
+            && toInt(get(&raw.bytes, lineStart + 2)) = 32 {
+            if curSlot >= 0 {
+                if curSlot >= size(outTexts) || curSlot >= size(outHas) { return false; };
+                if bodyStart <= lineStart {
+                    outTexts.set(curSlot, raw.slice(bodyStart, lineStart));
+                } else {
+                    outTexts.set(curSlot, "");
+                };
+                outHas.set(curSlot, true);
+            };
+            numStr = raw.slice(lineStart + 3, lineEnd);
+            pt = parseInt(&numStr);
+            if pt.out is Option::None { return false; };
+            curSlot = (pt.out as Option::Some).value;
+            bodyStart = pos;
+        };
+    };
+    if curSlot >= 0 {
+        if curSlot >= size(outTexts) || curSlot >= size(outHas) { return false; };
+        if bodyStart <= nRaw {
+            outTexts.set(curSlot, raw.slice(bodyStart, nRaw));
+        } else {
+            outTexts.set(curSlot, "");
+        };
+        outHas.set(curSlot, true);
+    };
+    return true;
+};
+
+fn eraseLinesParallel(prog: &Program, ghostStructs: &HashSet<String>, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Bool ~ {
+    nFns = size(&prog.functions);
+    if nFns < 64 || size(indexes) != nFns { return false; };
+    workers = 4;
+    order = lptFnOrder(&prog.functions);
+    let wFds: List<Int> = [];
+    let pids: List<Int> = [];
+    setupFailed = false;
+    for w in 0..workers {
+        fd = parCreateMemfd();
+        if fd < 0 { setupFailed = true; };
+        wFds.push(fd);
+    };
+    dFlP = rtFlushStdout();
+    for w in 0..workers {
+        if !setupFailed && w < size(&wFds) {
+            wFd = get(&wFds, w);
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                dDup = intrinsic::syscall2(33, wFd, 1);
+                if dDup < 0 { dX2 = sysExit(2); };
+                for ow in 0..size(&wFds) {
+                    ofd = get(&wFds, ow);
+                    if ofd >= 0 { dCl = sysClose(ofd); };
+                };
+                for pos in 0..nFns {
+                    if (pos % workers) = w && pos < size(&order) {
+                        fi = get(&order, pos);
+                        if fi >= 0 && fi < nFns && fi < size(indexes) {
+                            fiStr = String::fromInt(fi);
+                            dHdr = "@S ".concat(&fiStr).concat("\n").print();
+                            f = &get(prog.functions, fi);
+                            if !isGhostFnName(&prog.defs, &prog.meta, (*f).defId, &(*f).name) {
+                                ef = eraseFunction(&prog.functions, &prog.defs, &prog.meta, ghostStructs, &prog.types, f, &get(*indexes, fi));
+                                pf = plainFunction(&ef);
+                                dFn = printFunction("function", &pf, true);
+                            };
+                        };
+                    };
+                };
+                dFlC = rtFlushStdout();
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                setupFailed = true;
+            };
+        };
+    };
+    allOk = !setupFailed;
+    for pid in &pids {
+        if parWaitPid(pid) != 0 { allOk = false; };
+    };
+    let slotTexts: List<String> = [];
+    let slotHas: List<Bool> = [];
+    for fi in 0..nFns {
+        slotTexts.push("");
+        slotHas.push(false);
+    };
+    for w in 0..size(&wFds) {
+        wFd = get(&wFds, w);
+        if wFd >= 0 {
+            if allOk {
+                rd = parReadFd(wFd);
+                if rd is Option::None {
+                    allOk = false;
+                } else {
+                    raw = (rd as Option::Some).value;
+                    if !parseErasedSlotChunks(&raw, &mut slotTexts, &mut slotHas) { allOk = false; };
+                };
+            };
+            dCl = sysClose(wFd);
+        };
+    };
+    if allOk {
+        for fi in 0..size(&slotHas) {
+            if !get(&slotHas, fi) { allOk = false; };
+        };
+    };
+    if !allOk { return false; };
+    erasedTypes = eraseDeclsWith(&prog.defs, &prog.meta, ghostStructs, &prog.types);
+    types = plainDecls(&erasedTypes);
+    erasedEntry = eraseFunction(&prog.functions, &prog.defs, &prog.meta, ghostStructs, &prog.types, &prog.entry, entryIndex);
+    entry = plainFunction(&erasedEntry);
+    d0 = "tersus-mir 1".print() + newLine();
+    d1 = printDefs(&prog.defs);
+    for di in 0..size(&types) { d2 = printDecl(&get(types, di), true); };
+    d3 = printMeta(&prog.meta);
+    for fi in 0..size(&slotTexts) { d4 = (*(&get(slotTexts, fi))).print(); };
+    d5 = printFunction("main", &entry, true);
+    return true;
 };
 
 fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
@@ -1435,8 +1601,8 @@ fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
     indexes = [];
     prog = (program.out as Option::Some).value;
     ghostStructs = buildGhostStructs(&prog.defs, &prog.meta, &prog.types);
-    for f in &prog.functions {
-        indexes.push(indexLocals(&prog.defs, &prog.meta, &ghostStructs, f));
+    for fi in 0..size(&prog.functions) {
+        indexes.push(indexLocals(&prog.defs, &prog.meta, &ghostStructs, &get(prog.functions, fi)));
     };
     entryIndex = indexLocals(&prog.defs, &prog.meta, &ghostStructs, &prog.entry);
     problem = castProblem(&prog, &indexes, &entryIndex);
@@ -1444,6 +1610,9 @@ fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
         problem.printError();
         writeError(toByte(10));
         return false;
+    };
+    if eraseLinesParallel(&prog, &ghostStructs, &indexes, &entryIndex) {
+        return true;
     };
     erasedOut = eraseProgram(&prog, &ghostStructs, &indexes, &entryIndex);
     printProgramAsRead(&erasedOut);
