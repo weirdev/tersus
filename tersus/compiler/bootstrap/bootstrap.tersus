@@ -168,6 +168,37 @@ async fn loadVerifiedSeed(repoDir: String, name: String, envVar: String) -> Stat
     return statusOk(rd.value);
 };
 
+fn profileBuildEnabled() -> Bool ~ {
+    ev = getEnv("TERSUS_PROFILE_BUILD");
+    return ev.ok && (ev.value = "1" || ev.value = "true");
+};
+
+fn injectFramePointerAll(ir: &String) -> String ~ {
+    let out: List<Byte> = [];
+    n = size(&ir.bytes);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(ir.bytes); }] ~ {
+        lineStart = i;
+        while i < n && toInt(get(&ir.bytes, i)) != 10 [{ affirm i >= lineStart; affirm i <= n; affirm n = size(ir.bytes); }] ~ {
+            i = i + 1;
+        };
+        lineEnd = i;
+        line = ir.slice(lineStart, lineEnd);
+        if line.startsWith("define ") && line.endsWith(" {") && size(&line.bytes) >= 2 {
+            prefix = line.slice(0, size(&line.bytes) - 2);
+            rep = prefix.concat(" \"frame-pointer\"=\"all\" {");
+            for b in &rep.bytes { out.push(b); };
+        } else {
+            for b in &line.bytes { out.push(b); };
+        };
+        if i < n {
+            out.push(toByte(10));
+            i = i + 1;
+        };
+    };
+    return String::fromBytes(out);
+};
+
 async fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
     if await isFileAsync(clone(objPath)) { return statusOk(objPath); };
     if !(await ensureDirAsync(clone(tmpDir))) { return statusErr("could not create temp dir: ".concat(&tmpDir)); };
@@ -177,11 +208,16 @@ async fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLe
     irName = "ir-".concat(&tag).concat(".ll");
     irTmp = joinPath(&tmpDir, &irName);
     objTmp = clone(objPath).concat(".tmp.").concat(&tag);
-    if !(await writeFileModeAsync(clone(irTmp), ir, 384)) {
+    profBuild = profileBuildEnabled();
+    irToWrite = if profBuild { injectFramePointerAll(&ir) } else { ir };
+    if !(await writeFileModeAsync(clone(irTmp), irToWrite, 384)) {
         return statusErr("could not stage IR file: ".concat(&irTmp));
     };
     let args: List<String> = [];
     args.push(optLevel);
+    if profBuild {
+        args.push("-g1");
+    };
     args.push("-ffreestanding");
     args.push("-fno-builtin");
     args.push("-Wno-override-module");
@@ -267,11 +303,16 @@ fn compileIrToObjectWithFlagSync(clangPath: &String, ir: &String, objPath: &Stri
     irName = "ir-".concat(&tag).concat(".ll");
     irTmp = joinPath(tmpDir, &irName);
     objTmp = clone(objPath).concat(".tmp.").concat(&tag);
-    if !writeFileMode(&irTmp, ir, 384) {
+    profBuild = profileBuildEnabled();
+    irToWrite = if profBuild { injectFramePointerAll(ir) } else { clone(*ir) };
+    if !writeFileMode(&irTmp, &irToWrite, 384) {
         return statusErr("could not stage IR file: ".concat(&irTmp));
     };
     let args: List<String> = [];
     args.push(optLevel.clone());
+    if profBuild {
+        args.push("-g1");
+    };
     if size(&extraFlag.bytes) > 0 { args.push(extraFlag.clone()); };
     args.push("-ffreestanding");
     args.push("-fno-builtin");
@@ -983,8 +1024,9 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     rtPinPath = joinPath(&bootDir, "runtime.sha256");
     rtPin = await readPinDigest(rtPinPath);
     if !rtPin.ok { return Toolchain { error: rtPin.error, ..bad }; };
+    profSuffix = if profileBuildEnabled() { "-prof" } else { "" };
     rtKey = strSlice(&rtPin.value, 0, 16);
-    rtObjName = "runtime-".concat(&rtKey).concat(".o");
+    rtObjName = "runtime-".concat(&rtKey).concat(&profSuffix).concat(".o");
     rtObj = joinPath(&cacheDir, &rtObjName);
     if !(await isFileAsync(clone(rtObj))) {
         rtIr = await loadVerifiedSeed(clone(repoDir), "runtime", "TERSUS_RUNTIME_SEED_FILE");
@@ -998,7 +1040,7 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     if !efRd.ok { return Toolchain { error: "could not read freestanding entry shim: ".concat(&entryFastPath), ..bad }; };
     fastSha = sha256String(&efRd.value);
     fastKey = strSlice(&fastSha, 0, 16);
-    efName = "entry-fast-".concat(&fastKey).concat(".o");
+    efName = "entry-fast-".concat(&fastKey).concat(&profSuffix).concat(".o");
     entryFastObj = joinPath(&cacheDir, &efName);
     cEf = await compileIrToObject(clone(clangPath), efRd.value, clone(entryFastObj), "-O2", clone(tmpDir));
     if !cEf.ok { return Toolchain { error: cEf.error, ..bad }; };
@@ -1006,7 +1048,7 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     chkOverride = checkedFlagOverrideIr();
     chkSha = sha256String(&chkOverride);
     chkKey = strSlice(&chkSha, 0, 16);
-    ecName = "entry-checked-flag-".concat(&chkKey).concat(".o");
+    ecName = "entry-checked-flag-".concat(&chkKey).concat(&profSuffix).concat(".o");
     entryCheckedObj = joinPath(&cacheDir, &ecName);
     cEc = await compileIrToObject(clone(clangPath), chkOverride, clone(entryCheckedObj), "-O2", clone(tmpDir));
     if !cEc.ok { return Toolchain { error: cEc.error, ..bad }; };
@@ -1014,7 +1056,7 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     hFastShim = hostedEntryShimIr(false);
     hfSha = sha256String(&hFastShim);
     hfKey = strSlice(&hfSha, 0, 16);
-    hfName = "hosted-fast-".concat(&hfKey).concat(".o");
+    hfName = "hosted-fast-".concat(&hfKey).concat(&profSuffix).concat(".o");
     hostedFastObj = joinPath(&cacheDir, &hfName);
     cHf = await compileIrToObject(clone(clangPath), hFastShim, clone(hostedFastObj), "-O2", clone(tmpDir));
     if !cHf.ok { return Toolchain { error: cHf.error, ..bad }; };
@@ -1022,7 +1064,7 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     hChkShim = hostedEntryShimIr(true);
     hcSha = sha256String(&hChkShim);
     hcKey = strSlice(&hcSha, 0, 16);
-    hcName = "hosted-checked-".concat(&hcKey).concat(".o");
+    hcName = "hosted-checked-".concat(&hcKey).concat(&profSuffix).concat(".o");
     hostedCheckedObj = joinPath(&cacheDir, &hcName);
     cHc = await compileIrToObject(clone(clangPath), hChkShim, clone(hostedCheckedObj), "-O2", clone(tmpDir));
     if !cHc.ok { return Toolchain { error: cHc.error, ..bad }; };

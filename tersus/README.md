@@ -33,6 +33,18 @@ Use `./tersus test --shard k/n tests/corpus` to shard the corpus across CI
 runners, and `./tersus bootstrap --parallel --check-fixpoints` to rebuild and
 verify the unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
 
+### Profiling and Pass Replay
+
+Opt-in compiler diagnostics (disabled by default with zero stderr output):
+
+- `TERSUS_PROFILE=1`: prints top-level `[PROF]` timings plus sub-phase `[PROF:F0]` (`fe_pkg_decls`, `fe_elaborate:<mod>`, `fe_lower:<mod>`) and `[PROF:E0]` (`moves_*`, `link_*`, `emit_*`, `opt_*`, `ir_*`) timings to stderr.
+- `TERSUS_ALLOC_STATS=1`: appends per-phase runtime allocation counts and bytes (`allocs=... bytes=... frees=... large=.../...`) to `[PROF:F0]` / `[PROF:E0]` lines.
+- `TERSUS_PROFILE_BUILD=1`: attaches `"frame-pointer"="all"` to LLVM IR `define` headers and compiles with `-g1` in `bootstrap/build.sh` and native clang invocations for `perf`/`gdb` stack unwinding.
+- `TERSUS_DUMP_PASS_DIR=<dir>`: writes self-contained `F0`/`E0` wire requests (`<pid>_<seq>_<fe|em>_<label>.req`, expanding cached `data-use` and `unit-use` entries so dumped passes are standalone and unique across forked workers) into `<dir>`. Replay any single dumped pass directly with:
+  ```sh
+  ./tersus replay-pass <fe|em> <req-file> [-o <out-file>]
+  ```
+
 ## Validator written in Tersus
 
 `lib/validation/` is the production validator written in Tersus. Its

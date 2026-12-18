@@ -1,10 +1,12 @@
 import std::sys::io { rtArgCount, rtArgByte };
 import std::sys::linux { nrFork, sysClose, sysExit, sysGetPid };
+import std::sys::mem { rtWordAddr, slotDumpSeq };
 import std::sys::runtime { rtEntryFinish };
 import std::future::future { blockOn };
 import std::async::combinators { join2 };
 import data::codec::codec { Token, isRegionParamName, regionParamBase };
 import data::meta::meta { FnKind };
+import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMir };
 import data::validator::validator { LimitHints, ValidationOutcome };
 import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
@@ -23,8 +25,8 @@ import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Worker, absPath,
     captureStdoutBegin, captureStdoutEnd, closeWorker, countNewlines, dirName,
-    ensureDirAsync, execMemfd, getCwd, getEnv, getExePath, isDirAsync, isFileAsync,
-    joinPath, listDirectoryAsync, monotonicMs, readFdAll, readFileAllAsync,
+    ensureDir, ensureDirAsync, execMemfd, getCwd, getEnv, getExePath, isDirAsync, isFileAsync,
+    joinPath, listDirectoryAsync, monotonicMs, readFdAll, readFileAll, readFileAllAsync,
     removeTreeAsync, renamePathAsync, quiesceIoPoolBeforeFork, sha256File, sha256String,
     spawnAsync, splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
     unlinkPathAsync, waitPidExit, writeFileAtomic, writeFileAtomicAsync,
@@ -35,7 +37,7 @@ import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, 
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
-import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, runtimeImportSource, statusErr, statusOk };
+import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, profileBuildEnabled, runtimeImportSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
 struct ParsedFull { pub ok: Bool, pub error: String, pub program: FullProgram };
@@ -103,7 +105,47 @@ fn failLine(prefix: &String, msg: &String) -> Int ~ {
 
 fn profEnabled() -> Bool ~ {
     ev = getEnv("TERSUS_PROFILE");
-    return ev.ok && ev.value = "1";
+    if ev.ok && ev.value = "1" {
+        da = profAllocIsEnabled();
+        return true;
+    };
+    return false;
+};
+
+fn dumpPassSanitize(label: &String) -> String ~ {
+    let out: List<Byte> = [];
+    n = size(&label.bytes);
+    for i in 0..n {
+        b = get(&label.bytes, i);
+        c = toInt(b);
+        ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 45 || c = 95;
+        if ok { out.push(b); } else { out.push(toByte(95)); };
+    };
+    if size(&out) = 0 { return "req"; };
+    return String::fromBytes(out);
+};
+
+fn maybeDumpPass(kind: &String, label: &String, body: &String) -> Int ~ {
+    ev = getEnv("TERSUS_DUMP_PASS_DIR");
+    if !ev.ok || size(&ev.value.bytes) = 0 { return 0; };
+    dir = ev.value;
+    if !ensureDir(&dir) { return 0; };
+    pid = sysGetPid();
+    seq = intrinsic::atomicRmw64(rtWordAddr(slotDumpSeq()), 1, 1, 0) + 1;
+    safe = dumpPassSanitize(label);
+    pidStr = String::fromInt(pid);
+    seqStr = String::fromInt(seq);
+    fname = pidStr.concat("_").concat(&seqStr).concat("_").concat(kind).concat("_").concat(&safe).concat(".req");
+    path = joinPath(&dir, &fname);
+    dw = writeFileAtomic(&path, body, 384);
+    return 0;
+};
+
+fn forwardProfStderr(stderrText: &String) -> Int ~ {
+    if size(&stderrText.bytes) > 0 && profEnabled() {
+        d = stderrText.printError();
+    };
+    return 0;
 };
 
 fn profLog(prof: Bool, phase: &String, startMs: Int) -> Int ~ {
@@ -267,12 +309,14 @@ fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
 };
 
 fn runE0(e0: &Worker, body: &String, label: &String) -> StatusOut ~ {
+    dd = maybeDumpPass("em", label, body);
     res = callE0Worker(e0, body);
     if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
     if res.code != 0 {
         if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
         return statusErr("emitter pass ".concat(label).concat(" exited nonzero"));
     };
+    dp = forwardProfStderr(&res.stderr);
     return statusOk(res.stdout);
 };
 
@@ -755,7 +799,9 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: "" };
     cap = await captureSourceText(opts, driver);
     if !cap.ok { return emptyStdCache(); };
+    dd0 = maybeDumpPass("fe", "std-cache", &cap.request);
     f0Res = callF0Worker(&f0, &cap.request);
+    dp0s = forwardProfStderr(&f0Res.stderr);
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
     replyLines = splitLines(&f0Res.stdout);
     parsed = parsePackageReplyWithIface(&replyLines, true);
@@ -933,7 +979,9 @@ fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, 
             return "";
         };
     };
-    if HashSet::contains(&ws.f0StdLoaded, "ok") { return sc.catalogUse.clone(); };
+    dumpEnv = getEnv("TERSUS_DUMP_PASS_DIR");
+    selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    if HashSet::contains(&ws.f0StdLoaded, "ok") && !selfContainedDump { return sc.catalogUse.clone(); };
     return sc.catalogPut.clone();
 };
 
@@ -1081,12 +1129,14 @@ fn finishLinkAndCheckSync(
     libStr = String::fromInt(libCount);
     pruneFlag = if usedCatalog && libCount > 0 && libCount < nUnits { " prune-libs\n" } else { "\n" };
     linkReq = "pass link\nmerge-copies ".concat(&nStr).concat(" ").concat(&libStr).concat(" record").concat(&pruneFlag);
+    dumpEnv = getEnv("TERSUS_DUMP_PASS_DIR");
+    selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
     for i in 0..nUnits {
         if i < size(&linkUnits) && i < size(&finMirs) && i < size(&finKeys) {
             lu = get(&linkUnits, i);
             fm = get(&finMirs, i);
             fk = get(&finKeys, i);
-            if size(&fk.bytes) > 0 {
+            if size(&fk.bytes) > 0 && !selfContainedDump {
                 if HashSet::contains(&ws.e0UnitKeys, fk) {
                     uhdr = [word("unit-use"), name(fk.clone()), name(lu.pkg.clone())];
                     if lu.hasSub {
@@ -1266,7 +1316,9 @@ async fn elaborateAndLinkCached(
     prof = profEnabled();
     bad = LinkOut { ok: false, error: "", linkedMir: "", linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: "" };
     t0 = monotonicMs();
+    ddF = maybeDumpPass("fe", "elaborate", &req);
     f0Res = callF0Worker(&f0, &req);
+    dpF0s = forwardProfStderr(&f0Res.stderr);
     dp0 = profLog(prof, "f0_call", t0);
     if !f0Res.ok { return CachedLinkOut { res: LinkOut { error: "elaborator worker crashed or closed", ..bad }, sc: sc, ws: ws }; };
     if usedCatalog && hasCompilerStd && sc.ready {
@@ -2210,8 +2262,9 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     keySha = sha256String(&keyInput);
     key16 = strSlice(&keySha, 0, 16);
 
-    binName = "validator-checked-".concat(&key16);
-    certName = "validator-checked-".concat(&key16).concat(".cert");
+    valProfSuf = if profileBuildEnabled() { "-prof" } else { "" };
+    binName = "validator-checked-".concat(&key16).concat(&valProfSuf);
+    certName = "validator-checked-".concat(&key16).concat(&valProfSuf).concat(".cert");
     valBin = joinPath(&tc.cacheDir, &binName);
     certPath = joinPath(&tc.cacheDir, &certName);
 
@@ -2245,7 +2298,7 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     valIr = lowerAndEmitFused(&e0, valLinked.linkedProg.clone(), false);
     if !valIr.ok { return ValInfo { error: "validator emit failed: ".concat(&valIr.error), ..bad }; };
 
-    candName = "validator-unchecked-".concat(&key16);
+    candName = "validator-unchecked-".concat(&key16).concat(&valProfSuf);
     candPath = joinPath(&tc.cacheDir, &candName);
     mat = await materializeExecutable(clone(tc), valIr.ir, clone(candPath), valIr.hosted, false, "-O2");
     if !mat.ok { return ValInfo { error: "validator link/audit failed: ".concat(&mat.error), ..bad }; };
@@ -3136,6 +3189,24 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
     };
 
     // Command-specific arguments
+    if out.cmd = "replay-pass" {
+        if i + 1 < n {
+            out = CliArgs { target: get(argv, i).clone(), extraArgs: [get(argv, i + 1).clone()], ..out };
+            i = i + 2;
+        } else {
+            return CliArgs { ok: false, error: "usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]", ..out };
+        };
+        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+            a = get(argv, i);
+            if a = "-o" && i + 1 < n {
+                out = CliArgs { output: get(argv, i + 1).clone(), ..out };
+                i = i + 2;
+            } else {
+                i = i + 1;
+            };
+        };
+        return out;
+    };
     if out.cmd = "bootstrap" || out.cmd = "validate-self" {
         while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
             a = get(argv, i);
@@ -3475,6 +3546,54 @@ async fn runMain() -> Int ~ {
     if !cli.ok {
         d = eprintLine(&cli.error);
         return 2;
+    };
+
+    if cli.cmd = "replay-pass" {
+        kind = cli.target;
+        if !(kind = "fe" || kind = "em") || size(&cli.extraArgs) = 0 {
+            d = eprintLine("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]");
+            return 2;
+        };
+        reqPath = get(&cli.extraArgs, 0);
+        rd = readFileAll(reqPath);
+        if !rd.ok {
+            d = failLine("replay-pass: could not read ", reqPath);
+            return 1;
+        };
+        exeRes = getExePath();
+        if !exeRes.ok {
+            d = eprintLine("replay-pass: could not locate tersus binary");
+            return 1;
+        };
+        isFe = kind = "fe";
+        w = startWorker(&exeRes.value, isFe);
+        if !w.ok {
+            d = eprintLine("replay-pass: could not start worker");
+            return 1;
+        };
+        t0 = monotonicMs();
+        res = if isFe { callF0Worker(&w, &rd.value) } else { callE0Worker(&w, &rd.value) };
+        dt = monotonicMs() - t0;
+        dc = closeWorker(w);
+        if size(&res.stderr.bytes) > 0 { dse = res.stderr.printError(); };
+        dtStr = String::fromInt(dt);
+        rcStr = String::fromInt(res.code);
+        szStr = String::fromInt(size(&res.stdout.bytes));
+        msg = "[REPLAY] ".concat(&kind).concat(" ").concat(reqPath)
+            .concat(": ").concat(&dtStr).concat("ms (exit ")
+            .concat(&rcStr).concat(", ")
+            .concat(&szStr).concat(" bytes)");
+        dm = eprintLine(&msg);
+        if size(&cli.output.bytes) > 0 {
+            if cli.output = "-" {
+                dpOut = res.stdout.print();
+            } else if !writeFileMode(&cli.output, &res.stdout, 420) {
+                d = failLine("replay-pass: could not write ", &cli.output);
+                return 1;
+            };
+        };
+        if !res.ok { return 1; };
+        return res.code;
     };
 
     if cli.cmd = "bootstrap" && cli.target = "combine" && size(&cli.extraArgs) = 3 && size(&cli.output.bytes) > 0 {
