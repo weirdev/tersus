@@ -1,11 +1,13 @@
 import std::core::types { Option };
+import std::sys::linux { nrFork, pageAlloc, pageFree, sysClose, sysExit };
+import mir::encode::program { encCreateMemfd, encWriteFd, encReadFd, encWaitPid, encParseNatUntil };
 import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
 import data::defs::defs { DefKind };
 import data::meta::meta { FnKind };
 import mir::emit::values { ConstPool, Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, emitFunctionWithPool, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
-import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, sizedArray };
+import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, sizedArray, runtimeTypeKey };
 import data::codec::codec { ClosureMode, Type, Token, Parsed, intKindOf, intKindBits, intKindSigned, intKindLlvmType, tokenize, isWord };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
@@ -617,6 +619,228 @@ fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
     return out;
 };
 
+fn joinLinesNl(xs: &List<String>) -> String ~ {
+    let out: List<Byte> = [];
+    for i in 0..size(xs) {
+        if i > 0 { out.push(toByte(10)); };
+        s = &get(*xs, i);
+        for b in &(*s).bytes { out.push(b); };
+    };
+    return String::fromBytes(out);
+};
+
+fn lptEmitOrder(fns: &List<Function>) -> List<Int> ~ {
+    n = size(fns);
+    let order: List<Int> = [];
+    let weights: List<Int> = [];
+    for i in 0..n {
+        order.push(i);
+        f = &get(*fns, i);
+        weights.push(size(&(*f).blocks));
+    };
+    if n <= 1 || size(&order) != n || size(&weights) != n { return order; };
+    oi = 1;
+    while oi < n [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+        keyIdx = get(&order, oi);
+        keyW = if keyIdx >= 0 && keyIdx < n { get(&weights, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevW = if prevIdx >= 0 && prevIdx < n { get(&weights, prevIdx) } else { 0 };
+            if prevW < keyW {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+struct ParallelFnEmit {
+    pub ok: Bool,
+    pub fallback: Bool,
+    pub error: String,
+    pub poolLines: List<String>,
+    pub fnChunks: List<String>
+};
+
+fn emitFunctionsParallel(opt: &Program, cx: &Ctx, opts: &EmitOpts) -> ParallelFnEmit ~ {
+    nFns = size(&opt.functions);
+    workers = 4;
+    order = lptEmitOrder(&opt.functions);
+    let pids: List<Int> = [];
+    let wFds: List<Int> = [];
+    setupFailed = false;
+    for w in 0..workers {
+        fd = encCreateMemfd();
+        if fd < 0 { setupFailed = true; };
+        wFds.push(fd);
+    };
+    for w in 0..workers {
+        if !setupFailed && w < size(&wFds) {
+            wFd = get(&wFds, w);
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                for ow in 0..size(&wFds) {
+                    if ow != w {
+                        ofd = get(&wFds, ow);
+                        if ofd >= 0 { dCl = sysClose(ofd); };
+                    };
+                };
+                ioBuf = pageAlloc(65536);
+                if ioBuf = 0 { dX2 = sysExit(2); };
+                if !encWriteFd(wFd, ioBuf, "OK\n") { dX2 = sysExit(2); };
+                wStr = String::fromInt(w);
+                wPref = clone(opts.symbolPrefix).concat("w").concat(&wStr).concat("_");
+                wPool = emptyConstPoolWithPrefix(&wPref);
+                hadErr = false;
+                errMsg = "";
+                for pos in 0..nFns {
+                    if !hadErr && (pos % workers) = w && pos < size(&order) {
+                        fi = get(&order, pos);
+                        if fi >= 0 && fi < nFns {
+                            f = &get(opt.functions, fi);
+                            r = failedFn("");
+                            if (*f).meta.kind = FnKind::ExternFn {
+                                r = externDeclaration(cx, f);
+                            } else {
+                                r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, wPool, false);
+                                wPool = r.constPool;
+                            };
+                            if !r.ok {
+                                hadErr = true;
+                                errMsg = r.error;
+                            } else {
+                                bodyText = joinLinesNl(&r.lines);
+                                fiStr = String::fromInt(fi);
+                                bLenStr = String::fromInt(size(&bodyText.bytes));
+                                hdr = "F ".concat(&fiStr).concat(" ").concat(&bLenStr).concat("\n");
+                                if !encWriteFd(wFd, ioBuf, &hdr) || !encWriteFd(wFd, ioBuf, &bodyText) {
+                                    dX2 = sysExit(2);
+                                };
+                            };
+                        };
+                    };
+                };
+                if hadErr {
+                    dTr = intrinsic::syscall2(77, wFd, 0);
+                    dSk = intrinsic::syscall3(8, wFd, 0, 0);
+                    errOut = "ERR\n".concat(&errMsg);
+                    dW = encWriteFd(wFd, ioBuf, &errOut);
+                    dX1 = sysExit(1);
+                };
+                if size(&wPool.lines) > 0 {
+                    pText = joinLinesNl(&wPool.lines);
+                    pLenStr = String::fromInt(size(&pText.bytes));
+                    pHdr = "P ".concat(&pLenStr).concat("\n");
+                    if !encWriteFd(wFd, ioBuf, &pHdr) || !encWriteFd(wFd, ioBuf, &pText) {
+                        dX2 = sysExit(2);
+                    };
+                };
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                setupFailed = true;
+            };
+        };
+    };
+
+    allRcOk = !setupFailed;
+    for p in &pids {
+        rc = encWaitPid(p);
+        if rc != 0 { allRcOk = false; };
+    };
+
+    let slotChunks: List<String> = [];
+    let slotHas: List<Bool> = [];
+    for fi in 0..nFns {
+        slotChunks.push("");
+        slotHas.push(false);
+    };
+    let poolOut: List<String> = [];
+    firstErr = "";
+    parseOk = !setupFailed;
+
+    for w in 0..size(&wFds) {
+        wFd = get(&wFds, w);
+        if wFd < 0 {
+            parseOk = false;
+        } else {
+            rd = encReadFd(wFd);
+            dCl = sysClose(wFd);
+            if rd is Option::None {
+                parseOk = false;
+            } else {
+                raw = (rd as Option::Some).value;
+                if raw.startsWith("ERR\n") {
+                    if size(&firstErr.bytes) = 0 && size(&raw.bytes) >= 4 {
+                        firstErr = raw.slice(4, size(&raw.bytes));
+                    };
+                    parseOk = false;
+                } else if raw.startsWith("OK\n") && size(&raw.bytes) >= 3 {
+                    pos = 3;
+                    rawLen = size(&raw.bytes);
+                    while pos < rawLen && parseOk [{ affirm pos >= 0; affirm pos <= rawLen; affirm rawLen = size(raw.bytes); }] ~ {
+                        tagB = toInt(get(&raw.bytes, pos));
+                        if tagB = 70 && pos + 2 < rawLen && toInt(get(&raw.bytes, pos + 1)) = 32 {
+                            pFi = encParseNatUntil(&raw, pos + 2, 32);
+                            if !pFi.ok { parseOk = false; } else {
+                                pBl = encParseNatUntil(&raw, pFi.next, 10);
+                                if !pBl.ok { parseOk = false; } else {
+                                    bStart = pBl.next;
+                                    bEnd = bStart + pBl.value;
+                                    if bStart < 0 || bEnd < bStart || bEnd > rawLen || pFi.value < 0 || pFi.value >= size(&slotChunks) || pFi.value >= size(&slotHas) {
+                                        parseOk = false;
+                                    } else {
+                                        slotChunks.set(pFi.value, raw.slice(bStart, bEnd));
+                                        slotHas.set(pFi.value, true);
+                                        pos = bEnd;
+                                    };
+                                };
+                            };
+                        } else if tagB = 80 && pos + 2 < rawLen && toInt(get(&raw.bytes, pos + 1)) = 32 {
+                            pPl = encParseNatUntil(&raw, pos + 2, 10);
+                            if !pPl.ok { parseOk = false; } else {
+                                pStart = pPl.next;
+                                pEnd = pStart + pPl.value;
+                                if pStart < 0 || pEnd < pStart || pEnd > rawLen {
+                                    parseOk = false;
+                                } else {
+                                    poolOut.push(raw.slice(pStart, pEnd));
+                                    pos = pEnd;
+                                };
+                            };
+                        } else {
+                            parseOk = false;
+                        };
+                    };
+                } else {
+                    parseOk = false;
+                };
+            };
+        };
+    };
+
+    if size(&firstErr.bytes) > 0 {
+        return ParallelFnEmit { ok: false, fallback: false, error: firstErr, poolLines: [], fnChunks: [] };
+    };
+    if !allRcOk || !parseOk {
+        return ParallelFnEmit { ok: false, fallback: true, error: "", poolLines: [], fnChunks: [] };
+    };
+    for fi in 0..size(&slotHas) {
+        if !get(&slotHas, fi) {
+            return ParallelFnEmit { ok: false, fallback: true, error: "", poolLines: [], fnChunks: [] };
+        };
+    };
+    return ParallelFnEmit { ok: true, fallback: false, error: "", poolLines: poolOut, fnChunks: slotChunks };
+};
+
 // The whole IR of the program: the declarations, the functions in order,
 // main, and the entry point (configured by EmitOpts).
 fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
@@ -633,20 +857,48 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
     fnLines = noStrings();
     pool = emptyConstPoolWithPrefix(&opts.symbolPrefix);
     roots = noTypes();
-    for fi in 0..size(&opt.functions) {
-        f = &get(opt.functions, fi);
-        r = failedFn("");
-        if (*f).meta.kind = FnKind::ExternFn {
-            r = externDeclaration(&cx, f);
-            if !r.ok { return failedEntry(r.error); };
-        } else {
-            r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, pool, false);
-            if !r.ok { return failedEntry(r.error); };
-            pool = r.constPool;
+    usedParallel = false;
+    if size(&opt.functions) >= 64 {
+        par = emitFunctionsParallel(&opt, &cx, opts);
+        if par.ok {
+            usedParallel = true;
+            for pl in &par.poolLines { pool.lines.push(clone(pl)); };
+            for fc in &par.fnChunks {
+                fnLines.push(clone(fc));
+                fnLines.push("");
+            };
+            let seenRoots: HashSet<String> = HashSet::new();
+            for fi in 0..size(&opt.functions) {
+                f = &get(opt.functions, fi);
+                for li in 0..size(&(*f).locals) {
+                    d = &get((*f).locals, li);
+                    rk = runtimeTypeKey(&(*d).ty);
+                    if !seenRoots.contains(&rk) {
+                        seenRoots.insert(rk);
+                        roots.push(clone((*d).ty));
+                    };
+                };
+            };
+        } else if !par.fallback {
+            return failedEntry(par.error);
         };
-        for l in &r.lines { fnLines.push(clone(l)); };
-        fnLines.push("");
-        for t in r.types { roots.push(clone(t)); };
+    };
+    if !usedParallel {
+        for fi in 0..size(&opt.functions) {
+            f = &get(opt.functions, fi);
+            r = failedFn("");
+            if (*f).meta.kind = FnKind::ExternFn {
+                r = externDeclaration(&cx, f);
+                if !r.ok { return failedEntry(r.error); };
+            } else {
+                r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, pool, false);
+                if !r.ok { return failedEntry(r.error); };
+                pool = r.constPool;
+            };
+            for l in &r.lines { fnLines.push(clone(l)); };
+            fnLines.push("");
+            for t in r.types { roots.push(clone(t)); };
+        };
     };
     dpFns = profEnd("PROF:E0", "ir_fns", &spFns);
     spHelp = profStart(prof);

@@ -1641,15 +1641,14 @@ fn readOutParents(fnInfo: &FnInfo, st1: &MoveState, src: Int) -> List<Int> ~ {
     return out;
 };
 
-fn assignParents(
+fn assignParentsVal(
     fnInfo: &FnInfo,
     st1: &MoveState,
-    baseParents: HashMap<Int, List<Int>>,
     d: Int,
     borrowParents: &List<Int>,
     line: &List<Token>,
     rvPos: Int
-) -> HashMap<Int, List<Int>> ~ {
+) -> List<Int> ~ {
     tag = textAt(line, rvPos);
     rawParents = [];
     if tag = "borrow" || tag = "borrowmut" {
@@ -1713,6 +1712,7 @@ fn assignParents(
             rawParents = clone(*st1.parents.lookupRef((ol as Option::Some).value));
         };
     };
+    if size(&rawParents) = 0 { return []; };
     expanded = [];
     for pl in &rawParents {
         if pl = d {
@@ -1724,30 +1724,26 @@ fn assignParents(
             expanded.push(pl);
         };
     };
-    expanded = sortInts(&expanded);
-    if size(&expanded) = 0 { baseParents.remove(&d); return baseParents; };
-    baseParents.insert(d, expanded);
-    return baseParents;
+    return sortInts(&expanded);
 };
 
-fn assignThrough(
+fn assignThroughVal(
     fnInfo: &FnInfo,
     cx: &FnCx,
     st1: &MoveState,
-    baseThrough: HashMap<Int, List<Int>>,
     d: Int,
     view: &List<Place>,
     line: &List<Token>,
     rvPos: Int
-) -> HashMap<Int, List<Int>> ~ {
-    if size(view) = 0 { baseThrough.remove(&d); return baseThrough; };
+) -> List<Int> ~ {
+    if size(view) = 0 { return []; };
     if textAt(line, rvPos) = "deref" {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) && (isReferenceLocal(fnInfo, (ol as Option::Some).value) || HashSet::contains(&cx.lent, (ol as Option::Some).value)) {
-            baseThrough.insert(d, [(ol as Option::Some).value]);
-            return baseThrough;
+            return [(ol as Option::Some).value];
         };
     };
+    if st1.through.size() = 0 { return []; };
     merged = [];
     for a in rvalueAccesses(line, rvPos) {
         p5i173 = st1.through.lookupIndex(&a.local);
@@ -1755,10 +1751,8 @@ fn assignThrough(
             loopListt = clone(*st1.through.valueRefAt(p5i173)); for t in &loopListt { merged.push(t); };
         };
     };
-    merged = sortInts(&merged);
-    if size(&merged) = 0 { baseThrough.remove(&d); return baseThrough; };
-    baseThrough.insert(d, merged);
-    return baseThrough;
+    if size(&merged) = 0 { return []; };
+    return sortInts(&merged);
 };
 
 fn assignLoanAndReadErrors(
@@ -2028,35 +2022,85 @@ fn assignStmt(
         borrowParents = nubInts(&bp);
     };
 
-    // Compute all reads of &st1 BEFORE moving st1 into defineState/holdState (avoids cloning the entire 14-map MoveState on every statement!).
-    loansPrime = clone(st1.loans);
+    // Compute all reads of &st1 BEFORE moving st1 into defineState/holdState (avoids cloning MoveState and its HashMaps!).
+    let loanVal: Option<Loan> = Option::None;
     if hasBorrow {
-        loansPrime.insert(d, Loan { place: clone(borrowTarget), mutable: borrowMut, pos: clone(pos) });
+        loanVal = Option::Some { value: Loan { place: clone(borrowTarget), mutable: borrowMut, pos: clone(pos) } };
     } else if (tag = "use" || tag = "clone") && referenceType(&ty) {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) && st1.loans.contains((ol as Option::Some).value) {
             srcLoan = st1.loans.lookupRef((ol as Option::Some).value);
-            loansPrime.insert(d, Loan { place: clone((*srcLoan).place), mutable: isMutRef(&ty), pos: clone((*srcLoan).pos) });
+            loanVal = Option::Some { value: Loan { place: clone((*srcLoan).place), mutable: isMutRef(&ty), pos: clone((*srcLoan).pos) } };
+        };
+    };
+
+    isFastNone = (tag = "use" && wordIs(line, rvPos + 1, "const")) || tag = "binary" || tag = "isvariant" || tag = "packclosure";
+    isFastMove = tag = "use" && wordIs(line, rvPos + 1, "move");
+    isFastCopy = (tag = "use" && wordIs(line, rvPos + 1, "copy")) || tag = "clone" || tag = "asvariant";
+    fastSrc = 0 - 1;
+    fastMoveSrc = false;
+    useFastRule = false;
+    lrModelled = false;
+    let fastFieldsOut: HashMap<String, FieldLoanEntry> = HashMap::new();
+    hasFastFields = false;
+    let slowLoansOut: HashMap<Int, Loan> = HashMap::new();
+    let slowExtrasOut: HashMap<Int, List<Place>> = HashMap::new();
+    let slowFieldsOut: HashMap<String, FieldLoanEntry> = HashMap::new();
+
+    if isFastNone {
+        useFastRule = true;
+        lrModelled = true;
+        if st1.fieldLoans.size() > 0 {
+            fastFieldsOut = removeFieldLoansFor(&st1.fieldLoans, d);
+            hasFastFields = true;
+        };
+    } else if isFastMove {
+        useFastRule = true;
+        lrModelled = true;
+        fastSrc = integerAt(line, rvPos + 2).unwrapOr(0);
+        fastMoveSrc = true;
+        if st1.fieldLoans.size() > 0 {
+            fastFieldsOut = transferFieldsMap(&st1, removeFieldLoansFor(&st1.fieldLoans, d), d, fastSrc, true);
+            hasFastFields = true;
+        };
+    } else if isFastCopy {
+        olF = operandLocalAt(line, rvPos + 1);
+        useFastRule = true;
+        lrModelled = true;
+        if olF is Option::Some {
+            fastSrc = (olF as Option::Some).value;
+            fastMoveSrc = false;
+            if st1.fieldLoans.size() > 0 {
+                fastFieldsOut = transferFieldsMap(&st1, removeFieldLoansFor(&st1.fieldLoans, d), d, fastSrc, false);
+                hasFastFields = true;
+            };
+        } else {
+            if st1.fieldLoans.size() > 0 {
+                fastFieldsOut = removeFieldLoansFor(&st1.fieldLoans, d);
+                hasFastFields = true;
+            };
+        };
+    } else {
+        loansPrime = clone(st1.loans);
+        if loanVal is Option::Some {
+            loansPrime.insert(d, clone((loanVal as Option::Some).value));
         } else {
             loansPrime.remove(&d);
         };
-    } else {
-        loansPrime.remove(&d);
+        clearedFields = if st1.fieldLoans.size() = 0 { HashMap::new() } else { removeFieldLoansFor(&st1.fieldLoans, d) };
+        lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &st1, &loansPrime, &clearedFields, d, &ty, line, rvPos);
+        lrModelled = lr.modelled;
+        slowLoansOut = if lrModelled { lr.loans } else { loansPrime };
+        slowExtrasOut = if lrModelled { lr.extras } else {
+            exTmp = clone(st1.extraLoans);
+            exTmp.remove(&d);
+            exTmp
+        };
+        slowFieldsOut = if lrModelled { lr.fields } else { clearedFields };
     };
 
-    clearedFields = if st1.fieldLoans.size() = 0 { HashMap::new() } else { removeFieldLoansFor(&st1.fieldLoans, d) };
-    lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &st1, &loansPrime, &clearedFields, d, &ty, line, rvPos);
-    lrModelled = lr.modelled;
-    loansOut = if lrModelled { lr.loans } else { loansPrime };
-    extrasOut = if lrModelled { lr.extras } else {
-        exTmp = clone(st1.extraLoans);
-        exTmp.remove(&d);
-        exTmp
-    };
-    fieldsOut = if lrModelled { lr.fields } else { clearedFields };
-
-    parentsOut = assignParents(fnInfo, &st1, clone(st1.parents), d, &borrowParents, line, rvPos);
-    throughOut = assignThrough(fnInfo, cx, &st1, clone(st1.through), d, &view, line, rvPos);
+    parentsVal = assignParentsVal(fnInfo, &st1, d, &borrowParents, line, rvPos);
+    throughVal = assignThroughVal(fnInfo, cx, &st1, d, &view, line, rvPos);
 
     let rebOut: Option<List<Int>> = Option::None;
     if hasBorrow && size(&borrowChain) > 0 {
@@ -2143,9 +2187,33 @@ fn assignStmt(
     if markSharedD { base.shared.insert(d); };
     for srRoot in &swapSharedRoots { base.shared.insert(srRoot); };
 
+    if size(&parentsVal) = 0 { base.parents.remove(&d); } else { base.parents.insert(d, parentsVal); };
+    if size(&throughVal) = 0 { base.through.remove(&d); } else { base.through.insert(d, throughVal); };
+
+    if useFastRule {
+        if loanVal is Option::Some { base.loans.insert(d, (loanVal as Option::Some).value); }
+        else { base.loans.remove(&d); };
+        if fastSrc >= 0 {
+            exIdx = base.extraLoans.lookupIndex(&fastSrc);
+            if exIdx >= 0 {
+                exVal = clone(*base.extraLoans.valueRefAt(exIdx));
+                if fastMoveSrc { base.extraLoans.remove(&fastSrc); };
+                base.extraLoans.insert(d, exVal);
+            } else {
+                base.extraLoans.remove(&d);
+            };
+        } else {
+            base.extraLoans.remove(&d);
+        };
+        if hasFastFields {
+            nextSt = MoveState { fieldLoans: fastFieldsOut, ..base };
+            return StateErrs { st: nextSt, errs: outErrs };
+        };
+        return StateErrs { st: base, errs: outErrs };
+    };
+
     nextSt = MoveState {
-        loans: loansOut, extraLoans: extrasOut, fieldLoans: fieldsOut,
-        parents: parentsOut, through: throughOut,
+        loans: slowLoansOut, extraLoans: slowExtrasOut, fieldLoans: slowFieldsOut,
         ..base
     };
     return StateErrs { st: nextSt, errs: outErrs };
@@ -2959,26 +3027,8 @@ fn checkCallTerminator(
     for a in &accItems { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, acc, a); };
     stPrime = acc.st;
 
-    movedMarked = clone(stPrime.moved);
-    for al in &argLocals {
-        if !al.borrowed && isPackRoot(fnInfo, al.local) {
-            pk = placeKey(Place { root: al.local, steps: [] });
-            p5i182 = movedMarked.lookupIndex(&pk);
-            if p5i182 >= 0 {
-                old = clone(*movedMarked.valueRefAt(p5i182));
-                movedMarked.insert(pk, MovedEntry { place: old.place, pos: old.pos, hasVia: true, via: "$forwarded" });
-            };
-        };
-    };
-    stMarked = MoveState { moved: movedMarked, ..clone(stPrime) };
-
     callName = knownCallee(&st, &call.calleeOp);
-    returnedFields = stMarked;
-    if storingCallee(mp, &callName) {
-        returnedFields = returnedArgumentLoans(mp, cache, fnInfo, &returnedFields, &call.calleeOp, &call.args, &lent, &updFlags);
-    };
-
-    declared = resultFromArgs(mp, &returnedFields, &call.calleeOp, &call.args);
+    declared = resultFromArgs(mp, &stPrime, &call.calleeOp, &call.args);
     resultType = localTypeOf(fnInfo, call.dest);
     defaultSources = [];
     nDef = size(&call.args);
@@ -3009,6 +3059,34 @@ fn checkCallTerminator(
         || modelTag = "seqFirstRef" || modelTag = "seqLast" || modelTag = "seqLastRef"
         || modelTag = "seqPop";
     boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, fnInfo, &st, &callName, &call.args, &lent, &updFlags) };
+
+    outErrs = [];
+    if collectErrs {
+        pre = callPreCheckErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &call, &loanArgs, &argLocals, &updLocals);
+        postErrs = callPostErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &stPrime, &call, &callName, &calLoc, &argLocals, &updLocals, &boundary, &sources, &resultType);
+        outErrs = take1Err(&pre.conflicts);
+        outErrs = appendErrs(outErrs, take1Err(&pre.readAndUpdated));
+        outErrs = appendErrs(outErrs, &acc.errs);
+        outErrs = appendErrs(outErrs, &pre.updErrs);
+        outErrs = appendErrs(outErrs, &pre.heldErrs);
+        outErrs = appendErrs(outErrs, &pre.sharedLentErrs);
+        outErrs = appendErrs(outErrs, &postErrs);
+    };
+
+    for al in &argLocals {
+        if !al.borrowed && isPackRoot(fnInfo, al.local) {
+            pk = placeKey(Place { root: al.local, steps: [] });
+            p5i182 = stPrime.moved.lookupIndex(&pk);
+            if p5i182 >= 0 {
+                old = clone(*stPrime.moved.valueRefAt(p5i182));
+                stPrime.moved.insert(pk, MovedEntry { place: old.place, pos: old.pos, hasVia: true, via: "$forwarded" });
+            };
+        };
+    };
+    returnedFields = stPrime;
+    if storingCallee(mp, &callName) {
+        returnedFields = returnedArgumentLoans(mp, cache, fnInfo, &returnedFields, &call.calleeOp, &call.args, &lent, &updFlags);
+    };
     finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, &st, returnedFields, call.dest, &resultType, &declared, &sources, &boundary);
     if (modelTag = "boxUnbox" || modelTag = "seqGet" || modelTag = "seqFirst" || modelTag = "seqLast") && size(&call.args) >= 1 {
         olSrc = operandLocalTok(get(&call.args, 0));
@@ -3054,18 +3132,6 @@ fn checkCallTerminator(
                 finalSt.loans.insert(call.dest, Loan { place: Place { root: srcL, steps: [clone(elemStep)] }, mutable: false, pos: clone(pos) });
             };
         };
-    };
-    outErrs = [];
-    if collectErrs {
-        pre = callPreCheckErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &call, &loanArgs, &argLocals, &updLocals);
-        postErrs = callPostErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &stPrime, &call, &callName, &calLoc, &argLocals, &updLocals, &boundary, &sources, &resultType);
-        outErrs = take1Err(&pre.conflicts);
-        outErrs = appendErrs(outErrs, take1Err(&pre.readAndUpdated));
-        outErrs = appendErrs(outErrs, &acc.errs);
-        outErrs = appendErrs(outErrs, &pre.updErrs);
-        outErrs = appendErrs(outErrs, &pre.heldErrs);
-        outErrs = appendErrs(outErrs, &pre.sharedLentErrs);
-        outErrs = appendErrs(outErrs, &postErrs);
     };
     return StateErrs { st: finalSt, errs: outErrs };
 };
@@ -3334,35 +3400,19 @@ fn checkFunction(
     entry = buildEntryState(mp, cache, linearTypes, drops, fnInfo, &cx, hasDropSelf, dropSelf, &dropOwnerBase);
 
     let blockById: HashMap<Int, Int> = HashMap::new();
-    blkIds = [];
     for i in 0..size(&fnInfo.blocks) {
-        bid = get(&fnInfo.blocks, i).id;
+        bid = (*(&get(fnInfo.blocks, i))).id;
         blockById.insert(bid, i);
-        blkIds.push(bid);
-    };
-    sortedBlkIds = sortInts(&blkIds);
-
-    let predecessors: HashMap<Int, List<Int>> = HashMap::new();
-    for bid in &sortedBlkIds {
-        idx = blockById.lookup(&bid, 0 - 1);
-        if idx >= 0 && idx < size(&fnInfo.blocks) {
-            term = blockTermLine(get(&fnInfo.blocks, idx));
-            for s in termSuccessors(&term) {
-                ps = predecessors.lookup(&s, []);
-                p4t0 = ps; p4t0.push(bid); predecessors.insert(s, p4t0);
-            };
-        };
     };
 
     let known: HashMap<Int, MoveState> = HashMap::new();
     known.insert(0, entry);
-    let outs: HashMap<Int, MoveState> = HashMap::new();
     changed = [0];
     emptyLive = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
 
-    running = true;
-    while running ~ {
-        touched = [];
+    while size(&changed) > 0 ~ {
+        let nextChangedSet: HashSet<Int> = HashSet::new();
+        let nextChanged: List<Int> = [];
         for bid in sortInts(&changed) {
             idx = blockById.lookup(&bid, 0 - 1);
             if idx >= 0 && idx < size(&fnInfo.blocks) && known.contains(&bid) {
@@ -3374,55 +3424,46 @@ fn checkFunction(
                 } else {
                     res = runBlock(mp, cache, fnInfo, &cx, &emptyLive, false, res.st, blk);
                 };
-                outs.insert(bid, res.st);
+                outSt = res.st;
                 term = blockTermLine(blk);
-                for s in termSuccessors(&term) { touched.push(s); };
-            };
-        };
-        touchedSorted = sortInts(&touched);
-        joinedIds = [];
-        joinedStates = [];
-        allSameShape = true;
-        for s in &touchedSorted {
-            preds = predecessors.lookup(&s, []);
-            hasReached = false;
-            reachedSt = emptyMoveState();
-            for p in &preds {
-                if outs.contains(&p) {
-                    if !hasReached {
-                        reachedSt = clone(*outs.lookupRef(&p));
-                        hasReached = true;
+                succs = termSuccessors(&term);
+                nSucc = size(&succs);
+                if nSucc = 1 {
+                    s = get(&succs, 0);
+                    ki = known.lookupIndex(&s);
+                    if ki < 0 {
+                        known.insert(s, outSt);
+                        if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
                     } else {
-                        reachedSt = joinState(&reachedSt, outs.lookupRef(&p));
+                        joined = joinState(known.valueRefAt(ki), &outSt);
+                        if !sameState(&joined, known.valueRefAt(ki)) {
+                            known.insert(s, joined);
+                            if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
+                        };
+                    };
+                } else {
+                    for si in 0..nSucc {
+                        s = get(&succs, si);
+                        ki = known.lookupIndex(&s);
+                        if ki < 0 {
+                            known.insert(s, clone(outSt));
+                            if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
+                        } else {
+                            joined = joinState(known.valueRefAt(ki), &outSt);
+                            if !sameState(&joined, known.valueRefAt(ki)) {
+                                known.insert(s, joined);
+                                if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
+                            };
+                        };
                     };
                 };
             };
-            if hasReached {
-                st = reachedSt;
-                if known.contains(&s) { st = joinState(known.lookupRef(&s), &st); };
-                differs = !known.contains(&s) || !sameState(known.lookupRef(&s), &st);
-                if differs {
-                    if !known.contains(&s) || !sameShape(&st, known.lookupRef(&s)) { allSameShape = false; };
-                    joinedIds.push(s);
-                    joinedStates.push(st);
-                };
-            };
         };
-        if allSameShape {
-            running = false;
-        } else {
-            for j in 0..size(&joinedIds) {
-                if j < size(&joinedStates) {
-                    known.insert(get(&joinedIds, j), clone(get(&joinedStates, j)));
-                };
-            };
-            changed = joinedIds;
-        };
+        changed = nextChanged;
     };
 
     allErrs = [];
-    knownIds = [];
-    for e in known.entries() { knownIds.push(e.key); };
+    knownIds = known.keys();
     for bid in sortInts(&knownIds) {
         idx = blockById.lookup(&bid, 0 - 1);
         if idx >= 0 && idx < size(&fnInfo.blocks) && known.contains(&bid) {

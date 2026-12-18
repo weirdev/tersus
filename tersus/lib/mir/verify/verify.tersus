@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysExit };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
 import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
@@ -2552,6 +2553,76 @@ fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -
     return false;
 };
 
+fn verifyWaitPidExit(pid: Int) -> Int ~ {
+    stBuf = pageAlloc(4096);
+    if stBuf = 0 { return 1; };
+    d0 = intrinsic::rawStoreInt(stBuf, 0);
+    rc = intrinsic::syscall4(nrWait4(), pid, stBuf, 0, 0);
+    while rc = 0 - errIntr() [{ }] ~ {
+        rc = intrinsic::syscall4(nrWait4(), pid, stBuf, 0, 0);
+    };
+    rawStatus = intrinsic::rawLoadInt(stBuf);
+    d1 = pageFree(stBuf, 4096);
+    if rc < 0 { return 1; };
+    lo = intrinsic::bitAnd(rawStatus, 127);
+    if lo != 0 { return 128 + lo; };
+    return intrinsic::bitAnd(intrinsic::shr(rawStatus, 8), 255);
+};
+
+fn lptVerifyOrder(fns: &List<Function>) -> List<Int> ~ {
+    n = size(fns);
+    let order: List<Int> = [];
+    let weights: List<Int> = [];
+    for i in 0..n {
+        order.push(i);
+        f = &get(*fns, i);
+        weights.push(size(&(*f).blocks));
+    };
+    if n <= 1 || size(&order) != n || size(&weights) != n { return order; };
+    oi = 1;
+    while oi < n [{ affirm oi >= 1; affirm oi <= n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+        keyIdx = get(&order, oi);
+        keyW = if keyIdx >= 0 && keyIdx < n { get(&weights, keyIdx) } else { 0 };
+        oj = oi;
+        shifting = true;
+        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < n; affirm size(order) = n; affirm size(weights) = n; }] ~ {
+            prevIdx = get(&order, oj - 1);
+            prevW = if prevIdx >= 0 && prevIdx < n { get(&weights, prevIdx) } else { 0 };
+            if prevW < keyW {
+                order.set(oj, prevIdx);
+                oj = oj - 1;
+            } else {
+                shifting = false;
+            };
+        };
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return order;
+};
+
+fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex) -> String ~ {
+    i = 0;
+    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(funcs.locals); }] shrinks size(p.functions) - i {
+        ps = functionProblems(p.types, p, funcs, &get(p.functions, i), &get(funcs.locals, i));
+        if size(ps) > 0 { return clone(get(ps, 0)); };
+        i = i + 1;
+    };
+    if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return "boxed capture effects require source provenance"; };
+    i = 0;
+    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
+        if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i)) { return "boxed capture effects require source provenance"; };
+        i = i + 1;
+    };
+    if localOpenHasUserDrop(p, &p.entry, &funcs.entry) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
+    i = 0;
+    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
+        if localOpenHasUserDrop(p, &get(p.functions, i), &get(funcs.locals, i)) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
+        i = i + 1;
+    };
+    return "";
+};
+
 fn verifyProgram(p: &Program) -> String ~ {
     names = [];
     let byName: HashMap<String, Int> = HashMap::new();
@@ -2584,27 +2655,48 @@ fn verifyProgram(p: &Program) -> String ~ {
     funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry) };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
-    i = 0;
-    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(funcs.locals); }] shrinks size(p.functions) - i {
-        ps = functionProblems(p.types, p, funcs, &get(p.functions, i), &get(funcs.locals, i));
-        if size(ps) > 0 { return clone(get(ps, 0)); };
-        i = i + 1;
-    };
-    // The raw verifier has no authority to accept compiler-owned source permissions.
     if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return "boxed capture effects require source provenance"; };
-    i = 0;
-    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
-        if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i)) { return "boxed capture effects require source provenance"; };
-        i = i + 1;
-    };
-    // Reject user Drop destructors executing inside an open local(...) invariant block.
     if localOpenHasUserDrop(p, &p.entry, &funcs.entry) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
-    i = 0;
-    while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
-        if localOpenHasUserDrop(p, &get(p.functions, i), &get(funcs.locals, i)) { return "cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"; };
-        i = i + 1;
+    nFns = size(&p.functions);
+    if nFns < 64 || size(&funcs.locals) != nFns {
+        return verifyProgramSerial(p, &funcs);
     };
-    return "";
+    workers = 4;
+    order = lptVerifyOrder(&p.functions);
+    let pids: List<Int> = [];
+    forkFailed = false;
+    for w in 0..workers {
+        if !forkFailed {
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                for pos in 0..nFns {
+                    if (pos % workers) = w && pos < size(&order) {
+                        fi = get(&order, pos);
+                        if fi >= 0 && fi < nFns && fi < size(&funcs.locals) {
+                            fun = &get(p.functions, fi);
+                            loc = &get(funcs.locals, fi);
+                            ps = functionProblems(&p.types, p, &funcs, fun, loc);
+                            if size(&ps) > 0 { dX1 = sysExit(1); };
+                            if capturesNeedProvenance(p, fun, loc) { dX2 = sysExit(1); };
+                            if localOpenHasUserDrop(p, fun, loc) { dX3 = sysExit(1); };
+                        };
+                    };
+                };
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                forkFailed = true;
+            };
+        };
+    };
+    anyErr = forkFailed;
+    for pid in &pids {
+        rc = verifyWaitPidExit(pid);
+        if rc != 0 { anyErr = true; };
+    };
+    if !anyErr { return ""; };
+    return verifyProgramSerial(p, &funcs);
 };
 
 fn verifyLines(lines: &List<List<Token>>) -> Int ~ {
