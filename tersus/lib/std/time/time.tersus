@@ -1,0 +1,220 @@
+// Monotonic clock instants and non-negative nanosecond durations.
+import std::core::types { Option, whole };
+import std::core::ownership { Clone, Copy };
+import std::eq { Eq };
+import std::string { String, Format };
+import std::sys::linux { clockMonotonic, sysClockGettime };
+
+fn nsPerMicro() -> Int [{ }] [{ affirm return = 1000; }] { return 1000; };
+fn nsPerMilli() -> Int [{ }] [{ affirm return = 1000000; }] { return 1000000; };
+fn nsPerSec() -> Int [{ }] [{ affirm return = 1000000000; }] { return 1000000000; };
+fn maxDurationNanos() -> Int [{ }] [{ affirm return > 0; }] { return 9223372036854775807; };
+
+// Non-negative span of time stored as nanoseconds.
+struct Duration {
+    pub nanos: Int,
+};
+
+impl Clone for Duration { };
+impl Copy for Duration { };
+impl Eq for Duration { };
+
+impl Duration {
+    fn zero() -> Self [{ }] [{ affirm return.nanos = 0; }] {
+        return Self { nanos: 0 };
+    };
+
+    fn fromNanos(ns: Int) -> Self [{ }] [{ affirm return.nanos >= 0; }] {
+        if ns <= 0 { return Self { nanos: 0 }; };
+        return Self { nanos: ns };
+    };
+
+    fn fromMicros(us: Int) -> Self [{ }] [{ affirm return.nanos >= 0; }] {
+        if us <= 0 { return Self { nanos: 0 }; };
+        lim = maxDurationNanos() / nsPerMicro();
+        if us > lim { return Self { nanos: maxDurationNanos() }; };
+        return Self { nanos: us * nsPerMicro() };
+    };
+
+    fn fromMillis(ms: Int) -> Self [{ }] [{ affirm return.nanos >= 0; }] {
+        if ms <= 0 { return Self { nanos: 0 }; };
+        lim = maxDurationNanos() / nsPerMilli();
+        if ms > lim { return Self { nanos: maxDurationNanos() }; };
+        return Self { nanos: ms * nsPerMilli() };
+    };
+
+    fn fromSecs(secs: Int) -> Self [{ }] [{ affirm return.nanos >= 0; }] {
+        if secs <= 0 { return Self { nanos: 0 }; };
+        lim = maxDurationNanos() / nsPerSec();
+        if secs > lim { return Self { nanos: maxDurationNanos() }; };
+        return Self { nanos: secs * nsPerSec() };
+    };
+
+    fn new(secs: Int, subsecNanos: Int) -> Self [{ }] [{ affirm return.nanos >= 0; }] {
+        s = if secs <= 0 { 0 } else { secs };
+        n = if subsecNanos <= 0 { 0 } else { subsecNanos };
+        a = Self::fromSecs(s).nanos;
+        if n > maxDurationNanos() - a { return Self { nanos: maxDurationNanos() }; };
+        return Self { nanos: a + n };
+    };
+
+    fn isZero(self: &Self) -> Bool [{ }] [{ }] {
+        return self.nanos <= 0;
+    };
+
+    fn asNanos(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.nanos <= 0 { return 0; };
+        return self.nanos;
+    };
+
+    fn asMicros(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.nanos <= 0 { return 0; };
+        return self.nanos / nsPerMicro();
+    };
+
+    fn asMillis(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.nanos <= 0 { return 0; };
+        return self.nanos / nsPerMilli();
+    };
+
+    fn asSecs(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        if self.nanos <= 0 { return 0; };
+        return self.nanos / nsPerSec();
+    };
+
+    fn subsecNanos(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return < 1000000000; }] {
+        if self.nanos <= 0 { return 0; };
+        return self.nanos % nsPerSec();
+    };
+
+    fn checkedAdd(self: &Self, rhs: Duration) -> Option<Duration> [{ }] [{ }] {
+        a = self.asNanos();
+        b = rhs.asNanos();
+        if b > maxDurationNanos() - a { return Option::None; };
+        return Option::Some { value: Duration { nanos: a + b } };
+    };
+
+    fn checkedSub(self: &Self, rhs: Duration) -> Option<Duration> [{ }] [{ }] {
+        a = self.asNanos();
+        b = rhs.asNanos();
+        if b > a { return Option::None; };
+        return Option::Some { value: Duration { nanos: a - b } };
+    };
+
+    fn saturatingAdd(self: &Self, rhs: Duration) -> Duration [{ }] [{ affirm return.nanos >= 0; }] {
+        a = self.asNanos();
+        b = rhs.asNanos();
+        if b > maxDurationNanos() - a { return Duration { nanos: maxDurationNanos() }; };
+        return Duration { nanos: a + b };
+    };
+
+    fn saturatingSub(self: &Self, rhs: Duration) -> Duration [{ }] [{ affirm return.nanos >= 0; }] {
+        a = self.asNanos();
+        b = rhs.asNanos();
+        if b >= a { return Duration { nanos: 0 }; };
+        return Duration { nanos: a - b };
+    };
+};
+
+impl Format for Duration {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        ns = self.asNanos();
+        if ns < nsPerMicro() {
+            s = String::fromInt(ns);
+            d0 = out.pushStr(&s);
+            return out.pushStr("ns");
+        };
+        if ns < nsPerMilli() {
+            s = String::fromInt(ns / nsPerMicro());
+            d0 = out.pushStr(&s);
+            return out.pushStr("us");
+        };
+        if ns < nsPerSec() {
+            s = String::fromInt(ns / nsPerMilli());
+            d0 = out.pushStr(&s);
+            return out.pushStr("ms");
+        };
+        s = String::fromInt(ns / nsPerSec());
+        d0 = out.pushStr(&s);
+        return out.pushStr("s");
+    };
+};
+
+// Monotonic clock measurement backed by Linux CLOCK_MONOTONIC.
+struct Instant {
+    pub secs: Int,
+    pub nanos: Int,
+} invariant [{
+    affirm secs >= 0;
+    affirm nanos >= 0;
+    affirm nanos < 1000000000;
+}];
+
+impl Clone for Instant { };
+impl Copy for Instant { };
+impl Eq for Instant { };
+
+impl Instant {
+    // Capture the current monotonic clock reading.
+    fn now() -> Self [{ }] [{ }] {
+        // 8-byte-aligned 2-word buffer for Linux struct timespec { i64 tv_sec; i64 tv_nsec; }.
+        (tsAddr, tsBlk) = Addr::alloc(2);
+        tsBlk = Addr::write(tsAddr, 0, 0, tsBlk);
+        tsBlk = Addr::write(tsAddr, 1, 0, tsBlk);
+        affirm whole(tsBlk);
+        affirm base(tsBlk) = tsAddr;
+        ptr = Addr::toInt(tsAddr);
+        rc = sysClockGettime(clockMonotonic(), ptr);
+        sec = intrinsic::rawLoadInt(ptr);
+        nsec = intrinsic::rawLoadInt(ptr + 8);
+        tsBlk = Addr::dropValue(tsAddr, 0, tsBlk);
+        affirm whole(tsBlk);
+        tsBlk = Addr::dropValue(tsAddr, 1, tsBlk);
+        d = Addr::free(tsAddr, tsBlk);
+        if rc != 0 || sec < 0 || nsec < 0 || nsec >= nsPerSec() {
+            return Self { secs: 0, nanos: 0 };
+        };
+        return Self { secs: sec, nanos: nsec };
+    };
+
+    // Elapsed time since `earlier`, or Option::None if `self` is earlier than `earlier`.
+    fn checkedDurationSince(self: &Self, earlier: &Instant) -> Option<Duration> [{ }] [{ }] {
+        ds = self.secs - earlier.secs;
+        dn = self.nanos - earlier.nanos;
+        if dn < 0 {
+            ds = ds - 1;
+            dn = dn + nsPerSec();
+        };
+        if ds < 0 { return Option::None; };
+        lim = maxDurationNanos() / nsPerSec();
+        if ds > lim { return Option::Some { value: Duration { nanos: maxDurationNanos() } }; };
+        base = ds * nsPerSec();
+        if dn > maxDurationNanos() - base { return Option::Some { value: Duration { nanos: maxDurationNanos() } }; };
+        return Option::Some { value: Duration { nanos: base + dn } };
+    };
+
+    // Elapsed time since `earlier`, saturating at Duration::zero() if `self` is earlier.
+    fn durationSince(self: &Self, earlier: &Instant) -> Duration [{ }] [{ affirm return.nanos >= 0; }] {
+        d = self.checkedDurationSince(earlier);
+        if d is Option::Some {
+            return Duration::fromNanos((d as Option::Some).value.nanos);
+        };
+        return Duration::zero();
+    };
+
+    // Elapsed time between `self` and `Instant::now()`.
+    fn elapsed(self: &Self) -> Duration [{ }] [{ affirm return.nanos >= 0; }] {
+        cur = Instant::now();
+        return cur.durationSince(self);
+    };
+
+    // Milliseconds since the monotonic clock epoch, saturating at INT64_MAX.
+    fn asMillis(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        lim = maxDurationNanos() / 1000;
+        if self.secs > lim { return maxDurationNanos(); };
+        base = self.secs * 1000;
+        ms = self.nanos / nsPerMilli();
+        if ms > maxDurationNanos() - base { return maxDurationNanos(); };
+        return base + ms;
+    };
+};
