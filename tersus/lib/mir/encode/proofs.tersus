@@ -18,12 +18,12 @@ import mir::encode::sequencefacts {
 };
 import mir::encode::specs { BuiltinSpec, builtinSpecForMode };
 import mir::encode::types { baseNameOf, ProgramEnv, splitEnvLookup };
-import mir::encode::variants { variantPredicate, variantRequirement };
+import mir::encode::variants { assumeVariantPredSteps, variantPredicate, variantRequirement };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, SplitEnv, StepsResult, ValidatorSymbol,
     applyBuiltinStep, applySymStep, arraySizeSteps, checkStep, encStep, fieldSymbol, freshLocal,
     havocStep, internSymbol, isBoxDerefFn, isModelSequenceName, isFnConstTokens, literalBigInt, literalInt, localRef, lookupSplitOldLocal,
-    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitImpliesParts, splitNameValue,
+    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitConjuncts, splitImpliesParts, splitNameValue,
     splitNodeAt, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, validatorSymbol
 };
 
@@ -839,6 +839,25 @@ fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, 
     return ProofCheckResult { ok: true, extra: right.extra, steps: steps, value: checkStep(relation, left.value, right.value), state: right.state };
 };
 
+fn isVariantProofName(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    p = splitTermView(base, extra, id);
+    if !(p is PackTerm::Call) { return ""; };
+    call = p as PackTerm::Call;
+    symbol = proofBuiltin(base, extra, call.f);
+    if !symbol.found || !(symbol.value is AstBuiltin::Is) { return ""; };
+    return splitNameValue(base, extra, (symbol.value as AstBuiltin::Is).n);
+};
+
+fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+    if !acc.ok { return acc; };
+    checked = proofCheck(penv, acc.extra, env, partId, acc.state);
+    if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
+    steps = acc.steps;
+    for s in &checked.steps { steps.push(clone(s)); };
+    steps.push(checked.value);
+    return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
+};
+
 fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult ~ {
     imp = splitImpliesParts(&penv.baseArena, &extra, lhs, rhs);
     let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
@@ -846,12 +865,13 @@ fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: In
         prefix = checkForallGuard(penv, env, guardId, prefix);
         if !prefix.ok { return unmodeledCheck(prefix.extra, prefix.state); };
     };
-    checked = proofCheck(penv, prefix.extra, env, imp.body, prefix.state);
-    if !checked.ok { return checked; };
-    steps = prefix.steps;
-    for s in &checked.steps { steps.push(clone(s)); };
-    steps.push(checked.value);
-    return ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&steps) }), state: checked.state };
+    bodyParts = splitConjuncts(&penv.baseArena, &prefix.extra, imp.body, []);
+    acc = prefix;
+    for partId in &bodyParts {
+        acc = checkImpliesPart(penv, env, partId, acc);
+        if !acc.ok { return unmodeledCheck(acc.extra, acc.state); };
+    };
+    return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
 };
 
 fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult ~ {
@@ -881,10 +901,22 @@ fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: Are
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = prefix.steps;
     for s in &checked.steps {
-        if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) {
+        if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) && !(s.step is ExecutionStep::RequireVariant) {
             return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };
         };
         steps.push(clone(s));
+    };
+    if checked.value.step is ExecutionStep::RequireVariant {
+        rv = checked.value.step as ExecutionStep::RequireVariant;
+        steps.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }));
+        vname = isVariantProofName(&penv.baseArena, &checked.extra, guardId);
+        if size(&vname.bytes) > 0 {
+            vpred = assumeVariantPredSteps(&vname, rv.object, true, checked.state);
+            if !vpred.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: vpred.state }; };
+            for ps in &vpred.steps { steps.push(clone(ps)); };
+            return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: vpred.state };
+        };
+        return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
     };
     if !(checked.value.step is ExecutionStep::Check) {
         return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };

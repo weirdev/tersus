@@ -17,7 +17,7 @@ import mir::encode::proofs { proofCheck };
 import mir::encode::quantifiers { finishForall };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, listElement, listHasString, scalarType, splitEnvHas, typeKey };
-import mir::encode::variants { variantFamily, variantPredicate, variantRequirement };
+import mir::encode::variants { assumeVariantPredSteps, variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
     BuildState, CtorFieldId, EncStep, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, checkStep, encStep, fieldSymbol, freshLocal,
@@ -645,8 +645,12 @@ fn maybeAssumeMakeDataVariant(name: &String, dest: Int, steps: List<EncStep>, st
     };
     fam = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(name) }, state);
     var = internSymbol(ValidatorSymbol::Variant { name: clone(name) }, fam.state);
-    nextSteps = steps; nextSteps.push(encStep(ExecutionStep::AssumeVariant { object: localRef(dest), family: fam.id, constructor: var.id, matches: true }));
-    return StepsResult { ok: true, steps: nextSteps, state: var.state };
+    vpred = assumeVariantPredSteps(name, localRef(dest), true, var.state);
+    if !vpred.ok { return StepsResult { ok: false, steps: steps, state: vpred.state }; };
+    nextSteps = steps;
+    nextSteps.push(encStep(ExecutionStep::AssumeVariant { object: localRef(dest), family: fam.id, constructor: var.id, matches: true }));
+    for ps in &vpred.steps { nextSteps.push(clone(ps)); };
+    return StepsResult { ok: true, steps: nextSteps, state: vpred.state };
 };
 
 fn encodeMakeData(
@@ -689,6 +693,7 @@ fn encodeMakeData(
     dCf = mem::replace(&mut st.ctorFields, nextCtorFields);
     steps = appendSteps(curSteps, &snapSteps); steps.push(create);
     varStep = maybeAssumeMakeDataVariant(&parsed.name, dest, steps, st);
+    if !varStep.ok { return badComposite(curExtra, varStep.state); };
     finalSteps = appendSteps(varStep.steps, &projSteps);
     return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: curExtra, steps: finalSteps, state: varStep.state });
 };
@@ -1195,9 +1200,12 @@ fn maybeLastVariant(
     last = get(remaining, 0);
     lastVar = internSymbol(ValidatorSymbol::Variant { name: clone(last.name) }, state);
     built = constructedSteps(object, &last.name, &last.fields, lastVar.state);
+    vpred = assumeVariantPredSteps(&last.name, object, true, built.state);
+    if !vpred.ok { return StepsResult { ok: false, steps: [], state: vpred.state }; };
     extra = [encStep(ExecutionStep::AssumeVariant { object: object, family: famId, constructor: lastVar.id, matches: true })];
+    extra = appendSteps(extra, &vpred.steps);
     extra = appendSteps(extra, &built.steps);
-    return StepsResult { ok: true, steps: extra, state: built.state };
+    return StepsResult { ok: true, steps: extra, state: vpred.state };
 };
 
 fn enumSwitchBranch(
@@ -1247,15 +1255,34 @@ fn enumSwitchBranch(
     };
     yesBuilt = constructedSteps(object, &vt.variantName, &yesFields, var.state);
     noStepsRes = maybeLastVariant(&remaining, object, fam.id, yesBuilt.state);
-    yesSteps = appendSteps([encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: true })], &yesBuilt.steps);
-    noSteps = appendSteps([encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: false })], &noStepsRes.steps);
+    if !noStepsRes.ok {
+        return EnumSwitchResult { matched: true, ok: false, steps: steps, ending: ExecutionEnd::Unsupported, state: noStepsRes.state };
+    };
+    trToks = [word("const"), word("bool"), word("true")];
+    trVal = operandAt(&trToks, 0, 3, noStepsRes.state);
+    if !trVal.ok {
+        return EnumSwitchResult { matched: true, ok: false, steps: steps, ending: ExecutionEnd::Unsupported, state: trVal.state };
+    };
+    flToks = [word("const"), word("bool"), word("false")];
+    flVal = operandAt(&flToks, 0, 3, trVal.state);
+    if !flVal.ok {
+        return EnumSwitchResult { matched: true, ok: false, steps: steps, ending: ExecutionEnd::Unsupported, state: flVal.state };
+    };
+    yesSteps = appendSteps([
+        encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: true }),
+        assumeStep(0, localRef(local), trVal.refVal)
+    ], &yesBuilt.steps);
+    noSteps = appendSteps([
+        encStep(ExecutionStep::AssumeVariant { object: object, family: fam.id, constructor: var.id, matches: false }),
+        assumeStep(0, localRef(local), flVal.refVal)
+    ], &noStepsRes.steps);
     ending = ExecutionEnd::Branch { yes: yes, no: no, yesSteps: stripEncSteps(&yesSteps), noSteps: stripEncSteps(&noSteps) };
     p4t22 = steps; p4t22.push(encStep(ExecutionStep::RequireDefined { value: localRef(local) })); return EnumSwitchResult {
         matched: true,
         ok: true,
         steps: p4t22,
         ending: ending,
-        state: noStepsRes.state
+        state: flVal.state
     };
 };
 
