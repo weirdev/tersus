@@ -4,7 +4,7 @@ import data::ast::ast { AstProgram, printAst };
 import data::codec::codec { catStrings };
 import data::reader::reader { parseAstLines };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
-import elaborate::decls { fileDeclarations };
+import elaborate::decls { FileDecl, fileDeclarations };
 import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, noWire, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
 import elaborate::libraries { Catalog, libIndex, readBlockWith, readBuiltinsWith, readCatalogWith };
 import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, Reexport, StdCache, dependenciesOf, emptyMod, isStdPath, layoutNames, lsFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
@@ -60,7 +60,14 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     "tersus-elaborated 1\n".print();
     code = 0;
     tableVal = (table.out as Option::Some).value;
-    if snap.kind = "graph" { code = answerGraph(loaded, &snap); } else { code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire); };
+    if snap.kind = "graph" {
+        code = answerGraph(loaded, &snap);
+    } else if eligible && (hit || loaded.ok) {
+        code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire, &std.fileDecls);
+    } else {
+        let noDecls: HashMap<String, List<FileDecl>> = HashMap::new();
+        code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire, &noDecls);
+    };
     return LoadOutcome { code: code, seen: catalog.seen, std: std };
 };
 
@@ -194,46 +201,83 @@ fn expandedPrefixes(pm: &PMod, tfStem: &String, reLocal: &String, ri: &RImp) -> 
     return out;
 };
 
-fn ownedPackage(ls: &LS, entry: &ModId) -> Pkg ~ {
+fn ownedPackage(ls: &LS, entry: &ModId, cachedDecls: &HashMap<String, List<FileDecl>>) -> Pkg ~ {
     files = [];
     decls = [];
     fi = 0;
-    for id in &ls.order {
-        pm = moduleOf(&ls, id);
+    for oi in 0..size(&ls.order) {
+        id = &get(ls.order, oi);
         key = modKey(id);
-        for f in &pm.files {
-            p5i32 = ls.programs.lookupIndex(&f.entry.path);
-            if p5i32 >= 0 {
-                program = ls.programs.valueRefAt(p5i32);
-                for d in fileDeclarations(&(*program).nodes, statementsOfProgram(program)) {
-                    decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: fi, canonical: "", key: clone(key), pkg: clone(id.pkg), modu: clone(id.modu), hasModu: id.has,
-                        stem: clone(f.entry.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: "", isFnTrait: d.isFnTrait });
+        pmIdx = ls.parsed.lookupIndex(&key);
+        if pmIdx >= 0 {
+            pm = ls.parsed.valueRefAt(pmIdx);
+            for pfi in 0..size(&(*pm).files) {
+                if pfi < size(&(*pm).files) {
+                f = &get((*pm).files, pfi);
+                cdIdx = cachedDecls.lookupIndex(&(*f).entry.path);
+                if cdIdx >= 0 {
+                    fds = cachedDecls.valueRefAt(cdIdx);
+                    for fdi in 0..size(fds) {
+                        if fdi < size(fds) {
+                            d = &get(*fds, fdi);
+                            decls.push(Decl { kind: (*d).kind, local: clone((*d).name), fns: clone((*d).fns), file: fi, canonical: "", key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has,
+                                stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: (*d).isImpl, implOwner: clone((*d).implOwner), implTrait: clone((*d).implTrait), implMethod: clone((*d).implMethod), implCanonOwner: "", isFnTrait: (*d).isFnTrait });
+                        };
+                    };
+                } else {
+                    p5i32 = ls.programs.lookupIndex(&(*f).entry.path);
+                    if p5i32 >= 0 {
+                        program = ls.programs.valueRefAt(p5i32);
+                        for d in fileDeclarations(&(*program).nodes, statementsOfProgram(program)) {
+                            decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: fi, canonical: "", key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has,
+                                stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: "", isFnTrait: d.isFnTrait });
+                        };
+                    };
                 };
-            };
-            imports = [];
-            for ri in HashMap::lookup(&ls.resolved, resolvedKey(id, &f.entry.name), []) {
-                forced = [];
-                if ri.imp.allExports { forced.push(""); };
-                imports.push(Imp { level: ri.level, target: modKey(&ri.target), pkg: clone(ri.target.pkg), modu: clone(ri.target.modu), hasModu: ri.target.has,
-                    file: clone(ri.file), hasFile: ri.hasFile, symbol: clone(ri.symbol), hasSymbol: ri.hasSymbol, alias: clone(ri.imp.alias), hasAlias: ri.imp.hasAlias,
-                    names: clone(ri.imp.names), hasNames: ri.imp.hasNames, hasForcedPrefixes: ri.imp.allExports, forcedPrefixes: forced });
-                tpm = moduleOf(ls, &ri.target);
-                for tf in &tpm.files {
-                    if !ri.hasFile || ri.file = tf.entry.stem {
-                        for re in &tf.reexports {
-                            if reexportCoveredBy(&ri, &re.localName) {
-                                prefs = expandedPrefixes(&tpm, &tf.entry.stem, &re.localName, &ri);
-                                imports.push(Imp { level: 2, target: modKey(&re.originMod), pkg: clone(re.originMod.pkg), modu: clone(re.originMod.modu), hasModu: re.originMod.has,
-                                    file: clone(re.originFile), hasFile: true, symbol: clone(re.originName), hasSymbol: true, alias: "", hasAlias: false,
-                                    names: [], hasNames: false, hasForcedPrefixes: true, forcedPrefixes: prefs });
+                imports = [];
+                rk = resolvedKey(id, &(*f).entry.name);
+                rIdx = ls.resolved.lookupIndex(&rk);
+                if rIdx >= 0 {
+                    ris = ls.resolved.valueRefAt(rIdx);
+                    for rii in 0..size(ris) {
+                        if rii < size(ris) {
+                            ri = &get(*ris, rii);
+                            forced = [];
+                            if (*ri).imp.allExports { forced.push(""); };
+                            tkey = modKey(&(*ri).target);
+                            imports.push(Imp { level: (*ri).level, target: clone(tkey), pkg: clone((*ri).target.pkg), modu: clone((*ri).target.modu), hasModu: (*ri).target.has,
+                                file: clone((*ri).file), hasFile: (*ri).hasFile, symbol: clone((*ri).symbol), hasSymbol: (*ri).hasSymbol, alias: clone((*ri).imp.alias), hasAlias: (*ri).imp.hasAlias,
+                                names: clone((*ri).imp.names), hasNames: (*ri).imp.hasNames, hasForcedPrefixes: (*ri).imp.allExports, forcedPrefixes: forced });
+                            tpmIdx = ls.parsed.lookupIndex(&tkey);
+                            if tpmIdx >= 0 {
+                                tpm = ls.parsed.valueRefAt(tpmIdx);
+                                for tfi in 0..size(&(*tpm).files) {
+                                    if tfi < size(&(*tpm).files) {
+                                        tf = &get((*tpm).files, tfi);
+                                        if !(*ri).hasFile || (*ri).file = (*tf).entry.stem {
+                                            for rei in 0..size(&(*tf).reexports) {
+                                                if rei < size(&(*tf).reexports) {
+                                                    re = &get((*tf).reexports, rei);
+                                                    if reexportCoveredBy(ri, &(*re).localName) {
+                                                        prefs = expandedPrefixes(tpm, &(*tf).entry.stem, &(*re).localName, ri);
+                                                        imports.push(Imp { level: 2, target: modKey(&(*re).originMod), pkg: clone((*re).originMod.pkg), modu: clone((*re).originMod.modu), hasModu: (*re).originMod.has,
+                                                            file: clone((*re).originFile), hasFile: true, symbol: clone((*re).originName), hasSymbol: true, alias: "", hasAlias: false,
+                                                            names: [], hasNames: false, hasForcedPrefixes: true, forcedPrefixes: prefs });
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
                             };
                         };
                     };
                 };
+                files.push(PFile { key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has, stem: clone((*f).entry.stem), name: clone((*f).entry.name),
+                    imports: imports, entry: false, collapsed: false, prefix: "" });
+                fi = fi + 1;
+                };
             };
-            files.push(PFile { key: clone(key), pkg: clone(id.pkg), modu: clone(id.modu), hasModu: id.has, stem: clone(f.entry.stem), name: clone(f.entry.name),
-                imports: imports, entry: false, collapsed: false, prefix: "" });
-            fi = fi + 1;
         };
     };
     return finishPackage(Pkg { ok: true, present: true, entry: modKey(entry), files: files, decls: decls, potentialTypes: HashMap::new(), potentialFns: HashMap::new() });
@@ -325,7 +369,7 @@ fn printAnswered(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answe
     return n + "\n".print() + printAnswerBody(answer);
 };
 
-fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire) -> Int ~ {
+fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>) -> Int ~ {
     if !loaded.ok {
         message = clone(loaded.msg);
         if !loaded.ls.ok { message = clone(loaded.ls.msg); };
@@ -336,7 +380,7 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
     spPkg = profStart(prof);
     entryId = clone(loaded.entryId);
     ls = stateOfLoad(loaded);
-    pkg = ownedPackage(&ls, &entryId);
+    pkg = ownedPackage(&ls, &entryId, cachedDecls);
     dpPkg = profEnd("PROF:F0", "fe_pkg_decls", &spPkg);
     t = Ifaces { programs: HashMap::new(), ids: HashMap::new() };
     mirAr = Arena::withChunkSize(262144, 16777216);

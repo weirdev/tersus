@@ -110,14 +110,14 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
     return types;
 };
 
-fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
+fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], error: "" };
     if !wordIs(line, 0, "call") || !wordIs(line, 1, "const") || !wordIs(line, 2, "fn") { return unchanged; };
-    callee = textAt(line, 3); idx = monoFunctionIndex(originals, &callee);
+    callee = textAt(line, 3); idx = fnIdx.lookup(&callee, 0 - 1);
     if idx < 0 || idx >= size(originals) { return unchanged; };
-    target = get(originals, idx);
-    if hasMirModelAttr(&target.meta.attrs) && !hasMirModelAttr(&caller.meta.attrs) { return unchanged; };
-    tail = headerTail(&target.header);
+    target = &get(*originals, idx);
+    if hasMirModelAttr(&(*target).meta.attrs) && !hasMirModelAttr(&caller.meta.attrs) { return unchanged; };
+    tail = headerTail(&(*target).header);
     typeParams = monoSection(&tail, "typeparams");
     spAll = monoSection(&tail, "sizeparams");
     ns = valRealSizeCount(&spAll);
@@ -143,13 +143,13 @@ fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, line: &Li
     return MonoCall { line: out, needs: [key], error: "" };
 };
 
-fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
+fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], error: "" };
     if size(line) < 8 || !wordIs(line, 0, "assign") || !wordIs(line, 2, "packclosure")
         || !wordIs(line, 3, "move") || !wordIs(line, 5, "const") || !wordIs(line, 6, "fn") { return unchanged; };
-    callee = textAt(line, 7); idx = monoFunctionIndex(originals, &callee);
+    callee = textAt(line, 7); idx = fnIdx.lookup(&callee, 0 - 1);
     if idx < 0 || idx >= size(originals) { return unchanged; };
-    target = get(originals, idx); tail = headerTail(&target.header);
+    target = &get(*originals, idx); tail = headerTail(&(*target).header);
     typeParams = monoSection(&tail, "typeparams");
     spAll = monoSection(&tail, "sizeparams");
     ns = valRealSizeCount(&spAll);
@@ -200,27 +200,28 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, li
     return MonoCall { line: out, needs: [key], error: "" };
 };
 
-fn redirect(f: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
+fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
     blocks = []; needs = [];
-    for b in &f.blocks {
-        n = size(b.lines);
-        if n = 0 { blocks.push(clone(b)); }
+    for bi in 0..size(&f.blocks) {
+        b = &get(f.blocks, bi);
+        n = size(&(*b).lines);
+        if n = 0 { blocks.push(clone(*b)); }
         else {
             rows = [];
             for i in 0..n - 1 {
-                row = get(&b.lines, i);
+                row = &get((*b).lines, i);
                 if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
-                    pr = redirectPackClosure(&f, originals, row);
+                    pr = redirectPackClosure(&f, originals, fnIdx, row);
                     for k in &pr.needs { needs.push(clone(k)); };
                     rows.push(pr.line);
                 } else {
-                    rows.push(clone(row));
+                    rows.push(clone(*row));
                 };
             };
-            result = redirectCall(&f, originals, last(&b.lines));
+            result = redirectCall(&f, originals, fnIdx, last(&(*b).lines));
             for k in &result.needs { needs.push(clone(k)); };
             rows.push(result.line);
-            blocks.push(FullBlock { lines: rows, ..clone(b) });
+            blocks.push(FullBlock { id: (*b).id, lines: rows });
         };
     };
     return MonoRedirect { function: FullFunction { blocks: blocks, ..f }, needs: needs, error: "" };
@@ -465,15 +466,15 @@ fn identity(key: &MonoKey) -> String ~ {
     return tokenLine(&ts);
 };
 
-fn build(originals: &List<FullFunction>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
+fn build(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
     i = 0;
     while i < size(&pending) [{ affirm i >= 0; }] ~ {
         key = clone(get(&pending, i)); id = identity(&key);
         if !work.seen.contains(&id) {
-            idx = monoFunctionIndex(originals, &key.name);
+            idx = fnIdx.lookup(&key.name, 0 - 1);
             if idx >= 0 && idx < size(originals) {
-                inst = instantiate(clone(get(originals, idx)), &key, shared, work.arena);
-                rewritten = redirect(inst.function, originals);
+                inst = instantiate(clone(*(&get(*originals, idx))), &key, shared, work.arena);
+                rewritten = redirect(inst.function, originals, fnIdx);
                 for k in &rewritten.needs { pending.push(clone(k)); };
                 work.seen.insert(id);
                 work.copies.push(ValidationInstance { key: key, function: rewritten.function }); p4t4 = mem::replace(&mut work.copies, []); work = Work { seen: work.seen, copies: p4t4, arena: inst.arena };
@@ -762,11 +763,14 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
     };
     nextLid = valNextLocalId(&locals);
     blocks = [];
-    for b in &f.blocks {
+    hasRenames = size(&renames) > 0;
+    for bi in 0..size(&f.blocks) {
+        b = &get(f.blocks, bi);
         newLines = [];
-        for line in &b.lines {
+        for li in 0..size(&(*b).lines) {
+            line = &get((*b).lines, li);
             el = eraseRegionTokens(line);
-            l0 = monoRenameLine(&el, [], &renames);
+            l0 = if hasRenames { monoRenameLine(&el, [], &renames) } else { el };
             l = valStripImplicitRegionTokens(&l0);
             handled = false;
             if wordIs(&l, 0, "call") && wordIs(&l, 1, "const") && wordIs(&l, 2, "fn") {
@@ -829,7 +833,7 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
             };
             if !handled { newLines.push(l); };
         };
-        blocks.push(FullBlock { id: b.id, lines: newLines });
+        blocks.push(FullBlock { id: (*b).id, lines: newLines });
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };
@@ -837,15 +841,16 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction) -> FullFunction ~ 
 fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
     any = fnHasRegionOrAllocCall(&allocTrait, &p.entry);
-    if !any { for f in &p.functions { if fnHasRegionOrAllocCall(&allocTrait, f) { any = true; }; }; };
-    if !any { for d in &p.types { if tokensHaveRegionOrAllocCall(&allocTrait, &d.tokens) { any = true; }; }; };
-    if !any { for g in &p.generics { if tokensHaveRegionOrAllocCall(&allocTrait, &g.tokens) { any = true; }; }; };
+    if !any { for fi in 0..size(&p.functions) { if fnHasRegionOrAllocCall(&allocTrait, &get(p.functions, fi)) { any = true; }; }; };
+    if !any { for di in 0..size(&p.types) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.types, di))).tokens) { any = true; }; }; };
+    if !any { for gi in 0..size(&p.generics) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.generics, gi))).tokens) { any = true; }; }; };
     if !any { return p; };
-    entry = eraseRegionCallsInFn(&allocTrait, clone(p.entry));
+    entry = if fnHasRegionOrAllocCall(&allocTrait, &p.entry) { eraseRegionCallsInFn(&allocTrait, clone(p.entry)) } else { clone(p.entry) };
     fs = [];
     seenFnNames = HashSet::new();
-    for f in &p.functions {
-        ef = eraseRegionCallsInFn(&allocTrait, clone(f));
+    for fi in 0..size(&p.functions) {
+        f = &get(p.functions, fi);
+        ef = if fnHasRegionOrAllocCall(&allocTrait, f) { eraseRegionCallsInFn(&allocTrait, clone(*f)) } else { clone(*f) };
         fnm = textAt(&ef.header, 1);
         if !HashSet::contains(&seenFnNames, &fnm) {
             seenFnNames.insert(fnm);
@@ -913,32 +918,34 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
 fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {
     p = eraseRegionsForValidation(p);
     anyGeneric = false;
-    for f in &p.functions { if generic(f) { anyGeneric = true; }; };
+    fnIdx = emptyIntMap();
+    nOrig = size(&p.functions);
+    for i in 0..nOrig {
+        f = &get(p.functions, i);
+        if generic(f) { anyGeneric = true; };
+        n = textAt(&(*f).header, 1);
+        fnIdx.insertIfAbsent(n, i);
+    };
     if !anyGeneric { return p; };
     named = originalNames(&p);
     shared = rewritableEnvBases(&p.shared);
-    main = redirect(clone(p.entry), &p.functions);
+    main = redirect(clone(p.entry), &p.functions, &fnIdx);
     pending = main.needs; plain = [];
-    for f in &p.functions {
+    for fi in 0..nOrig {
+        f = &get(p.functions, fi);
         if !generic(f) {
-            redirected = redirect(clone(f), &p.functions);
+            redirected = redirect(clone(*f), &p.functions, &fnIdx);
             for k in &redirected.needs { pending.push(clone(k)); };
             plain.push(redirected.function);
-        } else if hasMirModelAttr(&f.meta.attrs) {
-            plain.push(clone(f));
+        } else if hasMirModelAttr(&(*f).meta.attrs) {
+            plain.push(clone(*f));
         };
     };
     originals = p.functions;
     ownership = clone(p.ownership);
     startArena = clone(p.arena);
     base = FullProgram { entry: main.function, functions: [], ..p };
-    work = build(&originals, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
-    fnIdx = emptyIntMap();
-    nOrig = size(&originals);
-    for i in 0..nOrig {
-        f = &get(originals, i); n = textAt(&(*f).header, 1);
-        fnIdx.insertIfAbsent(n, i);
-    };
+    work = build(&originals, &fnIdx, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
     ownershipIdx = emptyIntMap();
     nOwn = size(&ownership);
     for i in 0..nOwn {
@@ -983,7 +990,7 @@ fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {
             };
         };
         if size(pending) = 0 || round = 4 { round = 5; }
-        else { work = build(&originals, pending, work, &shared); round = round + 1; };
+        else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
     };
     defs = clone(base.defs);
     fnDefIdx = defFnIndexMap(&defs);
