@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropKindsIn, dropRangeSymbol, dropSymbol, lookupFnRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropKindsIn, dropRangeSymbol, dropSymbol, lookupFnRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutIn, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
 import data::codec::codec { Type, wordKindSigned, wordKindBits };
 import mir::reader::reader { Field, Variant, TypeDecl, Program, ProgramDropTable, dropOf, computeProgramDropTable, isDropFnElidedIn, typeDeclDefId };
@@ -54,6 +54,15 @@ fn dropRegSliceArgs(baseIdx: Int, count: Int) -> String ~ {
     return out;
 };
 
+fn fieldsAlignIn(cx: &Ctx, fields: &List<Field>) -> Int ~ {
+    align = 1;
+    for f in fields {
+        l = layoutIn(cx, &f.ty);
+        if l.align > align { align = l.align; };
+    };
+    return align;
+};
+
 fn variantDropKindCount(cx: &Ctx, fields: &List<Field>) -> Int ~ {
     total = 0;
     for f in fields {
@@ -74,7 +83,7 @@ fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int,
     i = 0;
     curReg = regOffset;
     for f in fields {
-        l = layoutOf(types, &f.ty);
+        l = layoutIn(cx, &f.ty);
         offset = roundUp(offset, l.align);
         if needsDropIn(cx, &f.ty) {
             reg = "%df".then(showInt(variantIndex)).then(".").then(showInt(i));
@@ -120,7 +129,7 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         out.push("}"); return out;
     };
     if arr.ok {
-        step = layoutOf(types, arr.elem).size;
+        step = layoutIn(cx, &arr.elem).size;
         out.push("    br label %ahead");
         out.push("ahead:");
         out.push("    %ai = phi i64 [0, %entry], [%anext, %abody]");
@@ -129,7 +138,7 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         out.push("abody:");
         out.push("    %aoff = mul i64 %ai, ".then(showInt(step)));
         out.push("    %ap = getelementptr i8, ptr %slot, i64 %aoff");
-        ek = dropKindsIn(cx, arr.elem);
+        ek = dropKindsIn(cx, &arr.elem);
         out.push("    call void ".then(dropSymbol(symPrefix, types, arr.elem)).then("(ptr %ap").then(dropRegSliceArgs(0, size(&ek))).then(")"));
         out.push("    %anext = add i64 %ai, 1");
         out.push("    br label %ahead");
@@ -153,20 +162,20 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
     isEnumKind = isEnum(types, n.text);
     payload = 1;
     for v in variants {
-        l = fieldsLayout(types, v.fields);
-        if l.align > payload { payload = l.align; };
+        la = fieldsAlignIn(cx, &v.fields);
+        if la > payload { payload = la; };
     };
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
     dropFn = dropOf(p, n.text);
     selfRegCount = 0;
     if size(dropFn.bytes) > 0 && !isDropFnElidedIn(p, tbl, &n.text) {
-        dl = layoutOf(types, t);
+        dl = layoutIn(cx, t);
         dfks = lookupFnRegionKinds(&cx.fnRegKinds, &dropFn);
         selfRegCount = size(&dfks);
         dfExtra = dropRegSliceArgs(0, selfRegCount);
         if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
-            rt = regAggregateTextOf(types, t);
+            rt = regAggregateText(cx, t);
             out.push("    %dv = load ".then(rt).then(", ptr %slot"));
             out.push("    %dr = call i64 ".then(internalFunctionSymbol(symPrefix, dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
         } else {
@@ -210,7 +219,7 @@ fn dropRangeFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
-    step = layoutOf(types, t).size;
+    step = layoutIn(cx, t).size;
     kinds = dropKindsIn(cx, t);
     out.push("define internal void ".then(dropRangeSymbol(symPrefix, types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
@@ -311,7 +320,7 @@ fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int
     i = 0;
     regCursor = regBase;
     for f in fields {
-        l = layoutOf(types, &f.ty);
+        l = layoutIn(cx, &f.ty);
         offset = roundUp(offset, l.align);
         ct = canonical(types, f.ty);
         if isAggregate(ct) {
@@ -346,13 +355,13 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     out.push("entry:");
     arr = sizedArray(t);
     deepArray = arr.ok && needsDropIn(cx, arr.elem);
-    bytes = layoutOf(types, t).size;
+    bytes = layoutIn(cx, t).size;
     if bytes > 0 && !deepArray {
         out.push("    call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 ".then(showInt(bytes)).then(", i1 false)"));
     };
     if arr.ok {
         if deepArray {
-            step = layoutOf(types, arr.elem).size;
+            step = layoutIn(cx, &arr.elem).size;
             aExtra = dropRegSliceArgs(0, size(cloneFieldKindsIn(cx, arr.elem)));
             out.push("    br label %chead");
             out.push("chead:");
@@ -396,8 +405,8 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     isEnumKind = isEnum(types, n.text);
     payload = 1;
     for v in variants {
-        l = fieldsLayout(types, v.fields);
-        if l.align > payload { payload = l.align; };
+        la = fieldsAlignIn(cx, &v.fields);
+        if la > payload { payload = la; };
     };
     start = 0;
     if isEnumKind { start = roundUp(4, payload); };
@@ -409,7 +418,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         offset = 0;
         i = 0;
         for f in fields {
-            l = layoutOf(types, f.ty);
+            l = layoutIn(cx, &f.ty);
             offset = roundUp(offset, l.align);
             if i = 0 { offset0 = start + offset; };
             if i = 1 { lenOffset = start + offset; };
@@ -424,7 +433,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out.push("    %base = load ptr, ptr %addrp");
             out.push("    %has = icmp ne ptr %base, null");
             if isSeqDeclName(&cx.storage, &n.text) {
-                step = layoutOf(types, elem).size;
+                step = layoutIn(cx, &elem).size;
                 out.push("    br i1 %has, label %lalloc, label %done");
                 out.push("lalloc:");
                 out.push("    %lenp = getelementptr i8, ptr %from, i64 ".then(showInt(lenOffset)));
@@ -461,7 +470,7 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 out.push("    br label %done");
                 out.push("done:");
             } else {
-                esize = layoutOf(types, elem).size;
+                esize = layoutIn(cx, &elem).size;
                 out.push("    br i1 %has, label %balloc, label %done");
                 out.push("balloc:");
                 out.push("    %copy = call ptr @tersus_box_new(i64 ".then(showInt(esize)).then(")"));
@@ -591,10 +600,12 @@ fn printCallLines(symPrefix: &String, types: &List<TypeDecl>, tagIn: &String, ty
 };
 
 // The lines of the loop that prints elements (of the type at %<tag>p offsets in %base, their number in %count), between the brackets
-fn printElementsLines(symPrefix: &String, types: &List<TypeDecl>, tagIn: &String, elem: &Type) -> List<String> ~ {
+fn printElementsLines(cx: &Ctx, tagIn: &String, elem: &Type) -> List<String> ~ {
+    types = &cx.types;
+    symPrefix = &cx.symbolPrefix;
     tag = clone(tagIn);
     out = noStrings();
-    step = layoutOf(types, elem).size;
+    step = layoutIn(cx, elem).size;
     for l in printTextLines(clone(tag).then("o"), "[") { out.push(clone(l)); };
     out.push("    br label %".then(clone(tag)).then("head"));
     out.push(clone(tag).then("head:"));
@@ -681,11 +692,11 @@ fn printDecimalLines(signed: Bool) -> List<String> ~ {
 };
 
 // The offset of each field of a variant (after the tag of an enum)
-fn printFieldStart(types: &List<TypeDecl>, variants: &List<Variant>, isEnumKind: Bool) -> Int ~ {
+fn printFieldStart(cx: &Ctx, variants: &List<Variant>, isEnumKind: Bool) -> Int ~ {
     payload = 1;
     for v in variants {
-        l = fieldsLayout(types, v.fields);
-        if l.align > payload { payload = l.align; };
+        la = fieldsAlignIn(cx, &v.fields);
+        if la > payload { payload = la; };
     };
     if isEnumKind { return roundUp(4, payload); };
     return 0;
@@ -757,7 +768,10 @@ fn printDecimal128Lines(signed: Bool) -> List<String> ~ {
 };
 
 // The function that prints a value of the type
-fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, t: &Type) -> List<String> ~ {
+fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+    types = &cx.types;
+    symPrefix = &cx.symbolPrefix;
+    st = &cx.storage;
     out = noStrings();
     out.push("define internal void ".then(printSymbol(symPrefix, types, t)).then("(i64 %w) nounwind {"));
     out.push("entry:");
@@ -808,7 +822,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
     if arr.ok {
         out.push("    %base = inttoptr i64 %w to ptr");
         out.push("    %count = add i64 ".then(showInt(arr.length)).then(", 0"));
-        for l in printElementsLines(symPrefix, types, "a", arr.elem) { out.push(clone(l)); };
+        for l in printElementsLines(cx, "a", arr.elem) { out.push(clone(l)); };
         out.push("    ret void");
         out.push("}");
         return out;
@@ -820,7 +834,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
         offset = 0;
         for i in 0..size(&es) {
             et = get(&es, i);
-            l = layoutOf(types, et);
+            l = layoutIn(cx, et);
             offset = roundUp(offset, l.align);
             if i > 0 {
                 for l2 in printTextLines("ts".then(showInt(i)), ", ") { out.push(clone(l2)); };
@@ -846,7 +860,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
     };
     variants = variantsOf(types, n.text);
     enumKind = isEnum(types, n.text);
-    start = printFieldStart(types, variants, enumKind);
+    start = printFieldStart(cx, variants, enumKind);
     out.push("    %slot = inttoptr i64 %w to ptr");
     if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isSeqDeclName(st, &n.text) || isDerefAddrDeclName(types, st, &n.text)) {
         fields = get(variants, 0).fields;
@@ -855,7 +869,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
         offset = 0;
         i = 0;
         for f in fields {
-            l = layoutOf(types, f.ty);
+            l = layoutIn(cx, &f.ty);
             offset = roundUp(offset, l.align);
             if i = 0 { offset0 = start + offset; };
             if i = 1 { lenOffset = start + offset; };
@@ -870,7 +884,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
                 out.push("    %base = load ptr, ptr %addrp");
                 out.push("    %lenp = getelementptr i8, ptr %slot, i64 ".then(showInt(lenOffset)));
                 out.push("    %count = load i64, ptr %lenp");
-                for l in printElementsLines(symPrefix, types, "l", elem) { out.push(clone(l)); };
+                for l in printElementsLines(cx, "l", elem) { out.push(clone(l)); };
             } else {
                 out.push("    %eheldp = load ptr, ptr %addrp");
                 for l in printCallLines(symPrefix, types, "eheld", elem) { out.push(clone(l)); };
@@ -899,7 +913,7 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
             offset = 0;
             i = 0;
             for f in v.fields {
-                l = layoutOf(types, f.ty);
+                l = layoutIn(cx, &f.ty);
                 offset = roundUp(offset, l.align);
                 if i > 0 {
                     for l2 in printTextLines("s".then(showInt(j)).then(".").then(showInt(i)), ", ") { out.push(clone(l2)); };
@@ -923,14 +937,16 @@ fn printFunctionLines(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, 
 };
 
 // A print function for every type the program holds a value of
-fn printFunctions(symPrefix: &String, types: &List<TypeDecl>, st: &Storage, closed: &List<Type>) -> List<String> ~ {
+fn printFunctions(cx: &Ctx, closed: &List<Type>) -> List<String> ~ {
+    symPrefix = &cx.symbolPrefix;
+    types = &cx.types;
     out = noStrings();
     seen = HashSet::new();
     for t in closed {
         sym = printSymbol(symPrefix, types, t);
         if !HashSet::contains(&seen, &sym) {
             seen.insert(sym);
-            for l in printFunctionLines(symPrefix, types, st, t) { out.push(clone(l)); };
+            for l in printFunctionLines(cx, t) { out.push(clone(l)); };
             out.push("");
         };
     };
