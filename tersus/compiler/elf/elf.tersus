@@ -1,12 +1,31 @@
-import std::sys::linux { oRdonly, pageAlloc, pageFree, sysClose, sysOpenAt };
+import std::sys::linux { pageAlloc, pageFree, seekEnd, sysLseek, sysPread };
+import std::fs::fs { File };
 
 struct AuditResult { pub ok: Bool, pub code: Int, pub error: String };
 impl Clone for AuditResult { };
 
-fn nrLseek() -> Int [{ }] [{ }] { return 8; };
-fn nrPread64() -> Int [{ }] [{ }] { return 17; };
-fn seekEnd() -> Int [{ }] [{ }] { return 2; };
+struct ElfHeaderInfo {
+    pub ok: Bool,
+    pub code: Int,
+    pub error: String,
+    pub phoff: Int,
+    pub phnum: Int,
+    pub shoff: Int,
+    pub shnum: Int
+};
+
+struct SymTabInfo {
+    pub ok: Bool,
+    pub code: Int,
+    pub error: String,
+    pub symOff: Int,
+    pub symCount: Int,
+    pub strOff: Int,
+    pub strSize: Int
+};
+
 fn nameChunk() -> Int [{ }] [{ affirm return = 4096; }] { return 4096; };
+fn forbiddenPrefixCap() -> Int [{ }] [{ affirm return = 32; }] { return 32; };
 
 fn auditOk() -> AuditResult ~ {
     return AuditResult { ok: true, code: 0, error: "" };
@@ -16,131 +35,95 @@ fn auditErr(code: Int, msg: String) -> AuditResult ~ {
     return AuditResult { ok: false, code: code, error: msg };
 };
 
-fn preadExact(fd: Int, buf: Int, count: Int, offset: Int) -> Bool
-[{ affirm count >= 0; affirm offset >= 0; }] [{ }] ~ {
-    done = 0;
-    while done < count [{ affirm done >= 0; affirm done <= count; }] shrinks count - done {
-        got = intrinsic::syscall4(nrPread64(), fd, buf + done, count - done, offset + done);
-        if got <= 0 || got > count - done { return false; };
-        done = done + got;
-    };
-    return true;
+fn byteAt(bs: &List<Byte>, off: Int) -> Int ~ {
+    if off < 0 || off >= size(bs) { return 0; };
+    return toInt(get(bs, off));
 };
 
-fn load16(buf: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
-    return toInt(intrinsic::rawLoadByte(buf + off)) + toInt(intrinsic::rawLoadByte(buf + off + 1)) * 256;
+fn load16B(bs: &List<Byte>, off: Int) -> Int ~ {
+    return byteAt(bs, off) + byteAt(bs, off + 1) * 256;
 };
 
-fn load32(buf: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
-    return load16(buf, off) + load16(buf, off + 2) * 65536;
+fn load32B(bs: &List<Byte>, off: Int) -> Int ~ {
+    return load16B(bs, off) + load16B(bs, off + 2) * 65536;
 };
 
-fn load64(buf: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
-    hi = load32(buf, off + 4);
+fn load64B(bs: &List<Byte>, off: Int) -> Int ~ {
+    hi = load32B(bs, off + 4);
     if hi >= 2147483647 { return 0 - 1; };
-    return load32(buf, off) + hi * 4294967296;
+    return load32B(bs, off) + hi * 4294967296;
 };
 
-fn nameEquals(buf: Int, n: Int, lit: String) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
-    m = size(lit.bytes);
-    if n != m { return false; };
+fn nameEqualsBytes(bs: &List<Byte>, n: Int, lit: String) -> Bool ~ {
+    m = size(&lit.bytes);
+    if n != m || n > size(bs) { return false; };
     for i in 0..m {
-        if toInt(intrinsic::rawLoadByte(buf + i)) != toInt(get(lit.bytes, i)) { return false; };
+        if i >= 0 && i < size(bs) && toInt(get(bs, i)) != toInt(get(&lit.bytes, i)) { return false; };
     };
     return true;
 };
 
-fn forbiddenSymbol(buf: Int, n: Int) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
-    if nameEquals(buf, n, "__libc_start_main") { return true; };
-    if nameEquals(buf, n, "malloc") { return true; };
-    if nameEquals(buf, n, "free") { return true; };
-    if nameEquals(buf, n, "realloc") { return true; };
-    if nameEquals(buf, n, "calloc") { return true; };
-    if nameEquals(buf, n, "printf") { return true; };
-    if nameEquals(buf, n, "fopen") { return true; };
-    if nameEquals(buf, n, "exit") { return true; };
-    if nameEquals(buf, n, "abort") { return true; };
+fn forbiddenSymbolBytes(bs: &List<Byte>, n: Int) -> Bool ~ {
+    if nameEqualsBytes(bs, n, "__libc_start_main") { return true; };
+    if nameEqualsBytes(bs, n, "malloc") { return true; };
+    if nameEqualsBytes(bs, n, "free") { return true; };
+    if nameEqualsBytes(bs, n, "realloc") { return true; };
+    if nameEqualsBytes(bs, n, "calloc") { return true; };
+    if nameEqualsBytes(bs, n, "printf") { return true; };
+    if nameEqualsBytes(bs, n, "fopen") { return true; };
+    if nameEqualsBytes(bs, n, "exit") { return true; };
+    if nameEqualsBytes(bs, n, "abort") { return true; };
     return false;
 };
 
-fn readName(fd: Int, offset: Int, limit: Int, buf: Int) -> Int
-[{ affirm offset >= 0; affirm limit > 0; }] [{ }] ~ {
-    scanned = 0;
-    while scanned < limit [{ affirm scanned >= 0; affirm scanned <= limit; }] shrinks limit - scanned {
-        rem = limit - scanned;
-        want = if rem > nameChunk() { nameChunk() } else { rem };
-        dst = if scanned = 0 { buf } else { buf + nameChunk() };
-        got = intrinsic::syscall4(nrPread64(), fd, dst, want, offset + scanned);
-        if got <= 0 || got > want || got > rem { return 0 - 1; };
-        for i in 0..got {
-            if toInt(intrinsic::rawLoadByte(dst + i)) = 0 { return scanned + i; };
-        };
-        scanned = scanned + got;
+fn checkElfHeaderBytes(ehdr: &List<Byte>, fileSize: Int) -> ElfHeaderInfo ~ {
+    bad = ElfHeaderInfo { ok: false, code: 0, error: "", phoff: 0, phnum: 0, shoff: 0, shnum: 0 };
+    if size(ehdr) < 64 { return ElfHeaderInfo { code: 4, error: "elf-audit: truncated before a complete ELF64 header", ..bad }; };
+    if byteAt(ehdr, 0) != 127 || byteAt(ehdr, 1) != 69 || byteAt(ehdr, 2) != 76 || byteAt(ehdr, 3) != 70 {
+        return ElfHeaderInfo { code: 3, error: "elf-audit: not an ELF file", ..bad };
     };
-    return 0 - 3;
-};
+    if byteAt(ehdr, 4) != 2 { return ElfHeaderInfo { code: 3, error: "elf-audit: not ELFCLASS64", ..bad }; };
+    if byteAt(ehdr, 5) != 1 { return ElfHeaderInfo { code: 3, error: "elf-audit: not two's complement little endian", ..bad }; };
+    if byteAt(ehdr, 6) != 1 { return ElfHeaderInfo { code: 3, error: "elf-audit: unsupported ELF identification version", ..bad }; };
+    if load16B(ehdr, 16) != 2 { return ElfHeaderInfo { code: 3, error: "elf-audit: not a static ET_EXEC executable", ..bad }; };
+    if load16B(ehdr, 18) != 62 { return ElfHeaderInfo { code: 3, error: "elf-audit: not an x86-64 binary", ..bad }; };
+    if load32B(ehdr, 20) != 1 { return ElfHeaderInfo { code: 3, error: "elf-audit: unsupported ELF version", ..bad }; };
+    if load16B(ehdr, 52) != 64 { return ElfHeaderInfo { code: 4, error: "elf-audit: unsupported ELF header size", ..bad }; };
 
-fn auditFdWithMem(fd: Int, mem: Int) -> AuditResult ~ {
-    ehdr = mem;
-    phBuf = mem + 4096;
-    shBuf = mem + 16384;
-    symBuf = mem + 32768;
-    nameBuf = mem + 49152;
-
-    fileSize = intrinsic::syscall3(nrLseek(), fd, 0, seekEnd());
-    if fileSize < 0 { return auditErr(2, "elf-audit: cannot measure the file"); };
-    if fileSize < 64 { return auditErr(4, "elf-audit: truncated before a complete ELF64 header"); };
-    if !preadExact(fd, ehdr, 64, 0) { return auditErr(2, "elf-audit: cannot read the ELF header"); };
-
-    if toInt(intrinsic::rawLoadByte(ehdr)) != 127
-        || toInt(intrinsic::rawLoadByte(ehdr + 1)) != 69
-        || toInt(intrinsic::rawLoadByte(ehdr + 2)) != 76
-        || toInt(intrinsic::rawLoadByte(ehdr + 3)) != 70 {
-        return auditErr(3, "elf-audit: not an ELF file");
-    };
-    if toInt(intrinsic::rawLoadByte(ehdr + 4)) != 2 { return auditErr(3, "elf-audit: not ELFCLASS64"); };
-    if toInt(intrinsic::rawLoadByte(ehdr + 5)) != 1 { return auditErr(3, "elf-audit: not two's complement little endian"); };
-    if toInt(intrinsic::rawLoadByte(ehdr + 6)) != 1 { return auditErr(3, "elf-audit: unsupported ELF identification version"); };
-    if load16(ehdr, 16) != 2 { return auditErr(3, "elf-audit: not a static ET_EXEC executable"); };
-    if load16(ehdr, 18) != 62 { return auditErr(3, "elf-audit: not an x86-64 binary"); };
-    if load32(ehdr, 20) != 1 { return auditErr(3, "elf-audit: unsupported ELF version"); };
-    if load16(ehdr, 52) != 64 { return auditErr(4, "elf-audit: unsupported ELF header size"); };
-
-    phoff = load64(ehdr, 32);
-    shoff = load64(ehdr, 40);
-    phentsize = load16(ehdr, 54);
-    phnum = load16(ehdr, 56);
-    shentsize = load16(ehdr, 58);
-    shnum = load16(ehdr, 60);
+    phoff = load64B(ehdr, 32);
+    shoff = load64B(ehdr, 40);
+    phentsize = load16B(ehdr, 54);
+    phnum = load16B(ehdr, 56);
+    shentsize = load16B(ehdr, 58);
+    shnum = load16B(ehdr, 60);
     if phnum <= 0 || phnum > 128 || phentsize != 56 {
-        return auditErr(4, "elf-audit: unauditable program header table");
+        return ElfHeaderInfo { code: 4, error: "elf-audit: unauditable program header table", ..bad };
     };
     if shnum <= 0 || shnum > 256 || shentsize != 64 {
-        return auditErr(4, "elf-audit: unauditable section header table");
+        return ElfHeaderInfo { code: 4, error: "elf-audit: unauditable section header table", ..bad };
     };
     if phoff < 64 || phoff + phnum * 56 > fileSize {
-        return auditErr(4, "elf-audit: program header table runs past the end of the file");
+        return ElfHeaderInfo { code: 4, error: "elf-audit: program header table runs past the end of the file", ..bad };
     };
     if shoff < 64 || shoff + shnum * 64 > fileSize {
-        return auditErr(4, "elf-audit: section header table runs past the end of the file");
+        return ElfHeaderInfo { code: 4, error: "elf-audit: section header table runs past the end of the file", ..bad };
     };
+    return ElfHeaderInfo { ok: true, code: 0, error: "", phoff: phoff, phnum: phnum, shoff: shoff, shnum: shnum };
+};
 
-    if !preadExact(fd, phBuf, phnum * 56, phoff) { return auditErr(2, "elf-audit: cannot read the program headers"); };
+fn checkPhdrsBytes(phBuf: &List<Byte>, phnum: Int, fileSize: Int) -> AuditResult ~ {
+    if phnum <= 0 || size(phBuf) < phnum * 56 { return auditErr(2, "elf-audit: cannot read the program headers"); };
     for i in 0..phnum {
-        p = phBuf + i * 56;
-        pType = load32(p, 0);
-        pFlags = load32(p, 4);
-        pOff = load64(p, 8);
-        pFileSz = load64(p, 32);
-        pMemSz = load64(p, 40);
-        if pOff < 0 || pFileSz < 0 || pMemSz < 0 {
-            return auditErr(4, "elf-audit: segment field out of range");
-        };
+        p = i * 56;
+        pType = load32B(phBuf, p);
+        pFlags = load32B(phBuf, p + 4);
+        pOff = load64B(phBuf, p + 8);
+        pFileSz = load64B(phBuf, p + 32);
+        pMemSz = load64B(phBuf, p + 40);
+        if pOff < 0 || pFileSz < 0 || pMemSz < 0 { return auditErr(4, "elf-audit: segment field out of range"); };
         if pType = 3 { return auditErr(5, "elf-audit: has a PT_INTERP dynamic interpreter"); };
         if pType = 2 { return auditErr(5, "elf-audit: has a PT_DYNAMIC segment"); };
-        if pOff + pFileSz > fileSize {
-            return auditErr(4, "elf-audit: segment runs past the end of the file");
-        };
+        if pOff > fileSize || pFileSz > fileSize - pOff { return auditErr(4, "elf-audit: segment runs past the end of the file"); };
         if pType = 1 {
             if pFileSz > pMemSz { return auditErr(4, "elf-audit: load segment holds more file than memory"); };
             if intrinsic::bitAnd(pFlags, 2) != 0 && intrinsic::bitAnd(pFlags, 1) != 0 {
@@ -148,84 +131,147 @@ fn auditFdWithMem(fd: Int, mem: Int) -> AuditResult ~ {
             };
         };
     };
+    return auditOk();
+};
 
-    if !preadExact(fd, shBuf, shnum * 64, shoff) { return auditErr(2, "elf-audit: cannot read the section headers"); };
+fn checkShdrsBytes(shBuf: &List<Byte>, shnum: Int, fileSize: Int) -> SymTabInfo ~ {
+    bad = SymTabInfo { ok: false, code: 0, error: "", symOff: 0, symCount: 0, strOff: 0, strSize: 0 };
+    if shnum <= 0 || size(shBuf) < shnum * 64 { return SymTabInfo { code: 2, error: "elf-audit: cannot read the section headers", ..bad }; };
     symOff = 0;
     symSize = 0;
     symLink = 0 - 1;
     for i in 0..shnum {
-        s = shBuf + i * 64;
-        sType = load32(s, 4);
-        sOff = load64(s, 24);
-        sSize = load64(s, 32);
-        sLink = load32(s, 40);
-        sEnt = load64(s, 56);
-        if sOff < 0 || sSize < 0 || sEnt < 0 {
-            return auditErr(4, "elf-audit: section field out of range");
-        };
-        if sType = 6 { return auditErr(5, "elf-audit: has a .dynamic section"); };
-        if sType = 11 { return auditErr(5, "elf-audit: has a dynamic symbol table"); };
-        if sType != 8 && sOff + sSize > fileSize {
-            return auditErr(4, "elf-audit: section runs past the end of the file");
-        };
+        s = i * 64;
+        sType = load32B(shBuf, s + 4);
+        sOff = load64B(shBuf, s + 24);
+        sSize = load64B(shBuf, s + 32);
+        sLink = load32B(shBuf, s + 40);
+        sEnt = load64B(shBuf, s + 56);
+        if sOff < 0 || sSize < 0 || sEnt < 0 { return SymTabInfo { code: 4, error: "elf-audit: section field out of range", ..bad }; };
+        if sType = 6 { return SymTabInfo { code: 5, error: "elf-audit: has a .dynamic section", ..bad }; };
+        if sType = 11 { return SymTabInfo { code: 5, error: "elf-audit: has a dynamic symbol table", ..bad }; };
+        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) { return SymTabInfo { code: 4, error: "elf-audit: section runs past the end of the file", ..bad }; };
         if sType = 2 {
-            if symLink >= 0 { return auditErr(4, "elf-audit: has more than one symbol table"); };
-            if sEnt != 24 { return auditErr(4, "elf-audit: unsupported symbol entry size"); };
+            if symLink >= 0 { return SymTabInfo { code: 4, error: "elf-audit: has more than one symbol table", ..bad }; };
+            if sEnt != 24 { return SymTabInfo { code: 4, error: "elf-audit: unsupported symbol entry size", ..bad }; };
             symOff = sOff;
             symSize = sSize;
             symLink = sLink;
         };
     };
-    if symLink < 0 || symLink >= shnum {
-        return auditErr(4, "elf-audit: has no symbol table to audit");
-    };
-    strHdr = shBuf + symLink * 64;
-    if load32(strHdr, 4) != 3 {
-        return auditErr(4, "elf-audit: the symbol table's names are not a string table");
-    };
-    strOff = load64(strHdr, 24);
-    strSize = load64(strHdr, 32);
-    if strOff < 0 || strSize <= 0 || strOff + strSize > fileSize {
-        return auditErr(4, "elf-audit: symbol name table runs past the end of the file");
+    if symLink < 0 || symLink >= shnum { return SymTabInfo { code: 4, error: "elf-audit: has no symbol table to audit", ..bad }; };
+    strHdr = symLink * 64;
+    if load32B(shBuf, strHdr + 4) != 3 { return SymTabInfo { code: 4, error: "elf-audit: the symbol table's names are not a string table", ..bad }; };
+    strOff = load64B(shBuf, strHdr + 24);
+    strSize = load64B(shBuf, strHdr + 32);
+    if strOff < 0 || strSize <= 0 || strOff > fileSize || strSize > fileSize - strOff {
+        return SymTabInfo { code: 4, error: "elf-audit: symbol name table runs past the end of the file", ..bad };
     };
     symCount = symSize / 24;
-    if symCount * 24 != symSize {
-        return auditErr(4, "elf-audit: symbol table is not a whole number of entries");
+    if symCount * 24 != symSize { return SymTabInfo { code: 4, error: "elf-audit: symbol table is not a whole number of entries", ..bad }; };
+    if symOff < 0 || symCount < 0 { return SymTabInfo { code: 4, error: "elf-audit: symbol table field out of range", ..bad }; };
+    return SymTabInfo { ok: true, code: 0, error: "", symOff: symOff, symCount: symCount, strOff: strOff, strSize: strSize };
+};
+
+fn findNulByte(bs: &List<Byte>) -> Int ~ {
+    n = size(bs);
+    for i in 0..n {
+        if toInt(get(bs, i)) = 0 { return i; };
     };
-    if symOff < 0 || symCount < 0 {
-        return auditErr(4, "elf-audit: symbol table field out of range");
+    return 0 - 1;
+};
+
+fn fileReadExactAt(f: &File, offset: Int, count: Int) -> Option<List<Byte>> ~ {
+    if offset < 0 || count < 0 || count > 9223372036854775807 - offset { return Option::None; };
+    let out: List<Byte> = [];
+    while size(&out) < count ~ {
+        rem = count - size(&out);
+        if rem <= 0 { return Option::Some { value: out }; };
+        curOff = offset + size(&out);
+        r = f.readAt(curOff, &mut out, rem);
+        if r is Result::Err { return Option::None; };
+        got = (r as Result::Ok).value;
+        if got <= 0 { return Option::None; };
     };
+    return Option::Some { value: out };
+};
+
+fn auditSymNameFile(f: &File, offset: Int, limit: Int) -> AuditResult ~ {
+    scanned = 0;
+    let prefix: List<Byte> = [];
+    while scanned < limit ~ {
+        rem = limit - scanned;
+        want = if rem > nameChunk() { nameChunk() } else { rem };
+        if scanned > 9223372036854775807 - offset || want <= 0 { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        curOff = offset + scanned;
+        if curOff < 0 { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        let buf: List<Byte> = [];
+        r = f.readAt(curOff, &mut buf, want);
+        if r is Result::Err { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        got = (r as Result::Ok).value;
+        if got <= 0 || got > size(&buf) { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        nul = findNulByte(&buf);
+        copyLim = if nul >= 0 { nul } else { got };
+        ci = 0;
+        while ci < copyLim && ci < size(&buf) && size(&prefix) < forbiddenPrefixCap() [{ affirm ci >= 0; }] ~ {
+            prefix.push(get(&buf, ci));
+            ci = ci + 1;
+        };
+        if nul >= 0 {
+            totalLen = scanned + nul;
+            if totalLen <= forbiddenPrefixCap() && forbiddenSymbolBytes(&prefix, totalLen) {
+                return auditErr(8, "elf-audit: links a forbidden C runtime symbol");
+            };
+            return auditOk();
+        };
+        scanned = scanned + got;
+    };
+    return auditErr(4, "elf-audit: unterminated symbol name");
+};
+
+fn auditElfPath(path: &String) -> AuditResult ~ {
+    fr = File::open(path);
+    if fr is Result::Err { return auditErr(2, "elf-audit: cannot open binary"); };
+    f = fr.unwrap();
+    mr = f.metadata();
+    if mr is Result::Err { return auditErr(2, "elf-audit: cannot measure the file"); };
+    fileSize = (mr as Result::Ok).value.size;
+    if fileSize < 64 { return auditErr(4, "elf-audit: truncated before a complete ELF64 header"); };
+    ehOpt = fileReadExactAt(&f, 0, 64);
+    if ehOpt is Option::None { return auditErr(2, "elf-audit: cannot read the ELF header"); };
+    hdr = checkElfHeaderBytes(&(ehOpt as Option::Some).value, fileSize);
+    if !hdr.ok { return auditErr(hdr.code, hdr.error); };
+    phOpt = fileReadExactAt(&f, hdr.phoff, hdr.phnum * 56);
+    if phOpt is Option::None { return auditErr(2, "elf-audit: cannot read the program headers"); };
+    phRes = checkPhdrsBytes(&(phOpt as Option::Some).value, hdr.phnum, fileSize);
+    if !phRes.ok { return phRes; };
+    shOpt = fileReadExactAt(&f, hdr.shoff, hdr.shnum * 64);
+    if shOpt is Option::None { return auditErr(2, "elf-audit: cannot read the section headers"); };
+    st = checkShdrsBytes(&(shOpt as Option::Some).value, hdr.shnum, fileSize);
+    if !st.ok { return auditErr(st.code, st.error); };
 
     done = 0;
-    while done < symCount [{ affirm done >= 0; affirm done <= symCount; }] shrinks symCount - done {
-        remaining = symCount - done;
+    while done < st.symCount ~ {
+        remaining = st.symCount - done;
         chunk = if remaining > 512 { 512 } else { remaining };
-        chunkOffset = symOff + done * 24;
+        chunkOffset = st.symOff + done * 24;
         if chunk <= 0 || chunk > remaining || chunkOffset < 0 {
             return auditErr(4, "elf-audit: symbol table field out of range");
         };
-        if !preadExact(fd, symBuf, chunk * 24, chunkOffset) {
-            return auditErr(2, "elf-audit: cannot read the symbol table");
-        };
+        symOpt = fileReadExactAt(&f, chunkOffset, chunk * 24);
+        if symOpt is Option::None { return auditErr(2, "elf-audit: cannot read the symbol table"); };
+        symBuf = (symOpt as Option::Some).value;
         for j in 0..chunk {
-            e = symBuf + j * 24;
-            stName = load32(e, 0);
-            stShndx = load16(e, 6);
+            e = j * 24;
+            stName = load32B(&symBuf, e);
+            stShndx = load16B(&symBuf, e + 6);
             if stName != 0 {
-                if stName < 0 || stName >= strSize {
+                if stName < 0 || stName >= st.strSize {
                     return auditErr(4, "elf-audit: symbol name runs past its string table");
                 };
-                if stShndx = 0 {
-                    return auditErr(7, "elf-audit: has an undefined symbol");
-                };
-                nameLen = readName(fd, strOff + stName, strSize - stName, nameBuf);
-                if nameLen = 0 - 1 { return auditErr(2, "elf-audit: cannot read a symbol name"); };
-                if nameLen = 0 - 3 { return auditErr(4, "elf-audit: unterminated symbol name"); };
-                if nameLen >= 0 && nameLen < nameChunk() {
-                    if forbiddenSymbol(nameBuf, nameLen) {
-                        return auditErr(8, "elf-audit: links a forbidden C runtime symbol");
-                    };
-                };
+                if stShndx = 0 { return auditErr(7, "elf-audit: has an undefined symbol"); };
+                nr = auditSymNameFile(&f, st.strOff + stName, st.strSize - stName);
+                if !nr.ok { return nr; };
             };
         };
         done = done + chunk;
@@ -233,32 +279,108 @@ fn auditFdWithMem(fd: Int, mem: Int) -> AuditResult ~ {
     return auditOk();
 };
 
-fn auditElfFd(fd: Int) -> AuditResult ~ {
-    mem = pageAlloc(65536);
-    if mem = 0 { return auditErr(2, "elf-audit: out of memory"); };
-    res = auditFdWithMem(fd, mem);
-    d = pageFree(mem, 65536);
-    return res;
+// Raw-fd path retained strictly for sealed immutable memfd descriptors before execveat(AT_EMPTY_PATH).
+fn preadExactBytes(fd: Int, count: Int, offset: Int, scratch: Int) -> Option<List<Byte>> ~ {
+    if count < 0 || offset < 0 || count > 9223372036854775807 - offset { return Option::None; };
+    let out: List<Byte> = [];
+    done = 0;
+    while done < count ~ {
+        rem = count - done;
+        want = if rem > 65536 { 65536 } else { rem };
+        if want <= 0 || done < 0 || done > 9223372036854775807 - offset { return Option::None; };
+        curOff = offset + done;
+        if curOff < 0 { return Option::None; };
+        got = sysPread(fd, scratch, want, curOff);
+        if got <= 0 || got > want { return Option::None; };
+        for i in 0..got {
+            out.push(intrinsic::rawLoadByte(scratch + i));
+        };
+        done = done + got;
+    };
+    return Option::Some { value: out };
 };
 
-fn auditElfPath(path: &String) -> AuditResult ~ {
-    n = size(&path.bytes);
-    if n = 0 || n >= 4000 { return auditErr(2, "elf-audit: invalid path"); };
-    buf = pageAlloc(4096);
-    if buf = 0 { return auditErr(2, "elf-audit: out of memory"); };
-    for i in 0..n {
-        b = get(&path.bytes, i);
-        if toInt(b) = 0 {
-            d0 = pageFree(buf, 4096);
-            return auditErr(2, "elf-audit: NUL in path");
+fn auditSymNameFd(fd: Int, offset: Int, limit: Int, scratch: Int) -> AuditResult ~ {
+    scanned = 0;
+    let prefix: List<Byte> = [];
+    while scanned < limit ~ {
+        rem = limit - scanned;
+        want = if rem > nameChunk() { nameChunk() } else { rem };
+        if scanned > 9223372036854775807 - offset || want <= 0 { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        curOff = offset + scanned;
+        if curOff < 0 { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        got = sysPread(fd, scratch, want, curOff);
+        if got <= 0 || got > want || got > rem { return auditErr(2, "elf-audit: cannot read a symbol name"); };
+        nul = 0 - 1;
+        i = 0;
+        while i < got && nul < 0 ~ {
+            b = intrinsic::rawLoadByte(scratch + i);
+            if toInt(b) = 0 {
+                nul = i;
+            } else {
+                if size(&prefix) < forbiddenPrefixCap() { prefix.push(b); };
+                i = i + 1;
+            };
         };
-        d1 = intrinsic::rawStoreByte(buf + i, b);
+        if nul >= 0 {
+            totalLen = scanned + nul;
+            if totalLen <= forbiddenPrefixCap() && forbiddenSymbolBytes(&prefix, totalLen) {
+                return auditErr(8, "elf-audit: links a forbidden C runtime symbol");
+            };
+            return auditOk();
+        };
+        scanned = scanned + got;
     };
-    d2 = intrinsic::rawStoreByte(buf + n, toByte(0));
-    fd = sysOpenAt(buf, oRdonly(), 0);
-    d3 = pageFree(buf, 4096);
-    if fd < 0 { return auditErr(2, "elf-audit: cannot open binary"); };
-    res = auditElfFd(fd);
-    d4 = sysClose(fd);
-    return res;
+    return auditErr(4, "elf-audit: unterminated symbol name");
+};
+
+fn auditElfFd(fd: Int) -> AuditResult ~ {
+    scratch = pageAlloc(65536);
+    if scratch = 0 { return auditErr(2, "elf-audit: out of memory"); };
+    fileSize = sysLseek(fd, 0, seekEnd());
+    if fileSize < 0 { d = pageFree(scratch, 65536); return auditErr(2, "elf-audit: cannot measure the file"); };
+    if fileSize < 64 { d = pageFree(scratch, 65536); return auditErr(4, "elf-audit: truncated before a complete ELF64 header"); };
+    ehOpt = preadExactBytes(fd, 64, 0, scratch);
+    if ehOpt is Option::None { d = pageFree(scratch, 65536); return auditErr(2, "elf-audit: cannot read the ELF header"); };
+    hdr = checkElfHeaderBytes(&(ehOpt as Option::Some).value, fileSize);
+    if !hdr.ok { d = pageFree(scratch, 65536); return auditErr(hdr.code, hdr.error); };
+    phOpt = preadExactBytes(fd, hdr.phnum * 56, hdr.phoff, scratch);
+    if phOpt is Option::None { d = pageFree(scratch, 65536); return auditErr(2, "elf-audit: cannot read the program headers"); };
+    phRes = checkPhdrsBytes(&(phOpt as Option::Some).value, hdr.phnum, fileSize);
+    if !phRes.ok { d = pageFree(scratch, 65536); return phRes; };
+    shOpt = preadExactBytes(fd, hdr.shnum * 64, hdr.shoff, scratch);
+    if shOpt is Option::None { d = pageFree(scratch, 65536); return auditErr(2, "elf-audit: cannot read the section headers"); };
+    st = checkShdrsBytes(&(shOpt as Option::Some).value, hdr.shnum, fileSize);
+    if !st.ok { d = pageFree(scratch, 65536); return auditErr(st.code, st.error); };
+
+    done = 0;
+    while done < st.symCount ~ {
+        remaining = st.symCount - done;
+        chunk = if remaining > 512 { 512 } else { remaining };
+        chunkOffset = st.symOff + done * 24;
+        if chunk <= 0 || chunk > remaining || chunkOffset < 0 {
+            d = pageFree(scratch, 65536);
+            return auditErr(4, "elf-audit: symbol table field out of range");
+        };
+        symOpt = preadExactBytes(fd, chunk * 24, chunkOffset, scratch);
+        if symOpt is Option::None { d = pageFree(scratch, 65536); return auditErr(2, "elf-audit: cannot read the symbol table"); };
+        symBuf = (symOpt as Option::Some).value;
+        for j in 0..chunk {
+            e = j * 24;
+            stName = load32B(&symBuf, e);
+            stShndx = load16B(&symBuf, e + 6);
+            if stName != 0 {
+                if stName < 0 || stName >= st.strSize {
+                    d = pageFree(scratch, 65536);
+                    return auditErr(4, "elf-audit: symbol name runs past its string table");
+                };
+                if stShndx = 0 { d = pageFree(scratch, 65536); return auditErr(7, "elf-audit: has an undefined symbol"); };
+                nr = auditSymNameFd(fd, st.strOff + stName, st.strSize - stName, scratch);
+                if !nr.ok { d = pageFree(scratch, 65536); return nr; };
+            };
+        };
+        done = done + chunk;
+    };
+    d = pageFree(scratch, 65536);
+    return auditOk();
 };
