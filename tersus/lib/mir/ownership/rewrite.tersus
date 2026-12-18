@@ -1,4 +1,8 @@
 import data::codec::codec { ClosureMode, Type };
+import std::core::types { Option };
+import std::sys::console { rtFlushStdout };
+import std::sys::linux { nrFork, sysClose, sysExit };
+import mir::writer::writer { printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder, parseParallelFunctions };
 import data::intrinsics::intrinsics { isListMutationIntrinsic };
 import data::meta::meta { LocalKind };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
@@ -810,16 +814,98 @@ fn ownFunction(p: &Program, ix: &OwnIndex, original: &Function) -> OwnedFunction
     return OwnedFunction { function: made, errors: errors };
 };
 
-fn insertOwnership(p: &Program) -> OwnedProgram ~ {
-    ix = buildOwnIndex(p);
+fn insertOwnershipSerial(p: &Program, ix: &OwnIndex) -> OwnedProgram ~ {
     functions = []; errors = [];
     for fi in 0..size(&p.functions) {
         f = &get(p.functions, fi);
-        o = ownFunction(p, &ix, f);
+        o = ownFunction(p, ix, f);
         for e in o.errors { errors.push(clone(e)); };
         functions.push(o.function);
     };
-    entry = ownFunction(p, &ix, &p.entry);
+    entry = ownFunction(p, ix, &p.entry);
     for e in entry.errors { errors.push(clone(e)); };
     return OwnedProgram { program: Program { defs: clone(p.defs), functions: functions, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: errors };
+};
+
+fn insertOwnership(p: &Program) -> OwnedProgram ~ {
+    ix = buildOwnIndex(p);
+    nFns = size(&p.functions);
+    if nFns < 64 { return insertOwnershipSerial(p, &ix); };
+    entry = ownFunction(p, &ix, &p.entry);
+    if size(&entry.errors) > 0 { return insertOwnershipSerial(p, &ix); };
+    workers = 4;
+    order = lptFnOrder(&p.functions);
+    let wFds: List<Int> = [];
+    let pids: List<Int> = [];
+    setupFailed = false;
+    for w in 0..workers {
+        fd = parCreateMemfd();
+        if fd < 0 { setupFailed = true; };
+        wFds.push(fd);
+    };
+    dFlP = rtFlushStdout();
+    for w in 0..workers {
+        if !setupFailed && w < size(&wFds) {
+            wFd = get(&wFds, w);
+            pid = intrinsic::syscall0(nrFork());
+            if pid = 0 {
+                dDup = intrinsic::syscall2(33, wFd, 1);
+                if dDup < 0 { dX2 = sysExit(2); };
+                for ow in 0..size(&wFds) {
+                    ofd = get(&wFds, ow);
+                    if ofd >= 0 { dCl = sysClose(ofd); };
+                };
+                for pos in 0..nFns {
+                    if (pos % workers) = w && pos < size(&order) {
+                        fi = get(&order, pos);
+                        if fi >= 0 && fi < nFns {
+                            o = ownFunction(p, &ix, &get(p.functions, fi));
+                            if size(&o.errors) > 0 { dFlE = rtFlushStdout(); dX1 = sysExit(1); };
+                            fiStr = String::fromInt(fi);
+                            dS0 = "slot ".concat(&fiStr).concat("\n").print();
+                            dS1 = printFunction("function", &o.function, false);
+                        };
+                    };
+                };
+                dFlC = rtFlushStdout();
+                dX0 = sysExit(0);
+            } else if pid > 0 {
+                pids.push(pid);
+            } else {
+                setupFailed = true;
+            };
+        };
+    };
+    allOk = !setupFailed;
+    for pid in &pids {
+        if parWaitPid(pid) != 0 { allOk = false; };
+    };
+    let outFns: List<Function> = [];
+    let outHas: List<Bool> = [];
+    for fi in 0..nFns {
+        outFns.push(clone(entry.function));
+        outHas.push(false);
+    };
+    for w in 0..size(&wFds) {
+        wFd = get(&wFds, w);
+        if wFd >= 0 {
+            if allOk {
+                rd = parReadFd(wFd);
+                if rd is Option::None {
+                    allOk = false;
+                } else {
+                    raw = (rd as Option::Some).value;
+                    if !parseParallelFunctions(&raw, true, &p.defs, &mut outFns, &mut outHas) { allOk = false; };
+                };
+            };
+            dCl = sysClose(wFd);
+        };
+    };
+    if allOk {
+        for fi in 0..size(&outHas) {
+            if !get(&outHas, fi) { allOk = false; };
+        };
+    };
+    if !allOk { return insertOwnershipSerial(p, &ix); };
+    return OwnedProgram { program: Program { defs: clone(p.defs), functions: outFns, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: [] };
 };

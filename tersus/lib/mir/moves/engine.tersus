@@ -2713,27 +2713,40 @@ fn callPreCheckErrors(
     };
 };
 
+fn fieldLoansHasLocal(fl: &HashMap<String, FieldLoanEntry>, local: Int) -> Bool ~ {
+    if fl.size() = 0 { return false; };
+    ks = fl.keys();
+    for k in &ks {
+        idx = fl.lookupIndex(k);
+        if idx >= 0 && (*fl.valueRefAt(idx)).local = local { return true; };
+    };
+    return false;
+};
+
 fn callApplyResultState(
     mp: &MoveProgram,
     cache: &MoveCache,
     fnInfo: &FnInfo,
     cx: &FnCx,
     pos: &Pos,
-    st: &MoveState,
     returnedFields: MoveState,
     dest: Int,
     resultType: &List<Token>,
     declared: &List<SourceArg>,
     sources: &List<SourceArg>,
-    boundary: &List<BoundaryHolder>
+    boundary: &List<BoundaryHolder>,
+    boundaryKeep: &List<Bool>
 ) -> MoveState ~ {
-    defSt = defineState(clone(returnedFields), dest, []);
+    resultPlaces = resultSourcePlaces(&returnedFields, sources);
+    declaredPlaces = resultSourcePlaces(&returnedFields, declared);
+    defSt = defineState(returnedFields, dest, []);
     defSt.loans.remove(&dest);
     defSt.extraLoans.remove(&dest);
     defSt.consts.remove(&dest);
-    cleanedFl = removeFieldLoansFor(&defSt.fieldLoans, dest);
-    dFl = mem::replace(&mut defSt.fieldLoans, cleanedFl);
-    resultPlaces = resultSourcePlaces(&returnedFields, sources);
+    if fieldLoansHasLocal(&defSt.fieldLoans, dest) {
+        cleanedFl = removeFieldLoansFor(&defSt.fieldLoans, dest);
+        dFl = mem::replace(&mut defSt.fieldLoans, cleanedFl);
+    };
     loaned = defSt;
     if size(&resultPlaces) > 0 {
         if referenceType(resultType) {
@@ -2770,35 +2783,38 @@ fn callApplyResultState(
     else { parented.parents.insert(dest, srcParents); };
 
     stored = parented;
-    for bh in boundary {
-        if size(&bh.places) > 0 && bh.holder != dest && !callersPlace(fnInfo, cx, st, Place { root: bh.holder, steps: [] }) {
-            p5i180 = stored.parents.lookupIndex(&bh.holder);
+    for bi in 0..size(boundary) {
+        bh = &get(*boundary, bi);
+        keep = bi < size(boundaryKeep) && get(boundaryKeep, bi);
+        if size(&(*bh).places) > 0 && (*bh).holder != dest && keep {
+            p5i180 = stored.parents.lookupIndex(&(*bh).holder);
             if p5i180 >= 0 {
-                merged = unionInts(stored.parents.valueRefAt(p5i180), &bh.from);
-                stored.parents.insert(bh.holder, merged);
+                merged = unionInts(stored.parents.valueRefAt(p5i180), &(*bh).from);
+                stored.parents.insert((*bh).holder, merged);
             } else {
-                stored.parents.insert(bh.holder, clone(bh.from));
+                stored.parents.insert((*bh).holder, clone((*bh).from));
             };
-            p5i181 = stored.extraLoans.lookupIndex(&bh.holder);
+            p5i181 = stored.extraLoans.lookupIndex(&(*bh).holder);
             if p5i181 >= 0 {
-                merged = unionPlacesList(stored.extraLoans.valueRefAt(p5i181), &bh.places);
-                stored.extraLoans.insert(bh.holder, merged);
+                merged = unionPlacesList(stored.extraLoans.valueRefAt(p5i181), &(*bh).places);
+                stored.extraLoans.insert((*bh).holder, merged);
             } else {
-                stored.extraLoans.insert(bh.holder, clone(bh.places));
+                stored.extraLoans.insert((*bh).holder, clone((*bh).places));
             };
-            let flMap: HashMap<String, FieldLoanEntry> = HashMap::new();
-            for e in stored.fieldLoans.entries() {
-                if e.value.local = bh.holder {
-                    flMap.insert(clone(e.key), FieldLoanEntry { local: e.value.local, field: clone(e.value.field), places: unionPlacesList(&e.value.places, &bh.places) });
-                } else {
-                    flMap.insert(clone(e.key), clone(e.value));
+            if fieldLoansHasLocal(&stored.fieldLoans, (*bh).holder) {
+                let flMap: HashMap<String, FieldLoanEntry> = HashMap::new();
+                for e in stored.fieldLoans.entries() {
+                    if e.value.local = (*bh).holder {
+                        flMap.insert(clone(e.key), FieldLoanEntry { local: e.value.local, field: clone(e.value.field), places: unionPlacesList(&e.value.places, &(*bh).places) });
+                    } else {
+                        flMap.insert(clone(e.key), clone(e.value));
+                    };
                 };
+                dFm = mem::replace(&mut stored.fieldLoans, flMap);
             };
-            dFm = mem::replace(&mut stored.fieldLoans, flMap);
         };
     };
 
-    declaredPlaces = resultSourcePlaces(&returnedFields, declared);
     exactResult = stored;
     if referenceType(resultType) {
         innerTarget = sliceTokens(resultType, 1, size(resultType));
@@ -3023,11 +3039,73 @@ fn checkCallTerminator(
     for al in &argLocals {
         accItems.push(AccessItem { local: al.local, steps: [], consume: !al.borrowed });
     };
+    callName = callName0;
+    noBoundaryModel = modelTag = "seqPush" || modelTag = "seqSet"
+        || modelTag = "seqReplace" || modelTag = "seqNew" || modelTag = "seqWithCapacity"
+        || modelTag = "boxNew" || modelTag = "boxUnbox" || modelTag = "seqLen"
+        || modelTag = "seqGet" || modelTag = "seqGetRef" || modelTag = "seqFirst"
+        || modelTag = "seqFirstRef" || modelTag = "seqLast" || modelTag = "seqLastRef"
+        || modelTag = "seqPop";
+    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, fnInfo, &st, &callName, &call.args, &lent, &updFlags) };
+    let boundaryKeep: List<Bool> = [];
+    for bi in 0..size(&boundary) {
+        bh = &get(boundary, bi);
+        boundaryKeep.push(!callersPlace(fnInfo, cx, &st, Place { root: (*bh).holder, steps: [] }));
+    };
+
+    isReadOutModel = modelTag = "boxUnbox" || modelTag = "seqGet" || modelTag = "seqFirst" || modelTag = "seqLast";
+    isRefOutModel = modelTag = "seqGetRef" || modelTag = "seqFirstRef" || modelTag = "seqLastRef";
+    needPreSt = collectErrs || isReadOutModel || isRefOutModel;
+
+    if !needPreSt {
+        accF = StateErrs { st: st, errs: [] };
+        for a in &accItems { accF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, accF, a); };
+        stPrimeF = accF.st;
+        declaredF = resultFromArgs(mp, &stPrimeF, &call.calleeOp, &call.args);
+        resultTypeF = localTypeOf(fnInfo, call.dest);
+        defaultSourcesF = [];
+        nDefF = size(&call.args);
+        if size(&lent) < nDefF { nDefF = size(&lent); };
+        if nDefF > 0 {
+            for i in 0..nDefF {
+                aOp = get(&call.args, i);
+                b = get(&lent, i);
+                ol = operandLocalTok(aOp);
+                if (ol is Option::Some) {
+                    argTy = localTypeOf(fnInfo, (ol as Option::Some).value);
+                    if b || cachedMayHoldRef(mp, cache, &argTy) || cachedMayHoldThreadHandle(mp, cache, &argTy) {
+                        defaultSourcesF.push(SourceArg { op: clone(aOp), borrowed: b });
+                    };
+                };
+            };
+        };
+        sourcesF = [];
+        for da in &declaredF { sourcesF.push(clone(da)); };
+        if (size(&declaredF) = 0 && (cachedMayHoldRef(mp, cache, &resultTypeF) || cachedMayHoldThreadHandle(mp, cache, &resultTypeF))) || cachedHoldsPermRefs(mp, cache, &resultTypeF) {
+            for ds in &defaultSourcesF { sourcesF.push(clone(ds)); };
+        };
+        for al in &argLocals {
+            if !al.borrowed && isPackRoot(fnInfo, al.local) {
+                pk = placeKey(Place { root: al.local, steps: [] });
+                p5i182f = stPrimeF.moved.lookupIndex(&pk);
+                if p5i182f >= 0 {
+                    old = clone(*stPrimeF.moved.valueRefAt(p5i182f));
+                    stPrimeF.moved.insert(pk, MovedEntry { place: old.place, pos: old.pos, hasVia: true, via: "$forwarded" });
+                };
+            };
+        };
+        returnedFieldsF = stPrimeF;
+        if storingCallee(mp, &callName) {
+            returnedFieldsF = returnedArgumentLoans(mp, cache, fnInfo, &returnedFieldsF, &call.calleeOp, &call.args, &lent, &updFlags);
+        };
+        finalStF = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFieldsF, call.dest, &resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
+        return StateErrs { st: finalStF, errs: [] };
+    };
+
     acc = StateErrs { st: clone(st), errs: [] };
     for a in &accItems { acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, acc, a); };
     stPrime = acc.st;
 
-    callName = knownCallee(&st, &call.calleeOp);
     declared = resultFromArgs(mp, &stPrime, &call.calleeOp, &call.args);
     resultType = localTypeOf(fnInfo, call.dest);
     defaultSources = [];
@@ -3051,14 +3129,6 @@ fn checkCallTerminator(
     if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, &resultType) || cachedMayHoldThreadHandle(mp, cache, &resultType))) || cachedHoldsPermRefs(mp, cache, &resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
-
-    noBoundaryModel = modelTag = "seqPush" || modelTag = "seqSet"
-        || modelTag = "seqReplace" || modelTag = "seqNew" || modelTag = "seqWithCapacity"
-        || modelTag = "boxNew" || modelTag = "boxUnbox" || modelTag = "seqLen"
-        || modelTag = "seqGet" || modelTag = "seqGetRef" || modelTag = "seqFirst"
-        || modelTag = "seqFirstRef" || modelTag = "seqLast" || modelTag = "seqLastRef"
-        || modelTag = "seqPop";
-    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, fnInfo, &st, &callName, &call.args, &lent, &updFlags) };
 
     outErrs = [];
     if collectErrs {
@@ -3087,8 +3157,8 @@ fn checkCallTerminator(
     if storingCallee(mp, &callName) {
         returnedFields = returnedArgumentLoans(mp, cache, fnInfo, &returnedFields, &call.calleeOp, &call.args, &lent, &updFlags);
     };
-    finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, &st, returnedFields, call.dest, &resultType, &declared, &sources, &boundary);
-    if (modelTag = "boxUnbox" || modelTag = "seqGet" || modelTag = "seqFirst" || modelTag = "seqLast") && size(&call.args) >= 1 {
+    finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFields, call.dest, &resultType, &declared, &sources, &boundary, &boundaryKeep);
+    if isReadOutModel && size(&call.args) >= 1 {
         olSrc = operandLocalTok(get(&call.args, 0));
         if olSrc is Option::Some {
             srcLoc = (olSrc as Option::Some).value;
@@ -3364,6 +3434,182 @@ fn buildEntryState(
     };
 };
 
+fn addKeepWork(keep: &mut HashSet<Int>, work: &mut List<Int>, id: Int) -> Int ~ {
+    if id >= 0 && !keep.contains(&id) {
+        keep.insert(id);
+        work.push(id);
+    };
+    return 0;
+};
+
+fn pruneIntPlaceListMap(m: &mut HashMap<Int, List<Place>>, keep: &HashSet<Int>) -> Int ~ {
+    if m.size() = 0 { return 0; };
+    ks = m.keys();
+    for ki in 0..size(&ks) {
+        k = get(&ks, ki);
+        if !keep.contains(&k) { m.remove(&k); };
+    };
+    return 0;
+};
+
+fn pruneIntIntListMap(m: &mut HashMap<Int, List<Int>>, keep: &HashSet<Int>) -> Int ~ {
+    if m.size() = 0 { return 0; };
+    ks = m.keys();
+    for ki in 0..size(&ks) {
+        k = get(&ks, ki);
+        if !keep.contains(&k) { m.remove(&k); };
+    };
+    return 0;
+};
+
+fn pruneIntStringMap(m: &mut HashMap<Int, String>, keep: &HashSet<Int>) -> Int ~ {
+    if m.size() = 0 { return 0; };
+    ks = m.keys();
+    for ki in 0..size(&ks) {
+        k = get(&ks, ki);
+        if !keep.contains(&k) { m.remove(&k); };
+    };
+    return 0;
+};
+
+fn pruneIntLoanMap(m: &mut HashMap<Int, Loan>, keep: &HashSet<Int>) -> Int ~ {
+    if m.size() = 0 { return 0; };
+    ks = m.keys();
+    for ki in 0..size(&ks) {
+        k = get(&ks, ki);
+        if !keep.contains(&k) { m.remove(&k); };
+    };
+    return 0;
+};
+
+fn pruneIntPlaceMap(m: &mut HashMap<Int, Place>, keep: &HashSet<Int>) -> Int ~ {
+    if m.size() = 0 { return 0; };
+    ks = m.keys();
+    for ki in 0..size(&ks) {
+        k = get(&ks, ki);
+        if !keep.contains(&k) { m.remove(&k); };
+    };
+    return 0;
+};
+
+fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int>) -> MoveState ~ {
+    st = stIn;
+    tot = st.moved.size() + st.views.size() + st.may.size() + st.loans.size() + st.extraLoans.size()
+        + st.consts.size() + st.fnAlias.size() + st.parents.size() + st.through.size()
+        + st.reborrowedThrough.size() + st.exact.size();
+    if tot <= 48 { return st; };
+
+    let keep: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [];
+    d0 = addKeepWork(&mut keep, &mut work, 0);
+    for pi in 0..size(params) { if pi < size(params) { d1 = addKeepWork(&mut keep, &mut work, get(params, pi)); }; };
+    loItems = liveOut.keyList();
+    for li in 0..size(loItems) { if li < size(loItems) { d2 = addKeepWork(&mut keep, &mut work, get(loItems, li)); }; };
+    heldKs = st.held.keys();
+    for hi in 0..size(&heldKs) {
+        if hi < size(&heldKs) {
+            hk = &get(heldKs, hi);
+            hidx = st.held.lookupIndex(hk);
+            if hidx >= 0 { d3 = addKeepWork(&mut keep, &mut work, (*st.held.valueRefAt(hidx)).place.root); };
+        };
+    };
+
+    flKs = st.fieldLoans.keys();
+    wi = 0;
+    while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+        k = get(&work, wi);
+        wi = wi + 1;
+        ip = st.parents.lookupIndex(&k);
+        if ip >= 0 {
+            ps = st.parents.valueRefAt(ip);
+            nPs = size(ps);
+            for j in 0..nPs { if j < size(ps) { da = addKeepWork(&mut keep, &mut work, get(ps, j)); }; };
+        };
+        it = st.through.lookupIndex(&k);
+        if it >= 0 {
+            ts = st.through.valueRefAt(it);
+            nTs = size(ts);
+            for j in 0..nTs { if j < size(ts) { da = addKeepWork(&mut keep, &mut work, get(ts, j)); }; };
+        };
+        ir = st.reborrowedThrough.lookupIndex(&k);
+        if ir >= 0 {
+            rs = st.reborrowedThrough.valueRefAt(ir);
+            nRs = size(rs);
+            for j in 0..nRs { if j < size(rs) { da = addKeepWork(&mut keep, &mut work, get(rs, j)); }; };
+        };
+        il = st.loans.lookupIndex(&k);
+        if il >= 0 { da = addKeepWork(&mut keep, &mut work, (*st.loans.valueRefAt(il)).place.root); };
+        ie = st.exact.lookupIndex(&k);
+        if ie >= 0 { da = addKeepWork(&mut keep, &mut work, (*st.exact.valueRefAt(ie)).root); };
+        iv = st.views.lookupIndex(&k);
+        if iv >= 0 {
+            vs = st.views.valueRefAt(iv);
+            nVs = size(vs);
+            for j in 0..nVs { if j < size(vs) { da = addKeepWork(&mut keep, &mut work, (*(&get(*vs, j))).root); }; };
+        };
+        im = st.may.lookupIndex(&k);
+        if im >= 0 {
+            ms = st.may.valueRefAt(im);
+            nMs = size(ms);
+            for j in 0..nMs { if j < size(ms) { da = addKeepWork(&mut keep, &mut work, (*(&get(*ms, j))).root); }; };
+        };
+        ix = st.extraLoans.lookupIndex(&k);
+        if ix >= 0 {
+            xs = st.extraLoans.valueRefAt(ix);
+            nXs = size(xs);
+            for j in 0..nXs { if j < size(xs) { da = addKeepWork(&mut keep, &mut work, (*(&get(*xs, j))).root); }; };
+        };
+        for fi in 0..size(&flKs) {
+            fk = &get(flKs, fi);
+            fidx = st.fieldLoans.lookupIndex(fk);
+            if fidx >= 0 && (*st.fieldLoans.valueRefAt(fidx)).local = k {
+                fps = &(*st.fieldLoans.valueRefAt(fidx)).places;
+                nFps = size(fps);
+                for j in 0..nFps { if j < size(fps) { da = addKeepWork(&mut keep, &mut work, (*(&get(*fps, j))).root); }; };
+            };
+        };
+    };
+
+    dp1 = pruneIntPlaceListMap(&mut st.views, &keep);
+    dp2 = pruneIntPlaceListMap(&mut st.may, &keep);
+    dp3 = pruneIntLoanMap(&mut st.loans, &keep);
+    dp4 = pruneIntPlaceListMap(&mut st.extraLoans, &keep);
+    dp5 = pruneIntStringMap(&mut st.consts, &keep);
+    dp6 = pruneIntStringMap(&mut st.fnAlias, &keep);
+    dp7 = pruneIntIntListMap(&mut st.parents, &keep);
+    dp8 = pruneIntIntListMap(&mut st.through, &keep);
+    dp9 = pruneIntIntListMap(&mut st.reborrowedThrough, &keep);
+    dp10 = pruneIntPlaceMap(&mut st.exact, &keep);
+
+    if st.moved.size() > 0 {
+        mks = st.moved.keys();
+        for mi in 0..size(&mks) {
+            mk = &get(mks, mi);
+            midx = st.moved.lookupIndex(mk);
+            if midx >= 0 && !keep.contains(&(*st.moved.valueRefAt(midx)).place.root) {
+                st.moved.remove(mk);
+            };
+        };
+    };
+    if st.fieldLoans.size() > 0 {
+        for fi in 0..size(&flKs) {
+            fk = &get(flKs, fi);
+            fidx = st.fieldLoans.lookupIndex(fk);
+            if fidx >= 0 && !keep.contains(&(*st.fieldLoans.valueRefAt(fidx)).local) {
+                st.fieldLoans.remove(fk);
+            };
+        };
+    };
+    if st.shared.size() > 0 {
+        shItems = st.shared.elements();
+        for si in 0..size(&shItems) {
+            sv = get(&shItems, si);
+            if !keep.contains(&sv) { st.shared.remove(&sv); };
+        };
+    };
+    return st;
+};
+
 fn checkFunction(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -3419,12 +3665,13 @@ fn checkFunction(
                 blk = &get(fnInfo.blocks, idx);
                 res = StateErrs { st: clone(*known.lookupRef(&bid)), errs: [] };
                 p5i184 = liveMap.lookupIndex(&bid);
-                if p5i184 >= 0 {
+                outSt = if p5i184 >= 0 {
                     res = runBlock(mp, cache, fnInfo, &cx, liveMap.valueRefAt(p5i184), false, res.st, blk);
+                    pruneDeadMoveState(res.st, &(*liveMap.valueRefAt(p5i184)).liveOut, &fnInfo.params)
                 } else {
                     res = runBlock(mp, cache, fnInfo, &cx, &emptyLive, false, res.st, blk);
+                    res.st
                 };
-                outSt = res.st;
                 term = blockTermLine(blk);
                 succs = termSuccessors(&term);
                 nSucc = size(&succs);
@@ -3434,7 +3681,7 @@ fn checkFunction(
                     if ki < 0 {
                         known.insert(s, outSt);
                         if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
-                    } else {
+                    } else if !sameState(known.valueRefAt(ki), &outSt) {
                         joined = joinState(known.valueRefAt(ki), &outSt);
                         if !sameState(&joined, known.valueRefAt(ki)) {
                             known.insert(s, joined);
@@ -3448,7 +3695,7 @@ fn checkFunction(
                         if ki < 0 {
                             known.insert(s, clone(outSt));
                             if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
-                        } else {
+                        } else if !sameState(known.valueRefAt(ki), &outSt) {
                             joined = joinState(known.valueRefAt(ki), &outSt);
                             if !sameState(&joined, known.valueRefAt(ki)) {
                                 known.insert(s, joined);

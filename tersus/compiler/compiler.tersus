@@ -36,7 +36,7 @@ import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildS
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
-import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
+import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
 import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, profileBuildEnabled, runtimeImportSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
@@ -1966,10 +1966,51 @@ fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     return ParsedFull { ok: true, error: "", program: merged.program };
 };
 
+fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>) -> List<FullFunction> ~ {
+    let byName: HashMap<String, Int> = HashMap::new();
+    nExp = size(expanded);
+    for ri in 0..nExp {
+        rn = textAt(&(*(&get(*expanded, ri))).header, 1);
+        byName.insert(rn, ri);
+    };
+    let outFns: List<FullFunction> = [];
+    nOrig = size(origFns);
+    for fi in 0..nOrig {
+        f = &get(*origFns, fi);
+        fnName = textAt(&(*f).header, 1);
+        idx = byName.lookup(&fnName, 0 - 1);
+        if idx >= 0 && idx < nExp {
+            outFns.push(clone(*(&get(*expanded, idx))));
+        } else {
+            outFns.push(clone(*f));
+        };
+    };
+    return outFns;
+};
+
 fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     bad = ParsedFull { ok: false, error: "", program: noFull() };
+    let subFns: List<FullFunction> = [];
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if hasExpandableWritesFn(f) {
+            subFns.push(clone(*f));
+        };
+    };
+    subProg = FullProgram {
+        defs: clone(prog.defs),
+        types: clone(prog.types),
+        protocols: clone(prog.protocols),
+        ownership: clone(prog.ownership),
+        checked: prog.checked,
+        arena: clone(prog.arena),
+        shared: clone(prog.shared),
+        functions: subFns,
+        entry: clone(prog.entry),
+        ..noFull()
+    };
     let meta: List<List<Token>> = [];
-    receipt = outputFull(&prog);
+    receipt = outputFull(&subProg);
     runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
     if runtime.out is Option::None {
         return ParsedFull { error: "the ownership input is not the MIR as data", ..bad };
@@ -1986,9 +2027,11 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     expLines = splitLines(&rd.value);
     parsedExp = parseMir12(&expLines, 0, size(&expLines), "2");
     if !parsedExp.ok { return ParsedFull { error: parsedExp.error, ..bad }; };
-    rest = restoreOwnershipProgram(prog, &parsedExp);
+    rest = restoreOwnershipProgram(subProg, &parsedExp);
     if !rest.ok { return ParsedFull { error: rest.error, ..bad }; };
-    return ParsedFull { ok: true, error: "", program: rest.program };
+    outFns = spliceExpandedFns(&prog.functions, &rest.program.functions);
+    outProg = FullProgram { functions: outFns, entry: rest.program.entry, ..prog };
+    return ParsedFull { ok: true, error: "", program: outProg };
 };
 
 fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
