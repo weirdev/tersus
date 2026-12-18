@@ -46,6 +46,10 @@ struct CoreEntry {
     pub blocks: List<EncBlock>
 };
 
+fn cloneWireCoreEntry(e: &CoreEntry) -> CoreEntry ~ {
+    return CoreEntry { name: clone(e.name), text: clone(e.text), blocks: [] };
+};
+
 struct CoreProgramEncoding {
     pub ok: Bool,
     pub error: String,
@@ -990,91 +994,200 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     inputReaders = worldReadersByMap(&prog.defs, &sharedData, &allFns, &sortedFnNames, false);
     callGraph = buildCallGraph(prog, &allFns, &sortedFnNames);
 
+    // Partition workIdxs & witnesses into normal vs physical-override so we encode all
+    // normal functions first and then swap only (baseArena, table, invariants) in-place on penv
+    // — eliminating the second buildFnTable, second buildSharedEnvData, and 10 full-map clones!
+    let workIdxs: List<Int> = [];
+    let normPos: List<Int> = [];
+    let normIdxs: List<Int> = [];
+    let physPos: List<Int> = [];
+    let physIdxs: List<Int> = [];
+    for name in &sortedFnNames {
+        fi = fnTableIndex(&allFns, name);
+        if fi >= 0 && fi < size(&allFns.items) {
+            fnInfo = &get(allFns.items, fi);
+            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(&modelClosure, physical, fnInfo) {
+                wi = size(&workIdxs);
+                workIdxs.push(fi);
+                if !physical && fnIsPhysical(&storage, &modelClosure, false, fnInfo) {
+                    physPos.push(wi);
+                    physIdxs.push(fi);
+                } else {
+                    normPos.push(wi);
+                    normIdxs.push(fi);
+                };
+            };
+        };
+    };
+    let normWitIdx: List<Int> = [];
+    let physWitIdx: List<Int> = [];
+    for wii in 0..size(&witnesses) {
+        if !physical && fnIsPhysical(&storage, &modelClosure, false, &get(witnesses, wii)) {
+            physWitIdx.push(wii);
+        } else {
+            normWitIdx.push(wii);
+        };
+    };
+    needPhys = size(&physIdxs) > 0 || size(&physWitIdx) > 0;
+
     baseArena = clone(prog.arena);
     for node in &witnessExtra { baseArena.push(clone(node)); };
 
-    rawPhysInvs = buildInvariantsMap(prog);
-    if !rawPhysInvs.ok { return coreError("an axiom or proof rule"); };
-    canonInvs = addCanonicalModelInvariants(&baseArena, [], &storage, rawPhysInvs.clauses);
-    physBaseArena = clone(baseArena);
-    for node in &canonInvs.extra { physBaseArena.push(clone(node)); };
-    physTable = buildTypeTableFiltered(prog, &storage, true);
+    penvArena = baseArena;
+    penvInvs = invs.clauses;
+    if physical {
+        canonInvs0 = addCanonicalModelInvariants(&penvArena, [], &storage, penvInvs);
+        for node in &canonInvs0.extra { penvArena.push(clone(node)); };
+        penvInvs = canonInvs0.invariants;
+    };
 
     instTargets = buildInstanceTargets(prog);
     penv = ProgramEnv {
-        baseArena: if physical { clone(physBaseArena) } else { baseArena },
+        baseArena: penvArena,
         functions: allFns,
-        functionNames: clone(sortedFnNames),
-        callGraph: clone(callGraph),
-        rules: clone(registry.rules),
-        sharedData: sharedData,
-        readers: clone(worldReaders),
-        inputReaders: clone(inputReaders),
-        storage: clone(storage),
-        table: table,
-        invariants: if physical { clone(canonInvs.invariants) } else { invs.clauses },
-        checkToImpl: clone(checkToImpl),
-        instanceTargets: clone(instTargets)
-    };
-    physPenv = ProgramEnv {
-        baseArena: physBaseArena,
-        functions: buildFnTable(&prog.functions),
         functionNames: sortedFnNames,
         callGraph: callGraph,
         rules: registry.rules,
-        sharedData: buildSharedEnvData(&prog.shared),
+        sharedData: sharedData,
         readers: worldReaders,
         inputReaders: inputReaders,
         storage: storage,
-        table: physTable,
-        invariants: canonInvs.invariants,
+        table: table,
+        invariants: penvInvs,
         checkToImpl: checkToImpl,
         instanceTargets: instTargets
     };
 
-    let workIdxs: List<Int> = [];
-    for name in &penv.functionNames {
-        fi = fnTableIndex(&penv.functions, name);
-        if fi >= 0 && fi < size(&penv.functions.items) {
-            fnInfo = &get(penv.functions.items, fi);
-            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(&modelClosure, physical, fnInfo) {
-                workIdxs.push(fi);
-            };
-        };
-    };
-    acc = if !keepNotes && size(&workIdxs) >= 40 {
-        encodeFunctionsParallel(prog, &penv, &physPenv, &modelClosure, physical, &workIdxs)
+    normAcc = if !keepNotes && size(&normIdxs) >= 40 {
+        encodeFunctionsParallel(prog, &penv, &penv, &modelClosure, physical, &normIdxs)
     } else {
         sAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
-        for fi in &workIdxs {
+        for fi in &normIdxs {
             if fi >= 0 && fi < size(&penv.functions.items) {
-                sAcc = encodeOneFunction(prog, &penv, &physPenv, &modelClosure, physical, keepNotes, &get(penv.functions.items, fi), sAcc);
+                sAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, physical, keepNotes, &get(penv.functions.items, fi), sAcc);
             };
         };
         sAcc
     };
-    if !acc.ok { return coreError(acc.error); };
+    if !normAcc.ok { return coreError(normAcc.error); };
 
-    for wfn in &witnesses {
-        acc = encodeOneFunction(prog, &penv, &physPenv, &modelClosure, physical, keepNotes, wfn, acc);
+    normWitAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+    if keepNotes {
+        for wii in &normWitIdx {
+            if wii >= 0 && wii < size(&witnesses) {
+                normAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, physical, true, &get(witnesses, wii), normAcc);
+            };
+        };
+        if !normAcc.ok { return coreError(normAcc.error); };
+    } else {
+        for wii in &normWitIdx {
+            if wii >= 0 && wii < size(&witnesses) {
+                normWitAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, physical, false, &get(witnesses, wii), normWitAcc);
+            };
+        };
+        if !normWitAcc.ok { return coreError(normWitAcc.error); };
     };
-    if !acc.ok { return coreError(acc.error); };
 
     mainEnc = encodeFunctionWire(prog, &penv, [], physical, keepNotes, &mainInfo);
     if !mainEnc.ok { return coreError("an operation in ".concat(&mainInfo.name)); };
     mainEntry = makeCoreEntry(clone(mainInfo.name), keepNotes, mainEnc);
 
-    ruleEnv = ruleProgramEnv(penv.baseArena, penv.rules);
+    ruleEnv = ruleProgramEnv(clone(penv.baseArena), clone(penv.rules));
     rawRuleNames = [];
     for row in ruleEnv.rules.entries() {
         if row.value.hasBody { rawRuleNames.push(clone(row.key)); };
     };
     sortedRuleNames = sortStringList(&rawRuleNames);
-    ruleAcc = EncodeEntriesAcc { ok: true, error: "", entries: acc.entries };
+
+    let orderedEntries: List<CoreEntry> = [];
+    if !needPhys {
+        orderedEntries = normAcc.entries;
+        if !keepNotes {
+            for wii in 0..size(&normWitAcc.entries) {
+                orderedEntries.push(cloneWireCoreEntry(&get(normWitAcc.entries, wii)));
+            };
+        };
+    } else {
+        // Build physical overlay and swap only the 3 physical-mode fields in-place on penv;
+        // all 10 other tables stay untouched (zero duplicate buildFnTable / buildSharedEnvData / map clones).
+        rawPhysInvs = buildInvariantsMap(prog);
+        if !rawPhysInvs.ok { return coreError("an axiom or proof rule"); };
+        canonInvs = addCanonicalModelInvariants(&penv.baseArena, [], &penv.storage, rawPhysInvs.clauses);
+        physBaseArena = clone(penv.baseArena);
+        for node in &canonInvs.extra { physBaseArena.push(clone(node)); };
+        physTable = buildTypeTableFiltered(prog, &penv.storage, true);
+        penv.baseArena = physBaseArena;
+        penv.table = physTable;
+        penv.invariants = canonInvs.invariants;
+
+        if keepNotes {
+            allAcc = normAcc;
+            for fi in &physIdxs {
+                if fi >= 0 && fi < size(&penv.functions.items) {
+                    allAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, true, true, &get(penv.functions.items, fi), allAcc);
+                };
+            };
+            if !allAcc.ok { return coreError(allAcc.error); };
+            for wii in &physWitIdx {
+                if wii >= 0 && wii < size(&witnesses) {
+                    allAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, true, true, &get(witnesses, wii), allAcc);
+                };
+            };
+            if !allAcc.ok { return coreError(allAcc.error); };
+            orderedEntries = allAcc.entries;
+        } else {
+            physAcc = if size(&physIdxs) >= 40 {
+                encodeFunctionsParallel(prog, &penv, &penv, &modelClosure, true, &physIdxs)
+            } else {
+                pAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+                for fi in &physIdxs {
+                    if fi >= 0 && fi < size(&penv.functions.items) {
+                        pAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, true, false, &get(penv.functions.items, fi), pAcc);
+                    };
+                };
+                pAcc
+            };
+            if !physAcc.ok { return coreError(physAcc.error); };
+
+            physWitAcc = EncodeEntriesAcc { ok: true, error: "", entries: [] };
+            for wii in &physWitIdx {
+                if wii >= 0 && wii < size(&witnesses) {
+                    physWitAcc = encodeOneFunction(prog, &penv, &penv, &modelClosure, true, false, &get(witnesses, wii), physWitAcc);
+                };
+            };
+            if !physWitAcc.ok { return coreError(physWitAcc.error); };
+
+            // Reassemble workIdxs & witnesses in exact sortedFnNames / witnesses order (blocks is [] when !keepNotes).
+            ni = 0;
+            pi = 0;
+            nWork = size(&workIdxs);
+            for wi in 0..nWork {
+                if ni < size(&normPos) && get(&normPos, ni) = wi && ni < size(&normAcc.entries) {
+                    orderedEntries.push(cloneWireCoreEntry(&get(normAcc.entries, ni)));
+                    ni = ni + 1;
+                } else if pi < size(&physPos) && get(&physPos, pi) = wi && pi < size(&physAcc.entries) {
+                    orderedEntries.push(cloneWireCoreEntry(&get(physAcc.entries, pi)));
+                    pi = pi + 1;
+                };
+            };
+            nwi = 0;
+            pwi = 0;
+            for wii in 0..size(&witnesses) {
+                if nwi < size(&normWitIdx) && get(&normWitIdx, nwi) = wii && nwi < size(&normWitAcc.entries) {
+                    orderedEntries.push(cloneWireCoreEntry(&get(normWitAcc.entries, nwi)));
+                    nwi = nwi + 1;
+                } else if pwi < size(&physWitIdx) && get(&physWitIdx, pwi) = wii && pwi < size(&physWitAcc.entries) {
+                    orderedEntries.push(cloneWireCoreEntry(&get(physWitAcc.entries, pwi)));
+                    pwi = pwi + 1;
+                };
+            };
+        };
+    };
+
+    ruleAcc = EncodeEntriesAcc { ok: true, error: "", entries: orderedEntries };
     for rname in &sortedRuleNames {
         ruleAcc = encodeOneRule(&ruleEnv, rname, keepNotes, ruleAcc);
     };
-
     ruleAcc.entries.push(mainEntry); p4t8 = mem::replace(&mut ruleAcc.entries, []); entries = p4t8;
     return CoreProgramEncoding { ok: true, error: "", entries: entries };
 };
