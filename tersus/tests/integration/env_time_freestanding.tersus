@@ -1,0 +1,192 @@
+// Freestanding integration test for std::env and std::time (checked + unchecked, zero leaks).
+import std::env { argCount, arg, args, programName, var, vars, currentDir, currentExe };
+import std::time { Duration, Instant };
+
+fn fail(msg: &String) -> Int ~ {
+    "FAIL: ".print();
+    msg.print();
+    "\n".print();
+    return 1;
+};
+
+fn testEnv() -> Int ~ {
+    // 1. args / argCount / arg bounds / programName
+    n = argCount();
+    all = args();
+    if size(&all) != n { return fail("args().len != argCount()"); };
+    if !(arg(0 - 1) is Option::None) { return fail("arg(-1) must be None"); };
+    if !(arg(n) is Option::None) { return fail("arg(n) must be None"); };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        ai = arg(i);
+        if !(ai is Option::Some) { return fail("arg(i) must be Some"); };
+        if (ai as Option::Some).value != get(&all, i) { return fail("arg(i) != args()[i]"); };
+        i = i + 1;
+    };
+    pn = programName();
+    if !(pn is Option::Some) { return fail("programName() must be Some"); };
+    if size(&(pn as Option::Some).value.bytes) = 0 { return fail("programName() must be non-empty"); };
+
+    // 2. var / vars / invalid keys (incl. embedded NUL and prefix non-aliasing)
+    if !(var("") is Option::None) { return fail("var('') must be None"); };
+    if !(var("A=B") is Option::None) { return fail("var('A=B') must be None"); };
+    let nulKeyBs: List<Byte> = [toByte(80), toByte(0), toByte(65)];
+    nulKey = String::fromBytes(nulKeyBs);
+    if !(var(&nulKey) is Option::None) { return fail("var with embedded NUL must be None"); };
+    if !(var("TERSUS_DEFINITELY_UNSET_ENV_VAR_987654321") is Option::None) {
+        return fail("unset env var must be None");
+    };
+    vs = vars();
+    if size(&vs) = 0 { return fail("vars() should see process environment"); };
+    // Verify first env var from vars() round-trips identically through var(&k), and a key with
+    // extra suffix does not alias it.
+    first = get(&vs, 0);
+    firstKey = clone(first.0);
+    firstVal = clone(first.1);
+    looked = var(&firstKey);
+    if !(looked is Option::Some) { return fail("var(vars()[0].0) must be Some"); };
+    if (looked as Option::Some).value != firstVal { return fail("var(vars()[0].0) value mismatch"); };
+    aliasKey = clone(firstKey).concat("_NO_ALIAS_TERSUS_99");
+    if !(var(&aliasKey) is Option::None) { return fail("var must not prefix-alias existing key"); };
+
+    // 3. currentDir
+    cwdR = currentDir();
+    if !(cwdR is Result::Ok) { return fail("currentDir() failed"); };
+    cwd = (cwdR as Result::Ok).value;
+    if size(&cwd.bytes) = 0 || toInt(get(&cwd.bytes, 0)) != 47 {
+        return fail("currentDir() must be absolute path starting with '/'");
+    };
+
+    // 4. currentExe
+    exeR = currentExe();
+    if !(exeR is Result::Ok) { return fail("currentExe() failed"); };
+    exe = (exeR as Result::Ok).value;
+    if size(&exe.bytes) = 0 || toInt(get(&exe.bytes, 0)) != 47 {
+        return fail("currentExe() must start with '/'");
+    };
+
+    return 0;
+};
+
+fn testTime() -> Int ~ {
+    // 1. Duration constructors, clamping, accessors, and arithmetic
+    z = Duration::zero();
+    if !z.isZero() || z.asNanos() != 0 { return fail("Duration::zero broken"); };
+    neg = Duration::fromNanos(0 - 42);
+    if !neg.isZero() { return fail("negative Duration must clamp to zero"); };
+
+    d1 = Duration::new(2, 500000000);
+    if d1.asSecs() != 2 || d1.asMillis() != 2500 || d1.asMicros() != 2500000 || d1.subsecNanos() != 500000000 {
+        return fail("Duration::new accessors mismatch");
+    };
+    d2 = Duration::fromMillis(750);
+    sum = d1.checkedAdd(d2);
+    if !(sum is Option::Some) || (sum as Option::Some).value.asMillis() != 3250 {
+        return fail("Duration::checkedAdd mismatch");
+    };
+    diff = d1.checkedSub(d2);
+    if !(diff is Option::Some) || (diff as Option::Some).value.asMillis() != 1750 {
+        return fail("Duration::checkedSub mismatch");
+    };
+    if !(d2.checkedSub(d1) is Option::None) { return fail("Duration::checkedSub underflow must be None"); };
+    if !d2.saturatingSub(d1).isZero() { return fail("Duration::saturatingSub underflow must be zero"); };
+
+    big = Duration::fromNanos(9223372036854775800);
+    if !(big.checkedAdd(Duration::fromNanos(100)) is Option::None) {
+        return fail("Duration::checkedAdd overflow must be None");
+    };
+    if big.saturatingAdd(Duration::fromNanos(100)).asNanos() != 9223372036854775807 {
+        return fail("Duration::saturatingAdd overflow must saturate");
+    };
+    // Exact lim vs lim + 1 boundary checks (no off-by-one premature saturation)
+    if Duration::fromMicros(9223372036854775).asNanos() != 9223372036854775000 {
+        return fail("Duration::fromMicros(lim) saturated prematurely");
+    };
+    if Duration::fromMicros(9223372036854776).asNanos() != 9223372036854775807 {
+        return fail("Duration::fromMicros(lim+1) did not saturate");
+    };
+    if Duration::fromMillis(9223372036854).asNanos() != 9223372036854000000 {
+        return fail("Duration::fromMillis(lim) saturated prematurely");
+    };
+    if Duration::fromMillis(9223372036855).asNanos() != 9223372036854775807 {
+        return fail("Duration::fromMillis(lim+1) did not saturate");
+    };
+    if Duration::fromSecs(9223372036).asNanos() != 9223372036000000000 || Duration::fromSecs(9223372036).subsecNanos() != 0 {
+        return fail("Duration::fromSecs(lim) saturated prematurely");
+    };
+    if Duration::fromSecs(9223372037).asNanos() != 9223372036854775807 {
+        return fail("Duration::fromSecs(lim+1) did not saturate");
+    };
+    if Duration::new(9223372036, 123).asNanos() != 9223372036000000123 {
+        return fail("Duration::new(lim, 123) mismatch");
+    };
+
+    // Format
+    out = "";
+    f0 = Duration::fromNanos(42).writeTo(&mut out);
+    f1 = out.pushStr("|");
+    f2 = Duration::fromMicros(17).writeTo(&mut out);
+    f3 = out.pushStr("|");
+    f4 = Duration::fromMillis(325).writeTo(&mut out);
+    f5 = out.pushStr("|");
+    f6 = Duration::fromSecs(9).writeTo(&mut out);
+    if out != "42ns|17us|325ms|9s" { return fail("Duration::writeTo format mismatch"); };
+
+    // 2. Instant monotonicity and durationSince
+    t0 = Instant::now();
+    if t0.asMillis() <= 0 { return fail("Instant::now().asMillis() must be > 0"); };
+    acc = 0;
+    k = 0;
+    while k < 10000 [{ affirm k >= 0; affirm k <= 10000; }] shrinks 10000 - k {
+        acc = acc + k;
+        k = k + 1;
+    };
+    t1 = Instant::now();
+    if acc <= 0 { return fail("spin loop sanity"); };
+    dt = t1.checkedDurationSince(&t0);
+    if !(dt is Option::Some) { return fail("Instant::now() moved backwards"); };
+    if t1.durationSince(&t0).asNanos() != (dt as Option::Some).value.asNanos() {
+        return fail("durationSince vs checkedDurationSince mismatch");
+    };
+    el = t0.elapsed();
+    if el.asNanos() < (dt as Option::Some).value.asNanos() {
+        return fail("elapsed() must be >= earlier durationSince");
+    };
+    earlier = Instant { secs: 10, nanos: 900000000 };
+    later = Instant { secs: 12, nanos: 100000000 };
+    borrow = later.checkedDurationSince(&earlier);
+    if !(borrow is Option::Some) || (borrow as Option::Some).value.asMillis() != 1200 {
+        return fail("Instant nanosecond borrow failed");
+    };
+    if !(earlier.checkedDurationSince(&later) is Option::None) {
+        return fail("earlier.checkedDurationSince(later) must be None");
+    };
+    if !earlier.durationSince(&later).isZero() {
+        return fail("earlier.durationSince(later) must saturate to zero");
+    };
+    // Same-second negative borrow & exact lim / asMillis saturation checks
+    s1 = Instant { secs: 5, nanos: 100 };
+    s2 = Instant { secs: 5, nanos: 200 };
+    if !(s1.checkedDurationSince(&s2) is Option::None) {
+        return fail("same-second reverse borrow must be None");
+    };
+    i0 = Instant { secs: 0, nanos: 0 };
+    iLim = Instant { secs: 9223372036, nanos: 123 };
+    dLim = iLim.checkedDurationSince(&i0);
+    if !(dLim is Option::Some) || (dLim as Option::Some).value.asNanos() != 9223372036000000123 {
+        return fail("checkedDurationSince at exact lim mismatch");
+    };
+    hugeInst = Instant { secs: 9223372036854776, nanos: 0 };
+    if hugeInst.asMillis() != 9223372036854775807 {
+        return fail("Instant::asMillis overflow must saturate");
+    };
+
+    return 0;
+};
+
+r1 = testEnv();
+if r1 != 0 { return r1; };
+r2 = testTime();
+if r2 != 0 { return r2; };
+"ENV_TIME_FREESTANDING_OK\n".print();
+return 0;
