@@ -1,6 +1,10 @@
-import std::sys::linux { oRdonly, pageAlloc, pageFree, sysClose, sysOpenAt, sysWriteAll };
+import std::sys::linux { oRdonly, pageAlloc, pageFree, sysClose, sysGetPid, sysOpenAt, sysWriteAll };
 import std::sys::exit { rtEntryFinish };
-import compiler::elf { AuditResult, auditElfFd, auditElfPath };
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::fs::fs { writeAtomic, removeFile };
+import compiler::elf { AuditResult, auditElfFd, auditElfPath, auditElfPathAsync };
+import compiler::os { MaybeString, ReadBytes, readStdinAllAsync, sha256FileAsync, sha256FileStd, sha256String };
 
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL elf_audit_test: ".printError();
@@ -207,6 +211,87 @@ fn testAll() -> Int ~ {
     r11 = auditElfFd(fd11);
     dc11 = sysClose(fd11);
     if r11.ok || r11.code != 8 { return fail("forbidden malloc symbol ELF was not rejected with code 8"); };
+
+    // 14. Path-based ELF audit (sync & async): missing, empty, forbidden, overflow offset, and >4096-byte symbol
+    pidStr = String::fromInt(sysGetPid());
+    missRes = auditElfPath("/tmp/tersus-elf-missing-".concat(&pidStr));
+    if missRes.ok || missRes.code != 2 { return fail("missing path should fail audit with code 2"); };
+
+    emptyPath = "/tmp/tersus-elf-empty-".concat(&pidStr);
+    let emptyBs: List<Byte> = [];
+    dw0 = writeAtomic(&emptyPath, &emptyBs, 420);
+    emptyRes = auditElfPath(&emptyPath);
+    dr0 = removeFile(&emptyPath);
+    if emptyRes.ok || emptyRes.code != 4 { return fail("empty ELF path should fail audit with code 4"); };
+
+    badPath = "/tmp/tersus-elf-bad-".concat(&pidStr);
+    dw1 = writeAtomic(&badPath, &mallocElf, 420);
+    badAsyncRes = blockOn(auditElfPathAsync(clone(badPath)));
+    dr1 = removeFile(&badPath);
+    if badAsyncRes.ok || badAsyncRes.code != 8 { return fail("auditElfPathAsync did not reject forbidden malloc symbol"); };
+
+    selfAsyncRes = blockOn(auditElfPathAsync("/proc/self/exe"));
+    if !selfAsyncRes.ok { return fail("auditElfPathAsync failed on /proc/self/exe: ".concat(&selfAsyncRes.error)); };
+
+    // Overflow pOff + pFileSz (both 0x40000000_00000000 -> signed i64 overflow if added directly) MUST return code 4, not trap
+    ovfElf = minimalElfHeader();
+    ovfElf = put32(ovfElf, 64, 1);
+    ovfElf = put32(ovfElf, 68, 5);
+    ovfElf = put32(ovfElf, 64 + 8 + 4, 1073741824);
+    ovfElf = put32(ovfElf, 64 + 32 + 4, 1073741824);
+    ovfPath = "/tmp/tersus-elf-ovf-".concat(&pidStr);
+    dw2 = writeAtomic(&ovfPath, &ovfElf, 420);
+    ovfRes = auditElfPath(&ovfPath);
+    dr2 = removeFile(&ovfPath);
+    if ovfRes.ok || ovfRes.code != 4 { return fail("overflow segment offset/size was not rejected with code 4"); };
+
+    // >4096-byte symbol name (4200 bytes) crossing nameChunk() boundary: terminated passes, unterminated fails with code 4
+    let hugeSymBytes: List<Byte> = [];
+    for hi in 0..4200 { hugeSymBytes.push(toByte(97)); };
+    hugeSym = String::fromBytes(hugeSymBytes);
+    hugeOkElf = elfWithSymbol(&hugeSym, true);
+    hugeBadElf = elfWithSymbol(&hugeSym, false);
+    hugePath = "/tmp/tersus-elf-huge-".concat(&pidStr);
+    dw3 = writeAtomic(&hugePath, &hugeOkElf, 420);
+    hugeOkRes = auditElfPath(&hugePath);
+    dw4 = writeAtomic(&hugePath, &hugeBadElf, 420);
+    hugeBadRes = auditElfPath(&hugePath);
+    dr3 = removeFile(&hugePath);
+    if !hugeOkRes.ok { return fail("valid >4096-byte symbol ELF path rejected: ".concat(&hugeOkRes.error)); };
+    if hugeBadRes.ok || hugeBadRes.code != 4 { return fail("unterminated >4096-byte symbol ELF path not rejected with code 4"); };
+
+    // 15. Reentrant thread-safe sha256FileStd & concurrent join2(sha256FileAsync(a), sha256FileAsync(b))
+    // on empty file + >64 KiB file, plus readStdinAllAsync(0) invalid-cap guard.
+    pEmpty = "/tmp/tersus-sha-empty-".concat(&pidStr);
+    pBig1 = "/tmp/tersus-sha-big1-".concat(&pidStr);
+    pBig2 = "/tmp/tersus-sha-big2-".concat(&pidStr);
+    dwE = writeAtomic(&pEmpty, &emptyBs, 420);
+    let big1Bs: List<Byte> = [];
+    let big2Bs: List<Byte> = [];
+    for bi in 0..70000 {
+        big1Bs.push(toByte(65 + (bi % 26)));
+        big2Bs.push(toByte(97 + ((bi * 7) % 26)));
+    };
+    dwB1 = writeAtomic(&pBig1, &big1Bs, 420);
+    dwB2 = writeAtomic(&pBig2, &big2Bs, 420);
+    expEmpty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    big1Str = String::fromBytes(big1Bs);
+    big2Str = String::fromBytes(big2Bs);
+    expBig1 = sha256String(&big1Str);
+    expBig2 = sha256String(&big2Str);
+    sEmpty = sha256FileStd(&pEmpty);
+    (a1, a2) = blockOn(join2(sha256FileAsync(clone(pBig1)), sha256FileAsync(clone(pBig2))));
+    sMiss = sha256FileStd("/tmp/tersus-sha-missing-".concat(&pidStr));
+    drE = removeFile(&pEmpty);
+    drB1 = removeFile(&pBig1);
+    drB2 = removeFile(&pBig2);
+    if !sEmpty.ok || sEmpty.value != expEmpty { return fail("sha256FileStd empty file digest mismatch"); };
+    if sMiss.ok { return fail("sha256FileStd missing file should fail"); };
+    if !a1.ok || a1.value != expBig1 { return fail("concurrent sha256FileAsync(big1) digest mismatch"); };
+    if !a2.ok || a2.value != expBig2 { return fail("concurrent sha256FileAsync(big2) digest mismatch"); };
+
+    badCap = blockOn(readStdinAllAsync(0));
+    if badCap.ok { return fail("readStdinAllAsync(0) must fail closed"); };
 
     return 0;
 };

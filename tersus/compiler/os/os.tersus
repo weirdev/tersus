@@ -1,10 +1,11 @@
+import std::core::storage { listByteSlicePtr };
 import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::io { rtEnvLookup, slotEnvp };
 import std::sys::mem { rtLoadWord };
 import std::sys::exit { rtShutdownDefaultIoPool };
 import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, sysClose, sysExit, sysGetPid, sysGetcwd, sysOpenAt, sysRead, sysWrite, sysWriteAll };
-import std::sys::sha256 { sha256BufferHex, sha256FileHex, sha256FinalHex, sha256Init, sha256UpdateRaw };
-import std::io::io { IoErrorKind, writeStr };
+import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
+import std::io::io { IoErrorKind, Read, writeStr };
 import std::fs::fs;
 import std::fs::fs { FileType, Metadata, OpenOptions };
 
@@ -446,39 +447,69 @@ fn writeFileAtomic(path: &String, data: &String, mode: Int) -> Bool ~ {
 };
 
 fn sha256String(data: &String) -> String ~ {
-    n = size(&data.bytes);
-    mem = pageAlloc(69632);
-    if mem = 0 { return ""; };
-    hex = mem + 65536;
+    scratch = pageAlloc(4096);
+    if scratch = 0 { return ""; };
+    blockAddr = scratch;
+    schedAddr = scratch + 128;
+    hexAddr = scratch + 1024;
     st = sha256Init();
-    off = 0;
-    going = true;
-    while off < n && going [{ affirm off >= 0; affirm off <= n; affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] ~ {
-        rem = n - off;
-        chunk = if rem > 65536 { 65536 } else { rem };
-        if chunk > 0 && off + chunk <= size(&data.bytes) && off + chunk <= n {
-            dCopy = copySliceToBuf(&data.bytes, off, chunk, mem);
-            st = sha256UpdateRaw(st, mem, chunk);
-            off = off + chunk;
-        } else {
-            going = false;
-        };
+    n = size(&data.bytes);
+    if n > 0 {
+        ptr = listByteSlicePtr(&data.bytes, 0, n);
+        st = sha256UpdateRawWith(st, ptr, n, blockAddr, schedAddr);
     };
-    rc = sha256FinalHex(st, hex);
-    out = if rc = 0 { bufToString(hex, 64) } else { "" };
-    d1 = pageFree(mem, 69632);
+    if st.bufLen < 0 || st.bufLen >= 64 || st.totalBytes < 0 {
+        d0 = pageFree(scratch, 4096);
+        return "";
+    };
+    rc = sha256FinalHexWith(st, blockAddr, schedAddr, hexAddr);
+    out = if rc = 0 { bufToString(hexAddr, 64) } else { "" };
+    d1 = pageFree(scratch, 4096);
     return out;
 };
 
-fn sha256File(path: &String) -> MaybeString ~ {
-    mem = pageAlloc(8192);
-    if mem = 0 { return MaybeString { ok: false, value: "" }; };
-    k = copyStrToBuf(path, mem, 4096);
-    if k <= 0 { d0 = pageFree(mem, 8192); return MaybeString { ok: false, value: "" }; };
-    rc = sha256FileHex(mem, mem + 4096);
-    if rc != 0 { d1 = pageFree(mem, 8192); return MaybeString { ok: false, value: "" }; };
-    out = bufToString(mem + 4096, 64);
-    d2 = pageFree(mem, 8192);
+fn sha256FileStd(path: &String) -> MaybeString ~ {
+    fr = fs::File::open(path);
+    if fr is Result::Err { return MaybeString { ok: false, value: "" }; };
+    f = fr.unwrap();
+    scratch = pageAlloc(4096);
+    if scratch = 0 { return MaybeString { ok: false, value: "" }; };
+    blockAddr = scratch;
+    schedAddr = scratch + 128;
+    hexAddr = scratch + 1024;
+    st = sha256Init();
+    done = false;
+    failed = false;
+    while !done [{ affirm st.bufLen >= 0; affirm st.bufLen < 64; affirm st.totalBytes >= 0; }] ~ {
+        let buf: List<Byte> = [];
+        rr = f.read(&mut buf, 65536);
+        if rr is Result::Err {
+            failed = true;
+            done = true;
+        } else {
+            got = (rr as Result::Ok).value;
+            if got <= 0 {
+                done = true;
+            } else {
+                n = size(&buf);
+                if n > 0 {
+                    ptr = listByteSlicePtr(&buf, 0, n);
+                    st = sha256UpdateRawWith(st, ptr, n, blockAddr, schedAddr);
+                };
+            };
+        };
+    };
+    if failed {
+        d0 = pageFree(scratch, 4096);
+        return MaybeString { ok: false, value: "" };
+    };
+    rc = sha256FinalHexWith(st, blockAddr, schedAddr, hexAddr);
+    if rc != 0 {
+        d1 = pageFree(scratch, 4096);
+        return MaybeString { ok: false, value: "" };
+    };
+    out = bufToString(hexAddr, 64);
+    d2 = pageFree(scratch, 4096);
     return MaybeString { ok: true, value: out };
 };
 
